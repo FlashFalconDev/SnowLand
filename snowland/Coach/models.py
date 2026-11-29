@@ -96,12 +96,13 @@ class Coach(models.Model):
 
     SCHEDULE_VISIBILITY_CHOICES = [
         ('ten_days', '過往及未來 10 天'),
+        ('fourteen_days', '過往及未來 14 天'),
         ('full', '全部課程'),
     ]
     schedule_visibility = models.CharField(
         max_length=20,
         choices=SCHEDULE_VISIBILITY_CHOICES,
-        default='ten_days',
+        default='fourteen_days',
         verbose_name='課程可見範圍',
     )
 

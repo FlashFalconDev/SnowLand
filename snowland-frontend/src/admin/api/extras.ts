@@ -105,6 +105,7 @@ export interface CoachPendingItem {
   language_label: string
   number_of_people: number
   age_ranges: string[]
+  is_preferred_coach: boolean
   bookings: { date: string; start_time: string; end_time: string }[]
 }
 
@@ -119,6 +120,23 @@ export async function coachConfirm(reservationId: number, action: 'accept' | 're
 }
 
 // ==================== 教練我的課程 ====================
+const coachScheduleVisibilityLabels = {
+  recent_10_days: '可查看過往課程及未來 10 天的課程。',
+  recent_14_days: '可查看過往課程及未來 14 天的課程。',
+  full: '可查看過往及全部未來課程。',
+}
+
+type CoachScheduleVisibilityMode = keyof typeof coachScheduleVisibilityLabels
+
+type CoachSchedule<T> = {
+  list: T[]
+  visibility_mode: CoachScheduleVisibilityMode
+}
+
+export function coachScheduleVisibilityLabel(mode?: CoachScheduleVisibilityMode) {
+  return (mode && coachScheduleVisibilityLabels[mode]) || '未來課程依教練設定顯示。'
+}
+
 export interface MyCourse {
   id: number
   shared_class_id?: number | null
@@ -138,9 +156,9 @@ export interface MyCourse {
   mdt_add: string
 }
 
-export async function fetchMyCourses(params?: { status?: string; date_from?: string; date_to?: string }): Promise<MyCourse[]> {
-  const res = (await adminApi.get('/coach/my-courses/', { params })) as any
-  return res.data?.list || []
+export async function fetchMyCourses(params?: { status?: string; date_from?: string; date_to?: string }) {
+  const res = await adminApi.get('/coach/my-courses/', { params }) as unknown as { data: CoachSchedule<MyCourse> }
+  return res.data
 }
 
 interface CourseDisciplineTotals {
@@ -192,9 +210,9 @@ export interface MyCalendarBooking {
   linked_course_date?: string
 }
 
-export async function fetchMyCalendar(params?: { start?: string; end?: string }): Promise<MyCalendarBooking[]> {
-  const res = (await adminApi.get('/coach/my-calendar/', { params })) as any
-  return res.data?.list || []
+export async function fetchMyCalendar(params?: { start?: string; end?: string }) {
+  const res = await adminApi.get('/coach/my-calendar/', { params }) as unknown as { data: CoachSchedule<MyCalendarBooking> }
+  return res.data
 }
 
 // ==================== 教練我的請假 ====================

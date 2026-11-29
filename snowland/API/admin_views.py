@@ -586,13 +586,23 @@ def _daily_coach_availability_summary(*, tenant, start_date, end_date, campus_id
     return summary
 
 
-def _coach_visible_window(today=None):
-    today = today or timezone.localdate()
-    return None, today + timedelta(days=10)
+def _coach_visible_window(coach, today=None):
+    if _coach_can_view_full_schedule(coach):
+        return None, None
+    today = today or timezone.localdate(timezone=ZoneInfo('Asia/Taipei'))
+    days = 14 if coach.schedule_visibility == 'fourteen_days' else 10
+    return None, today + timedelta(days=days)
 
 
 def _coach_can_view_full_schedule(coach):
     return coach.schedule_visibility == 'full'
+
+
+def _coach_schedule_visibility_mode(coach):
+    return {
+        'fourteen_days': 'recent_14_days',
+        'full': 'full',
+    }.get(coach.schedule_visibility, 'recent_10_days')
 
 
 def _booking_in_date_range(booking, start_date=None, end_date=None):
@@ -5206,7 +5216,9 @@ def coach_pending_confirmations(request, client_code):
         status='pending_coach_confirmation',
     ).filter(
         Q(shared_course_class__isnull=True) | Q(shared_course_class__status='ready'),
-    ).select_related('resort', 'course_type', 'group__user').prefetch_related('bookings', 'members').distinct().order_by('-mdt_add')
+    ).select_related('resort', 'course_type', 'group__user').prefetch_related('bookings', 'members').distinct().order_by(
+        '-is_preferred_coach', '-mdt_add',
+    )
 
     items = []
     for r in qs:
@@ -5221,6 +5233,7 @@ def coach_pending_confirmations(request, client_code):
             'language_label': r.get_language_display(),
             'number_of_people': r.number_of_people,
             'age_ranges': [member.get_age_range_display() for member in r.members.live().all()],
+            'is_preferred_coach': bool(r.is_preferred_coach),
             'bookings': [
                 {'date': str(b.date), 'start_time': str(b.start_time), 'end_time': str(b.end_time)}
                 for b in sorted(r.bookings.live().all(), key=lambda b: (str(b.date or ''), str(b.start_time or '')))
@@ -5363,8 +5376,9 @@ def coach_my_courses(request, client_code):
     except Coach.DoesNotExist:
         return Response({'code': 403, 'msg': '您不是教練'}, status=403)
 
-    full_schedule_visible = _coach_can_view_full_schedule(coach)
-    visible_start, visible_end = _coach_visible_window()
+    local_now = timezone.localtime(timezone=ZoneInfo('Asia/Taipei'))
+    today = local_now.date()
+    display_start, display_end = _coach_visible_window(coach, today)
     qs = exclude_test_orders(Reservation.objects.live(), 'group').filter(
         preferred_coach=coach,
         group__client=request.tenant,
@@ -5377,8 +5391,6 @@ def coach_my_courses(request, client_code):
     status_filter = request.query_params.get('status')
     if status_filter:
         qs = qs.filter(status=status_filter)
-    display_start = None if full_schedule_visible else visible_start
-    display_end = None if full_schedule_visible else visible_end
     parsed_date_from, parsed_date_to = _query_date_bounds(request, 'date_from', 'date_to')
     if parsed_date_from and (display_start is None or parsed_date_from > display_start):
         display_start = parsed_date_from
@@ -5395,10 +5407,14 @@ def coach_my_courses(request, client_code):
         qs = qs.filter(**booking_date_filter).distinct()
 
     from booking.learning_portal import CONFIRMED_COURSE_STATES
-    local_now = timezone.localtime()
     items = []
+    pinned_items = []
     for r in qs:
-        items.append({
+        bookings = [
+            b for b in r.bookings.live().all()
+            if _booking_in_date_range(b, display_start, display_end)
+        ]
+        item = {
             'id': r.id,
             'group_id': r.group_id,
             'user_name': _reservation_user_alias(r),
@@ -5424,14 +5440,25 @@ def coach_my_courses(request, client_code):
                     'end_time': str(b.end_time),
                     'is_scheduled': b.is_scheduled,
                     'album_available': r.status in CONFIRMED_COURSE_STATES and (
-                        b.date < local_now.date() or (b.date == local_now.date() and b.end_time <= local_now.time())
+                        b.date < today or (b.date == today and b.end_time <= local_now.time())
                     ),
                 }
-                for b in r.bookings.live().all()
-                if _booking_in_date_range(b, display_start, display_end)
+                for b in bookings
             ],
             'mdt_add': r.mdt_add.strftime('%Y-%m-%d %H:%M') if r.mdt_add else '',
-        })
+        }
+        first_upcoming_slot = None
+        if r.is_preferred_coach:
+            first_upcoming_slot = min(
+                ((b.date, b.start_time) for b in bookings if b.date >= today),
+                default=None,
+            )
+        if first_upcoming_slot is None:
+            items.append(item)
+        else:
+            pinned_items.append((first_upcoming_slot, item))
+
+    items = [item for _, item in sorted(pinned_items, key=lambda entry: entry[0])] + items
 
     return Response({
         'code': 200,
@@ -5439,7 +5466,7 @@ def coach_my_courses(request, client_code):
         'data': {
             'list': items,
             'total': len(items),
-            'visibility_mode': 'full' if full_schedule_visible else 'recent_10_days',
+            'visibility_mode': _coach_schedule_visibility_mode(coach),
         },
     })
 
@@ -5460,8 +5487,8 @@ def coach_my_course_summary(request, client_code):
     last_day = first_day.replace(day=monthrange(first_day.year, first_day.month)[1])
     data = {'month': first_day.isoformat()[:7], 'mode': 'scheduled'}
     if coach_course_payroll_summary_enabled(request.tenant):
-        if not _coach_can_view_full_schedule(coach):
-            _, visible_end = _coach_visible_window(today)
+        _, visible_end = _coach_visible_window(coach, today)
+        if visible_end is not None:
             last_day = min(last_day, visible_end)
         bookings = Booking.objects.live().filter(
             reservation__preferred_coach=coach,
@@ -5486,8 +5513,7 @@ def coach_my_calendar(request, client_code):
     except Coach.DoesNotExist:
         return Response({'code': 403, 'msg': '您不是教練'}, status=403)
 
-    full_schedule_visible = _coach_can_view_full_schedule(coach)
-    visible_start, visible_end = _coach_visible_window()
+    _, visible_end = _coach_visible_window(coach)
     qs = Booking.objects.live().filter(
         reservation__preferred_coach=coach,
         reservation__group__client=request.tenant,
@@ -5501,20 +5527,12 @@ def coach_my_calendar(request, client_code):
     ).distinct().order_by('date', 'start_time')
     qs = _with_current_schedule_payment(qs, 'reservation__group_id')
 
-    if not full_schedule_visible:
-        qs = qs.filter(date__lte=visible_end)
-
     query_start, query_end = _query_date_bounds(request)
+    end_date = min(query_end, visible_end) if query_end and visible_end else query_end or visible_end
     if query_start:
         qs = qs.filter(date__gte=query_start)
-    if query_end:
-        qs = qs.filter(date__lte=query_end)
-    if full_schedule_visible:
-        equipment_start = query_start
-        equipment_end = query_end
-    else:
-        equipment_start = query_start
-        equipment_end = min([d for d in [visible_end, query_end] if d])
+    if end_date:
+        qs = qs.filter(date__lte=end_date)
 
     items = []
     for b in qs:
@@ -5547,8 +5565,8 @@ def coach_my_calendar(request, client_code):
     items.extend(_equipment_assistance_calendar_items(
         tenant=request.tenant,
         coach=coach,
-        start_date=equipment_start,
-        end_date=equipment_end,
+        start_date=query_start,
+        end_date=end_date,
         include_coach=False,
         scheduled_only=True,
         completed_orders_only=True,
@@ -5562,7 +5580,7 @@ def coach_my_calendar(request, client_code):
         'data': {
             'list': items,
             'total': len(items),
-            'visibility_mode': 'full' if full_schedule_visible else 'recent_10_days',
+            'visibility_mode': _coach_schedule_visibility_mode(coach),
         },
     })
 

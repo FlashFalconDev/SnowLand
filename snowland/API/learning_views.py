@@ -22,7 +22,7 @@ from booking.models import Booking, CourseAlbumAsset, MemberDetail, Reservation
 from Client.tenant_settings import course_album_coach_delete_enabled
 from .admin_views import (
     CourseEvaluationAdminViewSet, IsTenantCoach, IsTenantManager, PayrollCsrfMixin,
-    _coach_can_view_full_schedule, _coach_visible_window, _with_current_schedule_payment,
+    _coach_visible_window, _with_current_schedule_payment,
     evaluation_is_readonly_assistant,
 )
 
@@ -110,14 +110,9 @@ class CoachLearnerHistoryAPI(APIView):
         booking = bookings.first()
         if not booking:
             raise Http404
-        if not _coach_can_view_full_schedule(booking.reservation.preferred_coach):
-            start, end = _coach_visible_window()
-            if start:
-                bookings = bookings.filter(date__gte=start)
-            if end:
-                bookings = bookings.filter(date__lte=end)
-            if not bookings.exists():
-                raise Http404
+        _, end = _coach_visible_window(booking.reservation.preferred_coach)
+        if end and not bookings.filter(date__lte=end).exists():
+            raise Http404
         return Response({'code': 200, 'data': coach_history(booking.reservation)})
 
 

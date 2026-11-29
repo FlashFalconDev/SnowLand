@@ -5,7 +5,7 @@ import { useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
 import { ChevronLeft, ChevronRight, Calendar as CalendarIcon, Loader2 } from 'lucide-react'
-import { fetchMyCalendar, type MyCalendarBooking } from '../../api/extras'
+import { coachScheduleVisibilityLabel, fetchMyCalendar, type MyCalendarBooking } from '../../api/extras'
 import { useSiteLink } from '@/hooks/useSiteBasePath'
 import { formatAbilityLevel } from '@/utils/learningProgress'
 
@@ -52,10 +52,11 @@ export default function MyCalendarPage() {
   const monthStart = `${year}-${String(month + 1).padStart(2, '0')}-01`
   const monthEnd = `${year}-${String(month + 1).padStart(2, '0')}-${new Date(year, month + 1, 0).getDate()}`
 
-  const { data: bookings = [], isLoading } = useQuery({
+  const { data: calendar, isLoading } = useQuery({
     queryKey: ['admin', 'my-calendar', monthStart, monthEnd],
     queryFn: () => fetchMyCalendar({ start: monthStart, end: monthEnd }),
   })
+  const bookings = calendar?.list ?? []
 
   const firstDay = new Date(year, month, 1).getDay()
   const daysInMonth = new Date(year, month + 1, 0).getDate()
@@ -93,7 +94,7 @@ export default function MyCalendarPage() {
       <div>
         <h1 className="text-2xl font-bold text-gray-900 dark:text-white">我的月曆</h1>
         <p className="text-gray-500 dark:text-gray-400 mt-1">您本月的課程行事曆</p>
-        <p className="mt-1 text-xs text-yellow-600 dark:text-yellow-400">僅列已回報付款或已付款課程；尚未回報付款的不顯示。可查過往課程；未來依教練設定（一般為10天）。</p>
+        <p className="mt-1 text-xs text-yellow-600 dark:text-yellow-400">僅列已回報付款或已付款課程。{coachScheduleVisibilityLabel(calendar?.visibility_mode)}</p>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-[1fr_360px] gap-6">
