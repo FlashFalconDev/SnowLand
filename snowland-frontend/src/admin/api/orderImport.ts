@@ -21,12 +21,21 @@ export interface ImportOrderResult {
   reported_amount?: number | null
   amount_difference?: number | null
   price_gap?: { expected_amount: number; balance_amount: number }
-  lesson_amounts?: { row_number: number; amount: number | null }[]
+  lesson_amounts?: {
+    row_number: number
+    amount: number | null
+    expected_amount: number | null
+    balance_amount: number | null
+    course_fee: number | null
+    coach_fee: number | null
+    addon_fee: number | null
+  }[]
   issues: ImportIssue[]
   order_id?: number
   order_number?: string
   photo_mode?: 'attach' | 'standalone'
   booking_id?: number
+  main_addon_fee?: number | null
   expected_amount?: number
   overbooked?: boolean
   scheduling?: {

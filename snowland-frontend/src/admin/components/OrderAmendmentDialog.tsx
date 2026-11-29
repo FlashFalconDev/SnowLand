@@ -38,6 +38,7 @@ export default function OrderAmendmentDialog({orderId,onClose}:{orderId:number;o
   const coachChanged=Boolean(draft&&item&&(draft.is_preferred_coach!==item.is_preferred_coach||draft.preferred_coach_id!==item.preferred_coach_id))
   const keepsOriginalPrice=quote?.items.every(row=>row.price_mode==='preserve')
   const coachFeeChange=quote?.items[0]?.coach_fee_change
+  const quotedAddonFee=quote?.items[0]?.addon_fee
   const resultBalance=result?.settlement?.balance_amount??result?.balance_amount??0
   useEffect(()=>{const focus=document.activeElement as HTMLElement|null,overflow=document.body.style.overflow;document.body.style.overflow='hidden';dialog.current?.focus();return()=>{document.body.style.overflow=overflow;focus?.focus()}},[])
   useEffect(()=>{if(result)dialog.current?.focus()},[result])
@@ -86,6 +87,7 @@ export default function OrderAmendmentDialog({orderId,onClose}:{orderId:number;o
           <label className="block text-sm font-medium">要修改哪一組課程？<select className={field} value={selected||''} disabled={pending||uncertain||!data?.items.some(row=>!row.blocked_reason)} onChange={event=>choose(Number(event.target.value))}><option value="">請選擇課程</option>{data?.items.map(row=><option key={row.reservation_id} value={row.reservation_id} disabled={!!row.blocked_reason}>{row.resort}／{row.course_type} · {row.number_of_people}人{row.blocked_reason?`（${row.blocked_reason}）`:''}</option>)}</select></label>
           {Boolean(data?.items.length)&&data?.items.every(row=>row.blocked_reason)&&<p role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm leading-6 text-amber-900 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-100">目前沒有可直接修改的課程：{Array.from(new Set(data.items.map(row=>row.blocked_reason))).join('；')}。原訂單與歷史紀錄會保留。</p>}
           {draft&&item&&<fieldset disabled={pending||uncertain} className="min-w-0 space-y-5 disabled:opacity-60">
+            {item.addon_fee!=null&&<p className="text-sm">原隨單加購 {money(item.addon_fee)} · 課程調整後沿用此金額</p>}
             <p className="rounded-lg bg-amber-50 p-3 text-sm leading-6 text-amber-900 dark:bg-amber-950 dark:text-amber-100">改期或更換課程模板：舊簽署留底，已簽學員須重新簽署；已投保者轉行政重新核對。預覽差額不會變更文件。</p>
             {quote&&<p role="status" className="text-sm">本次須重新簽署：{quote.items.reduce((sum,row)=>sum+row.waiver_resign_count,0)} 位；投保重新核對：{quote.items.reduce((sum,row)=>sum+row.insurance_recheck_count,0)} 位。</p>}
             <div className="grid gap-4 sm:grid-cols-2"><label className="text-sm">新的人數<input className={field} type="number" min="1" step="1" value={draft.number_of_people} onChange={event=>edit({number_of_people:Number(event.target.value)})}/></label><label className="text-sm">上課語言<select className={field} value={draft.language} onChange={event=>edit({language:event.target.value as OrderAmendmentItem['language']})}><option value="zh">中文</option><option value="en">英文</option><option value="yue">粵語</option></select></label></div>
@@ -98,10 +100,12 @@ export default function OrderAmendmentDialog({orderId,onClose}:{orderId:number;o
             </div>
             <div className="grid gap-4 sm:grid-cols-2"><label className="text-sm">裝備服務<select className={field} value={draft.equipment||''} onChange={event=>edit({equipment:(event.target.value||null) as OrderAmendmentItem['equipment']})}><option value="">未選擇</option><option value="ownWithoutAssistance">自備裝備、不需協助</option><option value="rentWithoutyourself">自行租借、不需協助</option><option value="assistDuringCourse">課程時間內協助</option><option value="purchaseAssistanceTime">加購裝備協助</option></select></label>{draft.equipment==='purchaseAssistanceTime'&&<label className="text-sm">裝備協助時段<select className={field} value={draft.equipment_assistance_time_slot_id||''} onChange={event=>edit({equipment_assistance_time_slot_id:Number(event.target.value)||null})}><option value="">請選擇適用時段</option>{item.equipment_slots.map(slot=><option key={slot.id} value={slot.id}>{slot.name}</option>)}</select></label>}<label className="text-sm">人工折抵金額<input className={field} type="number" min="0" step="1" value={draft.discount_amount} onChange={event=>edit({discount_amount:Number(event.target.value)})}/></label></div>
             <label className="block text-sm">客人是否指定教練？<select className={field} value={draft.is_preferred_coach?String(draft.preferred_coach_id||''): 'none'} onChange={event=>edit({is_preferred_coach:event.target.value!=='none',preferred_coach_id:event.target.value==='none'?null:Number(event.target.value),reprice_coach_fee:false})}><option value="none">不指定（原人工排定教練符合條件時保留）</option>{item.coaches.filter(coach=>coach.customer_selectable||coach.id===item.preferred_coach_id).map(coach=><option key={coach.id} value={coach.id}>{coach.name}{coach.customer_selectable?'':'（原指定，現已隱藏）'}</option>)}</select></label>
-            {coachChanged&&<label className="flex min-h-11 items-center gap-3 text-sm">
+            {coachChanged&&(item.coach_fee_known===false
+              ? <p role="status" className="text-sm">原指定費金額未知。單改教練會保留原議價，計費前請人工核對原單。</p>
+              : <label className="flex min-h-11 items-center gap-3 text-sm">
               <input type="checkbox" checked={draft.reprice_coach_fee??false} onChange={event=>edit({reprice_coach_fee:event.target.checked})}/>
               <span>另計指定教練費差額 <span className="block text-xs text-gray-500 dark:text-gray-400">只改教練時適用，課程費及其他費用沿用原金額。</span></span>
-            </label>}
+            </label>)}
             <label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" checked={reschedule} onChange={event=>{setReschedule(event.target.checked);setReviewed(false)}}/>沒有保留教練時，嘗試依新條件自動排課</label>
             <label className="block text-sm">修改原因（必填）<textarea className={field} maxLength={1000} value={reason} onChange={event=>{setReason(event.target.value);setReviewed(false)}}/></label>
           </fieldset>}
@@ -117,6 +121,7 @@ export default function OrderAmendmentDialog({orderId,onClose}:{orderId:number;o
               <dt>新指定教練費</dt><dd className="text-right">{money(coachFeeChange.new_fee)}</dd>
               <dt>指定教練費差額</dt><dd className="text-right">{coachFeeChange.difference_amount>0?'+':''}{money(coachFeeChange.difference_amount)}</dd>
             </dl>}
+            {quotedAddonFee!=null&&<p className="text-sm">隨單加購 {money(quotedAddonFee)} · 本次金額不變</p>}
             <PreservedBalances balances={quote.preserved_balances}/>
             {!quote.preserved_balances&&<p className="text-xs leading-6">這是本次改價，尚未實際收退。若原單已有未結清差額，保存後會合併計算；未付款訂單直接更新應付總額。</p>}<label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" disabled={pending} checked={reviewed} onChange={event=>setReviewed(event.target.checked)}/>已核對課程、學員、原價、新價及差額</label></section>}
         </>}

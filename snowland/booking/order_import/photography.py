@@ -36,10 +36,14 @@ class PhotoAttachment:
     row_number: int
 
     @property
+    def main_addon_fee(self):
+        return (self.booking.fee_snapshot or {}).get('addon')
+
+    @property
     def target(self):
         booking = self.booking
         return [self.group.pk, self.payment.pk, booking.pk, booking.reservation_id,
-                booking.date.isoformat(), booking.start_time.isoformat(), booking.end_time.isoformat()]
+                booking.date.isoformat(), booking.start_time.isoformat(), booking.end_time.isoformat(), self.main_addon_fee]
 
     @property
     def fingerprint(self):
@@ -47,7 +51,7 @@ class PhotoAttachment:
 
     def details(self):
         return {'photo_mode': 'attach', 'order_id': self.group.pk, 'order_number': self.group.order_number,
-                'booking_id': self.booking.pk}
+                'booking_id': self.booking.pk, 'main_addon_fee': self.main_addon_fee}
 
 
 def photo_mode(row):
@@ -153,7 +157,8 @@ def validate_attachment(validator, key, row, *, lock=False):
     unexpected = [column for column in STANDALONE_COLUMNS if not blank(values[column])]
     if unexpected:
         return None, [row_issue('error', 'attach_has_details',
-                                '掛回只補記既有主課。請清空獨立預約或收款欄，需另排攝影及收款時請改用「獨立」。', *unexpected)]
+                                '掛回只補記既有主課，隨單金額填在一般課程範本的主課列。請清空獨立預約與收款欄；'
+                                '需另排攝影及收款時請改用「獨立」。', *unexpected)]
     try:
         number_type = '' if blank(values[NUMBER_TYPE]) else text(values[NUMBER_TYPE], 40)
         if number_type not in (SYSTEM_NUMBER, SOURCE_NUMBER):

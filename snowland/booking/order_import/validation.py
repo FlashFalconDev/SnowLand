@@ -25,7 +25,7 @@ from .parser import HEADERS, blank
 (
     FLAG, KEY, NAME, PHONE, EMAIL, CAMPUS, RESORT, TEMPLATE, DAY, START, END, PEOPLE, ABILITY, NAMES, LANGUAGE,
     COACH, FEE, PAID, METHOD, POSTED, NOTE, LESSON_NOTE, EQUIPMENT, BANK_LAST_FIVE, ORIGINAL, DISCOUNT,
-    DISCOUNT_NOTE, RECEIVED, MARKETING,
+    DISCOUNT_NOTE, RECEIVED, MARKETING, COACH_FEE, ADDON_FEE,
 ) = HEADERS
 ORDER_FIELDS = (NAME, PHONE, EMAIL, CAMPUS, PAID, METHOD, POSTED, BANK_LAST_FIVE, RECEIVED, MARKETING)
 REQUIRED_ORDER_FIELDS = (NAME, PHONE, EMAIL, CAMPUS, PAID, METHOD)
@@ -187,6 +187,10 @@ def discount_amount(value):
     return integer(value, 0)
 
 
+def base_course_fee(original, coach_fee, addon_fee):
+    return original - (coach_fee or 0) - (addon_fee or 0)
+
+
 def ability(value, people):
     choices = ABILITY_LEVEL_CHOICES
     token = normalize('NFKC', text(identifier(value), 120))
@@ -245,6 +249,12 @@ class Lesson:
     discount_note: str
     equipment: str | None
     note: str | None
+    coach_fee: int | None
+    addon_fee: int | None
+
+    @property
+    def course_fee(self):
+        return base_course_fee(self.original, self.coach_fee, self.addon_fee)
 
     @property
     def highest_level(self):
@@ -499,6 +509,7 @@ class Validator:
         order_fields = {}
         lessons = []
         fees = {}
+        lesson_amounts = []
         payables = []
         price_gaps = []
         addons = []
@@ -616,11 +627,13 @@ class Validator:
                               if not blank(values[field])]
                 money_fields = [field for field in (FEE, ORIGINAL, DISCOUNT)
                                 if not blank(values[field]) and read(field, discount_amount) != 0]
+                money_fields.extend(field for field in (COACH_FEE, ADDON_FEE) if not blank(values[field]))
                 if not blank(values[DISCOUNT_NOTE]):
                     money_fields.append(DISCOUNT_NOTE)
                 if scheduling or money_fields:
                     issues.append(row_issue('error', 'addon_has_details',
-                                            '隨單加購列有獨立金額或排課資料，請由行政核對後再處理。',
+                                            f'隨單加購列只填項目與備註。請將費用分配到一堂主課的「{ADDON_FEE}」，'
+                                            '並將金額計入該堂原價。若需獨立預約與收款，請使用雪地攝影範本。',
                                             *scheduling, *money_fields))
                 elif campus_differs:
                     issues.append(row_issue('error', 'order_campus_conflict',
@@ -654,13 +667,19 @@ class Validator:
                 coach = read(COACH, self.coach)
             fee = read(FEE, lambda v: integer(v, 0), required=True)
             fees[row.number] = fee
-            original = read(ORIGINAL, lambda v: integer(v, 0), required=self.photo)
+            split_entered = any(not blank(values[field]) or field in invalid for field in (COACH_FEE, ADDON_FEE))
+            original_required = self.photo or split_entered
+            original = read(ORIGINAL, lambda v: integer(v, 0), required=original_required)
+            coach_fee = read(COACH_FEE, lambda v: integer(v, 0))
+            addon_fee = read(ADDON_FEE, lambda v: integer(v, 0))
+            breakdown_valid = all(field not in invalid and (blank(values[field]) or parsed is not None)
+                                  for field, parsed in ((COACH_FEE, coach_fee), (ADDON_FEE, addon_fee)))
             discount = 0 if blank(values[DISCOUNT]) and DISCOUNT not in invalid else read(DISCOUNT, discount_amount)
             discount_note = read(DISCOUNT_NOTE, lambda v: text(v, 255), default='')
             equipment_option = read(EQUIPMENT, equipment, warning=('equipment_pending', None))
             payable = None
             if discount is not None:
-                if original is None and blank(values[ORIGINAL]) and ORIGINAL not in invalid and fee is not None:
+                if not original_required and original is None and blank(values[ORIGINAL]) and ORIGINAL not in invalid and fee is not None:
                     original = fee + discount
                     if original > MAX_INT:
                         issues.append(row_issue('error', 'lesson_price_conflict', '推算原價超過整數上限，請核對本堂已付金額與折扣。', ORIGINAL, DISCOUNT, FEE))
@@ -672,6 +691,18 @@ class Validator:
                         if fee is not None and payable != fee:
                             price_gaps.append((row.number, payable, fee))
             payables.append(payable)
+            course_fee = None
+            if original is not None and original <= MAX_INT and breakdown_valid:
+                course_fee = base_course_fee(original, coach_fee, addon_fee)
+                if course_fee < 0:
+                    issues.append(row_issue('error', 'fee_split_exceeds_original', '指定費與加購合計不得超過原價。',
+                                            COACH_FEE, ADDON_FEE, ORIGINAL))
+                    course_fee = None
+            lesson_amounts.append({
+                'row_number': row.number, 'amount': fee, 'expected_amount': payable,
+                'balance_amount': payable - fee if payable is not None and fee is not None else None,
+                'course_fee': course_fee, 'coach_fee': coach_fee, 'addon_fee': addon_fee,
+            })
 
             template = None
             unmatched_addon = False
@@ -733,7 +764,7 @@ class Validator:
                 labels.add(lesson_note or (order_fields[NOTE] if not index else None))
                 lessons.append(Lesson(
                     row.number, resort, slot, people, abilities, names, language, coach, fee, original, discount,
-                    discount_note, equipment_option, lesson_note,
+                    discount_note, equipment_option, lesson_note, coach_fee, addon_fee,
                 ))
 
         amount = None if not fees or None in fees.values() else sum(fees.values())
@@ -746,12 +777,14 @@ class Validator:
             elif reported is None or amount is None or reported != amount:
                 issues.append(addon_issue('error', 'addon_total_unverified', f'請核對首列（第 {first} 列）的已收款金額與主課加總，再重新上傳。', RECEIVED, FEE))
             elif not any(item['level'] == 'error' for item in issues):
-                issues.append(addon_issue('warning', 'addon_pending', '主課可先匯入。這筆隨單加購會在堂次與訂單備註留痕，待後台補記。', TEMPLATE, LESSON_NOTE))
+                issues.append(addon_issue('warning', 'addon_pending',
+                                          '加購項目會保留在堂次與訂單備註，金額採主課列的「加購金額（台幣）」。',
+                                          TEMPLATE, LESSON_NOTE))
 
         totals = {
             'amount': amount, 'reported_amount': reported,
             'amount_difference': amount - reported if amount is not None and reported is not None else None,
-            'lesson_amounts': [{'row_number': number, 'amount': fee} for number, fee in fees.items()],
+            'lesson_amounts': lesson_amounts,
         }
         if amount is not None:
             if not 0 < amount <= MAX_INT:

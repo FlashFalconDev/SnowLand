@@ -10,6 +10,7 @@ const card = 'rounded-xl border border-gray-200 bg-white p-5 dark:border-gray-70
 const primary = 'inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-violet-700 px-4 py-2 text-sm font-semibold text-white hover:bg-violet-800 disabled:cursor-not-allowed disabled:opacity-50'
 const secondary = 'inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium dark:border-gray-600 disabled:opacity-50'
 const money = new Intl.NumberFormat('zh-TW', { style: 'currency', currency: 'TWD', maximumFractionDigits: 0 })
+const formatAmount = (value: number | null | undefined, missing = '待核對') => value == null ? missing : money.format(value)
 const previewLabels = {
   ready: '可匯入（請核對）',
   error: '請改檔後重傳',
@@ -97,7 +98,8 @@ function PreviewDetails({ batch }: { batch: ImportBatch }) {
       <ul className="max-h-64 space-y-2 overflow-auto text-sm">
         {batch.order_results.map(order => <li key={order.row_number} className="break-words">
           第 {order.row_number} 列 · {order.group_key} · {previewLabels[order.status]}
-          {order.photo_mode === 'attach' ? <> · 掛回主課{order.order_number && ` · ${order.order_number} · 堂次 #${order.booking_id}`}</> :
+          {order.photo_mode === 'attach' ? <> · 掛回主課{order.order_number &&
+            ` · ${order.order_number} · 堂次 #${order.booking_id} · 主堂加購 ${formatAmount(order.main_addon_fee, '未知')}`}</> :
             order.photo_mode === 'standalone' ? <> · 獨立攝影訂單{order.expected_amount != null && order.amount != null &&
               ` · 應收 ${money.format(order.expected_amount)} · 實收 ${money.format(order.amount)}`}</> :
             <> · 本單各堂加總＝{order.amount == null ? '待補齊各堂金額' : money.format(order.amount)}
@@ -111,9 +113,13 @@ function PreviewDetails({ batch }: { batch: ImportBatch }) {
                 : `${order.price_gap.balance_amount > 0 ? '待補款' : '待退款'} ${money.format(Math.abs(order.price_gap.balance_amount))}`
             }
           </p>}
-          {order.lesson_amounts?.length ? <p className="mt-1 text-gray-600 dark:text-gray-300">
-            {order.lesson_amounts.map(lesson => `第 ${lesson.row_number} 列 ${lesson.amount == null ? '待補' : money.format(lesson.amount)}`).join('、')}
-          </p> : null}
+          {!order.photo_mode && order.lesson_amounts?.length ? <ul className="mt-1 space-y-1 text-gray-600 dark:text-gray-300">
+            {order.lesson_amounts.map(lesson => <li key={lesson.row_number}>
+              第 {lesson.row_number} 列 · 課程基礎費 {formatAmount(lesson.course_fee)} · 指定費 {formatAmount(lesson.coach_fee, '未知')} ·
+              {' '}加購 {formatAmount(lesson.addon_fee, '未知')} · 原應收 {formatAmount(lesson.expected_amount)} ·
+              {' '}實收 {formatAmount(lesson.amount)} · 差額 {formatAmount(lesson.balance_amount)}
+            </li>)}
+          </ul> : null}
         </li>)}
       </ul>
     </details>}
@@ -240,11 +246,12 @@ export default function OrderImportPage() {
           }}>{label}</button>)}
       </div>
       {photo ? <div className="mt-3 space-y-2 text-sm text-gray-600 dark:text-gray-300">
-        <p><strong>掛回主課</strong>　填校區、單號類型及主課訂單編號，依預覽確認主堂。補記後待行政安排，無新增收款。</p>
-        <p><strong>獨立攝影</strong>　依範本填攝影項目、雪場、拍攝日期與時段、聯絡及收款資料。每列建立自己的攝影訂單、預約與收款，攝影人員待行政安排。</p>
+        <p><strong>掛回主課</strong>　填校區、單號類型及主課訂單編號，依預覽確認主堂及已記錄的加購。隨單金額填在一般課程範本的主課列，掛回只補記項目，無新增收款。</p>
+        <p><strong>獨立攝影</strong>　依範本填攝影項目、雪場、拍攝日期與時段、聯絡、應收和實收。每列建立自己的攝影訂單、預約與收款，攝影人員待行政安排。</p>
       </div> : <>
       <p className="mt-3 text-sm text-gray-600 dark:text-gray-300">從最後一列範例的下一列開始填。一堂填一列，同一張單各列用相同訂單編號，聯絡和付款資料只填首列。教練可填姓名或 ID。留空或填「不指定」時，尚未開始的課程會依雪場設定嘗試自動排課。</p>
       <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">各堂已付金額加總要等於整張單的實收。同單攝影另填一列，沿用主課單號，堂次備註整格只寫「隨單加購」，排課資料和金額留空。舊版範本也能上傳。</p>
+      <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">在主課列選填「指定費金額（台幣）」與「加購金額（台幣）」。留空表示未知，填 0 表示確認無費用。有填就要填含這些費用的折扣前原價。</p>
       <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">原價減折扣是應收。應收與實收不同時，請照實填本堂已付金額與正確原價、折扣，首列填整單實收。待補款或待退款會列在後台「對帳與差額」。</p>
       </>}
       <button type="button" className={secondary + ' mt-3'} disabled={Boolean(action)} onClick={download}>

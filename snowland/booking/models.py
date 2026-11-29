@@ -366,6 +366,7 @@ class Reservation(SoftDeleteModel):
     language_fee = models.PositiveIntegerField(default=0, verbose_name='語言指定費用')
     coach_fee = models.PositiveIntegerField(default=0, verbose_name='教練指定費用')
     course_fee = models.PositiveIntegerField(default=0, verbose_name='課程費用')
+    addon_fee = models.PositiveIntegerField(null=True, blank=True, verbose_name='隨單加購費用')
     discount_amount = models.PositiveIntegerField(default=0, verbose_name='折扣金額')
     discount_code = models.CharField(max_length=255, blank=True, default='', verbose_name='折扣碼')
     discount_name = models.CharField(max_length=255, blank=True, default='', verbose_name='折扣名稱')
@@ -378,7 +379,8 @@ class Reservation(SoftDeleteModel):
             self.equipment_rental_fee +
             self.language_fee +
             self.coach_fee +
-            self.course_fee
+            self.course_fee +
+            (self.addon_fee or 0)
         )
         self.payment_amount = max(self.total_fee - int(self.discount_amount or 0), 0)
         super().save(*args, **kwargs)

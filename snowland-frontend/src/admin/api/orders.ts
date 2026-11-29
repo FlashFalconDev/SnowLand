@@ -286,6 +286,7 @@ export interface OrderAmendmentQuote {
     is_preferred_coach: boolean; preferred_coach_id: number | null
     courses: (OrderAmendmentCourse & { template_name: string })[]
     course_fee: number; coach_fee: number; language_fee: number; equipment_fee: number; discount_amount: number
+    addon_fee: number | null
     previous_amount: number; new_amount: number; price_basis_changed: boolean
     price_mode: 'standard' | 'preserve' | 'coach_fee'
     coach_fee_change: { previous_fee: number; new_fee: number; difference_amount: number } | null
@@ -309,6 +310,8 @@ export interface OrderAmendmentConfirmation {
   reschedule?: boolean
 }
 export interface OrderAmendmentEditorItem extends OrderAmendmentItem {
+  addon_fee: number | null
+  coach_fee_known: boolean
   courses: (OrderAmendmentCourse & { booking_id: number; can_remove: boolean })[]
   resort: string; course_type: string; blocked_reason: string
   members: { id: number; name: string }[]
