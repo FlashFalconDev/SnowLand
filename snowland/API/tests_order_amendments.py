@@ -169,6 +169,36 @@ class OrderAmendmentQuoteTests(TestCase):
         self.assertEqual(response.data['data']['difference_amount'],0)
         self.assertEqual(response.data['data']['items'][0]['coach_fee'],700)
 
+    def test_switching_or_removing_designated_coach_keeps_unknown_booking_price_snapshot(self):
+        old, new = [Coach.objects.create(client=self.tenant, name=name, languages=['zh'], customer_selectable=True)
+                    for name in ('QA原教練', 'QA新教練')]
+        new.campuses.add(self.campus_a)
+        CoachResort.objects.create(coach=new, resort=self.resort_a)
+        self.reservation.is_preferred_coach = True
+        self.reservation.preferred_coach = old
+        self.reservation.coach_fee = 1100
+        self.reservation.save()
+        for specified, coach_id in ((True, new.pk), (False, None)):
+            with self.subTest(specified=specified):
+                draft = self.draft(number_of_people=1, equipment=self.reservation.equipment,
+                    is_preferred_coach=specified, preferred_coach_id=coach_id)
+                response = self.api.post(self.url, draft, format='json')
+                self.assertEqual(response.status_code, 200, response.data)
+                quote = response.data['data']
+                self.assertEqual(quote['difference_amount'], 0)
+                self.assertEqual(quote['items'][0]['coach_fee'], 1100)
+                self.assertIsNone(quote['items'][0]['courses'][0]['fee_snapshot'])
+
+    def test_discount_only_change_reprices_the_group(self):
+        self.pricing.base_price_off_peak = 11000
+        self.pricing.save()
+        draft = self.draft(number_of_people=1, equipment=self.reservation.equipment, discount_amount=700)
+        response = self.api.post(self.url, draft, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        quote = response.data['data']
+        self.assertEqual((quote['new_total'], quote['difference_amount']), (10300, 800))
+        self.assertTrue(quote['items'][0]['price_basis_changed'])
+
     def test_manual_discount_and_per_person_billing_return_a_negative_difference_without_refunding(self):
         self.template.billing_mode='per_person';self.template.save()
         response=self.api.post(self.url,self.draft(discount_amount=3000),format='json')
