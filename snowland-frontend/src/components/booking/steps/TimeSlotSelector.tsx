@@ -13,6 +13,9 @@ interface TimeSlotSelectorProps {
   goToStep: (step: 1 | 2 | 3 | 4 | 5) => void
 }
 
+const isBookable = (session: CourseSession) => session.is_active && !session.is_full
+  && !session.is_closed && !session.is_coach_occupied
+
 export default function TimeSlotSelector({
   onNext,
   onBack,
@@ -31,6 +34,9 @@ export default function TimeSlotSelector({
     selectedDate: state.selectedDate,
     selectedCourseType: state.selectedCourseType,
     selectedResort: state.selectedResort,
+    selectedCoach: state.selectedCoach,
+    selectedCampusId: state.selectedCampusId,
+    selectedLanguage: state.selectedLanguage,
     peopleCount: state.peopleCount,
     selectedAbilityLevel: state.selectedAbilityLevel,
     needEquipment: state.needEquipment,
@@ -44,24 +50,31 @@ export default function TimeSlotSelector({
   const resetStepSelection = useBookingStore((state) => state.resetStepSelection)
 
   useEffect(() => {
+    let cancelled = false
     const loadSessions = async () => {
-      if (!bookingState.selectedCourseTemplate) return
+      if (!bookingState.selectedCourseTemplate || !bookingState.selectedDate) return
 
       try {
         setLoading(true)
         setError(null)
-        const data = await fetchCourseSessions(bookingState.selectedCourseTemplate)
-        setSessions(data)
+        setSelectedSessionId(null)
+        const data = await fetchCourseSessions(bookingState.selectedCourseTemplate, bookingState.selectedDate, {
+          resort: bookingState.selectedResort, coach_id: bookingState.selectedCoach, people_count: bookingState.peopleCount,
+          campus_id: bookingState.selectedCampusId, ability_level: bookingState.selectedAbilityLevel, language: bookingState.selectedLanguage,
+        })
+        if (!cancelled) setSessions(data)
       } catch (err) {
         console.error('載入時段列表失敗:', err)
-        setError('載入時段列表失敗，請稍後再試')
+        if (!cancelled) setError('載入時段列表失敗，請稍後再試')
       } finally {
-        setLoading(false)
+        if (!cancelled) setLoading(false)
       }
     }
 
     loadSessions()
-  }, [bookingState.selectedCourseTemplate])
+    return () => { cancelled = true }
+  }, [bookingState.selectedCourseTemplate, bookingState.selectedDate, bookingState.selectedResort, bookingState.selectedCoach,
+    bookingState.peopleCount, bookingState.selectedCampusId, bookingState.selectedAbilityLevel, bookingState.selectedLanguage])
 
   const formatTime = (time: string) => {
     // 將 HH:MM:SS 格式轉換為 HH:MM
@@ -75,7 +88,7 @@ export default function TimeSlotSelector({
 
   const createCourseFromSelection = async (): Promise<Course> => {
     const selectedSession = sessions.find((s) => s.id === selectedSessionId)
-    if (!selectedSession) throw new Error('未選擇時段')
+    if (!selectedSession || !isBookable(selectedSession)) throw new Error('時段不可預約')
 
     // 調用API計算價格
     const priceData = await calculatePrice({
@@ -224,8 +237,9 @@ export default function TimeSlotSelector({
             {sessions.map((session) => (
               <button
                 key={session.id}
+                disabled={!isBookable(session)}
                 onClick={() => handleTimeSlotClick(session.id)}
-                className={`group relative overflow-hidden rounded-2xl border-2 p-6 text-left transition-all hover:scale-105 hover:shadow-xl ${
+                className={`group relative overflow-hidden rounded-2xl border-2 p-6 text-left transition-all enabled:hover:scale-105 enabled:hover:shadow-xl disabled:cursor-not-allowed disabled:opacity-60 ${
                   selectedSessionId === session.id
                     ? 'border-primary-500 bg-gradient-to-br from-primary-50 to-purple-50'
                     : 'border-gray-200 bg-gradient-to-br from-white to-primary-50 hover:border-primary-500'
@@ -247,7 +261,7 @@ export default function TimeSlotSelector({
                       {formatTime(session.end_time)}
                     </h3>
                     <p className="mt-1 text-sm text-gray-600">
-                      {selectedSessionId === session.id
+                      {!isBookable(session) ? session.unavailable_reason_zh || '此時段不可預約' : selectedSessionId === session.id
                         ? '✓ 已選擇此時段'
                         : '點擊選擇此時段'}
                     </p>
@@ -266,7 +280,7 @@ export default function TimeSlotSelector({
             ))}
           </div>
 
-          {selectedSessionId && selectedSession && (
+          {selectedSessionId && selectedSession && isBookable(selectedSession) && (
             <div className="mt-8 space-y-4">
               {/* 選擇確認提示 */}
               <div className="rounded-lg bg-gradient-to-r from-primary-100 to-purple-100 p-4">

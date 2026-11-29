@@ -13,6 +13,7 @@ from Client.tenant_settings import order_refund_charge_enabled
 from Coach.models import Coach, CoachLeaveRequest
 from Coursekit.models import CourseTemplate
 from booking.models import Booking, MemberDetail, OrderAmendment, Reservation, ReservationGroup
+from booking.capacity import Slot, booking_slot, lock_booking_resources, reschedule_capacity_conflicts
 from booking.amendment_workflow import active_refunds, can_rehearse
 from booking.course_documents import capture_course_documents, save_course_documents
 from booking.operations import order_snapshot, outstanding_amendments, record_order_revision, resolve_payment_account
@@ -163,11 +164,28 @@ def confirm_order_amendment(request,group_id,data,scope):
     changed_ids={item['reservation_id'] for item in quote['items']}
     coach_ids={row.preferred_coach_id for row in reservations.values() if row.pk in changed_ids and row.preferred_coach_id}
     coach_ids.update(item['preferred_coach_id'] for item in quote['items'] if item['preferred_coach_id'])
-    list(Coach.objects.select_for_update().filter(pk__in=coach_ids).order_by('pk'))
+    template_ids={course['template_id'] for item in quote['items'] for course in item['courses']}
+    lock_booking_resources(template_ids=template_ids, coach_ids=coach_ids)
+    templates=CourseTemplate.objects.in_bulk(template_ids)
+    before_slots={}
+    after_slots={}
+    for item in quote['items']:
+        reservation_id=item['reservation_id']
+        before_slots[reservation_id]={booking_slot(row) for row in reservations[reservation_id].bookings.live()}
+        after_slots[reservation_id]={Slot(templates[course['template_id']], course['date'], course['start_time'], course['end_time'])
+                                     for course in item['courses']}
+    conflicts=reschedule_capacity_conflicts(group.client,before_slots,after_slots)
+    if conflicts:
+        raise NotificationConflict(conflicts[0].message_zh)
+
+    from booking.scheduler import manual_assignment_occupancy
+    occupancy=manual_assignment_occupancy(
+        coach_ids, {slot.date for slots in after_slots.values() for slot in slots},
+        released_reservations=changed_ids, hold_client_id=group.client_id,
+    )
     busy=defaultdict(list)
-    for booking in Booking.objects.live().filter(is_scheduled=True,reservation__preferred_coach_id__in=coach_ids).exclude(
-            reservation__status__in=['deleted','cancelled']).exclude(reservation_id__in=changed_ids).select_related('reservation'):
-        busy[booking.reservation.preferred_coach_id].append((booking.date,booking.start_time,booking.end_time))
+    for coach_id, slots in occupancy.items():
+        busy[coach_id]=[slot for _, slot in slots]
     before=order_snapshot(group);plans=[];document_archives=[]
     if quote.get('preserved_balances'):
         before['preserved_balances']=quote['preserved_balances']

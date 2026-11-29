@@ -1,8 +1,7 @@
 import { useState, useEffect } from 'react'
 import { useBookingStore } from '@/store/bookingStore'
 import { ChevronLeft, ChevronRight, Calendar } from 'lucide-react'
-import { fetchCourseTemplates } from '@/api/booking'
-import { CourseTemplate } from '@/types/booking'
+import { fetchAvailableDates } from '@/api/booking'
 
 interface CustomCalendarProps {
   onNext: () => void
@@ -32,36 +31,44 @@ export default function CustomCalendar({
   const today = new Date()
   const [currentYear, setCurrentYear] = useState(today.getFullYear())
   const [currentMonth, setCurrentMonth] = useState(today.getMonth())
-  const [template, setTemplate] = useState<CourseTemplate | null>(null)
+  const [dateInfo, setDateInfo] = useState<Awaited<ReturnType<typeof fetchAvailableDates>> | null>(null)
   const [loading, setLoading] = useState(false)
+  const [error, setError] = useState(false)
 
   const setSelectedDate = useBookingStore((state) => state.setSelectedDate)
   const selectedCourseTemplate = useBookingStore((state) => state.selectedCourseTemplate)
-  const selectedCourseType = useBookingStore((state) => state.selectedCourseType)
   const selectedResort = useBookingStore((state) => state.selectedResort)
+  const selectedCoach = useBookingStore((state) => state.selectedCoach)
+  const peopleCount = useBookingStore((state) => state.peopleCount)
+  const campusId = useBookingStore((state) => state.selectedCampusId)
+  const abilityLevel = useBookingStore((state) => state.selectedAbilityLevel)
+  const language = useBookingStore((state) => state.selectedLanguage)
+  const monthKey = `${currentYear}-${String(currentMonth + 1).padStart(2, '0')}`
 
-  // 載入課程模板資訊
   useEffect(() => {
-    const loadTemplate = async () => {
-      if (!selectedCourseTemplate || !selectedCourseType || !selectedResort) return
+    if (!selectedCourseTemplate || !selectedResort) return
+    let cancelled = false
 
+    const loadDates = async () => {
       try {
         setLoading(true)
-        const templates = await fetchCourseTemplates({
-          course_type_id: selectedCourseType,
-          resort: selectedResort,
+        setDateInfo(null)
+        setError(false)
+        const dates = await fetchAvailableDates(selectedCourseTemplate, monthKey, {
+          resort: selectedResort, coach_id: selectedCoach, people_count: peopleCount,
+          campus_id: campusId, ability_level: abilityLevel, language,
         })
-        const found = templates.find((t) => t.id === selectedCourseTemplate)
-        setTemplate(found || null)
+        if (!cancelled) setDateInfo(dates)
       } catch (err) {
-        console.error('載入課程模板失敗:', err)
+        if (!cancelled) setError(true)
       } finally {
-        setLoading(false)
+        if (!cancelled) setLoading(false)
       }
     }
 
-    loadTemplate()
-  }, [selectedCourseTemplate, selectedCourseType, selectedResort])
+    loadDates()
+    return () => { cancelled = true }
+  }, [selectedCourseTemplate, selectedResort, selectedCoach, peopleCount, monthKey, campusId, abilityLevel, language])
 
   const getDaysInMonth = (year: number, month: number) => {
     return new Date(year, month + 1, 0).getDate()
@@ -89,49 +96,14 @@ export default function CustomCalendar({
     }
   }
 
-  const isDateSelectable = (date: Date) => {
-    const todayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate())
-
-    // 不允許選擇過去日期
-    if (date < todayStart) return false
-
-    // 如果沒有課程模板資訊，允許選擇
-    if (!template) return true
-
-    // 檢查預約開放期間
-    if (template.booking_open_date) {
-      const bookingOpen = new Date(template.booking_open_date)
-      if (date < bookingOpen) return false
-    }
-
-    if (template.booking_close_date) {
-      const bookingClose = new Date(template.booking_close_date)
-      if (date > bookingClose) return false
-    }
-
-    // 檢查課程開設期間
-    if (template.course_start_date) {
-      const courseStart = new Date(template.course_start_date)
-      if (date < courseStart) return false
-    }
-
-    if (template.course_end_date) {
-      const courseEnd = new Date(template.course_end_date)
-      if (date > courseEnd) return false
-    }
-
-    return true
-  }
+  const dateKey = (day: number) => `${monthKey}-${String(day).padStart(2, '0')}`
+  const isDateSelectable = (key: string) => !loading && dateInfo?.month === monthKey
+    && dateInfo.available_dates.includes(key)
 
   const handleSelectDate = (day: number) => {
-    const selectedDate = new Date(currentYear, currentMonth, day)
-
-    // 檢查是否可選
-    if (!isDateSelectable(selectedDate)) return
-
-    // 格式化日期為 YYYY-MM-DD
-    const formattedDate = `${currentYear}-${String(currentMonth + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`
-    setSelectedDate(formattedDate)
+    const key = dateKey(day)
+    if (!isDateSelectable(key)) return
+    setSelectedDate(key)
     onNext()
   }
 
@@ -150,7 +122,9 @@ export default function CustomCalendar({
     // 填充實際日期
     for (let day = 1; day <= daysInMonth; day++) {
       const date = new Date(currentYear, currentMonth, day)
-      const isSelectable = isDateSelectable(date)
+      const key = dateKey(day)
+      const isSelectable = isDateSelectable(key)
+      const reason = dateInfo?.unavailable_dates?.[key]
       const isToday =
         date.getFullYear() === today.getFullYear() &&
         date.getMonth() === today.getMonth() &&
@@ -161,6 +135,8 @@ export default function CustomCalendar({
           key={day}
           onClick={() => handleSelectDate(day)}
           disabled={!isSelectable}
+          title={reason?.message_zh}
+          aria-label={reason ? `${key} ${reason.message_zh}` : key}
           className={`aspect-square rounded-lg p-2 text-center font-semibold transition-all ${
             !isSelectable
               ? 'cursor-not-allowed text-gray-300'
@@ -172,6 +148,9 @@ export default function CustomCalendar({
           }`}
         >
           {day}
+          {reason && <span className="block text-xs text-gray-500">
+            {reason.code === 'full' ? '已滿' : reason.code === 'coach_occupied' ? '教練忙碌' : '不可預約'}
+          </span>}
           {isToday && (
             <div className="mt-1 flex justify-center">
               <div className="h-1.5 w-1.5 rounded-full bg-primary-500"></div>
@@ -235,17 +214,17 @@ export default function CustomCalendar({
       <div className="rounded-lg bg-blue-50 p-4">
         <p className="text-sm text-blue-800">
           💡 <strong>提示：</strong>
-          {loading ? (
+          {error ? '載入可預約日期失敗，請返回後重試。' : loading ? (
             '載入課程資訊中...'
-          ) : template ? (
+          ) : dateInfo ? (
             <>
               可預約期間：
-              {template.booking_open_date && template.booking_close_date
-                ? `${template.booking_open_date} ~ ${template.booking_close_date}`
+              {dateInfo.booking_open_date && dateInfo.booking_close_date
+                ? `${dateInfo.booking_open_date} ~ ${dateInfo.booking_close_date}`
                 : '不限'}
               ｜ 課程期間：
-              {template.course_start_date && template.course_end_date
-                ? `${template.course_start_date} ~ ${template.course_end_date}`
+              {dateInfo.course_start_date && dateInfo.course_end_date
+                ? `${dateInfo.course_start_date} ~ ${dateInfo.course_end_date}`
                 : '不限'}
             </>
           ) : (

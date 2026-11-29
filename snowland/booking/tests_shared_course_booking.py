@@ -1,15 +1,18 @@
 from booking.tests_policy_support import checkout_policy_acknowledgement
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from threading import Barrier
 from urllib.parse import parse_qs, urlsplit
 
 from django.contrib.auth.models import User
 from django.core import mail
 from django.core.management import call_command
-from django.test import TestCase, override_settings
+from django.db import connections
+from django.test import TestCase, TransactionTestCase, override_settings, skipUnlessDBFeature
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from Client.models import Client
+from Client.models import Client, ModuleInfo, ModuleSetting
 from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, CoachPayRule, CoachResort
 from Coach.payroll import calculate_payroll_statement
 from Coursekit.models import CourseCategory, CoursePricing, CourseSession, CourseTemplate, CourseType
@@ -72,6 +75,46 @@ class SharedCourseBookingTests(TestCase):
 
     def book(self, **kwargs):
         return self.api.post('/booking/snowland/api/create-reservation/', self.payload(**kwargs), format='json')
+
+    def test_assigned_class_accepts_remaining_seat_then_rejects_even_with_private_opt_out(self):
+        ModuleSetting.objects.create(
+            client=self.tenant, module=ModuleInfo.objects.create(module_sid='booking', module_name='預約'),
+            settings={'booking_capacity_recheck_enabled': False},
+        )
+        self.assertEqual(self.book(people=5).status_code, 200)
+        coach = Coach.objects.create(client=self.tenant, name='班級指定教練', languages=['zh'])
+        coach.campuses.add(self.campus)
+        CoachResort.objects.create(coach=coach, resort=self.resort)
+        CoachCourseLevel.objects.create(
+            coach=coach, course_type=self.template.course_type, ability_levels=['level1'],
+        )
+        shared_class = SharedCourseClass.objects.get()
+        hq = APIClient()
+        hq.force_authenticate(User.objects.create_superuser('availability-hq', password='test-password'))
+        assigned = hq.post(f'/api/admin/snowland/bookings/shared-classes/{shared_class.pk}/coach/',
+                           {'coach_id': coach.pk}, format='json')
+        self.assertEqual(assigned.status_code, 200, assigned.data)
+        filters = {'campus_id': self.campus.pk, 'resort': self.resort.name, 'ability_level': 'level1', 'people_count': 1}
+        dates = f'/booking/snowland/api/course-templates/{self.template.pk}/available-dates/'
+        self.assertIn(self.date, self.api.get(dates, {'month': self.date[:7], **filters}).data['available_dates'])
+        last = self.book()
+        self.assertEqual(last.status_code, 200, last.data)
+        self.assertEqual(Reservation.objects.get(group_id=last.data['reservation_group_ids'][0]).preferred_coach_id, coach.pk)
+        self.assertEqual(self.book().status_code, 400)
+        self.assertEqual(shared_class.registered_students, 6)
+        self.assertNotIn(self.date, self.api.get(dates, {'month': self.date[:7], **filters}).data['available_dates'])
+        sessions = self.api.get('/booking/snowland/api/course-sessions/', {
+            'template_id': self.template.pk, 'date': self.date, **filters,
+        })
+        self.assertTrue(sessions.data[0]['is_full'])
+
+    def test_completed_class_stops_accepting_new_students_with_space_remaining(self):
+        self.assertEqual(self.book(people=3).status_code, 200)
+        Reservation.objects.update(status='completed')
+        rejected = self.book()
+        self.assertEqual(rejected.status_code, 400, rejected.data)
+        self.assertIn('已完課', rejected.data['msg'])
+        self.assertEqual(SharedCourseClass.objects.get().registered_students, 3)
 
     def test_member_sees_anonymous_classmate_level_counts_only_for_own_class(self):
         own = self.book()
@@ -1246,3 +1289,29 @@ class SharedCourseBookingTests(TestCase):
         )
         self.assertEqual(statement.course_pay, 4000)
         self.assertEqual(statement.lines.filter(line_type='course').count(), 1)
+
+
+@override_settings(SHARED_CLASS_FEATURE_ENABLED=True)
+class SharedCheckoutConcurrencyTests(TransactionTestCase):
+    setUp = SharedCourseBookingTests.setUp
+    payload = SharedCourseBookingTests.payload
+    book = SharedCourseBookingTests.book
+
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_two_members_compete_for_the_last_class_seat(self):
+        self.assertEqual(self.book(people=5).status_code, 200)
+        start = Barrier(2)
+        other = User.objects.create_user('second-shared-capacity-member')
+
+        def checkout(member):
+            api = APIClient()
+            api.force_authenticate(member)
+            try:
+                start.wait(timeout=10)
+                return api.post('/booking/snowland/api/create-reservation/', self.payload(), format='json').status_code
+            finally:
+                connections['default'].close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(checkout, [self.member, other])), [200, 400])
+        self.assertEqual(SharedCourseClass.objects.get().registered_students, 6)

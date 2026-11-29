@@ -12,6 +12,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from Client.models import ModuleInfo, ModuleSetting
+from Coach.models import Coach
 from Control.models import TenantStaffMembership
 from Coursekit.models import CourseSession
 from booking.models import BookingClosure, ReservationGroup, StaffBookingLink, StaffLinkCapacityHold
@@ -70,12 +71,58 @@ class StaffHoldFixture(StaffLinkFixture):
 
 
 class StaffLinkCapacityHoldTests(StaffHoldFixture, TestCase):
+    def test_specified_hold_blocks_only_its_coach_converts_and_expires(self):
+        self.template.max_capacity = 6
+        self.template.save(update_fields=['max_capacity'])
+        first = Coach.objects.create(client=self.tenant, name='指定保留教練')
+        other = Coach.objects.create(client=self.tenant, name='另一位教練')
+        cart = self.cart_for(self.day)
+        cart[0]['coach'] = first.pk
+        cart[0].pop('totalPrice')
+        link = self.take_hold(cart=cart)
+        self.assertTrue(self.slots(coach_id=first.pk)['is_coach_occupied'])
+        self.assertFalse(self.slots(coach_id=other.pk).get('is_coach_occupied', False))
+        self.assertFalse(self.slots()['is_full'])
+        self.assertFalse(self.slots(coach_id=first.pk, staff_link=str(link.token)).get('is_coach_occupied', False))
+        conflict = self.create_link(cart=cart, hold_capacity=True)
+        self.assertEqual(conflict.status_code, 409, conflict.data)
+        self.assertEqual(conflict.data['code'], 'coach_occupied')
+
+        body = self.use_link(link)
+        unheld_checkout = {key: value for key, value in body.items() if not key.startswith('staff_link')}
+        unheld_checkout['contact']['referralSource'] = '其他'
+        rejected = self.api_for(self.member).post(self.checkout_url, unheld_checkout, format='json')
+        self.assertEqual(rejected.status_code, 409, rejected.data)
+        self.assertEqual(rejected.data['code'], 'coach_occupied')
+
+        link.capacity_holds.update(expires_at=timezone.now() - timedelta(minutes=1))
+        self.assertFalse(self.slots(coach_id=first.pk).get('is_coach_occupied', False))
+        fresh = self.take_hold(cart=cart)
+        converted = self.api_for(self.member).post(self.checkout_url, self.use_link(fresh), format='json')
+        self.assertEqual(converted.status_code, 200, converted.data)
+        self.assertIsNotNone(fresh.capacity_holds.get().converted_at)
+        self.assertTrue(self.slots(coach_id=first.pk)['is_coach_occupied'])
+
+    def test_private_opt_out_still_respects_an_explicit_capacity_hold(self):
+        ModuleSetting.objects.create(
+            client=self.tenant, module=ModuleInfo.objects.create(module_sid='booking', module_name='預約'),
+            settings={'booking_capacity_recheck_enabled': False},
+        )
+        self.take_hold()
+        response = self.api_for(self.member).post(self.checkout_url, self.load_tab(), format='json')
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(response.data['code'], 'slot_full')
+
     def test_hq_creates_hold_and_both_availability_and_checkout_count_it(self):
         self.assertFalse(self.slots()['is_full'])
         held = self.take_hold()
         self.assertTrue(self.slots()['is_full'])
         self.assertFalse(self.slots(staff_link=str(held.token))['is_full'])
         self.assertTrue(self.slots(staff_link=str(self.link.token))['is_full'])
+        calendar = f'/booking/snowland/api/course-templates/{self.template.pk}/available-dates/'
+        filters = {'month': self.day.strftime('%Y-%m'), 'resort': self.resort.name}
+        self.assertNotIn(str(self.day), APIClient().get(calendar, filters).data['available_dates'])
+        self.assertIn(str(self.day), APIClient().get(calendar, {**filters, 'staff_link': str(held.token)}).data['available_dates'])
         self.assertFalse(ReservationGroup.objects.exists())
         listing = self.api_for(self.hq).get(self.list_url).data['data']
         self.assertTrue(listing['can_create_hold'])

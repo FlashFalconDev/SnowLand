@@ -60,7 +60,10 @@ from booking.order_testing import (
     set_order_test_status,
 )
 from booking.course_documents import INSURANCE_RECHECK_STATUSES
-from booking.capacity import active_staff_link_holds, slot_conflict_response
+from booking.capacity import (
+    Slot, active_staff_link_holds, booking_slot, lock_booking_resources, reschedule_capacity_conflicts,
+    slot_conflict_response,
+)
 from booking.staff_link_holds import create_holds, hold_conflicts, hold_slots_match, private_hold_slots, release_holds
 from booking.staff_link_snapshot import public_staff_cart_snapshot
 from booking.marketing_source import display_marketing_source
@@ -2597,6 +2600,45 @@ class OrderAdminViewSet(ModelViewSet):
                 from booking.operations import schedule_group_notifications
                 schedule_group_notifications(instance, 'payment_confirmed')
 
+        if booking_changes:
+            from booking.scheduler import is_conflict, manual_assignment_occupancy
+
+            by_booking = {change['booking'].pk: change for change in booking_changes}
+            by_reservation = {change['reservation'].pk: change['new_coach_id'] for change in coach_changes}
+            before_slots = defaultdict(set)
+            after_slots = defaultdict(set)
+            coach_requests = []
+            for booking in Booking.objects.live().filter(
+                reservation_id__in={change['booking'].reservation_id for change in booking_changes},
+            ).select_related('course_template', 'reservation__course_template'):
+                slot = booking_slot(booking)
+                before_slots[booking.reservation_id].add(slot)
+                change = by_booking.get(booking.pk)
+                if change:
+                    new_interval = (change['new_date'], change['new_start_time'], change['new_end_time'])
+                    if slot:
+                        slot = Slot(slot.template, *new_interval)
+                    coach_id = booking.reservation.preferred_coach_id
+                    if coach_id and booking.reservation.is_preferred_coach and booking.reservation_id not in by_reservation:
+                        coach_requests.append((booking, new_interval, coach_id))
+                after_slots[booking.reservation_id].add(slot)
+            lock_booking_resources(
+                template_ids={slot.template.pk for slots in after_slots.values() for slot in slots if slot},
+                coach_ids={coach_id for _, _, coach_id in coach_requests if coach_id},
+            )
+            conflicts = reschedule_capacity_conflicts(instance.client, before_slots, after_slots)
+            if conflicts:
+                return Response(slot_conflict_response(conflicts), status=409)
+            busy = manual_assignment_occupancy(
+                {coach_id for _, _, coach_id in coach_requests if coach_id},
+                {interval[0] for _, interval, _ in coach_requests},
+                released_bookings=by_booking, hold_client_id=instance.client_id,
+            )
+            for booking, interval, coach_id in coach_requests:
+                if is_conflict(*interval, [slot for _, slot in busy[coach_id]]):
+                    return Response({'code': 409, 'msg': '指定教練在新時段已被占用，原訂單未變更'}, status=409)
+                busy[coach_id].append((booking.reservation_id, interval))
+
         if action == 'save':
             # 純儲存
             if not coach_changes and not booking_changes and not payment_status:
@@ -2628,7 +2670,7 @@ class OrderAdminViewSet(ModelViewSet):
                     proposed.append((reservation, change['new_coach_id'], bookings, slots))
                 busy = manual_assignment_occupancy(
                     coaches_by_id, {date for _, _, _, slots in proposed for date, _, _ in slots},
-                    released_reservations=released, released_bookings=new_slots,
+                    released_reservations=released, released_bookings=new_slots, hold_client_id=instance.client_id,
                 )
                 for reservation, coach_id, bookings, slots in proposed:
                     coach = coaches_by_id.get(coach_id)
@@ -2724,7 +2766,9 @@ class OrderAdminViewSet(ModelViewSet):
                         r = Reservation.objects.live().get(pk=c['reservation'].id)
                         if r.is_preferred_coach:
                             r.is_preferred_coach = False
-                            r.save(update_fields=['is_preferred_coach'])
+                            if r.status == 'auto_assigned':
+                                r.status = 'manually_assigned'
+                            r.save(update_fields=['is_preferred_coach', 'status'])
                     from booking.operations import record_order_revision
                     record_order_revision(instance, user=request.user, change_type='modify', reason=data.get('reason', '後台修改並重新排課'))
                     return Response({
@@ -3846,7 +3890,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
                 return Response(slot_conflict_response(conflicts), status=409)
         link = serializer.save(client=request.tenant, created_by=request.user)
         if slots:
-            create_holds(link, slots, request.user)
+            create_holds(link, [(slot, resort) for slot, resort, _ in slots], request.user)
         return Response(serializer.data, status=201, headers=self.get_success_headers(serializer.data))
 
     def _edit_serializer(self, request, link, *, partial=True):
@@ -3917,7 +3961,9 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         holds = active_staff_link_holds(client_id=request.tenant.pk).filter(staff_link=link)
         if not replace_holds and 'cart_snapshot' in changes:
             existing = list(holds.select_related('course_template', 'resort'))
-            if existing and not hold_slots_match(existing, self._hold_slots(changes['cart_snapshot'])):
+            if existing and not hold_slots_match(
+                existing, self._hold_slots(changes['cart_snapshot']), link.cart_snapshot, changes['cart_snapshot'],
+            ):
                 raise ValidationError({'msg': '連結仍有名額保留，請由總部管理員調整或先釋放保留'})
         if replace_holds:
             release_holds(link)
@@ -3927,7 +3973,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
             link.capacity_holds.filter(pk__in=hold_ids).update(expires_at=serializer.validated_data['expires_at'])
         serializer.save(**changes)
         if new_slots:
-            create_holds(link, new_slots, request.user)
+            create_holds(link, [(slot, resort) for slot, resort, _ in new_slots], request.user)
         return Response({**serializer.data, 'price_preview': preview})
 
     @transaction.atomic
@@ -4425,7 +4471,7 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
             if any(reservation.is_preferred_coach for reservation in reservations):
                 return Response({'code': 409, 'msg': '班級含客人指定教練的訂單，請先由總部核對'}, status=409)
 
-            from booking.scheduler import get_feasible_coaches
+            from booking.scheduler import get_feasible_coaches, is_conflict, manual_assignment_occupancy
             feasible = get_feasible_coaches(
                 shared_class.language, shared_class.resort,
                 shared_class.template.course_type_id, shared_class.ability_level,
@@ -4433,15 +4479,17 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
             )
             feasible = [coach for coach in feasible if coach.client_id == request.tenant.id
                         and coach.campuses.filter(pk=shared_class.campus_id).exists()]
-            busy_coach_ids = set(Booking.objects.live().filter(
-                reservation__preferred_coach_id__in=[coach.id for coach in feasible],
-                date=shared_class.date,
-                start_time__lt=shared_class.end_time,
-                end_time__gt=shared_class.start_time,
-                is_scheduled=True,
-            ).exclude(reservation__status__in=['cancelled', 'deleted']).exclude(
-                reservation__shared_course_class=shared_class,
-            ).values_list('reservation__preferred_coach_id', flat=True))
+            feasible_ids = {coach.pk for coach in feasible}
+            if request.method == 'POST':
+                lock_booking_resources(coach_ids=feasible_ids)
+            busy = manual_assignment_occupancy(
+                feasible_ids, {shared_class.date}, released_reservations=[row.pk for row in reservations],
+                hold_client_id=request.tenant.pk,
+            )
+            busy_coach_ids = {
+                coach_id for coach_id, slots in busy.items()
+                if is_conflict(shared_class.date, shared_class.start_time, shared_class.end_time, [slot for _, slot in slots])
+            }
             leave_coach_ids = set(CoachLeaveRequest.objects.filter(
                 coach_id__in=[coach.id for coach in feasible], status='approved',
                 start_date__lte=shared_class.date, end_date__gte=shared_class.date,
@@ -4506,6 +4554,8 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
         _require_headquarters(request)
         try:
             with transaction.atomic():
+                if request.method == 'POST':
+                    Client.objects.select_for_update().get(pk=request.tenant.pk)
                 shared_class = SharedCourseClass.objects.select_for_update().select_related(
                     'template',
                 ).filter(
@@ -4613,6 +4663,9 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
                         if not slot and reservation.equipment_assistance_time_label:
                             return Response({'code': 409, 'msg': '有訂單的裝備協助時間需人工核對，暫不可變更上課時段'}, status=409)
                 if coach_id:
+                    from booking.scheduler import is_conflict, manual_assignment_occupancy
+
+                    lock_booking_resources(coach_ids={coach_id})
                     coach_status = Coach.objects.filter(pk=coach_id, client=request.tenant).values_list(
                         'availability_status', flat=True,
                     ).first()
@@ -4622,13 +4675,11 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
                         reservation.status == 'form_filled' for reservation in reservations
                     ):
                         return Response({'code': 409, 'msg': '已有課前表單，請先由總部與教練確認改期'}, status=409)
-                    if Booking.objects.live().filter(
-                        reservation__preferred_coach_id=coach_id,
-                        date=new_date, start_time__lt=new_end, end_time__gt=new_start,
-                        is_scheduled=True,
-                    ).exclude(reservation__status__in=['cancelled', 'deleted']).exclude(
-                        reservation__shared_course_class=shared_class,
-                    ).exists() or CoachLeaveRequest.objects.filter(
+                    busy = manual_assignment_occupancy(
+                        {coach_id}, {new_date}, released_reservations=[row.pk for row in reservations],
+                        hold_client_id=request.tenant.pk,
+                    )
+                    if is_conflict(new_date, new_start, new_end, [slot for _, slot in busy[coach_id]]) or CoachLeaveRequest.objects.filter(
                         coach_id=coach_id, status='approved',
                         start_date__lte=new_date, end_date__gte=new_date,
                     ).exists():

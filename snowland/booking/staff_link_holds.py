@@ -4,31 +4,31 @@ from django.utils import timezone
 
 from Resorts.models import Resorts
 
-from .capacity import Slot, cart_capacity_slots, checkout_closure_conflicts, checkout_conflicts
+from .capacity import Slot, cart_booking_slots, checkout_booking_conflicts, snapshot_slot_coaches
 from .models import StaffLinkCapacityHold
 
 
 def private_hold_slots(tenant, snapshot):
-    slots = [(slot, resort) for slot, resort in cart_capacity_slots(tenant, snapshot)
-             if not slot.template.shared_class_enabled]
-    if any(slot.end_time <= slot.start_time for slot, _ in slots):
+    slots = [request for request in cart_booking_slots(tenant, snapshot)
+             if not request[0].template.shared_class_enabled]
+    if any(slot.end_time <= slot.start_time for slot, _, _ in slots):
         raise ValueError('課程結束時間必須晚於開始時間')
     return slots
 
 
-def hold_slots_match(holds, slots):
+def hold_slots_match(holds, slots, old_snapshot, new_snapshot):
+    held_coaches = snapshot_slot_coaches(old_snapshot)
+    new_coaches = snapshot_slot_coaches(new_snapshot)
     return Counter(
         (Slot(hold.course_template, hold.date, hold.start_time, hold.end_time), hold.resort.name)
         for hold in holds
-    ) == Counter(slots)
+    ) == Counter((slot, resort) for slot, resort, _ in slots) and held_coaches == new_coaches
 
 
 def hold_conflicts(tenant, slots, *, exclude_staff_link_id=None):
-    closures = checkout_closure_conflicts(tenant, slots)
-    capacity = checkout_conflicts(
-        (slot for slot, _ in slots), exclude_staff_link_id=exclude_staff_link_id,
+    return checkout_booking_conflicts(
+        tenant, slots, exclude_staff_link_id=exclude_staff_link_id, check_capacity=True, validate_sessions=True,
     )
-    return closures + capacity
 
 
 def create_holds(link, slots, user):

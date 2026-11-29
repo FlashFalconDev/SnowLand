@@ -991,7 +991,7 @@ def commit_draft(session, request_user):
         with transaction.atomic():
             response = CreateReservationAPI().post(proxy, client_code=session.client.internal_code)
             if response.status_code >= 400 or response.data.get("code") != 200:
-                if response.data.get("code") == "slot_full":
+                if response.data.get("code") in ("slot_full", "slot_closed", "slot_started", "coach_occupied"):
                     raise ChatBookingConflict(response.data)
                 raise CommitRejected(response.data.get("msg") or "建立預約失敗")
     except CommitRejected as exc:

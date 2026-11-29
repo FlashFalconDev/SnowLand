@@ -1,7 +1,8 @@
-from .tenant_scope import ResortBookingClosed, require_open_booking_resorts, resort_for_course
+from .tenant_scope import require_open_booking_resorts, resort_for_course, selected_coach_for_school
 from Client.models import Client
-from Client.tenant_settings import booking_capacity_recheck_enabled
-from .capacity import Slot, checkout_closure_conflicts, checkout_conflicts, slot_conflict_response
+from Client.tenant_settings import module_enabled
+from .api_views import get_booked_slots as public_coach_booked_slots
+from .capacity import Slot, checkout_booking_conflicts, slot_conflict_response
 from django.shortcuts import render, get_object_or_404
 from django.http import Http404, HttpResponse, JsonResponse
 from django.views.decorators.http import require_GET
@@ -9,7 +10,7 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
 from django.http import JsonResponse
 from .models import *
-from booking.scheduler import assign_coachs, check_availability_and_get_suggestions
+from booking.scheduler import assign_coachs
 from datetime import datetime, timedelta
 from snowland.settings import RUN_HOST, PAYMENT_HOST
 import json
@@ -20,7 +21,6 @@ from Control.views import login_required_control
 from Coursekit.models import CourseCategory, CourseType, CourseTemplate, CourseSession, SeasonSetting
 from .utils import build_course_data_optimized  # 新增：匯入優化的資料建構函數
 from django.core.cache import cache  # 新增：快取支援
-from .decorators import require_tenant  # 🔥 新增：匯入裝飾器
 from .payment_access import can_access_payment, payment_url_for_group
 
 
@@ -40,26 +40,9 @@ def log_ip(view_func):
         return view_func(request, *args, **kwargs)
     return wrapper
 
-@require_tenant  # 🔥 使用裝飾器，自動檢查和注入 tenant
 def home(request, client_code):
-    """
-    優化版：使用快取和單次查詢建立所有課程資料（支持多租戶）
-
-    改進點：
-    1. 移除頁面載入時的 auto_cancel（改為背景任務）
-    2. 使用快取減少資料庫查詢
-    3. 單次遍歷建立所有資料結構
-    4. 保持前端完全向後相容
-    5. 🔥 多租戶隔離：只查詢當前租戶的資料
-    6. 🔥 使用裝飾器自動處理 tenant，不用每個函數都寫
-
-    參數：
-    - client_code: 由 URL 傳入，例如 /booking/snowland/ -> client_code='snowland'
-    """
-    # Expiry is handled by the background task; page reads must not cancel orders.
-
-    # 🔥 租戶資訊由 middleware 和裝飾器自動注入
-    tenant = request.tenant  # 由 middleware 注入，裝飾器已確保存在
+    """Render the legacy private booking page for the school in the URL."""
+    tenant = get_object_or_404(Client, internal_code=client_code, is_active=True)
 
     next_url = RUN_HOST + f'/booking/{client_code}/'
 
@@ -89,13 +72,13 @@ def home(request, client_code):
     course_type_choices = {ct.id: ct.name for ct in course_types}
 
     # ========== 使用快取獲取課程資料（按租戶分開快取）==========
-    cache_key = f'course_data_optimized_v2_{client_code}'  # 🔥 加入 client_code
+    cache_key = f'course_data_legacy_private_{client_code}'
     course_data = cache.get(cache_key)
 
     if not course_data:
         # 快取未命中，重新建立資料
         print(f"快取未命中 [{client_code}]，重新查詢資料庫")
-        course_data = build_course_data_optimized(tenant=tenant)  # 🔥 傳入 tenant
+        course_data = build_course_data_optimized(tenant=tenant, private_only=True)
         # 快取 15 分鐘（課程資料不常變動）
         cache.set(cache_key, course_data, 60 * 15)
     else:
@@ -229,7 +212,7 @@ def calculate_price_api(request, Client_Info=None):
     except Exception as e:
         return JsonResponse({'error': str(e)}, status=500)
 
-def legacy_course_slot(slot_id):
+def legacy_course_slot(slot_id, *, session_id=None):
     class TempCourse:
         def __init__(self, template, session):
             self.template = template
@@ -238,6 +221,9 @@ def legacy_course_slot(slot_id):
                 if session else '09:00-17:00'
             )
 
+    if session_id is not None:
+        session = CourseSession.objects.select_related('template').get(pk=session_id, is_active=True)
+        return TempCourse(session.template, session)
     try:
         template = CourseTemplate.objects.get(id=slot_id)
     except CourseTemplate.DoesNotExist:
@@ -247,28 +233,32 @@ def legacy_course_slot(slot_id):
     return TempCourse(template, session)
 
 
-def legacy_checkout_slots(courses):
+def legacy_checkout_slots(courses, *, split_reservations=False):
     slots = []
     for course in courses:
         reservation_slots = []
         for slot_info in course.get('booking') or []:
             try:
-                course_slot = legacy_course_slot(slot_info.get('timeSlot'))
-                day = datetime.strptime(slot_info['date'], '%Y-%m-%d').date()
-                reservation_slots.extend(
-                    Slot(course_slot.template, day, str_to_time(start), str_to_time(end))
-                    for start, end in parse_time_ranges(course_slot.main_time)
+                course_slot = legacy_course_slot(
+                    slot_info['timeSlot'], **({'session_id': slot_info['session_id']} if 'session_id' in slot_info else {}),
                 )
-            except (CourseSession.DoesNotExist, AttributeError, KeyError, TypeError, ValueError):
-                # Invalid input is handled by the original creation path.
-                continue
-        slots.extend((slot, course.get('resort')) for slot in dict.fromkeys(reservation_slots))
+            except CourseSession.DoesNotExist as exc:
+                raise LookupError(f"無效的時段ID: {slot_info.get('timeSlot')}") from exc
+            day = datetime.strptime(slot_info['date'], '%Y-%m-%d').date()
+            reservation_slots.extend(
+                Slot(course_slot.template, day, str_to_time(start), str_to_time(end))
+                for start, end in parse_time_ranges(course_slot.main_time)
+            )
+        slots.extend(
+            (slot, course.get('resort'), None if split_reservations else course.get('coach'))
+            for slot in dict.fromkeys(reservation_slots)
+        )
     return slots
 
 
 @api_view(['GET', 'POST'])
 @login_required_control
-def API(request, tunnel, Client_Info=None):
+def API(request, tunnel, Client_Info=None, client_code=None):
     print('API', tunnel)
     if tunnel == 'courses':
         if request.method == 'GET':
@@ -370,12 +360,16 @@ def API(request, tunnel, Client_Info=None):
     elif tunnel == 'coach_bookings':
         if request.method == 'GET':
             coach_id = request.GET.get('coach_id', '')
-            booked_slots = []
+            booked_slots = {}
             unavailable_dates = []
             
             if coach_id and coach_id != "any":
-                coach_instance = get_object_or_404(Coach, pk=coach_id)
-                booked_slots = get_booked_slots(coach_instance)
+                coaches = Coach.objects.filter(customer_selectable=True)
+                if client_code:
+                    coaches = coaches.filter(client__internal_code=client_code, client__is_active=True)
+                coach_instance = get_object_or_404(coaches, pk=coach_id)
+                for slot in public_coach_booked_slots(coach_instance):
+                    booked_slots.setdefault(slot['date'].isoformat(), []).append(slot)
                 
                 # 獲取已批准的請假日期
                 approved_leaves = CoachLeaveRequest.objects.filter(
@@ -419,39 +413,32 @@ def API(request, tunnel, Client_Info=None):
                 # 普通排課，直接使用原課程
                 courses_to_process = courses
             
-            # 對於普通排課，執行預檢
-            if not is_super_schedule:
-                is_successful, report = check_availability_and_get_suggestions(courses_to_process)
-                if not is_successful:
-                    return JsonResponse({
-                        "success": False,
-                        "message": "部分時段無法預約，請參考建議調整。",
-                        **report
-                    }, status=400)
-
             # --- 統一的預約創建流程 ---
             try:
                 with transaction.atomic():
-                    slot_resorts = legacy_checkout_slots(courses_to_process)
-                    # Match the current checkout's tenant-before-resort lock order.
-                    slots_by_tenant = {}
-                    for slot, resort_name in slot_resorts:
-                        tenant_id = slot.template.course_type.category.client_id
-                        slots_by_tenant.setdefault(tenant_id, []).append((slot, resort_name))
-                    tenants = list(Client.objects.select_for_update().filter(pk__in=slots_by_tenant).order_by('pk'))
-                    require_open_booking_resorts(course.get('resort') for course in courses_to_process)
-                    conflicts = [
-                        conflict for tenant in tenants
-                        for conflict in checkout_closure_conflicts(tenant, slots_by_tenant[tenant.pk])
-                    ]
-                    if not conflicts:
-                        enabled_tenants = {tenant.pk for tenant in tenants if booking_capacity_recheck_enabled(tenant)}
-                        conflicts = checkout_conflicts(
-                            slot for slot, _ in slot_resorts if slot.template.course_type.category.client_id in enabled_tenants
-                        )
+                    tenants = Client.objects.select_for_update().filter(is_active=True)
+                    if client_code:
+                        tenant = get_object_or_404(tenants, internal_code=client_code)
+                    else:
+                        first = courses_to_process[0] if courses_to_process else {}
+                        resort = resort_for_course(first.get('resort'), course_type_id=first.get('courseType'))
+                        tenant = get_object_or_404(tenants, pk=resort.client_id)
+                    if not module_enabled(tenant, 'booking'):
+                        return JsonResponse({'message': '此學校目前未開放新增預約'}, status=503)
+                    require_open_booking_resorts((course.get('resort') for course in courses_to_process), client=tenant)
+                    slots = legacy_checkout_slots(courses_to_process, split_reservations=is_super_schedule)
+                    if not slots or any(slot.template.course_type.category.client_id != tenant.pk for slot, _, _ in slots):
+                        raise ValueError('請選擇同一學校的有效課程')
+                    if any(slot.template.shared_class_enabled for slot, _, _ in slots):
+                        raise ValueError('團體班請使用新版預約頁選擇校區與班級')
+                    requests = []
+                    for slot, resort_name, raw_coach_id in slots:
+                        coach = selected_coach_for_school(raw_coach_id, tenant.pk)
+                        requests.append((slot, resort_name, coach.pk if coach else None))
+                    conflicts = checkout_booking_conflicts(tenant, requests)
                     if conflicts:
                         return JsonResponse(slot_conflict_response(conflicts), status=409)
-                    group = ReservationGroup.objects.create(user=user)
+                    group = ReservationGroup.objects.create(user=user, client=tenant)
                     payment = Payment.objects.create(
                         reservation_group=group,
                         status='unpaid',
@@ -466,10 +453,10 @@ def API(request, tunnel, Client_Info=None):
                         language = lang_map_reverse.get(language, language)
                         
                         resort_name = course_data.get("resort")
-                        resort_instance = get_object_or_404(Resorts, name=resort_name)
+                        resort_instance = get_object_or_404(Resorts, name=resort_name, client=tenant)
 
                         course_type_str = course_data.get("courseType")
-                        course_type = get_object_or_404(CourseType, id=course_type_str)
+                        course_type = get_object_or_404(CourseType, id=course_type_str, category__client=tenant)
                         
                         number_of_people = course_data.get("peopleCount")
                         ability_level = course_data.get("abilityLevel")
@@ -478,10 +465,8 @@ def API(request, tunnel, Client_Info=None):
 
                         # 在超級排課模式下，強制不指定教練
                         # 普通模式下，則尊重前端的選擇
-                        is_preferred = (not is_super_schedule) and (course_data.get("coach") != "any")
-                        coach_instance = None
-                        if is_preferred:
-                            coach_instance = get_object_or_404(Coach, pk=course_data.get("coach"))
+                        coach_instance = None if is_super_schedule else selected_coach_for_school(course_data.get('coach'), tenant.pk)
+                        is_preferred = coach_instance is not None
 
                         reservation = Reservation.objects.create(
                             is_preferred_coach=is_preferred,
@@ -502,9 +487,13 @@ def API(request, tunnel, Client_Info=None):
                             date = slot_info.get("date")
 
                             try:
-                                course_slot = legacy_course_slot(slot_id)
+                                course_slot = legacy_course_slot(
+                                    slot_id, **({'session_id': slot_info['session_id']} if 'session_id' in slot_info else {}),
+                                )
                             except CourseSession.DoesNotExist:
-                                raise Exception(f"無效的時段ID: {slot_id}")
+                                raise ValueError(f"無效的時段ID: {slot_id}")
+                            if course_slot.template.course_type_id != course_type.pk:
+                                raise ValueError('課程模板不屬於此課程類型')
 
                             if number_of_people < course_slot.template.minimum_group_size:
                                 raise Exception(
@@ -576,7 +565,9 @@ def API(request, tunnel, Client_Info=None):
                         new_reservations.append(reservation)
 
                     # 執行標準排程
-                    schedule_success, schedule_report = assign_coachs(reservations_to_assign=new_reservations)
+                    schedule_success, schedule_report = assign_coachs(
+                        reservations_to_assign=[resv for resv in new_reservations if resv.resort.auto_scheduling_enabled],
+                    )
                     
                     if not schedule_success:
                         error_message = "進階排課失敗，即使將您的預約拆開，目前時段依然非常搶手，請調整日期後再試一次。" if is_super_schedule else "自動排課失敗，所有預約已取消。"
@@ -622,7 +613,7 @@ def API(request, tunnel, Client_Info=None):
                     
                     return JsonResponse(response_data, status=200)
                     
-            except ResortBookingClosed as exc:
+            except ValueError as exc:
                 return JsonResponse({"message": str(exc)}, status=400)
             except Exception as e:
                 # 統一的錯誤處理

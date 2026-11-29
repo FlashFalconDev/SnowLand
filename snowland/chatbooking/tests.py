@@ -1924,6 +1924,33 @@ class ChatBookingOrderIntegrationTests(TestCase):
             input_data={"confirmed": True},
         )
 
+    def test_chat_confirmation_rechecks_specified_coach_after_quote(self):
+        self.resort.auto_scheduling_enabled = True
+        self.resort.save(update_fields=['auto_scheduling_enabled'])
+        coach = Coach.objects.create(client=self.tenant, name='Chat booking coach', languages=['zh'])
+        coach.campuses.add(self.campus)
+        CoachResort.objects.create(coach=coach, resort=self.resort)
+        CoachCourseLevel.objects.create(coach=coach, course_type=self.course_type, ability_levels=['no_exp'])
+        self.complete_values['coach_id'] = coach.pk
+        session = self.create_complete_chat_session()
+        draft = make_quote(session)
+        group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        reservation = Reservation.objects.create(
+            group=group, resort=self.resort, course_type=self.course_type, course_template=self.template,
+            preferred_coach=coach, is_preferred_coach=True, status='pending_coach_confirmation',
+        )
+        Booking.objects.create(
+            reservation=reservation, date=self.course_date, start_time=time(9), end_time=time(12), is_scheduled=True,
+        )
+        result = confirm_quoted_session(
+            session, self.member, idempotency_key='coach-occupied-after-quote',
+            expected_state_version=session.state_version, expected_quote_hash=draft.quote_hash,
+        )
+        self.assertFalse(result.ok)
+        self.assertEqual(result.status_code, 409)
+        self.assertEqual(result.output['code'], 'coach_occupied')
+        self.assertEqual(ReservationGroup.objects.count(), 1)
+
     def test_anonymous_chat_confirmation_cannot_create_order(self):
         session = self.create_complete_chat_session()
         session.user = None
