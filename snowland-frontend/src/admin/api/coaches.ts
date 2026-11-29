@@ -8,7 +8,7 @@ import adminApi from './axios'
 
 // ============== Types ==============
 export type AvailabilityStatus = 'active' | 'passive' | 'unavailable'
-export type ScheduleVisibility = 'ten_days' | 'full'
+export type ScheduleVisibility = 'ten_days' | 'fourteen_days' | 'full'
 export type AbilityLevel = 'no_exp' | 'level1' | 'level2' | 'level3' | 'level4' | 'level5' | 'level6'
 export type Language = 'zh' | 'en' | 'yue'
 export type PriceLevel = 'Lv1' | 'Lv2' | 'Lv3' | 'director'

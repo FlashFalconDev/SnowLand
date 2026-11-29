@@ -6,7 +6,7 @@ import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router-dom'
 import { Calendar, MapPin, User, Loader2, AlertCircle, BookOpen } from 'lucide-react'
-import { fetchMyCourses, fetchMyCourseSummary, type CoursePayrollTotals } from '../../api/extras'
+import { coachScheduleVisibilityLabel, fetchMyCourses, fetchMyCourseSummary, type CoursePayrollTotals } from '../../api/extras'
 import { formatAbilityLevel } from '@/utils/learningProgress'
 import { calculateCoachCourseStats, getTaipeiMonthKey } from '@/utils/coachCourseStats'
 import { useSiteLink } from '@/hooks/useSiteBasePath'
@@ -86,10 +86,11 @@ export default function MyCoursesPage() {
     setDateTo(searchParams.get('date_to') || '')
   }, [searchParams])
 
-  const { data: items = [], isLoading, error } = useQuery({
+  const { data: courses, isLoading, error } = useQuery({
     queryKey: ['admin', 'my-courses', statusFilter, dateFrom, dateTo],
     queryFn: () => fetchMyCourses({ status: statusFilter || undefined, date_from: dateFrom || undefined, date_to: dateTo || undefined }),
   })
+  const items = courses?.list ?? []
 
   const summary = useQuery({
     queryKey: ['admin', 'my-course-monthly-stats', statsMonth],
@@ -101,7 +102,7 @@ export default function MyCoursesPage() {
     queryFn: async () => {
       const range = getMonthRange(statsMonth)
       const courses = await fetchMyCourses({ date_from: range.start, date_to: range.end })
-      return calculateCoachCourseStats(courses, statsMonth)
+      return calculateCoachCourseStats(courses?.list ?? [], statsMonth)
     },
     enabled: summary.data?.mode === 'scheduled' && Boolean(statsMonth),
   })
@@ -122,7 +123,7 @@ export default function MyCoursesPage() {
       <div>
         <h1 className="text-2xl font-bold text-gray-900 dark:text-white">我的所有課程</h1>
         <p className="text-gray-500 dark:text-gray-400 mt-1">您被指派的所有課程紀錄</p>
-        <p className="mt-1 text-xs text-yellow-600 dark:text-yellow-400">過往課程都能查看；未來課程依教練設定顯示（一般教練為未來 10 天）。</p>
+        <p className="mt-1 text-xs text-yellow-600 dark:text-yellow-400">{coachScheduleVisibilityLabel(courses?.visibility_mode)}</p>
       </div>
 
       <div className="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-4">
