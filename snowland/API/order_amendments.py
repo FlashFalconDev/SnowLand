@@ -14,7 +14,7 @@ from Resorts.models import EquipmentPricingTier, ResortFee
 from booking.closures import active_booking_closures, closed_slot_message, matching_booking_closure
 from booking.models import Booking, EQUIPMENT_CHOICES, MemberDetail
 from booking.course_documents import INSURANCE_RECHECK_STATUSES
-from booking.operations import order_snapshot
+from booking.operations import order_snapshot, outstanding_amendments
 from .manual_notifications import NotificationConflict
 
 
@@ -48,6 +48,7 @@ class AmendmentItemInput(StrictInput):
     equipment_assistance_time_slot_id=WholeNumber(min_value=1,allow_null=True,required=False)
     is_preferred_coach=serializers.BooleanField(required=False)
     preferred_coach_id=WholeNumber(min_value=1,allow_null=True,required=False)
+    reprice_coach_fee=serializers.BooleanField(required=False)
     discount_amount=WholeNumber(min_value=0,required=False)
     retained_member_ids=serializers.ListField(child=WholeNumber(min_value=1),required=False,allow_empty=True)
     ability_level_counts=serializers.DictField(child=WholeNumber(min_value=0),required=False)
@@ -61,6 +62,10 @@ class AmendmentQuoteInput(StrictInput):
 
 def _seconds(start,end):
     return (datetime.combine(date.min,end)-datetime.combine(date.min,start)).total_seconds()
+
+
+def _editor_time(value):
+    return value.isoformat(timespec='auto' if value.second or value.microsecond else 'minutes')
 
 
 def _fail(message):
@@ -119,8 +124,13 @@ def _quote_item(group,reservation,change):
     people=change.get('number_of_people',reservation.number_of_people)
     language=change.get('language',reservation.language)
     equipment=change.get('equipment',reservation.equipment)
+    slot_id=change.get('equipment_assistance_time_slot_id',reservation.equipment_assistance_time_slot_id)
+    old_discount=int(reservation.discount_amount or 0)
+    discount=change.get('discount_amount',old_discount)
     specified=change.get('is_preferred_coach',reservation.is_preferred_coach)
     coach_id=change.get('preferred_coach_id',reservation.preferred_coach_id if specified else None)
+    old_coach_id=reservation.preferred_coach_id if reservation.is_preferred_coach else None
+    coach_changed=(specified,coach_id)!=(reservation.is_preferred_coach,old_coach_id)
     if bool(coach_id)!=specified:
         _fail('指定教練時須選擇教練；不指定時請清除指定教練編號')
     coach=None
@@ -141,7 +151,8 @@ def _quote_item(group,reservation,change):
     if any(not _can_remove_booking(existing[pk],now) for pk in removed_ids):
         _fail('已開課、已有評量或已進入薪資紀錄的堂次不能移除')
     same_price_basis=(people==reservation.number_of_people and language==reservation.language and equipment==reservation.equipment
-        and specified==reservation.is_preferred_coach and (not specified or coach_id==reservation.preferred_coach_id))
+        and slot_id==reservation.equipment_assistance_time_slot_id and discount==old_discount)
+    same_slots=not removed_ids
     courses=[];templates=[]
     for item in change['courses']:
         booking=existing.get(item.get('booking_id'))
@@ -167,19 +178,37 @@ def _quote_item(group,reservation,change):
             _fail('指定教練不符合這個課程模板的等級或名單')
         if booking is not None:
             same_price_basis=same_price_basis and unchanged_template and item['date']==booking.date and duration==old_duration
+        same_slots=same_slots and booking is not None and (item['start_time'],item['end_time'])==(booking.start_time,booking.end_time)
         templates.append(template);courses.append({**item,'booking_id':booking.pk if booking else None,'template_name':template.name})
     dates_changed=bool(removed_ids) or any(course['booking_id'] is None for course in courses)
     if dates_changed:
         ordered=sorted((course['date'],course['start_time'],course['end_time']) for course in courses)
         if any(left[0]==right[0] and left[2]>right[1] for left,right in zip(ordered,ordered[1:])):
             _fail('同一組的上課時段不可重疊')
-    old_discount=int(reservation.discount_amount or 0)
-    discount=change.get('discount_amount',old_discount)
-    try:
-        resolve_equipment_assistance_time_slot(reservation.resort,equipment,change.get('equipment_assistance_time_slot_id',reservation.equipment_assistance_time_slot_id),
-            duration_hours=templates[0].duration_hours,session_start_time=courses[0]['start_time'],course_template_id=templates[0].pk)
-    except ValueError:_fail('請選擇適用於新課程、雪場與時段的裝備協助時間')
-    if same_price_basis:
+    coach_only=coach_changed and same_price_basis and same_slots
+    price_mode='standard'
+    coach_fee_change=None
+    if not coach_only:
+        try:
+            resolve_equipment_assistance_time_slot(reservation.resort,equipment,slot_id,
+                duration_hours=templates[0].duration_hours,session_start_time=courses[0]['start_time'],course_template_id=templates[0].pk)
+        except ValueError:_fail('請選擇適用於新課程、雪場與時段的裝備協助時間')
+    if coach_only:
+        course_fee,coach_fee,language_fee,equipment_fee=reservation.course_fee,reservation.coach_fee,reservation.language_fee,reservation.equipment_rental_fee
+        price_mode='preserve'
+        if change.get('reprice_coach_fee'):
+            price_mode='coach_fee'
+            representative=select_cart_group_course_template([{'courseTemplateId':template.pk} for template in templates],reservation.course_type,reservation.resort)
+            _configured_addons(reservation.resort,coach,representative,people,None)
+            coach_fee,_,_=compute_addon_fees_authoritative(resort=reservation.resort,coach=coach,course_type=reservation.course_type,
+                language=language,equipment_value=None,people_count=people,bookings_count=len(courses),course_template=representative)
+            coach_fee_change={'previous_fee':reservation.coach_fee,'new_fee':coach_fee,'difference_amount':coach_fee-reservation.coach_fee}
+        for course in courses:
+            snapshot=existing[course['booking_id']].fee_snapshot
+            if coach_fee_change and snapshot is not None:
+                snapshot={**snapshot,'coach':coach_fee//len(courses)}
+            course['fee_snapshot']=snapshot
+    elif same_price_basis and not coach_changed:
         course_fee,coach_fee,language_fee,equipment_fee=reservation.course_fee,reservation.coach_fee,reservation.language_fee,reservation.equipment_rental_fee
         historical = _historical_lesson_fees(reservation, existing)
         if any(pk not in historical for pk in removed_ids):
@@ -212,7 +241,11 @@ def _quote_item(group,reservation,change):
                                       'coach': coach_fee // len(courses)}
         course_fee = sum(course['fee_snapshot']['course'] for course in courses)
     subtotal=course_fee+coach_fee+language_fee+equipment_fee
-    if discount>subtotal:_fail('原折抵金額超過修改後總價，請先核對並調整折抵金額')
+    new_amount=subtotal-discount
+    if coach_only:
+        new_amount=reservation.payment_amount+coach_fee-reservation.coach_fee
+    if price_mode!='preserve' and (discount>subtotal or new_amount<0):
+        _fail('原折抵金額超過修改後總價，請先核對並調整折抵金額')
     changed_documents=dates_changed or any(course['date']!=existing[course['booking_id']].date or course['template_id']!=(existing[course['booking_id']].course_template_id or reservation.course_template_id) for course in courses)
     retained=change.get('retained_member_ids')
     reviewed_members=[member for member in reservation.members.live().all() if retained is None or member.pk in retained] if changed_documents else []
@@ -220,7 +253,8 @@ def _quote_item(group,reservation,change):
         'is_preferred_coach':specified,'preferred_coach_id':coach_id,'courses':courses,'removed_booking_ids':removed_ids,
         'course_documents_changed':changed_documents,'course_fee':course_fee,'coach_fee':coach_fee,
         'language_fee':language_fee,'equipment_fee':equipment_fee,'discount_amount':discount,'previous_amount':reservation.payment_amount,
-        'new_amount':subtotal-discount,'price_basis_changed':dates_changed or not same_price_basis,
+        'new_amount':new_amount,'price_basis_changed':dates_changed or not same_price_basis or (coach_changed and not coach_only),
+        'price_mode':price_mode,'coach_fee_change':coach_fee_change,
         'participant_review_required':people!=reservation.number_of_people,
         'discount_changed':discount!=old_discount,'ability_level_counts':change.get('ability_level_counts'),
         'retained_member_ids':change.get('retained_member_ids'),
@@ -254,7 +288,7 @@ def amendment_editor_options(group):
             'discount_amount':reservation.discount_amount,'ability_level_counts':reservation.ability_level_counts or {reservation.max_ability_level or 'no_exp':reservation.number_of_people},
             'members':[{'id':member.pk,'name':member.display_name} for member in reservation.members.live().all()],
             'courses':[{'booking_id':booking.pk,'can_remove':_can_remove_booking(booking,now),'template_id':booking.course_template_id or reservation.course_template_id,
-                'date':str(booking.date),'start_time':str(booking.start_time)[:5],'end_time':str(booking.end_time)[:5]} for booking in bookings],
+                'date':str(booking.date),'start_time':_editor_time(booking.start_time),'end_time':_editor_time(booking.end_time)} for booking in bookings],
             'templates':[{'id':template.pk,'name':template.name,'is_active':template.is_active,'duration_hours':template.duration_hours,
                 'minimum_group_size':template.minimum_group_size,'max_capacity':template.max_capacity,
                 'sessions':[{'start_time':str(session.start_time)[:5],'end_time':str(session.end_time)[:5]} for session in template.sessions.all() if session.is_active]} for template in templates],
@@ -317,7 +351,15 @@ def quote_order_amendment(group,data,actor):
     difference=sum(item['new_amount']-item['previous_amount'] for item in items)
     result={'previous_total':previous,'new_total':previous+difference,'difference_amount':difference,'items':items,
         'status':'preview_only','notice':'只預覽價格；尚未修改訂單、重排教練、寄信、收款或退款。原折抵金額保留，不會重新兌換優惠碼。'}
-    from booking.currency import amendment_settlement
+    from booking.currency import amendment_settlement, foreign_currency
+    if difference==0 and all(item['price_mode']!='standard' for item in items):
+        result['preserved_balances']=[]
+        for row in outstanding_amendments(group).order_by('pk'):
+            currency=row.currency_snapshot.get('currency')
+            if foreign_currency(currency) and 'balance_amount' in row.currency_snapshot:
+                result['preserved_balances'].append({'amount':row.currency_snapshot['balance_amount'],'currency':currency})
+            else:
+                result['preserved_balances'].append({'amount':row.balance_amount,'currency':'TWD'})
     try:settlement=amendment_settlement(group,previous,previous+difference)
     except ValueError as error:_fail(str(error))
     if settlement:result['settlement']=settlement

@@ -48,7 +48,9 @@ def _content(row,event=None):
         title='訂單課程已修改'
         balance=('請至訂單詳情查看收款帳戶並回報補款。' if balance_amount>0 else '請至訂單詳情填寫退款銀行、帳號及戶名；尚未實際退款。')
         if row.status=='included_in_order':balance='尚未付款的訂單，請依新版總額付款，這不是另外再收一次原單金額。'
-        elif not balance_amount:balance='目前沒有待收退差額。'
+        elif not balance_amount:
+            balance=('本次未新增差額，原有差額仍待處理，請至訂單詳情查看。'
+                     if row.before_snapshot.get('preserved_balances') else '目前沒有待收退差額。')
         text=f'原訂單金額：NT$ {row.previous_total:,}\n新訂單金額：NT$ {row.new_total:,}\n本次價差：NT$ {row.difference_amount:+,}\n待收退差額：{amount}\n{balance}'
         if native:
             text=(f'台幣計價基準\n{text}\n原總額：{label} {format_payment_amount(settlement["previous_total"],currency)}'

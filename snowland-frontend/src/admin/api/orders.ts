@@ -265,6 +265,7 @@ export interface OrderAmendmentItem {
   equipment?: 'rentWithoutyourself' | 'ownWithoutAssistance' | 'assistDuringCourse' | 'purchaseAssistanceTime' | null
   equipment_assistance_time_slot_id?: number | null
   is_preferred_coach?: boolean; preferred_coach_id?: number | null
+  reprice_coach_fee?: boolean
   discount_amount?: number
   retained_member_ids?: number[]
   ability_level_counts?: Record<string, number>
@@ -273,6 +274,7 @@ export interface OrderAmendmentItem {
 }
 export interface OrderAmendmentQuote {
   settlement?: AmendmentSettlement
+  preserved_balances?: PreservedAmendmentBalance[]
   closure_warnings?: string[]
   previous_total: number; new_total: number; difference_amount: number
   status: 'preview_only'; notice: string; quote_token: string
@@ -282,6 +284,8 @@ export interface OrderAmendmentQuote {
     courses: (OrderAmendmentCourse & { template_name: string })[]
     course_fee: number; coach_fee: number; language_fee: number; equipment_fee: number; discount_amount: number
     previous_amount: number; new_amount: number; price_basis_changed: boolean
+    price_mode: 'standard' | 'preserve' | 'coach_fee'
+    coach_fee_change: { previous_fee: number; new_fee: number; difference_amount: number } | null
     participant_review_required: boolean; discount_changed: boolean
     waiver_resign_count: number; insurance_recheck_count: number
     retained_member_ids: number[] | null; ability_level_counts: Record<string, number> | null
@@ -315,6 +319,7 @@ export async function fetchOrderAmendmentOptions(orderId: number): Promise<{ ite
 }
 export interface OrderAmendmentResult {
   settlement?: AmendmentSettlement
+  preserved_balances?: PreservedAmendmentBalance[]
   id: number; version: number; previous_total: number; new_total: number
   difference_amount: number; balance_amount: number
   status: 'included_in_order' | 'no_difference' | 'topup_due' | 'topup_reported' | 'refund_account_due' | 'refund_due' | 'settled' | 'superseded' | 'cancelled'
@@ -322,6 +327,10 @@ export interface OrderAmendmentResult {
   bank_snapshot: Record<string, string>
   duplicate: boolean; notification_status: string; notice: string
   notification?: {in_app:string;email:string;local_test:boolean}
+}
+export interface PreservedAmendmentBalance {
+  amount: number
+  currency: PaymentCurrency
 }
 // The caller keeps the same request_key for retries; this does not collect or refund money.
 export async function confirmOrderAmendment(orderId: number, payload: OrderAmendmentConfirmation): Promise<OrderAmendmentResult> {
