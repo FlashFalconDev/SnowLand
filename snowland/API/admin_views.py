@@ -5216,9 +5216,7 @@ def coach_pending_confirmations(request, client_code):
         status='pending_coach_confirmation',
     ).filter(
         Q(shared_course_class__isnull=True) | Q(shared_course_class__status='ready'),
-    ).select_related('resort', 'course_type', 'group__user').prefetch_related('bookings', 'members').distinct().order_by(
-        '-is_preferred_coach', '-mdt_add',
-    )
+    ).select_related('resort', 'course_type', 'group__user').prefetch_related('bookings', 'members').distinct().order_by('-mdt_add')
 
     items = []
     for r in qs:
@@ -5408,13 +5406,8 @@ def coach_my_courses(request, client_code):
 
     from booking.learning_portal import CONFIRMED_COURSE_STATES
     items = []
-    pinned_items = []
     for r in qs:
-        bookings = [
-            b for b in r.bookings.live().all()
-            if _booking_in_date_range(b, display_start, display_end)
-        ]
-        item = {
+        items.append({
             'id': r.id,
             'group_id': r.group_id,
             'user_name': _reservation_user_alias(r),
@@ -5443,22 +5436,11 @@ def coach_my_courses(request, client_code):
                         b.date < today or (b.date == today and b.end_time <= local_now.time())
                     ),
                 }
-                for b in bookings
+                for b in r.bookings.live().all()
+                if _booking_in_date_range(b, display_start, display_end)
             ],
             'mdt_add': r.mdt_add.strftime('%Y-%m-%d %H:%M') if r.mdt_add else '',
-        }
-        first_upcoming_slot = None
-        if r.is_preferred_coach:
-            first_upcoming_slot = min(
-                ((b.date, b.start_time) for b in bookings if b.date >= today),
-                default=None,
-            )
-        if first_upcoming_slot is None:
-            items.append(item)
-        else:
-            pinned_items.append((first_upcoming_slot, item))
-
-    items = [item for _, item in sorted(pinned_items, key=lambda entry: entry[0])] + items
+        })
 
     return Response({
         'code': 200,
