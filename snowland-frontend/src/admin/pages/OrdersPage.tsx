@@ -21,6 +21,7 @@ import OrderAmendmentDialog from '../components/OrderAmendmentDialog'
 import AmendmentBalancesPanel, { amendmentBalanceLabel } from '../components/AmendmentBalancesPanel'
 import OrderCurrencySummary from '../components/OrderCurrencySummary'
 import OrderMarketingSource from '../components/OrderMarketingSource'
+import OrderReferrerPanel from '../components/OrderReferrerPanel'
 import OrderCoachAvailability from '../components/OrderCoachAvailability'
 import { OrderCardPaymentPanel } from '../components/NewebpaySettingsPanel'
 import { settlementAmount } from '../../components/booking/SettlementSummary'
@@ -1074,6 +1075,8 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
               <OrderMarketingSource key={order.id}
                 orderId={order.id} source={order.marketing_source_override ?? null}
                 options={canEdit ? order.marketing_source_options : undefined} />
+              {order.referral && hasAdminPermission(noticeAdmin?.user, 'referral_fees') &&
+                <OrderReferrerPanel key={`referrer-${order.id}`} orderId={order.id} referral={order.referral} />}
             </div>
             <div className="mt-3 space-y-2">{order.revisions?.map(revision => <details key={revision.id} className="rounded-lg border border-gray-100 text-xs dark:border-gray-700">
               <summary className="min-h-11 cursor-pointer px-3 py-3 text-gray-900 dark:text-gray-100">
