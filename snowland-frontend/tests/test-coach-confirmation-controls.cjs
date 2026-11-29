@@ -19,8 +19,8 @@ for(const label of ['接受課程','拒絕'])assert.match(harness().button(label
 assert.ok(text(harness({query:{data:[{...item,age_ranges:['','']}],isLoading:false}}).render()).includes('年齡：未填'),'Blank learner ages must not render as punctuation alone')
 const preferred = { ...item, course_type: '客人指定課', is_preferred_coach: true }
 const regular = { ...item, id: item.id + 1, course_type: '行政指派課', is_preferred_coach: false }
-const pendingList = text(harness({ query: { data: [preferred, regular], isLoading: false } }).render())
-assert.match(pendingList, /客人指定課待確認指定教練[\s\S]*行政指派課待確認/)
+const pendingList = text(harness({ query: { data: [regular, preferred], isLoading: false } }).render())
+assert.match(pendingList, /行政指派課待確認[\s\S]*客人指定課待確認指定教練/)
 assert.equal(pendingList.split('指定教練').length - 1, 1)
 const accept=harness();accept.button('接受課程').props.onClick();assert.equal(accept.calls[0].action,'accept')
 const cancel=harness({confirm:false});cancel.button('拒絕').props.onClick();assert.equal(cancel.confirmations,1);assert.equal(cancel.calls.length,0)

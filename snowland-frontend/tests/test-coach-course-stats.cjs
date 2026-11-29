@@ -58,4 +58,5 @@ for (const [page, query] of [['MyCoursesPage', 'courses'], ['MyCalendarPage', 'c
 const courses = adminSource('pages/my/MyCoursesPage.tsx')
 assert.match(courses, /const items = courses\?\.list \?\? \[\]/)
 assert.match(courses, /\{items\.map\(\(item\) =>/)
+assert.match(courses, /\{item\.is_preferred_coach && \(\s*<span[^>]*>\s*指定教練\s*<\/span>/)
 console.log('Coach schedule: 3 roster options and visibility labels, API-ordered course cards PASS')
