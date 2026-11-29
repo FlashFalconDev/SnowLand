@@ -182,7 +182,7 @@ function NotificationsPanel() {
 }
 
 function PayrollRulesPanel() {
-  const { data: coaches = [], isError: coachesError } = useQuery({ queryKey: ['admin', 'payroll-coaches'], queryFn: fetchPayrollCoaches })
+  const { data: coaches = [], isError: coachesError } = useQuery({ queryKey: ['admin', 'payroll-coaches'], queryFn: () => fetchPayrollCoaches() })
   const { data: rules = [], isLoading, isError } = useQuery({ queryKey: ['admin', 'pay-rules'], queryFn: fetchPayRules })
   return <PayRuleEditor rules={rules} coaches={coaches} loading={isLoading} failed={isError || coachesError} />
 }
@@ -191,11 +191,12 @@ function PayrollPanel() {
   const qc = useQueryClient(); const notify = useNotification()
   const { campuses, selectedCampus } = useScopedCampuses()
   const activeCampuses = campuses.filter(campus => campus.is_active)
-  const { data: coaches = [], isError: coachesError } = useQuery({ queryKey: ['admin', 'payroll-coaches'], queryFn: fetchPayrollCoaches })
+  const { data: coaches = [], isError: coachesError } = useQuery({ queryKey: ['admin', 'payroll-coaches', 'referrals'], queryFn: () => fetchPayrollCoaches(true) })
   const { data: statements = [], isLoading } = useQuery({ queryKey: ['admin', 'payroll'], queryFn: fetchPayrollStatements })
   const { first, last } = payrollMonthRange()
   const [form, setForm] = useState({ coach: '', campus: selectedCampus, period_start: first, period_end: last })
-  const campusCoaches = form.campus ? coaches.filter(coach => coach.campus_ids.includes(Number(form.campus))) : []
+  const campusCoaches = form.campus ? coaches.filter(coach =>
+    coach.campus_ids.includes(Number(form.campus)) || coach.referral_campus_ids?.includes(Number(form.campus))) : []
   const [detailId, setDetailId] = useState<number | null>(null)
   const detailRef = useRef<HTMLElement | null>(null)
   const [manual, setManual] = useState({ description: '', amount: '', lineId: null as number | null })

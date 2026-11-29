@@ -25,6 +25,7 @@ export interface PayRule {
 
 export interface PayrollCoach {
   id: number; name: string; campus_ids: number[]; can_manage: boolean
+  referral_campus_ids?: number[]
 }
 
 export interface PayrollSettlement {
@@ -175,7 +176,9 @@ export const fetchStaffIncentiveOptions = async (): Promise<StaffIncentiveOption
   (await adminApi.get('/staff-incentive-rules/employees/') as unknown as DetailResponse<StaffIncentiveOptions>).data
 export const saveStaffIncentiveRule = async (data: Partial<StaffIncentiveRule>): Promise<StaffIncentiveRule> =>
   await (data.id ? adminApi.patch(`/staff-incentive-rules/${data.id}/`, data) : adminApi.post('/staff-incentive-rules/', data)) as unknown as StaffIncentiveRule
-export const fetchPayrollCoaches = () => list<PayrollCoach>('/coach-pay-rules/coaches/')
+export const fetchPayrollCoaches = (includeReferrals = false) => list<PayrollCoach>(
+  `/coach-pay-rules/coaches/${includeReferrals ? '?include_referrals=1' : ''}`,
+)
 export interface StaffIncentiveStatement {
   id: number; user: number; user_name: string; campus: number; campus_name: string; month: string
   percent: string; currency: string; revenue: number; earned_amount: number; refund_deduction: number

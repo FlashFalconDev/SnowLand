@@ -30,6 +30,7 @@ ADMIN_PERMISSION_DEFINITIONS = [
     {'key': 'payment_accounts', 'label': '收款帳戶與幣別', 'group': '財務', 'description': '管理匯款帳戶及幣別'},
     {'key': 'payroll_rules', 'label': '教練計薪規則', 'group': '財務', 'description': '管理時薪、費用及計薪時數'},
     {'key': 'payroll_statements', 'label': '薪資單與月結', 'group': '財務', 'description': '試算、核對及發布教練薪資單'},
+    {'key': 'referral_fees', 'label': '教練現金介紹費', 'group': '財務', 'description': '明確指派給總部人員，可查詢、匯出及補登授權校區的介紹費'},
     {'key': 'staff_incentives', 'label': '行政獎金', 'group': '財務', 'description': '管理行政獎金規則及月結'},
     {'key': 'payroll_documents', 'label': '薪資文件設定', 'group': '財務', 'description': '管理薪資文件設定'},
     {'key': 'discounts', 'label': '折扣碼與促銷規則', 'group': '行銷與優惠', 'description': '管理實際折扣與促銷'},
@@ -69,7 +70,7 @@ ADMIN_PERMISSION_KEYS = [item['key'] for item in ADMIN_PERMISSION_DEFINITIONS]
 ORDER_BALANCE_PERMISSIONS = {
     'order_charge_operate', 'order_amendment_refund_request', 'order_amendment_refund_review',
 }
-EXPLICIT_ADMIN_PERMISSIONS = ORDER_BALANCE_PERMISSIONS | {'insurance_ledger_deduct', 'insurance_ledger_finance'}
+EXPLICIT_ADMIN_PERMISSIONS = ORDER_BALANCE_PERMISSIONS | {'insurance_ledger_deduct', 'insurance_ledger_finance', 'referral_fees'}
 DEFAULT_ALL_ADMIN_PERMISSIONS = [key for key in ADMIN_PERMISSION_KEYS if key not in EXPLICIT_ADMIN_PERMISSIONS]
 
 ROLE_DEFAULT_PERMISSIONS = {

@@ -248,7 +248,7 @@ class Lesson:
 
     @property
     def highest_level(self):
-        return max(self.abilities, key=ABILITY_RANK.__getitem__)
+        return max(self.abilities, key=ABILITY_RANK.__getitem__, default=None)
 
 
 @dataclass(frozen=True)
@@ -377,8 +377,10 @@ def session_error(templates):
 
 
 class Validator:
-    def __init__(self, tenant):
+    def __init__(self, tenant, *, photo=False, campus_ids=None):
         self.tenant = tenant
+        self.photo = photo
+        self.campus_ids = campus_ids
         self.today = timezone.localdate(timezone=TAIPEI)
 
     @cached_property
@@ -387,9 +389,12 @@ class Validator:
 
     @cached_property
     def campuses(self):
+        campuses = Campus.objects.filter(client=self.tenant, is_active=True)
+        if self.campus_ids is not None:
+            campuses = campuses.filter(pk__in=self.campus_ids)
         return [
             (campus, {course_token(campus.code), course_token(campus.name)})
-            for campus in Campus.objects.filter(client=self.tenant, is_active=True)
+            for campus in campuses
         ]
 
     def campus(self, value):
@@ -424,6 +429,11 @@ class Validator:
 
     def template(self, token, resort, course_day, start, end):
         templates = self.course_index.get(token, ())
+        if self.photo:
+            templates = [template for template in templates
+                         if template.course_type.category.service_type == CourseCategory.SERVICE_TYPE_PHOTO]
+            if not templates:
+                raise CourseError('photo_template_required', '找不到本學校的攝影項目，請依範本「選項」填寫攝影名稱或 ID。')
         if not templates:
             if any(hint in token for hint in ADDON_HINTS):
                 raise CourseError('unmatched_addon', '這一列像加購、攝影或寫真。若是同單加購，請依「填寫說明」標記並重新預覽。'
@@ -467,9 +477,11 @@ class Validator:
 
     def coach(self, value):
         token = identifier(value, 150)
+        if token == '不指定':
+            return None
         matches = Coach.objects.filter(client=self.tenant)
         matches = matches.filter(pk=integer(token, 1)) if re.fullmatch(r'[0-9]+', token) else matches.filter(name=token)
-        return unique(matches, '找不到此學校的唯一教練，請核對姓名或改填教練 ID')
+        return unique(matches, '找不到此學校的唯一教練，請核對姓名或改填教練 ID。不指定教練可留空或填「不指定」。')
 
     def pick_member(self, address):
         # Login identities are global. Prefer the tenant's school membership,
@@ -594,7 +606,7 @@ class Validator:
 
             token = read(TEMPLATE, course_identifier, required=True)
             templates = self.course_index.get(token, ())
-            addon = token and addon_marked(note, lesson_note) and (
+            addon = not self.photo and token and addon_marked(note, lesson_note) and (
                 all(t.course_type.category.service_type == CourseCategory.SERVICE_TYPE_PHOTO for t in templates)
                 if templates else any(hint in token for hint in ADDON_HINTS)
             )
@@ -628,7 +640,7 @@ class Validator:
                 if value is not None and isinstance(values[field], str) and values[field].strip() != value.strftime(canonical):
                     issues.append(row_issue('warning', 'time_format_normalized', f'已整理為 {value.strftime(canonical)}，請核對。', field))
             people = read(PEOPLE, lambda v: integer(v, 1))
-            abilities = read(ABILITY, lambda v: ability(v, people), columns=(ABILITY, PEOPLE))
+            abilities = {} if self.photo else read(ABILITY, lambda v: ability(v, people), columns=(ABILITY, PEOPLE))
             names = read(NAMES, lambda v: learner_names(v, people), default=())
             language = read(LANGUAGE, lambda v: choice(v, Reservation.SINGLE_LANGUAGE_CHOICES, LANGUAGE_ALIASES), default='zh')
             if LANGUAGE not in invalid and isinstance(values[LANGUAGE], str) and choice_token(values[LANGUAGE]) in LANGUAGE_ALIASES:
@@ -637,12 +649,12 @@ class Validator:
             coach = None
             if COACH not in invalid and isinstance(values[COACH], str) and choice_token(values[COACH]) in PAYMENT_TOKENS:
                 issues.append(row_issue('warning', 'coach_pending',
-                                        '教練欄填了付款方式，已忽略。這堂會先建單、教練待排，請由行政補排。', COACH))
+                                        '教練欄填了付款方式，已視為不指定。符合條件的課程會在匯入時自動排課。', COACH))
             else:
                 coach = read(COACH, self.coach)
             fee = read(FEE, lambda v: integer(v, 0), required=True)
             fees[row.number] = fee
-            original = read(ORIGINAL, lambda v: integer(v, 0))
+            original = read(ORIGINAL, lambda v: integer(v, 0), required=self.photo)
             discount = 0 if blank(values[DISCOUNT]) and DISCOUNT not in invalid else read(DISCOUNT, discount_amount)
             discount_note = read(DISCOUNT_NOTE, lambda v: text(v, 255), default='')
             equipment_option = read(EQUIPMENT, equipment, warning=('equipment_pending', None))
@@ -688,19 +700,21 @@ class Validator:
                                             f'依唯一啟用時段補上 {time:%H:%M}，請核對開始與結束時間。', field))
                 else:
                     issues.append(row_issue('error', 'required', '請填寫此欄並對照「選項」的啟用時段。', field))
-            missing = [field for field in (DAY, PEOPLE, ABILITY) if field not in invalid and blank(values[field])]
+            required_lesson_fields = (DAY, PEOPLE) if self.photo else (DAY, PEOPLE, ABILITY)
+            missing = [field for field in required_lesson_fields if field not in invalid and blank(values[field])]
             if missing and not unmatched_addon:
-                if template and template.course_type.category.service_type == CourseCategory.SERVICE_TYPE_PHOTO:
+                if not self.photo and template and template.course_type.category.service_type == CourseCategory.SERVICE_TYPE_PHOTO:
                     issues.append(row_issue('error', 'photo_fields_required', f'這堂攝影課還需填寫{"、".join(missing)}。', *missing))
                 else:
                     for field in missing:
-                        issues.append(row_issue('error', 'required', f'請填寫本堂的{field}。', field))
+                        label = {DAY: '拍攝日期', PEOPLE: '拍攝人數'}.get(field, field) if self.photo else field
+                        issues.append(row_issue('error', 'required', f'請填寫本堂的{label}。', field))
 
             if template:
                 issues.extend(self.validate_lesson(template, resort, course_day, start, end, people, abilities, row_issue))
-                if not missing and template.course_type.category.service_type == CourseCategory.SERVICE_TYPE_PHOTO:
+                if not self.photo and not missing and template.course_type.category.service_type == CourseCategory.SERVICE_TYPE_PHOTO:
                     issues.append(row_issue('error', 'standalone_photo',
-                                            '獨立攝影課的收款與排課請交行政處理。'
+                                            '獨立攝影請切換至「雪地攝影」，並使用專用範本。'
                                             f'若是跟滑雪課同一張單的加購，請在這列「堂次備註」整格只寫「{ADDON_MARKER}」，'
                                             '並把日期、時間、人數、程度、金額留空。', TEMPLATE))
             elif start is not None and end is not None and start >= end:

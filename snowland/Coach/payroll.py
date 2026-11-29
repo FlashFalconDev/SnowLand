@@ -1,10 +1,10 @@
 from decimal import Decimal, ROUND_HALF_UP
 
 from django.db import transaction
-from django.db.models import F, Max, Q
+from django.db.models import Exists, F, OuterRef, Q, Subquery
 
 from Client.models import Client
-from booking.models import Booking
+from booking.models import Booking, Payment, Reservation, ReservationGroup
 from booking.order_testing import exclude_test_orders
 
 from .models import Coach, CoachPayRule, PayrollLine, PayrollStatement
@@ -66,6 +66,72 @@ def specified_payroll_fee(booking, rule, used_reservations):
     return rule.specified_fee
 
 
+def eligible_referral_coaches(tenant):
+    return Coach.objects.filter(client=tenant, user__is_active=True).filter(
+        Exists(CoachPayRule.objects.filter(coach_id=OuterRef('pk'), is_active=True)),
+    )
+
+
+def referral_reservations():
+    return Reservation.objects.live().exclude(status__in=['cancelled', 'deleted']).exclude(
+        shared_course_class__status='cancelled',
+    )
+
+
+def referral_bookings():
+    return Booking.objects.live().filter(reservation__in=referral_reservations())
+
+
+def referral_orders(queryset=None):
+    if queryset is None:
+        queryset = ReservationGroup.objects.live()
+    reservations = referral_reservations().filter(group_id=OuterRef('pk'))
+    bookings = referral_bookings().filter(reservation__group_id=OuterRef('pk'))
+    return exclude_test_orders(queryset).filter(Exists(reservations)).annotate(
+        referral_completion_date=Subquery(bookings.order_by('-date').values('date')[:1]),
+        referral_pending=Exists(reservations.exclude(status='completed')),
+        referral_import_review=Exists(Payment.objects.live().filter(
+            reservation_group_id=OuterRef('pk'), DataJSON__has_key='import_source',
+        )),
+    )
+
+
+def coach_referral_orders(coach, campus, period_start, period_end):
+    orders = referral_orders()
+    if not coach.user_id:
+        return orders.none()
+    return orders.filter(
+        client=coach.client_id, campus=campus, referral_user_id=coach.user_id,
+        referral_pending=False, referral_completion_date__range=(period_start, period_end),
+    )
+
+
+def referral_breakdown(group, coach):
+    """Use the first live booking of each completed reservation and round each commission."""
+    if group.referral_pending or not group.referral_completion_date:
+        return []
+    if not coach or not coach.user_id or not coach.user.is_active:
+        raise ValueError('介紹人須為同租戶且帳號有效的教練，請由財務核對')
+    if group.referral_import_review:
+        raise ValueError(f'匯入訂單 {group.order_number} 的課程費與加購或指定費須由財務核對')
+
+    lines = []
+    seen = set()
+    bookings = referral_bookings().filter(reservation__group=group).select_related(
+        'reservation__course_type__category',
+    ).order_by('date', 'start_time', 'pk')
+    for booking in bookings:
+        if booking.reservation_id in seen:
+            continue
+        seen.add(booking.reservation_id)
+        rule = pay_rule_for(booking, discipline_for(booking), coach=coach)
+        if not rule or not 0 <= rule.referral_percent <= 100:
+            raise ValueError(f'{coach.name} 的介紹費比例尚未正確設定（{booking.date}），請先設定介紹教練的薪資規則再結算')
+        base = max(booking.reservation.course_fee - booking.reservation.discount_amount, 0)
+        lines.append((booking, base, rule.referral_percent, _money(base * rule.referral_percent / 100)))
+    return lines
+
+
 @transaction.atomic
 def calculate_payroll_statement(*, coach, campus, period_start, period_end):
     Client.objects.select_for_update().get(pk=campus.client_id)
@@ -103,31 +169,18 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
             raise ValueError(f'{coach.name} 的 {discipline} 課程尚未設定薪資規則（{booking.date}），請先設定時薪再結算')
         if not 0 <= rule.referral_percent <= 100 or rule.assistance_hour_factor < 0:
             raise ValueError(f'{coach.name} 的薪資規則有不合法的介紹費百分比或裝備協助時數，請先編輯原規則再結算')
-    # Referral ownership is independent of the teacher assigned to a lesson.
-    # Resolve the referrer's rules before replacing any existing draft lines.
-    referral_bookings = exclude_test_orders(Booking.objects.live(), 'reservation__group').filter(
-        reservation__group__client=coach.client,
-        reservation__group__campus=campus,
-        reservation__group__referral_user_id=coach.user_id,
-        reservation__status='completed',
-    ).annotate(referral_completion_date=Max('reservation__group__reservations__bookings__date',
-        filter=Booking.live_filter('reservation__group__reservations__bookings')
-        & ~Q(reservation__group__reservations__status__in=['cancelled', 'deleted']))).filter(
-        referral_completion_date__range=(period_start, period_end),
-    ).select_related('reservation__course_type__category').order_by('date', 'start_time', 'pk') if coach.user_id else []
+    published_referrals = PayrollLine.all_objects.filter(
+        is_deleted=False, line_type='referral', statement__is_deleted=False,
+        statement__campus=campus, statement__coach__client_id=coach.client_id,
+        booking__reservation__group_id=OuterRef('pk'),
+    ).exclude(statement__status='draft')
     referrals = []
-    referred_reservations = set()
-    for booking in referral_bookings:
-        if booking.reservation.group.reservations.live().exclude(status__in=['completed', 'cancelled', 'deleted']).exists():
-            continue
-        if booking.reservation_id in referred_reservations:
-            continue
-        referred_reservations.add(booking.reservation_id)
-        rule = pay_rule_for(booking, discipline_for(booking), coach=coach)
-        if not rule or not 0 <= rule.referral_percent <= 100:
-            raise ValueError(f'{coach.name} 的介紹費比例尚未正確設定（{booking.date}），請先設定介紹教練的薪資規則再結算')
-        if rule.referral_percent > 0:
-            referrals.append((booking, rule))
+    for group in coach_referral_orders(coach, campus, period_start, period_end).filter(
+        ~Exists(published_referrals), referral_import_review=False,
+    ):
+        details = referral_breakdown(group, coach)
+        if any(percent > 0 for _, _, percent, _ in details):
+            referrals.extend((group, *line) for line in details)
     statement.lines.exclude(line_type='adjustment').delete()
 
     totals = {'course': 0, 'specified': 0, 'referral': 0, 'assistance': 0, 'allowance': 0}
@@ -181,14 +234,16 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
             totals['allowance'] += rule.supervisor_allowance
             used_allowance_rules.add(allowance_scope)
 
-    for booking, rule in referrals:
-        reservation = booking.reservation
-        referral_base = max(reservation.course_fee - reservation.discount_amount, 0)
-        commission = _money(Decimal(referral_base) * rule.referral_percent / Decimal(100))
+    for group, booking, base, percent, commission in referrals:
         PayrollLine.objects.create(
             statement=statement, booking=booking, line_type='referral', description='介紹訂單抽成',
-            quantity=rule.referral_percent, unit_amount=referral_base, total_amount=commission,
-            metadata={'referral_user_id': coach.user_id, 'discipline': discipline_for(booking)},
+            quantity=percent, unit_amount=base, total_amount=commission,
+            metadata={
+                'referral_user_id': coach.user_id, 'referral_name': coach.name or coach.user.get_username(),
+                'referral_completion_date': group.referral_completion_date.isoformat(),
+                'booking_date': booking.date.isoformat(), 'course_name': booking.course_name,
+                'discipline': discipline_for(booking),
+            },
         )
         totals['referral'] += commission
 

@@ -10,11 +10,13 @@ let states = []
 let cursor = 0
 let previewCalls = []
 let commitCalls = []
+let downloads = []
+let downloadCalls = []
 const fakeFile = { name: 'orders.xlsx', size: 100 }
 const issue = (code, level, message, row = 3, first = row, columns = ['指定教練']) => ({
   row_number: row, order_row_number: first, group_key: `EXT-${first}`, level, code, message_zh: message, columns,
 })
-const pendingCoach = issue('coach_pending', 'warning', '教練欄填了付款方式，已忽略。這堂會先建單、教練待排，請由行政補排。', 5, 3)
+const pendingCoach = issue('coach_pending', 'warning', '教練欄填了付款方式，已視為不指定。符合條件的課程會在匯入時自動排課。', 5, 3)
 const coachConflict = issue('coach_conflict', 'error', '教練已佔用，請換一位教練或留空後重傳。', 6)
 const full = issue('full', 'warning', '本堂會超賣，訂單預設跳過。', 7, 7, ['開始時間'])
 const underpaid = issue('order_price_gap', 'warning', '待補款 500 元，匯入後請到後台結清。', 3, 3, ['已收款金額'])
@@ -43,16 +45,63 @@ const preview = {
 const result = {
   ...preview, status: 'partial', summary: { ...preview.summary, created: 1, skipped: 0, failed: 1 },
   commit_results: [
-    { row_number: 3, group_key: 'EXT-1', status: 'created', order_id: 9, order_number: 'SN-9', overbooked: true, issues: [] },
+    {
+      row_number: 3, group_key: 'EXT-1', status: 'created', order_id: 9, order_number: 'SN-9', overbooked: true, issues: [],
+      scheduling: [
+        { row_number: 3, status: 'assigned' },
+        { row_number: 4, status: 'pending_confirmation' },
+        { row_number: 5, status: 'manual', reason: '此雪場未開啟自動排課，請由行政安排。' },
+      ],
+    },
     { row_number: 4, group_key: 'EXT-2', status: 'failed', issues: [issue('coach_conflict', 'error', '教練已佔用')] },
   ],
 }
+const photoPreview = {
+  ...preview, batch_id: 23,
+  summary: { ...preview.summary, import_type: 'photo', committable: 2, amount: 1500, skipped_full: 0, closed: 0 },
+  row_results: [
+    issue('photo_attach_ready', 'ok', '將補記至主課的堂次 #10，待行政安排。'),
+    issue('photo_standalone_ready', 'ok', '確認後將建立獨立攝影訂單。', 4),
+  ],
+  order_results: [
+    { row_number: 3, group_key: 'SL-9', status: 'ready', photo_mode: 'attach', order_number: 'SL-9', booking_id: 10 },
+    { row_number: 4, group_key: 'PHOTO-1', status: 'ready', photo_mode: 'standalone', expected_amount: 1800, amount: 1500 },
+  ],
+}
+const photoResult = {
+  ...photoPreview, status: 'committed', summary: { ...photoPreview.summary, created: 2 },
+  commit_results: [
+    {
+      ...photoPreview.order_results[0], status: 'created', order_id: 9,
+      issues: [issue('photo_attached', 'ok', '攝影已補記至堂次 #10，待行政安排。')],
+    },
+    {
+      ...photoPreview.order_results[1], status: 'created', order_id: 11, order_number: 'SL-11',
+      issues: [issue('photo_standalone_created', 'ok', '已建立獨立攝影訂單。應收 1,800 元，實收 1,500 元。', 4)],
+    },
+  ],
+}
 const fakeApi = {
-  async previewOrderImport(file) { previewCalls.push(file); return preview },
-  async commitOrderImport(...args) { commitCalls.push(args); return result },
+  async downloadOrderImportTemplate(type) { downloadCalls.push(type); return {} },
+  async previewOrderImport(file, type) {
+    previewCalls.push([file, type])
+    if (type === 'general') return preview
+    if (file === fakeFile) throw { response: { data: { detail: '表頭與雪地攝影範本不符。' } } }
+    return photoPreview
+  },
+  async commitOrderImport(...args) {
+    commitCalls.push(args)
+    return args[0] === photoPreview.batch_id ? photoResult : result
+  },
 }
 const context = vm.createContext({
-  React, exports: {}, Intl, URL, setTimeout,
+  React, exports: {}, Intl,
+  URL: { createObjectURL: () => 'blob:test', revokeObjectURL() {} },
+  setTimeout: callback => callback(),
+  document: {
+    createElement: () => ({ click() { downloads.push(this.download) } }),
+    getElementById: () => ({ value: 'chosen' }),
+  },
   require(name) {
     if (name === 'react') return {
       useState(initial) {
@@ -97,7 +146,10 @@ async function verify() {
   let tree = page()
   const instructions = renderToStaticMarkup(nodes(tree, node => node.type === 'section')[0])
   assert.match(instructions, /從最後一列範例的下一列開始填/)
+  assert.match(instructions, /留空或填「不指定」時/)
   assert.match(instructions, /同單攝影另填一列，沿用主課單號，堂次備註整格只寫「隨單加購」，排課資料和金額留空/)
+  assert.equal(button(tree, '一般課程').props['aria-pressed'], true)
+  await button(tree, '下載 Excel 範本').props.onClick()
   assert.equal(button(tree, '上傳並預覽').props.disabled, true)
   const fileInput = nodes(tree, node => node.type === 'input' && node.props.type === 'file')[0]
   fileInput.props.onChange({ target: { files: [fakeFile] } })
@@ -106,7 +158,7 @@ async function verify() {
   nodes(tree, node => node.type === 'form')[0].props.onSubmit({ preventDefault() {} })
   assert.equal(button(page(), '驗證中').props.disabled, true)
   await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(previewCalls, [fakeFile])
+  assert.deepEqual(previewCalls, [[fakeFile, 'general']])
 
   tree = page()
   assert.match(renderToStaticMarkup(tree), /預計處理 1 張，實收 \$3,000/)
@@ -125,13 +177,16 @@ async function verify() {
   assert.match(finalHtml, /\/test-school\/console\/orders\/edit\?order_id=9/)
   assert.match(finalHtml, /\/test-school\/membership/)
   assert.match(finalHtml, /已記錄超賣匯入/)
+  assert.match(finalHtml, /第 3 列 · 已排課/)
+  assert.match(finalHtml, /第 4 列 · 待教練確認/)
+  assert.match(finalHtml, /第 5 列 · 需人工安排 · 此雪場未開啟自動排課/)
 
   states = []
   cursor = 0
   const detail = () => { cursor = 0; return context.exports.PreviewDetails({ batch: preview }) }
   const all = renderToStaticMarkup(detail())
   for (const value of [
-    '綁定既有會員', '已跳過 2 列範例', '指定教練', '教練已佔用', '本堂已停收', '教練待排',
+    '綁定既有會員', '已跳過 2 列範例', '指定教練', '教練已佔用', '本堂已停收', '已視為不指定',
     '可匯入（請核對）', '請改檔後重傳', '滿堂預設跳過', '處理結果與下一步', '預設可建單', '有警告',
     '本單各堂加總＝$3,000', '本單各堂加總＝$1,200', '首列已收款＝$1,400', '收款核對差額 $200', '第 5 列 $2,000',
     '應收 $3,500 · 實收 $3,000 · 待補款 $500', '應收 $1,000 · 實收 $1,200 · 待退款 $200',
@@ -144,9 +199,9 @@ async function verify() {
   assert.doesNotMatch(renderToStaticMarkup(detail()), /教練已佔用/)
   button(detail(), '請改檔後重傳').props.onClick()
   assert.match(renderToStaticMarkup(detail()), /教練已佔用/)
-  assert.doesNotMatch(renderToStaticMarkup(detail()), /教練待排/)
+  assert.doesNotMatch(renderToStaticMarkup(detail()), /已視為不指定/)
   button(detail(), '可匯入（請核對）').props.onClick()
-  assert.match(renderToStaticMarkup(detail()), /教練待排/)
+  assert.match(renderToStaticMarkup(detail()), /已視為不指定/)
   assert.doesNotMatch(renderToStaticMarkup(detail()), /教練已佔用/)
 
   states = []
@@ -157,6 +212,58 @@ async function verify() {
   nodes(tree, node => node.type === 'input' && node.props.type === 'checkbox')[0].props.onChange({ target: { checked: true } })
   assert.equal(button(page(), '確認匯入已購訂單').props.disabled, true)
   assert.match(renderToStaticMarkup(page()), /預計處理 0 張/)
+
+  const upload = () => nodes(page(), node => node.type === 'input' && node.props.type === 'file')[0]
+  const choose = file => upload().props.onChange({ target: { files: [file] } })
+  const submit = async () => {
+    nodes(page(), node => node.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  const markup = () => renderToStaticMarkup(page())
+  button(page(), '雪地攝影').props.onClick()
+  assert.equal(button(page(), '雪地攝影').props['aria-pressed'], true)
+  assert.equal(upload().key, 'photo')
+  assert.equal(button(page(), '上傳並預覽').props.disabled, true)
+  assert.doesNotMatch(markup(), /預覽匯入內容|我已核對預覽/)
+  assert.match(markup(), /掛回主課.*無新增收款/)
+  assert.match(markup(), /獨立攝影.*自己的攝影訂單、預約與收款/)
+  await button(page(), '下載雪地攝影 Excel 範本').props.onClick()
+  assert.deepEqual(downloadCalls, ['general', 'photo'])
+  assert.deepEqual(downloads, ['snowland-order-import-template.xlsx', 'snowland-photo-import-template.xlsx'])
+
+  choose({ name: 'not-a-spreadsheet.pdf', size: 100 })
+  await submit()
+  assert.match(markup(), /請選擇 \.xlsx 或 \.csv 檔案/)
+  choose(fakeFile)
+  await submit()
+  assert.match(markup(), /表頭與雪地攝影範本不符/)
+  const photoFile = { name: 'photo.xlsx', size: 100 }
+  choose(photoFile)
+  await submit()
+  assert.deepEqual(previewCalls.at(-1), [photoFile, 'photo'])
+  assert.match(markup(), /預計處理 2 筆，實收 \$1,500/)
+  cursor = 0
+  const photoDetail = renderToStaticMarkup(context.exports.PreviewDetails({ batch: photoPreview }))
+  assert.match(photoDetail, /掛回主課 · SL-9 · 堂次 #10/)
+  assert.match(photoDetail, /獨立攝影訂單 · 應收 \$1,800 · 實收 \$1,500/)
+  assert.equal(button(page(), '確認匯入已購訂單').props.disabled, true)
+
+  const check = () => nodes(page(), node => node.type === 'input' && node.props.type === 'checkbox')[0]
+    .props.onChange({ target: { checked: true } })
+  check()
+  button(page(), '重新選擇檔案').props.onClick()
+  assert.doesNotMatch(markup(), /預覽匯入內容|我已核對預覽/)
+  choose(photoFile)
+  await submit()
+  assert.equal(button(page(), '確認匯入已購訂單').props.disabled, true)
+  check()
+  await button(page(), '確認匯入已購訂單').props.onClick()
+  assert.deepEqual(commitCalls.at(-1), [23, false, ''])
+  assert.match(markup(), /攝影已補記至堂次 #10，待行政安排/)
+  assert.match(markup(), /已建立獨立攝影訂單。應收 1,800 元，實收 1,500 元/)
+  assert.match(markup(), /order_id=11.*SL-11/)
+  button(page(), '一般課程').props.onClick()
+  assert.doesNotMatch(markup(), /匯入結果|我已核對預覽/)
 }
 
 verify().catch(error => { console.error(error); process.exitCode = 1 })

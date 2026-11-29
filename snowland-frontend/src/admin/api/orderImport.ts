@@ -1,5 +1,7 @@
 import adminApi from './axios'
 
+export type OrderImportType = 'general' | 'photo'
+
 export interface ImportIssue {
   row_number: number
   order_row_number?: number
@@ -23,7 +25,15 @@ export interface ImportOrderResult {
   issues: ImportIssue[]
   order_id?: number
   order_number?: string
+  photo_mode?: 'attach' | 'standalone'
+  booking_id?: number
+  expected_amount?: number
   overbooked?: boolean
+  scheduling?: {
+    row_number: number
+    status: 'assigned' | 'pending_confirmation' | 'manual'
+    reason?: string
+  }[]
 }
 
 export interface ImportBatch {
@@ -31,6 +41,7 @@ export interface ImportBatch {
   file_sha256: string
   status: 'previewed' | 'committed' | 'partial' | 'failed'
   summary: {
+    import_type?: OrderImportType
     orders: number
     lessons: number
     amount: number
@@ -53,13 +64,16 @@ export interface ImportBatch {
   commit_results?: ImportOrderResult[]
 }
 
-export async function downloadOrderImportTemplate() {
-  return await adminApi.get('/order-import/template/', { responseType: 'blob' }) as unknown as Blob
+export async function downloadOrderImportTemplate(importType: OrderImportType) {
+  return await adminApi.get('/order-import/template/', {
+    params: { import_type: importType }, responseType: 'blob',
+  }) as unknown as Blob
 }
 
-export async function previewOrderImport(file: File) {
+export async function previewOrderImport(file: File, importType: OrderImportType) {
   const body = new FormData()
   body.append('file', file)
+  body.append('import_type', importType)
   const { data } = await adminApi.post('/order-import/preview/', body, {
     headers: { 'Content-Type': 'multipart/form-data' },
     timeout: 60000,
