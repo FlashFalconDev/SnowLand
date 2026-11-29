@@ -467,9 +467,11 @@ class Validator:
 
     def coach(self, value):
         token = identifier(value, 150)
+        if token == '不指定':
+            return None
         matches = Coach.objects.filter(client=self.tenant)
         matches = matches.filter(pk=integer(token, 1)) if re.fullmatch(r'[0-9]+', token) else matches.filter(name=token)
-        return unique(matches, '找不到此學校的唯一教練，請核對姓名或改填教練 ID')
+        return unique(matches, '找不到此學校的唯一教練，請核對姓名或改填教練 ID。不指定教練可留空或填「不指定」。')
 
     def pick_member(self, address):
         # Login identities are global. Prefer the tenant's school membership,
@@ -637,7 +639,7 @@ class Validator:
             coach = None
             if COACH not in invalid and isinstance(values[COACH], str) and choice_token(values[COACH]) in PAYMENT_TOKENS:
                 issues.append(row_issue('warning', 'coach_pending',
-                                        '教練欄填了付款方式，已忽略。這堂會先建單、教練待排，請由行政補排。', COACH))
+                                        '教練欄填了付款方式，已視為不指定。符合條件的課程會在匯入時自動排課。', COACH))
             else:
                 coach = read(COACH, self.coach)
             fee = read(FEE, lambda v: integer(v, 0), required=True)

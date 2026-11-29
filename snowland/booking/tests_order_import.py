@@ -25,7 +25,7 @@ from Control.models import TenantStaffMembership
 from Coursekit.models import CourseCategory, CoursePricing, CourseSession, CourseTemplate, CourseType
 from Resorts.models import Campus, PaymentAccount, Resorts
 from booking.amendment_workflow import available_refund
-from booking.capacity import Slot
+from booking.capacity import Slot, occupied_count
 from booking.currency import received_settlement_summary
 from booking.models import (
     Booking, BookingClosure, NotificationDelivery, NotificationTemplate, OrderAmendment, OrderImportBatch, OrderLoyalty,
@@ -40,6 +40,7 @@ from booking.order_import.validation import (
     RESORT, START, TEMPLATE,
 )
 from booking.participant_invitations import issue_invitation
+from booking.scheduler import assign_coachs
 from booking.staff_link_holds import create_holds
 
 
@@ -250,7 +251,7 @@ class OrderImportTests(TestCase):
         self.assertEqual((revision.change_type, revision.created_by, revision.reason), ('create', self.actor, '內部導入：行政備註'))
         self.assertEqual(revision.snapshot['import_batch_id'], batch.pk)
         for reservation in group.reservations.order_by('pk'):
-            self.assertEqual(reservation.status, 'manual_assignment_needed')
+            self.assertEqual(reservation.status, 'auto_assignment_failed')
             self.assertEqual(reservation.ability_level_counts, {'no_exp': 1, 'level1': 1})
             self.assertEqual(reservation.max_ability_level, 'level1')
             booking = reservation.bookings.get()
@@ -616,7 +617,7 @@ class OrderImportTests(TestCase):
         self.assertEqual(set(warnings), {'coach_pending', 'use_first_campus', 'use_first_contact', 'repeated_lesson_amount'})
         self.assertEqual(warnings['use_first_contact']['columns'], [NAME, PHONE, EMAIL, MARKETING])
         self.assertEqual(warnings['coach_pending']['row_number'], 4)
-        self.assertIn('教練待排', warnings['coach_pending']['message_zh'])
+        self.assertIn('已視為不指定', warnings['coach_pending']['message_zh'])
         for code in ('use_first_campus', 'use_first_contact'):
             self.assertEqual(warnings[code]['row_number'], 4)
             self.assertIn('首列（第 3 列）', warnings[code]['message_zh'])
@@ -632,7 +633,7 @@ class OrderImportTests(TestCase):
         self.assertEqual(group.booking_contact, {'name': '買家姓名', 'phone': '0912345678', 'email': 'import@example.com'})
         self.assertEqual(group.payments.get().payment_method, 'TT')
         lesson = group.reservations.order_by('pk').last()
-        self.assertEqual(lesson.status, 'manual_assignment_needed')
+        self.assertEqual(lesson.status, 'auto_assignment_failed')
         self.assertIsNone(lesson.preferred_coach)
         self.assertFalse(lesson.bookings.get().is_scheduled)
 
@@ -927,6 +928,104 @@ class OrderImportTests(TestCase):
         CoachCourseLevel.objects.create(coach=coach, course_type=self.kind, ability_levels=['level1'], price_level='Lv1')
         return coach
 
+    def test_blank_and_no_preference_schedule_using_prior_orders_in_the_same_batch(self):
+        first, second = self.coach(), self.coach()
+        monday = self.day - timedelta(days=self.day.weekday())
+        group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        for coach, ends in ((first, time(15)), (second, time(13))):
+            existing = Reservation.objects.create(group=group, resort=self.resort, preferred_coach=coach,
+                                                  status='manually_assigned')
+            Booking.objects.create(reservation=existing, date=monday, start_time=time(9), end_time=ends,
+                                   is_scheduled=True)
+        blank = self.row(**{DAY: monday + timedelta(days=1)})
+        no_preference = self.row(**{KEY: '0002', DAY: monday + timedelta(days=2), COACH: ' 不指定 '})
+        preview = self.preview(blank, no_preference)
+        self.assertEqual(preview['summary']['committable'], 2, preview)
+        result = self.commit(preview)
+        rows = result['commit_results']
+        self.assertEqual([item['scheduling'] for item in rows], [
+            [{'row_number': 3, 'status': 'assigned'}], [{'row_number': 4, 'status': 'assigned'}],
+        ])
+        for row, coach in zip(rows, (second, first)):
+            imported = ReservationGroup.objects.get(pk=row['order_id'])
+            lesson = imported.reservations.get()
+            self.assertEqual((lesson.status, lesson.preferred_coach_id), ('auto_assigned', coach.pk))
+            self.assertFalse(lesson.is_preferred_coach)
+            self.assertTrue(lesson.bookings.get().is_scheduled)
+            payment = imported.payments.get()
+            self.assertEqual(payment.status, 'paid')
+            self.assertIsNone(payment.expires_at)
+        with patch('booking.order_import.service.assign_coachs') as schedule:
+            self.assertEqual(self.commit(preview)['commit_results'], rows)
+            retry = self.preview({**blank, COACH: '不指定'}, {**no_preference, COACH: None})
+            self.assertEqual(retry['summary']['already_imported'], 2)
+            schedule.assert_not_called()
+        self.assertEqual(Payment.objects.count(), 2)
+
+    def test_passive_choice_and_named_assignment_keep_their_pending_status_and_exclude_photo_addon(self):
+        coach = self.coach()
+        coach.availability_status = 'passive'
+        coach.save(update_fields=['availability_status'])
+        preview = self.preview(
+            self.row(**{COACH: coach.pk, RECEIVED: 2000}),
+            self.row(**{COACH: '不指定', DAY: self.day + timedelta(days=1)}),
+            {KEY: '0001', TEMPLATE: '攝影', LESSON_NOTE: '隨單加購'},
+        )
+        with patch('booking.order_import.service.assign_coachs', wraps=assign_coachs) as schedule:
+            result, = self.commit(preview)['commit_results']
+        self.assertEqual(result['scheduling'], [
+            {'row_number': 3, 'status': 'pending_confirmation'},
+            {'row_number': 4, 'status': 'pending_confirmation'},
+        ])
+        named, automatic = Reservation.objects.order_by('pk')
+        self.assertEqual([item.pk for item in schedule.call_args.kwargs['reservations_to_assign']], [automatic.pk])
+        for lesson in (named, automatic):
+            self.assertEqual((lesson.status, lesson.preferred_coach_id), ('pending_coach_confirmation', coach.pk))
+            self.assertTrue(lesson.bookings.get().is_scheduled)
+            self.assertFalse(lesson.is_preferred_coach)
+
+    def test_disabled_resort_and_started_lesson_keep_manual_status_with_reasons(self):
+        self.coach()
+        past = timezone.localdate() - timedelta(days=1)
+        self.resort.auto_scheduling_enabled = False
+        self.resort.save(update_fields=['auto_scheduling_enabled'])
+        preview = self.preview(self.row(**{DAY: past}), self.row(**{KEY: '0002', COACH: '不指定'}))
+        with patch('booking.order_import.service.assign_coachs') as schedule:
+            result = self.commit(preview)
+        schedule.assert_not_called()
+        results = [order['scheduling'][0] for order in result['commit_results']]
+        self.assertEqual([lesson['status'] for lesson in results], ['manual', 'manual'])
+        self.assertIn('上課時間已到', results[0]['reason'])
+        self.assertIn('雪場未開啟', results[1]['reason'])
+        self.assertEqual(set(Reservation.objects.values_list('status', flat=True)), {'manual_assignment_needed'})
+
+    def test_assignment_failure_keeps_payment_and_capacity_and_later_order_can_schedule(self):
+        coach = self.coach()
+        preview = self.preview(self.row(), self.row(**{KEY: '0002', DAY: self.day + timedelta(days=1)}))
+
+        def fail_first(*, reservations_to_assign):
+            reservation, = reservations_to_assign
+            if reservation.bookings.get().date == self.day:
+                reservation.preferred_coach = coach
+                reservation.save(update_fields=['preferred_coach'])
+                reservation.bookings.update(is_scheduled=True)
+                raise IntegrityError('simulated scheduling failure')
+            return assign_coachs(reservations_to_assign=reservations_to_assign)
+
+        with patch('booking.order_import.service.assign_coachs', side_effect=fail_first):
+            result = self.commit(preview)
+        self.assertEqual(result['summary']['created'], 2)
+        failed, later = result['commit_results']
+        self.assertEqual(failed['scheduling'][0]['status'], 'manual')
+        self.assertIn('後台重試', failed['scheduling'][0]['reason'])
+        self.assertEqual(later['scheduling'][0]['status'], 'assigned')
+        group = ReservationGroup.objects.get(pk=failed['order_id'])
+        lesson = group.reservations.get()
+        self.assertEqual((lesson.status, lesson.preferred_coach_id), ('auto_assignment_failed', None))
+        self.assertFalse(lesson.bookings.get().is_scheduled)
+        self.assertEqual(group.payments.get().status, 'paid')
+        self.assertEqual(occupied_count(Slot(self.template, self.day, time(9), time(12))), 1)
+
     def test_coach_assignment_is_administrative_and_conflicts_with_earlier_orders(self):
         coach = self.coach()
         preview = self.preview(self.row(**{COACH: coach.name}), self.row(**{KEY: '0002', COACH: coach.pk}))
@@ -943,6 +1042,7 @@ class OrderImportTests(TestCase):
         self.assertFalse(reservation.is_preferred_coach)
         self.assertEqual(reservation.status, 'manually_assigned')
         self.assertTrue(reservation.bookings.get().is_scheduled)
+        self.assertEqual(result['commit_results'][0]['scheduling'], [{'row_number': 3, 'status': 'assigned'}])
 
     def test_capacity_includes_prior_groups_and_frontend_sees_import(self):
         first = self.row()

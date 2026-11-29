@@ -946,7 +946,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
     coachAssignments[reservation.id] !== (reservation.preferred_coach_id ?? null),
   )
   const hasOrderChanges = hasBookingChanges || hasCoachChanges || hasPaymentChanges
-  const canScheduleUnassigned = order.reservations.some(reservation =>
+  const canScheduleUnassigned = order.can_schedule_unassigned ?? order.reservations.some(reservation =>
     reservation.status === 'created' && !reservation.preferred_coach_id &&
     !reservation.shared_course_class_id && reservation.bookings.length > 0,
   )
