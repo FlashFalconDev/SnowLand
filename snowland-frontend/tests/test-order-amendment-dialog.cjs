@@ -6,15 +6,15 @@ const item={reservation_id:1,resort:'QA',course_type:'QA課程',number_of_people
 const quote={quote_token:'signed',previous_total:9500,new_total:11500,difference_amount:2000,items:[{waiver_resign_count:2,insurance_recheck_count:1}]}
 const draft={reservation_id:1,number_of_people:2,ability_level_counts:{no_exp:2},retained_member_ids:[4],courses:[]}
 function harness(initial,items=[item]){
-  const state=[...initial],refs=[],calls=[];let si=0,ri=0,fail
-  const api={fetchOrderAmendmentOptions:async()=>({items:[item]}),previewOrderAmendment:async(...args)=>{calls.push(['preview',...args]);return quote},confirmOrderAmendment:async(...args)=>{calls.push(['confirm',...args]);if(fail)throw fail;return {version:2,new_total:11500,balance_amount:2000,notice:'尚未收退款'}}}
+  const state=[...initial],refs=[],calls=[];let si=0,ri=0,fail,nextQuote=quote
+  const api={fetchOrderAmendmentOptions:async()=>({items:[item]}),previewOrderAmendment:async(...args)=>{calls.push(['preview',...args]);return nextQuote},confirmOrderAmendment:async(...args)=>{calls.push(['confirm',...args]);if(fail)throw fail;return {version:2,new_total:11500,balance_amount:2000,notice:'尚未收退款'}}}
   const hooks={useEffect(){},useState(initialValue){const i=si++;if(!(i in state))state[i]=typeof initialValue==='function'?initialValue():initialValue;return [state[i],value=>state[i]=typeof value==='function'?value(state[i]):value]},useRef(value){const i=ri++;return refs[i]||(refs[i]={current:value})}}
   const context=vm.createContext({React,crypto,exports:{},require:name=>name.includes('settlementPreview')?require('./helpers/settlement-harness.cjs'):name==='react'?hooks:name==='@tanstack/react-query'?{useQuery:()=>({data:{items},isLoading:false}),useQueryClient:()=>({invalidateQueries(){}})}:api})
   vm.runInContext(compiled,context)
   function render(){si=0;ri=0;return context.exports.default({orderId:42,onClose(){}})}
   function find(node,predicate){if(!node||typeof node!=='object')return null;if(predicate(node))return node;for(const child of React.Children.toArray(node.props?.children)){const found=find(child,predicate);if(found)return found}return null}
   const button=name=>find(render(),node=>node.type==='button'&&node.props.children===name)
-  return {state,calls,refs,render,find,button,setFailure(value){fail=value}}
+  return {state,calls,refs,render,find,button,setFailure(value){fail=value},setQuote(value){nextQuote=value}}
 }
 async function main(){
   const blocked=harness([],[{...item,blocked_reason:'此課程已結束或取消，不能直接修改'}])
@@ -42,6 +42,36 @@ async function main(){
   assert.match(nativeHtml,/JPY ¥ 51,750/)
   assert.match(nativeHtml,/JPY ¥ 9,000/)
   assert.match(nativeHtml,/台幣計價基準/)
+
+  const renderMarkup=localRequire('react-dom/server').renderToStaticMarkup
+  const coachItem={...item,courses:[course],is_preferred_coach:false,preferred_coach_id:null,
+    ability_level_counts:{no_exp:1},coaches:[{id:7,name:'QA教練',customer_selectable:true}]}
+  const coachUi=harness([], [coachItem])
+  coachUi.find(coachUi.render(),node=>node.type==='select').props.onChange({target:{value:'1'}})
+  const coachSelect=coachUi.find(coachUi.render(),node=>node.type==='select'&&node.props.value==='none')
+  coachSelect.props.onChange({target:{value:'7'}})
+  const feeCheckbox=()=>coachUi.find(coachUi.render(),node=>node.type==='label'&&node.props.children?.[1]?.props?.children?.[0]==='另計指定教練費差額 ').props.children[0]
+  assert.equal(feeCheckbox().props.checked,false)
+  const preserve={...quote,previous_total:21915,new_total:21915,difference_amount:0,
+    preserved_balances:[{amount:-1000,currency:'TWD'}],items:[{...quote.items[0],price_mode:'preserve'}]}
+  coachUi.setQuote(preserve)
+  await coachUi.button('預覽差額').props.onClick()
+  assert.equal(coachUi.calls[0][2][0].reprice_coach_fee,false)
+  assert.match(renderMarkup(coachUi.render()),/沿用原應收，本次價差 NT\$0/)
+  assert.match(renderMarkup(coachUi.render()),/原有差額仍待處理.*待退款 NT\$ 1,000/)
+  feeCheckbox().props.onChange({target:{checked:true}})
+  assert.equal(coachUi.state[2],null)
+  coachUi.setQuote({...preserve,quote_token:'new-signed',new_total:23315,difference_amount:1400,preserved_balances:undefined,
+    items:[{...preserve.items[0],price_mode:'coach_fee',coach_fee_change:{previous_fee:0,new_fee:1400,difference_amount:1400}}]})
+  await coachUi.button('預覽差額').props.onClick()
+  assert.equal(coachUi.calls[1][2][0].reprice_coach_fee,true)
+  assert.match(renderMarkup(coachUi.render()),/原指定教練費.*NT\$ 0.*新指定教練費.*NT\$ 1,400.*指定教練費差額.*\+NT\$ 1,400/)
+  coachUi.state[4]='QA原因'
+  coachUi.state[5]=true
+  await coachUi.button('確認保存修改').props.onClick()
+  assert.equal(coachUi.calls[2][2].changes[0].reprice_coach_fee,true)
+  assert.equal(coachUi.calls[2][2].quote_token,'new-signed')
+
   assert.equal(ui.button('確認保存修改').props.disabled,false)
   await ui.button('確認保存修改').props.onClick()
   assert.equal(ui.calls[0][1],42);assert.equal(ui.calls[0][2].changes[0],draft)
