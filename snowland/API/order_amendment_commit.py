@@ -204,7 +204,7 @@ def confirm_order_amendment(request,group_id,data,scope):
                 fields.update(ability_level_counts=levels,max_ability_level=reservation.max_ability_level)
             if item['price_mode']=='coach_fee':
                 protected_prices[reservation.pk]={'coach_fee':item['coach_fee'],'payment_amount':item['new_amount'],
-                    'total_fee':item['course_fee']+item['coach_fee']+item['language_fee']+item['equipment_fee']}
+                    'total_fee':item['course_fee']+item['coach_fee']+item['language_fee']+item['equipment_fee']+(item['addon_fee'] or 0)}
             elif needs_reschedule:
                 protected_prices[reservation.pk]={'payment_amount':reservation.payment_amount,'total_fee':reservation.total_fee}
             Reservation.objects.filter(pk=reservation.pk).update(**fields)

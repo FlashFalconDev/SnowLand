@@ -34,7 +34,10 @@ const preview = {
     {
       row_number: 3, group_key: 'EXT-3', status: 'ready', amount: 3000, reported_amount: 3000, amount_difference: 0,
       price_gap: { expected_amount: 3500, balance_amount: 500 },
-      lesson_amounts: [{ row_number: 3, amount: 1000 }, { row_number: 5, amount: 2000 }],
+      lesson_amounts: [
+        { row_number: 3, amount: 1000, expected_amount: 1500, balance_amount: 500, course_fee: 1300, coach_fee: 0, addon_fee: 200 },
+        { row_number: 5, amount: 2000, expected_amount: 2000, balance_amount: 0, course_fee: 2000, coach_fee: null, addon_fee: null },
+      ],
       member: issue('existing_member', 'ok', '綁定既有會員'),
     },
     { row_number: 6, group_key: 'EXT-6', status: 'error', amount: 1600, reported_amount: 1400, amount_difference: 200 },
@@ -64,7 +67,7 @@ const photoPreview = {
     issue('photo_standalone_ready', 'ok', '確認後將建立獨立攝影訂單。', 4),
   ],
   order_results: [
-    { row_number: 3, group_key: 'SL-9', status: 'ready', photo_mode: 'attach', order_number: 'SL-9', booking_id: 10 },
+    { row_number: 3, group_key: 'SL-9', status: 'ready', photo_mode: 'attach', order_number: 'SL-9', booking_id: 10, main_addon_fee: 200 },
     { row_number: 4, group_key: 'PHOTO-1', status: 'ready', photo_mode: 'standalone', expected_amount: 1800, amount: 1500 },
   ],
 }
@@ -148,6 +151,7 @@ async function verify() {
   assert.match(instructions, /從最後一列範例的下一列開始填/)
   assert.match(instructions, /留空或填「不指定」時/)
   assert.match(instructions, /同單攝影另填一列，沿用主課單號，堂次備註整格只寫「隨單加購」，排課資料和金額留空/)
+  assert.match(instructions, /主課列選填「指定費金額（台幣）」與「加購金額（台幣）」。留空表示未知，填 0 表示確認無費用/)
   assert.equal(button(tree, '一般課程').props['aria-pressed'], true)
   await button(tree, '下載 Excel 範本').props.onClick()
   assert.equal(button(tree, '上傳並預覽').props.disabled, true)
@@ -188,7 +192,9 @@ async function verify() {
   for (const value of [
     '綁定既有會員', '已跳過 2 列範例', '指定教練', '教練已佔用', '本堂已停收', '已視為不指定',
     '可匯入（請核對）', '請改檔後重傳', '滿堂預設跳過', '處理結果與下一步', '預設可建單', '有警告',
-    '本單各堂加總＝$3,000', '本單各堂加總＝$1,200', '首列已收款＝$1,400', '收款核對差額 $200', '第 5 列 $2,000',
+    '本單各堂加總＝$3,000', '本單各堂加總＝$1,200', '首列已收款＝$1,400', '收款核對差額 $200',
+    '第 3 列 · 課程基礎費 $1,300 · 指定費 $0 · 加購 $200 · 原應收 $1,500 · 實收 $1,000 · 差額 $500',
+    '第 5 列 · 課程基礎費 $2,000 · 指定費 未知 · 加購 未知 · 原應收 $2,000 · 實收 $2,000 · 差額 $0',
     '應收 $3,500 · 實收 $3,000 · 待補款 $500', '應收 $1,000 · 實收 $1,200 · 待退款 $200',
     underpaid.message_zh, overpaid.message_zh,
   ]) {
@@ -244,8 +250,9 @@ async function verify() {
   assert.match(markup(), /預計處理 2 筆，實收 \$1,500/)
   cursor = 0
   const photoDetail = renderToStaticMarkup(context.exports.PreviewDetails({ batch: photoPreview }))
-  assert.match(photoDetail, /掛回主課 · SL-9 · 堂次 #10/)
+  assert.match(photoDetail, /掛回主課 · SL-9 · 堂次 #10 · 主堂加購 \$200/)
   assert.match(photoDetail, /獨立攝影訂單 · 應收 \$1,800 · 實收 \$1,500/)
+  assert.doesNotMatch(photoDetail, /PHOTO-1[^<]*加購/)
   assert.equal(button(page(), '確認匯入已購訂單').props.disabled, true)
 
   const check = () => nodes(page(), node => node.type === 'input' && node.props.type === 'checkbox')[0]

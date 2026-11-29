@@ -128,6 +128,7 @@ def order_snapshot(group):
                 'people': reservation.number_of_people,
                 'course_fee': reservation.course_fee,
                 'coach_fee': reservation.coach_fee,
+                'addon_fee': reservation.addon_fee,
                 'language_fee': reservation.language_fee,
                 'equipment_fee': reservation.equipment_rental_fee,
                 'discount': reservation.discount_amount,

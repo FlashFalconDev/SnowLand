@@ -42,7 +42,7 @@ from .validation import (
 logger = logging.getLogger(__name__)
 SOURCE = '內部導入'
 PREVIEW_TTL = dt.timedelta(hours=24)
-PREVIEW_RULES_VERSION = 5
+PREVIEW_RULES_VERSION = 6
 MEMBER_MESSAGES = {
     'existing_member': '綁定既有會員',
     'new_membership': '將建立會員帳號的本校資料，沿用同信箱的登入帳號',
@@ -101,6 +101,10 @@ def order_fingerprint(order, *, include_addons=True):
         # price whenever it cannot be reconstructed from the receipt and discount.
         if lesson.original - lesson.discount != lesson.fee:
             fields.append({'original': lesson.original})
+        split = {key: value for key, value in (('coach_fee', lesson.coach_fee), ('addon_fee', lesson.addon_fee))
+                 if value is not None}
+        if split:
+            fields.append(split)
         lessons.append(json_bytes(fields).decode())
     lessons.sort()
     data = [order.contact, order.fields[CAMPUS].pk, order.fields[METHOD], order.fields[POSTED], order.fields[NOTE], lessons]
@@ -414,7 +418,8 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
         reservation = Reservation.objects.create(
             group=group, resort=lesson.resort, course_template=template, course_type=template.course_type,
             number_of_people=lesson.people, ability_level_counts=lesson.abilities, max_ability_level=lesson.highest_level,
-            course_fee=lesson.original, discount_amount=lesson.discount, discount_name=lesson.discount_note,
+            course_fee=lesson.course_fee, coach_fee=lesson.coach_fee or 0, addon_fee=lesson.addon_fee,
+            discount_amount=lesson.discount, discount_name=lesson.discount_note,
             equipment=lesson.equipment, need_equipment=lesson.equipment in ('rentWithoutyourself', 'assistDuringCourse'),
             language=lesson.language, preferred_coach=lesson.coach,
             is_preferred_coach=False, status=status,
@@ -422,7 +427,10 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
         booking = Booking.objects.create(
             reservation=reservation, course_template=template, course_type=template.course_type.name,
             course_name=template.name, date=lesson.slot.date, start_time=lesson.slot.start_time, end_time=lesson.slot.end_time,
-            is_scheduled=bool(lesson.coach), fee_snapshot={'course': lesson.original, 'coach': 0},
+            is_scheduled=bool(lesson.coach), fee_snapshot={
+                'course': lesson.course_fee, 'coach': lesson.coach_fee or 0,
+                'coach_fee_known': lesson.coach_fee is not None, 'addon': lesson.addon_fee,
+            },
         )
         schedule_lessons.append((lesson.row_number, reservation, manual_reason))
         notes = [lesson.note] if lesson.note else []

@@ -17,7 +17,7 @@ from Resorts.models import Campus, Resorts
 from booking.models import ABILITY_LEVEL_CHOICES, Payment, Reservation
 
 from .parser import (
-    ACTUAL, ADDON_ID, ATTACH, EXPECTED, GENERAL, MAIN_BOOKING, MAIN_NUMBER, NUMBER_TYPE, PHOTO, PHOTO_DAY,
+    ACTUAL, ADDON_FEE, ADDON_ID, ATTACH, COACH_FEE, EXPECTED, GENERAL, MAIN_BOOKING, MAIN_NUMBER, NUMBER_TYPE, PHOTO, PHOTO_DAY,
     PHOTO_HEADERS, PHOTO_MODE, PHOTO_PEOPLE, PHOTO_TEMPLATE, SHEET_NAME, SOURCE_NUMBER, STANDALONE, SYSTEM_NUMBER,
 )
 from .validation import (
@@ -44,6 +44,8 @@ def photo_workbook():
         PHOTO_TEMPLATE: '兩種模式必填，獨立須填啟用的攝影課程名稱或 ID。',
         RESORT: '獨立必填。掛回可用來篩選主堂。',
         KEY: '獨立必填，每張訂單使用不同單號。',
+        EXPECTED: '獨立必填，填本攝影單的台幣應收；掛回留空。',
+        ACTUAL: '獨立必填，填本攝影單的台幣實收；掛回留空。',
         POSTED: '獨立依學校設定',
         BANK_LAST_FIVE: '獨立匯款選填',
         NOTE: '兩種模式選填',
@@ -83,7 +85,8 @@ def photo_workbook():
     for line in (
         '正式資料從第 5 列開始。每列填寫一筆掛回或一張獨立攝影訂單。',
         '掛回：填與主課相同的校區、單號類型、主課訂單編號與攝影項目。預覽會顯示主堂，補記後由行政安排。',
-        '主課有多堂時用雪場或主堂 ID 指定。可填穩定的加購識別避免重送，獨立預約與收款欄全部留空。',
+        '主課有多堂時用雪場或主堂 ID 指定。隨單費用填在一般課程範本主課列的「加購金額（台幣）」。掛回時，獨立預約與收款欄全部留空。',
+        '重送同筆掛回時可沿用加購識別。預覽會顯示主堂已記錄的隨單加購金額。',
         '獨立：主課欄留空。參照「選項」填啟用的攝影項目、雪場與時段，另填日期、人數、聯絡和付款資料。',
         '獨立攝影只匯入已實際收款的台幣訂單。應收與實收請照實填，由後台「對帳與差額」結清差額。',
     ):
@@ -110,9 +113,15 @@ def build_template():
     sheet['Q2'] = '每堂必填\n這一堂分到多少錢？填台幣實收。應收＝原價－折扣，有差額也照實填。'
     sheet['R2'] = '只填首列\n必填「已付款」，表示回填已收款項。'
     sheet['V2'] = f'選填／可後補\n同單攝影整格只寫「{ADDON_MARKER}」。日期、時間、人數、程度、金額留空。'
-    sheet['Y2'] = '選填\n填正確的折扣前金額。有差價的堂次必填。'
+    sheet['Y2'] = '選填\n填正確的折扣前總額（含指定費與加購）。有拆帳或差價必填。'
     sheet['Z2'] = '選填\n留空為 0，可填 200 或 -200，折扣不得超過原價。'
     sheet['AB2'] = '只填首列\n這張單實際收到多少錢？有差價必填各堂已付加總，匯入後到後台結清待補款／待退款。'
+    for column, header in (('AD', COACH_FEE), ('AE', ADDON_FEE)):
+        sheet[f'{column}1'] = header
+        sheet[f'{column}2'] = '主課列選填\n填非負整數。留空表示未知，0 表示確認無此費用。填金額時必填原價。'
+        for row in (1, 2):
+            sheet[f'{column}{row}']._style = copy(sheet[f'Y{row}']._style)
+        sheet.column_dimensions[column].width = 24
     sheet.row_dimensions[2].height = 84
 
     for example_row, source_row in ((5, 3), (6, 4)):
@@ -125,12 +134,15 @@ def build_template():
     sheet['E5'] = 'photo-demo@example.com'
     sheet['U5'] = '虛構範例：滑雪主課與攝影同單。'
     sheet['AB5'] = sheet['Q5'].value
+    sheet['Y5'] = sheet['Q5'].value
+    sheet['AD5'] = 0
+    sheet['AE5'] = 1000
     sheet['H6'] = '攝影加購（範例）'
     sheet['V6'] = ADDON_MARKER
 
     prompt_range = 'V7:V1048576'
     price_prompts = {
-        'Y5:Y1048576': '填正確的折扣前金額。原價減折扣為本堂應收，與實收不同時必填原價。',
+        'Y5:Y1048576': '填含指定費與加購的折扣前金額。拆帳或有差價時必填。',
         'AB5:AB1048576': '有堂次差價時首列必填。整單實收要等於各堂已付金額加總。',
     }
     for rule in list(sheet.data_validations.dataValidation):
@@ -163,13 +175,13 @@ def build_template():
     guide['B8'] = (
         f'攝影和滑雪課同單時另填一列，匯入訂單編號與主課相同。H 欄填攝影項目，V 欄「堂次備註」整格只寫「{ADDON_MARKER}」。\n'
         '加購列的上課日期、開始與結束時間、學員人數、程度、姓名、語言、教練、協助狀況、各項金額及折扣原因都留空。\n'
-        '首列「已收款金額」須等於主課「本堂已付金額」加總。匯入只先建立主課，攝影待補記。攝影若要另排時間或另收費，請交行政處理。'
+        '加購金額分配到一堂主課的 AE 欄，並計入該堂原價。首列「已收款金額」須等於主課實收加總。'
     )
     guide.row_dimensions[8].height = 84
-    guide['B9'] = '課前資料建單後再補。獨立攝影課、跨訂單湊班、外幣、分期及既有退款請由行政個別處理。'
+    guide['B9'] = '獨立攝影課請用雪地攝影範本。課前資料建單後再補。跨訂單湊班、外幣、分期及既有退款請由行政個別處理。'
     guide['D28'] = '行政已安排請填教練姓名或 ID，同名請填 ID。留空或填「不指定」會依上課時間與雪場設定嘗試自動排課。'
     guide['D30'] = '填「已付款」或「已收清」。有待補或待退時，仍按實際已收款填寫金額。'
-    guide['D37'] = '填折扣前的台幣金額。有差價時必填，留空則用本堂已付加折扣推算。'
+    guide['D37'] = '填含指定費及加購的折扣前台幣金額。拆帳或有差價時必填，其他情形留空則用本堂已付加折扣推算。'
     guide['D38'] = '填 200 或 -200 均代表折抵 200 元，留空為 0。原價減折扣為本堂應收。'
     guide['D40'] = '有堂次差價時首列必填。金額須等於各堂已付金額加總。'
 
@@ -208,9 +220,6 @@ def workbook_for_tenant(tenant, *, import_type=GENERAL, campus_ids=None):
         options['C3'] = '名稱'
         options['D3'] = '適用校區或雪場'
         append_standard_options(options)
-        guide = book['填寫說明']
-        guide['B8'] = guide['B8'].value.replace('請交行政處理。', '請改用雪地攝影專用範本。')
-        guide['B9'] = '獨立攝影課請用雪地攝影範本。課前資料建單後再補。跨訂單湊班、外幣、分期及既有退款請由行政個別處理。'
 
     campuses = Campus.objects.filter(client=tenant, is_active=True)
     if photo and campus_ids is not None:

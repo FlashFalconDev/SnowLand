@@ -1942,6 +1942,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                 'status': r.status,
                 'course_fee': r.course_fee,
                 'coach_fee': r.coach_fee,
+                'addon_fee': r.addon_fee,
                 'language_fee': r.language_fee,
                 'equipment_rental_fee': r.equipment_rental_fee,
                 'discount_amount': r.discount_amount,
