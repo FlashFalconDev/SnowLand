@@ -24,6 +24,7 @@ from booking.models import Booking, Payment, Reservation, ReservationGroup, Staf
 
 class PricingModeApiTests(TestCase):
     def setUp(self):
+        self.upcoming_date = timezone.localdate() + timedelta(days=20)
         self.client_record = Client.objects.create(
             name='SnowLand', internal_code='snowland',
             bank_name='測試銀行', bank_branch='測試分行',
@@ -204,7 +205,7 @@ class PricingModeApiTests(TestCase):
         )
         CoursePricing.objects.get(resort=self.resort).templates.add(advanced_template)
         courses = []
-        for template, date in ((self.private_template, '2026-11-20'), (advanced_template, '2026-11-21')):
+        for template, date in ((self.private_template, self.upcoming_date.isoformat()), (advanced_template, (self.upcoming_date + timedelta(days=1)).isoformat())):
             courses.append({
                 'date': date, 'courseTypeId': template.course_type_id,
                 'courseTypeName': template.course_type.name,
@@ -503,7 +504,7 @@ class PricingModeApiTests(TestCase):
         self.resort.auto_scheduling_enabled = False
         self.resort.save(update_fields=['auto_scheduling_enabled'])
         course_type = self.private_template.course_type
-        booking_date = '2026-11-20'
+        booking_date = self.upcoming_date.isoformat()
         price = self.api.get('/booking/snowland/api/calculate-price/', {
             'template_id': self.private_template.id,
             'people_count': 2,
@@ -719,7 +720,7 @@ class PricingModeApiTests(TestCase):
             'courseTemplateName': self.private_template.name,
             'durationHours': 4, 'timeSlotStart': '09:00',
             'timeSlotEnd': '13:00',
-        } for date in ('2026-11-20', '2026-11-21')]
+        } for date in (self.upcoming_date.isoformat(), (self.upcoming_date + timedelta(days=1)).isoformat())]
         payload = {
             **checkout_policy_acknowledgement(),
             'contact': {
@@ -769,7 +770,7 @@ class PricingModeApiTests(TestCase):
         price = self.api.get('/booking/snowland/api/calculate-price/', {
             'template_id': self.private_template.id,
             'people_count': 1,
-            'date': '2026-11-20',
+            'date': self.upcoming_date.isoformat(),
             'resort': self.resort.name,
         }).json()['course_fee']
         item = {
@@ -779,7 +780,7 @@ class PricingModeApiTests(TestCase):
             'resort': self.resort.name, 'resortName': self.resort.display_name,
             'courseCategory': course_type.category.name,
             'courses': [{
-                'date': '2026-11-20', 'courseTypeId': course_type.id,
+                'date': self.upcoming_date.isoformat(), 'courseTypeId': course_type.id,
                 'courseTypeName': course_type.name,
                 'courseTemplateId': self.private_template.id,
                 'courseTemplateName': self.private_template.name,
@@ -834,7 +835,7 @@ class PricingModeApiTests(TestCase):
                     'language': 'zh', 'equipmentOption': 'own_equipment', 'equipment': False,
                     'resort': self.resort.name, 'campusId': campus.id,
                     'courseCategory': self.private_template.course_type.category.name,
-                    'courses': [{'date': '2026-11-20', 'courseTypeId': self.private_template.course_type_id,
+                    'courses': [{'date': self.upcoming_date.isoformat(), 'courseTypeId': self.private_template.course_type_id,
                                  'courseTemplateId': self.private_template.id, 'durationHours': 4,
                                  'timeSlotStart': '09:00', 'timeSlotEnd': '13:00'}]}]}
         return coach, payload
@@ -874,7 +875,7 @@ class PricingModeApiTests(TestCase):
         coach.save(update_fields=['customer_selectable'])
         price = self.api.get('/booking/snowland/api/calculate-price/', {
             'template_id': self.private_template.id, 'people_count': 1,
-            'date': '2026-11-20', 'resort': self.resort.name, 'coach': coach.id,
+            'date': self.upcoming_date.isoformat(), 'resort': self.resort.name, 'coach': coach.id,
         })
         self.assertEqual(price.status_code, 400, price.data)
         for url in ['/booking/snowland/api/discount-preview/', '/booking/snowland/api/create-reservation/']:

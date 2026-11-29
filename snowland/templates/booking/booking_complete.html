@@ -1440,7 +1440,7 @@ function checkIfDateFullyBooked(dateStr, dayBookings) {
 // ========== 課程和教練數據獲取 ==========
 async function fetchCourseData() {
     try {
-        const response = await fetch(`api/courses/?resort=${selectedResort}&courseType=${selectedCourseType}&abilityLevel=${selectedAbilityLevel}`, {
+        const response = await fetch(`api/coaches/?resort=${selectedResort}&courseType=${selectedCourseType}&abilityLevel=${selectedAbilityLevel}`, {
             method: 'GET',
             headers: {
                 'Content-Type': 'application/json',
@@ -1598,12 +1598,12 @@ function selectEquipment(needEquipment, equipmentId) {
     updateAddToCartButton();
 }
 
-function selectTimeSlot(slotId) {
+function selectTimeSlot(slotId, selectedButton = event.target.closest('.time-slot')) {
     state.selectedTimeSlotId = slotId;
     document.querySelectorAll('.time-slot').forEach(slot => {
         slot.classList.remove('selected');
     });
-    event.target.closest('.time-slot').classList.add('selected');
+    selectedButton.classList.add('selected');
     updateAddToCartButton();
 }
 
@@ -1665,100 +1665,56 @@ function resetStepsAfter(stepNumber) {
     updateAddToCartButton();
 }
 
+let timeSlotRequest = 0;
+
 async function updateTimeSlots() {
-    const timeSlotsContainer = document.getElementById('timeSlots');
-    if (!timeSlotsContainer) return;
+    const requestId = ++timeSlotRequest;
+    const container = document.getElementById('timeSlots');
+    if (!container || !state.selectedCourseTemplate || !state.selectedDate) return;
 
-    // 根據選擇的課程模板獲取可用的時段
-    const availableSessions = COURSE_SESSIONS.filter(session => 
-        session.template_id == state.selectedCourseTemplate && session.is_active
-    );
-
-    if (availableSessions.length === 0) {
-        timeSlotsContainer.innerHTML =
-            '<div class="no-time-slot">該課程模板無可用時段</div>';
-        return;
-    }
-
-    const selectedDateStr = `${state.selectedDate.getFullYear()}-${String(state.selectedDate.getMonth() + 1).padStart(2, '0')}-${String(state.selectedDate.getDate()).padStart(2, '0')}`;
-    
-    const dayBookings = state.coachBookings?.booked_slots?.[selectedDateStr] || [];
-
-    // 過濾出符合條件的時段
-    const filteredSlots = availableSessions.filter(session => {
-        // 這裡可以添加更多的過濾條件，例如日期範圍檢查
-        return true;
+    const selectedDate = state.selectedDate;
+    const day = `${selectedDate.getFullYear()}-${String(selectedDate.getMonth() + 1).padStart(2, '0')}-${String(selectedDate.getDate()).padStart(2, '0')}`;
+    const template = state.selectedCourseTemplate;
+    const params = new URLSearchParams({
+        template_id: template, date: day, coach_id: state.selectedcoach || 'any',
+        resort: selectedResort, people_count: peopleCount,
     });
+    state.selectedTimeSlotId = null;
+    updateAddToCartButton();
+    container.textContent = '正在查詢可預約時段…';
 
-    if (filteredSlots.length === 0) {
-        timeSlotsContainer.innerHTML =
-            '<div class="no-time-slot">該日期無可用課程，請選擇其他日期</div>';
-        return;
+    try {
+        const response = await fetch(`api/course-sessions/?${params}`);
+        if (!response.ok) throw new Error('Failed to load booking availability');
+        const sessions = await response.json();
+        const bookable = session => session.is_active && !session.is_full && !session.is_closed && !session.is_coach_occupied;
+        const price = sessions.some(bookable) ? await calculatePrice(template, peopleCount, day) : null;
+        if (requestId !== timeSlotRequest || selectedDate !== state.selectedDate || template !== state.selectedCourseTemplate) return;
+
+        container.replaceChildren();
+        if (!sessions.length) container.textContent = '此日期沒有可預約時段';
+        for (const session of sessions) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'time-slot';
+            button.disabled = !bookable(session);
+            button.classList.toggle('disabled', button.disabled);
+            button.textContent = `${session.start_time} - ${session.end_time}`;
+            if (button.disabled) {
+                const reason = document.createElement('span');
+                reason.className = 'unavailable-tag';
+                reason.textContent = session.unavailable_reason_zh || '此時段不可預約';
+                button.append(' ', reason);
+            } else {
+                button.append(` NT$ ${price}`);
+                button.addEventListener('click', () => selectTimeSlot(String(session.id), button));
+            }
+            container.append(button);
+        }
+    } catch (error) {
+        if (requestId === timeSlotRequest) container.textContent = '載入時段失敗，請重新選擇日期';
     }
-
-    // 顯示載入中
-    timeSlotsContainer.innerHTML = '<div class="no-time-slot">正在計算價格...</div>';
-
-    // 並行計算所有時段的價格
-    const timeSlotsWithPrices = await Promise.all(
-        filteredSlots.map(async (session) => {
-            const startTime = session.start_time;
-            const endTime = session.end_time;
-
-            const isBooked = dayBookings.some(bookedSlot => {
-                const overlap = isTimeOverlap(
-                    startTime,
-                    endTime,
-                    bookedSlot.start_time,
-                    bookedSlot.end_time
-                );
-                return overlap;
-            });
-
-            const isUnavailable = state.coachBookings?.unavailable_dates?.includes(selectedDateStr);
-
-            // 計算價格
-            const price = await calculatePrice(state.selectedCourseTemplate, peopleCount, selectedDateStr);
-
-            return {
-                session,
-                startTime,
-                endTime,
-                isBooked,
-                isUnavailable,
-                price
-            };
-        })
-    );
-
-    // 渲染時段
-    timeSlotsContainer.innerHTML = timeSlotsWithPrices.map(({ session, startTime, endTime, isBooked, isUnavailable, price }) => {
-        return `
-            <div class="time-slot ${state.selectedTimeSlotId === session.id ? 'selected' : ''} ${(isBooked || isUnavailable) ? 'disabled' : ''}" 
-                 onclick="${(isBooked || isUnavailable) ? '' : `selectTimeSlot('${session.id}')`}">
-                
-                <!-- 状态标签 -->
-                ${isBooked ? '<span class="booked-tag">已預約</span>' : ''}
-                ${isUnavailable ? '<span class="unavailable-tag">教練不可用</span>' : ''}
-                
-                <!-- 基本信息 -->
-                <div class="time-slot-info">
-                    <div>日期: ${selectedDateStr}</div>
-                    <div>課程時間: ${startTime} - ${endTime}</div>
-                    ${state.needEquipment ? `<div style="color: #7c3aed;">包含裝備租借協助</div>` : ''}
-                </div>
-                
-                <!-- 价格信息 -->
-                <div class="time-slot-price">
-                    <div class="price-label">課程費用</div>
-                    <div class="price-amount">NT$ ${price}</div>
-                </div>
-            </div>
-        `;
-    }).join('');
 }
-
-// ========== 輔助函數 ==========
 
 async function calculatePrice(templateId, peopleCount, dateStr, resort = null) {
     try {
@@ -1778,7 +1734,7 @@ async function calculatePrice(templateId, peopleCount, dateStr, resort = null) {
         }
         
         // 使用API獲取真實價格
-        const apiUrl = `api/calculate_price/?template_id=${templateId}&people_count=${peopleCount}&date=${dateStr}&resort=${encodeURIComponent(resortToUse)}`;
+        const apiUrl = `api/calculate-price/?template_id=${templateId}&people_count=${peopleCount}&date=${dateStr}&resort=${encodeURIComponent(resortToUse)}`;
         console.log('API請求URL:', apiUrl);
         
         const response = await fetch(apiUrl, {
@@ -1841,6 +1797,7 @@ document.getElementById('addToCartButton').addEventListener('click', () => {
     const bookingItem = {
         date: new Date(state.selectedDate.setHours(12, 0, 0, 0)).toISOString().split('T')[0],
         timeSlot: state.selectedTimeSlotId,
+        session_id: state.selectedTimeSlotId,
         course: state.selectedCourseTemplate,
     };
 
@@ -2334,7 +2291,7 @@ async function confirmBooking() {
                 displaySuggestionModal(result.details.conflict_details);
             } else if (result.conflicts) {
                 // 處理 check_availability_and_get_suggestions 返回的格式
-                displaySuggestionModal({suggestions: result.conflicts});
+                showNotification(result.message, 'error');
             } else {
                 showNotification(result.message || '預約失敗', 'error');
             }
@@ -2516,7 +2473,7 @@ async function handleSuperSchedule() {
                 displaySuggestionModal(result.details.conflict_details);
             } else if (result.conflicts) {
                 // 處理 check_availability_and_get_suggestions 返回的格式
-                displaySuggestionModal({suggestions: result.conflicts});
+                showNotification(result.message, 'error');
             } else {
                 showNotification(result.message || '進階排課失敗', 'error');
             }
@@ -2792,6 +2749,7 @@ async function selectCoachFromModal(coachId, coachName) {
         });
 
         state.selectedcoach = coachId;
+        state.coachBookings = null;
 
         // 如果不是"不指定教練"，則獲取教練預約資料
         if (coachId !== 'any') {

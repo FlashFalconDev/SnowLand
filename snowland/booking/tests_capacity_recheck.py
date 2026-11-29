@@ -1,14 +1,18 @@
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta
+from threading import Barrier
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
-from django.test import TestCase
+from django.db import connections
+from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from API.admin_serializers import CampusManagerOrderSerializer
 from Client.models import Client, ModuleInfo, ModuleSetting
+from Coach.models import Coach, CoachCourseLevel, CoachResort
 from Control.models import TenantStaffMembership
 from Coursekit.models import CourseCategory, CourseSession, CourseTemplate, CourseType
 from . import tests_advanced_booking_scope, tests_tenant_gateway, views
@@ -58,6 +62,31 @@ class CapacityRecheckTests(TestCase):
         return self.api.get('/booking/snowland/api/course-sessions/', {
             'template_id': self.private_template.pk, 'date': self.day.isoformat(), **params,
         })
+
+    def dates(self, **params):
+        return self.api.get(f'/booking/snowland/api/course-templates/{self.private_template.pk}/available-dates/', {
+            'month': self.day.strftime('%Y-%m'), 'resort': self.resort.name, **params,
+        }).data
+
+    def coach(self, name, *, status='active'):
+        coach = Coach.objects.create(client=self.client_record, name=name, languages=['zh'], availability_status=status)
+        coach.campuses.add(self.campus)
+        CoachResort.objects.create(coach=coach, resort=self.resort)
+        CoachCourseLevel.objects.create(
+            coach=coach, course_type=self.private_template.course_type, ability_levels=['no_exp'],
+        )
+        return coach
+
+    def book_coach(self, coach):
+        body = deepcopy(self.payload)
+        body['cart'][0].update(coach=coach.pk, courses=[self.lesson])
+        return self.api.post(self.submit_url, body, format='json')
+
+    def coach_choices(self):
+        return self.api.get('/booking/snowland/api/coaches/', {
+            'resort': self.resort.name, 'courseTemplate': self.private_template.pk,
+            'courseDates': self.day.isoformat(), 'timeSlot': self.session.pk, 'abilityLevel': 'no_exp',
+        }).data
 
     def counts(self):
         return tuple(model.objects.count() for model in (ReservationGroup, Reservation, Booking, Payment, MemberDetail, OrderRevision))
@@ -130,9 +159,104 @@ class CapacityRecheckTests(TestCase):
                     'start_time': '09:00', 'end_time': '13:00', 'is_active': True,
                     'is_full': old_count >= 6, 'shared_class': None,
                     'is_closed': False, 'closed_reason_zh': '',
+                    **({'unavailable_reason_zh': f'所選的 {self.day} 09:00–13:00 已經滿額，請改選其他日期或時段。'}
+                       if old_count >= 6 else {}),
                 }])
                 self.create_booking()
         self.assertFalse(self.sessions(date='').data[0]['is_full'])
+
+    def test_specified_pending_coach_is_blocked_across_entry_points_without_closing_template(self):
+        self.resort.auto_scheduling_enabled = True
+        self.resort.save(update_fields=['auto_scheduling_enabled'])
+        first = self.coach('QA 指定', status='passive')
+        other = self.coach('QA 同模板')
+        result = self.book_coach(first)
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertTrue(result.data['pending_coach_confirmation'])
+        booking = Booking.objects.get()
+        self.assertTrue(booking.is_scheduled)
+        self.assertEqual(booking.reservation.preferred_coach_id, first.pk)
+
+        choices = self.coach_choices()
+        self.assertEqual([coach['pk'] for coach in choices['coach_list']], [other.pk])
+        self.assertIn('占用', choices['unavailable_reason_zh'])
+        self.assertIn(str(self.day), self.dates()['available_dates'])
+        self.assertFalse(self.sessions().data[0]['is_full'])
+        self.assertNotIn(str(self.day), self.dates(coach_id=first.pk)['available_dates'])
+        self.assertTrue(self.sessions(coach_id=first.pk).data[0]['is_coach_occupied'])
+        self.assertFalse(self.sessions(coach_id=other.pk).data[0].get('is_coach_occupied', False))
+        for url in ('/booking/snowland/api/coach_bookings/', '/booking/api/coach_bookings/'):
+            booked = self.api.get(url, {'coach_id': first.pk}).json()['booked_slots']
+            self.assertEqual(booked[str(self.day)][0]['start_time'], '09:00')
+
+        old = self.api.post('/booking/snowland/api/create_reservation/', {'courses': [{
+            'coach': first.pk, 'resort': self.resort.name, 'courseType': self.private_template.course_type_id,
+            'booking': [{'timeSlot': self.session.pk, 'session_id': self.session.pk, 'date': str(self.day)}],
+        }]}, format='json')
+        self.assertEqual(old.status_code, 409, old.content)
+        self.assertEqual(old.json()['code'], 'coach_occupied')
+        replay = self.book_coach(first)
+        self.assertEqual(replay.status_code, 409, replay.data)
+        self.assertEqual(replay.data['code'], 'coach_occupied')
+        same_slot = self.book_coach(other)
+        self.assertEqual(same_slot.status_code, 200, same_slot.data)
+        self.assertFalse(same_slot.data['scheduling_failed'])
+
+    def test_cross_template_hard_occupancy_survives_both_opt_outs(self):
+        coach = self.coach('QA 跨模板')
+        self.opt_out()
+        for assignment_status in ('manually_assigned', 'pending_coach_confirmation', 'form_filled', 'completed'):
+            with self.subTest(assignment_status=assignment_status):
+                self.assertFalse(self.resort.auto_scheduling_enabled)
+                booking = self.create_booking(template=self.per_person_template, status=assignment_status,
+                                              start_time=time(12), end_time=time(16), is_scheduled=True)
+                Reservation.objects.filter(pk=booking.reservation_id).update(preferred_coach=coach, is_preferred_coach=False)
+                result = self.book_coach(coach)
+                self.assertEqual(result.status_code, 409, result.data)
+                self.assertEqual(result.data['conflicts'][0]['code'], 'coach_occupied')
+                self.assertTrue(self.sessions(coach_id=coach.pk).data[0]['is_coach_occupied'])
+                booking.reservation.delete()
+        result = self.book_coach(coach)
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertFalse(Booking.objects.live().get().is_scheduled)
+        self.assertEqual(self.book_coach(coach).data['code'], 'coach_occupied')
+
+    def test_started_slot_is_rejected_at_start_and_available_one_minute_before(self):
+        start = timezone.make_aware(datetime.combine(self.day, time(9)))
+        with patch('django.utils.timezone.now', return_value=start):
+            self.assertTrue(self.sessions().data[0]['is_closed'])
+            self.assertEqual(self.dates()['unavailable_dates'][str(self.day)]['code'], 'started')
+            for url in (self.submit_url, self.url):
+                result = self.api.post(url, self.payload, format='json')
+                self.assertEqual(result.status_code, 409, result.data)
+                self.assertEqual(result.data['code'], 'slot_started')
+            self.assertFalse(ReservationGroup.objects.exists())
+        with patch('django.utils.timezone.now', return_value=start - timedelta(minutes=1)):
+            self.assertIn(str(self.day), self.dates()['available_dates'])
+            result = self.api.post(self.submit_url, self.payload, format='json')
+            self.assertEqual(result.status_code, 200, result.data)
+
+    def test_calendar_requires_an_open_slot_with_remaining_capacity(self):
+        self.set_limit(1)
+        self.create_booking()
+        result = self.dates()
+        self.assertNotIn(str(self.day), result['available_dates'])
+        self.assertEqual(result['unavailable_dates'][str(self.day)]['code'], 'full')
+        CourseSession.objects.create(template=self.private_template, start_time=time(13), end_time=time(17))
+        self.assertIn(str(self.day), self.dates()['available_dates'])
+
+    def test_legacy_page_uses_school_in_url_and_checkout_rejects_stale_session(self):
+        self.api.force_login(self.user)
+        page = self.api.get('/booking/snowland/')
+        self.assertEqual(page.status_code, 200)
+        self.assertContains(page, 'api/course-sessions/')
+        self.assertEqual(self.api.get('/booking/no-such-school/').status_code, 404)
+        body = deepcopy(self.payload)
+        body['cart'][0]['courses'][0]['timeSlotStart'] = '09:01'
+        result = self.api.post(self.submit_url, body, format='json')
+        self.assertEqual(result.status_code, 409, result.data)
+        self.assertEqual(result.data['code'], 'slot_closed')
+        self.assertFalse(ReservationGroup.objects.exists())
 
     def test_available_slot_then_full_slot_for_both_checkout_routes(self):
         self.set_limit(1)
@@ -248,7 +372,7 @@ class CapacityRecheckTests(TestCase):
             checked = create_and_snapshot()
             self.opt_out()
             self.assertEqual(checked, create_and_snapshot())
-        self.assertEqual(checked['group'], (self.user.pk, None, None))
+        self.assertEqual(checked['group'], (self.user.pk, self.client_record.pk, None))
         self.assertEqual(checked['reservation'][1], None)
         self.assertEqual(checked['bookings'], [
             (self.private_template.pk, '私人課', self.private_template.name, self.day, time(9), time(13), False),
@@ -471,3 +595,29 @@ class CapacityRecheckTests(TestCase):
         ]
         payment.save(update_fields=['DataJSON'])
         self.assertEqual(serializer.get_capacity_conflict(group), {'conflicts': [slot]})
+
+
+class PrivateCheckoutConcurrencyTests(TransactionTestCase):
+    setUp = CapacityRecheckTests.setUp
+
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_two_members_compete_for_the_last_private_group(self):
+        self.private_template.max_capacity = 1
+        self.private_template.save(update_fields=['max_capacity'])
+        first = self.user
+        second = User.objects.create_user('other-capacity-member')
+        start = Barrier(2)
+
+        def checkout(member):
+            api = APIClient()
+            api.force_authenticate(member)
+            try:
+                start.wait(timeout=10)
+                return api.post(self.submit_url, self.payload, format='json').status_code
+            finally:
+                connections['default'].close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(checkout, [first, second])), [200, 409])
+        self.assertEqual(ReservationGroup.objects.count(), 1)
+        self.assertEqual(occupied_count(self.slot), 1)

@@ -369,7 +369,7 @@ const getTimeMinutes = (time?: string | null) => {
   return Number(hour) * 60 + Number(minute)
 }
 
-const isUsableSession = (session: any) => session && session.is_active !== false && !session.is_full && !session.is_closed
+const isUsableSession = (session: any) => session && session.is_active !== false && !session.is_full && !session.is_closed && !session.is_coach_occupied
 
 const chooseReplacementSession = (sessions: any[], original: Course, period?: string) => {
   const usableSessions = sessions.filter(isUsableSession)
@@ -843,25 +843,12 @@ export default function BookingFlowPage() {
   ) || []
   const hasBlockedSlots = blockedSlots.length > 0
   const [isCoachesLoading, setIsCoachesLoading] = useState(false)
+  const [coachUnavailableReason, setCoachUnavailableReason] = useState('')
   const [isTemplatesLoading, setIsTemplatesLoading] = useState(false)
   const [selectedCourseDateKeys, setSelectedCourseDateKeys] = useState<string[]>([])
   const [calendarMonth, setCalendarMonth] = useState(() => new Date())
-  const [dateInfo, setDateInfo] = useState<{
-    month?: string
-    booking_open_date: string | null
-    booking_close_date: string | null
-    course_start_date: string | null
-    course_end_date: string | null
-    available_dates: string[]
-    shared_class_dates?: Record<string, Array<{
-      start_time: string
-      end_time: string
-      status: 'collecting' | 'ready'
-      registered_students: number
-      minimum_students: number
-      remaining_capacity: number
-    }>>
-  } | null>(null)
+  const [dateInfo, setDateInfo] = useState<Awaited<ReturnType<typeof fetchAvailableDates>> | null>(null)
+  const [dateInfoLoading, setDateInfoLoading] = useState(false)
   const [coachSearchTerm, setCoachSearchTerm] = useState('')
   const [coachLevelFilter, setCoachLevelFilter] = useState('all')
 
@@ -1026,6 +1013,7 @@ export default function BookingFlowPage() {
   // 載入教練（日期與時段選好後，排除該時段已忙碌的教練）
   useEffect(() => {
     let cancelled = false
+    setCoachUnavailableReason('')
     const coachStepIndex = activeStep2Fields.findIndex((field) => field === 'coach')
     const selectedDates = [...selectedCourseDateKeys].sort()
     if (
@@ -1047,9 +1035,11 @@ export default function BookingFlowPage() {
         courseTemplate: selectedCourseTemplate,
         courseDates: selectedDates.join(','),
         timeSlot: selectedTimeSlot,
-      }).then((data: any) => {
+        staff_link: staffHoldToken,
+      }).then((data) => {
         if (cancelled) return
         setCoaches(Array.isArray(data) ? data : (data?.coach_list || []))
+        setCoachUnavailableReason(data?.unavailable_reason_zh || '')
       }).catch((e) => {
         if (cancelled) return
         console.error(e)
@@ -1068,7 +1058,7 @@ export default function BookingFlowPage() {
   }, [
     serviceType, selectedResort, selectedCourseType, selectedAbilityLevel,
     selectedCourseTemplate, selectedCourseDateKeys, selectedTimeSlot,
-    step2Index,
+    step2Index, staffHoldToken,
   ])
 
   // 載入課程模板（當課程類型+雪場選好）
@@ -1106,33 +1096,55 @@ export default function BookingFlowPage() {
     let cancelled = false
     if (selectedCourseTemplate) {
       const levels = Object.entries(abilityLevelCounts).filter(([, count]) => Number(count) > 0)
-      fetchCourseSessions(selectedCourseTemplate, selectedDate || undefined, {
+      const dates = selectedCourseDateKeys.length ? selectedCourseDateKeys : [selectedDate || undefined]
+      const lookup = {
         campus_id: selectedCampusId, resort: selectedResort,
         staff_link: staffHoldToken,
+        coach_id: appendTargetGroupId ? selectedCoach : null,
         ability_level: levels.length === 1 ? levels[0][0] : null,
         language: selectedLanguage || 'zh', people_count: peopleCount,
-      })
-        .then(data => {
+      }
+      setSessions([])
+      Promise.all(dates.map(day => fetchCourseSessions(selectedCourseTemplate, day, lookup)))
+        .then(([first, ...remaining]) => {
           if (cancelled) return
-          setSessions(data)
-          if (selectedDate) setSlotFull(current => clearAvailableSlots(current, selectedCourseTemplate, selectedDate, data))
+          setSessions(first.map(session => {
+            if (!isUsableSession(session)) return session
+            for (const [index, dailySessions] of remaining.entries()) {
+              const sameSlot = dailySessions.find(item => item.id === session.id)
+              if (!isUsableSession(sameSlot)) {
+                return {
+                  ...session, is_closed: true,
+                  unavailable_reason_zh: sameSlot?.unavailable_reason_zh || t('{date} 的此時段不可預約',{date:formatDateKey(dates[index + 1]!)}),
+                }
+              }
+            }
+            return session
+          }))
+          for (const [index, dailySessions] of [first, ...remaining].entries()) {
+            const day = dates[index]
+            if (day) setSlotFull(current => clearAvailableSlots(current, selectedCourseTemplate, day, dailySessions))
+          }
         })
         .catch((e) => { if (!cancelled) { console.error(e); setSessions([]) } })
     }
     return () => { cancelled = true }
-  }, [selectedCourseTemplate, selectedDate, selectedCampusId, selectedResort, abilityLevelCounts, selectedLanguage, peopleCount, sessionReloadKey, staffHoldToken])
+  }, [selectedCourseTemplate, selectedDate, selectedCourseDateKeys, selectedCampusId, selectedResort, abilityLevelCounts, selectedLanguage, peopleCount, sessionReloadKey, staffHoldToken, appendTargetGroupId, selectedCoach, t])
 
   // 載入可預約日期資訊（當模板或日曆月份改變）
   useEffect(() => {
     let cancelled = false
     if (selectedCourseTemplate) {
+      setDateInfoLoading(true)
+      setDateInfo(null)
       const levels = Object.entries(abilityLevelCounts).filter(([, count]) => Number(count) > 0)
       fetchAvailableDates(selectedCourseTemplate, formatCalendarMonthKey(calendarMonth), {
         campus_id: selectedCampusId, resort: selectedResort,
         ability_level: levels.length === 1 ? levels[0][0] : null,
-        language: selectedLanguage || 'zh',
+        language: selectedLanguage || 'zh', people_count: peopleCount, staff_link: staffHoldToken,
+        coach_id: appendTargetGroupId ? selectedCoach : null,
       })
-        .then((data: any) => {
+        .then((data) => {
           if (!cancelled) setDateInfo(data)
         })
         .catch((e) => {
@@ -1140,14 +1152,18 @@ export default function BookingFlowPage() {
           console.error(e)
           setDateInfo(null)
         })
+        .finally(() => {
+          if (!cancelled) setDateInfoLoading(false)
+        })
     } else {
       setDateInfo(null)
+      setDateInfoLoading(false)
     }
 
     return () => {
       cancelled = true
     }
-  }, [selectedCourseTemplate, calendarMonth, selectedCampusId, selectedResort, abilityLevelCounts, selectedLanguage, sessionReloadKey])
+  }, [selectedCourseTemplate, calendarMonth, selectedCampusId, selectedResort, abilityLevelCounts, selectedLanguage, peopleCount, sessionReloadKey, staffHoldToken, appendTargetGroupId, selectedCoach])
 
   useEffect(() => {
     if (currentStep !== 3 || submittedReservation || cart.length === 0) {
@@ -1439,7 +1455,7 @@ export default function BookingFlowPage() {
   }
 
   const handleToggleCourseDate = (dateKey: string) => {
-    if (!isBookableDateKey(dateKey, dateInfo)) return
+    if ((!dateInfo || !isBookableDateKey(dateKey, dateInfo)) && !selectedCourseDateKeys.includes(dateKey)) return
     const selectedTemplate = templates.find((template: any) => template.id === selectedCourseTemplate)
     const nextDates = selectedTemplate?.shared_class_enabled
       ? (selectedCourseDateKeys.includes(dateKey) ? [] : [dateKey])
@@ -1762,8 +1778,8 @@ export default function BookingFlowPage() {
 
   const handleFullSlotResponse = (error: any) => {
     const response = error?.response
-    if (response?.status === 409 && response.data?.code === 'slot_closed') {
-      showToast(response.data.message || t('已暫停接單'), 'warning')
+    if (response?.status === 409 && ['slot_closed', 'slot_started', 'coach_occupied'].includes(response.data?.code)) {
+      showToast(response.data.message || t('目前無法預約，請重新選擇'), 'warning')
       setSessionReloadKey(key => key + 1)
       return true
     }
@@ -1863,15 +1879,17 @@ export default function BookingFlowPage() {
           : equipmentOption === 'extra_time_help'
           ? shouldChargeExtraEquipment ? equipmentOption : null
           : equipmentOption
-        const fetchedSessions = courseDate === selectedDate
-          ? sessions
-          : await fetchCourseSessions(selectedCourseTemplate, courseDate, { resort: selectedResort, staff_link: staffHoldToken })
+        const fetchedSessions = await fetchCourseSessions(selectedCourseTemplate, courseDate, {
+          campus_id: selectedCampusId, resort: selectedResort, staff_link: staffHoldToken,
+          ability_level: selectedAbilityLevel, language: selectedLanguage || 'zh',
+          people_count: peopleCount, coach_id: selectedCoach,
+        })
         const daySessions = Array.isArray(fetchedSessions)
           ? fetchedSessions
           : ((fetchedSessions as any)?.data || [])
         const daySession = (daySessions || []).find((item: any) => Number(item.id) === Number(selectedTimeSlot))
         if (!isUsableSession(daySession)) {
-          throw new Error(daySession?.closed_reason_zh || t('{date} 的此時段不可預約',{date:formatDateKey(courseDate)}))
+          throw new Error(daySession?.unavailable_reason_zh || t('{date} 的此時段不可預約',{date:formatDateKey(courseDate)}))
         }
         const priceData = await calculatePrice({
           template_id: selectedCourseTemplate,
@@ -2288,7 +2306,11 @@ export default function BookingFlowPage() {
 
         for (const course of group.courses) {
           const targetDate = addDaysToDateKey(suggested.date, getDateKeyOffset(course.date, baseDate))
-          const fetchedSessions = await fetchCourseSessions(course.courseTemplateId, targetDate, { resort: group.resort, staff_link: staffHoldToken })
+          const fetchedSessions = await fetchCourseSessions(course.courseTemplateId, targetDate, {
+            resort: group.resort, staff_link: staffHoldToken, coach_id: group.coach,
+            campus_id: group.campusId, ability_level: group.abilityLevel,
+            language: group.language, people_count: group.peopleCount,
+          })
           const daySessions = Array.isArray(fetchedSessions)
             ? fetchedSessions
             : ((fetchedSessions as any)?.data || [])
@@ -2594,7 +2616,9 @@ export default function BookingFlowPage() {
                   templates={templates}
                   sessions={sessions}
                   dateInfo={dateInfo}
+                  dateInfoLoading={dateInfoLoading}
                   isCoachesLoading={isCoachesLoading}
+                  coachUnavailableReason={coachUnavailableReason}
                   isTemplatesLoading={isTemplatesLoading}
                   onWarn={(msg: string) => showToast(msg, 'warning')}
                   coachSearchTerm={coachSearchTerm}
@@ -2980,8 +3004,8 @@ function Step1ServiceSelection({
 
 // ============== Step 2: 滑雪配置（子欄位切換） ==============
 function Step2SkiConfiguration({
-  field, courseCategories, courseTypes, resorts, coaches, templates, sessions, dateInfo, onWarn,
-  isCoachesLoading, isTemplatesLoading,
+  field, courseCategories, courseTypes, resorts, coaches, templates, sessions, dateInfo, dateInfoLoading, onWarn,
+  isCoachesLoading, isTemplatesLoading, coachUnavailableReason,
   coachSearchTerm, setCoachSearchTerm,
   coachLevelFilter, setCoachLevelFilter, coachLevelOptions,
   state, actions,
@@ -3341,6 +3365,9 @@ function Step2SkiConfiguration({
             </p>
           </button>
 
+          {!isCoachesLoading && coachUnavailableReason && (
+            <p role="status" className="rounded-sm bg-amber-50 p-3 text-sm text-amber-900">{coachUnavailableReason}</p>
+          )}
           {isCoachesLoading ? (
             <div className="rounded-sm border border-[#bfdbfe] bg-[#eff6ff] p-4">
               <div className="flex items-center gap-3">
@@ -3571,7 +3598,13 @@ function Step2SkiConfiguration({
                 if (!dateKey) return <div key={`empty-${index}`} className="h-11" />
 
                 const selected = state.selectedCourseDates?.includes(dateKey)
-                const disabled = !isBookableDateKey(dateKey, dateInfo)
+                const disabled = !dateInfo || !isBookableDateKey(dateKey, dateInfo)
+                const reason = dateInfo?.unavailable_dates?.[dateKey]
+                const reasonLabel = reason?.code === 'full' ? t('已滿')
+                  : reason?.code === 'started' ? t('已開始')
+                  : reason?.code === 'coach_occupied' ? t('教練忙碌')
+                  : reason?.code === 'closed' ? t('停售')
+                  : reason ? t('不可預約') : ''
                 const today = dateKey === toDateKey(new Date())
                 const dayNumber = Number(dateKey.split('-')[2])
                 const sharedSlots = selectedTemplateInfo?.shared_class_enabled
@@ -3588,7 +3621,8 @@ function Step2SkiConfiguration({
                     type="button"
                     disabled={disabled}
                     onClick={() => actions.toggleCourseDate(dateKey)}
-                    aria-label={[dateKey,sharedLabel,disabled ? t('不可預約') : ''].filter(Boolean).join(' · ')}
+                    aria-label={[dateKey, reason?.message_zh || sharedLabel, disabled && !reason ? t('不可預約') : ''].filter(Boolean).join(' · ')}
+                    title={reason?.message_zh}
                     aria-pressed={Boolean(selected)}
                     className={`flex ${selectedTemplateInfo?.shared_class_enabled ? 'min-h-14 flex-col' : 'h-11'} items-center justify-center rounded-sm border text-sm font-semibold transition-colors ${
                       selected
@@ -3601,11 +3635,14 @@ function Step2SkiConfiguration({
                     }`}
                   >
                     {dayNumber}
-                    {sharedLabel && <span className={`mt-0.5 text-[9px] leading-tight ${selected ? 'text-white' : 'text-[#2b5f8f]'}`}>{sharedLabel}</span>}
+                    {(reasonLabel || sharedLabel) && <span className={`mt-0.5 text-[9px] leading-tight ${selected ? 'text-white' : disabled ? 'text-slate-500' : 'text-[#2b5f8f]'}`}>{reasonLabel || sharedLabel}</span>}
                   </button>
                 )
               })}
             </div>
+            {!dateInfo && <p role="status" className="mt-3 text-xs text-slate-600">
+              {dateInfoLoading ? t('正在查詢可預約日期') : t('目前無法載入可預約日期，請切換月份重試')}
+            </p>}
             {selectedTemplateInfo?.shared_class_enabled && <p className="mt-3 text-xs text-[#64748b]">{t(selectedTemplateInfo.shared_class_fixed_dates
               ? '僅可選擇學校已公布的日期，選好日期後可查看各時段剩餘名額。'
               : '標示人數的日期已有同程度團體班；沒有標示的日期也可選，報名後開始湊班。選好日期後可查看各時段剩餘名額。')}</p>}
@@ -3690,9 +3727,9 @@ function Step2SkiConfiguration({
                     : t('湊班 {registered}/{minimum} 人・剩 {count} 位',{registered:s.shared_class.registered_students,minimum:s.shared_class.minimum_students,count:s.shared_class.remaining_capacity})
                   : t('新班・報名後開始湊班')}
               </p>}
-              {(s.is_closed || s.is_full) && (
+              {!isUsableSession(s) && (
                 <span className="mt-1 inline-block px-1.5 py-0.5 bg-red-100 text-red-700 rounded text-xs font-semibold">
-                  {s.is_closed ? t('已暫停接單') : t("已滿")}
+                  {s.unavailable_reason_zh || (s.is_closed ? t('已暫停接單') : t('已滿'))}
                 </span>
               )}
             </button>

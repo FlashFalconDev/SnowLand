@@ -12,7 +12,7 @@ from rest_framework.test import APIClient
 
 from API import tests_order_amendments as fixtures
 from Resorts.models import PaymentAccount, ResortFee
-from booking.models import Booking, BookingClosure, MemberDetail, OrderAmendment, Payment
+from booking.models import Booking, BookingClosure, MemberDetail, OrderAmendment, Payment, Reservation, ReservationGroup
 from booking.operations import record_order_revision
 from Coach.models import Coach, CoachCourseLevel, CoachResort
 from Coach.payroll import specified_payroll_fee
@@ -68,6 +68,46 @@ class OrderAmendmentConfirmTests(TestCase):
     def confirm_body(self, draft, quote):
         return {**draft, 'quote_token': quote['quote_token'], 'request_key': str(uuid.uuid4()),
             'reason': 'QA客人指定教練', 'confirmed': True}
+
+    def test_coach_change_releases_old_slot_and_preserves_price(self):
+        draft = self.historical_price_draft()
+        old_coach = Coach.objects.create(client=self.tenant, name='QA 原指定教練', languages=['zh'])
+        self.reservation.preferred_coach = old_coach
+        self.reservation.is_preferred_coach = True
+        self.reservation.status = 'manually_assigned'
+        self.reservation.save()
+        self.reservation.bookings.update(is_scheduled=True)
+        self.template.sessions.create(start_time=self.booking.start_time, end_time=self.booking.end_time)
+        endpoint = '/booking/snowland/api/course-sessions/'
+        query = {'template_id': self.template.pk, 'date': str(self.day), 'coach_id': old_coach.pk}
+        self.assertTrue(self.api.get(endpoint, query).data[0]['is_coach_occupied'])
+        preview = self.api.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        response = self.api.post(self.url_confirm, self.confirm_body(draft, preview.data['data']), format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data['data']['difference_amount'], 0)
+        self.assertFalse(self.api.get(endpoint, query).data[0].get('is_coach_occupied', False))
+        query['coach_id'] = draft['changes'][0]['preferred_coach_id']
+        self.assertTrue(self.api.get(endpoint, query).data[0]['is_coach_occupied'])
+
+    def test_reschedule_rechecks_capacity_after_quote_and_keeps_original_slot(self):
+        self.template.max_capacity = 1
+        self.template.save(update_fields=['max_capacity'])
+        moved_date = self.day + timedelta(days=2)
+        draft = fixtures.OrderAmendmentQuoteTests.draft(self, number_of_people=1)
+        draft['changes'][0]['courses'][0]['date'] = str(moved_date)
+        preview = self.api.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        other_group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus_a)
+        competing = Reservation.objects.create(group=other_group, resort=self.resort_a, course_template=self.template)
+        Booking.objects.create(reservation=competing, course_template=self.template, date=moved_date,
+                               start_time=self.booking.start_time, end_time=self.booking.end_time)
+        response = self.api.post(self.url_confirm, self.confirm_body(draft, preview.data['data']), format='json')
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertIn('滿額', str(response.data))
+        self.booking.refresh_from_db()
+        self.assertEqual(self.booking.date, self.day)
+        self.assertFalse(self.group.amendments.exists())
 
     def test_coach_only_preserves_final_price_and_existing_topup(self):
         draft = self.historical_price_draft()
