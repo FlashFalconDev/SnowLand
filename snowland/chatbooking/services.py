@@ -368,7 +368,7 @@ def option_payload(client, values, field, month=None):
             "timeSlot": values.get("session_id"),
             "courseTemplate": values.get("template_id"),
         }
-        response = CoachListAPI().get(RequestProxy(query=query))
+        response = CoachListAPI().get(RequestProxy(query=query), client_code=client.internal_code)
         if response.status_code >= 400:
             raise ValueError("無法查詢教練")
         tenant_coach_ids = set(

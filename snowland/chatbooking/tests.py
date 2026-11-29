@@ -1925,6 +1925,7 @@ class ChatBookingOrderIntegrationTests(TestCase):
         )
 
     def test_chat_confirmation_rechecks_specified_coach_after_quote(self):
+        Client.objects.create(name="Other School", internal_code="other-school", is_active=True)
         self.resort.auto_scheduling_enabled = True
         self.resort.save(update_fields=['auto_scheduling_enabled'])
         coach = Coach.objects.create(client=self.tenant, name='Chat booking coach', languages=['zh'])
