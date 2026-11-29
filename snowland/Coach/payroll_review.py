@@ -6,6 +6,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from Client.models import Client
+from booking.models import Payment
 from .models import PayrollStatement
 from .vehicle_payroll import vehicle_deduction_plan
 
@@ -18,6 +19,9 @@ def publish_statement(statement, deadline, expected_reviewed_at=None):
         raise ValueError('只能送出草稿薪資單，請重新載入目前狀態')
     if statement.lines.filter(booking__reservation__group__is_test=True).exists():
         raise ValueError('薪資草稿含測試訂單，請先重新計算薪資再送出')
+    imported_orders = Payment.objects.live().filter(DataJSON__has_key='import_source').values('reservation_group_id')
+    if statement.lines.filter(line_type='referral', booking__reservation__group_id__in=imported_orders).exists():
+        raise ValueError('薪資草稿含待核對的舊匯入介紹費，請先重新計算薪資並交由財務核對')
     if deadline < timezone.localdate() or deadline <= statement.period_end:
         raise ValueError('確認截止日不能早於今天，且必須晚於結算結束日')
     if not statement.lines.exists() or statement.total_amount < 0:

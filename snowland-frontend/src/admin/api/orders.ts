@@ -3,6 +3,7 @@
  */
 import adminApi from './axios'
 import type { OrderSettlement } from '../../components/booking/SettlementSummary'
+import type { OrderReferrer } from './referralFees'
 
 export type ReservationStatus =
   | 'created' | 'cancelled' | 'auto_assigned' | 'manually_assigned'
@@ -106,6 +107,7 @@ export interface Order {
   marketing_source_detail?: string
   marketing_source_override?: string | null
   marketing_source_options?: string[]
+  referral?: OrderReferrer
   import_lesson_notes?: Record<string, string>
   line_group_url?: string
   line_group_qr_url?: string
