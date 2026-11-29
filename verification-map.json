@@ -2,6 +2,35 @@
   "version": 1,
   "features": [
     {
+      "id": "referral-fees",
+      "name": "教練現金介紹費",
+      "routes": {
+        "finance": "/{client_code}/console/payroll/referrals",
+        "order": "/{client_code}/console/orders?order_id={id}",
+        "reportApi": "/api/admin/{client_code}/orders/referral-fees/",
+        "attributionApi": "/api/admin/{client_code}/orders/{id}/referral/"
+      },
+      "permission": "總部人員須有明確指派的 referral_fees 權限，並受授權校區限制；從訂單頁開啟明細另需對應訂單頁面的權限。",
+      "testEnvironment": "snowland.test_settings 的記憶體 SQLite；瀏覽器使用隔離的 SQLite 合成訂單和兩種授權帳號。",
+      "checks": [
+        {
+          "id": "api-referral-fees",
+          "command": "cd snowland; python manage.py test API.tests_referral_fees API.tests_payroll_referrals API.tests_payroll_settlement booking.tests_tenant_loyalty --settings=snowland.test_settings",
+          "expected": "員工連結與會員紅利歸屬分開，補登有校區權限與稽核，草稿可重算，已送出須更正，列表與 CSV 可比對薪資快照。"
+        },
+        {
+          "id": "browser-referral-fees",
+          "viewports": ["1440x1000", "390x844"],
+          "steps": [
+            "以財務帳號查詢跨比例訂單，展開堂次明細，篩選已發放並下載 CSV。",
+            "開啟已發放的訂單確認更正提示；以未送出訂單驗證原因必填，補登後重載訂單。",
+            "確認手機的篩選與表格可操作，再以只有訂單查看權限的帳號確認介紹費入口隱藏。"
+          ],
+          "expected": "表格可獨立橫向捲動。畫面與 CSV 反映相同篩選。已送出薪資只顯示更正提示。"
+        }
+      ]
+    },
+    {
       "id": "insurance-prepaid-ledger",
       "name": "保險預付保費帳本",
       "routes": {

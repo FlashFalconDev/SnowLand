@@ -15,6 +15,9 @@ export function canUseFrontendSupport(basePath: string, user?: AdminUser | null)
 
 export function hasAdminPermission(user: AdminUser | null | undefined, permission?: string): boolean {
   if (!permission) return !!user?.is_manager || !!user?.is_superuser
+  if (permission === 'referral_fees') {
+    return !!user?.is_manager && user.role === 'hq_admin' && (user.permissions || []).includes(permission)
+  }
   if (permission === 'insurance_ledger_finance') {
     return !!user?.is_manager && user.role === 'hq_admin' && !!user.can_view_all_campuses
       && (user.permissions || []).includes(permission)

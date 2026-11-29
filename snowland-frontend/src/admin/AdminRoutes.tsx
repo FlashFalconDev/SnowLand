@@ -34,6 +34,7 @@ import MyLeavesPage from './pages/my/MyLeavesPage'
 import ApplyLeavePage from './pages/my/ApplyLeavePage'
 import MyPayrollPage from './pages/my/MyPayrollPage'
 import OperationsHubPage from './pages/OperationsHubPage'
+import ReferralFeesPage from './pages/ReferralFeesPage'
 import FrontendSupportPage from './pages/FrontendSupportPage'
 
 import type { ReactElement } from 'react'
@@ -81,6 +82,7 @@ const pages: Record<ConsolePath, ReactElement> = {
   'payment-settings': <PaymentSettingsPage section="accounts" />,
   'payroll/rules': <OperationsHubPage initialTab="payroll-rules" fixed />,
   'payroll': <OperationsHubPage initialTab="payroll" fixed />,
+  'payroll/referrals': <ReferralFeesPage />,
   'payroll/incentives': <OperationsHubPage initialTab="staff-incentives" fixed />,
   'payroll/documents': <OperationsHubPage initialTab="payroll-documents" fixed />,
   'my/payroll': <MyPayrollPage />,

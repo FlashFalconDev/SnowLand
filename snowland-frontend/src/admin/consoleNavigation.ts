@@ -53,6 +53,7 @@ export const consoleNavigation = [
     { path: 'payment-settings', label: '收款帳戶與幣別', access: 'payment_accounts' },
     { path: 'payroll/rules', label: '教練計薪規則', access: 'payroll_rules' },
     { path: 'payroll', label: '薪資單與月結', access: 'payroll_statements' },
+    { path: 'payroll/referrals', label: '教練現金介紹費', access: 'referral_fees' },
     { path: 'payroll/incentives', label: '行政獎金', access: 'staff_incentives' },
     { path: 'payroll/documents', label: '薪資文件設定', access: 'payroll_documents' },
     { path: 'my/payroll', label: '我的薪資', access: '@coach' },

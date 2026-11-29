@@ -44,6 +44,7 @@ from Client.tenant_settings import (
     test_order_financial_override_enabled, test_order_marking_enabled,
 )
 from .payroll_security import PayrollCsrfMixin
+from . import referral_fees
 from .coach_workload import coach_workload, photography_booking_filter, workload_resorts
 from .order_scheduling import console_schedule_choices, photography_reservations
 from Coach.course_summary import summarize_course_payroll
@@ -1863,6 +1864,8 @@ class OrderAdminViewSet(ModelViewSet):
         else:
             self.permission_key = {
                 'export': 'order_export',
+                'referral': referral_fees.PERMISSION,
+                'referral_report': referral_fees.PERMISSION,
                 'payment_link': 'order_payments',
                 'amendment_balances': 'order_payments',
                 'amendment_workflow': 'order_payments',
@@ -2002,13 +2005,11 @@ class OrderAdminViewSet(ModelViewSet):
         ):
             raise PermissionDenied('校區人員只能查看所屬校區訂單摘要')
 
-    def get_queryset(self):
+    def _order_scope(self):
         tenant = getattr(self.request, 'tenant', None)
         if not tenant:
             return ReservationGroup.objects.none()
         qs = ReservationGroup.objects.live().filter(client=tenant)
-        if self.action == 'list' and self.request.query_params.get('include_test') != '1':
-            qs = exclude_test_orders(qs)
         # Headquarters' "all campuses" order history includes disabled campuses.
         # New orders and campus staff access still use active-campus scope.
         all_headquarters_history = (
@@ -2021,6 +2022,12 @@ class OrderAdminViewSet(ModelViewSet):
             today = timezone.localdate()
             upcoming = Booking.objects.live().filter(date__range=(today, today + timedelta(days=10)))
             qs = qs.filter(pk__in=upcoming.values('reservation__group_id'))
+        return qs
+
+    def get_queryset(self):
+        qs = self._order_scope()
+        if self.action == 'list' and self.request.query_params.get('include_test') != '1':
+            qs = exclude_test_orders(qs)
         qs = qs.order_by('-created_at').select_related('user', 'campus').prefetch_related(
             Prefetch(
                 'reservations',
@@ -2080,7 +2087,7 @@ class OrderAdminViewSet(ModelViewSet):
 
         balance_filter = params.get('balance_status')
         if (balance_filter and self.action == 'list' and params.get('workflow') == 'payments'
-                and not self._is_campus_order_viewer() and order_refund_charge_enabled(tenant)):
+                and not self._is_campus_order_viewer() and order_refund_charge_enabled(self.request.tenant)):
             from booking.amendment_workflow import workflow_filter
             qs = qs.filter(pk__in=workflow_filter(balance_filter).values('group_id'))
 
@@ -2152,6 +2159,8 @@ class OrderAdminViewSet(ModelViewSet):
                 and order_source_override_enabled(request.tenant)
             ):
                 detail['marketing_source_options'] = _get_booking_form_options(request.tenant)['referral_source_options']
+        if referral_fees.can_manage_referrals(request):
+            detail['referral'] = referral_fees.order_referral_data(self._order_scope(), instance)
         return Response({'code': 200, 'msg': 'OK', 'data': detail})
 
     @action(detail=True, methods=['post'], url_path='test-status')
@@ -2236,6 +2245,58 @@ class OrderAdminViewSet(ModelViewSet):
                 }, ensure_ascii=False),
             )
         return Response({'code': 200, 'msg': '客人來源已儲存', 'data': {'marketing_source_override': value}})
+
+    @action(detail=True, methods=['get', 'put'], url_path='referral')
+    def referral(self, request, *args, **kwargs):
+        from django.middleware.csrf import get_token
+        from rest_framework.authentication import SessionAuthentication
+
+        if not referral_fees.can_manage_referrals(request):
+            raise PermissionDenied('只有具教練現金介紹費權限的總部人員可以操作。')
+        scope = self._order_scope()
+        if request.method == 'GET':
+            get_token(request._request)
+            group = get_object_or_404(scope, pk=kwargs['pk'])
+            return Response({'code': 200, 'data': referral_fees.order_referral_data(scope, group, include_candidates=True)})
+
+        SessionAuthentication().enforce_csrf(request)
+        if (not isinstance(request.data, dict) or set(request.data) != {'referral_user_id', 'reason'}
+                or type(request.data['referral_user_id']) not in (int, type(None))
+                or not isinstance(request.data['reason'], str)):
+            return Response({'code': 400, 'msg': '請指定介紹人並填寫補登原因。'}, status=400)
+        serializer = referral_fees.ReferralChangeInput(data=request.data)
+        if not serializer.is_valid():
+            return Response({'code': 400, 'msg': '請選擇介紹人並填寫 500 字以內的原因。'}, status=400)
+        try:
+            group = referral_fees.change_referrer(scope, request.tenant, kwargs['pk'], request.user,
+                                                   serializer.validated_data['referral_user_id'], serializer.validated_data['reason'])
+        except ValueError as exc:
+            return Response({'code': 409, 'msg': str(exc)}, status=409)
+        return Response({'code': 200, 'msg': '介紹人已儲存', 'data': referral_fees.order_referral_data(scope, group)})
+
+    @action(detail=False, methods=['get'], url_path='referral-fees')
+    def referral_report(self, request, *args, **kwargs):
+        if not referral_fees.can_manage_referrals(request):
+            raise PermissionDenied('只有具教練現金介紹費權限的總部人員可以查詢。')
+        from itertools import islice
+
+        filters = referral_fees.ReferralFilters(data=request.query_params)
+        filters.is_valid(raise_exception=True)
+        scope = self._order_scope()
+        export = request.query_params.get('export') == 'csv'
+        criteria = dict(filters.validated_data)
+        if export:
+            criteria.pop('before', None)
+            return referral_fees.referral_csv(referral_fees.report_rows(scope, request.tenant, criteria))
+        rows = referral_fees.report_rows(scope, request.tenant, criteria)
+        try:
+            records = list(islice(rows, 51))
+        finally:
+            rows.close()
+        return Response({'code': 200, 'data': {
+            'list': records[:50], 'next_before': records[49]['order_id'] if len(records) > 50 else None,
+            'options': referral_fees.report_options(scope, request.tenant, request),
+        }}, headers={'Cache-Control': 'no-store'})
 
     @action(detail=False, methods=['get'], url_path='export')
     def export(self, request, *args, **kwargs):
@@ -3411,12 +3472,22 @@ class CoachPayRuleAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
     @action(detail=False, methods=['get'], url_path='coaches')
     def coaches(self, request, *args, **kwargs):
+        from Coach.payroll import eligible_referral_coaches, referral_orders
+
         qs = Coach.objects.filter(client=request.tenant)
         allowed = set(_campus_ids(request))
+        referral_campuses = defaultdict(set)
+        if request.query_params.get('include_referrals') == '1':
+            eligible = eligible_referral_coaches(request.tenant).values('user_id')
+            for user_id, campus_id in referral_orders().filter(
+                client=request.tenant, campus_id__in=allowed, referral_user_id__in=Subquery(eligible),
+                referral_pending=False, referral_completion_date__isnull=False,
+            ).values_list('referral_user_id', 'campus_id').order_by().distinct():
+                referral_campuses[user_id].add(campus_id)
         if allowed and (
             not request.can_view_all_campuses or request.selected_campus_id is not None
         ):
-            qs = qs.filter(campuses__id__in=allowed).distinct()
+            qs = qs.filter(Q(campuses__id__in=allowed) | Q(user_id__in=referral_campuses)).distinct()
         rows = []
         for coach in qs.prefetch_related('campuses').order_by('name', 'id'):
             assigned = {campus.id for campus in coach.campuses.all()}
@@ -3424,6 +3495,7 @@ class CoachPayRuleAdminViewSet(PayrollCsrfMixin, ModelViewSet):
                 'id': coach.id,
                 'name': coach.name,
                 'campus_ids': sorted(assigned),
+                'referral_campus_ids': sorted(referral_campuses[coach.user_id]),
                 'can_manage': bool(getattr(request, 'can_view_all_campuses', False) or (assigned and assigned.issubset(allowed))),
             })
         return Response({'code': 200, 'msg': '教練清單取得成功', 'data': {'list': rows, 'total': len(rows)}})
@@ -3662,18 +3734,21 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
     @action(detail=False, methods=['post'])
     def calculate(self, request, *args, **kwargs):
-        from Coach.payroll import calculate_payroll_statement
+        from Coach.payroll import calculate_payroll_statement, coach_referral_orders, eligible_referral_coaches
         try:
             coach = Coach.objects.get(pk=request.data.get('coach'), client=request.tenant)
             campus = Campus.objects.get(pk=request.data.get('campus'), client=request.tenant)
             if campus.id not in _campus_ids(request):
                 raise PermissionDenied('不能結算其他校區')
-            if not coach.campuses.filter(pk=campus.id).exists():
-                raise ValueError('教練未被指派到此校區，請先至教練管理確認')
             period_start = datetime.strptime(request.data.get('period_start', ''), '%Y-%m-%d').date()
             period_end = datetime.strptime(request.data.get('period_end', ''), '%Y-%m-%d').date()
             if period_end < period_start:
                 raise ValueError('結束日不能早於開始日')
+            if not coach.campuses.filter(pk=campus.id).exists() and not (
+                eligible_referral_coaches(request.tenant).filter(pk=coach.pk).exists()
+                and coach_referral_orders(coach, campus, period_start, period_end).exists()
+            ):
+                raise ValueError('教練未被指派到此校區，且本期無可結算的介紹訂單')
             statement = calculate_payroll_statement(coach=coach, campus=campus, period_start=period_start, period_end=period_end)
         except (Coach.DoesNotExist, Campus.DoesNotExist, TypeError, ValueError) as exc:
             return Response({'code': 400, 'msg': str(exc) or '請檢查教練、校區與日期'}, status=400)
