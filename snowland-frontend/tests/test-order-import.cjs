@@ -14,7 +14,7 @@ const fakeFile = { name: 'orders.xlsx', size: 100 }
 const issue = (code, level, message, row = 3, first = row, columns = ['指定教練']) => ({
   row_number: row, order_row_number: first, group_key: `EXT-${first}`, level, code, message_zh: message, columns,
 })
-const pendingCoach = issue('coach_pending', 'warning', '教練欄填了付款方式，已忽略。這堂會先建單、教練待排，請由行政補排。', 5, 3)
+const pendingCoach = issue('coach_pending', 'warning', '教練欄填了付款方式，已視為不指定。符合條件的課程會在匯入時自動排課。', 5, 3)
 const coachConflict = issue('coach_conflict', 'error', '教練已佔用，請換一位教練或留空後重傳。', 6)
 const full = issue('full', 'warning', '本堂會超賣，訂單預設跳過。', 7, 7, ['開始時間'])
 const underpaid = issue('order_price_gap', 'warning', '待補款 500 元，匯入後請到後台結清。', 3, 3, ['已收款金額'])
@@ -43,7 +43,14 @@ const preview = {
 const result = {
   ...preview, status: 'partial', summary: { ...preview.summary, created: 1, skipped: 0, failed: 1 },
   commit_results: [
-    { row_number: 3, group_key: 'EXT-1', status: 'created', order_id: 9, order_number: 'SN-9', overbooked: true, issues: [] },
+    {
+      row_number: 3, group_key: 'EXT-1', status: 'created', order_id: 9, order_number: 'SN-9', overbooked: true, issues: [],
+      scheduling: [
+        { row_number: 3, status: 'assigned' },
+        { row_number: 4, status: 'pending_confirmation' },
+        { row_number: 5, status: 'manual', reason: '此雪場未開啟自動排課，請由行政安排。' },
+      ],
+    },
     { row_number: 4, group_key: 'EXT-2', status: 'failed', issues: [issue('coach_conflict', 'error', '教練已佔用')] },
   ],
 }
@@ -97,6 +104,7 @@ async function verify() {
   let tree = page()
   const instructions = renderToStaticMarkup(nodes(tree, node => node.type === 'section')[0])
   assert.match(instructions, /從最後一列範例的下一列開始填/)
+  assert.match(instructions, /留空或填「不指定」時/)
   assert.match(instructions, /同單攝影另填一列，沿用主課單號，堂次備註整格只寫「隨單加購」，排課資料和金額留空/)
   assert.equal(button(tree, '上傳並預覽').props.disabled, true)
   const fileInput = nodes(tree, node => node.type === 'input' && node.props.type === 'file')[0]
@@ -125,13 +133,16 @@ async function verify() {
   assert.match(finalHtml, /\/test-school\/console\/orders\/edit\?order_id=9/)
   assert.match(finalHtml, /\/test-school\/membership/)
   assert.match(finalHtml, /已記錄超賣匯入/)
+  assert.match(finalHtml, /第 3 列 · 已排課/)
+  assert.match(finalHtml, /第 4 列 · 待教練確認/)
+  assert.match(finalHtml, /第 5 列 · 需人工安排 · 此雪場未開啟自動排課/)
 
   states = []
   cursor = 0
   const detail = () => { cursor = 0; return context.exports.PreviewDetails({ batch: preview }) }
   const all = renderToStaticMarkup(detail())
   for (const value of [
-    '綁定既有會員', '已跳過 2 列範例', '指定教練', '教練已佔用', '本堂已停收', '教練待排',
+    '綁定既有會員', '已跳過 2 列範例', '指定教練', '教練已佔用', '本堂已停收', '已視為不指定',
     '可匯入（請核對）', '請改檔後重傳', '滿堂預設跳過', '處理結果與下一步', '預設可建單', '有警告',
     '本單各堂加總＝$3,000', '本單各堂加總＝$1,200', '首列已收款＝$1,400', '收款核對差額 $200', '第 5 列 $2,000',
     '應收 $3,500 · 實收 $3,000 · 待補款 $500', '應收 $1,000 · 實收 $1,200 · 待退款 $200',
@@ -144,9 +155,9 @@ async function verify() {
   assert.doesNotMatch(renderToStaticMarkup(detail()), /教練已佔用/)
   button(detail(), '請改檔後重傳').props.onClick()
   assert.match(renderToStaticMarkup(detail()), /教練已佔用/)
-  assert.doesNotMatch(renderToStaticMarkup(detail()), /教練待排/)
+  assert.doesNotMatch(renderToStaticMarkup(detail()), /已視為不指定/)
   button(detail(), '可匯入（請核對）').props.onClick()
-  assert.match(renderToStaticMarkup(detail()), /教練待排/)
+  assert.match(renderToStaticMarkup(detail()), /已視為不指定/)
   assert.doesNotMatch(renderToStaticMarkup(detail()), /教練已佔用/)
 
   states = []

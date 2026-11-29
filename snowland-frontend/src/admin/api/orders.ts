@@ -81,6 +81,7 @@ export interface Order {
   id: number
   sn: string
   is_test?: boolean
+  can_schedule_unassigned?: boolean
   can_mark_test?: boolean
   can_check_test_status?: boolean
   name: string

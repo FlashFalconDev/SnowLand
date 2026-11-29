@@ -116,6 +116,7 @@ function PreviewDetails({ batch }: { batch: ImportBatch }) {
 
 function CommitResults({ batch, clientCode }: { batch: ImportBatch, clientCode: string }) {
   const { summary } = batch
+  const schedulingLabels = { assigned: '已排課', pending_confirmation: '待教練確認', manual: '需人工安排' } as const
   const ungrouped = batch.row_results.filter(issue => !issue.group_key && issue.level === 'error')
   return <section className={card} aria-labelledby="import-result">
     <h2 id="import-result" className="flex items-center gap-2 text-lg font-semibold"><CheckCircle2 size={20} />匯入結果</h2>
@@ -128,6 +129,9 @@ function CommitResults({ batch, clientCode }: { batch: ImportBatch, clientCode: 
         {order.order_id && <Link className="inline-flex min-h-11 items-center font-semibold text-violet-700 underline dark:text-violet-300"
           to={'/' + clientCode + '/console/orders/edit?order_id=' + order.order_id}>{order.order_number}</Link>}
         {order.overbooked && <p className="text-amber-800 dark:text-amber-300">已記錄超賣匯入</p>}
+        {order.scheduling?.map(lesson => <p key={lesson.row_number}>
+          第 {lesson.row_number} 列 · {schedulingLabels[lesson.status]}{lesson.reason && ` · ${lesson.reason}`}
+        </p>)}
         {order.issues.map((issue, index) => <p key={index}>
           第 {issue.row_number} 列{issue.columns.length > 0 && ` · ${issue.columns.join('、')}`} · {issue.message_zh}
         </p>)}
@@ -219,7 +223,7 @@ export default function OrderImportPage() {
     <h1 className="text-2xl font-bold">匯入已購訂單</h1>
     <section className={card}>
       <h2 className="text-lg font-semibold">填寫並上傳範本</h2>
-      <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">從最後一列範例的下一列開始填。一堂填一列，同一張單各列用相同訂單編號，聯絡和付款資料只填首列。教練未排可留空。</p>
+      <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">從最後一列範例的下一列開始填。一堂填一列，同一張單各列用相同訂單編號，聯絡和付款資料只填首列。教練可填姓名或 ID。留空或填「不指定」時，尚未開始的課程會依雪場設定嘗試自動排課。</p>
       <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">各堂已付金額加總要等於整張單的實收。同單攝影另填一列，沿用主課單號，堂次備註整格只寫「隨單加購」，排課資料和金額留空。舊版範本也能上傳。</p>
       <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">原價減折扣是應收。應收與實收不同時，請照實填本堂已付金額與正確原價、折扣，首列填整單實收。待補款或待退款會列在後台「對帳與差額」。</p>
       <button type="button" className={secondary + ' mt-3'} disabled={Boolean(action)} onClick={download}>
