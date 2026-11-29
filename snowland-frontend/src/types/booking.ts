@@ -78,6 +78,8 @@ export interface CourseSession {
   is_full?: boolean
   is_closed?: boolean
   closed_reason_zh?: string
+  is_coach_occupied?: boolean
+  unavailable_reason_zh?: string
   shared_class?: {
     status: 'collecting' | 'ready' | 'cancelled'
     registered_students: number

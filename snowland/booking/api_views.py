@@ -1,5 +1,5 @@
 from .tenant_scope import require_open_booking_resorts, resort_for_course, selected_coach_for_school
-from Client.tenant_settings import booking_capacity_recheck_enabled, booking_discount_settings, gateway_settings, google_client_id, module_enabled
+from Client.tenant_settings import booking_discount_settings, gateway_settings, google_client_id, module_enabled
 from Control.tenant_memberships import staff_profile
 from Client.memberships import member_profile as school_member_profile
 """
@@ -30,7 +30,7 @@ from django.core.validators import validate_email
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from collections import deque
-from datetime import datetime, timedelta
+from datetime import datetime, time as dt_time, timedelta
 from uuid import UUID
 
 from Client.models import Client, SiteContent
@@ -53,10 +53,11 @@ from .pre_course_questions import required_answers_complete, saved_section_answe
 from .assessment import RUBRIC_LOCATION, TECHNICAL_KEY, learning_reports
 from .coach_pre_course_summary import COACH_SUMMARY_LOCATION, experience_assessment_enabled
 from .capacity import (
-    PAYMENT_CAPACITY_CODE, Slot, capacity_payment_hold, cart_capacity_slots, checkout_closure_conflicts,
-    checkout_conflicts, parse_booking_time, slot_conflict_response, slot_unavailable_reasons,
+    PAYMENT_CAPACITY_CODE, Slot, capacity_payment_hold, cart_booking_slots, checkout_booking_conflicts,
+    coach_leave_dates, customer_coach_occupancy, occupied_by_interval, parse_booking_time, shared_class_unavailable,
+    slot_conflict_response, slot_unavailable_reasons, template_open_on,
 )
-from .closures import active_booking_closures, matching_booking_closure
+from .closures import active_booking_closures
 from .checkout_policies import checkout_policy_payload, accepted_checkout_policies
 from .discount_usage import rebuild_discount_usage, record_checkout_discount_usage
 from .media_files import course_media_url, private_file_response
@@ -80,14 +81,6 @@ class TenantResolutionError(Exception):
     """租戶解析失敗:URL 沒給 client_code 且系統內有 0 或多於 1 個 active client"""
     pass
 
-
-SCHEDULED_RESERVATION_STATUSES = [
-    'auto_assigned',
-    'manually_assigned',
-    'pending_coach_confirmation',
-    'form_filled',
-    'completed',
-]
 
 PENDING_COACH_CONFIRMATION_MESSAGE = '訂單已建立，但部分課程需要教練確認接課，確認前暫不開放付款。'
 SCHEDULING_FAILED_PAYMENT_MESSAGE = '訂單已建立但自動排課失敗，確認排課前暫不開放付款。'
@@ -135,13 +128,9 @@ def payment_hold_response(message, hold_status):
 
 
 def checkout_slot_conflicts(tenant, cart, *, split_reservations=False, exclude_staff_link_id=None):
-    slot_resorts = cart_capacity_slots(tenant, cart, split_reservations=split_reservations)
-    conflicts = checkout_closure_conflicts(tenant, slot_resorts)
-    if conflicts or not booking_capacity_recheck_enabled(tenant):
-        return conflicts
-    return checkout_conflicts(
-        (slot for slot, _ in slot_resorts if not slot.template.shared_class_enabled),
-        exclude_staff_link_id=exclude_staff_link_id,
+    return checkout_booking_conflicts(
+        tenant, cart_booking_slots(tenant, cart, split_reservations=split_reservations),
+        exclude_staff_link_id=exclude_staff_link_id, validate_sessions=True,
     )
 
 
@@ -1040,6 +1029,77 @@ class SiteContentListAPI(APIView):
         return response
 
 
+class PublicSlotAvailability:
+    def __init__(self, tenant, params, dates):
+        self.tenant = tenant
+        self.dates = dates
+        self.now = timezone.localtime()
+        self.closures = active_booking_closures(tenant, min(dates), max(dates)) if dates else ()
+        self.resort = Resorts.objects.filter(client=tenant, name=params.get('resort')).first()
+        self.campus_id = params.get('campus_id')
+        self.ability_level = params.get('ability_level')
+        self.language = params.get('language') or 'zh'
+        people = params.get('people_count') or ''
+        self.people_count = max(1, int(people)) if people.isdecimal() else 1
+        token = params.get('staff_link')
+        self.staff_link_id = None
+        if token:
+            try:
+                self.staff_link_id = StaffBookingLink.objects.filter(
+                    client=tenant, token=UUID(token),
+                ).values_list('pk', flat=True).first()
+            except ValueError:
+                raise ValueError('代客訂課連結格式錯誤')
+
+    def classes(self, template):
+        if not template.shared_class_enabled or not self.ability_level:
+            return {}
+        if not self.resort:
+            if self.campus_id:
+                raise ValueError('校區或雪場設定無效')
+            return {}
+        campuses = self.resort.campuses.filter(client=self.tenant, is_active=True)
+        try:
+            if self.campus_id:
+                campuses = campuses.filter(pk=self.campus_id)
+            campus_ids = list(campuses.values_list('pk', flat=True)[:2])
+        except ValueError:
+            campus_ids = []
+        if len(campus_ids) != 1:
+            raise ValueError('校區或雪場設定無效')
+        if not template.resorts.filter(pk=self.resort.pk).exists():
+            raise ValueError('課程不適用於此雪場')
+        classes = SharedCourseClass.all_objects.filter(
+            client=self.tenant, campus_id=campus_ids[0], resort=self.resort, template=template,
+            date__in=self.dates, ability_level=self.ability_level, language=self.language,
+        )
+        if template.shared_class_fixed_dates:
+            classes = classes.filter(opening_mode='school')
+        return {(row.date, row.start_time, row.end_time): row for row in classes}
+
+    def coach_busy(self, coach_ids):
+        busy = customer_coach_occupancy(
+            self.tenant, coach_ids, self.dates, exclude_staff_link_id=self.staff_link_id,
+        )
+        for coach_id in coach_ids:
+            for day in coach_leave_dates(coach_id, self.dates):
+                busy.setdefault(coach_id, []).append((day, dt_time.min, dt_time.max))
+        return busy
+
+    def reasons(self, slot, *, shared_class=None, coach_id=None, coach_busy=(), occupied=None):
+        return slot_unavailable_reasons(
+            slot, closures=self.closures, resort_id=self.resort.pk if self.resort else None,
+            exclude_staff_link_id=self.staff_link_id, now=self.now,
+            shared_class=shared_class, requested_students=self.people_count,
+            coach_id=coach_id, coach_busy=coach_busy, occupied=occupied,
+        )
+
+
+def slot_coach_id(params, tenant):
+    coach = selected_coach_for_school(params.get('coach_id'), tenant.pk)
+    return coach.pk if coach else None
+
+
 class CoachListAPI(APIView):
     """
     GET /api/coaches/
@@ -1137,30 +1197,6 @@ class CoachListAPI(APIView):
         except (TypeError, ValueError):
             return None
         return CourseSession.objects.filter(id=session_pk, is_active=True, template__course_type__category__client=tenant).first()
-
-    def _coach_is_unavailable_for_request(self, coach, requested_dates, session):
-        if not requested_dates or not session:
-            return False
-
-        leave_ranges = CoachLeaveRequest.objects.filter(
-            coach=coach,
-            status='approved',
-            start_date__lte=max(requested_dates),
-            end_date__gte=min(requested_dates),
-        ).values_list('start_date', 'end_date')
-        for leave_start, leave_end in leave_ranges:
-            if any(leave_start <= requested_date <= leave_end for requested_date in requested_dates):
-                return True
-
-        return Booking.objects.live().filter(
-            reservation__preferred_coach=coach,
-            reservation__is_preferred_coach=True,
-            reservation__status__in=SCHEDULED_RESERVATION_STATUSES,
-            is_scheduled=True,
-            date__in=requested_dates,
-            start_time__lt=session.end_time,
-            end_time__gt=session.start_time,
-        ).exists()
 
     def get(self, request, client_code=None):
         try:
@@ -1271,9 +1307,26 @@ class CoachListAPI(APIView):
         # This is the customer booking picker, including when staff previews it.
         # Console manual assignment uses a separate, campus-scoped endpoint.
         coaches = coaches.filter(customer_selectable=True, client=tenant)
+        coaches = list(coaches)
+        slots = [
+            Slot(requested_session.template, day, requested_session.start_time, requested_session.end_time)
+            for day in requested_dates
+        ] if requested_session else []
+        try:
+            availability = PublicSlotAvailability(tenant, request.GET, requested_dates) if slots else None
+            slot_reasons = [
+                reason for slot in slots if not slot.template.shared_class_enabled
+                for reason in availability.reasons(slot)
+            ]
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=400)
+        if slot_reasons:
+            return Response({'coach_list': [], 'courses': [], 'unavailable_reason_zh': slot_reasons[0].message_zh})
+        busy = availability.coach_busy({coach.pk for coach in coaches}) if availability else {}
 
         # 組裝教練資料
         coach_list = []
+        unavailable_reason = ''
         lang_map = {
             "zh": "中文",
             "en": "英文",
@@ -1281,9 +1334,6 @@ class CoachListAPI(APIView):
         }
 
         for coach in coaches:
-            if self._coach_is_unavailable_for_request(coach, requested_dates, requested_session):
-                continue
-
             course_level = CoachCourseLevel.objects.filter(
                 coach=coach,
                 course_type=course_type,
@@ -1297,6 +1347,14 @@ class CoachListAPI(APIView):
                     allowed_coach_ids=allowed_coach_ids,
                 ):
                     continue
+            conflicts = [
+                reason for slot in slots for reason in slot_unavailable_reasons(
+                    slot, check_capacity=False, coach_id=coach.pk, coach_busy=busy.get(coach.pk, ()),
+                )
+            ]
+            if conflicts:
+                unavailable_reason = conflicts[0].message_zh
+                continue
             price_level = course_level.price_level if course_level else 'Lv1'
             ability_levels_raw = course_level.ability_levels if course_level else []
             ability_levels = normalize_ability_levels(ability_levels_raw)
@@ -1339,6 +1397,7 @@ class CoachListAPI(APIView):
             'coach_list': coach_list,
             'courses': [],
             'template_rule': course_template.get_minimum_coach_price_level_display() if course_template and course_template.minimum_coach_price_level else '',
+            'unavailable_reason_zh': unavailable_reason,
         }, status=status.HTTP_200_OK)
 
 
@@ -1492,7 +1551,7 @@ class CoachBookingsAPI(APIView):
             coach_instance = get_object_or_404(Coach, pk=coach_id, client=tenant)
 
             # 獲取已預約時段
-            booked_slots = self._get_booked_slots(coach_instance)
+            booked_slots = get_booked_slots(coach_instance)
 
             # 獲取已批准的請假日期
             approved_leaves = CoachLeaveRequest.objects.filter(
@@ -1511,27 +1570,6 @@ class CoachBookingsAPI(APIView):
             "booked_slots": booked_slots,
             "unavailable_dates": unavailable_dates
         }, status=status.HTTP_200_OK)
-
-    def _get_booked_slots(self, coach):
-        """獲取教練的已預約時段"""
-        from .models import Reservation
-
-        reservations = Reservation.objects.live().filter(
-            preferred_coach=coach,
-            status__in=['auto_assigned', 'manually_assigned', 'pending_coach_confirmation']
-        ).prefetch_related('bookings')
-
-        booked_slots = []
-        for resv in reservations:
-            for booking in resv.bookings.live().all():
-                booked_slots.append({
-                    'date': booking.date,
-                    'start_time': booking.start_time.strftime('%H:%M'),
-                    'end_time': booking.end_time.strftime('%H:%M'),
-                })
-
-        return booked_slots
-
 
 class CalculatePriceAPI(APIView):
     """
@@ -1994,7 +2032,6 @@ class CourseSessionListAPI(APIView):
     permission_classes = []  # 公開 API
 
     def get(self, request, client_code=None):
-        from datetime import datetime, date
 
         try:
             client = resolve_tenant_client(client_code)
@@ -2005,22 +2042,6 @@ class CourseSessionListAPI(APIView):
 
         template_id = request.GET.get('template_id')
         date_str = request.GET.get('date')
-        campus_id = request.GET.get('campus_id')
-        resort_name = request.GET.get('resort')
-        ability_level = request.GET.get('ability_level')
-        language = request.GET.get('language') or 'zh'
-        people_count = request.GET.get('people_count')
-        exclude_staff_link_id = None
-        staff_link_token = request.GET.get('staff_link')
-        if staff_link_token and date_str:
-            try:
-                token = UUID(staff_link_token)
-            except ValueError:
-                return Response({'error': '代客訂課連結格式錯誤'}, status=400)
-            exclude_staff_link_id = StaffBookingLink.objects.filter(
-                client=client, token=token,
-            ).values_list('pk', flat=True).first()
-
         sessions = CourseSession.objects.filter(
             is_active=True, template__course_type__category__client=client,
         ).select_related('template__course_type__category')
@@ -2044,89 +2065,54 @@ class CourseSessionListAPI(APIView):
             except ValueError:
                 return Response({'error': '日期格式錯誤'}, status=status.HTTP_400_BAD_REQUEST)
 
-            today = date.today()
-
-            # 不能預約過去
-            if check_date < today:
-                return Response([], status=status.HTTP_200_OK)
-
-        closures = active_booking_closures(client, check_date, check_date) if check_date else ()
-        resort_id = Resorts.objects.filter(client=client, name=resort_name).values_list('pk', flat=True).first() if closures and resort_name else None
-        data = []
-        for session in sessions:
-            tmpl = session.template
-            if tmpl.shared_class_enabled and not settings.SHARED_CLASS_FEATURE_ENABLED:
-                continue
-            shared_class = None
-            shared_count = 0
-            shared_capacity = tmpl.max_capacity or 6
-            if check_date and tmpl.shared_class_enabled and campus_id and resort_name and ability_level:
-                try:
-                    campus = Campus.objects.get(pk=campus_id, client=client, is_active=True)
-                    resort = campus.resorts.get(name=resort_name, client=client)
-                except (Campus.DoesNotExist, Resorts.DoesNotExist, ValueError):
-                    return Response({'error': '校區或雪場設定無效'}, status=status.HTTP_400_BAD_REQUEST)
-                if tmpl.course_type.category.client_id != client.id or not tmpl.resorts.filter(pk=resort.pk).exists():
-                    return Response({'error': '課程不適用於此雪場'}, status=status.HTTP_400_BAD_REQUEST)
-                shared_class = SharedCourseClass.objects.filter(
-                    client=client, campus=campus, resort=resort, template=tmpl,
-                    date=check_date, start_time=session.start_time, end_time=session.end_time,
-                    ability_level=ability_level, language=language,
-                ).first()
-                if tmpl.shared_class_fixed_dates and (not shared_class or shared_class.opening_mode != 'school'):
+        try:
+            availability = PublicSlotAvailability(client, request.GET, [check_date]) if check_date else None
+            coach_id = slot_coach_id(request.GET, client) if check_date else None
+            busy = availability.coach_busy({coach_id}).get(coach_id, ()) if coach_id else ()
+            classes = {}
+            data = []
+            for session in sessions:
+                tmpl = session.template
+                if tmpl.shared_class_enabled and not settings.SHARED_CLASS_FEATURE_ENABLED:
                     continue
-                if shared_class:
-                    shared_count = shared_class.registered_students
-                    shared_capacity = shared_class.max_capacity
+                shared_class = None
+                reasons = []
+                if check_date:
+                    if check_date < availability.now.date() or not template_open_on(tmpl, check_date, availability.now.date()):
+                        continue
+                    key = (check_date, session.start_time, session.end_time)
+                    if tmpl.pk not in classes:
+                        classes[tmpl.pk] = availability.classes(tmpl)
+                    shared_class = classes[tmpl.pk].get(key)
+                    if tmpl.shared_class_enabled and tmpl.shared_class_fixed_dates and not shared_class:
+                        continue
+                    reasons = availability.reasons(Slot(tmpl, *key), shared_class=shared_class,
+                                                   coach_id=coach_id, coach_busy=busy)
+                closed_reason = next((r.message_zh for r in reasons if r.code in ('closed', 'started')), '')
+                is_full = any(r.code == 'full' for r in reasons)
+                shared_count = shared_class.registered_students if shared_class else 0
+                data.append({
+                    'id': session.id,
+                    'template_id': session.template.id,
+                    'start_time': session.start_time.strftime('%H:%M'),
+                    'end_time': session.end_time.strftime('%H:%M'),
+                    'is_active': session.is_active,
+                    'is_full': is_full,
+                    'is_closed': bool(closed_reason),
+                    'closed_reason_zh': closed_reason,
+                    **({'unavailable_reason_zh': reasons[0].message_zh} if reasons else {}),
+                    **({'is_coach_occupied': True} if any(r.code == 'coach_occupied' for r in reasons) else {}),
+                    'shared_class': ({
+                        'status': shared_class.status,
+                        'registered_students': shared_count,
+                        'minimum_students': shared_class.minimum_students,
+                        'remaining_capacity': max(shared_class.max_capacity - shared_count, 0),
+                        'opening_mode': shared_class.opening_mode,
+                    } if shared_class else None),
+                })
 
-            if check_date and tmpl.shared_class_enabled and tmpl.shared_class_fixed_dates and not shared_class:
-                continue
-
-            # 檢查課程期間（雪季）
-            closed_reason = ''
-            if check_date:
-                if tmpl.course_start_date and check_date < tmpl.course_start_date:
-                    continue
-                if tmpl.course_end_date and check_date > tmpl.course_end_date:
-                    continue
-
-                # 檢查預約窗口（今天必須在 booking_open_date ~ booking_close_date 之間）
-                today = date.today()
-                if tmpl.booking_open_date and today < tmpl.booking_open_date:
-                    continue
-                if tmpl.booking_close_date and today > tmpl.booking_close_date:
-                    continue
-
-                reasons = slot_unavailable_reasons(
-                    Slot(tmpl, check_date, session.start_time, session.end_time),
-                    closures=closures, resort_id=resort_id, exclude_staff_link_id=exclude_staff_link_id,
-                )
-                closed_reason = next((reason.message_zh for reason in reasons if reason.code == 'closed'), '')
-                if tmpl.shared_class_enabled:
-                    requested = int(people_count) if people_count and people_count.isdigit() else 1
-                    is_full = bool(shared_class and shared_class.status == 'cancelled') or shared_count + requested > shared_capacity
-                else:
-                    is_full = any(reason.code == 'full' for reason in reasons)
-            else:
-                is_full = False
-
-            data.append({
-                'id': session.id,
-                'template_id': session.template.id,
-                'start_time': session.start_time.strftime('%H:%M'),
-                'end_time': session.end_time.strftime('%H:%M'),
-                'is_active': session.is_active,
-                'is_full': is_full,
-                'is_closed': bool(closed_reason),
-                'closed_reason_zh': closed_reason,
-                'shared_class': ({
-                    'status': shared_class.status,
-                    'registered_students': shared_count,
-                    'minimum_students': shared_class.minimum_students,
-                    'remaining_capacity': max(shared_capacity - shared_count, 0),
-                    'opening_mode': shared_class.opening_mode,
-                } if shared_class else None),
-            })
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=400)
 
         return Response(data, status=status.HTTP_200_OK)
 
@@ -2141,7 +2127,7 @@ class CourseAvailableDatesAPI(APIView):
     permission_classes = []
 
     def get(self, request, template_id, client_code=None):
-        from datetime import datetime, date, timedelta
+        from datetime import date
         from calendar import monthrange
 
         try:
@@ -2162,7 +2148,7 @@ class CourseAvailableDatesAPI(APIView):
 
         # 解析月份
         month_str = request.GET.get('month')
-        today = date.today()
+        today = timezone.localdate()
         if month_str:
             try:
                 year, month = map(int, month_str.split('-'))
@@ -2174,77 +2160,56 @@ class CourseAvailableDatesAPI(APIView):
 
         # 取得月內所有日期
         _, last_day = monthrange(year, month)
+        dates = [date(year, month, day) for day in range(1, last_day + 1)]
+        try:
+            availability = PublicSlotAvailability(client, request.GET, dates)
+            classes = availability.classes(tmpl)
+            coach_id = slot_coach_id(request.GET, client)
+            busy = availability.coach_busy({coach_id}).get(coach_id, ()) if coach_id else ()
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=400)
 
-        # 預約窗口檢查（看「今天」）
-        booking_window_open = True
-        if tmpl.booking_open_date and today < tmpl.booking_open_date:
-            booking_window_open = False
-        if tmpl.booking_close_date and today > tmpl.booking_close_date:
-            booking_window_open = False
-
-        # 課程期間
-        course_start = tmpl.course_start_date
-        course_end = tmpl.course_end_date
-
-        closures = active_booking_closures(client, date(year, month, 1), date(year, month, last_day))
-        resort_name = request.GET.get('resort')
-        resort_id = Resorts.objects.filter(client=client, name=resort_name).values_list('pk', flat=True).first() if closures and resort_name else None
+        sessions = list(tmpl.sessions.filter(is_active=True).values_list('start_time', 'end_time'))
+        occupancy = {} if tmpl.shared_class_enabled else occupied_by_interval(
+            tmpl, dates, exclude_staff_link_id=availability.staff_link_id,
+        )
         available_dates = []
-        for day in range(1, last_day + 1):
-            d = date(year, month, day)
-
-            # 不能預約過去
-            if d < today:
-                continue
-
-            # 預約窗口
-            if not booking_window_open:
-                continue
-
-            # 課程期間
-            if course_start and d < course_start:
-                continue
-            if course_end and d > course_end:
-                continue
-
-            if not matching_booking_closure(closures, day=d, resort_id=resort_id, template_id=tmpl.pk):
-                available_dates.append(d.isoformat())
-
+        unavailable_dates = {}
         shared_class_dates = {}
-        if tmpl.shared_class_enabled:
-            campus_id = request.GET.get('campus_id')
-            ability_level = request.GET.get('ability_level')
-            language = request.GET.get('language') or 'zh'
-            if campus_id and resort_name and ability_level:
-                try:
-                    campus = Campus.objects.get(pk=campus_id, client=client, is_active=True)
-                    resort = campus.resorts.get(name=resort_name, client=client)
-                except (Campus.DoesNotExist, Resorts.DoesNotExist, ValueError):
-                    return Response({'error': '校區或雪場設定無效'}, status=status.HTTP_400_BAD_REQUEST)
-                if tmpl.course_type.category.client_id != client.id or not tmpl.resorts.filter(pk=resort.pk).exists():
-                    return Response({'error': '課程不適用於此雪場'}, status=status.HTTP_400_BAD_REQUEST)
-                classes = SharedCourseClass.objects.filter(
-                    client=client, campus=campus, resort=resort, template=tmpl,
-                    date__year=year, date__month=month, ability_level=ability_level,
-                    language=language,
-                ).exclude(status='cancelled')
-                if tmpl.shared_class_fixed_dates:
-                    classes = classes.filter(opening_mode='school')
-                for shared_class in classes:
-                    if matching_booking_closure(closures, day=shared_class.date, resort_id=resort.pk, template_id=tmpl.pk):
-                        continue
-                    date_key = shared_class.date.isoformat()
-                    shared_class_dates.setdefault(date_key, []).append({
-                        'start_time': shared_class.start_time.strftime('%H:%M'),
-                        'end_time': shared_class.end_time.strftime('%H:%M'),
+        for day in dates:
+            if day < availability.now.date() or not template_open_on(tmpl, day, availability.now.date()):
+                continue
+            day_key = day.isoformat()
+            reasons = []
+            has_available_slot = False
+            for start, end in sessions:
+                shared_class = classes.get((day, start, end))
+                if tmpl.shared_class_enabled and tmpl.shared_class_fixed_dates and not shared_class:
+                    continue
+                slot_reasons = availability.reasons(
+                    Slot(tmpl, day, start, end), shared_class=shared_class, coach_id=coach_id, coach_busy=busy,
+                    occupied=occupancy.get((day, start, end), 0),
+                )
+                has_available_slot |= not slot_reasons
+                reasons.extend(slot_reasons)
+                if shared_class and not any(reason.code in ('closed', 'started') for reason in slot_reasons):
+                    count = shared_class.registered_students
+                    shared_class_dates.setdefault(day_key, []).append({
+                        'start_time': start.strftime('%H:%M'),
+                        'end_time': end.strftime('%H:%M'),
                         'status': shared_class.status,
-                        'registered_students': shared_class.registered_students,
+                        'registered_students': count,
                         'minimum_students': shared_class.minimum_students,
-                        'remaining_capacity': max(shared_class.max_capacity - shared_class.registered_students, 0),
+                        'remaining_capacity': max(shared_class.max_capacity - count, 0),
                     })
-
-        if tmpl.shared_class_enabled and tmpl.shared_class_fixed_dates:
-            available_dates = [day for day in available_dates if any(slot['remaining_capacity'] > 0 for slot in shared_class_dates.get(day, []))]
+                if has_available_slot and not tmpl.shared_class_enabled:
+                    break
+            if has_available_slot:
+                available_dates.append(day_key)
+            elif reasons:
+                unavailable_dates[day_key] = {
+                    'code': reasons[0].code, 'message_zh': reasons[0].message_zh,
+                }
 
         return Response({
             'template_id': tmpl.id,
@@ -2255,6 +2220,7 @@ class CourseAvailableDatesAPI(APIView):
             'course_start_date': tmpl.course_start_date.isoformat() if tmpl.course_start_date else None,
             'course_end_date': tmpl.course_end_date.isoformat() if tmpl.course_end_date else None,
             'available_dates': available_dates,
+            'unavailable_dates': unavailable_dates,
             'shared_class_dates': shared_class_dates,
         }, status=status.HTTP_200_OK)
 
@@ -2423,7 +2389,7 @@ class CreateReservationAPI(APIView):
             )]
             if shared_items and not settings.SHARED_CLASS_FEATURE_ENABLED:
                 raise ValueError('團體湊班尚未開放，請選其他課程')
-            if shared_items and len(cart_data) != 1:
+            if shared_items and (len(cart_data) != 1 or len(shared_items[0]['courses']) != 1):
                 raise ValueError('團體湊班課程請單獨下單，避免與其他課程的付款時間混淆')
 
             if not contact_info.get('phone'):
@@ -2829,17 +2795,16 @@ class CreateReservationAPI(APIView):
         classes = SharedCourseClass.all_objects.select_for_update()
         if template.shared_class_fixed_dates:
             shared_class = classes.live().filter(**slot, opening_mode='school').first()
-            if not shared_class:
-                raise ValueError('此團體班僅開放學校已公布的日期與時段，請重新選課')
         else:
             shared_class, _ = classes.get_or_create(**slot, defaults={
                 'minimum_students': template.shared_class_minimum_students,
                 'max_capacity': template.max_capacity,
             })
-        if shared_class.is_deleted or shared_class.status == 'cancelled':
-            raise ValueError('此團體班已取消，請選其他時段')
-        if shared_class.registered_students + reservation.number_of_people > shared_class.max_capacity:
-            raise ValueError('此團體班名額已滿，請選其他時段')
+        unavailable = shared_class_unavailable(
+            Slot(template, booking.date, booking.start_time, booking.end_time), shared_class, reservation.number_of_people,
+        )
+        if unavailable:
+            raise ValueError(unavailable.message_zh)
         reservation.shared_course_class = shared_class
         reservation.save(update_fields=['shared_course_class'])
 
@@ -5024,23 +4989,11 @@ class ProcessPaymentAPI(APIView):
 # 輔助函數：從舊的 views.py 提取
 def get_booked_slots(coach_instance):
     """獲取教練的已預約時段（保留向後相容）"""
-    from .models import Reservation
-
-    reservations = Reservation.objects.live().filter(
-        preferred_coach=coach_instance,
-        status__in=['auto_assigned', 'manually_assigned', 'pending_coach_confirmation']
-    ).prefetch_related('bookings')
-
-    booked_slots = []
-    for resv in reservations:
-        for booking in resv.bookings.live().all():
-            booked_slots.append({
-                'date': booking.date,
-                'start_time': booking.start_time.strftime('%H:%M'),
-                'end_time': booking.end_time.strftime('%H:%M'),
-            })
-
-    return booked_slots
+    busy = customer_coach_occupancy(coach_instance.client, {coach_instance.pk})
+    return [
+        {'date': day, 'start_time': start.strftime('%H:%M'), 'end_time': end.strftime('%H:%M')}
+        for day, start, end in sorted(set(busy.get(coach_instance.pk, ())))
+    ]
 
 
 class MemberAuthAPI(APIView):

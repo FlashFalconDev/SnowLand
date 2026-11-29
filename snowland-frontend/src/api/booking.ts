@@ -78,8 +78,9 @@ export const fetchCoaches = async (params: {
   courseTemplate?: number | string
   courseDates?: string
   timeSlot?: number | string
-}): Promise<{ coach_list: any[]; courses?: any[] }> => {
-  return await api.get('/coaches/', { params }) as unknown as { coach_list: any[]; courses?: any[] }
+  staff_link?: string
+}): Promise<{ coach_list: any[]; courses?: any[]; unavailable_reason_zh?: string }> => {
+  return api.get('/coaches/', { params })
 }
 
 // 從 Django 獲取課程模板
@@ -97,9 +98,11 @@ export interface SharedClassLookup {
   ability_level?: string | null
   language?: string | null
   people_count?: number
+  coach_id?: number | 'any' | null
+  staff_link?: string
 }
 
-export const fetchCourseSessions = async (templateId?: number, date?: string, lookup?: SharedClassLookup & { staff_link?: string }): Promise<CourseSession[]> => {
+export const fetchCourseSessions = async (templateId?: number, date?: string, lookup?: SharedClassLookup): Promise<CourseSession[]> => {
   const params: any = {}
   if (templateId) params.template_id = templateId
   if (date) params.date = date
@@ -120,6 +123,7 @@ export const fetchAvailableDates = async (
   course_start_date: string | null
   course_end_date: string | null
   available_dates: string[]
+  unavailable_dates?: Record<string, { code: string; message_zh: string }>
   shared_class_dates: Record<string, Array<{
     start_time: string
     end_time: string

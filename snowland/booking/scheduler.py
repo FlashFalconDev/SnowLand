@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from django.db.models import F, Q
 
 from .models import Reservation, Booking, Payment
+from .capacity import coach_occupancy_bookings, hard_coach_bookings, held_coach_slots
 from .order_testing import exclude_test_orders
 from Coach.models import (
     Coach, CoachResort, CoachCourseLevel, CoachLeaveRequest,
@@ -30,12 +31,7 @@ ASSIGNED_RESERVATION_STATUSES = [
     'form_filled',
 ]
 
-MOVABLE_ASSIGNED_STATUSES = [
-    'auto_assigned',
-    'pending_coach_confirmation',
-]
-
-SCHEDULER_MUTABLE_STATUSES = ['created', *MOVABLE_ASSIGNED_STATUSES]
+SCHEDULER_MUTABLE_STATUSES = ['created', 'auto_assigned', 'pending_coach_confirmation']
 
 
 def _assignment_status_for_coach(coach, previous_status='created'):
@@ -94,15 +90,16 @@ def _find_movable_conflicts_for_preferred(reservation, exclude_ids):
         conflicts = conflicts | Reservation.objects.live().filter(
             preferred_coach=coach,
             is_preferred_coach=False,
-            status__in=MOVABLE_ASSIGNED_STATUSES,
+            status='auto_assigned',
             bookings__is_deleted=False, bookings__is_scheduled=True,
             bookings__date=booking.date,
             bookings__start_time__lt=booking.end_time,
             bookings__end_time__gt=booking.start_time,
         )
 
+    locked = hard_coach_bookings(coach_occupancy_bookings([coach.pk])).values('reservation_id')
     return list(
-        conflicts.exclude(id__in=exclude_ids)
+        conflicts.exclude(id__in=exclude_ids).exclude(id__in=locked)
         .select_related('preferred_coach', 'resort', 'course_type', 'course_template')
         .prefetch_related('bookings', 'rejected_coaches')
         .distinct()
@@ -195,14 +192,20 @@ def assign_coachs(reservations_to_assign=None):
     coach_busy_map = defaultdict(list)
     
     # --- 步驟 1: 建立基礎忙碌表，包含所有已確認且不可移動的預約 ---
-    occupied = Booking.objects.live().filter(
-        reservation__status__in=ASSIGNED_RESERVATION_STATUSES,
-        reservation__preferred_coach__isnull=False, is_scheduled=True,
-    ).exclude(reservation_id__in=incoming_ids).values_list(
+    occupied = coach_occupancy_bookings().exclude(reservation_id__in=incoming_ids).values_list(
         'reservation__preferred_coach_id', 'date', 'start_time', 'end_time',
     )
     for coach_id, day, start, end in occupied.iterator():
         coach_busy_map[coach_id].append((day, start, end))
+    if reservations_to_assign is None:
+        from Client.models import Client
+        tenant_ids = Client.objects.values_list('pk', flat=True)
+    else:
+        tenant_ids = {reservation.group.client_id for reservation in reservations_to_assign}
+    for tenant_id in tenant_ids:
+        if tenant_id is not None:
+            for coach_id, slot in held_coach_slots(client_id=tenant_id):
+                coach_busy_map[coach_id].append(slot)
 
     # --- 處理手動指定的預約，確保它們不會與現有預約衝突 ---
     # 這部分邏輯在新的架構下需要重新審視，因為 'manually_assigned' 已經在上面被處理
@@ -657,12 +660,10 @@ class ManualAssignmentCandidate:
     reason_codes: list[str]
 
 
-def manual_assignment_occupancy(coach_ids, dates, *, released_reservations=(), released_bookings=()):
+def manual_assignment_occupancy(coach_ids, dates, *, released_reservations=(), released_bookings=(), hold_client_id=None):
     # A live, scheduled booking occupies its coach even for legacy reservation
     # statuses such as form_filled. The resort and campus do not limit occupancy.
-    occupied = Booking.objects.live().filter(
-        is_scheduled=True, date__in=dates, reservation__preferred_coach_id__in=coach_ids,
-    ).exclude(reservation__status__in=('cancelled', 'deleted')).exclude(
+    occupied = coach_occupancy_bookings(coach_ids).filter(date__in=dates).exclude(
         reservation_id__in=released_reservations,
     ).exclude(pk__in=released_bookings)
     busy = defaultdict(list)
@@ -670,6 +671,10 @@ def manual_assignment_occupancy(coach_ids, dates, *, released_reservations=(), r
         'reservation__preferred_coach_id', 'reservation_id', 'date', 'start_time', 'end_time',
     ):
         busy[coach_id].append((reservation_id, (date, start, end)))
+    if hold_client_id is not None:
+        for coach_id, slot in held_coach_slots(client_id=hold_client_id, dates=dates):
+            if coach_id in coach_ids:
+                busy[coach_id].append((None, slot))
     return busy
 
 
@@ -1119,16 +1124,12 @@ def reassign_single_reservation(reservation_id):
     
     print(f"預約詳情：用戶={reservation.group.user}, 課程={reservation.course_type}, 狀態={reservation.status}")
     
-    # 1. 建立教練忙碌表 - 只考慮其他已確認的預約
-    coach_busy_map = defaultdict(list)
-    occupied = Booking.objects.live().filter(
-        Q(reservation__is_preferred_coach=True) | Q(reservation__status__in=ASSIGNED_RESERVATION_STATUSES),
-        reservation__preferred_coach__isnull=False, is_scheduled=True,
-    ).exclude(
-        Q(reservation_id=reservation_id) | Q(reservation__status__in=('cancelled', 'deleted')),
-    ).values_list('reservation__preferred_coach_id', 'date', 'start_time', 'end_time')
-    for coach_id, day, start, end in occupied.iterator():
-        coach_busy_map[coach_id].append((day, start, end))
+    coach_ids = set(Coach.objects.values_list('pk', flat=True))
+    dates = set(reservation.bookings.live().values_list('date', flat=True))
+    occupancy = manual_assignment_occupancy(
+        coach_ids, dates, released_reservations={reservation_id}, hold_client_id=reservation.group.client_id,
+    )
+    coach_busy_map = {coach_id: [slot for _, slot in occupancy[coach_id]] for coach_id in coach_ids}
     
     # 排序忙碌時間表
     for inst_id in coach_busy_map:
