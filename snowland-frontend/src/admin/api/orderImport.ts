@@ -24,6 +24,11 @@ export interface ImportOrderResult {
   order_id?: number
   order_number?: string
   overbooked?: boolean
+  scheduling?: {
+    row_number: number
+    status: 'assigned' | 'pending_confirmation' | 'manual'
+    reason?: string
+  }[]
 }
 
 export interface ImportBatch {

@@ -26,18 +26,18 @@ from booking.currency import initialize_order_currency, settlement_summary
 from booking.models import Booking, OrderAmendment, OrderImportBatch, Payment, Reservation, ReservationGroup
 from booking.operations import record_order_revision, resolve_payment_account
 from booking.participants import ensure_reservation_members
-from booking.scheduler import check_manual_assignment, manual_assignment_occupancy
+from booking.scheduler import assign_coachs, check_manual_assignment, manual_assignment_occupancy
 
 from .parser import InputRow, parse_file
 from .validation import (
     ADDON_MARKER, BANK_LAST_FIVE, CAMPUS, COACH, DAY, EMAIL, END, IMPORT_CURRENCY, KEY, MARKETING, METHOD, NAME, NOTE, POSTED, START, TEMPLATE,
-    Validator, group_rows, issue, redact,
+    TAIPEI, Validator, group_rows, issue, redact,
 )
 
 logger = logging.getLogger(__name__)
 SOURCE = '內部導入'
 PREVIEW_TTL = dt.timedelta(hours=24)
-PREVIEW_RULES_VERSION = 3
+PREVIEW_RULES_VERSION = 4
 MEMBER_MESSAGES = {
     'existing_member': '綁定既有會員',
     'new_membership': '將建立會員帳號的本校資料，沿用同信箱的登入帳號',
@@ -303,6 +303,44 @@ def member_for_order(tenant, order):
     return user
 
 
+def schedule_imported_lessons(batch, group, lessons):
+    candidates = [reservation for _, reservation, _ in lessons if reservation.status == 'created']
+    failed_reason = None
+    failed_id = None
+    if candidates:
+        try:
+            with transaction.atomic():
+                success, report = assign_coachs(reservations_to_assign=candidates)
+                if not success:
+                    transaction.set_rollback(True)
+                    failed_id = report.get('reservation_id')
+                    failed_reason = redact(report.get('conflict_details', {}).get('reason') or report['error'])
+        except Exception as exc:
+            logger.warning('Could not schedule imported order %s in batch %s (%s)', group.pk, batch.pk, type(exc).__name__)
+            failed_reason = '排課服務發生錯誤，請在後台重試或由行政安排。'
+        if failed_reason:
+            group.reservations.live().filter(pk__in=[r.pk for r in candidates]).update(status='auto_assignment_failed')
+
+    statuses = dict(group.reservations.live().values_list('pk', 'status'))
+    results = []
+    for row, reservation, reason in lessons:
+        status = statuses[reservation.pk]
+        if status == 'pending_coach_confirmation':
+            outcome = 'pending_confirmation'
+        elif status in ('manually_assigned', 'auto_assigned'):
+            outcome = 'assigned'
+        else:
+            outcome = 'manual'
+            if not reason:
+                reason = ('同單有堂次未能排課，請在後台整單重試或由行政安排。'
+                          if failed_id and failed_id != reservation.pk else failed_reason)
+        item = {'row_number': row, 'status': outcome}
+        if reason:
+            item['reason'] = reason
+        results.append(item)
+    return results
+
+
 def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_snapshot):
     contact = order.contact
     balance = order.balance_amount
@@ -313,6 +351,8 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
         booking_contact=contact, marketing_source=SOURCE if marketing is None else marketing, is_test=False,
     )
     lesson_notes = {}
+    schedule_lessons = []
+    now = timezone.localtime(timezone=TAIPEI)
     addon_notes = [
         f'第 {addon.row_number} 列隨單加購，待後台補記（{addon.label}）'
         + (f'。{addon.note}' if addon.note and addon.note != ADDON_MARKER else '')
@@ -321,8 +361,15 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
     for index, lesson in enumerate(order.lessons):
         template = lesson.slot.template
         status = 'manual_assignment_needed'
+        manual_reason = None
         if lesson.coach:
             status = 'pending_coach_confirmation' if lesson.coach.availability_status == 'passive' else 'manually_assigned'
+        elif (lesson.slot.date, lesson.slot.start_time) <= (now.date(), now.time()):
+            manual_reason = '上課時間已到，請由行政核對。'
+        elif not lesson.resort.auto_scheduling_enabled:
+            manual_reason = '此雪場未開啟自動排課，請由行政安排。'
+        else:
+            status = 'created'
         # In the locked template, 「指定教練」 is an administrative assignment.
         reservation = Reservation.objects.create(
             group=group, resort=lesson.resort, course_template=template, course_type=template.course_type,
@@ -337,6 +384,7 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
             course_name=template.name, date=lesson.slot.date, start_time=lesson.slot.start_time, end_time=lesson.slot.end_time,
             is_scheduled=bool(lesson.coach), fee_snapshot={'course': lesson.original, 'coach': 0},
         )
+        schedule_lessons.append((lesson.row_number, reservation, manual_reason))
         notes = [lesson.note] if lesson.note else []
         if index == 0:
             notes.extend(addon_notes)
@@ -372,6 +420,7 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
             **({'import_lesson_notes': lesson_notes} if lesson_notes else {}),
         },
     )
+    scheduling = schedule_imported_lessons(batch, group, schedule_lessons)
     revision = record_order_revision(
         group, user=actor, change_type='create', reason=reason, import_metadata=metadata,
         previous_total=order.amount if balance else None,
@@ -385,7 +434,7 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
             status='topup_due' if balance > 0 else 'refund_account_due',
             bank_snapshot=bank_snapshot,
         )
-    return group
+    return group, scheduling
 
 
 class CommitError(ValueError):
@@ -450,8 +499,9 @@ def commit_one(tenant, actor, batch, key, rows):
         return order_result(first, key, 'failed', issues)
     if overbooked and not batch.allow_overbook:
         return order_result(first, key, 'skipped', issues)
-    group = create_order(tenant, actor, batch, order, fingerprint, overbooked=overbooked, bank_snapshot=bank_snapshot)
-    return order_result(first, key, 'created', issues, order_id=group.pk, order_number=group.order_number, overbooked=overbooked)
+    group, scheduling = create_order(tenant, actor, batch, order, fingerprint, overbooked=overbooked, bank_snapshot=bank_snapshot)
+    return order_result(first, key, 'created', issues, order_id=group.pk, order_number=group.order_number,
+                        overbooked=overbooked, scheduling=scheduling)
 
 
 def commit_batch(tenant, actor, batch_id, allow_overbook, reason):

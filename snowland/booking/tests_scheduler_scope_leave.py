@@ -1,9 +1,13 @@
+from datetime import date, time, timedelta
+from unittest.mock import patch
+
 from django.test import TestCase
 from booking import tests_advanced_booking_scope as fixtures
-from booking.models import ReservationGroup,Reservation,Booking
-from booking.scheduler import assign_coachs
+from booking.models import ReservationGroup, Reservation, Booking, SharedCourseClass
+from booking.scheduler import _weekly_coach_load, assign_coachs, reassign_single_reservation
 from Coach.models import Coach,CoachResort,CoachCourseLevel,CoachLeaveRequest
-from Resorts.models import Campus
+from Coursekit.models import CourseTemplate
+from Resorts.models import Campus, Resorts
 from Client.models import Client
 
 
@@ -28,6 +32,147 @@ class SchedulerScopeLeaveTests(TestCase):
         self.assertFalse(success)
         self.row.refresh_from_db();self.booking.refresh_from_db()
         self.assertIsNone(self.row.preferred_coach_id);self.assertFalse(self.booking.is_scheduled)
+
+    def lesson(self, day, starts, ends, *, coach=None, group=None, resort=None, template=None,
+               status='manually_assigned', scheduled=True, shared=None):
+        template = template or self.private_template
+        reservation = Reservation.objects.create(
+            group=group or self.group, resort=resort or self.resort, course_type=template.course_type,
+            course_template=template, max_ability_level='no_exp', preferred_coach=coach,
+            status=status, shared_course_class=shared,
+        )
+        return Booking.objects.create(
+            reservation=reservation, date=day, start_time=time(starts), end_time=time(ends),
+            is_scheduled=scheduled,
+        )
+
+    def assign_target(self, expected):
+        success, report = assign_coachs([self.row])
+        self.assertTrue(success, report)
+        self.row.refresh_from_db()
+        self.assertEqual(self.row.preferred_coach_id, expected.pk)
+        self.assertFalse(self.row.bookings.live().filter(is_scheduled=False).exists())
+
+    def test_weekly_minutes_win_over_resort_score_and_include_another_campus(self):
+        first, second = self.coach(), self.coach()
+        first.coachresort_set.update(assignment_score=0)
+        second.coachresort_set.update(assignment_score=20)
+        day = date(2027, 1, 6)
+        Booking.objects.filter(pk=self.booking.pk).update(date=day)
+        resort = Resorts.objects.create(client=self.client_record, name='other-field')
+        campus = Campus.objects.create(client=self.client_record, name='Other', code='other')
+        campus.resorts.add(resort)
+        first.campuses.add(campus)
+        CoachResort.objects.create(coach=first, resort=resort)
+        group = ReservationGroup.objects.create(client=self.client_record, campus=campus)
+        self.lesson(day - timedelta(days=1), 9, 15, coach=first, group=group, resort=resort)
+        self.lesson(day - timedelta(days=1), 9, 13, coach=second)
+        self.assign_target(second)
+
+    def test_monday_to_sunday_window_and_stable_tie_order(self):
+        first, second = self.coach(), self.coach()
+        monday = date(2027, 1, 4)
+        Booking.objects.filter(pk=self.booking.pk).update(date=monday)
+        self.lesson(monday - timedelta(days=1), 8, 20, coach=first)
+        self.lesson(monday + timedelta(days=7), 8, 20, coach=first)
+        self.lesson(monday + timedelta(days=6), 9, 10, coach=second)
+        self.assign_target(first)
+
+        self.lesson(monday + timedelta(days=1), 9, 10, coach=first)
+        self.assign_target(first)  # Matching business ranks finish with coach ID.
+        CoachCourseLevel.objects.filter(coach=second).update(course_order=0)
+        CoachCourseLevel.objects.filter(coach=first).update(course_order=1)
+        self.assign_target(second)
+
+    def test_cross_week_choice_weights_minutes_in_each_week_and_keeps_the_group(self):
+        first, second = self.coach(), self.coach()
+        sunday = date(2027, 1, 10)
+        monday = sunday + timedelta(days=1)
+        Booking.objects.filter(pk=self.booking.pk).update(date=sunday, end_time=time(11))
+        Booking.objects.create(reservation=self.row, date=monday, start_time=time(9), end_time=time(13))
+        self.lesson(monday + timedelta(days=1), 9, 15, coach=first)
+        self.lesson(sunday - timedelta(days=1), 9, 17, coach=second)
+        self.assign_target(second)
+
+    def test_shared_class_counts_once_and_load_uses_one_query(self):
+        first, second = self.coach(), self.coach()
+        monday = date(2027, 1, 4)
+        Booking.objects.filter(pk=self.booking.pk).update(date=monday)
+        tuesday = monday + timedelta(days=1)
+        shared = SharedCourseClass.objects.create(
+            client=self.client_record, campus=self.campus, resort=self.resort, template=self.private_template,
+            date=tuesday, start_time=time(9), end_time=time(12), ability_level='no_exp', status='ready',
+        )
+        sibling_order = ReservationGroup.objects.create(client=self.client_record, campus=self.campus)
+        self.lesson(tuesday, 9, 12, coach=first, shared=shared, status='pending_coach_confirmation')
+        self.lesson(tuesday, 9, 12, coach=first, shared=shared, group=sibling_order, status='completed')
+        self.lesson(tuesday, 9, 13, coach=second)
+        with self.assertNumQueries(1):
+            load = _weekly_coach_load({first.pk, second.pk}, {monday})
+        self.assertEqual(dict(load), {(first.pk, monday): 180, (second.pk, monday): 240})
+        self.assign_target(first)
+
+    def test_inactive_test_and_foreign_lessons_do_not_count(self):
+        first, second = self.coach(), self.coach()
+        monday = date(2027, 1, 4)
+        Booking.objects.filter(pk=self.booking.pk).update(date=monday)
+        tuesday = monday + timedelta(days=1)
+        foreign = Client.objects.create(name='Foreign', internal_code='foreign')
+        for group in (
+            ReservationGroup.objects.create(client=self.client_record, is_test=True),
+            ReservationGroup.objects.create(client=self.client_record, is_deleted=True),
+            ReservationGroup.objects.create(client=foreign),
+        ):
+            self.lesson(tuesday, 9, 15, coach=first, group=group)
+        self.lesson(tuesday, 9, 15, coach=first, status='cancelled')
+        self.lesson(tuesday, 9, 15, coach=first, scheduled=False)
+        archived = self.lesson(tuesday, 9, 15, coach=first)
+        Booking.all_objects.filter(pk=archived.pk).update(is_deleted=True)
+        self.lesson(tuesday, 9, 10, coach=second)
+        self.assign_target(first)
+
+    def test_active_wins_over_a_lighter_passive_coach(self):
+        active, passive = self.coach(), self.coach()
+        passive.availability_status = 'passive'
+        passive.save(update_fields=['availability_status'])
+        monday = date(2027, 1, 4)
+        Booking.objects.filter(pk=self.booking.pk).update(date=monday)
+        self.lesson(monday + timedelta(days=1), 9, 15, coach=active)
+        self.assign_target(active)
+        self.private_template.allowed_coaches.set([passive])
+        self.assign_target(passive)
+        self.assertEqual(self.row.status, 'pending_coach_confirmation')
+
+    def test_backtracking_releases_tentative_minutes(self):
+        first, second, third = self.coach(), self.coach(), self.coach()
+        monday = date(2027, 1, 4)
+        Booking.objects.filter(pk=self.booking.pk).update(date=monday)
+        self.private_template.allowed_coaches.set([first, second])
+        restricted = CourseTemplate.objects.create(course_type=self.row.course_type, name='Restricted', duration_hours=4)
+        restricted.allowed_coaches.set([first, third])
+        others = [self.lesson(monday, 9, 13, template=restricted, status='created', scheduled=False).reservation
+                  for _ in range(2)]
+        actual_load = _weekly_coach_load({first.pk, second.pk, third.pk}, {monday})
+        with patch('booking.scheduler._weekly_coach_load', return_value=actual_load):
+            success, report = assign_coachs([self.row, *others])
+        self.assertTrue(success, report)
+        self.row.refresh_from_db()
+        self.assertEqual(self.row.preferred_coach_id, second.pk)
+        self.assertEqual(dict(actual_load), {(coach.pk, monday): 240 for coach in (first, second, third)})
+
+    def test_refusal_reassignment_uses_the_lesson_week_before_resort_priority(self):
+        rejected, first, second = self.coach(), self.coach(), self.coach()
+        first.coachresort_set.update(resort_priority=1)
+        second.coachresort_set.update(resort_priority=5)
+        sunday = date(2027, 1, 10)
+        Booking.objects.filter(pk=self.booking.pk).update(date=sunday)
+        self.row.rejected_coaches.add(rejected)
+        self.lesson(sunday - timedelta(days=1), 9, 15, coach=first)
+        self.lesson(sunday - timedelta(days=1), 9, 13, coach=second)
+        self.lesson(sunday + timedelta(days=1), 8, 20, coach=second)
+        self.assertTrue(reassign_single_reservation(self.row.pk))
+        self.row.refresh_from_db()
+        self.assertEqual(self.row.preferred_coach_id, second.pk)
 
     def test_stale_foreign_coach_links_cannot_cross_company(self):
         self.coach(client=Client.objects.create(name='Other',internal_code='other'))

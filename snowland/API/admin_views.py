@@ -45,6 +45,7 @@ from Client.tenant_settings import (
 )
 from .payroll_security import PayrollCsrfMixin
 from .coach_workload import coach_workload, photography_booking_filter, workload_resorts
+from .order_scheduling import console_schedule_choices, photography_reservations
 from Coach.course_summary import summarize_course_payroll
 from Coach.models import Coach, CoachLeaveRequest, CoachPayRule, PayrollStatement, StaffIncentiveRule
 from Resorts.models import Resorts, Campus, PaymentAccount, OperatingPolicy
@@ -2136,6 +2137,8 @@ class OrderAdminViewSet(ModelViewSet):
         detail = serializer.data
         if not is_campus_viewer:
             detail['manual_payment_posting_date_mode'] = manual_payment_posting_date_mode(request.tenant)
+            if user_has_admin_permission(request.user, 'order_edit', request.tenant):
+                detail['can_schedule_unassigned'] = console_schedule_choices(instance).exists()
             import_payment = instance.payments.live().filter(DataJSON__has_key='import_lesson_notes').first()
             if import_payment:
                 detail['import_lesson_notes'] = import_payment.DataJSON['import_lesson_notes']
@@ -2500,12 +2503,7 @@ class OrderAdminViewSet(ModelViewSet):
                     return Response({'code':400,'msg':'變更日期或課程時長須使用「修改課程／人數與差額」，先核對後端價格再確認；原訂單未變更'},status=400)
                 booking_changes.append({
                     'booking': booking,
-                    'old_date': booking.date,
-                    'old_start_time': booking.start_time,
-                    'old_end_time': booking.end_time,
-                    'old_is_scheduled': booking.is_scheduled,
                     'old_reservation_status': reservation.status,
-                    'old_preferred_coach_id': reservation.preferred_coach_id,
                     'old_is_preferred_coach': reservation.is_preferred_coach,
                     'new_date': new_date,
                     'new_start_time': new_start_time,
@@ -2567,10 +2565,6 @@ class OrderAdminViewSet(ModelViewSet):
                             return Response({'code': 400, 'msg': '這位教練不能接此校區或雪場的課程'}, status=400)
                 coach_changes.append({
                     'reservation': r,
-                    'old_coach_id': old_coach_id,
-                    'old_status': r.status,
-                    'old_is_preferred_coach': r.is_preferred_coach,
-                    'old_bookings_scheduled': [(b.id, b.is_scheduled) for b in r.bookings.live().all()],
                     'new_coach_id': coach_id,
                 })
 
@@ -2679,68 +2673,58 @@ class OrderAdminViewSet(ModelViewSet):
             return Response({'code': 200, 'msg': message})
 
         elif action == 'schedule':
-            # 觸發 AI 排課
-            retryable = instance.reservations.live().filter(
-                status='created', preferred_coach__isnull=True,
-                shared_course_class__isnull=True, bookings__is_deleted=False,
-            ).exists()
-            if not coach_changes and not booking_changes and not retryable:
+            edited_ids = {change['reservation'].pk for change in coach_changes}
+            edited_ids.update(change['booking'].reservation_id for change in booking_changes)
+            if not edited_ids and not console_schedule_choices(instance).exists():
                 save_payment_status()
                 return Response({'code': 200, 'msg': '付款狀態已儲存' if payment_status else '沒有變更，無需排課'})
-
-            # 套用變更
-            self._apply_booking_changes(booking_changes)
-            for c in coach_changes:
-                r = c['reservation']
-                new_coach_id = c['new_coach_id']
-                if new_coach_id:
-                    coach = Coach.objects.get(pk=new_coach_id)
-                    r.preferred_coach = coach
-                    r.is_preferred_coach = True
-                    r.status = 'created'
-                else:
-                    r.preferred_coach = None
-                    r.is_preferred_coach = False
-                    r.status = 'created'
-                r.save()
+            if edited_ids and photography_reservations(instance).filter(pk__in=edited_ids).exists():
+                return Response({'code': 400, 'msg': '攝影課請使用「只儲存」由行政安排'}, status=400)
 
             try:
                 from booking.scheduler import assign_coachs
-                reservations_to_assign = list(
-                    instance.reservations.live().filter(status='created', shared_course_class__isnull=True)
-                    .select_related('preferred_coach', 'resort', 'course_type')
-                    .prefetch_related('bookings', 'rejected_coaches')
-                )
-                if reservations_to_assign:
-                    ok, _schedule_report = measure_scheduling(
-                        request.tenant.pk, SchedulingSource.CONSOLE, assign_coachs,
-                        reservations_to_assign=reservations_to_assign,
+                with transaction.atomic():
+                    self._apply_booking_changes(booking_changes)
+                    for change in coach_changes:
+                        reservation = change['reservation']
+                        reservation.preferred_coach_id = change['new_coach_id']
+                        reservation.is_preferred_coach = bool(reservation.preferred_coach_id)
+                        reservation.status = 'created'
+                        # A changed assignment is released before checking retry eligibility.
+                        reservation.bookings.live().update(is_scheduled=False)
+                        reservation.save()
+
+                    reservations_to_assign = list(
+                        console_schedule_choices(instance, edited_ids=edited_ids)
+                        .select_related('preferred_coach', 'resort', 'course_type', 'course_template')
                     )
-                else:
-                    ok, _schedule_report = assign_coachs(reservations_to_assign=reservations_to_assign)
-                if ok:
+                    selected_ids = [reservation.pk for reservation in reservations_to_assign]
+                    if instance.reservations.live().filter(pk__in=edited_ids, status='created').exclude(pk__in=selected_ids).exists():
+                        transaction.set_rollback(True)
+                        return Response({'code': 400, 'msg': '所修改的堂次目前無法自動排課，請核對日期與雪場設定'}, status=400)
+                    retry_ids = [reservation.pk for reservation in reservations_to_assign if reservation.status != 'created']
+                    if retry_ids:
+                        Reservation.objects.live().filter(pk__in=retry_ids).update(status='created')
+                        for reservation in reservations_to_assign:
+                            reservation.status = 'created'
+                    if reservations_to_assign:
+                        ok, _schedule_report = measure_scheduling(
+                            request.tenant.pk, SchedulingSource.CONSOLE, assign_coachs,
+                            reservations_to_assign=reservations_to_assign,
+                        )
+                        if not ok:
+                            transaction.set_rollback(True)
+                            return Response({'code': 400, 'msg': '排課失敗：時間衝突或教練不可用，已恢復原狀態'}, status=400)
                     save_payment_status()
-                    for c in coach_changes:
-                        r = Reservation.objects.live().get(pk=c['reservation'].id)
-                        if r.is_preferred_coach:
-                            r.is_preferred_coach = False
-                            r.save(update_fields=['is_preferred_coach'])
+                    Reservation.objects.live().filter(pk__in=[change['reservation'].pk for change in coach_changes],
+                                                      is_preferred_coach=True).update(is_preferred_coach=False)
                     from booking.operations import record_order_revision
                     record_order_revision(instance, user=request.user, change_type='modify', reason=data.get('reason', '後台修改並重新排課'))
-                    return Response({
-                        'code': 200,
-                        'msg': f'排課成功！已處理 {len(reservations_to_assign)} 組待排課程',
-                    })
-                # 失敗 → 回滾
-                self._rollback_coach_changes(coach_changes)
-                self._rollback_booking_changes(booking_changes)
                 return Response({
-                    'code': 400,
-                    'msg': '排課失敗：時間衝突或教練不可用，已恢復原狀態',
-                }, status=status.HTTP_400_BAD_REQUEST)
+                    'code': 200,
+                    'msg': f'排課成功！已處理 {len(reservations_to_assign)} 組待排課程',
+                })
             except Exception as e:
-                self._rollback_coach_changes(coach_changes)
-                self._rollback_booking_changes(booking_changes)
                 return Response({
                     'code': 500,
                     'msg': f'排課發生錯誤：{e}',
@@ -2785,43 +2769,6 @@ class OrderAdminViewSet(ModelViewSet):
                     reservation.is_preferred_coach = False
                     update_fields += ['preferred_coach', 'is_preferred_coach']
                 reservation.save(update_fields=update_fields)
-
-    def _rollback_coach_changes(self, coach_changes):
-        """還原教練變更"""
-        for c in coach_changes:
-            try:
-                r = Reservation.objects.live().get(pk=c['reservation'].id)
-                if c['old_coach_id']:
-                    r.preferred_coach = Coach.objects.get(pk=c['old_coach_id'])
-                else:
-                    r.preferred_coach = None
-                r.status = c['old_status']
-                r.is_preferred_coach = c['old_is_preferred_coach']
-                r.save()
-                for booking_id, old_scheduled in c['old_bookings_scheduled']:
-                    Booking.objects.live().filter(pk=booking_id).update(is_scheduled=old_scheduled)
-            except Exception:
-                pass
-
-    def _rollback_booking_changes(self, booking_changes):
-        """還原課程日期 / 時段變更"""
-        for c in booking_changes:
-            try:
-                booking = Booking.objects.live().get(pk=c['booking'].id)
-                booking.date = c['old_date']
-                booking.start_time = c['old_start_time']
-                booking.end_time = c['old_end_time']
-                booking.is_scheduled = c['old_is_scheduled']
-                booking.save(update_fields=['date', 'start_time', 'end_time', 'is_scheduled'])
-
-                reservation = Reservation.objects.live().get(pk=booking.reservation_id)
-                reservation.status = c['old_reservation_status']
-                reservation.preferred_coach_id = c['old_preferred_coach_id']
-                reservation.is_preferred_coach = c['old_is_preferred_coach']
-                reservation.save(update_fields=['status', 'preferred_coach', 'is_preferred_coach'])
-            except Exception:
-                pass
-
 
 class CancellationAdminViewSet(PayrollCsrfMixin, ReadOnlyModelViewSet):
     serializer_class = CancellationRequestAdminSerializer
