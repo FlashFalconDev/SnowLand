@@ -11,13 +11,20 @@ from rest_framework.response import Response
 from rest_framework.viewsets import ViewSet
 
 from booking.models import OrderImportBatch
-from booking.order_import.parser import FileError, MAX_BYTES
+from booking.order_import.parser import FileError, GENERAL, MAX_BYTES, PHOTO
 from booking.order_import.service import CommitError, commit_batch, preview_batch
-from booking.order_import.template import TEMPLATE_PATH, workbook_for_tenant
+from booking.order_import.template import PHOTO_TEMPLATE_FILENAME, TEMPLATE_PATH, workbook_for_tenant
 from Client.tenant_settings import order_import_enabled
 
 from .admin_permissions import user_has_admin_permission
-from .admin_views import IsTenantManager, _is_headquarters
+from .admin_views import IsTenantManager, _campus_ids, _is_headquarters
+
+
+def import_type_from(values):
+    import_type = values.get('import_type', GENERAL)
+    if import_type not in (GENERAL, PHOTO):
+        raise ValidationError({'detail': '請選擇一般課程或雪地攝影。'})
+    return import_type
 
 
 def batch_response(batch, *, committed=False):
@@ -45,13 +52,16 @@ class OrderImportAdminViewSet(ViewSet):
 
     @action(detail=False, methods=['get'])
     def template(self, request, client_code=None):
+        import_type = import_type_from(request.query_params)
         return FileResponse(
-            workbook_for_tenant(request.tenant), as_attachment=True, filename=TEMPLATE_PATH.name,
+            workbook_for_tenant(request.tenant, import_type=import_type, campus_ids=_campus_ids(request)),
+            as_attachment=True, filename=PHOTO_TEMPLATE_FILENAME if import_type == PHOTO else TEMPLATE_PATH.name,
             content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         )
 
     @action(detail=False, methods=['post'], parser_classes=[MultiPartParser])
     def preview(self, request, client_code=None):
+        import_type = import_type_from(request.data)
         files = request.FILES.getlist('file')
         if len(files) != 1:
             raise ValidationError({'detail': '請選擇一份 .xlsx 或 .csv 檔案'})
@@ -60,7 +70,8 @@ class OrderImportAdminViewSet(ViewSet):
             return Response({'detail': '檔案不可超過 5 MB', 'code': 'file_too_large'}, status=413)
         filename = PurePosixPath(uploaded.name.replace('\\', '/')).name
         try:
-            batch = preview_batch(request.tenant, request.user, filename, uploaded.read(MAX_BYTES + 1))
+            batch = preview_batch(request.tenant, request.user, filename, uploaded.read(MAX_BYTES + 1),
+                                  import_type=import_type, campus_ids=_campus_ids(request))
         except FileError as exc:
             return Response({'detail': str(exc), 'code': exc.code, 'columns': exc.columns}, status=400)
         return batch_response(batch)
@@ -81,7 +92,8 @@ class OrderImportAdminViewSet(ViewSet):
         if allow and (not reason or len(reason) > 1000 or '\x00' in reason):
             raise ValidationError({'detail': '允許超賣時，請填寫 1 至 1000 字的原因'})
         try:
-            batch = commit_batch(request.tenant, request.user, batch_id, allow, reason if allow else '')
+            batch = commit_batch(request.tenant, request.user, batch_id, allow, reason if allow else '',
+                                 campus_ids=_campus_ids(request))
         except OrderImportBatch.DoesNotExist:
             raise NotFound('找不到此學校的匯入批次')
         except CommitError as exc:

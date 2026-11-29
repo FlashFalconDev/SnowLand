@@ -20,6 +20,7 @@ from Client.memberships import member_profile
 from Client.models import Client
 from Client.tenant_settings import order_import_enabled, order_refund_charge_enabled
 from Coach.models import Coach
+from Coursekit.models import CourseCategory
 from booking.capacity import slot_unavailable_reasons
 from booking.closures import active_booking_closures
 from booking.currency import initialize_order_currency, settlement_summary
@@ -28,7 +29,11 @@ from booking.operations import record_order_revision, resolve_payment_account
 from booking.participants import ensure_reservation_members
 from booking.scheduler import assign_coachs, check_manual_assignment, manual_assignment_occupancy
 
-from .parser import InputRow, parse_file
+from .parser import ATTACH, GENERAL, PHOTO, InputRow, parse_file
+from .photography import (
+    addon_recorded, attachment_duplicate, attachment_preview_message, group_photo_rows, photo_identity, photo_mode, record_attachment,
+    standalone_order, validate_attachment,
+)
 from .validation import (
     ADDON_MARKER, BANK_LAST_FIVE, CAMPUS, COACH, DAY, EMAIL, END, IMPORT_CURRENCY, KEY, MARKETING, METHOD, NAME, NOTE, POSTED, START, TEMPLATE,
     TAIPEI, Validator, group_rows, issue, redact,
@@ -37,7 +42,7 @@ from .validation import (
 logger = logging.getLogger(__name__)
 SOURCE = '內部導入'
 PREVIEW_TTL = dt.timedelta(hours=24)
-PREVIEW_RULES_VERSION = 4
+PREVIEW_RULES_VERSION = 5
 MEMBER_MESSAGES = {
     'existing_member': '綁定既有會員',
     'new_membership': '將建立會員帳號的本校資料，沿用同信箱的登入帳號',
@@ -82,7 +87,7 @@ def batch_cipher():
     ])
 
 
-def order_fingerprint(order):
+def order_fingerprint(order, *, include_addons=True):
     lessons = []
     for lesson in order.lessons:
         fields = [
@@ -103,14 +108,14 @@ def order_fingerprint(order):
     marketing = order.fields[MARKETING]
     if order.fields[BANK_LAST_FIVE] or marketing not in (None, SOURCE):
         data.extend((order.fields[BANK_LAST_FIVE], SOURCE if marketing is None else marketing))
-    if order.addons:
+    if include_addons and order.addons:
         data.append(sorted(json_bytes([addon.label, addon.note, addon.resort_id]).decode() for addon in order.addons))
     return hashlib.sha256(json_bytes(data)).hexdigest()
 
 
-def already_imported(tenant, order, fingerprint):
+def already_imported(validator, order, fingerprint):
     payments = Payment.all_objects.filter(
-        reservation_group__client=tenant, DataJSON__source_order_number=order.key,
+        reservation_group__client=validator.tenant, DataJSON__source_order_number=order.key,
     ).select_related('reservation_group').order_by('pk')
     for payment in payments:
         # Keep the source key case-sensitive, including on case-insensitive MySQL.
@@ -118,6 +123,10 @@ def already_imported(tenant, order, fingerprint):
             continue
         if payment.DataJSON.get('import_fingerprint') == fingerprint:
             return payment, issue(order.first_row, order.key, 'ok', 'already_imported', '此單已匯入')
+        if (order.addons and payment.DataJSON.get('import_fingerprint') == order_fingerprint(order, include_addons=False)
+            and all(addon_recorded(validator, payment, photo_identity(validator, addon.label)) for addon in order.addons)):
+            return payment, issue(order.first_row, order.key, 'ok', 'photo_addon_already_recorded',
+                                  '此主課已匯入，且已有相同攝影項目的留痕，本次跳過。')
         return None, issue(order.first_row, order.key, 'error', 'source_order_conflict',
                            '此單號已存在，內容不同或無法核對。請核對原訂單及本檔單號後再上傳。', KEY)
     return None, None
@@ -213,24 +222,49 @@ def purge_expired_previews(*, tenant=None, now=None):
     expired.update(staged_input=None)
 
 
-def preview_batch(tenant, actor, filename, content):
-    parsed = parse_file(filename, content)
-    groups, row_issues = group_rows(parsed.rows)
-    validator = Validator(tenant)
+def preview_batch(tenant, actor, filename, content, *, import_type=GENERAL, campus_ids=None):
+    parsed = parse_file(filename, content, import_type=import_type)
+    photo = import_type == PHOTO
+    groups, row_issues = (group_photo_rows if photo else group_rows)(parsed.rows)
+    validator = Validator(tenant, photo=photo, campus_ids=campus_ids if photo else None)
     previous_slots = Counter()
     previous_coaches = defaultdict(list)
     results, staged = [], []
-    for key, rows in groups.items():
-        order, issues, totals = validator.validate(key, rows)
+    for group_key, rows in groups.items():
+        key = group_key[0] if photo else group_key
+        first = rows[0].number
+        raw_rows = [[row.number, row.values] for row in rows]
         status = 'error'
-        details = {**totals, 'lessons': len(order.lessons) if order else len(totals['lesson_amounts']), 'source_rows': len(rows)}
+        order = None
+        details = {'source_rows': len(rows)}
+        if photo and photo_mode(rows[0]) == ATTACH:
+            attachment, issues = validate_attachment(validator, key, rows[0])
+            details.update(photo_mode='attach', amount=0, lessons=0)
+            if attachment:
+                details.update(attachment.details())
+                duplicate = attachment_duplicate(validator, attachment, key)
+                if duplicate:
+                    issues.append(duplicate)
+                    status = 'error' if has_error(issues) else 'skipped'
+                else:
+                    issues.append(issue(first, key, 'ok', 'photo_attach_ready', attachment_preview_message(attachment)))
+                    staged.append([key, raw_rows, attachment.target])
+                    status = 'ready'
+        else:
+            if photo:
+                order, issues, totals = standalone_order(validator, key, rows)
+                details.update(photo_mode='standalone')
+            else:
+                order, issues, totals = validator.validate(key, rows)
+            details.update(**totals, lessons=len(order.lessons) if order else len(totals['lesson_amounts']))
         if order:
-            _, duplicate = already_imported(tenant, order, order_fingerprint(order))
+            if photo:
+                details['expected_amount'] = order.expected_amount
+            _, duplicate = already_imported(validator, order, order_fingerprint(order))
             if duplicate:
                 issues.append(duplicate)
                 status = 'error' if has_error(issues) else 'skipped'
             else:
-                first = order.first_row
                 member = issue(first, key, 'ok', order.member_code, MEMBER_MESSAGES[order.member_code], EMAIL)
                 details['member'] = member
                 _, balance_issues = import_balance_setup(tenant, order)
@@ -238,7 +272,11 @@ def preview_batch(tenant, actor, filename, content):
                 issues.extend(placement_issues(tenant, order, prior_slots=previous_slots, prior_coaches=previous_coaches))
                 if not has_error(issues):
                     status = 'full' if any(item['code'] == 'full' for item in issues) else 'ready'
-                    staged.append([key, [[row.number, row.values] for row in rows]])
+                    if photo:
+                        issues.append(issue(first, key, 'ok', 'photo_standalone_ready',
+                                            f'確認後將建立獨立攝影訂單。應收 {order.expected_amount:,} 元，'
+                                            f'實收 {order.amount:,} 元，攝影人員待行政安排。'))
+                    staged.append([key, raw_rows])
                 if status == 'ready':
                     previous_slots.update(lesson.slot for lesson in order.lessons)
                     for lesson in order.lessons:
@@ -246,7 +284,6 @@ def preview_batch(tenant, actor, filename, content):
                             slot = lesson.slot
                             previous_coaches[lesson.coach.pk].append((slot.date, slot.start_time, slot.end_time))
 
-        first = rows[0].number
         results.append(order_result(first, key, status, issues, **details))
         issues_by_row = defaultdict(list)
         for item in issues:
@@ -261,6 +298,7 @@ def preview_batch(tenant, actor, filename, content):
     statuses = Counter(result['status'] for result in results)
     summary = {
         'rules_version': PREVIEW_RULES_VERSION,
+        'import_type': import_type,
         'orders': len(groups),
         'lessons': len(parsed.rows),
         'amount': sum(result['amount'] for result in results if result['status'] == 'ready'),
@@ -362,7 +400,9 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
         template = lesson.slot.template
         status = 'manual_assignment_needed'
         manual_reason = None
-        if lesson.coach:
+        if template.course_type.category.service_type == CourseCategory.SERVICE_TYPE_PHOTO:
+            manual_reason = '攝影人員待行政安排。'
+        elif lesson.coach:
             status = 'pending_coach_confirmation' if lesson.coach.availability_status == 'passive' else 'manually_assigned'
         elif (lesson.slot.date, lesson.slot.start_time) <= (now.date(), now.time()):
             manual_reason = '上課時間已到，請由行政核對。'
@@ -474,22 +514,42 @@ def prepare_commit(tenant, batch_id, allow_overbook, reason):
     return batch, staged
 
 
-def commit_one(tenant, actor, batch, key, rows):
+def commit_one(tenant, actor, batch, key, rows, *, campus_ids=None, expected_target=None):
     first = rows[0].number
     if not order_import_enabled(tenant):
         return order_result(first, key, 'failed', [
             issue(first, key, 'error', 'import_disabled', '此學校已停用訂單匯入'),
         ])
-    order, issues, _ = Validator(tenant).validate(key, rows)
+    photo = batch.summary.get('import_type') == PHOTO
+    validator = Validator(tenant, photo=photo, campus_ids=campus_ids if photo else None)
+    if photo and photo_mode(rows[0]) == ATTACH:
+        attachment, issues = validate_attachment(validator, key, rows[0], lock=True)
+        if attachment is None:
+            return order_result(first, key, 'failed', issues, photo_mode='attach')
+        details = attachment.details()
+        if attachment.target != expected_target:
+            return order_result(first, key, 'failed', [
+                issue(first, key, 'error', 'photo_attach_target_changed', '主課或付款紀錄已變更。請重新上傳並核對掛回堂次。'),
+            ], **details)
+        duplicate = attachment_duplicate(validator, attachment, key)
+        if duplicate:
+            return order_result(first, key, 'failed' if has_error([duplicate]) else 'skipped', [duplicate], **details)
+        record_attachment(attachment, actor, batch)
+        return order_result(first, key, 'created', [
+            issue(first, key, 'ok', 'photo_attached', f'攝影已補記至堂次 #{attachment.booking.pk}，待行政安排。'),
+        ], **details)
+
+    order, issues, _ = standalone_order(validator, key, rows) if photo else validator.validate(key, rows)
     if order is None:
         return order_result(first, key, 'failed', issues)
+    details = {'photo_mode': 'standalone', 'expected_amount': order.expected_amount, 'amount': order.amount} if photo else {}
     fingerprint = order_fingerprint(order)
-    payment, duplicate = already_imported(tenant, order, fingerprint)
+    payment, duplicate = already_imported(validator, order, fingerprint)
     if duplicate:
         if payment and payment.DataJSON.get('import_batch_id') == batch.pk:
             group = payment.reservation_group
-            return order_result(first, key, 'created', [duplicate], order_id=group.pk, order_number=group.order_number)
-        return order_result(first, key, 'failed' if has_error([duplicate]) else 'skipped', [duplicate])
+            return order_result(first, key, 'created', [duplicate], order_id=group.pk, order_number=group.order_number, **details)
+        return order_result(first, key, 'failed' if has_error([duplicate]) else 'skipped', [duplicate], **details)
     bank_snapshot, balance_issues = import_balance_setup(tenant, order, lock=True)
     if balance_issues:
         return order_result(first, key, 'failed', [*issues, *balance_issues])
@@ -500,15 +560,18 @@ def commit_one(tenant, actor, batch, key, rows):
     if overbooked and not batch.allow_overbook:
         return order_result(first, key, 'skipped', issues)
     group, scheduling = create_order(tenant, actor, batch, order, fingerprint, overbooked=overbooked, bank_snapshot=bank_snapshot)
+    if photo:
+        issues.append(issue(first, key, 'ok', 'photo_standalone_created',
+                            f'已建立獨立攝影訂單。應收 {order.expected_amount:,} 元，實收 {order.amount:,} 元。'))
     return order_result(first, key, 'created', issues, order_id=group.pk, order_number=group.order_number,
-                        overbooked=overbooked, scheduling=scheduling)
+                        overbooked=overbooked, scheduling=scheduling, **details)
 
 
-def commit_batch(tenant, actor, batch_id, allow_overbook, reason):
+def commit_batch(tenant, actor, batch_id, allow_overbook, reason, *, campus_ids=None):
     batch, staged = prepare_commit(tenant, batch_id, allow_overbook, redact(reason))
     if batch.status != 'previewed':
         return batch
-    for key, raw_rows in staged:
+    for key, raw_rows, *target in staged:
         rows = [InputRow(number, tuple(values)) for number, values in raw_rows]
         index = str(rows[0].number)
         with transaction.atomic():
@@ -518,7 +581,8 @@ def commit_batch(tenant, actor, batch_id, allow_overbook, reason):
                 continue
             try:
                 with transaction.atomic():
-                    result = commit_one(tenant, actor, batch, key, rows)
+                    result = commit_one(tenant, actor, batch, key, rows, campus_ids=campus_ids,
+                                        expected_target=target[0] if target else None)
             except (DatabaseError, ValueError) as exc:
                 logger.warning('Could not write order import batch %s row %s (%s)', batch.pk, index, type(exc).__name__)
                 result = order_result(rows[0].number, key, 'failed', [
@@ -536,7 +600,7 @@ def commit_batch(tenant, actor, batch_id, allow_overbook, reason):
                 **item, 'status': 'skipped' if item['status'] == 'skipped' else 'failed',
             })
         counts = Counter(item['status'] for item in batch.commit_results.values())
-        ungrouped = sum(item['code'] == 'invalid_order_number' for item in batch.row_results)
+        ungrouped = sum(item['level'] == 'error' and 'order_row_number' not in item for item in batch.row_results)
         if counts['created']:
             batch.status = 'partial' if counts['failed'] or counts['skipped'] or ungrouped else 'committed'
         else:
