@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import { CheckCircle2, Download, Upload } from 'lucide-react'
 import { currentClientCode } from '@/utils/tenant'
 import {
-  commitOrderImport, downloadOrderImportTemplate, previewOrderImport, type ImportBatch, type ImportIssue,
+  commitOrderImport, downloadOrderImportTemplate, previewOrderImport, type ImportBatch, type ImportIssue, type OrderImportType,
 } from '../api/orderImport'
 
 const card = 'rounded-xl border border-gray-200 bg-white p-5 dark:border-gray-700 dark:bg-gray-800'
@@ -19,6 +19,7 @@ const previewLabels = {
   created: '匯入成功',
 } as const
 const filters = [['all', '全部'], ['ready', previewLabels.ready], ['error', previewLabels.error], ['full', previewLabels.full]] as const
+const importTypes = [['general', '一般課程'], ['photo', '雪地攝影']] as const
 type Filter = typeof filters[number][0]
 
 function errorMessage(error: unknown, fallback: string) {
@@ -39,6 +40,7 @@ function IssueBadge({ issue }: { issue: ImportIssue }) {
 function PreviewDetails({ batch }: { batch: ImportBatch }) {
   const [filter, setFilter] = useState<Filter>('all')
   const { summary } = batch
+  const photo = summary.import_type === 'photo'
   const orderStatus = new Map(batch.order_results.map(order => [order.row_number, order.status]))
   const statusFor = (issue: ImportIssue) => orderStatus.get(issue.order_row_number ?? issue.row_number) ?? 'error'
   const visible = batch.row_results.filter(issue => filter === 'all' || filter === statusFor(issue))
@@ -47,7 +49,7 @@ function PreviewDetails({ batch }: { batch: ImportBatch }) {
     <h2 id="import-preview" className="text-lg font-semibold">預覽匯入內容</h2>
     <dl className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
       {[
-        ['預設可建單', `${summary.committable} 張`], ['有警告', `${summary.warning_orders} 張`],
+        [photo ? '預設可處理' : '預設可建單', `${summary.committable} 筆`], ['有警告', `${summary.warning_orders} 筆`],
         ['請改檔後重傳', `${summary.blocked_orders} 張`], ['滿堂預設跳過', `${summary.skipped_full} 張`],
         ['已匯入，本次跳過', `${summary.already_imported} 張`], ['預設可匯入實收', money.format(summary.amount)],
       ].map(([label, value]) => <div key={label} className="rounded-lg bg-gray-50 p-3 dark:bg-gray-900">
@@ -71,7 +73,7 @@ function PreviewDetails({ batch }: { batch: ImportBatch }) {
     <div className="hidden max-h-[32rem] overflow-auto rounded-lg border border-gray-200 dark:border-gray-700 sm:block">
       <table className="w-full min-w-[36rem] text-left text-sm">
         <thead className="sticky top-0 bg-gray-50 dark:bg-gray-900"><tr>
-          {['列號', '匯入訂單編號', '狀態', '欄位', '處理結果與下一步'].map(label => <th key={label} scope="col" className="whitespace-nowrap px-3 py-2">{label}</th>)}
+          {['列號', photo ? '訂單編號' : '匯入訂單編號', '狀態', '欄位', '處理結果與下一步'].map(label => <th key={label} scope="col" className="whitespace-nowrap px-3 py-2">{label}</th>)}
         </tr></thead>
         <tbody className="divide-y divide-gray-200 dark:divide-gray-700">
           {visible.map((issue, index) => <tr key={index}>
@@ -91,12 +93,16 @@ function PreviewDetails({ batch }: { batch: ImportBatch }) {
       </table>
     </div>
     {batch.order_results.length > 0 && <details open className="mt-4">
-      <summary className="min-h-11 cursor-pointer py-2 font-medium">逐單金額與會員綁定</summary>
+      <summary className="min-h-11 cursor-pointer py-2 font-medium">{photo ? '掛回主堂與獨立攝影金額' : '逐單金額與會員綁定'}</summary>
       <ul className="max-h-64 space-y-2 overflow-auto text-sm">
         {batch.order_results.map(order => <li key={order.row_number} className="break-words">
-          第 {order.row_number} 列 · {order.group_key} · {previewLabels[order.status]} · 本單各堂加總＝{order.amount == null ? '待補齊各堂金額' : money.format(order.amount)}
+          第 {order.row_number} 列 · {order.group_key} · {previewLabels[order.status]}
+          {order.photo_mode === 'attach' ? <> · 掛回主課{order.order_number && ` · ${order.order_number} · 堂次 #${order.booking_id}`}</> :
+            order.photo_mode === 'standalone' ? <> · 獨立攝影訂單{order.expected_amount != null && order.amount != null &&
+              ` · 應收 ${money.format(order.expected_amount)} · 實收 ${money.format(order.amount)}`}</> :
+            <> · 本單各堂加總＝{order.amount == null ? '待補齊各堂金額' : money.format(order.amount)}
           {' · 首列已收款＝'}{order.reported_amount == null ? '未填' : money.format(order.reported_amount)}
-          {order.amount_difference != null && <> · 收款核對差額 {money.format(order.amount_difference)}</>}
+          {order.amount_difference != null && <> · 收款核對差額 {money.format(order.amount_difference)}</>}</>}
           {order.member && <> · {order.member.message_zh}</>}
           {order.price_gap && order.amount != null && <p className="mt-1 font-medium text-amber-800 dark:text-amber-200">
             應收 {money.format(order.price_gap.expected_amount)} · 實收 {money.format(order.amount)} · {
@@ -116,6 +122,7 @@ function PreviewDetails({ batch }: { batch: ImportBatch }) {
 
 function CommitResults({ batch, clientCode }: { batch: ImportBatch, clientCode: string }) {
   const { summary } = batch
+  const schedulingLabels = { assigned: '已排課', pending_confirmation: '待教練確認', manual: '需人工安排' } as const
   const ungrouped = batch.row_results.filter(issue => !issue.group_key && issue.level === 'error')
   return <section className={card} aria-labelledby="import-result">
     <h2 id="import-result" className="flex items-center gap-2 text-lg font-semibold"><CheckCircle2 size={20} />匯入結果</h2>
@@ -128,6 +135,9 @@ function CommitResults({ batch, clientCode }: { batch: ImportBatch, clientCode: 
         {order.order_id && <Link className="inline-flex min-h-11 items-center font-semibold text-violet-700 underline dark:text-violet-300"
           to={'/' + clientCode + '/console/orders/edit?order_id=' + order.order_id}>{order.order_number}</Link>}
         {order.overbooked && <p className="text-amber-800 dark:text-amber-300">已記錄超賣匯入</p>}
+        {order.scheduling?.map(lesson => <p key={lesson.row_number}>
+          第 {lesson.row_number} 列 · {schedulingLabels[lesson.status]}{lesson.reason && ` · ${lesson.reason}`}
+        </p>)}
         {order.issues.map((issue, index) => <p key={index}>
           第 {issue.row_number} 列{issue.columns.length > 0 && ` · ${issue.columns.join('、')}`} · {issue.message_zh}
         </p>)}
@@ -147,6 +157,8 @@ export default function OrderImportPage() {
   const [confirmed, setConfirmed] = useState(false)
   const [allowOverbook, setAllowOverbook] = useState(false)
   const [reason, setReason] = useState('')
+  const [importType, setImportType] = useState<OrderImportType>('general')
+  const photo = importType === 'photo'
   const clientCode = currentClientCode()
   const eligibleCount = batch ? batch.summary.committable + (allowOverbook ? batch.summary.skipped_full : 0) : 0
   const eligibleAmount = batch ? batch.summary.amount + (allowOverbook ? batch.summary.full_amount : 0) : 0
@@ -164,10 +176,10 @@ export default function OrderImportPage() {
     setAction('download')
     setError('')
     try {
-      const url = URL.createObjectURL(await downloadOrderImportTemplate())
+      const url = URL.createObjectURL(await downloadOrderImportTemplate(importType))
       const link = document.createElement('a')
       link.href = url
-      link.download = 'snowland-order-import-template.xlsx'
+      link.download = photo ? 'snowland-photo-import-template.xlsx' : 'snowland-order-import-template.xlsx'
       link.click()
       setTimeout(() => URL.revokeObjectURL(url), 1000)
     } catch (err) {
@@ -194,7 +206,7 @@ export default function OrderImportPage() {
     setAction('preview')
     setError('')
     try {
-      setBatch(await previewOrderImport(file))
+      setBatch(await previewOrderImport(file, importType))
     } catch (err) {
       setError(errorMessage(err, '預覽失敗，請重試或重新選擇檔案。'))
     } finally {
@@ -219,16 +231,29 @@ export default function OrderImportPage() {
     <h1 className="text-2xl font-bold">匯入已購訂單</h1>
     <section className={card}>
       <h2 className="text-lg font-semibold">填寫並上傳範本</h2>
-      <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">從最後一列範例的下一列開始填。一堂填一列，同一張單各列用相同訂單編號，聯絡和付款資料只填首列。教練未排可留空。</p>
+      <div className="mt-3 flex flex-wrap gap-2" role="group" aria-label="匯入類型">
+        {importTypes.map(([value, label]) => <button key={value} type="button" aria-pressed={importType === value}
+          className={importType === value ? primary : secondary} disabled={Boolean(action)} onClick={() => {
+            if (importType === value) return
+            setImportType(value)
+            selectFile(null)
+          }}>{label}</button>)}
+      </div>
+      {photo ? <div className="mt-3 space-y-2 text-sm text-gray-600 dark:text-gray-300">
+        <p><strong>掛回主課</strong>　填校區、單號類型及主課訂單編號，依預覽確認主堂。補記後待行政安排，無新增收款。</p>
+        <p><strong>獨立攝影</strong>　依範本填攝影項目、雪場、拍攝日期與時段、聯絡及收款資料。每列建立自己的攝影訂單、預約與收款，攝影人員待行政安排。</p>
+      </div> : <>
+      <p className="mt-3 text-sm text-gray-600 dark:text-gray-300">從最後一列範例的下一列開始填。一堂填一列，同一張單各列用相同訂單編號，聯絡和付款資料只填首列。教練可填姓名或 ID。留空或填「不指定」時，尚未開始的課程會依雪場設定嘗試自動排課。</p>
       <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">各堂已付金額加總要等於整張單的實收。同單攝影另填一列，沿用主課單號，堂次備註整格只寫「隨單加購」，排課資料和金額留空。舊版範本也能上傳。</p>
       <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">原價減折扣是應收。應收與實收不同時，請照實填本堂已付金額與正確原價、折扣，首列填整單實收。待補款或待退款會列在後台「對帳與差額」。</p>
+      </>}
       <button type="button" className={secondary + ' mt-3'} disabled={Boolean(action)} onClick={download}>
-        <Download size={16} />{action === 'download' ? '下載中…' : '下載 Excel 範本'}
+        <Download size={16} />{action === 'download' ? '下載中…' : photo ? '下載雪地攝影 Excel 範本' : '下載 Excel 範本'}
       </button>
       <form className="mt-5 flex flex-wrap items-end gap-3" onSubmit={event => { event.preventDefault(); void preview() }}>
         <div>
           <label htmlFor="order-import-file" className="block text-sm font-medium">選擇訂單檔案</label>
-          <input id="order-import-file" type="file" accept=".xlsx,.csv" aria-describedby="import-file-limits"
+          <input key={importType} id="order-import-file" type="file" accept=".xlsx,.csv" aria-describedby="import-file-limits"
             className="mt-2 block max-w-full text-sm" disabled={Boolean(action)}
             onChange={event => selectFile(event.target.files?.[0] ?? null)} />
           <p id="import-file-limits" className="mt-2 text-sm text-gray-600 dark:text-gray-300">Excel 或 CSV，最多 5 MB、2,000 列。</p>
@@ -250,7 +275,9 @@ export default function OrderImportPage() {
       <PreviewDetails key={batch.batch_id} batch={batch} />
       {batch.summary.committable + batch.summary.skipped_full > 0 && <section className={card}>
         <h2 className="text-lg font-semibold">確認匯入</h2>
-        <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">預計處理 {eligibleCount} 張，實收 {money.format(eligibleAmount)}。確認時會重新檢查名額與排課，建單後立即佔位。</p>
+        <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">預計處理 {eligibleCount} {photo ? '筆' : '張'}，實收 {money.format(eligibleAmount)}。{photo
+          ? '確認時會重新核對主課堂次及獨立攝影名額，獨立攝影建單後立即佔位。'
+          : '確認時會重新檢查名額與排課，建單後立即佔位。'}</p>
         <label className="mt-2 flex min-h-11 items-center gap-2 text-sm">
           <input type="checkbox" checked={confirmed} disabled={Boolean(action)} onChange={event => setConfirmed(event.target.checked)} />
           我已核對預覽

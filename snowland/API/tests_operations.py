@@ -513,7 +513,7 @@ class OperationsTests(TestCase):
                 for path in (courses_url, calendar_url):
                     self.assertEqual(visible_dates(path, mode), expected)
 
-    def test_coach_courses_pin_upcoming_customer_requests_within_filters(self):
+    def test_coach_courses_keep_creation_order_and_preferred_flags_within_filters(self):
         now = datetime(2026, 11, 29, 12, tzinfo=datetime_timezone.utc)
         today = date(2026, 11, 29)
         Booking.objects.filter(reservation=self.reservation).update(date=date(2027, 1, 1))
@@ -537,32 +537,32 @@ class OperationsTests(TestCase):
                 )
             return reservation.pk
 
-        mixed = add_course(7, [(-1, 9), (2, 9)], preferred=True)
+        same_day_earlier = add_course(7, [(0, 9)], preferred=True)
         same_day_later = add_course(6, [(0, 13)], preferred=True)
-        same_day_earlier = add_course(5, [(0, 9)], preferred=True)
+        mixed = add_course(5, [(-1, 9), (2, 9)], preferred=True)
         ordinary_old = add_course(4, [(0, 8)])
         past_only = add_course(3, [(-2, 9)], preferred=True, status='completed')
         outside_window = add_course(2, [(-2, 9), (15, 9)], preferred=True)
         ordinary_new = add_course(1, [(0, 10)])
 
-        def course_ids(**params):
+        def courses(**params):
             response = api.get('/api/admin/snowland/coach/my-courses/', params)
             self.assertEqual(response.status_code, 200, response.data)
-            return [item['id'] for item in response.data['data']['list']]
+            return [(item['id'], item['is_preferred_coach']) for item in response.data['data']['list']]
 
         with patch('django.utils.timezone.now', return_value=now):
-            self.assertEqual(course_ids(), [
-                same_day_earlier, same_day_later, mixed, ordinary_new, outside_window, past_only, ordinary_old,
-            ])
-            self.assertEqual(course_ids(date_to=today.isoformat()), [
-                same_day_earlier, same_day_later, ordinary_new, outside_window, past_only, ordinary_old, mixed,
-            ])
-            self.assertEqual(course_ids(status='completed'), [past_only])
+            expected = [
+                (ordinary_new, False), (outside_window, True), (past_only, True), (ordinary_old, False),
+                (mixed, True), (same_day_later, True), (same_day_earlier, True),
+            ]
+            self.assertEqual(courses(), expected)
+            self.assertEqual(courses(date_to=today.isoformat()), expected)
+            self.assertEqual(courses(status='completed'), [(past_only, True)])
             calendar = api.get('/api/admin/snowland/coach/my-calendar/', {'start': today, 'end': today})
             self.assertEqual(calendar.status_code, 200, calendar.data)
             self.assertEqual(
-                [item['reservation_id'] for item in calendar.data['data']['list']],
-                [ordinary_old, same_day_earlier, ordinary_new, same_day_later],
+                [(item['reservation_id'], item['is_preferred_coach']) for item in calendar.data['data']['list']],
+                [(ordinary_old, False), (same_day_earlier, True), (ordinary_new, False), (same_day_later, True)],
             )
 
     def test_coach_can_confirm_future_booking_not_yet_visible_in_schedule(self):
@@ -584,14 +584,16 @@ class OperationsTests(TestCase):
 
         pending = api.get('/api/admin/snowland/coach/pending/')
         self.assertEqual(pending.status_code, 200)
-        self.assertEqual(pending.data['data']['visibility_mode'], 'all_pending')
-        self.assertEqual(pending.data['data']['total'], 2)
+        data = pending.data['data']
+        self.assertEqual(data['visibility_mode'], 'all_pending')
+        self.assertEqual(data['total'], 2)
         self.assertEqual(
-            [(item['id'], item['is_preferred_coach']) for item in pending.data['data']['list']],
-            [(self.reservation.pk, True), (regular.pk, False)],
+            [(item['id'], item['is_preferred_coach']) for item in data['list']],
+            [(regular.pk, False), (self.reservation.pk, True)],
         )
+        _, preferred = data['list']
         self.assertEqual(
-            {booking['date'] for booking in pending.data['data']['list'][0]['bookings']},
+            {booking['date'] for booking in preferred['bookings']},
             {(timezone.localdate() + timedelta(days=offset)).isoformat() for offset in (35, 36)},
         )
 

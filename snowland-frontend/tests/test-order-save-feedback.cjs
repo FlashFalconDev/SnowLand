@@ -38,10 +38,10 @@ ctx.selectedCoachMissing=true;ctx.selectedCoachId=5;ctx.r={preferred_coach_id:nu
 vm.runInContext(ts.transpileModule('exports.missing=()=>('+missingCoach.getText(ast)+')',{compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS}}).outputText,ctx)
 assert.ok(renderToStaticMarkup(ctx.exports.missing()).includes('所選教練已不可排，請重新選擇'),'Do not label an unsaved rejected coach as the currently assigned coach')
 assert.ok(retryable);assert.ok(scheduleButton)
-for(const status of ['created','manually_assigned','completed','cancelled','deleted','pending_coach_confirmation']){
- ctx.order={reservations:[{status,preferred_coach_id:null,shared_course_class_id:null,bookings:[{id:1}]}]}
+for(const [status,eligible] of [['created',true],['manual_assignment_needed',true],['auto_assignment_failed',true],['manual_assignment_needed',false],['created',false],['manually_assigned',false],['created',undefined],['manual_assignment_needed',undefined]]){
+ ctx.order={can_schedule_unassigned:eligible,reservations:[{status,preferred_coach_id:null,shared_course_class_id:null,bookings:[{id:1}]}]}
  vm.runInContext(ts.transpileModule('exports.retryable='+retryable.getText(ast),{compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText,ctx)
- assert.equal(ctx.exports.retryable,status==='created')
+ assert.equal(ctx.exports.retryable,eligible ?? (status==='created'))
 }
 const disabled=scheduleButton.openingElement.attributes.properties.find(prop=>prop.name?.text==='disabled').initializer.expression
 ctx.saveMutation={isPending:false};ctx.hasOrderChanges=false;ctx.invalidBooking=null;ctx.canScheduleUnassigned=true
