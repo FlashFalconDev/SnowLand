@@ -165,10 +165,11 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
         expense_payloads = []
         for item in expenses if owner else []:
             claim = getattr(item, 'petty_cash_claim', None)
-            petty_cash_status = claim.status if claim and claim.status != PettyCashExpense.Status.REJECTED else None
+            petty_cash_status = claim.status if claim else None
             expense_payloads.append({
                 'id': item.pk, 'kind': item.kind, 'amount_yen': item.amount_yen, 'note': item.note,
-                'reimbursable': not petty_cash_status and (trip.purpose != 'private' or item.kind == 'fuel'),
+                'reimbursable': petty_cash_status in (None, PettyCashExpense.Status.REJECTED)
+                and (trip.purpose != 'private' or item.kind == 'fuel'),
                 'petty_cash_status': petty_cash_status, 'receipt': photo_url(item.receipt, str(item.pk)),
             })
         return {
@@ -590,7 +591,8 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
         rows = serializers.JSONField(binary=True).run_validation(request.data['expenses'])
         if not isinstance(rows, list) or len(rows) > 20:
             raise ValidationError('每筆用車最多可登記 20 筆支出')
-        existing = {item.pk: item for item in trip.expenses.live()}
+        existing = {item.pk: item for item in trip.expenses.live().select_related('petty_cash_claim')}
+        linked = {pk for pk, item in existing.items() if hasattr(item, 'petty_cash_claim')}
         expenses, receipts, replaced = [], [], []
         for index, row in enumerate(rows):
             if not isinstance(row, dict):
@@ -599,10 +601,16 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
             if expense_id is not None and (type(expense_id) is not int or expense_id not in existing):
                 raise ValidationError('找不到這筆用車支出')
             item = existing.pop(expense_id) if expense_id else VehicleExpense(trip=trip)
-            item.kind = serializers.ChoiceField(choices=VehicleExpense.KINDS).run_validation(row.get('kind'))
-            item.amount_yen = serializers.IntegerField(min_value=1, max_value=10000000).run_validation(row.get('amount_yen'))
-            item.note = serializers.CharField(allow_blank=True, max_length=200).run_validation(row.get('note', ''))
+            kind = serializers.ChoiceField(choices=VehicleExpense.KINDS).run_validation(row.get('kind'))
+            amount = serializers.IntegerField(min_value=1, max_value=10000000).run_validation(row.get('amount_yen'))
+            note = serializers.CharField(allow_blank=True, max_length=200).run_validation(row.get('note', ''))
             receipt = request.FILES.get(f'receipt_{index}')
+            if expense_id in linked:
+                if receipt or (kind, amount, note) != (item.kind, item.amount_yen, item.note):
+                    raise ValidationError('已關聯車輛零用金的來源支出須保留原始資料與收據')
+                expenses.append(item)
+                continue
+            item.kind, item.amount_yen, item.note = kind, amount, note
             if not receipt and not item.receipt and (trip.purpose != 'private' or item.kind == 'fuel'):
                 raise ValidationError('公用支出與代墊加油費須附收據')
             if receipt:
@@ -610,6 +618,8 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
                     replaced.append(item.receipt.name)
                 receipts.append((item.receipt, receipt, self.photo_extension(receipt)))
             expenses.append(item)
+        if linked.intersection(existing):
+            raise ValidationError('已關聯車輛零用金的來源支出須保留在行程中')
         replaced.extend(item.receipt.name for item in existing.values() if item.receipt)
         return expenses, receipts, replaced
 

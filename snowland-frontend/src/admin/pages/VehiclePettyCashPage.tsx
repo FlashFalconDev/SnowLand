@@ -102,8 +102,8 @@ function CashForm({ personal, sources, busy, save }: {
       </>}
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="金額（JPY）">
-          {source ? <input className={field} value={source.amount_yen} readOnly /> :
-            <input className={field} type="number" name="amount" required min="1" max="10000000" step="1" />}
+          {source ? <input key="linked" className={field} value={source.amount_yen} readOnly /> :
+            <input key="standalone" className={field} type="number" name="amount" required min="1" max="10000000" step="1" />}
         </Field>
         {personal ? <Field label="支出日期（日本時間）"><input className={field} type="date" name="expense_date" required /></Field>
           : <Field label="交付憑證編號或識別"><input className={field} name="voucher" required maxLength={100} /></Field>}

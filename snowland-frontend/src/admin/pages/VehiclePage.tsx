@@ -12,7 +12,7 @@ type VehicleConflict = { trip: number; purpose: string; driver: string; starts_a
 type VehicleOption = { vehicle: number; conflicts: VehicleConflict[]; occupied_outside_scope: boolean }
 type Expense = {
   id?: number; draftKey?: string; kind: string; amount_yen: string | number; note: string; receipt?: string
-  reimbursable?: boolean; petty_cash_status?: 'pending' | 'approved' | 'reversed' | null
+  reimbursable?: boolean; petty_cash_status?: 'pending' | 'approved' | 'rejected' | 'reversed' | null
 }
 type Trip = {
   id: number; campus: number; campus_name: string; driver: string; vehicle_name: string; purpose: string; status: string
@@ -45,7 +45,9 @@ const statuses: Record<string, string> = {
   reviewed: '紀錄已審核', settled: '費用已核准', rejected: '未核准',
 }
 const kinds: Record<string, string> = { fuel: '加油', toll: '過路費', other: '車輛雜支' }
-const pettyCashStatus = { pending: '零用金待審', approved: '零用金已支付', reversed: '零用金已沖正，請財務核對' }
+const pettyCashStatus = {
+  pending: '零用金待審', approved: '零用金已支付', rejected: '零用金已退回，可走用車核銷', reversed: '零用金已沖正，請財務核對',
+}
 const input = 'min-h-10 w-full rounded-md border border-gray-300 bg-white px-2 py-1.5 dark:border-gray-600 dark:bg-gray-900'
 const card = 'space-y-3 rounded-lg border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-800'
 const button = 'min-h-10 rounded-md bg-violet-700 px-3 text-sm font-medium text-white disabled:opacity-50'
@@ -143,7 +145,9 @@ function TripRecordForm({ trip, submit, busy }: { trip: Trip; submit: Submit; bu
     </div>
     {!departure && <fieldset className="space-y-3">
       <legend className="font-medium">支出與收據</legend>
-      {expenses.map((item, index) => <div key={item.id ?? item.draftKey} className="grid items-end gap-2 rounded border p-2 sm:grid-cols-2">
+      {expenses.map((item, index) => item.petty_cash_status
+        ? <p key={item.id} className="rounded border p-2 text-sm">{kinds[item.kind]} ¥{item.amount_yen} · 已關聯零用金，保留原始支出及收據</p>
+        : <div key={item.id ?? item.draftKey} className="grid items-end gap-2 rounded border p-2 sm:grid-cols-2">
         <Field title="支出類別"><select className={input} value={item.kind} onChange={event => change(index, { kind: event.target.value })}>{Object.entries(kinds).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></Field>
         <Field title="金額（日圓）"><input className={input} type="number" min="1" required value={item.amount_yen} onChange={event => change(index, { amount_yen: event.target.value })}/></Field>
         <Field title="收據照片"><input className={input} name={'receipt_' + index} type="file" accept="image/jpeg,image/png,image/webp" required={!item.receipt && (trip.purpose !== 'private' || item.kind === 'fuel')}/></Field>

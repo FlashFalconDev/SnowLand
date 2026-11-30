@@ -1,4 +1,5 @@
 import csv
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from io import StringIO
@@ -249,6 +250,23 @@ class PettyCashTests(PettyCashFixture, TestCase):
                          data={'action': 'settle', 'trip': source.trip_id}).data['data']
         self.assertTrue(trip['expenses'][0]['reimbursable'])
         self.assertFalse(PettyCashEntry.objects.exists())
+
+    def test_linked_vehicle_expense_cannot_be_removed_or_rewritten_in_return_correction(self):
+        source = self.linkable()
+        trip = source.trip
+        trip.departure_km, trip.return_km, trip.return_photo = 100, 120, 'vehicle-trips/qa-return.png'
+        trip.save(update_fields=['departure_km', 'return_km', 'return_photo'])
+        self.deposit()
+        expense = self.apply(vehicle_expense_id=source.pk).data['data']['id']
+        self.decision(expense)
+        desk = '/api/admin/qa-vehicles/coach/vehicles/'
+        claimed_row = {'id': source.pk, 'kind': 'fuel', 'amount_yen': 600, 'note': ''}
+        for rows, expected in (([], 400), ([{**claimed_row, 'amount_yen': 500}], 400), ([claimed_row], 200)):
+            self.call(self.applicant, 'post', desk, expected,
+                      {'action': 'return', 'trip': trip.pk, 'km': 121, 'expenses': json.dumps(rows)}, 'multipart')
+            source.refresh_from_db()
+            self.assertEqual(source.amount_yen, 600)
+        self.assertEqual(self.state(400, 2).entries.filter(kind='expense').count(), 1)
 
     def test_staff_can_assign_and_remove_the_tenant_grant_and_api_enforces_csrf(self):
         path = f'/api/admin/qa-vehicles/customers/{self.rider.user_id}/permission/'
