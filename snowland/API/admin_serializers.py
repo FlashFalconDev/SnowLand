@@ -1722,6 +1722,24 @@ def order_capacity_conflict(group):
     return None
 
 
+def _live_order_reservations(group):
+    if hasattr(group, 'live_order_reservations'):
+        return group.live_order_reservations
+    return group.reservations.live().select_related(
+        'course_type__category', 'course_template__course_type__category',
+    )
+
+
+def _order_course_category_fields(reservation, tenant_id):
+    course_type = reservation.course_type
+    if course_type is None and reservation.course_template:
+        course_type = reservation.course_template.course_type
+    category = getattr(course_type, 'category', None)
+    if category is not None and category.client_id == tenant_id:
+        return {'course_category_id': category.pk, 'course_category_name': category.name}
+    return {'course_category_id': None, 'course_category_name': None}
+
+
 class CampusManagerOrderSerializer(serializers.ModelSerializer):
     """校區主管與校長僅取得排課必需的訂單資訊。"""
     sn = serializers.SerializerMethodField()
@@ -1745,7 +1763,7 @@ class CampusManagerOrderSerializer(serializers.ModelSerializer):
         limit = today + timedelta(days=10) if today else None
         return [
             (reservation, booking)
-            for reservation in obj.reservations.live().all()
+            for reservation in _live_order_reservations(obj)
             for booking in reservation.bookings.live().all()
             if not manager_window or today <= booking.date <= limit
         ]
@@ -1762,7 +1780,7 @@ class CampusManagerOrderSerializer(serializers.ModelSerializer):
         visible_reservation_ids = {reservation.id for reservation, _ in self._visible_bookings(obj)}
         return sum(
             reservation.number_of_people or 0
-            for reservation in obj.reservations.live().all()
+            for reservation in _live_order_reservations(obj)
             if reservation.id in visible_reservation_ids
         )
 
@@ -1793,6 +1811,7 @@ class CampusManagerOrderSerializer(serializers.ModelSerializer):
                 'start_time': booking.start_time,
                 'end_time': booking.end_time,
                 'course_type': reservation.course_type.name if reservation.course_type else booking.course_type,
+                **_order_course_category_fields(reservation, obj.client_id),
                 'number_of_people': reservation.number_of_people,
                 'ability_level': reservation.max_ability_level or '',
                 'age_ranges': [member.get_age_range_display() for member in members],
@@ -1925,12 +1944,13 @@ class OrderAdminSerializer(serializers.ModelSerializer):
     def get_reservations(self, obj):
         items = []
         candidate_coaches = self.context.get('candidate_coaches')
-        for r in obj.reservations.live().all():
+        for r in _live_order_reservations(obj):
             bookings = list(r.bookings.live().all())
             item = {
                 'id': r.id,
                 'resort': r.resort.display_name if r.resort else '',
                 'course_type': r.course_type.name if r.course_type else '',
+                **_order_course_category_fields(r, obj.client_id),
                 'course_template_id': r.course_template_id,
                 'course_template': r.course_template.name if r.course_template else '',
                 'ability_level': r.max_ability_level or '',

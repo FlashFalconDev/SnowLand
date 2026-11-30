@@ -2590,6 +2590,8 @@ class CampusScopeApiTests(TestCase):
     def test_campus_manager_order_info_is_ten_day_read_only_summary(self):
         today = timezone.localdate()
         member = User.objects.create_user('student', 'private@example.com', 'test-password')
+        category = CourseCategory.objects.create(client=self.tenant, name='單板')
+        course_type = CourseType.objects.create(category=category, name='私人課')
         created = []
         for campus, resort, offset in (
             (self.campus_a, self.resort_a, 1),
@@ -2597,7 +2599,7 @@ class CampusScopeApiTests(TestCase):
             (self.campus_b, self.resort_b, 1),
         ):
             group = ReservationGroup.objects.create(client=self.tenant, campus=campus, user=member, name=f'訂單-{offset}')
-            reservation = Reservation.objects.create(group=group, resort=resort, number_of_people=1)
+            reservation = Reservation.objects.create(group=group, resort=resort, number_of_people=1, course_type=course_type)
             Booking.objects.create(
                 reservation=reservation, date=today + timedelta(days=offset),
                 start_time=time(9), end_time=time(11), course_type='單板', course_name='上午班',
@@ -2620,6 +2622,8 @@ class CampusScopeApiTests(TestCase):
         self.assertEqual(item['number_of_people'], 1)
         self.assertEqual(item['course_dates'], [(today + timedelta(days=1)).isoformat()])
         self.assertEqual(len(item['sessions']), 1)
+        self.assertEqual(item['sessions'][0]['course_category_id'], category.pk)
+        self.assertEqual(item['sessions'][0]['course_category_name'], '單板')
         self.assertNotIn('private@example.com', str(item))
         for forbidden in ('user_email', 'total_fee', 'payment_status', 'bank_account', 'revisions'):
             self.assertNotIn(forbidden, item)
@@ -2634,6 +2638,7 @@ class CampusScopeApiTests(TestCase):
         record_order_revision(created[0])
         detail = client.get(f'/api/admin/snowland/orders/{created[0].id}/')
         self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.data['data']['sessions'], item['sessions'])
         self.assertNotIn('user_email', detail.data['data'])
         self.assertNotIn('revisions', detail.data['data'])
         self.assertEqual(client.get(f'/api/admin/snowland/orders/{created[1].id}/').status_code, 404)
@@ -2648,6 +2653,8 @@ class CampusScopeApiTests(TestCase):
 
     def test_campus_principal_sees_all_own_campus_dates_but_only_partial_order_info(self):
         today = timezone.localdate()
+        category = CourseCategory.objects.create(client=self.tenant, name='雙板')
+        course_type = CourseType.objects.create(category=category, name='私人課')
         principal = User.objects.create_user('principal', 'principal@example.com', 'test-password')
         profile = principal.userprofile
         profile.is_manager = True
@@ -2666,7 +2673,7 @@ class CampusScopeApiTests(TestCase):
             (self.campus_b, self.resort_b, 1),
         ):
             group = ReservationGroup.objects.create(client=self.tenant, campus=campus, user=customer)
-            reservation = Reservation.objects.create(group=group, resort=resort, number_of_people=2)
+            reservation = Reservation.objects.create(group=group, resort=resort, number_of_people=2, course_type=course_type)
             MemberDetail.objects.create(reservation=reservation, age_range='7-12y')
             Booking.objects.create(
                 reservation=reservation, date=today + timedelta(days=offset),
@@ -2690,6 +2697,10 @@ class CampusScopeApiTests(TestCase):
         ReservationGroup.objects.filter(pk=groups[2].pk).update(order_number='DEMO-OTHER-CAMPUS-001')
         self.assertEqual(client.get('/api/admin/snowland/orders/', {'search': 'DEMO-PRINCIPAL-001'}).data['data']['total'], 1)
         self.assertEqual(client.get('/api/admin/snowland/orders/', {'search': 'DEMO-OTHER-CAMPUS-001'}).data['data']['total'], 0)
+        detail = client.get(f'/api/admin/snowland/orders/{groups[1].id}/')
+        self.assertEqual(detail.status_code, 200)
+        session, = detail.data['data']['sessions']
+        self.assertEqual((session['course_category_id'], session['course_category_name']), (category.pk, '雙板'))
         self.assertEqual(client.get(f'/api/admin/snowland/orders/{groups[2].id}/').status_code, 404)
         self.assertEqual(client.patch(f'/api/admin/snowland/orders/{groups[0].id}/', {'payment_status': 'paid'}, format='json').status_code, 403)
         self.assertEqual(client.get(f'/api/admin/snowland/orders/{groups[0].id}/refund-preview/').status_code, 403)
