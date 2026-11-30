@@ -38,6 +38,8 @@ export interface OrderReservation {
   id: number
   resort: string
   course_type: string
+  course_category_id: number | null
+  course_category_name: string | null
   course_template_id?: number | null
   ability_level: string
   preferred_coach_id: number | null
@@ -140,6 +142,8 @@ export interface CampusManagerOrder {
     start_time: string
     end_time: string
     course_type: string
+    course_category_id: number | null
+    course_category_name: string | null
     number_of_people: number
     ability_level: string
     age_ranges: string[]
