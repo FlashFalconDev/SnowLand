@@ -368,9 +368,14 @@ function EditPermissionModal({ staff, onClose }: { staff: StaffMember; onClose: 
   const [platformMode, setPlatformMode] = useState(false)
   const [platformAdmin, setPlatformAdmin] = useState(staff.is_superuser)
   const [error, setError] = useState('')
+  const [pettyCashApply, setPettyCashApply] = useState(staff.vehicle_petty_cash_apply === true)
   const canManagePlatform = adminMe?.user?.is_superuser === true
+  const pettyCashGrant = selected.includes(0) && staff.has_coach_record && pettyCashApply
   const mutation = useMutation({
-    mutationFn: () => updateCustomerPermission(staff.id, platformMode ? { is_superuser: platformAdmin } : { position_ids: selected }),
+    mutationFn: () => updateCustomerPermission(staff.id, platformMode ? { is_superuser: platformAdmin } : {
+      position_ids: selected,
+      ...(pettyCashGrant !== (staff.vehicle_petty_cash_apply === true) && { vehicle_petty_cash_apply: pettyCashGrant }),
+    }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['admin', 'staff'] })
       void qc.invalidateQueries({ queryKey: ['admin', 'customers'] })
@@ -404,6 +409,10 @@ function EditPermissionModal({ staff, onClose }: { staff: StaffMember; onClose: 
           <span>{position.name}</span>
           {position.built_in && !staff.has_coach_record && selected.includes(position.id) && <span className="text-xs text-amber-700 dark:text-amber-400">需先在教練名冊綁定帳號</span>}
         </label>)}
+        {positions.data && selected.includes(0) && staff.has_coach_record && <label className="flex min-h-11 items-center gap-3 rounded-lg border border-gray-200 px-3 py-2 text-sm dark:border-gray-600">
+          <input type="checkbox" checked={pettyCashApply} onChange={event => setPettyCashApply(event.target.checked)} />
+          <span>允許申請車輛零用金</span>
+        </label>}
         {canManagePlatform && <button type="button" onClick={() => { setError(''); setPlatformMode(true) }} className="text-sm font-medium text-violet-700 underline dark:text-violet-300">最大管理員設定</button>}
       </>}
       {error && <p role="alert" className="text-sm text-red-600">{error}</p>}

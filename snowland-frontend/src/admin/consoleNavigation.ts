@@ -1,6 +1,6 @@
 import { LayoutDashboard, ShoppingCart, MessageCircle, MessagesSquare, Users, ClipboardCheck, BookOpen, Wallet, Megaphone, Globe, Settings, Shield } from 'lucide-react'
 import type { AdminUser } from './api/auth'
-import { canPrepareStaffBooking, canUseFrontendSupport, hasAdminPermission } from './permissions'
+import { canApplyForVehiclePettyCash, canPrepareStaffBooking, canUseFrontendSupport, hasAdminPermission } from './permissions'
 
 export const consoleNavigation = [
   { id: 'overview', label: '營運總覽', icon: LayoutDashboard, pages: [
@@ -25,6 +25,7 @@ export const consoleNavigation = [
     { path: 'my/courses', label: '我的課程', access: '@coach' },
     { path: 'my/calendar', label: '我的月曆', access: '@coach' },
     { path: 'my/vehicles', label: '我的用車', access: '@coach' },
+    { path: 'my/vehicle-petty-cash', label: '車輛零用金', access: '@vehicle-petty-cash-apply' },
     { path: 'my/evaluations', label: '我的學員評量', access: '@coach' },
     { path: 'my/leaves', label: '我的請假紀錄', access: '@coach' },
     { path: 'my/leaves/apply', label: '申請請假', access: '@coach' },
@@ -50,6 +51,7 @@ export const consoleNavigation = [
     { path: 'social/meta', label: 'FB / IG', access: 'social_sync' },
   ] },
   { id: 'finance', label: '財務', icon: Wallet, pages: [
+    { path: 'vehicles/petty-cash', label: '車輛零用金管理', access: 'vehicle_petty_cash_finance' },
     { path: 'payment-settings', label: '收款帳戶與幣別', access: 'payment_accounts' },
     { path: 'payroll/rules', label: '教練計薪規則', access: 'payroll_rules' },
     { path: 'payroll', label: '薪資單與月結', access: 'payroll_statements' },
@@ -112,6 +114,7 @@ export function canOpenConsolePage(page: ConsolePage, user: AdminUser | null | u
       || (user.role === 'hq_admin' && user.can_view_all_campuses === true && hasAdminPermission(user, 'order_edit')))
   }
   if (page.access === '@coach') return user?.is_coach === true
+  if (page.access === '@vehicle-petty-cash-apply') return canApplyForVehiclePettyCash(user)
   if (page.access === '@vehicle-guide') {
     return user?.is_coach === true || hasAdminPermission(user, 'vehicle_review') || hasAdminPermission(user, 'vehicle_finance')
   }

@@ -21,7 +21,7 @@ export async function sendOrderEmail(
 // ==================== 客戶權限 ====================
 export async function updateCustomerPermission(
   userId: number,
-  payload: { is_superuser: boolean } | { position_ids: number[] }
+  payload: { is_superuser: boolean } | { position_ids: number[]; vehicle_petty_cash_apply?: boolean }
 ): Promise<Resp> {
   const res = (await adminApi.post(`/customers/${userId}/permission/`, payload)) as unknown as Resp
   return res
@@ -38,6 +38,7 @@ export interface StaffMember {
   is_superuser: boolean
   is_manager: boolean
   is_coach: boolean
+  vehicle_petty_cash_apply?: boolean
   permissions?: string[]
   position_ids?: number[]
   position_names?: string[]
