@@ -10,7 +10,10 @@ type Resort = Option & { exempt: boolean; campuses: number[] }
 type Vehicle = Option & { campus: number; plate: string; active: boolean; shared_campuses: number[] }
 type VehicleConflict = { trip: number; purpose: string; driver: string; starts_at: string; ends_at: string; can_revoke: boolean }
 type VehicleOption = { vehicle: number; conflicts: VehicleConflict[]; occupied_outside_scope: boolean }
-type Expense = { id?: number; draftKey?: string; kind: string; amount_yen: string | number; note: string; receipt?: string; reimbursable?: boolean }
+type Expense = {
+  id?: number; draftKey?: string; kind: string; amount_yen: string | number; note: string; receipt?: string
+  reimbursable?: boolean; petty_cash_status?: 'pending' | 'approved' | 'rejected' | 'reversed' | null
+}
 type Trip = {
   id: number; campus: number; campus_name: string; driver: string; vehicle_name: string; purpose: string; status: string
   starts_at: string; ends_at: string; resort: string; note: string; decision_note: string; owner: boolean; participants: string[]
@@ -30,6 +33,7 @@ type Desk = {
   trips: Trip[]; eligible: boolean; coach_id: number | null; demands: Demand[]
   conflict_mode: 'manual_review' | 'block' | null
   vehicle_calendar: VehicleCalendar | null
+  can_petty_cash?: boolean
   policy: { yen_per_km: string; yen_per_twd: string; payroll_day: number } | null
 }
 type Submit = (payload: object | FormData) => void
@@ -41,6 +45,9 @@ const statuses: Record<string, string> = {
   reviewed: '紀錄已審核', settled: '費用已核准', rejected: '未核准',
 }
 const kinds: Record<string, string> = { fuel: '加油', toll: '過路費', other: '車輛雜支' }
+const pettyCashStatus = {
+  pending: '零用金待審', approved: '零用金已支付', rejected: '零用金已退回，可走用車核銷', reversed: '零用金已沖正，請財務核對',
+}
 const input = 'min-h-10 w-full rounded-md border border-gray-300 bg-white px-2 py-1.5 dark:border-gray-600 dark:bg-gray-900'
 const card = 'space-y-3 rounded-lg border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-800'
 const button = 'min-h-10 rounded-md bg-violet-700 px-3 text-sm font-medium text-white disabled:opacity-50'
@@ -138,7 +145,9 @@ function TripRecordForm({ trip, submit, busy }: { trip: Trip; submit: Submit; bu
     </div>
     {!departure && <fieldset className="space-y-3">
       <legend className="font-medium">支出與收據</legend>
-      {expenses.map((item, index) => <div key={item.id ?? item.draftKey} className="grid items-end gap-2 rounded border p-2 sm:grid-cols-2">
+      {expenses.map((item, index) => item.petty_cash_status
+        ? <p key={item.id} className="rounded border p-2 text-sm">{kinds[item.kind]} ¥{item.amount_yen} · 已關聯零用金，保留原始支出及收據</p>
+        : <div key={item.id ?? item.draftKey} className="grid items-end gap-2 rounded border p-2 sm:grid-cols-2">
         <Field title="支出類別"><select className={input} value={item.kind} onChange={event => change(index, { kind: event.target.value })}>{Object.entries(kinds).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></Field>
         <Field title="金額（日圓）"><input className={input} type="number" min="1" required value={item.amount_yen} onChange={event => change(index, { amount_yen: event.target.value })}/></Field>
         <Field title="收據照片"><input className={input} name={'receipt_' + index} type="file" accept="image/jpeg,image/png,image/webp" required={!item.receipt && (trip.purpose !== 'private' || item.kind === 'fuel')}/></Field>
@@ -259,7 +268,9 @@ function TripCard({ trip, data, mode, submit, busy }: { trip: Trip; data: Desk; 
       <span>出發 {trip.departure_km} km</span>{trip.departure_photo && <a className="underline" href={trip.departure_photo} target="_blank" rel="noreferrer">出發照片</a>}
       {trip.return_km != null && <span>歸還 {trip.return_km} km</span>}{trip.return_photo && <a className="underline" href={trip.return_photo} target="_blank" rel="noreferrer">歸還照片</a>}
     </div>}
-    {trip.expenses.map(expense => <p key={expense.id} className="text-sm">{kinds[expense.kind]} ¥{expense.amount_yen} · {expense.reimbursable ? '可核銷' : '自付'} {expense.note} {expense.receipt && <a className="underline" href={expense.receipt} target="_blank" rel="noreferrer">查看收據</a>}</p>)}
+    {trip.expenses.map(expense => <p key={expense.id} className="text-sm">{kinds[expense.kind]} ¥{expense.amount_yen} · {
+      expense.petty_cash_status ? pettyCashStatus[expense.petty_cash_status] : expense.reimbursable ? '可核銷' : '自付'
+    } {expense.note} {expense.receipt && <a className="underline" href={expense.receipt} target="_blank" rel="noreferrer">查看收據</a>}</p>)}
     {trip.amount_twd > 0 && mode !== 'coach' && <p className="font-medium">私用車資 ¥{trip.amount_yen}／NT${trip.amount_twd}</p>}
     {trip.charges.map(charge => <div key={charge.id} className="text-sm">
       <p>{charge.coach} · 分攤 NT${charge.amount_twd} · 未扣餘額 NT${charge.balance} {charge.manual_due && charge.balance > 0 && '· 待人工收款'}</p>
@@ -348,6 +359,10 @@ export default function VehiclePage({ mode }: { mode: Mode }) {
   return <div className="space-y-4">
     <header className="flex flex-wrap items-center justify-between gap-2">
       <h1 className="text-2xl font-bold">{mode === 'coach' ? '我的用車' : mode === 'review' ? '車輛排班與用車審核' : '車輛費率與費用核准'}</h1>
+      {data?.can_petty_cash && <Link to={isCoach ? '../vehicle-petty-cash' : '../petty-cash'} relative="path"
+        className="inline-flex min-h-11 items-center rounded-lg border border-violet-300 px-3 text-sm font-semibold text-violet-800 dark:text-violet-200">
+        {isCoach ? '車輛零用金' : '車輛零用金管理'}
+      </Link>}
       <Link
         to={`../../${vehicleGuidePage.path}#${mode}`}
         relative="path"

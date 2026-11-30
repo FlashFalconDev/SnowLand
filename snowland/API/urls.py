@@ -64,6 +64,7 @@ from .frontend_cli_publish import PublisherJobView, PublisherUploadView
 from .staff_positions import staff_positions, staff_position_detail
 from .learning_views import CoachCourseAlbumAPI, CoachLearnerHistoryAPI, EvaluationLearnerLinkViewSet, ManagerCourseAlbumAPI
 from .vehicle_views import VehicleDesk, VehicleFile
+from .petty_cash import PettyCashDecision, PettyCashDesk, PettyCashExport, PettyCashLedger, PettyCashReceipt
 from .insurance_ledger import InsuranceLedgerAdminViewSet
 from .order_import import OrderImportAdminViewSet
 
@@ -134,6 +135,21 @@ urlpatterns = [
     path('admin/<str:client_code>/vehicles/<int:trip_id>/files/<str:file_key>/', VehicleFile.as_view(), name='admin-vehicle-file'),
     path('admin/<str:client_code>/coach/vehicles/', VehicleDesk.as_view(), {'personal': True}, name='coach-vehicles'),
     path('admin/<str:client_code>/coach/vehicles/<int:trip_id>/files/<str:file_key>/', VehicleFile.as_view(), {'personal': True}, name='coach-vehicle-file'),
+    path('admin/<str:client_code>/vehicle-petty-cash/', PettyCashDesk.as_view(), name='admin-petty-cash'),
+    path('admin/<str:client_code>/coach/vehicle-petty-cash/', PettyCashDesk.as_view(), {'personal': True}, name='coach-petty-cash'),
+    path('admin/<str:client_code>/vehicle-petty-cash/expenses/<int:item_id>/receipt/', PettyCashReceipt.as_view(), name='admin-petty-cash-receipt'),
+    path('admin/<str:client_code>/coach/vehicle-petty-cash/expenses/<int:item_id>/receipt/', PettyCashReceipt.as_view(),
+         {'personal': True}, name='coach-petty-cash-receipt'),
+    path('admin/<str:client_code>/vehicle-petty-cash/entries/<int:item_id>/receipt/', PettyCashReceipt.as_view(),
+         {'deposit': True}, name='admin-petty-cash-deposit-receipt'),
+    path('admin/<str:client_code>/vehicle-petty-cash/expenses/<int:expense_id>/approve/', PettyCashDecision.as_view(),
+         {'action': 'approve'}, name='admin-petty-cash-approve'),
+    path('admin/<str:client_code>/vehicle-petty-cash/expenses/<int:expense_id>/reject/', PettyCashDecision.as_view(),
+         {'action': 'reject'}, name='admin-petty-cash-reject'),
+    path('admin/<str:client_code>/vehicle-petty-cash/expenses/<int:expense_id>/reverse/', PettyCashDecision.as_view(),
+         {'action': 'reverse'}, name='admin-petty-cash-reverse'),
+    path('admin/<str:client_code>/vehicle-petty-cash/entries/<int:entry_id>/ledger-ref/', PettyCashLedger.as_view(), name='admin-petty-cash-ledger-ref'),
+    path('admin/<str:client_code>/vehicle-petty-cash/export/', PettyCashExport.as_view(), name='admin-petty-cash-export'),
     path('admin/<str:client_code>/orders/<int:order_id>/send-email/', send_order_email, name='admin-order-send-email'),
     path('admin/<str:client_code>/resorts/<int:resort_id>/bulk-fees/', bulk_update_resort_fees, name='admin-resort-bulk-fees'),
     path('admin/<str:client_code>/coach/pending/', coach_pending_confirmations, name='admin-coach-pending'),
