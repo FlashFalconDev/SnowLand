@@ -79,6 +79,9 @@ def _fail(message):
     raise serializers.ValidationError({'changes':message})
 
 
+_RESORT_PRESERVE_CONFLICT = '保價換雪場時不可同時變更計價條件。請拆成兩次改單，或勾選「依目標雪場另計差額」。'
+
+
 def _can_remove_booking(booking, now):
     return ((booking.date, booking.start_time) > (now.date(), now.time())
         and not booking.evaluations.exists() and not booking.payroll_lines.exists())
@@ -156,7 +159,9 @@ def _quote_item(group,reservation,change, *, imported=False):
         _fail('這筆課程缺少可使用的雪場設定')
     resort = reservation.resort
     moving = change.get('resort_id', resort.pk) != resort.pk
-    if change.get('reprice_resort') and not moving:
+    reprice = change.get('reprice_resort', False)
+    preserve_resort_price = moving and not reprice
+    if reprice and not moving:
         _fail('另計雪場差額須先選擇不同的目標雪場')
     if moving:
         resort = move_resorts(group, reservation).filter(pk=change['resort_id']).first()
@@ -200,6 +205,12 @@ def _quote_item(group,reservation,change, *, imported=False):
         _fail('已開課、已有評量或已進入薪資紀錄的堂次不能移除')
     same_price_basis=(people==reservation.number_of_people and language==reservation.language and equipment==reservation.equipment
         and slot_id==reservation.equipment_assistance_time_slot_id and discount==old_discount)
+    if preserve_resort_price and (
+        not same_price_basis or coach_changed or removed_ids
+        or any(course.get('booking_id') is None for course in change['courses'])
+        or (slot_id is not None and equipment != 'purchaseAssistanceTime')
+    ):
+        _fail(_RESORT_PRESERVE_CONFLICT)
     same_slots=not removed_ids
     courses=[];templates=[]
     template_source = move_templates(reservation, resort) if moving else CourseTemplate.objects.all()
@@ -213,6 +224,9 @@ def _quote_item(group,reservation,change, *, imported=False):
         duration=_seconds(item['start_time'],item['end_time'])
         old_duration=_seconds(booking.start_time,booking.end_time) if booking else None
         unchanged_template=booking is not None and template.pk==(booking.course_template_id or reservation.course_template_id)
+        same_date_and_duration = booking is not None and item['date'] == booking.date and duration == old_duration
+        if preserve_resort_price and not same_date_and_duration:
+            _fail(_RESORT_PRESERVE_CONFLICT)
         if booking is None and (item['date'],item['start_time'])<=(now.date(),now.time()):
             _fail('新加堂次須安排在未來的上課時段')
         allowed={template.duration_hours*3600,*(_seconds(session.start_time,session.end_time) for session in template.sessions.all() if session.is_active)}
@@ -232,7 +246,7 @@ def _quote_item(group,reservation,change, *, imported=False):
         if coach and (not coach_matches_course_template(coach,template) or template.allowed_coaches.exists() and not template.allowed_coaches.filter(pk=coach.pk).exists()):
             _fail('指定教練不符合這個課程模板的等級或名單')
         if booking is not None:
-            same_price_basis=same_price_basis and unchanged_template and item['date']==booking.date and duration==old_duration
+            same_price_basis=same_price_basis and unchanged_template and same_date_and_duration
         same_slots=same_slots and booking is not None and (item['start_time'],item['end_time'])==(booking.start_time,booking.end_time)
         templates.append(template);courses.append({**item,'booking_id':booking.pk if booking else None,'template_name':template.name})
     dates_changed=bool(removed_ids) or any(course['booking_id'] is None for course in courses)
@@ -279,7 +293,6 @@ def _quote_item(group,reservation,change, *, imported=False):
         )
         lesson_fees = [_lesson_fee(resort, template, people, row['date']) for template,row in zip(templates,courses)]
         target_standard = sum(lesson_fees) + standard_coach + standard_language + standard_equipment + (addon_fee or 0)
-        reprice = change.get('reprice_resort', False)
         resort_change = {
             'previous_id': reservation.resort_id, 'previous_name': reservation.resort.display_name,
             'new_id': resort.pk, 'new_name': resort.display_name, 'reprice': reprice,

@@ -97,6 +97,27 @@ async function main(){
   await resortUi.button('確認保存修改').props.onClick()
   assert.equal(resortUi.calls[1][2].resort_operations_reviewed,true)
 
+  const moveDraft = { ...resortUi.state[1] }
+  const addedCourse = { ...moveDraft.courses[0], booking_id:null, date:'2027-01-21' }
+  for (const changes of [
+    {number_of_people:2, ability_level_counts:{no_exp:2}},
+    {courses:[...moveDraft.courses, addedCourse]},
+  ]) {
+    const mixed = harness([1, {...moveDraft, ...changes}], [resortItem])
+    const message = '保價換雪場時不可同時變更計價條件。請拆成兩次改單，或勾選「依目標雪場另計差額」。'
+    assert.equal(mixed.find(mixed.render(),node=>node.props?.role==='alert').props.children,message)
+    assert.equal(mixed.button('預覽差額').props.disabled,true)
+    await mixed.button('預覽差額').props.onClick()
+    assert.equal(mixed.calls.length,0)
+
+    mixed.find(mixed.render(),node=>node.type==='input'&&node.props.type==='checkbox')
+      .props.onChange({target:{checked:true}})
+    assert.equal(mixed.find(mixed.render(),node=>node.props?.role==='alert'),null)
+    assert.equal(mixed.button('預覽差額').props.disabled,false)
+    await mixed.button('預覽差額').props.onClick()
+    assert.equal(mixed.calls[0][2][0].reprice_resort,true)
+  }
+
   assert.equal(ui.button('確認保存修改').props.disabled,false)
   await ui.button('確認保存修改').props.onClick()
   assert.equal(ui.calls[0][1],42);assert.equal(ui.calls[0][2].changes[0],draft)
@@ -115,6 +136,6 @@ async function main(){
   await ui.button('確認保存修改').props.onClick()
   assert.equal(ui.state[9],false);assert.equal(ui.state[2],null);assert.equal(ui.state[5],false)
   assert.equal(ui.button('確認保存修改').props.disabled,true)
-  console.log('PASS actual amendment dialog: confirmation gates, counts validation, immutable payload, 503 keeps retry key, 409 requires new preview')
+  console.log('PASS actual amendment dialog: resort preservation guard, confirmation gates, counts validation, immutable payload, 503 keeps retry key, 409 requires new preview')
 }
 main().catch(error=>{console.error(error);process.exitCode=1})

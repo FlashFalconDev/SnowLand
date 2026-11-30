@@ -7,6 +7,13 @@ const field='mt-1 min-h-11 w-full rounded-lg border border-gray-300 bg-white px-
 const button='min-h-11 rounded-lg border border-gray-300 px-4 py-2 text-sm disabled:opacity-40 dark:border-gray-600'
 import { formatPaymentValue as money } from '../../utils/settlementPreview'
 const levels=['no_exp','level1','level2','level3','level4','level5','level6']
+const resortPreserveConflict = '保價換雪場時不可同時變更計價條件。請拆成兩次改單，或勾選「依目標雪場另計差額」。'
+
+function timeInSeconds(time: string): number {
+  const [hour, minute, second = '0'] = time.split(':')
+  return Number(hour) * 3600 + Number(minute) * 60 + Number(second)
+}
+
 function errorMessage(e:any):string {
   const body=e?.response?.data
   if(body) return Object.entries(body).map(([key,value])=>`${['detail','msg','changes','non_field_errors'].includes(key)?'':`${key}：`}${Array.isArray(value)?value.join('、'):typeof value==='object'?JSON.stringify(value):String(value)}`).join('\n')
@@ -69,6 +76,16 @@ export default function OrderAmendmentDialog({orderId,onClose}:{orderId:number;o
   const resortMoves=quote?.items.flatMap(row=>row.resort_change?[row.resort_change]:[])??[]
   const requiresOperationsReview=quote?.payment_review_required||resortMoves.some(row=>row.vehicle.review_required)
   const coachChanged=Boolean(draft&&item&&(draft.is_preferred_coach!==item.is_preferred_coach||draft.preferred_coach_id!==item.preferred_coach_id))
+  const preserveConflict = Boolean(target && draft && item && !draft.reprice_resort && (
+    draft.number_of_people !== item.number_of_people || draft.language !== item.language || draft.equipment !== item.equipment
+    || (draft.equipment_assistance_time_slot_id ?? null) !== (item.equipment_assistance_time_slot_id ?? null)
+    || (draft.equipment_assistance_time_slot_id != null && draft.equipment !== 'purchaseAssistanceTime')
+    || coachChanged || draft.removed_booking_ids?.length || draft.courses.some(course => {
+      const original = item.courses.find(row => row.booking_id === course.booking_id)
+      return !original || course.date !== original.date
+        || timeInSeconds(course.end_time) - timeInSeconds(course.start_time) !== timeInSeconds(original.end_time) - timeInSeconds(original.start_time)
+    })
+  ))
   const keepsOriginalPrice=quote?.items.every(row=>row.price_mode==='preserve')
   const coachFeeChange=quote?.items[0]?.coach_fee_change
   const quotedAddonFee=quote?.items[0]?.addon_fee
@@ -111,7 +128,7 @@ export default function OrderAmendmentDialog({orderId,onClose}:{orderId:number;o
     edit({courses:draft.courses.filter((_,i)=>i!==index),removed_booking_ids:booking_id===null?draft.removed_booking_ids:[...(draft.removed_booking_ids||[]),booking_id]})
   }
   const preview=async()=>{
-    if(!draft||busy.current)return
+    if(!draft||busy.current||preserveConflict)return
     if(draft.courses.some(course=>!course.template_id||!course.date||!course.start_time||!course.end_time)){setError('請填完每堂課的模板、日期和時間。');return}
     const counts=Object.values(draft.ability_level_counts||{}).reduce((a,b)=>a+b,0)
     if(counts!==draft.number_of_people){setError('各程度人數加總必須等於新的人數。');return}
@@ -152,6 +169,7 @@ export default function OrderAmendmentDialog({orderId,onClose}:{orderId:number;o
               <input type="checkbox" checked={draft.reprice_resort??false} onChange={event=>edit({reprice_resort:event.target.checked})}/>
               <span>依目標雪場另計差額 <span className="block text-xs text-gray-500 dark:text-gray-400">預設沿用原議定應收，已付款的差額依原單幣別辦理。</span></span>
             </label>}
+            {preserveConflict&&<p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-200">{resortPreserveConflict}</p>}
             {item.addon_fee!=null&&<p className="text-sm">原隨單加購 {money(item.addon_fee)} · 課程調整後沿用此金額</p>}
             <p className="rounded-lg bg-amber-50 p-3 text-sm leading-6 text-amber-900 dark:bg-amber-950 dark:text-amber-100">改期、更換模板或雪場時，舊簽署留底，已簽學員須重簽。已投保或標為不符投保資格的資料會轉行政重新核對。</p>
             {quote&&<p role="status" className="text-sm">本次須重新簽署：{quote.items.reduce((sum,row)=>sum+row.waiver_resign_count,0)} 位；投保重新核對：{quote.items.reduce((sum,row)=>sum+row.insurance_recheck_count,0)} 位。</p>}
@@ -196,7 +214,7 @@ export default function OrderAmendmentDialog({orderId,onClose}:{orderId:number;o
         </>}
         {error&&<p role="alert" className="whitespace-pre-wrap break-words rounded-lg bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-200">{error}</p>}
       </div>
-      <footer className="flex flex-wrap justify-end gap-2 border-t border-gray-200 p-4 dark:border-gray-700"><button className={button} disabled={pending||uncertain} onClick={onClose}>{result?'完成':'取消'}</button>{!result&&<><button className={button} disabled={pending||!draft||uncertain} onClick={preview}>{pending?'處理中…':'預覽差額'}</button><button className={`${button} border-violet-600 bg-violet-600 text-white`} disabled={pending||!quote||!reviewed||!reason.trim()||(requiresOperationsReview&&!operationsReviewed)} onClick={confirm}>{uncertain?'以相同識別碼查詢／重試':'確認保存修改'}</button></>}</footer>
+      <footer className="flex flex-wrap justify-end gap-2 border-t border-gray-200 p-4 dark:border-gray-700"><button className={button} disabled={pending||uncertain} onClick={onClose}>{result?'完成':'取消'}</button>{!result&&<><button className={button} disabled={pending||!draft||uncertain||preserveConflict} onClick={preview}>{pending?'處理中…':'預覽差額'}</button><button className={`${button} border-violet-600 bg-violet-600 text-white`} disabled={pending||!quote||!reviewed||!reason.trim()||(requiresOperationsReview&&!operationsReviewed)} onClick={confirm}>{uncertain?'以相同識別碼查詢／重試':'確認保存修改'}</button></>}</footer>
     </div>
   </div>
 }
