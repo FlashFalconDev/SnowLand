@@ -1,7 +1,7 @@
 """Private slot capacity shared by availability, checkout and payment."""
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 from datetime import date, datetime, time
 
 from django.db.models import Count, Exists, OuterRef, Q, Subquery
@@ -29,6 +29,7 @@ class Slot:
     date: date
     start_time: time
     end_time: time
+    resort_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -61,25 +62,35 @@ def active_staff_link_holds(*, client_id):
     ).filter(Exists(campus_resorts), Exists(template_resorts))
 
 
-def private_template_bookings(template):
-    return Booking.objects.live().filter(
+def private_template_bookings(template, resort_id):
+    bookings = Booking.objects.live().filter(
         reservation__shared_course_class__isnull=True,
     ).filter(
         Q(course_template=template) | Q(course_template__isnull=True, reservation__course_template=template),
     ).exclude(reservation__status__in=['cancelled', 'deleted'])
+    if resort_id is None:
+        return bookings
+    # Historical bookings can lack a resort. Count them where their campus
+    # could have hosted the lesson, or in any partition if it is also unknown.
+    return bookings.filter(
+        Q(reservation__resort_id=resort_id)
+        | Q(reservation__resort__isnull=True, reservation__group__campus__resorts__pk=resort_id)
+        | Q(reservation__resort__isnull=True, reservation__group__campus__isnull=True),
+    )
 
 
-def private_template_holds(template, exclude_staff_link_id):
-    return active_staff_link_holds(client_id=template.course_type.category.client_id).filter(
+def private_template_holds(template, resort_id, exclude_staff_link_id):
+    holds = active_staff_link_holds(client_id=template.course_type.category.client_id).filter(
         course_template=template,
     ).exclude(staff_link_id=exclude_staff_link_id)
+    return holds.filter(resort_id=resort_id) if resort_id is not None else holds
 
 
 def occupied_count(slot, *, exclude_group_id=None, paid_only=False, exclude_staff_link_id=None,
                    exclude_reservation_ids=()):
     # A reservation can have more than one matching live lesson.
     interval = {'date': slot.date, 'start_time': slot.start_time, 'end_time': slot.end_time}
-    bookings = private_template_bookings(slot.template).filter(**interval).exclude(reservation_id__in=exclude_reservation_ids)
+    bookings = private_template_bookings(slot.template, slot.resort_id).filter(**interval).exclude(reservation_id__in=exclude_reservation_ids)
     if exclude_group_id is not None:
         bookings = bookings.exclude(reservation__group_id=exclude_group_id)
         paid = Exists(Payment.objects.live().filter(reservation_group_id=OuterRef('reservation__group_id'), status='paid'))
@@ -87,7 +98,7 @@ def occupied_count(slot, *, exclude_group_id=None, paid_only=False, exclude_staf
             bookings = bookings.filter(paid)
         else:
             bookings = bookings.filter(Q(paid) | Q(reservation__group_id__lt=exclude_group_id))
-    holds = private_template_holds(slot.template, exclude_staff_link_id).filter(**interval)
+    holds = private_template_holds(slot.template, slot.resort_id, exclude_staff_link_id).filter(**interval)
     # Read both counts in one statement so checkout cannot move a hold to a
     # reservation between the availability reads.
     # Group by the fixed date, so explicit and legacy template references count together.
@@ -101,13 +112,13 @@ def occupied_count(slot, *, exclude_group_id=None, paid_only=False, exclude_staf
     return occupied or 0
 
 
-def occupied_by_interval(template, dates, *, exclude_staff_link_id=None):
+def occupied_by_interval(template, dates, *, resort_id=None, exclude_staff_link_id=None):
     """Use one statement for the calendar, including atomic hold conversions."""
     interval = ('date', 'start_time', 'end_time')
-    bookings = private_template_bookings(template).filter(date__in=dates).order_by().values(*interval).annotate(
+    bookings = private_template_bookings(template, resort_id).filter(date__in=dates).order_by().values(*interval).annotate(
         total=Count('reservation_id', distinct=True),
     )
-    holds = private_template_holds(template, exclude_staff_link_id).filter(date__in=dates).order_by().values(*interval).annotate(
+    holds = private_template_holds(template, resort_id, exclude_staff_link_id).filter(date__in=dates).order_by().values(*interval).annotate(
         total=Count('pk'),
     )
     occupancy = defaultdict(int)
@@ -140,9 +151,11 @@ def slot_unavailable_reasons(
     exclude_reservation_ids=(), closures=(), resort_id=None, check_capacity=True,
     now=None, coach_id=None, coach_busy=(), shared_class=None, requested_students=None, occupied=None,
 ):
+    if resort_id is not None and slot.resort_id is None:
+        slot = replace(slot, resort_id=resort_id)
     reasons = []
     if matching_booking_closure(
-        closures, day=slot.date, resort_id=resort_id, template_id=slot.template.pk,
+        closures, day=slot.date, resort_id=slot.resort_id, template_id=slot.template.pk,
         start_time=slot.start_time, end_time=slot.end_time,
     ):
         reasons.append(slot_reason(slot, 'closed', closed_slot_message(slot.date)))
@@ -296,27 +309,32 @@ def checkout_conflicts(slots, *, exclude_staff_link_id=None, exclude_reservation
 def held_private_slots(tenant, slots, *, exclude_staff_link_id=None):
     holds = active_staff_link_holds(client_id=tenant.pk).exclude(staff_link_id=exclude_staff_link_id).filter(
         date__in={slot.date for slot in slots}, course_template_id__in={slot.template.pk for slot in slots},
-    ).values_list('course_template_id', 'date', 'start_time', 'end_time')
+    ).values_list('course_template_id', 'date', 'start_time', 'end_time', 'resort_id')
     held = set(holds)
+    any_resort = {key[:4] for key in held}
     return [
-        slot for slot in slots if (slot.template.pk, slot.date, slot.start_time, slot.end_time) in held
+        slot for slot in slots
+        if (slot.template.pk, slot.date, slot.start_time, slot.end_time, slot.resort_id) in held
+        or (slot.resort_id is None and (slot.template.pk, slot.date, slot.start_time, slot.end_time) in any_resort)
     ]
 
 
 def booking_slot(booking):
     template = booking.course_template or booking.reservation.course_template
-    return Slot(template, booking.date, booking.start_time, booking.end_time) if template else None
+    return Slot(template, booking.date, booking.start_time, booking.end_time, booking.reservation.resort_id) if template else None
 
 
-def reschedule_capacity_conflicts(tenant, before, after):
+def reschedule_capacity_conflicts(tenant, before, after, *, required_slots=()):
     """Check additional capacity only, including all retained lessons on those slots."""
     old_counts = Counter(slot for slots in before.values() for slot in slots if slot)
     new_counts = Counter(slot for slots in after.values() for slot in slots if slot)
-    increased = [slot for slot, count in new_counts.items() if count > old_counts[slot]]
+    required = set(required_slots)
+    increased = [slot for slot, count in new_counts.items() if count > old_counts[slot] and slot not in required]
     if not booking_capacity_recheck_enabled(tenant):
         increased = held_private_slots(tenant, increased)
+    recheck = required.union(increased)
     return [
-        reason for slot in increased
+        reason for slot in new_counts if slot in recheck
         for reason in slot_unavailable_reasons(slot, requested=new_counts[slot], exclude_reservation_ids=after.keys())
     ]
 
@@ -358,8 +376,11 @@ def checkout_booking_conflicts(tenant, requests, *, exclude_staff_link_id=None, 
         template_ids={slot.template.pk for slot, _, _ in requests},
         coach_ids={coach_id for _, _, coach_id in requests if coach_id},
     )
-    slot_resorts = [(slot, resort) for slot, resort, _ in requests]
-    conflicts = checkout_closure_conflicts(tenant, slot_resorts)
+    resort_ids = dict(Resorts.objects.filter(
+        client=tenant, name__in={name for _, name, _ in requests},
+    ).values_list('name', 'pk'))
+    requests = [(replace(slot, resort_id=resort_ids.get(name)), name, coach) for slot, name, coach in requests]
+    conflicts = checkout_closure_conflicts(tenant, [slot for slot, _, _ in requests])
     if conflicts:
         return conflicts
     configured_sessions = defaultdict(set)
@@ -403,20 +424,17 @@ def checkout_booking_conflicts(tenant, requests, *, exclude_staff_link_id=None, 
     return checkout_conflicts(private_slots, exclude_staff_link_id=exclude_staff_link_id)
 
 
-def checkout_closure_conflicts(tenant, slot_resorts):
-    if not slot_resorts:
+def checkout_closure_conflicts(tenant, slots):
+    if not slots:
         return []
-    days = [slot.date for slot, _ in slot_resorts]
+    days = [slot.date for slot in slots]
     closures = active_booking_closures(tenant, min(days), max(days))
     if not closures:
         return []
-    resort_ids = dict(Resorts.objects.filter(
-        client=tenant, name__in={name for _, name in slot_resorts},
-    ).values_list('name', 'pk'))
     return [
-        reason for slot, resort_name in dict.fromkeys(slot_resorts)
+        reason for slot in dict.fromkeys(slots)
         for reason in slot_unavailable_reasons(
-            slot, closures=closures, resort_id=resort_ids.get(resort_name), check_capacity=False,
+            slot, closures=closures, check_capacity=False,
         )
     ]
 
@@ -441,7 +459,7 @@ def group_capacity_conflicts(group, *, paid_only=False):
     for booking in bookings:
         template = booking.course_template or booking.reservation.course_template
         if template and template.course_type.category.client_id == group.client_id:
-            slot = Slot(template, booking.date, booking.start_time, booking.end_time)
+            slot = Slot(template, booking.date, booking.start_time, booking.end_time, booking.reservation.resort_id)
             reservations_by_slot.setdefault(slot, set()).add(booking.reservation_id)
     return [
         reason for slot, reservation_ids in reservations_by_slot.items()

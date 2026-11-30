@@ -2680,7 +2680,7 @@ class OrderAdminViewSet(ModelViewSet):
                 if change:
                     new_interval = (change['new_date'], change['new_start_time'], change['new_end_time'])
                     if slot:
-                        slot = Slot(slot.template, *new_interval)
+                        slot = Slot(slot.template, *new_interval, resort_id=slot.resort_id)
                     coach_id = booking.reservation.preferred_coach_id
                     if coach_id and booking.reservation.is_preferred_coach and booking.reservation_id not in by_reservation:
                         coach_requests.append((booking, new_interval, coach_id))

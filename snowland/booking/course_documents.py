@@ -20,7 +20,7 @@ def capture_course_documents(members, previous_courses, new_courses):
             continue
         snapshot={key:getattr(member,key) for key in [
             'insurance_data','insurance_processing_status','insurance_premium_amount','insurance_premium_currency',
-            'insurance_processing_updated_at','insurance_processing_updated_by_id','insurance_completed_at',
+            'insurance_processing_updated_at','insurance_processing_updated_by_id','insurance_completed_at','insurance_premium_ledger_key',
             'waiver_signature','waiver_document_version','waiver_document_snapshot','waiver_completed_at','media_consent',
             'user_id','guardian_id','waiver_resign_required']}
         snapshot.update(previous_courses=previous_courses,new_courses=new_courses)
