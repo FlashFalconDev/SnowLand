@@ -259,6 +259,20 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
                 self.assertEqual(self.assignments(target), [(None, False)])
                 old.delete()
 
+    def test_specified_coach_conflicts_with_existing_auto_assignment_of_unknown_publication(self):
+        old = self.reservation_for([MIXED[1]], template=self.restrict(self.first, self.third),
+                                   coach=self.first, status='auto_assigned', unpublished=False)
+        target = self.reservation_for([MIXED[1]], coach=self.first, is_preferred_coach=True, unpublished=False)
+        target.bookings.update(is_scheduled=False)
+
+        success, report = assign_coachs([target])
+
+        self.assertFalse(success)
+        self.assertIn('衝突', report['error'])
+        self.assertEqual(self.assignments(target), [(self.first.pk, False)])
+        self.assertEqual(self.assignments(old), [(self.first.pk, True)])
+        self.assertFalse(old.group.revisions.exists())
+
     def test_unlock_allows_moving_a_previously_eligible_assignment(self):
         old = self.reservation_for([MIXED[1]], template=self.restrict(self.first, self.third),
                                    coach=self.first, status='auto_assigned', scheduling_locked=True)
@@ -281,18 +295,104 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
         self.assertEqual([self.old_coach(row) for row in original], [self.third.pk] * 3)
 
     def test_time_budgets_are_two_seconds_per_distinct_day_and_at_most_ten(self):
+        nearby = order_scheduler._nearby_assignments
         for days, seconds in ((DAYS[:1], 2), (DAYS, 6), ([DAYS[0] + timedelta(days=n) for n in range(8)], 10)):
             with self.subTest(days=len(days)):
                 target = self.reservation_for([(day, 8, 12) for day in days], template=self.restrict(self.first))
                 old = self.reservation_for([(days[0], 8, 12)], template=self.restrict(self.first, self.third),
                                            coach=self.first, status='auto_assigned')
-                with patch.object(order_scheduler, 'monotonic', side_effect=[0] + [seconds - 0.01] * 3 + [seconds] * 100):
+                clock = [0]
+
+                def expire_at_deadline(parts, tenant_id, input_ids, check):
+                    clock[0] = seconds - 0.01
+                    try:
+                        check()
+                    except order_scheduler.ReoptimizationTimedOut:
+                        self.fail('The deadline expired before the expected limit')
+                    clock[0] = seconds
+                    return nearby(parts, tenant_id, input_ids, check)
+
+                with patch.object(order_scheduler, 'monotonic', side_effect=lambda: clock[0]), patch.object(
+                    order_scheduler, '_nearby_assignments', side_effect=expire_at_deadline,
+                ) as fallback:
                     success, report = assign_coachs([target])
+                fallback.assert_called_once()
                 self.assertFalse(success)
                 self.assertIn('逾時', report['error'])
                 self.assertEqual(self.assignments(target), [(None, False)] * len(days))
                 self.assertEqual(self.old_coach(old), self.first.pk)
                 old.delete()
+
+    def test_same_coach_timeout_rolls_back_tentative_assignment(self):
+        target = self.reservation_for([MIXED[0]])
+        clock = [0]
+        backtrack = order_scheduler.scheduler.backtrack_assign
+
+        def expire_after_first_assignment(reservations, depth, *args, **kwargs):
+            if depth == 1:
+                clock[0] = 2
+            result = backtrack(reservations, depth, *args, **kwargs)
+            if depth == 1:
+                self.fail('Backtracking continued after the deadline')
+            return result
+
+        with patch.object(order_scheduler, 'monotonic', side_effect=lambda: clock[0]), patch.object(
+            order_scheduler.scheduler, 'backtrack_assign', side_effect=expire_after_first_assignment,
+        ):
+            success, report = assign_coachs([target])
+
+        self.assertFalse(success)
+        self.assertIn('逾時', report['error'])
+        self.assertEqual(self.assignments(target), [(None, False)])
+
+    def test_split_search_timeout_reaches_reoptimization_with_no_time_left(self):
+        target = self.request_with_split()
+        old = self.reservation_for([(DAYS[0], 12, 16)], coach=self.second, status='auto_assigned')
+        clock = [0]
+        has_conflict = order_scheduler._has_conflict
+
+        def expire_after_tentative_assignment(part, coach_id, busy):
+            # The new order's morning slot enters the busy map during backtracking.
+            if (DAYS[0], time(8), time(12)) in busy[self.second.pk]:
+                clock[0] = 6
+            return has_conflict(part, coach_id, busy)
+
+        with (
+            patch.object(order_scheduler, 'monotonic', side_effect=lambda: clock[0]),
+            patch.object(order_scheduler, '_has_conflict', side_effect=expire_after_tentative_assignment),
+            patch.object(order_scheduler, '_recheck', side_effect=AssertionError('Search returned after timeout')),
+            patch.object(order_scheduler, '_nearby_assignments', wraps=order_scheduler._nearby_assignments) as nearby,
+        ):
+            success, report = assign_coachs([target])
+
+        self.assertFalse(success)
+        self.assertIn('逾時', report['error'])
+        self.assertNotIn('split_reservation_ids', report)
+        nearby.assert_called_once()
+        self.assertEqual(self.assignments(target), [(None, False)] * 3)
+        self.assertEqual(target.group.reservations.live().count(), 1)
+        self.assertEqual(self.assignments(old), [(self.second.pk, True)])
+        self.assertFalse(old.group.revisions.exists())
+
+    def test_split_recheck_timeout_does_not_apply_the_solution(self):
+        target = self.request_with_split()
+        clock = [0]
+        recheck = order_scheduler._recheck
+
+        def expire_before_recheck(*args, **kwargs):
+            clock[0] = 6
+            recheck(*args, **kwargs)
+            self.fail('Rechecking continued after the deadline')
+
+        with patch.object(order_scheduler, 'monotonic', side_effect=lambda: clock[0]), patch.object(
+            order_scheduler, '_recheck', side_effect=expire_before_recheck,
+        ), patch.object(order_scheduler, '_apply_solution', side_effect=AssertionError):
+            success, report = assign_coachs([target])
+
+        self.assertFalse(success)
+        self.assertIn('逾時', report['error'])
+        self.assertEqual(self.assignments(target), [(None, False)] * 3)
+        self.assertEqual(target.group.reservations.live().count(), 1)
 
     def test_timeout_after_writing_rolls_back_every_booking_and_moved_id(self):
         target = self.reservation_for([MIXED[1]], template=self.restrict(self.first))

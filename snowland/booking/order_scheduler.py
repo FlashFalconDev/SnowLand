@@ -61,6 +61,7 @@ def _bookings(ids):
 
 
 def _candidate_coaches(reservation, bookings, check, *, existing=False, selected_id=None):
+    check()
     if not reservation.resort_id or scheduler.bookings_overlap(bookings):
         return []
     rejected_ids = list(reservation.rejected_coaches.values_list('pk', flat=True))
@@ -73,6 +74,7 @@ def _candidate_coaches(reservation, bookings, check, *, existing=False, selected
         rejected_coach_ids=rejected_ids, course_template=primary,
         automatic_only=not reservation.is_preferred_coach,
         coach_ids=[selected_id] if selected_id is not None else None,
+        check=check,
     )
     result = []
     for coach in candidates:
@@ -82,7 +84,7 @@ def _candidate_coaches(reservation, bookings, check, *, existing=False, selected
         if existing and coach.availability_status != 'active':
             continue
         if all(scheduler.coach_matches_course_template(coach, template) for template in templates - {primary}) and (
-            scheduler.coach_can_cover_bookings(bookings, coach.pk)
+            scheduler.coach_can_cover_bookings(bookings, coach.pk, check=check)
         ):
             result.append(coach)
     return result
@@ -102,20 +104,18 @@ def _daily_parts(reservation, bookings, indivisible):
     return parts
 
 
-def _new_parts(reservations, bookings):
+def _new_parts(reservations, bookings, check):
+    check()
     indivisible = set(with_course_history(_reservations(bookings)).values_list('pk', flat=True))
     parts = []
     for reservation in reservations:
         for lessons in _daily_parts(reservation, bookings[reservation.pk], indivisible):
-            parts.append(CoursePart(reservation, lessons, _candidate_coaches(reservation, lessons, _no_deadline)))
+            parts.append(CoursePart(reservation, lessons, _candidate_coaches(reservation, lessons, check)))
     return parts
 
 
-def _no_deadline():
-    pass
-
-
 def _nearby_assignments(parts, tenant_id, input_ids, check):
+    check()
     parts = [part for part in parts if not part.reservation.shared_course_class_id]
     coaches = {coach.pk for part in parts for coach in part.coaches}
     days = {day for part in parts for day in part.days}
@@ -123,6 +123,7 @@ def _nearby_assignments(parts, tenant_id, input_ids, check):
     gap = timedelta(minutes=ADJACENT_MINUTES)
     for part in parts:
         for day, start, end in part.slots:
+            check()
             earliest = max(datetime.combine(day, time.min), datetime.combine(day, start) - gap)
             latest = min(datetime.combine(day, time.max), datetime.combine(day, end) + gap)
             nearby |= Q(date=day, end_time__gte=earliest.time(), start_time__lte=latest.time())
@@ -148,6 +149,7 @@ def _nearby_assignments(parts, tenant_id, input_ids, check):
 
 
 def _occupancy(parts, tenant_id, check):
+    check()
     dates = {day for part in parts for day in part.days}
     coach_ids = {coach.pk for part in parts for coach in part.coaches}
     busy = defaultdict(list)
@@ -189,9 +191,16 @@ def _continuity_pairs(parts):
 
 def _solve(parts, tenant_id, new_days, check):
     busy = _occupancy(parts, tenant_id, check)
-    choices = [[coach for coach in part.coaches if not _has_conflict(part, coach.pk, busy)] for part in parts]
-    if any(not coaches for coaches in choices):
-        return None
+    choices = []
+    for part in parts:
+        available = []
+        for coach in part.coaches:
+            check()
+            if not _has_conflict(part, coach.pk, busy):
+                available.append(coach)
+        if not available:
+            return None
+        choices.append(available)
     check()
     load = scheduler._weekly_coach_load(
         {coach.pk for candidates in choices for coach in candidates},
@@ -205,6 +214,10 @@ def _solve(parts, tenant_id, new_days, check):
     moved_by_day = defaultdict(int)
     best = best_score = None
 
+    def assignment_cost(index, coach):
+        check()
+        return scheduler._weekly_assignment_cost(coach.pk, parts[index].minutes, load)
+
     def search(depth, moves, switches, resort_switches, pending, workload):
         nonlocal best, best_score
         check()
@@ -214,8 +227,7 @@ def _solve(parts, tenant_id, new_days, check):
                 return
             if score[:4] == best_score[:4]:
                 remaining_cost = sum(min(
-                    scheduler._weekly_assignment_cost(coach.pk, parts[index].minutes, load)
-                    for coach in choices[index]
+                    assignment_cost(index, coach) for coach in choices[index]
                 ) for index in order[depth:])
                 if workload + remaining_cost >= best_score[4]:
                     return
@@ -229,7 +241,7 @@ def _solve(parts, tenant_id, new_days, check):
             part.existing and part.reservation.preferred_coach_id != coach.pk,
             sum(assignments[other].pk != coach.pk for other, _ in pairs[index] if other in assignments),
             coach.availability_status == 'passive',
-            scheduler._weekly_assignment_cost(coach.pk, part.minutes, load),
+            assignment_cost(index, coach),
         ))
         for coach in ranked:
             check()
@@ -260,6 +272,7 @@ def _solve(parts, tenant_id, new_days, check):
                 load[coach.pk, week] -= minutes
 
     search(0, 0, 0, 0, 0, 0)
+    check()
     return best
 
 
@@ -271,14 +284,15 @@ def _lock_rows(model, ids, *, nowait=False):
 
 def _recheck(parts, solution, tenant_id, check, *, nowait=False):
     """Re-read rows in a stable order before writing any part of the solution."""
+    check()
     reservation_ids = {part.reservation.pk for part in parts}
     group_ids = {part.reservation.group_id for part in parts}
     booking_ids = {b.pk for part in parts for b in part.bookings}
-    _lock_rows(ReservationGroup, group_ids, nowait=nowait)
-    _lock_rows(Reservation, reservation_ids, nowait=nowait)
-    _lock_rows(Booking, booking_ids, nowait=nowait)
     coach_ids = {coach.pk for coach in solution.values()}
-    _lock_rows(Coach, coach_ids, nowait=nowait)
+    for model, ids in ((ReservationGroup, group_ids), (Reservation, reservation_ids),
+                       (Booking, booking_ids), (Coach, coach_ids)):
+        check()
+        _lock_rows(model, ids, nowait=nowait)
     check()
     current = {row.pk: row for row in _reservations(reservation_ids)}
     bookings = _bookings(reservation_ids)
@@ -311,19 +325,21 @@ def _recheck(parts, solution, tenant_id, check, *, nowait=False):
         }:
             return False
         busy[coach_id].extend(part.slots)
+    check()
     return True
 
 
-def _check_same_coach_assignments(reservations, bookings, tenant_id):
+def _check_same_coach_assignments(reservations, bookings, tenant_id, check):
     if any(not row.preferred_coach_id or not bookings[row.pk] for row in reservations):
         return False
     _lock_rows(Coach, {row.preferred_coach_id for row in reservations})
     parts = [CoursePart(row, bookings[row.pk], [row.preferred_coach]) for row in reservations]
-    busy = _occupancy(parts, tenant_id, _no_deadline)
+    busy = _occupancy(parts, tenant_id, check)
     for part in parts:
+        check()
         row = part.reservation
         coach_id = row.preferred_coach_id
-        if not _candidate_coaches(row, part.bookings, _no_deadline, selected_id=coach_id):
+        if not _candidate_coaches(row, part.bookings, check, selected_id=coach_id):
             return False
         if _has_conflict(part, coach_id, busy):
             return False
@@ -455,6 +471,7 @@ def _apply_solution(parts, solution, new_order, check):
 
 @transaction.atomic
 def assign_order(reservations, *, new_order, fallback):
+    started_at = monotonic()
     requested = {row.pk: row for row in reservations}
     tenants = set(Reservation.objects.live().filter(pk__in=requested).values_list('group__client_id', flat=True))
     _lock_rows(Client, tenants - {None})
@@ -475,22 +492,34 @@ def assign_order(reservations, *, new_order, fallback):
     bookings = _bookings([row.pk for row in active])
     _lock_rows(Booking, {b.pk for lessons in bookings.values() for b in lessons})
     bookings = _bookings([row.pk for row in active])
-    with transaction.atomic():
-        success, report = scheduler._assign_same_coach(active, keep_group_coach=fallback)
-        if success and len(tenants) == 1 and None not in tenants:
-            success = _check_same_coach_assignments(active, bookings, next(iter(tenants)))
+    days = {b.date for lessons in bookings.values() for b in lessons}
+    deadline = started_at + min(MAX_SECONDS, SECONDS_PER_DAY * len(days))
+
+    def check():
+        if monotonic() >= deadline:
+            raise ReoptimizationTimedOut
+
+    try:
+        with transaction.atomic():
+            success, report = scheduler._assign_same_coach(active, keep_group_coach=fallback, check=check)
+            if success and len(tenants) == 1 and None not in tenants:
+                success = _check_same_coach_assignments(active, bookings, next(iter(tenants)), check)
+                if not success:
+                    report = {'error': '教練或占位狀態已變更，請重新排課', 'reservation_id': active[0].pk}
+            if success and new_order:
+                now = timezone.now()
+                for row in active:
+                    check()
+                    if row.preferred_coach_id:
+                        unpublished_until = initial_publication_deadline(row, bookings[row.pk], row.preferred_coach, now)
+                        if unpublished_until:
+                            Reservation.objects.filter(pk=row.pk).update(assignment_unpublished_until=unpublished_until)
+            check()
             if not success:
-                report = {'error': '教練或占位狀態已變更，請重新排課', 'reservation_id': active[0].pk}
-        if not success:
-            transaction.set_rollback(True)
+                transaction.set_rollback(True)
+    except ReoptimizationTimedOut:
+        return False, {'error': '自動排課逾時，請由行政安排', 'reservation_id': active[0].pk}
     if success:
-        if new_order:
-            now = timezone.now()
-            for row in active:
-                if row.preferred_coach_id:
-                    deadline = initial_publication_deadline(row, bookings[row.pk], row.preferred_coach, now)
-                    if deadline:
-                        Reservation.objects.filter(pk=row.pk).update(assignment_unpublished_until=deadline)
         for row in active:
             requested[row.pk].refresh_from_db()
         return True, report
@@ -500,20 +529,24 @@ def assign_order(reservations, *, new_order, fallback):
     tenant_id, = tenants
     # The first attempt used mutable ORM objects. Read back the rolled-back state.
     active = list(_reservations([row.pk for row in active]))
-    new_parts = _new_parts(active, bookings)
-    days = {day for part in new_parts for day in part.days}
-    solution = _solve(new_parts, tenant_id, days, _no_deadline)
-    if solution is not None and _recheck(new_parts, solution, tenant_id, _no_deadline):
-        report = _apply_solution(new_parts, solution, new_order, _no_deadline)
+    new_parts = None
+    split_report = None
+    try:
+        with transaction.atomic():
+            new_parts = _new_parts(active, bookings, check)
+            solution = _solve(new_parts, tenant_id, days, check)
+            if solution is not None and _recheck(new_parts, solution, tenant_id, check):
+                split_report = _apply_solution(new_parts, solution, new_order, check)
+                check()
+    except ReoptimizationTimedOut:
+        split_report = None
+    if split_report is not None:
+        report = split_report
     else:
-        deadline = monotonic() + min(MAX_SECONDS, SECONDS_PER_DAY * len(days))
-
-        def check():
-            if monotonic() >= deadline:
-                raise ReoptimizationTimedOut
-
         try:
             with transaction.atomic():
+                if new_parts is None:
+                    new_parts = _new_parts(active, bookings, check)
                 parts = new_parts + _nearby_assignments(new_parts, tenant_id, requested, check)
                 solution = _solve(parts, tenant_id, days, check) if len(parts) > len(new_parts) else None
                 if solution is None or not _recheck(parts, solution, tenant_id, check, nowait=True):

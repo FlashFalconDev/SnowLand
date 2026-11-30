@@ -137,7 +137,11 @@ def assign_coachs(reservations_to_assign=None, *, new_order=False, fallback=True
     return assign_order(reservations_to_assign, new_order=new_order, fallback=fallback)
 
 
-def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False):
+def _no_deadline():
+    pass
+
+
+def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False, check=_no_deadline):
     """
     主要排程與分配教練的函數
     核心邏輯：
@@ -147,6 +151,7 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False):
     返回: (success, report)
     """
     
+    check()
     if reservations_to_assign is not None:
         # An administrative batch can include unchanged sibling lines. Manual
         # assignments and course history stay locked; explicitly changed lines
@@ -173,6 +178,7 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False):
         'reservation__preferred_coach_id', 'date', 'start_time', 'end_time',
     )
     for coach_id, day, start, end in occupied.iterator():
+        check()
         coach_busy_map[coach_id].append((day, start, end))
     if reservations_to_assign is None:
         from Client.models import Client
@@ -182,6 +188,7 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False):
     for tenant_id in tenant_ids:
         if tenant_id is not None:
             for coach_id, slot in held_coach_slots(client_id=tenant_id, dates=dates):
+                check()
                 coach_busy_map[coach_id].append(slot)
 
     # --- 處理手動指定的預約，確保它們不會與現有預約衝突 ---
@@ -208,6 +215,7 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False):
     if reservations_to_assign is not None:
         preferred_in_request = [r for r in reservations_to_assign if r.is_preferred_coach]
         for resv in preferred_in_request:
+            check()
             _snapshot_reservation_state(resv, state_snapshots)
             coach = resv.preferred_coach
             if not coach:
@@ -218,7 +226,7 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False):
                 return False, {'error': '同一張訂單需要多位教練', 'reservation_id': resv.pk}
 
             specified_bookings = list(resv.bookings.live())
-            if not coach_can_cover_bookings(specified_bookings, coach.id) or bookings_overlap(specified_bookings):
+            if not coach_can_cover_bookings(specified_bookings, coach.id, check=check) or bookings_overlap(specified_bookings):
                 _restore_reservation_snapshots(state_snapshots)
                 return False,{'error':'指定教練不屬於此公司／校區、未開放此雪場，或上課日期已有核准請假','reservation_id':resv.pk}
 
@@ -239,7 +247,7 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False):
 
             qualified_coaches = get_feasible_coaches(
                 resv.language, resv.resort, resv.course_type_id,
-                resv.max_ability_level, course_template=resv.course_template,
+                resv.max_ability_level, course_template=resv.course_template, check=check,
             )
             if coach not in qualified_coaches or not _matches_booking_templates(coach, resv, specified_bookings):
                 _restore_reservation_snapshots(state_snapshots)
@@ -276,6 +284,7 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False):
     resv_list = []
     lesson_minutes = {}
     for resv in all_unspecified:
+        check()
         _snapshot_reservation_state(resv, state_snapshots)
         rejected_ids = list(resv.rejected_coaches.values_list('id', flat=True))
         # 修正：傳遞 course_type 的 ID，而不是物件本身，以確保與預檢查的邏輯一致
@@ -287,10 +296,11 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False):
             rejected_coach_ids=rejected_ids,
             course_template=resv.course_template,
             automatic_only=True,
+            check=check,
         )
         had_candidates = bool(fi)
         bookings = list(resv.bookings.live())
-        fi = [coach for coach in fi if coach_can_cover_bookings(bookings, coach.pk)
+        fi = [coach for coach in fi if coach_can_cover_bookings(bookings, coach.pk, check=check)
               and _matches_booking_templates(coach, resv, bookings)]
         if not fi:
             # 細化原因，讓前端 / 後台能看出卡在哪
@@ -320,7 +330,7 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False):
     # 根據可行教練數量排序，最難安排的先排
     resv_list.sort(key=lambda x: len(x[1]))
 
-    capacity_report = _precheck_batch_capacity(resv_list, coach_busy_map)
+    capacity_report = _precheck_batch_capacity(resv_list, coach_busy_map, check=check)
     if capacity_report:
         _restore_reservation_snapshots(state_snapshots)
         return False, capacity_report
@@ -330,7 +340,9 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False):
         {coach.pk for _, candidates in resv_list for coach in candidates},
         {week for minutes in lesson_minutes.values() for week in minutes},
     )
-    success, report = backtrack_assign(resv_list, 0, coach_busy_map, weekly_load, lesson_minutes, order_coaches)
+    success, report = backtrack_assign(
+        resv_list, 0, coach_busy_map, weekly_load, lesson_minutes, order_coaches, check=check,
+    )
     if success:
         affected_ids = set()
         affected_ids.update(resv.id for resv, _ in resv_list)
@@ -356,12 +368,12 @@ def _bookings_signature(bookings_list):
     return tuple(sorted((b.date, b.start_time, b.end_time) for b in bookings_list))
 
 
-def _capacity_failure_report(resv, feasible_coaches, coach_busy_map, reason):
+def _capacity_failure_report(resv, feasible_coaches, coach_busy_map, reason, *, check):
     resv.status = 'auto_assignment_failed'
     resv.save()
     bookings_list = list(resv.bookings.live().all())
     conflict_dates = list(set(b.date for b in bookings_list))
-    suggestions = _generate_suggestion_report(conflict_dates, feasible_coaches, coach_busy_map)
+    suggestions = _generate_suggestion_report(conflict_dates, feasible_coaches, coach_busy_map, check=check)
     return {
         "error": reason,
         "reservation_id": resv.id,
@@ -373,13 +385,14 @@ def _capacity_failure_report(resv, feasible_coaches, coach_busy_map, reason):
     }
 
 
-def _precheck_batch_capacity(resv_list, coach_busy_map):
+def _precheck_batch_capacity(resv_list, coach_busy_map, *, check):
     groups = {}
     for resv, feasible_coaches in resv_list:
+        check()
         bookings_list = list(resv.bookings.live().all())
         candidate_coaches = [
             coach for coach in feasible_coaches
-            if can_assign_all_bookings(bookings_list, coach.id, coach_busy_map)
+            if can_assign_all_bookings(bookings_list, coach.id, coach_busy_map, check=check)
         ]
         if not candidate_coaches:
             return _capacity_failure_report(
@@ -387,6 +400,7 @@ def _precheck_batch_capacity(resv_list, coach_busy_map):
                 feasible_coaches,
                 coach_busy_map,
                 "此日期時段目前沒有可用教練，請改選其他日期或等待客服協助安排。",
+                check=check,
             )
 
         key = (
@@ -408,6 +422,7 @@ def _precheck_batch_capacity(resv_list, coach_busy_map):
                 group["candidate_coaches"],
                 coach_busy_map,
                 f"此日期時段最多可安排 {len(group['candidate_coaches'])} 組，目前訂單需要 {group['count']} 組，請改選其他日期或等待客服協助安排。",
+                check=check,
             )
 
     return None
@@ -512,7 +527,8 @@ def get_coach_assignment_score_for_resort(coach, resort):
     return coach.assignment_score
 
 
-def get_feasible_coaches(language, resort, course_type, max_ability_level, rejected_coach_ids=None, course_template=None, automatic_only=False, *, coach_ids=None):
+def get_feasible_coaches(language, resort, course_type, max_ability_level, rejected_coach_ids=None,
+                         course_template=None, automatic_only=False, *, coach_ids=None, check=_no_deadline):
     """
     找出符合指定條件的可行教練列表。
     新的排序邏輯：
@@ -521,6 +537,7 @@ def get_feasible_coaches(language, resort, course_type, max_ability_level, rejec
     3. CoachCourseLevel 的 course_order (數字越小越優先)
     4. Coach 的 assignment_score (分數越低越優先)
     """
+    check()
     if rejected_coach_ids is None:
         rejected_coach_ids = []
 
@@ -559,6 +576,7 @@ def get_feasible_coaches(language, resort, course_type, max_ability_level, rejec
 
     final_coaches_with_priority = []
     for coach in available_coaches:
+        check()
         # 檢查教練是否能教此課程類型
         can_teach = coach_can_teach_course(coach, course_type)
         if can_teach:
@@ -759,7 +777,8 @@ def ability_level_index(level):
         # 如果找不到，回傳一個不可能的索引，避免錯誤
         return -1
 
-def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes, order_coaches=None):
+def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes, order_coaches=None, *, check=_no_deadline):
+    check()
     if idx == len(resv_list):
         return True, {}
         
@@ -778,9 +797,10 @@ def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes
     counted_minutes = {} if resv.group.is_test else minutes
     group_coach = order_coaches.get(resv.group_id) if order_coaches is not None else None
     for inst in ranked_coaches:
+        check()
         if group_coach is not None and group_coach != inst.pk:
             continue
-        if can_assign_all_bookings(bookings_list, inst.id, coach_busy_map):
+        if can_assign_all_bookings(bookings_list, inst.id, coach_busy_map, check=check):
             added_group_coach = order_coaches is not None and group_coach is None
             if added_group_coach:
                 order_coaches[resv.group_id] = inst.pk
@@ -798,10 +818,13 @@ def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes
                 resv.status = _assignment_status_for_coach(inst, original_status)
             resv.save(update_fields=['preferred_coach', 'status'])
             for b in bookings_list:
+                check()
                 b.is_scheduled = True
                 b.save(update_fields=['is_scheduled'])
                 
-            success, report = backtrack_assign(resv_list, idx + 1, coach_busy_map, weekly_load, lesson_minutes, order_coaches)
+            success, report = backtrack_assign(
+                resv_list, idx + 1, coach_busy_map, weekly_load, lesson_minutes, order_coaches, check=check,
+            )
             if success:
                 return True, {}
             if added_group_coach:
@@ -816,6 +839,7 @@ def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes
             resv.status = original_status
             resv.save(update_fields=['preferred_coach', 'status'])
             for (b_id, old_sch) in original_scheduled_status:
+                check()
                 b = Booking.objects.live().get(id=b_id)
                 b.is_scheduled = old_sch
                 b.save(update_fields=['is_scheduled'])
@@ -828,7 +852,7 @@ def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes
 
     # Generate detailed suggestion report
     conflict_dates = list(set(b.date for b in bookings_list))
-    suggestions = _generate_suggestion_report(conflict_dates, feasible_coaches, coach_busy_map)
+    suggestions = _generate_suggestion_report(conflict_dates, feasible_coaches, coach_busy_map, check=check)
 
     # 建立更詳細的報告，以便前端可以識別是哪個預約失敗了
     report = {
@@ -841,10 +865,12 @@ def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes
     }
     return False, report
 
-def coach_can_cover_bookings(bookings_list,coach_id):
+def coach_can_cover_bookings(bookings_list, coach_id, *, check=_no_deadline):
+    check()
     coach=Coach.objects.filter(pk=coach_id).first()
     if not coach or coach.availability_status=='unavailable':return False
     for booking in bookings_list:
+        check()
         reservation=booking.reservation
         group=reservation.group
         client_id=group.client_id or getattr(reservation.resort,'client_id',None)
@@ -855,11 +881,12 @@ def coach_can_cover_bookings(bookings_list,coach_id):
     return True
 
 
-def can_assign_all_bookings(bookings_list, coach_id, coach_busy_map):
-    if not coach_can_cover_bookings(bookings_list,coach_id):return False
+def can_assign_all_bookings(bookings_list, coach_id, coach_busy_map, *, check=_no_deadline):
+    if not coach_can_cover_bookings(bookings_list, coach_id, check=check):return False
     if bookings_overlap(bookings_list):return False
     busy_list = coach_busy_map[coach_id]
     for b in bookings_list:
+        check()
         if is_conflict(b.date, b.start_time, b.end_time, busy_list):
             return False
     return True
@@ -883,7 +910,7 @@ def is_conflict(date, start, end, busy_list):
                 return True
     return False
 
-def _generate_suggestion_report(conflict_dates, all_potential_coaches, coach_busy_map, nearby_days=3):
+def _generate_suggestion_report(conflict_dates, all_potential_coaches, coach_busy_map, nearby_days=3, *, check=_no_deadline):
     """
     為衝突日期及前後 nearby_days 天，生成可用時段建議報告。
     報告每個日期包含上午/下午/全天的可用教練數量。
@@ -915,6 +942,7 @@ def _generate_suggestion_report(conflict_dates, all_potential_coaches, coach_bus
         for slot in all_day_slots:
             available = set()
             for coach in potential_coaches_set:
+                check()
                 if any(coach_id == coach.id and start <= check_date <= end
                        for coach_id, start, end in approved_leaves):
                     continue
