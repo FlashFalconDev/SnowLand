@@ -68,9 +68,11 @@ urlpatterns = [
     path('<str:client_code>/api/coaches/', CoachListAPI.as_view(), name='api_coaches_client'),
     path('<str:client_code>/api/website-coaches/', WebsiteCoachListAPI.as_view(), name='api_website_coaches_client'),
     path('<str:client_code>/api/coach-bookings/', CoachBookingsAPI.as_view(), name='api_coach_bookings_client'),
+    path('<str:client_code>/api/coach_bookings/', views.API, {'tunnel': 'coach_bookings'}, name='api_coach_bookings_legacy_client'),
     path('<str:client_code>/api/calculate-price/', CalculatePriceAPI.as_view(), name='api_calculate_price_client'),
     path('<str:client_code>/api/discount-preview/', DiscountPreviewAPI.as_view(), name='api_discount_preview_client'),
     path('<str:client_code>/api/create-reservation/', CreateReservationAPI.as_view(), name='api_create_reservation_client'),
+    path('<str:client_code>/api/create_reservation/', views.API, {'tunnel': 'create_reservation'}, name='api_create_legacy_reservation_client'),
     path('<str:client_code>/api/super-schedule/', SuperScheduleAPI.as_view(), name='api_super_schedule_client'),
     path('<str:client_code>/api/cancel-failed-reservations/', CancelFailedReservationsAPI.as_view(), name='api_cancel_failed_client'),
 

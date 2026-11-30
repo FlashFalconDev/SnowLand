@@ -13,9 +13,10 @@ from Client.tenant_settings import order_refund_charge_enabled
 from Coach.models import Coach, CoachLeaveRequest
 from Coursekit.models import CourseTemplate
 from booking.models import Booking, MemberDetail, OrderAmendment, Reservation, ReservationGroup
+from booking.capacity import Slot, booking_slot, lock_booking_resources, reschedule_capacity_conflicts
 from booking.amendment_workflow import active_refunds, can_rehearse
 from booking.course_documents import capture_course_documents, save_course_documents
-from booking.operations import order_snapshot, record_order_revision, resolve_payment_account
+from booking.operations import order_snapshot, outstanding_amendments, record_order_revision, resolve_payment_account
 from .manual_notifications import NotificationConflict
 from .order_amendments import AmendmentQuoteInput, amendment_digest, amendment_state, quote_order_amendment
 
@@ -35,8 +36,10 @@ class AmendmentConfirmInput(AmendmentQuoteInput):
 def amendment_summary(row,duplicate=False):
     from booking.amendment_notifications import notice_receipt
     document_notice=' 課程變更的舊文件已留底；已簽學員須重新簽署，已投保者請行政重新核對。' if row.revision.member_document_revisions.exists() else ''
+    preserved_balances=row.before_snapshot.get('preserved_balances',[])
     return {**({'settlement':row.currency_snapshot} if row.currency_snapshot else {}),'id':row.pk,'version':row.revision.version,'previous_total':row.previous_total,'new_total':row.new_total,
         'difference_amount':row.difference_amount,'balance_amount':row.balance_amount,'status':row.status,
+        'preserved_balances':preserved_balances,
         'participant_changes':row.participant_changes,'bank_snapshot':row.bank_snapshot,'duplicate':duplicate,
         'notification_status':notice_receipt(row)['email'],'notification':notice_receipt(row),
         'notice':'訂單修改已留底；通知狀態另列，系統沒有執行收款或退款。'+document_notice}
@@ -46,11 +49,12 @@ def _verify_quote(group,data,actor):
     try:original=signing.loads(data['quote_token'],salt='snowland.order-amendment',max_age=15*60)
     except signing.BadSignature:raise NotificationConflict('價格預覽已過期或無效，請重新預覽後確認')
     draft={'changes':data['changes']}
+    if (original.get('actor')!=actor.pk or original.get('group')!=group.pk
+            or original.get('state')!=amendment_state(group) or original.get('draft')!=amendment_digest(draft)):
+        raise NotificationConflict('訂單、學員、付款或價格已變更，請重新預覽後確認')
     quote=quote_order_amendment(group,draft,actor)
     quote.pop('quote_token')
-    if (original.get('actor')!=actor.pk or original.get('group')!=group.pk
-            or original.get('state')!=amendment_state(group) or original.get('draft')!=amendment_digest(draft)
-            or original.get('quote')!=amendment_digest(quote)):
+    if original.get('quote')!=amendment_digest(quote):
         raise NotificationConflict('訂單、學員、付款或價格已變更，請重新預覽後確認')
     return quote
 
@@ -133,7 +137,8 @@ def confirm_order_amendment(request,group_id,data,scope):
     previous=group.payments.live().order_by('-created_at','-pk').first()
     if previous and previous.status in {'pending','expired','refunded'}:
         raise NotificationConflict('請先核對待確認、逾期或已退款的付款狀態，再修改訂單')
-    pending=list(group.amendments.select_for_update().filter(status__in=['topup_due','topup_reported','refund_account_due','refund_due']))
+    # A zero-difference coach change leaves prior balance records and payment links active.
+    pending=[] if 'preserved_balances' in quote else list(outstanding_amendments(group).select_for_update())
     if any(row.status=='topup_reported' for row in pending):raise NotificationConflict('已有回報補款待核對，請先確認實際收款再修改')
     paid = (previous and previous.status == 'paid') or (
         can_rehearse(group, previous) and order_refund_charge_enabled(group.client)
@@ -159,12 +164,31 @@ def confirm_order_amendment(request,group_id,data,scope):
     changed_ids={item['reservation_id'] for item in quote['items']}
     coach_ids={row.preferred_coach_id for row in reservations.values() if row.pk in changed_ids and row.preferred_coach_id}
     coach_ids.update(item['preferred_coach_id'] for item in quote['items'] if item['preferred_coach_id'])
-    list(Coach.objects.select_for_update().filter(pk__in=coach_ids).order_by('pk'))
+    template_ids={course['template_id'] for item in quote['items'] for course in item['courses']}
+    lock_booking_resources(template_ids=template_ids, coach_ids=coach_ids)
+    templates=CourseTemplate.objects.in_bulk(template_ids)
+    before_slots={}
+    after_slots={}
+    for item in quote['items']:
+        reservation_id=item['reservation_id']
+        before_slots[reservation_id]={booking_slot(row) for row in reservations[reservation_id].bookings.live()}
+        after_slots[reservation_id]={Slot(templates[course['template_id']], course['date'], course['start_time'], course['end_time'])
+                                     for course in item['courses']}
+    conflicts=reschedule_capacity_conflicts(group.client,before_slots,after_slots)
+    if conflicts:
+        raise NotificationConflict(conflicts[0].message_zh)
+
+    from booking.scheduler import manual_assignment_occupancy
+    occupancy=manual_assignment_occupancy(
+        coach_ids, {slot.date for slots in after_slots.values() for slot in slots},
+        released_reservations=changed_ids, hold_client_id=group.client_id,
+    )
     busy=defaultdict(list)
-    for booking in Booking.objects.live().filter(is_scheduled=True,reservation__preferred_coach_id__in=coach_ids).exclude(
-            reservation__status__in=['deleted','cancelled']).exclude(reservation_id__in=changed_ids).select_related('reservation'):
-        busy[booking.reservation.preferred_coach_id].append((booking.date,booking.start_time,booking.end_time))
+    for coach_id, slots in occupancy.items():
+        busy[coach_id]=[slot for _, slot in slots]
     before=order_snapshot(group);plans=[];document_archives=[]
+    if quote.get('preserved_balances'):
+        before['preserved_balances']=quote['preserved_balances']
     for item in quote['items']:
         reservation=reservations[item['reservation_id']]
         bookings=list(reservation.bookings.live().order_by('pk'))
@@ -177,7 +201,7 @@ def confirm_order_amendment(request,group_id,data,scope):
         assignment=_assignment(reservation,item,busy,levels)
         plans.append((reservation,item,old,active,keep,levels,assignment))
     if not group.revisions.exists():record_order_revision(group,user=request.user,change_type='create',reason='首次修改前原單留底')
-    participants={};to_schedule=[]
+    participants={};to_schedule=[];protected_prices={}
     for reservation,item,old,active,keep,levels,(coach,next_status,scheduled) in plans:
         archived=[member.pk for member in active if member.pk not in keep]
         MemberDetail.objects.live().filter(pk__in=archived).update(is_active=False,archived_at=timezone.now())
@@ -190,6 +214,24 @@ def confirm_order_amendment(request,group_id,data,scope):
         if levels is not None:
             from booking.api_views import ABILITY_LEVEL_KEYS
             reservation.ability_level_counts=levels;reservation.max_ability_level=max(levels,key=ABILITY_LEVEL_KEYS.index)
+        needs_reschedule=data['reschedule'] and reservation.status=='created'
+        if needs_reschedule:to_schedule.append(reservation)
+        if item['price_mode']!='standard':
+            fields={'is_preferred_coach':reservation.is_preferred_coach,'preferred_coach':coach,'status':next_status}
+            if levels is not None:
+                fields.update(ability_level_counts=levels,max_ability_level=reservation.max_ability_level)
+            if item['price_mode']=='coach_fee':
+                protected_prices[reservation.pk]={'coach_fee':item['coach_fee'],'payment_amount':item['new_amount'],
+                    'total_fee':item['course_fee']+item['coach_fee']+item['language_fee']+item['equipment_fee']+(item['addon_fee'] or 0)}
+            elif needs_reschedule:
+                protected_prices[reservation.pk]={'payment_amount':reservation.payment_amount,'total_fee':reservation.total_fee}
+            Reservation.objects.filter(pk=reservation.pk).update(**fields)
+            for course in item['courses']:
+                booking=old[course['booking_id']]
+                booking.is_scheduled=scheduled
+                booking.fee_snapshot=course['fee_snapshot']
+                booking.save(update_fields=['is_scheduled','fee_snapshot'] if item['price_mode']=='coach_fee' else ['is_scheduled'])
+            continue
         from booking.api_views import select_cart_group_course_template, resolve_equipment_assistance_time_slot
         reservation.course_template=select_cart_group_course_template([{'courseTemplateId':course['template_id']} for course in item['courses']],reservation.course_type,reservation.resort)
         original=next(change for change in data['changes'] if change['reservation_id']==reservation.pk)
@@ -209,11 +251,13 @@ def confirm_order_amendment(request,group_id,data,scope):
             booking.course_template_id=course['template_id'];booking.course_name=course['template_name'];booking.is_scheduled=scheduled
             booking.fee_snapshot = course['fee_snapshot']
             booking.save()
-        if data['reschedule'] and reservation.status=='created':to_schedule.append(reservation)
     if to_schedule:
         from booking.scheduler import assign_coachs
         ok,_=assign_coachs(reservations_to_assign=to_schedule)
         if not ok:raise NotificationConflict('新條件無法排入教練，已恢復原訂單；請調整後重新預覽')
+    # Scheduling calls Reservation.save, which recalculates the stored payable.
+    for reservation_id,prices in protected_prices.items():
+        Reservation.objects.filter(pk=reservation_id).update(**prices)
     group=ReservationGroup.objects.live().get(pk=group.pk)
     revision=record_order_revision(group,user=request.user,change_type='modify',reason=data['reason'],previous_total=quote['previous_total'])
     group.amendments.filter(pk__in=[row.pk for row in pending]).update(status='superseded',updated_at=timezone.now())

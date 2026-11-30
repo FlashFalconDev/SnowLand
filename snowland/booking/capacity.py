@@ -1,6 +1,6 @@
 """Private slot capacity shared by availability, checkout and payment."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, asdict
 from datetime import date, datetime, time
 
@@ -9,10 +9,13 @@ from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from Client.tenant_settings import booking_capacity_recheck_enabled
-from Coursekit.models import CourseTemplate
+from Coach.models import Coach, CoachLeaveRequest
+from Coursekit.models import CourseSession, CourseTemplate
 from Resorts.models import Resorts
 from .closures import active_booking_closures, closed_slot_message, matching_booking_closure
-from .models import Booking, Payment, Reservation, StaffLinkCapacityHold
+from .models import Booking, Payment, StaffLinkCapacityHold
+from .staff_link_snapshot import public_staff_cart_snapshot
+from .tenant_scope import selected_coach_for_school
 
 
 PAYMENT_CAPACITY_CODE = 'slot_full_at_payment'
@@ -58,28 +61,38 @@ def active_staff_link_holds(*, client_id):
     ).filter(Exists(campus_resorts), Exists(template_resorts))
 
 
-def occupied_count(slot, *, exclude_group_id=None, paid_only=False, exclude_staff_link_id=None):
+def private_template_bookings(template):
+    return Booking.objects.live().filter(
+        reservation__shared_course_class__isnull=True,
+    ).filter(
+        Q(course_template=template) | Q(course_template__isnull=True, reservation__course_template=template),
+    ).exclude(reservation__status__in=['cancelled', 'deleted'])
+
+
+def private_template_holds(template, exclude_staff_link_id):
+    return active_staff_link_holds(client_id=template.course_type.category.client_id).filter(
+        course_template=template,
+    ).exclude(staff_link_id=exclude_staff_link_id)
+
+
+def occupied_count(slot, *, exclude_group_id=None, paid_only=False, exclude_staff_link_id=None,
+                   exclude_reservation_ids=()):
     # A reservation can have more than one matching live lesson.
-    reservations = Reservation.objects.live().filter(
-        course_template=slot.template, bookings__is_deleted=False, bookings__date=slot.date,
-        bookings__start_time=slot.start_time, bookings__end_time=slot.end_time,
-    ).exclude(status__in=['cancelled', 'deleted'])
+    interval = {'date': slot.date, 'start_time': slot.start_time, 'end_time': slot.end_time}
+    bookings = private_template_bookings(slot.template).filter(**interval).exclude(reservation_id__in=exclude_reservation_ids)
     if exclude_group_id is not None:
-        reservations = reservations.exclude(group_id=exclude_group_id)
-        paid = Exists(Payment.objects.live().filter(reservation_group_id=OuterRef('group_id'), status='paid'))
+        bookings = bookings.exclude(reservation__group_id=exclude_group_id)
+        paid = Exists(Payment.objects.live().filter(reservation_group_id=OuterRef('reservation__group_id'), status='paid'))
         if paid_only:
-            reservations = reservations.filter(paid)
+            bookings = bookings.filter(paid)
         else:
-            reservations = reservations.filter(Q(paid) | Q(group_id__lt=exclude_group_id))
-    holds = active_staff_link_holds(client_id=slot.template.course_type.category.client_id).filter(
-        course_template=slot.template, date=slot.date, start_time=slot.start_time, end_time=slot.end_time,
-    )
-    if exclude_staff_link_id is not None:
-        holds = holds.exclude(staff_link_id=exclude_staff_link_id)
+            bookings = bookings.filter(Q(paid) | Q(reservation__group_id__lt=exclude_group_id))
+    holds = private_template_holds(slot.template, exclude_staff_link_id).filter(**interval)
     # Read both counts in one statement so checkout cannot move a hold to a
     # reservation between the availability reads.
-    reservation_count = reservations.order_by().values('course_template').annotate(
-        total=Count('pk', distinct=True),
+    # Group by the fixed date, so explicit and legacy template references count together.
+    reservation_count = bookings.order_by().values('date').annotate(
+        total=Count('reservation_id', distinct=True),
     ).values('total')
     hold_count = holds.order_by().values('course_template').annotate(total=Count('pk')).values('total')
     occupied = CourseTemplate.objects.filter(pk=slot.template.pk).annotate(
@@ -88,42 +101,223 @@ def occupied_count(slot, *, exclude_group_id=None, paid_only=False, exclude_staf
     return occupied or 0
 
 
+def occupied_by_interval(template, dates, *, exclude_staff_link_id=None):
+    """Use one statement for the calendar, including atomic hold conversions."""
+    interval = ('date', 'start_time', 'end_time')
+    bookings = private_template_bookings(template).filter(date__in=dates).order_by().values(*interval).annotate(
+        total=Count('reservation_id', distinct=True),
+    )
+    holds = private_template_holds(template, exclude_staff_link_id).filter(date__in=dates).order_by().values(*interval).annotate(
+        total=Count('pk'),
+    )
+    occupancy = defaultdict(int)
+    for day, start, end, count in bookings.values_list(*interval, 'total').union(
+        holds.values_list(*interval, 'total'), all=True,
+    ):
+        occupancy[day, start, end] += count
+    return occupancy
+
+
+def slot_reason(slot, code, message, *, occupied=None, capacity=None):
+    return SlotUnavailable(
+        code=code, message_zh=message, date=slot.date.isoformat(),
+        start_time=slot.start_time.strftime('%H:%M'), end_time=slot.end_time.strftime('%H:%M'),
+        template_id=slot.template.pk, template_name=slot.template.name, occupied=occupied, capacity=capacity,
+    )
+
+
+def template_open_on(template, day, today):
+    return template.is_active and all((
+        not template.course_start_date or day >= template.course_start_date,
+        not template.course_end_date or day <= template.course_end_date,
+        not template.booking_open_date or today >= template.booking_open_date,
+        not template.booking_close_date or today <= template.booking_close_date,
+    ))
+
+
 def slot_unavailable_reasons(
     slot, *, requested=1, exclude_group_id=None, paid_only=False, exclude_staff_link_id=None,
-    closures=(), resort_id=None, check_capacity=True,
+    exclude_reservation_ids=(), closures=(), resort_id=None, check_capacity=True,
+    now=None, coach_id=None, coach_busy=(), shared_class=None, requested_students=None, occupied=None,
 ):
     reasons = []
     if matching_booking_closure(
         closures, day=slot.date, resort_id=resort_id, template_id=slot.template.pk,
         start_time=slot.start_time, end_time=slot.end_time,
     ):
-        reasons.append(SlotUnavailable(
-            code='closed', message_zh=closed_slot_message(slot.date), date=slot.date.isoformat(),
-            start_time=slot.start_time.strftime('%H:%M'), end_time=slot.end_time.strftime('%H:%M'),
-            template_id=slot.template.pk, template_name=slot.template.name, occupied=None, capacity=None,
-        ))
-    if not check_capacity or slot.template.shared_class_enabled:
-        return reasons
-    occupied = occupied_count(
-        slot, exclude_group_id=exclude_group_id, paid_only=paid_only, exclude_staff_link_id=exclude_staff_link_id,
+        reasons.append(slot_reason(slot, 'closed', closed_slot_message(slot.date)))
+    if now is not None and (slot.date, slot.start_time) <= (now.date(), now.time()):
+        reasons.append(slot_reason(slot, 'started', '此時段已開始上課，請改選其他日期或時段。'))
+    if now is not None and not template_open_on(slot.template, slot.date, now.date()):
+        reasons.append(slot_reason(slot, 'closed', '此課程目前未開放預約，請改選其他日期或課程。'))
+    if coach_id and any(d == slot.date and start < slot.end_time and end > slot.start_time
+                        for d, start, end in coach_busy):
+        reasons.append(slot_reason(slot, 'coach_occupied', '所選教練在此時段已被占用，請改選教練或時段。'))
+    if slot.template.shared_class_enabled:
+        if requested_students is not None:
+            reason = shared_class_unavailable(slot, shared_class, requested_students)
+            if reason:
+                reasons.append(reason)
+    elif check_capacity:
+        if occupied is None:
+            occupied = occupied_count(
+                slot, exclude_group_id=exclude_group_id, paid_only=paid_only,
+                exclude_staff_link_id=exclude_staff_link_id, exclude_reservation_ids=exclude_reservation_ids,
+            )
+        capacity = slot.template.max_capacity or 6
+        if occupied + requested > capacity:
+            reasons.append(slot_reason(
+                slot, 'full', f'所選的 {slot.date} {slot.start_time:%H:%M}–{slot.end_time:%H:%M} 已經滿額，請改選其他日期或時段。',
+                occupied=occupied, capacity=capacity,
+            ))
+    return reasons
+
+
+def shared_class_unavailable(slot, shared_class, requested):
+    if shared_class:
+        if shared_class.is_deleted or shared_class.status == 'cancelled':
+            return slot_reason(slot, 'closed', '此團體班已取消，請選其他時段')
+        if shared_class.reservations.live().filter(status='completed').exists():
+            return slot_reason(slot, 'closed', '此團體班已完課，請選其他時段')
+        occupied, capacity = shared_class.registered_students, shared_class.max_capacity
+    elif slot.template.shared_class_fixed_dates:
+        return slot_reason(slot, 'closed', '此團體班僅開放學校已公布的日期與時段，請重新選課')
+    else:
+        occupied, capacity = 0, slot.template.max_capacity or 6
+    if occupied + requested > capacity:
+        return slot_reason(slot, 'full', '此團體班名額已滿，請選其他時段', occupied=occupied, capacity=capacity)
+    return None
+
+
+def coach_occupancy_bookings(coach_ids=None):
+    bookings = Booking.objects.live().filter(reservation__preferred_coach_id__isnull=False).exclude(
+        reservation__status__in=('cancelled', 'deleted'),
     )
-    capacity = slot.template.max_capacity or 6
-    if occupied + requested <= capacity:
-        return reasons
-    day = slot.date.isoformat()
-    start = slot.start_time.strftime('%H:%M')
-    end = slot.end_time.strftime('%H:%M')
-    return [*reasons, SlotUnavailable(
-        code='full', message_zh=f'所選的 {day} {start}–{end} 已經滿額，請改選其他日期或時段。',
-        date=day, start_time=start, end_time=end, template_id=slot.template.pk,
-        template_name=slot.template.name, occupied=occupied, capacity=capacity,
-    )]
+    if coach_ids is not None:
+        bookings = bookings.filter(reservation__preferred_coach_id__in=coach_ids)
+    # Explicit requests awaiting manual scheduling still own their coach.
+    return bookings.filter(
+        Q(is_scheduled=True) | Q(reservation__status='manually_assigned')
+        | Q(reservation__is_preferred_coach=True, reservation__status='created'),
+    )
 
 
-def checkout_conflicts(slots, *, exclude_staff_link_id=None):
+def hard_coach_bookings(bookings):
+    now = timezone.localtime()
+    # Reassigning a reservation moves all its lessons, including siblings on other dates.
+    locked = Booking.objects.live().filter(reservation_id=OuterRef('reservation_id')).filter(
+        Q(date__lt=now.date()) | Q(date=now.date(), start_time__lte=now.time())
+        | Q(evaluations__isnull=False) | Q(payroll_lines__isnull=False),
+    )
+    return bookings.filter(
+        # Pending confirmations may have been set manually. Only an automatic
+        # assignment without a pending confirmation is safe to displace.
+        ~Q(reservation__status='auto_assigned') | Q(reservation__is_preferred_coach=True)
+        | Q(reservation__shared_course_class__isnull=False) | Exists(locked),
+    )
+
+
+def snapshot_slot_coaches(snapshot):
+    coaches = defaultdict(set)
+    for item in public_staff_cart_snapshot(snapshot):
+        try:
+            coach_id = int(item.get('coach'))
+        except (TypeError, ValueError):
+            continue
+        for course in item.get('courses') or []:
+            try:
+                key = (int(course['courseTemplateId']), date.fromisoformat(course['date']),
+                       parse_booking_time(course['timeSlotStart']), parse_booking_time(course['timeSlotEnd']), item['resort'])
+            except (KeyError, TypeError, ValueError):
+                continue
+            coaches[key].add(coach_id)
+    return coaches
+
+
+def held_coach_slots(*, client_id, dates=None, exclude_staff_link_id=None):
+    holds = active_staff_link_holds(client_id=client_id).exclude(staff_link_id=exclude_staff_link_id)
+    if dates is not None:
+        holds = holds.filter(date__in=dates)
+    snapshots = {}
+    for link_id, snapshot, template, day, start, end, resort in holds.values_list(
+        'staff_link_id', 'staff_link__cart_snapshot', 'course_template_id', 'date',
+        'start_time', 'end_time', 'resort__name',
+    ):
+        if link_id not in snapshots:
+            snapshots[link_id] = snapshot_slot_coaches(snapshot)
+        for coach_id in snapshots[link_id].get((template, day, start, end, resort), ()):
+            yield coach_id, (day, start, end)
+
+
+def customer_coach_occupancy(tenant, coach_ids, dates=None, *, exclude_staff_link_id=None):
+    if not coach_ids:
+        return {}
+    busy = defaultdict(list)
+    bookings = hard_coach_bookings(coach_occupancy_bookings(coach_ids))
+    if dates is not None:
+        bookings = bookings.filter(date__in=dates)
+    for coach_id, day, start, end in bookings.values_list(
+        'reservation__preferred_coach_id', 'date', 'start_time', 'end_time',
+    ):
+        busy[coach_id].append((day, start, end))
+    for coach_id, slot in held_coach_slots(
+        client_id=tenant.pk if tenant else None, dates=dates, exclude_staff_link_id=exclude_staff_link_id,
+    ):
+        if coach_id in coach_ids:
+            busy[coach_id].append(slot)
+    return busy
+
+
+def coach_leave_dates(coach_id, dates):
+    return {
+        day for start, end in CoachLeaveRequest.objects.filter(
+            coach_id=coach_id, status='approved', start_date__lte=max(dates), end_date__gte=min(dates),
+        ).values_list('start_date', 'end_date') for day in dates if start <= day <= end
+    } if dates else set()
+
+
+def lock_booking_resources(*, template_ids=(), coach_ids=()):
+    # Writers already hold the tenant lock. Stable row ordering also coordinates
+    # with console paths that lock the same coaches or templates.
+    list(CourseTemplate.objects.select_for_update().filter(pk__in=template_ids).order_by('pk').values_list('pk', flat=True))
+    list(Coach.objects.select_for_update().filter(pk__in=coach_ids).order_by('pk').values_list('pk', flat=True))
+
+
+def checkout_conflicts(slots, *, exclude_staff_link_id=None, exclude_reservation_ids=()):
     return [
         reason for slot, requested in Counter(slots).items()
-        for reason in slot_unavailable_reasons(slot, requested=requested, exclude_staff_link_id=exclude_staff_link_id)
+        for reason in slot_unavailable_reasons(
+            slot, requested=requested, exclude_staff_link_id=exclude_staff_link_id,
+            exclude_reservation_ids=exclude_reservation_ids,
+        )
+    ]
+
+
+def held_private_slots(tenant, slots, *, exclude_staff_link_id=None):
+    holds = active_staff_link_holds(client_id=tenant.pk).exclude(staff_link_id=exclude_staff_link_id).filter(
+        date__in={slot.date for slot in slots}, course_template_id__in={slot.template.pk for slot in slots},
+    ).values_list('course_template_id', 'date', 'start_time', 'end_time')
+    held = set(holds)
+    return [
+        slot for slot in slots if (slot.template.pk, slot.date, slot.start_time, slot.end_time) in held
+    ]
+
+
+def booking_slot(booking):
+    template = booking.course_template or booking.reservation.course_template
+    return Slot(template, booking.date, booking.start_time, booking.end_time) if template else None
+
+
+def reschedule_capacity_conflicts(tenant, before, after):
+    """Check additional capacity only, including all retained lessons on those slots."""
+    old_counts = Counter(slot for slots in before.values() for slot in slots if slot)
+    new_counts = Counter(slot for slots in after.values() for slot in slots if slot)
+    increased = [slot for slot, count in new_counts.items() if count > old_counts[slot]]
+    if not booking_capacity_recheck_enabled(tenant):
+        increased = held_private_slots(tenant, increased)
+    return [
+        reason for slot in increased
+        for reason in slot_unavailable_reasons(slot, requested=new_counts[slot], exclude_reservation_ids=after.keys())
     ]
 
 
@@ -134,13 +328,14 @@ def parse_booking_time(value):
         return datetime.strptime(value, '%H:%M').time()
 
 
-def cart_capacity_slots(tenant, cart, *, split_reservations=False):
+def cart_booking_slots(tenant, cart, *, split_reservations=False):
     course_groups = [item.get('courses') or [] for item in cart]
-    templates = CourseTemplate.objects.filter(course_type__category__client=tenant).in_bulk(
+    templates = CourseTemplate.objects.filter(course_type__category__client=tenant).select_related('course_type__category').in_bulk(
         {course.get('courseTemplateId') for courses in course_groups for course in courses if course.get('courseTemplateId')},
     )
     slot_resorts = []
     for item, courses in zip(cart, course_groups):
+        coach = selected_coach_for_school(item.get('coach'), tenant.pk)
         group_slots = []
         for course in courses:
             template = templates.get(int(course['courseTemplateId'])) if course.get('courseTemplateId') else None
@@ -150,9 +345,62 @@ def cart_capacity_slots(tenant, cart, *, split_reservations=False):
                     parse_booking_time(course['timeSlotStart']), parse_booking_time(course['timeSlotEnd']),
                 ))
         slot_resorts.extend(
-            (slot, item.get('resort')) for slot in (group_slots if split_reservations else dict.fromkeys(group_slots))
+            (slot, item.get('resort'), coach.pk if coach else None)
+            for slot in (group_slots if split_reservations else dict.fromkeys(group_slots))
         )
     return slot_resorts
+
+
+def checkout_booking_conflicts(tenant, requests, *, exclude_staff_link_id=None, check_capacity=None,
+                               validate_sessions=False):
+    """Recheck public or staff requests after the enclosing transaction locks the tenant."""
+    lock_booking_resources(
+        template_ids={slot.template.pk for slot, _, _ in requests},
+        coach_ids={coach_id for _, _, coach_id in requests if coach_id},
+    )
+    slot_resorts = [(slot, resort) for slot, resort, _ in requests]
+    conflicts = checkout_closure_conflicts(tenant, slot_resorts)
+    if conflicts:
+        return conflicts
+    configured_sessions = defaultdict(set)
+    if validate_sessions:
+        for template_id, start, end, active in CourseSession.objects.filter(
+            template_id__in={slot.template.pk for slot, _, _ in requests},
+        ).values_list('template_id', 'start_time', 'end_time', 'is_active'):
+            configured_sessions[template_id]
+            if active:
+                configured_sessions[template_id].add((start, end))
+
+    now = timezone.localtime()
+    dates = {slot.date for slot, _, _ in requests}
+    coach_ids = {coach_id for _, _, coach_id in requests if coach_id}
+    busy = customer_coach_occupancy(tenant, coach_ids, dates, exclude_staff_link_id=exclude_staff_link_id)
+    leave_dates = {coach_id: coach_leave_dates(coach_id, dates) for coach_id in coach_ids}
+    for slot, _, coach_id in requests:
+        if slot.end_time <= slot.start_time or (
+            slot.template.pk in configured_sessions
+            and (slot.start_time, slot.end_time) not in configured_sessions[slot.template.pk]
+        ):
+            conflicts.append(slot_reason(slot, 'closed', '所選課程時段已變更，請重新選擇。'))
+            continue
+        slots = busy.get(coach_id, [])
+        if coach_id and slot.date in leave_dates[coach_id]:
+            slots = [*slots, (slot.date, time.min, time.max)]
+        conflicts.extend(slot_unavailable_reasons(
+            slot, now=now, check_capacity=False, coach_id=coach_id, coach_busy=slots,
+        ))
+        if coach_id:
+            busy[coach_id].append((slot.date, slot.start_time, slot.end_time))
+    if conflicts:
+        return conflicts
+    if check_capacity is None:
+        check_capacity = booking_capacity_recheck_enabled(tenant)
+    private_slots = [slot for slot, _, _ in requests if not slot.template.shared_class_enabled]
+    if not check_capacity and private_slots:
+        # An explicit hold promises the last place even when ordinary private
+        # capacity rechecks are disabled for this school.
+        private_slots = held_private_slots(tenant, private_slots, exclude_staff_link_id=exclude_staff_link_id)
+    return checkout_conflicts(private_slots, exclude_staff_link_id=exclude_staff_link_id)
 
 
 def checkout_closure_conflicts(tenant, slot_resorts):
@@ -175,7 +423,8 @@ def checkout_closure_conflicts(tenant, slot_resorts):
 
 def slot_conflict_response(conflicts):
     return {
-        'code': 'slot_closed' if conflicts[0].code == 'closed' else 'slot_full',
+        'code': {'closed': 'slot_closed', 'started': 'slot_started',
+                 'coach_occupied': 'coach_occupied', 'full': 'slot_full'}[conflicts[0].code],
         'message': conflicts[0].message_zh,
         'conflicts': [asdict(reason) for reason in conflicts],
     }

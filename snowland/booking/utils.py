@@ -7,7 +7,7 @@ from Coursekit.models import CourseSession, CourseTemplate, CourseType, CourseCa
 from Resorts.models import Resorts
 
 
-def build_course_data_optimized(tenant=None):
+def build_course_data_optimized(tenant=None, *, private_only=False):
     """
     優化版：一次查詢建立所有課程相關資料（支持多租戶）
 
@@ -41,6 +41,8 @@ def build_course_data_optimized(tenant=None):
     # 🔥 多租戶過濾：只查詢屬於當前租戶的課程
     if tenant:
         sessions_query = sessions_query.filter(template__course_type__category__client=tenant)
+    if private_only:
+        sessions_query = sessions_query.filter(template__shared_class_enabled=False)
 
     all_sessions = sessions_query.order_by(
         'template__course_type__category__display_order',

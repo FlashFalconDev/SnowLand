@@ -591,7 +591,7 @@ export default function CoachesPage() {
 function makeEmptyCoach(): Coach {
   return {
     id: 0, name: '', campus_ids: [], campus_assignments: [], can_manage: true, user_id: null, user_email: '', user_name: '', user_username: '', languages: ['zh'],
-    availability_status: 'active', auto_assignment_enabled: true, customer_selectable: true, schedule_visibility: 'ten_days', assignment_score: 0, img: '',
+    availability_status: 'active', auto_assignment_enabled: true, customer_selectable: true, schedule_visibility: 'fourteen_days', assignment_score: 0, img: '',
     website_enabled: false, website_slug: '', website_sort_order: 0, website_card_bio: '',
     certifications: [],
     resorts: [], course_levels: [], created_at: '',
@@ -614,7 +614,7 @@ function CoachEditDrawer({
     user_email: coach.user_email || '',
     user_name: coach.user_name || '',
     user_username: coach.user_username || '',
-    schedule_visibility: coach.schedule_visibility || 'ten_days',
+    schedule_visibility: coach.schedule_visibility || 'fourteen_days',
     auto_assignment_enabled: coach.auto_assignment_enabled !== false,
     customer_selectable: coach.customer_selectable !== false,
     img: coach.img || '',
@@ -1251,10 +1251,11 @@ function CoachEditDrawer({
 
           <section>
             <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-2">教練可查看的課程</h3>
-            <p className="text-xs text-gray-500 dark:text-gray-400 mb-3">不影響排課，只決定教練在「我的課程／月曆」能看到多久以後的課。</p>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <p className="text-xs text-gray-500 dark:text-gray-400 mb-3">適用於「我的課程」、月曆與課程統計。</p>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               {([
-                { value: 'ten_days', label: '一般教練', detail: '過往課程＋未來 10 天' },
+                { value: 'ten_days', label: '10 天', detail: '過往課程＋未來 10 天' },
+                { value: 'fourteen_days', label: '一般教練（預設）', detail: '過往課程＋未來 14 天' },
                 { value: 'full', label: '接案教練', detail: '過往及全部未來課程' },
               ] as const).map((option) => (
                 <button

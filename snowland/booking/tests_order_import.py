@@ -6,6 +6,7 @@ from datetime import date, datetime, time, timedelta
 from urllib.parse import parse_qs, urlsplit
 from itertools import repeat
 from unittest.mock import patch
+from uuid import uuid4
 from zipfile import ZipFile
 
 from django.contrib.auth.models import User
@@ -23,15 +24,19 @@ from Client.models import Client, ClientMemberProfile, ModuleInfo, ModuleSetting
 from Coach.models import Coach, CoachCourseLevel, CoachResort
 from Control.models import TenantStaffMembership
 from Coursekit.models import CourseCategory, CoursePricing, CourseSession, CourseTemplate, CourseType
-from Resorts.models import Campus, PaymentAccount, Resorts
+from Resorts.models import Campus, PaymentAccount, ResortFee, Resorts
 from booking.amendment_workflow import available_refund
-from booking.capacity import Slot
+from booking.capacity import Slot, occupied_count
 from booking.currency import received_settlement_summary
 from booking.models import (
     Booking, BookingClosure, NotificationDelivery, NotificationTemplate, OrderAmendment, OrderImportBatch, OrderLoyalty,
     OrderRevision, Payment, Reservation, ReservationGroup, StaffBookingLink,
 )
-from booking.order_import.parser import HEADERS, LEGACY_HEADERS, MAX_BYTES, MAX_ROWS, SHEET_NAME, parse_xlsx
+from booking.order_import.parser import (
+    ACTUAL, ADDON_FEE, ADDON_ID, ATTACH, COACH_FEE, EXPECTED, GENERAL, HEADERS, LEGACY_HEADERS, MAIN_BOOKING, MAIN_NUMBER, MAX_BYTES,
+    MAX_ROWS, NUMBER_TYPE, PHOTO, PHOTO_DAY, PHOTO_HEADERS, PHOTO_MODE, PHOTO_PEOPLE, PHOTO_TEMPLATE, SHEET_NAME,
+    SOURCE_NUMBER, STANDALONE, SYSTEM_NUMBER, parse_xlsx,
+)
 from booking.order_import.service import batch_cipher, json_bytes
 from booking.order_import.template import TEMPLATE_PATH, build_template
 from booking.order_import.validation import (
@@ -40,6 +45,7 @@ from booking.order_import.validation import (
     RESORT, START, TEMPLATE,
 )
 from booking.participant_invitations import issue_invitation
+from booking.scheduler import assign_coachs
 from booking.staff_link_holds import create_holds
 
 
@@ -98,20 +104,20 @@ class OrderImportTests(TestCase):
             **changes,
         }
 
-    def preview_response(self, content, filename='orders.xlsx', *, api=None, url=None):
+    def preview_response(self, content, filename='orders.xlsx', *, api=None, url=None, import_type=GENERAL, **headers):
         return (api or self.hq).post((url or self.url) + 'preview/', {
-            'file': SimpleUploadedFile(filename, content),
-        }, format='multipart')
+            'file': SimpleUploadedFile(filename, content), **({'import_type': import_type} if import_type != GENERAL else {}),
+        }, format='multipart', **headers)
 
     def preview(self, *rows, content=None, filename='orders.xlsx'):
         result = self.preview_response(content or xlsx(rows), filename)
         self.assertEqual(result.status_code, 200, result.data)
         return result.data['data']
 
-    def commit_response(self, preview, *, api=None, url=None, **changes):
+    def commit_response(self, preview, *, api=None, url=None, campus_scope=None, **changes):
         return (api or self.hq).post((url or self.url) + 'commit/', {
             'batch_id': preview['batch_id'], 'confirm': True, **changes,
-        }, format='json')
+        }, format='json', **({'HTTP_X_CAMPUS_ID': str(campus_scope)} if campus_scope else {}))
 
     def commit(self, preview, **changes):
         response = self.commit_response(preview, **changes)
@@ -122,6 +128,236 @@ class OrderImportTests(TestCase):
         module, _ = ModuleInfo.objects.get_or_create(module_sid='booking', defaults={'module_name': '訂課'})
         row, _ = ModuleSetting.objects.update_or_create(client=self.tenant, module=module, defaults={'settings': settings})
         return row
+
+    def photo_template(self):
+        category = CourseCategory.objects.create(client=self.tenant, name='雪地攝影', service_type='photo')
+        kind = CourseType.objects.create(category=category, name='家庭外拍')
+        template = CourseTemplate.objects.create(course_type=kind, name='雪景紀念', duration_hours=3, max_capacity=4)
+        template.resorts.add(self.resort)
+        CourseSession.objects.create(template=template, start_time=time(9), end_time=time(12))
+        return template
+
+    def photo_row(self, template, **changes):
+        return {
+            PHOTO_MODE: STANDALONE, KEY: 'PHOTO-1', CAMPUS: 'jp', RESORT: 'snow', PHOTO_TEMPLATE: template.pk,
+            PHOTO_DAY: self.day, START: time(9), END: time(12), PHOTO_PEOPLE: 2,
+            NAME: '攝影聯絡人', EMAIL: 'photo-import@example.com', PHONE: '0900123456',
+            EXPECTED: 1500, ACTUAL: 1500, PAID: '已付款', METHOD: '匯款', **changes,
+        }
+
+    def attachment_row(self, **changes):
+        return {PHOTO_MODE: ATTACH, CAMPUS: 'jp', NUMBER_TYPE: SOURCE_NUMBER, MAIN_NUMBER: '0001',
+                PHOTO_TEMPLATE: '雪景攝影加購', ADDON_ID: 'PHOTO-ADDON', **changes}
+
+    def preview_photo(self, *rows, **headers):
+        response = self.preview_response(xlsx(rows, header=PHOTO_HEADERS), import_type=PHOTO, **headers)
+        self.assertEqual(response.status_code, 200, response.data)
+        return response.data['data']
+
+    def test_photo_template_is_scoped_and_rejects_wrong_upload_type(self):
+        template = self.photo_template()
+        foreign = Client.objects.create(name='其他學校', internal_code='other')
+        foreign_category = CourseCategory.objects.create(client=foreign, name='外校攝影', service_type='photo')
+        CourseTemplate.objects.create(course_type=CourseType.objects.create(category=foreign_category, name='外拍'),
+                                      name='外校攝影', duration_hours=3)
+        response = self.hq.get(self.url + 'template/', {'import_type': PHOTO})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('snowland-photo-import-template.xlsx', response['Content-Disposition'])
+        content = b''.join(response.streaming_content)
+        workbook = load_workbook(io.BytesIO(content))
+        self.assertEqual(tuple(cell.value for cell in workbook[SHEET_NAME][1]), PHOTO_HEADERS)
+        options = list(workbook['選項'].values)
+        self.assertIn((PHOTO_TEMPLATE, str(template.pk), '雪地攝影／家庭外拍／雪景紀念', '測試雪場'), options)
+        self.assertNotIn('外校攝影', str(options))
+        self.assertNotIn('私人課', str(options))
+        workbook.close()
+        blank_template = self.preview_response(content, import_type=PHOTO)
+        self.assertEqual(blank_template.data['data']['summary']['skipped_examples'], 2)
+        for payload, import_type in ((content, GENERAL), (xlsx([self.row()]), PHOTO)):
+            result = self.preview_response(payload, import_type=import_type)
+            self.assertEqual((result.status_code, result.data['code']), (400, 'invalid_header'))
+
+        csv_file = io.StringIO()
+        writer = csv.writer(csv_file)
+        writer.writerows((PHOTO_HEADERS, ('說明',), [self.photo_row(template).get(field) for field in PHOTO_HEADERS]))
+        result = self.preview_response(csv_file.getvalue().encode('utf-8-sig'), 'photo.csv', import_type=PHOTO)
+        self.assertEqual(result.data['data']['summary']['committable'], 1)
+
+    def test_standalone_photo_import_creates_paid_order_and_skips_ski_scheduler(self):
+        template = self.photo_template()
+        self.resort.auto_scheduling_enabled = True
+        self.resort.save(update_fields=['auto_scheduling_enabled'])
+        row = self.photo_row(template, **{BANK_LAST_FIVE: '00123'})
+        preview = self.preview_photo(row)
+        self.assertEqual(preview['summary']['committable'], 1, preview)
+        order, = preview['order_results']
+        self.assertEqual((order['photo_mode'], order['expected_amount'], order['amount']), ('standalone', 1500, 1500))
+        self.assertFalse(ReservationGroup.objects.exists())
+        with patch('booking.order_import.service.assign_coachs') as schedule:
+            result = self.commit(preview)
+            schedule.assert_not_called()
+        item, = result['commit_results']
+        group = ReservationGroup.objects.get(pk=item['order_id'])
+        self.assertEqual(item['order_number'], group.order_number)
+        self.assertEqual(item['scheduling'][0]['status'], 'manual')
+        self.assertIn('已建立獨立攝影訂單', item['issues'][-1]['message_zh'])
+        reservation = group.reservations.get()
+        booking = reservation.bookings.get()
+        payment = group.payments.get()
+        self.assertEqual((reservation.course_template, reservation.status, reservation.number_of_people),
+                         (template, 'manual_assignment_needed', 2))
+        self.assertEqual(reservation.ability_level_counts, {})
+        self.assertIsNone(reservation.preferred_coach_id)
+        self.assertEqual((booking.date, booking.start_time, booking.end_time), (self.day, time(9), time(12)))
+        self.assertFalse(booking.is_scheduled)
+        self.assertEqual((payment.status, payment.payment_method, payment.DataJSON['amount'], payment.bank_account),
+                         ('paid', 'TT', 1500, '00123'))
+        self.assertEqual(occupied_count(Slot(template, self.day, time(9), time(12))), 1)
+        member = APIClient()
+        member.force_authenticate(group.user)
+        member_order, = member.get('/booking/snowland/api/member-center/').data['orders']
+        self.assertEqual(member_order['reservations'][0]['service_type'], 'photo')
+        self.assertEqual(self.commit(preview)['commit_results'], result['commit_results'])
+        self.assertEqual(self.preview_photo(row)['summary']['already_imported'], 1)
+        self.assertEqual(self.preview_photo({**row, ACTUAL: 1400})['order_results'][0]['code'], 'source_order_conflict')
+        self.assertEqual(Payment.objects.count(), 1)
+
+    def test_standalone_photo_uses_existing_twd_price_gap_rules(self):
+        template = self.photo_template()
+        under = self.photo_row(template, **{ACTUAL: 1000})
+        over = self.photo_row(template, **{KEY: 'PHOTO-OVER', ACTUAL: 1800})
+        self.assertIn('price_gap_workflow_disabled', [i['code'] for i in self.preview_photo(under)['row_results']])
+        self.flags(order_refund_charge_enabled=True)
+        self.assertIn('price_gap_bank_required', [i['code'] for i in self.preview_photo(under)['row_results']])
+        self.price_gap_bank()
+        self.commit(self.preview(self.row(**{ORIGINAL: 1000, ADDON_FEE: 250})))
+        ski = Reservation.objects.get()
+        ski_payment = ski.group.payments.get()
+        preview = self.preview_photo(under, over)
+        self.assertEqual(preview['summary']['committable'], 2, preview)
+        items = self.commit(preview)['commit_results']
+        for item, status, actual, gap in zip(items, ('topup_due', 'refund_account_due'), (1000, 1800), (500, -300)):
+            with self.subTest(status=status):
+                self.assertEqual((item['status'], item['expected_amount'], item['amount']), ('created', 1500, actual))
+                group = ReservationGroup.objects.get(pk=item['order_id'])
+                payment = group.payments.get()
+                amendment = group.amendments.get()
+                self.assertEqual((payment.DataJSON['amount'], amendment.status, amendment.balance_amount), (actual, status, gap))
+                photo = group.reservations.get()
+                self.assertEqual((photo.course_fee, photo.payment_amount, photo.addon_fee), (1500, 1500, None))
+                self.assertEqual(group.currency_snapshot['currency'], 'TWD')
+        ski.refresh_from_db()
+        ski_payment.refresh_from_db()
+        self.assertEqual((ski.course_fee, ski.addon_fee, ski.payment_amount, ski_payment.DataJSON['amount']),
+                         (750, 250, 1000, 1000))
+
+    def test_photo_validation_blocks_ambiguous_mode_and_missing_or_incompatible_fields(self):
+        template = self.photo_template()
+        for missing in (PHOTO_TEMPLATE, RESORT, PHOTO_DAY, START, PHOTO_PEOPLE, NAME, PHONE, EMAIL, EXPECTED, ACTUAL, PAID, METHOD):
+            with self.subTest(missing=missing):
+                end = {END: None} if missing == START else {}
+                preview = self.preview_photo(self.photo_row(template, **{missing: None, **end}))
+                self.assertEqual(preview['summary']['committable'], 0, preview)
+                self.assertIn(missing, [column for i in preview['row_results'] for column in i['columns']])
+        invalid = [
+            (self.attachment_row(**{MAIN_NUMBER: None}), 'invalid_order_number'),
+            (self.attachment_row(**{NUMBER_TYPE: None}), 'invalid_photo_attachment'),
+            (self.attachment_row(**{ACTUAL: 0}), 'attach_has_details'),
+            (self.photo_row(template, **{PHOTO_MODE: None}), 'invalid_photo_mode'),
+            (self.photo_row(template, **{MAIN_NUMBER: '0001'}), 'standalone_has_main_order'),
+            (self.photo_row(self.template), 'photo_template_required'),
+            (self.photo_row(template, **{PAID: '未付款'}), 'invalid_value'),
+            (self.photo_row(template, **{END: time(10)}), 'unknown_session'),
+        ]
+        for row, code in invalid:
+            with self.subTest(code=code):
+                preview = self.preview_photo(row)
+                self.assertEqual(preview['summary']['committable'], 0, preview)
+                self.assertIn(code, [item['code'] for item in preview['row_results']])
+        template.is_active = False
+        template.save(update_fields=['is_active'])
+        self.assertIn('course_inactive', [i['code'] for i in self.preview_photo(self.photo_row(template))['row_results']])
+        self.assertFalse(ReservationGroup.objects.exists())
+
+    def test_attach_by_source_or_system_number_preserves_payment_and_lessons(self):
+        self.commit(self.preview(self.row(), self.row(**{DAY: self.day + timedelta(days=1), ORIGINAL: 1000, ADDON_FEE: 250})))
+        group = ReservationGroup.objects.get()
+        first, second = Booking.objects.order_by('pk')
+        payment = group.payments.get()
+        original_payment = dict(payment.DataJSON)
+        row = self.attachment_row(**{MAIN_BOOKING: second.pk, NOTE: '行政確認'})
+        ambiguous = self.preview_photo(self.attachment_row())
+        self.assertEqual(ambiguous['row_results'][0]['code'], 'ambiguous_main_lesson')
+        preview = self.preview_photo(row)
+        self.assertEqual(preview['order_results'][0]['booking_id'], second.pk)
+        self.assertEqual(preview['order_results'][0]['main_addon_fee'], 250)
+        self.assertIn(f'堂次 #{second.pk}', preview['row_results'][0]['message_zh'])
+        second_row = self.attachment_row(**{NUMBER_TYPE: SYSTEM_NUMBER, MAIN_NUMBER: group.order_number,
+                                            MAIN_BOOKING: first.pk, ADDON_ID: 'SECOND-ADDON'})
+        system_preview = self.preview_photo(second_row)
+        first_result = self.commit(preview)
+        self.assertEqual(first_result['commit_results'][0]['code'], 'photo_attached')
+        self.assertEqual(self.commit(system_preview)['commit_results'][0]['order_number'], group.order_number)
+        self.assertEqual(self.commit(preview)['commit_results'], first_result['commit_results'])
+        payment.refresh_from_db()
+        self.assertEqual(ReservationGroup.objects.count(), 1)
+        self.assertEqual((group.reservations.count(), Booking.objects.count(), group.payments.count()), (2, 2, 1))
+        self.assertEqual({key: payment.DataJSON[key] for key in original_payment}, original_payment)
+        self.assertEqual(payment.status, 'paid')
+        self.assertEqual(second.reservation.addon_fee, 250)
+        self.assertEqual(second.fee_snapshot['addon'], 250)
+        self.assertIn('攝影已補記，待行政安排', payment.DataJSON['import_lesson_notes'][str(second.pk)])
+        self.assertIn('行政確認', payment.DataJSON['import_lesson_notes'][str(second.pk)])
+        self.assertTrue(all(revision.difference_amount == 0 for revision in group.revisions.all()))
+        self.assertEqual(group.revisions.count(), 3)
+        same_target_by_system = {**row, NUMBER_TYPE: SYSTEM_NUMBER, MAIN_NUMBER: group.order_number}
+        self.assertEqual(self.preview_photo(same_target_by_system)['row_results'][0]['code'], 'photo_addon_already_recorded')
+        self.assertEqual(self.preview_photo({**row, NOTE: '不同備註'})['row_results'][0]['code'], 'photo_addon_conflict')
+
+    def test_attachment_rechecks_target_and_campus_at_commit_and_rejects_archived_orders(self):
+        self.commit(self.preview(self.row()))
+        group = ReservationGroup.objects.get()
+        original = group.reservations.get()
+        row = self.attachment_row()
+        different = Campus.objects.create(client=self.tenant, name='其他校區', code='other')
+        foreign = Client.objects.create(name='外校', internal_code='foreign')
+        foreign_campus = Campus.objects.create(client=foreign, name='外校校區', code='jp')
+        foreign_group = ReservationGroup.objects.create(client=foreign, campus=foreign_campus)
+        Payment.objects.create(reservation_group=foreign_group, status='paid', DataJSON={'source_order_number': 'FOREIGN-REF'})
+        for wrong in ({CAMPUS: different.code}, {MAIN_NUMBER: 'FOREIGN-REF'},
+                      {MAIN_NUMBER: foreign_group.order_number, NUMBER_TYPE: SYSTEM_NUMBER}):
+            self.assertEqual(self.preview_photo({**row, **wrong})['summary']['committable'], 0)
+        preview = self.preview_photo(row)
+        self.assertEqual(self.commit(preview, campus_scope=different.pk)['summary']['failed'], 1)
+        preview = self.preview_photo(row)
+        original.status = 'cancelled'
+        original.save(update_fields=['status'])
+        self.assertEqual(self.preview_photo(row)['row_results'][0]['code'], 'missing_main_lesson')
+        new = Reservation.objects.create(group=group, resort=self.resort, course_type=self.kind)
+        Booking.objects.create(reservation=new, date=self.day, start_time=time(9), end_time=time(12))
+        self.assertEqual(self.commit(preview)['commit_results'][0]['code'], 'photo_attach_target_changed')
+        group.is_deleted = True
+        group.save(update_fields=['is_deleted'])
+        self.assertEqual(self.preview_photo(row)['summary']['committable'], 0)
+        self.assertNotIn('import_lesson_notes', group.payments.get().DataJSON)
+
+    def test_existing_mixed_import_and_photo_attachment_recognize_each_others_notes(self):
+        addon = {KEY: '0001', TEMPLATE: '雪景攝影加購', LESSON_NOTE: '隨單加購'}
+        source = self.row(**{RECEIVED: 1000})
+        self.commit(self.preview(source, addon))
+        duplicate = self.preview_photo(self.attachment_row())
+        self.assertEqual(duplicate['row_results'][0]['code'], 'photo_addon_already_recorded')
+        self.assertEqual(duplicate['summary']['committable'], 0)
+
+        self.commit(self.preview({**source, KEY: '0002', DAY: self.day + timedelta(days=1)}))
+        row = self.attachment_row(**{MAIN_NUMBER: '0002'})
+        first_preview, concurrent_preview = self.preview_photo(row), self.preview_photo(row)
+        self.assertEqual(self.commit(first_preview)['summary']['created'], 1)
+        self.assertEqual(self.commit(concurrent_preview)['commit_results'][0]['code'], 'photo_addon_already_recorded')
+        mixed = self.preview({**source, KEY: '0002', DAY: self.day + timedelta(days=1)}, {**addon, KEY: '0002'})
+        self.assertEqual(mixed['order_results'][0]['status'], 'skipped')
+        self.assertIn('photo_addon_already_recorded', [item['code'] for item in mixed['row_results']])
+        self.assertEqual(Payment.objects.count(), 2)
 
     def test_repository_template_matches_builder_and_skips_all_examples(self):
         content = TEMPLATE_PATH.read_bytes()
@@ -152,7 +388,10 @@ class OrderImportTests(TestCase):
         for workbook in (locked, distributed):
             self.assertEqual(workbook.sheetnames, [SHEET_NAME, '填寫說明', '選項'])
             sheet = workbook[SHEET_NAME]
-            self.assertEqual(sheet.max_column, 29)
+            self.assertEqual(sheet.max_column, len(HEADERS))
+            self.assertEqual((sheet['AD1'].value, sheet['AE1'].value), (COACH_FEE, ADDON_FEE))
+            self.assertIn('留空表示未知', sheet['AD2'].value)
+            self.assertEqual((sheet['AD5'].value, sheet['AE5'].value), (0, 1000))
             self.assertIn('第 7 列', sheet['A2'].value)
             for col, label in {'L': '每堂必填', 'R': '只填首列', 'W': '選填／可後補', 'T': '依學校設定'}.items():
                 self.assertIn(label, sheet[f'{col}2'].value)
@@ -160,7 +399,7 @@ class OrderImportTests(TestCase):
             self.assertIn('這一堂分到多少錢', sheet['Q2'].value)
             self.assertIn('這張單實際收到多少錢', sheet['AB2'].value)
             self.assertIn('應收＝原價－折扣', sheet['Q2'].value)
-            self.assertIn('有差價的堂次必填', sheet['Y2'].value)
+            self.assertIn('有拆帳或差價必填', sheet['Y2'].value)
             self.assertIn('折扣不得超過原價', sheet['Z2'].value)
             self.assertIn('後台結清待補款／待退款', sheet['AB2'].value)
             self.assertIn('折扣原因', sheet['AA2'].value)
@@ -197,7 +436,7 @@ class OrderImportTests(TestCase):
             self.assertIn('第 7 列', guide['A2'].value)
             for phrase in ('原價減折扣是應收', '真實實收', '須等於各堂已付加總', '待補款／待退款', '「對帳與差額」結清'):
                 self.assertIn(phrase, guide['B6'].value)
-            for phrase in ('隨單加購', '堂次備註', '匯入訂單編號與主課相同', '已收款金額', '本堂已付金額', '只先建立主課', '另收費'):
+            for phrase in ('隨單加購', '堂次備註', '匯入訂單編號與主課相同', '已收款金額', '主課實收加總', '計入該堂原價'):
                 self.assertIn(phrase, guide['B8'].value)
             self.assertIn('獨立攝影課', guide['B9'].value)
             self.assertIn(('付款方式', '轉帳', '匯款', None), list(workbook['選項'].values))
@@ -250,13 +489,15 @@ class OrderImportTests(TestCase):
         self.assertEqual((revision.change_type, revision.created_by, revision.reason), ('create', self.actor, '內部導入：行政備註'))
         self.assertEqual(revision.snapshot['import_batch_id'], batch.pk)
         for reservation in group.reservations.order_by('pk'):
-            self.assertEqual(reservation.status, 'manual_assignment_needed')
+            self.assertEqual(reservation.status, 'auto_assignment_failed')
             self.assertEqual(reservation.ability_level_counts, {'no_exp': 1, 'level1': 1})
             self.assertEqual(reservation.max_ability_level, 'level1')
             booking = reservation.bookings.get()
             self.assertFalse(booking.is_scheduled)
             self.assertEqual(booking.course_template, self.template)
-            self.assertEqual(booking.fee_snapshot, {'coach': 0, 'course': reservation.course_fee})
+            self.assertEqual(booking.fee_snapshot, {
+                'coach': 0, 'course': reservation.course_fee, 'coach_fee_known': False, 'addon': None,
+            })
             members = list(reservation.members.order_by('pk'))
             self.assertEqual([m.insurance_data['full_name'] for m in members], ['學員一', '學員二'])
             self.assertTrue(all(m.age_range == '' for m in members))
@@ -396,9 +637,8 @@ class OrderImportTests(TestCase):
         self.assertEqual(bad['summary']['amount'], 0)
         self.assertEqual(bad['order_results'][0]['reported_amount'], 1000)
         self.assertEqual(bad['order_results'][0]['amount_difference'], 1000)
-        self.assertEqual(bad['order_results'][0]['lesson_amounts'], [
-            {'row_number': 3, 'amount': 1000}, {'row_number': 4, 'amount': 1000},
-        ])
+        self.assertEqual([(row['row_number'], row['amount']) for row in bad['order_results'][0]['lesson_amounts']],
+                         [(3, 1000), (4, 1000)])
         self.assertEqual({item['code'] for item in bad['row_results'] if item['level'] == 'error'}, {
             'received_total_mismatch',
         })
@@ -429,6 +669,180 @@ class OrderImportTests(TestCase):
         account.campuses.add(self.campus)
         account.resorts.add(self.resort)
         return account
+
+    def test_blank_split_keeps_legacy_fingerprint_and_zero_is_explicit(self):
+        row = self.row(**{NAMES: None, NOTE: None, ABILITY: 'no_exp'})
+        legacy = self.preview(content=xlsx([row], header=LEGACY_HEADERS))
+        lesson, = legacy['order_results'][0]['lesson_amounts']
+        self.assertEqual((lesson['course_fee'], lesson['coach_fee'], lesson['addon_fee']), (1000, None, None))
+        self.assertEqual(self.commit(legacy)['summary']['created'], 1)
+        legacy_lesson = json_bytes([
+            self.template.pk, self.resort.pk, self.day, time(9), time(12), 2, {'no_exp': 2}, [], 'zh', None, 1000,
+        ]).decode()
+        legacy_fingerprint = hashlib.sha256(json_bytes([
+            {'name': row[NAME], 'phone': '0912345678', 'email': row[EMAIL]}, self.campus.pk, 'TT', None, None,
+            [legacy_lesson],
+        ])).hexdigest()
+        self.assertEqual(Payment.objects.get().DataJSON['import_fingerprint'], legacy_fingerprint)
+        self.assertEqual(self.preview(row)['summary']['already_imported'], 1)
+        self.assertEqual(self.preview({**row, ORIGINAL: 1000, COACH_FEE: 0, ADDON_FEE: 0})['order_results'][0]['code'],
+                         'source_order_conflict')
+
+        zero = self.preview({**row, KEY: 'ZERO', DAY: self.day + timedelta(days=1), ORIGINAL: 1000, COACH_FEE: 0, ADDON_FEE: 0})
+        lesson, = zero['order_results'][0]['lesson_amounts']
+        self.assertEqual((lesson['course_fee'], lesson['coach_fee'], lesson['addon_fee']), (1000, 0, 0))
+        self.assertEqual(self.commit(zero)['summary']['created'], 1)
+        reservation = Payment.objects.get(DataJSON__source_order_number='ZERO').reservation_group.reservations.get()
+        self.assertEqual(reservation.addon_fee, 0)
+        self.assertEqual(reservation.bookings.get().fee_snapshot, {'course': 1000, 'coach': 0, 'coach_fee_known': True, 'addon': 0})
+
+    def test_fee_split_validates_explicit_original_and_nonnegative_whole_values(self):
+        for changes, column, code in (
+            ({COACH_FEE: 0}, ORIGINAL, 'required'),
+            ({ADDON_FEE: 0}, ORIGINAL, 'required'),
+            ({ORIGINAL: 1000, COACH_FEE: 400, ADDON_FEE: 601}, ADDON_FEE, 'fee_split_exceeds_original'),
+            ({ORIGINAL: 1000, COACH_FEE: -1}, COACH_FEE, 'invalid_value'),
+            ({ORIGINAL: 1000, ADDON_FEE: 5.25}, ADDON_FEE, 'invalid_value'),
+            ({ORIGINAL: 1000, ADDON_FEE: 100, DISCOUNT: 1001}, DISCOUNT, 'lesson_price_conflict'),
+        ):
+            with self.subTest(changes=changes):
+                preview = self.preview(self.row(**changes))
+                self.assertEqual(preview['summary']['committable'], 0)
+                self.assertIn((code, column), [(item['code'], field) for item in preview['row_results'] for field in item['columns']])
+        self.assertFalse(ReservationGroup.objects.exists())
+
+    def test_imported_split_and_photo_note_preserve_agreed_total_and_actual_payment(self):
+        self.flags(order_refund_charge_enabled=True)
+        self.price_gap_bank()
+        coach = self.coach()
+        main = self.price_gap_row(**{COACH: coach.pk, COACH_FEE: 200, ADDON_FEE: 300})
+        addon = {KEY: '0001', TEMPLATE: '攝影相簿', LESSON_NOTE: '隨單加購'}
+        preview = self.preview(main, addon)
+        lesson, = preview['order_results'][0]['lesson_amounts']
+        self.assertEqual(lesson, {'row_number': 3, 'course_fee': 1000, 'coach_fee': 200, 'addon_fee': 300,
+                                  'expected_amount': 1300, 'amount': 1000, 'balance_amount': 300})
+        self.assertEqual(self.commit(preview)['summary']['created'], 1)
+        group = ReservationGroup.objects.get()
+        reservation = group.reservations.get()
+        booking = reservation.bookings.get()
+        payment = group.payments.get()
+        self.assertEqual((reservation.course_fee, reservation.coach_fee, reservation.addon_fee), (1000, 200, 300))
+        self.assertEqual((reservation.total_fee, reservation.payment_amount, payment.DataJSON['amount']), (1500, 1300, 1000))
+        self.assertEqual((reservation.preferred_coach_id, reservation.is_preferred_coach), (coach.pk, False))
+        self.assertIn('攝影相簿', payment.DataJSON['import_lesson_notes'][str(booking.pk)])
+        self.assertEqual(booking.fee_snapshot, {'course': 1000, 'coach': 200, 'coach_fee_known': True, 'addon': 300})
+        revision = group.revisions.get()
+        self.assertEqual(revision.snapshot['reservations'][0]['addon_fee'], 300)
+        self.assertEqual(revision.snapshot['reservations'][0]['bookings'][0]['fee_snapshot'], booking.fee_snapshot)
+        self.assertEqual(group.amendments.get().balance_amount, 300)
+        detail = self.hq.get(f'/api/admin/snowland/orders/{group.pk}/').data['data']['reservations'][0]
+        self.assertEqual((detail['course_fee'], detail['coach_fee'], detail['addon_fee']), (1000, 200, 300))
+        self.assertEqual(self.preview(main, addon)['summary']['already_imported'], 1)
+        self.assertEqual(self.preview({**main, ADDON_FEE: 301}, addon)['order_results'][0]['code'], 'source_order_conflict')
+
+    def amendment_draft(self, reservation, **changes):
+        booking = reservation.bookings.get()
+        return {'changes': [{
+            'reservation_id': reservation.pk, 'courses': [{
+                'booking_id': booking.pk, 'template_id': booking.course_template_id, 'date': str(booking.date),
+                'start_time': '09:00', 'end_time': '12:00',
+            }], **changes,
+        }]}
+
+    def test_imported_known_coach_fee_reprices_only_net_difference_after_preserving_quote(self):
+        self.flags(order_refund_charge_enabled=True)
+        self.price_gap_bank(is_default=True)
+        self.commit(self.preview(self.price_gap_row(**{PEOPLE: 1, ABILITY: 'level1', NAMES: '學員一', COACH_FEE: 200, ADDON_FEE: 300})))
+        group = ReservationGroup.objects.get()
+        reservation = group.reservations.get()
+        root = f'/api/admin/snowland/orders/{group.pk}/'
+        coach, next_coach = self.coach(), self.coach()
+        Coach.objects.filter(pk__in=[coach.pk, next_coach.pk]).update(customer_selectable=True)
+        ResortFee.objects.create(resort=self.resort, fee_type='coach_general', price=700)
+        outstanding = group.amendments.get()
+        for target, reprice, difference in ((coach, False, 0), (next_coach, True, 500)):
+            draft = self.amendment_draft(reservation, is_preferred_coach=True, preferred_coach_id=target.pk,
+                                         reprice_coach_fee=reprice)
+            preview = self.hq.post(root + 'amendment-quote/', draft, format='json')
+            self.assertEqual(preview.status_code, 200, preview.data)
+            quote = preview.data['data']
+            self.assertEqual((quote['previous_total'], quote['difference_amount']), (1300, difference))
+            item, = quote['items']
+            self.assertEqual(item['addon_fee'], 300)
+            if reprice:
+                self.assertEqual(item['coach_fee_change'], {'previous_fee': 200, 'new_fee': 700, 'difference_amount': 500})
+            else:
+                self.assertEqual(quote['preserved_balances'], [{'amount': 300, 'currency': 'TWD'}])
+            response = self.hq.post(root + 'amendment-confirm/', {
+                **draft, 'quote_token': quote['quote_token'], 'request_key': str(uuid4()),
+                'reason': 'QA 更換教練', 'confirmed': True,
+            }, format='json')
+            self.assertEqual(response.status_code, 201, response.data)
+            outstanding.refresh_from_db()
+            self.assertEqual(outstanding.status, 'superseded' if reprice else 'topup_due')
+        reservation.refresh_from_db()
+        self.assertEqual((reservation.course_fee, reservation.coach_fee, reservation.addon_fee,
+                          reservation.total_fee, reservation.payment_amount), (1000, 700, 300, 2000, 1800))
+        self.assertEqual(reservation.bookings.get().fee_snapshot, {'course': 1000, 'coach': 700, 'coach_fee_known': True, 'addon': 300})
+        self.assertEqual(group.payments.get().DataJSON['amount'], 1000)
+
+    def test_unknown_imported_coach_fee_blocks_opt_in_including_legacy_snapshot(self):
+        self.commit(self.preview(self.row(**{PEOPLE: 1, ABILITY: 'level1', NAMES: '學員一'})))
+        reservation = Reservation.objects.get()
+        booking = reservation.bookings.get()
+        coach = self.coach()
+        Coach.objects.filter(pk=coach.pk).update(customer_selectable=True)
+        root = f'/api/admin/snowland/orders/{reservation.group_id}/'
+        for snapshot in (booking.fee_snapshot, {'course': 1000, 'coach': 0}):
+            Booking.objects.filter(pk=booking.pk).update(fee_snapshot=snapshot)
+            options = self.hq.get(root + 'amendment-options/')
+            self.assertFalse(options.data['data']['items'][0]['coach_fee_known'])
+            draft = self.amendment_draft(reservation, is_preferred_coach=True, preferred_coach_id=coach.pk)
+            response = self.hq.post(root + 'amendment-quote/', draft, format='json')
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(response.data['data']['difference_amount'], 0)
+            draft['changes'][0]['reprice_coach_fee'] = True
+            response = self.hq.post(root + 'amendment-quote/', draft, format='json')
+            self.assertEqual(response.status_code, 400, response.data)
+            self.assertIn('原指定費金額未知', str(response.data))
+
+    def test_imported_addon_survives_date_people_and_removal_quotes(self):
+        self.template.max_capacity = 3
+        self.template.save(update_fields=['max_capacity'])
+        self.commit(self.preview(self.row(**{ORIGINAL: 1000, COACH_FEE: 100, ADDON_FEE: 300})))
+        reservation = Reservation.objects.get()
+        booking = reservation.bookings.get()
+        root = f'/api/admin/snowland/orders/{reservation.group_id}/'
+        draft = self.amendment_draft(reservation)
+        change, = draft['changes']
+        course, = change['courses']
+        for edits in ({'courses': [{**course, 'date': str(self.day + timedelta(days=1))}]}, {'number_of_people': 3}):
+            preview = self.hq.post(root + 'amendment-quote/', {'changes': [{**change, **edits}]}, format='json')
+            self.assertEqual(preview.status_code, 200, preview.data)
+            item, = preview.data['data']['items']
+            self.assertEqual(item['new_amount'], item['course_fee'] + 100 + 300)
+            self.assertEqual(item['courses'][0]['fee_snapshot']['addon'], 300)
+
+        second = Booking.objects.create(reservation=reservation, course_template=self.template,
+                                        date=self.day + timedelta(days=2), start_time=time(9), end_time=time(12),
+                                        fee_snapshot={'course': 1000, 'coach': 0, 'coach_fee_known': True})
+        reservation.course_fee += 1000
+        reservation.save()
+        draft = {'changes': [{**change, 'removed_booking_ids': [booking.pk],
+                              'courses': [{**course, 'booking_id': second.pk, 'date': str(second.date)}]}]}
+        preview = self.hq.post(root + 'amendment-quote/', draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        quote = preview.data['data']
+        self.assertEqual(quote['new_total'], 1300)
+        self.assertEqual(quote['items'][0]['courses'][0]['fee_snapshot']['addon'], 300)
+        confirmed = self.hq.post(root + 'amendment-confirm/', {
+            **draft, 'quote_token': quote['quote_token'], 'request_key': str(uuid4()),
+            'reason': 'QA 移除堂次', 'confirmed': True,
+        }, format='json')
+        self.assertEqual(confirmed.status_code, 201, confirmed.data)
+        reservation.refresh_from_db()
+        self.assertEqual((reservation.addon_fee, reservation.payment_amount), (300, 1300))
+        self.assertEqual(reservation.bookings.live().get().fee_snapshot['addon'], 300)
 
     def assert_imported_price_gap(self, row, *, status, balance):
         preview = self.preview(row)
@@ -616,7 +1030,7 @@ class OrderImportTests(TestCase):
         self.assertEqual(set(warnings), {'coach_pending', 'use_first_campus', 'use_first_contact', 'repeated_lesson_amount'})
         self.assertEqual(warnings['use_first_contact']['columns'], [NAME, PHONE, EMAIL, MARKETING])
         self.assertEqual(warnings['coach_pending']['row_number'], 4)
-        self.assertIn('教練待排', warnings['coach_pending']['message_zh'])
+        self.assertIn('已視為不指定', warnings['coach_pending']['message_zh'])
         for code in ('use_first_campus', 'use_first_contact'):
             self.assertEqual(warnings[code]['row_number'], 4)
             self.assertIn('首列（第 3 列）', warnings[code]['message_zh'])
@@ -632,7 +1046,7 @@ class OrderImportTests(TestCase):
         self.assertEqual(group.booking_contact, {'name': '買家姓名', 'phone': '0912345678', 'email': 'import@example.com'})
         self.assertEqual(group.payments.get().payment_method, 'TT')
         lesson = group.reservations.order_by('pk').last()
-        self.assertEqual(lesson.status, 'manual_assignment_needed')
+        self.assertEqual(lesson.status, 'auto_assignment_failed')
         self.assertIsNone(lesson.preferred_coach)
         self.assertFalse(lesson.bookings.get().is_scheduled)
 
@@ -732,7 +1146,7 @@ class OrderImportTests(TestCase):
         self.assertEqual((order['source_rows'], order['lessons'], order['amount'], order['amount_difference']), (2, 1, 1000, 0))
         warning, = order['issues']
         self.assertEqual((warning['code'], warning['row_number'], warning['level']), ('addon_pending', 4, 'warning'))
-        self.assertIn('待後台補記', warning['message_zh'])
+        self.assertIn('加購金額（台幣）', warning['message_zh'])
         self.assertEqual(self.commit(preview)['summary']['created'], 1)
         group = ReservationGroup.objects.get()
         payment = group.payments.get()
@@ -750,6 +1164,7 @@ class OrderImportTests(TestCase):
         for overrides, expected in (
             ({}, 'addon_total_unverified'),
             ({FEE: 200}, 'addon_has_details'),
+            ({ADDON_FEE: 200}, 'addon_has_details'),
             ({DAY: self.day, START: time(9)}, 'addon_has_details'),
             ({LESSON_NOTE: '非隨單加購'}, 'unmatched_addon'),
         ):
@@ -857,8 +1272,9 @@ class OrderImportTests(TestCase):
 
     def test_old_previews_must_be_reuploaded_under_the_current_rules(self):
         preview = self.preview(self.row())
+        self.assertEqual(preview['summary']['rules_version'], 6)
         batch = OrderImportBatch.objects.get(pk=preview['batch_id'])
-        batch.summary.pop('rules_version')
+        batch.summary['rules_version'] = 5
         batch.save(update_fields=['summary'])
         response = self.commit_response(preview)
         self.assertEqual(response.status_code, 409)
@@ -927,6 +1343,104 @@ class OrderImportTests(TestCase):
         CoachCourseLevel.objects.create(coach=coach, course_type=self.kind, ability_levels=['level1'], price_level='Lv1')
         return coach
 
+    def test_blank_and_no_preference_schedule_using_prior_orders_in_the_same_batch(self):
+        first, second = self.coach(), self.coach()
+        monday = self.day - timedelta(days=self.day.weekday())
+        group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        for coach, ends in ((first, time(15)), (second, time(13))):
+            existing = Reservation.objects.create(group=group, resort=self.resort, preferred_coach=coach,
+                                                  status='manually_assigned')
+            Booking.objects.create(reservation=existing, date=monday, start_time=time(9), end_time=ends,
+                                   is_scheduled=True)
+        blank = self.row(**{DAY: monday + timedelta(days=1)})
+        no_preference = self.row(**{KEY: '0002', DAY: monday + timedelta(days=2), COACH: ' 不指定 '})
+        preview = self.preview(blank, no_preference)
+        self.assertEqual(preview['summary']['committable'], 2, preview)
+        result = self.commit(preview)
+        rows = result['commit_results']
+        self.assertEqual([item['scheduling'] for item in rows], [
+            [{'row_number': 3, 'status': 'assigned'}], [{'row_number': 4, 'status': 'assigned'}],
+        ])
+        for row, coach in zip(rows, (second, first)):
+            imported = ReservationGroup.objects.get(pk=row['order_id'])
+            lesson = imported.reservations.get()
+            self.assertEqual((lesson.status, lesson.preferred_coach_id), ('auto_assigned', coach.pk))
+            self.assertFalse(lesson.is_preferred_coach)
+            self.assertTrue(lesson.bookings.get().is_scheduled)
+            payment = imported.payments.get()
+            self.assertEqual(payment.status, 'paid')
+            self.assertIsNone(payment.expires_at)
+        with patch('booking.order_import.service.assign_coachs') as schedule:
+            self.assertEqual(self.commit(preview)['commit_results'], rows)
+            retry = self.preview({**blank, COACH: '不指定'}, {**no_preference, COACH: None})
+            self.assertEqual(retry['summary']['already_imported'], 2)
+            schedule.assert_not_called()
+        self.assertEqual(Payment.objects.count(), 2)
+
+    def test_passive_choice_and_named_assignment_keep_their_pending_status_and_exclude_photo_addon(self):
+        coach = self.coach()
+        coach.availability_status = 'passive'
+        coach.save(update_fields=['availability_status'])
+        preview = self.preview(
+            self.row(**{COACH: coach.pk, RECEIVED: 2000}),
+            self.row(**{COACH: '不指定', DAY: self.day + timedelta(days=1)}),
+            {KEY: '0001', TEMPLATE: '攝影', LESSON_NOTE: '隨單加購'},
+        )
+        with patch('booking.order_import.service.assign_coachs', wraps=assign_coachs) as schedule:
+            result, = self.commit(preview)['commit_results']
+        self.assertEqual(result['scheduling'], [
+            {'row_number': 3, 'status': 'pending_confirmation'},
+            {'row_number': 4, 'status': 'pending_confirmation'},
+        ])
+        named, automatic = Reservation.objects.order_by('pk')
+        self.assertEqual([item.pk for item in schedule.call_args.kwargs['reservations_to_assign']], [automatic.pk])
+        for lesson in (named, automatic):
+            self.assertEqual((lesson.status, lesson.preferred_coach_id), ('pending_coach_confirmation', coach.pk))
+            self.assertTrue(lesson.bookings.get().is_scheduled)
+            self.assertFalse(lesson.is_preferred_coach)
+
+    def test_disabled_resort_and_started_lesson_keep_manual_status_with_reasons(self):
+        self.coach()
+        past = timezone.localdate() - timedelta(days=1)
+        self.resort.auto_scheduling_enabled = False
+        self.resort.save(update_fields=['auto_scheduling_enabled'])
+        preview = self.preview(self.row(**{DAY: past}), self.row(**{KEY: '0002', COACH: '不指定'}))
+        with patch('booking.order_import.service.assign_coachs') as schedule:
+            result = self.commit(preview)
+        schedule.assert_not_called()
+        results = [order['scheduling'][0] for order in result['commit_results']]
+        self.assertEqual([lesson['status'] for lesson in results], ['manual', 'manual'])
+        self.assertIn('上課時間已到', results[0]['reason'])
+        self.assertIn('雪場未開啟', results[1]['reason'])
+        self.assertEqual(set(Reservation.objects.values_list('status', flat=True)), {'manual_assignment_needed'})
+
+    def test_assignment_failure_keeps_payment_and_capacity_and_later_order_can_schedule(self):
+        coach = self.coach()
+        preview = self.preview(self.row(), self.row(**{KEY: '0002', DAY: self.day + timedelta(days=1)}))
+
+        def fail_first(*, reservations_to_assign):
+            reservation, = reservations_to_assign
+            if reservation.bookings.get().date == self.day:
+                reservation.preferred_coach = coach
+                reservation.save(update_fields=['preferred_coach'])
+                reservation.bookings.update(is_scheduled=True)
+                raise IntegrityError('simulated scheduling failure')
+            return assign_coachs(reservations_to_assign=reservations_to_assign)
+
+        with patch('booking.order_import.service.assign_coachs', side_effect=fail_first):
+            result = self.commit(preview)
+        self.assertEqual(result['summary']['created'], 2)
+        failed, later = result['commit_results']
+        self.assertEqual(failed['scheduling'][0]['status'], 'manual')
+        self.assertIn('後台重試', failed['scheduling'][0]['reason'])
+        self.assertEqual(later['scheduling'][0]['status'], 'assigned')
+        group = ReservationGroup.objects.get(pk=failed['order_id'])
+        lesson = group.reservations.get()
+        self.assertEqual((lesson.status, lesson.preferred_coach_id), ('auto_assignment_failed', None))
+        self.assertFalse(lesson.bookings.get().is_scheduled)
+        self.assertEqual(group.payments.get().status, 'paid')
+        self.assertEqual(occupied_count(Slot(self.template, self.day, time(9), time(12))), 1)
+
     def test_coach_assignment_is_administrative_and_conflicts_with_earlier_orders(self):
         coach = self.coach()
         preview = self.preview(self.row(**{COACH: coach.name}), self.row(**{KEY: '0002', COACH: coach.pk}))
@@ -943,6 +1457,7 @@ class OrderImportTests(TestCase):
         self.assertFalse(reservation.is_preferred_coach)
         self.assertEqual(reservation.status, 'manually_assigned')
         self.assertTrue(reservation.bookings.get().is_scheduled)
+        self.assertEqual(result['commit_results'][0]['scheduling'], [{'row_number': 3, 'status': 'assigned'}])
 
     def test_capacity_includes_prior_groups_and_frontend_sees_import(self):
         first = self.row()

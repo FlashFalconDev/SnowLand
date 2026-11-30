@@ -69,12 +69,17 @@ export default function PendingConfirmationsPage() {
             <div key={item.id} className="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-5">
               <div className="mb-4">
                 <div>
-                  <div className="flex items-center gap-2 mb-1">
+                  <div className="flex flex-wrap items-center gap-2 mb-1">
                     <BookOpen size={16} style={{ color: PRIMARY }} />
                     <span className="font-semibold text-gray-900 dark:text-white">{item.course_type}</span>
                     <span className="px-2 py-0.5 text-xs font-medium rounded-full bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400">
                       待確認
                     </span>
+                    {item.is_preferred_coach && (
+                      <span className="px-2 py-0.5 text-xs font-medium rounded-full bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300">
+                        指定教練
+                      </span>
+                    )}
                   </div>
                   <div className="flex items-center gap-4 text-sm text-gray-600 dark:text-gray-300">
                     <div className="flex items-center gap-1"><MapPin size={12} className="text-gray-400" />{item.resort}</div>

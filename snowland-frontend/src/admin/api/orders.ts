@@ -3,6 +3,7 @@
  */
 import adminApi from './axios'
 import type { OrderSettlement } from '../../components/booking/SettlementSummary'
+import type { OrderReferrer } from './referralFees'
 
 export type ReservationStatus =
   | 'created' | 'cancelled' | 'auto_assigned' | 'manually_assigned'
@@ -81,6 +82,7 @@ export interface Order {
   id: number
   sn: string
   is_test?: boolean
+  can_schedule_unassigned?: boolean
   can_mark_test?: boolean
   can_check_test_status?: boolean
   name: string
@@ -105,6 +107,7 @@ export interface Order {
   marketing_source_detail?: string
   marketing_source_override?: string | null
   marketing_source_options?: string[]
+  referral?: OrderReferrer
   import_lesson_notes?: Record<string, string>
   line_group_url?: string
   line_group_qr_url?: string
@@ -265,6 +268,7 @@ export interface OrderAmendmentItem {
   equipment?: 'rentWithoutyourself' | 'ownWithoutAssistance' | 'assistDuringCourse' | 'purchaseAssistanceTime' | null
   equipment_assistance_time_slot_id?: number | null
   is_preferred_coach?: boolean; preferred_coach_id?: number | null
+  reprice_coach_fee?: boolean
   discount_amount?: number
   retained_member_ids?: number[]
   ability_level_counts?: Record<string, number>
@@ -273,6 +277,7 @@ export interface OrderAmendmentItem {
 }
 export interface OrderAmendmentQuote {
   settlement?: AmendmentSettlement
+  preserved_balances?: PreservedAmendmentBalance[]
   closure_warnings?: string[]
   previous_total: number; new_total: number; difference_amount: number
   status: 'preview_only'; notice: string; quote_token: string
@@ -281,7 +286,10 @@ export interface OrderAmendmentQuote {
     is_preferred_coach: boolean; preferred_coach_id: number | null
     courses: (OrderAmendmentCourse & { template_name: string })[]
     course_fee: number; coach_fee: number; language_fee: number; equipment_fee: number; discount_amount: number
+    addon_fee: number | null
     previous_amount: number; new_amount: number; price_basis_changed: boolean
+    price_mode: 'standard' | 'preserve' | 'coach_fee'
+    coach_fee_change: { previous_fee: number; new_fee: number; difference_amount: number } | null
     participant_review_required: boolean; discount_changed: boolean
     waiver_resign_count: number; insurance_recheck_count: number
     retained_member_ids: number[] | null; ability_level_counts: Record<string, number> | null
@@ -302,6 +310,8 @@ export interface OrderAmendmentConfirmation {
   reschedule?: boolean
 }
 export interface OrderAmendmentEditorItem extends OrderAmendmentItem {
+  addon_fee: number | null
+  coach_fee_known: boolean
   courses: (OrderAmendmentCourse & { booking_id: number; can_remove: boolean })[]
   resort: string; course_type: string; blocked_reason: string
   members: { id: number; name: string }[]
@@ -315,6 +325,7 @@ export async function fetchOrderAmendmentOptions(orderId: number): Promise<{ ite
 }
 export interface OrderAmendmentResult {
   settlement?: AmendmentSettlement
+  preserved_balances?: PreservedAmendmentBalance[]
   id: number; version: number; previous_total: number; new_total: number
   difference_amount: number; balance_amount: number
   status: 'included_in_order' | 'no_difference' | 'topup_due' | 'topup_reported' | 'refund_account_due' | 'refund_due' | 'settled' | 'superseded' | 'cancelled'
@@ -322,6 +333,10 @@ export interface OrderAmendmentResult {
   bank_snapshot: Record<string, string>
   duplicate: boolean; notification_status: string; notice: string
   notification?: {in_app:string;email:string;local_test:boolean}
+}
+export interface PreservedAmendmentBalance {
+  amount: number
+  currency: PaymentCurrency
 }
 // The caller keeps the same request_key for retries; this does not collect or refund money.
 export async function confirmOrderAmendment(orderId: number, payload: OrderAmendmentConfirmation): Promise<OrderAmendmentResult> {

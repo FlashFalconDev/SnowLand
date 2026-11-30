@@ -18,9 +18,21 @@ LEGACY_HEADERS = (
     '課程代碼或名稱', '上課日期', '開始時間', '結束時間', '學員人數', '學員程度',
     '學員姓名', '上課語言', '指定教練', '本堂已付金額', '付款狀態', '付款方式', '入帳日', '備註',
 )
-OPTIONAL_HEADERS = ('堂次備註', '協助狀況', '後五碼', '原價', '折扣金額', '扣內容', '已收款金額', '行銷統計')
+COACH_FEE, ADDON_FEE = '指定費金額（台幣）', '加購金額（台幣）'
+OPTIONAL_HEADERS = ('堂次備註', '協助狀況', '後五碼', '原價', '折扣金額', '扣內容', '已收款金額', '行銷統計',
+                    COACH_FEE, ADDON_FEE)
 HEADERS = LEGACY_HEADERS + OPTIONAL_HEADERS
-DATE_COLUMNS = tuple(HEADERS.index(label) for label in ('上課日期', '入帳日'))
+GENERAL, PHOTO = 'general', 'photo'
+PHOTO_TEMPLATE, PHOTO_DAY, PHOTO_PEOPLE, EXPECTED, ACTUAL = '攝影項目', '拍攝日期', '拍攝人數', '應收金額', '實收金額'
+PHOTO_MODE, NUMBER_TYPE, MAIN_NUMBER, MAIN_BOOKING, ADDON_ID = '攝影模式', '單號類型', '主課訂單編號', '主堂 ID', '加購識別'
+ATTACH, STANDALONE = '掛回', '獨立'
+SYSTEM_NUMBER, SOURCE_NUMBER = '系統訂單編號', '原匯入訂單編號'
+PHOTO_HEADERS = (
+    '是否範例', PHOTO_MODE, '校區', NUMBER_TYPE, MAIN_NUMBER, MAIN_BOOKING, ADDON_ID, PHOTO_TEMPLATE, '雪場',
+    '匯入訂單編號', PHOTO_DAY, '開始時間', '結束時間', PHOTO_PEOPLE, '聯絡人姓名', '聯絡電話', '聯絡信箱',
+    EXPECTED, ACTUAL, '付款狀態', '付款方式', '入帳日', '後五碼', '備註',
+)
+DATE_HEADERS = {'上課日期', PHOTO_DAY, '入帳日'}
 SHEET_NAME = '訂單匯入'
 MAX_BYTES = 5 * 1024 * 1024
 MAX_ROWS = 2000
@@ -65,11 +77,20 @@ def check_header(row):
     return [HEADERS.index(header) for header in row[:end]]
 
 
-def read_rows(rows, *, date_epoch=None):
+def read_rows(rows, *, import_type=GENERAL, date_epoch=None):
     data = ParsedFile(rows=[], skipped_examples=0)
     rows = iter(rows)
     header, _ = next(rows, ((), ()))
-    columns = check_header(header)
+    headers = PHOTO_HEADERS if import_type == PHOTO else HEADERS
+    date_columns = {index for index, label in enumerate(headers) if label in DATE_HEADERS}
+    if import_type == PHOTO:
+        if tuple(header[:len(headers)]) != headers or any(not blank(value) for value in header[len(headers):]):
+            raise FileError('invalid_header', '表頭與雪地攝影範本不符。請下載雪地攝影範本並保留欄位名稱與順序。')
+        columns = range(len(headers))
+    else:
+        if tuple(header[:2]) == PHOTO_HEADERS[:2]:
+            raise FileError('invalid_header', '這份是雪地攝影範本。請切換至「雪地攝影」再上傳。')
+        columns = check_header(header)
     for number, (values, invalid) in enumerate(rows, start=2):
         if number == 2:
             continue
@@ -83,9 +104,9 @@ def read_rows(rows, *, date_epoch=None):
             continue
         if any(not blank(value) for value in values[len(columns):]):
             raise FileError('extra_column', f'第 {number} 列第 {len(columns) + 1} 欄起有資料，但沒有表頭')
-        canonical = [None] * len(HEADERS)
+        canonical = [None] * len(headers)
         for index, value in zip(columns, values):
-            if date_epoch and index in DATE_COLUMNS and type(value) in (int, float):
+            if date_epoch and index in date_columns and type(value) in (int, float):
                 try:
                     value = from_excel(value, epoch=date_epoch)
                 except (OverflowError, ValueError):
@@ -102,7 +123,7 @@ def read_rows(rows, *, date_epoch=None):
     return data
 
 
-def parse_xlsx(content):
+def parse_xlsx(content, *, import_type=GENERAL):
     try:
         with ZipFile(io.BytesIO(content)) as archive:
             entries = archive.infolist()
@@ -119,7 +140,7 @@ def parse_xlsx(content):
                 [cell.value for cell in row],
                 [index for index, cell in enumerate(row[:len(HEADERS)])
                  if cell.data_type in ('f', 'e') or '%' in (getattr(cell, 'number_format', '') or '')],
-            ) for row in sheet.iter_rows()), date_epoch=workbook.epoch)
+            ) for row in sheet.iter_rows()), import_type=import_type, date_epoch=workbook.epoch)
         finally:
             workbook.close()
     except FileError:
@@ -128,23 +149,23 @@ def parse_xlsx(content):
         raise FileError('invalid_xlsx', '無法讀取 Excel，請以原範本另存成 .xlsx 後重試') from None
 
 
-def parse_csv(content):
+def parse_csv(content, *, import_type=GENERAL):
     try:
         try:
             decoded = content.decode('utf-8-sig')
         except UnicodeDecodeError:
             decoded = content.decode('cp950')
         rows = csv.reader(io.StringIO(decoded, newline=''), strict=True)
-        return read_rows((row, ()) for row in rows)
+        return read_rows(((row, ()) for row in rows), import_type=import_type)
     except (UnicodeDecodeError, csv.Error):
         raise FileError('invalid_csv', '無法讀取 CSV，請另存成 UTF-8 或 CP950 編碼的 CSV') from None
 
 
-def parse_file(filename, content):
+def parse_file(filename, content, *, import_type=GENERAL):
     if len(content) > MAX_BYTES:
         raise FileError('file_too_large', '檔案不可超過 5 MB')
     if filename.lower().endswith('.xlsx'):
-        return parse_xlsx(content)
+        return parse_xlsx(content, import_type=import_type)
     if filename.lower().endswith('.csv'):
-        return parse_csv(content)
+        return parse_csv(content, import_type=import_type)
     raise FileError('unsupported_file', '請上傳 .xlsx 或 .csv 檔案')

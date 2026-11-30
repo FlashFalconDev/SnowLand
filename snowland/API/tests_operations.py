@@ -1,10 +1,12 @@
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone as datetime_timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.core import mail
 from django.core.management import call_command
+from django.db import connection
+from django.db.migrations.loader import MigrationLoader
 from django.http import Http404
 from django.test import RequestFactory, TestCase, override_settings
 from django.utils import timezone
@@ -465,9 +467,9 @@ class OperationsTests(TestCase):
         self.assertEqual(payment.status, 'unpaid')
         self.assertEqual(self.reservation.status, 'completed')
 
-    def test_coach_schedule_visibility_default_and_full_setting(self):
+    def test_coach_schedule_visibility_default_and_other_settings(self):
         today = timezone.localdate()
-        for offset in (-1, 10, 11):
+        for offset in (-1, 10, 11, 14, 15):
             Booking.objects.create(
                 reservation=self.reservation, course_type='單板', course_name='初階',
                 date=today + timedelta(days=offset), start_time=time(9),
@@ -480,11 +482,10 @@ class OperationsTests(TestCase):
         api = APIClient()
         api.force_authenticate(user=self.coach_user)
 
-        def visible_dates(path):
+        def visible_dates(path, mode):
             response = api.get(path)
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.data['data']['visibility_mode'],
-                             'full' if self.coach.schedule_visibility == 'full' else 'recent_10_days')
+            self.assertEqual(response.data['data']['visibility_mode'], mode)
             items = response.data['data']['list']
             if path.endswith('my-courses/'):
                 return {booking['date'] for item in items for booking in item['bookings']}
@@ -492,22 +493,89 @@ class OperationsTests(TestCase):
 
         courses_url = '/api/admin/snowland/coach/my-courses/'
         calendar_url = '/api/admin/snowland/coach/my-calendar/'
-        restricted = {(today + timedelta(days=offset)).isoformat() for offset in (-1, 10)}
+        self.assertEqual(self.coach.schedule_visibility, 'fourteen_days')
+        default_dates = {(today + timedelta(days=offset)).isoformat() for offset in (-1, 10, 11, 14)}
         for path in (courses_url, calendar_url):
-            self.assertEqual(visible_dates(path), restricted)
-        future_only = api.get(courses_url, {'date_from': (today + timedelta(days=11)).isoformat()})
+            self.assertEqual(visible_dates(path, 'recent_14_days'), default_dates)
+        future_only = api.get(courses_url, {'date_from': (today + timedelta(days=15)).isoformat()})
         self.assertEqual(future_only.status_code, 200)
         self.assertEqual(future_only.data['data']['list'], [])
 
-        self.coach.schedule_visibility = 'full'
-        self.coach.save(update_fields=['schedule_visibility'])
-        all_dates = {(today + timedelta(days=offset)).isoformat() for offset in (-1, 10, 11, 35, 36)}
-        for path in (courses_url, calendar_url):
-            self.assertEqual(visible_dates(path), all_dates)
+        for setting, mode, offsets in (
+            ('ten_days', 'recent_10_days', (-1, 10)),
+            ('full', 'full', (-1, 10, 11, 14, 15, 35, 36)),
+        ):
+            with self.subTest(setting=setting):
+                serializer = CoachAdminSerializer(self.coach, data={'schedule_visibility': setting}, partial=True)
+                self.assertTrue(serializer.is_valid(), serializer.errors)
+                serializer.save()
+                expected = {(today + timedelta(days=offset)).isoformat() for offset in offsets}
+                for path in (courses_url, calendar_url):
+                    self.assertEqual(visible_dates(path, mode), expected)
+
+    def test_coach_courses_keep_creation_order_and_preferred_flags_within_filters(self):
+        now = datetime(2026, 11, 29, 12, tzinfo=datetime_timezone.utc)
+        today = date(2026, 11, 29)
+        Booking.objects.filter(reservation=self.reservation).update(date=date(2027, 1, 1))
+        Payment.objects.create(reservation_group=self.group, user=self.user, status='paid')
+        profile = self.coach_user.userprofile
+        profile.is_coach = True
+        profile.save(update_fields=['is_coach'])
+        api = APIClient()
+        api.force_authenticate(user=self.coach_user)
+
+        def add_course(created_day, lesson_slots, *, preferred=False, status='manually_assigned'):
+            reservation = Reservation.objects.create(
+                group=self.group, resort=self.resort, course_type=self.course_type,
+                preferred_coach=self.coach, is_preferred_coach=preferred, status=status,
+            )
+            Reservation.objects.filter(pk=reservation.pk).update(mdt_add=now - timedelta(days=created_day))
+            for offset, hour in lesson_slots:
+                Booking.objects.create(
+                    reservation=reservation, date=today + timedelta(days=offset),
+                    start_time=time(hour), end_time=time(hour + 1), is_scheduled=True,
+                )
+            return reservation.pk
+
+        same_day_earlier = add_course(7, [(0, 9)], preferred=True)
+        same_day_later = add_course(6, [(0, 13)], preferred=True)
+        mixed = add_course(5, [(-1, 9), (2, 9)], preferred=True)
+        ordinary_old = add_course(4, [(0, 8)])
+        past_only = add_course(3, [(-2, 9)], preferred=True, status='completed')
+        outside_window = add_course(2, [(-2, 9), (15, 9)], preferred=True)
+        ordinary_new = add_course(1, [(0, 10)])
+
+        def courses(**params):
+            response = api.get('/api/admin/snowland/coach/my-courses/', params)
+            self.assertEqual(response.status_code, 200, response.data)
+            return [(item['id'], item['is_preferred_coach']) for item in response.data['data']['list']]
+
+        with patch('django.utils.timezone.now', return_value=now):
+            expected = [
+                (ordinary_new, False), (outside_window, True), (past_only, True), (ordinary_old, False),
+                (mixed, True), (same_day_later, True), (same_day_earlier, True),
+            ]
+            self.assertEqual(courses(), expected)
+            self.assertEqual(courses(date_to=today.isoformat()), expected)
+            self.assertEqual(courses(status='completed'), [(past_only, True)])
+            calendar = api.get('/api/admin/snowland/coach/my-calendar/', {'start': today, 'end': today})
+            self.assertEqual(calendar.status_code, 200, calendar.data)
+            self.assertEqual(
+                [(item['reservation_id'], item['is_preferred_coach']) for item in calendar.data['data']['list']],
+                [(ordinary_old, False), (same_day_earlier, True), (ordinary_new, False), (same_day_later, True)],
+            )
 
     def test_coach_can_confirm_future_booking_not_yet_visible_in_schedule(self):
         self.reservation.status = 'pending_coach_confirmation'
-        self.reservation.save(update_fields=['status'])
+        self.reservation.is_preferred_coach = True
+        self.reservation.save(update_fields=['status', 'is_preferred_coach'])
+        regular = Reservation.objects.create(
+            group=self.group, resort=self.resort, preferred_coach=self.coach, status='pending_coach_confirmation',
+        )
+        Reservation.objects.filter(pk=regular.pk).update(mdt_add=self.reservation.mdt_add + timedelta(seconds=1))
+        Booking.objects.create(
+            reservation=regular, date=self.booking_1.date, start_time=time(13), end_time=time(15),
+        )
         profile = self.coach_user.userprofile
         profile.is_coach = True
         profile.save(update_fields=['is_coach'])
@@ -516,10 +584,16 @@ class OperationsTests(TestCase):
 
         pending = api.get('/api/admin/snowland/coach/pending/')
         self.assertEqual(pending.status_code, 200)
-        self.assertEqual(pending.data['data']['visibility_mode'], 'all_pending')
-        self.assertEqual(pending.data['data']['total'], 1)
+        data = pending.data['data']
+        self.assertEqual(data['visibility_mode'], 'all_pending')
+        self.assertEqual(data['total'], 2)
         self.assertEqual(
-            {booking['date'] for booking in pending.data['data']['list'][0]['bookings']},
+            [(item['id'], item['is_preferred_coach']) for item in data['list']],
+            [(regular.pk, False), (self.reservation.pk, True)],
+        )
+        _, preferred = data['list']
+        self.assertEqual(
+            {booking['date'] for booking in preferred['bookings']},
             {(timezone.localdate() + timedelta(days=offset)).isoformat() for offset in (35, 36)},
         )
 
@@ -610,6 +684,7 @@ class OperationsTests(TestCase):
         other_group = ReservationGroup.objects.create(client=other_tenant, user=self.user)
         other_reservation = Reservation.objects.create(
             group=other_group, preferred_coach=self.coach,
+            is_preferred_coach=True,
             resort=other_resort, equipment='purchaseAssistanceTime',
             equipment_assistance_time_slot=assistance_slot,
             status='pending_coach_confirmation', number_of_people=1,
@@ -668,10 +743,28 @@ class OperationsTests(TestCase):
         self.assertEqual(leaves.data['data']['list'][0]['affected_count'], 1)
 
     def test_coach_schedule_visibility_serializer_rejects_invalid_value(self):
-        self.assertEqual(self.coach.schedule_visibility, 'ten_days')
         serializer = CoachAdminSerializer(self.coach, data={'schedule_visibility': 'anything'}, partial=True)
         self.assertFalse(serializer.is_valid())
         self.assertIn('schedule_visibility', serializer.errors)
+
+    @override_settings(MIGRATION_MODULES={})
+    def test_coach_visibility_migration_updates_old_default_and_preserves_full(self):
+        old_migration = ('Coach', '0025_order_soft_delete')
+        new_migration = ('Coach', '0026_coach_schedule_visibility_fourteen_days')
+        loader = MigrationLoader(None)
+        old_state = loader.project_state([old_migration])
+        new_state = loader.project_state([new_migration])
+        OldCoach = old_state.apps.get_model('Coach', 'Coach')
+        NewCoach = new_state.apps.get_model('Coach', 'Coach')
+        old_default = OldCoach.objects.create(name='Old default', client_id=self.client_tenant.pk)
+        full = OldCoach.objects.create(name='Full', client_id=self.client_tenant.pk, schedule_visibility='full')
+        self.assertEqual(old_default.schedule_visibility, 'ten_days')
+
+        # SQLite tests sync the schema directly. Run the real data operation with historical model state.
+        backfill = loader.get_migration(*new_migration).operations[-1]
+        backfill.database_forwards('Coach', connection.schema_editor(), old_state, new_state)
+        self.assertEqual(NewCoach.objects.get(pk=old_default.pk).schedule_visibility, 'fourteen_days')
+        self.assertEqual(NewCoach.objects.get(pk=full.pk).schedule_visibility, 'full')
 
     def test_unpaid_order_expires_after_configured_deadline(self):
         payment = Payment.objects.create(

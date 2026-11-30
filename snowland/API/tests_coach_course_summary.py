@@ -146,10 +146,10 @@ class CoachCourseSummaryTests(TestCase):
 
     def test_month_boundary_and_visible_window_use_taipei_dates(self):
         self.add_lesson(date(2026, 11, 30), template=self.half_day)
-        self.add_lesson(date(2026, 12, 11), template=self.half_day, status='manually_assigned')
-        self.add_lesson(date(2026, 12, 12), template=self.half_day, status='manually_assigned')
+        for day in (11, 12, 15, 16):
+            self.add_lesson(date(2026, 12, day), template=self.half_day, status='manually_assigned')
         self.add_lesson(date(2027, 1, 1), template=self.half_day, status='manually_assigned')
-        self.coach.schedule_visibility = 'recent_10_days'
+        self.coach.schedule_visibility = 'fourteen_days'
         self.coach.save(update_fields=['schedule_visibility'])
         before_midnight = datetime(2026, 11, 30, 15, 59, tzinfo=timezone.utc)
         midnight = datetime(2026, 11, 30, 16, tzinfo=timezone.utc)
@@ -160,8 +160,13 @@ class CoachCourseSummaryTests(TestCase):
             january = self.summary(month='2027-01')
         self.assertEqual((november['month'], november['actual']['total_hours']), ('2026-11', 3))
         self.assertEqual((december['month'], december['actual']['total_hours']), ('2026-12', 10))
-        self.assert_discipline(december['estimated'], 'ski', hours=3, count=0, amount=0)
+        self.assert_discipline(december['estimated'], 'ski', hours=9, count=0, amount=0)
         self.assertEqual(january['estimated']['total_hours'], 0)
+        for setting, hours in (('ten_days', 3), ('full', 12)):
+            with self.subTest(setting=setting), patch('django.utils.timezone.now', return_value=midnight):
+                self.coach.schedule_visibility = setting
+                self.coach.save(update_fields=['schedule_visibility'])
+                self.assert_discipline(self.summary()['estimated'], 'ski', hours=hours, count=0, amount=0)
 
     def test_scope_ignores_other_coaches_other_tenants_and_inactive_bookings(self):
         other_coach = Coach.objects.create(client=self.client_tenant, name='其他教練')

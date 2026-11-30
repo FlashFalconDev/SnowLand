@@ -12,7 +12,9 @@ class DualRoleCampusTests(TestCase):
         self.user=self.staff['campus_manager']
         profile=self.user.userprofile;profile.is_coach=True;profile.save()
         profile.campuses.set([self.campuses['a']])
-        self.coach=Coach.objects.create(client=self.tenant,user=self.user,name='QA兼任教練')
+        self.coach = Coach.objects.create(
+            client=self.tenant, user=self.user, name='QA兼任教練', schedule_visibility='ten_days',
+        )
         self.coach.campuses.add(self.campuses['b'])
         Reservation.objects.filter(group__in=[self.groups['b',2],self.groups['b',11]]).update(preferred_coach=self.coach)
         for group in self.groups.values():Payment.objects.create(reservation_group=group,status='paid')

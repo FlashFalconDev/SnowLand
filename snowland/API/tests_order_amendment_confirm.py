@@ -1,16 +1,22 @@
 import uuid
 from datetime import timedelta
+from time import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
+from django.core import signing
 from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from API import tests_order_amendments as fixtures
-from Resorts.models import PaymentAccount
-from booking.models import Booking, BookingClosure, MemberDetail, OrderAmendment, Payment
-from Coach.models import Coach, CoachResort
+from Resorts.models import PaymentAccount, ResortFee
+from booking.models import Booking, BookingClosure, MemberDetail, OrderAmendment, Payment, Reservation, ReservationGroup
+from booking.operations import record_order_revision
+from Coach.models import Coach, CoachCourseLevel, CoachResort
+from Coach.payroll import specified_payroll_fee
+from Coursekit.models import SeasonSetting
 
 
 class OrderAmendmentConfirmTests(TestCase):
@@ -27,6 +33,210 @@ class OrderAmendmentConfirmTests(TestCase):
         preview=self.api.post(self.url,draft,format='json')
         self.assertEqual(preview.status_code,200,getattr(preview,'data',None))
         return {**draft,'quote_token':preview.data['data']['quote_token'],'request_key':str(uuid.uuid4()),'reason':'QA客人要求修改','confirmed':True}
+
+    def historical_price_draft(self):
+        coach = Coach.objects.create(client=self.tenant, name='QA教練', languages=['zh'], customer_selectable=True)
+        coach.campuses.add(self.campus_a)
+        CoachResort.objects.create(coach=coach, resort=self.resort_a)
+        CoachCourseLevel.objects.create(coach=coach, course_type=self.reservation.course_type,
+            price_level='Lv1', ability_levels=['no_exp'])
+        self.coach_fee = ResortFee.objects.create(resort=self.resort_a, fee_type='coach_general', price=700)
+        self.reservation.course_fee = 22400
+        self.reservation.language_fee = 215
+        self.reservation.equipment_rental_fee = 300
+        self.reservation.discount_amount = 1000
+        self.reservation.discount_name = 'QA歷史折抵'
+        self.reservation.save()
+        self.booking.fee_snapshot = {'course': 12000, 'coach': 0}
+        self.booking.course_name = 'QA歷史課程名稱'
+        self.booking.save()
+        second_day = self.day + timedelta(days=1)
+        self.second_booking = Booking.objects.create(reservation=self.reservation, course_template=self.template,
+            date=second_day, start_time='09:00', end_time='12:00', fee_snapshot={'course': 10400, 'coach': 0})
+        self.pricing.base_price_off_peak = 8700
+        self.pricing.peak_season_surcharge = 115
+        self.pricing.save()
+        SeasonSetting.objects.create(name='QA旺季', season_type='peak', start_date=second_day, end_date=second_day)
+        self.payment.DataJSON = {'amount': 20915}
+        self.payment.save()
+        draft = fixtures.OrderAmendmentQuoteTests.draft(self, number_of_people=1, equipment=self.reservation.equipment,
+            is_preferred_coach=True, preferred_coach_id=coach.pk)
+        draft['changes'][0]['courses'].append({**draft['changes'][0]['courses'][0],
+            'booking_id': self.second_booking.pk, 'date': str(second_day)})
+        return draft
+
+    def confirm_body(self, draft, quote):
+        return {**draft, 'quote_token': quote['quote_token'], 'request_key': str(uuid.uuid4()),
+            'reason': 'QA客人指定教練', 'confirmed': True}
+
+    def test_coach_change_releases_old_slot_and_preserves_price(self):
+        draft = self.historical_price_draft()
+        old_coach = Coach.objects.create(client=self.tenant, name='QA 原指定教練', languages=['zh'])
+        self.reservation.preferred_coach = old_coach
+        self.reservation.is_preferred_coach = True
+        self.reservation.status = 'manually_assigned'
+        self.reservation.save()
+        self.reservation.bookings.update(is_scheduled=True)
+        self.template.sessions.create(start_time=self.booking.start_time, end_time=self.booking.end_time)
+        endpoint = '/booking/snowland/api/course-sessions/'
+        query = {'template_id': self.template.pk, 'date': str(self.day), 'coach_id': old_coach.pk}
+        self.assertTrue(self.api.get(endpoint, query).data[0]['is_coach_occupied'])
+        preview = self.api.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        response = self.api.post(self.url_confirm, self.confirm_body(draft, preview.data['data']), format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data['data']['difference_amount'], 0)
+        self.assertFalse(self.api.get(endpoint, query).data[0].get('is_coach_occupied', False))
+        query['coach_id'] = draft['changes'][0]['preferred_coach_id']
+        self.assertTrue(self.api.get(endpoint, query).data[0]['is_coach_occupied'])
+
+    def test_reschedule_rechecks_capacity_after_quote_and_keeps_original_slot(self):
+        self.template.max_capacity = 1
+        self.template.save(update_fields=['max_capacity'])
+        moved_date = self.day + timedelta(days=2)
+        draft = fixtures.OrderAmendmentQuoteTests.draft(self, number_of_people=1)
+        draft['changes'][0]['courses'][0]['date'] = str(moved_date)
+        preview = self.api.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        other_group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus_a)
+        competing = Reservation.objects.create(group=other_group, resort=self.resort_a, course_template=self.template)
+        Booking.objects.create(reservation=competing, course_template=self.template, date=moved_date,
+                               start_time=self.booking.start_time, end_time=self.booking.end_time)
+        response = self.api.post(self.url_confirm, self.confirm_body(draft, preview.data['data']), format='json')
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertIn('滿額', str(response.data))
+        self.booking.refresh_from_db()
+        self.assertEqual(self.booking.date, self.day)
+        self.assertFalse(self.group.amendments.exists())
+
+    def test_coach_only_preserves_final_price_and_existing_topup(self):
+        draft = self.historical_price_draft()
+        revision = record_order_revision(self.group, user=self.superuser)
+        outstanding = OrderAmendment.objects.create(group=self.group, revision=revision, request_key=uuid.uuid4(),
+            previous_total=20915, new_total=21915, difference_amount=1000, balance_amount=1000, status='topup_due',
+            bank_snapshot={'bank_name': 'QA原收款帳戶'})
+        expected_balance = [{'amount': 1000, 'currency': 'TWD'}]
+        payment_before = Payment.objects.filter(pk=self.payment.pk).values().get()
+
+        # Shifting the time as well triggers the catalog price, with the same number of people and lessons.
+        repriced = {**draft['changes'][0], 'courses': [
+            {**draft['changes'][0]['courses'][0], 'start_time': '10:00', 'end_time': '13:00'},
+            draft['changes'][0]['courses'][1],
+        ], 'reprice_coach_fee': True}
+        catalog = self.api.post(self.url, {'changes': [repriced]}, format='json')
+        self.assertEqual(catalog.status_code, 200, catalog.data)
+        self.assertEqual((catalog.data['data']['new_total'], catalog.data['data']['difference_amount']), (17915, -4000))
+        self.assertEqual(catalog.data['data']['items'][0]['price_mode'], 'standard')
+
+        # Preserving the original price does not require a currently active fee schedule.
+        self.coach_fee.delete()
+        preview = self.api.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        quote = preview.data['data']
+        self.assertEqual((quote['previous_total'], quote['new_total'], quote['difference_amount']), (21915, 21915, 0))
+        self.assertEqual(quote['items'][0]['price_mode'], 'preserve')
+        self.assertEqual(quote['preserved_balances'], expected_balance)
+
+        response = self.api.post(self.url_confirm, self.confirm_body(draft, quote), format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        saved = response.data['data']
+        self.assertEqual((saved['new_total'], saved['difference_amount'], saved['balance_amount']), (21915, 0, 0))
+        self.assertEqual(saved['preserved_balances'], expected_balance)
+        self.reservation.refresh_from_db()
+        self.booking.refresh_from_db()
+        self.second_booking.refresh_from_db()
+        outstanding.refresh_from_db()
+        self.assertTrue(self.reservation.is_preferred_coach)
+        self.assertEqual(self.reservation.preferred_coach_id, draft['changes'][0]['preferred_coach_id'])
+        self.assertEqual((self.reservation.course_fee, self.reservation.coach_fee, self.reservation.language_fee,
+            self.reservation.equipment_rental_fee, self.reservation.discount_amount, self.reservation.payment_amount),
+            (22400, 0, 215, 300, 1000, 21915))
+        self.assertEqual(self.reservation.discount_name, 'QA歷史折抵')
+        self.assertEqual(self.booking.fee_snapshot, {'course': 12000, 'coach': 0})
+        self.assertEqual(self.second_booking.fee_snapshot, {'course': 10400, 'coach': 0})
+        self.assertEqual(self.booking.course_name, 'QA歷史課程名稱')
+        self.assertIsNone(self.booking.course_template_id)
+        self.assertEqual(Payment.objects.filter(pk=self.payment.pk).values().get(), payment_before)
+        self.assertEqual((outstanding.balance_amount, outstanding.status, outstanding.bank_snapshot),
+            (1000, 'topup_due', {'bank_name': 'QA原收款帳戶'}))
+        self.assertEqual(specified_payroll_fee(self.booking, SimpleNamespace(specified_fee=500), set()), 0)
+
+    def test_coach_fee_opt_in_reprices_only_coach_and_signs_choice(self):
+        draft = self.historical_price_draft()
+        keep = self.api.post(self.url, draft, format='json').data['data']
+        draft['changes'][0]['reprice_coach_fee'] = True
+        self.assertEqual(self.api.post(self.url_confirm, self.confirm_body(draft, keep), format='json').status_code, 409)
+        preview = self.api.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        quote = preview.data['data']
+        self.assertEqual((quote['previous_total'], quote['new_total'], quote['difference_amount']), (21915, 23315, 1400))
+        self.assertEqual(quote['items'][0]['coach_fee_change'], {'previous_fee': 0, 'new_fee': 1400, 'difference_amount': 1400})
+
+        body = self.confirm_body(draft, quote)
+        response = self.api.post(self.url_confirm, body, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data['data']['difference_amount'], 1400)
+        self.assertEqual(self.api.post(self.url_confirm, body, format='json').status_code, 200)
+        draft['changes'][0]['reprice_coach_fee'] = False
+        self.assertEqual(self.api.post(self.url_confirm, body, format='json').status_code, 409)
+        self.assertEqual(self.group.amendments.count(), 1)
+        self.reservation.refresh_from_db()
+        self.booking.refresh_from_db()
+        self.second_booking.refresh_from_db()
+        self.assertEqual((self.reservation.course_fee, self.reservation.coach_fee, self.reservation.language_fee,
+            self.reservation.equipment_rental_fee, self.reservation.discount_amount, self.reservation.payment_amount),
+            (22400, 1400, 215, 300, 1000, 23315))
+        self.assertEqual(self.booking.fee_snapshot, {'course': 12000, 'coach': 700})
+        self.assertEqual(self.second_booking.fee_snapshot, {'course': 10400, 'coach': 700})
+        used, rule = set(), SimpleNamespace(specified_fee=500)
+        self.assertEqual(specified_payroll_fee(self.booking, rule, used), 500)
+        self.assertEqual(specified_payroll_fee(self.second_booking, rule, used), 0)
+
+    def test_removing_designation_and_rescheduling_preserves_legacy_payable_and_open_refund(self):
+        draft = self.historical_price_draft()
+        coach_id = draft['changes'][0]['preferred_coach_id']
+        Coach.objects.filter(pk=coach_id).update(auto_assignment_enabled=True)
+        self.reservation.__class__.objects.filter(pk=self.reservation.pk).update(
+            is_preferred_coach=True, preferred_coach_id=coach_id, status='manually_assigned', payment_amount=22100)
+        draft['changes'][0].update(is_preferred_coach=False, preferred_coach_id=None, reprice_coach_fee=False)
+        revision = record_order_revision(self.group, user=self.superuser)
+        refund = OrderAmendment.objects.create(group=self.group, revision=revision, request_key=uuid.uuid4(),
+            previous_total=23000, new_total=22100, difference_amount=-900, balance_amount=-900, status='refund_due',
+            refund_bank={'bank_name': 'QA 原退款帳戶'})
+
+        preview = self.api.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        quote = preview.data['data']
+        self.assertEqual((quote['new_total'], quote['difference_amount']), (22100, 0))
+        response = self.api.post(self.url_confirm, {**self.confirm_body(draft, quote), 'reschedule': True}, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data['data']['preserved_balances'], [{'amount': -900, 'currency': 'TWD'}])
+        self.reservation.refresh_from_db()
+        refund.refresh_from_db()
+        self.assertTrue(self.reservation.bookings.filter(is_scheduled=True).exists())
+        self.assertFalse(self.reservation.is_preferred_coach)
+        self.assertEqual(self.reservation.payment_amount, 22100)
+        self.assertEqual((refund.status, refund.balance_amount, refund.refund_bank),
+            ('refund_due', -900, {'bank_name': 'QA 原退款帳戶'}))
+
+    def test_coach_fee_quote_expires_and_new_preview_uses_current_fee(self):
+        draft = self.historical_price_draft()
+        draft['changes'][0]['reprice_coach_fee'] = True
+        timestamp = signing.b62_encode(int(time()) - 16 * 60)
+        with patch.object(signing.TimestampSigner, 'timestamp', return_value=timestamp):
+            expired = self.api.post(self.url, draft, format='json').data['data']
+        self.assertEqual(self.api.post(self.url_confirm, self.confirm_body(draft, expired), format='json').status_code, 409)
+
+        old = self.api.post(self.url, draft, format='json').data['data']
+        self.coach_fee.price = 800
+        self.coach_fee.save()
+        body = self.confirm_body(draft, old)
+        self.assertEqual(self.api.post(self.url_confirm, body, format='json').status_code, 409)
+        self.assertFalse(self.group.amendments.exists())
+        fresh = self.api.post(self.url, draft, format='json').data['data']
+        response = self.api.post(self.url_confirm, {**body, 'quote_token': fresh['quote_token']}, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data['data']['difference_amount'], 1600)
 
     def test_editor_options_are_order_scoped_and_do_not_expose_forms(self):
         response=self.api.get(self.url.replace('amendment-quote/','amendment-options/'))

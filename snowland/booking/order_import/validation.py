@@ -25,7 +25,7 @@ from .parser import HEADERS, blank
 (
     FLAG, KEY, NAME, PHONE, EMAIL, CAMPUS, RESORT, TEMPLATE, DAY, START, END, PEOPLE, ABILITY, NAMES, LANGUAGE,
     COACH, FEE, PAID, METHOD, POSTED, NOTE, LESSON_NOTE, EQUIPMENT, BANK_LAST_FIVE, ORIGINAL, DISCOUNT,
-    DISCOUNT_NOTE, RECEIVED, MARKETING,
+    DISCOUNT_NOTE, RECEIVED, MARKETING, COACH_FEE, ADDON_FEE,
 ) = HEADERS
 ORDER_FIELDS = (NAME, PHONE, EMAIL, CAMPUS, PAID, METHOD, POSTED, BANK_LAST_FIVE, RECEIVED, MARKETING)
 REQUIRED_ORDER_FIELDS = (NAME, PHONE, EMAIL, CAMPUS, PAID, METHOD)
@@ -187,6 +187,10 @@ def discount_amount(value):
     return integer(value, 0)
 
 
+def base_course_fee(original, coach_fee, addon_fee):
+    return original - (coach_fee or 0) - (addon_fee or 0)
+
+
 def ability(value, people):
     choices = ABILITY_LEVEL_CHOICES
     token = normalize('NFKC', text(identifier(value), 120))
@@ -245,10 +249,16 @@ class Lesson:
     discount_note: str
     equipment: str | None
     note: str | None
+    coach_fee: int | None
+    addon_fee: int | None
+
+    @property
+    def course_fee(self):
+        return base_course_fee(self.original, self.coach_fee, self.addon_fee)
 
     @property
     def highest_level(self):
-        return max(self.abilities, key=ABILITY_RANK.__getitem__)
+        return max(self.abilities, key=ABILITY_RANK.__getitem__, default=None)
 
 
 @dataclass(frozen=True)
@@ -377,8 +387,10 @@ def session_error(templates):
 
 
 class Validator:
-    def __init__(self, tenant):
+    def __init__(self, tenant, *, photo=False, campus_ids=None):
         self.tenant = tenant
+        self.photo = photo
+        self.campus_ids = campus_ids
         self.today = timezone.localdate(timezone=TAIPEI)
 
     @cached_property
@@ -387,9 +399,12 @@ class Validator:
 
     @cached_property
     def campuses(self):
+        campuses = Campus.objects.filter(client=self.tenant, is_active=True)
+        if self.campus_ids is not None:
+            campuses = campuses.filter(pk__in=self.campus_ids)
         return [
             (campus, {course_token(campus.code), course_token(campus.name)})
-            for campus in Campus.objects.filter(client=self.tenant, is_active=True)
+            for campus in campuses
         ]
 
     def campus(self, value):
@@ -424,6 +439,11 @@ class Validator:
 
     def template(self, token, resort, course_day, start, end):
         templates = self.course_index.get(token, ())
+        if self.photo:
+            templates = [template for template in templates
+                         if template.course_type.category.service_type == CourseCategory.SERVICE_TYPE_PHOTO]
+            if not templates:
+                raise CourseError('photo_template_required', '找不到本學校的攝影項目，請依範本「選項」填寫攝影名稱或 ID。')
         if not templates:
             if any(hint in token for hint in ADDON_HINTS):
                 raise CourseError('unmatched_addon', '這一列像加購、攝影或寫真。若是同單加購，請依「填寫說明」標記並重新預覽。'
@@ -467,9 +487,11 @@ class Validator:
 
     def coach(self, value):
         token = identifier(value, 150)
+        if token == '不指定':
+            return None
         matches = Coach.objects.filter(client=self.tenant)
         matches = matches.filter(pk=integer(token, 1)) if re.fullmatch(r'[0-9]+', token) else matches.filter(name=token)
-        return unique(matches, '找不到此學校的唯一教練，請核對姓名或改填教練 ID')
+        return unique(matches, '找不到此學校的唯一教練，請核對姓名或改填教練 ID。不指定教練可留空或填「不指定」。')
 
     def pick_member(self, address):
         # Login identities are global. Prefer the tenant's school membership,
@@ -487,6 +509,7 @@ class Validator:
         order_fields = {}
         lessons = []
         fees = {}
+        lesson_amounts = []
         payables = []
         price_gaps = []
         addons = []
@@ -594,7 +617,7 @@ class Validator:
 
             token = read(TEMPLATE, course_identifier, required=True)
             templates = self.course_index.get(token, ())
-            addon = token and addon_marked(note, lesson_note) and (
+            addon = not self.photo and token and addon_marked(note, lesson_note) and (
                 all(t.course_type.category.service_type == CourseCategory.SERVICE_TYPE_PHOTO for t in templates)
                 if templates else any(hint in token for hint in ADDON_HINTS)
             )
@@ -604,11 +627,13 @@ class Validator:
                               if not blank(values[field])]
                 money_fields = [field for field in (FEE, ORIGINAL, DISCOUNT)
                                 if not blank(values[field]) and read(field, discount_amount) != 0]
+                money_fields.extend(field for field in (COACH_FEE, ADDON_FEE) if not blank(values[field]))
                 if not blank(values[DISCOUNT_NOTE]):
                     money_fields.append(DISCOUNT_NOTE)
                 if scheduling or money_fields:
                     issues.append(row_issue('error', 'addon_has_details',
-                                            '隨單加購列有獨立金額或排課資料，請由行政核對後再處理。',
+                                            f'隨單加購列只填項目與備註。請將費用分配到一堂主課的「{ADDON_FEE}」，'
+                                            '並將金額計入該堂原價。若需獨立預約與收款，請使用雪地攝影範本。',
                                             *scheduling, *money_fields))
                 elif campus_differs:
                     issues.append(row_issue('error', 'order_campus_conflict',
@@ -628,7 +653,7 @@ class Validator:
                 if value is not None and isinstance(values[field], str) and values[field].strip() != value.strftime(canonical):
                     issues.append(row_issue('warning', 'time_format_normalized', f'已整理為 {value.strftime(canonical)}，請核對。', field))
             people = read(PEOPLE, lambda v: integer(v, 1))
-            abilities = read(ABILITY, lambda v: ability(v, people), columns=(ABILITY, PEOPLE))
+            abilities = {} if self.photo else read(ABILITY, lambda v: ability(v, people), columns=(ABILITY, PEOPLE))
             names = read(NAMES, lambda v: learner_names(v, people), default=())
             language = read(LANGUAGE, lambda v: choice(v, Reservation.SINGLE_LANGUAGE_CHOICES, LANGUAGE_ALIASES), default='zh')
             if LANGUAGE not in invalid and isinstance(values[LANGUAGE], str) and choice_token(values[LANGUAGE]) in LANGUAGE_ALIASES:
@@ -637,18 +662,24 @@ class Validator:
             coach = None
             if COACH not in invalid and isinstance(values[COACH], str) and choice_token(values[COACH]) in PAYMENT_TOKENS:
                 issues.append(row_issue('warning', 'coach_pending',
-                                        '教練欄填了付款方式，已忽略。這堂會先建單、教練待排，請由行政補排。', COACH))
+                                        '教練欄填了付款方式，已視為不指定。符合條件的課程會在匯入時自動排課。', COACH))
             else:
                 coach = read(COACH, self.coach)
             fee = read(FEE, lambda v: integer(v, 0), required=True)
             fees[row.number] = fee
-            original = read(ORIGINAL, lambda v: integer(v, 0))
+            split_entered = any(not blank(values[field]) or field in invalid for field in (COACH_FEE, ADDON_FEE))
+            original_required = self.photo or split_entered
+            original = read(ORIGINAL, lambda v: integer(v, 0), required=original_required)
+            coach_fee = read(COACH_FEE, lambda v: integer(v, 0))
+            addon_fee = read(ADDON_FEE, lambda v: integer(v, 0))
+            breakdown_valid = all(field not in invalid and (blank(values[field]) or parsed is not None)
+                                  for field, parsed in ((COACH_FEE, coach_fee), (ADDON_FEE, addon_fee)))
             discount = 0 if blank(values[DISCOUNT]) and DISCOUNT not in invalid else read(DISCOUNT, discount_amount)
             discount_note = read(DISCOUNT_NOTE, lambda v: text(v, 255), default='')
             equipment_option = read(EQUIPMENT, equipment, warning=('equipment_pending', None))
             payable = None
             if discount is not None:
-                if original is None and blank(values[ORIGINAL]) and ORIGINAL not in invalid and fee is not None:
+                if not original_required and original is None and blank(values[ORIGINAL]) and ORIGINAL not in invalid and fee is not None:
                     original = fee + discount
                     if original > MAX_INT:
                         issues.append(row_issue('error', 'lesson_price_conflict', '推算原價超過整數上限，請核對本堂已付金額與折扣。', ORIGINAL, DISCOUNT, FEE))
@@ -660,6 +691,18 @@ class Validator:
                         if fee is not None and payable != fee:
                             price_gaps.append((row.number, payable, fee))
             payables.append(payable)
+            course_fee = None
+            if original is not None and original <= MAX_INT and breakdown_valid:
+                course_fee = base_course_fee(original, coach_fee, addon_fee)
+                if course_fee < 0:
+                    issues.append(row_issue('error', 'fee_split_exceeds_original', '指定費與加購合計不得超過原價。',
+                                            COACH_FEE, ADDON_FEE, ORIGINAL))
+                    course_fee = None
+            lesson_amounts.append({
+                'row_number': row.number, 'amount': fee, 'expected_amount': payable,
+                'balance_amount': payable - fee if payable is not None and fee is not None else None,
+                'course_fee': course_fee, 'coach_fee': coach_fee, 'addon_fee': addon_fee,
+            })
 
             template = None
             unmatched_addon = False
@@ -688,19 +731,21 @@ class Validator:
                                             f'依唯一啟用時段補上 {time:%H:%M}，請核對開始與結束時間。', field))
                 else:
                     issues.append(row_issue('error', 'required', '請填寫此欄並對照「選項」的啟用時段。', field))
-            missing = [field for field in (DAY, PEOPLE, ABILITY) if field not in invalid and blank(values[field])]
+            required_lesson_fields = (DAY, PEOPLE) if self.photo else (DAY, PEOPLE, ABILITY)
+            missing = [field for field in required_lesson_fields if field not in invalid and blank(values[field])]
             if missing and not unmatched_addon:
-                if template and template.course_type.category.service_type == CourseCategory.SERVICE_TYPE_PHOTO:
+                if not self.photo and template and template.course_type.category.service_type == CourseCategory.SERVICE_TYPE_PHOTO:
                     issues.append(row_issue('error', 'photo_fields_required', f'這堂攝影課還需填寫{"、".join(missing)}。', *missing))
                 else:
                     for field in missing:
-                        issues.append(row_issue('error', 'required', f'請填寫本堂的{field}。', field))
+                        label = {DAY: '拍攝日期', PEOPLE: '拍攝人數'}.get(field, field) if self.photo else field
+                        issues.append(row_issue('error', 'required', f'請填寫本堂的{label}。', field))
 
             if template:
                 issues.extend(self.validate_lesson(template, resort, course_day, start, end, people, abilities, row_issue))
-                if not missing and template.course_type.category.service_type == CourseCategory.SERVICE_TYPE_PHOTO:
+                if not self.photo and not missing and template.course_type.category.service_type == CourseCategory.SERVICE_TYPE_PHOTO:
                     issues.append(row_issue('error', 'standalone_photo',
-                                            '獨立攝影課的收款與排課請交行政處理。'
+                                            '獨立攝影請切換至「雪地攝影」，並使用專用範本。'
                                             f'若是跟滑雪課同一張單的加購，請在這列「堂次備註」整格只寫「{ADDON_MARKER}」，'
                                             '並把日期、時間、人數、程度、金額留空。', TEMPLATE))
             elif start is not None and end is not None and start >= end:
@@ -719,7 +764,7 @@ class Validator:
                 labels.add(lesson_note or (order_fields[NOTE] if not index else None))
                 lessons.append(Lesson(
                     row.number, resort, slot, people, abilities, names, language, coach, fee, original, discount,
-                    discount_note, equipment_option, lesson_note,
+                    discount_note, equipment_option, lesson_note, coach_fee, addon_fee,
                 ))
 
         amount = None if not fees or None in fees.values() else sum(fees.values())
@@ -732,12 +777,14 @@ class Validator:
             elif reported is None or amount is None or reported != amount:
                 issues.append(addon_issue('error', 'addon_total_unverified', f'請核對首列（第 {first} 列）的已收款金額與主課加總，再重新上傳。', RECEIVED, FEE))
             elif not any(item['level'] == 'error' for item in issues):
-                issues.append(addon_issue('warning', 'addon_pending', '主課可先匯入。這筆隨單加購會在堂次與訂單備註留痕，待後台補記。', TEMPLATE, LESSON_NOTE))
+                issues.append(addon_issue('warning', 'addon_pending',
+                                          '加購項目會保留在堂次與訂單備註，金額採主課列的「加購金額（台幣）」。',
+                                          TEMPLATE, LESSON_NOTE))
 
         totals = {
             'amount': amount, 'reported_amount': reported,
             'amount_difference': amount - reported if amount is not None and reported is not None else None,
-            'lesson_amounts': [{'row_number': number, 'amount': fee} for number, fee in fees.items()],
+            'lesson_amounts': lesson_amounts,
         }
         if amount is not None:
             if not 0 < amount <= MAX_INT:

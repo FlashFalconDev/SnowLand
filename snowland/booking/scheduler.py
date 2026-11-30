@@ -3,13 +3,18 @@ import random
 from collections import defaultdict
 from datetime import datetime, time, timedelta
 from dataclasses import dataclass
+
+from django.db.models import F, Q
+
 from .models import Reservation, Booking, Payment
+from .capacity import coach_occupancy_bookings, hard_coach_bookings, held_coach_slots
+from .order_testing import exclude_test_orders
 from Coach.models import (
     Coach, CoachResort, CoachCourseLevel, CoachLeaveRequest,
     ABILITY_LEVEL_CHOICES, normalize_ability_level,
 )
 from Resorts.models import Resorts
-from Coursekit.models import CourseSession, CourseTemplate
+from Coursekit.models import CourseCategory, CourseSession, CourseTemplate
 
 COACH_PRICE_LEVEL_RANK = {
     'Lv1': 1,
@@ -26,12 +31,7 @@ ASSIGNED_RESERVATION_STATUSES = [
     'form_filled',
 ]
 
-MOVABLE_ASSIGNED_STATUSES = [
-    'auto_assigned',
-    'pending_coach_confirmation',
-]
-
-SCHEDULER_MUTABLE_STATUSES = ['created', *MOVABLE_ASSIGNED_STATUSES]
+SCHEDULER_MUTABLE_STATUSES = ['created', 'auto_assigned', 'pending_coach_confirmation']
 
 
 def _assignment_status_for_coach(coach, previous_status='created'):
@@ -90,15 +90,16 @@ def _find_movable_conflicts_for_preferred(reservation, exclude_ids):
         conflicts = conflicts | Reservation.objects.live().filter(
             preferred_coach=coach,
             is_preferred_coach=False,
-            status__in=MOVABLE_ASSIGNED_STATUSES,
+            status='auto_assigned',
             bookings__is_deleted=False, bookings__is_scheduled=True,
             bookings__date=booking.date,
             bookings__start_time__lt=booking.end_time,
             bookings__end_time__gt=booking.start_time,
         )
 
+    locked = hard_coach_bookings(coach_occupancy_bookings([coach.pk])).values('reservation_id')
     return list(
-        conflicts.exclude(id__in=exclude_ids)
+        conflicts.exclude(id__in=exclude_ids).exclude(id__in=locked)
         .select_related('preferred_coach', 'resort', 'course_type', 'course_template')
         .prefetch_related('bookings', 'rejected_coaches')
         .distinct()
@@ -107,6 +108,64 @@ def _find_movable_conflicts_for_preferred(reservation, exclude_ids):
 
 def _coach_assignment_status_rank(coach):
     return 0 if coach.availability_status == 'active' else 1
+
+
+def _week_start(day):
+    # Booking.date is already the Taipei calendar date.
+    return day - timedelta(days=day.weekday())
+
+
+def _lesson_minutes(day, start, end):
+    return max(0, (datetime.combine(day, end) - datetime.combine(day, start)).total_seconds() / 60)
+
+
+def _weekly_lesson_minutes(bookings):
+    minutes = defaultdict(int)
+    for booking in bookings:
+        minutes[_week_start(booking.date)] += _lesson_minutes(booking.date, booking.start_time, booking.end_time)
+    return dict(minutes)
+
+
+def _weekly_coach_load(coach_ids, weeks, *, exclude_ids=()):
+    load = defaultdict(int)
+    if not coach_ids or not weeks:
+        return load
+
+    coach_tenant = F('reservation__preferred_coach__client_id')
+    lessons = exclude_test_orders(Booking.objects.live(), 'reservation__group').filter(
+        Q(reservation__group__client_id=coach_tenant)
+        | Q(reservation__group__client__isnull=True, reservation__resort__client_id=coach_tenant),
+        Q(reservation__status__in=ASSIGNED_RESERVATION_STATUSES)
+        | Q(reservation__status='created', reservation__is_preferred_coach=True),
+        reservation__preferred_coach_id__in=coach_ids,
+        is_scheduled=True,
+        date__range=(min(weeks), max(weeks) + timedelta(days=6)),
+    ).exclude(
+        Q(reservation__shared_course_class__status='cancelled')
+        | Q(reservation__course_type__category__service_type=CourseCategory.SERVICE_TYPE_PHOTO)
+        | Q(course_template__course_type__category__service_type=CourseCategory.SERVICE_TYPE_PHOTO)
+        | Q(reservation_id__in=exclude_ids),
+    ).values_list(
+        'reservation__preferred_coach_id', 'reservation__shared_course_class_id',
+        'date', 'start_time', 'end_time',
+    )
+    shared_slots = set()
+    for coach_id, shared_id, day, start, end in lessons.iterator():
+        week = _week_start(day)
+        if week not in weeks:
+            continue
+        if shared_id is not None:
+            key = (coach_id, shared_id, day, start, end)
+            if key in shared_slots:
+                continue
+            shared_slots.add(key)
+        load[coach_id, week] += _lesson_minutes(day, start, end)
+    return load
+
+
+def _weekly_assignment_cost(coach_id, minutes_by_week, weekly_load):
+    # Expanded form of (old + added)**2 - old**2 for each affected week.
+    return sum(added * (2 * weekly_load[coach_id, week] + added) for week, added in minutes_by_week.items())
 
 
 def assign_coachs(reservations_to_assign=None):
@@ -133,17 +192,20 @@ def assign_coachs(reservations_to_assign=None):
     coach_busy_map = defaultdict(list)
     
     # --- 步驟 1: 建立基礎忙碌表，包含所有已確認且不可移動的預約 ---
-    existing_confirmed_reservations = Reservation.objects.live().filter(
-        status__in=ASSIGNED_RESERVATION_STATUSES
-    ).exclude(id__in=incoming_ids).select_related('preferred_coach').prefetch_related('bookings')
-
-    for resv in existing_confirmed_reservations:
-        if resv.preferred_coach:
-            coach_id = resv.preferred_coach_id
-            for b in resv.bookings.live().all():
-                if not b.is_scheduled:
-                    continue
-                coach_busy_map[coach_id].append((b.date, b.start_time, b.end_time))
+    occupied = coach_occupancy_bookings().exclude(reservation_id__in=incoming_ids).values_list(
+        'reservation__preferred_coach_id', 'date', 'start_time', 'end_time',
+    )
+    for coach_id, day, start, end in occupied.iterator():
+        coach_busy_map[coach_id].append((day, start, end))
+    if reservations_to_assign is None:
+        from Client.models import Client
+        tenant_ids = Client.objects.values_list('pk', flat=True)
+    else:
+        tenant_ids = {reservation.group.client_id for reservation in reservations_to_assign}
+    for tenant_id in tenant_ids:
+        if tenant_id is not None:
+            for coach_id, slot in held_coach_slots(client_id=tenant_id):
+                coach_busy_map[coach_id].append(slot)
 
     # --- 處理手動指定的預約，確保它們不會與現有預約衝突 ---
     # 這部分邏輯在新的架構下需要重新審視，因為 'manually_assigned' 已經在上面被處理
@@ -245,6 +307,7 @@ def assign_coachs(reservations_to_assign=None):
         ])
 
     resv_list = []
+    lesson_minutes = {}
     for resv in all_unspecified:
         _snapshot_reservation_state(resv, state_snapshots)
         rejected_ids = list(resv.rejected_coaches.values_list('id', flat=True))
@@ -258,8 +321,9 @@ def assign_coachs(reservations_to_assign=None):
             course_template=resv.course_template,
             automatic_only=True,
         )
-        had_candidates=bool(fi)
-        fi=[coach for coach in fi if coach_can_cover_bookings(list(resv.bookings.live().all()),coach.pk)]
+        had_candidates = bool(fi)
+        bookings = list(resv.bookings.live())
+        fi = [coach for coach in fi if coach_can_cover_bookings(bookings, coach.pk)]
         if (
             resv.id in displaced_reservations and
             Payment.objects.live().filter(reservation_group=resv.group).exists()
@@ -283,11 +347,12 @@ def assign_coachs(reservations_to_assign=None):
         
         # 重置狀態以便重新分配
         resv.preferred_coach = None
-        for b in resv.bookings.live().all():
+        for b in bookings:
             b.is_scheduled = False
             b.save()
         resv.save()
         resv_list.append((resv, fi))
+        lesson_minutes[resv.pk] = _weekly_lesson_minutes(bookings)
 
     # 根據可行教練數量排序，最難安排的先排
     resv_list.sort(key=lambda x: len(x[1]))
@@ -297,7 +362,13 @@ def assign_coachs(reservations_to_assign=None):
         _restore_reservation_snapshots(state_snapshots)
         return False, capacity_report
 
-    success, report = backtrack_assign(resv_list, 0, coach_busy_map)
+    # Preferred lessons were saved above. Displaced lessons have been released
+    # and will enter the load again only under the coach assigned by this search.
+    weekly_load = _weekly_coach_load(
+        {coach.pk for _, candidates in resv_list for coach in candidates},
+        {week for minutes in lesson_minutes.values() for week in minutes},
+    )
+    success, report = backtrack_assign(resv_list, 0, coach_busy_map, weekly_load, lesson_minutes)
     if success:
         affected_ids = set()
         affected_ids.update(resv.id for resv, _ in resv_list)
@@ -589,12 +660,10 @@ class ManualAssignmentCandidate:
     reason_codes: list[str]
 
 
-def manual_assignment_occupancy(coach_ids, dates, *, released_reservations=(), released_bookings=()):
+def manual_assignment_occupancy(coach_ids, dates, *, released_reservations=(), released_bookings=(), hold_client_id=None):
     # A live, scheduled booking occupies its coach even for legacy reservation
     # statuses such as form_filled. The resort and campus do not limit occupancy.
-    occupied = Booking.objects.live().filter(
-        is_scheduled=True, date__in=dates, reservation__preferred_coach_id__in=coach_ids,
-    ).exclude(reservation__status__in=('cancelled', 'deleted')).exclude(
+    occupied = coach_occupancy_bookings(coach_ids).filter(date__in=dates).exclude(
         reservation_id__in=released_reservations,
     ).exclude(pk__in=released_bookings)
     busy = defaultdict(list)
@@ -602,6 +671,10 @@ def manual_assignment_occupancy(coach_ids, dates, *, released_reservations=(), r
         'reservation__preferred_coach_id', 'reservation_id', 'date', 'start_time', 'end_time',
     ):
         busy[coach_id].append((reservation_id, (date, start, end)))
+    if hold_client_id is not None:
+        for coach_id, slot in held_coach_slots(client_id=hold_client_id, dates=dates):
+            if coach_id in coach_ids:
+                busy[coach_id].append((None, slot))
     return busy
 
 
@@ -722,7 +795,7 @@ def ability_level_index(level):
         # 如果找不到，回傳一個不可能的索引，避免錯誤
         return -1
 
-def backtrack_assign(resv_list, idx, coach_busy_map):
+def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes):
     if idx == len(resv_list):
         return True, {}
         
@@ -733,8 +806,13 @@ def backtrack_assign(resv_list, idx, coach_busy_map):
     original_scheduled_status = [(b.id, b.is_scheduled) for b in bookings_list]
     original_status = resv.status
 
-    # feasible_coaches 列表已經根據 assignment_score 排序，直接遍歷即可
-    for inst in feasible_coaches:
+    minutes = lesson_minutes[resv.pk]
+    # Stable sort keeps the template/course/resort/ID order for equal load.
+    ranked_coaches = sorted(feasible_coaches, key=lambda coach: (
+        _coach_assignment_status_rank(coach), _weekly_assignment_cost(coach.pk, minutes, weekly_load),
+    ))
+    counted_minutes = {} if resv.group.is_test else minutes
+    for inst in ranked_coaches:
         if can_assign_all_bookings(bookings_list, inst.id, coach_busy_map):
             original_busy = []
             for b in bookings_list:
@@ -742,7 +820,8 @@ def backtrack_assign(resv_list, idx, coach_busy_map):
                 original_busy.append((b.date, b.start_time, b.end_time))
             coach_busy_map[inst.id].sort(key=lambda x: (x[0], x[1]))
             
-            # 成功指派，增加教練的權重分數
+            for week, added in counted_minutes.items():
+                weekly_load[inst.pk, week] += added
             
             resv.preferred_coach_id = inst.id
             if original_status in SCHEDULER_MUTABLE_STATUSES:
@@ -752,12 +831,12 @@ def backtrack_assign(resv_list, idx, coach_busy_map):
                 b.is_scheduled = True
                 b.save()
                 
-            success, report = backtrack_assign(resv_list, idx + 1, coach_busy_map)
+            success, report = backtrack_assign(resv_list, idx + 1, coach_busy_map, weekly_load, lesson_minutes)
             if success:
                 return True, {}
                 
-            # 回溯：如果後續失敗，需要將分數減回來
-
+            for week, added in counted_minutes.items():
+                weekly_load[inst.pk, week] -= added
             for busy_slot in original_busy:
                 coach_busy_map[inst.id].remove(busy_slot)
             coach_busy_map[inst.id].sort(key=lambda x: (x[0], x[1]))
@@ -782,6 +861,7 @@ def backtrack_assign(resv_list, idx, coach_busy_map):
     # 建立更詳細的報告，以便前端可以識別是哪個預約失敗了
     report = {
         "error": error_msg,
+        "reservation_id": resv.pk,
         "conflict_details": {
             "identifier": f"於「{resv.resort.display_name}」的「{resv.get_course_type_display()}」（最高能力：{resv.get_max_ability_level_display()}）課程",
             "suggestions": suggestions.get("suggestions", {})
@@ -818,18 +898,6 @@ def is_conflict(date, start, end, busy_list):
             if not (end <= s or start >= e):
                 return True
     return False
-
-def get_coach_load(inst_id, coach_busy_map):
-    total_hours = 0
-    for (d, s, e) in coach_busy_map[inst_id]:
-        total_hours += get_duration_in_hours(s, e)
-    return total_hours
-
-def get_duration_in_hours(start_time, end_time):
-    start_minutes = start_time.hour * 60 + start_time.minute
-    end_minutes = end_time.hour * 60 + end_time.minute
-    diff = end_minutes - start_minutes
-    return diff / 60.0
 
 def _generate_suggestion_report(conflict_dates, all_potential_coaches, coach_busy_map, nearby_days=3):
     """
@@ -1046,10 +1114,6 @@ def reassign_single_reservation(reservation_id):
     重新排課單個預約，不影響其他預約
     專門用於教練拒絕後的重新分配
     """
-    from django.db import models
-    from .models import Reservation, Booking
-    from Coach.models import Coach, CoachResort
-    
     print(f"\n=== 開始單個預約重新排課：Reservation ID {reservation_id} ===")
     
     try:
@@ -1060,24 +1124,12 @@ def reassign_single_reservation(reservation_id):
     
     print(f"預約詳情：用戶={reservation.group.user}, 課程={reservation.course_type}, 狀態={reservation.status}")
     
-    # 1. 建立教練忙碌表 - 只考慮其他已確認的預約
-    coach_busy_map = {inst.id: [] for inst in Coach.objects.all()}
-    
-    # 排除當前預約，查詢其他已確認的預約來建立忙碌表
-    other_confirmed_reservations = Reservation.objects.live().exclude(id=reservation_id).filter(
-        models.Q(is_preferred_coach=True) | models.Q(status__in=ASSIGNED_RESERVATION_STATUSES)
-    ).exclude(status__in=['cancelled', 'deleted'])
-    
-    print(f"其他已確認預約數量：{other_confirmed_reservations.count()}")
-    
-    for other_resv in other_confirmed_reservations:
-        if not other_resv.preferred_coach:
-            continue
-        inst_id = other_resv.preferred_coach_id
-        
-        for booking in other_resv.bookings.live().all():
-            if booking.is_scheduled:
-                coach_busy_map[inst_id].append((booking.date, booking.start_time, booking.end_time))
+    coach_ids = set(Coach.objects.values_list('pk', flat=True))
+    dates = set(reservation.bookings.live().values_list('date', flat=True))
+    occupancy = manual_assignment_occupancy(
+        coach_ids, dates, released_reservations={reservation_id}, hold_client_id=reservation.group.client_id,
+    )
+    coach_busy_map = {coach_id: [slot for _, slot in occupancy[coach_id]] for coach_id in coach_ids}
     
     # 排序忙碌時間表
     for inst_id in coach_busy_map:
@@ -1111,7 +1163,6 @@ def reassign_single_reservation(reservation_id):
     
     # 3. 備份當前狀態
     original_coach_id = reservation.preferred_coach_id
-    original_status = reservation.status
     original_bookings_scheduled = [(b.id, b.is_scheduled) for b in reservation.bookings.live().all()]
     
     # 4. 清除當前預約的教練和排程狀態
@@ -1124,16 +1175,21 @@ def reassign_single_reservation(reservation_id):
     # 5. 嘗試為這個預約分配教練
     bookings_list = list(reservation.bookings.live().all())
     
-    # 根據接課狀態、雪場優先級和教練負載排序
+    minutes = _weekly_lesson_minutes(bookings_list)
+    coach_ids = {coach.pk for coach in feasible_coaches}
+    weekly_load = _weekly_coach_load(coach_ids, minutes.keys(), exclude_ids=(reservation_id,))
+    resort_ranks = {
+        row.coach_id: (row.resort_priority, row.assignment_score)
+        for row in CoachResort.objects.filter(coach_id__in=coach_ids, resort_id=reservation.resort_id)
+    }
+
     def coach_sort_key(coach):
-        status_rank = _coach_assignment_status_rank(coach)
-        resort_priority = 0
-        resort_qs = CoachResort.objects.filter(coach=coach, resort=reservation.resort)
-        if resort_qs.exists():
-            resort_priority = resort_qs.first().resort_priority
-        coach_load = get_coach_load(coach.id, coach_busy_map)
-        assignment_score = get_coach_assignment_score_for_resort(coach, reservation.resort)
-        return (status_rank, resort_priority, assignment_score, coach_load, coach.id)
+        return (
+            _coach_assignment_status_rank(coach),
+            _weekly_assignment_cost(coach.pk, minutes, weekly_load),
+            *resort_ranks.get(coach.pk, (0, coach.assignment_score)),
+            coach.pk,
+        )
     
     feasible_coaches.sort(key=coach_sort_key)
     

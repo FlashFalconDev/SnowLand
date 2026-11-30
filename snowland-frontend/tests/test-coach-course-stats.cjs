@@ -33,3 +33,30 @@ assert.equal(getTaipeiMonthKey(new Date('2026-11-30T15:59:59Z')), '2026-11')
 assert.equal(getTaipeiMonthKey(new Date('2026-11-30T16:00:00Z')), '2026-12')
 assert.equal(getTaipeiMonthKey(new Date('2026-12-31T16:00:00Z')), '2027-01')
 console.log('Coach course stats: 16 legacy and Taipei month cases PASS')
+
+const adminSource = (file) => fs.readFileSync(path.join(frontend, 'src/admin', file), 'utf8')
+const extras = adminSource('api/extras.ts')
+const visibilitySource = extras.slice(extras.indexOf('const coachScheduleVisibilityLabels'), extras.indexOf('export interface MyCourse'))
+const visibilityModule = { exports: {} }
+new Function('exports', ts.transpileModule(visibilitySource, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS },
+}).outputText)(visibilityModule.exports)
+const { coachScheduleVisibilityLabel } = visibilityModule.exports
+assert.match(coachScheduleVisibilityLabel('recent_10_days'), /未來 10 天/)
+assert.match(coachScheduleVisibilityLabel('recent_14_days'), /未來 14 天/)
+assert.match(coachScheduleVisibilityLabel('full'), /全部未來/)
+
+const roster = adminSource('pages/CoachesPage.tsx')
+assert.match(roster, /schedule_visibility: 'fourteen_days'/)
+for (const [value, detail] of [['ten_days', '未來 10 天'], ['fourteen_days', '未來 14 天'], ['full', '全部未來課程']]) {
+  assert.ok(roster.split('\n').some((line) => line.includes(`value: '${value}'`) && line.includes(detail)))
+}
+assert.match(roster, /schedule_visibility: option\.value/)
+for (const [page, query] of [['MyCoursesPage', 'courses'], ['MyCalendarPage', 'calendar']]) {
+  assert.ok(adminSource(`pages/my/${page}.tsx`).includes(`coachScheduleVisibilityLabel(${query}?.visibility_mode)`))
+}
+const courses = adminSource('pages/my/MyCoursesPage.tsx')
+assert.match(courses, /const items = courses\?\.list \?\? \[\]/)
+assert.match(courses, /\{items\.map\(\(item\) =>/)
+assert.match(courses, /\{item\.is_preferred_coach && \(\s*<span[^>]*>\s*指定教練\s*<\/span>/)
+console.log('Coach schedule: 3 roster options and visibility labels, API-ordered course cards PASS')

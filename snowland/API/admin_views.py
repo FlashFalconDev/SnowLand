@@ -44,7 +44,9 @@ from Client.tenant_settings import (
     test_order_financial_override_enabled, test_order_marking_enabled,
 )
 from .payroll_security import PayrollCsrfMixin
+from . import referral_fees
 from .coach_workload import coach_workload, photography_booking_filter, workload_resorts
+from .order_scheduling import console_schedule_choices, photography_reservations
 from Coach.course_summary import summarize_course_payroll
 from Coach.models import Coach, CoachLeaveRequest, CoachPayRule, PayrollStatement, StaffIncentiveRule
 from Resorts.models import Resorts, Campus, PaymentAccount, OperatingPolicy
@@ -60,7 +62,10 @@ from booking.order_testing import (
     set_order_test_status,
 )
 from booking.course_documents import INSURANCE_RECHECK_STATUSES
-from booking.capacity import active_staff_link_holds, slot_conflict_response
+from booking.capacity import (
+    Slot, active_staff_link_holds, booking_slot, lock_booking_resources, reschedule_capacity_conflicts,
+    slot_conflict_response,
+)
 from booking.staff_link_holds import create_holds, hold_conflicts, hold_slots_match, private_hold_slots, release_holds
 from booking.staff_link_snapshot import public_staff_cart_snapshot
 from booking.marketing_source import display_marketing_source
@@ -586,13 +591,23 @@ def _daily_coach_availability_summary(*, tenant, start_date, end_date, campus_id
     return summary
 
 
-def _coach_visible_window(today=None):
-    today = today or timezone.localdate()
-    return None, today + timedelta(days=10)
+def _coach_visible_window(coach, today=None):
+    if _coach_can_view_full_schedule(coach):
+        return None, None
+    today = today or timezone.localdate(timezone=ZoneInfo('Asia/Taipei'))
+    days = 14 if coach.schedule_visibility == 'fourteen_days' else 10
+    return None, today + timedelta(days=days)
 
 
 def _coach_can_view_full_schedule(coach):
     return coach.schedule_visibility == 'full'
+
+
+def _coach_schedule_visibility_mode(coach):
+    return {
+        'fourteen_days': 'recent_14_days',
+        'full': 'full',
+    }.get(coach.schedule_visibility, 'recent_10_days')
 
 
 def _booking_in_date_range(booking, start_date=None, end_date=None):
@@ -1852,6 +1867,8 @@ class OrderAdminViewSet(ModelViewSet):
         else:
             self.permission_key = {
                 'export': 'order_export',
+                'referral': referral_fees.PERMISSION,
+                'referral_report': referral_fees.PERMISSION,
                 'payment_link': 'order_payments',
                 'amendment_balances': 'order_payments',
                 'amendment_workflow': 'order_payments',
@@ -1991,13 +2008,11 @@ class OrderAdminViewSet(ModelViewSet):
         ):
             raise PermissionDenied('校區人員只能查看所屬校區訂單摘要')
 
-    def get_queryset(self):
+    def _order_scope(self):
         tenant = getattr(self.request, 'tenant', None)
         if not tenant:
             return ReservationGroup.objects.none()
         qs = ReservationGroup.objects.live().filter(client=tenant)
-        if self.action == 'list' and self.request.query_params.get('include_test') != '1':
-            qs = exclude_test_orders(qs)
         # Headquarters' "all campuses" order history includes disabled campuses.
         # New orders and campus staff access still use active-campus scope.
         all_headquarters_history = (
@@ -2010,6 +2025,12 @@ class OrderAdminViewSet(ModelViewSet):
             today = timezone.localdate()
             upcoming = Booking.objects.live().filter(date__range=(today, today + timedelta(days=10)))
             qs = qs.filter(pk__in=upcoming.values('reservation__group_id'))
+        return qs
+
+    def get_queryset(self):
+        qs = self._order_scope()
+        if self.action == 'list' and self.request.query_params.get('include_test') != '1':
+            qs = exclude_test_orders(qs)
         qs = qs.order_by('-created_at').select_related('user', 'campus').prefetch_related(
             Prefetch(
                 'reservations',
@@ -2069,7 +2090,7 @@ class OrderAdminViewSet(ModelViewSet):
 
         balance_filter = params.get('balance_status')
         if (balance_filter and self.action == 'list' and params.get('workflow') == 'payments'
-                and not self._is_campus_order_viewer() and order_refund_charge_enabled(tenant)):
+                and not self._is_campus_order_viewer() and order_refund_charge_enabled(self.request.tenant)):
             from booking.amendment_workflow import workflow_filter
             qs = qs.filter(pk__in=workflow_filter(balance_filter).values('group_id'))
 
@@ -2126,6 +2147,8 @@ class OrderAdminViewSet(ModelViewSet):
         detail = serializer.data
         if not is_campus_viewer:
             detail['manual_payment_posting_date_mode'] = manual_payment_posting_date_mode(request.tenant)
+            if user_has_admin_permission(request.user, 'order_edit', request.tenant):
+                detail['can_schedule_unassigned'] = console_schedule_choices(instance).exists()
             import_payment = instance.payments.live().filter(DataJSON__has_key='import_lesson_notes').first()
             if import_payment:
                 detail['import_lesson_notes'] = import_payment.DataJSON['import_lesson_notes']
@@ -2139,6 +2162,8 @@ class OrderAdminViewSet(ModelViewSet):
                 and order_source_override_enabled(request.tenant)
             ):
                 detail['marketing_source_options'] = _get_booking_form_options(request.tenant)['referral_source_options']
+        if referral_fees.can_manage_referrals(request):
+            detail['referral'] = referral_fees.order_referral_data(self._order_scope(), instance)
         return Response({'code': 200, 'msg': 'OK', 'data': detail})
 
     @action(detail=True, methods=['post'], url_path='test-status')
@@ -2223,6 +2248,58 @@ class OrderAdminViewSet(ModelViewSet):
                 }, ensure_ascii=False),
             )
         return Response({'code': 200, 'msg': '客人來源已儲存', 'data': {'marketing_source_override': value}})
+
+    @action(detail=True, methods=['get', 'put'], url_path='referral')
+    def referral(self, request, *args, **kwargs):
+        from django.middleware.csrf import get_token
+        from rest_framework.authentication import SessionAuthentication
+
+        if not referral_fees.can_manage_referrals(request):
+            raise PermissionDenied('只有具教練現金介紹費權限的總部人員可以操作。')
+        scope = self._order_scope()
+        if request.method == 'GET':
+            get_token(request._request)
+            group = get_object_or_404(scope, pk=kwargs['pk'])
+            return Response({'code': 200, 'data': referral_fees.order_referral_data(scope, group, include_candidates=True)})
+
+        SessionAuthentication().enforce_csrf(request)
+        if (not isinstance(request.data, dict) or set(request.data) != {'referral_user_id', 'reason'}
+                or type(request.data['referral_user_id']) not in (int, type(None))
+                or not isinstance(request.data['reason'], str)):
+            return Response({'code': 400, 'msg': '請指定介紹人並填寫補登原因。'}, status=400)
+        serializer = referral_fees.ReferralChangeInput(data=request.data)
+        if not serializer.is_valid():
+            return Response({'code': 400, 'msg': '請選擇介紹人並填寫 500 字以內的原因。'}, status=400)
+        try:
+            group = referral_fees.change_referrer(scope, request.tenant, kwargs['pk'], request.user,
+                                                   serializer.validated_data['referral_user_id'], serializer.validated_data['reason'])
+        except ValueError as exc:
+            return Response({'code': 409, 'msg': str(exc)}, status=409)
+        return Response({'code': 200, 'msg': '介紹人已儲存', 'data': referral_fees.order_referral_data(scope, group)})
+
+    @action(detail=False, methods=['get'], url_path='referral-fees')
+    def referral_report(self, request, *args, **kwargs):
+        if not referral_fees.can_manage_referrals(request):
+            raise PermissionDenied('只有具教練現金介紹費權限的總部人員可以查詢。')
+        from itertools import islice
+
+        filters = referral_fees.ReferralFilters(data=request.query_params)
+        filters.is_valid(raise_exception=True)
+        scope = self._order_scope()
+        export = request.query_params.get('export') == 'csv'
+        criteria = dict(filters.validated_data)
+        if export:
+            criteria.pop('before', None)
+            return referral_fees.referral_csv(referral_fees.report_rows(scope, request.tenant, criteria))
+        rows = referral_fees.report_rows(scope, request.tenant, criteria)
+        try:
+            records = list(islice(rows, 51))
+        finally:
+            rows.close()
+        return Response({'code': 200, 'data': {
+            'list': records[:50], 'next_before': records[49]['order_id'] if len(records) > 50 else None,
+            'options': referral_fees.report_options(scope, request.tenant, request),
+        }}, headers={'Cache-Control': 'no-store'})
 
     @action(detail=False, methods=['get'], url_path='export')
     def export(self, request, *args, **kwargs):
@@ -2490,12 +2567,7 @@ class OrderAdminViewSet(ModelViewSet):
                     return Response({'code':400,'msg':'變更日期或課程時長須使用「修改課程／人數與差額」，先核對後端價格再確認；原訂單未變更'},status=400)
                 booking_changes.append({
                     'booking': booking,
-                    'old_date': booking.date,
-                    'old_start_time': booking.start_time,
-                    'old_end_time': booking.end_time,
-                    'old_is_scheduled': booking.is_scheduled,
                     'old_reservation_status': reservation.status,
-                    'old_preferred_coach_id': reservation.preferred_coach_id,
                     'old_is_preferred_coach': reservation.is_preferred_coach,
                     'new_date': new_date,
                     'new_start_time': new_start_time,
@@ -2557,10 +2629,6 @@ class OrderAdminViewSet(ModelViewSet):
                             return Response({'code': 400, 'msg': '這位教練不能接此校區或雪場的課程'}, status=400)
                 coach_changes.append({
                     'reservation': r,
-                    'old_coach_id': old_coach_id,
-                    'old_status': r.status,
-                    'old_is_preferred_coach': r.is_preferred_coach,
-                    'old_bookings_scheduled': [(b.id, b.is_scheduled) for b in r.bookings.live().all()],
                     'new_coach_id': coach_id,
                 })
 
@@ -2586,6 +2654,45 @@ class OrderAdminViewSet(ModelViewSet):
                 sync_order_loyalty(instance, confirmed_base=settlement_summary(instance)['base_amount'])
                 from booking.operations import schedule_group_notifications
                 schedule_group_notifications(instance, 'payment_confirmed')
+
+        if booking_changes:
+            from booking.scheduler import is_conflict, manual_assignment_occupancy
+
+            by_booking = {change['booking'].pk: change for change in booking_changes}
+            by_reservation = {change['reservation'].pk: change['new_coach_id'] for change in coach_changes}
+            before_slots = defaultdict(set)
+            after_slots = defaultdict(set)
+            coach_requests = []
+            for booking in Booking.objects.live().filter(
+                reservation_id__in={change['booking'].reservation_id for change in booking_changes},
+            ).select_related('course_template', 'reservation__course_template'):
+                slot = booking_slot(booking)
+                before_slots[booking.reservation_id].add(slot)
+                change = by_booking.get(booking.pk)
+                if change:
+                    new_interval = (change['new_date'], change['new_start_time'], change['new_end_time'])
+                    if slot:
+                        slot = Slot(slot.template, *new_interval)
+                    coach_id = booking.reservation.preferred_coach_id
+                    if coach_id and booking.reservation.is_preferred_coach and booking.reservation_id not in by_reservation:
+                        coach_requests.append((booking, new_interval, coach_id))
+                after_slots[booking.reservation_id].add(slot)
+            lock_booking_resources(
+                template_ids={slot.template.pk for slots in after_slots.values() for slot in slots if slot},
+                coach_ids={coach_id for _, _, coach_id in coach_requests if coach_id},
+            )
+            conflicts = reschedule_capacity_conflicts(instance.client, before_slots, after_slots)
+            if conflicts:
+                return Response(slot_conflict_response(conflicts), status=409)
+            busy = manual_assignment_occupancy(
+                {coach_id for _, _, coach_id in coach_requests if coach_id},
+                {interval[0] for _, interval, _ in coach_requests},
+                released_bookings=by_booking, hold_client_id=instance.client_id,
+            )
+            for booking, interval, coach_id in coach_requests:
+                if is_conflict(*interval, [slot for _, slot in busy[coach_id]]):
+                    return Response({'code': 409, 'msg': '指定教練在新時段已被占用，原訂單未變更'}, status=409)
+                busy[coach_id].append((booking.reservation_id, interval))
 
         if action == 'save':
             # 純儲存
@@ -2618,7 +2725,7 @@ class OrderAdminViewSet(ModelViewSet):
                     proposed.append((reservation, change['new_coach_id'], bookings, slots))
                 busy = manual_assignment_occupancy(
                     coaches_by_id, {date for _, _, _, slots in proposed for date, _, _ in slots},
-                    released_reservations=released, released_bookings=new_slots,
+                    released_reservations=released, released_bookings=new_slots, hold_client_id=instance.client_id,
                 )
                 for reservation, coach_id, bookings, slots in proposed:
                     coach = coaches_by_id.get(coach_id)
@@ -2669,68 +2776,63 @@ class OrderAdminViewSet(ModelViewSet):
             return Response({'code': 200, 'msg': message})
 
         elif action == 'schedule':
-            # 觸發 AI 排課
-            retryable = instance.reservations.live().filter(
-                status='created', preferred_coach__isnull=True,
-                shared_course_class__isnull=True, bookings__is_deleted=False,
-            ).exists()
-            if not coach_changes and not booking_changes and not retryable:
+            edited_ids = {change['reservation'].pk for change in coach_changes}
+            edited_ids.update(change['booking'].reservation_id for change in booking_changes)
+            if not edited_ids and not console_schedule_choices(instance).exists():
                 save_payment_status()
                 return Response({'code': 200, 'msg': '付款狀態已儲存' if payment_status else '沒有變更，無需排課'})
-
-            # 套用變更
-            self._apply_booking_changes(booking_changes)
-            for c in coach_changes:
-                r = c['reservation']
-                new_coach_id = c['new_coach_id']
-                if new_coach_id:
-                    coach = Coach.objects.get(pk=new_coach_id)
-                    r.preferred_coach = coach
-                    r.is_preferred_coach = True
-                    r.status = 'created'
-                else:
-                    r.preferred_coach = None
-                    r.is_preferred_coach = False
-                    r.status = 'created'
-                r.save()
+            if edited_ids and photography_reservations(instance).filter(pk__in=edited_ids).exists():
+                return Response({'code': 400, 'msg': '攝影課請使用「只儲存」由行政安排'}, status=400)
 
             try:
                 from booking.scheduler import assign_coachs
-                reservations_to_assign = list(
-                    instance.reservations.live().filter(status='created', shared_course_class__isnull=True)
-                    .select_related('preferred_coach', 'resort', 'course_type')
-                    .prefetch_related('bookings', 'rejected_coaches')
-                )
-                if reservations_to_assign:
-                    ok, _schedule_report = measure_scheduling(
-                        request.tenant.pk, SchedulingSource.CONSOLE, assign_coachs,
-                        reservations_to_assign=reservations_to_assign,
+                with transaction.atomic():
+                    self._apply_booking_changes(booking_changes)
+                    for change in coach_changes:
+                        reservation = change['reservation']
+                        reservation.preferred_coach_id = change['new_coach_id']
+                        reservation.is_preferred_coach = bool(reservation.preferred_coach_id)
+                        reservation.status = 'created'
+                        # A changed assignment is released before checking retry eligibility.
+                        reservation.bookings.live().update(is_scheduled=False)
+                        reservation.save()
+
+                    reservations_to_assign = list(
+                        console_schedule_choices(instance, edited_ids=edited_ids)
+                        .select_related('preferred_coach', 'resort', 'course_type', 'course_template')
                     )
-                else:
-                    ok, _schedule_report = assign_coachs(reservations_to_assign=reservations_to_assign)
-                if ok:
+                    selected_ids = [reservation.pk for reservation in reservations_to_assign]
+                    if instance.reservations.live().filter(pk__in=edited_ids, status='created').exclude(pk__in=selected_ids).exists():
+                        transaction.set_rollback(True)
+                        return Response({'code': 400, 'msg': '所修改的堂次目前無法自動排課，請核對日期與雪場設定'}, status=400)
+                    retry_ids = [reservation.pk for reservation in reservations_to_assign if reservation.status != 'created']
+                    if retry_ids:
+                        Reservation.objects.live().filter(pk__in=retry_ids).update(status='created')
+                        for reservation in reservations_to_assign:
+                            reservation.status = 'created'
+                    if reservations_to_assign:
+                        ok, _schedule_report = measure_scheduling(
+                            request.tenant.pk, SchedulingSource.CONSOLE, assign_coachs,
+                            reservations_to_assign=reservations_to_assign,
+                        )
+                        if not ok:
+                            transaction.set_rollback(True)
+                            return Response({'code': 400, 'msg': '排課失敗：時間衝突或教練不可用，已恢復原狀態'}, status=400)
                     save_payment_status()
-                    for c in coach_changes:
-                        r = Reservation.objects.live().get(pk=c['reservation'].id)
-                        if r.is_preferred_coach:
-                            r.is_preferred_coach = False
-                            r.save(update_fields=['is_preferred_coach'])
+                    for change in coach_changes:
+                        reservation = Reservation.objects.live().get(pk=change['reservation'].pk)
+                        if reservation.is_preferred_coach:
+                            reservation.is_preferred_coach = False
+                            if reservation.status == 'auto_assigned':
+                                reservation.status = 'manually_assigned'
+                            reservation.save(update_fields=['is_preferred_coach', 'status'])
                     from booking.operations import record_order_revision
                     record_order_revision(instance, user=request.user, change_type='modify', reason=data.get('reason', '後台修改並重新排課'))
-                    return Response({
-                        'code': 200,
-                        'msg': f'排課成功！已處理 {len(reservations_to_assign)} 組待排課程',
-                    })
-                # 失敗 → 回滾
-                self._rollback_coach_changes(coach_changes)
-                self._rollback_booking_changes(booking_changes)
                 return Response({
-                    'code': 400,
-                    'msg': '排課失敗：時間衝突或教練不可用，已恢復原狀態',
-                }, status=status.HTTP_400_BAD_REQUEST)
+                    'code': 200,
+                    'msg': f'排課成功！已處理 {len(reservations_to_assign)} 組待排課程',
+                })
             except Exception as e:
-                self._rollback_coach_changes(coach_changes)
-                self._rollback_booking_changes(booking_changes)
                 return Response({
                     'code': 500,
                     'msg': f'排課發生錯誤：{e}',
@@ -2775,43 +2877,6 @@ class OrderAdminViewSet(ModelViewSet):
                     reservation.is_preferred_coach = False
                     update_fields += ['preferred_coach', 'is_preferred_coach']
                 reservation.save(update_fields=update_fields)
-
-    def _rollback_coach_changes(self, coach_changes):
-        """還原教練變更"""
-        for c in coach_changes:
-            try:
-                r = Reservation.objects.live().get(pk=c['reservation'].id)
-                if c['old_coach_id']:
-                    r.preferred_coach = Coach.objects.get(pk=c['old_coach_id'])
-                else:
-                    r.preferred_coach = None
-                r.status = c['old_status']
-                r.is_preferred_coach = c['old_is_preferred_coach']
-                r.save()
-                for booking_id, old_scheduled in c['old_bookings_scheduled']:
-                    Booking.objects.live().filter(pk=booking_id).update(is_scheduled=old_scheduled)
-            except Exception:
-                pass
-
-    def _rollback_booking_changes(self, booking_changes):
-        """還原課程日期 / 時段變更"""
-        for c in booking_changes:
-            try:
-                booking = Booking.objects.live().get(pk=c['booking'].id)
-                booking.date = c['old_date']
-                booking.start_time = c['old_start_time']
-                booking.end_time = c['old_end_time']
-                booking.is_scheduled = c['old_is_scheduled']
-                booking.save(update_fields=['date', 'start_time', 'end_time', 'is_scheduled'])
-
-                reservation = Reservation.objects.live().get(pk=booking.reservation_id)
-                reservation.status = c['old_reservation_status']
-                reservation.preferred_coach_id = c['old_preferred_coach_id']
-                reservation.is_preferred_coach = c['old_is_preferred_coach']
-                reservation.save(update_fields=['status', 'preferred_coach', 'is_preferred_coach'])
-            except Exception:
-                pass
-
 
 class CancellationAdminViewSet(PayrollCsrfMixin, ReadOnlyModelViewSet):
     serializer_class = CancellationRequestAdminSerializer
@@ -3454,12 +3519,22 @@ class CoachPayRuleAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
     @action(detail=False, methods=['get'], url_path='coaches')
     def coaches(self, request, *args, **kwargs):
+        from Coach.payroll import eligible_referral_coaches, referral_orders
+
         qs = Coach.objects.filter(client=request.tenant)
         allowed = set(_campus_ids(request))
+        referral_campuses = defaultdict(set)
+        if request.query_params.get('include_referrals') == '1':
+            eligible = eligible_referral_coaches(request.tenant).values('user_id')
+            for user_id, campus_id in referral_orders().filter(
+                client=request.tenant, campus_id__in=allowed, referral_user_id__in=Subquery(eligible),
+                referral_pending=False, referral_completion_date__isnull=False,
+            ).values_list('referral_user_id', 'campus_id').order_by().distinct():
+                referral_campuses[user_id].add(campus_id)
         if allowed and (
             not request.can_view_all_campuses or request.selected_campus_id is not None
         ):
-            qs = qs.filter(campuses__id__in=allowed).distinct()
+            qs = qs.filter(Q(campuses__id__in=allowed) | Q(user_id__in=referral_campuses)).distinct()
         rows = []
         for coach in qs.prefetch_related('campuses').order_by('name', 'id'):
             assigned = {campus.id for campus in coach.campuses.all()}
@@ -3467,6 +3542,7 @@ class CoachPayRuleAdminViewSet(PayrollCsrfMixin, ModelViewSet):
                 'id': coach.id,
                 'name': coach.name,
                 'campus_ids': sorted(assigned),
+                'referral_campus_ids': sorted(referral_campuses[coach.user_id]),
                 'can_manage': bool(getattr(request, 'can_view_all_campuses', False) or (assigned and assigned.issubset(allowed))),
             })
         return Response({'code': 200, 'msg': '教練清單取得成功', 'data': {'list': rows, 'total': len(rows)}})
@@ -3705,18 +3781,21 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
     @action(detail=False, methods=['post'])
     def calculate(self, request, *args, **kwargs):
-        from Coach.payroll import calculate_payroll_statement
+        from Coach.payroll import calculate_payroll_statement, coach_referral_orders, eligible_referral_coaches
         try:
             coach = Coach.objects.get(pk=request.data.get('coach'), client=request.tenant)
             campus = Campus.objects.get(pk=request.data.get('campus'), client=request.tenant)
             if campus.id not in _campus_ids(request):
                 raise PermissionDenied('不能結算其他校區')
-            if not coach.campuses.filter(pk=campus.id).exists():
-                raise ValueError('教練未被指派到此校區，請先至教練管理確認')
             period_start = datetime.strptime(request.data.get('period_start', ''), '%Y-%m-%d').date()
             period_end = datetime.strptime(request.data.get('period_end', ''), '%Y-%m-%d').date()
             if period_end < period_start:
                 raise ValueError('結束日不能早於開始日')
+            if not coach.campuses.filter(pk=campus.id).exists() and not (
+                eligible_referral_coaches(request.tenant).filter(pk=coach.pk).exists()
+                and coach_referral_orders(coach, campus, period_start, period_end).exists()
+            ):
+                raise ValueError('教練未被指派到此校區，且本期無可結算的介紹訂單')
             statement = calculate_payroll_statement(coach=coach, campus=campus, period_start=period_start, period_end=period_end)
         except (Coach.DoesNotExist, Campus.DoesNotExist, TypeError, ValueError) as exc:
             return Response({'code': 400, 'msg': str(exc) or '請檢查教練、校區與日期'}, status=400)
@@ -3836,7 +3915,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
                 return Response(slot_conflict_response(conflicts), status=409)
         link = serializer.save(client=request.tenant, created_by=request.user)
         if slots:
-            create_holds(link, slots, request.user)
+            create_holds(link, [(slot, resort) for slot, resort, _ in slots], request.user)
         return Response(serializer.data, status=201, headers=self.get_success_headers(serializer.data))
 
     def _edit_serializer(self, request, link, *, partial=True):
@@ -3907,7 +3986,9 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         holds = active_staff_link_holds(client_id=request.tenant.pk).filter(staff_link=link)
         if not replace_holds and 'cart_snapshot' in changes:
             existing = list(holds.select_related('course_template', 'resort'))
-            if existing and not hold_slots_match(existing, self._hold_slots(changes['cart_snapshot'])):
+            if existing and not hold_slots_match(
+                existing, self._hold_slots(changes['cart_snapshot']), link.cart_snapshot, changes['cart_snapshot'],
+            ):
                 raise ValidationError({'msg': '連結仍有名額保留，請由總部管理員調整或先釋放保留'})
         if replace_holds:
             release_holds(link)
@@ -3917,7 +3998,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
             link.capacity_holds.filter(pk__in=hold_ids).update(expires_at=serializer.validated_data['expires_at'])
         serializer.save(**changes)
         if new_slots:
-            create_holds(link, new_slots, request.user)
+            create_holds(link, [(slot, resort) for slot, resort, _ in new_slots], request.user)
         return Response({**serializer.data, 'price_preview': preview})
 
     @transaction.atomic
@@ -4415,7 +4496,7 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
             if any(reservation.is_preferred_coach for reservation in reservations):
                 return Response({'code': 409, 'msg': '班級含客人指定教練的訂單，請先由總部核對'}, status=409)
 
-            from booking.scheduler import get_feasible_coaches
+            from booking.scheduler import get_feasible_coaches, is_conflict, manual_assignment_occupancy
             feasible = get_feasible_coaches(
                 shared_class.language, shared_class.resort,
                 shared_class.template.course_type_id, shared_class.ability_level,
@@ -4423,15 +4504,17 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
             )
             feasible = [coach for coach in feasible if coach.client_id == request.tenant.id
                         and coach.campuses.filter(pk=shared_class.campus_id).exists()]
-            busy_coach_ids = set(Booking.objects.live().filter(
-                reservation__preferred_coach_id__in=[coach.id for coach in feasible],
-                date=shared_class.date,
-                start_time__lt=shared_class.end_time,
-                end_time__gt=shared_class.start_time,
-                is_scheduled=True,
-            ).exclude(reservation__status__in=['cancelled', 'deleted']).exclude(
-                reservation__shared_course_class=shared_class,
-            ).values_list('reservation__preferred_coach_id', flat=True))
+            feasible_ids = {coach.pk for coach in feasible}
+            if request.method == 'POST':
+                lock_booking_resources(coach_ids=feasible_ids)
+            busy = manual_assignment_occupancy(
+                feasible_ids, {shared_class.date}, released_reservations=[row.pk for row in reservations],
+                hold_client_id=request.tenant.pk,
+            )
+            busy_coach_ids = {
+                coach_id for coach_id, slots in busy.items()
+                if is_conflict(shared_class.date, shared_class.start_time, shared_class.end_time, [slot for _, slot in slots])
+            }
             leave_coach_ids = set(CoachLeaveRequest.objects.filter(
                 coach_id__in=[coach.id for coach in feasible], status='approved',
                 start_date__lte=shared_class.date, end_date__gte=shared_class.date,
@@ -4496,6 +4579,8 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
         _require_headquarters(request)
         try:
             with transaction.atomic():
+                if request.method == 'POST':
+                    Client.objects.select_for_update().get(pk=request.tenant.pk)
                 shared_class = SharedCourseClass.objects.select_for_update().select_related(
                     'template',
                 ).filter(
@@ -4603,6 +4688,9 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
                         if not slot and reservation.equipment_assistance_time_label:
                             return Response({'code': 409, 'msg': '有訂單的裝備協助時間需人工核對，暫不可變更上課時段'}, status=409)
                 if coach_id:
+                    from booking.scheduler import is_conflict, manual_assignment_occupancy
+
+                    lock_booking_resources(coach_ids={coach_id})
                     coach_status = Coach.objects.filter(pk=coach_id, client=request.tenant).values_list(
                         'availability_status', flat=True,
                     ).first()
@@ -4612,13 +4700,11 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
                         reservation.status == 'form_filled' for reservation in reservations
                     ):
                         return Response({'code': 409, 'msg': '已有課前表單，請先由總部與教練確認改期'}, status=409)
-                    if Booking.objects.live().filter(
-                        reservation__preferred_coach_id=coach_id,
-                        date=new_date, start_time__lt=new_end, end_time__gt=new_start,
-                        is_scheduled=True,
-                    ).exclude(reservation__status__in=['cancelled', 'deleted']).exclude(
-                        reservation__shared_course_class=shared_class,
-                    ).exists() or CoachLeaveRequest.objects.filter(
+                    busy = manual_assignment_occupancy(
+                        {coach_id}, {new_date}, released_reservations=[row.pk for row in reservations],
+                        hold_client_id=request.tenant.pk,
+                    )
+                    if is_conflict(new_date, new_start, new_end, [slot for _, slot in busy[coach_id]]) or CoachLeaveRequest.objects.filter(
                         coach_id=coach_id, status='approved',
                         start_date__lte=new_date, end_date__gte=new_date,
                     ).exists():
@@ -5221,6 +5307,7 @@ def coach_pending_confirmations(request, client_code):
             'language_label': r.get_language_display(),
             'number_of_people': r.number_of_people,
             'age_ranges': [member.get_age_range_display() for member in r.members.live().all()],
+            'is_preferred_coach': bool(r.is_preferred_coach),
             'bookings': [
                 {'date': str(b.date), 'start_time': str(b.start_time), 'end_time': str(b.end_time)}
                 for b in sorted(r.bookings.live().all(), key=lambda b: (str(b.date or ''), str(b.start_time or '')))
@@ -5363,8 +5450,9 @@ def coach_my_courses(request, client_code):
     except Coach.DoesNotExist:
         return Response({'code': 403, 'msg': '您不是教練'}, status=403)
 
-    full_schedule_visible = _coach_can_view_full_schedule(coach)
-    visible_start, visible_end = _coach_visible_window()
+    local_now = timezone.localtime(timezone=ZoneInfo('Asia/Taipei'))
+    today = local_now.date()
+    display_start, display_end = _coach_visible_window(coach, today)
     qs = exclude_test_orders(Reservation.objects.live(), 'group').filter(
         preferred_coach=coach,
         group__client=request.tenant,
@@ -5377,8 +5465,6 @@ def coach_my_courses(request, client_code):
     status_filter = request.query_params.get('status')
     if status_filter:
         qs = qs.filter(status=status_filter)
-    display_start = None if full_schedule_visible else visible_start
-    display_end = None if full_schedule_visible else visible_end
     parsed_date_from, parsed_date_to = _query_date_bounds(request, 'date_from', 'date_to')
     if parsed_date_from and (display_start is None or parsed_date_from > display_start):
         display_start = parsed_date_from
@@ -5395,7 +5481,6 @@ def coach_my_courses(request, client_code):
         qs = qs.filter(**booking_date_filter).distinct()
 
     from booking.learning_portal import CONFIRMED_COURSE_STATES
-    local_now = timezone.localtime()
     items = []
     for r in qs:
         items.append({
@@ -5424,7 +5509,7 @@ def coach_my_courses(request, client_code):
                     'end_time': str(b.end_time),
                     'is_scheduled': b.is_scheduled,
                     'album_available': r.status in CONFIRMED_COURSE_STATES and (
-                        b.date < local_now.date() or (b.date == local_now.date() and b.end_time <= local_now.time())
+                        b.date < today or (b.date == today and b.end_time <= local_now.time())
                     ),
                 }
                 for b in r.bookings.live().all()
@@ -5439,7 +5524,7 @@ def coach_my_courses(request, client_code):
         'data': {
             'list': items,
             'total': len(items),
-            'visibility_mode': 'full' if full_schedule_visible else 'recent_10_days',
+            'visibility_mode': _coach_schedule_visibility_mode(coach),
         },
     })
 
@@ -5460,8 +5545,8 @@ def coach_my_course_summary(request, client_code):
     last_day = first_day.replace(day=monthrange(first_day.year, first_day.month)[1])
     data = {'month': first_day.isoformat()[:7], 'mode': 'scheduled'}
     if coach_course_payroll_summary_enabled(request.tenant):
-        if not _coach_can_view_full_schedule(coach):
-            _, visible_end = _coach_visible_window(today)
+        _, visible_end = _coach_visible_window(coach, today)
+        if visible_end is not None:
             last_day = min(last_day, visible_end)
         bookings = Booking.objects.live().filter(
             reservation__preferred_coach=coach,
@@ -5486,8 +5571,7 @@ def coach_my_calendar(request, client_code):
     except Coach.DoesNotExist:
         return Response({'code': 403, 'msg': '您不是教練'}, status=403)
 
-    full_schedule_visible = _coach_can_view_full_schedule(coach)
-    visible_start, visible_end = _coach_visible_window()
+    _, visible_end = _coach_visible_window(coach)
     qs = Booking.objects.live().filter(
         reservation__preferred_coach=coach,
         reservation__group__client=request.tenant,
@@ -5501,20 +5585,12 @@ def coach_my_calendar(request, client_code):
     ).distinct().order_by('date', 'start_time')
     qs = _with_current_schedule_payment(qs, 'reservation__group_id')
 
-    if not full_schedule_visible:
-        qs = qs.filter(date__lte=visible_end)
-
     query_start, query_end = _query_date_bounds(request)
+    end_date = min(query_end, visible_end) if query_end and visible_end else query_end or visible_end
     if query_start:
         qs = qs.filter(date__gte=query_start)
-    if query_end:
-        qs = qs.filter(date__lte=query_end)
-    if full_schedule_visible:
-        equipment_start = query_start
-        equipment_end = query_end
-    else:
-        equipment_start = query_start
-        equipment_end = min([d for d in [visible_end, query_end] if d])
+    if end_date:
+        qs = qs.filter(date__lte=end_date)
 
     items = []
     for b in qs:
@@ -5547,8 +5623,8 @@ def coach_my_calendar(request, client_code):
     items.extend(_equipment_assistance_calendar_items(
         tenant=request.tenant,
         coach=coach,
-        start_date=equipment_start,
-        end_date=equipment_end,
+        start_date=query_start,
+        end_date=end_date,
         include_coach=False,
         scheduled_only=True,
         completed_orders_only=True,
@@ -5562,7 +5638,7 @@ def coach_my_calendar(request, client_code):
         'data': {
             'list': items,
             'total': len(items),
-            'visibility_mode': 'full' if full_schedule_visible else 'recent_10_days',
+            'visibility_mode': _coach_schedule_visibility_mode(coach),
         },
     })
 

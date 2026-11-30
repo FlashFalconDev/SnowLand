@@ -116,18 +116,21 @@ function testPublicPicker() {
     sessions: [
       { id: 1, start_time: '09:00', end_time: '13:00', is_closed: true },
       { id: 2, start_time: '14:00', end_time: '17:00', is_full: true },
-      { id: 3, start_time: '17:00', end_time: '20:00' },
+      { id: 3, start_time: '17:00', end_time: '20:00', is_coach_occupied: true, unavailable_reason_zh: '所選教練已被占用' },
+      { id: 4, start_time: '20:00', end_time: '21:00' },
     ],
   })
   vm.runInContext(compile(`${usable}\nexports.cards = <div>${cards}</div>`), context)
   const buttons = context.exports.cards.props.children
   assert.equal(buttons[0].props.disabled, true)
   assert.equal(buttons[1].props.disabled, true)
-  assert.equal(buttons[2].props.disabled, false)
+  assert.equal(buttons[2].props.disabled, true)
+  assert.equal(buttons[3].props.disabled, false)
   assert.match(renderToStaticMarkup(buttons[0]), /已暫停接單/)
   assert.doesNotMatch(renderToStaticMarkup(buttons[0]), /新班/)
   buttons.forEach(button => button.props.onClick())
-  assert.deepEqual(calls, [3])
+  assert.match(renderToStaticMarkup(buttons[2]), /所選教練已被占用/)
+  assert.deepEqual(calls, [4])
 }
 
 testConsole().then(testPublicPicker).catch(error => {
