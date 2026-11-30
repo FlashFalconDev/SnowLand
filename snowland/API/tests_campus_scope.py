@@ -355,7 +355,8 @@ class CampusScopeApiTests(TestCase):
             reservation=reservation, date=timezone.localdate() - timedelta(days=1),
             start_time=time(9), end_time=time(11),
         )
-        member = MemberDetail.objects.create(reservation=reservation)
+        member = MemberDetail.objects.create(reservation=reservation,
+            insurance_data={'id_type': 'national_id', 'id_number': 'I234567895'})
         evaluation = CourseEvaluation.objects.create(booking=booking, member=member)
         cancellation = CancellationRequest.objects.create(group=group, reason='schedule')
         template = NotificationTemplate.objects.create(
@@ -472,7 +473,7 @@ class CampusScopeApiTests(TestCase):
         self.profile.save(update_fields=['admin_permissions'])
         own_group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus_a)
         other_group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus_b)
-        own = MemberDetail.objects.create(insurance_data={'full_name': 'QA 校區A'}, reservation=Reservation.objects.create(
+        own = MemberDetail.objects.create(insurance_data={'full_name': 'QA 校區A', 'id_type': 'national_id', 'id_number': 'I234567895'}, reservation=Reservation.objects.create(
             group=own_group, resort=self.resort_a,
         ))
         other = MemberDetail.objects.create(reservation=Reservation.objects.create(

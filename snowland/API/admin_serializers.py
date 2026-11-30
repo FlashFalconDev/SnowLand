@@ -36,7 +36,11 @@ from booking.assessment import RUBRIC_LOCATION, TECHNICAL_KEY, school_rubric, te
 from booking.coach_pre_course_summary import COACH_SUMMARY_LOCATION, summary_settings, validate_summary_fields
 from booking.legal_documents import INSURANCE_NOTICE_LOCATION_KEY, WAIVER_LOCATION_KEY, versioned_insurance_notice_metadata, versioned_waiver_metadata
 from booking.marketing_source import display_marketing_source
-from .admin_permissions import user_has_admin_permission
+from booking.insurance_identity import (
+    ID_REQUIRED, identity_changes_locked, identity_deductions, identity_version,
+    insurance_id_ready, insurance_id_valid, mask_id_number, normalize_id_number,
+)
+from .admin_permissions import can_correct_insurance_id, user_has_admin_permission
 
 
 logger = logging.getLogger(__name__)
@@ -2202,9 +2206,39 @@ class InsuranceProcessingInputSerializer(serializers.Serializer):
         return attrs
 
 
+class InsuranceIdentityCorrectionInputSerializer(serializers.Serializer):
+    id_type = serializers.CharField(max_length=32)
+    id_number = serializers.CharField(max_length=10)
+    expected_version = serializers.IntegerField(min_value=0)
+    reason = serializers.CharField(max_length=500)
+
+    def to_internal_value(self, data):
+        if not isinstance(data, dict) or set(data) - set(self.fields):
+            raise serializers.ValidationError({'msg': '只能更正保險證件並填寫原因'})
+        if type(data.get('expected_version')) is not int:
+            raise serializers.ValidationError({'msg': '請重新載入證件資料後再更正'})
+        if not isinstance(data.get('id_number'), str) or not isinstance(data.get('reason'), str):
+            raise serializers.ValidationError({'msg': '請填寫證件號碼及更正原因'})
+        return super().to_internal_value(data)
+
+    def validate(self, attrs):
+        if not insurance_id_valid(attrs['id_type'], attrs['id_number']):
+            raise serializers.ValidationError({'msg': ID_REQUIRED})
+        attrs['id_number'] = normalize_id_number(attrs['id_number'])
+        return attrs
+
+
+def masked_insurance_data(data):
+    result = {key: value for key, value in (data or {}).items() if key != 'id_version'}
+    if 'id_number' in result:
+        result['id_number'] = mask_id_number(result['id_number'])
+    return result
+
+
 class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
     waiver_requires_resign = serializers.SerializerMethodField()
     insurance_requires_update = serializers.SerializerMethodField()
+    insurance_id_needs_review = serializers.SerializerMethodField()
     can_remind = serializers.SerializerMethodField()
     can_mark_complete = serializers.SerializerMethodField()
     can_process_insurance = serializers.SerializerMethodField()
@@ -2216,7 +2250,7 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = MemberDetail
-        fields = ['id', 'member_name', 'order_number', 'sn', 'campus_name', 'age_range', 'guardian', 'insurance_completed_at', 'insurance_requires_update', 'waiver_completed_at', 'waiver_requires_resign', 'course_dates', 'can_mark_complete', 'can_remind', 'can_process_insurance',
+        fields = ['id', 'member_name', 'order_number', 'sn', 'campus_name', 'age_range', 'guardian', 'insurance_completed_at', 'insurance_requires_update', 'insurance_id_needs_review', 'waiver_completed_at', 'waiver_requires_resign', 'course_dates', 'can_mark_complete', 'can_remind', 'can_process_insurance',
                   'insurance_processing_status', 'insurance_premium_amount', 'insurance_premium_currency', 'insurance_processing_updated_at']
         read_only_fields = [name for name in fields if name != 'age_range']
 
@@ -2249,6 +2283,9 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
         from booking.pre_course_questions import insurance_questions_need_update
         return bool(obj.insurance_completed_at and insurance_questions_need_update(obj, self._document(obj)))
 
+    def get_insurance_id_needs_review(self, obj):
+        return self.context['request'].tenant.internal_code == 'snowland' and not insurance_id_ready(obj.insurance_data)
+
     def get_member_name(self, obj):
         return obj.display_name
 
@@ -2275,11 +2312,31 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
 
 
 class InsuranceRecordDetailAdminSerializer(InsuranceRecordAdminSerializer):
+    insurance_data = serializers.SerializerMethodField()
+    insurance_document = serializers.SerializerMethodField()
     member_email = serializers.SerializerMethodField()
     document_history = serializers.SerializerMethodField()
     online_signatures = serializers.SerializerMethodField()
     premium_policy = serializers.SerializerMethodField()
     insurance_eligibility = serializers.SerializerMethodField()
+
+    def get_insurance_data(self, obj):
+        if self.context['request'].tenant.internal_code == 'snowland':
+            return masked_insurance_data(obj.insurance_data)
+        return obj.insurance_data
+
+    def get_insurance_document(self, obj):
+        request = self.context['request']
+        if request.tenant.internal_code != 'snowland':
+            return None
+        return {
+            'version': identity_version(obj.insurance_data or {}),
+            'can_correct': obj.reservation.status not in {'cancelled', 'deleted'}
+                           and can_correct_insurance_id(request.user, request.tenant),
+            'locked': identity_changes_locked(obj, has_deduction=identity_deductions(request.tenant.pk).filter(
+                member_record_id=obj.pk,
+            ).exists()),
+        }
 
     def get_premium_policy(self, obj):
         from booking.insurance_ledger import Kind, ledger_writable
@@ -2327,9 +2384,15 @@ class InsuranceRecordDetailAdminSerializer(InsuranceRecordAdminSerializer):
         ))
 
     def get_document_history(self, obj):
-        return [{'id':row.pk,'created_at':row.created_at,'reason':row.revision.reason,
-                 'version':row.revision.version,'snapshot':row.snapshot}
-                for row in obj.course_document_revisions.select_related('revision').order_by('-pk')]
+        history = []
+        mask = self.context['request'].tenant.internal_code == 'snowland'
+        for row in obj.course_document_revisions.select_related('revision').order_by('-pk'):
+            snapshot = row.snapshot
+            if mask and 'insurance_data' in snapshot:
+                snapshot = {**snapshot, 'insurance_data': masked_insurance_data(snapshot['insurance_data'])}
+            history.append({'id': row.pk, 'created_at': row.created_at, 'reason': row.revision.reason,
+                            'version': row.revision.version, 'snapshot': snapshot})
+        return history
 
     def get_member_email(self, obj):
         if obj.user_id and obj.user.email:
@@ -2341,7 +2404,7 @@ class InsuranceRecordDetailAdminSerializer(InsuranceRecordAdminSerializer):
         fields = InsuranceRecordAdminSerializer.Meta.fields + [
             'premium_policy', 'member_email', 'insurance_data', 'waiver_signature', 'waiver_document_version',
             'waiver_document_snapshot', 'media_consent', 'document_history', 'online_signatures', 'pre_course_answers',
-            'insurance_eligibility',
+            'insurance_eligibility', 'insurance_document',
         ]
         read_only_fields = fields
 

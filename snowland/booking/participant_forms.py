@@ -2,6 +2,8 @@ from datetime import date
 
 from django.utils import timezone
 
+from .insurance_identity import insurance_id_ready
+
 
 # Customer's current declaration / slide 16 rule, not inferred from age buckets.
 GUARDIAN_AGE_LIMIT = 18
@@ -39,8 +41,9 @@ def signer_details_complete(data):
     return role == 'self'
 
 
-def insurance_details_complete(data):
+def insurance_details_complete(data, *, require_valid_id=True):
     return bool(
         all(str(data.get(key) or '').strip() for key in ('full_name', 'birth_date', 'id_number', 'phone'))
+        and (not require_valid_id or insurance_id_ready(data))
         and signer_details_complete(data)
     )

@@ -3,6 +3,7 @@
  * 集中管理誰是 manager / coach
  */
 import { useState } from 'react'
+import { currentClientCode } from '@/utils/tenant'
 import { useSearchParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { Search, Shield, UserCog, Loader2, AlertCircle, Crown, Star, AlertTriangle, UserPlus, Users } from 'lucide-react'
@@ -433,7 +434,7 @@ function StaffPositionManager({ onClose }: { onClose: () => void }) {
   }
   const choices = new Set(candidate.permissions.filter(key => hasAdminPermission(candidate, key) && (
     !['site_tracking', 'checkout_policies'].includes(key) || (draft.role === 'hq_admin' && draft.all_campuses)
-  )))
+  ) && (key !== 'insurance_id_correct' || currentClientCode() === 'snowland')))
   const groups = consoleNavigation.map(group => {
     const permissions = new Map<string, string[]>()
     for (const page of group.pages) {
@@ -443,8 +444,12 @@ function StaffPositionManager({ onClose }: { onClose: () => void }) {
       permissions.set(page.access, labels)
     }
 
-    if (group.id === 'members' && choices.has('insurance_ledger_deduct')) {
-      permissions.set('insurance_ledger_deduct', ['保險預付保費扣款'])
+    if (group.id === 'members') {
+      for (const definition of definitions) {
+        if (['insurance_ledger_deduct', 'insurance_id_correct'].includes(definition.key) && choices.has(definition.key)) {
+          permissions.set(definition.key, [definition.label])
+        }
+      }
     }
     if (group.id === 'orders') {
       for (const definition of definitions) {

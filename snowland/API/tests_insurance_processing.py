@@ -12,11 +12,13 @@ from booking.models import Booking, MemberDetail, Reservation, ReservationGroup
 
 
 class InsuranceProcessingTests(TestCase):
+    document = {'full_name': 'QA 原學員', 'id_type': 'national_id', 'id_number': 'I234567895'}
+
     def setUp(self):
         fixtures.CampusScopeApiTests.setUp(self)
         self.group = ReservationGroup.objects.create(client=self.tenant,campus=self.campus_a)
         self.member = MemberDetail.objects.create(reservation=Reservation.objects.create(group=self.group),
-            insurance_data={'full_name':'QA 原學員'},insurance_completed_at=timezone.now(),
+            insurance_data=self.document,insurance_completed_at=timezone.now(),
             waiver_signature='QA 原簽名',waiver_document_version='QA-v1',waiver_document_snapshot='QA 原文件')
         self.api = APIClient()
         self.api.force_authenticate(self.superuser)
@@ -214,7 +216,7 @@ class InsuranceProcessingTests(TestCase):
         self.assertEqual(self.member.insurance_premium_currency,'JPY')
         self.assertEqual(self.member.insurance_processing_updated_by_id,self.superuser.pk)
         self.assertIsNotNone(self.member.insurance_processing_updated_at)
-        self.assertEqual(self.member.insurance_data,{'full_name':'QA 原學員'})
+        self.assertEqual(self.member.insurance_data,self.document)
         self.assertEqual(self.member.waiver_signature,'QA 原簽名')
         self.assertEqual(self.member.waiver_document_snapshot,'QA 原文件')
 
@@ -227,7 +229,7 @@ class InsuranceProcessingTests(TestCase):
                 response=self.api.post(self.report_url,self.payload(**changes),format='json')
                 self.assertEqual(response.status_code,400,response.data)
         self.member.refresh_from_db()
-        self.assertEqual(self.member.insurance_data,{'full_name':'QA 原學員'})
+        self.assertEqual(self.member.insurance_data,self.document)
         self.assertEqual(self.member.insurance_processing_status,'pending')
 
     def test_mark_insured_requires_explicit_confirmation_and_never_sets_form_or_signature(self):
@@ -269,7 +271,7 @@ class InsuranceProcessingTests(TestCase):
         self.member.refresh_from_db()
         self.assertEqual(self.member.insurance_processing_status,'checking')
         self.assertEqual(self.member.insurance_processing_updated_by_id,self.manager.pk)
-        self.assertEqual(self.member.insurance_data,{'full_name':'QA 原學員'})
+        self.assertEqual(self.member.insurance_data,self.document)
         self.assertEqual(self.member.waiver_signature,'QA 原簽名')
         self.assertEqual(self.member.waiver_document_snapshot,'QA 原文件')
 
@@ -282,7 +284,7 @@ class InsuranceProcessingTests(TestCase):
         self.assertEqual(result.status_code,200,result.data)
         self.member.refresh_from_db()
         self.assertEqual(self.member.insurance_processing_status,'insured')
-        self.assertEqual(self.member.insurance_data,{'full_name':'QA 原學員'})
+        self.assertEqual(self.member.insurance_data,self.document)
         self.assertEqual(self.member.waiver_document_version,'QA-v1')
 
     def test_assistant_processing_requires_current_permission_scope_and_csrf(self):

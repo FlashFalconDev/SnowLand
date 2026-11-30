@@ -1544,7 +1544,7 @@ class OperationsTests(TestCase):
             'ski_skills': [],
             'insurance_data': {
                 'full_name': '測試學員', 'birth_date': '1990-01-01',
-                'id_number': 'TEST123', 'phone': '0900000000',
+                'id_type': 'national_id', 'id_number': 'I234567895', 'phone': '0900000000',
             },
             'waiver_agreed': True,
             'waiver_signature': '測試學員',
@@ -1642,7 +1642,7 @@ class OperationsTests(TestCase):
             'age_range': '25-35y',
             'insurance_data': {
                 'full_name': '測試學員', 'birth_date': '1990-01-01',
-                'id_number': 'TEST123', 'phone': '0900000000',
+                'id_type': 'national_id', 'id_number': 'I234567895', 'phone': '0900000000',
             },
             'waiver_agreed': True,
             'waiver_signature': '測試學員',
@@ -1974,7 +1974,8 @@ class OperationsTests(TestCase):
         self.assertEqual(APIClient().get(f'/booking/snowland/api/staff-booking-link/{link.token}/').status_code, 404)
 
     def test_insurance_staff_can_complete_only_assigned_campus_record(self):
-        member = MemberDetail.objects.create(reservation=self.reservation, user=self.user)
+        member = MemberDetail.objects.create(reservation=self.reservation, user=self.user,
+            insurance_data={'id_type': 'national_id', 'id_number': 'I234567895'})
         staff = User.objects.create_user('insurance-staff')
         profile = staff.userprofile
         profile.is_manager = True
@@ -2007,7 +2008,8 @@ class OperationsTests(TestCase):
         )
 
     def test_insurance_records_cannot_create_or_delete_member_details(self):
-        member = MemberDetail.objects.create(reservation=self.reservation, user=self.user)
+        member = MemberDetail.objects.create(reservation=self.reservation, user=self.user,
+            insurance_data={'id_type': 'national_id', 'id_number': 'I234567895'})
         evaluation = CourseEvaluation.objects.create(booking=self.booking_1, member=member)
         admin = User.objects.create_superuser('insurance-admin', 'insurance-admin@example.com', 'pw')
         api = APIClient(); api.force_authenticate(admin)
@@ -2031,7 +2033,7 @@ class OperationsTests(TestCase):
         version = get_current_waiver(self.reservation.group.client)['version']
         member = MemberDetail.objects.create(
             reservation=self.reservation, user=self.user, age_range='7-12y',
-            insurance_data={'full_name': 'QA 學員', 'id_number': 'QA-NOT-REAL',
+            insurance_data={'full_name': 'QA 學員', 'id_type': 'national_id', 'id_number': 'I234567895',
                             'waiver_signer_role': 'guardian', 'guardian_name': 'QA 家長',
                             'guardian_relationship': '母親'},
             waiver_signature='QA 家長', waiver_document_version=version,
@@ -2046,7 +2048,7 @@ class OperationsTests(TestCase):
         self.assertNotIn('waiver_document_snapshot', row)
         detail = api.get(f'{url}{member.id}/')
         self.assertEqual(detail.status_code, 200, detail.data)
-        self.assertEqual(detail.data['insurance_data'], member.insurance_data)
+        self.assertEqual(detail.data['insurance_data'], {**member.insurance_data, 'id_number': '••••••95'})
         self.assertEqual(detail.data['waiver_signature'], 'QA 家長')
         self.assertEqual(detail.data['waiver_document_snapshot'], 'QA 測試條款')
         self.assertEqual(detail.data['waiver_document_version'], version)

@@ -628,6 +628,16 @@ class MemberDetail(SoftDeleteModel):
             models.Index(fields=['reservation', 'is_deleted', 'is_active'], name='sl_member_res_live_active'),
         ]
 
+class InsuranceIdentityCorrection(models.Model):
+    """Audit evidence with masked values, separate from waiver and course history."""
+
+    member = models.ForeignKey(MemberDetail, on_delete=models.CASCADE, related_name='insurance_identity_corrections')
+    actor = models.ForeignKey(User, null=True, on_delete=models.SET_NULL)
+    created_at = models.DateTimeField(auto_now_add=True)
+    reason = models.CharField(max_length=500)
+    changes = models.JSONField()
+
+
 class MemberCourseDocumentRevision(SoftDeleteModel):
     objects = SoftDeleteManager()
     soft_delete_parents = (
