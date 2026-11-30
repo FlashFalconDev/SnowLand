@@ -440,3 +440,4 @@ class StaffIncentiveLine(SoftDeleteModel):
 
 
 from .vehicle_models import Vehicle, VehicleCharge, VehicleDeduction, VehicleExpense, VehiclePolicy, VehicleTrip  # noqa: E402,F401
+from .petty_cash_models import PettyCashAccount, PettyCashEntry, PettyCashExpense  # noqa: E402,F401

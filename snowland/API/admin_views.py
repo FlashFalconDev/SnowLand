@@ -5138,6 +5138,7 @@ def staff_list(request, client_code):
             campus_ids = list(profile.campuses.filter(client=request.tenant).values_list('id', flat=True))
             all_campuses = bool(is_manager and _staff_all_campuses(profile))
         except Exception:
+            profile = None
             is_manager = False
             is_coach = False
             admin_permissions = []
@@ -5163,6 +5164,7 @@ def staff_list(request, client_code):
             'permissions': admin_permissions,
             'position_ids': [*([COACH_POSITION_ID] if is_coach else []), *(pk for pk, _ in positions_by_user.get(u.id, []))],
             'position_names': [name for _, name in positions_by_user.get(u.id, [])],
+            'vehicle_petty_cash_apply': bool(getattr(profile, 'vehicle_petty_cash_apply', False) and is_coach),
             'role': role,
             'campus_ids': campus_ids,
             'all_campuses': all_campuses,
@@ -5221,9 +5223,12 @@ def update_customer_permission(request, client_code, user_id):
     if 'position_ids' in request.data:
         from .staff_positions import assign_staff_positions
 
-        if set(request.data) != {'position_ids'}:
+        if set(request.data) - {'position_ids', 'vehicle_petty_cash_apply'}:
             raise ValidationError({'msg': '員工職位與最大管理員請分開設定。'})
-        assign_staff_positions(request, writable_staff_profile(target_user, request.tenant), request.data['position_ids'])
+        if 'vehicle_petty_cash_apply' in request.data and type(request.data['vehicle_petty_cash_apply']) is not bool:
+            raise ValidationError({'msg': '車輛零用金申請權限格式不正確'})
+        assign_staff_positions(request, writable_staff_profile(target_user, request.tenant), request.data['position_ids'],
+                               request.data.get('vehicle_petty_cash_apply'))
         return Response({'code': 200, 'msg': '員工職位已更新'})
 
     raw_permissions = request.data.get('permissions', None)
@@ -5282,6 +5287,8 @@ def update_customer_permission(request, client_code, user_id):
             target_user.save(update_fields=['is_superuser'])
         profile.is_manager = is_manager
         profile.is_coach = is_coach
+        if not is_coach:
+            profile.vehicle_petty_cash_apply = False
         profile.role = role
         profile.all_campuses = all_campuses if is_manager else None
         if is_manager:
@@ -5995,7 +6002,7 @@ def admin_logout(request, client_code):
 @api_view(['GET'])
 @permission_classes([AllowAny])
 def admin_me(request, client_code):
-    from .admin_permissions import console_permissions_for_user
+    from .admin_permissions import console_permissions_for_user, has_vehicle_petty_cash_apply_grant
 
     if not request.user.is_authenticated:
         return Response({'code': 401, 'msg': '未登入'}, status=401)
@@ -6009,6 +6016,7 @@ def admin_me(request, client_code):
     is_coach = False
     role = ''
     assigned_campus_ids = []
+    profile = None
     tenant_coach = Coach.objects.filter(user=request.user, client=tenant).first()
 
     try:
@@ -6047,6 +6055,7 @@ def admin_me(request, client_code):
             'is_superuser': is_superuser,
             'is_manager': is_manager,
             'is_coach': is_coach,
+            'vehicle_petty_cash_apply': bool(is_coach and has_vehicle_petty_cash_apply_grant(profile)),
             'role': role,
             'assigned_campus_ids': assigned_campus_ids,
             'campuses': campus_items,

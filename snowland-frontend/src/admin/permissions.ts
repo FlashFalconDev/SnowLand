@@ -22,6 +22,10 @@ export function hasAdminPermission(user: AdminUser | null | undefined, permissio
     return !!user?.is_manager && user.role === 'hq_admin' && !!user.can_view_all_campuses
       && (user.permissions || []).includes(permission)
   }
+  if (permission === 'vehicle_petty_cash_finance') {
+    return !!user?.is_manager && ['hq_admin', 'assistant'].includes(user.role || '') && !!user.can_view_all_campuses
+      && (user.permissions || []).includes(permission)
+  }
   if (permission === 'insurance_id_correct') {
     return !!user?.is_manager && ['insurance', 'hq_admin'].includes(user.role || '')
       && (user.permissions || []).includes(permission)
@@ -41,6 +45,10 @@ export function hasAdminPermission(user: AdminUser | null | undefined, permissio
   if (['recruitment', 'site_translations'].includes(permission) && !user.can_view_all_campuses) return false
   if (permission === 'contact_inbox' && (user.can_view_all_campuses === false || ['campus_manager', 'campus_principal', 'coach', 'photographer'].includes(user.role || ''))) return false
   return (user.permissions || []).includes(permission)
+}
+
+export function canApplyForVehiclePettyCash(user: AdminUser | null | undefined): boolean {
+  return user?.is_coach === true && user.vehicle_petty_cash_apply === true
 }
 
 export function canPrepareStaffBooking(user: AdminUser | null | undefined): boolean {

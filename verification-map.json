@@ -2,6 +2,33 @@
   "version": 1,
   "features": [
     {
+      "id": "vehicle-petty-cash",
+      "name": "車輛零用金",
+      "routes": {
+        "coach": "/{client_code}/console/my/vehicle-petty-cash",
+        "finance": "/{client_code}/console/vehicles/petty-cash",
+        "coachApi": "/api/admin/{client_code}/coach/vehicle-petty-cash/",
+        "financeApi": "/api/admin/{client_code}/vehicle-petty-cash/"
+      },
+      "permission": "指定教練的租戶成員資格需開啟 vehicle_petty_cash_apply。管理與審核需明確指派 vehicle_petty_cash_finance 給全校區總部或行政，且禁止自審。",
+      "testEnvironment": "SQLite 記憶體測試庫或隔離 MySQL 8.4。瀏覽器使用本機服務與合成收據、教練及財務帳號。",
+      "checks": [
+        {
+          "id": "api-vehicle-petty-cash",
+          "commands": [
+            "cd snowland; python manage.py test API.tests_petty_cash API.tests_vehicles --settings=snowland.test_settings",
+            "cd snowland; python manage.py test API.tests_petty_cash API.tests_vehicles --settings=snowland.test_settings_mysql"
+          ],
+          "expected": "核准交易不可透支或重扣。流水可沖正且保留原分錄。收據拒絕非授權者。CSV 來源可去重，回填後退出待入帳。已核銷及私用行程拒絕，保費與薪扣帳務無新增分錄。"
+        },
+        {
+          "id": "console-vehicle-petty-cash",
+          "commands": ["cd snowland-frontend; cmd /c npm test", "cd snowland-frontend; cmd /c npm run build"],
+          "expected": "指定教練從我的用車進入，送出收據與支出。財務儲值、審核、下載 CSV、填參考號及沖正後，可核對餘額和狀態。"
+        }
+      ]
+    },
+    {
       "id": "referral-fees",
       "name": "教練現金介紹費",
       "routes": {

@@ -44,6 +44,7 @@ class TenantStaffMembership(models.Model):
     client = models.ForeignKey('Client.Client', on_delete=models.PROTECT, related_name='staff_memberships')
     is_manager = models.BooleanField(default=False)
     is_coach = models.BooleanField(default=False)
+    vehicle_petty_cash_apply = models.BooleanField(default=False, db_default=False)
     role = models.CharField(max_length=30, choices=ROLE_CHOICES, blank=True, default='')
     admin_permissions = models.JSONField(default=None, blank=True, null=True)
     campuses = models.ManyToManyField('Resorts.Campus', blank=True, related_name='staff_memberships')
