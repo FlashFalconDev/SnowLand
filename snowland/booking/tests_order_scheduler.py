@@ -213,6 +213,7 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
         self.assertEqual(response.status_code, 200, response.data)
         self.assertTrue(all(scheduled for _, scheduled in self.assignments(target)))
         self.assertEqual(target.group.reservations.count(), 2)
+        self.assertEqual(target.group.payments.get().status, 'unpaid')
 
     def test_november_11_to_13_failure_does_not_keep_a_partial_split_or_old_move(self):
         target = self.request_with_split()

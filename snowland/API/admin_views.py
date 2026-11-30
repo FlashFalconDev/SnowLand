@@ -2851,7 +2851,9 @@ class OrderAdminViewSet(ModelViewSet):
                                 reservation.status = 'manually_assigned'
                             reservation.assignment_unpublished_until = None
                             reservation.save(update_fields=['is_preferred_coach', 'status', 'assignment_unpublished_until'])
-                    from booking.operations import record_order_revision
+                    from booking.operations import record_order_revision, sync_group_payment_window
+                    if reservations_to_assign:
+                        sync_group_payment_window(instance)
                     record_order_revision(instance, user=request.user, change_type='modify', reason=data.get('reason', '後台修改並重新排課'))
                 return Response({
                     'code': 200,

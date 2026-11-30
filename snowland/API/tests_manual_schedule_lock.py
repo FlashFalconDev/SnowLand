@@ -5,8 +5,9 @@ from django.test import TestCase
 from django.utils import timezone
 
 from API import tests_order_assignment_scope as fixtures
+from booking.api_views import get_group_payment_hold
 from booking.models import Booking, OrderRevision, Reservation
-from booking.scheduler import assign_coachs
+from booking.scheduler import assign_coachs, reassign_single_reservation
 from Coursekit.models import CourseCategory, CourseType
 
 
@@ -114,6 +115,19 @@ class ManualScheduleLockTests(TestCase):
         lock_url = f'{self.url}reservations/{self.reservation.pk}/scheduling-lock/'
         self.assertEqual(self.api.put(lock_url, {'locked': True}, format='json').status_code, 403)
         self.assertFalse(LogEntry.objects.exists())
+
+    def test_locked_course_released_by_a_coach_rejection_still_requires_manual_assignment(self):
+        self.coach()
+        self.reservation.scheduling_locked = True
+        self.reservation.save(update_fields=['scheduling_locked'])
+
+        self.assertFalse(reassign_single_reservation(self.reservation.pk))
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.status, 'auto_assignment_failed')
+        self.assertTrue(self.reservation.scheduling_locked)
+        self.assertIsNone(self.reservation.preferred_coach_id)
+        self.assertFalse(self.booking.is_scheduled)
+        self.assertEqual(get_group_payment_hold(self.group)[1], 'scheduling_failed')
 
     def test_completed_and_form_filled_history_are_not_reassigned(self):
         for status in ('completed', 'form_filled'):

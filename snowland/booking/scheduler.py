@@ -1107,7 +1107,7 @@ def reassign_single_reservation(reservation_id):
         return False
     if reservation.scheduling_locked:
         if reservation.status == 'created' and reservation.preferred_coach_id is None:
-            reservation.status = 'manual_assignment_needed'
+            reservation.status = 'auto_assignment_failed'
             reservation.save(update_fields=['status'])
         return False
     
