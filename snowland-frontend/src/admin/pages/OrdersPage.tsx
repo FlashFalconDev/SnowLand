@@ -180,6 +180,13 @@ export default function OrdersPage({ mode }: { mode?: OrderWorkflow | 'export' }
     : <FullOrdersPage workflow={mode} />
 }
 
+function OrderCourseCategory({ name }: { name: string | null }) {
+  return <div className="flex justify-between gap-3">
+    <span className="shrink-0 text-gray-500 dark:text-gray-300">課程大類</span>
+    <span className="min-w-0 break-words text-right text-gray-900 dark:text-white">{name || '未設定'}</span>
+  </div>
+}
+
 function CampusManagerOrdersPage({ isPrincipal, workflow }: { isPrincipal: boolean; workflow?: OrderWorkflow }) {
   const [searchParams] = useSearchParams()
   const [page, setPage] = useState(1)
@@ -226,6 +233,7 @@ function CampusManagerOrdersPage({ isPrincipal, workflow }: { isPrincipal: boole
         <CapacityConflictBanner conflict={order.capacity_conflict} />
         {order.sessions.map((session, index) => <div key={`${session.date}-${index}`} className="rounded-lg bg-gray-50 p-3 text-sm text-gray-700 dark:bg-gray-700 dark:text-gray-200">
           <div className="font-medium">{session.date}　{session.start_time.slice(0, 5)}–{session.end_time.slice(0, 5)} · {session.course_type || '課程'}</div>
+          <OrderCourseCategory name={session.course_category_name} />
           <div className="mt-1 text-xs text-gray-500 dark:text-gray-300">{session.number_of_people} 人 · 程度：{formatAbilityLevel(session.ability_level)} · 年齡：{session.age_ranges.filter(Boolean).join('、') || '未填'}</div>
         </div>)}
       </div>}
@@ -1127,6 +1135,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
               <div className="bg-gray-50 dark:bg-gray-700 rounded-lg p-4 space-y-2 text-sm">
                 <div className="flex justify-between"><span className="text-gray-500">雪場</span><span className="text-gray-900 dark:text-white">{r.resort}</span></div>
                 <div className="flex justify-between"><span className="text-gray-500">課程類型</span><span className="text-gray-900 dark:text-white">{r.course_type}</span></div>
+                <OrderCourseCategory name={r.course_category_name} />
                 <div className="flex justify-between"><span className="text-gray-500">能力等級</span><span className="text-gray-900 dark:text-white">{formatAbilityLevel(r.ability_level)}</span></div>
                 <div className="flex justify-between items-center">
                   <span className="text-gray-500">教練</span>

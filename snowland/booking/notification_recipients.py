@@ -14,8 +14,10 @@ COURSE_RECIPIENT_EVENTS = {'pre_course', 'missing_documents', 'line_group'}
 
 def documents_missing(member, document):
     insurance = member.insurance_data if isinstance(member.insurance_data, dict) else {}
+    # Existing reminder eligibility should not start a new mailing for a
+    # historical acknowledgement. Insurance operations check the document separately.
     return not (
-        member.insurance_completed_at and insurance_details_complete(insurance)
+        member.insurance_completed_at and insurance_details_complete(insurance, require_valid_id=False)
         and not insurance_questions_need_update(member, document)
         and member.waiver_completed_at and member.waiver_signature and not member.waiver_resign_required
         and member.waiver_document_version == document['version'] and signer_details_complete(insurance)

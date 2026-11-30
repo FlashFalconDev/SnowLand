@@ -10,7 +10,7 @@ from Client.models import Client
 from Control.models import TenantStaffPosition, UserProfile
 from Resorts.models import Campus
 
-from .admin_permissions import DEFAULT_ALL_ADMIN_PERMISSIONS, ORDER_BALANCE_PERMISSIONS, ROLE_DEFAULT_PERMISSIONS, normalize_admin_permissions, user_has_admin_permission
+from .admin_permissions import DEFAULT_ALL_ADMIN_PERMISSIONS, INSURANCE_ID_CORRECTION_ROLES, ORDER_BALANCE_PERMISSIONS, ROLE_DEFAULT_PERMISSIONS, normalize_admin_permissions, user_has_admin_permission
 from .admin_views import IsTenantManager, _require_headquarters
 
 
@@ -22,10 +22,14 @@ CAMPUS_ORDER_RESTRICTIONS = {'order_edit', 'order_payments', 'order_refunds'} | 
 
 def usable_permissions(permissions, role, all_campuses):
     blocked = set()
+    if role not in INSURANCE_ID_CORRECTION_ROLES:
+        blocked.add('insurance_id_correct')
     if role not in {'hq_admin', 'campus_principal', 'campus_manager'}:
         blocked.add('vehicle_review')
     if role not in {'hq_admin', 'assistant'}:
         blocked.add('vehicle_finance')
+    if role not in {'hq_admin', 'assistant'} or not all_campuses:
+        blocked.add('vehicle_petty_cash_finance')
     if role != 'hq_admin' or not all_campuses:
         blocked.update(HEADQUARTERS_ONLY)
     if role in {'campus_manager', 'campus_principal'}:
@@ -76,14 +80,25 @@ def apply_position_access(profile, positions, is_coach):
     profile.campuses.set(campuses)
 
 
-def assign_staff_positions(request, profile, raw_ids):
+def assign_staff_positions(request, profile, raw_ids, petty_cash_apply=None):
     if not isinstance(raw_ids, list) or any(type(value) is not int or value < 0 for value in raw_ids):
         raise ValidationError({'msg': '職位必須是有效的清單。'})
     ids = set(raw_ids) - {COACH_POSITION_ID}
     positions = list(TenantStaffPosition.objects.filter(client=request.tenant, pk__in=ids).order_by('id'))
     if len(positions) != len(ids):
         raise ValidationError({'msg': '所選職位不存在或不屬於這個租戶。'})
-    apply_position_access(profile, positions, COACH_POSITION_ID in raw_ids)
+    is_coach = COACH_POSITION_ID in raw_ids
+    if petty_cash_apply is not None:
+        from Coach.models import Coach
+
+        if type(petty_cash_apply) is not bool or (
+            petty_cash_apply and (not is_coach or not Coach.objects.filter(client=request.tenant, user=profile.user).exists())
+        ):
+            raise ValidationError({'msg': '車輛零用金申請權限須指派給本校已綁定帳號的教練'})
+        profile.vehicle_petty_cash_apply = petty_cash_apply
+    if not is_coach:
+        profile.vehicle_petty_cash_apply = False
+    apply_position_access(profile, positions, is_coach)
     profile.positions.set(positions)
 
 
@@ -171,6 +186,8 @@ def save_position(request, position):
     position.role = role
     position.all_campuses = all_campuses
     position.permissions = usable_permissions(raw_permissions, role, all_campuses)
+    if request.tenant.internal_code != 'snowland':
+        position.permissions = [key for key in position.permissions if key != 'insurance_id_correct']
     position.save()
     position.campuses.set(campuses)
     return position

@@ -19,6 +19,7 @@ import OrderImportPage from './pages/OrderImportPage'
 import CustomersPage from './pages/CustomersPage'
 import SchedulingPage from './pages/SchedulingPage'
 import VehiclePage from './pages/VehiclePage'
+import VehiclePettyCashPage from './pages/VehiclePettyCashPage'
 import VehicleGuidePage from './pages/help/VehicleGuidePage'
 import CoachWorkloadPanel from './components/CoachWorkloadPanel'
 import CoachLeavesPage from './pages/CoachLeavesPage'
@@ -65,6 +66,8 @@ const pages: Record<ConsolePath, ReactElement> = {
   'vehicles/review': <VehiclePage key="vehicle-review" mode="review" />,
   'vehicles/finance': <VehiclePage key="vehicle-finance" mode="finance" />,
   'my/vehicles': <VehiclePage key="vehicle-coach" mode="coach" />,
+  'my/vehicle-petty-cash': <VehiclePettyCashPage key="petty-cash-coach" personal />,
+  'vehicles/petty-cash': <VehiclePettyCashPage key="petty-cash-finance" />,
   'coach-workload': <CoachWorkloadPanel />,
   'coaches': <CoachesPage />,
   'coaches/leaves': <CoachLeavesPage />,

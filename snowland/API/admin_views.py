@@ -23,6 +23,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import Sum, Count, Max, Q, Prefetch, OuterRef, Subquery, Value
 from django.db.models.functions import Coalesce, Concat
 from django.utils import timezone
+from django.views.decorators.debug import sensitive_variables
 from django.shortcuts import get_object_or_404
 from calendar import monthrange
 from datetime import timedelta, datetime, date, time
@@ -62,6 +63,10 @@ from booking.order_testing import (
     set_order_test_status,
 )
 from booking.course_documents import INSURANCE_RECHECK_STATUSES
+from booking.insurance_identity import (
+    ID_CONFLICT, ID_LOCKED, ID_REQUIRED, ID_TYPES, identity_changes_locked, identity_deductions, identity_version,
+    insurance_id_ready, mask_id_number, masked_correction_reason,
+)
 from booking.capacity import (
     Slot, active_staff_link_holds, booking_slot, lock_booking_resources, reschedule_capacity_conflicts,
     slot_conflict_response,
@@ -111,9 +116,11 @@ from .admin_serializers import (
     InsuranceRecordAdminSerializer,
     InsuranceRecordDetailAdminSerializer,
     InsuranceProcessingInputSerializer,
+    InsuranceIdentityCorrectionInputSerializer,
 )
 from .admin_permissions import (
     ADMIN_PERMISSION_DEFINITIONS,
+    can_correct_insurance_id,
     get_user_admin_permissions,
     normalize_admin_permissions,
     user_has_admin_permission,
@@ -2036,12 +2043,13 @@ class OrderAdminViewSet(ModelViewSet):
                 'reservations',
                 queryset=Reservation.objects.live().select_related(
                     'resort',
-                    'course_type',
-                    'course_template',
+                    'course_type__category',
+                    'course_template__course_type__category',
                     'preferred_coach',
                     'shared_course_class',
                     'equipment_assistance_time_slot',
                 ).prefetch_related('bookings', 'members', 'rejected_coaches'),
+                to_attr='live_order_reservations' if self.action in ('list', 'retrieve') else None,
             ),
             Prefetch('payments', queryset=Payment.objects.live().order_by('-created_at', '-pk'),
                      to_attr='payments_by_recency'),
@@ -2672,7 +2680,7 @@ class OrderAdminViewSet(ModelViewSet):
                 if change:
                     new_interval = (change['new_date'], change['new_start_time'], change['new_end_time'])
                     if slot:
-                        slot = Slot(slot.template, *new_interval)
+                        slot = Slot(slot.template, *new_interval, resort_id=slot.resort_id)
                     coach_id = booking.reservation.preferred_coach_id
                     if coach_id and booking.reservation.is_preferred_coach and booking.reservation_id not in by_reservation:
                         coach_requests.append((booking, new_interval, coach_id))
@@ -3375,6 +3383,9 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         if any(question['required'] for question in insurance_questions):
             same_schema = Q(pre_course_answers__insurance__questions=insurance_questions)
             stale_insurance = ~Q(pre_course_answers__insurance__has_key='questions') | ~same_schema
+        if self.action == 'list' and self.request.tenant.internal_code == 'snowland':
+            # The SnowLand list filters after reading the JSON checksum.
+            status_filter = None
         if status_filter == 'missing':
             qs = qs.filter(Q(insurance_completed_at__isnull=True) | Q(waiver_completed_at__isnull=True) | stale_signature | stale_insurance)
         elif status_filter == 'completed':
@@ -3390,9 +3401,85 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
 
     def list(self, request, *args, **kwargs):
         response = wrap_list(self.get_queryset(), self.get_serializer_class(), request)
+        status_filter = request.query_params.get('status')
+        if request.tenant.internal_code == 'snowland' and status_filter in {'missing', 'completed'}:
+            rows = [
+                row for row in response.data['data']['list']
+                if (status_filter == 'completed') == bool(
+                    row['insurance_completed_at'] and row['waiver_completed_at']
+                    and not row['insurance_id_needs_review'] and not row['insurance_requires_update']
+                    and not row['waiver_requires_resign']
+                )
+            ]
+            response.data['data'].update(list=rows, total=len(rows))
         enabled, _ = insurance_eligibility_settings(request.tenant)
         response.data['data']['insurance_eligibility_enabled'] = enabled
         return response
+
+    @action(detail=True, methods=['get'], url_path='document-number')
+    @sensitive_variables()
+    def document_number(self, request, *args, **kwargs):
+        # Existing authorized detail readers can copy the number for manual submission.
+        if request.tenant.internal_code != 'snowland':
+            raise Http404
+        if not user_has_admin_permission(request.user, 'insurance_records', request.tenant):
+            raise PermissionDenied('沒有查閱保險證件的權限')
+        member = self.get_object()
+        number = (member.insurance_data or {}).get('id_number') or ''
+        return Response({'id_number': number}, headers={'Cache-Control': 'no-store'})
+
+    @action(detail=True, methods=['post'], url_path='correct-document')
+    @transaction.atomic
+    @sensitive_variables()
+    def correct_document(self, request, *args, **kwargs):
+        from booking.models import InsuranceIdentityCorrection
+
+        client = Client.objects.select_for_update().get(pk=request.tenant.pk)
+        if not can_correct_insurance_id(request.user, client):
+            raise PermissionDenied('沒有更正保險證件的權限')
+        member = self.get_object()
+        get_object_or_404(ReservationGroup.objects.live().select_for_update(), pk=member.reservation.group_id, client=client)
+        member = get_object_or_404(MemberDetail.objects.live().select_for_update(), pk=member.pk)
+        serializer = InsuranceIdentityCorrectionInputSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        corrected = serializer.validated_data
+        existing = member.insurance_data or {}
+        version = identity_version(existing)
+        if version != corrected['expected_version']:
+            return Response({'msg': ID_CONFLICT}, status=409)
+        if member.reservation.status in {'cancelled', 'deleted'}:
+            return Response({'msg': '此課程已取消，無法更正保險證件'}, status=409)
+        if identity_changes_locked(member, has_deduction=identity_deductions(client.pk).filter(
+            member_record_id=member.pk,
+        ).exists()):
+            return Response({'msg': ID_LOCKED}, status=409)
+        changes = {}
+        for key in ('id_type', 'id_number'):
+            previous = existing.get(key)
+            if previous != corrected[key]:
+                before, after = previous, corrected[key]
+                if key == 'id_number':
+                    before, after = mask_id_number(before), mask_id_number(after)
+                elif before not in ID_TYPES:
+                    before = None
+                changes[key] = {'before': before, 'after': after}
+        if not changes:
+            return Response({'msg': '證件資料相同，請核對要更正的內容'}, status=400)
+        member.insurance_data = {**existing, 'id_type': corrected['id_type'], 'id_number': corrected['id_number'], 'id_version': version + 1}
+        member.insurance_completed_at = None
+        if member.insurance_processing_status != 'ineligible':
+            member.insurance_processing_status = 'checking'
+        member.insurance_processing_updated_at = timezone.now()
+        member.insurance_processing_updated_by = request.user
+        member.save(update_fields=[
+            'insurance_data', 'insurance_completed_at', 'insurance_processing_status',
+            'insurance_processing_updated_at', 'insurance_processing_updated_by',
+        ])
+        InsuranceIdentityCorrection.objects.create(
+            member=member, actor=request.user, changes=changes,
+            reason=masked_correction_reason(corrected['reason'], existing.get('id_number'), corrected['id_number']),
+        )
+        return Response({'msg': '證件已更正'})
 
     @action(detail=True, methods=['get','post'], url_path='reminder')
     def reminder(self, request, *args, **kwargs):
@@ -3470,6 +3557,9 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                 return Response({'code': 400, 'msg': '不符投保資格僅能復原為對資料中'}, status=400)
             if next_status == 'insured' and previous_status != 'insured' and not data['confirm_insured']:
                 return Response({'code': 400, 'msg': '請確認已在保險公司完成投保；系統只記錄狀態，不會自動投保'}, status=400)
+            if (client.internal_code == 'snowland' and next_status == 'insured' and previous_status != 'insured'
+                    and not insurance_id_ready(member.insurance_data)):
+                return Response({'code': 400, 'msg': ID_REQUIRED}, status=400)
             fields = ['insurance_processing_status', 'insurance_processing_updated_at', 'insurance_processing_updated_by']
             if next_status != 'ineligible':
                 record_premium(member, account_for_update(client), insurance_ledger_settings(client),
@@ -3489,7 +3579,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         Client.objects.select_for_update().get(pk=request.tenant.pk)
         member = self.get_object()
         ReservationGroup.objects.live().select_for_update().get(pk=member.reservation.group_id)
-        member = get_object_or_404(self.get_queryset().select_for_update(), pk=member.pk)
+        member = get_object_or_404(MemberDetail.objects.live().select_for_update(), pk=member.pk)
         field = request.data.get('field')
         if field not in ('insurance', 'waiver'):
             return Response({'code': 400, 'msg': '完成項目不正確'}, status=400)
@@ -3500,6 +3590,8 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             return Response({'code': 409, 'msg': '課程或文件已更新，須由會員重新簽署，不能人工標記略過'}, status=409)
         if field == 'insurance' and insurance_questions_need_update(member, document):
             return Response({'code': 409, 'msg': '請先由學員補齊保險必填題目'}, status=409)
+        if field == 'insurance' and request.tenant.internal_code == 'snowland' and not insurance_id_ready(member.insurance_data):
+            return Response({'code': 409, 'msg': ID_REQUIRED}, status=409)
         target = 'insurance_completed_at' if field == 'insurance' else 'waiver_completed_at'
         if not getattr(member, target):
             setattr(member, target, timezone.now())
@@ -4119,6 +4211,63 @@ def customers_list(request, client_code):
 
 # ==================== Scheduling (Booking 列表) ====================
 
+def _add_schedule_order_days(items, tenant, serializer):
+    group_ids = {item['group_id'] for item in items if item['group_id'] is not None}
+    if not group_ids:
+        return
+
+    # The visible list scopes the orders. Include their lessons outside the date window or still awaiting assignment.
+    siblings = Booking.objects.live().filter(
+        reservation__group__client=tenant,
+        reservation__group_id__in=group_ids,
+    ).exclude(
+        reservation__status__in=('cancelled', 'deleted'),
+    ).exclude(reservation__shared_course_class__status='cancelled').select_related(
+        'reservation__resort', 'reservation__course_type__category', 'reservation__course_template',
+    ).only(
+        'date', 'course_type', 'course_name', 'reservation__group',
+        'reservation__resort__display_name', 'reservation__resort__client',
+        'reservation__course_type__name', 'reservation__course_type__category__name',
+        'reservation__course_type__category__service_type', 'reservation__course_template__name',
+    ).order_by()
+
+    dates_by_order = defaultdict(set)
+    resorts_by_order = defaultdict(dict)
+    for booking in siblings.iterator():
+        if serializer.get_event_type(booking) != 'course':
+            continue
+        group_id = booking.reservation.group_id
+        dates_by_order[group_id].add(booking.date)
+        resort = booking.reservation.resort
+        if resort:
+            resorts_by_order[group_id][resort.pk] = (
+                resort.display_name if resort.client_id in (None, tenant.pk) else ''
+            )
+
+    summaries = {}
+    date_indexes = {}
+    for group_id in group_ids:
+        dates = sorted(dates_by_order[group_id])
+        date_keys = [day.isoformat() for day in dates]
+        resorts = resorts_by_order[group_id]
+        date_indexes[group_id] = {day: index for index, day in enumerate(date_keys, 1)}
+        summaries[group_id] = {
+            'order_day_count': len(dates),
+            'order_dates_consecutive': bool(dates) and (dates[-1] - dates[0]).days + 1 == len(dates),
+            'order_same_resort': len(resorts) <= 1,
+            'order_dates': date_keys,
+            'order_resort_name': next(iter(resorts.values())) if len(resorts) == 1 else '',
+        }
+
+    for item in items:
+        group_id = item['group_id']
+        if group_id in summaries:
+            item.update(summaries[group_id])
+            item['order_day_index'] = (
+                date_indexes[group_id].get(item['date']) if item['event_type'] == 'course' else None
+            )
+
+
 class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
     permission_key = 'scheduling'
     serializer_class = BookingScheduleAdminSerializer
@@ -4193,6 +4342,7 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
             completed_orders_only=True,
             require_booking_scheduled=False,
         ))
+        _add_schedule_order_days(items, request.tenant, serializer.child)
         items = _sort_calendar_items(items)
         daily_summary = _daily_coach_availability_summary(
             tenant=getattr(request, 'tenant', None),
@@ -5046,6 +5196,7 @@ def staff_list(request, client_code):
             campus_ids = list(profile.campuses.filter(client=request.tenant).values_list('id', flat=True))
             all_campuses = bool(is_manager and _staff_all_campuses(profile))
         except Exception:
+            profile = None
             is_manager = False
             is_coach = False
             admin_permissions = []
@@ -5071,6 +5222,7 @@ def staff_list(request, client_code):
             'permissions': admin_permissions,
             'position_ids': [*([COACH_POSITION_ID] if is_coach else []), *(pk for pk, _ in positions_by_user.get(u.id, []))],
             'position_names': [name for _, name in positions_by_user.get(u.id, [])],
+            'vehicle_petty_cash_apply': bool(getattr(profile, 'vehicle_petty_cash_apply', False) and is_coach),
             'role': role,
             'campus_ids': campus_ids,
             'all_campuses': all_campuses,
@@ -5129,9 +5281,12 @@ def update_customer_permission(request, client_code, user_id):
     if 'position_ids' in request.data:
         from .staff_positions import assign_staff_positions
 
-        if set(request.data) != {'position_ids'}:
+        if set(request.data) - {'position_ids', 'vehicle_petty_cash_apply'}:
             raise ValidationError({'msg': '員工職位與最大管理員請分開設定。'})
-        assign_staff_positions(request, writable_staff_profile(target_user, request.tenant), request.data['position_ids'])
+        if 'vehicle_petty_cash_apply' in request.data and type(request.data['vehicle_petty_cash_apply']) is not bool:
+            raise ValidationError({'msg': '車輛零用金申請權限格式不正確'})
+        assign_staff_positions(request, writable_staff_profile(target_user, request.tenant), request.data['position_ids'],
+                               request.data.get('vehicle_petty_cash_apply'))
         return Response({'code': 200, 'msg': '員工職位已更新'})
 
     raw_permissions = request.data.get('permissions', None)
@@ -5190,6 +5345,8 @@ def update_customer_permission(request, client_code, user_id):
             target_user.save(update_fields=['is_superuser'])
         profile.is_manager = is_manager
         profile.is_coach = is_coach
+        if not is_coach:
+            profile.vehicle_petty_cash_apply = False
         profile.role = role
         profile.all_campuses = all_campuses if is_manager else None
         if is_manager:
@@ -5903,7 +6060,7 @@ def admin_logout(request, client_code):
 @api_view(['GET'])
 @permission_classes([AllowAny])
 def admin_me(request, client_code):
-    from .admin_permissions import console_permissions_for_user
+    from .admin_permissions import console_permissions_for_user, has_vehicle_petty_cash_apply_grant
 
     if not request.user.is_authenticated:
         return Response({'code': 401, 'msg': '未登入'}, status=401)
@@ -5917,6 +6074,7 @@ def admin_me(request, client_code):
     is_coach = False
     role = ''
     assigned_campus_ids = []
+    profile = None
     tenant_coach = Coach.objects.filter(user=request.user, client=tenant).first()
 
     try:
@@ -5955,6 +6113,7 @@ def admin_me(request, client_code):
             'is_superuser': is_superuser,
             'is_manager': is_manager,
             'is_coach': is_coach,
+            'vehicle_petty_cash_apply': bool(is_coach and has_vehicle_petty_cash_apply_grant(profile)),
             'role': role,
             'assigned_campus_ids': assigned_campus_ids,
             'campuses': campus_items,

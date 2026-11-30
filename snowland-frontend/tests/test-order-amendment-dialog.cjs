@@ -72,6 +72,52 @@ async function main(){
   assert.equal(coachUi.calls[2][2].changes[0].reprice_coach_fee,true)
   assert.equal(coachUi.calls[2][2].quote_token,'new-signed')
 
+  const resortTemplate={id:5,name:'QA 模板',duration_hours:3,is_active:true}
+  const targetTemplate={...resortTemplate,id:6,name:'QA 目標模板'}
+  const resortItem={...coachItem,resort_id:11,templates:[resortTemplate],discount_amount:500,
+    resort_options:[{id:12,name:'QA 新雪場',templates:[targetTemplate],coaches:[],equipment_slots:[]}]}
+  const resortUi=harness([], [resortItem])
+  resortUi.find(resortUi.render(),node=>node.type==='select').props.onChange({target:{value:'1'}})
+  const resortPicker=resortUi.find(resortUi.render(),node=>node.type==='select'&&React.Children.toArray(node.props.children).some(child=>child.props?.value===12))
+  resortPicker.props.onChange({target:{value:'12'}})
+  const resortMove={previous_id:11,previous_name:'QA',new_id:12,new_name:'QA 新雪場',reprice:false,
+    standard_amount:13000,standard_difference:3000,coach_name:'QA 目標教練',
+    vehicle:{review_required:true,target_needs_vehicle:true,trips:[],shared_occupancy:1}}
+  resortUi.setQuote({...preserve,payment_review_required:true,items:[{...preserve.items[0],resort_change:resortMove}]})
+  await resortUi.button('預覽差額').props.onClick()
+  assert.equal(resortUi.calls[0][2][0].resort_id,12)
+  assert.equal(resortUi.calls[0][2][0].courses[0].template_id,6)
+  assert.equal(resortUi.calls[0][2][0].reprice_resort,false)
+  assert.match(renderMarkup(resortUi.render()),/QA 新雪場.*目標雪場標準價.*排車、集合與通知待核對.*原付款連結可能已送出/)
+  resortUi.state[4]='QA更換雪場'
+  resortUi.state[5]=true
+  assert.equal(resortUi.button('確認保存修改').props.disabled,true)
+  resortUi.find(resortUi.render(),node=>node.type==='label'&&node.props.children?.[1]==='已核對並處理上述適用事項')
+    .props.children[0].props.onChange({target:{checked:true}})
+  await resortUi.button('確認保存修改').props.onClick()
+  assert.equal(resortUi.calls[1][2].resort_operations_reviewed,true)
+
+  const moveDraft = { ...resortUi.state[1] }
+  const addedCourse = { ...moveDraft.courses[0], booking_id:null, date:'2027-01-21' }
+  for (const changes of [
+    {number_of_people:2, ability_level_counts:{no_exp:2}},
+    {courses:[...moveDraft.courses, addedCourse]},
+  ]) {
+    const mixed = harness([1, {...moveDraft, ...changes}], [resortItem])
+    const message = '保價換雪場時不可同時變更計價條件。請拆成兩次改單，或勾選「依目標雪場另計差額」。'
+    assert.equal(mixed.find(mixed.render(),node=>node.props?.role==='alert').props.children,message)
+    assert.equal(mixed.button('預覽差額').props.disabled,true)
+    await mixed.button('預覽差額').props.onClick()
+    assert.equal(mixed.calls.length,0)
+
+    mixed.find(mixed.render(),node=>node.type==='input'&&node.props.type==='checkbox')
+      .props.onChange({target:{checked:true}})
+    assert.equal(mixed.find(mixed.render(),node=>node.props?.role==='alert'),null)
+    assert.equal(mixed.button('預覽差額').props.disabled,false)
+    await mixed.button('預覽差額').props.onClick()
+    assert.equal(mixed.calls[0][2][0].reprice_resort,true)
+  }
+
   assert.equal(ui.button('確認保存修改').props.disabled,false)
   await ui.button('確認保存修改').props.onClick()
   assert.equal(ui.calls[0][1],42);assert.equal(ui.calls[0][2].changes[0],draft)
@@ -90,6 +136,6 @@ async function main(){
   await ui.button('確認保存修改').props.onClick()
   assert.equal(ui.state[9],false);assert.equal(ui.state[2],null);assert.equal(ui.state[5],false)
   assert.equal(ui.button('確認保存修改').props.disabled,true)
-  console.log('PASS actual amendment dialog: confirmation gates, counts validation, immutable payload, 503 keeps retry key, 409 requires new preview')
+  console.log('PASS actual amendment dialog: resort preservation guard, confirmation gates, counts validation, immutable payload, 503 keeps retry key, 409 requires new preview')
 }
 main().catch(error=>{console.error(error);process.exitCode=1})

@@ -325,7 +325,7 @@ class CustomerJourneyTests(TestCase):
         self.assertEqual(bound.status_code, 200, bound.data)
         saved = participant_api.post(self.center, {'action': 'update_pre_course_form', 'member_id': learner.pk,
             'age_range': '25-35y', 'insurance_data': {'full_name': 'QA同行學員', 'birth_date': '1995-01-01',
-                'id_number': 'QA-NOT-A-REAL-ID', 'phone': '0900000001', 'waiver_signer_role': 'self'}}, format='json')
+                'id_type': 'national_id', 'id_number': 'I234567895', 'phone': '0900000001', 'waiver_signer_role': 'self'}}, format='json')
         self.assertEqual(saved.status_code, 200, saved.data)
         self.assertNotIn(learner.pk, [row['id'] for row in self.api.get(self.center).data['pre_course_forms']])
         own_view = participant_api.get(self.center).data

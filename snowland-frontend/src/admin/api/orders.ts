@@ -38,6 +38,8 @@ export interface OrderReservation {
   id: number
   resort: string
   course_type: string
+  course_category_id: number | null
+  course_category_name: string | null
   course_template_id?: number | null
   ability_level: string
   preferred_coach_id: number | null
@@ -140,6 +142,8 @@ export interface CampusManagerOrder {
     start_time: string
     end_time: string
     course_type: string
+    course_category_id: number | null
+    course_category_name: string | null
     number_of_people: number
     ability_level: string
     age_ranges: string[]
@@ -263,6 +267,8 @@ export interface OrderAmendmentCourse {
 }
 export interface OrderAmendmentItem {
   reservation_id: number
+  resort_id?: number
+  reprice_resort?: boolean
   number_of_people?: number
   language?: 'zh' | 'en' | 'yue'
   equipment?: 'rentWithoutyourself' | 'ownWithoutAssistance' | 'assistDuringCourse' | 'purchaseAssistanceTime' | null
@@ -275,10 +281,21 @@ export interface OrderAmendmentItem {
   courses: OrderAmendmentCourse[]
   removed_booking_ids?: number[]
 }
+export interface OrderAmendmentResortChange {
+  previous_id: number; previous_name: string; new_id: number; new_name: string; reprice: boolean
+  standard_amount: number; standard_difference: number
+  coach_id: number | null; coach_name: string
+  vehicle: {
+    review_required: boolean; target_needs_vehicle: boolean
+    shared_occupancy: number
+    trips: { id: number; resort_id: number | null; status: string; purpose: string; start: string; end: string }[]
+  }
+}
 export interface OrderAmendmentQuote {
   settlement?: AmendmentSettlement
   preserved_balances?: PreservedAmendmentBalance[]
   closure_warnings?: string[]
+  payment_review_required?: boolean
   previous_total: number; new_total: number; difference_amount: number
   status: 'preview_only'; notice: string; quote_token: string
   items: {
@@ -287,6 +304,7 @@ export interface OrderAmendmentQuote {
     courses: (OrderAmendmentCourse & { template_name: string })[]
     course_fee: number; coach_fee: number; language_fee: number; equipment_fee: number; discount_amount: number
     addon_fee: number | null
+    resort_change: OrderAmendmentResortChange | null
     previous_amount: number; new_amount: number; price_basis_changed: boolean
     price_mode: 'standard' | 'preserve' | 'coach_fee'
     coach_fee_change: { previous_fee: number; new_fee: number; difference_amount: number } | null
@@ -308,16 +326,21 @@ export interface OrderAmendmentConfirmation {
   reason: string
   confirmed: boolean
   reschedule?: boolean
+  resort_operations_reviewed?: boolean
 }
-export interface OrderAmendmentEditorItem extends OrderAmendmentItem {
+interface OrderAmendmentResortSettings {
+  templates: { id: number; name: string; is_active: boolean; duration_hours: number; minimum_group_size: number; max_capacity: number; sessions: { start_time: string; end_time: string }[] }[]
+  coaches: { id: number; name: string; customer_selectable: boolean }[]
+  equipment_slots: { id: number; name: string }[]
+}
+export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmendmentResortSettings {
   addon_fee: number | null
   coach_fee_known: boolean
   courses: (OrderAmendmentCourse & { booking_id: number; can_remove: boolean })[]
   resort: string; course_type: string; blocked_reason: string
+  resort_options: (OrderAmendmentResortSettings & { id: number; name: string })[]
+  resort_blocked_reason: string
   members: { id: number; name: string }[]
-  templates: { id: number; name: string; is_active: boolean; duration_hours: number; minimum_group_size: number; max_capacity: number; sessions: { start_time: string; end_time: string }[] }[]
-  coaches: { id: number; name: string; customer_selectable: boolean }[]
-  equipment_slots: { id: number; name: string }[]
 }
 export async function fetchOrderAmendmentOptions(orderId: number): Promise<{ items: OrderAmendmentEditorItem[] }> {
   const result = await adminApi.get(`/orders/${orderId}/amendment-options/`) as unknown as { data: { items: OrderAmendmentEditorItem[] } }
@@ -326,6 +349,7 @@ export async function fetchOrderAmendmentOptions(orderId: number): Promise<{ ite
 export interface OrderAmendmentResult {
   settlement?: AmendmentSettlement
   preserved_balances?: PreservedAmendmentBalance[]
+  resort_changes?: OrderAmendmentResortChange[]
   id: number; version: number; previous_total: number; new_total: number
   difference_amount: number; balance_amount: number
   status: 'included_in_order' | 'no_difference' | 'topup_due' | 'topup_reported' | 'refund_account_due' | 'refund_due' | 'settled' | 'superseded' | 'cancelled'

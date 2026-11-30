@@ -11,11 +11,16 @@ from rest_framework import serializers
 from Coach.models import Coach
 from Coursekit.models import CoursePricing, CourseTemplate, SeasonSetting
 from Resorts.models import EquipmentPricingTier, ResortFee
+from booking.capacity import Slot, booking_slot, reschedule_capacity_conflicts
 from booking.closures import active_booking_closures, closed_slot_message, matching_booking_closure
 from booking.models import Booking, EQUIPMENT_CHOICES, MemberDetail, Payment
 from booking.course_documents import INSURANCE_RECHECK_STATUSES
 from booking.operations import order_snapshot, outstanding_amendments
 from .manual_notifications import NotificationConflict
+from .order_amendment_resorts import (
+    check_destination_slots, choose_move_coach, has_location_addons, move_block_reason,
+    move_resorts, move_templates, payment_resort_review, vehicle_review,
+)
 
 
 class StrictInput(serializers.Serializer):
@@ -42,6 +47,8 @@ class AmendmentCourseInput(StrictInput):
 
 class AmendmentItemInput(StrictInput):
     reservation_id=WholeNumber(min_value=1)
+    resort_id=WholeNumber(min_value=1,required=False)
+    reprice_resort=serializers.BooleanField(required=False)
     number_of_people=WholeNumber(min_value=1,required=False)
     language=serializers.ChoiceField(choices=['zh','en','yue'],required=False)
     equipment=serializers.ChoiceField(choices=[key for key,_ in EQUIPMENT_CHOICES],allow_null=True,required=False)
@@ -70,6 +77,9 @@ def _editor_time(value):
 
 def _fail(message):
     raise serializers.ValidationError({'changes':message})
+
+
+_RESORT_PRESERVE_CONFLICT = '保價換雪場時不可同時變更計價條件。請拆成兩次改單，或勾選「依目標雪場另計差額」。'
 
 
 def _can_remove_booking(booking, now):
@@ -123,6 +133,23 @@ def _coach_fee_known(bookings, imported):
     return all((booking.fee_snapshot or {}).get('coach_fee_known', not imported) for booking in bookings)
 
 
+def _preserve_move_fees(reservation, existing, courses):
+    historical = _historical_lesson_fees(reservation, existing)
+    if len(historical) != len(existing):
+        for course in courses:
+            old = existing.get(course['booking_id'])
+            course['fee_snapshot'] = old.fee_snapshot if old else None
+        return
+    for course in courses:
+        course['fee_snapshot'] = dict(historical.get(course['booking_id'], {'course': 0, 'coach': 0}))
+    for key, total in (('course', reservation.course_fee), ('coach', reservation.coach_fee)):
+        courses[0]['fee_snapshot'][key] += total - sum(course['fee_snapshot'][key] for course in courses)
+    if reservation.addon_fee is not None:
+        allocated = sum(course['fee_snapshot'].get('addon') or 0 for course in courses)
+        first = courses[0]['fee_snapshot']
+        first['addon'] = (first.get('addon') or 0) + reservation.addon_fee - allocated
+
+
 def _quote_item(group,reservation,change, *, imported=False):
     from booking.api_views import compute_addon_fees_authoritative, resolve_equipment_assistance_time_slot, select_cart_group_course_template
     from booking.scheduler import coach_matches_course_template
@@ -130,12 +157,24 @@ def _quote_item(group,reservation,change, *, imported=False):
         raise NotificationConflict('完課／取消／刪除課程或跨訂單團體班不能在單一訂單直接改價')
     if not reservation.resort_id or reservation.resort.client_id!=group.client_id:
         _fail('這筆課程缺少可使用的雪場設定')
+    resort = reservation.resort
+    moving = change.get('resort_id', resort.pk) != resort.pk
+    reprice = change.get('reprice_resort', False)
+    preserve_resort_price = moving and not reprice
+    if reprice and not moving:
+        _fail('另計雪場差額須先選擇不同的目標雪場')
+    if moving:
+        resort = move_resorts(group, reservation).filter(pk=change['resort_id']).first()
+        if resort is None:
+            _fail('目標雪場必須屬於同一公司且由原校區開放')
     people=change.get('number_of_people',reservation.number_of_people)
     language=change.get('language',reservation.language)
     equipment=change.get('equipment',reservation.equipment)
-    slot_id=change.get('equipment_assistance_time_slot_id',reservation.equipment_assistance_time_slot_id)
+    slot_id=change.get('equipment_assistance_time_slot_id',None if moving else reservation.equipment_assistance_time_slot_id)
     old_discount=int(reservation.discount_amount or 0)
     discount=change.get('discount_amount',old_discount)
+    if moving and (discount != old_discount or change.get('reprice_coach_fee')):
+        _fail('更換雪場須沿用原有折抵，指定費請一併從雪場差額核對')
     specified=change.get('is_preferred_coach',reservation.is_preferred_coach)
     coach_id=change.get('preferred_coach_id',reservation.preferred_coach_id if specified else None)
     old_coach_id=reservation.preferred_coach_id if reservation.is_preferred_coach else None
@@ -148,11 +187,14 @@ def _quote_item(group,reservation,change, *, imported=False):
         if not (reservation.is_preferred_coach and reservation.preferred_coach_id==coach_id):
             candidates=candidates.filter(customer_selectable=True)
         if group.campus_id:candidates=candidates.filter(campuses__id=group.campus_id)
-        coach=candidates.filter(coachresort__resort_id=reservation.resort_id).distinct().first()
+        coach=candidates.filter(coachresort__resort=resort).distinct().first()
         if not coach or language not in coach.languages:
             _fail('這位教練不符合校區、雪場、語言或開放指定條件')
     existing={booking.pk:booking for booking in reservation.bookings.live().all()}
     coach_fee_known = _coach_fee_known(existing.values(), imported)
+    if moving and (imported and (not coach_fee_known or len(_historical_lesson_fees(reservation, existing)) != len(existing))
+                   or has_location_addons(group, existing)):
+        _fail('原匯入費用來源不明或有綁定雪場的加購，請先由行政核對原單')
     addon_fee = reservation.addon_fee
     removed_ids=change.get('removed_booking_ids',[])
     ids=[course['booking_id'] for course in change['courses'] if course.get('booking_id') is not None]+removed_ids
@@ -163,22 +205,38 @@ def _quote_item(group,reservation,change, *, imported=False):
         _fail('已開課、已有評量或已進入薪資紀錄的堂次不能移除')
     same_price_basis=(people==reservation.number_of_people and language==reservation.language and equipment==reservation.equipment
         and slot_id==reservation.equipment_assistance_time_slot_id and discount==old_discount)
+    if preserve_resort_price and (
+        not same_price_basis or coach_changed or removed_ids
+        or any(course.get('booking_id') is None for course in change['courses'])
+        or (slot_id is not None and equipment != 'purchaseAssistanceTime')
+    ):
+        _fail(_RESORT_PRESERVE_CONFLICT)
     same_slots=not removed_ids
     courses=[];templates=[]
+    template_source = move_templates(reservation, resort) if moving else CourseTemplate.objects.all()
     for item in change['courses']:
         booking=existing.get(item.get('booking_id'))
-        template=CourseTemplate.objects.select_related('course_type__category').prefetch_related('resorts','allowed_coaches','sessions').filter(
+        template=template_source.select_related('course_type__category').prefetch_related('resorts','allowed_coaches','sessions').filter(
             pk=item['template_id'],course_type__category__client=group.client,course_type_id=reservation.course_type_id).first()
-        if not template or (template.resorts.exists() and not template.resorts.filter(pk=reservation.resort_id).exists()):
+        if not template or (template.resorts.exists() and not template.resorts.filter(pk=resort.pk).exists()):
             _fail('課程模板不屬於此公司、課程類型或雪場')
         if item['end_time']<=item['start_time']:_fail('課程結束時間必須晚於開始時間')
         duration=_seconds(item['start_time'],item['end_time'])
         old_duration=_seconds(booking.start_time,booking.end_time) if booking else None
         unchanged_template=booking is not None and template.pk==(booking.course_template_id or reservation.course_template_id)
+        same_date_and_duration = booking is not None and item['date'] == booking.date and duration == old_duration
+        if preserve_resort_price and not same_date_and_duration:
+            _fail(_RESORT_PRESERVE_CONFLICT)
         if booking is None and (item['date'],item['start_time'])<=(now.date(),now.time()):
             _fail('新加堂次須安排在未來的上課時段')
         allowed={template.duration_hours*3600,*(_seconds(session.start_time,session.end_time) for session in template.sessions.all() if session.is_active)}
-        if duration not in allowed and not (unchanged_template and duration==old_duration):
+        sessions = list(template.sessions.all())
+        if moving and sessions and not any(
+            session.is_active and (session.start_time, session.end_time) == (item['start_time'], item['end_time'])
+            for session in sessions
+        ):
+            _fail('請選擇目標雪場模板已開放的堂次時段')
+        if duration not in allowed and not (not moving and unchanged_template and duration==old_duration):
             _fail('追加時數須選擇已設定時長與價格的課程模板，不會依時數猜測或免費加時')
         if people>template.max_capacity or (people<template.minimum_group_size and not template.shared_class_enabled):
             _fail('人數不符合課程模板的最低人數或最大容量')
@@ -188,25 +246,75 @@ def _quote_item(group,reservation,change, *, imported=False):
         if coach and (not coach_matches_course_template(coach,template) or template.allowed_coaches.exists() and not template.allowed_coaches.filter(pk=coach.pk).exists()):
             _fail('指定教練不符合這個課程模板的等級或名單')
         if booking is not None:
-            same_price_basis=same_price_basis and unchanged_template and item['date']==booking.date and duration==old_duration
+            same_price_basis=same_price_basis and unchanged_template and same_date_and_duration
         same_slots=same_slots and booking is not None and (item['start_time'],item['end_time'])==(booking.start_time,booking.end_time)
         templates.append(template);courses.append({**item,'booking_id':booking.pk if booking else None,'template_name':template.name})
     dates_changed=bool(removed_ids) or any(course['booking_id'] is None for course in courses)
-    if dates_changed:
+    if dates_changed or moving:
         ordered=sorted((course['date'],course['start_time'],course['end_time']) for course in courses)
         if any(left[0]==right[0] and left[2]>right[1] for left,right in zip(ordered,ordered[1:])):
             _fail('同一組的上課時段不可重疊')
-    coach_only=coach_changed and same_price_basis and same_slots
+    coach_only=not moving and coach_changed and same_price_basis and same_slots
     if not coach_fee_known and (change.get('reprice_coach_fee') or (coach_changed and not coach_only)):
         _fail('原指定費金額未知。請先人工核對原單，或單獨更換教練以保留原議價。')
     price_mode='standard'
     coach_fee_change=None
+    equipment_slot_id = slot_id
     if not coach_only:
         try:
-            resolve_equipment_assistance_time_slot(reservation.resort,equipment,slot_id,
+            equipment_slot, _ = resolve_equipment_assistance_time_slot(resort,equipment,slot_id,
                 duration_hours=templates[0].duration_hours,session_start_time=courses[0]['start_time'],course_template_id=templates[0].pk)
+            equipment_slot_id = equipment_slot.pk if equipment_slot else None
         except ValueError:_fail('請選擇適用於新課程、雪場與時段的裝備協助時間')
-    if coach_only:
+    resort_change = None
+    if moving:
+        from booking.api_views import ABILITY_LEVEL_KEYS, normalize_student_level_counts
+        levels = change.get('ability_level_counts')
+        if levels is not None:
+            try:
+                levels = normalize_student_level_counts({'abilityLevelCounts': levels}, people)
+            except ValueError as error:
+                _fail(str(error))
+        level = max(levels,key=ABILITY_LEVEL_KEYS.index) if levels else reservation.max_ability_level or 'no_exp'
+        check_destination_slots(group, [
+            Slot(template, course['date'], course['start_time'], course['end_time'], resort.pk)
+            for template, course in zip(templates, courses)
+        ])
+        assigned_coach = choose_move_coach(
+            group, reservation, resort, templates, courses, specified_coach=coach, language=language, required_level=level,
+        )
+        representative = select_cart_group_course_template(
+            [{'courseTemplateId': template.pk} for template in templates],reservation.course_type,resort,
+        )
+        _configured_addons(resort, coach, representative, people, equipment)
+        standard_coach, standard_language, standard_equipment = compute_addon_fees_authoritative(
+            resort=resort, coach=coach, course_type=reservation.course_type, language=language,
+            equipment_value=equipment, people_count=people, bookings_count=len(courses), course_template=representative,
+        )
+        lesson_fees = [_lesson_fee(resort, template, people, row['date']) for template,row in zip(templates,courses)]
+        target_standard = sum(lesson_fees) + standard_coach + standard_language + standard_equipment + (addon_fee or 0)
+        resort_change = {
+            'previous_id': reservation.resort_id, 'previous_name': reservation.resort.display_name,
+            'new_id': resort.pk, 'new_name': resort.display_name, 'reprice': reprice,
+            'standard_amount': target_standard, 'standard_difference': target_standard - discount - reservation.payment_amount,
+            'coach_id': assigned_coach.pk if assigned_coach else None, 'coach_name': assigned_coach.name if assigned_coach else '',
+            'vehicle': vehicle_review(group, reservation, resort, existing.values(), courses, will_be_scheduled=bool(assigned_coach)),
+        }
+        if reprice:
+            course_fee, coach_fee, language_fee, equipment_fee = sum(lesson_fees), standard_coach, standard_language, standard_equipment
+            if imported and not coach_changed:
+                historical = _historical_lesson_fees(reservation, existing)
+                coach_fee = reservation.coach_fee - sum(historical[pk]['coach'] for pk in removed_ids)
+            per_lesson, remainder = divmod(coach_fee, len(courses))
+            for index, (course, fee) in enumerate(zip(courses, lesson_fees)):
+                course['fee_snapshot'] = {'course': fee, 'coach': per_lesson + (index < remainder)}
+        else:
+            price_mode = 'preserve'
+            course_fee, coach_fee, language_fee, equipment_fee = (
+                reservation.course_fee, reservation.coach_fee, reservation.language_fee, reservation.equipment_rental_fee,
+            )
+            _preserve_move_fees(reservation, existing, courses)
+    elif coach_only:
         course_fee,coach_fee,language_fee,equipment_fee=reservation.course_fee,reservation.coach_fee,reservation.language_fee,reservation.equipment_rental_fee
         price_mode='preserve'
         if change.get('reprice_coach_fee'):
@@ -284,18 +392,21 @@ def _quote_item(group,reservation,change, *, imported=False):
                 snapshots[0]['addon'] = (snapshots[0]['addon'] or 0) + addon_fee - allocated
     subtotal=course_fee+coach_fee+language_fee+equipment_fee+(addon_fee or 0)
     new_amount=subtotal-discount
-    if coach_only:
+    if moving and price_mode == 'preserve':
+        new_amount = reservation.payment_amount
+    elif coach_only:
         new_amount=reservation.payment_amount+coach_fee-reservation.coach_fee
     if price_mode!='preserve' and (discount>subtotal or new_amount<0):
         _fail('原折抵金額超過修改後總價，請先核對並調整折抵金額')
-    changed_documents=dates_changed or any(course['date']!=existing[course['booking_id']].date or course['template_id']!=(existing[course['booking_id']].course_template_id or reservation.course_template_id) for course in courses)
+    changed_documents=moving or dates_changed or any(course['date']!=existing[course['booking_id']].date or course['template_id']!=(existing[course['booking_id']].course_template_id or reservation.course_template_id) for course in courses)
     retained=change.get('retained_member_ids')
     reviewed_members=[member for member in reservation.members.live().all() if retained is None or member.pk in retained] if changed_documents else []
     return {'reservation_id':reservation.pk,'number_of_people':people,'language':language,'equipment':equipment,
+        'resort_id':resort.pk,'resort_change':resort_change,'equipment_assistance_time_slot_id':equipment_slot_id,
         'is_preferred_coach':specified,'preferred_coach_id':coach_id,'courses':courses,'removed_booking_ids':removed_ids,
         'course_documents_changed':changed_documents,'course_fee':course_fee,'coach_fee':coach_fee,'addon_fee':addon_fee,
         'language_fee':language_fee,'equipment_fee':equipment_fee,'discount_amount':discount,'previous_amount':reservation.payment_amount,
-        'new_amount':new_amount,'price_basis_changed':dates_changed or not same_price_basis or (coach_changed and not coach_only),
+        'new_amount':new_amount,'price_basis_changed':moving or dates_changed or not same_price_basis or (coach_changed and not coach_only),
         'price_mode':price_mode,'coach_fee_change':coach_fee_change,
         'participant_review_required':people!=reservation.number_of_people,
         'discount_changed':discount!=old_discount,'ability_level_counts':change.get('ability_level_counts'),
@@ -308,22 +419,51 @@ def amendment_digest(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True,default=str,separators=(',',':')).encode()).hexdigest()
 
 
-def amendment_editor_options(group):
+def _editor_resort_settings(group, reservation, resort, templates):
     from django.db.models import Q
     from Resorts.models import EquipmentAssistanceTimeSlot
+    coaches = Coach.objects.filter(client=group.client, coachresort__resort=resort).exclude(availability_status='unavailable')
+    if group.campus_id:
+        coaches = coaches.filter(campuses=group.campus)
+    coaches = coaches.filter(Q(customer_selectable=True) | Q(pk=reservation.preferred_coach_id)).distinct()
+    return {
+        'templates': [
+            {'id':template.pk,'name':template.name,'is_active':template.is_active,'duration_hours':template.duration_hours,
+             'minimum_group_size':template.minimum_group_size,'max_capacity':template.max_capacity,
+             'sessions':[{'start_time':_editor_time(session.start_time),'end_time':_editor_time(session.end_time)}
+                         for session in template.sessions.all() if session.is_active]}
+            for template in templates
+        ],
+        'coaches': [{'id':coach.pk,'name':coach.name,'customer_selectable':coach.customer_selectable} for coach in coaches],
+        'equipment_slots': [
+            {'id':slot.pk,'name':slot.display_label()} for slot in EquipmentAssistanceTimeSlot.objects.filter(
+                resort=resort,is_active=True,equipment_option='purchaseAssistanceTime',
+            )
+        ],
+    }
+
+
+def amendment_editor_options(group):
+    from django.db.models import Q
     result=[]
     imported = _was_imported(group)
     now=timezone.localtime()
+    blocked_move = move_block_reason(group)
     for reservation in group.reservations.live().select_related('resort','course_type').prefetch_related('bookings','members'):
         bookings=list(reservation.bookings.live().all())
         current_templates={booking.course_template_id or reservation.course_template_id for booking in bookings}
         templates=CourseTemplate.objects.filter(course_type__category__client=group.client,course_type_id=reservation.course_type_id).filter(
             Q(is_active=True)|Q(pk__in=current_templates)).filter(Q(resorts=reservation.resort)|Q(resorts__isnull=True)).distinct().prefetch_related('sessions')
-        coaches=Coach.objects.filter(client=group.client,coachresort__resort=reservation.resort).exclude(availability_status='unavailable')
-        if group.campus_id:coaches=coaches.filter(campuses=group.campus)
-        coaches=coaches.filter(Q(customer_selectable=True)|Q(pk=reservation.preferred_coach_id)).distinct()
         blocked='此課程已結束或取消，不能直接修改' if reservation.status in {'completed','cancelled','deleted'} else '跨訂單團體班請使用整班調整' if reservation.shared_course_class_id else ''
+        targets = []
+        if not (blocked or blocked_move) and reservation.resort_id and reservation.resort.client_id == group.client_id:
+            for resort in move_resorts(group, reservation).order_by('display_name', 'pk'):
+                candidates = list(move_templates(reservation, resort).prefetch_related('sessions'))
+                if candidates:
+                    targets.append({'id':resort.pk,'name':resort.display_name,
+                                    **_editor_resort_settings(group, reservation, resort, candidates)})
         result.append({'reservation_id':reservation.pk,'resort':reservation.resort.display_name if reservation.resort else '',
+            'resort_id':reservation.resort_id,'resort_options':targets,'resort_blocked_reason':blocked_move,
             'course_type':reservation.course_type.name if reservation.course_type else '', 'blocked_reason':blocked,
             'number_of_people':reservation.number_of_people,'language':reservation.language,'equipment':reservation.equipment,
             'equipment_assistance_time_slot_id':reservation.equipment_assistance_time_slot_id,
@@ -333,11 +473,7 @@ def amendment_editor_options(group):
             'members':[{'id':member.pk,'name':member.display_name} for member in reservation.members.live().all()],
             'courses':[{'booking_id':booking.pk,'can_remove':_can_remove_booking(booking,now),'template_id':booking.course_template_id or reservation.course_template_id,
                 'date':str(booking.date),'start_time':_editor_time(booking.start_time),'end_time':_editor_time(booking.end_time)} for booking in bookings],
-            'templates':[{'id':template.pk,'name':template.name,'is_active':template.is_active,'duration_hours':template.duration_hours,
-                'minimum_group_size':template.minimum_group_size,'max_capacity':template.max_capacity,
-                'sessions':[{'start_time':str(session.start_time)[:5],'end_time':str(session.end_time)[:5]} for session in template.sessions.all() if session.is_active]} for template in templates],
-            'coaches':[{'id':coach.pk,'name':coach.name,'customer_selectable':coach.customer_selectable} for coach in coaches],
-            'equipment_slots':[{'id':slot.pk,'name':slot.display_label()} for slot in EquipmentAssistanceTimeSlot.objects.filter(resort=reservation.resort,is_active=True,equipment_option='purchaseAssistanceTime')]})
+            **_editor_resort_settings(group, reservation, reservation.resort, templates)})
     return {'items':result}
 
 
@@ -356,7 +492,6 @@ def amendment_closure_warnings(group, items):
     closures = active_booking_closures(group.client, min(days), max(days))
     if not closures:
         return []
-    resorts = dict(group.reservations.live().values_list('pk', 'resort_id'))
     existing = {
         pk: (template or fallback, day, start, end)
         for pk, template, fallback, day, start, end in Booking.objects.live().filter(
@@ -365,16 +500,37 @@ def amendment_closure_warnings(group, items):
     }
     warnings = []
     for item in items:
+        if item['resort_change']:  # A move must pass the target closure checks.
+            continue
         for course in item['courses']:
             template, day, start, end = (course[key] for key in ('template_id', 'date', 'start_time', 'end_time'))
             if existing.get(course['booking_id']) == (template, day, start, end):
                 continue
             if matching_booking_closure(
-                closures, day=day, resort_id=resorts[item['reservation_id']], template_id=template,
+                closures, day=day, resort_id=item['resort_id'], template_id=template,
                 start_time=start, end_time=end,
             ):
                 warnings.append(f"{course['template_name']}：{closed_slot_message(day)}（{start:%H:%M}–{end:%H:%M}）")
     return list(dict.fromkeys(warnings))
+
+
+def check_amendment_capacity(group, reservations, items):
+    templates = CourseTemplate.objects.in_bulk({course['template_id'] for item in items for course in item['courses']})
+    before = {}
+    after = {}
+    required = set()
+    for item in items:
+        pk = item['reservation_id']
+        before[pk] = {booking_slot(row) for row in reservations[pk].bookings.live()}
+        after[pk] = {
+            Slot(templates[course['template_id']], course['date'], course['start_time'], course['end_time'], item['resort_id'])
+            for course in item['courses']
+        }
+        if item['resort_change']:
+            required.update(after[pk])
+    conflicts = reschedule_capacity_conflicts(group.client, before, after, required_slots=required)
+    if conflicts:
+        raise NotificationConflict(conflicts[0].message_zh)
 
 
 def quote_order_amendment(group,data,actor):
@@ -384,6 +540,12 @@ def quote_order_amendment(group,data,actor):
     ids=[change['reservation_id'] for change in data['changes']]
     if len(set(ids))!=len(ids) or any(pk not in reservations for pk in ids):
         _fail('預約必須屬於這張訂單，且不可重複')
+    moving = any(change.get('resort_id', reservations[change['reservation_id']].resort_id)
+                 != reservations[change['reservation_id']].resort_id for change in data['changes'])
+    if moving:
+        blocked_move = move_block_reason(group)
+        if blocked_move:
+            raise NotificationConflict(blocked_move)
     imported = _was_imported(group)
     items=[_quote_item(group,reservations[change['reservation_id']],change,imported=imported) for change in data['changes']]
     from booking.models import OrderLoyalty
@@ -396,6 +558,12 @@ def quote_order_amendment(group,data,actor):
     difference=sum(item['new_amount']-item['previous_amount'] for item in items)
     result={'previous_total':previous,'new_total':previous+difference,'difference_amount':difference,'items':items,
         'status':'preview_only','notice':'只預覽價格；尚未修改訂單、重排教練、寄信、收款或退款。原折抵金額保留，不會重新兌換優惠碼。'}
+    if moving:
+        check_amendment_capacity(group, reservations, items)
+        locations = {item['reservation_id']: item['resort_id'] for item in items}
+        resort_ids = [locations.get(pk, row.resort_id) for pk, row in reservations.items()
+                      if row.status not in {'cancelled','deleted'}]
+        result['payment_review_required'] = payment_resort_review(group, resort_ids)
     from booking.currency import amendment_settlement, foreign_currency
     if difference==0 and all(item['price_mode']!='standard' for item in items):
         result['preserved_balances']=[]
@@ -409,5 +577,8 @@ def quote_order_amendment(group,data,actor):
     except ValueError as error:_fail(str(error))
     if settlement:result['settlement']=settlement
     result['quote_token']=signing.dumps({'actor':actor.pk,'group':group.pk,'state':amendment_state(group),
-        'quote':amendment_digest(result),'draft':amendment_digest(data)},salt='snowland.order-amendment',compress=True)
+        'quote':amendment_digest(result),'draft':amendment_digest(data),
+        'move_coaches':sorted({item['resort_change']['coach_id'] for item in items
+                              if item['resort_change'] and item['resort_change']['coach_id']})},
+        salt='snowland.order-amendment',compress=True)
     return result

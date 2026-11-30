@@ -88,6 +88,65 @@ class OperationsTests(TestCase):
         self.assertEqual(len(listed['revisions']), 20)
         self.assertNotIn('snapshot', listed['revisions'][0])
 
+    def get_admin_order_reservations(self):
+        api = APIClient()
+        api.force_authenticate(User.objects.create_superuser('category-hq', 'category@example.test', 'test-password'))
+        detail = api.get(f'/api/admin/snowland/orders/{self.group.pk}/')
+        self.assertEqual(detail.status_code, 200, detail.data)
+        return {row['id']: row for row in detail.data['data']['reservations']}
+
+    def test_order_detail_uses_each_reservation_category_and_keeps_fee_breakdown(self):
+        self.reservation.addon_fee = 500
+        self.reservation.save()
+        ski_category = CourseCategory.objects.create(client=self.client_tenant, name='雙板')
+        photo_category = CourseCategory.objects.create(
+            client=self.client_tenant, name='雪地攝影', service_type=CourseCategory.SERVICE_TYPE_PHOTO,
+        )
+        expected = {self.reservation.pk: self.category}
+        for category in (ski_category, photo_category):
+            course_type = CourseType.objects.create(category=category, name='初階')
+            reservation = Reservation.objects.create(group=self.group, resort=self.resort, course_type=course_type)
+            expected[reservation.pk] = category
+
+        rows = self.get_admin_order_reservations()
+        self.assertEqual(
+            {pk: (row['course_category_id'], row['course_category_name']) for pk, row in rows.items()},
+            {pk: (category.pk, category.name) for pk, category in expected.items()},
+        )
+        row = rows[self.reservation.pk]
+        self.assertEqual(row['course_type'], '初階')
+        self.assertEqual(len(row['bookings']), 2)
+        self.assertEqual(
+            {key: row[key] for key in ('course_fee', 'coach_fee', 'addon_fee', 'discount_amount', 'original_total_fee', 'payment_amount')},
+            {'course_fee': 10000, 'coach_fee': 1000, 'addon_fee': 500, 'discount_amount': 1000,
+             'original_total_fee': 11500, 'payment_amount': 10500},
+        )
+
+    def test_order_detail_leaves_missing_and_other_tenant_categories_empty(self):
+        # Deleting a category also removes its course type, leaving the old order in place.
+        self.category.delete()
+        other_tenant = Client.objects.create(name='其他租戶', internal_code='other')
+        other_category = CourseCategory.objects.create(client=other_tenant, name='其他租戶雪地攝影')
+        other_type = CourseType.objects.create(category=other_category, name='攝影')
+        other_template = CourseTemplate.objects.create(course_type=other_type, name='攝影模板', duration_hours=2)
+        wrong_type = Reservation.objects.create(group=self.group, course_type=other_type)
+        wrong_template = Reservation.objects.create(group=self.group, course_template=other_template)
+
+        rows = self.get_admin_order_reservations()
+        for reservation in (self.reservation, wrong_type, wrong_template):
+            row = rows[reservation.pk]
+            self.assertIsNone(row['course_category_id'])
+            self.assertIsNone(row['course_category_name'])
+
+    def test_order_detail_uses_same_tenant_template_when_reservation_type_is_missing(self):
+        template = CourseTemplate.objects.create(course_type=self.course_type, name='舊課程模板', duration_hours=2)
+        self.reservation.course_type = None
+        self.reservation.course_template = template
+        self.reservation.save()
+
+        row = self.get_admin_order_reservations()[self.reservation.pk]
+        self.assertEqual((row['course_category_id'], row['course_category_name']), (self.category.pk, '單板'))
+
     def test_order_revision_difference_preserves_zero_baseline_and_old_snapshots(self):
         self.reservation.course_fee = 0
         self.reservation.coach_fee = 0
@@ -1485,7 +1544,7 @@ class OperationsTests(TestCase):
             'ski_skills': [],
             'insurance_data': {
                 'full_name': '測試學員', 'birth_date': '1990-01-01',
-                'id_number': 'TEST123', 'phone': '0900000000',
+                'id_type': 'national_id', 'id_number': 'I234567895', 'phone': '0900000000',
             },
             'waiver_agreed': True,
             'waiver_signature': '測試學員',
@@ -1583,7 +1642,7 @@ class OperationsTests(TestCase):
             'age_range': '25-35y',
             'insurance_data': {
                 'full_name': '測試學員', 'birth_date': '1990-01-01',
-                'id_number': 'TEST123', 'phone': '0900000000',
+                'id_type': 'national_id', 'id_number': 'I234567895', 'phone': '0900000000',
             },
             'waiver_agreed': True,
             'waiver_signature': '測試學員',
@@ -1915,7 +1974,8 @@ class OperationsTests(TestCase):
         self.assertEqual(APIClient().get(f'/booking/snowland/api/staff-booking-link/{link.token}/').status_code, 404)
 
     def test_insurance_staff_can_complete_only_assigned_campus_record(self):
-        member = MemberDetail.objects.create(reservation=self.reservation, user=self.user)
+        member = MemberDetail.objects.create(reservation=self.reservation, user=self.user,
+            insurance_data={'id_type': 'national_id', 'id_number': 'I234567895'})
         staff = User.objects.create_user('insurance-staff')
         profile = staff.userprofile
         profile.is_manager = True
@@ -1948,7 +2008,8 @@ class OperationsTests(TestCase):
         )
 
     def test_insurance_records_cannot_create_or_delete_member_details(self):
-        member = MemberDetail.objects.create(reservation=self.reservation, user=self.user)
+        member = MemberDetail.objects.create(reservation=self.reservation, user=self.user,
+            insurance_data={'id_type': 'national_id', 'id_number': 'I234567895'})
         evaluation = CourseEvaluation.objects.create(booking=self.booking_1, member=member)
         admin = User.objects.create_superuser('insurance-admin', 'insurance-admin@example.com', 'pw')
         api = APIClient(); api.force_authenticate(admin)
@@ -1972,7 +2033,7 @@ class OperationsTests(TestCase):
         version = get_current_waiver(self.reservation.group.client)['version']
         member = MemberDetail.objects.create(
             reservation=self.reservation, user=self.user, age_range='7-12y',
-            insurance_data={'full_name': 'QA 學員', 'id_number': 'QA-NOT-REAL',
+            insurance_data={'full_name': 'QA 學員', 'id_type': 'national_id', 'id_number': 'I234567895',
                             'waiver_signer_role': 'guardian', 'guardian_name': 'QA 家長',
                             'guardian_relationship': '母親'},
             waiver_signature='QA 家長', waiver_document_version=version,
@@ -1987,7 +2048,7 @@ class OperationsTests(TestCase):
         self.assertNotIn('waiver_document_snapshot', row)
         detail = api.get(f'{url}{member.id}/')
         self.assertEqual(detail.status_code, 200, detail.data)
-        self.assertEqual(detail.data['insurance_data'], member.insurance_data)
+        self.assertEqual(detail.data['insurance_data'], {**member.insurance_data, 'id_number': '••••••95'})
         self.assertEqual(detail.data['waiver_signature'], 'QA 家長')
         self.assertEqual(detail.data['waiver_document_snapshot'], 'QA 測試條款')
         self.assertEqual(detail.data['waiver_document_version'], version)

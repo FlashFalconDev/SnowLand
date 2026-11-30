@@ -15,6 +15,7 @@ export interface AdminUser {
   is_superuser?: boolean
   is_manager?: boolean
   is_coach?: boolean
+  vehicle_petty_cash_apply?: boolean
   permissions?: string[]
   permission_definitions?: AdminPermissionDefinition[]
   order_refund_charge_enabled?: boolean
