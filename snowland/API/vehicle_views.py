@@ -19,13 +19,14 @@ from Client.models import Client
 from Client.tenant_settings import vehicle_calendar_visible_to_coaches, vehicle_conflict_mode
 from Coach.models import Coach
 from Coach.payroll_settlement import number
+from Coach.petty_cash_models import PettyCashExpense
 from Coach.vehicle_models import Vehicle, VehicleCharge, VehicleExpense, VehiclePolicy, VehicleTrip
 from Coach.vehicle_payroll import JAPAN_TIME, charge_balance, create_trip_charges, payroll_cutoff
 from Control.tenant_memberships import staff_profile
 from Resorts.models import Campus, Resorts
 from booking.media_files import private_file_response, validate_course_upload
 from booking.models import Booking
-from .admin_permissions import user_has_admin_permission
+from .admin_permissions import can_manage_vehicle_petty_cash, has_vehicle_petty_cash_apply_grant, user_has_admin_permission
 from .admin_views import _resolve_campus_scope, _resolve_tenant, SCHEDULED_RESERVATION_STATUSES
 from .payroll_security import PayrollCsrfMixin
 
@@ -108,7 +109,7 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
         self.personal = kwargs.get('personal', False)
         if not self.tenant or (not self.personal and not _resolve_campus_scope(request, self.tenant)):
             raise PermissionDenied('沒有此租戶或校區的用車權限')
-        profile = staff_profile(request.user, self.tenant)
+        self.profile = profile = staff_profile(request.user, self.tenant)
         self.coach = Coach.objects.filter(client=self.tenant, user=request.user).first() if profile and profile.is_coach else None
         role = profile.role if profile and profile.is_manager else ''
         self.review = request.user.is_superuser or (
@@ -159,6 +160,17 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
         # A supervisor reviews revocations, while ordinary rejections leave reviewed_by empty.
         revoked = trip.purpose == 'private' and trip.status == 'rejected' and trip.reviewed_by_id is not None
         expenses = getattr(trip, 'live_expenses', None)
+        if expenses is None and owner:
+            expenses = trip.expenses.live().select_related('petty_cash_claim')
+        expense_payloads = []
+        for item in expenses if owner else []:
+            claim = getattr(item, 'petty_cash_claim', None)
+            petty_cash_status = claim.status if claim and claim.status != PettyCashExpense.Status.REJECTED else None
+            expense_payloads.append({
+                'id': item.pk, 'kind': item.kind, 'amount_yen': item.amount_yen, 'note': item.note,
+                'reimbursable': not petty_cash_status and (trip.purpose != 'private' or item.kind == 'fuel'),
+                'petty_cash_status': petty_cash_status, 'receipt': photo_url(item.receipt, str(item.pk)),
+            })
         return {
             'id': trip.pk, 'campus': trip.campus_id, 'campus_name': trip.campus.name,
             'driver': trip.driver.name, 'vehicle': trip.vehicle_id,
@@ -172,10 +184,7 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
             'departure_photo': photo_url(trip.departure_photo, 'departure'),
             'return_photo': photo_url(trip.return_photo, 'return'),
             'amount_yen': trip.amount_yen, 'amount_twd': trip.amount_twd,
-            'expenses': [{'id': item.pk, 'kind': item.kind, 'amount_yen': item.amount_yen, 'note': item.note,
-                          'reimbursable': trip.purpose != 'private' or item.kind == 'fuel',
-                          'receipt': photo_url(item.receipt, str(item.pk))}
-                         for item in (trip.expenses.live() if expenses is None else expenses)] if owner else [],
+            'expenses': expense_payloads,
             'charges': [{'id': charge.pk, 'coach': charge.coach.name, 'amount_twd': charge.amount_twd,
                          'balance': charge_balance(charge, include_drafts=False), 'first_month': charge.first_month,
                          'last_month': charge.last_month, 'manual_due': self.manual_due(charge)}
@@ -251,7 +260,8 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
         campus_ids = {campus.pk for campus in campuses}
         exempt = list(self.exempt_resorts(policy).values_list('pk', flat=True))
         trips = self.trips().live().select_related('campus', 'driver', 'vehicle', 'resort').prefetch_related(
-            'participants', 'charges__coach', Prefetch('expenses', queryset=VehicleExpense.objects.live(), to_attr='live_expenses'),
+            'participants', 'charges__coach',
+            Prefetch('expenses', queryset=VehicleExpense.objects.live().select_related('petty_cash_claim'), to_attr='live_expenses'),
         )
         start = serializers.DateField().run_validation(request.query_params['from']) if request.query_params.get('from') else None
         end = serializers.DateField().run_validation(request.query_params['to']) if request.query_params.get('to') else None
@@ -278,6 +288,8 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
                                            'reservation__resort__display_name').order_by('date').distinct()[:150])
         return Response({'data': {
             'review': self.review and not self.personal, 'finance': self.finance and not self.personal,
+            'can_petty_cash': (has_vehicle_petty_cash_apply_grant(self.profile) if self.personal else
+                               can_manage_vehicle_petty_cash(request.user, self.tenant, self.profile)),
             'conflict_mode': conflict_mode,
             'vehicle_calendar': self.coach_calendar(campus_ids, start, end) if self.personal else None,
             'campuses': list(campuses.values('id', 'name')),
@@ -420,6 +432,8 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
                 return self.collect_charge(trip)
             if trip.status != 'reviewed':
                 raise ValidationError('用車紀錄須先審核')
+            if PettyCashExpense.objects.filter(vehicle_expense__trip=trip, status=PettyCashExpense.Status.PENDING).exists():
+                raise ValidationError('此行程有待審的車輛零用金申請，請先完成零用金審核')
             if trip.purpose == 'private':
                 policy = self.policy()
                 if not policy or min(policy.yen_per_km, policy.yen_per_twd, policy.payroll_day) <= 0:

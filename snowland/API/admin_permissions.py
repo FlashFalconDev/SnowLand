@@ -2,6 +2,7 @@ ADMIN_PERMISSION_DEFINITIONS = [
     {'key': 'analytics', 'label': '營運分析與報表', 'group': '營運總覽', 'description': '查看營運總覽與匯出統計報表'},
     {'key': 'vehicle_review', 'label': '車輛排班與用車審核', 'group': '營運總覽', 'description': '核准借車並審核授權校區的用車紀錄'},
     {'key': 'vehicle_finance', 'label': '車輛費率與費用核准', 'group': '營運總覽', 'description': '設定車輛、費率與匯率，核准用車費用'},
+    {'key': 'vehicle_petty_cash_finance', 'label': '車輛零用金管理', 'group': '財務', 'description': '明確指派給管理全校區的總部或行政，處理儲值、審核與帳務對帳'},
     {'key': 'order_view', 'label': '訂單列表與明細', 'group': '訂單', 'description': '查看授權校區的訂單'},
     {'key': 'order_edit', 'label': '修改與排課', 'group': '訂單', 'description': '修改課程、人數與教練、完成課程或補登客人來源'},
     {'key': 'order_payments', 'label': '對帳與差額', 'group': '訂單', 'description': '核對收款及補退差額'},
@@ -70,7 +71,9 @@ ADMIN_PERMISSION_KEYS = [item['key'] for item in ADMIN_PERMISSION_DEFINITIONS]
 ORDER_BALANCE_PERMISSIONS = {
     'order_charge_operate', 'order_amendment_refund_request', 'order_amendment_refund_review',
 }
-EXPLICIT_ADMIN_PERMISSIONS = ORDER_BALANCE_PERMISSIONS | {'insurance_ledger_deduct', 'insurance_ledger_finance', 'referral_fees'}
+EXPLICIT_ADMIN_PERMISSIONS = ORDER_BALANCE_PERMISSIONS | {
+    'insurance_ledger_deduct', 'insurance_ledger_finance', 'referral_fees', 'vehicle_petty_cash_finance',
+}
 DEFAULT_ALL_ADMIN_PERMISSIONS = [key for key in ADMIN_PERMISSION_KEYS if key not in EXPLICIT_ADMIN_PERMISSIONS]
 
 ROLE_DEFAULT_PERMISSIONS = {
@@ -134,6 +137,20 @@ def console_permissions_for_user(user, tenant):
     grants = set(permissions)
     # An older frontend may remain cached during a backend-first release.
     return [*permissions, *(key for key, children in LEGACY_PERMISSIONS.items() if set(children) <= grants)]
+
+
+def has_vehicle_petty_cash_apply_grant(profile):
+    from Control.models import TenantStaffMembership
+
+    return isinstance(profile, TenantStaffMembership) and profile.is_coach and profile.vehicle_petty_cash_apply
+
+
+def can_manage_vehicle_petty_cash(user, tenant, profile):
+    from Control.models import TenantStaffMembership
+
+    return (isinstance(profile, TenantStaffMembership) and profile.is_manager
+            and profile.role in {'hq_admin', 'assistant'} and profile.all_campuses is not False
+            and user_has_admin_permission(user, 'vehicle_petty_cash_finance', tenant))
 
 
 def can_change_insurance_eligibility(user, tenant, allow_admin: bool) -> bool:
