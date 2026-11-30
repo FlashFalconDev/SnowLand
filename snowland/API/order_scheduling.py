@@ -4,9 +4,7 @@ from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
 from booking.models import Booking
-from Coursekit.models import CourseCategory
-
-from .coach_workload import photography_booking_filter
+from booking.schedule_publication import photo_lessons
 
 
 def _live_lessons():
@@ -14,14 +12,7 @@ def _live_lessons():
 
 
 def photography_reservations(group):
-    photo = CourseCategory.SERVICE_TYPE_PHOTO
-    photo_lessons = _live_lessons().filter(
-        photography_booking_filter()
-        | Q(reservation__course_template__course_type__category__service_type=photo)
-        | Q(course_template__course_type__category__service_type=photo)
-        | Q(course_name__icontains='旅拍') | Q(course_type__icontains='旅拍'),
-    )
-    return group.reservations.live().filter(Exists(photo_lessons))
+    return group.reservations.live().filter(Exists(_live_lessons().filter(photo_lessons())))
 
 
 def console_schedule_choices(group, *, edited_ids=()):
@@ -35,8 +26,11 @@ def console_schedule_choices(group, *, edited_ids=()):
     imported_payments = group.payments.live().filter(
         DataJSON__has_keys=('import_source', 'source_order_number'),
     )
-    unassigned = Q(preferred_coach__isnull=True, is_preferred_coach=False)
-    regular = Q(status='created') & unassigned & ~Exists(imported_payments)
+    unassigned = Q(preferred_coach__isnull=True, is_preferred_coach=False, scheduling_locked=False)
+    regular = (
+        (Q(status='created') | Q(status='auto_assignment_failed', resort__auto_scheduling_enabled=True))
+        & unassigned & ~Exists(imported_payments) & ~Exists(started_lessons)
+    )
     imported = (
         Q(status__in=('created', 'manual_assignment_needed', 'auto_assignment_failed'),
           resort__auto_scheduling_enabled=True)

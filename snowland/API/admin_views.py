@@ -74,6 +74,7 @@ from booking.capacity import (
 from booking.staff_link_holds import create_holds, hold_conflicts, hold_slots_match, private_hold_slots, release_holds
 from booking.staff_link_snapshot import public_staff_cart_snapshot
 from booking.marketing_source import display_marketing_source
+from booking.schedule_publication import visible_assignments
 from booking.scheduling_metrics import (
     Source as SchedulingSource, collect_scheduling_metrics, measure_scheduling, scheduling_metrics,
 )
@@ -446,7 +447,7 @@ def _equipment_assistance_calendar_items(
     if campus_ids is not None:
         qs = qs.filter(group__campus_id__in=campus_ids)
     if coach:
-        qs = qs.filter(preferred_coach=coach)
+        qs = qs.filter(visible_assignments(), preferred_coach=coach)
     if completed_orders_only:
         qs = _with_current_schedule_payment(qs, 'group_id')
     if scheduled_only:
@@ -2640,6 +2641,17 @@ class OrderAdminViewSet(ModelViewSet):
                     'new_coach_id': coach_id,
                 })
 
+        if action == 'save':
+            # A time-only manual edit of a locked course keeps its assigned
+            # coach and goes through the same validation as an explicit change.
+            changing_coach = {change['reservation'].pk for change in coach_changes}
+            for change in booking_changes:
+                reservation = change['booking'].reservation
+                if (reservation.scheduling_locked and reservation.preferred_coach_id
+                        and not reservation.is_preferred_coach and reservation.pk not in changing_coach):
+                    coach_changes.append({'reservation': reservation, 'new_coach_id': reservation.preferred_coach_id})
+                    changing_coach.add(reservation.pk)
+
         def save_payment_status():
             if not payment_status:
                 return
@@ -2766,7 +2778,8 @@ class OrderAdminViewSet(ModelViewSet):
                     if r.status in ['auto_assigned', 'manually_assigned', 'pending_coach_confirmation']:
                         r.status = 'created'
                     r.bookings.live().update(is_scheduled=False)
-                r.save()
+                r.assignment_unpublished_until = None
+                r.save(update_fields=['preferred_coach', 'is_preferred_coach', 'status', 'assignment_unpublished_until'])
 
             save_payment_status()
             from booking.operations import record_order_revision, sync_group_payment_window
@@ -2801,9 +2814,12 @@ class OrderAdminViewSet(ModelViewSet):
                         reservation.preferred_coach_id = change['new_coach_id']
                         reservation.is_preferred_coach = bool(reservation.preferred_coach_id)
                         reservation.status = 'created'
+                        reservation.assignment_unpublished_until = None
                         # A changed assignment is released before checking retry eligibility.
                         reservation.bookings.live().update(is_scheduled=False)
-                        reservation.save()
+                        reservation.save(update_fields=[
+                            'preferred_coach', 'is_preferred_coach', 'status', 'assignment_unpublished_until',
+                        ])
 
                     reservations_to_assign = list(
                         console_schedule_choices(instance, edited_ids=edited_ids)
@@ -2833,7 +2849,8 @@ class OrderAdminViewSet(ModelViewSet):
                             reservation.is_preferred_coach = False
                             if reservation.status == 'auto_assigned':
                                 reservation.status = 'manually_assigned'
-                            reservation.save(update_fields=['is_preferred_coach', 'status'])
+                            reservation.assignment_unpublished_until = None
+                            reservation.save(update_fields=['is_preferred_coach', 'status', 'assignment_unpublished_until'])
                     from booking.operations import record_order_revision
                     record_order_revision(instance, user=request.user, change_type='modify', reason=data.get('reason', '後台修改並重新排課'))
                 return Response({
@@ -2847,6 +2864,26 @@ class OrderAdminViewSet(ModelViewSet):
                 }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         else:
             return Response({'code': 400, 'msg': f'未知動作 {action}'}, status=400)
+
+    @action(detail=True, methods=['put'], url_path=r'reservations/(?P<reservation_id>\d+)/scheduling-lock')
+    @transaction.atomic
+    def scheduling_lock(self, request, pk=None, reservation_id=None, **kwargs):
+        locked = request.data.get('locked')
+        if not isinstance(locked, bool):
+            return Response({'code': 400, 'msg': '請提供鎖定狀態'}, status=400)
+        Client.objects.select_for_update().get(pk=request.tenant.pk)
+        group = self.get_object()
+        ReservationGroup.objects.select_for_update().get(pk=group.pk)
+        reservation = get_object_or_404(group.reservations.live().select_for_update(), pk=reservation_id)
+        if reservation.scheduling_locked != locked:
+            reservation.scheduling_locked = locked
+            reservation.save(update_fields=['scheduling_locked'])
+            LogEntry.objects.create(
+                user=request.user, content_type=ContentType.objects.get_for_model(Reservation),
+                object_id=str(reservation.pk), object_repr=f'訂單 {group.order_number} 預約 {reservation.pk}',
+                action_flag=CHANGE, change_message='鎖定自動重排' if locked else '解除自動重排鎖定',
+            )
+        return Response({'code': 200, 'msg': '已鎖定自動重排' if locked else '已解除自動重排鎖定'})
 
     def _parse_booking_date(self, value, fallback):
         if value in (None, ''):
@@ -2879,7 +2916,8 @@ class OrderAdminViewSet(ModelViewSet):
             booking.save(update_fields=['date', 'start_time', 'end_time', 'is_scheduled'])
             if reservation.status in BOOKING_EDIT_RESET_STATUSES:
                 reservation.status = 'created'
-                update_fields = ['status']
+                reservation.assignment_unpublished_until = None
+                update_fields = ['status', 'assignment_unpublished_until']
                 if not reservation.is_preferred_coach:
                     reservation.preferred_coach = None
                     reservation.is_preferred_coach = False
@@ -5611,6 +5649,7 @@ def coach_my_courses(request, client_code):
     today = local_now.date()
     display_start, display_end = _coach_visible_window(coach, today)
     qs = exclude_test_orders(Reservation.objects.live(), 'group').filter(
+        visible_assignments(),
         preferred_coach=coach,
         group__client=request.tenant,
     ).exclude(status__in=['deleted', 'cancelled']).select_related(
@@ -5706,6 +5745,7 @@ def coach_my_course_summary(request, client_code):
         if visible_end is not None:
             last_day = min(last_day, visible_end)
         bookings = Booking.objects.live().filter(
+            visible_assignments('reservation__'),
             reservation__preferred_coach=coach,
             reservation__group__client=request.tenant,
             date__range=(first_day, last_day),
@@ -5730,6 +5770,7 @@ def coach_my_calendar(request, client_code):
 
     _, visible_end = _coach_visible_window(coach)
     qs = Booking.objects.live().filter(
+        visible_assignments('reservation__'),
         reservation__preferred_coach=coach,
         reservation__group__client=request.tenant,
         reservation__status__in=SCHEDULED_RESERVATION_STATUSES,

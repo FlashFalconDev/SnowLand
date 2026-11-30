@@ -1,5 +1,6 @@
 from datetime import time, timedelta
 
+from django.contrib.admin.models import LogEntry
 from django.test import TestCase
 from django.utils import timezone
 
@@ -57,6 +58,10 @@ class ManualScheduleLockTests(TestCase):
 
     def test_existing_automatic_assignment_can_still_move_for_customer_preference(self):
         first, alternative = self.lock_original('auto_assigned')
+        self.reservation.assignment_unpublished_until = timezone.now() + timedelta(days=10)
+        self.reservation.save(update_fields=['assignment_unpublished_until'])
+        self.booking.date = timezone.localdate() + timedelta(days=30)
+        self.booking.save(update_fields=['date'])
         new = self.new_reservation(first)
         success, report = assign_coachs([new])
         self.assertTrue(success, report)
@@ -65,6 +70,50 @@ class ManualScheduleLockTests(TestCase):
         new.refresh_from_db()
         self.assertEqual(new.preferred_coach_id, first.pk)
         self.assertTrue(new.bookings.get().is_scheduled)
+
+    def test_can_lock_edit_coach_and_time_and_unlock_with_audit(self):
+        first, alternative = self.lock_original('auto_assigned')
+        lock_url = f'{self.url}reservations/{self.reservation.pk}/scheduling-lock/'
+        response = self.api.put(lock_url, {'locked': True}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(self.api.get(self.url).data['data']['reservations'][0]['scheduling_locked'])
+        changed = self.api.put(self.url, {
+            'action': 'save',
+            'reservation_updates': [{'reservation_id': self.reservation.pk, 'coach_id': alternative.pk}],
+            'booking_updates': [{'booking_id': self.booking.pk, 'start_time': '10:00', 'end_time': '14:00'}],
+        }, format='json')
+        self.assertEqual(changed.status_code, 200, changed.data)
+        self.assert_original(alternative)
+        self.assertEqual(self.booking.start_time, time(10))
+        self.assertTrue(self.reservation.scheduling_locked)
+        time_only = self.api.put(self.url, {
+            'action': 'save',
+            'booking_updates': [{'booking_id': self.booking.pk, 'start_time': '11:00', 'end_time': '15:00'}],
+        }, format='json')
+        self.assertEqual(time_only.status_code, 200, time_only.data)
+        self.assert_original(alternative)
+        self.assertEqual(self.booking.start_time, time(11))
+        self.assertTrue(self.reservation.scheduling_locked)
+        unlocked = self.api.put(lock_url, {'locked': False}, format='json')
+        self.assertEqual(unlocked.status_code, 200, unlocked.data)
+        self.reservation.refresh_from_db()
+        self.assertFalse(self.reservation.scheduling_locked)
+        events = list(LogEntry.objects.order_by('action_time', 'pk'))
+        self.assertEqual([row.change_message for row in events], ['鎖定自動重排', '解除自動重排鎖定'])
+        self.assertTrue(all(row.user_id and row.action_time for row in events))
+
+    def test_lock_uses_order_edit_permission_and_checks_the_order(self):
+        from django.contrib.auth.models import User
+
+        other = self.new_reservation()
+        other.group = type(self.group).objects.create(client=self.tenant, campus=self.campus)
+        other.save(update_fields=['group'])
+        lock_url = f'{self.url}reservations/{other.pk}/scheduling-lock/'
+        self.assertEqual(self.api.put(lock_url, {'locked': True}, format='json').status_code, 404)
+        self.api.force_authenticate(User.objects.create_user('no-order-edit'))
+        lock_url = f'{self.url}reservations/{self.reservation.pk}/scheduling-lock/'
+        self.assertEqual(self.api.put(lock_url, {'locked': True}, format='json').status_code, 403)
+        self.assertFalse(LogEntry.objects.exists())
 
     def test_completed_and_form_filled_history_are_not_reassigned(self):
         for status in ('completed', 'form_filled'):

@@ -1418,14 +1418,14 @@ class OrderImportTests(TestCase):
         coach = self.coach()
         preview = self.preview(self.row(), self.row(**{KEY: '0002', DAY: self.day + timedelta(days=1)}))
 
-        def fail_first(*, reservations_to_assign):
+        def fail_first(*, reservations_to_assign, new_order):
             reservation, = reservations_to_assign
             if reservation.bookings.get().date == self.day:
                 reservation.preferred_coach = coach
                 reservation.save(update_fields=['preferred_coach'])
                 reservation.bookings.update(is_scheduled=True)
                 raise IntegrityError('simulated scheduling failure')
-            return assign_coachs(reservations_to_assign=reservations_to_assign)
+            return assign_coachs(reservations_to_assign=reservations_to_assign, new_order=new_order)
 
         with patch('booking.order_import.service.assign_coachs', side_effect=fail_first):
             result = self.commit(preview)

@@ -214,6 +214,8 @@ class Reservation(SoftDeleteModel):
 
     # is_preferred_coach = True 代表使用者要「指定」教練
     is_preferred_coach = models.BooleanField(default=False)
+    scheduling_locked = models.BooleanField(default=False, db_default=False, editable=False)
+    assignment_unpublished_until = models.DateTimeField(null=True, blank=True, editable=False)
     preferred_coach = models.ForeignKey(
         'Coach.Coach',  # <--- 改成字串
         on_delete=models.SET_NULL,
@@ -441,6 +443,7 @@ class Booking(SoftDeleteModel):
         verbose_name_plural = '2-2.預約課程'
         indexes = [
             models.Index(fields=['reservation', 'is_deleted', 'date'], name='sl_booking_res_live_date'),
+            models.Index(fields=['date', 'is_deleted'], name='sl_booking_date_live'),
         ]
 
 class LearnerProfile(models.Model):
