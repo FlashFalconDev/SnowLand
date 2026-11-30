@@ -23,6 +23,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import Sum, Count, Max, Q, Prefetch, OuterRef, Subquery, Value
 from django.db.models.functions import Coalesce, Concat
 from django.utils import timezone
+from django.views.decorators.debug import sensitive_variables
 from django.shortcuts import get_object_or_404
 from calendar import monthrange
 from datetime import timedelta, datetime, date, time
@@ -62,6 +63,10 @@ from booking.order_testing import (
     set_order_test_status,
 )
 from booking.course_documents import INSURANCE_RECHECK_STATUSES
+from booking.insurance_identity import (
+    ID_CONFLICT, ID_LOCKED, ID_REQUIRED, ID_TYPES, identity_changes_locked, identity_deductions, identity_version,
+    insurance_id_ready, mask_id_number, masked_correction_reason,
+)
 from booking.capacity import (
     Slot, active_staff_link_holds, booking_slot, lock_booking_resources, reschedule_capacity_conflicts,
     slot_conflict_response,
@@ -111,9 +116,11 @@ from .admin_serializers import (
     InsuranceRecordAdminSerializer,
     InsuranceRecordDetailAdminSerializer,
     InsuranceProcessingInputSerializer,
+    InsuranceIdentityCorrectionInputSerializer,
 )
 from .admin_permissions import (
     ADMIN_PERMISSION_DEFINITIONS,
+    can_correct_insurance_id,
     get_user_admin_permissions,
     normalize_admin_permissions,
     user_has_admin_permission,
@@ -3375,6 +3382,9 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         if any(question['required'] for question in insurance_questions):
             same_schema = Q(pre_course_answers__insurance__questions=insurance_questions)
             stale_insurance = ~Q(pre_course_answers__insurance__has_key='questions') | ~same_schema
+        if self.action == 'list' and self.request.tenant.internal_code == 'snowland':
+            # The SnowLand list filters after reading the JSON checksum.
+            status_filter = None
         if status_filter == 'missing':
             qs = qs.filter(Q(insurance_completed_at__isnull=True) | Q(waiver_completed_at__isnull=True) | stale_signature | stale_insurance)
         elif status_filter == 'completed':
@@ -3390,9 +3400,85 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
 
     def list(self, request, *args, **kwargs):
         response = wrap_list(self.get_queryset(), self.get_serializer_class(), request)
+        status_filter = request.query_params.get('status')
+        if request.tenant.internal_code == 'snowland' and status_filter in {'missing', 'completed'}:
+            rows = [
+                row for row in response.data['data']['list']
+                if (status_filter == 'completed') == bool(
+                    row['insurance_completed_at'] and row['waiver_completed_at']
+                    and not row['insurance_id_needs_review'] and not row['insurance_requires_update']
+                    and not row['waiver_requires_resign']
+                )
+            ]
+            response.data['data'].update(list=rows, total=len(rows))
         enabled, _ = insurance_eligibility_settings(request.tenant)
         response.data['data']['insurance_eligibility_enabled'] = enabled
         return response
+
+    @action(detail=True, methods=['get'], url_path='document-number')
+    @sensitive_variables()
+    def document_number(self, request, *args, **kwargs):
+        # Existing authorized detail readers can copy the number for manual submission.
+        if request.tenant.internal_code != 'snowland':
+            raise Http404
+        if not user_has_admin_permission(request.user, 'insurance_records', request.tenant):
+            raise PermissionDenied('沒有查閱保險證件的權限')
+        member = self.get_object()
+        number = (member.insurance_data or {}).get('id_number') or ''
+        return Response({'id_number': number}, headers={'Cache-Control': 'no-store'})
+
+    @action(detail=True, methods=['post'], url_path='correct-document')
+    @transaction.atomic
+    @sensitive_variables()
+    def correct_document(self, request, *args, **kwargs):
+        from booking.models import InsuranceIdentityCorrection
+
+        client = Client.objects.select_for_update().get(pk=request.tenant.pk)
+        if not can_correct_insurance_id(request.user, client):
+            raise PermissionDenied('沒有更正保險證件的權限')
+        member = self.get_object()
+        get_object_or_404(ReservationGroup.objects.live().select_for_update(), pk=member.reservation.group_id, client=client)
+        member = get_object_or_404(MemberDetail.objects.live().select_for_update(), pk=member.pk)
+        serializer = InsuranceIdentityCorrectionInputSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        corrected = serializer.validated_data
+        existing = member.insurance_data or {}
+        version = identity_version(existing)
+        if version != corrected['expected_version']:
+            return Response({'msg': ID_CONFLICT}, status=409)
+        if member.reservation.status in {'cancelled', 'deleted'}:
+            return Response({'msg': '此課程已取消，無法更正保險證件'}, status=409)
+        if identity_changes_locked(member, has_deduction=identity_deductions(client.pk).filter(
+            member_record_id=member.pk,
+        ).exists()):
+            return Response({'msg': ID_LOCKED}, status=409)
+        changes = {}
+        for key in ('id_type', 'id_number'):
+            previous = existing.get(key)
+            if previous != corrected[key]:
+                before, after = previous, corrected[key]
+                if key == 'id_number':
+                    before, after = mask_id_number(before), mask_id_number(after)
+                elif before not in ID_TYPES:
+                    before = None
+                changes[key] = {'before': before, 'after': after}
+        if not changes:
+            return Response({'msg': '證件資料相同，請核對要更正的內容'}, status=400)
+        member.insurance_data = {**existing, 'id_type': corrected['id_type'], 'id_number': corrected['id_number'], 'id_version': version + 1}
+        member.insurance_completed_at = None
+        if member.insurance_processing_status != 'ineligible':
+            member.insurance_processing_status = 'checking'
+        member.insurance_processing_updated_at = timezone.now()
+        member.insurance_processing_updated_by = request.user
+        member.save(update_fields=[
+            'insurance_data', 'insurance_completed_at', 'insurance_processing_status',
+            'insurance_processing_updated_at', 'insurance_processing_updated_by',
+        ])
+        InsuranceIdentityCorrection.objects.create(
+            member=member, actor=request.user, changes=changes,
+            reason=masked_correction_reason(corrected['reason'], existing.get('id_number'), corrected['id_number']),
+        )
+        return Response({'msg': '證件已更正'})
 
     @action(detail=True, methods=['get','post'], url_path='reminder')
     def reminder(self, request, *args, **kwargs):
@@ -3470,6 +3556,9 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                 return Response({'code': 400, 'msg': '不符投保資格僅能復原為對資料中'}, status=400)
             if next_status == 'insured' and previous_status != 'insured' and not data['confirm_insured']:
                 return Response({'code': 400, 'msg': '請確認已在保險公司完成投保；系統只記錄狀態，不會自動投保'}, status=400)
+            if (client.internal_code == 'snowland' and next_status == 'insured' and previous_status != 'insured'
+                    and not insurance_id_ready(member.insurance_data)):
+                return Response({'code': 400, 'msg': ID_REQUIRED}, status=400)
             fields = ['insurance_processing_status', 'insurance_processing_updated_at', 'insurance_processing_updated_by']
             if next_status != 'ineligible':
                 record_premium(member, account_for_update(client), insurance_ledger_settings(client),
@@ -3489,7 +3578,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         Client.objects.select_for_update().get(pk=request.tenant.pk)
         member = self.get_object()
         ReservationGroup.objects.live().select_for_update().get(pk=member.reservation.group_id)
-        member = get_object_or_404(self.get_queryset().select_for_update(), pk=member.pk)
+        member = get_object_or_404(MemberDetail.objects.live().select_for_update(), pk=member.pk)
         field = request.data.get('field')
         if field not in ('insurance', 'waiver'):
             return Response({'code': 400, 'msg': '完成項目不正確'}, status=400)
@@ -3500,6 +3589,8 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             return Response({'code': 409, 'msg': '課程或文件已更新，須由會員重新簽署，不能人工標記略過'}, status=409)
         if field == 'insurance' and insurance_questions_need_update(member, document):
             return Response({'code': 409, 'msg': '請先由學員補齊保險必填題目'}, status=409)
+        if field == 'insurance' and request.tenant.internal_code == 'snowland' and not insurance_id_ready(member.insurance_data):
+            return Response({'code': 409, 'msg': ID_REQUIRED}, status=409)
         target = 'insurance_completed_at' if field == 'insurance' else 'waiver_completed_at'
         if not getattr(member, target):
             setattr(member, target, timezone.now())

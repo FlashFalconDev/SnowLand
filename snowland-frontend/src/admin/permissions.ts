@@ -22,6 +22,10 @@ export function hasAdminPermission(user: AdminUser | null | undefined, permissio
     return !!user?.is_manager && user.role === 'hq_admin' && !!user.can_view_all_campuses
       && (user.permissions || []).includes(permission)
   }
+  if (permission === 'insurance_id_correct') {
+    return !!user?.is_manager && ['insurance', 'hq_admin'].includes(user.role || '')
+      && (user.permissions || []).includes(permission)
+  }
   if (orderBalancePermissions.includes(permission)) {
     return !!user?.is_manager && !['coach', 'campus_manager', 'campus_principal'].includes(user.role || '')
       && (user.permissions || []).includes(permission)

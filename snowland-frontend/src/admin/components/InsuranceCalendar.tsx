@@ -36,7 +36,7 @@ export default function InsuranceCalendar({ rows, selectedDate, onSelect, showIn
     <div className="grid grid-cols-7 text-center text-xs text-gray-500 dark:text-gray-400">{['日','一','二','三','四','五','六'].map(day=><span className="py-2" key={day}>{day}</span>)}</div>
     <div className="grid grid-cols-7 gap-1">{days.map((day,index)=>{
       if (!day) return <div key={`blank-${index}`} />
-      const members=insuranceDayRecords(rows,day), missing=members.filter(row=>!row.insurance_completed_at).length
+      const members=insuranceDayRecords(rows,day), missing=members.filter(row=>!row.insurance_completed_at || row.insurance_id_needs_review).length
       const insured=members.filter(row=>row.insurance_processing_status==='insured').length
       const ineligible=members.filter(row=>row.insurance_processing_status==='ineligible').length
       const outstanding=members.length-insured-ineligible

@@ -135,7 +135,7 @@ class HandwrittenWaiverTests(TestCase):
 
     def test_minor_can_save_a_draft_but_needs_guardian_id_to_complete_the_new_form(self):
         minor = {**self.payload, 'age_range': '7-12y', 'waiver_signature': 'QA 代理人', 'insurance_data': {
-            'full_name': 'QA 學員', 'birth_date': '2020-01-01', 'id_number': 'QA STUDENT', 'phone': '0900000000',
+            'full_name': 'QA 學員', 'birth_date': '2020-01-01', 'id_type': 'national_id', 'id_number': 'I234567895', 'phone': '0900000000',
             'waiver_signer_role': 'guardian', 'guardian_name': 'QA 代理人', 'guardian_relationship': '家長',
         }}
         draft = self.api.post(self.url, {**minor, 'waiver_agreed': False}, format='json')
