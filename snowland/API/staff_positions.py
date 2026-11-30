@@ -10,7 +10,7 @@ from Client.models import Client
 from Control.models import TenantStaffPosition, UserProfile
 from Resorts.models import Campus
 
-from .admin_permissions import DEFAULT_ALL_ADMIN_PERMISSIONS, ORDER_BALANCE_PERMISSIONS, ROLE_DEFAULT_PERMISSIONS, normalize_admin_permissions, user_has_admin_permission
+from .admin_permissions import DEFAULT_ALL_ADMIN_PERMISSIONS, INSURANCE_ID_CORRECTION_ROLES, ORDER_BALANCE_PERMISSIONS, ROLE_DEFAULT_PERMISSIONS, normalize_admin_permissions, user_has_admin_permission
 from .admin_views import IsTenantManager, _require_headquarters
 
 
@@ -22,6 +22,8 @@ CAMPUS_ORDER_RESTRICTIONS = {'order_edit', 'order_payments', 'order_refunds'} | 
 
 def usable_permissions(permissions, role, all_campuses):
     blocked = set()
+    if role not in INSURANCE_ID_CORRECTION_ROLES:
+        blocked.add('insurance_id_correct')
     if role not in {'hq_admin', 'campus_principal', 'campus_manager'}:
         blocked.add('vehicle_review')
     if role not in {'hq_admin', 'assistant'}:
@@ -184,6 +186,8 @@ def save_position(request, position):
     position.role = role
     position.all_campuses = all_campuses
     position.permissions = usable_permissions(raw_permissions, role, all_campuses)
+    if request.tenant.internal_code != 'snowland':
+        position.permissions = [key for key in position.permissions if key != 'insurance_id_correct']
     position.save()
     position.campuses.set(campuses)
     return position

@@ -97,6 +97,7 @@ export interface InsuranceRecord {
   can_remind: boolean
   can_mark_complete: boolean
   can_process_insurance?: boolean
+  insurance_id_needs_review?: boolean
   id: number; member_name: string; order_number: string; sn: string; campus_name: string; age_range: string
   insurance_completed_at: string | null; insurance_requires_update?: boolean; waiver_completed_at: string | null; waiver_requires_resign: boolean; course_dates: string[]
   insurance_processing_status: InsuranceProcessingStatus
@@ -111,6 +112,7 @@ export interface InsuranceRecordDetail extends InsuranceRecord {
     has_unreversed_deduction: boolean; legacy_premium: boolean
   }
   insurance_eligibility?: { can_mark: boolean; can_restore: boolean }
+  insurance_document?: { version: number; can_correct: boolean; locked: boolean } | null
   member_email: string
   insurance_data: Record<string, string>
   waiver_signature: string; waiver_document_version: string; waiver_document_snapshot: string
@@ -234,6 +236,15 @@ export async function saveInsuranceProcessing(id: number, data: {
 }
 export const fetchInsuranceRecord = async (id: number): Promise<InsuranceRecordDetail> =>
   await adminApi.get(`/insurance-records/${id}/`) as unknown as InsuranceRecordDetail
+
+export const fetchInsuranceDocumentNumber = async (id: number): Promise<{ id_number: string }> =>
+  await adminApi.get(`/insurance-records/${id}/document-number/`) as unknown as { id_number: string }
+
+export async function correctInsuranceDocument(id: number, data: {
+  id_type: string; id_number: string; expected_version: number; reason: string
+}) {
+  await adminApi.post(`/insurance-records/${id}/correct-document/`, data)
+}
 
 export async function saveNotificationTemplate(data: Partial<NotificationTemplate>) {
   const response = data.id

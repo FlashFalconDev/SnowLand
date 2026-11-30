@@ -17,6 +17,7 @@ ADMIN_PERMISSION_DEFINITIONS = [
     {'key': 'notifications', 'label': '通知範本與發送紀錄', 'group': '客服與通知', 'description': '管理通知範本及發送紀錄'},
     {'key': 'member_directory', 'label': '會員名單與預約紀錄', 'group': '會員與課前資料', 'description': '查看會員資料與訂課紀錄'},
     {'key': 'insurance_ledger_deduct', 'label': '保險預付保費扣款', 'group': '會員與課前資料', 'description': '需搭配保險與聲明書紀錄權限'},
+    {'key': 'insurance_id_correct', 'label': '更正保險證件', 'group': '會員與課前資料', 'description': '限總部或保險職位，需搭配保險與聲明書紀錄權限'},
     {'key': 'insurance_ledger_finance', 'label': '保險預付保費帳本', 'group': '財務', 'description': '僅限明確指派的全校區總部人員，處理期初、儲值、沖正與月對帳'},
     {'key': 'insurance_records', 'label': '保險與聲明書紀錄', 'group': '會員與課前資料', 'description': '查看及處理學員課前資料'},
     {'key': 'member_loyalty', 'label': '會員制度與舊生審核', 'group': '會員與課前資料', 'description': '管理會員制度、舊生及點數'},
@@ -72,8 +73,10 @@ ORDER_BALANCE_PERMISSIONS = {
     'order_charge_operate', 'order_amendment_refund_request', 'order_amendment_refund_review',
 }
 EXPLICIT_ADMIN_PERMISSIONS = ORDER_BALANCE_PERMISSIONS | {
-    'insurance_ledger_deduct', 'insurance_ledger_finance', 'referral_fees', 'vehicle_petty_cash_finance',
+    'insurance_id_correct', 'insurance_ledger_deduct', 'insurance_ledger_finance',
+    'referral_fees', 'vehicle_petty_cash_finance',
 }
+INSURANCE_ID_CORRECTION_ROLES = {'insurance', 'hq_admin'}
 DEFAULT_ALL_ADMIN_PERMISSIONS = [key for key in ADMIN_PERMISSION_KEYS if key not in EXPLICIT_ADMIN_PERMISSIONS]
 
 ROLE_DEFAULT_PERMISSIONS = {
@@ -151,6 +154,19 @@ def can_manage_vehicle_petty_cash(user, tenant, profile):
     return (isinstance(profile, TenantStaffMembership) and profile.is_manager
             and profile.role in {'hq_admin', 'assistant'} and profile.all_campuses is not False
             and user_has_admin_permission(user, 'vehicle_petty_cash_finance', tenant))
+
+
+def can_correct_insurance_id(user, tenant):
+    from Control.tenant_memberships import staff_profile
+
+    if tenant.internal_code != 'snowland':
+        return False
+    profile = staff_profile(user, tenant)
+    return bool(
+        profile and profile.is_manager and profile.role in INSURANCE_ID_CORRECTION_ROLES
+        and user_has_admin_permission(user, 'insurance_records', tenant)
+        and user_has_admin_permission(user, 'insurance_id_correct', tenant)
+    )
 
 
 def can_change_insurance_eligibility(user, tenant, allow_admin: bool) -> bool:

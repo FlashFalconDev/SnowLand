@@ -293,7 +293,7 @@ class MemberEnrollmentTests(TestCase):
         member = reservation.members.get()
         payload = {'action': 'update_pre_course_form', 'member_id': member.id, 'age_range': '7-12y',
                    'insurance_data': {'full_name': 'QA 兒童', 'birth_date': '2018-01-01',
-                                      'id_number': 'QA-NOT-REAL', 'phone': 'QA-PHONE'}}
+                                      'id_type': 'national_id', 'id_number': 'I234567895', 'phone': 'QA-PHONE'}}
         response = self.api.post(self.url, payload, format='json')
         self.assertEqual(response.status_code, 200, response.data)
         self.assertFalse(response.data['insurance_completed'])

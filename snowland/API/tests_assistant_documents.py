@@ -21,7 +21,8 @@ class AssistantDocumentTests(TestCase):
         group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus_a)
         reservation = Reservation.objects.create(group=group)
         Booking.objects.create(reservation=reservation, date=timezone.localdate()+timedelta(days=3), start_time='09:00', end_time='12:00')
-        self.member = MemberDetail.objects.create(reservation=reservation, insurance_data={'full_name':'QA 學員'}, age_range='adult')
+        self.member = MemberDetail.objects.create(reservation=reservation,
+            insurance_data={'full_name': 'QA 學員', 'id_type': 'national_id', 'id_number': 'I234567895'}, age_range='adult')
         self.url = '/api/admin/snowland/insurance-records/'
 
     def test_assistant_can_view_but_not_complete_or_patch_documents(self):

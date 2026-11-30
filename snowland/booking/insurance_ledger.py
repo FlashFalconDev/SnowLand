@@ -7,6 +7,7 @@ from django.db.models import Max, Q, Sum
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
+from .insurance_identity import ID_REQUIRED, insurance_id_ready
 from .insurance_ledger_models import InsuranceLedgerEntry, InsurancePrepaidAccount, InsuranceReconciliation
 
 
@@ -109,6 +110,8 @@ def record_premium(member, account, config, actor, data, fingerprint, *, can_ded
         return
     if amount and (member.insurance_processing_status == 'ineligible' or data['status'] == 'ineligible'):
         raise ValidationError({'msg': '不符投保資格時無法新增投保金額，請先復原為對資料中。'})
+    if amount and member.reservation.group.client.internal_code == 'snowland' and not insurance_id_ready(member.insurance_data):
+        raise ValidationError({'msg': ID_REQUIRED})
     if not config.enabled:
         if amount or previous:
             guard_paused_premium(config, has_history=bool(account and account.version))

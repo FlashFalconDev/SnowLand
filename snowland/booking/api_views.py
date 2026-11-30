@@ -61,6 +61,11 @@ from .closures import active_booking_closures
 from .checkout_policies import checkout_policy_payload, accepted_checkout_policies
 from .discount_usage import rebuild_discount_usage, record_checkout_discount_usage
 from .media_files import course_media_url, private_file_response
+from .insurance_identity import (
+    ID_CONFLICT, ID_LOCKED, ID_REQUIRED, ID_TYPES, identity_changes_locked, identity_deductions,
+    identity_version, insurance_id_ready, insurance_id_valid, mask_id_number, normalize_id_number,
+    stored_identity_fields,
+)
 from .participant_forms import GUARDIAN_AGE_LIMIT, insurance_details_complete, participant_age, signer_details_complete
 from .participant_invitations import InvitationError, accept_invitation, binding_status, check_invitation, issue_invitation
 from .payment_access import can_access_payment, payment_url_for_group
@@ -3185,6 +3190,10 @@ class MemberCenterAPI(APIView):
         from .waiver_signatures import current_signature_strokes
         signature_strokes = current_signature_strokes(member_details)
         experience_enabled = bool(member_details) and experience_assessment_enabled(tenant)
+        snowland_insurance = tenant.internal_code == 'snowland'
+        charged_members = set(identity_deductions(tenant.pk).filter(
+            member_record_id__in=[member.pk for member in member_details],
+        ).values_list('member_record_id', flat=True)) if snowland_insurance else set()
         pre_course_forms = [{
             'id': member.id,
             'reservation_id': member.reservation_id,
@@ -3198,7 +3207,17 @@ class MemberCenterAPI(APIView):
             'age_range': member.age_range,
             'snowboard_skills': list(member.snowboard_skills or []),
             'ski_skills': list(member.ski_skills or []),
-            'insurance_data': member.insurance_data or {},
+            'insurance_data': {
+                key: value for key, value in (member.insurance_data or {}).items()
+                if not snowland_insurance or key not in ('id_type', 'id_number', 'id_version')
+            },
+            **({'insurance_document': {
+                'version': identity_version(member.insurance_data or {}),
+                'needs_review': not insurance_id_ready(member.insurance_data),
+                'masked_number': mask_id_number((member.insurance_data or {}).get('id_number')),
+                'id_type': (member.insurance_data or {}).get('id_type'),
+                'locked': identity_changes_locked(member, has_deduction=member.pk in charged_members),
+            }} if snowland_insurance else {}),
             'insurance_processing_status': (
                 'pending_review' if member.insurance_processing_status == 'ineligible' else member.insurance_processing_status
             ),
@@ -3216,7 +3235,7 @@ class MemberCenterAPI(APIView):
             'media_consent': member.media_consent,
             'insurance_completed': bool(
                 member.insurance_completed_at
-                and insurance_details_complete(member.insurance_data or {})
+                and insurance_details_complete(member.insurance_data or {}, require_valid_id=snowland_insurance)
                 and required_answers_complete(section_questions(waiver_document, 'insurance'),
                                               saved_section_answers(member, waiver_document, 'insurance'))
             ),
@@ -3413,6 +3432,36 @@ class MemberCenterAPI(APIView):
             insurance_data = request.data.get('insurance_data') or {}
             if not isinstance(insurance_data, dict):
                 return Response({'error': '保險資料格式不正確'}, status=400)
+            snowland_insurance = tenant.internal_code == 'snowland'
+            document_fields = {}
+            document_changed = False
+            if snowland_insurance:
+                existing = member.insurance_data or {}
+                document_fields = stored_identity_fields(existing)
+                version = identity_version(existing)
+                submitted = request.data.get('insurance_id_version')
+                if 'insurance_id_version' in request.data and (type(submitted) is not int or submitted != version):
+                    return Response({'error': ID_CONFLICT}, status=409)
+                raw_number = insurance_data.get('id_number')
+                number = normalize_id_number(raw_number)
+                raw_type = insurance_data.get('id_type')
+                if ((raw_number is not None and not isinstance(raw_number, str))
+                        or raw_type not in (None, '', *ID_TYPES)):
+                    return Response({'error': ID_REQUIRED}, status=400)
+                id_type = raw_type or ''
+                if number and (id_type, number) != (
+                    existing.get('id_type') or '', normalize_id_number(existing.get('id_number')),
+                ):
+                    if version and submitted is None:
+                        return Response({'error': ID_CONFLICT}, status=409)
+                    if not insurance_id_valid(id_type, number):
+                        return Response({'error': ID_REQUIRED}, status=400)
+                    if identity_changes_locked(member, has_deduction=identity_deductions(tenant.pk).filter(
+                        member_record_id=member.pk,
+                    ).exists()):
+                        return Response({'error': ID_LOCKED}, status=409)
+                    document_fields = {'id_type': id_type, 'id_number': number, 'id_version': version + 1}
+                    document_changed = True
             signer_role = str(insurance_data.get('waiver_signer_role') or 'self')
             guardian_name = str(insurance_data.get('guardian_name') or '').strip()[:120]
             guardian_relationship = str(insurance_data.get('guardian_relationship') or '').strip()[:120]
@@ -3449,6 +3498,9 @@ class MemberCenterAPI(APIView):
                 for key in allowed_insurance_fields
             }
             insurance_data.update(optional_fields)
+            if snowland_insurance:
+                insurance_data.pop('id_number')
+                insurance_data.update(document_fields)
             if has_signer_details:
                 insurance_data.update({
                     'waiver_signer_role': signer_role,
@@ -3506,7 +3558,7 @@ class MemberCenterAPI(APIView):
                 uses_handwritten_form = member.online_waiver_signatures.filter(signed_at=member.waiver_completed_at).exists()
             guardian_id_missing = (uses_handwritten_form and tenant.internal_code == 'snowland'
                                    and requires_guardian and not guardian_id_number)
-            insurance_complete = insurance_details_complete(insurance_data) and required_answers_complete(
+            insurance_complete = insurance_details_complete(insurance_data, require_valid_id=snowland_insurance) and required_answers_complete(
                 answers_snapshot['insurance']['questions'], answers,
             )
             if waiver_agreed and not required_answers_complete(questions, answers):
@@ -3581,11 +3633,20 @@ class MemberCenterAPI(APIView):
             member.waiver_completed_at = signed_at
             if waiver_agreed:
                 member.waiver_resign_required = False
-            member.save(update_fields=[
+            update_fields = [
                 'age_range', 'snowboard_skills', 'ski_skills', 'insurance_data', 'pre_course_answers',
                 'waiver_signature', 'insurance_completed_at', 'waiver_completed_at',
                 'waiver_document_version', 'waiver_document_snapshot', 'media_consent', 'waiver_resign_required',
-            ])
+            ]
+            if document_changed:
+                if member.insurance_processing_status == 'processing':
+                    member.insurance_processing_status = 'checking'
+                member.insurance_processing_updated_at = timezone.now()
+                member.insurance_processing_updated_by = request.user
+                update_fields.extend((
+                    'insurance_processing_status', 'insurance_processing_updated_at', 'insurance_processing_updated_by',
+                ))
+            member.save(update_fields=update_fields)
             return Response({
                 'message': '課前資料已儲存',
                 'insurance_completed': insurance_complete,
