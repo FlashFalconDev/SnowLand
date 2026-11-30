@@ -57,13 +57,15 @@ def _content(row,event=None):
                   f'\n新總額：{label} {format_payment_amount(settlement["new_total"],currency)}'
                   f'\n本次價差：{label} {format_payment_amount(settlement["difference_amount"],currency)}'
                   f'\n沿用訂單匯率1 TWD＝{settlement["rate"]} {currency}，請勿把台幣基準當成另一筆應付金額。')
+        for move in row.before_snapshot.get('resort_changes', []):
+            text+=f'\n上課雪場已由 {move["previous_name"]} 改為 {move["new_name"]}。請依最新通知核對集合及接送安排。'
         for reservation in row.revision.snapshot.get('reservations',[]):
             if reservation.get('status') in {'cancelled','deleted'}:continue
             for booking in reservation.get('bookings',[]):
                 text+=f'\n{booking["date"]} {booking["start_time"]}–{booking["end_time"]} · {reservation.get("resort_name","")} · {booking.get("course_name","")}'
         if any(change.get('created_ids') for change in row.participant_changes.values()):text+='\n新增學員欄位尚待填寫，請至會員區補齊課前資料；不會代簽聲明書。'
         if row.revision.member_document_revisions.exists():
-            text+='\n本次改期／換課的舊簽署與投保紀錄已留底。已簽學員請登入自己的會員區重新簽署；已投保者由行政重新核對，不會直接沿用原投保狀態或保費。'
+            text+='\n本次課程異動的舊簽署與投保紀錄已留底。已簽學員請登入自己的會員區重新簽署，投保狀態請由行政重新核對。'
     subject=f'SnowLand {title}｜第 {row.revision.version} 版'
     body=f'訂單：{row.group.order_number}\n第 {row.revision.version} 版\n{text}\n\n請使用訂購會員帳號登入「我的訂單」，查看最新課程與差額狀態。'
     url=_order_url(row.group)

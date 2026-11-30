@@ -13,12 +13,12 @@ from Client.tenant_settings import order_refund_charge_enabled
 from Coach.models import Coach, CoachLeaveRequest
 from Coursekit.models import CourseTemplate
 from booking.models import Booking, MemberDetail, OrderAmendment, Reservation, ReservationGroup
-from booking.capacity import Slot, booking_slot, lock_booking_resources, reschedule_capacity_conflicts
+from booking.capacity import lock_booking_resources
 from booking.amendment_workflow import active_refunds, can_rehearse
 from booking.course_documents import capture_course_documents, save_course_documents
-from booking.operations import order_snapshot, outstanding_amendments, record_order_revision, resolve_payment_account
+from booking.operations import order_snapshot, outstanding_amendments, record_order_revision, resolve_payment_account, sync_group_payment_window
 from .manual_notifications import NotificationConflict
-from .order_amendments import AmendmentQuoteInput, amendment_digest, amendment_state, quote_order_amendment
+from .order_amendments import AmendmentQuoteInput, amendment_digest, amendment_state, check_amendment_capacity, quote_order_amendment
 
 
 class AmendmentConfirmInput(AmendmentQuoteInput):
@@ -27,6 +27,7 @@ class AmendmentConfirmInput(AmendmentQuoteInput):
     reason=serializers.CharField(max_length=1000)
     confirmed=serializers.BooleanField()
     reschedule=serializers.BooleanField(default=False)
+    resort_operations_reviewed=serializers.BooleanField(default=False)
 
     def validate_confirmed(self,value):
         if not value:raise serializers.ValidationError('請核對原價、新價、差額及學員後確認修改')
@@ -39,18 +40,24 @@ def amendment_summary(row,duplicate=False):
     preserved_balances=row.before_snapshot.get('preserved_balances',[])
     return {**({'settlement':row.currency_snapshot} if row.currency_snapshot else {}),'id':row.pk,'version':row.revision.version,'previous_total':row.previous_total,'new_total':row.new_total,
         'difference_amount':row.difference_amount,'balance_amount':row.balance_amount,'status':row.status,
-        'preserved_balances':preserved_balances,
+        'preserved_balances':preserved_balances,'resort_changes':row.before_snapshot.get('resort_changes',[]),
         'participant_changes':row.participant_changes,'bank_snapshot':row.bank_snapshot,'duplicate':duplicate,
         'notification_status':notice_receipt(row)['email'],'notification':notice_receipt(row),
         'notice':'訂單修改已留底；通知狀態另列，系統沒有執行收款或退款。'+document_notice}
 
 
-def _verify_quote(group,data,actor):
+def _load_quote_token(group,data,actor):
     try:original=signing.loads(data['quote_token'],salt='snowland.order-amendment',max_age=15*60)
     except signing.BadSignature:raise NotificationConflict('價格預覽已過期或無效，請重新預覽後確認')
-    draft={'changes':data['changes']}
     if (original.get('actor')!=actor.pk or original.get('group')!=group.pk
-            or original.get('state')!=amendment_state(group) or original.get('draft')!=amendment_digest(draft)):
+            or original.get('draft')!=amendment_digest({'changes':data['changes']})):
+        raise NotificationConflict('訂單修改內容已變更，請重新預覽後確認')
+    return original
+
+
+def _verify_quote(group,data,actor,original):
+    draft={'changes':data['changes']}
+    if original.get('state')!=amendment_state(group):
         raise NotificationConflict('訂單、學員、付款或價格已變更，請重新預覽後確認')
     quote=quote_order_amendment(group,draft,actor)
     quote.pop('quote_token')
@@ -116,12 +123,30 @@ def _assignment(reservation,item,busy,levels):
     return coach,status,True
 
 
+def _move_assignment(item, busy):
+    from booking.scheduler import is_conflict
+
+    coach_id = item['resort_change']['coach_id']
+    if not coach_id:
+        return None, 'created', False
+    coach = Coach.objects.get(pk=coach_id)
+    for course in item['courses']:
+        interval = (course['date'], course['start_time'], course['end_time'])
+        if is_conflict(*interval, busy[coach_id]):
+            raise NotificationConflict('新時段與教練其他課程衝突，原訂單未變更')
+        busy[coach_id].append(interval)
+    status = 'pending_coach_confirmation' if coach.availability_status == 'passive' else 'manually_assigned'
+    return coach, status, True
+
+
 @transaction.atomic
 def confirm_order_amendment(request,group_id,data,scope):
     Client.objects.select_for_update().get(pk=request.tenant.pk)
     group=get_object_or_404(ReservationGroup.objects.live().select_for_update().select_related('client','user','campus'),
         pk=group_id,client=request.tenant,pk__in=scope.values('pk'))
-    fingerprint=amendment_digest({'actor':request.user.pk,'changes':data['changes'],'reason':data['reason'],'reschedule':data['reschedule']})
+    review = data['resort_operations_reviewed']
+    fingerprint=amendment_digest({'actor':request.user.pk,'changes':data['changes'],'reason':data['reason'],'reschedule':data['reschedule'],
+                                  **({'resort_operations_reviewed': True} if review else {})})
     existing=OrderAmendment.all_objects.select_related('revision').filter(request_key=data['request_key']).first()
     if existing:
         if (existing.is_deleted or existing.revision.is_deleted or existing.group_id!=group.pk
@@ -131,10 +156,26 @@ def confirm_order_amendment(request,group_id,data,scope):
     if active_refunds(group).exists():
         raise NotificationConflict('已有差額退款處理中，請先完成或駁回再修改訂單')
     reservations={row.pk:row for row in Reservation.objects.live().select_for_update().filter(group=group).select_related('group','resort','course_type','course_template').order_by('pk')}
-    list(Booking.objects.live().select_for_update().filter(reservation__group=group).order_by('pk'))
+    bookings = list(Booking.objects.live().select_for_update().filter(reservation__group=group).order_by('pk'))
     list(MemberDetail.objects.live().select_for_update().filter(reservation__group=group).order_by('pk'))
-    quote=_verify_quote(group,data,request.user)
-    previous=group.payments.live().order_by('-created_at','-pk').first()
+    original = _load_quote_token(group,data,request.user)
+    changed_ids = {change['reservation_id'] for change in data['changes']}
+    coach_ids = {row.preferred_coach_id for row in reservations.values() if row.pk in changed_ids and row.preferred_coach_id}
+    coach_ids.update(change['preferred_coach_id'] for change in data['changes'] if change.get('preferred_coach_id'))
+    coach_ids.update(original.get('move_coaches', ()))
+    template_ids = {course['template_id'] for change in data['changes'] for course in change['courses']}
+    template_ids.update(
+        row.course_template_id or reservations[row.reservation_id].course_template_id
+        for row in bookings if row.reservation_id in changed_ids and row.reservation_id in reservations
+    )
+    lock_booking_resources(template_ids=template_ids - {None}, coach_ids=coach_ids)
+    quote=_verify_quote(group,data,request.user,original)
+    moves = [item['resort_change'] for item in quote['items'] if item['resort_change']]
+    if (quote.get('payment_review_required') or any(move['vehicle']['review_required'] for move in moves)) and not review:
+        raise serializers.ValidationError({'resort_operations_reviewed':'請先核對付款連結、排車與集合通知等適用事項'})
+    if moves and data['reschedule']:
+        raise serializers.ValidationError({'reschedule':'更換雪場請依預覽的目標教練確認，未排課可待確認後再排課'})
+    previous=group.payments.live().select_for_update().order_by('-created_at','-pk').first()
     if previous and previous.status in {'pending','expired','refunded'}:
         raise NotificationConflict('請先核對待確認、逾期或已退款的付款狀態，再修改訂單')
     # A zero-difference coach change leaves prior balance records and payment links active.
@@ -153,7 +194,10 @@ def confirm_order_amendment(request,group_id,data,scope):
             native_balance=settlement['balance_amount']
             status='topup_due' if native_balance>0 else 'refund_account_due' if native_balance<0 else 'no_difference'
         else:settlement['balance_amount']=0
-    bank=resolve_payment_account(group) if balance>0 and not settlement else None
+    destinations = {item['reservation_id']: item['resort_id'] for item in quote['items']}
+    resort_ids = [destinations.get(pk, row.resort_id) for pk,row in reservations.items()
+                  if row.resort_id and row.status not in {'cancelled','deleted'}] if moves else None
+    bank=resolve_payment_account(group, resort_ids=resort_ids) if balance>0 and not settlement else None
     bank_snapshot={key:getattr(bank,key) for key in ['name','bank_name','bank_branch','account_number','account_holder','overseas_details']} if bank else {}
     if settlement and settlement['balance_amount']>0:
         original=group.currency_snapshot.get('bank_info',{})
@@ -161,26 +205,12 @@ def confirm_order_amendment(request,group_id,data,scope):
             'account_number':original.get('bank_account_number',''),'account_holder':original.get('bank_account_holder',''),'overseas_details':original.get('overseas_details','')}
     if status=='topup_due' and not all(bank_snapshot.get(key) for key in ['bank_name','account_number','account_holder']):
         raise serializers.ValidationError({'bank_snapshot':'補款前請先在後台設定此校區可用的銀行、帳號及戶名'})
-    changed_ids={item['reservation_id'] for item in quote['items']}
-    coach_ids={row.preferred_coach_id for row in reservations.values() if row.pk in changed_ids and row.preferred_coach_id}
-    coach_ids.update(item['preferred_coach_id'] for item in quote['items'] if item['preferred_coach_id'])
-    template_ids={course['template_id'] for item in quote['items'] for course in item['courses']}
-    lock_booking_resources(template_ids=template_ids, coach_ids=coach_ids)
-    templates=CourseTemplate.objects.in_bulk(template_ids)
-    before_slots={}
-    after_slots={}
-    for item in quote['items']:
-        reservation_id=item['reservation_id']
-        before_slots[reservation_id]={booking_slot(row) for row in reservations[reservation_id].bookings.live()}
-        after_slots[reservation_id]={Slot(templates[course['template_id']], course['date'], course['start_time'], course['end_time'])
-                                     for course in item['courses']}
-    conflicts=reschedule_capacity_conflicts(group.client,before_slots,after_slots)
-    if conflicts:
-        raise NotificationConflict(conflicts[0].message_zh)
+    if not moves:  # Resort previews already ran this check inside _verify_quote under the locks.
+        check_amendment_capacity(group,reservations,quote['items'])
 
     from booking.scheduler import manual_assignment_occupancy
     occupancy=manual_assignment_occupancy(
-        coach_ids, {slot.date for slots in after_slots.values() for slot in slots},
+        coach_ids, {course['date'] for item in quote['items'] for course in item['courses']},
         released_reservations=changed_ids, hold_client_id=group.client_id,
     )
     busy=defaultdict(list)
@@ -189,6 +219,10 @@ def confirm_order_amendment(request,group_id,data,scope):
     before=order_snapshot(group);plans=[];document_archives=[]
     if quote.get('preserved_balances'):
         before['preserved_balances']=quote['preserved_balances']
+    if moves:
+        before['resort_changes'] = [dict(move, reservation_id=item['reservation_id'])
+                                   for item in quote['items'] if (move := item['resort_change'])]
+        before['resort_operations_reviewed'] = review
     for item in quote['items']:
         reservation=reservations[item['reservation_id']]
         bookings=list(reservation.bookings.live().order_by('pk'))
@@ -197,8 +231,10 @@ def confirm_order_amendment(request,group_id,data,scope):
         if item['course_documents_changed']:
             document_archives.extend(capture_course_documents([member for member in active if member.pk in keep],
                 [{'id':row.pk,'date':row.date,'start_time':row.start_time,'end_time':row.end_time,
-                  'template_id':row.course_template_id or reservation.course_template_id} for row in bookings],item['courses']))
-        assignment=_assignment(reservation,item,busy,levels)
+                  'resort_id':reservation.resort_id,
+                  'template_id':row.course_template_id or reservation.course_template_id} for row in bookings],
+                [{**course, 'resort_id':item['resort_id']} for course in item['courses']]))
+        assignment=_move_assignment(item,busy) if item['resort_change'] else _assignment(reservation,item,busy,levels)
         plans.append((reservation,item,old,active,keep,levels,assignment))
     if not group.revisions.exists():record_order_revision(group,user=request.user,change_type='create',reason='首次修改前原單留底')
     participants={};to_schedule=[];protected_prices={}
@@ -216,7 +252,7 @@ def confirm_order_amendment(request,group_id,data,scope):
             reservation.ability_level_counts=levels;reservation.max_ability_level=max(levels,key=ABILITY_LEVEL_KEYS.index)
         needs_reschedule=data['reschedule'] and reservation.status=='created'
         if needs_reschedule:to_schedule.append(reservation)
-        if item['price_mode']!='standard':
+        if item['price_mode']!='standard' and not item['resort_change']:
             fields={'is_preferred_coach':reservation.is_preferred_coach,'preferred_coach':coach,'status':next_status}
             if levels is not None:
                 fields.update(ability_level_counts=levels,max_ability_level=reservation.max_ability_level)
@@ -233,10 +269,12 @@ def confirm_order_amendment(request,group_id,data,scope):
                 booking.save(update_fields=['is_scheduled','fee_snapshot'] if item['price_mode']=='coach_fee' else ['is_scheduled'])
             continue
         from booking.api_views import select_cart_group_course_template, resolve_equipment_assistance_time_slot
+        reservation.resort_id = item['resort_id']
+        if item['resort_change'] and item['price_mode'] == 'preserve':
+            protected_prices[reservation.pk] = {'payment_amount':reservation.payment_amount,'total_fee':reservation.total_fee}
         reservation.course_template=select_cart_group_course_template([{'courseTemplateId':course['template_id']} for course in item['courses']],reservation.course_type,reservation.resort)
-        original=next(change for change in data['changes'] if change['reservation_id']==reservation.pk)
         try:
-            slot,label=resolve_equipment_assistance_time_slot(reservation.resort,item['equipment'],original.get('equipment_assistance_time_slot_id',reservation.equipment_assistance_time_slot_id),
+            slot,label=resolve_equipment_assistance_time_slot(reservation.resort,item['equipment'],item['equipment_assistance_time_slot_id'],
                 duration_hours=CourseTemplate.objects.get(pk=item['courses'][0]['template_id']).duration_hours,session_start_time=item['courses'][0]['start_time'],course_template_id=item['courses'][0]['template_id'])
         except ValueError:
             raise NotificationConflict('裝備協助時段已變更，請重新預覽；原訂單未變更')
@@ -259,6 +297,8 @@ def confirm_order_amendment(request,group_id,data,scope):
     for reservation_id,prices in protected_prices.items():
         Reservation.objects.filter(pk=reservation_id).update(**prices)
     group=ReservationGroup.objects.live().get(pk=group.pk)
+    if moves and previous is None:
+        sync_group_payment_window(group)
     revision=record_order_revision(group,user=request.user,change_type='modify',reason=data['reason'],previous_total=quote['previous_total'])
     group.amendments.filter(pk__in=[row.pk for row in pending]).update(status='superseded',updated_at=timezone.now())
     try:

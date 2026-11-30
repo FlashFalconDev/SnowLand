@@ -3,7 +3,7 @@ const root=path.resolve(__dirname,'..'),req=Module.createRequire(path.join(root,
 const source=fs.readFileSync(path.join(root,'src/admin/components/OrderAmendmentDialog.tsx'),'utf8'),ast=ts.createSourceFile('OrderAmendmentDialog.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX)
 let confirm
 function walk(node){if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='confirm')confirm=node.initializer;ts.forEachChild(node,walk)}walk(ast);assert.ok(confirm)
-const keys=[],ctx=vm.createContext({exports:{},draft:{},quote:{quote_token:'qa'},reviewed:true,reason:'QA改期',busy:{current:false},orderId:1,key:{current:'qa'},reschedule:false,confirmOrderAmendment:async()=>({id:1}),setPending(){},setError(){},setResult(){},setUncertain(){},qc:{invalidateQueries:({queryKey})=>keys.push(queryKey.join('/'))}})
+const keys=[],ctx=vm.createContext({exports:{},draft:{},quote:{quote_token:'qa'},reviewed:true,requiresOperationsReview:false,operationsReviewed:false,reason:'QA改期',busy:{current:false},orderId:1,key:{current:'qa'},reschedule:false,confirmOrderAmendment:async()=>({id:1}),setPending(){},setError(){},setResult(){},setUncertain(){},qc:{invalidateQueries:({queryKey})=>keys.push(queryKey.join('/'))}})
 vm.runInContext(ts.transpileModule('exports.confirm='+confirm.getText(ast),{compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText,ctx)
 ;(async()=>{
  await ctx.exports.confirm();for(const key of ['admin/orders','admin/bookings','admin/group-candidates'])assert.ok(keys.includes(key),`Saving a date change must refresh ${key}, not leave the open calendar stale`)

@@ -2176,7 +2176,8 @@ class CourseAvailableDatesAPI(APIView):
 
         sessions = list(tmpl.sessions.filter(is_active=True).values_list('start_time', 'end_time'))
         occupancy = {} if tmpl.shared_class_enabled else occupied_by_interval(
-            tmpl, dates, exclude_staff_link_id=availability.staff_link_id,
+            tmpl, dates, resort_id=availability.resort.pk if availability.resort else None,
+            exclude_staff_link_id=availability.staff_link_id,
         )
         available_dates = []
         unavailable_dates = {}
