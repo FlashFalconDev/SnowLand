@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from django.contrib.admin.models import LogEntry
 from django.contrib.auth.models import User
-from django.db import IntegrityError
+from django.db import IntegrityError, connection
 from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -219,6 +219,30 @@ class ReferralFeeTests(TestCase):
                                                         referral_user=self.coach_user, **flags)
             Reservation.objects.create(group=excluded, status=status)
         self.assertEqual([row['order_id'] for row in self.rows()], [self.group.pk])
+
+    def test_payroll_calculates_each_referral_order_once(self):
+        additional = Reservation.objects.create(group=self.group, status='completed', course_fee=21)
+        final_date = self.booking_2.date + timedelta(days=2)
+        Booking.objects.create(reservation=additional, date=final_date, start_time='09:00',
+                               end_time='11:00', course_name='雙板')
+        CoachPayRule.objects.create(coach=self.coach, discipline='ski', referral_percent=Decimal('50.00'))
+
+        if connection.vendor == 'mysql':
+            # Reproduce the affected plan independently of preceding tests and table statistics.
+            with connection.cursor() as cursor:
+                cursor.execute('SELECT @@SESSION.optimizer_switch')
+                previous_switch = cursor.fetchone()[0]
+                cursor.execute("SET SESSION optimizer_switch = 'firstmatch=off,loosescan=off,materialization=off'")
+                try:
+                    statement = self.calculate(end=final_date)
+                finally:
+                    cursor.execute('SET SESSION optimizer_switch = %s', [previous_switch])
+        else:
+            statement = self.calculate(end=final_date)
+
+        self.assertEqual(statement.referral_commission, 911)
+        amounts = statement.lines.filter(line_type='referral').values_list('total_amount', flat=True)
+        self.assertCountEqual(amounts, [900, 11])
 
     def test_snapshot_and_csv_show_mixed_rates_and_flag_refund_without_reclaim(self):
         additional = Reservation.objects.create(group=self.group, status='completed', course_fee=21)
