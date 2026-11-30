@@ -9,6 +9,12 @@ export interface ScheduleBooking {
   group_id?: number
   order_number?: string
   sn?: string
+  order_day_index?: number | null
+  order_day_count?: number
+  order_dates_consecutive?: boolean
+  order_same_resort?: boolean
+  order_dates?: string[]
+  order_resort_name?: string
   date: string
   start_time: string
   end_time: string

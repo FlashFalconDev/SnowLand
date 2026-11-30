@@ -11,6 +11,7 @@ import { fetchAdminMe } from '../api/auth'
 import { fetchOrder, type Order } from '../api/orders'
 import { OrderDetailDrawer, OrderDetailStatusDrawer } from './OrdersPage'
 import CoachScheduleTable from './CoachScheduleTable'
+import { getOrderDayBadge, getOrderDaysSummary, ORDER_DAY_BADGE_CLASS } from './scheduleOrderDays'
 
 const PRIMARY = '#8b5cf6'
 const EQUIPMENT_COLOR = '#d97706'
@@ -389,6 +390,8 @@ export default function SchedulingPage() {
   }
   const renderEventButton = (booking: ScheduleBooking, compact = false) => {
     const eventColor = getEventColor(booking.event_type)
+    const orderDay = getOrderDayBadge(booking)
+    const openOrderLabel = !adminMe?.user || isCampusOrderViewer ? '查看訂單' : '開啟訂單詳細資訊'
     return (
       <button
         key={booking.id}
@@ -399,14 +402,23 @@ export default function SchedulingPage() {
         }}
         className={`block w-full rounded text-left transition focus:outline-none focus:ring-1 focus:ring-current ${
           compact
-            ? 'truncate px-1.5 py-0.5 text-xs hover:ring-1'
+            ? 'px-1.5 py-0.5 text-xs hover:ring-1'
             : 'border border-transparent px-2 py-1.5 text-xs hover:border-current'
         }`}
-        style={{ backgroundColor: `${eventColor}1a`, color: eventColor }}
-        title={!adminMe?.user || isCampusOrderViewer ? '查看訂單' : '開啟訂單詳細資訊'}
+        style={{
+          backgroundColor: `${eventColor}1a`, color: eventColor,
+          borderLeft: orderDay ? `3px solid ${orderDay.color}` : undefined,
+        }}
+        title={orderDay ? `${openOrderLabel} · ${orderDay.label}` : openOrderLabel}
       >
         {compact ? (
-          <>{booking.start_time?.substring(0, 5)} {getCalendarEventTitle(booking)}</>
+          <span className="flex flex-wrap items-center gap-x-1">
+            {orderDay && <>
+              <span aria-hidden="true" className={`shrink-0 whitespace-nowrap ${ORDER_DAY_BADGE_CLASS}`}>{orderDay.compactLabel}</span>
+              <span className="sr-only">{orderDay.label}</span>
+            </>}
+            <span className="min-w-0 flex-1 basis-10 truncate">{booking.start_time?.substring(0, 5)} {getCalendarEventTitle(booking)}</span>
+          </span>
         ) : (
           <>
             <div className="flex items-center justify-between gap-2">
@@ -420,6 +432,7 @@ export default function SchedulingPage() {
             <div className="mt-0.5 truncate text-gray-500 dark:text-gray-400">
               {booking.resort || '未填雪場'} · {booking.user_name || '未填姓名'} · {booking.number_of_people} 人
             </div>
+            {orderDay && <span className={`mt-1 inline-block ${ORDER_DAY_BADGE_CLASS}`}>{orderDay.label}</span>}
           </>
         )}
       </button>
@@ -810,6 +823,7 @@ export default function SchedulingPage() {
               <div className="p-3 space-y-3 max-h-[500px] overflow-y-auto">
                 {selectedBookingGroups.map((group) => {
                   const firstBooking = group.bookings[0]
+                  const orderDaysSummary = getOrderDaysSummary(firstBooking)
                   return (
                     <div key={group.key} className="rounded-lg bg-gray-50 p-3 dark:bg-gray-700">
                       <div className="mb-3 flex items-start justify-between gap-3">
@@ -817,6 +831,7 @@ export default function SchedulingPage() {
                           <div className="text-sm font-semibold text-gray-900 dark:text-white">
                             {group.groupId ? `訂單 ${firstBooking?.sn || firstBooking?.order_number || `#${group.groupId}`}` : '未分組排課'}
                           </div>
+                          {orderDaysSummary && <div className="mt-1 text-xs font-medium text-gray-700 dark:text-gray-200">{orderDaysSummary}</div>}
                           <div className="mt-1 text-xs text-gray-500 dark:text-gray-400">
                             {firstBooking?.user_name || '—'} · 共 {group.bookings.length} 小單
                           </div>

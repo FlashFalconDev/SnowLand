@@ -4211,6 +4211,63 @@ def customers_list(request, client_code):
 
 # ==================== Scheduling (Booking 列表) ====================
 
+def _add_schedule_order_days(items, tenant, serializer):
+    group_ids = {item['group_id'] for item in items if item['group_id'] is not None}
+    if not group_ids:
+        return
+
+    # The visible list scopes the orders. Include their lessons outside the date window or still awaiting assignment.
+    siblings = Booking.objects.live().filter(
+        reservation__group__client=tenant,
+        reservation__group_id__in=group_ids,
+    ).exclude(
+        reservation__status__in=('cancelled', 'deleted'),
+    ).exclude(reservation__shared_course_class__status='cancelled').select_related(
+        'reservation__resort', 'reservation__course_type__category', 'reservation__course_template',
+    ).only(
+        'date', 'course_type', 'course_name', 'reservation__group',
+        'reservation__resort__display_name', 'reservation__resort__client',
+        'reservation__course_type__name', 'reservation__course_type__category__name',
+        'reservation__course_type__category__service_type', 'reservation__course_template__name',
+    ).order_by()
+
+    dates_by_order = defaultdict(set)
+    resorts_by_order = defaultdict(dict)
+    for booking in siblings.iterator():
+        if serializer.get_event_type(booking) != 'course':
+            continue
+        group_id = booking.reservation.group_id
+        dates_by_order[group_id].add(booking.date)
+        resort = booking.reservation.resort
+        if resort:
+            resorts_by_order[group_id][resort.pk] = (
+                resort.display_name if resort.client_id in (None, tenant.pk) else ''
+            )
+
+    summaries = {}
+    date_indexes = {}
+    for group_id in group_ids:
+        dates = sorted(dates_by_order[group_id])
+        date_keys = [day.isoformat() for day in dates]
+        resorts = resorts_by_order[group_id]
+        date_indexes[group_id] = {day: index for index, day in enumerate(date_keys, 1)}
+        summaries[group_id] = {
+            'order_day_count': len(dates),
+            'order_dates_consecutive': bool(dates) and (dates[-1] - dates[0]).days + 1 == len(dates),
+            'order_same_resort': len(resorts) <= 1,
+            'order_dates': date_keys,
+            'order_resort_name': next(iter(resorts.values())) if len(resorts) == 1 else '',
+        }
+
+    for item in items:
+        group_id = item['group_id']
+        if group_id in summaries:
+            item.update(summaries[group_id])
+            item['order_day_index'] = (
+                date_indexes[group_id].get(item['date']) if item['event_type'] == 'course' else None
+            )
+
+
 class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
     permission_key = 'scheduling'
     serializer_class = BookingScheduleAdminSerializer
@@ -4285,6 +4342,7 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
             completed_orders_only=True,
             require_booking_scheduled=False,
         ))
+        _add_schedule_order_days(items, request.tenant, serializer.child)
         items = _sort_calendar_items(items)
         daily_summary = _daily_coach_availability_summary(
             tenant=getattr(request, 'tenant', None),
