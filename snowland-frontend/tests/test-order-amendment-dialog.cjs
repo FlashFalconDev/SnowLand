@@ -72,6 +72,31 @@ async function main(){
   assert.equal(coachUi.calls[2][2].changes[0].reprice_coach_fee,true)
   assert.equal(coachUi.calls[2][2].quote_token,'new-signed')
 
+  const resortTemplate={id:5,name:'QA 模板',duration_hours:3,is_active:true}
+  const targetTemplate={...resortTemplate,id:6,name:'QA 目標模板'}
+  const resortItem={...coachItem,resort_id:11,templates:[resortTemplate],discount_amount:500,
+    resort_options:[{id:12,name:'QA 新雪場',templates:[targetTemplate],coaches:[],equipment_slots:[]}]}
+  const resortUi=harness([], [resortItem])
+  resortUi.find(resortUi.render(),node=>node.type==='select').props.onChange({target:{value:'1'}})
+  const resortPicker=resortUi.find(resortUi.render(),node=>node.type==='select'&&React.Children.toArray(node.props.children).some(child=>child.props?.value===12))
+  resortPicker.props.onChange({target:{value:'12'}})
+  const resortMove={previous_id:11,previous_name:'QA',new_id:12,new_name:'QA 新雪場',reprice:false,
+    standard_amount:13000,standard_difference:3000,coach_name:'QA 目標教練',
+    vehicle:{review_required:true,target_needs_vehicle:true,trips:[],shared_occupancy:1}}
+  resortUi.setQuote({...preserve,payment_review_required:true,items:[{...preserve.items[0],resort_change:resortMove}]})
+  await resortUi.button('預覽差額').props.onClick()
+  assert.equal(resortUi.calls[0][2][0].resort_id,12)
+  assert.equal(resortUi.calls[0][2][0].courses[0].template_id,6)
+  assert.equal(resortUi.calls[0][2][0].reprice_resort,false)
+  assert.match(renderMarkup(resortUi.render()),/QA 新雪場.*目標雪場標準價.*排車、集合與通知待核對.*原付款連結可能已送出/)
+  resortUi.state[4]='QA更換雪場'
+  resortUi.state[5]=true
+  assert.equal(resortUi.button('確認保存修改').props.disabled,true)
+  resortUi.find(resortUi.render(),node=>node.type==='label'&&node.props.children?.[1]==='已核對並處理上述適用事項')
+    .props.children[0].props.onChange({target:{checked:true}})
+  await resortUi.button('確認保存修改').props.onClick()
+  assert.equal(resortUi.calls[1][2].resort_operations_reviewed,true)
+
   assert.equal(ui.button('確認保存修改').props.disabled,false)
   await ui.button('確認保存修改').props.onClick()
   assert.equal(ui.calls[0][1],42);assert.equal(ui.calls[0][2].changes[0],draft)
