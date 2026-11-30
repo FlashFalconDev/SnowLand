@@ -1,29 +1,120 @@
 const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path'), Module = require('node:module'), vm = require('node:vm')
 const root = path.resolve(__dirname, '..'), req = Module.createRequire(path.join(root, 'package.json'))
 const React = req('react'), { renderToStaticMarkup } = req('react-dom/server'), ts = req('typescript')
-const source = fs.readFileSync(path.join(root, 'src/admin/pages/CoachScheduleTable.tsx'), 'utf8')
-const ctx = vm.createContext({ React, exports: {}, require: req })
-vm.runInContext(ts.transpileModule(source, { compilerOptions: { jsx: ts.JsxEmit.React, module: ts.ModuleKind.CommonJS } }).outputText, ctx)
+function loadPageModule(name, imports = {}) {
+  const source = fs.readFileSync(path.join(root, 'src/admin/pages', name), 'utf8')
+  const context = vm.createContext({ React, exports: {}, require: id => imports[id] ?? req(id) })
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: { jsx: ts.JsxEmit.React, module: ts.ModuleKind.CommonJS },
+  })
+  vm.runInContext(outputText, context, { filename: name })
+  return context.exports
+}
+const orderDays = loadPageModule('scheduleOrderDays.ts')
+const coachTable = loadPageModule('CoachScheduleTable.tsx', { './scheduleOrderDays': orderDays })
 const coaches = [{ id: 1, name: '同名' }, { id: 2, name: '同名' }, { id: 3, name: '無課教練' }]
 const booking = { id: 20, coach_id: 1, coach_name: '同名', date: '2026-10-21', start_time: '09:00', end_time: '11:00', course_name: '單板四小時', resort: 'QA雪場', number_of_people: 2, is_preferred_coach: true, ability_level: 'level3', group_id: 8 }
 let opened = null, selected = null
 const props = { coaches, bookings: [booking], leaves: [{ coach_id: 2, coach_name: '同名', start_date: '2026-10-20', end_date: '2026-10-22' }], days: [{ date: new Date(2026, 9, 21), dateStr: '2026-10-21' }], coachFilter: '', isOutsideWindow: () => false, onOpenOrder: value => opened = value, onSelectDate: value => selected = value }
-const rows = ctx.exports.getCoachScheduleRows(coaches, [booking, { ...booking, id: 21, coach_id: null, coach_name: '' }], '')
+const rows = coachTable.getCoachScheduleRows(coaches, [booking, { ...booking, id: 21, coach_id: null, coach_name: '' }], '')
 assert.equal(rows.length, 4); assert.equal(rows.filter(row => row.name === '同名').length, 2)
-assert.equal(ctx.exports.getCoachScheduleRows(coaches, [], '無課教練').length, 1)
-const tree = ctx.exports.default(props), html = renderToStaticMarkup(tree)
+assert.equal(coachTable.getCoachScheduleRows(coaches, [], '無課教練').length, 1)
+const tree = coachTable.default(props), html = renderToStaticMarkup(tree)
 for (const text of ['休假（已核准）', '指定', 'Lv3', '— 未排課', '不代表可接課', 'scope="row"', 'scope="col"', 'sticky left-0', 'sticky top-0', 'overflow-auto', 'min-h-11']) assert.ok(html.includes(text), text)
 assert.equal((html.match(/單板四小時/g) || []).length, 1, 'Same-name coaches must not duplicate each other’s lessons')
 const buttons = []
 function collect(node) { if (!node || typeof node !== 'object') return; if (node.type === 'button') buttons.push(node); React.Children.forEach(node.props?.children, collect) }
 collect(tree); buttons.find(button => button.props['aria-label']?.includes('查看訂單')).props.onClick(); assert.equal(opened, booking)
 buttons.find(button => !button.props['aria-label']).props.onClick(); assert.equal(selected, '2026-10-21')
-const hidden = renderToStaticMarkup(ctx.exports.default({ ...props, isOutsideWindow: () => true }))
+const hidden = renderToStaticMarkup(coachTable.default({ ...props, isOutsideWindow: () => true }))
 assert.ok(hidden.includes('超出可查看期間')); assert.ok(!hidden.includes('單板四小時')); assert.ok(!hidden.includes('休假（已核准）')); assert.ok(hidden.includes('disabled=""'))
-const filtered = renderToStaticMarkup(ctx.exports.default({ ...props, coachFilter: '無課教練' }))
+const filtered = renderToStaticMarkup(coachTable.default({ ...props, coachFilter: '無課教練' }))
 assert.ok(!filtered.includes('單板四小時')); assert.ok(!filtered.includes('休假（已核准）'))
-const empty = renderToStaticMarkup(ctx.exports.default({ ...props, bookings: [], coaches: [], leaves: [] }))
+const empty = renderToStaticMarkup(coachTable.default({ ...props, bookings: [], coaches: [], leaves: [] }))
 assert.ok(empty.includes('目前範圍沒有教練或排課資料'))
-const plain = renderToStaticMarkup(ctx.exports.default({ ...props, bookings: [{ ...booking, is_preferred_coach: false }] }))
+const plain = renderToStaticMarkup(coachTable.default({ ...props, bookings: [{ ...booking, is_preferred_coach: false }] }))
 assert.ok(plain.includes('一般課程')); assert.ok(plain.includes('bg-violet-100')); assert.ok(html.includes('bg-orange-100'))
 console.log('PASS actual coach schedule table: stable IDs, duplicate names, empty roster rows, approved leave, designated color, scoped dates and real callbacks')
+
+const dates = ['2026-12-14', '2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18']
+const baseCourse = {
+  ...booking, date: dates[2], event_type: 'course', user_name: '測試學員A', resort: '測試雪場甲',
+  sn: '20261214-0008', order_day_index: 3, order_day_count: 5, order_dates: dates,
+  order_dates_consecutive: true, order_same_resort: true, order_resort_name: '測試雪場甲',
+}
+const noop = () => {}
+let scheduleState
+let stateIndex
+let calendarBookings
+const schedulePage = loadPageModule('SchedulingPage.tsx', {
+  '@/hooks/useSiteBasePath': { useSiteLink: value => value },
+  react: {
+    useState: initial => [scheduleState[stateIndex++] ?? initial, noop],
+    useMemo: factory => factory(),
+    useRef: () => ({ current: null }),
+  },
+  'react-router-dom': { useNavigate: () => noop },
+  '@tanstack/react-query': {
+    useQueryClient: () => ({}),
+    useMutation: () => ({}),
+    useQuery: ({ queryKey }) => queryKey[1] === 'bookings'
+      ? { data: { bookings: calendarBookings, coaches } }
+      : {},
+  },
+  '../api/schedule': {}, '../api/auth': {}, '../api/orders': {}, './OrdersPage': {},
+  './CoachScheduleTable': coachTable,
+  './scheduleOrderDays': orderDays,
+})
+
+function renderSchedule(viewMode, layout, ...bookings) {
+  scheduleState = [viewMode, layout, new Date(2026, 11, 16), dates[2]]
+  stateIndex = 0
+  calendarBookings = bookings
+  return renderToStaticMarkup(schedulePage.default())
+}
+
+const cases = [
+  [baseCourse, '3/5 · 連天同雪場', '3/5 連', '連續 5 天（12/14–12/18） · 同雪場 測試雪場甲'],
+  [{ ...baseCourse, order_day_index: 2, order_day_count: 3, order_dates: [dates[0], dates[2], dates[4]],
+    order_dates_consecutive: false, order_same_resort: false, order_resort_name: '' },
+  '2/3 · 非連天', '2/3 非', '非連天（12/14、12/16、12/18） · 換雪場'],
+  [{ ...baseCourse, order_same_resort: false, order_resort_name: '' },
+  '3/5 · 連天 · 換雪場', '3/5 換', '連續 5 天（12/14–12/18） · 換雪場'],
+]
+for (const [course, label, compactLabel, summary] of cases) {
+  let weekHtml
+  for (const mode of ['day', 'week', '2weeks']) {
+    const dateHtml = renderSchedule(mode, 'calendar', course)
+    assert.ok(dateHtml.includes(`>${label}</span>`), `${mode}: ${label}`)
+    assert.ok(dateHtml.includes(`>${summary}</div>`), `${mode} order details: ${summary}`)
+    if (mode === 'week') weekHtml = dateHtml
+  }
+  const coachHtml = renderSchedule('week', 'coaches', course)
+  assert.ok(coachHtml.includes(`>${label}</span>`), `Coach table: ${label}`)
+  assert.ok(coachHtml.includes(`>${course.sn}</span>`))
+  const monthHtml = renderSchedule('month', 'calendar', course)
+  assert.ok(monthHtml.includes(`>${compactLabel}</span>`), `Month: ${compactLabel}`)
+  const orderBorder = weekHtml.match(/border-left:3px solid #[a-f0-9]{6}/)?.[0]
+  assert.ok(orderBorder)
+  assert.ok(monthHtml.includes(orderBorder))
+  assert.ok(coachHtml.includes(orderBorder))
+  const multipleDays = renderSchedule('week', 'calendar', course, {
+    ...course, id: 21, date: dates[4], order_day_index: course.order_day_count,
+  })
+  assert.equal(multipleDays.split(orderBorder).length - 1, 2, 'Same order must keep its color across dates')
+}
+
+const twoOrders = renderSchedule('week', 'calendar', baseCourse, { ...baseCourse, id: 21, group_id: 9 })
+assert.equal(new Set(twoOrders.match(/border-left:3px solid #[a-f0-9]{6}/g)).size, 2)
+
+const oneDay = { ...baseCourse, order_day_index: 1, order_day_count: 1, order_dates: [dates[2]] }
+for (const [mode, layout] of [['week', 'calendar'], ['month', 'calendar'], ['week', 'coaches']]) {
+  const oneDayHtml = renderSchedule(mode, layout, oneDay)
+  assert.doesNotMatch(oneDayHtml, /1\/1|連續 1 天|border-left:3px solid/)
+  for (const eventType of ['photo', 'equipment_assistance']) {
+    const serviceHtml = renderSchedule(mode, layout, { ...baseCourse, event_type: eventType, order_day_index: null })
+    assert.doesNotMatch(serviceHtml, /3\/5|border-left:3px solid/)
+    assert.match(serviceHtml, /連續 5 天（12\/14–12\/18）/)
+  }
+}
+console.log('PASS actual day, week, two-week, month, coach and sidebar views: order-day badges, summary, stable color and single-day exclusions')
