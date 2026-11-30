@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timedelta
 from threading import Barrier
 from unittest.mock import patch
+from uuid import uuid4
 
 from django.db import close_old_connections, connections
 from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
@@ -15,8 +16,8 @@ from Coursekit.models import CoursePricing, CourseTemplate
 
 from . import order_scheduler
 from .models import (
-    Booking, MemberDetail, NotificationDelivery, NotificationTemplate, Payment, Reservation, ReservationGroup,
-    StaffBookingLink,
+    Booking, MemberDetail, NotificationDelivery, NotificationTemplate, OrderDiscountUsage, Payment, Reservation,
+    ReservationGroup, StaffBookingLink,
 )
 from .scheduler import assign_coachs
 from .schedule_publication import TAIPEI, visible_assignments
@@ -90,6 +91,7 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
         self.assertEqual(self.old_coach(old), self.first.pk)
         self.assertFalse(Reservation.objects.filter(pk=target.pk).filter(visible_assignments()).exists())
 
+    @patch.object(type(connections['default'].features), 'can_return_rows_from_bulk_insert', False)
     def test_november_11_to_13_splits_only_the_order_and_keeps_continuous_coach_and_amounts(self):
         target = self.request_with_split()
         # Give the middle day to coach 2, producing two continuous days even
@@ -100,9 +102,13 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
             booking.fee_snapshot = {'course': fee}
             booking.save(update_fields=['fee_snapshot'])
         MemberDetail.objects.create(reservation=target, age_range='25-35y')
+        checkout_key = uuid4()
+        OrderDiscountUsage.objects.create(reservation=target, rule_id=1, checkout_key=checkout_key)
         # Existing irrelevant work still contributes weekly minutes.
         old = self.reservation_for([(DAYS[0], 15, 20)], coach=self.first, status='auto_assigned')
-        original_amount = target.payment_amount
+        # Preserve stored adjustments when they differ from recomputed fees.
+        original_total, original_amount = 503, 429
+        Reservation.objects.filter(pk=target.pk).update(total_fee=original_total, payment_amount=original_amount)
         payment = Payment.objects.create(reservation_group=target.group, status='paid', DataJSON={'amount': original_amount})
         with patch.object(order_scheduler, '_nearby_assignments', side_effect=AssertionError):
             success, report = assign_coachs([target])
@@ -112,6 +118,7 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
         self.assertEqual([row.course_fee for row in pieces], [283, 90])
         self.assertEqual([row.members.get().age_range for row in pieces], ['25-35y', '25-35y'])
         self.assertEqual([row.number_of_people for row in pieces], [2, 2])
+        self.assertEqual(sum(row.total_fee for row in pieces), original_total)
         self.assertEqual(sum(row.payment_amount for row in pieces), original_amount)
         self.assertEqual(sum(row.equipment_rental_fee for row in pieces), 67)
         self.assertEqual(sum(row.addon_fee or 0 for row in pieces), 23)
@@ -119,9 +126,16 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
         self.assertEqual(self.old_coach(old), self.first.pk)
         self.assertEqual(set(Booking.objects.filter(reservation__group=target.group).values_list('pk', flat=True)),
                          {first_day.pk, middle.pk, last.pk})
+        self.assertCountEqual(
+            OrderDiscountUsage.objects.filter(reservation__group=target.group).values_list(
+                'reservation_id', 'rule_id', 'checkout_key',
+            ),
+            [(row.pk, 1, checkout_key) for row in pieces],
+        )
         payment.refresh_from_db()
         self.assertEqual(payment.DataJSON['amount'], original_amount)
 
+    @patch.object(type(connections['default'].features), 'can_return_rows_from_bulk_insert', False)
     def test_november_11_to_13_requires_all_relevant_days_in_one_reoptimization(self):
         target = self.request_with_split()
         self.leave(self.second, DAYS[1])
@@ -133,9 +147,10 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
                                preferred_coach=self.first, status='auto_assigned',
                                assignment_unpublished_until=self.now + timedelta(days=10)) for _ in range(80)]
         Reservation.objects.bulk_create(outside)
+        reservation_ids = unrelated.reservations.values_list('pk', flat=True)
         Booking.objects.bulk_create([
-            Booking(reservation=row, date=DAYS[0] - timedelta(days=1), start_time=time(8), end_time=time(16),
-                    is_scheduled=True) for row in outside
+            Booking(reservation_id=reservation_id, date=DAYS[0] - timedelta(days=1), start_time=time(8),
+                    end_time=time(16), is_scheduled=True) for reservation_id in reservation_ids
         ])
         actual_cohort = []
         nearby = order_scheduler._nearby_assignments
@@ -170,6 +185,7 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
         self.assertEqual(actual[-2:], [(self.first.pk, True)] * 2)
         self.assertEqual(sum(left != right for left, right in zip(actual, actual[1:])), 1)
 
+    @patch.object(type(connections['default'].features), 'can_return_rows_from_bulk_insert', False)
     def test_same_day_morning_and_afternoon_can_have_different_coaches(self):
         day = DAYS[0]
         self.template.allowed_coaches.set([self.first, self.second])

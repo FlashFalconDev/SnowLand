@@ -375,16 +375,16 @@ class Reservation(SoftDeleteModel):
     total_fee = models.PositiveIntegerField(default=0, verbose_name='總和費用')
     payment_amount = models.PositiveIntegerField(default=0, verbose_name='付款費用')
 
-    def save(self, *args, **kwargs):
-        # 自动计算总费用
-        self.total_fee = (
-            self.equipment_rental_fee +
-            self.language_fee +
-            self.coach_fee +
-            self.course_fee +
-            (self.addon_fee or 0)
-        )
-        self.payment_amount = max(self.total_fee - int(self.discount_amount or 0), 0)
+    def save(self, *args, recalculate_fees=True, **kwargs):
+        if recalculate_fees:
+            self.total_fee = (
+                self.equipment_rental_fee +
+                self.language_fee +
+                self.coach_fee +
+                self.course_fee +
+                (self.addon_fee or 0)
+            )
+            self.payment_amount = max(self.total_fee - int(self.discount_amount or 0), 0)
         super().save(*args, **kwargs)
 
     def __str__(self):

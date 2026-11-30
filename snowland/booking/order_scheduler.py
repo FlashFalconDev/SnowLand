@@ -412,7 +412,8 @@ def _assign_new(reservation, segments, now, new_order):
         if index:
             for field, value in fields.items():
                 setattr(row, field, value)
-            Reservation.objects.bulk_create([row])
+            # MySQL does not populate the primary key on bulk-created rows.
+            row.save(force_insert=True, recalculate_fees=False)
             MemberDetail.objects.bulk_create([
                 MemberDetail(**{**_reservation_fields(member), 'reservation_id': row.pk}) for member in members
             ])
