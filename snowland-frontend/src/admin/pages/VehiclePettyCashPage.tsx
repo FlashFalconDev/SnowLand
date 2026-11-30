@@ -165,7 +165,7 @@ export default function VehiclePettyCashPage({ personal = false }: { personal?: 
   const [entryStatus, setEntryStatus] = useState('')
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState<{ error: boolean; text: string }>()
-  const query = useQuery({
+  const query = useQuery<Desk>({
     queryKey: ['vehicle-petty-cash', viewId, clientCode, personal, expensesPage, entriesPage, status, entryStatus],
     gcTime: 0,
     placeholderData: (previous, previousQuery) => previousQuery?.queryKey[2] === clientCode ? previous : undefined,
