@@ -175,9 +175,10 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
         booking__reservation__group_id=OuterRef('pk'),
     ).exclude(statement__status='draft')
     referrals = []
+    # MySQL can repeat an order when the EXISTS and NOT EXISTS filters use semijoin optimization.
     for group in coach_referral_orders(coach, campus, period_start, period_end).filter(
         ~Exists(published_referrals), referral_import_review=False,
-    ):
+    ).distinct():
         details = referral_breakdown(group, coach)
         if any(percent > 0 for _, _, percent, _ in details):
             referrals.extend((group, *line) for line in details)
