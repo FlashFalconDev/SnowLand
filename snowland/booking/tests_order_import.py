@@ -21,7 +21,7 @@ from openpyxl.utils.datetime import to_excel
 from rest_framework.test import APIClient
 
 from Client.models import Client, ClientMemberProfile, ModuleInfo, ModuleSetting
-from Coach.models import Coach, CoachCourseLevel, CoachResort
+from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, CoachResort
 from Control.models import TenantStaffMembership
 from Coursekit.models import CourseCategory, CoursePricing, CourseSession, CourseTemplate, CourseType
 from Resorts.models import Campus, PaymentAccount, ResortFee, Resorts
@@ -1343,6 +1343,108 @@ class OrderImportTests(TestCase):
         CoachCourseLevel.objects.create(coach=coach, course_type=self.kind, ability_levels=['level1'], price_level='Lv1')
         return coach
 
+    def occupy_coach(self, coach, day):
+        group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        existing = Reservation.objects.create(group=group, resort=self.resort, preferred_coach=coach,
+                                              status='manually_assigned')
+        return Booking.objects.create(reservation=existing, date=day, start_time=time(9), end_time=time(12),
+                                      is_scheduled=True)
+
+    def test_import_prefers_one_coach_for_adjacent_days_and_same_day_sessions(self):
+        ranked_first, covering = self.coach(), self.coach()
+        tomorrow = self.day + timedelta(days=1)
+        self.occupy_coach(ranked_first, tomorrow)
+        CourseSession.objects.create(template=self.template, start_time=time(13), end_time=time(16))
+        result, = self.commit(self.preview(
+            self.row(**{DAY: tomorrow, COACH: '不指定', RECEIVED: 3000}),
+            self.row(),
+            self.row(**{START: time(13), END: time(16)}),
+        ))['commit_results']
+
+        self.assertEqual(result['status'], 'created')
+        self.assertEqual([row['status'] for row in result['scheduling']], ['assigned'] * 3)
+        self.assertNotIn('split_coaches', [issue['code'] for issue in result['issues']])
+        group = ReservationGroup.objects.get(pk=result['order_id'])
+        self.assertEqual(list(group.reservations.values_list('preferred_coach_id', flat=True)), [covering.pk] * 3)
+        self.assertEqual(Booking.objects.filter(reservation__group=group, is_scheduled=True).count(), 3)
+
+    def test_import_splits_only_the_block_without_a_common_coach_and_warns(self):
+        first, second, unqualified = self.coach(), self.coach(), self.coach()
+        later = self.day + timedelta(days=3)
+        second_day = self.day + timedelta(days=1)
+        existing = self.occupy_coach(first, second_day)
+        CoachLeaveRequest.objects.create(coach=second, start_date=self.day, end_date=self.day, status='approved')
+        CoachCourseLevel.objects.filter(coach=unqualified, course_type=self.kind).delete()
+        result, = self.commit(self.preview(
+            self.row(**{RECEIVED: 4000}),
+            self.row(**{DAY: second_day}),
+            self.row(**{DAY: later}),
+            self.row(**{DAY: later + timedelta(days=1)}),
+        ))['commit_results']
+
+        self.assertEqual(result['status'], 'created')
+        warning, = [issue for issue in result['issues'] if issue['code'] == 'split_coaches']
+        self.assertEqual(warning['level'], 'warning')
+        self.assertIn('已分給不同教練，請核對', warning['message_zh'])
+        self.assertEqual([row['status'] for row in result['scheduling']], ['assigned'] * 4)
+        group = ReservationGroup.objects.get(pk=result['order_id'])
+        self.assertIn(warning['message_zh'], OrderRevision.objects.get(group=group).reason)
+        assignments = list(Booking.objects.filter(reservation__group=group).order_by('date')
+                           .values_list('reservation__preferred_coach_id', flat=True))
+        self.assertEqual(assignments[:2], [first.pk, second.pk])
+        self.assertIn(assignments[2], (first.pk, second.pk))
+        self.assertEqual(assignments[2], assignments[3])
+        existing.refresh_from_db()
+        self.assertEqual(existing.reservation.preferred_coach_id, first.pk)
+        self.assertTrue(existing.is_scheduled)
+
+    def test_import_does_not_treat_a_date_gap_as_continuous(self):
+        first, second = self.coach(), self.coach()
+        later = self.day + timedelta(days=2)
+        self.occupy_coach(first, later)
+        self.occupy_coach(second, self.day)
+        result, = self.commit(self.preview(
+            self.row(**{RECEIVED: 2000}), self.row(**{DAY: later}),
+        ))['commit_results']
+
+        self.assertEqual(result['status'], 'created')
+        self.assertNotIn('split_coaches', [issue['code'] for issue in result['issues']])
+        bookings = Booking.objects.filter(reservation__group_id=result['order_id']).order_by('date')
+        self.assertEqual(list(bookings.values_list('reservation__preferred_coach_id', flat=True)), [first.pk, second.pk])
+
+    def test_import_overlapping_sessions_need_separate_coaches(self):
+        coaches = [self.coach(), self.coach()]
+        CourseSession.objects.create(template=self.template, start_time=time(10), end_time=time(13))
+        result, = self.commit(self.preview(
+            self.row(**{RECEIVED: 2000}), self.row(**{START: time(10), END: time(13)}),
+        ))['commit_results']
+
+        self.assertEqual(result['status'], 'created')
+        self.assertIn('split_coaches', [issue['code'] for issue in result['issues']])
+        bookings = Booking.objects.filter(reservation__group_id=result['order_id'], is_scheduled=True)
+        self.assertCountEqual(bookings.values_list('reservation__preferred_coach_id', flat=True),
+                              [coach.pk for coach in coaches])
+
+    def test_import_keeps_named_coach_and_leaves_unfillable_block_for_admin(self):
+        coach = self.coach()
+        tomorrow = self.day + timedelta(days=1)
+        blocked = self.day + timedelta(days=2)
+        self.occupy_coach(coach, blocked)
+        result, = self.commit(self.preview(
+            self.row(**{COACH: coach.pk, RECEIVED: 3000}),
+            self.row(**{DAY: tomorrow}),
+            self.row(**{DAY: blocked}),
+        ))['commit_results']
+
+        self.assertEqual(result['status'], 'created')
+        self.assertEqual([row['status'] for row in result['scheduling']], ['assigned', 'manual', 'manual'])
+        self.assertNotIn('split_coaches', [issue['code'] for issue in result['issues']])
+        group = ReservationGroup.objects.get(pk=result['order_id'])
+        self.assertEqual(list(group.reservations.order_by('pk').values_list('status', 'preferred_coach_id')), [
+            ('manually_assigned', coach.pk), ('auto_assignment_failed', None), ('auto_assignment_failed', None),
+        ])
+        self.assertEqual(Booking.objects.filter(reservation__group=group, is_scheduled=True).count(), 1)
+
     def test_blank_and_no_preference_schedule_using_prior_orders_in_the_same_batch(self):
         first, second = self.coach(), self.coach()
         monday = self.day - timedelta(days=self.day.weekday())
@@ -1418,14 +1520,14 @@ class OrderImportTests(TestCase):
         coach = self.coach()
         preview = self.preview(self.row(), self.row(**{KEY: '0002', DAY: self.day + timedelta(days=1)}))
 
-        def fail_first(*, reservations_to_assign):
+        def fail_first(*, reservations_to_assign, same_coach_groups):
             reservation, = reservations_to_assign
             if reservation.bookings.get().date == self.day:
                 reservation.preferred_coach = coach
                 reservation.save(update_fields=['preferred_coach'])
                 reservation.bookings.update(is_scheduled=True)
                 raise IntegrityError('simulated scheduling failure')
-            return assign_coachs(reservations_to_assign=reservations_to_assign)
+            return assign_coachs(reservations_to_assign=reservations_to_assign, same_coach_groups=same_coach_groups)
 
         with patch('booking.order_import.service.assign_coachs', side_effect=fail_first):
             result = self.commit(preview)

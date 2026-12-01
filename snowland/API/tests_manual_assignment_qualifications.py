@@ -3,13 +3,14 @@ from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.test import TestCase
+from django.utils import timezone
 
 from API import tests_order_assignment_scope as fixtures
 from Coach.models import Coach, CoachCourseLevel
 from Control.models import TenantStaffMembership
 from Coursekit.models import CourseCategory, CourseTemplate, CourseType
 from Resorts.models import OperatingPolicy
-from booking.models import Booking, OrderRevision, Reservation
+from booking.models import Booking, OrderRevision, Reservation, StaffBookingLink, StaffLinkCapacityHold
 
 
 class ManualAssignmentQualificationTests(TestCase):
@@ -42,6 +43,8 @@ class ManualAssignmentQualificationTests(TestCase):
         response = self.assign()
         self.assertEqual(response.status_code, 400, response.data)
         self.assertEqual(response.data['reason_codes'], list(reason_codes))
+        self.assertEqual(response.data['reason_details'], unavailable[self.coach.pk]['reason_details'])
+        self.assertIn('第 1 組課程', response.data['msg'])
         self.reservation.refresh_from_db()
         self.booking.refresh_from_db()
         self.payment.refresh_from_db()
@@ -49,6 +52,7 @@ class ManualAssignmentQualificationTests(TestCase):
         self.assertFalse(self.booking.is_scheduled)
         self.assertEqual(self.payment.status, 'pending')
         self.assertFalse(OrderRevision.objects.filter(group=self.group).exists())
+        return response.data
 
     def assert_allowed(self):
         self.assertIn(self.coach.pk, self.offered())
@@ -60,6 +64,33 @@ class ManualAssignmentQualificationTests(TestCase):
         self.coach.languages = ['en']
         self.coach.save(update_fields=['languages'])
         self.assert_rejected('missing_language')
+
+    def test_active_staff_link_hold_blocks_candidates_and_save_on_same_lesson(self):
+        second = Booking.objects.create(
+            reservation=self.reservation, date=self.booking.date + timedelta(days=1),
+            start_time=self.booking.start_time, end_time=self.booking.end_time, course_template=self.template,
+        )
+        expires = timezone.now() + timedelta(hours=1)
+        link = StaffBookingLink.objects.create(
+            client=self.tenant, campus=self.campus, created_by=User.objects.get(username='hq'), expires_at=expires,
+            cart_snapshot=[{'coach': self.coach.pk, 'resort': self.resort.name, 'courses': [{
+                'courseTemplateId': self.template.pk, 'date': second.date.isoformat(),
+                'timeSlotStart': '09:00', 'timeSlotEnd': '13:00',
+            }]}],
+        )
+        hold = StaffLinkCapacityHold.objects.create(
+            client=self.tenant, staff_link=link, course_template=self.template, resort=self.resort,
+            date=second.date, start_time=second.start_time, end_time=second.end_time, expires_at=expires,
+        )
+        result = self.assert_rejected('staff_link_hold')
+        self.assertIn(f'{second.date} 09:00–13:00', result['msg'])
+        self.assertNotIn(self.booking.date.isoformat(), result['msg'])
+        self.assertIn('代客連結', result['msg'])
+        self.assertIn('請改選教練', result['msg'])
+        self.assertNotIn(str(link.token), str(result))
+        hold.expires_at = timezone.now() - timedelta(seconds=1)
+        hold.save(update_fields=['expires_at'])
+        self.assert_allowed()
 
     def test_insufficient_ability_is_rejected_then_restoring_ability_works(self):
         self.level.ability_levels = ['level1']
@@ -213,6 +244,7 @@ class ManualAssignmentQualificationTests(TestCase):
             {'reservation_id': second.pk, 'coach_id': self.coach.pk},
         ]}, format='json')
         self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('第 2 組課程', response.data['msg'])
         for reservation in (self.reservation, second):
             reservation.refresh_from_db()
             self.assertIsNone(reservation.preferred_coach_id)

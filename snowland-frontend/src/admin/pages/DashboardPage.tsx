@@ -1,10 +1,11 @@
 /**
  * SnowLand 後台儀表板（接 API）
  */
-import { useState } from 'react'
-import { keepPreviousData, useQuery } from '@tanstack/react-query'
+import { useEffect, useState } from 'react'
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ShoppingBag, ShoppingCart, DollarSign, TrendingUp, Users, Calendar, CalendarCheck, Loader2, AlertCircle } from 'lucide-react'
 import { exportDashboard, fetchDashboard, type DateBasis, type Period } from '../api/dashboard'
+import { openDashboardRefreshChannel } from '../dashboardRefresh'
 
 const PRIMARY = '#8b5cf6'
 
@@ -42,6 +43,16 @@ function PeriodSelector({ value, onChange }: { value: Period; onChange: (p: Peri
 }
 
 export default function DashboardPage() {
+  const queryClient = useQueryClient()
+  useEffect(() => {
+    const channel = openDashboardRefreshChannel()
+    if (!channel) return
+    channel.onmessage = event => {
+      if (event.data === 'refresh') void queryClient.invalidateQueries({ queryKey: ['admin', 'dashboard'] })
+    }
+    return () => channel.close()
+  }, [queryClient])
+
   const [period, setPeriod] = useState<Period>('month')
   const [dateBasis, setDateBasis] = useState<DateBasis>('created')
   const [startDate, setStartDate] = useState('')

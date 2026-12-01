@@ -16,17 +16,20 @@ function walk(node){
 }
 walk(drawer)
 assert.ok(payment)
+const responseMessage=ast.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='getOrderResponseMessage')
 const ctx=vm.createContext({React,exports:{},order:{payment_status:'pending'},paymentStatus:'paid',getPaymentPill:order=>({label:order.payment_status})})
+vm.runInContext(ts.transpileModule(responseMessage.getText(ast),{}).outputText,ctx)
 vm.runInContext(ts.transpileModule('exports.payment='+payment.getText(ast),{compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText,ctx)
 assert.equal(ctx.exports.payment.label,'pending','Header must show saved payment status, not an uncommitted paid draft')
 assert.ok(feedback,'Keep a persistent error in the editor after the toast disappears')
-for(const failed of [true,false]){
- ctx.saveMutation={isError:failed,error:{response:{data:{msg:'QA collision'}}}}
- vm.runInContext(ts.transpileModule('exports.render=()=>('+feedback.getText(ast)+')',{compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS}}).outputText,ctx)
+vm.runInContext(ts.transpileModule('exports.render=()=>('+feedback.getText(ast)+')',{compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS}}).outputText,ctx)
+for (const field of ['msg', 'detail', 'message']) {
+ ctx.saveMutation={isError:true,error:{response:{data:{[field]:`QA ${field}`}}}}
  const html=renderToStaticMarkup(ctx.exports.render())
- if(failed){assert.ok(html.includes('role="alert"'));assert.ok(html.includes('尚未儲存'));assert.ok(html.includes('QA collision'))}
- else assert.equal(html,'')
+ assert.match(html, new RegExp(`role="alert".*尚未儲存.*QA ${field}`))
 }
+ctx.saveMutation={isError:false}
+assert.equal(renderToStaticMarkup(ctx.exports.render()),'')
 assert.ok(saveButton.openingElement.attributes.getText(ast).includes('min-h-11'),'Save is at least a 44px touch target')
 ctx.editing=true;ctx.canEdit=true
 for(const status of ['created','completed','cancelled','deleted']){
