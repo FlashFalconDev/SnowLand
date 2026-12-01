@@ -11,7 +11,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from API import tests_order_amendments as fixtures
-from Resorts.models import PaymentAccount, ResortFee
+from Resorts.models import EquipmentAssistanceTimeSlot, EquipmentPricingTier, PaymentAccount, ResortFee
 from booking.models import Booking, BookingClosure, MemberDetail, OrderAmendment, Payment, Reservation, ReservationGroup
 from booking.operations import record_order_revision
 from Coach.models import Coach, CoachCourseLevel, CoachResort
@@ -68,6 +68,99 @@ class OrderAmendmentConfirmTests(TestCase):
     def confirm_body(self, draft, quote):
         return {**draft, 'quote_token': quote['quote_token'], 'request_key': str(uuid.uuid4()),
             'reason': 'QA客人指定教練', 'confirmed': True}
+
+    def confirm_fee_change(self, draft, previous_total, difference, reason, *, reschedule=False):
+        payment_before = Payment.objects.filter(pk=self.payment.pk).values().get()
+        preview = self.api.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        quote = preview.data['data']
+        totals = ('previous_total', 'new_total', 'difference_amount')
+        expected = (previous_total, previous_total + difference, difference)
+        self.assertEqual(tuple(quote[key] for key in totals), expected)
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.payment_amount, previous_total)
+
+        body = {**self.confirm_body(draft, quote), 'reason': reason, 'reschedule': reschedule}
+        response = self.api.post(self.url_confirm, body, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(tuple(response.data['data'][key] for key in totals), expected)
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.payment_amount, expected[1])
+        self.assertEqual(Payment.objects.filter(pk=self.payment.pk).values().get(), payment_before)
+        amendment = self.group.amendments.get(pk=response.data['data']['id'])
+        self.assertEqual((amendment.reason, amendment.revision.reason), (reason, reason))
+
+    def test_discounted_equipment_purchase_keeps_agreed_price(self):
+        self.reservation.course_fee = 28600
+        self.reservation.discount_amount = 2000
+        self.reservation.discount_name = 'QA原折抵'
+        self.reservation.save()
+        self.pricing.base_price_off_peak = 26400
+        self.pricing.save()
+        self.booking.fee_snapshot = {'course': 28600, 'coach': 0}
+        self.booking.save()
+        self.payment.DataJSON = {'amount': 26600}
+        self.payment.save()
+        coach = Coach.objects.create(client=self.tenant, name='QA排課教練', languages=['zh'], auto_assignment_enabled=True)
+        coach.campuses.add(self.campus_a)
+        CoachResort.objects.create(coach=coach, resort=self.resort_a)
+        CoachCourseLevel.objects.create(coach=coach, course_type=self.reservation.course_type,
+            price_level='Lv1', ability_levels=['no_exp'])
+        tier = EquipmentPricingTier.objects.create(resort=self.resort_a, min_people=1, max_people=2, price=1000)
+        slot = EquipmentAssistanceTimeSlot.objects.create(resort=self.resort_a, label='QA協助', lesson_duration='half_day')
+        draft = fixtures.OrderAmendmentQuoteTests.draft(self, number_of_people=1, discount_amount=2000,
+            equipment='purchaseAssistanceTime', equipment_assistance_time_slot_id=slot.pk)
+
+        self.confirm_fee_change(draft, 26600, 1000, 'QA加購協助', reschedule=True)
+        self.assertEqual((self.reservation.course_fee, self.reservation.discount_amount,
+                          self.reservation.discount_name, self.reservation.equipment_rental_fee),
+                         (28600, 2000, 'QA原折抵', 1000))
+        self.assertEqual(self.reservation.equipment_assistance_time_slot_id, slot.pk)
+        self.assertTrue(self.reservation.need_equipment)
+        self.booking.refresh_from_db()
+        self.assertEqual(self.booking.fee_snapshot, {'course': 28600, 'coach': 0})
+        self.assertTrue(self.booking.is_scheduled)
+
+        tier.price = 1500
+        tier.save(update_fields=['price'])
+        other_slot = EquipmentAssistanceTimeSlot.objects.create(
+            resort=self.resort_a, label='QA另一協助時段', lesson_duration='half_day')
+        draft['changes'][0]['equipment_assistance_time_slot_id'] = other_slot.pk
+        self.confirm_fee_change(draft, 27600, 0, 'QA更換已付協助時段')
+        self.assertEqual(self.reservation.equipment_assistance_time_slot_id, other_slot.pk)
+        self.assertEqual(self.reservation.equipment_rental_fee, 1000)
+
+        draft['changes'][0]['equipment'] = 'ownWithoutAssistance'
+        self.confirm_fee_change(draft, 27600, -1000, 'QA取消協助')
+        self.assertIsNone(self.reservation.equipment_assistance_time_slot_id)
+        self.assertFalse(self.reservation.need_equipment)
+        self.assertEqual(self.reservation.equipment_rental_fee, 0)
+
+    def test_designation_and_manual_discount_change_use_original_payable(self):
+        draft = self.historical_price_draft()
+        Reservation.objects.filter(pk=self.reservation.pk).update(payment_amount=22100)
+        self.payment.DataJSON = {'amount': 22100}
+        self.payment.save()
+        draft['changes'][0].update(reprice_coach_fee=True, discount_amount=1200)
+
+        self.confirm_fee_change(draft, 22100, 1200, 'QA另計指定費及調整折抵')
+        self.assertEqual((self.reservation.course_fee, self.reservation.coach_fee, self.reservation.language_fee,
+                          self.reservation.equipment_rental_fee, self.reservation.discount_amount),
+                         (22400, 1400, 215, 300, 1200))
+        preview = self.api.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        quote = preview.data['data']
+        self.assertEqual((quote['previous_total'], quote['new_total'], quote['difference_amount']), (23300, 23300, 0))
+
+    def test_undiscounted_equipment_purchase_charges_only_equipment_fee(self):
+        self.reservation.discount_amount = 0
+        self.reservation.save()
+        EquipmentPricingTier.objects.create(resort=self.resort_a, min_people=1, max_people=2, price=350)
+        slot = EquipmentAssistanceTimeSlot.objects.create(resort=self.resort_a, label='QA協助', lesson_duration='half_day')
+        draft = fixtures.OrderAmendmentQuoteTests.draft(self, number_of_people=1,
+            equipment='purchaseAssistanceTime', equipment_assistance_time_slot_id=slot.pk)
+
+        self.confirm_fee_change(draft, 10000, 350, 'QA無折抵加購協助')
 
     def test_coach_change_releases_old_slot_and_preserves_price(self):
         draft = self.historical_price_draft()

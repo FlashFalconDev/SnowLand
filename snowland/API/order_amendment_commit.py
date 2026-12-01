@@ -38,10 +38,14 @@ def amendment_summary(row,duplicate=False):
     from booking.amendment_notifications import notice_receipt
     document_notice=' 課程變更的舊文件已留底；已簽學員須重新簽署，已投保者請行政重新核對。' if row.revision.member_document_revisions.exists() else ''
     preserved_balances=row.before_snapshot.get('preserved_balances',[])
+    adjustment_details = row.revision.snapshot.get('adjustment_details')
+    if adjustment_details and adjustment_details.get('insurance_review_required'):
+        document_notice += ' 此組有預付保費扣款，請另核對保險預付帳本。'
     return {**({'settlement':row.currency_snapshot} if row.currency_snapshot else {}),'id':row.pk,'version':row.revision.version,'previous_total':row.previous_total,'new_total':row.new_total,
         'difference_amount':row.difference_amount,'balance_amount':row.balance_amount,'status':row.status,
         'preserved_balances':preserved_balances,'resort_changes':row.before_snapshot.get('resort_changes',[]),
         'participant_changes':row.participant_changes,'bank_snapshot':row.bank_snapshot,'duplicate':duplicate,
+        **({'adjustment_details': adjustment_details} if adjustment_details else {}),
         'notification_status':notice_receipt(row)['email'],'notification':notice_receipt(row),
         'notice':'訂單修改已留底；通知狀態另列，系統沒有執行收款或退款。'+document_notice}
 
@@ -256,17 +260,27 @@ def confirm_order_amendment(request,group_id,data,scope):
             fields={'is_preferred_coach':reservation.is_preferred_coach,'preferred_coach':coach,'status':next_status}
             if levels is not None:
                 fields.update(ability_level_counts=levels,max_ability_level=reservation.max_ability_level)
-            if item['price_mode']=='coach_fee':
-                protected_prices[reservation.pk]={'coach_fee':item['coach_fee'],'payment_amount':item['new_amount'],
+            if item['price_mode'] == 'addon_fees':
+                fields.update(equipment=reservation.equipment, need_equipment=reservation.need_equipment,
+                    equipment_assistance_time_slot_id=item['equipment_assistance_time_slot_id'],
+                    equipment_assistance_time_label=item['equipment_assistance_time_label'],
+                    equipment_rental_fee=item['equipment_fee'], discount_amount=item['discount_amount'])
+            coach_fee_changed = item['coach_fee_change'] is not None
+            if coach_fee_changed:
+                fields['coach_fee'] = item['coach_fee']
+            if item['price_mode'] != 'preserve':
+                protected_prices[reservation.pk]={'payment_amount':item['new_amount'],
                     'total_fee':item['course_fee']+item['coach_fee']+item['language_fee']+item['equipment_fee']+(item['addon_fee'] or 0)}
             elif needs_reschedule:
                 protected_prices[reservation.pk]={'payment_amount':reservation.payment_amount,'total_fee':reservation.total_fee}
             Reservation.objects.filter(pk=reservation.pk).update(**fields)
+            if needs_reschedule:
+                reservation.refresh_from_db()
             for course in item['courses']:
                 booking=old[course['booking_id']]
                 booking.is_scheduled=scheduled
                 booking.fee_snapshot=course['fee_snapshot']
-                booking.save(update_fields=['is_scheduled','fee_snapshot'] if item['price_mode']=='coach_fee' else ['is_scheduled'])
+                booking.save(update_fields=['is_scheduled','fee_snapshot'] if coach_fee_changed else ['is_scheduled'])
             continue
         from booking.api_views import select_cart_group_course_template, resolve_equipment_assistance_time_slot
         reservation.resort_id = item['resort_id']

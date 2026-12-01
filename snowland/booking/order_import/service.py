@@ -42,7 +42,7 @@ from .validation import (
 logger = logging.getLogger(__name__)
 SOURCE = '內部導入'
 PREVIEW_TTL = dt.timedelta(hours=24)
-PREVIEW_RULES_VERSION = 6
+PREVIEW_RULES_VERSION = 7
 SPLIT_COACH_WARNING = '同日或連續天找不到同一位教練，已分給不同教練，請核對。'
 MEMBER_MESSAGES = {
     'existing_member': '綁定既有會員',
@@ -407,6 +407,7 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
         booking_contact=contact, marketing_source=SOURCE if marketing is None else marketing, is_test=False,
     )
     lesson_notes = {}
+    lesson_receipts = {}
     schedule_lessons = []
     now = timezone.localtime(timezone=TAIPEI)
     addon_notes = [
@@ -446,6 +447,7 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
                 'coach_fee_known': lesson.coach_fee is not None, 'addon': lesson.addon_fee,
             },
         )
+        lesson_receipts[str(reservation.pk)] = lesson.fee
         schedule_lessons.append((lesson.row_number, reservation, manual_reason, booking.date))
         notes = [lesson.note] if lesson.note else []
         if index == 0:
@@ -496,7 +498,7 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
             previous_total=order.amount, new_total=order.expected_amount,
             difference_amount=balance, balance_amount=balance,
             status='topup_due' if balance > 0 else 'refund_account_due',
-            bank_snapshot=bank_snapshot,
+            bank_snapshot=bank_snapshot, before_snapshot={'lesson_receipts': lesson_receipts},
         )
     return group, scheduling, split_coaches
 

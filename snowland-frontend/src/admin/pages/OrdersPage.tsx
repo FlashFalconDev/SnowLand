@@ -718,6 +718,8 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
     charge: hasAdminPermission(noticeAdmin?.user, 'order_charge_operate'),
     request: hasAdminPermission(noticeAdmin?.user, 'order_amendment_refund_request'),
     review: hasAdminPermission(noticeAdmin?.user, 'order_amendment_refund_review'),
+    waive: hasAdminPermission(noticeAdmin?.user, 'order_balance_waive'),
+    wholeOrderRefund: hasAdminPermission(noticeAdmin?.user, 'order_refunds'),
   }
   const canReconcileBalance = !readOnly && (!order.is_test || balanceWorkflowAccess.enabled) && (!workflow || workflow === 'payments') && mayReconcile
   const canReconcile = canReconcileBalance && !order.is_test
@@ -1030,7 +1032,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                 >
                   <Mail size={12} />寄信
                 </button>}
-                {canRefund && canStartCancellation && <button onClick={() => setCancelOpen(true)} disabled={cancellationBlocked} className="min-h-11 rounded-md bg-red-500/80 px-3 py-2 text-xs font-medium hover:bg-red-500 disabled:opacity-40">{order.cancellation ? '重新申請取消／退款' : '取消／退款'}</button>}
+                {canRefund && canStartCancellation && <button onClick={() => setCancelOpen(true)} disabled={cancellationBlocked} className="min-h-11 rounded-md bg-red-500/80 px-3 py-2 text-xs font-medium hover:bg-red-500 disabled:opacity-40">取消整張訂單</button>}
               </>
             )}
           </div>
@@ -1127,25 +1129,33 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
             </div>
             <div className="mt-3 space-y-2">{order.revisions?.map(revision => <details key={revision.id} className="rounded-lg border border-gray-100 text-xs dark:border-gray-700">
               <summary className="min-h-11 cursor-pointer px-3 py-3 text-gray-900 dark:text-gray-100">
-                <span className="ml-1 break-words">第 {revision.version} 版 · {revision.snapshot?.test_override_reasons?.length ? '覆寫標記測試訂單' : (REVISION_LABEL[revision.change_type] || revision.change_type)}{revision.reason ? ` · ${revision.change_type === 'cancel' ? (CANCELLATION_REASON_LABEL[revision.reason] || revision.reason) : revision.reason}` : ''}</span>
+                <span className="ml-1 break-words">第 {revision.version} 版 · {revision.adjustment_details?.kind === 'waive_topup' ? '確認折讓／免補' : revision.adjustment_details?.kind === 'partial_cancel' ? '部分取消' : revision.snapshot?.test_override_reasons?.length ? '覆寫標記測試訂單' : (REVISION_LABEL[revision.change_type] || revision.change_type)}{revision.reason ? ` · ${revision.change_type === 'cancel' ? (CANCELLATION_REASON_LABEL[revision.reason] || revision.reason) : revision.reason}` : ''}</span>
                 <b className={`ml-2 inline-block ${revision.difference_amount > 0 ? 'text-red-600 dark:text-red-400' : revision.difference_amount < 0 ? 'text-emerald-600 dark:text-emerald-400' : ''}`}>{revision.difference_amount ? `${revision.difference_amount > 0 ? '+' : ''}NT$ ${revision.difference_amount.toLocaleString()}` : '無差額'}</b>
                 {revision.created_by_name && <span className="mt-1 block text-gray-500 dark:text-gray-400">{revision.created_by_name} · {new Date(revision.created_at).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' })}</span>}
+                {revision.adjustment_details && <span className="mt-1 block">{revision.adjustment_details.approved_by} · {new Date(revision.adjustment_details.approved_at).toLocaleString('zh-TW', {timeZone: 'Asia/Taipei'})}</span>}
                 <span className="mt-1 block text-gray-500 dark:text-gray-400">點選查看當時課程內容</span>
               </summary>
               <div className="space-y-3 border-t border-gray-100 bg-gray-50 p-3 dark:border-gray-700 dark:bg-gray-800">
                 <p className="text-gray-500 dark:text-gray-400">這是當時保存的資料，不代表目前訂單，也不會還原或修改訂單。</p>
+                {revision.adjustment_details?.kind === 'waive_topup' && <p>
+                  原應收 {formatPaymentValue(revision.adjustment_details.previous_total)} · 折讓 {formatPaymentValue(revision.adjustment_details.waived_amount)} · 新應收 {formatPaymentValue(revision.adjustment_details.new_total)} · 原實收 {formatPaymentValue(revision.adjustment_details.original_received, revision.adjustment_details.currency)} · 待收 {formatPaymentValue(revision.adjustment_details.remaining_due)}
+                </p>}
+                {revision.adjustment_details?.kind === 'partial_cancel' && <p>
+                  取消組原應收 {formatPaymentValue(revision.adjustment_details.target_amount)} · 待退 {formatPaymentValue(revision.adjustment_details.native_refund_amount, revision.adjustment_details.currency)} · 保留課程應收 {formatPaymentValue(revision.adjustment_details.new_total)}{revision.adjustment_details.retained_cancellation_amount > 0 && ` · 取消組未退金額 ${formatPaymentValue(revision.adjustment_details.retained_cancellation_amount)}`}
+                </p>}
                 {!!revision.snapshot?.test_override_reasons?.length && (
                   <p>覆寫時的帳務阻擋項目：{revision.snapshot.test_override_reasons.map(({ label }) => label).join('、')}</p>
                 )}
                 {revision.snapshot?.reservations?.length ? revision.snapshot.reservations.map(item => <div key={item.id} className="space-y-1 break-words rounded border border-gray-200 bg-white p-3 text-gray-800 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-100">
                   <p className="font-semibold">{item.resort_name || (item.resort_id ? `雪場（舊資料編號 ${item.resort_id}）` : '未設定雪場')} · {item.course_template_name || item.course_type_name || '舊版未保存課程名稱'}</p>
                   <p>教練：{item.coach_name || (item.coach_id ? `舊資料編號 ${item.coach_id}` : '未安排')} · {item.people ?? 0} 人</p>
-                  <p>當時應付：NT$ {(item.payable ?? 0).toLocaleString()}</p>
+                  <p>{item.status === 'cancelled' ? '已取消 · 原應收' : '當時應付'}：NT$ {(item.payable ?? 0).toLocaleString()}</p>
                   {item.bookings?.map(booking => <p key={booking.id}>{booking.date} · {booking.start_time}–{booking.end_time}</p>)}
                 </div>) : <p className="text-gray-500 dark:text-gray-400">這筆舊紀錄沒有保存課程明細。</p>}
               </div>
             </details>)}</div>
-            {canRefund && order.cancellation && <CancellationStatusPanel cancellation={order.cancellation} readOnly={readOnly} approvalBlocked={cancellationBlocked} />}
+            {canRefund && order.cancellation && <CancellationStatusPanel cancellation={order.cancellation} readOnly={readOnly} approvalBlocked={cancellationBlocked}
+              activeGroupCount={order.reservations.filter(row => !['cancelled', 'deleted'].includes(row.status)).length} />}
           </section>
 
           {order.reservations.map((r, idx) => {
@@ -1397,17 +1407,17 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
       {amending && <OrderAmendmentDialog orderId={order.id} onClose={() => setAmending(false)} />}
       {/* Email Modal */}
       {cancelOpen && <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4 animate-fadeIn">
-<div ref={node=>{cancelDialog.current=node}} role="dialog" aria-modal="true" aria-label="取消訂單與退款試算" aria-busy={cancelMutation.isPending} tabIndex={-1} className="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-2xl bg-white shadow-xl outline-none dark:bg-gray-800">
+<div ref={node=>{cancelDialog.current=node}} role="dialog" aria-modal="true" aria-label="取消整張訂單" aria-busy={cancelMutation.isPending} tabIndex={-1} className="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-2xl bg-white shadow-xl outline-none dark:bg-gray-800">
 <div className="flex items-center justify-between px-6 py-4 text-white" style={{ background: `linear-gradient(135deg, ${PRIMARY} 0%, #7c3aed 100%)` }}>
 <div>
-<h3 className="text-lg font-semibold">取消訂單與退款試算</h3>
+<h3 className="text-lg font-semibold">取消整張訂單</h3>
 <p className="mt-0.5 text-xs text-white/80">{order.sn}</p>
 </div>
 <button disabled={cancelMutation.isPending} onClick={() => setCancelOpen(false)} aria-label="關閉" className="min-h-11 min-w-11 rounded-lg p-1 text-white/80 hover:bg-white/10 hover:text-white disabled:opacity-40">
 <X size={18} />
 </button>
 </div>
-<div className="space-y-4 overflow-y-auto p-6">{refundPreview && <div className="rounded-lg border border-violet-200 bg-violet-50 p-4 text-sm text-violet-800 dark:border-violet-800 dark:bg-violet-900/20 dark:text-violet-300">
+<div className="space-y-4 overflow-y-auto p-6"><p className="text-sm">核准後將取消此訂單的 {order.reservations.filter(row => !['cancelled', 'deleted'].includes(row.status)).length} 組有效課程。</p>{refundPreview && <div className="rounded-lg border border-violet-200 bg-violet-50 p-4 text-sm text-violet-800 dark:border-violet-800 dark:bg-violet-900/20 dark:text-violet-300">
 <b className="text-lg">{refundPreview.requires_cash_review?'退款金額待核對實收款':`預計退款 ${refundLabel}`}</b>
 {refundPreview.settlement&&<p className="mt-2 text-xs leading-6">沿用訂單匯率1 TWD＝{refundPreview.settlement.rate} {refundPreview.settlement.currency}；台幣退款基準 {displayedRefund===null?'待核對':`NT$ ${displayedRefund.toLocaleString()}`}。退款以原幣金額為準。</p>}
 <p className="mt-1">{refundPreview.requires_cash_review ? '訂單有未結清差額。先建立取消申請，再核對原款、已收補款與已退款；不會自動算入尚未收款的補款。' : refundChoice === 'manual' ? '特殊金額，請在補充說明記錄原因' : `距課程 ${refundPreview.days_before} 天 · 退 ${selectedRule?.refund_percent ?? refundPreview.refund_percent}% · 再扣原價的 ${refundPreview.handling_fee_percent}% 手續費`}</p>
