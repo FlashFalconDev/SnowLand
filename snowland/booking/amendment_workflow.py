@@ -150,33 +150,41 @@ def valid_topup_token(tenant, group_id, amendment_id, token):
         return False
 
 
+def original_receipt(group, payment, currency):
+    """Use amounts recorded by payment verification, import, or loyalty."""
+    receipt = received_settlement_summary(group)
+    if receipt:
+        return receipt['amount'] if receipt['currency'] == currency else None
+    if foreign_currency(currency):
+        return None
+    payload = payment.DataJSON if isinstance(payment.DataJSON, dict) else {}
+    gateway = payload.get('gateway_response')
+    result = gateway.get('Result') if isinstance(gateway, dict) else None
+    amount = str(result.get('Amt', '')) if isinstance(result, dict) else ''
+    if amount.isascii() and amount.isdecimal() and len(amount) <= 16:
+        return int(amount)
+    imported = payload.get('import_fingerprint') or (
+        payload.get('source_order_number') and payload.get('import_source') == '2627_訂單清單表_匯入系統'
+    )
+    if imported and type(payload.get('amount')) is int:
+        return payload['amount']
+    return OrderLoyalty.objects.filter(group=group).values_list('paid_base', flat=True).first()
+
+
 def available_refund(group, payment, currency):
     """Original receipt plus settled adjustments in the receipt currency."""
     receipt = received_settlement_summary(group)
-    if receipt:
-        if receipt['currency'] != currency:
-            return 0
-        original = receipt['amount']
-    elif group.is_test:
+    if receipt and receipt['currency'] != currency:
+        return 0
+    original = original_receipt(group, payment, currency)
+    if original is None and group.is_test:
         first = group.amendments.exclude(status='included_in_order').order_by('revision__version').first()
         original = order_settlement(group, base_amount=first.previous_total)['amount'] if first else 0
-    elif foreign_currency(currency):
-        return 0
-    else:
-        # Older TWD payments may lack a receipt snapshot. Prefer the accounting
-        # record or bank/gateway evidence over the first paid amendment's total.
-        original = OrderLoyalty.objects.filter(group=group).values_list('paid_base', flat=True).first()
-        payload = payment.DataJSON if isinstance(payment.DataJSON, dict) else {}
-        gateway = payload.get('gateway_response')
-        result = gateway.get('Result') if isinstance(gateway, dict) else None
-        amount = str(result.get('Amt', '')) if isinstance(result, dict) else ''
-        if amount.isascii() and amount.isdecimal() and len(amount) <= 16:
-            original = int(amount)
-        if original is None:
-            original = group.amendments.exclude(status='included_in_order').order_by(
-                'revision__version',
-            ).values_list('previous_total', flat=True).first()
-    if type(original) is not int or original <= 0:
+    elif original is None and not foreign_currency(currency):
+        original = group.amendments.exclude(status='included_in_order').order_by(
+            'revision__version',
+        ).values_list('previous_total', flat=True).first()
+    if type(original) is not int or original < 0:
         return 0
     total = original
     for adjustment in group.amendments.filter(status='settled', settled_at__isnull=False):

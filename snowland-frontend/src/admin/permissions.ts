@@ -7,7 +7,7 @@ export interface AdminPermissionDefinition {
   description: string
 }
 
-export const orderBalancePermissions = ['order_charge_operate', 'order_amendment_refund_request', 'order_amendment_refund_review']
+export const orderBalancePermissions = ['order_charge_operate', 'order_amendment_refund_request', 'order_amendment_refund_review', 'order_balance_waive']
 
 export function canUseFrontendSupport(basePath: string, user?: AdminUser | null): boolean {
   return basePath === '/flashfalcon' && !!user?.is_superuser

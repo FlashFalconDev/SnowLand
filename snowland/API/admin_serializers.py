@@ -1888,6 +1888,8 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                 'created_at': revision.created_at,
                 **({'created_by_name': revision.snapshot.get('test_actor_name', '')}
                    if revision.change_type in ('mark_test', 'unmark_test') else {}),
+                **({'adjustment_details': revision.snapshot['adjustment_details']}
+                   if 'adjustment_details' in revision.snapshot else {}),
                 **({'snapshot': revision.snapshot} if is_detail else {}),
             }
             for revision in revisions
@@ -2038,7 +2040,8 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         return p.bank_account if p else ''
 
     def get_total_fee(self, obj):
-        return sum((r.payment_amount or 0) for r in obj.reservations.live().all())
+        return sum(r.payment_amount or 0 for r in _live_order_reservations(obj)
+                   if r.status not in ('cancelled', 'deleted'))
 
 
 class OrderRevisionAdminSerializer(serializers.ModelSerializer):

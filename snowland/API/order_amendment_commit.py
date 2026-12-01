@@ -38,10 +38,14 @@ def amendment_summary(row,duplicate=False):
     from booking.amendment_notifications import notice_receipt
     document_notice=' 課程變更的舊文件已留底；已簽學員須重新簽署，已投保者請行政重新核對。' if row.revision.member_document_revisions.exists() else ''
     preserved_balances=row.before_snapshot.get('preserved_balances',[])
+    adjustment_details = row.revision.snapshot.get('adjustment_details')
+    if adjustment_details and adjustment_details.get('insurance_review_required'):
+        document_notice += ' 此組有預付保費扣款，請另核對保險預付帳本。'
     return {**({'settlement':row.currency_snapshot} if row.currency_snapshot else {}),'id':row.pk,'version':row.revision.version,'previous_total':row.previous_total,'new_total':row.new_total,
         'difference_amount':row.difference_amount,'balance_amount':row.balance_amount,'status':row.status,
         'preserved_balances':preserved_balances,'resort_changes':row.before_snapshot.get('resort_changes',[]),
         'participant_changes':row.participant_changes,'bank_snapshot':row.bank_snapshot,'duplicate':duplicate,
+        **({'adjustment_details': adjustment_details} if adjustment_details else {}),
         'notification_status':notice_receipt(row)['email'],'notification':notice_receipt(row),
         'notice':'訂單修改已留底；通知狀態另列，系統沒有執行收款或退款。'+document_notice}
 

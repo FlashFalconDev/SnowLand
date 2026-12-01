@@ -63,6 +63,41 @@ export interface OrderReservation {
 
 export type OrderTestStatusBlockReason = { code: string; label: string; hint: string }
 
+interface WaiverDetails {
+  kind: 'waive_topup'
+  previous_total: number
+  waived_amount: number
+  new_total: number
+  original_received: number
+  currency: PaymentCurrency
+  remaining_due: number
+  approved_by: string
+  approved_at: string
+}
+
+interface PartialCancellationDetails {
+  kind: 'partial_cancel'
+  reservation_id: number
+  lesson_count: number
+  target_amount: number
+  new_total: number
+  remaining_groups: { id: number; amount: number }[]
+  original_received: number
+  currency: PaymentCurrency
+  default_refund_amount: number
+  refund_amount: number
+  max_refund_amount: number
+  native_refund_amount: number
+  insurance_review_required: boolean
+  refund_allowed: boolean
+}
+
+type OrderAdjustmentDetails = WaiverDetails | (PartialCancellationDetails & {
+  approved_by: string
+  approved_at: string
+  retained_cancellation_amount: number
+})
+
 export interface OrderRevisionSnapshot {
   order_number?: string
   test_override_reasons?: Pick<OrderTestStatusBlockReason, 'code' | 'label'>[]
@@ -76,6 +111,7 @@ export interface OrderRevisionSnapshot {
     coach_name?: string
     people?: number
     payable?: number
+    status?: string
     bookings?: { id: number; date: string; start_time: string; end_time: string; course_name?: string }[]
   }[]
 }
@@ -115,7 +151,7 @@ export interface Order {
   import_lesson_notes?: Record<string, string>
   line_group_url?: string
   line_group_qr_url?: string
-  revisions?: { id: number; version: number; change_type: string; difference_amount: number; reason: string; created_at: string; created_by_name?: string; snapshot?: OrderRevisionSnapshot }[]
+  revisions?: { id: number; version: number; change_type: string; difference_amount: number; reason: string; created_at: string; created_by_name?: string; snapshot?: OrderRevisionSnapshot; adjustment_details?: OrderAdjustmentDetails }[]
   cancellation?: { id: number; status: string; reason: string; refund_amount: number | null; refund_percent: string; handling_fee_percent: string; calculation_mode: 'auto' | 'rule' | 'manual'; selected_rule_days_before: number | null; requires_cash_review:boolean;actual_received_amount:number|null;cash_review_note:string;currency_snapshot?:CancellationSettlement;refund_bank_name?:string;refund_account_number?:string;refund_account_holder?:string;refund_overseas_details?:string } | null
 }
 
@@ -351,6 +387,7 @@ export async function fetchOrderAmendmentOptions(orderId: number): Promise<{ ite
 }
 export interface OrderAmendmentResult {
   settlement?: AmendmentSettlement
+  adjustment_details?: OrderAdjustmentDetails
   preserved_balances?: PreservedAmendmentBalance[]
   resort_changes?: OrderAmendmentResortChange[]
   id: number; version: number; previous_total: number; new_total: number
@@ -371,12 +408,28 @@ export async function confirmOrderAmendment(orderId: number, payload: OrderAmend
   return result.data
 }
 
+export type PartialCancellationQuote = PartialCancellationDetails & { quote_token: string }
+type PartialCancellationInput = { reservation_id: number; refund_amount?: number }
+
+export async function previewPartialCancellation(orderId: number, payload: PartialCancellationInput): Promise<PartialCancellationQuote> {
+  const result = await adminApi.post(`/orders/${orderId}/partial-cancellation-quote/`, payload) as unknown as { data: PartialCancellationQuote }
+  return result.data
+}
+
+export async function confirmPartialCancellation(orderId: number, payload: PartialCancellationInput & {
+  quote_token: string; request_key: string; reason: string
+}): Promise<OrderAmendmentResult> {
+  const result = await adminApi.post(`/orders/${orderId}/partial-cancellation-confirm/`, payload) as unknown as { data: OrderAmendmentResult }
+  return result.data
+}
+
 export interface AmendmentSettlement {
   currency:ForeignPaymentCurrency;base_currency:'TWD';rate:string;locked_at?:string|null
   previous_total:number;new_total:number;difference_amount:number;balance_amount:number
 }
 export interface AmendmentBalance {
   settlement?: AmendmentSettlement
+  adjustment_details?: OrderAdjustmentDetails & { reason: string }
   id: number; version: number; previous_total: number; new_total: number; difference_amount: number; balance_amount: number
   status: OrderAmendmentResult['status']; updated_at: string; settled_at: string | null
   bank_snapshot: Record<string,string>; refund_bank: Record<string,string>; topup_reference: string; review_message: string
@@ -389,7 +442,7 @@ export interface AmendmentBalance {
 export interface AmendmentBalanceAction {
   currency?:PaymentCurrency;expected_amount?:number
   amendment_id: number; expected_updated_at: string; request_key: string
-  action: 'confirm_topup' | 'reject_topup' | 'confirm_refund'; note: string; confirmed?: boolean
+  action: 'confirm_topup' | 'reject_topup' | 'confirm_refund' | 'waive_topup'; note: string; confirmed?: boolean
 }
 export async function fetchAmendmentBalances(orderId:number):Promise<{items:AmendmentBalance[]}> {
   const result=await adminApi.get(`/orders/${orderId}/amendment-balances/`) as unknown as {data:{items:AmendmentBalance[]}}

@@ -1956,7 +1956,9 @@ class OrderAdminViewSet(ModelViewSet):
         row,duplicate,event=process_balance(group,request.user,serializer.validated_data,staff=True,scope=self.get_queryset())
         from booking.amendment_notifications import deliver_amendment_notice
         deliver_amendment_notice(row,event)
-        return Response({'code':200,'data':balance_data(row,staff=True),'duplicate':duplicate,'msg':'差額核對已留底；系統沒有執行轉帳。'})
+        message = ('已確認折讓／免補，原付款保留。' if event.action == 'waive_topup'
+                   else '差額核對已留底；系統沒有執行轉帳。')
+        return Response({'code':200,'data':balance_data(row,staff=True),'duplicate':duplicate,'msg':message})
 
     @action(detail=True, methods=['get', 'post'], url_path='amendment-workflow')
     def amendment_workflow(self, request, *args, **kwargs):
@@ -1997,6 +1999,31 @@ class OrderAdminViewSet(ModelViewSet):
         from booking.amendment_notifications import deliver_amendment_notice
         deliver_amendment_notice(row)
         return Response({'code':200,'msg':'訂單修改已保存；差額另行處理，尚未收款或退款','data':amendment_summary(row,duplicate)},status=200 if duplicate else 201)
+
+    @action(detail=True, methods=['post'], url_path='partial-cancellation-quote')
+    def partial_cancellation_quote(self, request, *args, **kwargs):
+        from rest_framework.authentication import SessionAuthentication
+        from .order_partial_cancellation import PartialCancellationQuoteInput, quote_partial_cancellation
+
+        SessionAuthentication().enforce_csrf(request)
+        group = self.get_object()
+        form = PartialCancellationQuoteInput(data=request.data)
+        form.is_valid(raise_exception=True)
+        return Response({'code': 200, 'data': quote_partial_cancellation(group, form.validated_data, request.user)})
+
+    @action(detail=True, methods=['post'], url_path='partial-cancellation-confirm')
+    def partial_cancellation_confirm(self, request, *args, **kwargs):
+        from rest_framework.authentication import SessionAuthentication
+        from booking.amendment_notifications import deliver_amendment_notice
+        from .order_amendment_commit import amendment_summary
+        from .order_partial_cancellation import PartialCancellationConfirmInput, confirm_partial_cancellation
+
+        SessionAuthentication().enforce_csrf(request)
+        form = PartialCancellationConfirmInput(data=request.data)
+        form.is_valid(raise_exception=True)
+        row, duplicate = confirm_partial_cancellation(request, kwargs['pk'], form.validated_data, self.get_queryset())
+        deliver_amendment_notice(row)
+        return Response({'code': 200, 'data': amendment_summary(row, duplicate)}, status=200 if duplicate else 201)
 
     def _is_campus_manager(self):
         profile = staff_profile(self.request.user, getattr(self.request, 'tenant', None))
@@ -2665,11 +2692,16 @@ class OrderAdminViewSet(ModelViewSet):
             current.status = payment_status
             if posting_date_supplied:
                 current.bank_posted_date = bank_posted_date
-            if foreign_receipt is not None:
+            receipt = foreign_receipt
+            if payment_status == 'paid' and not was_paid and receipt is None:
+                from booking.currency import settlement_summary
+                receipt = {**settlement_summary(instance), 'confirmed_at': timezone.now().isoformat(),
+                           'confirmed_by_id': request.user.pk}
+            if receipt is not None:
                 payload=current.DataJSON if isinstance(current.DataJSON,dict) else {}
                 confirmations=list(payload.get('settlement_confirmations',[]))
-                confirmations.append(foreign_receipt)
-                current.DataJSON={**payload,'settlement':foreign_receipt,'settlement_confirmations':confirmations}
+                confirmations.append(receipt)
+                current.DataJSON={**payload,'settlement':receipt,'settlement_confirmations':confirmations}
             current.save()
             if payment_status == 'paid' and not was_paid:
                 from booking.capacity import record_paid_capacity_conflict
@@ -4988,7 +5020,7 @@ def dashboard_stats(request, client_code):
         groups = groups.filter(created_at__gte=start, created_at__lt=end)
     else:
         groups = groups.annotate(completion_date=Max('reservations__bookings__date',
-            filter=Booking.live_filter('reservations__bookings') & ~Q(reservations__status='deleted'))).filter(
+            filter=Booking.live_filter('reservations__bookings') & ~Q(reservations__status__in=('cancelled', 'deleted')))).filter(
                 completion_date__gte=start.date(), completion_date__lt=end.date())
     campus_ids = _campus_ids(request)
     if campus_ids and (
@@ -5012,7 +5044,8 @@ def dashboard_stats(request, client_code):
             return Response({'code': 400, 'msg': '請選擇有效雪場'}, status=400)
         if resort_id not in resort_names:
             return Response({'code': 403, 'msg': '無權查看此雪場的統計'}, status=403)
-        groups = groups.filter(pk__in=Reservation.objects.live().filter(resort_id=resort_id).exclude(status='deleted').values('group_id'))
+        groups = groups.filter(pk__in=Reservation.objects.live().filter(resort_id=resort_id)
+                               .exclude(status__in=('cancelled', 'deleted')).values('group_id'))
 
     from booking.operations import prefetch_order_activity
     groups = list(prefetch_order_activity(groups.select_related('campus', 'user')))
@@ -5020,7 +5053,7 @@ def dashboard_stats(request, client_code):
     # An old successful payment must not override a later refund/payment attempt.
     recognized_orders = {}
     for g in groups:
-        reservations = [r for r in g.reservations.all() if r.status != 'deleted']
+        reservations = [r for r in g.reservations.all() if r.status not in ('cancelled', 'deleted')]
         payment = max(g.payments.all(), key=lambda p: (p.created_at, p.pk), default=None)
         if (reservations and payment and payment.status == 'paid'
                 and all(r.status == 'completed' and r.bookings.all() for r in reservations)):
@@ -5105,7 +5138,7 @@ def dashboard_stats(request, client_code):
         if not restricted_order_details:
             p = max(g.payments.all(), key=lambda p: (p.created_at, p.pk), default=None)
             item['amount'] = sum((r.payment_amount or 0) for r in g.reservations.all()
-                                 if r.status != 'deleted' and (not resort_id or r.resort_id == resort_id))
+                                 if r.status not in ('cancelled', 'deleted') and (not resort_id or r.resort_id == resort_id))
             item['status'] = p.status if p else 'unpaid'
         recent_orders.append(item)
 

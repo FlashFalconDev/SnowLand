@@ -43,9 +43,11 @@ def _content(row,event=None):
             'confirm_topup':('補款核對完成',f'SnowLand 已核對本次補款{amount}並記錄結清，不會重複收取原訂單款項。'),
             'reject_topup':('補款回報請重新核對',f'本次補款{amount}尚未核對通過。原因：{event.payload.get("note","")}\n請登入後更正資料，請勿未確認就再次匯款。'),
             'confirm_refund':('差額退款已記錄完成',f'SnowLand 已記錄本次差額{amount}於系統外完成退款。實際入帳時間請以銀行或金流紀錄為準。'),
+            'waive_topup': ('已確認折讓／免補', f'SnowLand 已免收這筆{amount}補款差額。請依最新訂單版本查看應收。'),
         }[event.action]
     else:
-        title='訂單課程已修改'
+        title = ('已取消部分課程' if row.revision.snapshot.get('adjustment_details', {}).get('kind') == 'partial_cancel'
+                 else '訂單課程已修改')
         balance=('請至訂單詳情查看收款帳戶並回報補款。' if balance_amount>0 else '請至訂單詳情填寫退款銀行、帳號及戶名；尚未實際退款。')
         if row.status=='included_in_order':balance='尚未付款的訂單，請依新版總額付款，這不是另外再收一次原單金額。'
         elif not balance_amount:
@@ -110,7 +112,10 @@ def amendment_delivery_is_current(delivery):
     if delivery.template.channel=='email' and channel_recipient('email',owner.email)!=delivery.recipient:return False
     if group.cancellation_requests.filter(status__in=['requested','approved','refunded']).exists():return False
     row=OrderAmendment.objects.filter(pk=payload.get('amendment_id'),group=group).first()
-    return bool(row and row.status!='superseded' and row.updated_at.isoformat()==payload.get('notice_updated_at'))
+    waiver = row and row.status == 'superseded' and row.events.filter(
+        pk=payload.get('amendment_event_id'), action='waive_topup',
+    ).exists()
+    return bool(row and (row.status != 'superseded' or waiver) and row.updated_at.isoformat() == payload.get('notice_updated_at'))
 
 
 def notice_receipt(row,event=None):

@@ -2,5 +2,8 @@
 
 - 長度與唯一性（#62 `age_range`）。GitHub CI 的 SQLite 測試不強制執行 Django 欄位的 `max_length`，CI 的 MySQL 測試與部署前的隔離 MySQL 驗證會拒絕超長字串。例如 `age_range='PRIVATE_AGE'` 有 11 字元，超過欄位上限 10。測試資料須遵守欄位長度與唯一鍵，使用實際取得的主鍵，避免依賴自增 ID。
 - 串流關閉（#71／#78）。測試中直接呼叫 `StreamingHttpResponse`／`FileResponse` 的 `.close()` 會觸發 `request_finished` → `close_old_connections`。MySQL 會關閉 `TestCase` 交易中的連線，後續查詢會拋出 `TransactionManagementError`，權限流程也可能把錯誤轉成 403。記憶體 SQLite 不會關閉這條連線。用 `b''.join(response.streaming_content)` 讀完內容，讓測試用戶端收尾。請勿手動呼叫 `.close()`。
+- 多堂匯入。Q 填每堂實收，首列 AB 填整單實收。Q 全部相同且 AB 等於加總時，逐堂 Y、Z 是核對基礎。試算失敗也要保留各堂和整單的核對數字。
+- 待補折讓。用新版本記錄減少的應收，將原待補差額標記為已取代。`settled` 會進入現金、退款上限和紅利計算，保留給真的已收退差額。舊單歸屬不明時要求人工核對，避免任意分攤。
+- 部分取消。取消整組可涵蓋只有一堂的課程，並應留下至少一個有效組。取消組保留原金額及堂次歷史。訂單總額、完課日期、營業額及行政獎金只採有效組。部分退款使用既有差額流程，已預扣保費另核對帳本。
 
 後端改動請檢查 CI 的 `backend-mysql` job，審查者須跑 MySQL 測試。
