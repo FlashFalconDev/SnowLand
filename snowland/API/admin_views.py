@@ -30,6 +30,7 @@ from datetime import timedelta, datetime, date, time
 from collections import defaultdict
 from zoneinfo import ZoneInfo
 import json
+import logging
 
 from Client.models import Client, SiteContent
 from Client.tenant_settings import (
@@ -2001,6 +2002,12 @@ class OrderAdminViewSet(ModelViewSet):
         profile = staff_profile(self.request.user, getattr(self.request, 'tenant', None))
         return bool(profile and profile.role == 'campus_manager')
 
+    def _campus_manager_lesson_range(self):
+        if self._is_campus_manager():
+            today = timezone.localdate()
+            return today, today + timedelta(days=10)
+        return None
+
     def _is_campus_order_viewer(self):
         profile = staff_profile(self.request.user, getattr(self.request, 'tenant', None))
         return bool(profile and profile.role in ('campus_manager', 'campus_principal'))
@@ -2028,9 +2035,9 @@ class OrderAdminViewSet(ModelViewSet):
         )
         if _campus_ids(self.request) and not all_headquarters_history:
             qs = qs.filter(campus_id__in=_campus_ids(self.request))
-        if self._is_campus_manager():
-            today = timezone.localdate()
-            upcoming = Booking.objects.live().filter(date__range=(today, today + timedelta(days=10)))
+        manager_range = self._campus_manager_lesson_range()
+        if manager_range:
+            upcoming = Booking.objects.live().filter(date__range=manager_range)
             qs = qs.filter(pk__in=upcoming.values('reservation__group_id'))
         return qs
 
@@ -2106,6 +2113,17 @@ class OrderAdminViewSet(ModelViewSet):
 
     def list(self, request, *args, **kwargs):
         qs = self.filter_queryset(self.get_queryset())
+
+        from .order_export import filter_orders_by_date, order_date_range
+
+        basis, date_range = order_date_range(request.query_params)
+        unassigned = request.query_params.get('unassigned_coach', '0')
+        if unassigned not in ('0', '1'):
+            raise ValidationError({'msg': '未指派教練篩選須為 0 或 1'})
+        qs = filter_orders_by_date(
+            qs, basis, date_range, unassigned_coach=unassigned == '1',
+            visible_lesson_range=self._campus_manager_lesson_range(),
+        )
 
         try:
             page = max(int(request.query_params.get('page', 1)), 1)
@@ -2664,7 +2682,8 @@ class OrderAdminViewSet(ModelViewSet):
                 schedule_group_notifications(instance, 'payment_confirmed')
 
         if booking_changes:
-            from booking.scheduler import is_conflict, manual_assignment_occupancy
+            from booking.scheduler import ManualAssignmentReason, is_conflict, manual_assignment_occupancy
+            from .order_scheduling import manual_assignment_failure
 
             by_booking = {change['booking'].pk: change for change in booking_changes}
             by_reservation = {change['reservation'].pk: change['new_coach_id'] for change in coach_changes}
@@ -2698,8 +2717,13 @@ class OrderAdminViewSet(ModelViewSet):
                 released_bookings=by_booking, hold_client_id=instance.client_id,
             )
             for booking, interval, coach_id in coach_requests:
-                if is_conflict(*interval, [slot for _, slot in busy[coach_id]]):
-                    return Response({'code': 409, 'msg': '指定教練在新時段已被占用，原訂單未變更'}, status=409)
+                conflicts = {
+                    ManualAssignmentReason.SCHEDULE_CONFLICT: [slot for pk, slot in busy[coach_id] if pk is not None],
+                    ManualAssignmentReason.STAFF_LINK_HOLD: [slot for pk, slot in busy[coach_id] if pk is None],
+                }
+                reasons = {reason: (interval,) for reason, occupied in conflicts.items() if is_conflict(*interval, occupied)}
+                if reasons:
+                    return Response(manual_assignment_failure(booking.reservation, reasons, status=409), status=409)
                 busy[coach_id].append((booking.reservation_id, interval))
 
         if action == 'save':
@@ -2712,6 +2736,7 @@ class OrderAdminViewSet(ModelViewSet):
             coaches_by_id = {}
             if assigned:
                 from booking.scheduler import ManualAssignmentReason, check_manual_assignment, manual_assignment_occupancy
+                from .order_scheduling import manual_assignment_failure
 
                 coach_ids = {change['new_coach_id'] for change in assigned}
                 coaches_by_id = Coach.objects.select_for_update().filter(
@@ -2738,17 +2763,12 @@ class OrderAdminViewSet(ModelViewSet):
                 for reservation, coach_id, bookings, slots in proposed:
                     coach = coaches_by_id.get(coach_id)
                     if coach is None:
-                        reasons = [ManualAssignmentReason.TENANT_MISMATCH]
+                        reasons = {ManualAssignmentReason.TENANT_MISMATCH: slots}
                     else:
                         candidate, = check_manual_assignment(reservation, bookings, [coach], busy, slots=slots)
-                        reasons = candidate.reason_codes
+                        reasons = candidate.reason_slots
                     if reasons:
-                        return Response({
-                            'code': 400,
-                            'msg': '這位教練無法安排此組課程，請重新載入訂單並查看不可選原因；原訂單與付款未變更',
-                            'reservation_id': reservation.pk,
-                            'reason_codes': reasons,
-                        }, status=400)
+                        return Response(manual_assignment_failure(reservation, reasons), status=400)
                     busy[coach_id].extend((reservation.pk, slot) for slot in slots)
             self._apply_booking_changes(booking_changes)
             for c in coach_changes:
@@ -2794,6 +2814,7 @@ class OrderAdminViewSet(ModelViewSet):
 
             try:
                 from booking.scheduler import assign_coachs
+                from .order_scheduling import console_schedule_failure
                 with transaction.atomic():
                     self._apply_booking_changes(booking_changes)
                     for change in coach_changes:
@@ -2819,13 +2840,14 @@ class OrderAdminViewSet(ModelViewSet):
                         for reservation in reservations_to_assign:
                             reservation.status = 'created'
                     if reservations_to_assign:
-                        ok, _schedule_report = measure_scheduling(
+                        ok, schedule_report = measure_scheduling(
                             request.tenant.pk, SchedulingSource.CONSOLE, assign_coachs,
                             reservations_to_assign=reservations_to_assign,
                         )
                         if not ok:
+                            failure = console_schedule_failure(reservations_to_assign, schedule_report)
                             transaction.set_rollback(True)
-                            return Response({'code': 400, 'msg': '排課失敗：時間衝突或教練不可用，已恢復原狀態'}, status=400)
+                            return Response(failure, status=400)
                     save_payment_status()
                     for change in coach_changes:
                         reservation = Reservation.objects.live().get(pk=change['reservation'].pk)
@@ -2840,10 +2862,13 @@ class OrderAdminViewSet(ModelViewSet):
                     'code': 200,
                     'msg': f'排課成功！已處理 {len(reservations_to_assign)} 組待排課程',
                 })
-            except Exception as e:
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    'Console scheduling failed for order %s (%s)', instance.pk, type(exc).__name__,
+                )
                 return Response({
                     'code': 500,
-                    'msg': f'排課發生錯誤：{e}',
+                    'msg': '排課發生錯誤，整批變更已回復。請重新載入訂單後再試。',
                 }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         else:
             return Response({'code': 400, 'msg': f'未知動作 {action}'}, status=400)

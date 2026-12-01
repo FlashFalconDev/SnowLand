@@ -4,6 +4,7 @@
 import adminApi from './axios'
 import type { OrderSettlement } from '../../components/booking/SettlementSummary'
 import type { OrderReferrer } from './referralFees'
+import type { OrderListFilters } from '../orderListFilters'
 
 export type ReservationStatus =
   | 'created' | 'cancelled' | 'auto_assigned' | 'manually_assigned'
@@ -32,6 +33,7 @@ export interface OrderUnavailableCoach {
   id: number
   name: string
   reason_codes: string[]
+  reason_details?: { code: string; message: string }[]
 }
 
 export interface OrderReservation {
@@ -152,7 +154,7 @@ export interface CampusManagerOrder {
 
 export type OrderWorkflow = 'edit' | 'payments' | 'refunds'
 
-export interface OrdersQuery {
+export interface OrdersQuery extends Partial<OrderListFilters> {
   workflow?: OrderWorkflow
   include_test?: boolean
   page?: number
@@ -171,7 +173,7 @@ export interface OrdersPage {
   total_pages: number
 }
 
-export async function fetchOrdersPaged(query: OrdersQuery = {}): Promise<OrdersPage> {
+function orderListParams(query: OrdersQuery) {
   const params: Record<string, string | number> = {
     page: query.page ?? 1,
     page_size: query.page_size ?? 10,
@@ -182,8 +184,15 @@ export async function fetchOrdersPaged(query: OrdersQuery = {}): Promise<OrdersP
   if (query.status) params.status = query.status
   if (query.payment_status) params.payment_status = query.payment_status
   if (query.balance_status) params.balance_status = query.balance_status
+  if (query.date_basis) params.date_basis = query.date_basis
+  if (query.start) params.start = query.start
+  if (query.end) params.end = query.end
+  if (query.unassigned_coach) params.unassigned_coach = query.unassigned_coach
+  return params
+}
 
-  const res = (await adminApi.get('/orders/', { params })) as unknown as ListResp
+export async function fetchOrdersPaged(query: OrdersQuery = {}): Promise<OrdersPage> {
+  const res = (await adminApi.get('/orders/', { params: orderListParams(query) })) as unknown as ListResp
   return {
     items: res.data?.list || [],
     total: res.data?.total || 0,
@@ -194,14 +203,8 @@ export async function fetchOrdersPaged(query: OrdersQuery = {}): Promise<OrdersP
 }
 
 /** 校區主管專用：只讀近期課程摘要。 */
-export async function fetchCampusManagerOrdersPaged(query: Pick<OrdersQuery, 'page' | 'page_size' | 'search' | 'workflow' | 'include_test'> = {}) {
-  const res = (await adminApi.get('/orders/', { params: {
-    page: query.page ?? 1,
-    page_size: query.page_size ?? 10,
-    ...(query.search ? { search: query.search } : {}),
-    ...(query.workflow ? { workflow: query.workflow } : {}),
-    ...(query.include_test ? { include_test: '1' } : {}),
-  } })) as unknown as {
+export async function fetchCampusManagerOrdersPaged(query: Omit<OrdersQuery, 'status' | 'payment_status' | 'balance_status'> = {}) {
+  const res = (await adminApi.get('/orders/', { params: orderListParams(query) })) as unknown as {
     data: { list: CampusManagerOrder[]; total: number; page: number; total_pages: number }
   }
   return res.data

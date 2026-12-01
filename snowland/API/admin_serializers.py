@@ -1944,7 +1944,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
     def get_reservations(self, obj):
         items = []
         candidate_coaches = self.context.get('candidate_coaches')
-        for r in _live_order_reservations(obj):
+        for r in sorted(_live_order_reservations(obj), key=lambda reservation: reservation.pk):
             bookings = list(r.bookings.live().all())
             item = {
                 'id': r.id,
@@ -1994,16 +1994,23 @@ class OrderAdminSerializer(serializers.ModelSerializer):
     def get_coach_candidates(self, reservation, bookings, coaches):
         try:
             from booking.scheduler import check_manual_assignment, manual_assignment_occupancy
+            from .order_scheduling import manual_assignment_details
 
             slots = [(booking.date, booking.start_time, booking.end_time) for booking in bookings]
-            busy = manual_assignment_occupancy([coach.pk for coach in coaches], {date for date, _, _ in slots})
+            busy = manual_assignment_occupancy(
+                {coach.pk for coach in coaches}, {date for date, _, _ in slots},
+                hold_client_id=reservation.group.client_id,
+            )
             available = []
             unavailable = []
             for candidate in check_manual_assignment(reservation, bookings, coaches, busy, slots=slots):
                 coach = candidate.coach
                 item = {'id': coach.pk, 'name': coach.name or f'教練 #{coach.pk}'}
                 if candidate.reason_codes:
-                    unavailable.append({**item, 'reason_codes': candidate.reason_codes})
+                    unavailable.append({
+                        **item, 'reason_codes': candidate.reason_codes,
+                        'reason_details': manual_assignment_details(candidate.reason_slots),
+                    })
                 else:
                     available.append({
                         **item,

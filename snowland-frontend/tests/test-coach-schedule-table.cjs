@@ -62,6 +62,8 @@ const schedulePage = loadPageModule('SchedulingPage.tsx', {
       : {},
   },
   '../api/schedule': {}, '../api/auth': {}, '../api/orders': {}, './OrdersPage': {},
+  '../permissions': { hasAdminPermission: () => false },
+  '../orderListFilters': {},
   './CoachScheduleTable': coachTable,
   './scheduleOrderDays': orderDays,
 })

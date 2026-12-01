@@ -4,7 +4,7 @@ from django.test import TestCase
 from django.utils import timezone
 
 from API import tests_order_assignment_scope as fixtures
-from booking.models import Booking, OrderRevision, Reservation
+from booking.models import Booking, OrderRevision, Reservation, ReservationGroup
 from booking.scheduler import assign_coachs
 from Coursekit.models import CourseCategory, CourseType
 
@@ -162,6 +162,10 @@ class ManualScheduleLockTests(TestCase):
         coach.save()
         result = self.api.put(self.url, {'action': 'schedule', 'payment_status': 'paid'}, format='json')
         self.assertEqual(result.status_code, 400, result.data)
+        self.assertEqual(result.data['reservation_id'], self.reservation.pk)
+        self.assertIn(f'{self.booking.date} 09:00–13:00', result.data['msg'])
+        self.assertIn('沒有教練會「zh」此語言', result.data['msg'])
+        self.assertIn('整批變更已回復', result.data['msg'])
         self.reservation.refresh_from_db()
         self.booking.refresh_from_db()
         self.payment.refresh_from_db()
@@ -170,6 +174,36 @@ class ManualScheduleLockTests(TestCase):
         self.assertFalse(self.booking.is_scheduled)
         self.assertEqual(self.payment.status, 'pending')
         self.assertFalse(OrderRevision.objects.filter(group=self.group).exists())
+
+    def test_schedule_failure_from_displaced_order_only_reports_requested_group(self):
+        coach = self.coach()
+        other = ReservationGroup.objects.create(client=self.tenant, campus=self.campus, name='QA另一客人')
+        displaced = Reservation.objects.create(
+            group=other, resort=self.resort, course_type=self.kind, course_template=self.template,
+            status='auto_assigned', preferred_coach=coach, max_ability_level='no_exp',
+        )
+        occupied = Booking.objects.create(
+            reservation=displaced, date=self.booking.date,
+            start_time=self.booking.start_time, end_time=self.booking.end_time,
+            course_template=self.template, is_scheduled=True,
+        )
+        result = self.api.put(self.url, {'action': 'schedule', 'payment_status': 'paid', 'reservation_updates': [
+            {'reservation_id': self.reservation.pk, 'coach_id': coach.pk},
+        ]}, format='json')
+        self.assertEqual(result.status_code, 400, result.data)
+        self.assertEqual(result.data['reservation_id'], self.reservation.pk)
+        self.assertIn(f'{self.booking.date} 09:00–13:00', result.data['msg'])
+        self.assertIn('影響既有課程', result.data['msg'])
+        self.assertNotIn(other.name, str(result.data))
+        self.assertNotIn('conflict_details', result.data)
+        displaced.refresh_from_db()
+        occupied.refresh_from_db()
+        self.reservation.refresh_from_db()
+        self.payment.refresh_from_db()
+        self.assertEqual(displaced.preferred_coach_id, coach.pk)
+        self.assertTrue(occupied.is_scheduled)
+        self.assertIsNone(self.reservation.preferred_coach_id)
+        self.assertEqual(self.payment.status, 'pending')
 
     def mark_as_import(self):
         self.payment.status = 'paid'
