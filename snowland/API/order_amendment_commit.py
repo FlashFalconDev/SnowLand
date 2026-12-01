@@ -260,17 +260,27 @@ def confirm_order_amendment(request,group_id,data,scope):
             fields={'is_preferred_coach':reservation.is_preferred_coach,'preferred_coach':coach,'status':next_status}
             if levels is not None:
                 fields.update(ability_level_counts=levels,max_ability_level=reservation.max_ability_level)
-            if item['price_mode']=='coach_fee':
-                protected_prices[reservation.pk]={'coach_fee':item['coach_fee'],'payment_amount':item['new_amount'],
+            if item['price_mode'] == 'addon_fees':
+                fields.update(equipment=reservation.equipment, need_equipment=reservation.need_equipment,
+                    equipment_assistance_time_slot_id=item['equipment_assistance_time_slot_id'],
+                    equipment_assistance_time_label=item['equipment_assistance_time_label'],
+                    equipment_rental_fee=item['equipment_fee'], discount_amount=item['discount_amount'])
+            coach_fee_changed = item['coach_fee_change'] is not None
+            if coach_fee_changed:
+                fields['coach_fee'] = item['coach_fee']
+            if item['price_mode'] != 'preserve':
+                protected_prices[reservation.pk]={'payment_amount':item['new_amount'],
                     'total_fee':item['course_fee']+item['coach_fee']+item['language_fee']+item['equipment_fee']+(item['addon_fee'] or 0)}
             elif needs_reschedule:
                 protected_prices[reservation.pk]={'payment_amount':reservation.payment_amount,'total_fee':reservation.total_fee}
             Reservation.objects.filter(pk=reservation.pk).update(**fields)
+            if needs_reschedule:
+                reservation.refresh_from_db()
             for course in item['courses']:
                 booking=old[course['booking_id']]
                 booking.is_scheduled=scheduled
                 booking.fee_snapshot=course['fee_snapshot']
-                booking.save(update_fields=['is_scheduled','fee_snapshot'] if item['price_mode']=='coach_fee' else ['is_scheduled'])
+                booking.save(update_fields=['is_scheduled','fee_snapshot'] if coach_fee_changed else ['is_scheduled'])
             continue
         from booking.api_views import select_cart_group_course_template, resolve_equipment_assistance_time_slot
         reservation.resort_id = item['resort_id']

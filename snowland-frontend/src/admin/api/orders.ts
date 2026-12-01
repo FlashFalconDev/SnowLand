@@ -345,7 +345,7 @@ export interface OrderAmendmentQuote {
     addon_fee: number | null
     resort_change: OrderAmendmentResortChange | null
     previous_amount: number; new_amount: number; price_basis_changed: boolean
-    price_mode: 'standard' | 'preserve' | 'coach_fee'
+    price_mode: 'standard' | 'preserve' | 'coach_fee' | 'addon_fees'
     coach_fee_change: { previous_fee: number; new_fee: number; difference_amount: number } | null
     participant_review_required: boolean; discount_changed: boolean
     waiver_resign_count: number; insurance_recheck_count: number
