@@ -17,6 +17,9 @@ import ManualNotificationComposer from '../components/ManualNotificationComposer
 import ClassGroupQRPanel from '../components/ClassGroupQRPanel'
 import CancellationStatusPanel from '../components/CancellationStatusPanel'
 import OrderExportForm from '../components/OrderExportForm'
+import OrderDateFilters from '../components/OrderDateFilters'
+import { readOrderListFilters, updateOrderListFilters } from '../orderListFilters'
+import { openDashboardRefreshChannel } from '../dashboardRefresh'
 import OrderAmendmentDialog from '../components/OrderAmendmentDialog'
 import AmendmentBalancesPanel, { amendmentBalanceLabel } from '../components/AmendmentBalancesPanel'
 import OrderCurrencySummary from '../components/OrderCurrencySummary'
@@ -97,10 +100,15 @@ const formatCreatedAt = (value: string) => {
 }
 const PAGE_SIZE = 10
 
+function getOrderResponseMessage(error: unknown): string | undefined {
+  const data = (error as { response?: { data?: { msg?: unknown; detail?: unknown; message?: unknown } } } | undefined)?.response?.data
+  return [data?.msg, data?.detail, data?.message].find((value): value is string => typeof value === 'string' && Boolean(value.trim()))
+}
+
 function getOrderLoadError(error: unknown): { title: string; message: string } {
   const err = error as any
   const status = err?.response?.status
-  const apiMessage = err?.response?.data?.msg || err?.response?.data?.detail || err?.message
+  const apiMessage = getOrderResponseMessage(error) || err?.message
 
   if (status === 401) {
     return {
@@ -188,15 +196,22 @@ function OrderCourseCategory({ name }: { name: string | null }) {
 }
 
 function CampusManagerOrdersPage({ isPrincipal, workflow }: { isPrincipal: boolean; workflow?: OrderWorkflow }) {
-  const [searchParams] = useSearchParams()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const dateFilters = readOrderListFilters(searchParams)
+  const { date_basis, start, end, unassigned_coach } = dateFilters
+  const incompleteDates = Boolean(start) !== Boolean(end)
   const [page, setPage] = useState(1)
   const [search, setSearch] = useState(() => searchParams.get('search') || '')
   const [includeTest, setIncludeTest] = useState(false)
   const [expandedId, setExpandedId] = useState<number | null>(null)
+  useEffect(() => { setPage(1) }, [date_basis, start, end, unassigned_coach])
   const { data, isLoading, error } = useQuery({
-    queryKey: ['admin', 'campus-orders', isPrincipal, page, search, workflow, includeTest],
-    queryFn: () => fetchCampusManagerOrdersPaged({ workflow, page, page_size: PAGE_SIZE, search, include_test: includeTest }),
+    queryKey: ['admin', 'campus-orders', isPrincipal, page, search, workflow, includeTest, dateFilters],
+    queryFn: () => fetchCampusManagerOrdersPaged({ workflow, page, page_size: PAGE_SIZE, search, include_test: includeTest, ...dateFilters }),
+    enabled: !incompleteDates,
   })
+  const loadError = incompleteDates ? '請同時填寫開始與結束日期' : error && getOrderLoadError(error).message
+  const isFiltered = Boolean(search.trim() || start || end || unassigned_coach === '1')
   return <div className="space-y-5">
     <div>
       <h1 className="text-2xl font-bold text-gray-900 dark:text-white">{isPrincipal ? '校區訂單資訊' : '近期訂單資訊'}</h1>
@@ -209,14 +224,18 @@ function CampusManagerOrdersPage({ isPrincipal, workflow }: { isPrincipal: boole
       <label className="flex min-h-11 items-center gap-2 text-sm dark:text-gray-100">
         <input type="checkbox" checked={includeTest} onChange={event => { setIncludeTest(event.target.checked); setPage(1) }} />顯示測試訂單
       </label>
+      <OrderDateFilters filters={dateFilters} onChange={updates => {
+        setPage(1)
+        setSearchParams(updateOrderListFilters(searchParams, updates), { replace: true })
+      }} />
     </div>
     {isLoading && <div className="flex justify-center py-16"><Loader2 className="animate-spin text-purple-500" /></div>}
-    {error && <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-5 text-sm text-red-700">訂單載入失敗，請確認連線後重新整理。</div>}
-    {!isLoading && !error && data?.list.length === 0 && <div role="status" className="rounded-xl border border-gray-200 bg-white p-8 text-center text-gray-500 dark:border-gray-700 dark:bg-gray-800">
-      <p>{search.trim() ? '目前可查看範圍內，沒有符合搜尋條件的訂單' : isPrincipal ? '目前沒有校區課程訂單' : '目前沒有 10 天內的課程訂單'}</p>
+    {loadError && <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-5 text-sm text-red-700">{loadError}</div>}
+    {!isLoading && !loadError && data?.list.length === 0 && <div role="status" className="rounded-xl border border-gray-200 bg-white p-8 text-center text-gray-500 dark:border-gray-700 dark:bg-gray-800">
+      <p>{isFiltered ? '目前可查看範圍內，沒有符合搜尋條件的訂單' : isPrincipal ? '目前沒有校區課程訂單' : '目前沒有 10 天內的課程訂單'}</p>
       {search.trim() && <button type="button" onClick={() => { setSearch(''); setPage(1) }} className="mt-3 min-h-11 rounded-lg border border-purple-300 px-4 py-2 text-sm font-semibold text-purple-700 dark:border-purple-600 dark:text-purple-300">清除搜尋</button>}
     </div>}
-    {!isLoading && !error && data?.list.map(order => <section key={order.id} className="rounded-xl border border-gray-200 bg-white p-5 dark:border-gray-700 dark:bg-gray-800">
+    {!isLoading && !loadError && data?.list.map(order => <section key={order.id} className="rounded-xl border border-gray-200 bg-white p-5 dark:border-gray-700 dark:bg-gray-800">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
           <div className="flex flex-wrap items-center gap-2 font-mono text-sm font-semibold text-purple-600 dark:text-purple-400">{order.sn}{order.is_test && <TestOrderBadge />}</div>
@@ -249,6 +268,9 @@ function CampusManagerOrdersPage({ isPrincipal, workflow }: { isPrincipal: boole
 function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
   const { data: adminMe } = useQuery({ queryKey: ['admin', 'me'], queryFn: fetchAdminMe })
   const [searchParams, setSearchParams] = useSearchParams()
+  const dateFilters = readOrderListFilters(searchParams)
+  const { date_basis, start, end, unassigned_coach } = dateFilters
+  const incompleteDates = Boolean(start) !== Boolean(end)
   const querySearch = searchParams.get('search') || ''
   const showBalanceFilters = workflow === 'payments' && adminMe?.user?.order_refund_charge_enabled === true
   const balanceFilter = showBalanceFilters ? searchParams.get('balance_status') || '' : ''
@@ -280,10 +302,10 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
   }, [searchInput])
 
   // 搜尋 / 過濾條件變動 → 強制回到第一頁(避免在第 5 頁但條件過濾後只剩 2 頁的空畫面)
-  useEffect(() => { setPage(1) }, [search, statusFilter, paymentFilter, balanceFilter, includeTest])
+  useEffect(() => { setPage(1) }, [search, statusFilter, paymentFilter, balanceFilter, includeTest, date_basis, start, end, unassigned_coach])
 
   const { data: pageData, isLoading, error, isFetching, isPlaceholderData } = useQuery({
-    queryKey: ['admin', 'orders', { page, page_size: PAGE_SIZE, search, status: statusFilter, payment_status: paymentFilter, balanceFilter, workflow, includeTest }],
+    queryKey: ['admin', 'orders', { page, page_size: PAGE_SIZE, search, status: statusFilter, payment_status: paymentFilter, balanceFilter, workflow, includeTest, ...dateFilters }],
     queryFn: () => fetchOrdersPaged({
       page,
       page_size: PAGE_SIZE,
@@ -293,7 +315,9 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
       balance_status: balanceFilter || undefined,
       include_test: includeTest,
       workflow,
+      ...dateFilters,
     }),
+    enabled: !incompleteDates,
     placeholderData: keepPreviousData,  // 翻頁時保留舊資料避免畫面閃白
   })
 
@@ -305,7 +329,11 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
   const pageItems = getVisiblePageItems(currentPage, totalPages)
   const firstItemNumber = total ? ((currentPage - 1) * currentPageSize) + 1 : 0
   const lastItemNumber = total ? Math.min(currentPage * currentPageSize, total) : 0
-  const orderLoadError = error ? getOrderLoadError(error) : null
+  const emptyMessage = search || statusFilter || paymentFilter || balanceFilter || start || end || unassigned_coach === '1'
+    ? '沒有符合條件的訂單' : '尚未有訂單'
+  const orderLoadError = incompleteDates
+    ? { title: '日期區間未填完整', message: '請同時填寫開始與結束日期。' }
+    : error ? getOrderLoadError(error) : null
 
   useEffect(() => {
     // 換頁期間的暫留資料屬於上一頁，只採用實際回應校正頁碼。
@@ -367,6 +395,10 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
             <input type="checkbox" checked={includeTest} onChange={event => setIncludeTest(event.target.checked)} />顯示測試訂單
           </label>
         </div>
+        <OrderDateFilters filters={dateFilters} onChange={updates => {
+          setPage(1)
+          setSearchParams(updateOrderListFilters(searchParams, updates), { replace: true })
+        }} />
         {!workflow && hasAdminPermission(adminMe?.user, 'order_export') && <OrderExportForm search={search} status={statusFilter} paymentStatus={paymentFilter} />}
       </div>
 
@@ -416,7 +448,7 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
                 </div>
               </div>
             })}
-            {orders.length === 0 && <div className="py-12 text-center text-sm text-gray-500 dark:text-gray-400">{total === 0 && !search && !statusFilter && !paymentFilter && !balanceFilter ? '尚未有訂單' : '沒有符合條件的訂單'}</div>}
+            {orders.length === 0 && <div className="py-12 text-center text-sm text-gray-500 dark:text-gray-400">{emptyMessage}</div>}
           </div>
           <div className="hidden overflow-x-auto md:block">
             <table className="w-full text-sm">
@@ -482,7 +514,7 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
                   )
                 })}
                 {orders.length === 0 && (
-                  <tr><td colSpan={8} className="px-5 py-16 text-center text-sm text-gray-500 dark:text-gray-400">{total === 0 && !search && !statusFilter && !paymentFilter && !balanceFilter ? '尚未有訂單' : '沒有符合條件的訂單'}</td></tr>
+                  <tr><td colSpan={8} className="px-5 py-16 text-center text-sm text-gray-500 dark:text-gray-400">{emptyMessage}</td></tr>
                 )}
               </tbody>
             </table>
@@ -621,13 +653,14 @@ export function OrderDetailStatusDrawer({ title, message = '請稍候...', onClo
   )
 }
 
-function OrderTestOverrideDialog({ reasons, busy, onClose, onConfirm }: {
+function OrderTestOverrideDialog({ reasons, initialReason, busy, onClose, onConfirm }: {
   reasons: OrderTestStatusBlockReason[]
+  initialReason: string
   busy: boolean
   onClose: () => void
   onConfirm: (reason: string, acknowledgedReasons: string[]) => void
 }) {
-  const [reason, setReason] = useState('')
+  const [reason, setReason] = useState(initialReason)
   const dialog = useAdminDialog(true, busy, onClose)
   const hasPostedRecords = reasons.some(({ code }) => ['loyalty', 'coach_payroll', 'staff_incentive'].includes(code))
 
@@ -640,23 +673,24 @@ function OrderTestOverrideDialog({ reasons, busy, onClose, onConfirm }: {
           event.preventDefault()
           if (!busy && reason.trim()) onConfirm(reason.trim(), reasons.map(({ code }) => code))
         }}>
-        <h3 id="test-override-title" className="border-b border-gray-200 px-5 py-4 font-semibold dark:border-gray-700">覆寫並標記為測試訂單</h3>
+        <h3 id="test-override-title" className="border-b border-gray-200 px-5 py-4 font-semibold dark:border-gray-700">保留帳務並標記為測試</h3>
         <div className="space-y-3 overflow-y-auto p-5 text-sm">
-          <p>這張訂單有以下帳務阻擋項目：</p>
+          <p>這張訂單已有以下帳務紀錄：</p>
           <ul className="list-disc pl-5">
             {reasons.map(({ code, label }) => <li key={code}>{label}</li>)}
           </ul>
           <div id="test-override-warning" className="space-y-2 rounded-lg bg-amber-50 p-3 leading-6 text-amber-900 dark:bg-amber-950 dark:text-amber-100">
-            <p>覆寫不會刪除或改寫既有付款、退款、差額、紅利或薪獎紀錄。之後重新查詢的營業額報表、新一期薪獎與新紅利計算會排除此單。</p>
+            <p>既有付款、退款、紅利與薪獎紀錄會保留，差額仍保持目前狀態。之後重新查詢的營業額報表、新一期薪獎與新紅利計算會排除此單。</p>
             {hasPostedRecords && <p className="font-semibold">此單已有非草稿薪獎或已入帳紅利。既有紀錄不會自動沖銷或改寫，已入帳的那期需由帳務另外處理。</p>}
           </div>
           <label className="block font-medium" htmlFor="test-override-reason">覆寫原因（必填）</label>
+          <p>請另填這次標記的原因。你可以編輯帶入的原因。</p>
           <textarea id="test-override-reason" required maxLength={1000} rows={3} value={reason} disabled={busy}
             onChange={event => setReason(event.target.value)} className="w-full rounded-lg border border-gray-300 p-2 dark:border-gray-600 dark:bg-gray-700" />
         </div>
         <div className="flex flex-wrap justify-end gap-2 border-t border-gray-200 p-4 text-sm dark:border-gray-700">
           <button type="button" disabled={busy} onClick={onClose} className="min-h-11 rounded-lg border border-gray-300 px-3 dark:border-gray-600">返回</button>
-          <button type="submit" disabled={busy || !reason.trim()} className="min-h-11 rounded-lg bg-amber-800 px-3 font-medium text-white disabled:opacity-50">{busy ? '儲存中…' : '確認覆寫並標記'}</button>
+          <button type="submit" disabled={busy || !reason.trim()} className="min-h-11 rounded-lg bg-amber-800 px-3 font-medium text-white disabled:opacity-50">{busy ? '儲存中…' : '確認保留帳務並標記'}</button>
         </div>
       </form>
     </div>
@@ -699,21 +733,26 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
     mutationFn: ({ reason, acknowledgedReasons }: { reason: string; acknowledgedReasons?: string[] }) =>
       changeOrderTestStatus(order.id, !order.is_test, reason, acknowledgedReasons),
     onSuccess: async (response) => {
-      await qc.invalidateQueries({ queryKey: ['admin', 'orders'] })
+      const dashboardChannel = openDashboardRefreshChannel()
+      dashboardChannel?.postMessage('refresh')
+      dashboardChannel?.close()
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['admin', 'orders'] }),
+        qc.invalidateQueries({ queryKey: ['admin', 'campus-orders'] }),
+        qc.invalidateQueries({ queryKey: ['admin', 'dashboard'] }),
+      ])
       setTestReason(null)
       setTestOverrideOpen(false)
       notify.success(response.msg)
     },
     onError: (error: { response?: { status?: number; data?: {
-      msg?: string
-      detail?: string
       reasons?: OrderTestStatusBlockReason[]
       can_override?: boolean
     } } }) => {
       const data = error.response?.data
       setTestOverrideOpen(false)
       setTestStatusError({
-        detail: data?.detail || data?.msg || '無法更新測試標記，請再試一次。',
+        detail: getOrderResponseMessage(error) || '無法更新測試標記，請再試一次。',
         reasons: data?.reasons,
         canOverride: error.response?.status === 409 && data?.can_override === true,
       })
@@ -932,7 +971,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
         notify.error(res.msg)
       }
     },
-    onError: (e: any) => notify.error(e.response?.data?.msg || '更新失敗'),
+    onError: (error) => notify.error(getOrderResponseMessage(error) || '更新失敗'),
   })
   const firstR = order.reservations[0]
   const statusPill = firstR ? getStatusPill(firstR.status) : { label: '無', cls: '' }
@@ -1039,7 +1078,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                 <div className="flex flex-wrap gap-2">
                   {order.can_mark_test && <button type="submit" disabled={testStatusMutation.isPending || !testReason.trim()} className="min-h-11 rounded-lg bg-violet-700 px-3 font-medium text-white disabled:opacity-50">{testStatusMutation.isPending ? '儲存中…' : testAction}</button>}
                   {order.can_mark_test && testStatusError?.canOverride && !!testStatusError.reasons?.length && (
-                    <button type="button" onClick={() => setTestOverrideOpen(true)} className="min-h-11 rounded-lg border border-amber-600 px-3 font-medium text-amber-800 dark:text-amber-200">覆寫帳務阻擋</button>
+                    <button type="button" onClick={() => setTestOverrideOpen(true)} className="min-h-11 rounded-lg border border-amber-600 px-3 font-medium text-amber-800 dark:text-amber-200">保留帳務並標記為測試</button>
                   )}
                   {!order.can_mark_test && testStatusMutation.isPending && <span role="status" className="self-center">查詢中…</span>}
                   <button type="button" disabled={testStatusMutation.isPending} onClick={() => setTestReason(null)} className="min-h-11 rounded-lg border border-gray-300 px-3 dark:border-gray-600">返回</button>
@@ -1313,7 +1352,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
         <div className="flex flex-wrap items-center justify-end gap-3 px-6 py-4 border-t border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900">
           {editing && !readOnly ? (
             <>
-              {saveMutation.isError && <p role="alert" className="w-full break-words rounded-lg bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-200">尚未儲存：{(saveMutation.error as any)?.response?.data?.msg || '更新失敗，請重新核對後再試。'}</p>}
+              {saveMutation.isError && <p role="alert" className="w-full break-words rounded-lg bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-200">尚未儲存：{getOrderResponseMessage(saveMutation.error) || '更新失敗，請重新核對後再試。'}</p>}
               <p role={invalidBooking ? 'alert' : undefined} className={`w-full text-sm ${invalidBooking ? 'text-red-600 dark:text-red-400' : 'text-gray-500 dark:text-gray-400'}`}>
                 {invalidBooking ? '課程結束時間須晚於開始時間，請檢查日期與時段。' : !hasOrderChanges ? canScheduleUnassigned ? '有尚未安排教練的課程，可直接按「儲存並 AI 排課」；不必先改資料。' : '尚未修改任何資料。' : '請確認課程、教練與付款狀態後再儲存。'}
               </p>
@@ -1351,7 +1390,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
       </div>
 
       {testOverrideOpen && order.can_mark_test && testStatusError?.canOverride && !!testStatusError.reasons?.length && (
-        <OrderTestOverrideDialog reasons={testStatusError.reasons} busy={testStatusMutation.isPending}
+        <OrderTestOverrideDialog reasons={testStatusError.reasons} initialReason={testReason ?? ''} busy={testStatusMutation.isPending}
           onClose={() => setTestOverrideOpen(false)}
           onConfirm={(reason, acknowledgedReasons) => testStatusMutation.mutate({ reason, acknowledgedReasons })} />
       )}

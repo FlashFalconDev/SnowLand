@@ -26,13 +26,14 @@ function render({ states = ['quarter', 'completed', '', '', '39', false, ''], fe
     URL: { createObjectURL: () => 'blob:qa-only', revokeObjectURL: () => {} }, setTimeout: fn => fn(),
     document: { createElement: () => { const link = { click() { links.push({ name: this.download, href: this.href }) } }; return link } },
     require: name => {
-      if (name === 'react') return { ...React, useState: initial => {
+      if (name === 'react') return { ...React, useEffect: () => {}, useState: initial => {
         const n = index++
         return [n < states.length ? states[n] : initial, value => { if (n === 6) messages.push(value) }]
       } }
-      if (name === '@tanstack/react-query') return { keepPreviousData: value => value,
+      if (name === '@tanstack/react-query') return { keepPreviousData: value => value, useQueryClient: () => ({}),
         useQuery: options => { query = options; return { data: dashboard, isFetching: fetching, error: null } } }
       if (name === 'lucide-react') return new Proxy({}, { get: () => () => null })
+      if (name === '../dashboardRefresh') return { openDashboardRefreshChannel: () => null }
       if (name === '../api/dashboard') return {
         fetchDashboard: async (...args) => { calls.push(['fetch', ...args]); return data },
         exportDashboard: async (...args) => { calls.push(['export', ...args]); if (failExport) throw Error('QA network failure'); return {} },

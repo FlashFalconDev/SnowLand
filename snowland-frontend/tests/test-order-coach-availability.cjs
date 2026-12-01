@@ -72,6 +72,12 @@ assert.match(dropdown, /<option value="2" disabled="" selected="">原指派教�
 assert.match(dropdown, /可選教練例（需確認）/)
 assert.doesNotMatch(dropdown, /不可選教練例/)
 
+const held = render({ unavailable_coaches: [{
+  id: 3, name: '測試教練', reason_codes: ['staff_link_hold'],
+  reason_details: [{ code: 'staff_link_hold', message: '2026-12-03 09:00–13:00：代客連結已暫留此教練。請改選教練。' }],
+}] })
+assert.match(held, /2026-12-03 09:00–13:00：代客連結已暫留此教練。請改選教練。/)
+
 const empty = render({ available_coaches: [] })
 assert.match(empty, /目前沒有符合條件的教練/)
 assert.doesNotMatch(empty, /教練名單載入失敗/)

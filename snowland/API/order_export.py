@@ -9,28 +9,55 @@ from booking.order_testing import exclude_test_orders
 from .dashboard_reports import csv_report
 
 
+def order_date_range(params, *, required=False):
+    basis = params.get('date_basis', 'created')
+    if basis not in ('created', 'lesson'):
+        raise ValidationError({'msg': '日期依據須為下單日期或上課日期'})
+    values = [params.get(key, '') for key in ('start', 'end')]
+    if not required and not any(values):
+        return basis, None
+    if not all(values):
+        raise ValidationError({'msg': '請同時填寫開始與結束日期'})
+    try:
+        start, end = map(date.fromisoformat, values)
+        if [start.isoformat(), end.isoformat()] != values:
+            raise ValueError
+    except ValueError as exc:
+        raise ValidationError({'msg': '請填寫有效的開始與結束日期（YYYY-MM-DD）'}) from exc
+    if not 0 <= (end - start).days <= 365:
+        raise ValidationError({'msg': '請選擇最多 366 天的有效日期區間'})
+
+    return basis, (start, end)
+
+
+def filter_orders_by_date(queryset, basis, date_range, *, unassigned_coach=False, visible_lesson_range=None):
+    if date_range and basis == 'created':
+        queryset = queryset.filter(created_at__date__range=date_range)
+    lesson_range = date_range if basis == 'lesson' else None
+    if lesson_range or unassigned_coach:
+        matching = Booking.objects.live().filter(
+            reservation__group_id=OuterRef('pk'),
+        ).exclude(reservation__status__in=['cancelled', 'deleted'])
+        if lesson_range:
+            matching = matching.filter(date__range=lesson_range)
+        if visible_lesson_range:
+            matching = matching.filter(date__range=visible_lesson_range)
+        if unassigned_coach:
+            matching = matching.filter(reservation__preferred_coach__isnull=True)
+        queryset = queryset.filter(Exists(matching))
+    return queryset
+
+
 def export_orders(queryset, params):
     include_test = params.get('include_test') == '1'
     if not include_test:
         queryset = exclude_test_orders(queryset)
-    basis = params.get('date_basis', 'created')
     direction = params.get('sort', 'asc')
-    if basis not in ('created', 'lesson') or direction not in ('asc', 'desc'):
-        raise ValidationError({'msg': '日期依據或排序方式不正確'})
-    try:
-        start, end = (date.fromisoformat(params.get(key, '')) for key in ('start', 'end'))
-    except ValueError as exc:
-        raise ValidationError({'msg': '請選擇有效的開始與結束日期'}) from exc
-    if not 0 <= (end - start).days <= 365:
-        raise ValidationError({'msg': '請選擇最多 366 天的有效日期區間'})
-
-    if basis == 'created':
-        queryset = queryset.filter(created_at__date__range=(start, end))
-    else:
-        matching = Booking.objects.live().filter(
-            reservation__group_id=OuterRef('pk'), date__range=(start, end),
-        ).exclude(reservation__status__in=['cancelled', 'deleted'])
-        queryset = queryset.filter(Exists(matching))
+    if direction not in ('asc', 'desc'):
+        raise ValidationError({'msg': '排序方式不正確'})
+    basis, date_range = order_date_range(params, required=True)
+    start, end = date_range
+    queryset = filter_orders_by_date(queryset, basis, date_range)
 
     rows = []
     for group in queryset.iterator(chunk_size=100):

@@ -228,6 +228,7 @@ def assign_coachs(reservations_to_assign=None):
     
     # 處理指定教練的預約 (在傳入的列表中)
     displaced_reservations = {}
+    displaced_by = {}
     if reservations_to_assign is not None:
         preferred_in_request = [r for r in reservations_to_assign if r.is_preferred_coach]
         for resv in preferred_in_request:
@@ -276,6 +277,7 @@ def assign_coachs(reservations_to_assign=None):
             for displaced in movable_conflicts:
                 if displaced.id not in displaced_reservations:
                     displaced_reservations[displaced.id] = displaced
+                    displaced_by[displaced.id] = resv.id
                     _snapshot_reservation_state(displaced, state_snapshots)
                     _remove_reservation_from_busy_map(displaced, coach_busy_map)
             
@@ -286,7 +288,11 @@ def assign_coachs(reservations_to_assign=None):
                     resv.status = 'auto_assignment_failed'
                     resv.save()
                     _restore_reservation_snapshots(state_snapshots)
-                    return False, {"error": error_msg, "reservation_id": resv.id}
+                    return False, {
+                        "error": error_msg, "reservation_id": resv.id,
+                        "failed_slots": [(b.date, b.start_time, b.end_time)],
+                        "conflict_details": {"reason": "指定教練在此時段已有其他行程或暫留"},
+                    }
             
             # 如果沒有衝突，則將其加入忙碌表並更新狀態
             booking_ids = []
@@ -339,6 +345,7 @@ def assign_coachs(reservations_to_assign=None):
             return False, {
                 "error": error_msg,
                 "reservation_id": resv.id,
+                **({"request_reservation_id": displaced_by[resv.id]} if resv.id in displaced_by else {}),
                 "conflict_details": {
                     "identifier": f"於「{resv.resort.display_name if resv.resort else '?'}」的「{resv.get_course_type_display()}」",
                     "reason": reason,
@@ -360,6 +367,9 @@ def assign_coachs(reservations_to_assign=None):
     capacity_report = _precheck_batch_capacity(resv_list, coach_busy_map)
     if capacity_report:
         _restore_reservation_snapshots(state_snapshots)
+        failed_id = capacity_report['reservation_id']
+        if failed_id in displaced_by:
+            capacity_report['request_reservation_id'] = displaced_by[failed_id]
         return False, capacity_report
 
     # Preferred lessons were saved above. Displaced lessons have been released
@@ -388,6 +398,9 @@ def assign_coachs(reservations_to_assign=None):
         return True, report
     else:
         _restore_reservation_snapshots(state_snapshots)
+        failed_id = report['reservation_id']
+        if failed_id in displaced_by:
+            report['request_reservation_id'] = displaced_by[failed_id]
         return False, report
 
 def _bookings_signature(bookings_list):
@@ -651,13 +664,18 @@ class ManualAssignmentReason:
     REJECTED = 'rejected'
     ON_LEAVE = 'on_leave'
     SCHEDULE_CONFLICT = 'schedule_conflict'
+    STAFF_LINK_HOLD = 'staff_link_hold'
     MISSING_BOOKINGS = 'missing_bookings'
 
 
 @dataclass
 class ManualAssignmentCandidate:
     coach: Coach
-    reason_codes: list[str]
+    reason_slots: dict[str, set[tuple]]
+
+    @property
+    def reason_codes(self):
+        return list(self.reason_slots)
 
 
 def manual_assignment_occupancy(coach_ids, dates, *, released_reservations=(), released_bookings=(), hold_client_id=None):
@@ -685,25 +703,27 @@ def check_manual_assignment(reservation, bookings, coaches, busy, *, slots):
     campus_id = reservation.group.campus_id
     coach_ids = [coach.pk for coach in coaches]
     dates = {date for date, _, _ in slots}
-    template_ids = list(dict.fromkeys(b.course_template_id or reservation.course_template_id for b in bookings))
+    template_slots = defaultdict(set)
+    for booking, slot in zip(bookings, slots):
+        template_slots[booking.course_template_id or reservation.course_template_id].add(slot)
     templates = {
-        template.pk: template for template in CourseTemplate.objects.filter(pk__in=template_ids)
+        template.pk: template for template in CourseTemplate.objects.filter(pk__in=template_slots)
         .select_related('course_type__category').prefetch_related('allowed_coaches')
     }
     courses = []
-    missing_course = False
-    for template_id in template_ids:
+    missing_course = set()
+    for template_id, course_slots in template_slots.items():
         template = templates.get(template_id)
         kind = template.course_type if template else reservation.course_type
         if (template_id and template is None) or not kind or kind.category.client_id != client_id:
-            missing_course = True
+            missing_course.update(course_slots)
             continue
         roster = {coach.pk for coach in template.allowed_coaches.all()} if template else set()
-        courses.append((kind.pk, roster, template.minimum_coach_price_level if template else None))
+        courses.append((kind.pk, roster, template.minimum_coach_price_level if template else None, course_slots))
 
     levels = {}
     for level in CoachCourseLevel.objects.filter(
-        coach_id__in=coach_ids, course_type_id__in={kind_id for kind_id, _, _ in courses},
+        coach_id__in=coach_ids, course_type_id__in={kind_id for kind_id, _, _, _ in courses},
     ).order_by('pk'):
         levels.setdefault((level.coach_id, level.course_type_id), level)
     scores = {}
@@ -716,56 +736,61 @@ def check_manual_assignment(reservation, bookings, coaches, busy, *, slots):
             pk__in=coach_ids, campuses__pk=campus_id, campuses__client_id=client_id,
         ).values_list('pk', flat=True))
     rejected = {coach.pk for coach in reservation.rejected_coaches.all()} if reservation.pk else set()
-    on_leave = set()
+    on_leave = defaultdict(set)
     if dates:
         for coach_id, start, end in CoachLeaveRequest.objects.filter(
             coach_id__in=coach_ids, status='approved', start_date__lte=max(dates), end_date__gte=min(dates),
         ).values_list('coach_id', 'start_date', 'end_date'):
-            if any(start <= date <= end for date in dates):
-                on_leave.add(coach_id)
+            on_leave[coach_id].update(slot for slot in slots if start <= slot[0] <= end)
 
     desired_level = ability_level_index(reservation.max_ability_level)
     available, unavailable = [], []
     for coach in coaches:
         coach_id = coach.pk
-        reasons = []
+        reasons = defaultdict(set)
+
+        def add(code, affected_slots=slots):
+            reasons[code].update(affected_slots)
+
         if not client_id or coach.client_id != client_id:
-            reasons.append(reason.TENANT_MISMATCH)
+            add(reason.TENANT_MISMATCH)
         if campus_id and coach_id not in campus_coaches:
-            reasons.append(reason.CAMPUS_MISMATCH)
+            add(reason.CAMPUS_MISMATCH)
         if coach_id not in scores:
-            reasons.append(reason.MISSING_RESORT)
+            add(reason.MISSING_RESORT)
         if reservation.language and reservation.language not in _normalize_multiselect(coach.languages):
-            reasons.append(reason.MISSING_LANGUAGE)
+            add(reason.MISSING_LANGUAGE)
         if coach.availability_status == 'unavailable':
-            reasons.append(reason.UNAVAILABLE_STATUS)
+            add(reason.UNAVAILABLE_STATUS)
         if not slots:
-            reasons.append(reason.MISSING_BOOKINGS)
+            add(reason.MISSING_BOOKINGS)
         if missing_course:
-            reasons.append(reason.COURSE_TYPE)
-        for kind_id, roster, minimum in courses:
+            add(reason.COURSE_TYPE, missing_course)
+        for kind_id, roster, minimum, course_slots in courses:
             level = levels.get((coach_id, kind_id))
             if level is None:
-                reasons.append(reason.COURSE_TYPE)
+                add(reason.COURSE_TYPE, course_slots)
             elif not any(ability_level_index(lv) >= desired_level for lv in _normalize_multiselect(level.ability_levels)):
-                reasons.append(reason.ABILITY_LEVEL)
+                add(reason.ABILITY_LEVEL, course_slots)
             if roster and coach_id not in roster:
-                reasons.append(reason.TEMPLATE_ROSTER)
+                add(reason.TEMPLATE_ROSTER, course_slots)
             if minimum and (level is None or _price_level_rank(level.price_level) < _price_level_rank(minimum)):
-                reasons.append(reason.MIN_COACH_LEVEL)
+                add(reason.MIN_COACH_LEVEL, course_slots)
         if coach_id in rejected:
-            reasons.append(reason.REJECTED)
-        if coach_id in on_leave:
-            reasons.append(reason.ON_LEAVE)
-        busy_slots = [slot for pk, slot in busy.get(coach_id, ()) if pk != reservation.pk]
+            add(reason.REJECTED)
+        if on_leave[coach_id]:
+            add(reason.ON_LEAVE, on_leave[coach_id])
+        busy_slots = [slot for pk, slot in busy.get(coach_id, ()) if pk is not None and pk != reservation.pk]
+        held_slots = [slot for pk, slot in busy.get(coach_id, ()) if pk is None]
         for slot in slots:
             if is_conflict(*slot, busy_slots):
-                reasons.append(reason.SCHEDULE_CONFLICT)
-                break
+                add(reason.SCHEDULE_CONFLICT, (slot,))
+            if is_conflict(*slot, held_slots):
+                add(reason.STAFF_LINK_HOLD, (slot,))
             # Proposed lessons in the same save must also fit together.
             busy_slots.append(slot)
 
-        candidate = ManualAssignmentCandidate(coach, list(dict.fromkeys(reasons)))
+        candidate = ManualAssignmentCandidate(coach, dict(reasons))
         if reasons:
             unavailable.append(candidate)
         else:

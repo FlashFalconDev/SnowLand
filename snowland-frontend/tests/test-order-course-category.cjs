@@ -32,7 +32,9 @@ const order = { id: 1, sn: 'QA-0001', course_dates: ['2026-11-30'], sessions }
 const context = vm.createContext({
   React, PAGE_SIZE: 10,
   useSearchParams: () => [new URLSearchParams()],
-  useState: initial => [initial === null ? order.id : initial, () => {}],
+  useState: initial => [initial === null ? order.id : typeof initial === 'function' ? initial() : initial, () => {}],
+  useEffect: () => {},
+  readOrderListFilters: () => ({}), OrderDateFilters: () => null,
   useQuery: () => ({ data: { list: [order], total_pages: 1 } }),
   CapacityConflictBanner: () => null, formatAbilityLevel: () => '未填',
 })
