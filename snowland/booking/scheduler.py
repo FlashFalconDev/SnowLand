@@ -168,13 +168,42 @@ def _weekly_assignment_cost(coach_id, minutes_by_week, weekly_load):
     return sum(added * (2 * weekly_load[coach_id, week] + added) for week, added in minutes_by_week.items())
 
 
-def assign_coachs(reservations_to_assign=None):
+def _keep_same_coach(resv_list, bookings_by_id, same_coach_groups, coach_busy_map):
+    # Anchor each block to its first reservation in search order. Only bind
+    # blocks with a coach who can take every slot without overlapping.
+    positions = {resv.pk: index for index, (resv, _) in enumerate(resv_list)}
+    anchors = {}
+    for group in same_coach_groups:
+        indexes = sorted(positions[pk] for pk in group)
+        members = [resv_list[index] for index in indexes]
+        slots = sorted(
+            (booking.date, booking.start_time, booking.end_time)
+            for resv, _ in members for booking in bookings_by_id[resv.pk]
+        )
+        if any(day == next_day and end > next_start
+               for (day, _, end), (next_day, next_start, _) in zip(slots, slots[1:])):
+            continue
+
+        common_ids = set.intersection(*({coach.pk for coach in candidates} for _, candidates in members))
+        covering_ids = {
+            coach_id for coach_id in common_ids
+            if not any(is_conflict(*slot, coach_busy_map[coach_id]) for slot in slots)
+        }
+        if covering_ids:
+            anchor, candidates = members[0]
+            resv_list[indexes[0]] = (anchor, [coach for coach in candidates if coach.pk in covering_ids])
+            anchors.update((resv.pk, anchor) for resv, _ in members[1:])
+    return anchors
+
+
+def assign_coachs(reservations_to_assign=None, *, same_coach_groups=()):
     """
     主要排程與分配教練的函數
     核心邏輯：
     1) 建立一個包含所有已存在且不可移動的預約的忙碌表。
     2) 處理傳入的、需要排程的預約。
     可以傳入一個 reservation 列表來只處理這些預約，否則會處理所有未分配的預約。
+    same_coach_groups 為各自獨立的預約 ID 群組，有教練能上完整組時，同組堂次安排同一位教練。
     返回: (success, report)
     """
     
@@ -314,6 +343,7 @@ def assign_coachs(reservations_to_assign=None):
 
     resv_list = []
     lesson_minutes = {}
+    bookings_by_id = {}
     for resv in all_unspecified:
         _snapshot_reservation_state(resv, state_snapshots)
         rejected_ids = list(resv.rejected_coaches.values_list('id', flat=True))
@@ -360,6 +390,7 @@ def assign_coachs(reservations_to_assign=None):
         resv.save()
         resv_list.append((resv, fi))
         lesson_minutes[resv.pk] = _weekly_lesson_minutes(bookings)
+        bookings_by_id[resv.pk] = bookings
 
     # 根據可行教練數量排序，最難安排的先排
     resv_list.sort(key=lambda x: len(x[1]))
@@ -378,7 +409,10 @@ def assign_coachs(reservations_to_assign=None):
         {coach.pk for _, candidates in resv_list for coach in candidates},
         {week for minutes in lesson_minutes.values() for week in minutes},
     )
-    success, report = backtrack_assign(resv_list, 0, coach_busy_map, weekly_load, lesson_minutes)
+    anchors = {}
+    if same_coach_groups:
+        anchors = _keep_same_coach(resv_list, bookings_by_id, same_coach_groups, coach_busy_map)
+    success, report = backtrack_assign(resv_list, 0, coach_busy_map, weekly_load, lesson_minutes, anchors)
     if success:
         affected_ids = set()
         affected_ids.update(resv.id for resv, _ in resv_list)
@@ -820,7 +854,7 @@ def ability_level_index(level):
         # 如果找不到，回傳一個不可能的索引，避免錯誤
         return -1
 
-def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes):
+def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes, anchors):
     if idx == len(resv_list):
         return True, {}
         
@@ -832,6 +866,9 @@ def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes
     original_status = resv.status
 
     minutes = lesson_minutes[resv.pk]
+    anchor = anchors.get(resv.pk)
+    if anchor is not None:
+        feasible_coaches = [coach for coach in feasible_coaches if coach.pk == anchor.preferred_coach_id]
     # Stable sort keeps the template/course/resort/ID order for equal load.
     ranked_coaches = sorted(feasible_coaches, key=lambda coach: (
         _coach_assignment_status_rank(coach), _weekly_assignment_cost(coach.pk, minutes, weekly_load),
@@ -856,7 +893,7 @@ def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes
                 b.is_scheduled = True
                 b.save()
                 
-            success, report = backtrack_assign(resv_list, idx + 1, coach_busy_map, weekly_load, lesson_minutes)
+            success, report = backtrack_assign(resv_list, idx + 1, coach_busy_map, weekly_load, lesson_minutes, anchors)
             if success:
                 return True, {}
                 
