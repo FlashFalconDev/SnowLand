@@ -4,7 +4,7 @@ from collections import defaultdict
 from datetime import datetime, time, timedelta
 from dataclasses import dataclass
 
-from django.db.models import F, Q
+from django.db.models import F, Max, Min, Q
 
 from .models import Reservation, Booking, Payment
 from .capacity import coach_occupancy_bookings, hard_coach_bookings, held_coach_slots
@@ -166,6 +166,25 @@ def _weekly_coach_load(coach_ids, weeks, *, exclude_ids=()):
 def _weekly_assignment_cost(coach_id, minutes_by_week, weekly_load):
     # Expanded form of (old + added)**2 - old**2 for each affected week.
     return sum(added * (2 * weekly_load[coach_id, week] + added) for week, added in minutes_by_week.items())
+
+
+def consecutive_reservation_groups(reservations):
+    """Group automatically assigned, single-day reservations within one order."""
+    ids = [reservation.pk for reservation in reservations if not reservation.is_preferred_coach]
+    if len(ids) < 2:
+        return []
+    dates = Booking.objects.live().filter(reservation_id__in=ids).values('reservation_id').annotate(
+        first_day=Min('date'), last_day=Max('date'),
+    ).filter(first_day=F('last_day')).order_by('first_day', 'reservation_id')
+    # Multi-day reservations already share a coach across all their bookings.
+    blocks = []
+    previous_day = None
+    for reservation_id, day in dates.values_list('reservation_id', 'first_day'):
+        if previous_day is None or (day - previous_day).days > 1:
+            blocks.append([])
+        blocks[-1].append(reservation_id)
+        previous_day = day
+    return [block for block in blocks if len(block) > 1]
 
 
 def _keep_same_coach(resv_list, bookings_by_id, same_coach_groups, coach_busy_map):
