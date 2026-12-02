@@ -1,14 +1,19 @@
-from datetime import timedelta
+from datetime import time, timedelta
+from io import StringIO
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
+from django.core.management import call_command
 from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from Client.models import Client
+from Coach.models import Coach
 from Resorts.models import Campus, OperatingPolicy
-from booking.models import Payment, Reservation, ReservationGroup
+from booking.capacity import customer_coach_occupancy
+from booking.models import Booking, Payment, Reservation, ReservationGroup
+from booking.scheduler import manual_assignment_occupancy
 from booking.tasks import auto_cancel_unpaid_reservations, expire_unpaid_payment
 
 
@@ -67,6 +72,60 @@ class PaymentExpiryRaceTests(TestCase):
         self.assertEqual(self.payment.expires_at, future)
         self.assertEqual(self.reservation.status, 'auto_assigned')
         self.assertIn('Expired 0 unpaid payments', result)
+
+    def test_explicit_deadline_releases_coach_before_job_and_job_is_repeatable(self):
+        now = timezone.now()
+        coach = Coach.objects.create(client=self.group.client, name='QA coach')
+        self.reservation.preferred_coach = coach
+        self.reservation.is_preferred_coach = True
+        self.reservation.save(update_fields=['preferred_coach', 'is_preferred_coach'])
+        day = timezone.localdate() + timedelta(days=10)
+        slot = (day, time(9), time(11))
+        Booking.objects.create(reservation=self.reservation, date=day, start_time=slot[1],
+                               end_time=slot[2], is_scheduled=True)
+        Payment.objects.filter(pk=self.payment.pk).update(expires_at=now)
+
+        def check_occupied(occupied):
+            public = customer_coach_occupancy(self.group.client, [coach.pk], [day])
+            manual = manual_assignment_occupancy([coach.pk], [day])
+            self.assertEqual(public.get(coach.pk, []), [slot] if occupied else [])
+            self.assertEqual(manual.get(coach.pk, []), [(self.reservation.pk, slot)] if occupied else [])
+
+        with patch('booking.capacity.timezone.now', return_value=now - timedelta(seconds=1)):
+            check_occupied(True)
+        with patch('booking.capacity.timezone.now', return_value=now):
+            check_occupied(False)
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.status, 'auto_assigned')
+
+        self.reservation.status = 'pending_coach_confirmation'
+        self.reservation.save(update_fields=['status'])
+        check_occupied(True)
+        self.reservation.status = 'auto_assigned'
+        self.reservation.save(update_fields=['status'])
+        other = Payment.objects.create(reservation_group=self.group, status='pending')
+        check_occupied(True)
+        other.delete()
+        check_occupied(False)
+
+        out = StringIO()
+        call_command('expire_unpaid_payments', stdout=out)
+        call_command('expire_unpaid_payments', stdout=out)
+        self.assertEqual(out.getvalue().splitlines(), [
+            'Expired 1 unpaid payments and cancelled 1 reservations',
+            'Expired 0 unpaid payments and cancelled 0 reservations',
+        ])
+        self.reservation.refresh_from_db()
+        self.payment.refresh_from_db()
+        self.assertEqual((self.reservation.status, self.payment.status), ('cancelled', 'expired'))
+
+    def test_expiring_older_attempt_cannot_cancel_new_open_payment(self):
+        latest = Payment.objects.create(reservation_group=self.group, status='unpaid',
+                                        expires_at=timezone.now() + timedelta(days=1))
+        self.assertEqual(expire_unpaid_payment(self.payment.pk), (1, 0))
+        self.reservation.refresh_from_db()
+        latest.refresh_from_db()
+        self.assertEqual((self.reservation.status, latest.status), ('auto_assigned', 'unpaid'))
 
     def test_latest_attempt_accepts_report_and_old_attempt_cannot_cancel_it(self):
         latest = Payment.objects.create(reservation_group=self.group, user=self.group.user,

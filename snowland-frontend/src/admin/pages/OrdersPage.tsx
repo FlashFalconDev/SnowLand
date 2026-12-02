@@ -839,7 +839,8 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
   const [cancelForm, setCancelForm] = useState({ reason: 'schedule', reason_note: '', bank_name: '', account_number: '', account_holder: '',overseas_details:'' })
   const [refundChoice, setRefundChoice] = useState('auto')
   const [manualRefund, setManualRefund] = useState('')
-  const canStartCancellation = !order.cancellation || order.cancellation.status === 'rejected'
+  const activeGroupCount = order.reservations.filter(row => !['cancelled', 'deleted'].includes(row.status)).length
+  const canStartCancellation = activeGroupCount > 0 && (!order.cancellation || order.cancellation.status === 'rejected')
   const { data: refundPreview, isError: refundPreviewError, refetch: reloadRefundPreview } = useQuery({
     queryKey: ['admin', 'orders', order.id, 'refund-preview'],
     queryFn: () => previewOrderRefund(order.id),
@@ -847,6 +848,13 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
   })
   const cancellationExpired = refundPreview != null && (refundPreview.course_started === true || refundPreview.days_before < 0)
   const cancellationBlocked = !refundPreview || refundPreviewError || cancellationExpired
+  const cancellationMode = refundPreview?.cancellation_mode
+  const directCancellation = cancellationMode === 'direct'
+  const refundCancellation = cancellationMode === 'refund'
+  const cancellationLabel = refundCancellation ? '取消整張訂單／退款' : '取消整張訂單'
+  const requiresRefundBank = refundCancellation && (
+    refundPreview?.requires_cash_review || !['newebpay', 'credit_card', 'apple_pay', 'google_pay'].includes(order.payment_method)
+  )
   const selectedRule = refundPreview?.available_rules.find(rule => refundChoice === `rule:${rule.days_before}`)
   const manualRefundValid = manualRefund !== '' && Number.isInteger(Number(manualRefund)) && Number(manualRefund) >= 0 && Number(manualRefund) <= (refundPreview?.original_amount ?? -1)
   const displayedRefund = refundChoice === 'manual' ? (manualRefundValid ? Number(manualRefund) : null) : selectedRule && refundPreview
@@ -919,7 +927,40 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
       notify.error('無法自動複製；請點連結欄位後按 Ctrl+C')
     }
   }
-  const cancelMutation = useMutation({ mutationFn: () => requestOrderCancellation(order.id, { reason: cancelForm.reason, reason_note: cancelForm.reason_note, refund_bank: { bank_name: cancelForm.bank_name, account_number: cancelForm.account_number, account_holder: cancelForm.account_holder,overseas_details:cancelForm.overseas_details }, ...(refundPreview?.settlement?{currency:refundPreview.settlement.currency,expected_refund_amount:refundPreview.requires_cash_review?null:nativeRefund}:{}),...(!refundPreview?.requires_cash_review && refundChoice === 'manual' ? { manual_refund_amount: Number(manualRefund) } : !refundPreview?.requires_cash_review && refundChoice.startsWith('rule:') ? { selected_rule_days_before: Number(refundChoice.slice(5)) } : {}) }), onSuccess: () => { qc.invalidateQueries({ queryKey: ['admin', 'orders'] }); setCancelOpen(false); notify.success('取消申請已建立，請到訂單內確認退款金額') }, onError: (e: any) => notify.error(e?.response?.data?.msg || '建立取消申請失敗') })
+  const cancelMutation = useMutation({
+    mutationFn: () => {
+      const reason = { reason: cancelForm.reason, reason_note: cancelForm.reason_note }
+      if (directCancellation) return requestOrderCancellation(order.id, { ...reason, cancellation_mode: 'direct' })
+      if (!refundCancellation || !refundPreview) throw new Error('請重新確認取消方式')
+      return requestOrderCancellation(order.id, {
+        ...reason,
+        cancellation_mode: 'refund',
+        refund_bank: {
+          bank_name: cancelForm.bank_name, account_number: cancelForm.account_number,
+          account_holder: cancelForm.account_holder, overseas_details: cancelForm.overseas_details,
+        },
+        ...(refundPreview.settlement ? {
+          currency: refundPreview.settlement.currency,
+          expected_refund_amount: refundPreview.requires_cash_review ? null : nativeRefund,
+        } : {}),
+        ...(!refundPreview.requires_cash_review && refundChoice === 'manual' ? { manual_refund_amount: Number(manualRefund) } : {}),
+        ...(!refundPreview.requires_cash_review && selectedRule ? { selected_rule_days_before: selectedRule.days_before } : {}),
+      })
+    },
+    onSuccess: (response) => {
+      qc.invalidateQueries({ queryKey: ['admin', 'orders'] })
+      qc.invalidateQueries({ queryKey: ['admin', 'bookings'] })
+      setCancelOpen(false)
+      notify.success(response.msg)
+    },
+    onError: (error: any) => {
+      if (error?.response?.status === 409) {
+        qc.invalidateQueries({ queryKey: ['admin', 'orders', order.id] })
+        setCancelOpen(false)
+      }
+      notify.error(error?.response?.data?.msg || '取消訂單失敗')
+    },
+  })
   const cancelDialog=useAdminDialog(cancelOpen,cancelMutation.isPending,()=>setCancelOpen(false))
   const completeCourse = useMutation({
     mutationFn: (reservationId: number) => completeOrderCourse(order.id, reservationId),
@@ -1032,7 +1073,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                 >
                   <Mail size={12} />寄信
                 </button>}
-                {canRefund && canStartCancellation && <button onClick={() => setCancelOpen(true)} disabled={cancellationBlocked} className="min-h-11 rounded-md bg-red-500/80 px-3 py-2 text-xs font-medium hover:bg-red-500 disabled:opacity-40">取消整張訂單</button>}
+                {canRefund && canStartCancellation && <button onClick={() => setCancelOpen(true)} disabled={cancellationBlocked || !(directCancellation || refundCancellation)} className="min-h-11 rounded-md bg-red-500/80 px-3 py-2 text-xs font-medium hover:bg-red-500 disabled:opacity-40">{cancellationLabel}</button>}
               </>
             )}
           </div>
@@ -1042,6 +1083,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
           <CapacityConflictBanner conflict={order.capacity_conflict} />
           {canRefund && cancellationExpired && <p role="status" className="text-sm">首堂課已開始，無法新增取消申請。</p>}
+          {canRefund && canStartCancellation && cancellationMode === 'reconcile' && <p role="status" className="text-sm">請先核對匯款、金流或補款紀錄，再取消訂單。</p>}
           {canRefund && refundPreviewError && <p role="alert" className="text-sm">無法確認取消資格。 <button type="button" className="underline" onClick={() => reloadRefundPreview()}>重試</button></p>}
           <div className="flex flex-wrap gap-2">
             {order.is_test && <TestOrderBadge />}
@@ -1407,27 +1449,30 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
       {amending && <OrderAmendmentDialog orderId={order.id} onClose={() => setAmending(false)} />}
       {/* Email Modal */}
       {cancelOpen && <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4 animate-fadeIn">
-<div ref={node=>{cancelDialog.current=node}} role="dialog" aria-modal="true" aria-label="取消整張訂單" aria-busy={cancelMutation.isPending} tabIndex={-1} className="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-2xl bg-white shadow-xl outline-none dark:bg-gray-800">
+<div ref={node=>{cancelDialog.current=node}} role="dialog" aria-modal="true" aria-label={cancellationLabel} aria-busy={cancelMutation.isPending} tabIndex={-1} className="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-2xl bg-white shadow-xl outline-none dark:bg-gray-800">
 <div className="flex items-center justify-between px-6 py-4 text-white" style={{ background: `linear-gradient(135deg, ${PRIMARY} 0%, #7c3aed 100%)` }}>
 <div>
-<h3 className="text-lg font-semibold">取消整張訂單</h3>
+<h3 className="text-lg font-semibold">{cancellationLabel}</h3>
 <p className="mt-0.5 text-xs text-white/80">{order.sn}</p>
 </div>
 <button disabled={cancelMutation.isPending} onClick={() => setCancelOpen(false)} aria-label="關閉" className="min-h-11 min-w-11 rounded-lg p-1 text-white/80 hover:bg-white/10 hover:text-white disabled:opacity-40">
 <X size={18} />
 </button>
 </div>
-<div className="space-y-4 overflow-y-auto p-6"><p className="text-sm">核准後將取消此訂單的 {order.reservations.filter(row => !['cancelled', 'deleted'].includes(row.status)).length} 組有效課程。</p>{refundPreview && <div className="rounded-lg border border-violet-200 bg-violet-50 p-4 text-sm text-violet-800 dark:border-violet-800 dark:bg-violet-900/20 dark:text-violet-300">
+<div className="space-y-4 overflow-y-auto p-6">
+<p className="text-sm">{directCancellation ? '確認後會立即釋出教練時段，並取消' : '核准後將取消'}此訂單的 {activeGroupCount} 組有效課程。</p>
+{refundCancellation && refundPreview && <div className="rounded-lg border border-violet-200 bg-violet-50 p-4 text-sm text-violet-800 dark:border-violet-800 dark:bg-violet-900/20 dark:text-violet-300">
 <b className="text-lg">{refundPreview.requires_cash_review?'退款金額待核對實收款':`預計退款 ${refundLabel}`}</b>
 {refundPreview.settlement&&<p className="mt-2 text-xs leading-6">沿用訂單匯率1 TWD＝{refundPreview.settlement.rate} {refundPreview.settlement.currency}；台幣退款基準 {displayedRefund===null?'待核對':`NT$ ${displayedRefund.toLocaleString()}`}。退款以原幣金額為準。</p>}
 <p className="mt-1">{refundPreview.requires_cash_review ? '訂單有未結清差額。先建立取消申請，再核對原款、已收補款與已退款；不會自動算入尚未收款的補款。' : refundChoice === 'manual' ? '特殊金額，請在補充說明記錄原因' : `距課程 ${refundPreview.days_before} 天 · 退 ${selectedRule?.refund_percent ?? refundPreview.refund_percent}% · 再扣原價的 ${refundPreview.handling_fee_percent}% 手續費`}</p>
-</div>}<div>
-{cancelMutation.isError&&<p role="alert" className="mb-3 text-sm text-red-700 dark:text-red-300">{(cancelMutation.error as any)?.response?.data?.msg||'建立取消申請失敗；請保留草稿，重新確認最新試算後再操作。'}</p>}
+</div>}
+{cancelMutation.isError&&<p role="alert" className="mb-3 text-sm text-red-700 dark:text-red-300">{(cancelMutation.error as any)?.response?.data?.msg||'取消訂單失敗，請重新確認後再操作。'}</p>}
+{refundCancellation && <div>
 <label className="mb-1 block text-sm font-medium text-gray-700 dark:text-gray-300">退款方案</label>
 <select aria-label="退款方案" disabled={cancelMutation.isPending||refundPreview?.requires_cash_review} className="min-h-11 w-full rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm text-gray-900 dark:border-gray-600 dark:bg-gray-700 dark:text-white" value={refundChoice} onChange={e => setRefundChoice(e.target.value)}>
 <option value="auto">{refundPreview?.requires_cash_review?'待核對實收款（建立後人工確認）':'依上課日期自動計算'}</option>{refundPreview?.available_rules.map(rule => <option key={rule.days_before} value={`rule:${rule.days_before}`}>課前至少 {rule.days_before} 天：退 {rule.refund_percent}%</option>)}<option value="manual">特殊情況：手動輸入金額</option>
 </select>{!refundPreview?.requires_cash_review && refundChoice === 'manual' && <label className="mt-2 block text-sm text-gray-700 dark:text-gray-300">{refundPreview?.settlement?'台幣計價基準退款金額':'退款金額'}（不可超過 NT$ {refundPreview?.original_amount.toLocaleString() ?? '—'}）<input aria-label="手動退款金額" type="number" min="0" max={refundPreview?.original_amount} step="1" className="mt-1 min-h-11 w-full rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 dark:border-gray-600 dark:bg-gray-700 dark:text-white" value={manualRefund} onChange={e => setManualRefund(e.target.value)} />
-</label>}</div>
+</label>}</div>}
 <div>
 <label className="mb-1 block text-sm font-medium text-gray-700 dark:text-gray-300">取消原因</label>
 <select className="w-full rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm text-gray-900 outline-none focus:ring-2 focus:ring-violet-300 dark:border-gray-600 dark:bg-gray-700 dark:text-white" value={cancelForm.reason} onChange={e => setCancelForm({ ...cancelForm, reason: e.target.value })}>
@@ -1441,7 +1486,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
 <div>
 <label className="mb-1 block text-sm font-medium text-gray-700 dark:text-gray-300">補充說明</label>
 <textarea className="w-full resize-none rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm text-gray-900 outline-none focus:ring-2 focus:ring-violet-300 dark:border-gray-600 dark:bg-gray-700 dark:text-white" rows={3} placeholder="請說明取消原因" value={cancelForm.reason_note} onChange={e => setCancelForm({ ...cancelForm, reason_note: e.target.value })} />
-</div>{(refundPreview?.requires_cash_review || !['newebpay', 'credit_card', 'apple_pay', 'google_pay'].includes(order.payment_method)) && <div className="space-y-3 rounded-lg border border-gray-200 p-4 dark:border-gray-700">
+</div>{requiresRefundBank && <div className="space-y-3 rounded-lg border border-gray-200 p-4 dark:border-gray-700">
 <p className="text-sm font-semibold text-gray-900 dark:text-white">退款帳戶</p>
 <input aria-label="退款銀行" disabled={cancelMutation.isPending} maxLength={100} className="min-h-11 w-full rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm text-gray-900 dark:border-gray-600 dark:bg-gray-700 dark:text-white" placeholder="退款銀行" value={cancelForm.bank_name} onChange={e => setCancelForm({ ...cancelForm, bank_name: e.target.value })} />
 <input aria-label="退款帳號" disabled={cancelMutation.isPending} maxLength={100} className="min-h-11 w-full rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm text-gray-900 dark:border-gray-600 dark:bg-gray-700 dark:text-white" placeholder="退款帳號" value={cancelForm.account_number} onChange={e => setCancelForm({ ...cancelForm, account_number: e.target.value })} />
@@ -1450,7 +1495,13 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
 </div>}</div>
 <div className="flex justify-end gap-3 border-t border-gray-200 px-6 py-4 dark:border-gray-700">
 <button disabled={cancelMutation.isPending} onClick={() => setCancelOpen(false)} className="min-h-11 rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600">返回</button>
-<button onClick={() => cancelMutation.mutate()} disabled={cancelMutation.isPending || cancellationBlocked || !refundPreview || (refundPreview.settlement&&!refundPreview.requires_cash_review&&nativeRefund===null) || ((refundPreview.requires_cash_review || !['newebpay','credit_card','apple_pay','google_pay'].includes(order.payment_method)) && ![cancelForm.bank_name,cancelForm.account_number,cancelForm.account_holder].every(value=>value.trim())) || (!refundPreview?.requires_cash_review && refundChoice === 'manual' && !manualRefundValid)} className="inline-flex min-h-11 items-center gap-2 rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700 disabled:opacity-50">{cancelMutation.isPending && <Loader2 size={14} className="animate-spin" />}確認建立取消申請</button>
+<button onClick={() => cancelMutation.mutate()} disabled={
+  cancelMutation.isPending || cancellationBlocked || !(directCancellation || refundCancellation)
+  || (refundCancellation && !refundPreview?.requires_cash_review && (
+    (!!refundPreview?.settlement && nativeRefund === null) || (refundChoice === 'manual' && !manualRefundValid)
+  ))
+  || (requiresRefundBank && ![cancelForm.bank_name, cancelForm.account_number, cancelForm.account_holder].every(value => value.trim()))
+} className="inline-flex min-h-11 items-center gap-2 rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700 disabled:opacity-50">{cancelMutation.isPending && <Loader2 size={14} className="animate-spin" />}{directCancellation ? '確認取消訂單' : '確認建立取消申請'}</button>
 </div>
 </div>
 </div>}
