@@ -562,10 +562,10 @@
         {
           "id": "order-import-per-lesson-receipt",
           "commands": [
-            "cd snowland; python manage.py test booking.tests_order_import --settings=snowland.test_settings",
+            "cd snowland; python manage.py test booking.tests_order_import API.tests_manual_schedule_lock --settings=snowland.test_settings",
             "cd snowland-frontend; cmd /c npm test"
           ],
-          "expected": "多堂首列 AB 為整單實收，等於各堂 Q 加總。核對 Y−Z 應收，拒絕疑似把整單金額填入每堂並指出欄位，預覽保留各堂及總額。"
+          "expected": "多堂首列 AB 等於各堂 Q 加總。攝影同單時 Y、AE 記錄應收，已收部分計入主課 Q，加購備註列金額留空。預覽顯示整單、各堂金額及每張單的堂數。同 B 單號建一單，匯入及後台重試的連續天優先同教練。"
         }
       ]
     },

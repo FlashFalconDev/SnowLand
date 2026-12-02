@@ -2857,7 +2857,7 @@ class OrderAdminViewSet(ModelViewSet):
 
             try:
                 from booking.scheduler import assign_coachs
-                from .order_scheduling import console_schedule_failure
+                from .order_scheduling import console_same_coach_groups, console_schedule_failure
                 with transaction.atomic():
                     self._apply_booking_changes(booking_changes)
                     for change in coach_changes:
@@ -2886,6 +2886,7 @@ class OrderAdminViewSet(ModelViewSet):
                         ok, schedule_report = measure_scheduling(
                             request.tenant.pk, SchedulingSource.CONSOLE, assign_coachs,
                             reservations_to_assign=reservations_to_assign,
+                            same_coach_groups=console_same_coach_groups(instance, reservations_to_assign),
                         )
                         if not ok:
                             failure = console_schedule_failure(reservations_to_assign, schedule_report)
