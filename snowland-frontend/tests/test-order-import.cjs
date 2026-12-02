@@ -32,7 +32,7 @@ const preview = {
   ],
   order_results: [
     {
-      row_number: 3, group_key: 'EXT-3', status: 'ready', amount: 3000, reported_amount: 3000, amount_difference: 0,
+      row_number: 3, group_key: 'EXT-3', status: 'ready', lessons: 2, amount: 3000, reported_amount: 3000, amount_difference: 0,
       price_gap: { expected_amount: 3500, balance_amount: 500 },
       lesson_amounts: [
         { row_number: 3, amount: 1000, expected_amount: 1500, balance_amount: 500, course_fee: 1300, coach_fee: 0, addon_fee: 200 },
@@ -151,7 +151,10 @@ async function verify() {
   assert.match(instructions, /從最後一列範例的下一列開始填/)
   assert.match(instructions, /留空或填「不指定」時/)
   assert.match(instructions, /同單攝影另填一列，沿用主課單號，堂次備註整格只寫「隨單加購」，排課資料和金額留空/)
-  assert.match(instructions, /主課列選填「指定費金額（台幣）」與「加購金額（台幣）」。留空表示未知，填 0 表示確認無費用/)
+  assert.match(instructions, /連續天要合成一張單時，各堂 B 欄複製相同的匯入訂單編號/)
+  assert.match(instructions, /同單連續天會優先排同一位教練/)
+  assert.match(instructions, /Y 原價，新版範本另在 AE 填加購金額以拆帳。攝影已收的部分也要計入同一堂 Q 實收/)
+  assert.match(instructions, /AD 指定費與 AE 加購留空表示未知，填 0 表示確認無費用/)
   assert.equal(button(tree, '一般課程').props['aria-pressed'], true)
   await button(tree, '下載 Excel 範本').props.onClick()
   assert.equal(button(tree, '上傳並預覽').props.disabled, true)
@@ -192,7 +195,8 @@ async function verify() {
   for (const value of [
     '綁定既有會員', '已跳過 2 列範例', '指定教練', '教練已佔用', '本堂已停收', '已視為不指定',
     '可匯入（請核對）', '請改檔後重傳', '滿堂預設跳過', '處理結果與下一步', '預設可建單', '有警告',
-    '各堂 Q 實收加總 $3,000', '各堂 Q 實收加總 $1,200', '首列 AB 整單實收 $1,400', 'Q 加總－AB $200',
+    '試算表共辨識 3 張訂單', '2 堂 · 各堂 Q 實收加總 $3,000',
+    '各堂 Q 實收加總 $1,200', '首列 AB 整單實收 $1,400', 'Q 加總－AB $200',
     '整單應收－實收 $500', '第 3 列 · Q 實收 $1,000 · Y−Z 應收 $1,500 · 應收－實收 $500',
     '第 5 列 · Q 實收 $2,000 · Y−Z 應收 $2,000 · 應收－實收 $0', '指定費 未知 · 加購 未知',
     '應收 $3,500 · 實收 $3,000 · 待補款 $500', '應收 $1,000 · 實收 $1,200 · 待退款 $200',

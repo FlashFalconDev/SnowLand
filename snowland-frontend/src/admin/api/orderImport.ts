@@ -17,6 +17,7 @@ export interface ImportOrderResult {
   group_key: string
   status: 'ready' | 'error' | 'full' | 'created' | 'skipped' | 'failed'
   member?: ImportIssue
+  lessons?: number
   amount?: number | null
   reported_amount?: number | null
   amount_difference?: number | null
