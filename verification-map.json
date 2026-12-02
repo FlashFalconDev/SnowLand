@@ -453,6 +453,65 @@
           "expected": "每頁依所選日期顯示群組，搜尋與分頁可在桌機及手機操作，頁面無水平溢出。"
         }
       ]
+    },
+    {
+      "id": "order-import-receipt-validation",
+      "name": "已購訂單匯入金額核對",
+      "routes": {
+        "console": "/{client_code}/console/orders/import"
+      },
+      "permission": "沿用匯入已購訂單的後台權限及校區範圍。",
+      "testEnvironment": "合成 Excel 範本與隔離 MySQL 8.4 或記憶體 SQLite。",
+      "checks": [
+        {
+          "id": "order-import-per-lesson-receipt",
+          "commands": [
+            "cd snowland; python manage.py test booking.tests_order_import --settings=snowland.test_settings",
+            "cd snowland-frontend; cmd /c npm test"
+          ],
+          "expected": "多堂首列 AB 為整單實收，等於各堂 Q 加總。核對 Y−Z 應收，拒絕疑似把整單金額填入每堂並指出欄位，預覽保留各堂及總額。"
+        }
+      ]
+    },
+    {
+      "id": "order-waiver-and-partial-group-cancellation",
+      "name": "訂單折讓免補與單組取消",
+      "routes": {
+        "edit": "/{client_code}/console/orders/edit",
+        "payments": "/{client_code}/console/orders/payments",
+        "refunds": "/{client_code}/console/orders/refunds"
+      },
+      "permission": "折讓須明確勾選 order_balance_waive 並具 order_payments。部分取消沿用 order_edit，實際核對退款須 order_refunds。",
+      "testEnvironment": "隔離 MySQL 8.4 或記憶體 SQLite，使用合成已付款訂單、分組及差額事件。",
+      "checks": [
+        {
+          "id": "order-waiver-partial-cancellation-ledger",
+          "commands": [
+            "cd snowland; python manage.py test API.tests_order_financial_adjustments API.tests_console_permissions API.tests_dashboard_revenue Coach.tests_staff_incentives API.tests_operations --settings=snowland.test_settings",
+            "cd snowland-frontend; cmd /c npm test"
+          ],
+          "expected": "折讓保存原因、核准人、時間與前後應收，原付款、已收及紅利流水保留。單組可取消並保留至少一個有效組，退款上限保留其他組應收。完課營業額和行政獎金僅統計有效組，已送出的薪獎快照保留。"
+        }
+      ]
+    },
+    {
+      "id": "order-amendment-agreed-price",
+      "name": "已折抵訂單的改單差額",
+      "routes": {
+        "edit": "/{client_code}/console/orders/edit"
+      },
+      "permission": "沿用修改與排課的權限及校區範圍。",
+      "testEnvironment": "隔離 MySQL 8.4 或記憶體 SQLite，使用原議定應收與現價不同的合成訂單。",
+      "checks": [
+        {
+          "id": "order-amendment-quote-confirm-price",
+          "commands": [
+            "cd snowland; python manage.py test API.tests_order_amendment_confirm API.tests_order_amendments API.tests_order_amendment_resorts --settings=snowland.test_settings",
+            "cd snowland-frontend; cmd /c npm test"
+          ],
+          "expected": "課程條件相同時，以原議定應收加減指定費、裝備協助費與人工折抵差額。已購協助換時段保留原費用，確認與排課後的應收一致，原付款及必填修改原因保留。"
+        }
+      ]
     }
   ]
 }
