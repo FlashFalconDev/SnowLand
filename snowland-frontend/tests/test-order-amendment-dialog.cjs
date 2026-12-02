@@ -8,8 +8,18 @@ const draft={reservation_id:1,number_of_people:2,ability_level_counts:{no_exp:2}
 function harness(initial,items=[item]){
   const state=[...initial],refs=[],calls=[];let si=0,ri=0,fail,nextQuote=quote
   const api={fetchOrderAmendmentOptions:async()=>({items:[item]}),previewOrderAmendment:async(...args)=>{calls.push(['preview',...args]);return nextQuote},confirmOrderAmendment:async(...args)=>{calls.push(['confirm',...args]);if(fail)throw fail;return {version:2,new_total:11500,balance_amount:2000,notice:'尚未收退款'}}}
+  api.previewPartialCancellation = async (id, input) => {
+    calls.push(['partial-quote', id, input])
+    const refund = input.refund_amount ?? 9500
+    return {quote_token:'partial-signed',lesson_count:1,target_amount:9500,default_refund_amount:9500,refund_amount:refund,
+      max_refund_amount:9500,native_refund_amount:refund,original_received:15500,new_total:6000,currency:'TWD',
+      remaining_groups:[{id:2,amount:6000}],insurance_review_required:true,refund_allowed:true}
+  }
+  api.confirmPartialCancellation = async (id, input) => {
+    calls.push(['partial-confirm', id, input]);return {version:3,new_total:6000,balance_amount:-input.refund_amount,notice:'QA'}
+  }
   const hooks={useEffect(){},useState(initialValue){const i=si++;if(!(i in state))state[i]=typeof initialValue==='function'?initialValue():initialValue;return [state[i],value=>state[i]=typeof value==='function'?value(state[i]):value]},useRef(value){const i=ri++;return refs[i]||(refs[i]={current:value})}}
-  const context=vm.createContext({React,crypto,exports:{},require:name=>name.includes('settlementPreview')?require('./helpers/settlement-harness.cjs'):name==='react'?hooks:name==='@tanstack/react-query'?{useQuery:()=>({data:{items},isLoading:false}),useQueryClient:()=>({invalidateQueries(){}})}:api})
+  const context=vm.createContext({React,crypto,exports:{},require:name=>name.includes('settlementPreview')?require('./helpers/settlement-harness.cjs'):name.includes('AmendmentNoticeStatus')?{default:()=>null}:name==='react'?hooks:name==='@tanstack/react-query'?{useQuery:()=>({data:{items},isLoading:false}),useQueryClient:()=>({invalidateQueries(){}})}:api})
   vm.runInContext(compiled,context)
   function render(){si=0;ri=0;return context.exports.default({orderId:42,onClose(){}})}
   function find(node,predicate){if(!node||typeof node!=='object')return null;if(predicate(node))return node;for(const child of React.Children.toArray(node.props?.children)){const found=find(child,predicate);if(found)return found}return null}
@@ -128,7 +138,7 @@ async function main(){
   ui=harness(states);ui.setFailure({response:{status:503,data:{msg:'暫時無法確認'}}})
   await ui.button('確認保存修改').props.onClick()
   assert.equal(ui.state[9],true);assert.equal(ui.state[2],quote)
-  assert.equal(ui.button('取消').props.disabled,true)
+  assert.equal(ui.button('關閉').props.disabled,true)
   const originalKey=ui.calls[0][2].request_key
   ui.setFailure(null);await ui.button('以相同識別碼查詢／重試').props.onClick()
   assert.equal(ui.calls[1][2].request_key,originalKey)
@@ -136,6 +146,21 @@ async function main(){
   await ui.button('確認保存修改').props.onClick()
   assert.equal(ui.state[9],false);assert.equal(ui.state[2],null);assert.equal(ui.state[5],false)
   assert.equal(ui.button('確認保存修改').props.disabled,true)
+  const partial = harness([1,{...draft,courses:[course]}],[{...item,courses:[course]},{...item,reservation_id:2}])
+  assert.equal(partial.button('移除這堂課').props.disabled,true)
+  await partial.button('取消此組，保留其他課程').props.onClick()
+  assert.match(renderMarkup(partial.render()),/核對保險預付帳本/)
+  assert.match(renderMarkup(partial.render()),/保留課程 #2/)
+  assert.equal(partial.button('確認只取消此組').props.disabled,true)
+  partial.find(partial.render(),node=>node.type==='input'&&node.props.inputMode==='numeric').props.onChange({target:{value:'3200'}})
+  await partial.button('重新試算退費').props.onClick()
+  partial.find(partial.render(),node=>node.type==='textarea').props.onChange({target:{value:'QA 部分取消'}})
+  partial.find(partial.render(),node=>node.type==='input'&&node.props.type==='checkbox').props.onChange({target:{checked:true}})
+  await partial.button('確認只取消此組').props.onClick()
+  assert.equal(partial.calls[2][0],'partial-confirm')
+  assert.equal(partial.calls[2][2].refund_amount,3200)
+  assert.equal(partial.calls[2][2].reason,'QA 部分取消')
+  assert.match(renderMarkup(partial.render()),/待退款 NT\$ 3,200/)
   console.log('PASS actual amendment dialog: resort preservation guard, confirmation gates, counts validation, immutable payload, 503 keeps retry key, 409 requires new preview')
 }
 main().catch(error=>{console.error(error);process.exitCode=1})

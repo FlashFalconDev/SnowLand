@@ -8,6 +8,7 @@ ADMIN_PERMISSION_DEFINITIONS = [
     {'key': 'order_payments', 'label': '對帳與差額', 'group': '訂單', 'description': '核對收款及補退差額'},
     {'key': 'order_charge_operate', 'label': '修改差額補款操作', 'group': '訂單', 'description': '取得補款連結、登記通知及核對外部補款，須搭配對帳與差額權限'},
     {'key': 'order_amendment_refund_request', 'label': '修改差額退款申請', 'group': '訂單', 'description': '提出修改差額退款申請，須搭配對帳與差額權限'},
+    {'key': 'order_balance_waive', 'label': '確認折讓／免補', 'group': '訂單', 'description': '核准免收待補差額，須搭配對帳與差額權限'},
     {'key': 'order_amendment_refund_review', 'label': '修改差額退款審核', 'group': '訂單', 'description': '審核退款申請及登記外部退款結果，須搭配對帳與差額權限'},
     {'key': 'order_refunds', 'label': '取消與退款', 'group': '訂單', 'description': '處理取消申請及記錄退款'},
     {'key': 'booking_links', 'label': '代客訂課連結', 'group': '訂單', 'description': '建立與管理代客訂課連結'},
@@ -70,7 +71,7 @@ LEGACY_PERMISSIONS = {
 ADMIN_PERMISSION_KEYS = [item['key'] for item in ADMIN_PERMISSION_DEFINITIONS]
 
 ORDER_BALANCE_PERMISSIONS = {
-    'order_charge_operate', 'order_amendment_refund_request', 'order_amendment_refund_review',
+    'order_charge_operate', 'order_balance_waive', 'order_amendment_refund_request', 'order_amendment_refund_review',
 }
 EXPLICIT_ADMIN_PERMISSIONS = ORDER_BALANCE_PERMISSIONS | {
     'insurance_id_correct', 'insurance_ledger_deduct', 'insurance_ledger_finance',

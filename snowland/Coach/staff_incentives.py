@@ -101,10 +101,10 @@ def calculate_staff_incentive(*, user, campus, month):
     if rule and rule.is_active and user.is_active and campus.is_active:
         groups = exclude_test_orders(ReservationGroup.objects.live()).filter(client_id=campus.client_id, campus=campus).annotate(
             completion_date=Max('reservations__bookings__date',
-                                filter=Booking.live_filter('reservations__bookings') & ~Q(reservations__status='deleted')),
+                                filter=Booking.live_filter('reservations__bookings') & ~Q(reservations__status__in=('cancelled', 'deleted'))),
         ).filter(completion_date__gte=month, completion_date__lt=next_month).order_by('pk')
         for group in prefetch_order_activity(groups):
-            reservations = [item for item in group.reservations.all() if item.status != 'deleted']
+            reservations = [item for item in group.reservations.all() if item.status not in ('cancelled', 'deleted')]
             payment = max(group.payments.all(), key=lambda item: (item.created_at, item.pk), default=None)
             if not reservations or any(item.status != 'completed' or not item.bookings.all() for item in reservations):
                 continue
