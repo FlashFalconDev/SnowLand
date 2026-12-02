@@ -63,7 +63,7 @@ from .frontend_releases import FrontendReleaseViewSet
 from .frontend_cli_publish import PublisherJobView, PublisherUploadView
 from .staff_positions import staff_positions, staff_position_detail
 from .learning_views import CoachCourseAlbumAPI, CoachLearnerHistoryAPI, EvaluationLearnerLinkViewSet, ManagerCourseAlbumAPI
-from .vehicle_views import VehicleDesk, VehicleFile
+from .vehicle_views import VehicleDesk, VehicleFile, coach_lesson_resorts
 from .petty_cash import PettyCashDecision, PettyCashDesk, PettyCashExport, PettyCashLedger, PettyCashReceipt
 from .insurance_ledger import InsuranceLedgerAdminViewSet
 from .order_import import OrderImportAdminViewSet
@@ -134,6 +134,7 @@ urlpatterns = [
     path('admin/<str:client_code>/vehicles/', VehicleDesk.as_view(), name='admin-vehicles'),
     path('admin/<str:client_code>/vehicles/<int:trip_id>/files/<str:file_key>/', VehicleFile.as_view(), name='admin-vehicle-file'),
     path('admin/<str:client_code>/coach/vehicles/', VehicleDesk.as_view(), {'personal': True}, name='coach-vehicles'),
+    path('admin/<str:client_code>/coach/vehicles/lesson-resorts/', coach_lesson_resorts, name='coach-vehicle-lesson-resorts'),
     path('admin/<str:client_code>/coach/vehicles/<int:trip_id>/files/<str:file_key>/', VehicleFile.as_view(), {'personal': True}, name='coach-vehicle-file'),
     path('admin/<str:client_code>/vehicle-petty-cash/', PettyCashDesk.as_view(), name='admin-petty-cash'),
     path('admin/<str:client_code>/coach/vehicle-petty-cash/', PettyCashDesk.as_view(), {'personal': True}, name='coach-petty-cash'),

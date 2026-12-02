@@ -13,7 +13,7 @@ const code = ts.transpileModule(source, { compilerOptions: {
   target: ts.ScriptTarget.ES2020,
 } }).outputText
 
-function mount(mode = 'coach') {
+function mount(mode = 'coach', lessons = { isPending: true }) {
   const document = Object.assign(new EventTarget(), { visibilityState: 'visible' })
   const window = new EventTarget()
   const requests = []
@@ -51,7 +51,8 @@ function mount(mode = 'coach') {
       post: async (path, payload) => { submissions.push({ path, ...payload }) },
     } },
     '../consoleNavigation': { vehicleGuidePage: { path: 'help/vehicles' } },
-    'react-router-dom': { Link: ({ children }) => React.createElement('a', null, children) },
+    'react-router-dom': { Link: ({ children }) => React.createElement('a', null, children), useParams: () => ({ clientCode: 'qa' }) },
+    '@tanstack/react-query': { useQuery: () => lessons },
   }
   class FormData {
     constructor(fields) { this.fields = fields }
@@ -106,6 +107,13 @@ const requestForm = /<h2[^>]*>借車申請<\/h2>/
 const loadError = /role="alert"[^>]*>用車操作失敗，請重試。/
 
 ;(async () => {
+  const lessonResorts = mount('coach', { data: [
+    { date: '2026-12-02', resorts: [{ resort: '富良野', coaches: ['教練甲', '教練乙'] }] },
+    { date: '2026-12-03', resorts: [] },
+  ] })
+  assert.match(lessonResorts.markup(), /教練上課雪場列表.*2026-12-02.*富良野.*教練甲、教練乙.*2026-12-03.*沒有需排車的課程/)
+  lessonResorts.unmount()
+
   for (const [data, shown, hidden] of [
     [desk(false, undefined), missingCampus, [missingPayRule, requestForm]],
     [desk(false, []), missingCampus, [missingPayRule, requestForm]],
@@ -173,6 +181,7 @@ const loadError = /role="alert"[^>]*>用車操作失敗，請重試。/
   for (const mode of ['review', 'finance']) {
     const app = mount(mode)
     assert.equal(app.requests[0].path, '/vehicles/')
+    assert.doesNotMatch(app.markup(), /教練上課雪場列表/)
     app.requests[0].reject(new Error('Network error'))
     await flush()
     assert.match(app.markup(), loadError)
