@@ -262,6 +262,30 @@ class ManualScheduleLockTests(TestCase):
                 self.assertIsNone(self.reservation.preferred_coach_id)
         self.assertFalse(OrderRevision.objects.filter(group=self.group).exists())
 
+    def test_import_retry_prefers_one_coach_for_three_consecutive_days(self):
+        first, covering = self.coach(), self.coach()
+        first.coachresort_set.update(assignment_score=100)
+        self.mark_as_import()
+        lessons = [self.reservation, self.new_reservation(), self.new_reservation()]
+        for index, lesson in enumerate(lessons):
+            lesson.status = 'auto_assignment_failed'
+            lesson.save(update_fields=['status'])
+            lesson.bookings.update(date=self.booking.date + timedelta(days=index))
+        busy_group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        busy = Reservation.objects.create(group=busy_group, resort=self.resort, preferred_coach=first,
+                                          status='manually_assigned')
+        Booking.objects.create(reservation=busy, date=self.booking.date + timedelta(days=1),
+                               start_time=time(9), end_time=time(13), is_scheduled=True)
+
+        response = self.api.put(self.url, {'action': 'schedule'}, format='json')
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(list(self.group.reservations.order_by('pk').values_list('preferred_coach_id', flat=True)),
+                         [covering.pk] * 3)
+        self.assertEqual(Booking.objects.filter(reservation__group=self.group, is_scheduled=True).count(), 3)
+        busy.refresh_from_db()
+        self.assertEqual((busy.status, busy.preferred_coach_id), ('manually_assigned', first.pk))
+
     def test_failed_legacy_import_retry_keeps_original_status_and_paid_receipt(self):
         self.mark_as_import()
         self.reservation.status = 'manual_assignment_needed'

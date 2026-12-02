@@ -49,6 +49,10 @@ ABILITY_ALIASES = {
 }
 ADDON_MARKER = '隨單加購'
 ADDON_HINTS = ('攝影', '寫真', '相簿', '加購')
+ADDON_RECEIPT_HINT = (
+    '同單攝影請將應收費用計入對應主課列的 Y 原價，並在新版範本 AE 填加購金額以拆帳。'
+    '攝影已收的部分也要計入同一主課列的 Q 實收，首列 AB 須等於各主課 Q 加總。攝影備註列的金額留空。'
+)
 TAIPEI = ZoneInfo('Asia/Taipei')
 
 
@@ -633,8 +637,9 @@ class Validator:
                     money_fields.append(DISCOUNT_NOTE)
                 if scheduling or money_fields:
                     issues.append(row_issue('error', 'addon_has_details',
-                                            f'隨單加購列只填項目與備註。請將費用分配到一堂主課的「{ADDON_FEE}」，'
-                                            '並將金額計入該堂原價。若需獨立預約與收款，請使用雪地攝影範本。',
+                                            '隨單加購列只填項目與備註，排課及金額欄留空。'
+                                            + (ADDON_RECEIPT_HINT if money_fields else '')
+                                            + '若需獨立預約與收款，請使用雪地攝影範本。',
                                             *scheduling, *money_fields))
                 elif campus_differs:
                     issues.append(row_issue('error', 'order_campus_conflict',
@@ -778,7 +783,9 @@ class Validator:
             if not lessons or (addon.resort_id and not any(lesson.resort.pk == addon.resort_id for lesson in lessons)):
                 issues.append(addon_issue('error', 'addon_no_main', '找不到可對應的同單主課。請核對單號與雪場後重傳。', KEY, RESORT, TEMPLATE))
             elif reported is None or amount is None or reported != amount:
-                issues.append(addon_issue('error', 'addon_total_unverified', f'請核對首列（第 {first} 列）的已收款金額與主課加總，再重新上傳。', RECEIVED, FEE))
+                issues.append(addon_issue('error', 'addon_total_unverified',
+                                          f'請核對首列 AB（第 {first} 列）與各主課 Q 加總。' + ADDON_RECEIPT_HINT,
+                                          RECEIVED, FEE, ORIGINAL))
             elif not any(item['level'] == 'error' for item in issues):
                 issues.append(addon_issue('warning', 'addon_pending',
                                           '加購項目會保留在堂次與訂單備註，金額採主課列的「加購金額（台幣）」。',
@@ -800,9 +807,16 @@ class Validator:
             if not 0 < amount <= MAX_INT:
                 issues.append(issue(first, key, 'error', 'invalid_total', '整單實收須大於 0 且在可記錄的整數範圍內', FEE))
             if reported is not None and reported != amount:
+                addon_hint = (
+                    ADDON_RECEIPT_HINT
+                    if not addons and (any(lesson['addon_fee'] for lesson in lesson_amounts)
+                                       or reported > amount and expected_amount == reported)
+                    else ''
+                )
                 issues.append(issue(
                     first, key, 'error', 'received_total_mismatch',
-                    f'{q_cells}加總為 {amount:,} 元，與{ab_cell}的 {reported:,} 元不同。請核對這些儲存格，按實際收款分攤到各堂。', RECEIVED, FEE,
+                    f'{q_cells}加總為 {amount:,} 元，與{ab_cell}的 {reported:,} 元不同。請核對這些儲存格，按實際收款分攤到各堂。'
+                    + (f'若差額來自同單攝影，{addon_hint}' if addon_hint else ''), RECEIVED, FEE,
                 ))
             if len(fees) > 1 and amount > 0 and len(set(fees.values())) == 1:
                 lesson_fee = next(iter(fees.values()))
