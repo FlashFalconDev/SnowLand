@@ -31,6 +31,7 @@ from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from collections import deque
 from datetime import datetime, time as dt_time, timedelta
+import logging
 from uuid import UUID
 
 from Client.models import Client, SiteContent
@@ -75,6 +76,9 @@ from .newebpay_settings import order_card_allowed, order_gateway
 from .scheduling_metrics import Source as SchedulingSource, collect_scheduling_metrics, measure_scheduling
 from .trails import trail_names_as_list
 from snowland.settings import RUN_HOST
+
+
+logger = logging.getLogger(__name__)
 
 
 class PriceCalculationError(Exception):
@@ -5115,14 +5119,21 @@ class MemberAuthAPI(APIView):
                 reset_url = request.build_absolute_uri(
                     f'/{client_code or "snowland"}/membership?reset_uid={uid}&reset_token={token}'
                 )
-                send_mail(
-                    f'{tenant.name} 會員密碼重設',
-                    f'請開啟以下連結重設密碼：\n{reset_url}',
-                    None,
-                    [user.email],
-                    fail_silently=True,
-                )
-            return Response({'message': '若此信箱已註冊，密碼重設信已寄出'})
+                try:
+                    sent = send_mail(
+                        f'{tenant.name} 會員密碼重設',
+                        f'請開啟以下連結重設密碼：\n{reset_url}',
+                        None,
+                        [user.email],
+                        fail_silently=False,
+                    )
+                except Exception as exc:
+                    # SMTP exception text may include recipient addresses or server replies.
+                    logger.error('Password reset email failed for tenant %s (%s)', tenant.pk, type(exc).__name__)
+                else:
+                    if sent == 0:
+                        logger.error('Password reset email backend returned zero sent for tenant %s', tenant.pk)
+            return Response({'message': '已收到申請。若此信箱已註冊，請查看信箱中的密碼重設信。'})
 
         if action == 'reset_password':
             try:

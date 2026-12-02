@@ -526,6 +526,42 @@ class OperationsTests(TestCase):
         self.assertEqual(payment.status, 'unpaid')
         self.assertEqual(self.reservation.status, 'completed')
 
+    def test_coach_lessons_share_tenant_course_category_labels(self):
+        self.coach.schedule_visibility = 'full'
+        self.coach.save(update_fields=['schedule_visibility'])
+        profile = self.coach_user.userprofile
+        profile.is_coach = True
+        profile.save(update_fields=['is_coach'])
+        api = APIClient()
+        api.force_authenticate(self.coach_user)
+
+        ski = CourseCategory.objects.create(client=self.client_tenant, name='雙板')
+        ski_type = CourseType.objects.create(category=ski, name='滑雪')
+        ski_template = CourseTemplate.objects.create(course_type=ski_type, name='雙板初階', duration_hours=2)
+        fallback = Reservation.objects.create(group=self.group, preferred_coach=self.coach, course_template=ski_template)
+        other_tenant = Client.objects.create(name='Other', internal_code='other-school')
+        other_category = CourseCategory.objects.create(client=other_tenant, name='其他學校板類')
+        other_type = CourseType.objects.create(category=other_category, name='未歸類')
+        legacy = Reservation.objects.create(group=self.group, preferred_coach=self.coach, course_type=other_type)
+        for reservation in (fallback, legacy):
+            Booking.objects.create(reservation=reservation, date=self.booking_1.date, start_time=time(9),
+                                   end_time=time(11), is_scheduled=True)
+
+        reservations = self.group.reservations.live()
+        expected = {self.reservation.pk: '單板', fallback.pk: '雙板', legacy.pk: ''}
+
+        def labels(path, id_field='id'):
+            response = api.get('/api/admin/snowland/coach/' + path)
+            self.assertEqual(response.status_code, 200, response.data)
+            return {item[id_field]: item['course_category'] for item in response.data['data']['list']}
+
+        reservations.update(status='pending_coach_confirmation')
+        self.assertEqual(labels('pending/'), expected)
+        reservations.update(status='manually_assigned')
+        Payment.objects.create(reservation_group=self.group, status='paid')
+        self.assertEqual(labels('my-courses/'), expected)
+        self.assertEqual(labels('my-calendar/', 'reservation_id'), expected)
+
     def test_coach_schedule_visibility_default_and_other_settings(self):
         today = timezone.localdate()
         for offset in (-1, 10, 11, 14, 15):

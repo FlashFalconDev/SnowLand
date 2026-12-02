@@ -249,6 +249,27 @@ class OrderFinancialAdjustmentsTests(TestCase):
         self.assertEqual(self.original_payment(), before)
         self.assertEqual(available_refund(self.group, self.payment, 'TWD'), 12300)
 
+    def test_unpaid_partial_cancellation_can_finish_with_direct_whole_order_cancellation(self):
+        remaining = self.add_group()
+        Payment.objects.filter(pk=self.payment.pk).update(status='unpaid', DataJSON={})
+        quote = self.preview()
+        self.assertEqual((quote['refund_amount'], quote['max_refund_amount']), (0, 0))
+        partial = self.confirm(self.confirmation(quote))
+        self.assertEqual((partial['balance_amount'], partial['status']), (0, 'included_in_order'))
+        remaining.refresh_from_db()
+        self.assertEqual(remaining.status, 'created')
+        self.assertFalse(self.group.cancellation_requests.exists())
+        self.assertIn('取消整張訂單', str(self.preview(reservation_id=remaining.pk, expected=409)))
+
+        result = self.api.post(self.order_url + 'cancel/', {
+            'reason': 'schedule', 'cancellation_mode': 'direct',
+        }, format='json')
+        self.assertEqual(result.status_code, 200, result.data)
+        remaining.refresh_from_db()
+        self.assertEqual(remaining.status, 'cancelled')
+        self.assertFalse(self.group.cancellation_requests.exists())
+        self.assertEqual(self.group.amendments.get().status, 'included_in_order')
+
     def test_partial_cancel_rejects_last_group_and_protects_pending_changes(self):
         self.assertIn('取消整張訂單', str(self.preview(expected=409)))
         self.add_group()

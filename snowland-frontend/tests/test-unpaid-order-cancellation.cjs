@@ -1,0 +1,13 @@
+const assert = require('node:assert/strict')
+const { readFileSync } = require('node:fs')
+const { join } = require('node:path')
+
+const source = readFileSync(join(__dirname, '../src/admin/pages/OrdersPage.tsx'), 'utf8')
+assert.match(source, /refundPreview\?\.cancellation_mode/)
+assert.match(source, /refundCancellation \? '取消整張訂單／退款' : '取消整張訂單'/)
+assert.match(source, /if \(directCancellation\) return requestOrderCancellation\(order\.id, \{ \.\.\.reason, cancellation_mode: 'direct' \}\)/)
+assert.match(source, /cancellation_mode: 'refund',\s+refund_bank:/)
+assert.match(source, /refundCancellation && <div>\s*<label[^>]*>退款方案/)
+assert.match(source, /requiresRefundBank && <div[^>]*>\s*<p[^>]*>退款帳戶/)
+assert.match(source, /directCancellation \? '確認取消訂單' : '確認建立取消申請'/)
+assert.match(source, /cancellationMode === 'reconcile' && <p[^>]*>請先核對/)

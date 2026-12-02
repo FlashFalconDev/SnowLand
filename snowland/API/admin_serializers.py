@@ -1730,12 +1730,19 @@ def _live_order_reservations(group):
     )
 
 
-def _order_course_category_fields(reservation, tenant_id):
+def reservation_course_category(reservation, tenant_id):
     course_type = reservation.course_type
     if course_type is None and reservation.course_template:
         course_type = reservation.course_template.course_type
     category = getattr(course_type, 'category', None)
     if category is not None and category.client_id == tenant_id:
+        return category
+    return None
+
+
+def _order_course_category_fields(reservation, tenant_id):
+    category = reservation_course_category(reservation, tenant_id)
+    if category is not None:
         return {'course_category_id': category.pk, 'course_category_name': category.name}
     return {'course_category_id': None, 'course_category_name': None}
 
