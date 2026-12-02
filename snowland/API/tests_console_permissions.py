@@ -8,7 +8,7 @@ from Coach.models import Coach
 from Control.models import TenantStaffMembership
 from Coursekit.models import CourseCategory, CourseTemplate, CourseType
 from Resorts.models import Campus, Resorts
-from booking.models import ReservationGroup, StaffBookingLink
+from booking.models import Payment, ReservationGroup, StaffBookingLink
 from django.utils import timezone
 
 
@@ -38,6 +38,32 @@ class ConsolePagePermissionTests(TestCase):
         client = APIClient()
         client.force_authenticate(self.staff)
         return client
+
+    def test_order_search_matches_exact_last_five_on_the_latest_live_payment(self):
+        Payment.objects.create(reservation_group=self.order, bank_account='02734')
+        Payment.objects.create(reservation_group=self.order, bank_account='07891')
+        Payment.objects.create(reservation_group=self.order, bank_account='05555', is_deleted=True)
+        Payment.objects.create(reservation_group=self.hidden_order, bank_account='07891')
+        outside = ReservationGroup.objects.create(client=self.other, campus=self.outside, user=self.staff)
+        Payment.objects.create(reservation_group=outside, bank_account='07891')
+        longer = ReservationGroup.objects.create(client=self.school, campus=self.first, user=self.staff)
+        Payment.objects.create(reservation_group=longer, bank_account='9907891')
+        url = self.url + 'orders/'
+
+        api = self.actor(['order_view', 'order_payments'])
+        for filters in ({}, {'workflow': 'payments'}):
+            with self.subTest(filters=filters):
+                response = api.get(url, {'search': ' 07891 ', **filters})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(
+                    [(row['id'], row['bank_account']) for row in response.data['data']['list']],
+                    [(self.order.pk, '07891')],
+                )
+        for search in ('7891', '02734', '05555'):
+            with self.subTest(search=search):
+                self.assertEqual(api.get(url, {'search': search}).data['data']['total'], 0)
+
+        self.assertEqual(self.actor([]).get(url, {'search': '07891'}).status_code, 403)
 
     def test_order_pages_and_side_effects_use_distinct_grants(self):
         api = self.actor(['order_view'])

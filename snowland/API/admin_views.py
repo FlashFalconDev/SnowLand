@@ -2096,7 +2096,6 @@ class OrderAdminViewSet(ModelViewSet):
         if search:
             # SN 是序列化器算出來的虛擬欄位(YYYYMMDD-NNNN),DB 無法直接查
             # 解法:從輸入末尾抓最後一段純數字當訂單 id,可兼容新格式 / 舊 SL 格式 / 純數字
-            from django.db.models import Q
             import re
             if self._is_campus_order_viewer():
                 search_q = (
@@ -2115,6 +2114,12 @@ class OrderAdminViewSet(ModelViewSet):
                     | Q(name__icontains=search)
                 )
                 tail_digits = re.search(r'(\d+)\s*$', search)
+                if self.action == 'list' and re.fullmatch(r'[0-9]{5}', search):
+                    latest_bank_account = Payment.objects.live().filter(reservation_group_id=OuterRef('pk')).order_by(
+                        '-created_at', '-pk',
+                    ).values('bank_account')[:1]
+                    qs = qs.alias(order_bank_account=Subquery(latest_bank_account))
+                    search_q |= Q(order_bank_account=search)
             if tail_digits:
                 try:
                     search_q |= Q(id=int(tail_digits.group(1)))

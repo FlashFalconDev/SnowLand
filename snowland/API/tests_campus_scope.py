@@ -2630,6 +2630,8 @@ class CampusScopeApiTests(TestCase):
 
         self.assertEqual(client.get('/api/admin/snowland/orders/', {'search': 'private@example.com'}).data['data']['total'], 0)
         self.assertEqual(client.get('/api/admin/snowland/orders/', {'search': item['sn']}).data['data']['total'], 1)
+        Payment.objects.create(reservation_group=created[0], bank_account='07891')
+        self.assertEqual(client.get('/api/admin/snowland/orders/', {'search': '07891'}).data['data']['total'], 0)
         ReservationGroup.objects.filter(pk=created[0].pk).update(order_number='DEMO-MANAGER-001')
         self.assertEqual(client.get('/api/admin/snowland/orders/', {'search': 'DEMO-MANAGER-001'}).data['data']['total'], 1)
         self.assertEqual(client.get('/api/admin/snowland/orders/', {'payment_status': 'paid'}).data['data']['total'], 1)
@@ -2693,6 +2695,8 @@ class CampusScopeApiTests(TestCase):
         for forbidden in ('user_email', 'total_fee', 'payment_status', 'bank_account', 'revisions'):
             self.assertNotIn(forbidden, item)
         self.assertEqual(client.get('/api/admin/snowland/orders/', {'search': 'private@example.com'}).data['data']['total'], 0)
+        Payment.objects.create(reservation_group=groups[1], bank_account='07891')
+        self.assertEqual(client.get('/api/admin/snowland/orders/', {'search': '07891'}).data['data']['total'], 0)
         ReservationGroup.objects.filter(pk=groups[0].pk).update(order_number='DEMO-PRINCIPAL-001')
         ReservationGroup.objects.filter(pk=groups[2].pk).update(order_number='DEMO-OTHER-CAMPUS-001')
         self.assertEqual(client.get('/api/admin/snowland/orders/', {'search': 'DEMO-PRINCIPAL-001'}).data['data']['total'], 1)

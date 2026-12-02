@@ -43,6 +43,24 @@ for(const language of ['en','ja']){
  for(const original of ['QA課程分類','QA雪場','QA課程名稱','QA私人姓名','qa@example.test'])assert.ok(checkoutHtml.includes(original),'Private/CMS content stays unchanged')
  for(const translated of ['預約組 1','第 1 項課程','共 1 組預約','台幣計價基準合計','聯絡人姓名'])assert.ok(!checkoutHtml.includes(translated),'Checkout UI translates '+translated)
  assert.ok(checkoutHtml.includes('JPY ¥ 4,500')&&checkoutHtml.includes('NT$ 1,000'),'Translation does not mix JPY payable and TWD basis')
+ const photo = {
+   ...props.cart[0], id: 'qa-photo', serviceType: 'photo', courseCategory: 'QA攝影',
+   totalPrice: 3900, courses: [{ courseTemplateName: 'QA攝影方案', date: '2026-12-01', price: 3900 }],
+ }
+ const quote = {
+   subtotal: 5000, discount_total: 800, total: 4200,
+   item_subtotals: [1000, 4000], item_discount_amounts: [0, 800],
+   applied_discounts: [{ id: 1, name: 'QA攝影優惠', amount: 800 }],
+ }
+ const renderPhotoCart = discountPreview => render(ctx.Step3Confirmation({
+   ...props, cart: [...props.cart, photo], currencyQuote: { currency: 'TWD' }, discountPreview,
+ })).match(/<article\b[\s\S]*?<\/article>/g)
+ const [skiCard, photoCard] = renderPhotoCart(quote)
+ assert.match(photoCard, language === 'en' ? /Discount/ : /割引/)
+ assert.match(photoCard, /-NT\$ 800/)
+ assert.match(photoCard, /NT\$ 3,200/)
+ assert.doesNotMatch(skiCard, /-NT\$/)
+ assert.doesNotMatch(renderPhotoCart(undefined)[1], /-NT\$|NT\$ 3,200/)
  const abilityHtml=render(ctx.Step3Confirmation({...props,cart:[{...props.cart[0],abilityLevelCounts:{no_exp:1,level2:1},abilityLevelName:'等級 0 1 人、等級 2 1 人'}]}))
  assert.ok(abilityHtml.includes(language==='en'?'Level 0: 1':'レベル0：1名'))
  assert.ok(!abilityHtml.includes('等級 0 1 人'))
