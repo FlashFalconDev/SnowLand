@@ -58,6 +58,28 @@ export interface Evaluation {
   media: { id: number; media_type: 'photo' | 'video'; url: string; caption: string; is_public: boolean }[]
 }
 
+export type PendingEvaluation = Omit<Evaluation, 'id'> & { id: number | null; member: number }
+
+export interface CoachCourseCompletion {
+  reservation_id: number
+  order_number: string
+  course_name: string
+  sessions: { id: number; date: string; start_time: string; end_time: string }[]
+  completed: boolean
+  blocked_reason: string
+  evaluations: PendingEvaluation[]
+}
+
+const coachCourseCompletionPath = '/coach/evaluations/course-completion/'
+
+export const fetchCoachCourseCompletion = async (booking: string | null) => (
+  await adminApi.get(coachCourseCompletionPath, { params: booking ? { booking } : {} }) as unknown as DetailResponse<{ list: CoachCourseCompletion[] }>
+).data.list
+
+export const confirmCoachCourseCompletion = async (reservationId: number) => (
+  await adminApi.patch(coachCourseCompletionPath, { reservation_id: reservationId }) as unknown as { msg: string }
+)
+
 export interface PayrollDocument { title: string; body: string; coach_name: string; campus_name: string; period_start: string; period_end: string; currency: string; total_amount: number; settlement?: Partial<PayrollSettlement>; lines: { line_type: string; description: string; quantity: string; unit_amount: string; total_amount: number }[] }
 export interface PayrollDocumentSettings { title: string; body: string; is_active: boolean }
 export const fetchPayrollDocumentSettings = async (): Promise<PayrollDocumentSettings> => (await adminApi.get('/payroll-statements/document-settings/') as unknown as DetailResponse<PayrollDocumentSettings>).data
@@ -312,11 +334,17 @@ export async function completeInsuranceRecord(id: number, field: 'insurance' | '
   await adminApi.post(`/insurance-records/${id}/complete/`, { field })
 }
 
-export async function updateEvaluation(id: number, data: Partial<Evaluation> & {
+type EvaluationUpdate = Partial<Evaluation> & {
   new_media?: { media_type: 'photo' | 'video'; url: string; is_public: boolean }
   skill_review?: { revision: string; entries: SkillEntries }
-}, coachView = false) {
+}
+
+export async function updateEvaluation(id: number, data: EvaluationUpdate, coachView = false) {
   await adminApi.patch(`/${coachView ? 'coach/' : ''}evaluations/${id}/`, data)
+}
+
+export async function savePendingEvaluation(booking: number, member: number, data: EvaluationUpdate) {
+  await adminApi.patch(`/coach/evaluations/lesson-assessment/${booking}/${member}/`, data)
 }
 
 export async function addEvaluationMedia(id: number, data: { media_type: 'photo' | 'video'; url: string; caption?: string; is_public?: boolean }) {

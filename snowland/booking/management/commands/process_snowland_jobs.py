@@ -122,7 +122,11 @@ class Command(BaseCommand):
     @transaction.atomic
     def _deliver_due(self, delivery_id, now, dry_run):
         # A second worker may have scanned this ID before the first worker sent it.
-        # Lock and recheck current state before calling any external transport.
+        # Share the order row with reoptimization before sending. The order
+        # lock also prevents a send from starting between recheck and commit.
+        group_id = NotificationDelivery.objects.filter(pk=delivery_id).values_list('group_id', flat=True).first()
+        if group_id is not None:
+            list(ReservationGroup.objects.select_for_update().filter(pk=group_id).values_list('pk', flat=True))
         delivery = exclude_test_orders(NotificationDelivery.objects.select_for_update(), 'group').filter(
             self._due_status(), pk=delivery_id, scheduled_at__lte=now,
         ).first()

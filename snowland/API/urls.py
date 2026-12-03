@@ -55,6 +55,7 @@ from .admin_views import (
 from chatbooking.admin_views import ChatSupportViewSet
 from .staff_incentives import StaffIncentiveStatementAdminViewSet
 from .member_loyalty import customer_loyalty, loyalty_policy
+from .member_merge import member_merge
 from .website_coach_editor import WebsiteCoachEditorViewSet
 from .contact_inbox import ContactInboxViewSet
 from .recruitment import RecruitmentViewSet
@@ -64,7 +65,7 @@ from .frontend_releases import FrontendReleaseViewSet
 from .frontend_cli_publish import PublisherJobView, PublisherUploadView
 from .staff_positions import staff_positions, staff_position_detail
 from .learning_views import CoachCourseAlbumAPI, CoachLearnerHistoryAPI, EvaluationLearnerLinkViewSet, ManagerCourseAlbumAPI
-from .vehicle_views import VehicleDesk, VehicleFile
+from .vehicle_views import VehicleDesk, VehicleFile, coach_lesson_resorts
 from .petty_cash import PettyCashDecision, PettyCashDesk, PettyCashExport, PettyCashLedger, PettyCashReceipt
 from .insurance_ledger import InsuranceLedgerAdminViewSet
 from .order_import import OrderImportAdminViewSet
@@ -125,6 +126,8 @@ urlpatterns = [
     # 後台跟預約系統共用同一套 OAuth session，所以不另開 login endpoint
     path('admin/<str:client_code>/me/', admin_me, name='admin-me'),
     path('admin/<str:client_code>/customers/', customers_list, name='admin-customers'),
+    path('admin/<str:client_code>/customers/merge/preview/', member_merge, name='admin-member-merge-preview'),
+    path('admin/<str:client_code>/customers/merge/confirm/', member_merge, {'confirm': True}, name='admin-member-merge-confirm'),
     path('admin/<str:client_code>/customers/loyalty-policy/', loyalty_policy, name='admin-loyalty-policy'),
     path('admin/<str:client_code>/customers/<int:user_id>/loyalty/', customer_loyalty, name='admin-customer-loyalty'),
     path('admin/<str:client_code>/customers/<int:user_id>/permission/', update_customer_permission, name='admin-customer-permission'),
@@ -135,6 +138,7 @@ urlpatterns = [
     path('admin/<str:client_code>/vehicles/', VehicleDesk.as_view(), name='admin-vehicles'),
     path('admin/<str:client_code>/vehicles/<int:trip_id>/files/<str:file_key>/', VehicleFile.as_view(), name='admin-vehicle-file'),
     path('admin/<str:client_code>/coach/vehicles/', VehicleDesk.as_view(), {'personal': True}, name='coach-vehicles'),
+    path('admin/<str:client_code>/coach/vehicles/lesson-resorts/', coach_lesson_resorts, name='coach-vehicle-lesson-resorts'),
     path('admin/<str:client_code>/coach/vehicles/<int:trip_id>/files/<str:file_key>/', VehicleFile.as_view(), {'personal': True}, name='coach-vehicle-file'),
     path('admin/<str:client_code>/vehicle-petty-cash/', PettyCashDesk.as_view(), name='admin-petty-cash'),
     path('admin/<str:client_code>/coach/vehicle-petty-cash/', PettyCashDesk.as_view(), {'personal': True}, name='coach-petty-cash'),

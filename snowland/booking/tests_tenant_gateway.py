@@ -1,10 +1,12 @@
 import json
+from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import patch
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 from django.contrib.auth.models import User
 from django.test import TestCase
+from django.utils import timezone
 from Client.models import Client
 from booking.Newebpay import sha256_hash
 from booking.models import ReservationGroup, Reservation, Payment
@@ -62,3 +64,13 @@ class TenantGatewayTests(TestCase):
         self.payment.status='expired';self.payment.save()
         self.assertEqual(self.notify().status_code,409)
         self.payment.refresh_from_db();self.assertEqual(self.payment.status,'expired')
+
+    def test_signed_callback_after_deadline_before_expiry_job_requires_reconciliation(self):
+        self.payment.expires_at = timezone.now() - timedelta(seconds=1)
+        self.payment.save(update_fields=['expires_at'])
+        with self.assertLogs('booking.call_back', level='WARNING') as logs:
+            self.assertEqual(self.notify().status_code, 409)
+        self.assertIn('requires reconciliation', logs.output[0])
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, 'unpaid')
+        self.assertEqual(self.payment.DataJSON, {'original': 'keep'})

@@ -6,6 +6,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
 import { ChevronLeft, ChevronRight, Calendar as CalendarIcon, Loader2 } from 'lucide-react'
 import { coachScheduleVisibilityLabel, fetchMyCalendar, type MyCalendarBooking } from '../../api/extras'
+import CoachCourseCategory from '../../components/CoachCourseCategory'
 import { useSiteLink } from '@/hooks/useSiteBasePath'
 import { formatAbilityLevel } from '@/utils/learningProgress'
 
@@ -160,7 +161,7 @@ export default function MyCalendarPage() {
                               style={{ backgroundColor: `${eventColor}1a`, color: eventColor }}
                               title="前往我的課程"
                             >
-                              {b.start_time?.substring(0, 5)} {b.event_type === 'equipment_assistance' ? '裝備協助' : b.user_name}
+                              {b.start_time?.substring(0, 5)} {b.event_type === 'equipment_assistance' ? '裝備協助' : [b.course_category, b.user_name].filter(Boolean).join(' ')}
                             </button>
                           )
                         })}
@@ -202,9 +203,9 @@ export default function MyCalendarPage() {
                       <div className="text-sm font-mono font-medium" style={{ color: eventColor }}>
                         {b.start_time?.substring(0, 5)} - {b.end_time?.substring(0, 5)}
                       </div>
-                      {isEquipment && (
+                      {isEquipment ? (
                         <span className="px-2 py-0.5 text-xs font-medium rounded-full bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300">裝備協助</span>
-                      )}
+                      ) : <CoachCourseCategory name={b.course_category} />}
                     </div>
                     <div className="text-sm font-medium text-gray-900 dark:text-white">{b.course_name}</div>
                     <div className="mt-2 grid grid-cols-2 gap-2 text-xs text-gray-600 dark:text-gray-300">

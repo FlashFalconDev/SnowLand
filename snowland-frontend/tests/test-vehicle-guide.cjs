@@ -4,6 +4,7 @@ const path = require('node:path')
 const React = require('react')
 const { renderToStaticMarkup } = require('react-dom/server')
 const { Outlet, Route, Routes, StaticRouter } = require('react-router-dom')
+const { QueryClient, QueryClientProvider } = require('@tanstack/react-query')
 const ts = require('typescript')
 
 const sourceRoot = path.resolve(__dirname, '../src/admin')
@@ -42,9 +43,11 @@ const AdminRoutes = load('AdminRoutes.tsx').default
 function render(pathname, user) {
   signedInUser = user
   const location = `/demo/console/${pathname}`
-  return renderToStaticMarkup(React.createElement(StaticRouter, { location },
-    React.createElement(Routes, null,
-      React.createElement(Route, { path: '/:clientCode/console/*', element: React.createElement(AdminRoutes) }),
+  return renderToStaticMarkup(React.createElement(QueryClientProvider, { client: new QueryClient() },
+    React.createElement(StaticRouter, { location },
+      React.createElement(Routes, null,
+        React.createElement(Route, { path: '/:clientCode/console/*', element: React.createElement(AdminRoutes) }),
+      )
     ),
   ))
 }

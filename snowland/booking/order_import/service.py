@@ -27,7 +27,9 @@ from booking.currency import initialize_order_currency, settlement_summary
 from booking.models import Booking, OrderAmendment, OrderImportBatch, Payment, Reservation, ReservationGroup
 from booking.operations import record_order_revision, resolve_payment_account
 from booking.participants import ensure_reservation_members
-from booking.scheduler import assign_coachs, check_manual_assignment, manual_assignment_occupancy
+from booking.scheduler import (
+    assign_coachs, check_manual_assignment, consecutive_reservation_groups, manual_assignment_occupancy,
+)
 
 from .parser import ATTACH, GENERAL, PHOTO, InputRow, parse_file
 from .photography import (
@@ -340,31 +342,24 @@ def member_for_order(tenant, order):
         user, _ = User.objects.get_or_create(username=username, defaults={
             'email': address, 'first_name': order.fields[NAME], 'password': make_password(None),
         })
-        if user.email.lower() != address or not user.is_active:
-            raise ValueError('會員帳號衝突')
+    if user.email.lower() != order.fields[EMAIL] or not User.objects.select_for_update().filter(
+        pk=user.pk, is_active=True,
+    ).exists():
+        raise ValueError('會員帳號衝突或已停用')
     member_profile(user, tenant)
     return user
 
 
 def schedule_imported_lessons(batch, group, lessons):
-    automatic = [(reservation, day) for _, reservation, _, day in lessons if reservation.status == 'created']
-    candidates = [reservation for reservation, _ in automatic]
+    candidates = [reservation for _, reservation, _ in lessons if reservation.status == 'created']
     candidate_ids = {reservation.pk for reservation in candidates}
-    days = sorted((day, reservation.pk) for reservation, day in automatic)
-    groups = []
-    previous_day = None
-    for day, pk in days:
-        if previous_day is None or (day - previous_day).days > 1:
-            groups.append([])
-        groups[-1].append(pk)
-        previous_day = day
-    same_coach_groups = [ids for ids in groups if len(ids) > 1]
+    same_coach_groups = consecutive_reservation_groups(candidates)
     failed_reason = None
     failed_id = None
     if candidates:
         try:
             with transaction.atomic():
-                success, report = assign_coachs(reservations_to_assign=candidates, same_coach_groups=same_coach_groups)
+                success, report = assign_coachs(reservations_to_assign=candidates, new_order=True)
                 if not success:
                     transaction.set_rollback(True)
                     failed_id = report.get('reservation_id')
@@ -379,7 +374,7 @@ def schedule_imported_lessons(batch, group, lessons):
                    group.reservations.live().values_list('pk', 'status', 'preferred_coach_id')}
     split_coaches = any(len({assignments[pk][1] for pk in ids} - {None}) > 1 for ids in same_coach_groups)
     results = []
-    for row, reservation, reason, _ in lessons:
+    for row, reservation, reason in lessons:
         status, _ = assignments[reservation.pk]
         if status == 'pending_coach_confirmation':
             outcome = 'pending_confirmation'
@@ -448,7 +443,7 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
             },
         )
         lesson_receipts[str(reservation.pk)] = lesson.fee
-        schedule_lessons.append((lesson.row_number, reservation, manual_reason, booking.date))
+        schedule_lessons.append((lesson.row_number, reservation, manual_reason))
         notes = [lesson.note] if lesson.note else []
         if index == 0:
             notes.extend(addon_notes)

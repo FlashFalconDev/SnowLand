@@ -65,20 +65,28 @@ class MemberCoachDisplayTests(TestCase):
         self.reservation.max_ability_level = 'no_exp'
         self.reservation.save(update_fields=['preferred_coach', 'status', 'max_ability_level'])
         self.booking.is_scheduled = False
-        self.booking.save(update_fields=['is_scheduled'])
+        self.booking.date = timezone.localdate() + timedelta(days=30)
+        self.booking.save(update_fields=['date', 'is_scheduled'])
         MemberDetail.objects.create(user=self.other, reservation=self.reservation)
 
         self.assertEqual(self.row()['coach'], '安排中')
-        success, report = assign_coachs([self.reservation])
+        success, report = assign_coachs([self.reservation], new_order=True)
         self.assertTrue(success, report)
         self.reservation.refresh_from_db()
         self.assertEqual(self.reservation.preferred_coach_id, self.coach.pk)
         self.assertEqual(self.row()['coach'], '安排中')
 
-        self.coach.availability_status = 'unavailable'
-        self.coach.save(update_fields=['availability_status'])
-        success, report = assign_coachs([self.reservation])
+        competing_order = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        selected = Reservation.objects.create(
+            group=competing_order, resort=self.resort, course_type=self.reservation.course_type,
+            course_template=self.template, preferred_coach=self.coach, is_preferred_coach=True,
+            max_ability_level='no_exp',
+        )
+        Booking.objects.create(reservation=selected, date=self.booking.date,
+                               start_time=self.booking.start_time, end_time=self.booking.end_time)
+        success, report = assign_coachs([selected])
         self.assertTrue(success, report)
+        self.assertEqual(report['displaced_reservation_ids'], [self.reservation.pk])
         self.reservation.refresh_from_db()
         self.assertEqual(self.reservation.preferred_coach_id, replacement.pk)
         self.assertEqual(self.row()['coach'], '安排中')

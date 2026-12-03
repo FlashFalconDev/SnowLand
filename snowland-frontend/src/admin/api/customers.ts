@@ -15,9 +15,28 @@ export interface Customer {
   snowboard_skills: string[]
   ski_skills: string[]
   notes?: string
+  is_active?: boolean
   is_manager?: boolean
   is_coach?: boolean
   loyalty?: { alumni_verified: boolean; points: number; previous_points: number } | null
+}
+
+export interface MemberMergePreview {
+  accounts: { id: number; name: string; email: string }[]
+  orders: { pk: number; order_number: string; is_deleted: boolean; is_test: boolean }[]
+  counts: Record<string, number>
+  conflicts: string[]
+  retired_referral_code: boolean
+  preview_token: string | null
+}
+
+export async function previewMemberMerge(source_id: number, target_id: number): Promise<MemberMergePreview> {
+  const result = await adminApi.post('/customers/merge/preview/', { source_id, target_id }) as unknown as { data: MemberMergePreview }
+  return result.data
+}
+
+export async function confirmMemberMerge(source_id: number, target_id: number, preview_token: string): Promise<void> {
+  await adminApi.post('/customers/merge/confirm/', { source_id, target_id, preview_token })
 }
 
 export interface LoyaltyReview {

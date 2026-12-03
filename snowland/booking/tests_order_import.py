@@ -5,6 +5,7 @@ import json
 from datetime import date, datetime, time, timedelta
 from urllib.parse import parse_qs, urlsplit
 from itertools import repeat
+from time import monotonic
 from unittest.mock import patch
 from uuid import uuid4
 from zipfile import ZipFile
@@ -393,6 +394,10 @@ class OrderImportTests(TestCase):
             self.assertEqual((sheet['AD1'].value, sheet['AE1'].value), (COACH_FEE, ADDON_FEE))
             self.assertIn('留空表示未知', sheet['AD2'].value)
             self.assertEqual((sheet['AD5'].value, sheet['AE5'].value), (0, 1000))
+            self.assertEqual((sheet['Q5'].value, sheet['AB5'].value, sheet['Y5'].value + sheet['Z5'].value),
+                             (5000, 5000, 5000))
+            self.assertIn('各堂複製相同單號', sheet['B2'].value)
+            self.assertIn('含這堂已收的攝影加購', sheet['Q2'].value)
             self.assertIn('第 7 列', sheet['A2'].value)
             for col, label in {'L': '每堂必填', 'R': '只填首列', 'W': '選填／可後補', 'T': '依學校設定'}.items():
                 self.assertIn(label, sheet[f'{col}2'].value)
@@ -1212,6 +1217,33 @@ class OrderImportTests(TestCase):
         self.assertEqual(self.commit(preview)['summary']['created'], 0)
         self.assertFalse(ReservationGroup.objects.exists())
 
+    def test_paid_photo_requires_reconciling_receipts_on_the_main_lesson(self):
+        first = self.row(**{FEE: 1521, ORIGINAL: 1690, DISCOUNT: -169, RECEIVED: 4242})
+        second = self.row(**{DAY: self.day + timedelta(days=1), FEE: 1521, ORIGINAL: 2890, DISCOUNT: -169})
+        note_row = {KEY: '0001', TEMPLATE: '攝影相簿', LESSON_NOTE: '隨單加購'}
+        for rows, code in (
+            ([first, second, note_row], 'addon_total_unverified'),
+            ([first, second, {**note_row, FEE: 1200}], 'addon_has_details'),
+            ([first, second], 'received_total_mismatch'),
+        ):
+            with self.subTest(code=code):
+                preview = self.preview(content=xlsx(rows, header=HEADERS[:-2]))
+                self.assertEqual(preview['summary']['committable'], 0)
+                error = next(item for item in preview['row_results'] if item['code'] == code)
+                self.assertEqual(error['level'], 'error')
+                for field in ('Y 原價', 'AE', 'Q 實收', '首列 AB'):
+                    self.assertIn(field, error['message_zh'])
+        self.assertFalse(Payment.objects.exists())
+        preview = self.preview(first, {**second, FEE: 2721, ADDON_FEE: 1200}, note_row)
+        order, = preview['order_results']
+        self.assertEqual((order['status'], order['lessons'], order['amount'], order['expected_amount']),
+                         ('ready', 2, 4242, 4242))
+        self.assertEqual(self.commit(preview)['summary']['created'], 1)
+        group = ReservationGroup.objects.get()
+        self.assertEqual(group.payments.get().DataJSON['amount'], 4242)
+        self.assertEqual(group.reservations.get(bookings__date=second[DAY]).addon_fee, 1200)
+        self.assertFalse(OrderAmendment.objects.exists())
+
     def test_first_row_and_money_fields_reject_missing_data_conflicts_or_unpaid(self):
         bad_orders = []
         for index, field in enumerate((NAME, PHONE, EMAIL, CAMPUS, PAID, METHOD)):
@@ -1399,6 +1431,19 @@ class OrderImportTests(TestCase):
         self.assertEqual(list(group.reservations.values_list('preferred_coach_id', flat=True)), [covering.pk] * 3)
         self.assertEqual(Booking.objects.filter(reservation__group=group, is_scheduled=True).count(), 3)
 
+    def test_consecutive_lessons_group_by_source_number_not_contact(self):
+        rows = [self.row(**{DAY: self.day + timedelta(days=index), KEY: f'EXT-{index}', FEE: 1000 + index})
+                for index in range(3)]
+        separate = self.preview(*rows)
+        self.assertEqual([order['lessons'] for order in separate['order_results']], [1, 1, 1])
+        merged = self.preview(
+            {**rows[0], RECEIVED: 3003}, *({**row, KEY: rows[0][KEY]} for row in rows[1:]),
+        )
+        order, = merged['order_results']
+        self.assertEqual((order['lessons'], order['amount'], order['status']), (3, 3003, 'ready'))
+        self.assertEqual(self.commit(merged)['summary']['created'], 1)
+        self.assertEqual(ReservationGroup.objects.get().reservations.count(), 3)
+
     def test_import_splits_only_the_block_without_a_common_coach_and_warns(self):
         first, second, unqualified = self.coach(), self.coach(), self.coach()
         later = self.day + timedelta(days=3)
@@ -1455,6 +1500,52 @@ class OrderImportTests(TestCase):
         bookings = Booking.objects.filter(reservation__group_id=result['order_id'], is_scheduled=True)
         self.assertCountEqual(bookings.values_list('reservation__preferred_coach_id', flat=True),
                               [coach.pk for coach in coaches])
+
+    def _check_parallel_import(self, groups, days, coaches, *, repeats=1):
+        self.template.max_capacity = 50
+        self.template.save(update_fields=['max_capacity'])
+        monday = self.day + timedelta(days=-self.day.weekday() % 7)
+        for index in range(coaches):
+            existing = self.occupy_coach(self.coach(), monday + timedelta(days=6))
+            existing.start_time, existing.end_time = time(6), time(7, index)
+            existing.save(update_fields=['start_time', 'end_time'])
+
+        for run in range(repeats):
+            with self.subTest(groups=groups, days=days, coaches=coaches, run=run + 1):
+                dates = [monday + timedelta(days=run + offset) for offset in range(days)]
+                rows = [
+                    self.row(**{DAY: day, KEY: f'parallel-{run}', NOTE: f'第{group}組', ORIGINAL: 1000})
+                    for day in dates for group in range(groups)
+                ]
+                rows[0][RECEIVED] = 1000 * len(rows)
+                preview = self.preview(*rows)
+                order, = preview['order_results']
+                self.assertEqual(order['status'], 'ready')
+                began = monotonic()
+                result, = self.commit(preview)['commit_results']
+                elapsed = monotonic() - began
+
+                self.assertEqual(result['status'], 'created')
+                self.assertEqual([row['status'] for row in result['scheduling']], ['assigned'] * len(rows))
+                bookings = Booking.objects.filter(reservation__group_id=result['order_id'], is_scheduled=True)
+                for day in dates:
+                    assigned = list(bookings.filter(date=day).values_list('reservation__preferred_coach_id', flat=True))
+                    self.assertEqual(len(assigned), groups)
+                    self.assertNotIn(None, assigned)
+                    self.assertEqual(len(set(assigned)), groups)
+                self.assertLess(elapsed, 2 * days + 1, f'Import commit took {elapsed:.2f}s')
+
+    def test_import_two_parallel_groups_over_three_days(self):
+        self._check_parallel_import(groups=2, days=3, coaches=18)
+
+    def test_import_three_parallel_groups_over_two_days(self):
+        self._check_parallel_import(groups=3, days=2, coaches=12)
+
+    def test_import_four_parallel_groups_repeatedly(self):
+        self._check_parallel_import(groups=4, days=1, coaches=18, repeats=3)
+
+    def test_import_two_parallel_groups_on_one_day(self):
+        self._check_parallel_import(groups=2, days=1, coaches=18)
 
     def test_import_keeps_named_coach_and_leaves_unfillable_block_for_admin(self):
         coach = self.coach()
@@ -1551,14 +1642,14 @@ class OrderImportTests(TestCase):
         coach = self.coach()
         preview = self.preview(self.row(), self.row(**{KEY: '0002', DAY: self.day + timedelta(days=1)}))
 
-        def fail_first(*, reservations_to_assign, same_coach_groups):
+        def fail_first(*, reservations_to_assign, new_order):
             reservation, = reservations_to_assign
             if reservation.bookings.get().date == self.day:
                 reservation.preferred_coach = coach
                 reservation.save(update_fields=['preferred_coach'])
                 reservation.bookings.update(is_scheduled=True)
                 raise IntegrityError('simulated scheduling failure')
-            return assign_coachs(reservations_to_assign=reservations_to_assign, same_coach_groups=same_coach_groups)
+            return assign_coachs(reservations_to_assign=reservations_to_assign, new_order=new_order)
 
         with patch('booking.order_import.service.assign_coachs', side_effect=fail_first):
             result = self.commit(preview)

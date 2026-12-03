@@ -22,6 +22,10 @@ export function hasAdminPermission(user: AdminUser | null | undefined, permissio
     return !!user?.is_manager && user.role === 'hq_admin' && !!user.can_view_all_campuses
       && (user.permissions || []).includes(permission)
   }
+  if (permission === 'member_merge') {
+    return !!user?.can_view_all_campuses && (!!user.is_superuser || (!!user.is_manager && user.role === 'hq_admin'))
+      && (user.permissions || []).includes(permission)
+  }
   if (permission === 'vehicle_petty_cash_finance') {
     return !!user?.is_manager && ['hq_admin', 'assistant'].includes(user.role || '') && !!user.can_view_all_campuses
       && (user.permissions || []).includes(permission)

@@ -16,7 +16,10 @@ from booking.models import Booking, MemberDetail, OrderAmendment, Reservation, R
 from booking.capacity import lock_booking_resources
 from booking.amendment_workflow import active_refunds, can_rehearse
 from booking.course_documents import capture_course_documents, save_course_documents
-from booking.operations import order_snapshot, outstanding_amendments, record_order_revision, resolve_payment_account, sync_group_payment_window
+from booking.operations import (
+    order_snapshot, outstanding_amendments, record_order_revision, reset_rescheduled_assessment,
+    resolve_payment_account, sync_group_payment_window, sync_pending_assessment_coach,
+)
 from .manual_notifications import NotificationConflict
 from .order_amendments import AmendmentQuoteInput, amendment_digest, amendment_state, check_amendment_capacity, quote_order_amendment
 
@@ -251,13 +254,15 @@ def confirm_order_amendment(request,group_id,data,scope):
         reservation.number_of_people=item['number_of_people'];reservation.language=item['language'];reservation.equipment=item['equipment']
         reservation.need_equipment=item['equipment'] in {'assistDuringCourse','purchaseAssistanceTime'}
         reservation.is_preferred_coach=item['is_preferred_coach'];reservation.preferred_coach=coach;reservation.status=next_status
+        reservation.assignment_unpublished_until = None
         if levels is not None:
             from booking.api_views import ABILITY_LEVEL_KEYS
             reservation.ability_level_counts=levels;reservation.max_ability_level=max(levels,key=ABILITY_LEVEL_KEYS.index)
-        needs_reschedule=data['reschedule'] and reservation.status=='created'
+        needs_reschedule=data['reschedule'] and reservation.status=='created' and not reservation.scheduling_locked
         if needs_reschedule:to_schedule.append(reservation)
         if item['price_mode']!='standard' and not item['resort_change']:
-            fields={'is_preferred_coach':reservation.is_preferred_coach,'preferred_coach':coach,'status':next_status}
+            fields={'is_preferred_coach':reservation.is_preferred_coach,'preferred_coach':coach,'status':next_status,
+                    'assignment_unpublished_until':None}
             if levels is not None:
                 fields.update(ability_level_counts=levels,max_ability_level=reservation.max_ability_level)
             if item['price_mode'] == 'addon_fees':
@@ -298,18 +303,25 @@ def confirm_order_amendment(request,group_id,data,scope):
         if item['removed_booking_ids']:
             reservation.bookings.live().filter(pk__in=item['removed_booking_ids']).delete()
         for course in item['courses']:
-            booking=old.get(course['booking_id']) or Booking(reservation=reservation,course_type=reservation.course_type.name)
+            booking = old.get(course['booking_id'])
+            previous_slot = (booking.date, booking.start_time, booking.end_time) if booking else None
+            if booking is None:
+                booking = Booking(reservation=reservation, course_type=reservation.course_type.name)
             booking.date=course['date'];booking.start_time=course['start_time'];booking.end_time=course['end_time']
             booking.course_template_id=course['template_id'];booking.course_name=course['template_name'];booking.is_scheduled=scheduled
             booking.fee_snapshot = course['fee_snapshot']
             booking.save()
+            if previous_slot is not None:
+                reset_rescheduled_assessment(booking, previous_slot)
+    # The scheduler reads these prices before allocating them across any split reservations.
+    for reservation_id,prices in protected_prices.items():
+        Reservation.objects.filter(pk=reservation_id).update(**prices)
     if to_schedule:
         from booking.scheduler import assign_coachs
         ok,_=assign_coachs(reservations_to_assign=to_schedule)
         if not ok:raise NotificationConflict('新條件無法排入教練，已恢復原訂單；請調整後重新預覽')
-    # Scheduling calls Reservation.save, which recalculates the stored payable.
-    for reservation_id,prices in protected_prices.items():
-        Reservation.objects.filter(pk=reservation_id).update(**prices)
+    for reservation in group.reservations.live().filter(pk__in=changed_ids):
+        sync_pending_assessment_coach(reservation)
     group=ReservationGroup.objects.live().get(pk=group.pk)
     if moves and previous is None:
         sync_group_payment_window(group)

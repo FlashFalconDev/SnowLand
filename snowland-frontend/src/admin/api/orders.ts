@@ -47,6 +47,7 @@ export interface OrderReservation {
   preferred_coach_id: number | null
   preferred_coach: string | null
   is_preferred_coach: boolean
+  scheduling_locked?: boolean
   shared_course_class_id?: number | null
   shared_class_status?: 'collecting' | 'ready' | 'cancelled' | null
   language: string
@@ -299,6 +300,10 @@ export async function updateOrder(
   return res
 }
 
+export async function setOrderSchedulingLock(orderId: number, reservationId: number, locked: boolean) {
+  return await adminApi.put(`/orders/${orderId}/reservations/${reservationId}/scheduling-lock/`, { locked }) as unknown as ActionResp
+}
+
 import type { ForeignPaymentCurrency, PaymentCurrency } from '../../utils/settlementPreview'
 
 export interface OrderAmendmentCourse {
@@ -489,14 +494,15 @@ export async function saveClassGroupQR(orderId: number, file: File | null, onPro
 }
 
 export interface CancellationSettlement { currency:ForeignPaymentCurrency;base_currency:'TWD';rate:string;locked_at?:string|null;original_amount:number;refund_amount:number|null;actual_received_amount?:number;cash_review?:{accounting_mode:'original_receipt_ratio';actual_received_amount:number;refund_amount:number;actual_received_base_amount:number;refund_base_amount:number} }
-export interface RefundPreview { settlement?:CancellationSettlement;original_amount: number; days_before: number; course_started?: boolean; refund_percent: number; handling_fee_percent: number; refund_amount: number | null; requires_cash_review:boolean; available_rules: { days_before: number; refund_percent: number }[] }
+export type CancellationMode = 'direct' | 'refund' | 'reconcile'
+export interface RefundPreview { cancellation_mode: CancellationMode; settlement?:CancellationSettlement;original_amount: number; days_before: number; course_started?: boolean; refund_percent: number; handling_fee_percent: number; refund_amount: number | null; requires_cash_review:boolean; available_rules: { days_before: number; refund_percent: number }[] }
 export async function previewOrderRefund(id: number): Promise<RefundPreview> {
   const res = await adminApi.get(`/orders/${id}/refund-preview/`) as any
   return res.data
 }
 
-export async function requestOrderCancellation(id: number, payload: { reason: string; reason_note?: string; refund_bank?: { bank_name: string; account_number: string; account_holder: string;overseas_details?:string }; selected_rule_days_before?: number; manual_refund_amount?: number;currency?:ForeignPaymentCurrency;expected_refund_amount?:number|null }): Promise<void> {
-  await adminApi.post(`/orders/${id}/cancel/`, payload)
+export async function requestOrderCancellation(id: number, payload: { cancellation_mode: 'direct' | 'refund'; reason: string; reason_note?: string; refund_bank?: { bank_name: string; account_number: string; account_holder: string;overseas_details?:string }; selected_rule_days_before?: number; manual_refund_amount?: number;currency?:ForeignPaymentCurrency;expected_refund_amount?:number|null }): Promise<ActionResp> {
+  return await adminApi.post(`/orders/${id}/cancel/`, payload) as unknown as ActionResp
 }
 
 export interface CancellationCashReview { actual_received_amount:number;refund_amount:number;cash_review_note:string;confirmed_received:boolean }

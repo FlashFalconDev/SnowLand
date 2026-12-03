@@ -101,6 +101,7 @@ export interface CoachPendingItem {
   user_name: string
   resort: string
   course_type: string
+  course_category: string
   ability_level: string
   language: string
   language_label: string
@@ -194,6 +195,7 @@ export interface MyCalendarBooking {
   end_time: string
   course_name: string
   course_type?: string
+  course_category?: string
   ability_level?: string
   language?: string
   language_label?: string
