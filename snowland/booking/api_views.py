@@ -31,6 +31,7 @@ from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from collections import deque
 from datetime import datetime, time as dt_time, timedelta
+import logging
 from uuid import UUID
 
 from Client.models import Client, SiteContent
@@ -75,6 +76,9 @@ from .newebpay_settings import order_card_allowed, order_gateway
 from .scheduling_metrics import Source as SchedulingSource, collect_scheduling_metrics, measure_scheduling
 from .trails import trail_names_as_list
 from snowland.settings import RUN_HOST
+
+
+logger = logging.getLogger(__name__)
 
 
 class PriceCalculationError(Exception):
@@ -2421,6 +2425,8 @@ class CreateReservationAPI(APIView):
                 return Response({'error':'此學校目前未開放新增預約'},status=503)
             if not staff_link:
                 tenant_client = Client.objects.select_for_update().get(pk=tenant_client.pk)
+            if not User.objects.select_for_update().filter(pk=request_user.pk, is_active=True).exists():
+                return Response({'msg': '會員帳號已停用，請重新登入'}, status=403)
             require_open_booking_resorts((item.get('resort') for item in cart_data), client=tenant_client)
             if getattr(request, 'checkout_consent_channel', None) == 'legacy_chat':
                 contact_info['policy_consent_channel'] = 'legacy_chat'
@@ -3037,9 +3043,12 @@ class MemberCenterAPI(APIView):
         except TenantResolutionError as exc:
             return Response({'error': str(exc)}, status=404)
 
-        profile = school_member_profile(request.user, tenant)
         from .models import MemberLoyaltyAccount
-        loyalty, _ = MemberLoyaltyAccount.objects.get_or_create(client=tenant, user=request.user)
+        with transaction.atomic():
+            if not User.objects.select_for_update().filter(pk=request.user.pk, is_active=True).exists():
+                return Response({'error': '會員帳號已停用，請重新登入'}, status=403)
+            profile = school_member_profile(request.user, tenant)
+            loyalty, _ = MemberLoyaltyAccount.objects.get_or_create(client=tenant, user=request.user)
         from .loyalty import get_loyalty_policy, level_label
         _, loyalty_rules = get_loyalty_policy(tenant)
         from .class_group_qr import paid_group_qr_url
@@ -4161,6 +4170,8 @@ class SuperScheduleAPI(APIView):
             if not module_enabled(tenant_client, 'booking'):
                 return Response({'error':'此學校目前未開放新增預約'},status=503)
             tenant_client = type(tenant_client).objects.select_for_update().get(pk=tenant_client.pk)
+            if not User.objects.select_for_update().filter(pk=request_user.pk, is_active=True).exists():
+                return Response({'msg': '會員帳號已停用，請重新登入'}, status=403)
             require_open_booking_resorts((item.get('resort') for item in cart_data), client=tenant_client)
             try:
                 contact_info['policy_acceptance'] = accepted_checkout_policies(tenant_client, request.data.get('policy_acceptance'))
@@ -5103,26 +5114,36 @@ class MemberAuthAPI(APIView):
             )
             if not user:
                 return Response({'error': '電子郵件或密碼不正確'}, status=400)
-            login(request, user)
-            school_member_profile(user, tenant)
-            return Response({'member': self._member(user, tenant)})
+            with transaction.atomic():
+                if not User.objects.select_for_update().filter(pk=user.pk, is_active=True).exists():
+                    return Response({'error': '電子郵件或密碼不正確'}, status=400)
+                member = self._member(user, tenant)
+                login(request, user)
+            return Response({'member': member})
 
         if action == 'request_reset':
-            user = User.objects.filter(email__iexact=email).first()
+            user = User.objects.filter(email__iexact=email, is_active=True).first()
             if user:
                 uid = urlsafe_base64_encode(force_bytes(user.pk))
                 token = default_token_generator.make_token(user)
                 reset_url = request.build_absolute_uri(
                     f'/{client_code or "snowland"}/membership?reset_uid={uid}&reset_token={token}'
                 )
-                send_mail(
-                    f'{tenant.name} 會員密碼重設',
-                    f'請開啟以下連結重設密碼：\n{reset_url}',
-                    None,
-                    [user.email],
-                    fail_silently=True,
-                )
-            return Response({'message': '若此信箱已註冊，密碼重設信已寄出'})
+                try:
+                    sent = send_mail(
+                        f'{tenant.name} 會員密碼重設',
+                        f'請開啟以下連結重設密碼：\n{reset_url}',
+                        None,
+                        [user.email],
+                        fail_silently=False,
+                    )
+                except Exception as exc:
+                    # SMTP exception text may include recipient addresses or server replies.
+                    logger.error('Password reset email failed for tenant %s (%s)', tenant.pk, type(exc).__name__)
+                else:
+                    if sent == 0:
+                        logger.error('Password reset email backend returned zero sent for tenant %s', tenant.pk)
+            return Response({'message': '已收到申請。若此信箱已註冊，請查看信箱中的密碼重設信。'})
 
         if action == 'reset_password':
             try:
@@ -5131,7 +5152,7 @@ class MemberAuthAPI(APIView):
                 user = None
             token = str(request.data.get('token') or '')
             password = str(request.data.get('password') or '')
-            if not user or not default_token_generator.check_token(user, token):
+            if not user or not user.is_active or not default_token_generator.check_token(user, token):
                 return Response({'error': '重設連結已失效，請重新申請'}, status=400)
             if len(password) < 8:
                 return Response({'error': '密碼至少需要 8 個字元'}, status=400)
@@ -5251,7 +5272,7 @@ class GoogleLoginAPI(APIView):
                     return Response({'code': 400, 'msg': 'Google token 中缺少 email'})
 
                 # 獲取或創建 Django User
-                user, created = User.objects.get_or_create(
+                user, _ = User.objects.get_or_create(
                     email=email,
                     defaults={
                         'username': email,
@@ -5260,21 +5281,14 @@ class GoogleLoginAPI(APIView):
                     }
                 )
 
-                # 確保 UserProfile 存在（但不檢查權限）
-                user_profile, profile_created = UserProfile.objects.get_or_create(
-                    user=user,
-                    defaults={
-                        'is_manager': False,
-                        'is_coach': False,
-                    }
-                )
-
-                # 設置 session (登入用戶)
-                from django.contrib.auth import login
-                user.backend = 'django.contrib.auth.backends.ModelBackend'
-                login(request, user)
-
-                school_member_profile(user, tenant)
+                with transaction.atomic():
+                    user = User.objects.select_for_update().get(pk=user.pk)
+                    if not user.is_active:
+                        return Response({'code': 403, 'msg': '會員帳號已停用'}, status=403)
+                    UserProfile.objects.get_or_create(user=user)
+                    profile = school_member_profile(user, tenant)
+                    user.backend = 'django.contrib.auth.backends.ModelBackend'
+                    login(request, user)
 
                 # 強制 save session（避免被 lazy save 跳過）
                 request.session.save()
@@ -5288,7 +5302,7 @@ class GoogleLoginAPI(APIView):
                     'msg': '登入成功',
                     'data': {
                         'email': email,
-                        'name': school_member_profile(user, tenant).display_name,
+                        'name': profile.display_name,
                         'picture': picture,
                         'jwt': jwt_token,
                     },

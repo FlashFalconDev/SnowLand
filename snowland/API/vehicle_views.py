@@ -1,15 +1,19 @@
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+import json
 from types import SimpleNamespace
 from uuid import uuid4
 
+from django.contrib.admin.models import CHANGE, LogEntry
+from django.contrib.contenttypes.models import ContentType
 from django.db import IntegrityError, transaction
 from django.db.models import Case, F, Prefetch, Q, Value, When
 from django.shortcuts import get_object_or_404
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import serializers
+from rest_framework.decorators import api_view, permission_classes
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -36,6 +40,59 @@ FINANCE_ROLES = {'hq_admin', 'assistant'}
 OCCUPYING_STATUSES = ('approved', 'driving')
 HISTORICAL_OCCUPANCY_STATUSES = ('returned', 'reviewed', 'settled')
 CALENDAR_SPAN = timedelta(days=13)  # Both dates are included.
+COACH_LESSON_DAYS = 10
+
+
+def vehicle_coach(user, tenant, profile):
+    if profile and profile.is_coach:
+        return Coach.objects.filter(client=tenant, user=user).first()
+    return None
+
+
+def vehicle_exempt_resorts(tenant, policy):
+    if policy:
+        return policy.exempt_resorts.all()
+    return Resorts.objects.filter(client=tenant).filter(
+        Q(name__icontains='tomamu') | Q(display_name__icontains='星野'))
+
+
+def lesson_vehicle_bookings(tenant, campuses, start, end, exempt_resorts):
+    return Booking.objects.live().filter(
+        reservation__group__campus__in=campuses, reservation__group__client=tenant,
+        reservation__resort__client=tenant, reservation__status__in=SCHEDULED_RESERVATION_STATUSES,
+        is_scheduled=True, date__range=(start, end),
+    ).exclude(reservation__resort_id__in=exempt_resorts)
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def coach_lesson_resorts(request, client_code):
+    tenant = _resolve_tenant(request, None)
+    coach = vehicle_coach(request.user, tenant, staff_profile(request.user, tenant)) if tenant else None
+    if coach is None:
+        raise PermissionDenied('沒有教練用車權限')
+
+    start = timezone.localdate(timezone=JAPAN_TIME)
+    end = start + timedelta(days=COACH_LESSON_DAYS - 1)
+    campuses = coach.campuses.filter(client=tenant, is_active=True)
+    policy = VehiclePolicy.objects.filter(client=tenant).first()
+    bookings = lesson_vehicle_bookings(tenant, campuses, start, end, vehicle_exempt_resorts(tenant, policy))
+    rows = bookings.filter(reservation__preferred_coach__client=tenant).order_by(
+        'date', 'reservation__resort__display_name', 'reservation__resort_id',
+    ).values_list(
+        'date', 'reservation__resort_id', 'reservation__resort__display_name',
+        'reservation__preferred_coach_id', 'reservation__preferred_coach__name',
+    ).distinct()
+    days = {start + timedelta(days=offset): defaultdict(set) for offset in range(COACH_LESSON_DAYS)}
+    for day, resort_id, resort, _, name in rows:
+        days[day][resort_id, resort].add(name)
+
+    return Response({'data': [
+        {'date': day, 'resorts': [
+            {'resort': resort, 'coaches': sorted(names)} for (_, resort), names in resorts.items()
+        ]}
+        for day, resorts in days.items()
+    ]}, headers={'Cache-Control': 'private, no-store'})
 
 
 def trips_overlapping_dates(trips, start, end):
@@ -62,11 +119,16 @@ def occupying_trips(tenant, vehicle_ids, trips):
 
 def overlapping_trips(trip, candidates):
     return [candidate for candidate in candidates
-            if candidate.starts_at < trip.ends_at and candidate.ends_at > trip.starts_at]
+            if candidate.pk != trip.pk and candidate.starts_at < trip.ends_at and candidate.ends_at > trip.starts_at]
 
 
 def can_revoke_private_trip(trip):
     return trip.purpose == 'private' and trip.status == 'approved' and trip.departed_at is None
+
+
+def can_edit_schedule(trip, now):
+    return (trip.purpose == 'lesson' and trip.status in {'pending', 'approved'}
+            and trip.departed_at is None and trip.ends_at > now)
 
 
 class TripRequest(serializers.Serializer):
@@ -83,6 +145,14 @@ class TripRequest(serializers.Serializer):
         if attrs['ends_at'] <= attrs['starts_at']:
             raise serializers.ValidationError('歸還時間必須晚於出發時間')
         return attrs
+
+
+class TripScheduleEdit(serializers.Serializer):
+    expected_updated_at = serializers.DateTimeField()
+    vehicle = serializers.IntegerField(min_value=1, required=False)
+    resort = serializers.IntegerField(min_value=1, required=False)
+    starts_at = serializers.DateTimeField(required=False)
+    ends_at = serializers.DateTimeField(required=False)
 
 
 class VehicleForm(serializers.Serializer):
@@ -110,7 +180,7 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
         if not self.tenant or (not self.personal and not _resolve_campus_scope(request, self.tenant)):
             raise PermissionDenied('沒有此租戶或校區的用車權限')
         self.profile = profile = staff_profile(request.user, self.tenant)
-        self.coach = Coach.objects.filter(client=self.tenant, user=request.user).first() if profile and profile.is_coach else None
+        self.coach = vehicle_coach(request.user, self.tenant, profile)
         role = profile.role if profile and profile.is_manager else ''
         self.review = request.user.is_superuser or (
             role in REVIEW_ROLES and user_has_admin_permission(request.user, 'vehicle_review', self.tenant))
@@ -144,9 +214,7 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
         return VehiclePolicy.objects.filter(client=self.tenant).first()
 
     def exempt_resorts(self, policy):
-        resorts = Resorts.objects.filter(client=self.tenant)
-        return policy.exempt_resorts.all() if policy else resorts.filter(
-            Q(name__icontains='tomamu') | Q(display_name__icontains='星野'))
+        return vehicle_exempt_resorts(self.tenant, policy)
 
     def trip_payload(self, trip):
         def photo_url(file, key):
@@ -156,6 +224,7 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
                 'client_code': self.tenant.internal_code, 'trip_id': trip.pk, 'file_key': key,
             })
         owner = not self.personal or trip.driver_id == self.coach.pk
+        show_vehicle = trip.vehicle_id is not None and (not self.personal or trip.status != 'pending')
         charges = trip.charges.all() if not self.personal else (charge for charge in trip.charges.all() if charge.coach_id == self.coach.pk)
         # A supervisor reviews revocations, while ordinary rejections leave reviewed_by empty.
         revoked = trip.purpose == 'private' and trip.status == 'rejected' and trip.reviewed_by_id is not None
@@ -172,10 +241,10 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
                 and (trip.purpose != 'private' or item.kind == 'fuel'),
                 'petty_cash_status': petty_cash_status, 'receipt': photo_url(item.receipt, str(item.pk)),
             })
-        return {
+        payload = {
             'id': trip.pk, 'campus': trip.campus_id, 'campus_name': trip.campus.name,
-            'driver': trip.driver.name, 'vehicle': trip.vehicle_id,
-            'vehicle_name': trip.vehicle.name if trip.vehicle_id else '',
+            'driver': trip.driver.name, 'vehicle': trip.vehicle_id if show_vehicle else None,
+            'vehicle_name': trip.vehicle.name if show_vehicle else '',
             'purpose': trip.purpose, 'status': trip.status, 'starts_at': trip.starts_at, 'ends_at': trip.ends_at,
             'resort': trip.resort.display_name if trip.resort_id else '', 'note': trip.note,
             'decision_note': trip.decision_note, 'owner': owner, 'revoked': revoked,
@@ -191,6 +260,12 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
                          'last_month': charge.last_month, 'manual_due': self.manual_due(charge)}
                         for charge in charges],
         }
+        if not self.personal and self.review:
+            if trip.status == 'pending':
+                payload['updated_at'] = trip.updated_at
+            if can_edit_schedule(trip, timezone.now()):
+                payload['schedule_edit'] = {'resort': trip.resort_id, 'updated_at': trip.updated_at}
+        return payload
 
     @staticmethod
     def manual_due(charge):
@@ -279,11 +354,8 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
                 if payload['id'] in options:
                     payload['vehicle_options'] = options[payload['id']]
             today = timezone.localdate(timezone=JAPAN_TIME)
-            bookings = Booking.objects.live().filter(
-                reservation__group__campus__in=campuses, reservation__group__client=self.tenant,
-                reservation__resort__client=self.tenant, reservation__status__in=SCHEDULED_RESERVATION_STATUSES,
-                is_scheduled=True, date__range=(start or today, end or today + timedelta(days=30)),
-            ).exclude(reservation__resort_id__in=exempt)
+            bookings = lesson_vehicle_bookings(
+                self.tenant, campuses, start or today, end or today + timedelta(days=30), exempt)
             demands = list(bookings.values('date', 'reservation__group__campus_id',
                                            'reservation__group__campus__name', 'reservation__resort_id',
                                            'reservation__resort__display_name').order_by('date').distinct()[:150])
@@ -350,10 +422,7 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
             raise ValidationError('同行者須為同校區的領薪教練')
         resort_id = values.pop('resort', None)
         if values['purpose'] == 'lesson':
-            resort = get_object_or_404(campus.resorts.filter(client=self.tenant), pk=resort_id)
-            if self.exempt_resorts(self.policy()).filter(pk=resort.pk).exists():
-                raise ValidationError('此雪場不需要安排課程用車')
-            values['resort'] = resort
+            values['resort'] = self.lesson_resort(campus, resort_id)
         if values['purpose'] == 'shopping':
             if not riders:
                 raise ValidationError('生活採買至少需要兩位領薪教練')
@@ -361,6 +430,12 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
         trip = VehicleTrip.objects.create(campus=campus, driver=driver, **values)
         trip.participants.set(riders)
         return Response({'data': self.trip_payload(trip)}, status=201)
+
+    def lesson_resort(self, campus, resort_id):
+        resort = get_object_or_404(campus.resorts.filter(client=self.tenant), pk=resort_id)
+        if self.exempt_resorts(self.policy()).filter(pk=resort.pk).exists():
+            raise ValidationError('此雪場不需要安排課程用車')
+        return resort
 
     def check_shopping_week(self, starts_at, trip_id=None):
         day = timezone.localdate(starts_at, JAPAN_TIME)
@@ -411,17 +486,24 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
 
     def review_trip(self, action, trip):
         request = self.request
-        if action in {'approve', 'reject', 'revoke', 'review'}:
+        if action in {'approve', 'reject', 'revoke', 'review', 'edit_schedule'}:
             if not self.review:
                 raise PermissionDenied('沒有排車或審核用車紀錄權限')
+            if action == 'edit_schedule':
+                return self.edit_schedule(trip, request.data)
             if action == 'review' and trip.status == 'returned':
                 trip.status, trip.reviewed_by = 'reviewed', request.user
             elif action == 'revoke' or (action == 'reject' and trip.purpose == 'private' and trip.status == 'approved'):
                 self.revoke_trip(trip, request.data.get('note'))
             elif action == 'reject' and trip.status in {'pending', 'approved'}:
+                if trip.status == 'pending' and trip.purpose == 'lesson':
+                    trip.vehicle = None
                 trip.status, trip.approved_by = 'rejected', request.user
                 trip.decision_note = serializers.CharField(max_length=500).run_validation(request.data.get('note'))
             elif action == 'approve' and trip.status == 'pending':
+                expected = request.data.get('expected_updated_at')
+                if not expected or serializers.DateTimeField().run_validation(expected) != trip.updated_at:
+                    raise ValidationError('此用車紀錄版本已變更，請重新載入頁面後再核准')
                 self.assign_vehicle(trip, request.data.get('vehicle'))
                 trip.status, trip.approved_by = 'approved', request.user
             else:
@@ -445,6 +527,41 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
         else:
             raise ValidationError('未知的用車操作')
         trip.save()
+        return Response({'data': self.trip_payload(trip)})
+
+    def edit_schedule(self, trip, data):
+        now = timezone.now()
+        if not can_edit_schedule(trip, now):
+            raise ValidationError('僅可編輯尚未出車且未結束、待核准或已排車的課程用車')
+        form = TripScheduleEdit(data=data)
+        form.is_valid(raise_exception=True)
+        values = form.validated_data
+        if values['expected_updated_at'] != trip.updated_at:
+            raise ValidationError('此用車紀錄已更新，請重新載入頁面後再編輯')
+
+        fields = {'vehicle': 'vehicle_id', 'resort': 'resort_id', 'starts_at': 'starts_at', 'ends_at': 'ends_at'}
+        before = {field: getattr(trip, attr) for field, attr in fields.items()}
+        after = {field: values.get(field, value) for field, value in before.items()}
+        if before == after:
+            return Response({'data': self.trip_payload(trip)})
+        if after['ends_at'] <= after['starts_at']:
+            raise ValidationError('歸還時間必須晚於出發時間')
+        if after['ends_at'] <= now:
+            raise ValidationError('預計歸還時間必須晚於現在')
+        trip.starts_at, trip.ends_at = after['starts_at'], after['ends_at']
+        if after['resort'] != before['resort']:
+            trip.resort = self.lesson_resort(trip.campus, after['resort'])
+        if after['vehicle'] is not None or trip.status == 'approved':
+            self.assign_vehicle(trip, after['vehicle'])
+        trip.save(update_fields=[*fields, 'updated_at'])
+        for snapshot in (before, after):
+            for field in ('starts_at', 'ends_at'):
+                snapshot[field] = timezone.localtime(snapshot[field], JAPAN_TIME).isoformat()
+        LogEntry.objects.create(
+            user=self.request.user, content_type=ContentType.objects.get_for_model(VehicleTrip),
+            object_id=str(trip.pk), object_repr=f'課程用車 #{trip.pk}', action_flag=CHANGE,
+            change_message=json.dumps({'action': 'edit_schedule', 'old': before, 'new': after}),
+        )
         return Response({'data': self.trip_payload(trip)})
 
     def revoke_trip(self, trip, note):

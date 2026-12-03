@@ -5,6 +5,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { Calendar, Check, X, Loader2, AlertCircle, MapPin, User, BookOpen } from 'lucide-react'
 import { fetchCoachPending, coachConfirm } from '../../api/extras'
+import CoachCourseCategory from '../../components/CoachCourseCategory'
 import { useNotification } from '../../context'
 import { formatAbilityLevel } from '@/utils/learningProgress'
 
@@ -97,9 +98,10 @@ export default function PendingConfirmationsPage() {
                 </div>
                 <div className="space-y-1">
                   {item.bookings.map((b, i) => (
-                    <div key={i} className="text-sm text-gray-700 dark:text-gray-300 flex items-center gap-3">
+                    <div key={i} className="text-sm text-gray-700 dark:text-gray-300 flex flex-wrap items-center gap-3">
                       <span className="font-medium">{b.date}</span>
                       <span className="text-gray-500">{b.start_time?.substring(0, 5)} - {b.end_time?.substring(0, 5)}</span>
+                      <CoachCourseCategory name={item.course_category} />
                     </div>
                   ))}
                 </div>

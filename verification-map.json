@@ -2,6 +2,102 @@
   "version": 1,
   "features": [
     {
+      "id": "unpaid-payment-expiry",
+      "name": "未付款到期釋放教練時段",
+      "routes": {
+        "booking": "/{client_code}/booking",
+        "scheduling": "/{client_code}/console/scheduling",
+        "payment": "/booking/{client_code}/api/payment-info/"
+      },
+      "testEnvironment": "snowland.test_settings 的記憶體 SQLite，使用合成付款、教練與堂次。",
+      "checks": [
+        {
+          "id": "unpaid-payment-expiry-api",
+          "command": "cd snowland; python manage.py test booking.tests_payment_expiry_race booking.tests_payment_opening_window booking.tests_tenant_gateway --settings=snowland.test_settings",
+          "expected": "期限前占位，截止時前台與後台排課立即釋位。待確認教練、待對帳及有效付款單保留時段。舊付款嘗試不取消有新期限的訂單。已到期的藍新回呼留待核對。"
+        },
+        {
+          "id": "unpaid-payment-expiry-eb",
+          "steps": [
+            "離線核對 .ebextensions/04_payment_expiry.config 與 .platform/run_payment_expiry.sh 僅觸發 expire_unpaid_payments。",
+            "在核准的 EB 測試環境確認每五分鐘執行，查閱 snowland-payment-expiry 日誌中的到期及取消筆數。"
+          ],
+          "expected": "重跑不重複取消，回退至無腳本的應用版本時停止執行。"
+        }
+      ]
+    },
+    {
+      "id": "unpaid-order-cancellation",
+      "name": "未付款訂單直接取消",
+      "routes": {
+        "orders": "/{client_code}/console/orders",
+        "refunds": "/{client_code}/console/orders/refunds",
+        "previewApi": "/api/admin/{client_code}/orders/{id}/refund-preview/",
+        "cancelApi": "/api/admin/{client_code}/orders/{id}/cancel/"
+      },
+      "permission": "後台 order_refunds 權限及授權校區範圍。",
+      "testEnvironment": "snowland.test_settings 的記憶體 SQLite 或本機合成訂單。",
+      "checks": [
+        {
+          "id": "unpaid-order-cancellation-api",
+          "command": "cd snowland; python manage.py test API.tests_unpaid_order_cancellation API.tests_cancellation_cash_review API.tests_cancellation_security API.tests_order_financial_adjustments --settings=snowland.test_settings",
+          "expected": "未收款整單取消立即釋位並保留操作紀錄。退款金額為空且退款審核清單無新增資料。已付款保留原流程。待對帳及載入後付款狀態改變會阻止提交。"
+        },
+        {
+          "id": "unpaid-order-cancellation-console",
+          "command": "cd snowland-frontend; cmd /c npm test",
+          "tests": ["tests/test-unpaid-order-cancellation.cjs"],
+          "viewports": ["1440x1000", "390x844"],
+          "steps": [
+            "開啟未付款合成單，從頁首取消。確認對話框只要求取消原因，提交後有效課程取消。",
+            "開啟已付款單，確認有退款方案。開啟待對帳單，確認取消停用並顯示核對提示。"
+          ],
+          "expected": "頁首、對話框與訊息反映後端付款判定。部分取消保留其他課程組。"
+        }
+      ]
+    },
+    {
+      "id": "coach-lesson-course-category",
+      "name": "教練課程單板與雙板標籤",
+      "routes": {
+        "pending": "/{client_code}/console/my/pending",
+        "courses": "/{client_code}/console/my/courses",
+        "calendar": "/{client_code}/console/my/calendar"
+      },
+      "permission": "租戶教練僅能查看自己的指派與排課。",
+      "checks": [
+        {
+          "id": "coach-lesson-course-category-api",
+          "command": "cd snowland; python manage.py test API.tests_operations.OperationsTests.test_coach_lessons_share_tenant_course_category_labels --settings=snowland.test_settings",
+          "expected": "三個 API 共用租戶課程分類，舊課程可由模板取得分類，其他租戶分類不會出現在回應。"
+        },
+        {
+          "id": "coach-lesson-course-category-console",
+          "commands": ["cd snowland-frontend; cmd /c npm test", "cd snowland-frontend; cmd /c npm run build"],
+          "tests": ["tests/test-coach-lesson-category.cjs"],
+          "viewports": ["1440x1000", "390x844"],
+          "steps": ["以合成教練登入，在待確認、我的課程與我的月曆查看單板、雙板與未分類課程。"],
+          "expected": "各堂顯示課程分類，無分類時不顯示徽章，裝備協助仍使用原標籤。"
+        }
+      ]
+    },
+    {
+      "id": "member-password-reset-delivery",
+      "name": "會員密碼重設寄送結果",
+      "routes": {
+        "member": "/{client_code}/membership",
+        "api": "/booking/{client_code}/api/member-auth/"
+      },
+      "testEnvironment": "snowland.test_settings 與模擬郵件後端。",
+      "checks": [
+        {
+          "id": "member-password-reset-delivery-api",
+          "command": "cd snowland; python manage.py test booking.tests_password_reset --settings=snowland.test_settings",
+          "expected": "寄送成功、未知信箱、寄出零封或拋出例外均回相同受理訊息。失敗日誌可辨識原因類別，且不含信箱、重設連結或 SMTP 回覆。"
+        }
+      ]
+    },
+    {
       "id": "vehicle-petty-cash",
       "name": "車輛零用金",
       "routes": {
@@ -466,10 +562,10 @@
         {
           "id": "order-import-per-lesson-receipt",
           "commands": [
-            "cd snowland; python manage.py test booking.tests_order_import --settings=snowland.test_settings",
+            "cd snowland; python manage.py test booking.tests_order_import API.tests_manual_schedule_lock --settings=snowland.test_settings",
             "cd snowland-frontend; cmd /c npm test"
           ],
-          "expected": "多堂首列 AB 為整單實收，等於各堂 Q 加總。核對 Y−Z 應收，拒絕疑似把整單金額填入每堂並指出欄位，預覽保留各堂及總額。"
+          "expected": "多堂首列 AB 等於各堂 Q 加總。攝影同單時 Y、AE 記錄應收，已收部分計入主課 Q，加購備註列金額留空。預覽顯示整單、各堂金額及每張單的堂數。同 B 單號建一單，匯入及後台重試的連續天優先同教練。"
         }
       ]
     },

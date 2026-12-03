@@ -7,7 +7,7 @@ from django.utils import timezone
 
 from Client.models import Client
 from .models import Payment, ReservationGroup, SharedCourseClass
-from .operations import get_operating_policy
+from .operations import PAYMENT_RECONCILIATION, PAYMENT_WINDOW_STATUSES, get_operating_policy
 
 
 def expire_unpaid_payment(payment_id, now=None):
@@ -29,7 +29,7 @@ def expire_unpaid_payment(payment_id, now=None):
         if payment is None or payment.status != 'unpaid':
             return 0, 0
         active = group.reservations.live().exclude(status__in=['cancelled', 'deleted', 'completed'])
-        if active.exclude(status__in=['auto_assigned', 'manually_assigned', 'form_filled']).exists():
+        if active.exclude(status__in=PAYMENT_WINDOW_STATUSES).exists():
             return 0, 0
         deadline = payment.expires_at
         if deadline is None:
@@ -43,14 +43,14 @@ def expire_unpaid_payment(payment_id, now=None):
         if any(shared.status == 'collecting' for shared in shared_classes):
             return 0, 0
         cancelled = 0
-        if not group.payments.live().filter(status__in=['paid', 'pending']).exists():
+        if payment.pk == group.latest_live_payment().pk and not group.payments.live().filter(PAYMENT_RECONCILIATION).exists():
             cancelled = reservations.update(status='cancelled')
             from .loyalty import release_unpaid_redemption
             release_unpaid_redemption(group)
             for shared in shared_classes:
                 shared.refresh_readiness()
         payment.status = 'expired'
-        payment.save(update_fields=['status'])
+        payment.save(update_fields=['status', 'updated_at'])
     return 1, cancelled
 
 
