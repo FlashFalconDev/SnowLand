@@ -530,7 +530,7 @@
             "cd snowland; python manage.py test API.tests_email_settings booking.tests_tenant_email_delivery --settings=snowland.test_settings",
             "cd snowland; python manage.py test API.tests_email_settings booking.tests_tenant_email_delivery --settings=snowland.test_settings_mysql"
           ],
-          "expected": "候選寄送先測後存，驗證租戶角色、版本、遮罩、金鑰與限流。出站失敗記固定 SMTP 錯誤碼，付款到期、取消與改單結果保留。"
+          "expected": "候選寄送先測後存，驗證租戶角色、版本、遮罩、金鑰與限流。舊帳號信只用唯一啟用租戶的 SMTP，租戶歸屬不明時停止寄送。出站失敗記固定 SMTP 錯誤碼，付款到期、取消與改單結果保留。"
         },
         {
           "id": "console-tenant-email-settings",

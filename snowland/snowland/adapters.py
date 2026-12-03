@@ -1,6 +1,8 @@
 from allauth.account.adapter import DefaultAccountAdapter
+from allauth.core import context as account_context
 from allauth.socialaccount.adapter import DefaultSocialAccountAdapter
 from django.conf import settings
+from django.contrib.sites.shortcuts import get_current_site
 from django.shortcuts import redirect
 from django.utils.http import url_has_allowed_host_and_scheme
 from urllib.parse import urlsplit
@@ -22,6 +24,28 @@ class MyAccountAdapter(DefaultAccountAdapter):
     def __init__(self, *args, **kwargs):
         print("DEBUG: MyAccountAdapter 已載入！")
         super().__init__(*args, **kwargs)
+
+    def send_mail(self, template_prefix, email, context):
+        from Client.email_settings import EmailSettingsError
+        from Client.outbound_email import record_email_failure, send_tenant_email
+        from booking.api_views import TenantResolutionError, resolve_tenant_client
+
+        # Legacy /accounts/ URLs have no tenant segment. Use the same
+        # single-active-tenant rule as the unscoped booking URLs.
+        try:
+            tenant = resolve_tenant_client(None)
+        except TenantResolutionError:
+            record_email_failure(None, 'legacy_account_email', EmailSettingsError('tenant_missing'))
+            return
+
+        request = account_context.request
+        try:
+            message = self.render_mail(template_prefix, email, {
+                'request': request, 'email': email, 'current_site': get_current_site(request), **context,
+            })
+            send_tenant_email(message, client_id=tenant.pk)
+        except Exception as exc:
+            record_email_failure(tenant.pk, 'legacy_account_email', exc)
 
     def get_login_redirect_url(self, request):
         print("DEBUG: MyAccountAdapter.get_login_redirect_url 被調用！")

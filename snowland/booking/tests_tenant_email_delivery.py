@@ -81,6 +81,23 @@ class TenantEmailDeliveryTests(SenderAssertions, TestCase):
         self.assertNotIn('sensitive content', logs.output[0])
 
     @patch(SMTP_SEND, autospec=True, return_value=1)
+    def test_legacy_account_reset_sends_only_when_the_tenant_is_unambiguous(self, send):
+        url = '/accounts/password/reset/'
+        payload = {'email': self.user.email}
+        single = self.client.post(url, payload)
+        self.assertEqual(single.status_code, 302)
+        self.assertEqual(self.assert_transport(send).to, [self.user.email])
+        send.assert_called_once()
+
+        Client.objects.create(internal_code='other', name='Other school')
+        with self.assertLogs('Client.outbound_email', 'WARNING') as logs:
+            ambiguous = self.client.post(url, payload)
+        self.assertEqual(ambiguous.status_code, single.status_code)
+        self.assertEqual(ambiguous.url, single.url)
+        self.assertIn('type=legacy_account_email reason=tenant_missing', logs.output[0])
+        send.assert_called_once()
+
+    @patch(SMTP_SEND, autospec=True, return_value=1)
     def test_manual_mail_and_payment_link_share_tenant_transport_and_dedupe(self, send):
         api = APIClient()
         api.force_authenticate(User.objects.create_superuser('test-email-admin'))
