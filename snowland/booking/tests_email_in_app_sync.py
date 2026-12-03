@@ -90,7 +90,7 @@ class EmailInAppSyncTests(TestCase):
         template = self.template()
         self.jobs(dry_run=True)
         self.assertFalse(template.deliveries.exists())
-        with patch('booking.management.commands.process_snowland_jobs.send_mail', return_value=0):
+        with patch('booking.management.commands.process_snowland_jobs.send_tenant_email', return_value=0):
             self.jobs()
         self.assertFalse(template.deliveries.filter(payload__has_key='in_app_mirror_of').exists())
         self.assertEqual(template.deliveries.filter(status='failed').count(), 3)

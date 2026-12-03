@@ -1764,11 +1764,11 @@ class OrderImportTests(TestCase):
         verify_portal(member)
         auth = '/booking/snowland/api/member-auth/'
         visitor = APIClient()
-        with patch('booking.api_views.send_mail') as send:
+        with patch('booking.api_views.send_tenant_email') as send:
             result = visitor.post(auth, {'action': 'request_reset', 'email': group.user.email.upper()}, format='json')
         self.assertEqual(result.status_code, 200, result.data)
         send.assert_called_once()
-        url = send.call_args.args[1].splitlines()[-1]
+        url = send.call_args.args[0].body.splitlines()[-1]
         params = parse_qs(urlsplit(url).query)
         password = 'a-local-test-password'
         result = visitor.post(auth, {
@@ -1787,7 +1787,7 @@ class OrderImportTests(TestCase):
             client=self.tenant, event='pre_course', channel='email', name='通知測試',
             subject='課前提醒', body='測試', days_before=30, is_active=True,
         )
-        with patch('booking.management.commands.process_snowland_jobs.send_mail') as send:
+        with patch('booking.management.commands.process_snowland_jobs.send_tenant_email') as send:
             call_command('process_snowland_jobs', stdout=io.StringIO())
         send.assert_not_called()
         self.assertFalse(NotificationDelivery.objects.exists())

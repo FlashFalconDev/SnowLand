@@ -3,12 +3,14 @@ from copy import copy
 from urllib.parse import urlsplit
 
 from django.conf import settings
-from django.core.mail import send_mail
+from django.core.mail import EmailMessage
 from django.core.management.base import BaseCommand
 from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
+from Client.email_settings import EmailSettingsError
+from Client.outbound_email import record_email_failure, send_tenant_email
 from booking.models import Booking, CourseEvaluation, NotificationDelivery, NotificationTemplate, Payment, ReservationGroup
 from booking.operations import notification_template_matches_group, schedule_group_notifications
 from booking.order_testing import exclude_test_orders
@@ -19,6 +21,10 @@ from booking.order_import.service import purge_expired_previews
 
 MISSING_PAYMENT_URL_ERROR = 'SNOWLAND_PUBLIC_PAYMENT_URL 未設定，無法寄送團體班付款連結'
 INVALID_PAYMENT_URL_ERROR = 'SNOWLAND_PUBLIC_PAYMENT_URL 必須是前台 /snowland/payment 的完整網址'
+
+
+class PaymentURLConfigurationError(ValueError):
+    pass
 
 
 class Command(BaseCommand):
@@ -122,6 +128,12 @@ class Command(BaseCommand):
         return self._send_delivery(delivery, now, dry_run)
 
     def _send_delivery(self, delivery, now, dry_run):
+        if delivery.template.channel == 'email' and delivery.group.client_id is None:
+            if not dry_run:
+                delivery.status = 'failed'
+                delivery.error_message = record_email_failure(None, delivery.template.event, EmailSettingsError('tenant_missing'))
+                delivery.save(update_fields=['status', 'error_message'])
+            return 0, int(not dry_run)
         if (delivery.payload or {}).get('repeat_of') and (
             delivery.template.event != 'missing_documents' or not delivery.template.repeat_interval_days
         ):
@@ -188,9 +200,12 @@ class Command(BaseCommand):
             if delivery.template.channel == 'email':
                 delivered = send_inline_group_qr(subject, body, delivery)
                 if delivered is None:
-                    delivered = send_mail(subject or 'SnowLand 通知', body, settings.DEFAULT_FROM_EMAIL, [delivery.recipient])
+                    delivered = send_tenant_email(
+                        EmailMessage(subject or 'SnowLand 通知', body, to=[delivery.recipient]),
+                        client_id=delivery.group.client_id,
+                    )
                 if delivered != 1:
-                    raise RuntimeError('郵件服務未確認送出，請檢查發送紀錄')
+                    raise EmailSettingsError('smtp_not_accepted')
             elif delivery.template.channel == 'line':
                 from chatbooking.line import LineMessagingClient
                 retry_key = uuid.uuid5(uuid.NAMESPACE_URL, f'snowland-notification-{delivery.pk}')
@@ -207,7 +222,12 @@ class Command(BaseCommand):
             return 1, 0
         except Exception as exc:
             delivery.status = 'failed'
-            delivery.error_message = str(exc)[:1000]
+            if delivery.template.channel == 'email':
+                code = record_email_failure(delivery.group.client_id, delivery.template.event, exc)
+                # These application-owned messages also identify recoverable payment URL failures.
+                delivery.error_message = str(exc) if isinstance(exc, PaymentURLConfigurationError) else code
+            else:
+                delivery.error_message = str(exc)[:1000]
             delivery.save(update_fields=['status', 'error_message'])
             return 0, 1
 
@@ -269,12 +289,12 @@ class Command(BaseCommand):
         if delivery.template.event == 'shared_class_ready':
             public_url = settings.SNOWLAND_PUBLIC_PAYMENT_URL
             if not public_url:
-                raise ValueError(MISSING_PAYMENT_URL_ERROR)
+                raise PaymentURLConfigurationError(MISSING_PAYMENT_URL_ERROR)
             from booking.payment_access import school_payment_base_url
             try:
                 public_url = school_payment_base_url(delivery.group.client)
             except ValueError as exc:
-                raise ValueError(INVALID_PAYMENT_URL_ERROR) from exc
+                raise PaymentURLConfigurationError(INVALID_PAYMENT_URL_ERROR) from exc
             payment_url = payment_url_for_group(public_url, delivery.group)
         values = {
             'order_number': delivery.group.order_number,

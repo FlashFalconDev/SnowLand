@@ -1,10 +1,12 @@
 """Embed group QR bytes in authorized mail, never publish a private file URL."""
 from email.mime.image import MIMEImage
 from pathlib import PurePosixPath
-from django.conf import settings
-from django.core.mail import EmailMultiAlternatives
+
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.mail import EmailMultiAlternatives
 from django.utils.html import escape
+
+from Client.outbound_email import send_tenant_email
 from .media_files import validate_course_upload
 
 
@@ -40,7 +42,7 @@ def send_inline_group_qr(subject, body, delivery):
     if kind != 'photo' or {'.png': 'png', '.jpg': 'jpeg', '.webp': 'webp'}.get(extension) != subtype:
         raise ValueError('上課群組 QR 碼圖片已損壞，請重新上傳')
     cid = f'class-group-qr-{delivery.pk}@snowland'
-    message = EmailMultiAlternatives(subject or 'SnowLand 通知', body, settings.DEFAULT_FROM_EMAIL, [delivery.recipient])
+    message = EmailMultiAlternatives(subject or 'SnowLand 通知', body, to=[delivery.recipient])
     message.mixed_subtype = 'related'
     html = '<p>' + str(escape(body)).replace('\n', '<br>') + '</p>'
     if delivery.group.line_group_url:
@@ -54,4 +56,4 @@ def send_inline_group_qr(subject, body, delivery):
     image.add_header('Content-ID', f'<{cid}>')
     image.add_header('Content-Disposition', 'inline', filename='class-group-qr'+PurePosixPath(name).suffix.lower())
     message.attach(image)
-    return message.send()
+    return send_tenant_email(message, client_id=delivery.group.client_id)
