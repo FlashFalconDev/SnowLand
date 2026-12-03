@@ -234,18 +234,9 @@ def coach_occupancy_bookings(coach_ids=None):
 
 
 def hard_coach_bookings(bookings):
-    now = timezone.localtime()
-    # Reassigning a reservation moves all its lessons, including siblings on other dates.
-    locked = Booking.objects.live().filter(reservation_id=OuterRef('reservation_id')).filter(
-        Q(date__lt=now.date()) | Q(date=now.date(), start_time__lte=now.time())
-        | Q(evaluations__isnull=False) | Q(payroll_lines__isnull=False),
-    )
-    return bookings.filter(
-        # Pending confirmations may have been set manually. Only an automatic
-        # assignment without a pending confirmation is safe to displace.
-        ~Q(reservation__status='auto_assigned') | Q(reservation__is_preferred_coach=True)
-        | Q(reservation__shared_course_class__isnull=False) | Exists(locked),
-    )
+    from .schedule_publication import movable_assignments
+
+    return bookings.exclude(reservation_id__in=movable_assignments().values('pk'))
 
 
 def snapshot_slot_coaches(snapshot):

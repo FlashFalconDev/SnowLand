@@ -5,6 +5,7 @@ import json
 from datetime import date, datetime, time, timedelta
 from urllib.parse import parse_qs, urlsplit
 from itertools import repeat
+from time import monotonic
 from unittest.mock import patch
 from uuid import uuid4
 from zipfile import ZipFile
@@ -1500,6 +1501,52 @@ class OrderImportTests(TestCase):
         self.assertCountEqual(bookings.values_list('reservation__preferred_coach_id', flat=True),
                               [coach.pk for coach in coaches])
 
+    def _check_parallel_import(self, groups, days, coaches, *, repeats=1):
+        self.template.max_capacity = 50
+        self.template.save(update_fields=['max_capacity'])
+        monday = self.day + timedelta(days=-self.day.weekday() % 7)
+        for index in range(coaches):
+            existing = self.occupy_coach(self.coach(), monday + timedelta(days=6))
+            existing.start_time, existing.end_time = time(6), time(7, index)
+            existing.save(update_fields=['start_time', 'end_time'])
+
+        for run in range(repeats):
+            with self.subTest(groups=groups, days=days, coaches=coaches, run=run + 1):
+                dates = [monday + timedelta(days=run + offset) for offset in range(days)]
+                rows = [
+                    self.row(**{DAY: day, KEY: f'parallel-{run}', NOTE: f'第{group}組', ORIGINAL: 1000})
+                    for day in dates for group in range(groups)
+                ]
+                rows[0][RECEIVED] = 1000 * len(rows)
+                preview = self.preview(*rows)
+                order, = preview['order_results']
+                self.assertEqual(order['status'], 'ready')
+                began = monotonic()
+                result, = self.commit(preview)['commit_results']
+                elapsed = monotonic() - began
+
+                self.assertEqual(result['status'], 'created')
+                self.assertEqual([row['status'] for row in result['scheduling']], ['assigned'] * len(rows))
+                bookings = Booking.objects.filter(reservation__group_id=result['order_id'], is_scheduled=True)
+                for day in dates:
+                    assigned = list(bookings.filter(date=day).values_list('reservation__preferred_coach_id', flat=True))
+                    self.assertEqual(len(assigned), groups)
+                    self.assertNotIn(None, assigned)
+                    self.assertEqual(len(set(assigned)), groups)
+                self.assertLess(elapsed, 2 * days + 1, f'Import commit took {elapsed:.2f}s')
+
+    def test_import_two_parallel_groups_over_three_days(self):
+        self._check_parallel_import(groups=2, days=3, coaches=18)
+
+    def test_import_three_parallel_groups_over_two_days(self):
+        self._check_parallel_import(groups=3, days=2, coaches=12)
+
+    def test_import_four_parallel_groups_repeatedly(self):
+        self._check_parallel_import(groups=4, days=1, coaches=18, repeats=3)
+
+    def test_import_two_parallel_groups_on_one_day(self):
+        self._check_parallel_import(groups=2, days=1, coaches=18)
+
     def test_import_keeps_named_coach_and_leaves_unfillable_block_for_admin(self):
         coach = self.coach()
         tomorrow = self.day + timedelta(days=1)
@@ -1595,14 +1642,14 @@ class OrderImportTests(TestCase):
         coach = self.coach()
         preview = self.preview(self.row(), self.row(**{KEY: '0002', DAY: self.day + timedelta(days=1)}))
 
-        def fail_first(*, reservations_to_assign, same_coach_groups):
+        def fail_first(*, reservations_to_assign, new_order):
             reservation, = reservations_to_assign
             if reservation.bookings.get().date == self.day:
                 reservation.preferred_coach = coach
                 reservation.save(update_fields=['preferred_coach'])
                 reservation.bookings.update(is_scheduled=True)
                 raise IntegrityError('simulated scheduling failure')
-            return assign_coachs(reservations_to_assign=reservations_to_assign, same_coach_groups=same_coach_groups)
+            return assign_coachs(reservations_to_assign=reservations_to_assign, new_order=new_order)
 
         with patch('booking.order_import.service.assign_coachs', side_effect=fail_first):
             result = self.commit(preview)

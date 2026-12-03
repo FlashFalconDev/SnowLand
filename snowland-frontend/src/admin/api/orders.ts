@@ -47,6 +47,7 @@ export interface OrderReservation {
   preferred_coach_id: number | null
   preferred_coach: string | null
   is_preferred_coach: boolean
+  scheduling_locked?: boolean
   shared_course_class_id?: number | null
   shared_class_status?: 'collecting' | 'ready' | 'cancelled' | null
   language: string
@@ -297,6 +298,10 @@ export async function updateOrder(
 ): Promise<{ code: number; msg: string }> {
   const res = (await adminApi.put(`/orders/${id}/`, payload)) as unknown as ActionResp
   return res
+}
+
+export async function setOrderSchedulingLock(orderId: number, reservationId: number, locked: boolean) {
+  return await adminApi.put(`/orders/${orderId}/reservations/${reservationId}/scheduling-lock/`, { locked }) as unknown as ActionResp
 }
 
 import type { ForeignPaymentCurrency, PaymentCurrency } from '../../utils/settlementPreview'

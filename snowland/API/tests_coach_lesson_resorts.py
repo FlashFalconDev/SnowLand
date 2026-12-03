@@ -93,6 +93,19 @@ class CoachLessonResortsTests(TestCase):
             live.date.isoformat(), (self.today + timedelta(days=5)).isoformat(),
         ])
 
+    def test_coach_roster_respects_the_assignment_publication_deadline(self):
+        booking = self.book(8, coach=self.peer, status='auto_assigned')
+        reservation = booking.reservation
+        reservation.assignment_unpublished_until = self.now + timedelta(seconds=1)
+        reservation.save(update_fields=['assignment_unpublished_until'])
+        self.assertEqual(self.get()[8]['resorts'], [])
+
+        reservation.assignment_unpublished_until = self.now
+        reservation.save(update_fields=['assignment_unpublished_until'])
+        self.assertEqual(self.get()[8]['resorts'], [
+            {'resort': self.resort.display_name, 'coaches': [self.peer.name]},
+        ])
+
     def test_uses_configured_vehicle_policy(self):
         policy = VehiclePolicy.objects.create(client=self.tenant)
         policy.exempt_resorts.add(self.resort)

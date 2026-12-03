@@ -19,6 +19,7 @@ from booking.learning_portal import (
 )
 from booking.media_files import save_album_upload
 from booking.models import Booking, CourseAlbumAsset, MemberDetail, Reservation
+from booking.schedule_publication import visible_assignments
 from Client.tenant_settings import course_album_coach_delete_enabled
 from .admin_views import (
     CourseEvaluationAdminViewSet, IsTenantCoach, IsTenantManager, PayrollCsrfMixin,
@@ -32,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 def coach_bookings(request):
     return Booking.objects.filter(
+        visible_assignments('reservation__'),
         reservation__group__client=request.tenant,
         reservation__status__in=CONFIRMED_COURSE_STATES,
         reservation__preferred_coach__user=request.user,

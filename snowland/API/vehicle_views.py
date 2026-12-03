@@ -30,6 +30,7 @@ from Control.tenant_memberships import staff_profile
 from Resorts.models import Campus, Resorts
 from booking.media_files import private_file_response, validate_course_upload
 from booking.models import Booking
+from booking.schedule_publication import visible_assignments
 from .admin_permissions import can_manage_vehicle_petty_cash, has_vehicle_petty_cash_apply_grant, user_has_admin_permission
 from .admin_views import _resolve_campus_scope, _resolve_tenant, SCHEDULED_RESERVATION_STATUSES
 from .payroll_security import PayrollCsrfMixin
@@ -77,7 +78,7 @@ def coach_lesson_resorts(request, client_code):
     campuses = coach.campuses.filter(client=tenant, is_active=True)
     policy = VehiclePolicy.objects.filter(client=tenant).first()
     bookings = lesson_vehicle_bookings(tenant, campuses, start, end, vehicle_exempt_resorts(tenant, policy))
-    rows = bookings.filter(reservation__preferred_coach__client=tenant).order_by(
+    rows = bookings.filter(visible_assignments("reservation__"), reservation__preferred_coach__client=tenant).order_by(
         'date', 'reservation__resort__display_name', 'reservation__resort_id',
     ).values_list(
         'date', 'reservation__resort_id', 'reservation__resort__display_name',

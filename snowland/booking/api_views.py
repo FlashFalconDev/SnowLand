@@ -2545,7 +2545,7 @@ class CreateReservationAPI(APIView):
 
                 success, report = measure_scheduling(
                     tenant_client.pk, SchedulingSource.CHECKOUT, assign_coachs,
-                    reservations_to_assign=reservations_need_scheduling,
+                    reservations_to_assign=reservations_need_scheduling, new_order=True,
                 )
 
                 if not success:
@@ -2573,6 +2573,9 @@ class CreateReservationAPI(APIView):
                     }, status=status.HTTP_200_OK)
 
                 msg = f'成功創建 {len(created_group_ids)} 個預約並完成教練分配'
+                for original_id, split_ids in report.get('split_reservation_ids', {}).items():
+                    for split_id in split_ids:
+                        reservation_discount_rules[split_id] = reservation_discount_rules.get(original_id, ())
             else:
                 # 雪場未啟用自動排課
                 msg = f'成功創建 {len(created_group_ids)} 個預約（等待手動分配教練）'
@@ -2601,7 +2604,7 @@ class CreateReservationAPI(APIView):
                     'shared_class_status': 'collecting',
                 }, status=status.HTTP_200_OK)
 
-            if has_pending_coach_confirmation(created_reservations):
+            if any(group_has_pending_coach_confirmation(group) for group in reservation_groups):
                 return Response({
                     'code': 200,
                     'msg': PENDING_COACH_CONFIRMATION_MESSAGE,
@@ -4292,7 +4295,7 @@ class SuperScheduleAPI(APIView):
 
                 success, report = measure_scheduling(
                     tenant_client.pk, SchedulingSource.CHECKOUT, assign_coachs,
-                    reservations_to_assign=reservations_need_scheduling,
+                    reservations_to_assign=reservations_need_scheduling, fallback=False,
                 )
 
                 if not success:
