@@ -532,6 +532,9 @@ function StaffPositionManager({ onClose }: { onClose: () => void }) {
         </fieldset>
         <div className="space-y-3">
           <p className="text-sm font-semibold">可使用的側欄分頁</p>
+          {choices.has('email_settings') && <p className="text-sm text-gray-500 dark:text-gray-400">
+            寄件信箱設定需在此手動勾選並儲存。
+          </p>}
           {groups.map(group => <fieldset key={group.label} className="grid gap-1 rounded-lg border border-gray-200 px-3 pb-2 sm:grid-cols-2 dark:border-gray-700">
             <legend className="px-1 text-xs text-gray-500 dark:text-gray-400">{group.label}</legend>
             {group.permissions.map(([permission, labels]) => <label key={permission} className="flex min-h-9 items-center gap-2 text-sm">

@@ -3,6 +3,7 @@ from rest_framework.routers import DefaultRouter
 
 from .views import LoginView, CustomTokenRefreshView, client_ip
 from .viewsManagerSet import ViewsManagerSet
+from .email_settings import EmailSettingsView, EmailSettingsTestView
 from .admin_views import (
     SiteContentAdminViewSet,
     CoachAdminViewSet,
@@ -169,6 +170,8 @@ urlpatterns = [
     path('admin/<str:client_code>/coach/my-leaves/', coach_my_leaves, name='admin-coach-my-leaves'),
     path('admin/<str:client_code>/coach/apply-leave/', coach_apply_leave, name='admin-coach-apply-leave'),
     path('admin/<str:client_code>/payment-settings/', payment_settings_view, name='admin-payment-settings'),
+    path('admin/<str:client_code>/email-settings/', EmailSettingsView.as_view(), name='admin-email-settings'),
+    path('admin/<str:client_code>/email-settings/test/', EmailSettingsTestView.as_view(), name='admin-email-settings-test'),
     path('admin/<str:client_code>/newebpay-settings/', newebpay_settings_view, name='admin-newebpay-settings'),
     path('social/meta/callback/', meta_callback, name='meta-social-callback'),
     path('admin/<str:client_code>/', include(admin_router.urls)),

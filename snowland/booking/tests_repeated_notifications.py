@@ -139,7 +139,7 @@ class RepeatedNotificationTests(TestCase):
         template = self.template('missing_documents')
         template.repeat_interval_days = 1
         template.save()
-        with patch('booking.management.commands.process_snowland_jobs.send_mail', side_effect=RuntimeError('QA offline')):
+        with patch('booking.management.commands.process_snowland_jobs.send_tenant_email', side_effect=RuntimeError('QA offline')):
             self.jobs(); self.jobs()
         self.assertEqual(template.deliveries.filter(status='failed').count(), 2)
         self.assertEqual(template.deliveries.count(), 2)

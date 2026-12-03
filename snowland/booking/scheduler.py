@@ -1173,13 +1173,11 @@ def check_availability_and_get_suggestions(courses):
     return False, {"conflicts": final_report_conflicts}
 
 
-def send_gmail(subject, body, to_email):
-    from django.conf import settings
-    from django.core.mail import send_mail
+def send_gmail(subject, body, to_email, *, client_id):
+    from django.core.mail import EmailMessage
+    from Client.outbound_email import send_tenant_email
 
-    delivered = send_mail(subject, body, settings.DEFAULT_FROM_EMAIL, [to_email])
-    if delivered != 1:
-        raise RuntimeError('郵件服務未確認送出')
+    send_tenant_email(EmailMessage(subject, body, to=[to_email]), client_id=client_id)
     return 'ok'
 
 def reassign_single_reservation(reservation_id):

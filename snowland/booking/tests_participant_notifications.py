@@ -217,14 +217,14 @@ class ParticipantNotificationTests(TestCase):
 
     def test_email_transport_failure_is_recorded_failed_not_claimed_sent(self):
         template = self.template()
-        with patch('booking.management.commands.process_snowland_jobs.send_mail', side_effect=RuntimeError('QA transport offline')):
+        with patch('booking.management.commands.process_snowland_jobs.send_tenant_email', side_effect=RuntimeError('QA transport offline')):
             self.jobs()
         self.assertEqual(NotificationDelivery.objects.filter(template=template, status='failed').count(), 3)
         self.assertFalse(NotificationDelivery.objects.filter(template=template, status='sent').exists())
 
     def test_zero_messages_reported_by_transport_is_failed_not_sent(self):
         template = self.template()
-        with patch('booking.management.commands.process_snowland_jobs.send_mail', return_value=0):
+        with patch('booking.management.commands.process_snowland_jobs.send_tenant_email', return_value=0):
             self.jobs()
         self.assertEqual(NotificationDelivery.objects.filter(template=template, status='failed').count(), 3)
         self.assertFalse(NotificationDelivery.objects.filter(template=template, status='sent').exists())

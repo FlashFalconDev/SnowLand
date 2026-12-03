@@ -121,20 +121,25 @@ class GroupQRNotificationTests(TestCase):
         self.jobs()
         self.assertEqual(len(mail.outbox), 0)
         self.assertEqual(NotificationDelivery.objects.filter(status='failed').count(), 3)
+        self.assertEqual(set(NotificationDelivery.objects.values_list('error_message', flat=True)), {
+            '上課群組 QR 碼圖片已損壞，請重新上傳',
+        })
         self.assertEqual(NotificationDelivery.objects.filter(payload__has_key='in_app_mirror_of').count(), 0)
         NotificationDelivery.objects.all().delete()
         self.group.line_group_qr.storage.delete(self.group.line_group_qr.name)
         self.jobs()
         self.assertEqual(len(mail.outbox), 0)
         self.assertEqual(NotificationDelivery.objects.filter(status='failed').count(), 3)
-        for row in NotificationDelivery.objects.all():
-            self.assertNotIn(self.directory.name, row.error_message)
+        self.assertEqual(set(NotificationDelivery.objects.values_list('error_message', flat=True)), {
+            '上課群組 QR 碼圖片無法讀取，請重新上傳',
+        })
 
     def test_failed_mail_transport_does_not_create_successful_qr_inbox(self):
         self.template()
         with patch('booking.group_qr_notifications.EmailMultiAlternatives.send', side_effect=RuntimeError('QA send failed')):
             self.jobs()
         self.assertEqual(NotificationDelivery.objects.filter(status='failed').count(), 3)
+        self.assertEqual(set(NotificationDelivery.objects.values_list('error_message', flat=True)), {'smtp_unavailable'})
         self.assertEqual(NotificationDelivery.objects.filter(payload__has_key='in_app_mirror_of').count(), 0)
 
     def test_dry_run_or_refunded_order_does_not_send_qr(self):

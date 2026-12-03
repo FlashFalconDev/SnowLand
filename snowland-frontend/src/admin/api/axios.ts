@@ -51,7 +51,9 @@ adminApi.interceptors.request.use(
 adminApi.interceptors.response.use(
   (response) => response.data,
   (error) => {
-    console.error('[Admin API Error]', error.response?.status, error.response?.data || error.message)
+    if (!error.config?.url?.startsWith('/email-settings/')) {
+      console.error('[Admin API Error]', error.response?.status, error.response?.data || error.message)
+    }
     return Promise.reject(error)
   }
 )

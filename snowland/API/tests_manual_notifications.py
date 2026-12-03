@@ -53,7 +53,7 @@ class ManualNotificationTests(TestCase):
         preview = self.api.post(self.base+'preview/', self.data, format='json')
         self.assertEqual(preview.data['data']['target_label'], sn)
 
-    @patch('booking.management.commands.process_snowland_jobs.send_mail')
+    @patch('booking.management.commands.process_snowland_jobs.send_tenant_email')
     def test_send_publishes_immediately_to_three_inboxes_without_external_transport(self, send_mail):
         response, data = self.send()
         self.assertEqual(response.status_code, 200, response.data)
