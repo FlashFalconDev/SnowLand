@@ -518,6 +518,7 @@
       "name": "寄件信箱設定",
       "routes": {
         "console": "/{client_code}/console/email-settings",
+        "legacyPasswordReset": "/accounts/password/reset/",
         "settingsApi": "/api/admin/{client_code}/email-settings/",
         "testApi": "/api/admin/{client_code}/email-settings/test/"
       },
@@ -528,9 +529,9 @@
           "id": "tenant-email-configuration-and-delivery",
           "commands": [
             "cd snowland; python manage.py test API.tests_email_settings booking.tests_tenant_email_delivery --settings=snowland.test_settings",
-            "cd snowland; python manage.py test API.tests_email_settings booking.tests_tenant_email_delivery --settings=snowland.test_settings_mysql"
+            "cd snowland; python manage.py test API.tests_email_settings booking.tests_tenant_email_delivery --settings=snowland.test_settings_mysql --parallel 1"
           ],
-          "expected": "候選寄送先測後存，驗證租戶角色、版本、遮罩、金鑰與限流。舊帳號信只用唯一啟用租戶的 SMTP，租戶歸屬不明時停止寄送。出站失敗記固定 SMTP 錯誤碼，付款到期、取消與改單結果保留。"
+          "expected": "候選寄送先測後存，驗證租戶角色、版本、遮罩、金鑰與限流。舊帳號信在啟用中的租戶合計僅有一筆已啟用寄件設定時使用該設定。零筆或多筆時記 tenant_missing、無 SMTP 連線且回覆相同。明確選用的本機 backend 在沒有寄件設定時仍可寄出舊帳號信。出站失敗記固定 SMTP 錯誤碼或安全的應用程式訊息，付款到期、取消與改單結果保留。"
         },
         {
           "id": "console-tenant-email-settings",
@@ -544,7 +545,7 @@
           ],
           "steps": [
             "由全校區總部帳號確認設定入口、密碼遮罩、測試收件人與啟用開關。",
-            "測試寄送並查看回饋，儲存啟用後清除密碼。換未授權帳號確認側欄和直接網址都受保護。"
+            "測試寄送並儲存啟用。修改欄位後確認停用警告與開關狀態，再次測試並勾選啟用時警告消失。清除密碼後寄件停用。換未授權帳號確認側欄和直接網址都受保護。"
           ],
           "expected": "設定只在儲存時套用，只有測試成功可開啟，清除後停用。未就緒時顯示聯絡管理員的提示。"
         }

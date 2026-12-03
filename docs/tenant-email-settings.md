@@ -11,6 +11,8 @@
 
 發布後請小陌到「設定 → 員工與權限 → 職位設定」，對 Lily 的全校區總部管理員職位手動勾選「寄件信箱設定」並儲存。既有職位維持原授權。只有具本租戶全校區總部角色及明確 `email_settings` 授權的人可查看、修改與測試。
 
+從套用此版本到 Lily 完成測試並儲存啟用設定，缺少寄件設定期間到期的背景 Email 會被標為 `failed`（`settings_missing`），啟用後不會自動重寄。若正式環境目前依賴全站 `EMAIL_*` 寄信，出站信會停到租戶寄件設定啟用。發布計畫請安排 Lily 在套用後立即操作，並確認這段期間的失敗紀錄。
+
 ## Lily 操作步驟
 
 1. 確認要使用的 Google Workspace 信箱可登入、收信和回信。開啟兩步驟驗證並建立專供 SnowLand 的 16 碼應用程式密碼。請把密碼直接貼入後台遮罩欄，避免貼到聊天或工單。[Google 應用程式密碼](https://support.google.com/accounts/answer/185833)
@@ -20,7 +22,7 @@
 
 ## 寄送狀態及 Workspace 限制
 
-- 正式寄信只從所屬租戶已啟用的設定寄出。舊的 `/accounts/` 帳號信沒有租戶路徑，只有恰好一個啟用租戶時才能判定寄件設定。租戶歸屬缺失、未設定、停用或缺少可用金鑰時，出站在連線前失敗。全站 `EMAIL_*` 或 localhost SMTP 沒有備援用途。只有 Django 的 console、locmem、filebased、dummy backend 明確選為本機模式時，普通出站才走該 backend。設定頁的測試寄送直接驗證候選 SMTP，即使應用程式的普通出站走本機 backend。
+- 正式寄信只從所屬租戶已啟用的設定寄出。舊的 `/accounts/` 帳號信沒有租戶路徑，只在啟用中的租戶合計恰好有一筆已啟用寄件設定時使用該設定。符合條件的設定為零筆或多筆時，系統記錄 `legacy_account_email`／`tenant_missing`、不連線，並維持相同的受理回覆。租戶歸屬缺失、未設定、停用或缺少可用金鑰時，出站在連線前失敗。全站 `EMAIL_*` 或 localhost SMTP 沒有備援用途。明確選用 Django 的 console、locmem、filebased、dummy backend 時，普通出站走該 backend，舊帳號信可在沒有寄件設定時本機寄送。設定頁的測試寄送直接驗證候選 SMTP。
 - 訂單、付款、到期取消、排課及聯絡留言的業務結果與 SMTP 寄送分開。寄送失敗會留下安全原因及原本的失敗狀態，密碼重設維持一般受理回覆。SMTP 已接受只代表伺服器接手，實際投遞請核對收件匣。
 - 付費 Workspace 帳號一般限滾動 24 小時約 2,000 封，試用帳號通常 500 封。手動寄信、別名共用同一使用者配額，另有收件人及短時間流量限制。[Google Workspace 寄信上限](https://knowledge.workspace.google.com/admin/gmail/gmail-sending-limits-in-google-workspace)
 - 如果 Workspace 政策限制應用程式密碼，由 Workspace 管理員評估 SMTP relay 或 OAuth，再另訂 SnowLand 的設定與驗證。第一版的允許主機僅 `smtp.gmail.com`。[Google SMTP relay](https://knowledge.workspace.google.com/admin/gmail/advanced/route-outgoing-smtp-relay-messages-through-google)
