@@ -4204,6 +4204,9 @@ def customers_list(request, client_code):
         return denied
     if loyalty:
         _require_headquarters(request)
+    elif user_has_admin_permission(request.user, 'member_merge', request.tenant):
+        from django.middleware.csrf import get_token
+        get_token(request._request)
     """聚合 User + 預約紀錄成為 Customer"""
     # 注入 tenant（FBV 的 view kwargs 來自 client_code 參數）
     if not getattr(request, 'tenant', None):
@@ -4264,6 +4267,7 @@ def customers_list(request, client_code):
             'snowboard_skills': list(latest_md.snowboard_skills) if latest_md and latest_md.snowboard_skills else [],
             'ski_skills': list(latest_md.ski_skills) if latest_md and latest_md.ski_skills else [],
             'notes': '',
+            'is_active': u.is_active,
             'is_manager': bool(profile and profile.is_manager),
             'is_coach': bool(profile and profile.is_coach),
             'loyalty': ({'alumni_verified': loyalty_accounts[u.id].alumni_verified,

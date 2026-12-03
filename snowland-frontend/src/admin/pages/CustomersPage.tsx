@@ -2,8 +2,9 @@
  * 會員管理（接 API）
  */
 import { useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
+import { campusScopeKey, currentClientCode } from '@/utils/tenant'
 import { Search, Eye, Mail, Phone, X, Loader2, AlertCircle, Shield } from 'lucide-react'
 import { fetchCustomers, type Customer } from '../api/customers'
 import { fetchAdminMe } from '../api/auth'
@@ -11,10 +12,12 @@ import { hasAdminPermission } from '../permissions'
 import ManualNotificationComposer from '../components/ManualNotificationComposer'
 import MemberLoyaltyPanel from '../components/MemberLoyaltyPanel'
 import LoyaltyPolicyPanel from '../components/LoyaltyPolicyPanel'
+import MemberMergePanel from '../components/MemberMergePanel'
 
 const PRIMARY = '#8b5cf6'
 
 export default function CustomersPage({ loyalty = false }: { loyalty?: boolean }) {
+  const queryClient = useQueryClient()
   const { data: adminMe } = useQuery({ queryKey: ['admin', 'me'], queryFn: fetchAdminMe })
   const { data: customers = [], isLoading, error } = useQuery({
     queryKey: ['admin', 'customers', { loyalty }],
@@ -23,6 +26,7 @@ export default function CustomersPage({ loyalty = false }: { loyalty?: boolean }
 
   const [search, setSearch] = useState('')
   const [viewingId, setViewingId] = useState<number | null>(null)
+  const [mergeComplete, setMergeComplete] = useState(false)
 
   const filtered = customers.filter((c) =>
     !search || c.name.includes(search) || c.email.includes(search) || c.phone.includes(search)
@@ -31,6 +35,8 @@ export default function CustomersPage({ loyalty = false }: { loyalty?: boolean }
   const viewing = viewingId ? customers.find((c) => c.id === viewingId) : null
   const canManageStaff = !!adminMe?.user && hasAdminPermission(adminMe.user, 'staff')
     && (adminMe.user.is_superuser || adminMe.user.role === 'hq_admin')
+  const canMerge = !loyalty && hasAdminPermission(adminMe?.user, 'member_merge')
+    && (localStorage.getItem(campusScopeKey(currentClientCode())) || 'all') === 'all'
 
   return (
     <div className="space-y-6">
@@ -39,6 +45,7 @@ export default function CustomersPage({ loyalty = false }: { loyalty?: boolean }
         <p className="text-gray-500 dark:text-gray-400 mt-1">查看目前校區範圍內的會員資料、預約紀錄與滑雪程度</p>
       </div>
       {loyalty && <LoyaltyPolicyPanel />}
+      {mergeComplete && <p role="status" className="rounded-lg bg-green-50 p-3 text-sm text-green-800">帳號已合併，來源帳號已停用。</p>}
 
       <div className="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-4">
         <div className="relative">
@@ -76,6 +83,7 @@ export default function CustomersPage({ loyalty = false }: { loyalty?: boolean }
                           {(c.name || c.email).charAt(0).toUpperCase()}
                         </div>
                         <div className="font-medium text-gray-900 dark:text-white whitespace-nowrap">{c.name}</div>
+                        {c.is_active === false && <span className="text-xs text-gray-500 dark:text-gray-400">已停用</span>}
                       </div>
                     </td>
                     <td className="px-5 py-3 text-gray-600 dark:text-gray-300 hidden md:table-cell">
@@ -87,7 +95,7 @@ export default function CustomersPage({ loyalty = false }: { loyalty?: boolean }
                     <td className="px-5 py-3 font-medium text-gray-900 dark:text-white hidden md:table-cell whitespace-nowrap">NT$ {c.total_spent.toLocaleString()}</td>
                     <td className="px-5 py-3 text-gray-600 dark:text-gray-300 hidden xl:table-cell whitespace-nowrap">{c.last_visit || '—'}</td>
                     <td className="px-5 py-3 text-right">
-                      <button aria-label={`查看會員 ${c.name}`} onClick={() => setViewingId(c.id)} className="min-h-11 min-w-11 p-2 text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><Eye size={16} /></button>
+                      <button aria-label={`查看會員 ${c.name}`} onClick={() => { setMergeComplete(false); setViewingId(c.id) }} className="min-h-11 min-w-11 p-2 text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><Eye size={16} /></button>
                     </td>
                   </tr>
                 ))}
@@ -103,28 +111,52 @@ export default function CustomersPage({ loyalty = false }: { loyalty?: boolean }
         </div>
       </div>
 
-      {viewing && <CustomerDetailDrawer customer={viewing} canManageStaff={canManageStaff && !loyalty} loyalty={loyalty} onClose={() => setViewingId(null)} />}
+      {viewing && <CustomerDetailDrawer key={viewing.id} customer={viewing}
+        canManageStaff={canManageStaff && !loyalty} loyalty={loyalty} onClose={() => setViewingId(null)}
+        mergeTargets={canMerge && viewing.is_active ? customers.filter((c) => c.id !== viewing.id
+          && c.is_active === true && !c.is_manager && !c.is_coach) : []}
+        onMerged={(targetId) => {
+          setViewingId(targetId)
+          setMergeComplete(true)
+          setSearch('')
+          void queryClient.invalidateQueries({ queryKey: ['admin'] })
+        }} />}
     </div>
   )
 }
 
-function CustomerDetailDrawer({ customer, canManageStaff, loyalty, onClose }: { customer: Customer; canManageStaff: boolean; loyalty: boolean; onClose: () => void }) {
+function CustomerDetailDrawer({ customer, canManageStaff, loyalty, onClose, mergeTargets, onMerged }: {
+  customer: Customer
+  canManageStaff: boolean
+  loyalty: boolean
+  onClose: () => void
+  mergeTargets: Customer[]
+  onMerged: (targetId: number) => void
+}) {
   const [composing, setComposing] = useState(false)
+  const [merging, setMerging] = useState(false)
+  const [mergeBusy, setMergeBusy] = useState(false)
   const { data: adminMe } = useQuery({ queryKey: ['admin', 'me'], queryFn: fetchAdminMe })
   const canNotify = hasAdminPermission(adminMe?.user, 'notifications') && hasAdminPermission(adminMe?.user, 'member_directory') && !loyalty
     && !['campus_manager', 'campus_principal'].includes(adminMe?.user?.role || '')
   return (
     <>
       {composing && <ManualNotificationComposer initialTarget={{ kind: 'member', id: customer.id, label: customer.name }} onClose={() => setComposing(false)} />}
-      <div className="fixed inset-0 z-40 bg-black/50 animate-fadeIn" onClick={onClose} />
+      <div className="fixed inset-0 z-40 bg-black/50 animate-fadeIn" onClick={mergeBusy ? undefined : onClose} />
       <div role="dialog" aria-modal="true" aria-label={`${customer.name}的會員資料`} className="fixed inset-y-0 right-0 z-50 w-full max-w-xl bg-white dark:bg-gray-800 shadow-2xl flex flex-col animate-slideIn">
         <div className="px-6 py-4 flex items-center justify-between text-white" style={{ background: `linear-gradient(135deg, ${PRIMARY} 0%, #7c3aed 100%)` }}>
           <h2 className="text-lg font-semibold">{customer.name}</h2>
-          <button onClick={onClose} aria-label="關閉會員資料" className="text-white/80 hover:text-white"><X size={20} /></button>
+          <button onClick={onClose} disabled={mergeBusy} aria-label="關閉會員資料" className="text-white/80 hover:text-white"><X size={20} /></button>
         </div>
 
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
           {canNotify && <button onClick={() => setComposing(true)} className="rounded-lg bg-violet-500 px-4 py-2 text-sm font-semibold text-white">發送站內通知給此會員</button>}
+          {!customer.is_manager && !customer.is_coach && mergeTargets.length > 0 && (
+            merging
+              ? <MemberMergePanel customer={customer} targets={mergeTargets} onBusy={setMergeBusy}
+                onCancel={() => setMerging(false)} onMerged={onMerged} />
+              : <button type="button" onClick={() => setMerging(true)} className="ml-2 min-h-11 rounded-lg border border-violet-500 px-4 text-sm font-semibold text-violet-700 dark:text-violet-300">合併帳號</button>
+          )}
           {loyalty && <MemberLoyaltyPanel userId={customer.id} />}
           <div className="grid grid-cols-2 gap-3">
             <div className="bg-gray-50 dark:bg-gray-700 rounded-lg p-4">
