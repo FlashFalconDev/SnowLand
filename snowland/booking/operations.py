@@ -51,6 +51,24 @@ def course_completion_block_reason(reservation, bookings, paid, now):
     return ''
 
 
+def sync_pending_assessment_coach(reservation):
+    """Keep existing assessments with the current assignment under the order lock."""
+    if reservation.status == 'completed' or not reservation.preferred_coach_id:
+        return
+    CourseEvaluation.objects.filter(
+        booking_id__in=reservation.bookings.live().values('pk'),
+    ).exclude(coach_id=reservation.preferred_coach_id).update(coach_id=reservation.preferred_coach_id)
+
+
+def reset_rescheduled_assessment(booking, previous_slot):
+    """Reopen the assessment when a lesson moves to a slot that has yet to end."""
+    if previous_slot == (booking.date, booking.start_time, booking.end_time):
+        return
+    now = timezone.localtime()
+    if (booking.date, booking.end_time) > (now.date(), now.time()):
+        CourseEvaluation.objects.filter(booking=booking, completed_at__isnull=False).update(completed_at=None)
+
+
 @transaction.atomic
 def confirm_course_completion(group_id, reservation_id, *, tenant, actor, as_coach=False):
     group = get_object_or_404(ReservationGroup.objects.live().select_for_update(), pk=group_id, client=tenant)
@@ -67,6 +85,7 @@ def confirm_course_completion(group_id, reservation_id, *, tenant, actor, as_coa
     if reason:
         raise CourseCompletionError(reason)
 
+    sync_pending_assessment_coach(reservation)
     reservation.status = 'completed'
     reservation.save(update_fields=['status'])
     members = list(reservation.members.live())

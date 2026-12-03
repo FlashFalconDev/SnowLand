@@ -1,5 +1,6 @@
 from datetime import datetime, time, timedelta
 from unittest.mock import patch
+from uuid import uuid4
 
 from django.contrib.auth.models import User
 from django.test import TestCase
@@ -8,9 +9,10 @@ from rest_framework.test import APIClient
 
 from Client.models import Client
 from Coach.course_summary import summarize_course_payroll
-from Coach.models import Coach
+from Coach.models import Coach, CoachCourseLevel, CoachResort
 from Control.models import TenantStaffMembership, UserProfile
-from Resorts.models import Campus
+from Coursekit.models import CourseCategory, CoursePricing, CourseTemplate, CourseType
+from Resorts.models import Campus, Resorts
 from booking.loyalty import DEFAULT_RULES, start_order_loyalty, sync_order_loyalty
 from booking.models import Booking, CourseEvaluation, MemberDetail, Payment, Reservation, ReservationGroup
 
@@ -149,8 +151,8 @@ class CoachCourseCompletionTests(TestCase):
             return self.admin.post(f'/api/admin/snowland/orders/{reservation.group_id}/complete-course/', payload, format='json')
         return self.api.patch(self.completion_url, payload, format='json')
 
-    def rows(self, **params):
-        response = self.api.get(self.completion_url, params)
+    def rows(self, api=None, **params):
+        response = (api or self.api).get(self.completion_url, params)
         self.assertEqual(response.status_code, 200, response.data)
         return response.data['data']['list']
 
@@ -277,3 +279,169 @@ class CoachCourseCompletionTests(TestCase):
         record = member_api.get(member_url).data['learning_records'][0]
         self.assertEqual(record['id'], evaluation.pk)
         self.assertEqual(record['technical_assessment'][0]['level'], 1)
+
+    def editable_course(self):
+        reservation, booking, member = self.course()
+        campus = Campus.objects.create(client=self.school, name='QA Campus', code='qa')
+        resort = Resorts.objects.create(client=self.school, name='QA Resort')
+        kind = CourseType.objects.create(
+            category=CourseCategory.objects.create(client=self.school, name='單板'), name='私人課',
+        )
+        template = CourseTemplate.objects.create(course_type=kind, name='半天', duration_hours=2)
+        template.resorts.add(resort)
+        pricing = CoursePricing.objects.create(
+            resort=resort, base_price_off_peak=10000, peak_season_surcharge=0, additional_person_fee=0, max_capacity=4,
+        )
+        pricing.templates.add(template)
+        reservation.group.campus = campus
+        reservation.group.save(update_fields=['campus'])
+        reservation.resort = resort
+        reservation.course_type = kind
+        reservation.course_template = template
+        reservation.number_of_people = 1
+        reservation.language = 'zh'
+        reservation.course_fee = 10000
+        reservation.save()
+        booking.course_template = template
+        booking.fee_snapshot = {'course': 10000}
+        booking.save(update_fields=['course_template', 'fee_snapshot'])
+        replacement_user = User.objects.create_user('replacement-coach')
+        replacement = Coach.objects.create(client=self.school, user=replacement_user, name='QA Replacement')
+        TenantStaffMembership.objects.create(client=self.school, user=replacement_user, is_coach=True, role='coach')
+        for coach in (self.coach, replacement):
+            coach.languages = ['zh']
+            coach.save(update_fields=['languages'])
+            coach.campuses.add(campus)
+            CoachResort.objects.create(coach=coach, resort=resort)
+            CoachCourseLevel.objects.create(coach=coach, course_type=kind, price_level='Lv1', ability_levels=['no_exp'])
+        replacement_api = APIClient()
+        replacement_api.force_authenticate(replacement_user)
+        return reservation, booking, member, replacement, replacement_api
+
+    def submit_assessment(self, booking, member):
+        revision = self.api.get(self.evaluations_url + 'rubric/').data['data']['revision']
+        response = self.api.patch(self.lesson_url(booking, member), {
+            'coach_notes': '已能安全煞車',
+            'completed_at': timezone.now().isoformat(),
+            'skill_review': {'revision': revision, 'entries': {'snowboard': {'scores': {'heel-leaf': 2}, 'next_steps': []}}},
+            'new_media': {'media_type': 'photo', 'url': 'https://example.test/lesson.jpg', 'is_public': False},
+        }, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        return response.data
+
+    def reassign(self, reservation, coach):
+        return self.admin.put(f'/api/admin/snowland/orders/{reservation.group_id}/', {
+            'action': 'save', 'reservation_updates': [{'reservation_id': reservation.pk, 'coach_id': coach.pk}],
+        }, format='json')
+
+    def test_reassigned_coach_can_take_over_and_confirm_the_existing_assessment(self):
+        self.check_reassigned_assessment(admin_confirms=False)
+
+    def test_admin_can_confirm_the_existing_assessment_for_the_reassigned_coach(self):
+        self.check_reassigned_assessment(admin_confirms=True)
+
+    def check_reassigned_assessment(self, *, admin_confirms):
+        reservation, booking, member, replacement, replacement_api = self.editable_course()
+        submitted = self.submit_assessment(booking, member)
+        changed = self.reassign(reservation, replacement)
+        self.assertEqual(changed.status_code, 200, changed.data)
+        assessments = self.rows(api=replacement_api, booking=booking.pk)[0]['evaluations']
+        self.assertEqual([row['id'] for row in assessments], [submitted['id']])
+        inherited = assessments[0]
+        self.assertEqual(inherited['coach'], replacement.pk)
+        for field in ('coach_notes', 'skill_snapshot', 'media', 'completed_at'):
+            self.assertEqual(inherited[field], submitted[field])
+        self.assertEqual(CourseEvaluation.objects.get(pk=submitted['id']).coach_id, replacement.pk)
+
+        lesson_url = self.lesson_url(booking, member)
+        self.assertEqual(self.rows(booking=booking.pk), [])
+        self.assertEqual(self.api.patch(lesson_url, {'coach_notes': '不能修改'}, format='json').status_code, 404)
+        self.assertEqual(self.confirm(reservation).status_code, 404)
+        notes = submitted['coach_notes']
+        if admin_confirms:
+            confirmed = self.confirm(reservation, admin=True)
+        else:
+            notes = '已能安全煞車並換刃'
+            saved = replacement_api.patch(lesson_url, {'coach_notes': notes}, format='json')
+            self.assertEqual(saved.status_code, 200, saved.data)
+            confirmed = replacement_api.patch(self.completion_url, {'reservation_id': reservation.pk}, format='json')
+        self.assertEqual(confirmed.status_code, 200, confirmed.data)
+
+        listed = replacement_api.get(self.evaluations_url).data['data']['list']
+        self.assertEqual([(row['id'], row['coach'], row['coach_notes']) for row in listed],
+                         [(submitted['id'], replacement.pk, notes)])
+        self.assertEqual(listed[0]['skill_snapshot'], submitted['skill_snapshot'])
+        self.assertEqual(listed[0]['media'], submitted['media'])
+        self.assertEqual(self.api.get(self.evaluations_url).data['data']['list'], [])
+        detail = f"{self.evaluations_url}{submitted['id']}/"
+        self.assertEqual(self.api.get(detail).status_code, 404)
+        self.assertEqual(self.api.patch(detail, {'coach_notes': '不能修改'}, format='json').status_code, 404)
+        rejected = self.reassign(reservation, self.coach)
+        self.assertEqual(rejected.status_code, 400, rejected.data)
+        self.assertEqual(CourseEvaluation.objects.get(pk=submitted['id']).coach_id, replacement.pk)
+
+    def test_existing_stale_owner_is_reconciled_on_save_or_confirmation(self):
+        reservation, booking, member, replacement, replacement_api = self.editable_course()
+        submitted = self.submit_assessment(booking, member)
+        # An assignment saved before the handoff existed can still have the old coach on the row.
+        Reservation.objects.filter(pk=reservation.pk).update(preferred_coach=replacement)
+        row = self.rows(api=replacement_api, booking=booking.pk)[0]['evaluations'][0]
+        self.assertEqual((row['id'], row['coach']), (submitted['id'], replacement.pk))
+        self.assertEqual(CourseEvaluation.objects.get(pk=submitted['id']).coach_id, self.coach.pk)
+
+        saved = replacement_api.patch(self.lesson_url(booking, member), {'coach_notes': '已複核評語'}, format='json')
+        self.assertEqual(saved.status_code, 200, saved.data)
+        self.assertEqual(CourseEvaluation.objects.get(pk=submitted['id']).coach_id, replacement.pk)
+        CourseEvaluation.objects.filter(pk=submitted['id']).update(coach=self.coach)
+        confirmed = self.confirm(reservation, admin=True)
+        self.assertEqual(confirmed.status_code, 200, confirmed.data)
+        evaluation = CourseEvaluation.objects.get(pk=submitted['id'])
+        self.assertEqual((evaluation.coach_id, evaluation.coach_notes), (replacement.pk, '已複核評語'))
+
+    def test_rescheduled_future_lesson_retains_assessment_as_an_unsubmitted_draft(self):
+        reservation, booking, member, replacement, _ = self.editable_course()
+        replacement.auto_assignment_enabled = False
+        replacement.save(update_fields=['auto_assignment_enabled'])
+        reservation.is_preferred_coach = True
+        reservation.save(update_fields=['is_preferred_coach'])
+        submitted = self.submit_assessment(booking, member)
+        new_day = timezone.localdate() + timedelta(days=2)
+        order_url = f'/api/admin/snowland/orders/{reservation.group_id}/'
+        draft = {'changes': [{
+            'reservation_id': reservation.pk,
+            'is_preferred_coach': False,
+            'courses': [{
+                'booking_id': booking.pk, 'template_id': booking.course_template_id, 'date': new_day.isoformat(),
+                'start_time': '09:00', 'end_time': '11:00',
+            }],
+        }]}
+        quote = self.admin.post(order_url + 'amendment-quote/', draft, format='json')
+        self.assertEqual(quote.status_code, 200, quote.data)
+        amended = self.admin.post(order_url + 'amendment-confirm/', {
+            **draft, 'quote_token': quote.data['data']['quote_token'], 'request_key': str(uuid4()),
+            'reason': 'QA 課程改期', 'confirmed': True, 'reschedule': True,
+        }, format='json')
+        self.assertEqual(amended.status_code, 201, amended.data)
+        booking.refresh_from_db()
+        self.assertEqual(booking.date, new_day)
+        self.assertTrue(booking.is_scheduled)
+        self.assertIsNone(CourseEvaluation.objects.get(pk=submitted['id']).completed_at)
+        pending = self.rows(booking=booking.pk)[0]
+        self.assertIn('尚未結束', pending['blocked_reason'])
+        self.assertEqual(pending['evaluations'], [])
+        lesson_url = self.lesson_url(booking, member)
+        self.assertEqual(self.api.patch(lesson_url, {'coach_notes': '還不能送出'}, format='json').status_code, 400)
+        self.assertEqual(self.confirm(reservation, admin=True).status_code, 400)
+
+        new_end = timezone.make_aware(datetime.combine(new_day, time(11)))
+        with patch('booking.operations.timezone.now', return_value=new_end):
+            restored = self.rows(booking=booking.pk)[0]['evaluations'][0]
+            self.assertEqual(restored['id'], submitted['id'])
+            self.assertIsNone(restored['completed_at'])
+            for field in ('coach_notes', 'skill_snapshot', 'media'):
+                self.assertEqual(restored[field], submitted[field])
+            resubmitted = self.api.patch(lesson_url, {'completed_at': new_end.isoformat()}, format='json')
+            self.assertEqual(resubmitted.status_code, 200, resubmitted.data)
+            confirmed = self.confirm(reservation)
+            self.assertEqual(confirmed.status_code, 200, confirmed.data)
+        self.assertEqual(CourseEvaluation.objects.get(pk=submitted['id']).completed_at, new_end)

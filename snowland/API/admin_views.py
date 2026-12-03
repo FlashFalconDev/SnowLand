@@ -61,6 +61,7 @@ from booking.models import (
 from booking.payment_access import PAYMENT_LINK_MAX_AGE, payment_url_for_group
 from booking.operations import (
     CourseCompletionError, coach_course_reservations, confirm_course_completion, course_completion_block_reason,
+    reset_rescheduled_assessment, sync_pending_assessment_coach,
 )
 from booking.order_testing import (
     FinancialHistoryTestOrderError, InsuranceLedgerTestOrderError, exclude_test_orders, financial_history_reasons,
@@ -2808,6 +2809,7 @@ class OrderAdminViewSet(ModelViewSet):
                         r.status = 'created'
                     r.bookings.live().update(is_scheduled=False)
                 r.save()
+                sync_pending_assessment_coach(r)
 
             save_payment_status()
             from booking.operations import record_order_revision, sync_group_payment_window
@@ -2870,6 +2872,8 @@ class OrderAdminViewSet(ModelViewSet):
                             failure = console_schedule_failure(reservations_to_assign, schedule_report)
                             transaction.set_rollback(True)
                             return Response(failure, status=400)
+                    for reservation in instance.reservations.live().filter(pk__in=selected_ids):
+                        sync_pending_assessment_coach(reservation)
                     save_payment_status()
                     for change in coach_changes:
                         reservation = Reservation.objects.live().get(pk=change['reservation'].pk)
@@ -2919,11 +2923,13 @@ class OrderAdminViewSet(ModelViewSet):
         for c in booking_changes:
             booking = c['booking']
             reservation = booking.reservation
+            previous_slot = (booking.date, booking.start_time, booking.end_time)
             booking.date = c['new_date']
             booking.start_time = c['new_start_time']
             booking.end_time = c['new_end_time']
             booking.is_scheduled = False
             booking.save(update_fields=['date', 'start_time', 'end_time', 'is_scheduled'])
+            reset_rescheduled_assessment(booking, previous_slot)
             if reservation.status in BOOKING_EDIT_RESET_STATUSES:
                 reservation.status = 'created'
                 update_fields = ['status']
@@ -3441,18 +3447,15 @@ class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
         if targets:
             evaluations = CourseEvaluation.objects.filter(
                 booking_id__in={booking.pk for _, _, booking, _ in targets},
-            ).select_related('coach').prefetch_related('media')
+                booking__reservation__in=scope.exclude(status='completed'),
+            ).prefetch_related('media')
             existing = {(row.booking_id, row.member_id): row for row in evaluations}
             context = self.get_serializer_context()
             for course, reservation, booking, member in targets:
-                evaluation = existing.get((booking.pk, member.pk))
-                if evaluation is None:
-                    evaluation = CourseEvaluation(booking=booking, member=member, coach=reservation.preferred_coach)
-                elif not evaluation.coach or evaluation.coach.user_id != request.user.pk or evaluation.coach.client_id != request.tenant.pk:
-                    continue
-                else:
-                    evaluation.booking = booking
-                    evaluation.member = member
+                evaluation = existing.get((booking.pk, member.pk)) or CourseEvaluation()
+                evaluation.booking = booking
+                evaluation.member = member
+                evaluation.coach = reservation.preferred_coach
                 course['evaluations'].append(self.get_serializer(evaluation, context=context).data)
         return Response({'code': 200, 'data': {'list': courses}})
 
@@ -3488,8 +3491,11 @@ class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
         evaluation, _ = CourseEvaluation.objects.get_or_create(
             booking=booking, member=member, defaults={'coach': reservation.preferred_coach},
         )
-        if not evaluation.coach or evaluation.coach.user_id != request.user.pk or evaluation.coach.client_id != request.tenant.pk:
-            raise NotFound('找不到這筆學員評量')
+        if evaluation.coach_id != reservation.preferred_coach_id:
+            if reservation.status == 'completed':
+                raise NotFound('找不到這筆學員評量')
+            sync_pending_assessment_coach(reservation)
+            evaluation.coach = reservation.preferred_coach
         serializer = self.get_serializer(
             evaluation, data=request.data, partial=True,
             context={**self.get_serializer_context(), 'allow_unconfirmed_assessment': True},
