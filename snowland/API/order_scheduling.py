@@ -4,7 +4,7 @@ from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
 from booking.models import Booking
-from booking.scheduler import ManualAssignmentReason as Reason
+from booking.scheduler import ManualAssignmentReason as Reason, consecutive_reservation_groups
 from Coursekit.models import CourseCategory
 
 from .coach_workload import photography_booking_filter
@@ -91,6 +91,16 @@ def photography_reservations(group):
     return group.reservations.live().filter(Exists(photo_lessons))
 
 
+def imported_payments(group):
+    return group.payments.live().filter(DataJSON__has_keys=('import_source', 'source_order_number'))
+
+
+def console_same_coach_groups(group, reservations):
+    if imported_payments(group).filter(status='paid').exists():
+        return consecutive_reservation_groups(reservations)
+    return []
+
+
 def console_schedule_choices(group, *, edited_ids=()):
     """Find explicit retry candidates for this order only."""
     now = timezone.localtime(timezone=ZoneInfo('Asia/Taipei'))
@@ -99,15 +109,13 @@ def console_schedule_choices(group, *, edited_ids=()):
         Q(date__lt=now.date()) | Q(date=now.date(), start_time__lte=now.time()),
     )
     scheduled_lessons = lessons.filter(is_scheduled=True)
-    imported_payments = group.payments.live().filter(
-        DataJSON__has_keys=('import_source', 'source_order_number'),
-    )
+    imports = imported_payments(group)
     unassigned = Q(preferred_coach__isnull=True, is_preferred_coach=False)
-    regular = Q(status='created') & unassigned & ~Exists(imported_payments)
+    regular = Q(status='created') & unassigned & ~Exists(imports)
     imported = (
         Q(status__in=('created', 'manual_assignment_needed', 'auto_assignment_failed'),
           resort__auto_scheduling_enabled=True)
-        & unassigned & Exists(imported_payments.filter(status='paid'))
+        & unassigned & Exists(imports.filter(status='paid'))
         & ~Exists(started_lessons) & ~Exists(scheduled_lessons)
     )
     explicitly_chosen_coach = Q(pk__in=edited_ids, status='created', is_preferred_coach=True,

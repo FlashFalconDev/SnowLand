@@ -1,7 +1,8 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import { isAxiosError } from 'axios'
 import { BookOpen } from 'lucide-react'
-import { Link } from 'react-router-dom'
+import { Link, useParams } from 'react-router-dom'
 import adminApi from '../api/axios'
 import { vehicleGuidePage } from '../consoleNavigation'
 
@@ -24,6 +25,7 @@ type Trip = {
 }
 type Demand = { date: string; reservation__group__campus_id: number; reservation__group__campus__name: string; reservation__resort_id: number; reservation__resort__display_name: string }
 type CalendarInterval = { starts_at: string; ends_at: string; resort?: string }
+type LessonResortDay = { date: string; resorts: { resort: string; coaches: string[] }[] }
 type VehicleCalendar = {
   from: string; to: string
   vehicles: (Option & { plate: string; occupancy: CalendarInterval[] })[]
@@ -91,6 +93,42 @@ function CoachVehicleCalendar({ calendar }: { calendar: VehicleCalendar }) {
           </ul>}
       </section>)}
     </div>
+  </section>
+}
+
+function CoachLessonResorts() {
+  const { clientCode } = useParams()
+  const lessons = useQuery({
+    queryKey: ['coach', clientCode, 'vehicle-lesson-resorts'],
+    queryFn: async ({ signal }) => {
+      const { data } = await adminApi.get<unknown, { data: LessonResortDay[] }>('/coach/vehicles/lesson-resorts/', { signal })
+      return data
+    },
+    gcTime: 0,
+    retry: false,
+  })
+
+  return <section className={card} aria-labelledby="coach-lesson-resorts-title">
+    <header>
+      <h2 id="coach-lesson-resorts-title" className="text-lg font-semibold">教練上課雪場列表</h2>
+      <p className="text-sm text-gray-600 dark:text-gray-300">所屬校區的排車需求，含今天共 10 天（日本時間）</p>
+    </header>
+    {lessons.isPending ? <p role="status">載入教練上課雪場中…</p>
+      : lessons.isError ? <div className="space-y-2">
+        <p role="alert">無法載入教練上課雪場。</p>
+        <button type="button" className={button} disabled={lessons.isFetching} onClick={() => void lessons.refetch()}>重新載入</button>
+      </div>
+      : <ul className="divide-y divide-gray-200 text-sm dark:divide-gray-600">
+        {lessons.data.map(day => <li key={day.date} className="space-y-1 py-2 sm:grid sm:grid-cols-[7rem_1fr] sm:gap-3 sm:space-y-0">
+          <time dateTime={day.date} className="font-medium">{day.date}</time>
+          {day.resorts.length ? <dl className="min-w-0 space-y-1">
+            {day.resorts.map(({ resort, coaches }, index) => <div key={index} className="flex flex-wrap gap-x-3 break-words">
+              <dt className="max-w-full font-medium">{resort}</dt>
+              <dd className="max-w-full">{coaches.join('、')}</dd>
+            </div>)}
+          </dl> : <p className="text-gray-600 dark:text-gray-300">沒有需排車的課程</p>}
+        </li>)}
+      </ul>}
   </section>
 }
 
@@ -377,6 +415,7 @@ export default function VehiclePage({ mode }: { mode: Mode }) {
       setRevision(value => value + 1)
     }}>重新載入</button>}
     {message && <p role="status" className="text-green-700 dark:text-green-300">{message}</p>}
+    {isCoach && <CoachLessonResorts/>}
     {!data && !error && <p role="status">載入用車資料中…</p>}
     {data && <>
       {isCoach && !data.eligible && <p>{data.campuses?.length

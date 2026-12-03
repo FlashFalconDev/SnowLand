@@ -13,7 +13,8 @@ from Coach.models import Coach, CoachLeaveRequest
 from Coursekit.models import CourseSession, CourseTemplate
 from Resorts.models import Resorts
 from .closures import active_booking_closures, closed_slot_message, matching_booking_closure
-from .models import Booking, Payment, StaffLinkCapacityHold
+from .models import Booking, Payment, Reservation, StaffLinkCapacityHold
+from .operations import PAYMENT_RECONCILIATION, PAYMENT_WINDOW_STATUSES
 from .staff_link_snapshot import public_staff_cart_snapshot
 from .tenant_scope import selected_coach_for_school
 
@@ -208,6 +209,23 @@ def coach_occupancy_bookings(coach_ids=None):
     )
     if coach_ids is not None:
         bookings = bookings.filter(reservation__preferred_coach_id__in=coach_ids)
+    payments = Payment.objects.live().filter(reservation_group_id=OuterRef('reservation__group_id'))
+    latest_payment = payments.order_by('-created_at', '-pk').values('pk')[:1]
+    expired_payment = Payment.objects.live().filter(pk=OuterRef('_latest_payment')).filter(
+        Q(status='expired') | Q(status='unpaid', expires_at__lte=timezone.now()),
+    )
+    unfinished = Reservation.objects.live().filter(group_id=OuterRef('reservation__group_id')).exclude(
+        status__in=('cancelled', 'deleted', 'completed'),
+    )
+    blocked = unfinished.filter(
+        ~Q(status__in=PAYMENT_WINDOW_STATUSES) | Q(shared_course_class__status='collecting'),
+    )
+    # Release explicit deadlines immediately. The expiry job also handles legacy
+    # payment records without a stored deadline using the school's hold policy.
+    bookings = bookings.alias(_latest_payment=Subquery(latest_payment)).exclude(
+        Exists(expired_payment) & ~Exists(payments.filter(PAYMENT_RECONCILIATION)) & ~Exists(blocked)
+        & ~Q(reservation__status='completed'),
+    )
     # Explicit requests awaiting manual scheduling still own their coach.
     return bookings.filter(
         Q(is_scheduled=True) | Q(reservation__status='manually_assigned')

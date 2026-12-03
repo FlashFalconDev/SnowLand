@@ -118,6 +118,7 @@ from .admin_serializers import (
     InsuranceRecordDetailAdminSerializer,
     InsuranceProcessingInputSerializer,
     InsuranceIdentityCorrectionInputSerializer,
+    reservation_course_category,
 )
 from .admin_permissions import (
     ADMIN_PERMISSION_DEFINITIONS,
@@ -2424,15 +2425,16 @@ class OrderAdminViewSet(ModelViewSet):
 
     @action(detail=True, methods=['get'], url_path='refund-preview')
     def refund_preview(self, request, *args, **kwargs):
-        from booking.operations import calculate_refund
-        return Response({'code': 200, 'msg': 'OK', 'data': calculate_refund(self.get_object())})
+        from booking.operations import admin_cancellation_preview
+        return Response({'code': 200, 'msg': 'OK', 'data': admin_cancellation_preview(self.get_object())})
 
     @action(detail=True, methods=['post'], url_path='cancel')
     @transaction.atomic
     def cancel_order(self, request, *args, **kwargs):
-        from booking.operations import request_cancellation
+        from booking.operations import admin_cancellation_mode, cancel_unpaid_order, request_cancellation
         from rest_framework.authentication import SessionAuthentication
         SessionAuthentication().enforce_csrf(request)
+        Client.objects.select_for_update().get(pk=request.tenant.pk)
         group = self.get_object()
         group = get_object_or_404(ReservationGroup.objects.live().select_for_update(), pk=group.pk)
         if not self.get_queryset().filter(pk=group.pk).exists():
@@ -2440,7 +2442,16 @@ class OrderAdminViewSet(ModelViewSet):
         reason = request.data.get('reason')
         if not isinstance(reason, str) or reason not in dict(CancellationRequest.REASON_CHOICES):
             return Response({'code': 400, 'msg': '請選擇取消原因'}, status=400)
+        mode = admin_cancellation_mode(group)
+        if mode == 'reconcile':
+            return Response({'code': 409, 'msg': '請先核對匯款、金流或補款紀錄，再取消訂單'}, status=409)
+        expected_mode = request.data.get('cancellation_mode')
+        if expected_mode is not None and expected_mode != mode:
+            return Response({'code': 409, 'msg': '付款狀態已變更，請重新確認取消方式'}, status=409)
         try:
+            if mode == 'direct':
+                cancel_unpaid_order(group, reason=reason, reason_note=request.data.get('reason_note', ''), user=request.user)
+                return Response({'code': 200, 'msg': '未付款訂單已取消，教練時段已釋出', 'data': None})
             cancellation = request_cancellation(
                 group,
                 reason=reason,
@@ -2851,7 +2862,7 @@ class OrderAdminViewSet(ModelViewSet):
 
             try:
                 from booking.scheduler import assign_coachs
-                from .order_scheduling import console_schedule_failure
+                from .order_scheduling import console_same_coach_groups, console_schedule_failure
                 with transaction.atomic():
                     self._apply_booking_changes(booking_changes)
                     for change in coach_changes:
@@ -2880,6 +2891,7 @@ class OrderAdminViewSet(ModelViewSet):
                         ok, schedule_report = measure_scheduling(
                             request.tenant.pk, SchedulingSource.CONSOLE, assign_coachs,
                             reservations_to_assign=reservations_to_assign,
+                            same_coach_groups=console_same_coach_groups(instance, reservations_to_assign),
                         )
                         if not ok:
                             failure = console_schedule_failure(reservations_to_assign, schedule_report)
@@ -5512,16 +5524,20 @@ def coach_pending_confirmations(request, client_code):
         status='pending_coach_confirmation',
     ).filter(
         Q(shared_course_class__isnull=True) | Q(shared_course_class__status='ready'),
-    ).select_related('resort', 'course_type', 'group__user').prefetch_related('bookings', 'members').distinct().order_by('-mdt_add')
+    ).select_related(
+        'resort', 'course_type__category', 'course_template__course_type__category', 'group__user',
+    ).prefetch_related('bookings', 'members').distinct().order_by('-mdt_add')
 
     items = []
     for r in qs:
+        category = reservation_course_category(r, request.tenant.pk)
         items.append({
             'id': r.id,
             'group_id': r.group_id,
             'user_name': _reservation_user_alias(r),
             'resort': r.resort.display_name if r.resort else '',
             'course_type': r.course_type.name if r.course_type else '',
+            'course_category': category.name if category else '',
             'ability_level': r.max_ability_level or '',
             'language': r.language,
             'language_label': r.get_language_display(),
@@ -5703,16 +5719,14 @@ def coach_my_courses(request, client_code):
     from booking.learning_portal import CONFIRMED_COURSE_STATES
     items = []
     for r in qs:
+        category = reservation_course_category(r, request.tenant.pk)
         items.append({
             'id': r.id,
             'group_id': r.group_id,
             'user_name': _reservation_user_alias(r),
             'resort': r.resort.display_name if r.resort else '',
             'course_type': r.course_type.name if r.course_type else '',
-            'course_category': (
-                r.course_type.category.name if r.course_type else
-                r.course_template.course_type.category.name if r.course_template else ''
-            ),
+            'course_category': category.name if category else '',
             'ability_level': r.max_ability_level or '',
             'language': r.language,
             'language_label': r.get_language_display(),
@@ -5799,7 +5813,8 @@ def coach_my_calendar(request, client_code):
     ).select_related(
         'reservation',
         'reservation__resort',
-        'reservation__course_type',
+        'reservation__course_type__category',
+        'reservation__course_template__course_type__category',
         'reservation__preferred_coach',
         'reservation__group__user',
     ).distinct().order_by('date', 'start_time')
@@ -5815,6 +5830,7 @@ def coach_my_calendar(request, client_code):
     items = []
     for b in qs:
         user_name = _reservation_user_alias(b.reservation)
+        category = reservation_course_category(b.reservation, request.tenant.pk)
         items.append({
             'id': b.id,
             'reservation_id': b.reservation_id,
@@ -5824,6 +5840,7 @@ def coach_my_calendar(request, client_code):
             'end_time': str(b.end_time),
             'course_name': b.course_name,
             'course_type': b.reservation.course_type.name if b.reservation and b.reservation.course_type else '',
+            'course_category': category.name if category else '',
             'ability_level': b.reservation.max_ability_level if b.reservation else '',
             'language': b.reservation.language if b.reservation else '',
             'language_label': b.reservation.get_language_display() if b.reservation else '',

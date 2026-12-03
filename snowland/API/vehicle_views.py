@@ -10,6 +10,7 @@ from django.shortcuts import get_object_or_404
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import serializers
+from rest_framework.decorators import api_view, permission_classes
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -36,6 +37,59 @@ FINANCE_ROLES = {'hq_admin', 'assistant'}
 OCCUPYING_STATUSES = ('approved', 'driving')
 HISTORICAL_OCCUPANCY_STATUSES = ('returned', 'reviewed', 'settled')
 CALENDAR_SPAN = timedelta(days=13)  # Both dates are included.
+COACH_LESSON_DAYS = 10
+
+
+def vehicle_coach(user, tenant, profile):
+    if profile and profile.is_coach:
+        return Coach.objects.filter(client=tenant, user=user).first()
+    return None
+
+
+def vehicle_exempt_resorts(tenant, policy):
+    if policy:
+        return policy.exempt_resorts.all()
+    return Resorts.objects.filter(client=tenant).filter(
+        Q(name__icontains='tomamu') | Q(display_name__icontains='星野'))
+
+
+def lesson_vehicle_bookings(tenant, campuses, start, end, exempt_resorts):
+    return Booking.objects.live().filter(
+        reservation__group__campus__in=campuses, reservation__group__client=tenant,
+        reservation__resort__client=tenant, reservation__status__in=SCHEDULED_RESERVATION_STATUSES,
+        is_scheduled=True, date__range=(start, end),
+    ).exclude(reservation__resort_id__in=exempt_resorts)
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def coach_lesson_resorts(request, client_code):
+    tenant = _resolve_tenant(request, None)
+    coach = vehicle_coach(request.user, tenant, staff_profile(request.user, tenant)) if tenant else None
+    if coach is None:
+        raise PermissionDenied('沒有教練用車權限')
+
+    start = timezone.localdate(timezone=JAPAN_TIME)
+    end = start + timedelta(days=COACH_LESSON_DAYS - 1)
+    campuses = coach.campuses.filter(client=tenant, is_active=True)
+    policy = VehiclePolicy.objects.filter(client=tenant).first()
+    bookings = lesson_vehicle_bookings(tenant, campuses, start, end, vehicle_exempt_resorts(tenant, policy))
+    rows = bookings.filter(reservation__preferred_coach__client=tenant).order_by(
+        'date', 'reservation__resort__display_name', 'reservation__resort_id',
+    ).values_list(
+        'date', 'reservation__resort_id', 'reservation__resort__display_name',
+        'reservation__preferred_coach_id', 'reservation__preferred_coach__name',
+    ).distinct()
+    days = {start + timedelta(days=offset): defaultdict(set) for offset in range(COACH_LESSON_DAYS)}
+    for day, resort_id, resort, _, name in rows:
+        days[day][resort_id, resort].add(name)
+
+    return Response({'data': [
+        {'date': day, 'resorts': [
+            {'resort': resort, 'coaches': sorted(names)} for (_, resort), names in resorts.items()
+        ]}
+        for day, resorts in days.items()
+    ]}, headers={'Cache-Control': 'private, no-store'})
 
 
 def trips_overlapping_dates(trips, start, end):
@@ -110,7 +164,7 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
         if not self.tenant or (not self.personal and not _resolve_campus_scope(request, self.tenant)):
             raise PermissionDenied('沒有此租戶或校區的用車權限')
         self.profile = profile = staff_profile(request.user, self.tenant)
-        self.coach = Coach.objects.filter(client=self.tenant, user=request.user).first() if profile and profile.is_coach else None
+        self.coach = vehicle_coach(request.user, self.tenant, profile)
         role = profile.role if profile and profile.is_manager else ''
         self.review = request.user.is_superuser or (
             role in REVIEW_ROLES and user_has_admin_permission(request.user, 'vehicle_review', self.tenant))
@@ -144,9 +198,7 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
         return VehiclePolicy.objects.filter(client=self.tenant).first()
 
     def exempt_resorts(self, policy):
-        resorts = Resorts.objects.filter(client=self.tenant)
-        return policy.exempt_resorts.all() if policy else resorts.filter(
-            Q(name__icontains='tomamu') | Q(display_name__icontains='星野'))
+        return vehicle_exempt_resorts(self.tenant, policy)
 
     def trip_payload(self, trip):
         def photo_url(file, key):
@@ -279,11 +331,8 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
                 if payload['id'] in options:
                     payload['vehicle_options'] = options[payload['id']]
             today = timezone.localdate(timezone=JAPAN_TIME)
-            bookings = Booking.objects.live().filter(
-                reservation__group__campus__in=campuses, reservation__group__client=self.tenant,
-                reservation__resort__client=self.tenant, reservation__status__in=SCHEDULED_RESERVATION_STATUSES,
-                is_scheduled=True, date__range=(start or today, end or today + timedelta(days=30)),
-            ).exclude(reservation__resort_id__in=exempt)
+            bookings = lesson_vehicle_bookings(
+                self.tenant, campuses, start or today, end or today + timedelta(days=30), exempt)
             demands = list(bookings.values('date', 'reservation__group__campus_id',
                                            'reservation__group__campus__name', 'reservation__resort_id',
                                            'reservation__resort__display_name').order_by('date').distinct()[:150])
