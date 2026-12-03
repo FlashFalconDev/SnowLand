@@ -128,7 +128,9 @@ def customer_loyalty(request, client_code, user_id):
         SessionAuthentication().enforce_csrf(request)
     with transaction.atomic():
         # Serialize initial creation as well as subsequent edits on this user.
-        User.objects.select_for_update().get(pk=user_id)
+        member = User.objects.select_for_update().get(pk=user_id)
+        if request.method == 'POST' and not member.is_active:
+            return Response({'msg': '帳號已停用，無法調整點數'}, status=409)
         account, _ = MemberLoyaltyAccount.objects.get_or_create(client=request.tenant, user_id=user_id)
         account = MemberLoyaltyAccount.objects.select_for_update().get(pk=account.pk)
         if request.method == 'POST':
