@@ -21,7 +21,7 @@
           "tests": [
             "tests/test-coach-vehicle-eligibility.cjs"
           ],
-          "expected": "???????????????????????????????????????????"
+          "expected": "教練用車頁依日期顯示需排車雪場與教練名單，沒有需排車課程的日期顯示提示。主管審核與財務模式不顯示此名單。"
         }
       ]
     },
@@ -47,7 +47,7 @@
             "tests/test-order-list-filters.cjs",
             "tests/test-booking-locale.cjs"
           ],
-          "expected": "??????????????????????????????????"
+          "expected": "訂單頁搜尋提示包含匯款後五碼，後五碼以搜尋參數送到訂單 API。結帳只在套用折扣的分組顯示折扣額與折後金額，沒有折扣預覽時不顯示。"
         }
       ]
     },
@@ -135,6 +135,31 @@
             "查看 GitHub CI 的隔離 MySQL 後端測試，確認排課、鎖定與公布回歸通過。"
           ],
           "expected": "既有 0057 為 Reservation 加入可空的 assignment_unpublished_until 與資料庫預設為 false 的 scheduling_locked，並為 Booking 加入 (date, is_deleted) 的 sl_booking_date_live 索引。"
+        }
+      ]
+    },
+    {
+      "id": "coach-course-completion",
+      "name": "教練與後台確認完課",
+      "routes": {
+        "coach": "/{client_code}/console/my/evaluations",
+        "orders": "/{client_code}/console/orders",
+        "coachApi": "/api/admin/{client_code}/coach/evaluations/course-completion/",
+        "adminApi": "/api/admin/{client_code}/orders/{id}/complete-course/"
+      },
+      "permission": "教練限本人負責的課程，後台沿用訂單操作權限與範圍。",
+      "checks": [
+        {
+          "id": "coach-course-completion-api",
+          "command": "cd snowland; python manage.py test API.tests_coach_evaluations.CoachCourseCompletionTests --settings=snowland.test_settings",
+          "tests": ["snowland/API/tests_coach_evaluations.py"],
+          "expected": "授權教練及後台可確認已付款、已排課且所有有效堂次已結束的課程，完課後的評量、計薪與點數結果一致。重複確認保留首次紀錄，跨教練與跨租戶操作受限。單堂評量可獨立送出。"
+        },
+        {
+          "id": "coach-course-completion-console",
+          "command": "cd snowland-frontend; node tests/test-coach-course-completion.cjs",
+          "tests": ["tests/test-coach-course-completion.cjs"],
+          "expected": "教練可分別送出單堂評量與完課確認。未結束或已取消的課程停用確認按鈕，已完課顯示狀態。後台訂單提供標記課程完成操作。"
         }
       ]
     },
