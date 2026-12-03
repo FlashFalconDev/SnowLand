@@ -2,6 +2,108 @@
   "version": 1,
   "features": [
     {
+      "id": "coach-vehicle-lesson-resorts",
+      "name": "教練十天排車雪場與教練名單",
+      "routes": {
+        "coach": "/{client_code}/console/my/vehicles",
+        "api": "/api/admin/{client_code}/coach/vehicles/lesson-resorts/"
+      },
+      "permission": "租戶教練可查本人有效校區的需排車堂次。",
+      "checks": [
+        {
+          "id": "coach-vehicle-lesson-resorts-scope",
+          "command": "cd snowland; python manage.py test API.tests_coach_lesson_resorts --settings=snowland.test_settings",
+          "expected": "依日本日期列出當日起十天，排除免排車雪場、未排課、無指派、刪除及跨校區資料。"
+        },
+        {
+          "id": "coach-vehicle-lesson-resorts-console",
+          "command": "cd snowland-frontend; cmd /c npm test",
+          "tests": [
+            "tests/test-coach-vehicle-eligibility.cjs"
+          ],
+          "expected": "教練用車頁查詢並顯示依日期分組的雪場和教練名單。"
+        }
+      ]
+    },
+    {
+      "id": "order-bank-last-five-and-checkout-discount",
+      "name": "匯款後五碼搜尋與結帳折扣",
+      "routes": {
+        "orders": "/{client_code}/console/orders",
+        "export": "/{client_code}/console/orders/export",
+        "checkout": "/{client_code}/booking"
+      },
+      "permission": "訂單搜尋與匯出沿用各自的後台權限和校區範圍。",
+      "checks": [
+        {
+          "id": "order-bank-last-five-api",
+          "command": "cd snowland; python manage.py test API.tests_console_permissions booking.tests_discount_scope --settings=snowland.test_settings",
+          "expected": "只比對最新有效付款的精確後五碼，篩選後匯出保留相同租戶及校區限制，折扣依適用範圍計算。"
+        },
+        {
+          "id": "order-bank-last-five-console",
+          "command": "cd snowland-frontend; cmd /c npm test",
+          "tests": [
+            "tests/test-order-list-filters.cjs",
+            "tests/test-booking-locale.cjs"
+          ],
+          "expected": "列表及匯出使用同一後五碼篩選，結帳顯示折扣與應付金額。"
+        }
+      ]
+    },
+    {
+      "id": "lesson-vehicle-schedule-edit",
+      "name": "課程用車排車編輯",
+      "routes": {
+        "review": "/{client_code}/console/vehicles/review",
+        "api": "/api/admin/{client_code}/vehicles/"
+      },
+      "permission": "主管需有 vehicle_review 權限及行程、車輛和教練的校區授權。",
+      "checks": [
+        {
+          "id": "lesson-vehicle-schedule-edit-api",
+          "command": "cd snowland; python manage.py test API.tests_vehicle_schedule_edit API.tests_vehicle_conflicts --settings=snowland.test_settings",
+          "expected": "可編輯未出車的課程用車，記錄前後資料。時間衝突、校區越權、過期或缺少核准版本時拒絕變更。"
+        },
+        {
+          "id": "lesson-vehicle-schedule-edit-console",
+          "command": "cd snowland-frontend; cmd /c npm test",
+          "tests": [
+            "tests/test-vehicle-schedule-dom.cjs"
+          ],
+          "expected": "儲存後重載排車與車輛下拉，核准使用目前版本。"
+        }
+      ]
+    },
+    {
+      "id": "member-account-merge",
+      "name": "會員帳號合併與訂單移轉",
+      "routes": {
+        "customers": "/{client_code}/console/customers",
+        "preview": "/api/admin/{client_code}/customers/merge/preview/",
+        "confirm": "/api/admin/{client_code}/customers/merge/confirm/"
+      },
+      "permission": "租戶全校區總部人員須明確獲得 member_merge 權限。",
+      "checks": [
+        {
+          "id": "member-account-merge-api",
+          "commands": [
+            "cd snowland; python manage.py test API.tests_member_merge --settings=snowland.test_settings",
+            "cd snowland; python manage.py test API.tests_member_merge --settings=snowland.test_settings_mysql"
+          ],
+          "expected": "預覽唯讀並說明衝突，確認後移轉訂單及相關資料、停用來源帳號並寫稽核，過期預覽與跨租戶拒絕變更。"
+        },
+        {
+          "id": "member-account-merge-console",
+          "command": "cd snowland-frontend; cmd /c npm test",
+          "tests": [
+            "tests/test-member-merge.cjs"
+          ],
+          "expected": "預覽顯示來源登入及訂單影響，確認後更新會員清單。"
+        }
+      ]
+    },
+    {
       "id": "unpaid-payment-expiry",
       "name": "未付款到期釋放教練時段",
       "routes": {
