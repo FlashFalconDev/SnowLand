@@ -53,6 +53,7 @@ ADMIN_PERMISSION_DEFINITIONS = [
     {'key': 'site_translations', 'label': '中英日文字管理', 'group': '官網內容', 'description': '管理介面與公開內容的翻譯，須有全校資料範圍'},
     {'key': 'site_structure', 'label': '官網頁面與區塊架構', 'group': '官網內容', 'description': '管理共用的網站頁面配置'},
     {'key': 'campuses', 'label': '校區與營運規則', 'group': '設定', 'description': '管理校區、可用雪場及營運規則'},
+    {'key': 'email_settings', 'label': '寄件信箱設定', 'group': '設定', 'description': '設定和測試租戶寄件信箱，限全校區總部管理員'},
     {'key': 'staff', 'label': '員工與權限', 'group': '設定', 'description': '管理租戶員工的分頁及校區，限總部管理員'},
     {'key': 'checkout_policies', 'label': '訂課條款與隱私政策', 'group': '設定', 'description': '管理訂課服務、退費及隱私條款'},
     {'key': 'booking_form_options', 'label': '訂單表單選項', 'group': '設定', 'description': '管理通訊軟體與行銷來源選項'},
@@ -75,7 +76,7 @@ ORDER_BALANCE_PERMISSIONS = {
 }
 EXPLICIT_ADMIN_PERMISSIONS = ORDER_BALANCE_PERMISSIONS | {
     'insurance_id_correct', 'insurance_ledger_deduct', 'insurance_ledger_finance',
-    'referral_fees', 'vehicle_petty_cash_finance',
+    'referral_fees', 'vehicle_petty_cash_finance', 'email_settings',
 }
 INSURANCE_ID_CORRECTION_ROLES = {'insurance', 'hq_admin'}
 DEFAULT_ALL_ADMIN_PERMISSIONS = [key for key in ADMIN_PERMISSION_KEYS if key not in EXPLICIT_ADMIN_PERMISSIONS]
