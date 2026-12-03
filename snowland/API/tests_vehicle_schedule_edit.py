@@ -105,6 +105,9 @@ class VehicleScheduleEditTests(TestCase):
         trip.refresh_from_db()
         self.assertIsNone(trip.approved_by)
         self.assertEqual(self.audit(trip).count(), 1)
+        personal = self.payload(trip, user=self.driver.user, url=self.personal)
+        self.assertEqual((personal['status'], personal['vehicle'], personal['vehicle_name']), ('pending', None, ''))
+        self.api.force_authenticate(self.manager)
         occupied = self.trip(vehicle=self.spare)
         approval = {'action': 'approve', 'trip': trip.pk, 'vehicle': self.spare.pk}
         response = self.api.post(self.url, approval, format='json')
@@ -115,6 +118,15 @@ class VehicleScheduleEditTests(TestCase):
         response = self.api.post(self.url, approval, format='json')
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(response.json()['data']['status'], 'approved')
+        self.assertEqual(self.payload(trip, user=self.driver.user, url=self.personal)['vehicle'], self.spare.pk)
+
+        rejected = self.trip(status='pending', vehicle=None, approved_by=None)
+        self.edit(rejected, vehicle=self.original.pk)
+        response = self.api.post(self.url, {'action': 'reject', 'trip': rejected.pk, 'note': 'QA 退回'}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        personal = self.payload(rejected, user=self.driver.user, url=self.personal)
+        self.assertEqual((personal['status'], personal['vehicle']), ('rejected', None))
+        self.assertTrue(self.audit(rejected).exists())
 
     def test_same_vehicle_ignores_own_booking_and_rejects_overlapping_other_booking(self):
         trip = self.trip()

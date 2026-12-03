@@ -224,6 +224,7 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
                 'client_code': self.tenant.internal_code, 'trip_id': trip.pk, 'file_key': key,
             })
         owner = not self.personal or trip.driver_id == self.coach.pk
+        show_vehicle = trip.vehicle_id is not None and (not self.personal or trip.status != 'pending')
         charges = trip.charges.all() if not self.personal else (charge for charge in trip.charges.all() if charge.coach_id == self.coach.pk)
         # A supervisor reviews revocations, while ordinary rejections leave reviewed_by empty.
         revoked = trip.purpose == 'private' and trip.status == 'rejected' and trip.reviewed_by_id is not None
@@ -242,8 +243,8 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
             })
         payload = {
             'id': trip.pk, 'campus': trip.campus_id, 'campus_name': trip.campus.name,
-            'driver': trip.driver.name, 'vehicle': trip.vehicle_id,
-            'vehicle_name': trip.vehicle.name if trip.vehicle_id else '',
+            'driver': trip.driver.name, 'vehicle': trip.vehicle_id if show_vehicle else None,
+            'vehicle_name': trip.vehicle.name if show_vehicle else '',
             'purpose': trip.purpose, 'status': trip.status, 'starts_at': trip.starts_at, 'ends_at': trip.ends_at,
             'resort': trip.resort.display_name if trip.resort_id else '', 'note': trip.note,
             'decision_note': trip.decision_note, 'owner': owner, 'revoked': revoked,
@@ -492,6 +493,8 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
             elif action == 'revoke' or (action == 'reject' and trip.purpose == 'private' and trip.status == 'approved'):
                 self.revoke_trip(trip, request.data.get('note'))
             elif action == 'reject' and trip.status in {'pending', 'approved'}:
+                if trip.status == 'pending' and trip.purpose == 'lesson':
+                    trip.vehicle = None
                 trip.status, trip.approved_by = 'rejected', request.user
                 trip.decision_note = serializers.CharField(max_length=500).run_validation(request.data.get('note'))
             elif action == 'approve' and trip.status == 'pending':
