@@ -1,12 +1,16 @@
 import os
+from contextlib import redirect_stdout
 from datetime import timedelta
 from email.utils import formataddr
 from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from uuid import uuid4
 
 from cryptography.fernet import Fernet
 from django.contrib.auth.models import User
+from django.core import mail
 from django.core.management import call_command
 from django.test import TestCase, override_settings
 from django.utils import timezone
@@ -80,24 +84,61 @@ class TenantEmailDeliveryTests(SenderAssertions, TestCase):
         self.assertNotIn(self.user.email, logs.output[0])
         self.assertNotIn('sensitive content', logs.output[0])
 
+    @patch('django.core.mail.backends.smtp.EmailBackend.open')
     @patch(SMTP_SEND, autospec=True, return_value=1)
-    def test_legacy_account_reset_sends_only_when_the_tenant_is_unambiguous(self, send):
-        # The real MySQL migration graph seeds an active platform support Client.
-        Client.objects.exclude(pk=self.client_tenant.pk).update(is_active=False)
+    def test_legacy_account_reset_requires_one_enabled_sender_among_active_tenants(self, send, open_smtp):
+        # MySQL seeds this active tenant; SQLite needs the same counterexample.
+        support, _ = Client.objects.get_or_create(
+            internal_code='flashfalcon', defaults={'name': 'Platform support', 'is_active': True},
+        )
+        self.assertTrue(support.is_active)
+        self.assertFalse(ClientOutboundEmailSettings.objects.filter(client=support).exists())
         url = '/accounts/password/reset/'
         payload = {'email': self.user.email}
         single = self.client.post(url, payload)
         self.assertEqual(single.status_code, 302)
         send.assert_called_once()
         self.assertEqual(self.assert_transport(send).to, [self.user.email])
+        self.assertEqual(len(send.call_args.args[1]), 1)
 
-        Client.objects.create(internal_code='other', name='Other school')
-        with self.assertLogs('Client.outbound_email', 'WARNING') as logs:
-            ambiguous = self.client.post(url, payload)
-        self.assertEqual(ambiguous.status_code, single.status_code)
-        self.assertEqual(ambiguous.url, single.url)
-        self.assertIn('type=legacy_account_email reason=tenant_missing', logs.output[0])
-        send.assert_called_once()
+        other = Client.objects.create(internal_code='other', name='Other school', is_active=True)
+        other_sender = ClientOutboundEmailSettings.objects.create(client=other, enabled=True)
+        send.reset_mock()
+        for state in ('ambiguous', 'none'):
+            with self.subTest(state=state):
+                if state == 'none':
+                    ClientOutboundEmailSettings.objects.filter(client=self.client_tenant).update(enabled=False)
+                    other_sender.enabled = False
+                    other_sender.save(update_fields=['enabled'])
+                with self.assertLogs('Client.outbound_email', 'WARNING') as logs:
+                    response = self.client.post(url, payload)
+                self.assertEqual((response.status_code, response.url, response.content),
+                                 (single.status_code, single.url, single.content))
+                self.assertEqual(logs.output, [
+                    'WARNING:Client.outbound_email:Tenant email failed client_id=None '
+                    'type=legacy_account_email reason=tenant_missing',
+                ])
+                send.assert_not_called()
+                open_smtp.assert_not_called()
+
+    @override_settings(ACCOUNT_RATE_LIMITS={'reset_password': None})
+    def test_legacy_account_reset_uses_local_delivery_without_settings(self):
+        ClientOutboundEmailSettings.objects.filter(client=self.client_tenant).delete()
+        Client.objects.get_or_create(internal_code='flashfalcon', defaults={'name': 'Platform support'})
+        url = '/accounts/password/reset/'
+        payload = {'email': self.user.email}
+        with override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend'):
+            self.assertEqual(self.client.post(url, payload).status_code, 302)
+            self.assertEqual(len(mail.outbox), 1)
+        with override_settings(EMAIL_BACKEND='django.core.mail.backends.console.EmailBackend'):
+            with redirect_stdout(StringIO()) as output:
+                self.assertEqual(self.client.post(url, payload).status_code, 302)
+            self.assertTrue('Content-Type: text/plain' in output.getvalue())
+        with TemporaryDirectory() as directory, override_settings(
+            EMAIL_BACKEND='django.core.mail.backends.filebased.EmailBackend', EMAIL_FILE_PATH=directory,
+        ):
+            self.assertEqual(self.client.post(url, payload).status_code, 302)
+            self.assertEqual(len(list(Path(directory).iterdir())), 1)
 
     @patch(SMTP_SEND, autospec=True, return_value=1)
     def test_manual_mail_and_payment_link_share_tenant_transport_and_dedupe(self, send):

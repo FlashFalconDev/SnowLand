@@ -27,25 +27,30 @@ class MyAccountAdapter(DefaultAccountAdapter):
 
     def send_mail(self, template_prefix, email, context):
         from Client.email_settings import EmailSettingsError
-        from Client.outbound_email import record_email_failure, send_tenant_email
-        from booking.api_views import TenantResolutionError, resolve_tenant_client
+        from Client.models import ClientOutboundEmailSettings
+        from Client.outbound_email import record_email_failure, send_tenant_email, uses_local_email_backend
 
-        # Legacy /accounts/ URLs have no tenant segment. Use the same
-        # single-active-tenant rule as the unscoped booking URLs.
+        client_id = None
         try:
-            tenant = resolve_tenant_client(None)
-        except TenantResolutionError:
-            record_email_failure(None, 'legacy_account_email', EmailSettingsError('tenant_missing'))
-            return
+            if uses_local_email_backend():
+                return super().send_mail(template_prefix, email, context)
 
-        request = account_context.request
-        try:
+            # Legacy /accounts/ URLs have no tenant segment. Only a unique
+            # enabled sender on an active tenant can handle this mail.
+            senders = list(ClientOutboundEmailSettings.objects.filter(
+                enabled=True, client__is_active=True,
+            ).values_list('client_id', flat=True)[:2])
+            if len(senders) != 1:
+                raise EmailSettingsError('tenant_missing')
+            client_id = senders[0]
+
+            request = account_context.request
             message = self.render_mail(template_prefix, email, {
                 'request': request, 'email': email, 'current_site': get_current_site(request), **context,
             })
-            send_tenant_email(message, client_id=tenant.pk)
+            send_tenant_email(message, client_id=client_id)
         except Exception as exc:
-            record_email_failure(tenant.pk, 'legacy_account_email', exc)
+            record_email_failure(client_id, 'legacy_account_email', exc)
 
     def get_login_redirect_url(self, request):
         print("DEBUG: MyAccountAdapter.get_login_redirect_url 被調用！")
