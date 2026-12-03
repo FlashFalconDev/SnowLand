@@ -32,6 +32,14 @@ class ReoptimizationTimedOut(Exception):
     pass
 
 
+def _deadline_check(deadline):
+    def check():
+        if monotonic() >= deadline:
+            raise ReoptimizationTimedOut
+
+    return check
+
+
 @dataclass
 class CoursePart:
     reservation: Reservation
@@ -76,16 +84,17 @@ def _candidate_coaches(reservation, bookings, check, *, existing=False, selected
         coach_ids=[selected_id] if selected_id is not None else None,
         check=check,
     )
+    covering_ids = scheduler.coaches_covering_bookings(bookings, [coach.pk for coach in candidates], check=check)
     result = []
     for coach in candidates:
         check()
+        if coach.pk not in covering_ids:
+            continue
         if reservation.is_preferred_coach and coach.pk != reservation.preferred_coach_id:
             continue
         if existing and coach.availability_status != 'active':
             continue
-        if all(scheduler.coach_matches_course_template(coach, template) for template in templates - {primary}) and (
-            scheduler.coach_can_cover_bookings(bookings, coach.pk, check=check)
-        ):
+        if all(scheduler.coach_matches_course_template(coach, template) for template in templates - {primary}):
             result.append(coach)
     return result
 
@@ -180,7 +189,10 @@ def _continuity_pairs(parts):
         indices.sort(key=lambda index: parts[index].slots[0])
         for first, second in zip(indices, indices[1:]):
             left, right = parts[first], parts[second]
-            if (min(right.days) - max(left.days)).days <= 1:
+            # Overlapping parts always switch coaches. Their constant cost
+            # would delay pruning until the search had assigned both parts.
+            if ((min(right.days) - max(left.days)).days <= 1
+                    and not scheduler.bookings_overlap(left.bookings + right.bookings)):
                 # Resort selections are fixed by the order. Preserve continuity
                 # of coach and resort first when both days are at the same resort.
                 same_resort = left.reservation.resort_id == right.reservation.resort_id
@@ -271,8 +283,11 @@ def _solve(parts, tenant_id, new_days, check):
             for week, minutes in part.minutes.items():
                 load[coach.pk, week] -= minutes
 
-    search(0, 0, 0, 0, 0, 0)
-    check()
+    try:
+        search(0, 0, 0, 0, 0, 0)
+    except ReoptimizationTimedOut:
+        if best is None:
+            raise
     return best
 
 
@@ -405,9 +420,9 @@ def _assign_new(reservation, segments, now, new_order):
             if index:
                 fields.update(equipment_assistance_time_slot_id=None, equipment_assistance_time_label='')
                 row = Reservation(**original_fields)
-        row.status = scheduler._assignment_status_for_coach(coach)
-        fields.update(preferred_coach_id=coach.pk, status=row.status, assignment_unpublished_until=(
-            initial_publication_deadline(row, bookings, coach, now) if new_order else None
+        status = scheduler._assignment_status_for_coach(coach)
+        fields.update(preferred_coach_id=coach.pk, status=status, assignment_unpublished_until=(
+            initial_publication_deadline(row, bookings, coach, now, status=status) if new_order else None
         ))
         if index:
             for field, value in fields.items():
@@ -471,6 +486,113 @@ def _apply_solution(parts, solution, new_order, check):
 
 
 @transaction.atomic
+def _assign_unsplit(active, bookings, tenant_id, new_order, check, *,
+                    keep_group_coach=False, prefer_continuity=False):
+    success, report = scheduler._assign_same_coach(
+        active, keep_group_coach=keep_group_coach, prefer_continuity=prefer_continuity, check=check,
+    )
+    if success and tenant_id is not None:
+        success = _check_same_coach_assignments(active, bookings, tenant_id, check)
+        if not success:
+            report = {'error': '教練或占位狀態已變更，請重新排課', 'reservation_id': active[0].pk}
+    if success and new_order:
+        now = timezone.now()
+        for row in active:
+            check()
+            if row.preferred_coach_id:
+                unpublished_until = initial_publication_deadline(
+                    row, bookings[row.pk], row.preferred_coach, now, status=row.status,
+                )
+                if unpublished_until:
+                    Reservation.objects.filter(pk=row.pk).update(assignment_unpublished_until=unpublished_until)
+    check()
+    if not success:
+        transaction.set_rollback(True)
+    return success, report
+
+
+def _assign_in_phases(active, bookings, tenant_id, requested, days, new_order, started_at, seconds):
+    # Absolute cutoffs keep a failed stage from spending the next stage's time.
+    # Candidate search stops earlier still, leaving time to recheck and write a complete plan.
+    split_deadline = started_at + seconds * 0.55
+    nearby_deadline = started_at + seconds * 0.75
+    write_reserve = min(0.25, seconds * 0.10)
+    by_order = defaultdict(list)
+    for row in active:
+        by_order[row.group_id].extend(bookings[row.pk])
+    timeout_report = None
+    first_report = None
+    if not any(scheduler.bookings_overlap(lessons) for lessons in by_order.values()):
+        try:
+            success, first_report = _assign_unsplit(
+                active, bookings, tenant_id, new_order, _deadline_check(started_at + seconds * 0.25),
+                keep_group_coach=True,
+            )
+            if success:
+                return True, first_report
+        except ReoptimizationTimedOut:
+            timeout_report = {'error': '自動排課逾時，請由行政安排', 'reservation_id': active[0].pk}
+        # The failed attempt may have mutated its ORM instances before rolling back.
+        active = list(_reservations(row.pk for row in active))
+
+    new_parts = None
+    try:
+        with transaction.atomic():
+            search_check = _deadline_check(split_deadline - write_reserve)
+            write_check = _deadline_check(split_deadline)
+            new_parts = _new_parts(active, bookings, search_check)
+            solution = _solve(new_parts, tenant_id, days, search_check)
+            if solution is not None and _recheck(new_parts, solution, tenant_id, write_check):
+                report = _apply_solution(new_parts, solution, new_order, write_check)
+                write_check()
+                return True, report
+    except ReoptimizationTimedOut:
+        timeout_report = {'error': '拆分排課逾時，請由行政安排', 'reservation_id': active[0].pk}
+
+    try:
+        with transaction.atomic():
+            search_check = _deadline_check(nearby_deadline - write_reserve)
+            write_check = _deadline_check(nearby_deadline)
+            if new_parts is None:
+                new_parts = _new_parts(active, bookings, search_check)
+            parts = new_parts + _nearby_assignments(new_parts, tenant_id, requested, search_check)
+            solution = _solve(parts, tenant_id, days, search_check) if len(parts) > len(new_parts) else None
+            if solution is not None and _recheck(parts, solution, tenant_id, write_check, nowait=True):
+                report = _apply_solution(parts, solution, new_order, write_check)
+                moved = set(report['displaced_reservation_ids'])
+                if any(part.reservation.pk in moved and part.reservation.assignment_unpublished_until <= timezone.now()
+                       for part in parts if part.existing):
+                    raise ReoptimizationTimedOut
+                write_check()
+                return True, report
+    except ReoptimizationTimedOut:
+        timeout_report = {'error': '緊鄰重排逾時，請由行政安排', 'reservation_id': active[0].pk}
+    except OperationalError as exc:
+        if connection.vendor != 'mysql' or exc.args[0] != 3572:
+            raise
+        timeout_report = {'error': '其他作業正在更新鄰近課程，請由行政安排', 'reservation_id': active[0].pk}
+
+    # Try the original whole-reservation assignment with continuity preference.
+    # Use fresh instances in case applying an earlier plan rolled back.
+    active = list(_reservations(row.pk for row in active))
+    try:
+        success, report = _assign_unsplit(
+            active, bookings, tenant_id, new_order, _deadline_check(started_at + seconds),
+            prefer_continuity=True,
+        )
+    except ReoptimizationTimedOut:
+        report = {'error': '自動排課逾時，請由行政安排', 'reservation_id': active[0].pk}
+        success = False
+        timeout_report = timeout_report or report
+    if success:
+        return True, report
+    failure = first_report or report
+    if timeout_report:
+        failure = {**timeout_report, **failure, 'error': timeout_report['error']}
+    return False, failure
+
+
+@transaction.atomic
 def assign_order(reservations, *, new_order, fallback):
     started_at = monotonic()
     requested = {row.pk: row for row in reservations}
@@ -494,77 +616,19 @@ def assign_order(reservations, *, new_order, fallback):
     _lock_rows(Booking, {b.pk for lessons in bookings.values() for b in lessons})
     bookings = _bookings([row.pk for row in active])
     days = {b.date for lessons in bookings.values() for b in lessons}
-    deadline = started_at + min(MAX_SECONDS, SECONDS_PER_DAY * len(days))
-
-    def check():
-        if monotonic() >= deadline:
-            raise ReoptimizationTimedOut
-
-    try:
-        with transaction.atomic():
-            success, report = scheduler._assign_same_coach(active, keep_group_coach=fallback, check=check)
-            if success and len(tenants) == 1 and None not in tenants:
-                success = _check_same_coach_assignments(active, bookings, next(iter(tenants)), check)
-                if not success:
-                    report = {'error': '教練或占位狀態已變更，請重新排課', 'reservation_id': active[0].pk}
-            if success and new_order:
-                now = timezone.now()
-                for row in active:
-                    check()
-                    if row.preferred_coach_id:
-                        unpublished_until = initial_publication_deadline(row, bookings[row.pk], row.preferred_coach, now)
-                        if unpublished_until:
-                            Reservation.objects.filter(pk=row.pk).update(assignment_unpublished_until=unpublished_until)
-            check()
-            if not success:
-                transaction.set_rollback(True)
-    except ReoptimizationTimedOut:
-        return False, {'error': '自動排課逾時，請由行政安排', 'reservation_id': active[0].pk}
+    seconds = min(MAX_SECONDS, SECONDS_PER_DAY * len(days))
+    tenant_id = next(iter(tenants)) if len(tenants) == 1 else None
+    if fallback and tenant_id is not None and all(bookings[row.pk] for row in active):
+        success, report = _assign_in_phases(active, bookings, tenant_id, requested, days, new_order, started_at, seconds)
+    else:
+        try:
+            success, report = _assign_unsplit(
+                active, bookings, tenant_id, new_order, _deadline_check(started_at + seconds),
+                keep_group_coach=fallback,
+            )
+        except ReoptimizationTimedOut:
+            return False, {'error': '自動排課逾時，請由行政安排', 'reservation_id': active[0].pk}
     if success:
         for row in active:
             requested[row.pk].refresh_from_db()
-        return True, report
-    if not fallback or len(tenants) != 1 or None in tenants or any(not bookings[row.pk] for row in active):
-        return False, report
-
-    tenant_id, = tenants
-    # The first attempt used mutable ORM objects. Read back the rolled-back state.
-    active = list(_reservations([row.pk for row in active]))
-    new_parts = None
-    split_report = None
-    try:
-        with transaction.atomic():
-            new_parts = _new_parts(active, bookings, check)
-            solution = _solve(new_parts, tenant_id, days, check)
-            if solution is not None and _recheck(new_parts, solution, tenant_id, check):
-                split_report = _apply_solution(new_parts, solution, new_order, check)
-                check()
-    except ReoptimizationTimedOut:
-        split_report = None
-    if split_report is not None:
-        report = split_report
-    else:
-        try:
-            with transaction.atomic():
-                if new_parts is None:
-                    new_parts = _new_parts(active, bookings, check)
-                parts = new_parts + _nearby_assignments(new_parts, tenant_id, requested, check)
-                solution = _solve(parts, tenant_id, days, check) if len(parts) > len(new_parts) else None
-                if solution is None or not _recheck(parts, solution, tenant_id, check, nowait=True):
-                    return False, report
-                new_report = _apply_solution(parts, solution, new_order, check)
-                moved = set(new_report['displaced_reservation_ids'])
-                if any(part.reservation.pk in moved and part.reservation.assignment_unpublished_until <= timezone.now()
-                       for part in parts if part.existing):
-                    raise ReoptimizationTimedOut
-                check()
-                report = new_report
-        except ReoptimizationTimedOut:
-            return False, {**report, 'error': '緊鄰重排逾時，請由行政安排'}
-        except OperationalError as exc:
-            if connection.vendor != 'mysql' or exc.args[0] != 3572:
-                raise
-            return False, {**report, 'error': '其他作業正在更新鄰近課程，請由行政安排'}
-    for row in active:
-        requested[row.pk].refresh_from_db()
-    return True, report
+    return success, report

@@ -19,9 +19,9 @@ def visible_assignments(prefix=''):
             | Q(**{f'{field}__isnull': True}) | Q(**{f'{field}__lte': timezone.now()}))
 
 
-def initial_publication_deadline(reservation, bookings, coach, now):
+def initial_publication_deadline(reservation, bookings, coach, now, *, status):
     if (not bookings or reservation.is_preferred_coach or reservation.scheduling_locked
-            or reservation.shared_course_class_id or reservation.status != 'auto_assigned'
+            or reservation.shared_course_class_id or status != 'auto_assigned'
             or coach.schedule_visibility == 'full'):
         return None
     publication_day = min(booking.date for booking in bookings) - timedelta(days=COACH_PUBLICATION_DAYS)
