@@ -24,6 +24,7 @@ import VehicleGuidePage from './pages/help/VehicleGuidePage'
 import CoachWorkloadPanel from './components/CoachWorkloadPanel'
 import CoachLeavesPage from './pages/CoachLeavesPage'
 import StaffPermissionsPage from './pages/StaffPermissionsPage'
+import EmailSettingsPage from './pages/EmailSettingsPage'
 import PaymentSettingsPage from './pages/PaymentSettingsPage'
 import ChatSupportPage from './pages/ChatSupportPage'
 import CoachEditorPage from './pages/cms/CoachEditorPage'
@@ -109,6 +110,7 @@ const pages: Record<ConsolePath, ReactElement> = {
   'cms/structure': <SiteContentPage section="site_structure" />,
   'campuses': <CampusesPage />,
   'staff': <StaffPermissionsPage />,
+  'email-settings': <EmailSettingsPage />,
   'cms/policies': <SiteContentPage initialGroup="membership" section="checkout_policies" />,
   'booking-form-settings': <PaymentSettingsPage section="booking-form" />,
   'system/support': <FrontendSupportPage />,
