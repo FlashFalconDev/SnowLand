@@ -11,6 +11,9 @@ from django.utils import timezone
 
 from Client.email_settings import EmailSettingsError
 from Client.outbound_email import record_email_failure, send_tenant_email
+from booking.group_qr_notifications import (
+    GroupQRImageError, body_with_group_qr, notification_qr_name, send_inline_group_qr,
+)
 from booking.models import Booking, CourseEvaluation, NotificationDelivery, NotificationTemplate, Payment, ReservationGroup
 from booking.operations import notification_template_matches_group, schedule_group_notifications
 from booking.order_testing import exclude_test_orders
@@ -191,7 +194,6 @@ class Command(BaseCommand):
         if dry_run:
             return 1, 0
         try:
-            from booking.group_qr_notifications import body_with_group_qr, notification_qr_name, send_inline_group_qr
             body = self._render(delivery.template.body, delivery)
             body = body_with_group_qr(body, delivery)
             subject = self._render(delivery.template.subject, delivery)
@@ -224,8 +226,9 @@ class Command(BaseCommand):
             delivery.status = 'failed'
             if delivery.template.channel == 'email':
                 code = record_email_failure(delivery.group.client_id, delivery.template.event, exc)
-                # These application-owned messages also identify recoverable payment URL failures.
-                delivery.error_message = str(exc) if isinstance(exc, PaymentURLConfigurationError) else code
+                delivery.error_message = (
+                    str(exc) if isinstance(exc, (PaymentURLConfigurationError, GroupQRImageError)) else code
+                )
             else:
                 delivery.error_message = str(exc)[:1000]
             delivery.save(update_fields=['status', 'error_message'])
@@ -248,7 +251,6 @@ class Command(BaseCommand):
                 member_delivery.payload = {**(delivery.payload or {}), 'audience': 'participant'}
                 member_subject = Command._render(delivery.template.subject, member_delivery)
                 member_body = Command._render(delivery.template.body, member_delivery)
-                from booking.group_qr_notifications import body_with_group_qr
                 member_body = body_with_group_qr(member_body, member_delivery)
             NotificationDelivery.objects.create(template=delivery.template, group=delivery.group,
                 recipient=recipient, scheduled_at=now, sent_at=now, status='sent', payload={

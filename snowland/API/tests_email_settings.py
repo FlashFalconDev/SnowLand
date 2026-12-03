@@ -172,6 +172,25 @@ class EmailSettingsAPITests(TestCase):
         self.assertFalse(self.row().smtp_password_ciphertext)
 
     @patch('Client.outbound_email.TenantSMTPBackend.send_messages', autospec=True)
+    def test_non_ascii_password_is_rejected_without_echo_or_connection(self, send):
+        for kind, password in (
+            ('trailing non-breaking space', TEST_PASSWORD + '\u00a0'),
+            ('non-breaking space only', '\u00a0'),
+            ('full-width letters', 'ＱＡ測試'),
+        ):
+            with self.subTest(kind=kind):
+                candidate = {**CANDIDATE, 'smtp_password': password}
+                for response in (self.patch_settings(**candidate), self.test_send(candidate)):
+                    self.assertEqual(response.status_code, 400)
+                    self.assertEqual(response.data['data'], {
+                        'reason': 'invalid_smtp_password', 'field': 'smtp_password',
+                    })
+                    self.assertIn('不換行空白', response.data['msg'])
+                    self.assertFalse(password in response.content.decode())
+        self.assertFalse(ClientOutboundEmailSettings.objects.exists())
+        send.assert_not_called()
+
+    @patch('Client.outbound_email.TenantSMTPBackend.send_messages', autospec=True)
     def test_safe_test_results_and_shared_rate_limit(self, send):
         incomplete = self.test_send({})
         self.assertEqual(incomplete.data['data']['reason'], 'settings_incomplete')

@@ -32,12 +32,13 @@ function EmailSettingsForm({
   const [feedback, setFeedback] = useState<{ message: string; error?: boolean; conflict?: boolean }>()
   const [confirmClear, setConfirmClear] = useState(false)
 
+  const hasPassword = /[^ ]/.test(password)
   const changed = Object.entries(draft).some(([key, value]) => saved[key as keyof EmailSenderFields] !== value)
-    || password.trim().length > 0
+    || hasPassword
   const canEnable = saved.runtime_ready && (draftTested || (!changed && saved.tested))
   const dirty = changed || enabled !== saved.enabled
   const activeState = !saved.configured ? '尚未設定' : saved.enabled ? '已啟用' : '已停用'
-  const candidate = { ...draft, updated_at: version, ...(password.trim() ? { smtp_password: password } : {}) }
+  const candidate = { ...draft, updated_at: version, ...(hasPassword ? { smtp_password: password } : {}) }
 
   function invalidateTest() {
     setDraftTested(false)
@@ -143,6 +144,10 @@ function EmailSettingsForm({
         <p className="text-gray-500 dark:text-gray-400">{canEnable ? '目前設定已通過測試。' : '請先用目前設定完成測試寄送。'}</p>
         <p className="break-all">測試信收件對象　{draft.from_email.trim() || '請先填寫寄件信箱'}</p>
         <p className="text-gray-500 dark:text-gray-400">測試後請查收。儲存後才會套用寄件設定。</p>
+        {saved.enabled && !enabled && <p role="status" className="font-medium text-amber-800 dark:text-amber-300">
+          {canEnable ? '儲存後將停用寄件。如要保持啟用，請先勾選「啟用租戶寄件」。'
+            : '儲存後將停用寄件，需重新測試才能再啟用。'}
+        </p>}
         <div className="flex flex-wrap gap-2">
           <button className={secondary} type="button" disabled={!saved.runtime_ready || !draft.from_email.trim()}
             onClick={() => void submit('test')}>{busy === 'test' ? '寄送中…' : '測試寄送'}</button>

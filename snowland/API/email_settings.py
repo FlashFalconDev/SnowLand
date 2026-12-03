@@ -50,6 +50,9 @@ class EmailSettingsInput(serializers.Serializer):
     def to_internal_value(self, data):
         if not isinstance(data, dict) or set(data) - set(self.fields):
             raise ValidationError({'non_field_errors': ['invalid_settings']})
+        password = data.get('smtp_password')
+        if isinstance(password, str) and not password.isascii():
+            raise EmailSettingsError('invalid_smtp_password', 'smtp_password')
         if 'smtp_port' in data and type(data['smtp_port']) is not int:
             raise ValidationError({'smtp_port': ['invalid_smtp_transport']})
         for key in ('enabled', 'clear_password'):
@@ -85,6 +88,7 @@ MESSAGES = {
     'invalid_smtp_host': '請使用允許的 SMTP 主機 smtp.gmail.com。',
     'invalid_smtp_transport': '請使用 587／STARTTLS 或 465／SSL。',
     'invalid_email': '請填寫有效的完整電子郵件地址。',
+    'invalid_smtp_password': '應用程式密碼僅允許 ASCII 字元，請移除不換行空白或全形字元後重新輸入。',
     'password_required': '變更 SMTP 主機、連接埠、加密方式或帳號時，請重新輸入密碼。',
     'settings_incomplete': '寄件設定不完整，請填寫寄件地址、SMTP 帳號與密碼。',
     'service_not_ready': '寄件服務設定尚未就緒，請聯絡管理員',
