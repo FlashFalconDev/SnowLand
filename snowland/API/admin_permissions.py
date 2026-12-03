@@ -17,6 +17,7 @@ ADMIN_PERMISSION_DEFINITIONS = [
     {'key': 'chat_support', 'label': 'LINE／AI 客服', 'group': '客服與通知', 'description': '查看對話及人工回覆'},
     {'key': 'notifications', 'label': '通知範本與發送紀錄', 'group': '客服與通知', 'description': '管理通知範本及發送紀錄'},
     {'key': 'member_directory', 'label': '會員名單與預約紀錄', 'group': '會員與課前資料', 'description': '查看會員資料與訂課紀錄'},
+    {'key': 'member_merge', 'label': '合併會員帳號', 'group': '會員與課前資料', 'description': '限明確指派的全校區總部人員，預覽並移轉會員帳號資料'},
     {'key': 'insurance_ledger_deduct', 'label': '保險預付保費扣款', 'group': '會員與課前資料', 'description': '需搭配保險與聲明書紀錄權限'},
     {'key': 'insurance_id_correct', 'label': '更正保險證件', 'group': '會員與課前資料', 'description': '限總部或保險職位，需搭配保險與聲明書紀錄權限'},
     {'key': 'insurance_ledger_finance', 'label': '保險預付保費帳本', 'group': '財務', 'description': '僅限明確指派的全校區總部人員，處理期初、儲值、沖正與月對帳'},
@@ -75,7 +76,7 @@ ORDER_BALANCE_PERMISSIONS = {
 }
 EXPLICIT_ADMIN_PERMISSIONS = ORDER_BALANCE_PERMISSIONS | {
     'insurance_id_correct', 'insurance_ledger_deduct', 'insurance_ledger_finance',
-    'referral_fees', 'vehicle_petty_cash_finance',
+    'referral_fees', 'vehicle_petty_cash_finance', 'member_merge',
 }
 INSURANCE_ID_CORRECTION_ROLES = {'insurance', 'hq_admin'}
 DEFAULT_ALL_ADMIN_PERMISSIONS = [key for key in ADMIN_PERMISSION_KEYS if key not in EXPLICIT_ADMIN_PERMISSIONS]

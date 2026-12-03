@@ -112,7 +112,9 @@ def checkout_rewards(tenant, user, summary, requested, referral_code):
         if (prior.filter(payments__is_deleted=False, payments__status__in=('paid', 'pending', 'refunded')).exists()
                 or Reservation.objects.live().filter(group__in=prior).exclude(status__in=('cancelled', 'deleted')).exists()):
             raise ValueError('推薦碼限本校首次訂課使用')
-        referrer_id = ClientMemberProfile.objects.filter(client=tenant, referral_code=code).exclude(user=user).values_list('user_id', flat=True).first()
+        referrer_id = ClientMemberProfile.objects.filter(
+            client=tenant, referral_code=code, user__is_active=True,
+        ).exclude(user=user).values_list('user_id', flat=True).first()
         if not referrer_id:
             raise ValueError('找不到此學校的推薦碼')
     allocations = []

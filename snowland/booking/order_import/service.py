@@ -342,8 +342,10 @@ def member_for_order(tenant, order):
         user, _ = User.objects.get_or_create(username=username, defaults={
             'email': address, 'first_name': order.fields[NAME], 'password': make_password(None),
         })
-        if user.email.lower() != address or not user.is_active:
-            raise ValueError('會員帳號衝突')
+    if user.email.lower() != order.fields[EMAIL] or not User.objects.select_for_update().filter(
+        pk=user.pk, is_active=True,
+    ).exists():
+        raise ValueError('會員帳號衝突或已停用')
     member_profile(user, tenant)
     return user
 

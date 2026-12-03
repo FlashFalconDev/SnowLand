@@ -150,6 +150,20 @@ class CheckoutDiscountScopeTests(TestCase):
         self.assertEqual(preview['item_discount_amounts'], [0, 0])
         self.assertIn('合格課程折扣', preview['discount_code_error'])
 
+    def test_photo_bundle_preview_matches_the_checkout_photography_charge(self):
+        self.bundle()
+        self.rule('COURSE-OFFER')
+        self.configure(discount_photo_bundle_qualifying_course_codes=['COURSE-OFFER'])
+
+        preview = self.preview(self.photo, self.ski, code='COURSE-OFFER')
+        self.assertEqual(preview['item_subtotals'], [4000, 12200])
+        self.assertEqual(preview['item_discount_amounts'], [800, 1000])
+        reservation = self.submit(
+            'create-reservation', self.photo, self.ski, code='COURSE-OFFER',
+        ).reservations.get()
+        self.assertEqual(reservation.discount_code, 'PHOTO-BUNDLE')
+        self.assertEqual((reservation.discount_amount, reservation.payment_amount), (800, 3200))
+
     def test_whole_order_scope_still_discounts_addons_and_photography_without_unlocking_bundle(self):
         self.rule('ORDER10', apply_scope=DiscountCode.APPLY_SCOPE_ALL)
         self.bundle()

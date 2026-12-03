@@ -16,7 +16,7 @@ from .admin_views import IsTenantManager, _require_headquarters
 
 COACH_POSITION_ID = 0
 RESTRICTED_ROLES = {'hq_admin', 'campus_principal', 'campus_manager', 'assistant', 'photographer', 'coach'}
-HEADQUARTERS_ONLY = {'insurance_ledger_finance', 'member_loyalty', 'social_sync', 'staff', 'order_export', 'site_tracking', 'checkout_policies'}
+HEADQUARTERS_ONLY = {'insurance_ledger_finance', 'member_loyalty', 'member_merge', 'social_sync', 'staff', 'order_export', 'site_tracking', 'checkout_policies'}
 CAMPUS_ORDER_RESTRICTIONS = {'order_edit', 'order_payments', 'order_refunds'} | ORDER_BALANCE_PERMISSIONS
 
 

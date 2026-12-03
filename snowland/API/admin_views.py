@@ -2097,7 +2097,6 @@ class OrderAdminViewSet(ModelViewSet):
         if search:
             # SN 是序列化器算出來的虛擬欄位(YYYYMMDD-NNNN),DB 無法直接查
             # 解法:從輸入末尾抓最後一段純數字當訂單 id,可兼容新格式 / 舊 SL 格式 / 純數字
-            from django.db.models import Q
             import re
             if self._is_campus_order_viewer():
                 search_q = (
@@ -2116,6 +2115,12 @@ class OrderAdminViewSet(ModelViewSet):
                     | Q(name__icontains=search)
                 )
                 tail_digits = re.search(r'(\d+)\s*$', search)
+                if self.action in ('list', 'export') and re.fullmatch(r'[0-9]{5}', search):
+                    latest_bank_account = Payment.objects.live().filter(reservation_group_id=OuterRef('pk')).order_by(
+                        '-created_at', '-pk',
+                    ).values('bank_account')[:1]
+                    qs = qs.alias(order_bank_account=Subquery(latest_bank_account))
+                    search_q |= Q(order_bank_account=search)
             if tail_digits:
                 try:
                     search_q |= Q(id=int(tail_digits.group(1)))
@@ -4204,6 +4209,9 @@ def customers_list(request, client_code):
         return denied
     if loyalty:
         _require_headquarters(request)
+    elif user_has_admin_permission(request.user, 'member_merge', request.tenant):
+        from django.middleware.csrf import get_token
+        get_token(request._request)
     """聚合 User + 預約紀錄成為 Customer"""
     # 注入 tenant（FBV 的 view kwargs 來自 client_code 參數）
     if not getattr(request, 'tenant', None):
@@ -4264,6 +4272,7 @@ def customers_list(request, client_code):
             'snowboard_skills': list(latest_md.snowboard_skills) if latest_md and latest_md.snowboard_skills else [],
             'ski_skills': list(latest_md.ski_skills) if latest_md and latest_md.ski_skills else [],
             'notes': '',
+            'is_active': u.is_active,
             'is_manager': bool(profile and profile.is_manager),
             'is_coach': bool(profile and profile.is_coach),
             'loyalty': ({'alumni_verified': loyalty_accounts[u.id].alumni_verified,

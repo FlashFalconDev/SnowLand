@@ -3879,6 +3879,9 @@ function Step3Confirmation({
             {canEditCart && hasUnconfirmedCartPrice(cart) && <p role="alert" className="rounded-sm border border-amber-200 bg-amber-50 p-4 text-sm leading-6 text-amber-900">{t('請先按「修改」重新選擇日期、時段並確認價格，再送出訂單。折扣預覽不代表課程設定已確認。')}</p>}
             {cart.map((group: any, groupIndex: number) => {
               const courseSegments = groupCartCoursesBySegment(group.courses || [])
+              const quotedSubtotal = isPaid ? undefined : discountPreview?.item_subtotals?.[groupIndex]
+              const groupDiscount = quotedSubtotal == null ? 0 : discountPreview.item_discount_amounts?.[groupIndex] ?? 0
+              const groupTotal = quotedSubtotal == null ? group.totalPrice : quotedSubtotal - groupDiscount
               return (
               <article key={group.id} className="border border-[#dbe3ec] bg-white rounded-sm shadow-sm">
                 <div className="flex flex-col gap-3 border-b border-[#edf1f6] px-4 py-4">
@@ -4051,9 +4054,12 @@ function Step3Confirmation({
                     </div>
                   ) : null}
 
+                  {groupDiscount > 0 && <div className="flex justify-between text-sm text-emerald-700">
+                    <span>{t("優惠折扣")}</span><span>-{formatCurrency(groupDiscount)}</span>
+                  </div>}
                   <div className="flex items-center justify-between border-t border-[#edf1f6] pt-3">
                     <span className="text-sm font-semibold text-[#64748b]">{t("小計")}</span>
-                    <span className="text-base font-bold text-[#1f2937]">{formatCurrency(group.totalPrice)}</span>
+                    <span className="text-base font-bold text-[#1f2937]">{formatCurrency(groupTotal)}</span>
                   </div>
                 </div>
               </article>
