@@ -2114,7 +2114,7 @@ class OrderAdminViewSet(ModelViewSet):
                     | Q(name__icontains=search)
                 )
                 tail_digits = re.search(r'(\d+)\s*$', search)
-                if self.action == 'list' and re.fullmatch(r'[0-9]{5}', search):
+                if self.action in ('list', 'export') and re.fullmatch(r'[0-9]{5}', search):
                     latest_bank_account = Payment.objects.live().filter(reservation_group_id=OuterRef('pk')).order_by(
                         '-created_at', '-pk',
                     ).values('bank_account')[:1]

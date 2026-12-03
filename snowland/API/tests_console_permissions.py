@@ -1,4 +1,6 @@
 
+import csv
+
 from django.contrib.auth import get_user_model
 from django.test import TestCase
 from rest_framework.test import APIClient
@@ -64,6 +66,50 @@ class ConsolePagePermissionTests(TestCase):
                 self.assertEqual(api.get(url, {'search': search}).data['data']['total'], 0)
 
         self.assertEqual(self.actor([]).get(url, {'search': '07891'}).status_code, 403)
+
+    def test_order_export_matches_last_five_search_within_tenant_and_campus(self):
+        outside = ReservationGroup.objects.create(client=self.other, campus=self.outside, user=self.staff)
+        longer = ReservationGroup.objects.create(client=self.school, campus=self.first, user=self.staff)
+        for order in (self.order, self.hidden_order, outside):
+            Payment.objects.create(reservation_group=order, bank_account='07891')
+        Payment.objects.create(reservation_group=longer, bank_account='9907891')
+
+        api = APIClient()
+        api.force_authenticate(self.hq)
+        url = self.url + 'orders/'
+        filters = {
+            'search': ' 07891 ',
+            'date_basis': 'created',
+            'start': timezone.localdate(self.order.created_at).isoformat(),
+            'end': timezone.localdate(longer.created_at).isoformat(),
+        }
+        for campus, expected in (('all', [self.order, self.hidden_order]), (str(self.first.pk), [self.order])):
+            with self.subTest(campus=campus):
+                listed = api.get(url, filters, HTTP_X_CAMPUS_ID=campus)
+                self.assertEqual(listed.status_code, 200)
+                order_numbers = [row['order_number'] for row in listed.data['data']['list']]
+                self.assertCountEqual(order_numbers, [order.order_number for order in expected])
+
+                exported = api.get(url + 'export/', filters, HTTP_X_CAMPUS_ID=campus)
+                self.assertEqual(exported.status_code, 200)
+                rows = csv.reader(exported.content.decode('utf-8-sig').splitlines())
+                self.assertEqual(next(rows)[0], '訂單編號')
+                self.assertCountEqual([row[0] for row in rows], order_numbers)
+
+    def test_order_view_grant_can_search_by_last_five_in_the_list(self):
+        Payment.objects.create(reservation_group=self.order, bank_account='07891')
+        api = self.actor(['order_view'])
+        url = self.url + 'orders/'
+        filters = {'search': '07891'}
+
+        listed = api.get(url, filters)
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual(
+            [(row['id'], row['bank_account']) for row in listed.data['data']['list']],
+            [(self.order.pk, '07891')],
+        )
+        self.assertEqual(api.get(f'{url}{self.order.pk}/', filters).status_code, 404)
+        self.assertEqual(api.get(url + 'export/', filters).status_code, 403)
 
     def test_order_pages_and_side_effects_use_distinct_grants(self):
         api = self.actor(['order_view'])
