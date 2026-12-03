@@ -82,12 +82,14 @@ class TenantEmailDeliveryTests(SenderAssertions, TestCase):
 
     @patch(SMTP_SEND, autospec=True, return_value=1)
     def test_legacy_account_reset_sends_only_when_the_tenant_is_unambiguous(self, send):
+        # The real MySQL migration graph seeds an active platform support Client.
+        Client.objects.exclude(pk=self.client_tenant.pk).update(is_active=False)
         url = '/accounts/password/reset/'
         payload = {'email': self.user.email}
         single = self.client.post(url, payload)
         self.assertEqual(single.status_code, 302)
-        self.assertEqual(self.assert_transport(send).to, [self.user.email])
         send.assert_called_once()
+        self.assertEqual(self.assert_transport(send).to, [self.user.email])
 
         Client.objects.create(internal_code='other', name='Other school')
         with self.assertLogs('Client.outbound_email', 'WARNING') as logs:
