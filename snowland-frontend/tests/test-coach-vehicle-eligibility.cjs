@@ -193,7 +193,7 @@ const loadError = /role="alert"[^>]*>用車操作失敗，請重試。/
   }
 
   const pending = {
-    id: 1, campus: campus.id, purpose: 'lesson', status: 'pending', driver: 'QA 課程教練',
+    id: 1, campus: campus.id, purpose: 'lesson', status: 'pending', driver: 'QA 課程教練', vehicle: 4,
     starts_at: '2026-12-01T09:00:00+09:00', ends_at: '2026-12-01T13:00:00+09:00',
     participants: [], expenses: [], charges: [],
     vehicle_options: [
@@ -221,6 +221,7 @@ const loadError = /role="alert"[^>]*>用車操作失敗，請重試。/
   await flush()
   const occupied = reviewer.markup()
   assert.match(occupied, /目前衝突模式 <code>manual_review<\/code>/)
+  assert.match(occupied, /name="vehicle"[^>]*><option value="" selected="">請選擇<\/option>/)
   assert.match(occupied, /<option value="5">QA 備用車（可用）<\/option>[\s\S]*<option value="4" disabled="">QA 私用車（已占用 · 私用）/)
   assert.match(occupied, /#2 · 私用 · QA 私用駕駛 · .*8:00.*12:00.*日本時間/)
   assert.match(occupied, /QA 共用車（已占用）/)
@@ -256,9 +257,47 @@ const loadError = /role="alert"[^>]*>用車操作失敗，請重試。/
   })
   await flush()
   assert.match(reviewer.markup(), /目前衝突模式 <code>block<\/code>/)
-  assert.match(reviewer.markup(), /<option value="4">QA 私用車（可用）/)
+  assert.match(reviewer.markup(), /<option value="4" selected="">QA 私用車（可用）/)
   assert.doesNotMatch(reviewer.markup(), /撤銷此私用/)
   reviewer.unmount()
+
+  const editMetadata = { resort: 11, updated_at: '2026-12-01T00:00:00.123456Z' }
+  const scheduled = { ...pending, status: 'approved', vehicle: 5, resort: 'QA 富良野', schedule_edit: editMetadata }
+  const editDesk = {
+    ...reviewDesk,
+    trips: [scheduled, { ...pending, id: 2, vehicle: 6, schedule_edit: editMetadata,
+      vehicle_options: [{ vehicle: 6, occupied_outside_scope: false, conflicts: [] }] },
+      { ...scheduled, id: 3, status: 'returned', schedule_edit: undefined },
+      { ...scheduled, id: 4, status: 'rejected', schedule_edit: undefined }],
+    vehicles: [
+      { id: 5, name: 'QA 本校用車', campus: campus.id, active: true, shared_campuses: [] },
+      { id: 6, name: 'QA 共用用車', campus: 2, active: true, shared_campuses: [campus.id] },
+      { id: 7, name: 'QA 他校用車', campus: 2, active: true, shared_campuses: [] },
+      { id: 8, name: 'QA 停用車', campus: campus.id, active: false, shared_campuses: [] },
+    ],
+    resorts: [
+      { id: 11, name: 'QA 富良野', exempt: false, campuses: [campus.id] },
+      { id: 12, name: 'QA 免排車雪場', exempt: true, campuses: [campus.id] },
+    ],
+  }
+  const editor = mount('review')
+  editor.requests[0].reply(editDesk)
+  await flush()
+  const editorMarkup = editor.markup()
+  assert.equal((editorMarkup.match(/編輯排車/g) || []).length, 2)
+  assert.match(editorMarkup, /<option value="5" selected="">QA 本校用車<\/option>/)
+  assert.match(editorMarkup, /<option value="6" selected="">QA 共用用車（可用）<\/option>/)
+  assert.match(editorMarkup, /name="starts_at"[^>]*type="datetime-local"[^>]*value="2026-12-01T09:00"/)
+  assert.match(editorMarkup, /name="ends_at"[^>]*type="datetime-local"[^>]*value="2026-12-01T13:00"/)
+  assert.match(editorMarkup, /儲存後仍待核准/)
+  assert.doesNotMatch(editorMarkup, /QA 他校用車|QA 停用車|QA 免排車雪場/)
+  editor.unmount()
+
+  const coachWithoutEdit = mount()
+  coachWithoutEdit.requests[0].reply({ ...editDesk, eligible: false, trips: [scheduled] })
+  await flush()
+  assert.doesNotMatch(coachWithoutEdit.markup(), /編輯排車/)
+  coachWithoutEdit.unmount()
 
   for (const owner of [true, false]) {
     const app = mount()

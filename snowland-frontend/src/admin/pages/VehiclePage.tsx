@@ -16,9 +16,11 @@ type Expense = {
   reimbursable?: boolean; petty_cash_status?: 'pending' | 'approved' | 'rejected' | 'reversed' | null
 }
 type Trip = {
-  id: number; campus: number; campus_name: string; driver: string; vehicle_name: string; purpose: string; status: string
+  id: number; campus: number; campus_name: string; driver: string; vehicle: number | null; vehicle_name: string; purpose: string; status: string
   starts_at: string; ends_at: string; resort: string; note: string; decision_note: string; owner: boolean; participants: string[]
   revoked: boolean; can_revoke: boolean; vehicle_options?: VehicleOption[]
+  updated_at?: string
+  schedule_edit?: { resort: number | null; updated_at: string }
   departure_km: string | null; return_km: string | null; departure_photo: string | null; return_photo: string | null
   amount_yen: number; amount_twd: number; expenses: Expense[]
   charges: { id: number; coach: string; amount_twd: number; balance: number; manual_due: boolean }[]
@@ -38,7 +40,7 @@ type Desk = {
   can_petty_cash?: boolean
   policy: { yen_per_km: string; yen_per_twd: string; payroll_day: number } | null
 }
-type Submit = (payload: object | FormData) => void
+type Submit = (payload: object | FormData, onError?: (message: string) => void) => void
 type Mode = 'coach' | 'review' | 'finance'
 
 const purposes: Record<string, string> = { lesson: '課程用車', business: '其他公用', shopping: '生活採買（免費）', private: '私用' }
@@ -71,6 +73,10 @@ const japanTime = new Intl.DateTimeFormat('zh-TW', { timeZone: 'Asia/Tokyo', dat
 
 function tripTime({ starts_at, ends_at }: { starts_at: string; ends_at: string }) {
   return japanTime.format(new Date(starts_at)) + ' ～ ' + japanTime.format(new Date(ends_at)) + '（日本時間）'
+}
+
+function japanDateTimeInput(value: string) {
+  return new Date(Date.parse(value) + 9 * 60 * 60 * 1000).toISOString().slice(0, 16)
 }
 
 function CoachVehicleCalendar({ calendar }: { calendar: VehicleCalendar }) {
@@ -264,9 +270,14 @@ function VehicleAssignment({ trip, vehicles, submit, busy }: { trip: Trip; vehic
   return <div className="space-y-2">
     <form className="flex flex-wrap items-end gap-2" onSubmit={event => {
       event.preventDefault()
-      submit({ action: 'approve', trip: trip.id, vehicle: new FormData(event.currentTarget).get('vehicle') })
+      submit({
+        action: 'approve', trip: trip.id, vehicle: new FormData(event.currentTarget).get('vehicle'),
+        expected_updated_at: trip.updated_at ?? trip.schedule_edit?.updated_at,
+      })
     }}>
-      <Field title="安排車輛"><select className={input} name="vehicle" required>
+      <Field title="安排車輛"><select className={input} name="vehicle" required defaultValue={
+        available.some(option => option.vehicle === trip.vehicle) ? trip.vehicle ?? '' : ''
+      }>
         <option value="">請選擇</option>
         {available.map(option => <option key={option.vehicle} value={option.vehicle}>{names.get(option.vehicle)}（可用）</option>)}
         {occupied.map(option => <option key={option.vehicle} value={option.vehicle} disabled>
@@ -287,6 +298,59 @@ function VehicleAssignment({ trip, vehicles, submit, busy }: { trip: Trip; vehic
       </li>)}
     </ul>}
   </div>
+}
+
+function EditTripSchedule({ trip, schedule, data, submit, busy }: {
+  trip: Trip; schedule: NonNullable<Trip['schedule_edit']>; data: Desk; submit: Submit; busy: boolean
+}) {
+  const [error, setError] = useState('')
+  const vehicles = data.vehicles.filter(vehicle => vehicle.active && (
+    vehicle.campus === trip.campus || vehicle.shared_campuses.includes(trip.campus)
+  ))
+  const resorts = data.resorts.filter(resort => !resort.exempt && resort.campuses.includes(trip.campus))
+  const start = japanDateTimeInput(trip.starts_at)
+  const end = japanDateTimeInput(trip.ends_at)
+  const vehicleRequired = trip.status === 'approved' || trip.vehicle != null
+
+  function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    const vehicle = Number(form.get('vehicle'))
+    const resort = Number(form.get('resort'))
+    const startsAt = form.get('starts_at')
+    const endsAt = form.get('ends_at')
+    setError('')
+    submit({
+      action: 'edit_schedule', trip: trip.id, expected_updated_at: schedule.updated_at,
+      vehicle: vehicle && vehicle !== trip.vehicle ? vehicle : undefined,
+      resort: resort && resort !== schedule.resort ? resort : undefined,
+      starts_at: startsAt !== start ? `${startsAt}+09:00` : undefined,
+      ends_at: endsAt !== end ? `${endsAt}+09:00` : undefined,
+    }, setError)
+  }
+
+  return <details className="space-y-2">
+    <summary className="min-h-10 cursor-pointer py-2 text-sm font-medium underline">編輯排車</summary>
+    <form className="space-y-3" onSubmit={save}>
+      <fieldset className={grid} disabled={busy}>
+        <Field title="車輛"><select className={input} name="vehicle" required={vehicleRequired}
+          defaultValue={vehicles.some(vehicle => vehicle.id === trip.vehicle) ? trip.vehicle ?? '' : ''}>
+          <option value="" disabled={vehicleRequired}>{vehicleRequired ? '請選擇' : '尚未選車'}</option>
+          <Options items={vehicles}/>
+        </select></Field>
+        <Field title="上課雪場"><select className={input} name="resort" defaultValue={schedule.resort ?? ''}>
+          {(schedule.resort == null || !resorts.some(resort => resort.id === schedule.resort)) &&
+            <option value={schedule.resort ?? ''} disabled>{trip.resort || '尚未指定雪場'}</option>}
+          <Options items={resorts}/>
+        </select></Field>
+        <Field title="出發時間（日本時間）"><input className={input} name="starts_at" type="datetime-local" defaultValue={start} required/></Field>
+        <Field title="預計歸還（日本時間）"><input className={input} name="ends_at" type="datetime-local" defaultValue={end} required/></Field>
+      </fieldset>
+      {trip.status === 'pending' && <p className="text-sm">儲存後仍待核准，確認排車前會再次檢查車輛時段。</p>}
+      {error && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{error}</p>}
+      <button className={button} disabled={busy}>儲存排車修改</button>
+    </form>
+  </details>
 }
 
 function TripCard({ trip, data, mode, submit, busy }: { trip: Trip; data: Desk; mode: Mode; submit: Submit; busy: boolean }) {
@@ -319,6 +383,7 @@ function TripCard({ trip, data, mode, submit, busy }: { trip: Trip; data: Desk; 
     </div>)}
     {mode === 'coach' && trip.owner && ['approved', 'driving', 'returned', 'reviewed'].includes(trip.status) &&
       <TripRecordForm key={trip.status + '-' + trip.return_km} trip={trip} submit={submit} busy={busy}/>}
+    {mode === 'review' && trip.schedule_edit && <EditTripSchedule trip={trip} schedule={trip.schedule_edit} data={data} submit={submit} busy={busy}/>}
     {mode === 'review' && trip.status === 'pending' && <VehicleAssignment trip={trip} vehicles={data.vehicles} submit={submit} busy={busy}/>}
     {mode === 'review' && trip.can_revoke && <RevokePrivateTrip tripId={trip.id} submit={submit} busy={busy}/>}
     {mode === 'review' && (trip.status === 'pending' || (trip.status === 'approved' && !approvedPrivate)) && <form className="flex flex-wrap items-end gap-2" onSubmit={event => {
@@ -378,7 +443,7 @@ export default function VehiclePage({ mode }: { mode: Mode }) {
     }
   }, [isCoach, path, range, revision])
 
-  async function submit(payload: object | FormData) {
+  async function submit(payload: object | FormData, onError?: (message: string) => void) {
     setError(null)
     setMessage('')
     setBusy(true)
@@ -388,7 +453,8 @@ export default function VehiclePage({ mode }: { mode: Mode }) {
       setSeed(undefined)
       setRevision(value => value + 1)
     } catch (cause) {
-      setError({ text: errorText(cause), source: 'submit' })
+      if (onError) onError(errorText(cause))
+      else setError({ text: errorText(cause), source: 'submit' })
     } finally {
       setBusy(false)
     }
@@ -449,7 +515,8 @@ export default function VehiclePage({ mode }: { mode: Mode }) {
         <h2 className="text-lg font-semibold">用車紀錄</h2>
         {data.trips.length === 0 && <p className="text-sm">目前沒有用車紀錄。</p>}
         {[...data.trips].sort((a, b) => mode === 'review' ? Number(b.status === 'pending' && b.purpose === 'lesson') - Number(a.status === 'pending' && a.purpose === 'lesson') : 0)
-          .map(trip => <TripCard key={trip.id + '-' + revision} trip={trip} data={data} mode={mode} submit={submit} busy={busy}/>)}
+          .map(trip => <TripCard key={[trip.id, revision, trip.schedule_edit?.updated_at ?? trip.updated_at].join('-')}
+            trip={trip} data={data} mode={mode} submit={submit} busy={busy}/>)}
       </section>
     </>}
   </div>
