@@ -7,11 +7,12 @@ from django.core.validators import URLValidator
 from django.db import transaction
 from django.db.models import Prefetch, Q
 from django.utils import timezone
+from django.shortcuts import get_object_or_404
 
 from Resorts.models import OperatingPolicy, PaymentAccount
 
 from .models import (
-    Booking, CancellationRequest, NotificationDelivery, OrderLoyalty, OrderRevision, Payment,
+    Booking, CancellationRequest, CourseEvaluation, NotificationDelivery, OrderLoyalty, OrderRevision, Payment,
     Reservation, ReservationGroup, SharedCourseClass,
 )
 
@@ -23,6 +24,64 @@ PAYMENT_RECONCILIATION = (
     | Q(DataJSON__gateway_response__Status='SUCCESS')
 )
 PAYMENT_WINDOW_STATUSES = ('auto_assigned', 'manually_assigned', 'form_filled')
+COURSE_COMPLETION_STATUSES = ('auto_assigned', 'manually_assigned', 'form_filled')
+
+
+class CourseCompletionError(ValueError):
+    pass
+
+
+def coach_course_reservations(tenant, actor):
+    return Reservation.objects.live().filter(
+        group__client=tenant, preferred_coach__client=tenant, preferred_coach__user=actor,
+    )
+
+
+def course_completion_block_reason(reservation, bookings, paid, now):
+    if reservation.status in ('cancelled', 'deleted'):
+        return '此課程已取消，無法確認完課'
+    if reservation.status not in COURSE_COMPLETION_STATUSES:
+        return '請先完成排課與教練確認'
+    if not paid:
+        return '付款尚未確認，不能標記完課'
+    if not reservation.preferred_coach_id or not bookings or any(not booking.is_scheduled for booking in bookings):
+        return '請先排定教練及所有課程時段'
+    if any((booking.date, booking.end_time) > (now.date(), now.time()) for booking in bookings):
+        return '還有課程尚未結束，不能標記完課'
+    return ''
+
+
+@transaction.atomic
+def confirm_course_completion(group_id, reservation_id, *, tenant, actor, as_coach=False):
+    group = get_object_or_404(ReservationGroup.objects.live().select_for_update(), pk=group_id, client=tenant)
+    reservations = coach_course_reservations(tenant, actor) if as_coach else Reservation.objects.live()
+    reservation = reservations.select_for_update().filter(group=group, pk=reservation_id).first()
+    if reservation is None:
+        return None
+    if reservation.status == 'completed':
+        return '此課程已確認完成'
+
+    bookings = list(reservation.bookings.live())
+    paid = group.payments.live().filter(status='paid').exists()
+    reason = course_completion_block_reason(reservation, bookings, paid, timezone.localtime())
+    if reason:
+        raise CourseCompletionError(reason)
+
+    reservation.status = 'completed'
+    reservation.save(update_fields=['status'])
+    members = list(reservation.members.live())
+    for booking in bookings:
+        for member in members:
+            CourseEvaluation.objects.get_or_create(
+                booking=booking, member=member, defaults={'coach': reservation.preferred_coach},
+            )
+    record_order_revision(
+        group, user=actor, reason='教練確認課程完成' if as_coach else '後台確認課程完成',
+        completed_reservation_id=reservation.pk,
+    )
+    from .loyalty import sync_order_loyalty
+    sync_order_loyalty(group)
+    return '課程已完成，評量與薪資時數已可處理'
 
 
 def prefetch_order_activity(groups):
@@ -168,7 +227,7 @@ def order_snapshot(group):
 
 def record_order_revision(
     group, user=None, change_type='modify', reason='', previous_total=None, *, test_override_reasons=(),
-    import_metadata=None, adjustment_details=None,
+    import_metadata=None, adjustment_details=None, completed_reservation_id=None,
 ):
     if group.is_deleted:
         raise ValueError('封存訂單不能新增版本')
@@ -177,6 +236,8 @@ def record_order_revision(
         snapshot.update(import_metadata)
     if adjustment_details:
         snapshot['adjustment_details'] = adjustment_details
+    if completed_reservation_id is not None:
+        snapshot['completed_reservation_id'] = completed_reservation_id
     current_total = sum(item['payable'] for item in snapshot['reservations'] if item.get('status') not in {'deleted', 'cancelled'})
     if change_type in ('mark_test', 'unmark_test'):
         snapshot['is_test'] = group.is_test

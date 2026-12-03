@@ -20,7 +20,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.conf import settings
 from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
-from django.db.models import Sum, Count, Max, Q, Prefetch, OuterRef, Subquery, Value
+from django.db.models import Sum, Count, Exists, Max, Q, Prefetch, OuterRef, Subquery, Value
 from django.db.models.functions import Coalesce, Concat
 from django.utils import timezone
 from django.views.decorators.debug import sensitive_variables
@@ -59,6 +59,9 @@ from booking.models import (
     StaffBookingLink, BookingClosure,
 )
 from booking.payment_access import PAYMENT_LINK_MAX_AGE, payment_url_for_group
+from booking.operations import (
+    CourseCompletionError, coach_course_reservations, confirm_course_completion, course_completion_block_reason,
+)
 from booking.order_testing import (
     FinancialHistoryTestOrderError, InsuranceLedgerTestOrderError, exclude_test_orders, financial_history_reasons,
     set_order_test_status,
@@ -2391,37 +2394,7 @@ class OrderAdminViewSet(ModelViewSet):
     @action(detail=True, methods=['post'], url_path='complete-course')
     def complete_course(self, request, *args, **kwargs):
         group = self.get_object()
-        with transaction.atomic():
-            group = ReservationGroup.objects.live().select_for_update().get(pk=group.pk)
-            reservation = group.reservations.live().select_for_update().filter(pk=request.data.get('reservation_id')).first()
-            if reservation is None:
-                return Response({'code': 404, 'msg': '此訂單沒有這門課程'}, status=404)
-            if reservation.status == 'completed':
-                return Response({'code': 200, 'msg': '此課程已確認完成'})
-            if reservation.status not in ('auto_assigned', 'manually_assigned', 'form_filled'):
-                return Response({'code': 400, 'msg': '請先完成排課與教練確認'}, status=400)
-            if not group.payments.live().filter(status='paid').exists():
-                return Response({'code': 400, 'msg': '付款尚未確認，不能標記完課'}, status=400)
-            bookings = list(reservation.bookings.live().all())
-            if not reservation.preferred_coach_id or not bookings or any(not booking.is_scheduled for booking in bookings):
-                return Response({'code': 400, 'msg': '請先排定教練及所有課程時段'}, status=400)
-            now = timezone.localtime()
-            if any(booking.date > now.date() or (booking.date == now.date() and booking.end_time > now.time()) for booking in bookings):
-                return Response({'code': 400, 'msg': '還有課程尚未結束，不能標記完課'}, status=400)
-
-            reservation.status = 'completed'
-            reservation.save(update_fields=['status'])
-            for booking in bookings:
-                for member in reservation.members.live().all():
-                    CourseEvaluation.objects.get_or_create(
-                        booking=booking, member=member,
-                        defaults={'coach': reservation.preferred_coach},
-                    )
-            from booking.operations import record_order_revision
-            record_order_revision(group, user=request.user, reason='後台確認課程完成')
-            from booking.loyalty import sync_order_loyalty
-            sync_order_loyalty(group)
-        return Response({'code': 200, 'msg': '課程已完成，評量與薪資時數已可處理'})
+        return _complete_course_response(request, group.pk, request.data.get('reservation_id'))
 
     @action(detail=True, methods=['get'], url_path='refund-preview')
     def refund_preview(self, request, *args, **kwargs):
@@ -3397,6 +3370,18 @@ class CourseEvaluationAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         return Response({'code': 200, 'msg': '媒體已加入', 'data': {'id': media.id, 'url': media.url}})
 
 
+def _complete_course_response(request, group_id, reservation_id, *, as_coach=False):
+    try:
+        message = confirm_course_completion(
+            group_id, reservation_id, tenant=request.tenant, actor=request.user, as_coach=as_coach,
+        )
+    except CourseCompletionError as exc:
+        return Response({'code': 400, 'msg': str(exc)}, status=400)
+    if message is None:
+        return Response({'code': 404, 'msg': '此訂單沒有這門課程'}, status=404)
+    return Response({'code': 200, 'msg': message})
+
+
 class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
     permission_classes = [IsTenantCoach]
     serializer_class = CoachCourseEvaluationSerializer
@@ -3416,6 +3401,102 @@ class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
 
     def list(self, request, *args, **kwargs):
         return wrap_list(self.get_queryset(), self.get_serializer_class(), request, self.get_serializer_context())
+
+    @action(detail=False, methods=['get'], url_path='course-completion')
+    def course_completion(self, request, *args, **kwargs):
+        scope = coach_course_reservations(request.tenant, request.user)
+        booking_id = request.query_params.get('booking')
+        if booking_id is not None:
+            booking_id = IntegerField(min_value=1, max_value=2**63 - 1).run_validation(booking_id)
+            scope = scope.filter(pk__in=Booking.objects.live().filter(pk=booking_id).values('reservation_id'))
+        else:
+            scope = scope.exclude(status__in=('completed', 'cancelled', 'deleted'))
+        reservations = scope.select_related('group__campus', 'preferred_coach', 'resort').prefetch_related(
+            Prefetch('bookings', queryset=Booking.objects.live().order_by('date', 'start_time', 'pk')),
+            Prefetch('members', queryset=MemberDetail.objects.live().filter(is_active=True).select_related('user', 'learner')),
+        ).annotate(has_paid=Exists(Payment.objects.live().filter(reservation_group_id=OuterRef('group_id'), status='paid')))
+
+        now = timezone.localtime()
+        courses = []
+        targets = []
+        for reservation in reservations.order_by('-pk'):
+            bookings = list(reservation.bookings.all())
+            completed = reservation.status == 'completed'
+            blocked_reason = '' if completed else course_completion_block_reason(reservation, bookings, reservation.has_paid, now)
+            course = {
+                'reservation_id': reservation.pk,
+                'order_number': reservation.group.order_number or f'訂單 #{reservation.group_id}',
+                'course_name': (bookings[0].course_name or bookings[0].course_type) if bookings else '',
+                'sessions': [
+                    {'id': booking.pk, 'date': booking.date, 'start_time': booking.start_time, 'end_time': booking.end_time}
+                    for booking in bookings
+                ],
+                'completed': completed,
+                'blocked_reason': blocked_reason,
+                'evaluations': [],
+            }
+            courses.append(course)
+            if not completed and not blocked_reason:
+                targets.extend((course, reservation, booking, member) for booking in bookings for member in reservation.members.all())
+        if targets:
+            evaluations = CourseEvaluation.objects.filter(
+                booking_id__in={booking.pk for _, _, booking, _ in targets},
+            ).select_related('coach').prefetch_related('media')
+            existing = {(row.booking_id, row.member_id): row for row in evaluations}
+            context = self.get_serializer_context()
+            for course, reservation, booking, member in targets:
+                evaluation = existing.get((booking.pk, member.pk))
+                if evaluation is None:
+                    evaluation = CourseEvaluation(booking=booking, member=member, coach=reservation.preferred_coach)
+                elif not evaluation.coach or evaluation.coach.user_id != request.user.pk or evaluation.coach.client_id != request.tenant.pk:
+                    continue
+                else:
+                    evaluation.booking = booking
+                    evaluation.member = member
+                course['evaluations'].append(self.get_serializer(evaluation, context=context).data)
+        return Response({'code': 200, 'data': {'list': courses}})
+
+    @course_completion.mapping.patch
+    def confirm_completion(self, request, *args, **kwargs):
+        if not isinstance(request.data, dict):
+            raise ValidationError('請指定要確認完課的課程')
+        reservation_id = IntegerField(min_value=1, max_value=2**63 - 1).run_validation(request.data.get('reservation_id'))
+        reservation = get_object_or_404(coach_course_reservations(request.tenant, request.user), pk=reservation_id)
+        return _complete_course_response(request, reservation.group_id, reservation_id, as_coach=True)
+
+    @action(detail=False, methods=['patch'], url_path=r'lesson-assessment/(?P<booking_id>[0-9]+)/(?P<member_id>[0-9]+)')
+    @transaction.atomic
+    def lesson_assessment(self, request, booking_id, member_id, *args, **kwargs):
+        identifier = IntegerField(min_value=1, max_value=2**63 - 1)
+        booking_id = identifier.run_validation(booking_id)
+        member_id = identifier.run_validation(member_id)
+        scope = coach_course_reservations(request.tenant, request.user)
+        booking = get_object_or_404(Booking.objects.live().select_related('reservation'), pk=booking_id, reservation__in=scope)
+        # Keep rubric edits and completion/cancellation ordered with this write.
+        Client.objects.select_for_update().get(pk=request.tenant.pk)
+        group = get_object_or_404(ReservationGroup.objects.live().select_for_update(), pk=booking.reservation.group_id, client=request.tenant)
+        reservation = get_object_or_404(scope.select_for_update(), pk=booking.reservation_id, group=group)
+        booking = get_object_or_404(reservation.bookings.live(), pk=booking_id)
+        member = get_object_or_404(reservation.members.live(), pk=member_id, is_active=True)
+        if reservation.status != 'completed':
+            reason = course_completion_block_reason(
+                reservation, list(reservation.bookings.live()), group.payments.live().filter(status='paid').exists(),
+                timezone.localtime(),
+            )
+            if reason:
+                return Response({'code': 400, 'msg': reason}, status=400)
+        evaluation, _ = CourseEvaluation.objects.get_or_create(
+            booking=booking, member=member, defaults={'coach': reservation.preferred_coach},
+        )
+        if not evaluation.coach or evaluation.coach.user_id != request.user.pk or evaluation.coach.client_id != request.tenant.pk:
+            raise NotFound('找不到這筆學員評量')
+        serializer = self.get_serializer(
+            evaluation, data=request.data, partial=True,
+            context={**self.get_serializer_context(), 'allow_unconfirmed_assessment': True},
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data)
 
 
 class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateModelMixin, GenericViewSet):

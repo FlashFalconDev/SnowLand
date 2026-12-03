@@ -2569,7 +2569,7 @@ class CourseEvaluationAdminSerializer(serializers.ModelSerializer):
             if existing:
                 attrs['coach_assessment'][TECHNICAL_KEY] = existing
         if 'skill_review' in attrs:
-            if booking.reservation.status != 'completed':
+            if booking.reservation.status != 'completed' and not self.context.get('allow_unconfirmed_assessment'):
                 raise serializers.ValidationError({'skill_review': '只有完課後才能填寫技術評量'})
             try:
                 snapshot = validate_review(attrs.pop('skill_review'), existing or school_rubric(tenant))
@@ -2599,6 +2599,7 @@ class CourseEvaluationAdminSerializer(serializers.ModelSerializer):
 
 class CoachCourseEvaluationSerializer(CourseEvaluationAdminSerializer):
     member_nickname = serializers.SerializerMethodField()
+    media = serializers.SerializerMethodField()
 
     class Meta(CourseEvaluationAdminSerializer.Meta):
         fields = CourseEvaluationAdminSerializer.Meta.fields + ['member_nickname']
@@ -2608,6 +2609,11 @@ class CoachCourseEvaluationSerializer(CourseEvaluationAdminSerializer):
         data = obj.member.insurance_data
         nickname = data.get('nickname') if isinstance(data, dict) else None
         return nickname.strip() if isinstance(nickname, str) else ''
+
+    def get_media(self, obj):
+        if obj.pk is None:
+            return []
+        return CourseMediaAdminSerializer(obj.media.all(), many=True, context=self.context).data
 
     def validate(self, attrs):
         protected = {'booking', 'member', 'coach', 'self_assessment'} & set(self.initial_data)

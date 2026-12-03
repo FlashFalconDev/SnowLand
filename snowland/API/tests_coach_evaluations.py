@@ -1,4 +1,5 @@
-from datetime import timedelta
+from datetime import datetime, time, timedelta
+from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.test import TestCase
@@ -6,10 +7,12 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from Client.models import Client
+from Coach.course_summary import summarize_course_payroll
 from Coach.models import Coach
-from Control.models import UserProfile
+from Control.models import TenantStaffMembership, UserProfile
 from Resorts.models import Campus
-from booking.models import Booking, CourseEvaluation, MemberDetail, Reservation, ReservationGroup
+from booking.loyalty import DEFAULT_RULES, start_order_loyalty, sync_order_loyalty
+from booking.models import Booking, CourseEvaluation, MemberDetail, Payment, Reservation, ReservationGroup
 
 
 class CoachEvaluationTests(TestCase):
@@ -106,3 +109,171 @@ class CoachEvaluationTests(TestCase):
         self.assertEqual(denied.status_code, 400, denied.data)
         self.own.refresh_from_db()
         self.assertEqual(self.own.self_assessment['satisfaction_rating'], 4)
+
+
+class CoachCourseCompletionTests(TestCase):
+    evaluations_url = '/api/admin/snowland/coach/evaluations/'
+    completion_url = evaluations_url + 'course-completion/'
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.school = Client.objects.create(name='QA School', internal_code='snowland')
+        cls.coach_user = User.objects.create_user('completion-coach')
+        cls.coach = Coach.objects.create(client=cls.school, user=cls.coach_user, name='QA Coach')
+        TenantStaffMembership.objects.create(client=cls.school, user=cls.coach_user, is_coach=True, role='coach')
+        cls.admin_user = User.objects.create_user('completion-admin')
+        TenantStaffMembership.objects.create(client=cls.school, user=cls.admin_user, role='hq_admin', is_manager=True)
+        cls.learner = User.objects.create_user('completion-learner')
+
+    def setUp(self):
+        self.api = APIClient()
+        self.api.force_authenticate(self.coach_user)
+        self.admin = APIClient()
+        self.admin.force_authenticate(self.admin_user)
+
+    def course(self, *, coach=None, tenant=None, status='manually_assigned', paid=True):
+        group = ReservationGroup.objects.create(client=tenant or self.school, user=self.learner)
+        reservation = Reservation.objects.create(group=group, preferred_coach=coach or self.coach, status=status)
+        booking = Booking.objects.create(
+            reservation=reservation, date=timezone.localdate() - timedelta(days=1),
+            start_time=time(9), end_time=time(11), is_scheduled=True,
+        )
+        member = MemberDetail.objects.create(reservation=reservation, user=self.learner)
+        if paid:
+            Payment.objects.create(reservation_group=group, user=self.learner, status='paid', payment_method='bank_transfer')
+        return reservation, booking, member
+
+    def confirm(self, reservation, *, admin=False):
+        payload = {'reservation_id': reservation.pk}
+        if admin:
+            return self.admin.post(f'/api/admin/snowland/orders/{reservation.group_id}/complete-course/', payload, format='json')
+        return self.api.patch(self.completion_url, payload, format='json')
+
+    def rows(self, **params):
+        response = self.api.get(self.completion_url, params)
+        self.assertEqual(response.status_code, 200, response.data)
+        return response.data['data']['list']
+
+    def lesson_url(self, booking, member):
+        return f'{self.evaluations_url}lesson-assessment/{booking.pk}/{member.pk}/'
+
+    def test_coach_and_admin_confirm_with_the_same_effects_and_keep_the_first_actor(self):
+        for coach_confirms in (True, False):
+            with self.subTest(coach_confirms=coach_confirms):
+                reservation, booking, member = self.course()
+                group = reservation.group
+                order = start_order_loyalty(group, 0, {**DEFAULT_RULES, 'enabled': True})
+                sync_order_loyalty(group, confirmed_base=1000)
+                prior = timezone.now()
+                response = self.confirm(reservation, admin=not coach_confirms)
+                self.assertEqual(response.status_code, 200, response.data)
+                reservation.refresh_from_db()
+                self.assertEqual(reservation.status, 'completed')
+                self.assertEqual(CourseEvaluation.objects.get(booking=booking, member=member).coach_id, self.coach.pk)
+                payroll = summarize_course_payroll(reservation.bookings.live(), coach=self.coach)
+                self.assertEqual(payroll['actual']['total_hours'], 2)
+                order.refresh_from_db()
+                self.assertEqual((order.points_earned, order.rewards_earned), (1000, 40))
+                revision = group.revisions.get()
+                self.assertEqual(revision.created_by, self.coach_user if coach_confirms else self.admin_user)
+                self.assertTrue(prior <= revision.created_at <= timezone.now())
+                self.assertEqual(revision.snapshot['completed_reservation_id'], reservation.pk)
+                self.assertEqual(revision.snapshot['reservations'][0]['status'], 'completed')
+                self.assertEqual(revision.reason, '教練確認課程完成' if coach_confirms else '後台確認課程完成')
+                retry = self.confirm(reservation, admin=coach_confirms)
+                self.assertEqual((retry.status_code, retry.data['msg']), (200, '此課程已確認完成'))
+                self.assertEqual(group.revisions.count(), 1)
+                self.assertEqual(order.entries.count(), 1)
+                self.assertEqual(self.rows(booking=booking.pk)[0]['completed'], True)
+
+    def test_other_coach_and_tenant_are_excluded_and_non_coaches_are_denied(self):
+        other_school = Client.objects.create(name='Other QA', internal_code='other')
+        foreign_coach = Coach.objects.create(client=self.school, name='Other Coach')
+        own, _, _ = self.course()
+        other, booking, member = self.course(coach=foreign_coach)
+        foreign, foreign_booking, foreign_member = self.course(tenant=other_school)
+        self.assertEqual([row['reservation_id'] for row in self.rows()], [own.pk])
+        for reservation, lesson, learner in ((other, booking, member), (foreign, foreign_booking, foreign_member)):
+            with self.subTest(reservation=reservation.pk):
+                self.assertEqual(self.confirm(reservation).status_code, 404)
+                self.assertEqual(self.rows(booking=lesson.pk), [])
+                self.assertEqual(self.api.patch(self.lesson_url(lesson, learner), {'coach_notes': 'QA'}, format='json').status_code, 404)
+                reservation.refresh_from_db()
+                self.assertEqual(reservation.status, 'manually_assigned')
+                self.assertFalse(reservation.group.revisions.exists())
+        self.assertEqual(self.api.patch(self.completion_url.replace('snowland', 'other'), {'reservation_id': foreign.pk}).status_code, 403)
+        self.assertEqual(self.api.post(f'/api/admin/snowland/orders/{own.group_id}/complete-course/', {'reservation_id': own.pk}).status_code, 403)
+        self.api.force_authenticate(self.learner)
+        self.assertEqual(self.confirm(own).status_code, 403)
+
+    def test_time_boundary_uses_taipei_and_requires_every_live_lesson_to_end(self):
+        reservation, booking, member = self.course()
+        today = timezone.localdate()
+        latest = Booking.objects.create(
+            reservation=reservation, date=today, start_time=time(9), end_time=time(11), is_scheduled=True,
+        )
+        for now, status in ((time(10, 59, 59), 400), (time(11), 200)):
+            with self.subTest(now=now), patch('booking.operations.timezone.now', return_value=timezone.make_aware(datetime.combine(today, now))):
+                if status == 400:
+                    self.assertIn('尚未結束', self.rows()[0]['blocked_reason'])
+                    self.assertEqual(self.rows()[0]['evaluations'], [])
+                    self.assertEqual(self.api.patch(self.lesson_url(booking, member), {'coach_notes': 'QA'}, format='json').status_code, 400)
+                    self.assertEqual(self.confirm(reservation, admin=True).status_code, 400)
+                    self.assertFalse(reservation.group.revisions.exists())
+                response = self.confirm(reservation)
+                self.assertEqual(response.status_code, status, response.data)
+        self.assertEqual(set(CourseEvaluation.objects.filter(member=member).values_list('booking_id', flat=True)), {booking.pk, latest.pk})
+
+    def test_cancelled_pending_unpaid_and_unscheduled_lessons_explain_the_block(self):
+        for status, paid, scheduled, message in (
+            ('cancelled', True, True, '已取消'),
+            ('pending_coach_confirmation', True, True, '完成排課與教練確認'),
+            ('manually_assigned', False, True, '付款尚未確認'),
+            ('manually_assigned', True, False, '排定教練及所有課程時段'),
+        ):
+            with self.subTest(status=status, paid=paid, scheduled=scheduled):
+                reservation, booking, member = self.course(status=status, paid=paid)
+                Booking.objects.filter(pk=booking.pk).update(is_scheduled=scheduled)
+                self.assertIn(message, self.rows(booking=booking.pk)[0]['blocked_reason'])
+                response = self.confirm(reservation)
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertIn(message, response.data['msg'])
+                self.assertFalse(reservation.group.revisions.exists())
+                self.assertFalse(CourseEvaluation.objects.filter(member=member).exists())
+
+    def test_assessment_can_be_submitted_independently_and_survives_confirmation(self):
+        reservation, booking, member = self.course()
+        _, _, other_member = self.course()
+        targets = self.rows(booking=booking.pk)[0]['evaluations']
+        self.assertEqual([(row['id'], row['booking'], row['member']) for row in targets], [(None, booking.pk, member.pk)])
+        self.assertFalse(CourseEvaluation.objects.filter(booking=booking).exists())
+        revision = self.api.get(self.evaluations_url + 'rubric/').data['data']['revision']
+        review = {
+            'coach_notes': '已能安全煞車',
+            'completed_at': timezone.now().isoformat(),
+            'skill_review': {'revision': revision, 'entries': {'snowboard': {'scores': {'heel-leaf': 2}, 'next_steps': []}}},
+        }
+        self.assertEqual(self.api.patch(self.lesson_url(booking, other_member), review, format='json').status_code, 404)
+        invalid = {**review, 'skill_review': {'revision': -1, 'entries': {}}}
+        self.assertEqual(self.api.patch(self.lesson_url(booking, member), invalid, format='json').status_code, 400)
+        self.assertFalse(CourseEvaluation.objects.filter(booking=booking).exists())
+        submitted = self.api.patch(self.lesson_url(booking, member), review, format='json')
+        self.assertEqual(submitted.status_code, 200, submitted.data)
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.status, 'manually_assigned')
+        self.assertFalse(reservation.group.revisions.exists())
+        evaluation = CourseEvaluation.objects.get(booking=booking, member=member)
+        self.assertIsNotNone(evaluation.completed_at)
+        self.assertEqual(self.rows(booking=booking.pk)[0]['evaluations'][0]['coach_notes'], review['coach_notes'])
+        member_api = APIClient()
+        member_api.force_authenticate(self.learner)
+        member_url = '/booking/snowland/api/member-center/'
+        self.assertEqual(member_api.get(member_url).data['learning_records'], [])
+        confirmed = self.confirm(reservation)
+        self.assertEqual(confirmed.status_code, 200, confirmed.data)
+        self.assertEqual(CourseEvaluation.objects.get(booking=booking, member=member).pk, evaluation.pk)
+        evaluation.refresh_from_db()
+        self.assertEqual(evaluation.coach_notes, review['coach_notes'])
+        record = member_api.get(member_url).data['learning_records'][0]
+        self.assertEqual(record['id'], evaluation.pk)
+        self.assertEqual(record['technical_assessment'][0]['level'], 1)
