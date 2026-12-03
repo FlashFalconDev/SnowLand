@@ -45,7 +45,6 @@ export default function CustomersPage({ loyalty = false }: { loyalty?: boolean }
         <p className="text-gray-500 dark:text-gray-400 mt-1">查看目前校區範圍內的會員資料、預約紀錄與滑雪程度</p>
       </div>
       {loyalty && <LoyaltyPolicyPanel />}
-      {mergeComplete && <p role="status" className="rounded-lg bg-green-50 p-3 text-sm text-green-800">帳號已合併，來源帳號已停用。</p>}
 
       <div className="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-4">
         <div className="relative">
@@ -112,9 +111,11 @@ export default function CustomersPage({ loyalty = false }: { loyalty?: boolean }
       </div>
 
       {viewing && <CustomerDetailDrawer key={viewing.id} customer={viewing}
-        canManageStaff={canManageStaff && !loyalty} loyalty={loyalty} onClose={() => setViewingId(null)}
+        canManageStaff={canManageStaff && !loyalty} loyalty={loyalty} mergeComplete={mergeComplete}
+        onClose={() => { setViewingId(null); setMergeComplete(false) }}
         mergeTargets={canMerge && viewing.is_active ? customers.filter((c) => c.id !== viewing.id
           && c.is_active === true && !c.is_manager && !c.is_coach) : []}
+        onRefreshCustomers={() => void queryClient.invalidateQueries({ queryKey: ['admin', 'customers'] })}
         onMerged={(targetId) => {
           setViewingId(targetId)
           setMergeComplete(true)
@@ -125,13 +126,15 @@ export default function CustomersPage({ loyalty = false }: { loyalty?: boolean }
   )
 }
 
-function CustomerDetailDrawer({ customer, canManageStaff, loyalty, onClose, mergeTargets, onMerged }: {
+function CustomerDetailDrawer({ customer, canManageStaff, loyalty, mergeComplete, onClose, mergeTargets, onMerged, onRefreshCustomers }: {
   customer: Customer
   canManageStaff: boolean
   loyalty: boolean
+  mergeComplete: boolean
   onClose: () => void
   mergeTargets: Customer[]
   onMerged: (targetId: number) => void
+  onRefreshCustomers: () => void
 }) {
   const [composing, setComposing] = useState(false)
   const [merging, setMerging] = useState(false)
@@ -150,11 +153,12 @@ function CustomerDetailDrawer({ customer, canManageStaff, loyalty, onClose, merg
         </div>
 
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
+          {mergeComplete && <p role="status" className="rounded-lg bg-green-50 p-3 text-sm text-green-800">帳號已合併，來源帳號已停用。</p>}
           {canNotify && <button onClick={() => setComposing(true)} className="rounded-lg bg-violet-500 px-4 py-2 text-sm font-semibold text-white">發送站內通知給此會員</button>}
           {!customer.is_manager && !customer.is_coach && mergeTargets.length > 0 && (
             merging
               ? <MemberMergePanel customer={customer} targets={mergeTargets} onBusy={setMergeBusy}
-                onCancel={() => setMerging(false)} onMerged={onMerged} />
+                onCancel={() => setMerging(false)} onMerged={onMerged} onRefreshCustomers={onRefreshCustomers} />
               : <button type="button" onClick={() => setMerging(true)} className="ml-2 min-h-11 rounded-lg border border-violet-500 px-4 text-sm font-semibold text-violet-700 dark:text-violet-300">合併帳號</button>
           )}
           {loyalty && <MemberLoyaltyPanel userId={customer.id} />}

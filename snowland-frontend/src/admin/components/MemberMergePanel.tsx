@@ -20,12 +20,13 @@ function mergeError(error: unknown) {
   return '無法處理合併，請重新預覽。'
 }
 
-export default function MemberMergePanel({ customer, targets, onBusy, onCancel, onMerged }: {
+export default function MemberMergePanel({ customer, targets, onBusy, onCancel, onMerged, onRefreshCustomers }: {
   customer: Customer
   targets: Customer[]
   onBusy: (busy: boolean) => void
   onCancel: () => void
   onMerged: (targetId: number) => void
+  onRefreshCustomers: () => void
 }) {
   const [search, setSearch] = useState('')
   const [targetId, setTargetId] = useState<number | null>(null)
@@ -66,6 +67,7 @@ export default function MemberMergePanel({ customer, targets, onBusy, onCancel, 
       setPlan(null)
       setAgreed(false)
       setError(mergeError(e))
+      if (isAxiosError(e) && !e.response) onRefreshCustomers()
     } finally {
       setBusy(false)
       onBusy(false)
@@ -120,14 +122,22 @@ export default function MemberMergePanel({ customer, targets, onBusy, onCancel, 
               {Object.entries(plan.counts).map(([kind, count]) => <li key={kind}>{moveLabels[kind]} {count} 筆</li>)}
             </ul>
           ) : <p>這次合併只會停用來源帳號。</p>}
-          <p>來源帳號的登入方式將停用，請使用保留帳號原有的登入方式。</p>
+          {source.email.toLowerCase() !== plan.accounts[1].email.toLowerCase() && (
+            <div className="space-y-2 rounded-lg bg-amber-50 p-3 text-amber-950 dark:bg-amber-950 dark:text-amber-100">
+              <div className="break-all">
+                <p>來源信箱：{source.email}</p>
+                <p>保留信箱：{plan.accounts[1].email}</p>
+              </div>
+              <p>來源信箱合併後無法用密碼或 Google 登入、無法重新註冊、申請重設密碼不會寄信（客人畫面仍顯示已收到）、含此信箱的訂單匯入會被拒。請先通知會員改用保留信箱。</p>
+            </div>
+          )}
           {plan.retired_referral_code && <p>來源推薦碼將停用，已產生的推薦紀錄會保留。</p>}
           <p>既有訂單的聯絡資料、付款金額及簽署紀錄會留在原訂單。</p>
           {plan.preview_token && (
             <>
               <label className="flex min-h-11 items-center gap-2">
                 <input type="checkbox" checked={agreed} disabled={busy} onChange={(event) => setAgreed(event.target.checked)} />
-                已核對是同一位會員，並確認停用來源帳號
+                已核對是同一位會員，確認停用來源帳號，並已通知或將通知會員改用保留信箱
               </label>
               <button type="button" className={`${buttonClass} bg-violet-700 text-white`}
                 disabled={busy || !agreed} onClick={() => void confirm()}>確認合併</button>
