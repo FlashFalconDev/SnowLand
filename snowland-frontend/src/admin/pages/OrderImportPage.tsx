@@ -48,6 +48,7 @@ function PreviewDetails({ batch }: { batch: ImportBatch }) {
   const empty = summary.lessons === 0 ? '這份檔案沒有正式資料列。' : '沒有符合篩選條件的資料。'
   return <section className={card} aria-labelledby="import-preview">
     <h2 id="import-preview" className="text-lg font-semibold">預覽匯入內容</h2>
+    {!photo && <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">試算表共辨識 {summary.orders} 張訂單。請核對下方每張單的堂數。</p>}
     <dl className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
       {[
         [photo ? '預設可處理' : '預設可建單', `${summary.committable} 筆`], ['有警告', `${summary.warning_orders} 筆`],
@@ -102,9 +103,12 @@ function PreviewDetails({ batch }: { batch: ImportBatch }) {
             ` · ${order.order_number} · 堂次 #${order.booking_id} · 主堂加購 ${formatAmount(order.main_addon_fee, '未知')}`}</> :
             order.photo_mode === 'standalone' ? <> · 獨立攝影訂單{order.expected_amount != null && order.amount != null &&
               ` · 應收 ${money.format(order.expected_amount)} · 實收 ${money.format(order.amount)}`}</> :
-            <> · 本單各堂加總＝{order.amount == null ? '待補齊各堂金額' : money.format(order.amount)}
-          {' · 首列已收款＝'}{order.reported_amount == null ? '未填' : money.format(order.reported_amount)}
-          {order.amount_difference != null && <> · 收款核對差額 {money.format(order.amount_difference)}</>}</>}
+            <>{order.lessons != null && ` · ${order.lessons} 堂`} · 各堂 Q 實收加總 {formatAmount(order.amount)}
+              {' · 首列 AB 整單實收 '}{formatAmount(order.reported_amount, '未填或無效')}
+              {' · Q 加總－AB '}{formatAmount(order.amount_difference)}
+              {' · 整單應收 '}{formatAmount(order.expected_amount ?? order.price_gap?.expected_amount)}
+              {' · 整單應收－實收 '}{formatAmount(order.balance_amount ?? order.price_gap?.balance_amount)}
+            </>}
           {order.member && <> · {order.member.message_zh}</>}
           {order.price_gap && order.amount != null && <p className="mt-1 font-medium text-amber-800 dark:text-amber-200">
             應收 {money.format(order.price_gap.expected_amount)} · 實收 {money.format(order.amount)} · {
@@ -115,9 +119,9 @@ function PreviewDetails({ batch }: { batch: ImportBatch }) {
           </p>}
           {!order.photo_mode && order.lesson_amounts?.length ? <ul className="mt-1 space-y-1 text-gray-600 dark:text-gray-300">
             {order.lesson_amounts.map(lesson => <li key={lesson.row_number}>
-              第 {lesson.row_number} 列 · 課程基礎費 {formatAmount(lesson.course_fee)} · 指定費 {formatAmount(lesson.coach_fee, '未知')} ·
-              {' '}加購 {formatAmount(lesson.addon_fee, '未知')} · 原應收 {formatAmount(lesson.expected_amount)} ·
-              {' '}實收 {formatAmount(lesson.amount)} · 差額 {formatAmount(lesson.balance_amount)}
+              第 {lesson.row_number} 列 · Q 實收 {formatAmount(lesson.amount)} · Y−Z 應收 {formatAmount(lesson.expected_amount)} ·
+              {' '}應收－實收 {formatAmount(lesson.balance_amount)} · 課程基礎費 {formatAmount(lesson.course_fee)} ·
+              {' '}指定費 {formatAmount(lesson.coach_fee, '未知')} · 加購 {formatAmount(lesson.addon_fee, '未知')}
             </li>)}
           </ul> : null}
         </li>)}
@@ -246,13 +250,13 @@ export default function OrderImportPage() {
           }}>{label}</button>)}
       </div>
       {photo ? <div className="mt-3 space-y-2 text-sm text-gray-600 dark:text-gray-300">
-        <p><strong>掛回主課</strong>　填校區、單號類型及主課訂單編號，依預覽確認主堂及已記錄的加購。隨單金額填在一般課程範本的主課列，掛回只補記項目，無新增收款。</p>
+        <p><strong>掛回主課</strong>　填校區、單號類型及主課訂單編號，依預覽確認主堂及已記錄的加購。攝影費依一般課程範本填在主課列。掛回只補記項目，無新增收款。</p>
         <p><strong>獨立攝影</strong>　依範本填攝影項目、雪場、拍攝日期與時段、聯絡、應收和實收。每列建立自己的攝影訂單、預約與收款，攝影人員待行政安排。</p>
       </div> : <>
-      <p className="mt-3 text-sm text-gray-600 dark:text-gray-300">從最後一列範例的下一列開始填。一堂填一列，同一張單各列用相同訂單編號，聯絡和付款資料只填首列。教練可填姓名或 ID。留空或填「不指定」時，尚未開始的課程會依雪場設定嘗試自動排課。</p>
-      <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">各堂已付金額加總要等於整張單的實收。同單攝影另填一列，沿用主課單號，堂次備註整格只寫「隨單加購」，排課資料和金額留空。舊版範本也能上傳。</p>
-      <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">在主課列選填「指定費金額（台幣）」與「加購金額（台幣）」。留空表示未知，填 0 表示確認無費用。有填就要填含這些費用的折扣前原價。</p>
-      <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">原價減折扣是應收。應收與實收不同時，請照實填本堂已付金額與正確原價、折扣，首列填整單實收。待補款或待退款會列在後台「對帳與差額」。</p>
+      <p className="mt-3 text-sm text-gray-600 dark:text-gray-300">從最後一列範例的下一列開始填。一堂填一列，同一團連續天要合成一張單時，各堂 B 欄複製相同的匯入訂單編號。聯絡和付款資料只填首列。已安排的教練可填姓名或 ID。留空或填「不指定」時，符合條件的同單連續天會優先排同一位教練。</p>
+      <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">同單攝影另填一列，沿用主課單號，堂次備註整格只寫「隨單加購」，排課資料和金額留空。攝影應收計入對應主課列的 Y 原價，新版範本另在 AE 填加購金額以拆帳。攝影已收的部分也要計入同一堂 Q 實收。</p>
+      <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">多堂或有差價時，首列 AB 填整單實收，須等於各堂 Q 加總。各堂實收相同或有差價時，請逐堂填 Y 原價與適用的 Z 折扣。待補款或待退款會列在「對帳與差額」。</p>
+      <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">新版範本的 AD 指定費與 AE 加購留空表示未知，填 0 表示確認無費用。填了 AD 或 AE 時，Y 原價須包含這些費用。舊版範本也能上傳。</p>
       </>}
       <button type="button" className={secondary + ' mt-3'} disabled={Boolean(action)} onClick={download}>
         <Download size={16} />{action === 'download' ? '下載中…' : photo ? '下載雪地攝影 Excel 範本' : '下載 Excel 範本'}

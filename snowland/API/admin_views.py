@@ -30,6 +30,7 @@ from datetime import timedelta, datetime, date, time
 from collections import defaultdict
 from zoneinfo import ZoneInfo
 import json
+import logging
 
 from Client.models import Client, SiteContent
 from Client.tenant_settings import (
@@ -118,6 +119,7 @@ from .admin_serializers import (
     InsuranceRecordDetailAdminSerializer,
     InsuranceProcessingInputSerializer,
     InsuranceIdentityCorrectionInputSerializer,
+    reservation_course_category,
 )
 from .admin_permissions import (
     ADMIN_PERMISSION_DEFINITIONS,
@@ -1956,7 +1958,9 @@ class OrderAdminViewSet(ModelViewSet):
         row,duplicate,event=process_balance(group,request.user,serializer.validated_data,staff=True,scope=self.get_queryset())
         from booking.amendment_notifications import deliver_amendment_notice
         deliver_amendment_notice(row,event)
-        return Response({'code':200,'data':balance_data(row,staff=True),'duplicate':duplicate,'msg':'差額核對已留底；系統沒有執行轉帳。'})
+        message = ('已確認折讓／免補，原付款保留。' if event.action == 'waive_topup'
+                   else '差額核對已留底；系統沒有執行轉帳。')
+        return Response({'code':200,'data':balance_data(row,staff=True),'duplicate':duplicate,'msg':message})
 
     @action(detail=True, methods=['get', 'post'], url_path='amendment-workflow')
     def amendment_workflow(self, request, *args, **kwargs):
@@ -1998,9 +2002,40 @@ class OrderAdminViewSet(ModelViewSet):
         deliver_amendment_notice(row)
         return Response({'code':200,'msg':'訂單修改已保存；差額另行處理，尚未收款或退款','data':amendment_summary(row,duplicate)},status=200 if duplicate else 201)
 
+    @action(detail=True, methods=['post'], url_path='partial-cancellation-quote')
+    def partial_cancellation_quote(self, request, *args, **kwargs):
+        from rest_framework.authentication import SessionAuthentication
+        from .order_partial_cancellation import PartialCancellationQuoteInput, quote_partial_cancellation
+
+        SessionAuthentication().enforce_csrf(request)
+        group = self.get_object()
+        form = PartialCancellationQuoteInput(data=request.data)
+        form.is_valid(raise_exception=True)
+        return Response({'code': 200, 'data': quote_partial_cancellation(group, form.validated_data, request.user)})
+
+    @action(detail=True, methods=['post'], url_path='partial-cancellation-confirm')
+    def partial_cancellation_confirm(self, request, *args, **kwargs):
+        from rest_framework.authentication import SessionAuthentication
+        from booking.amendment_notifications import deliver_amendment_notice
+        from .order_amendment_commit import amendment_summary
+        from .order_partial_cancellation import PartialCancellationConfirmInput, confirm_partial_cancellation
+
+        SessionAuthentication().enforce_csrf(request)
+        form = PartialCancellationConfirmInput(data=request.data)
+        form.is_valid(raise_exception=True)
+        row, duplicate = confirm_partial_cancellation(request, kwargs['pk'], form.validated_data, self.get_queryset())
+        deliver_amendment_notice(row)
+        return Response({'code': 200, 'data': amendment_summary(row, duplicate)}, status=200 if duplicate else 201)
+
     def _is_campus_manager(self):
         profile = staff_profile(self.request.user, getattr(self.request, 'tenant', None))
         return bool(profile and profile.role == 'campus_manager')
+
+    def _campus_manager_lesson_range(self):
+        if self._is_campus_manager():
+            today = timezone.localdate()
+            return today, today + timedelta(days=10)
+        return None
 
     def _is_campus_order_viewer(self):
         profile = staff_profile(self.request.user, getattr(self.request, 'tenant', None))
@@ -2029,9 +2064,9 @@ class OrderAdminViewSet(ModelViewSet):
         )
         if _campus_ids(self.request) and not all_headquarters_history:
             qs = qs.filter(campus_id__in=_campus_ids(self.request))
-        if self._is_campus_manager():
-            today = timezone.localdate()
-            upcoming = Booking.objects.live().filter(date__range=(today, today + timedelta(days=10)))
+        manager_range = self._campus_manager_lesson_range()
+        if manager_range:
+            upcoming = Booking.objects.live().filter(date__range=manager_range)
             qs = qs.filter(pk__in=upcoming.values('reservation__group_id'))
         return qs
 
@@ -2063,7 +2098,6 @@ class OrderAdminViewSet(ModelViewSet):
         if search:
             # SN 是序列化器算出來的虛擬欄位(YYYYMMDD-NNNN),DB 無法直接查
             # 解法:從輸入末尾抓最後一段純數字當訂單 id,可兼容新格式 / 舊 SL 格式 / 純數字
-            from django.db.models import Q
             import re
             if self._is_campus_order_viewer():
                 search_q = (
@@ -2082,6 +2116,12 @@ class OrderAdminViewSet(ModelViewSet):
                     | Q(name__icontains=search)
                 )
                 tail_digits = re.search(r'(\d+)\s*$', search)
+                if self.action in ('list', 'export') and re.fullmatch(r'[0-9]{5}', search):
+                    latest_bank_account = Payment.objects.live().filter(reservation_group_id=OuterRef('pk')).order_by(
+                        '-created_at', '-pk',
+                    ).values('bank_account')[:1]
+                    qs = qs.alias(order_bank_account=Subquery(latest_bank_account))
+                    search_q |= Q(order_bank_account=search)
             if tail_digits:
                 try:
                     search_q |= Q(id=int(tail_digits.group(1)))
@@ -2107,6 +2147,17 @@ class OrderAdminViewSet(ModelViewSet):
 
     def list(self, request, *args, **kwargs):
         qs = self.filter_queryset(self.get_queryset())
+
+        from .order_export import filter_orders_by_date, order_date_range
+
+        basis, date_range = order_date_range(request.query_params)
+        unassigned = request.query_params.get('unassigned_coach', '0')
+        if unassigned not in ('0', '1'):
+            raise ValidationError({'msg': '未指派教練篩選須為 0 或 1'})
+        qs = filter_orders_by_date(
+            qs, basis, date_range, unassigned_coach=unassigned == '1',
+            visible_lesson_range=self._campus_manager_lesson_range(),
+        )
 
         try:
             page = max(int(request.query_params.get('page', 1)), 1)
@@ -2375,15 +2426,16 @@ class OrderAdminViewSet(ModelViewSet):
 
     @action(detail=True, methods=['get'], url_path='refund-preview')
     def refund_preview(self, request, *args, **kwargs):
-        from booking.operations import calculate_refund
-        return Response({'code': 200, 'msg': 'OK', 'data': calculate_refund(self.get_object())})
+        from booking.operations import admin_cancellation_preview
+        return Response({'code': 200, 'msg': 'OK', 'data': admin_cancellation_preview(self.get_object())})
 
     @action(detail=True, methods=['post'], url_path='cancel')
     @transaction.atomic
     def cancel_order(self, request, *args, **kwargs):
-        from booking.operations import request_cancellation
+        from booking.operations import admin_cancellation_mode, cancel_unpaid_order, request_cancellation
         from rest_framework.authentication import SessionAuthentication
         SessionAuthentication().enforce_csrf(request)
+        Client.objects.select_for_update().get(pk=request.tenant.pk)
         group = self.get_object()
         group = get_object_or_404(ReservationGroup.objects.live().select_for_update(), pk=group.pk)
         if not self.get_queryset().filter(pk=group.pk).exists():
@@ -2391,7 +2443,16 @@ class OrderAdminViewSet(ModelViewSet):
         reason = request.data.get('reason')
         if not isinstance(reason, str) or reason not in dict(CancellationRequest.REASON_CHOICES):
             return Response({'code': 400, 'msg': '請選擇取消原因'}, status=400)
+        mode = admin_cancellation_mode(group)
+        if mode == 'reconcile':
+            return Response({'code': 409, 'msg': '請先核對匯款、金流或補款紀錄，再取消訂單'}, status=409)
+        expected_mode = request.data.get('cancellation_mode')
+        if expected_mode is not None and expected_mode != mode:
+            return Response({'code': 409, 'msg': '付款狀態已變更，請重新確認取消方式'}, status=409)
         try:
+            if mode == 'direct':
+                cancel_unpaid_order(group, reason=reason, reason_note=request.data.get('reason_note', ''), user=request.user)
+                return Response({'code': 200, 'msg': '未付款訂單已取消，教練時段已釋出', 'data': None})
             cancellation = request_cancellation(
                 group,
                 reason=reason,
@@ -2659,11 +2720,16 @@ class OrderAdminViewSet(ModelViewSet):
             current.status = payment_status
             if posting_date_supplied:
                 current.bank_posted_date = bank_posted_date
-            if foreign_receipt is not None:
+            receipt = foreign_receipt
+            if payment_status == 'paid' and not was_paid and receipt is None:
+                from booking.currency import settlement_summary
+                receipt = {**settlement_summary(instance), 'confirmed_at': timezone.now().isoformat(),
+                           'confirmed_by_id': request.user.pk}
+            if receipt is not None:
                 payload=current.DataJSON if isinstance(current.DataJSON,dict) else {}
                 confirmations=list(payload.get('settlement_confirmations',[]))
-                confirmations.append(foreign_receipt)
-                current.DataJSON={**payload,'settlement':foreign_receipt,'settlement_confirmations':confirmations}
+                confirmations.append(receipt)
+                current.DataJSON={**payload,'settlement':receipt,'settlement_confirmations':confirmations}
             current.save()
             if payment_status == 'paid' and not was_paid:
                 from booking.capacity import record_paid_capacity_conflict
@@ -2676,7 +2742,8 @@ class OrderAdminViewSet(ModelViewSet):
                 schedule_group_notifications(instance, 'payment_confirmed')
 
         if booking_changes:
-            from booking.scheduler import is_conflict, manual_assignment_occupancy
+            from booking.scheduler import ManualAssignmentReason, is_conflict, manual_assignment_occupancy
+            from .order_scheduling import manual_assignment_failure
 
             by_booking = {change['booking'].pk: change for change in booking_changes}
             by_reservation = {change['reservation'].pk: change['new_coach_id'] for change in coach_changes}
@@ -2710,8 +2777,13 @@ class OrderAdminViewSet(ModelViewSet):
                 released_bookings=by_booking, hold_client_id=instance.client_id,
             )
             for booking, interval, coach_id in coach_requests:
-                if is_conflict(*interval, [slot for _, slot in busy[coach_id]]):
-                    return Response({'code': 409, 'msg': '指定教練在新時段已被占用，原訂單未變更'}, status=409)
+                conflicts = {
+                    ManualAssignmentReason.SCHEDULE_CONFLICT: [slot for pk, slot in busy[coach_id] if pk is not None],
+                    ManualAssignmentReason.STAFF_LINK_HOLD: [slot for pk, slot in busy[coach_id] if pk is None],
+                }
+                reasons = {reason: (interval,) for reason, occupied in conflicts.items() if is_conflict(*interval, occupied)}
+                if reasons:
+                    return Response(manual_assignment_failure(booking.reservation, reasons, status=409), status=409)
                 busy[coach_id].append((booking.reservation_id, interval))
 
         if action == 'save':
@@ -2724,6 +2796,7 @@ class OrderAdminViewSet(ModelViewSet):
             coaches_by_id = {}
             if assigned:
                 from booking.scheduler import ManualAssignmentReason, check_manual_assignment, manual_assignment_occupancy
+                from .order_scheduling import manual_assignment_failure
 
                 coach_ids = {change['new_coach_id'] for change in assigned}
                 coaches_by_id = Coach.objects.select_for_update().filter(
@@ -2750,17 +2823,12 @@ class OrderAdminViewSet(ModelViewSet):
                 for reservation, coach_id, bookings, slots in proposed:
                     coach = coaches_by_id.get(coach_id)
                     if coach is None:
-                        reasons = [ManualAssignmentReason.TENANT_MISMATCH]
+                        reasons = {ManualAssignmentReason.TENANT_MISMATCH: slots}
                     else:
                         candidate, = check_manual_assignment(reservation, bookings, [coach], busy, slots=slots)
-                        reasons = candidate.reason_codes
+                        reasons = candidate.reason_slots
                     if reasons:
-                        return Response({
-                            'code': 400,
-                            'msg': '這位教練無法安排此組課程，請重新載入訂單並查看不可選原因；原訂單與付款未變更',
-                            'reservation_id': reservation.pk,
-                            'reason_codes': reasons,
-                        }, status=400)
+                        return Response(manual_assignment_failure(reservation, reasons), status=400)
                     busy[coach_id].extend((reservation.pk, slot) for slot in slots)
             self._apply_booking_changes(booking_changes)
             for c in coach_changes:
@@ -2807,6 +2875,7 @@ class OrderAdminViewSet(ModelViewSet):
 
             try:
                 from booking.scheduler import assign_coachs
+                from .order_scheduling import console_schedule_failure
                 with transaction.atomic():
                     self._apply_booking_changes(booking_changes)
                     for change in coach_changes:
@@ -2835,13 +2904,14 @@ class OrderAdminViewSet(ModelViewSet):
                         for reservation in reservations_to_assign:
                             reservation.status = 'created'
                     if reservations_to_assign:
-                        ok, _schedule_report = measure_scheduling(
+                        ok, schedule_report = measure_scheduling(
                             request.tenant.pk, SchedulingSource.CONSOLE, assign_coachs,
                             reservations_to_assign=reservations_to_assign,
                         )
                         if not ok:
+                            failure = console_schedule_failure(reservations_to_assign, schedule_report)
                             transaction.set_rollback(True)
-                            return Response({'code': 400, 'msg': '排課失敗：時間衝突或教練不可用，已恢復原狀態'}, status=400)
+                            return Response(failure, status=400)
                     save_payment_status()
                     for change in coach_changes:
                         reservation = Reservation.objects.live().get(pk=change['reservation'].pk)
@@ -2859,10 +2929,13 @@ class OrderAdminViewSet(ModelViewSet):
                     'code': 200,
                     'msg': f'排課成功！已處理 {len(reservations_to_assign)} 組待排課程',
                 })
-            except Exception as e:
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    'Console scheduling failed for order %s (%s)', instance.pk, type(exc).__name__,
+                )
                 return Response({
                     'code': 500,
-                    'msg': f'排課發生錯誤：{e}',
+                    'msg': '排課發生錯誤，整批變更已回復。請重新載入訂單後再試。',
                 }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         else:
             return Response({'code': 400, 'msg': f'未知動作 {action}'}, status=400)
@@ -4175,6 +4248,9 @@ def customers_list(request, client_code):
         return denied
     if loyalty:
         _require_headquarters(request)
+    elif user_has_admin_permission(request.user, 'member_merge', request.tenant):
+        from django.middleware.csrf import get_token
+        get_token(request._request)
     """聚合 User + 預約紀錄成為 Customer"""
     # 注入 tenant（FBV 的 view kwargs 來自 client_code 參數）
     if not getattr(request, 'tenant', None):
@@ -4235,6 +4311,7 @@ def customers_list(request, client_code):
             'snowboard_skills': list(latest_md.snowboard_skills) if latest_md and latest_md.snowboard_skills else [],
             'ski_skills': list(latest_md.ski_skills) if latest_md and latest_md.ski_skills else [],
             'notes': '',
+            'is_active': u.is_active,
             'is_manager': bool(profile and profile.is_manager),
             'is_coach': bool(profile and profile.is_coach),
             'loyalty': ({'alumni_verified': loyalty_accounts[u.id].alumni_verified,
@@ -5003,7 +5080,7 @@ def dashboard_stats(request, client_code):
         groups = groups.filter(created_at__gte=start, created_at__lt=end)
     else:
         groups = groups.annotate(completion_date=Max('reservations__bookings__date',
-            filter=Booking.live_filter('reservations__bookings') & ~Q(reservations__status='deleted'))).filter(
+            filter=Booking.live_filter('reservations__bookings') & ~Q(reservations__status__in=('cancelled', 'deleted')))).filter(
                 completion_date__gte=start.date(), completion_date__lt=end.date())
     campus_ids = _campus_ids(request)
     if campus_ids and (
@@ -5027,7 +5104,8 @@ def dashboard_stats(request, client_code):
             return Response({'code': 400, 'msg': '請選擇有效雪場'}, status=400)
         if resort_id not in resort_names:
             return Response({'code': 403, 'msg': '無權查看此雪場的統計'}, status=403)
-        groups = groups.filter(pk__in=Reservation.objects.live().filter(resort_id=resort_id).exclude(status='deleted').values('group_id'))
+        groups = groups.filter(pk__in=Reservation.objects.live().filter(resort_id=resort_id)
+                               .exclude(status__in=('cancelled', 'deleted')).values('group_id'))
 
     from booking.operations import prefetch_order_activity
     groups = list(prefetch_order_activity(groups.select_related('campus', 'user')))
@@ -5035,7 +5113,7 @@ def dashboard_stats(request, client_code):
     # An old successful payment must not override a later refund/payment attempt.
     recognized_orders = {}
     for g in groups:
-        reservations = [r for r in g.reservations.all() if r.status != 'deleted']
+        reservations = [r for r in g.reservations.all() if r.status not in ('cancelled', 'deleted')]
         payment = max(g.payments.all(), key=lambda p: (p.created_at, p.pk), default=None)
         if (reservations and payment and payment.status == 'paid'
                 and all(r.status == 'completed' and r.bookings.all() for r in reservations)):
@@ -5120,7 +5198,7 @@ def dashboard_stats(request, client_code):
         if not restricted_order_details:
             p = max(g.payments.all(), key=lambda p: (p.created_at, p.pk), default=None)
             item['amount'] = sum((r.payment_amount or 0) for r in g.reservations.all()
-                                 if r.status != 'deleted' and (not resort_id or r.resort_id == resort_id))
+                                 if r.status not in ('cancelled', 'deleted') and (not resort_id or r.resort_id == resort_id))
             item['status'] = p.status if p else 'unpaid'
         recent_orders.append(item)
 
@@ -5489,16 +5567,20 @@ def coach_pending_confirmations(request, client_code):
         status='pending_coach_confirmation',
     ).filter(
         Q(shared_course_class__isnull=True) | Q(shared_course_class__status='ready'),
-    ).select_related('resort', 'course_type', 'group__user').prefetch_related('bookings', 'members').distinct().order_by('-mdt_add')
+    ).select_related(
+        'resort', 'course_type__category', 'course_template__course_type__category', 'group__user',
+    ).prefetch_related('bookings', 'members').distinct().order_by('-mdt_add')
 
     items = []
     for r in qs:
+        category = reservation_course_category(r, request.tenant.pk)
         items.append({
             'id': r.id,
             'group_id': r.group_id,
             'user_name': _reservation_user_alias(r),
             'resort': r.resort.display_name if r.resort else '',
             'course_type': r.course_type.name if r.course_type else '',
+            'course_category': category.name if category else '',
             'ability_level': r.max_ability_level or '',
             'language': r.language,
             'language_label': r.get_language_display(),
@@ -5681,16 +5763,14 @@ def coach_my_courses(request, client_code):
     from booking.learning_portal import CONFIRMED_COURSE_STATES
     items = []
     for r in qs:
+        category = reservation_course_category(r, request.tenant.pk)
         items.append({
             'id': r.id,
             'group_id': r.group_id,
             'user_name': _reservation_user_alias(r),
             'resort': r.resort.display_name if r.resort else '',
             'course_type': r.course_type.name if r.course_type else '',
-            'course_category': (
-                r.course_type.category.name if r.course_type else
-                r.course_template.course_type.category.name if r.course_template else ''
-            ),
+            'course_category': category.name if category else '',
             'ability_level': r.max_ability_level or '',
             'language': r.language,
             'language_label': r.get_language_display(),
@@ -5779,7 +5859,8 @@ def coach_my_calendar(request, client_code):
     ).select_related(
         'reservation',
         'reservation__resort',
-        'reservation__course_type',
+        'reservation__course_type__category',
+        'reservation__course_template__course_type__category',
         'reservation__preferred_coach',
         'reservation__group__user',
     ).distinct().order_by('date', 'start_time')
@@ -5795,6 +5876,7 @@ def coach_my_calendar(request, client_code):
     items = []
     for b in qs:
         user_name = _reservation_user_alias(b.reservation)
+        category = reservation_course_category(b.reservation, request.tenant.pk)
         items.append({
             'id': b.id,
             'reservation_id': b.reservation_id,
@@ -5804,6 +5886,7 @@ def coach_my_calendar(request, client_code):
             'end_time': str(b.end_time),
             'course_name': b.course_name,
             'course_type': b.reservation.course_type.name if b.reservation and b.reservation.course_type else '',
+            'course_category': category.name if category else '',
             'ability_level': b.reservation.max_ability_level if b.reservation else '',
             'language': b.reservation.language if b.reservation else '',
             'language_label': b.reservation.get_language_display() if b.reservation else '',

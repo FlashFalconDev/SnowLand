@@ -57,9 +57,15 @@ export default function OrderCoachAvailability({ reservation }: { reservation: O
                     <p className="font-medium text-gray-900 dark:text-white">
                       {coach.name}{coach.id === preferred_coach_id ? '（目前指派）' : ''}
                     </p>
-                    <p className="text-gray-600 dark:text-gray-300">
-                      {coach.reason_codes.map((code) => REASON_LABELS.get(code) ?? '不符合條件').join('、')}
-                    </p>
+                    {coach.reason_details?.length ? (
+                      <ul className="space-y-1 text-gray-600 dark:text-gray-300">
+                        {coach.reason_details.map((reason) => <li key={reason.code}>{reason.message}</li>)}
+                      </ul>
+                    ) : (
+                      <p className="text-gray-600 dark:text-gray-300">
+                        {coach.reason_codes.map((code) => REASON_LABELS.get(code) ?? '不符合條件').join('、')}
+                      </p>
+                    )}
                   </li>
                 ))}
               </ul>

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import AmendmentNoticeStatus from '../../components/AmendmentNoticeStatus'
 import { confirmOrderAmendment, fetchOrderAmendmentOptions, previewOrderAmendment, type OrderAmendmentEditorItem, type OrderAmendmentItem, type OrderAmendmentQuote, type OrderAmendmentResortChange, type OrderAmendmentResult, type PreservedAmendmentBalance } from '../api/orders'
+import { confirmPartialCancellation, previewPartialCancellation, type PartialCancellationQuote } from '../api/orders'
 
 const field='mt-1 min-h-11 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 disabled:opacity-50 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100'
 const button='min-h-11 rounded-lg border border-gray-300 px-4 py-2 text-sm disabled:opacity-40 dark:border-gray-600'
@@ -69,6 +70,9 @@ export default function OrderAmendmentDialog({orderId,onClose}:{orderId:number;o
   const [reason,setReason]=useState(''),[reviewed,setReviewed]=useState(false),[reschedule,setReschedule]=useState(false)
   const [pending,setPending]=useState(false),[error,setError]=useState(''),[uncertain,setUncertain]=useState(false)
   const [operationsReviewed,setOperationsReviewed]=useState(false)
+  const [cancellingGroup, setCancellingGroup] = useState(false)
+  const [cancellationQuote, setCancellationQuote] = useState<PartialCancellationQuote | null>(null)
+  const [refund, setRefund] = useState('')
   const key=useRef(crypto.randomUUID()),busy=useRef(false),dialog=useRef<HTMLDivElement>(null),qc=useQueryClient()
   const item=data?.items.find(row=>row.reservation_id===selected)
   const target=item?.resort_options?.find(row=>row.id===draft?.resort_id)
@@ -90,6 +94,9 @@ export default function OrderAmendmentDialog({orderId,onClose}:{orderId:number;o
   const coachFeeChange=quote?.items[0]?.coach_fee_change
   const quotedAddonFee=quote?.items[0]?.addon_fee
   const resultBalance=result?.settlement?.balance_amount??result?.balance_amount??0
+  const refundAmount = /^[0-9]+$/.test(refund) ? Number(refund) : null
+  const refundFits = refundAmount !== null && cancellationQuote !== null && refundAmount <= cancellationQuote.max_refund_amount
+  const canConfirmCancellation = refundFits && cancellationQuote.refund_allowed && refundAmount === cancellationQuote.refund_amount
   useEffect(()=>{const focus=document.activeElement as HTMLElement|null,overflow=document.body.style.overflow;document.body.style.overflow='hidden';dialog.current?.focus();return()=>{document.body.style.overflow=overflow;focus?.focus()}},[])
   useEffect(()=>{if(result)dialog.current?.focus()},[result])
   const choose=(id:number)=>{const row=data?.items.find(value=>value.reservation_id===id);if(!row)return;setSelected(id);setDraft(initialDraft(row));setQuote(null);setReviewed(false);setOperationsReviewed(false);setError('');key.current=crypto.randomUUID()}
@@ -146,6 +153,40 @@ export default function OrderAmendmentDialog({orderId,onClose}:{orderId:number;o
       qc.invalidateQueries({queryKey:['admin','group-candidates']})
     }catch(e:any){setError(errorMessage(e));if(e?.response?.status&&e.response.status<500){setUncertain(false);setQuote(null);setReviewed(false);key.current=crypto.randomUUID()}else setUncertain(true)}finally{busy.current=false;setPending(false)}
   }
+  const previewCancellation = async (amount?: number) => {
+    if (!item || busy.current) return
+    busy.current = true
+    setPending(true); setError(''); setReviewed(false)
+    try {
+      const next = await previewPartialCancellation(orderId, {
+        reservation_id: item.reservation_id, ...(amount === undefined ? {} : { refund_amount: amount }),
+      })
+      setCancellationQuote(next)
+      setRefund(String(next.refund_amount))
+    } catch (e) { setError(errorMessage(e)) }
+    finally { busy.current = false; setPending(false) }
+  }
+  const saveCancellation = async () => {
+    if (!item || !cancellationQuote || !canConfirmCancellation || !reviewed || !reason.trim() || busy.current) return
+    busy.current = true
+    setPending(true); setError('')
+    try {
+      setResult(await confirmPartialCancellation(orderId, {
+        reservation_id: item.reservation_id, refund_amount: cancellationQuote.refund_amount,
+        quote_token: cancellationQuote.quote_token, reason: reason.trim(), request_key: key.current,
+      }))
+      setUncertain(false)
+      for (const query of ['orders', 'bookings', 'group-candidates', 'dashboard']) {
+        qc.invalidateQueries({ queryKey: ['admin', query] })
+      }
+    } catch (e: any) {
+      setError(errorMessage(e))
+      if (e?.response?.status && e.response.status < 500) {
+        setUncertain(false); setCancellationQuote(null); setReviewed(false)
+        key.current = crypto.randomUUID()
+      } else setUncertain(true)
+    } finally { busy.current = false; setPending(false) }
+  }
   return <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/60 p-2 sm:p-4">
     <div ref={dialog} role="dialog" aria-modal="true" aria-labelledby="amendment-title" tabIndex={-1} className="flex max-h-[calc(100dvh-16px)] w-full max-w-3xl flex-col overflow-hidden rounded-xl bg-white text-gray-800 shadow-xl outline-none dark:bg-gray-800 dark:text-gray-100" onKeyDown={event=>{
       if(event.key==='Escape'&&!pending&&!uncertain){onClose();return}
@@ -154,10 +195,38 @@ export default function OrderAmendmentDialog({orderId,onClose}:{orderId:number;o
       const first=elements[0],last=elements[elements.length-1]
       if(event.shiftKey&&(document.activeElement===first||document.activeElement===dialog.current)){event.preventDefault();last?.focus()}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first?.focus()}
     }}>
-      <header className="border-b border-gray-200 px-5 py-4 dark:border-gray-700"><h2 id="amendment-title" className="text-lg font-semibold">修改課程與核對差額</h2><p className="mt-1 text-xs text-gray-500 dark:text-gray-400">先選課程 → 調整內容 → 預覽差額 → 確認保存。原付款與修改紀錄都會保留。</p></header>
+      <header className="border-b border-gray-200 px-5 py-4 dark:border-gray-700"><h2 id="amendment-title" className="text-lg font-semibold">{cancellingGroup ? '取消此組，保留其他課程' : '修改課程與核對差額'}</h2><p className="mt-1 text-xs text-gray-500 dark:text-gray-400">{cancellingGroup ? '原付款保留。確認後依試算建立待退差額。' : '先選課程 → 調整內容 → 預覽差額 → 確認保存。原付款與修改紀錄都會保留。'}</p></header>
       <div className="space-y-5 overflow-y-auto p-4 sm:p-5">
         {isLoading?<p role="status">正在讀取原訂單與可用設定…</p>:loadError?<div role="alert">{errorMessage(loadError)}<button onClick={()=>refetch()} className={`${button} ml-2`}>重新載入</button></div>:result?<section role="status" className="space-y-3 rounded-lg bg-green-50 p-4 text-green-900 dark:bg-green-950 dark:text-green-100"><h3 className="font-semibold">已保存第 {result.version} 版</h3>{result.resort_changes?.map(move=><p key={move.new_id}>上課雪場：{move.previous_name} → {move.new_name}</p>)}<p>新訂單金額：{money(result.settlement?.new_total??result.new_total,result.settlement?.currency)}</p><p>{resultBalance>0?`待補款 ${money(resultBalance,result.settlement?.currency)}`:resultBalance<0?`待退款 ${money(-resultBalance,result.settlement?.currency)}`:'本次沒有待收退差額'}</p><PreservedBalances balances={result.preserved_balances}/>{result.settlement&&<p className="text-sm">台幣計價基準 {money(result.new_total)}；沿用訂單匯率1 TWD＝{result.settlement.rate} {result.settlement.currency}。</p>}<p className="text-sm">{result.notice}</p><AmendmentNoticeStatus receipt={result.notification}/><p className="text-sm">會員可在訂單詳情回報差額，行政請至「差額回報與核對」處理。這裡不會自動扣款或退款。</p></section>:<>
-          <label className="block text-sm font-medium">要修改哪一組課程？<select className={field} value={selected||''} disabled={pending||uncertain||!data?.items.some(row=>!row.blocked_reason)} onChange={event=>choose(Number(event.target.value))}><option value="">請選擇課程</option>{data?.items.map(row=><option key={row.reservation_id} value={row.reservation_id} disabled={!!row.blocked_reason}>{row.resort}／{row.course_type} · {row.number_of_people}人{row.blocked_reason?`（${row.blocked_reason}）`:''}</option>)}</select></label>
+          <label className="block text-sm font-medium">要修改哪一組課程？<select className={field} value={selected||''} disabled={pending||uncertain||cancellingGroup||!data?.items.some(row=>!row.blocked_reason)} onChange={event=>choose(Number(event.target.value))}><option value="">請選擇課程</option>{data?.items.map((row, index)=><option key={row.reservation_id} value={row.reservation_id} disabled={!!row.blocked_reason}>課程 #{index + 1} · {row.resort}／{row.course_type} · {row.number_of_people}人{row.blocked_reason?`（${row.blocked_reason}）`:''}</option>)}</select></label>
+          {item && !cancellingGroup && <button type="button" className={button} disabled={pending || uncertain} onClick={() => {
+            setCancellingGroup(true); setReason(''); setReviewed(false)
+            key.current = crypto.randomUUID()
+            return previewCancellation()
+          }}>取消此組，保留其他課程</button>}
+          {cancellingGroup && cancellationQuote && <section className="space-y-3 rounded-lg border border-amber-400 p-4 text-sm">
+            <h3 className="font-semibold">核對取消範圍與退費</h3>
+            <dl className="grid grid-cols-2 gap-2">
+              <dt>取消 {cancellationQuote.lesson_count} 堂 · 原應收</dt><dd className="text-right">{money(cancellationQuote.target_amount)}</dd>
+              <dt>預設退費</dt><dd className="text-right">{money(cancellationQuote.default_refund_amount)}</dd>
+              <dt>原實收</dt><dd className="text-right">{money(cancellationQuote.original_received, cancellationQuote.currency)}</dd>
+              <dt>保留 {cancellationQuote.remaining_groups.length} 組 · 應收</dt><dd className="text-right">{money(cancellationQuote.new_total)}</dd>
+              <dt>可退上限</dt><dd className="text-right">{money(cancellationQuote.max_refund_amount)}</dd>
+              <dt>將產生的待退差額</dt><dd className="text-right">{money(cancellationQuote.native_refund_amount, cancellationQuote.currency)}</dd>
+            </dl>
+            <ul className="space-y-1">{cancellationQuote.remaining_groups.map(group => <li key={group.id}>
+              保留課程 #{(data?.items.findIndex(row => row.reservation_id === group.id) ?? -1) + 1} · {money(group.amount)}
+            </li>)}</ul>
+            {cancellationQuote.insurance_review_required && <p role="status" className="font-semibold">此組有未沖正的預付保費扣款。確認後請另核對保險預付帳本。</p>}
+            {!cancellationQuote.refund_allowed && <p role="alert">請調整退費金額並重新試算，再確認取消。</p>}
+            <label className="block">調整退費金額（台幣整數）<input className={field} inputMode="numeric" value={refund} disabled={pending || uncertain}
+              onChange={event => { setRefund(event.target.value); setReviewed(false) }} /></label>
+            <label className="block">取消及退費原因（必填）<textarea className={field} maxLength={1000} value={reason} disabled={pending || uncertain}
+              onChange={event => { setReason(event.target.value); setReviewed(false) }} /></label>
+            <label className="flex min-h-11 items-center gap-3"><input type="checkbox" checked={reviewed} disabled={!canConfirmCancellation || pending || uncertain}
+              onChange={event => setReviewed(event.target.checked)} />已核對取消組、保留課程與待退差額</label>
+          </section>}
+          {!cancellingGroup && <>
           {Boolean(data?.items.length)&&data?.items.every(row=>row.blocked_reason)&&<p role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm leading-6 text-amber-900 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-100">目前沒有可直接修改的課程：{Array.from(new Set(data.items.map(row=>row.blocked_reason))).join('；')}。原訂單與歷史紀錄會保留。</p>}
           {draft&&item&&settings&&<fieldset disabled={pending||uncertain} className="min-w-0 space-y-5 disabled:opacity-60">
             {!!item.resort_options?.length&&<label className="block text-sm">上課雪場<select className={field} value={target?.id??''} onChange={event=>chooseResort(Number(event.target.value))}>
@@ -211,10 +280,21 @@ export default function OrderAmendmentDialog({orderId,onClose}:{orderId:number;o
             <PreservedBalances balances={quote.preserved_balances}/>
             {!!resortMoves.length&&<p className="text-xs leading-6">已付款訂單的差額另行補退。未付款訂單使用本次確認的總額。</p>}
             {!resortMoves.length&&!quote.preserved_balances&&<p className="text-xs leading-6">這是本次改價，尚未實際收退。若原單已有未結清差額，保存後會合併計算；未付款訂單直接更新應付總額。</p>}<label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" disabled={pending||uncertain} checked={reviewed} onChange={event=>setReviewed(event.target.checked)}/>已核對課程、學員、原價、新價及差額</label></section>}
+          </>}
         </>}
         {error&&<p role="alert" className="whitespace-pre-wrap break-words rounded-lg bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-200">{error}</p>}
       </div>
-      <footer className="flex flex-wrap justify-end gap-2 border-t border-gray-200 p-4 dark:border-gray-700"><button className={button} disabled={pending||uncertain} onClick={onClose}>{result?'完成':'取消'}</button>{!result&&<><button className={button} disabled={pending||!draft||uncertain||preserveConflict} onClick={preview}>{pending?'處理中…':'預覽差額'}</button><button className={`${button} border-violet-600 bg-violet-600 text-white`} disabled={pending||!quote||!reviewed||!reason.trim()||(requiresOperationsReview&&!operationsReviewed)} onClick={confirm}>{uncertain?'以相同識別碼查詢／重試':'確認保存修改'}</button></>}</footer>
+      <footer className="flex flex-wrap justify-end gap-2 border-t border-gray-200 p-4 dark:border-gray-700"><button className={button} disabled={pending||uncertain} onClick={onClose}>{result?'完成':'關閉'}</button>
+        {!result && (cancellingGroup ? <>
+          <button className={button} disabled={pending || uncertain} onClick={() => {
+            setCancellingGroup(false); setCancellationQuote(null); setError(''); setReviewed(false); setReason('')
+          }}>返回修改課程</button>
+          <button className={button} disabled={pending || uncertain || (cancellationQuote !== null && !refundFits)}
+            onClick={() => previewCancellation(cancellationQuote ? refundAmount ?? undefined : undefined)}>{pending ? '處理中…' : '重新試算退費'}</button>
+          <button className={`${button} border-red-600 bg-red-600 text-white`} disabled={pending || !canConfirmCancellation || !reviewed || !reason.trim()}
+            onClick={saveCancellation}>{uncertain ? '以相同識別碼查詢／重試' : '確認只取消此組'}</button>
+        </> : <><button className={button} disabled={pending||!draft||uncertain||preserveConflict} onClick={preview}>{pending?'處理中…':'預覽差額'}</button><button className={`${button} border-violet-600 bg-violet-600 text-white`} disabled={pending||!quote||!reviewed||!reason.trim()||(requiresOperationsReview&&!operationsReviewed)} onClick={confirm}>{uncertain?'以相同識別碼查詢／重試':'確認保存修改'}</button></>)}
+      </footer>
     </div>
   </div>
 }

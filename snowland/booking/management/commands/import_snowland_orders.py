@@ -104,6 +104,10 @@ class Command(BaseCommand):
             email = clean_text(rows[0][1].get('W')).lower()
             if not email or '@' not in email:
                 issues.append('缺少有效 Email，無法綁定會員')
+            else:
+                account_active = User.objects.filter(email__iexact=email).order_by('pk').values_list('is_active', flat=True).first()
+                if account_active is False and not ReservationGroup.objects.live().filter(client=client, order_number=key).exists():
+                    issues.append('對應的會員帳號已停用，請核對應使用的帳號')
             for row_number, row in rows:
                 resort_name = clean_text(row.get('AB'))
                 course_name = clean_text(row.get('AD'))
@@ -195,7 +199,10 @@ class Command(BaseCommand):
     def _import_group(self, client, key, rows):
         first = rows[0][1]
         email = clean_text(first.get('W')).lower()
-        user = User.objects.filter(email__iexact=email).first()
+        user_id = User.objects.filter(email__iexact=email).values_list('pk', flat=True).first()
+        user = User.objects.select_for_update().filter(pk=user_id).first() if user_id else None
+        if user and not user.is_active:
+            raise CommandError('匯入資料對應的會員帳號已停用，請核對應使用的帳號。')
         if not user:
             username = f'snowland_{key}'[:150]
             suffix = 1

@@ -21,7 +21,7 @@ from openpyxl.utils.datetime import to_excel
 from rest_framework.test import APIClient
 
 from Client.models import Client, ClientMemberProfile, ModuleInfo, ModuleSetting
-from Coach.models import Coach, CoachCourseLevel, CoachResort
+from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, CoachResort
 from Control.models import TenantStaffMembership
 from Coursekit.models import CourseCategory, CoursePricing, CourseSession, CourseTemplate, CourseType
 from Resorts.models import Campus, PaymentAccount, ResortFee, Resorts
@@ -280,7 +280,8 @@ class OrderImportTests(TestCase):
         self.assertFalse(ReservationGroup.objects.exists())
 
     def test_attach_by_source_or_system_number_preserves_payment_and_lessons(self):
-        self.commit(self.preview(self.row(), self.row(**{DAY: self.day + timedelta(days=1), ORIGINAL: 1000, ADDON_FEE: 250})))
+        self.commit(self.preview(self.row(**{ORIGINAL: 1000, RECEIVED: 2000}),
+                                 self.row(**{DAY: self.day + timedelta(days=1), ORIGINAL: 1000, ADDON_FEE: 250})))
         group = ReservationGroup.objects.get()
         first, second = Booking.objects.order_by('pk')
         payment = group.payments.get()
@@ -392,16 +393,20 @@ class OrderImportTests(TestCase):
             self.assertEqual((sheet['AD1'].value, sheet['AE1'].value), (COACH_FEE, ADDON_FEE))
             self.assertIn('留空表示未知', sheet['AD2'].value)
             self.assertEqual((sheet['AD5'].value, sheet['AE5'].value), (0, 1000))
+            self.assertEqual((sheet['Q5'].value, sheet['AB5'].value, sheet['Y5'].value + sheet['Z5'].value),
+                             (5000, 5000, 5000))
+            self.assertIn('各堂複製相同單號', sheet['B2'].value)
+            self.assertIn('含這堂已收的攝影加購', sheet['Q2'].value)
             self.assertIn('第 7 列', sheet['A2'].value)
             for col, label in {'L': '每堂必填', 'R': '只填首列', 'W': '選填／可後補', 'T': '依學校設定'}.items():
                 self.assertIn(label, sheet[f'{col}2'].value)
                 self.assertEqual(sheet[f'{col}2'].fill.patternType, 'solid')
-            self.assertIn('這一堂分到多少錢', sheet['Q2'].value)
-            self.assertIn('這張單實際收到多少錢', sheet['AB2'].value)
-            self.assertIn('應收＝原價－折扣', sheet['Q2'].value)
+            self.assertIn('填這一堂分到的台幣實收', sheet['Q2'].value)
+            self.assertIn('多堂或有差價必填整單實收', sheet['AB2'].value)
+            self.assertIn('各堂 Q 欄加總', sheet['AB2'].value)
             self.assertIn('有拆帳或差價必填', sheet['Y2'].value)
             self.assertIn('折扣不得超過原價', sheet['Z2'].value)
-            self.assertIn('後台結清待補款／待退款', sheet['AB2'].value)
+            self.assertIn('待補款／待退款到後台結清', sheet['AB2'].value)
             self.assertIn('折扣原因', sheet['AA2'].value)
             self.assertIn('隨單加購', sheet['H2'].value)
             self.assertIn('隨單加購', sheet['V2'].value)
@@ -434,7 +439,7 @@ class OrderImportTests(TestCase):
             self.assertIsNone(prompt.formula2)
             guide = workbook['填寫說明']
             self.assertIn('第 7 列', guide['A2'].value)
-            for phrase in ('原價減折扣是應收', '真實實收', '須等於各堂已付加總', '待補款／待退款', '「對帳與差額」結清'):
+            for phrase in ('應收＝Y 原價－Z 折扣', 'Q 填每堂分到的實收', '首列 AB 必填整單實收', '待補款／待退款', '「對帳與差額」結清'):
                 self.assertIn(phrase, guide['B6'].value)
             for phrase in ('隨單加購', '堂次備註', '匯入訂單編號與主課相同', '已收款金額', '主課實收加總', '計入該堂原價'):
                 self.assertIn(phrase, guide['B8'].value)
@@ -458,7 +463,7 @@ class OrderImportTests(TestCase):
 
     def test_native_cells_merge_order_preserve_phone_and_create_audited_paid_order(self):
         native_day = datetime.combine(self.day, time())
-        result = self.preview(self.row(**{DAY: native_day, POSTED: date.today()}), self.row(**{
+        result = self.preview(self.row(**{DAY: native_day, POSTED: date.today(), RECEIVED: 2500}), self.row(**{
             DAY: self.day + timedelta(days=1), NAME: None, PHONE: '0912345678', EMAIL: 'IMPORT@example.com',
             CAMPUS: '測試校區', PAID: None, METHOD: None, NOTE: None, FEE: 1500,
         }))
@@ -526,7 +531,7 @@ class OrderImportTests(TestCase):
         self.assertEqual([item['status'] for item in result['commit_results']], ['failed', 'created'])
 
     def test_repeated_order_fields_and_lesson_conflicts(self):
-        preview = self.preview(self.row(), self.row(**{NAME: '不同姓名', POSTED: date.today()}))
+        preview = self.preview(self.row(**{FEE: 900, RECEIVED: 1900}), self.row(**{NAME: '不同姓名', POSTED: date.today()}))
         issues = preview['order_results'][0]['issues']
         errors = [item for item in issues if item['level'] == 'error']
         self.assertEqual({item['code'] for item in errors}, {'order_field_conflict', 'duplicate_lesson'})
@@ -535,13 +540,9 @@ class OrderImportTests(TestCase):
         self.assertFalse(ReservationGroup.objects.exists())
 
     def test_old_headers_float_key_and_legacy_lesson_note(self):
-        row = self.row(**{KEY: 3123456789.0, POSTED: to_excel(date.today())})
-        second = self.row(**{
-            KEY: 3123456789, DAY: to_excel(self.day + timedelta(days=1)), NOTE: '第二堂',
-            PHONE: '０９１２　３４５－６７８',
-        })
+        row = self.row(**{KEY: 3123456789.0, POSTED: to_excel(date.today()), PHONE: '０９１２　３４５－６７８'})
         content = io.BytesIO()
-        with ZipFile(io.BytesIO(xlsx([row, second], header=LEGACY_HEADERS))) as source, ZipFile(content, 'w') as target:
+        with ZipFile(io.BytesIO(xlsx([row], header=LEGACY_HEADERS))) as source, ZipFile(content, 'w') as target:
             for entry in source.namelist():
                 value = source.read(entry)
                 if entry == 'xl/worksheets/sheet1.xml':
@@ -550,10 +551,7 @@ class OrderImportTests(TestCase):
                 target.writestr(entry, value)
         preview = self.preview(content=content.getvalue())
         self.assertEqual(preview['summary']['committable'], 1)
-        self.assertEqual(preview['order_results'][0]['amount'], 2000)
-        self.assertEqual(
-            {item['code'] for item in preview['row_results']}, {'legacy_lesson_note', 'repeated_lesson_amount'},
-        )
+        self.assertEqual(preview['order_results'][0]['amount'], 1000)
         # Reproduce a cached preview written before the appended columns existed.
         batch = OrderImportBatch.objects.get(pk=preview['batch_id'])
         key, staged = json.loads(batch_cipher().decrypt(bytes(batch.staged_input)))[0]
@@ -566,8 +564,7 @@ class OrderImportTests(TestCase):
         payment = Payment.objects.get()
         self.assertEqual(payment.bank_posted_date, date.today())
         group = payment.reservation_group
-        booking = group.reservations.order_by('pk').last().bookings.get()
-        self.assertEqual(payment.DataJSON['import_lesson_notes'], {str(booking.pk): '第二堂'})
+        self.assertEqual(group.reservations.count(), 1)
         self.assertEqual(group.revisions.get().reason, '內部導入：行政備註')
 
     def test_partial_optional_headers_are_mapped_by_name_and_have_fixed_order(self):
@@ -584,7 +581,7 @@ class OrderImportTests(TestCase):
     def test_same_slot_allows_separate_group_labels(self):
         first = self.row(**{NOTE: '第一組', RECEIVED: 2500})
         second = self.row(**{NOTE: '第二組', FEE: 1500})
-        preview = self.preview(content=xlsx([first, second], header=LEGACY_HEADERS))
+        preview = self.preview(first, second)
         self.assertEqual(preview['summary']['errors'], 0)
         self.assertEqual(self.commit(preview, allow_overbook=True, overbook_reason='已確認兩組皆收款')['summary']['created'], 1)
         self.assertEqual(ReservationGroup.objects.get().reservations.count(), 2)
@@ -640,12 +637,12 @@ class OrderImportTests(TestCase):
         self.assertEqual([(row['row_number'], row['amount']) for row in bad['order_results'][0]['lesson_amounts']],
                          [(3, 1000), (4, 1000)])
         self.assertEqual({item['code'] for item in bad['row_results'] if item['level'] == 'error'}, {
-            'received_total_mismatch',
+            'received_total_mismatch', 'repeated_lesson_amount',
         })
         self.assertEqual(self.commit(bad)['summary']['created'], 0)
         self.assertFalse(ReservationGroup.objects.exists())
-        good = self.preview(self.row(**{EMAIL: 'fake@example.con', RECEIVED: 2000}), self.row(**{
-            EMAIL: None, DAY: self.day + timedelta(days=1),
+        good = self.preview(self.row(**{EMAIL: 'fake@example.con', RECEIVED: 2000, ORIGINAL: 1000}), self.row(**{
+            EMAIL: None, DAY: self.day + timedelta(days=1), ORIGINAL: 1000,
         }))
         self.assertEqual(good['summary']['committable'], 1)
         self.assertEqual([item['code'] for item in good['row_results'] if item['level'] == 'warning'], ['email_domain_con'])
@@ -660,6 +657,44 @@ class OrderImportTests(TestCase):
             ORIGINAL: 1500, DISCOUNT: 200, FEE: 1000, RECEIVED: 1000,
             **changes,
         })
+
+    def test_nonadjacent_lessons_have_complete_order_reconciliation(self):
+        first = self.row(**{FEE: 900, RECEIVED: 2300})
+        other = self.row(**{KEY: 'other', DAY: self.day + timedelta(days=2)})
+        last = self.row(**{FEE: 1400, DAY: self.day + timedelta(days=1)})
+        preview = self.preview(first, other, last)
+        self.assertEqual(preview['summary']['committable'], 2)
+        grouped, single = preview['order_results']
+        self.assertEqual([grouped[key] for key in ('amount', 'reported_amount', 'amount_difference', 'expected_amount', 'balance_amount')],
+                         [2300, 2300, 0, 2300, 0])
+        self.assertEqual([(item['row_number'], item['amount'], item['expected_amount'], item['balance_amount'])
+                          for item in grouped['lesson_amounts']], [(3, 900, 900, 0), (5, 1400, 1400, 0)])
+        self.assertIsNone(single['reported_amount'])
+        self.assertEqual(self.commit(preview)['summary']['created'], 2)
+        self.assertEqual(self.preview(first, other, last)['summary']['already_imported'], 2)
+
+    def test_missing_or_repeated_order_receipt_points_to_actual_cells(self):
+        last = self.row(**{FEE: 1300, DAY: self.day + timedelta(days=1)})
+        cases = (
+            ({FEE: 900}, 'multi_lesson_receipt_required', ('首列 AB',)),
+            ({FEE: 1300}, 'repeated_lesson_amount', ('第 3 列 Q 欄', '第 4 列 Q 欄', '2 倍')),
+            ({FEE: 1300, RECEIVED: 2600}, 'repeated_lesson_amount', ('首列 AB', '第 4 列 Q 欄', '2 倍')),
+            ({FEE: 900, RECEIVED: 2199}, 'received_total_mismatch', ('首列 AB', '第 3 列 Q 欄', '第 4 列 Q 欄')),
+        )
+        for inputs, code, messages in cases:
+            with self.subTest(code=code, inputs=inputs):
+                preview = self.preview(self.row(**inputs), last)
+                self.assertEqual(preview['summary']['committable'], 0)
+                error = next(issue for issue in preview['row_results'] if issue['code'] == code)
+                self.assertEqual(error['level'], 'error')
+                for message in messages:
+                    self.assertIn(message, error['message_zh'])
+                self.assertEqual(preview['order_results'][0]['balance_amount'], 0)
+                self.assertEqual(self.commit(preview)['summary']['created'], 0)
+        first = self.row(**{FEE: 1300, ORIGINAL: 650, RECEIVED: 2600})
+        duplicated = self.preview(first, {**last, ORIGINAL: 650})
+        self.assertEqual(duplicated['order_results'][0]['code'], 'repeated_lesson_amount')
+        self.assertEqual(duplicated['order_results'][0]['amount_difference'], 0)
 
     def price_gap_bank(self, **changes):
         account = PaymentAccount.objects.create(**{
@@ -852,7 +887,7 @@ class OrderImportTests(TestCase):
         self.assertEqual(order['price_gap'], {'expected_amount': 1300, 'balance_amount': balance})
         self.assertEqual((order['amount'], order['reported_amount'], order['amount_difference']), (row[FEE], row[FEE], 0))
         warnings = {issue['code']: issue['message_zh'] for issue in order['issues'] if issue['level'] == 'warning'}
-        self.assertIn(f'已付 {row[FEE]:,} 元', warnings['lesson_price_gap'])
+        self.assertIn(f'Q 實收 {row[FEE]:,} 元', warnings['lesson_price_gap'])
         direction = '待補款' if balance > 0 else '待退款'
         self.assertIn(f'{direction} {abs(balance):,} 元', warnings['order_price_gap'])
 
@@ -1022,12 +1057,12 @@ class OrderImportTests(TestCase):
     def test_coach_payment_token_and_later_contact_campus_use_first_row(self):
         Coach.objects.create(client=self.tenant, name='Cash')
         Campus.objects.create(client=self.tenant, name='另一校區', code='other')
-        preview = self.preview(self.row(**{MARKETING: '虛構來源'}), self.row(**{
+        preview = self.preview(self.row(**{MARKETING: '虛構來源', FEE: 900, RECEIVED: 1900}), self.row(**{
             COACH: 'Ｃａｓｈ', CAMPUS: 'other', PHONE: '0900-000-000', NAME: '虛構後列',
             EMAIL: 'different@example.test', MARKETING: '虛構後列來源', DAY: self.day + timedelta(days=1),
         }))
         warnings = {item['code']: item for item in preview['row_results'] if item['level'] == 'warning'}
-        self.assertEqual(set(warnings), {'coach_pending', 'use_first_campus', 'use_first_contact', 'repeated_lesson_amount'})
+        self.assertEqual(set(warnings), {'coach_pending', 'use_first_campus', 'use_first_contact'})
         self.assertEqual(warnings['use_first_contact']['columns'], [NAME, PHONE, EMAIL, MARKETING])
         self.assertEqual(warnings['coach_pending']['row_number'], 4)
         self.assertIn('已視為不指定', warnings['coach_pending']['message_zh'])
@@ -1181,6 +1216,33 @@ class OrderImportTests(TestCase):
         self.assertEqual(self.commit(preview)['summary']['created'], 0)
         self.assertFalse(ReservationGroup.objects.exists())
 
+    def test_paid_photo_requires_reconciling_receipts_on_the_main_lesson(self):
+        first = self.row(**{FEE: 1521, ORIGINAL: 1690, DISCOUNT: -169, RECEIVED: 4242})
+        second = self.row(**{DAY: self.day + timedelta(days=1), FEE: 1521, ORIGINAL: 2890, DISCOUNT: -169})
+        note_row = {KEY: '0001', TEMPLATE: '攝影相簿', LESSON_NOTE: '隨單加購'}
+        for rows, code in (
+            ([first, second, note_row], 'addon_total_unverified'),
+            ([first, second, {**note_row, FEE: 1200}], 'addon_has_details'),
+            ([first, second], 'received_total_mismatch'),
+        ):
+            with self.subTest(code=code):
+                preview = self.preview(content=xlsx(rows, header=HEADERS[:-2]))
+                self.assertEqual(preview['summary']['committable'], 0)
+                error = next(item for item in preview['row_results'] if item['code'] == code)
+                self.assertEqual(error['level'], 'error')
+                for field in ('Y 原價', 'AE', 'Q 實收', '首列 AB'):
+                    self.assertIn(field, error['message_zh'])
+        self.assertFalse(Payment.objects.exists())
+        preview = self.preview(first, {**second, FEE: 2721, ADDON_FEE: 1200}, note_row)
+        order, = preview['order_results']
+        self.assertEqual((order['status'], order['lessons'], order['amount'], order['expected_amount']),
+                         ('ready', 2, 4242, 4242))
+        self.assertEqual(self.commit(preview)['summary']['created'], 1)
+        group = ReservationGroup.objects.get()
+        self.assertEqual(group.payments.get().DataJSON['amount'], 4242)
+        self.assertEqual(group.reservations.get(bookings__date=second[DAY]).addon_fee, 1200)
+        self.assertFalse(OrderAmendment.objects.exists())
+
     def test_first_row_and_money_fields_reject_missing_data_conflicts_or_unpaid(self):
         bad_orders = []
         for index, field in enumerate((NAME, PHONE, EMAIL, CAMPUS, PAID, METHOD)):
@@ -1272,9 +1334,9 @@ class OrderImportTests(TestCase):
 
     def test_old_previews_must_be_reuploaded_under_the_current_rules(self):
         preview = self.preview(self.row())
-        self.assertEqual(preview['summary']['rules_version'], 6)
+        self.assertEqual(preview['summary']['rules_version'], 7)
         batch = OrderImportBatch.objects.get(pk=preview['batch_id'])
-        batch.summary['rules_version'] = 5
+        batch.summary['rules_version'] = 6
         batch.save(update_fields=['summary'])
         response = self.commit_response(preview)
         self.assertEqual(response.status_code, 409)
@@ -1343,6 +1405,121 @@ class OrderImportTests(TestCase):
         CoachCourseLevel.objects.create(coach=coach, course_type=self.kind, ability_levels=['level1'], price_level='Lv1')
         return coach
 
+    def occupy_coach(self, coach, day):
+        group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        existing = Reservation.objects.create(group=group, resort=self.resort, preferred_coach=coach,
+                                              status='manually_assigned')
+        return Booking.objects.create(reservation=existing, date=day, start_time=time(9), end_time=time(12),
+                                      is_scheduled=True)
+
+    def test_import_prefers_one_coach_for_adjacent_days_and_same_day_sessions(self):
+        ranked_first, covering = self.coach(), self.coach()
+        tomorrow = self.day + timedelta(days=1)
+        self.occupy_coach(ranked_first, tomorrow)
+        CourseSession.objects.create(template=self.template, start_time=time(13), end_time=time(16))
+        result, = self.commit(self.preview(
+            self.row(**{DAY: tomorrow, COACH: '不指定', FEE: 900, RECEIVED: 2900}),
+            self.row(),
+            self.row(**{START: time(13), END: time(16)}),
+        ))['commit_results']
+
+        self.assertEqual(result['status'], 'created')
+        self.assertEqual([row['status'] for row in result['scheduling']], ['assigned'] * 3)
+        self.assertNotIn('split_coaches', [issue['code'] for issue in result['issues']])
+        group = ReservationGroup.objects.get(pk=result['order_id'])
+        self.assertEqual(list(group.reservations.values_list('preferred_coach_id', flat=True)), [covering.pk] * 3)
+        self.assertEqual(Booking.objects.filter(reservation__group=group, is_scheduled=True).count(), 3)
+
+    def test_consecutive_lessons_group_by_source_number_not_contact(self):
+        rows = [self.row(**{DAY: self.day + timedelta(days=index), KEY: f'EXT-{index}', FEE: 1000 + index})
+                for index in range(3)]
+        separate = self.preview(*rows)
+        self.assertEqual([order['lessons'] for order in separate['order_results']], [1, 1, 1])
+        merged = self.preview(
+            {**rows[0], RECEIVED: 3003}, *({**row, KEY: rows[0][KEY]} for row in rows[1:]),
+        )
+        order, = merged['order_results']
+        self.assertEqual((order['lessons'], order['amount'], order['status']), (3, 3003, 'ready'))
+        self.assertEqual(self.commit(merged)['summary']['created'], 1)
+        self.assertEqual(ReservationGroup.objects.get().reservations.count(), 3)
+
+    def test_import_splits_only_the_block_without_a_common_coach_and_warns(self):
+        first, second, unqualified = self.coach(), self.coach(), self.coach()
+        later = self.day + timedelta(days=3)
+        second_day = self.day + timedelta(days=1)
+        existing = self.occupy_coach(first, second_day)
+        CoachLeaveRequest.objects.create(coach=second, start_date=self.day, end_date=self.day, status='approved')
+        CoachCourseLevel.objects.filter(coach=unqualified, course_type=self.kind).delete()
+        result, = self.commit(self.preview(
+            self.row(**{FEE: 900, RECEIVED: 3900}),
+            self.row(**{DAY: second_day}),
+            self.row(**{DAY: later}),
+            self.row(**{DAY: later + timedelta(days=1)}),
+        ))['commit_results']
+
+        self.assertEqual(result['status'], 'created')
+        warning, = [issue for issue in result['issues'] if issue['code'] == 'split_coaches']
+        self.assertEqual(warning['level'], 'warning')
+        self.assertIn('已分給不同教練，請核對', warning['message_zh'])
+        self.assertEqual([row['status'] for row in result['scheduling']], ['assigned'] * 4)
+        group = ReservationGroup.objects.get(pk=result['order_id'])
+        self.assertIn(warning['message_zh'], OrderRevision.objects.get(group=group).reason)
+        assignments = list(Booking.objects.filter(reservation__group=group).order_by('date')
+                           .values_list('reservation__preferred_coach_id', flat=True))
+        self.assertEqual(assignments[:2], [first.pk, second.pk])
+        self.assertIn(assignments[2], (first.pk, second.pk))
+        self.assertEqual(assignments[2], assignments[3])
+        existing.refresh_from_db()
+        self.assertEqual(existing.reservation.preferred_coach_id, first.pk)
+        self.assertTrue(existing.is_scheduled)
+
+    def test_import_does_not_treat_a_date_gap_as_continuous(self):
+        first, second = self.coach(), self.coach()
+        later = self.day + timedelta(days=2)
+        self.occupy_coach(first, later)
+        self.occupy_coach(second, self.day)
+        result, = self.commit(self.preview(
+            self.row(**{FEE: 900, RECEIVED: 1900}), self.row(**{DAY: later}),
+        ))['commit_results']
+
+        self.assertEqual(result['status'], 'created')
+        self.assertNotIn('split_coaches', [issue['code'] for issue in result['issues']])
+        bookings = Booking.objects.filter(reservation__group_id=result['order_id']).order_by('date')
+        self.assertEqual(list(bookings.values_list('reservation__preferred_coach_id', flat=True)), [first.pk, second.pk])
+
+    def test_import_overlapping_sessions_need_separate_coaches(self):
+        coaches = [self.coach(), self.coach()]
+        CourseSession.objects.create(template=self.template, start_time=time(10), end_time=time(13))
+        result, = self.commit(self.preview(
+            self.row(**{FEE: 900, RECEIVED: 1900}), self.row(**{START: time(10), END: time(13)}),
+        ))['commit_results']
+
+        self.assertEqual(result['status'], 'created')
+        self.assertIn('split_coaches', [issue['code'] for issue in result['issues']])
+        bookings = Booking.objects.filter(reservation__group_id=result['order_id'], is_scheduled=True)
+        self.assertCountEqual(bookings.values_list('reservation__preferred_coach_id', flat=True),
+                              [coach.pk for coach in coaches])
+
+    def test_import_keeps_named_coach_and_leaves_unfillable_block_for_admin(self):
+        coach = self.coach()
+        tomorrow = self.day + timedelta(days=1)
+        blocked = self.day + timedelta(days=2)
+        self.occupy_coach(coach, blocked)
+        result, = self.commit(self.preview(
+            self.row(**{COACH: coach.pk, FEE: 900, RECEIVED: 2900}),
+            self.row(**{DAY: tomorrow}),
+            self.row(**{DAY: blocked}),
+        ))['commit_results']
+
+        self.assertEqual(result['status'], 'created')
+        self.assertEqual([row['status'] for row in result['scheduling']], ['assigned', 'manual', 'manual'])
+        self.assertNotIn('split_coaches', [issue['code'] for issue in result['issues']])
+        group = ReservationGroup.objects.get(pk=result['order_id'])
+        self.assertEqual(list(group.reservations.order_by('pk').values_list('status', 'preferred_coach_id')), [
+            ('manually_assigned', coach.pk), ('auto_assignment_failed', None), ('auto_assignment_failed', None),
+        ])
+        self.assertEqual(Booking.objects.filter(reservation__group=group, is_scheduled=True).count(), 1)
+
     def test_blank_and_no_preference_schedule_using_prior_orders_in_the_same_batch(self):
         first, second = self.coach(), self.coach()
         monday = self.day - timedelta(days=self.day.weekday())
@@ -1382,7 +1559,7 @@ class OrderImportTests(TestCase):
         coach.availability_status = 'passive'
         coach.save(update_fields=['availability_status'])
         preview = self.preview(
-            self.row(**{COACH: coach.pk, RECEIVED: 2000}),
+            self.row(**{COACH: coach.pk, FEE: 900, RECEIVED: 1900}),
             self.row(**{COACH: '不指定', DAY: self.day + timedelta(days=1)}),
             {KEY: '0001', TEMPLATE: '攝影', LESSON_NOTE: '隨單加購'},
         )

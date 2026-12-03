@@ -8,6 +8,7 @@ from django.conf import settings
 from django.db import transaction
 from django.db.models import Sum
 from django.http import HttpResponse
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from Client.models import Client
 from Client.tenant_settings import gateway_settings
@@ -74,6 +75,11 @@ def call_back(request, tunnel):
     # A genuine replay after payment/refund must not mutate status, ownership or metadata.
     if payment.status in {'paid','refunded'}:
         return HttpResponse('OK')
+    if payment.status == 'expired' or (
+        payment.status == 'unpaid' and payment.expires_at and payment.expires_at <= timezone.now()
+    ):
+        logger.warning('Authenticated payment callback after expiry for order %s requires reconciliation', group.pk)
+        return HttpResponse('Payment state requires reconciliation', status=409)
     if (group.currency_snapshot or {}).get('currency','TWD') != 'TWD':
         return HttpResponse('Currency requires reconciliation',status=409)
     expected=group.reservations.live().exclude(status__in=['deleted','cancelled']).aggregate(total=Sum('payment_amount'))['total'] or 0

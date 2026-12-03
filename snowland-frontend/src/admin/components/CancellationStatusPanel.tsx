@@ -9,7 +9,7 @@ type Decision = 'approved' | 'rejected' | 'refunded'
 const names: Record<string, string> = { requested: '待審核', approved: '已核准，待完成退款', rejected: '已駁回', refunded: '已記錄退款完成' }
 const decisions = { approved: '核准取消', rejected: '駁回申請', refunded: '記錄退款完成' }
 
-export default function CancellationStatusPanel({ cancellation, readOnly, approvalBlocked }: { cancellation: NonNullable<Order['cancellation']>; readOnly: boolean; approvalBlocked: boolean }) {
+export default function CancellationStatusPanel({ cancellation, readOnly, approvalBlocked, activeGroupCount }: { cancellation: NonNullable<Order['cancellation']>; readOnly: boolean; approvalBlocked: boolean; activeGroupCount: number }) {
   const qc = useQueryClient(); const notify = useNotification()
   const [decision, setDecision] = useState<Decision | null>(null)
   const [acknowledged, setAcknowledged] = useState(false)
@@ -46,7 +46,7 @@ export default function CancellationStatusPanel({ cancellation, readOnly, approv
     },
   })
   const choose = (next: Decision) => { setDecision(next); setAcknowledged(false); setError('');setReceived('');setRefund('');setReviewNote('');setNativeReceived('');setNativeRefund('') }
-  return <section className="mt-3 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-900/20 dark:text-red-200" aria-label="取消與退款處理">
+  return <section className="mt-3 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-900/20 dark:text-red-200" aria-label="整張訂單取消與退款">
     <p className="font-semibold">取消狀態：{names[cancellation.status] || cancellation.status}</p>
     <p className="mt-1">{needsReview?'退款金額待行政核對原款及補退差額的實際收付紀錄。':`${cancellation.status === 'refunded' ? '已記錄退款' : '預計退款'} ${refundLabel} · ${cancellation.calculation_mode === 'manual' ? '人工核對金額' : cancellation.calculation_mode === 'rule' ? '指定方案' : '依日期計算'}`}</p>
     {native&&<p className="mt-1 text-xs leading-6">{needsReview?'請核對原幣實收與台幣帳務；台幣退款按原實收比例自動計算，帳外差異交行政核對。':manualNative?`台幣退款帳務 NT$ ${(cancellation.refund_amount??0).toLocaleString()}，按原實收比例沖回，不用目前匯率，也不是另退一筆台幣。`:`台幣退款基準 NT$ ${(cancellation.refund_amount??0).toLocaleString()}；沿用原單匯率1 TWD＝${native.rate} ${native.currency}。請核對原幣實退金額，不是另退一筆台幣。`}</p>}
@@ -57,7 +57,7 @@ export default function CancellationStatusPanel({ cancellation, readOnly, approv
     {!readOnly && <>
       <div className="mt-2 flex flex-wrap gap-2">{cancellation.status === 'requested' && <><button type="button" disabled={process.isPending} onClick={() => choose('rejected')} className="min-h-11 rounded-lg border border-red-300 px-3 py-2 text-sm disabled:opacity-40 dark:border-red-700">駁回申請</button><button type="button" disabled={process.isPending || approvalBlocked} onClick={() => choose('approved')} className="min-h-11 rounded-lg bg-red-600 px-3 py-2 text-sm font-semibold text-white disabled:opacity-40">核准取消</button></>}{cancellation.status === 'approved' && <button type="button" disabled={process.isPending} onClick={() => choose(needsReview?'approved':'refunded')} className="min-h-11 rounded-lg bg-emerald-700 px-3 py-2 text-sm font-semibold text-white disabled:opacity-40" >{needsReview?'核對實收款':'記錄退款完成'}</button>}</div>
       {decision && <div className="mt-3 rounded-lg border border-red-200 bg-white p-3 dark:border-red-800 dark:bg-gray-900">
-        <p>{decision === 'approved' ? '核准後會取消本訂單課程並釋出排課名額；不會實際退款。' : decision === 'rejected' ? '確定駁回這次取消申請？訂單付款及課程狀態不會變更。' : native?.refund_amount===0?'本次原幣退款為0，不需轉帳；請核對無須退款後記錄結案。':`請先在銀行或金流完成 ${refundLabel} 的退款，再記錄完成。`}</p>
+        <p>{decision === 'approved' ? (cancellation.status === 'requested' ? `核准取消整張訂單後，將取消 ${activeGroupCount} 組有效課程並釋出排課名額。退款仍須另行處理。` : '請核對整張訂單的實收與退款金額。') : decision === 'rejected' ? '確定駁回這次取消申請？訂單付款及課程狀態不會變更。' : native?.refund_amount===0?'本次原幣退款為0，不需轉帳；請核對無須退款後記錄結案。':`請先在銀行或金流完成 ${refundLabel} 的退款，再記錄完成。`}</p>
         {decision==='approved'&&needsReview&&<div className="mt-3 space-y-3">
           <p>請合併核對原款、已收補款及已退差額；尚未入帳的補款不可算進實收款。</p>
           {native&&<>

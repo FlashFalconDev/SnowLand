@@ -22,7 +22,9 @@ const campus=orders.slice(orders.indexOf('function CampusManagerOrdersPage('),or
 function find(node,predicate){if(!node||typeof node!=='object')return null;if(predicate(node))return node;for(const child of React.Children.toArray(node.props?.children)){const result=find(child,predicate);if(result)return result}return null}
 function check(principal){
   const states=[3,'QA-not-found',null];let index=0
-  const ctx=vm.createContext({React,PAGE_SIZE:10,useSearchParams:()=>[new URLSearchParams()],useState:()=>{const i=index++;return[states[i],v=>states[i]=v]},useQuery:()=>({data:{list:[],total_pages:1},isLoading:false,error:null}),fetchCampusManagerOrdersPaged(){}})
+  const ctx=vm.createContext({React,PAGE_SIZE:10,useSearchParams:()=>[new URLSearchParams()],useState:()=>{const i=index++;return[states[i],v=>states[i]=v]},
+    useEffect:()=>{},readOrderListFilters:()=>({}),OrderDateFilters:()=>null,
+    useQuery:()=>({data:{list:[],total_pages:1},isLoading:false,error:null}),fetchCampusManagerOrdersPaged(){}})
   vm.runInContext(compile(campus),ctx)
   const render=()=>{index=0;return ctx.CampusManagerOrdersPage({isPrincipal:principal})}
   const clear=find(render(),node=>node.type==='button'&&node.props.children==='清除搜尋')

@@ -7,6 +7,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router-dom'
 import { Calendar, MapPin, User, Loader2, AlertCircle, BookOpen } from 'lucide-react'
 import { coachScheduleVisibilityLabel, fetchMyCourses, fetchMyCourseSummary, type CoursePayrollTotals } from '../../api/extras'
+import CoachCourseCategory from '../../components/CoachCourseCategory'
 import { formatAbilityLevel } from '@/utils/learningProgress'
 import { calculateCoachCourseStats, getTaipeiMonthKey } from '@/utils/coachCourseStats'
 import { useSiteLink } from '@/hooks/useSiteBasePath'
@@ -270,6 +271,7 @@ export default function MyCoursesPage() {
                       <div key={b.id} className="text-sm text-gray-700 dark:text-gray-300 flex flex-wrap items-center gap-3">
                         <span className="font-medium">{b.date}</span>
                         <span className="text-gray-500">{b.start_time?.substring(0, 5)} - {b.end_time?.substring(0, 5)}</span>
+                        <CoachCourseCategory name={item.course_category} />
                         {b.is_scheduled && <span className="text-xs text-green-600 dark:text-green-400">✓ 已排定</span>}
                         {b.album_available && <Link className="inline-flex min-h-11 items-center font-semibold text-violet-700 dark:text-violet-200" to={`${evaluationsUrl}?booking=${b.id}`}>開啟課程相簿</Link>}
                       </div>

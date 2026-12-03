@@ -17,9 +17,11 @@ export interface ImportOrderResult {
   group_key: string
   status: 'ready' | 'error' | 'full' | 'created' | 'skipped' | 'failed'
   member?: ImportIssue
+  lessons?: number
   amount?: number | null
   reported_amount?: number | null
   amount_difference?: number | null
+  balance_amount?: number | null
   price_gap?: { expected_amount: number; balance_amount: number }
   lesson_amounts?: {
     row_number: number
@@ -36,7 +38,7 @@ export interface ImportOrderResult {
   photo_mode?: 'attach' | 'standalone'
   booking_id?: number
   main_addon_fee?: number | null
-  expected_amount?: number
+  expected_amount?: number | null
   overbooked?: boolean
   scheduling?: {
     row_number: number

@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 
+from django.contrib.auth.models import User
 from django.db import transaction
 from django.http import Http404
 from django.middleware.csrf import get_token
@@ -66,6 +67,8 @@ class LearnerProfileAPI(PrivateLearningAPI):
                 return Response({'error': '請填寫學員姓名（最多 120 字）'}, status=400)
             if action == 'rename':
                 return self._rename(tenant, request.user.pk, request.data.get('profile_id'), name)
+            if not User.objects.select_for_update().filter(pk=request.user.pk, is_active=True).exists():
+                return Response({'error': '會員帳號已停用，請重新登入'}, status=403)
             profile = LearnerProfile.objects.create(client=tenant, owner=request.user, name=name)
             return Response({'id': profile.pk, 'name': profile.name}, status=201)
         if action != 'bind':

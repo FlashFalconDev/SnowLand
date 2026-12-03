@@ -33,6 +33,7 @@ function assertTestStatusErrorsRender() {
     return predicate(node) ? node : ts.forEachChild(node, child => find(child, predicate))
   }
   const mutation = find(drawer, node => ts.isVariableDeclaration(node) && node.name.getText(ast) === 'testStatusMutation')
+  const responseMessage = ast.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'getOrderResponseMessage')
   const feedback = find(drawer, node => ts.isJsxExpression(node) && node.expression?.getText(ast).startsWith('testStatusError &&'))
   const overrideButton = find(drawer, node => ts.isJsxExpression(node) && node.expression?.getText(ast).startsWith('order.can_mark_test && testStatusError?.canOverride'))
   assert.ok(mutation)
@@ -42,10 +43,19 @@ function assertTestStatusErrorsRender() {
     React, exports: {}, useMutation: options => options,
     setTestStatusError: value => { ui.testStatusError = value },
     setTestOverrideOpen: () => {},
+    setTestReason: () => {},
+    openDashboardRefreshChannel: () => ({
+      postMessage: message => ui.broadcasts.push(message),
+      close: () => ui.broadcasts.push('closed'),
+    }),
+    qc: { invalidateQueries: ({ queryKey }) => ui.invalidations.push(queryKey.join('/')) },
+    notify: { success: () => {} },
   })
   vm.runInContext(ts.transpileModule(`
+    ${responseMessage.getText(ast)}
     const ${mutation.getText(ast)}
     exports.onError = testStatusMutation.onError
+    exports.onSuccess = testStatusMutation.onSuccess
     exports.render = () => (${feedback.expression.getText(ast)})
     exports.renderOverride = order => (${overrideButton.expression.getText(ast)})
   `, {
@@ -82,22 +92,29 @@ function assertTestStatusErrorsRender() {
   ]) {
     renderError(data, status)
     const button = renderToStaticMarkup(ui.exports.renderOverride({ can_mark_test: canMark }))
-    assert.equal(button.includes('覆寫帳務阻擋'), visible)
+    assert.equal(button.includes('保留帳務並標記為測試'), visible)
   }
 
   const dialog = ast.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'OrderTestOverrideDialog')
   assert.ok(dialog)
-  const form = vm.createContext({ React, exports: {}, useAdminDialog: () => ({ current: null }), useState: () => [form.reason, () => {}] })
+  const form = vm.createContext({ React, exports: {}, useAdminDialog: () => ({ current: null }), useState: initial => [form.reason ?? initial, () => {}] })
   vm.runInContext(ts.transpileModule(`${dialog.getText(ast)}\nexports.render = OrderTestOverrideDialog`, {
     compilerOptions: { jsx: ts.JsxEmit.React, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText, form)
   const submissions = []
-  const renderDialog = (reasons, reason, busy = false) => {
+  const renderDialog = (reasons, reason, busy = false, initialReason = '') => {
     form.reason = reason
-    const tree = form.exports.render({ reasons, busy, onConfirm: (...args) => submissions.push(args) })
+    const tree = form.exports.render({ reasons, initialReason, busy, onConfirm: (...args) => submissions.push(args) })
     tree.props.children.props.onSubmit({ preventDefault() {} })
     return renderToStaticMarkup(tree)
   }
+  assert.match(page, /<OrderTestOverrideDialog[^>]*initialReason=\{testReason \?\? ''\}/)
+  const prefilled = renderDialog(blocked.reasons, undefined, true, '第一層測試原因')
+  assert.match(prefilled, /第一層測試原因/)
+  assert.match(prefilled, /差額仍保持目前狀態/)
+  assert.match(prefilled, /請另填這次標記的原因/)
+  renderDialog(blocked.reasons, '  ', false, '第一層測試原因')
+  assert.deepEqual(submissions, [])
   assert.doesNotMatch(renderDialog(blocked.reasons, '  '), /已入帳的那期需由帳務另外處理/)
   for (const item of [
     { code: 'coach_payroll', label: '教練薪資' },
@@ -113,6 +130,12 @@ function assertTestStatusErrorsRender() {
   assert.deepEqual(submissions, [])
   renderDialog(blocked.reasons, '  將練習單排除  ')
   assert.equal(JSON.stringify(submissions), JSON.stringify([['將練習單排除', ['payment_record', 'bank_posted_date']]]))
+  ui.invalidations = []
+  ui.broadcasts = []
+  return ui.exports.onSuccess({ msg: '已標記' }).then(() => {
+    assert.deepEqual(ui.invalidations, ['admin/orders', 'admin/campus-orders', 'admin/dashboard'])
+    assert.deepEqual(ui.broadcasts, ['refresh', 'closed'])
+  })
 }
 
 async function main() {
@@ -142,7 +165,7 @@ async function main() {
   assert.equal(exportRequests[0].responseType, 'blob')
   assert.deepEqual(exportRequests.map(request => request.params.include_test), [undefined, '1'])
 
-  assertTestStatusErrorsRender()
+  await assertTestStatusErrorsRender()
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1 })

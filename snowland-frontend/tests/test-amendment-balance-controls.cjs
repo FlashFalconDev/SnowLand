@@ -57,6 +57,15 @@ async function main(){
   assert.match(JSON.stringify(ui.render()),/9,000/,'Reviewer confirms the same native amount')
   await ui.button('確認核對並留底').props.onClick()
   assert.equal(actionCalls[1].currency,'JPY');assert.equal(actionCalls[1].expected_amount,9000)
+  const waiverProps = {...reviewProps, action:'waive_topup'}
+  ui = harness('src/admin/components/AmendmentBalancesPanel.tsx','BalanceReviewDialog',[' ',false,false,false,''],waiverProps,api)
+  assert.equal(ui.button('確認折讓／免補').props.disabled,true)
+  ui = harness('src/admin/components/AmendmentBalancesPanel.tsx','BalanceReviewDialog',['QA 免補原因',false,false,false,''],waiverProps,api)
+  await ui.button('確認折讓／免補').props.onClick()
+  assert.equal(actionCalls[2].action,'waive_topup')
+  assert.equal(actionCalls[2].note,'QA 免補原因')
+  assert.equal('confirmed' in actionCalls[2],false)
+  assert.equal('external_reference' in actionCalls[2],false)
   const workflowCalls=[]
   const workflowApi={ processAmendmentWorkflow: async(id,payload)=>{workflowCalls.push(payload);return{data:{id:row.id}}} }
   const requestProps={...reviewProps,action:'request_refund',row:{...native,status:'refund_due',balance_amount:-2000,settlement:{...native.settlement,balance_amount:-9000}}}

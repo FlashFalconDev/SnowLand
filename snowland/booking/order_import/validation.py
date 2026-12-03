@@ -49,6 +49,10 @@ ABILITY_ALIASES = {
 }
 ADDON_MARKER = '隨單加購'
 ADDON_HINTS = ('攝影', '寫真', '相簿', '加購')
+ADDON_RECEIPT_HINT = (
+    '同單攝影請將應收費用計入對應主課列的 Y 原價，並在新版範本 AE 填加購金額以拆帳。'
+    '攝影已收的部分也要計入同一主課列的 Q 實收，首列 AB 須等於各主課 Q 加總。攝影備註列的金額留空。'
+)
 TAIPEI = ZoneInfo('Asia/Taipei')
 
 
@@ -510,6 +514,7 @@ class Validator:
         lessons = []
         fees = {}
         lesson_amounts = []
+        explicit_payables = []
         payables = []
         price_gaps = []
         addons = []
@@ -632,8 +637,9 @@ class Validator:
                     money_fields.append(DISCOUNT_NOTE)
                 if scheduling or money_fields:
                     issues.append(row_issue('error', 'addon_has_details',
-                                            f'隨單加購列只填項目與備註。請將費用分配到一堂主課的「{ADDON_FEE}」，'
-                                            '並將金額計入該堂原價。若需獨立預約與收款，請使用雪地攝影範本。',
+                                            '隨單加購列只填項目與備註，排課及金額欄留空。'
+                                            + (ADDON_RECEIPT_HINT if money_fields else '')
+                                            + '若需獨立預約與收款，請使用雪地攝影範本。',
                                             *scheduling, *money_fields))
                 elif campus_differs:
                     issues.append(row_issue('error', 'order_campus_conflict',
@@ -703,6 +709,8 @@ class Validator:
                 'balance_amount': payable - fee if payable is not None and fee is not None else None,
                 'course_fee': course_fee, 'coach_fee': coach_fee, 'addon_fee': addon_fee,
             })
+            if not blank(values[ORIGINAL]):
+                explicit_payables.append(payable)
 
             template = None
             unmatched_addon = False
@@ -775,7 +783,9 @@ class Validator:
             if not lessons or (addon.resort_id and not any(lesson.resort.pk == addon.resort_id for lesson in lessons)):
                 issues.append(addon_issue('error', 'addon_no_main', '找不到可對應的同單主課。請核對單號與雪場後重傳。', KEY, RESORT, TEMPLATE))
             elif reported is None or amount is None or reported != amount:
-                issues.append(addon_issue('error', 'addon_total_unverified', f'請核對首列（第 {first} 列）的已收款金額與主課加總，再重新上傳。', RECEIVED, FEE))
+                issues.append(addon_issue('error', 'addon_total_unverified',
+                                          f'請核對首列 AB（第 {first} 列）與各主課 Q 加總。' + ADDON_RECEIPT_HINT,
+                                          RECEIVED, FEE, ORIGINAL))
             elif not any(item['level'] == 'error' for item in issues):
                 issues.append(addon_issue('warning', 'addon_pending',
                                           '加購項目會保留在堂次與訂單備註，金額採主課列的「加購金額（台幣）」。',
@@ -785,31 +795,50 @@ class Validator:
             'amount': amount, 'reported_amount': reported,
             'amount_difference': amount - reported if amount is not None and reported is not None else None,
             'lesson_amounts': lesson_amounts,
+            'expected_amount': expected_amount,
+            'balance_amount': expected_amount - amount if expected_amount is not None and amount is not None else None,
         }
+        ab_cell = f'首列 AB（第 {first} 列）'
+        q_cells = '、'.join(f'第 {number} 列 Q 欄' for number in fees)
+        if len(fees) > 1 and reported is None:
+            issues.append(issue(first, key, 'error', 'multi_lesson_receipt_required',
+                                f'{ab_cell}必須填整單實收，以核對各堂 Q 欄加總。', RECEIVED))
         if amount is not None:
             if not 0 < amount <= MAX_INT:
                 issues.append(issue(first, key, 'error', 'invalid_total', '整單實收須大於 0 且在可記錄的整數範圍內', FEE))
             if reported is not None and reported != amount:
+                addon_hint = (
+                    ADDON_RECEIPT_HINT
+                    if not addons and (any(lesson['addon_fee'] for lesson in lesson_amounts)
+                                       or reported > amount and expected_amount == reported)
+                    else ''
+                )
                 issues.append(issue(
                     first, key, 'error', 'received_total_mismatch',
-                    f'本單各堂加總為 {amount:,} 元，和已收款金額 {reported:,} 元不同。請按實際收款分攤到各堂。', RECEIVED, FEE,
+                    f'{q_cells}加總為 {amount:,} 元，與{ab_cell}的 {reported:,} 元不同。請核對這些儲存格，按實際收款分攤到各堂。'
+                    + (f'若差額來自同單攝影，{addon_hint}' if addon_hint else ''), RECEIVED, FEE,
                 ))
-            elif reported is None and len(fees) > 1 and amount > 0 and len(set(fees.values())) == 1:
-                issues.append(issue(
-                    first, key, 'warning', 'repeated_lesson_amount',
-                    f'本單各堂填了相同金額，加總為 {amount:,} 元。請確認是否把整單金額複製到每堂，若是請按實際收款分攤。', FEE,
-                ))
+            if len(fees) > 1 and amount > 0 and len(set(fees.values())) == 1:
+                lesson_fee = next(iter(fees.values()))
+                unverified = len(explicit_payables) != len(fees) or None in explicit_payables
+                matches_order_due = not unverified and sum(explicit_payables) == lesson_fee
+                if reported in (None, lesson_fee) or (reported == amount and (unverified or matches_order_due)):
+                    issues.append(issue(
+                        first, key, 'error', 'repeated_lesson_amount',
+                        f'{q_cells}都填了 {lesson_fee:,} 元。系統會加總每堂 Q，若每堂都填整單實收，合計會變成 {len(fees)} 倍。'
+                        f'請在 Q 分填每堂實收，在{ab_cell}填整單實收。若各堂確實同價，請逐堂填 Y 原價與適用的 Z 折扣供核對。', FEE, RECEIVED,
+                    ))
         if price_gaps:
             for number, payable, fee in price_gaps:
                 direction = '少收' if payable > fee else '多收'
                 issues.append(issue(
                     number, key, 'warning', 'lesson_price_gap',
-                    f'本堂應收 {payable:,} 元，已付 {fee:,} 元，{direction} {abs(payable - fee):,} 元。'
+                    f'第 {number} 列 Y−Z 應收 {payable:,} 元，Q 實收 {fee:,} 元，{direction} {abs(payable - fee):,} 元。'
                     '整單有差額時，匯入會建立待後台結清的紀錄。', ORIGINAL, DISCOUNT, FEE,
                 ))
             if reported is None:
                 issues.append(issue(first, key, 'error', 'price_gap_receipt_required',
-                                    '本單有堂次差額，請在首列填寫整單實際已收款金額，須等於各堂已付金額加總。', RECEIVED, FEE))
+                                    f'本單有堂次差額，請在{ab_cell}填整單實收，須等於{q_cells}加總。', RECEIVED, FEE))
             if expected_amount is not None and not 0 <= expected_amount <= MAX_INT:
                 issues.append(issue(first, key, 'error', 'invalid_expected_total',
                                     '整單應收超過可記錄的整數範圍，請核對各堂原價與折扣。', ORIGINAL, DISCOUNT))

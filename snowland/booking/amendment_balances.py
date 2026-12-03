@@ -5,9 +5,11 @@ from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 from API.manual_notifications import NotificationConflict
+from API.admin_permissions import user_has_admin_permission
 from API.order_amendments import StrictInput, WholeNumber, amendment_digest
 from Client.models import Client
 from Client.tenant_settings import order_refund_charge_enabled
+from Control.tenant_memberships import staff_profile
 from .amendment_workflow import (
     ACTION_PERMISSIONS, CANCELLATION_STATUSES, REFUND_ACTIONS, apply_workflow, cash_amount,
     payment_allows_workflow, refund_event, require_workflow_access,
@@ -27,7 +29,7 @@ class BalanceActionInput(StrictInput):
     amendment_id=WholeNumber(min_value=1)
     request_key=serializers.UUIDField()
     expected_updated_at=serializers.DateTimeField()
-    action=serializers.ChoiceField(choices=['report_topup','refund_account','confirm_topup','reject_topup','confirm_refund'])
+    action=serializers.ChoiceField(choices=['report_topup','refund_account','confirm_topup','reject_topup','confirm_refund','waive_topup'])
     reference=serializers.RegexField(regex=r'^[0-9]{5}$',required=False,error_messages={'invalid':'請填寫匯款帳號末五碼（5位數字）'})
     bank=RefundAccountInput(required=False)
     note=serializers.CharField(max_length=1000,required=False)
@@ -49,6 +51,8 @@ def balance_data(row, *, staff=False):
         current_refund = refund_event(row)
         result['refund_account_locked'] = bool(current_refund and current_refund.action == 'approve_refund')
     if staff:
+        if details := row.revision.snapshot.get('adjustment_details'):
+            result['adjustment_details'] = {**details, 'reason': row.reason}
         events = list(row.events.select_related('actor'))
         result['events'] = [
             {'action': event.action, 'previous_status': event.previous_status, 'status': event.status,
@@ -74,7 +78,13 @@ def process_balance(group, actor, data, *, staff=False, scope=None, workflow=Fal
     groups=groups.filter(pk__in=scope.values('pk')) if staff else groups.filter(user=actor)
     group=get_object_or_404(groups,pk=group.pk)
     action = data['action']
-    if workflow:
+    if action == 'waive_topup':
+        profile = staff_profile(actor, group.client) if staff else None
+        if (not profile or profile.role in ('coach', 'campus_manager', 'campus_principal')
+                or not all(user_has_admin_permission(actor, key, group.client)
+                           for key in ('order_payments', 'order_balance_waive'))):
+            raise PermissionDenied('需要對帳與差額及確認折讓／免補權限。')
+    elif workflow:
         require_workflow_access(actor, group.client, ACTION_PERMISSIONS[action])
     elif group.is_test:
         raise NotificationConflict('測試訂單不能進行正式差額核對')
@@ -101,6 +111,14 @@ def process_balance(group, actor, data, *, staff=False, scope=None, workflow=Fal
     if not staff and action not in {'report_topup','refund_account'}:raise PermissionDenied('會員只能回報補款或退款帳戶，不能自行核對結清')
     if set(data)&({'reference','bank'} if staff else {'note','confirmed'}):
         raise serializers.ValidationError({'action':'這項操作包含不適用的資料欄位，請重新載入後再試'})
+    if action == 'waive_topup':
+        from .amendment_waivers import waive_topup
+        try:
+            with transaction.atomic():
+                event = waive_topup(row, payment, actor, data, fingerprint)
+        except IntegrityError as error:
+            raise NotificationConflict('此折讓識別碼已使用，請重新載入訂單。') from error
+        return row, False, event
     if workflow:
         apply_workflow(row, payment, data)
     elif staff:
@@ -114,6 +132,9 @@ def process_balance(group, actor, data, *, staff=False, scope=None, workflow=Fal
         elif action=='confirm_refund' and old=='refund_due' and row.balance_amount<0:
             if order_refund_charge_enabled(group.client) or row.events.filter(action__in=REFUND_ACTIONS).exists():
                 raise PermissionDenied('請透過差額退款申請及審核流程記錄結果')
+            if (row.revision.snapshot.get('adjustment_details', {}).get('kind') == 'partial_cancel'
+                    and not user_has_admin_permission(actor, 'order_refunds', group.client)):
+                raise PermissionDenied('部分取消的差額退款須同時具備取消與退款權限。')
             if not data.get('confirmed'):raise serializers.ValidationError({'confirmed':'請確認已於系統外完成實際退款，這裡只記錄核對結果'})
             row.status='settled'
         else:raise NotificationConflict('目前差額狀態不能執行這項核對，請重新載入')

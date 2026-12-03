@@ -4,7 +4,7 @@ import { useSiteLink } from '@/hooks/useSiteBasePath'
  */
 import { useState, useMemo, useRef } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { ChevronLeft, ChevronRight, Filter, Calendar as CalendarIcon, Loader2, AlertCircle } from 'lucide-react'
 import { assignSharedClassCoach, fetchGroupCandidates, fetchScheduleCalendar, fetchSharedClassCoaches, fetchSharedClassOpeningOptions, fetchSharedClassSchedule, openSharedClass, rescheduleSharedClass, type GroupCandidate, type ScheduleBooking } from '../api/schedule'
 import { fetchAdminMe } from '../api/auth'
@@ -12,6 +12,8 @@ import { fetchOrder, type Order } from '../api/orders'
 import { OrderDetailDrawer, OrderDetailStatusDrawer } from './OrdersPage'
 import CoachScheduleTable from './CoachScheduleTable'
 import { getOrderDayBadge, getOrderDaysSummary, ORDER_DAY_BADGE_CLASS } from './scheduleOrderDays'
+import { hasAdminPermission } from '../permissions'
+import { unassignedOrdersUrl } from '../orderListFilters'
 
 const PRIMARY = '#8b5cf6'
 const EQUIPMENT_COLOR = '#d97706'
@@ -441,10 +443,18 @@ export default function SchedulingPage() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold text-gray-900 dark:text-white">排課管理</h1>
-        <p className="text-gray-500 dark:text-gray-400 mt-1">切換日、週、多週或月視圖；教練排班表可對照每位教練的課程與休假。</p>
-        {isCampusManager && <p className="mt-2 rounded-lg border border-purple-200 bg-purple-50 px-3 py-2 text-sm text-purple-800 dark:border-purple-800 dark:bg-purple-900/20 dark:text-purple-200">校區主管只顯示所屬校區從今天起 10 天內的排課；其他日期不會顯示課程。</p>}
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold text-gray-900 dark:text-white">排課管理</h1>
+          <p className="text-gray-500 dark:text-gray-400 mt-1">切換日、週、多週或月視圖；教練排班表可對照每位教練的課程與休假。</p>
+          {isCampusManager && <p className="mt-2 rounded-lg border border-purple-200 bg-purple-50 px-3 py-2 text-sm text-purple-800 dark:border-purple-800 dark:bg-purple-900/20 dark:text-purple-200">校區主管只顯示所屬校區從今天起 10 天內的排課；其他日期不會顯示課程。</p>}
+        </div>
+        {hasAdminPermission(adminMe?.user, 'order_view') && (
+          <Link to={unassignedOrdersUrl(ordersUrl, rangeStart, rangeEnd)}
+            className="inline-flex min-h-11 items-center rounded-lg border border-violet-300 px-3 text-sm font-medium text-violet-700 hover:bg-violet-50 dark:border-violet-700 dark:text-violet-300 dark:hover:bg-gray-800">
+            查看本區間未指派訂單
+          </Link>
+        )}
       </div>
 
       <div className="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-4">

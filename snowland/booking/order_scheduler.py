@@ -127,7 +127,7 @@ def _nearby_assignments(parts, tenant_id, input_ids, check):
             earliest = max(datetime.combine(day, time.min), datetime.combine(day, start) - gap)
             latest = min(datetime.combine(day, time.max), datetime.combine(day, end) + gap)
             nearby |= Q(date=day, end_time__gte=earliest.time(), start_time__lte=latest.time())
-    rows = Booking.objects.live().filter(
+    rows = coach_occupancy_bookings().filter(
         nearby, date__in=days, is_scheduled=True,
         reservation__group__client_id=tenant_id,
         reservation__group__is_test__in={part.reservation.group.is_test for part in parts},

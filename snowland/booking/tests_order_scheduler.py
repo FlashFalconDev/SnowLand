@@ -80,6 +80,18 @@ class SchedulerOrders:
 
 
 class OrderSchedulerTests(SchedulerOrders, TestCase):
+    def test_expired_hold_is_excluded_from_nearby_reoptimization_candidates(self):
+        expired = self.reservation_for(MIXED[:1], coach=self.first, status='auto_assigned')
+        open_order = self.reservation_for(MIXED[:1], coach=self.second, status='auto_assigned')
+        Payment.objects.create(reservation_group=expired.group, status='unpaid', expires_at=self.now)
+        target = self.reservation_for(MIXED[:1])
+        bookings = order_scheduler._bookings([target.pk])
+        check = order_scheduler.scheduler._no_deadline
+        parts = order_scheduler._new_parts([target], bookings, check)
+        nearby = order_scheduler._nearby_assignments(parts, self.tenant.pk, [target.pk], check)
+
+        self.assertEqual([part.reservation.pk for part in nearby], [open_order.pk])
+
     def test_november_11_to_13_one_coach_preserves_original_reservation_and_old_assignments(self):
         old = self.reservation_for([(DAYS[1], 8, 16)], coach=self.first, status='auto_assigned')
         target = self.reservation_for(MIXED)

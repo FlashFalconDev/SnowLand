@@ -5,12 +5,24 @@ from urllib.parse import urlsplit
 from django.core.exceptions import ValidationError
 from django.core.validators import URLValidator
 from django.db import transaction
-from django.db.models import Prefetch
+from django.db.models import Prefetch, Q
 from django.utils import timezone
 
 from Resorts.models import OperatingPolicy, PaymentAccount
 
-from .models import Booking, CancellationRequest, NotificationDelivery, OrderRevision, Payment, Reservation, ReservationGroup
+from .models import (
+    Booking, CancellationRequest, NotificationDelivery, OrderLoyalty, OrderRevision, Payment,
+    Reservation, ReservationGroup, SharedCourseClass,
+)
+
+
+PAYMENT_RECONCILIATION = (
+    Q(status__in=('paid', 'pending', 'refunded'))
+    | Q(bank_posted_date__isnull=False)
+    | Q(DataJSON__settlement__confirmed_at__isnull=False)
+    | Q(DataJSON__gateway_response__Status='SUCCESS')
+)
+PAYMENT_WINDOW_STATUSES = ('auto_assigned', 'manually_assigned', 'form_filled')
 
 
 def prefetch_order_activity(groups):
@@ -91,7 +103,7 @@ def sync_group_payment_window(group):
     if group.payments.live().filter(status__in=['paid', 'pending', 'refunded', 'expired']).exists():
         return payment
     active = group.reservations.live().exclude(status__in=['cancelled', 'deleted'])
-    blocked = active.exclude(status__in=['auto_assigned', 'manually_assigned', 'form_filled', 'completed']).exists()
+    blocked = active.exclude(status__in=(*PAYMENT_WINDOW_STATUSES, 'completed')).exists()
     blocked = blocked or active.filter(shared_course_class__status='collecting').exists()
     if not active.exists() or blocked:
         if payment and payment.expires_at is not None:
@@ -155,8 +167,8 @@ def order_snapshot(group):
 
 
 def record_order_revision(
-    group, user=None, change_type='modify', reason='', previous_total=None, *, test_override_reasons=(), import_metadata=None,
-    displaced_reservation_ids=(),
+    group, user=None, change_type='modify', reason='', previous_total=None, *, test_override_reasons=(),
+    import_metadata=None, adjustment_details=None, displaced_reservation_ids=(),
 ):
     if group.is_deleted:
         raise ValueError('封存訂單不能新增版本')
@@ -165,6 +177,8 @@ def record_order_revision(
         snapshot.update(import_metadata)
     if displaced_reservation_ids:
         snapshot['displaced_reservation_ids'] = sorted(displaced_reservation_ids)
+    if adjustment_details:
+        snapshot['adjustment_details'] = adjustment_details
     current_total = sum(item['payable'] for item in snapshot['reservations'] if item.get('status') not in {'deleted', 'cancelled'})
     if change_type in ('mark_test', 'unmark_test'):
         snapshot['is_test'] = group.is_test
@@ -191,6 +205,74 @@ def record_order_revision(
 
 def outstanding_amendments(group):
     return group.amendments.filter(status__in=['topup_due','topup_reported','refund_account_due','refund_due'])
+
+
+def admin_cancellation_mode(group):
+    payment = group.latest_live_payment()
+    if payment and payment.status == 'paid':
+        return 'refund'
+    if (group.newebpay_form_issued
+            or group.payments.live().filter(PAYMENT_RECONCILIATION).exists()
+            or group.amendments.filter(status__in=('topup_reported', 'settled'), balance_amount__gt=0).exists()
+            or OrderLoyalty.objects.filter(group=group, paid_base__gt=0).exists()):
+        return 'reconcile'
+    return 'direct'
+
+
+def admin_cancellation_preview(group):
+    mode = admin_cancellation_mode(group)
+    if mode == 'refund':
+        return {**calculate_refund(group), 'cancellation_mode': mode}
+    now = timezone.localtime()
+    first_course = first_course_start(group)
+    active = group.reservations.live().exclude(status__in=('cancelled', 'deleted'))
+    return {
+        'cancellation_mode': mode,
+        'course_started': active.filter(status='completed').exists()
+        or bool(first_course and first_course <= (now.date(), now.time())),
+        'days_before': (first_course[0] - now.date()).days if first_course else 0,
+        'original_amount': sum(active.values_list('payment_amount', flat=True)),
+        'refund_amount': None,
+        'requires_cash_review': False,
+        'refund_percent': 0,
+        'handling_fee_percent': 0,
+        'available_rules': [],
+    }
+
+
+@transaction.atomic
+def cancel_unpaid_order(group, *, reason, reason_note, user):
+    """Cancel an order with no receipt while the caller holds the tenant and order locks."""
+    if not isinstance(reason_note, str) or len(reason_note) > 1000:
+        raise ValueError('補充說明請使用 1000 字以內的文字')
+    if group.cancellation_requests.filter(status__in=('requested', 'approved', 'refunded')).exists():
+        raise ValueError('這張訂單已有取消或退款紀錄，請先確認處理狀態')
+    from .amendment_workflow import active_refunds
+    if active_refunds(group).exists():
+        raise ValueError('請先完成或駁回差額退款，再取消整張訂單')
+    active = group.reservations.live().exclude(status__in=('cancelled', 'deleted'))
+    if not active.exists():
+        raise ValueError('這張訂單已無有效課程')
+    now = timezone.localtime()
+    first_course = first_course_start(group)
+    if active.filter(status='completed').exists() or (first_course and first_course <= (now.date(), now.time())):
+        raise ValueError('首堂課程已開始或已過，請聯繫行政處理')
+
+    previous_total = sum(active.values_list('payment_amount', flat=True))
+    shared_ids = list(active.exclude(shared_course_class__isnull=True).values_list(
+        'shared_course_class_id', flat=True,
+    ).distinct())
+    shared_classes = list(SharedCourseClass.objects.select_for_update().filter(pk__in=shared_ids).order_by('pk'))
+    Booking.objects.live().filter(reservation_id__in=active.values('pk')).update(is_scheduled=False)
+    active.update(status='cancelled')
+    for shared in shared_classes:
+        shared.refresh_readiness()
+    group.payments.live().filter(status='unpaid').update(status='expired', updated_at=now)
+    outstanding_amendments(group).update(status='cancelled', updated_at=now)
+    from .loyalty import release_unpaid_redemption
+    release_unpaid_redemption(group)
+    record_order_revision(group, user=user, change_type='cancel', reason=reason_note.strip() or reason,
+                          previous_total=previous_total, adjustment_details={'kind': 'unpaid_cancellation', 'reason': reason})
 
 
 def first_course_start(group):

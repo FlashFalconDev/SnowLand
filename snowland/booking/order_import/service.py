@@ -27,7 +27,9 @@ from booking.currency import initialize_order_currency, settlement_summary
 from booking.models import Booking, OrderAmendment, OrderImportBatch, Payment, Reservation, ReservationGroup
 from booking.operations import record_order_revision, resolve_payment_account
 from booking.participants import ensure_reservation_members
-from booking.scheduler import assign_coachs, check_manual_assignment, manual_assignment_occupancy
+from booking.scheduler import (
+    assign_coachs, check_manual_assignment, consecutive_reservation_groups, manual_assignment_occupancy,
+)
 
 from .parser import ATTACH, GENERAL, PHOTO, InputRow, parse_file
 from .photography import (
@@ -42,7 +44,8 @@ from .validation import (
 logger = logging.getLogger(__name__)
 SOURCE = '內部導入'
 PREVIEW_TTL = dt.timedelta(hours=24)
-PREVIEW_RULES_VERSION = 6
+PREVIEW_RULES_VERSION = 7
+SPLIT_COACH_WARNING = '同日或連續天找不到同一位教練，已分給不同教練，請核對。'
 MEMBER_MESSAGES = {
     'existing_member': '綁定既有會員',
     'new_membership': '將建立會員帳號的本校資料，沿用同信箱的登入帳號',
@@ -339,14 +342,18 @@ def member_for_order(tenant, order):
         user, _ = User.objects.get_or_create(username=username, defaults={
             'email': address, 'first_name': order.fields[NAME], 'password': make_password(None),
         })
-        if user.email.lower() != address or not user.is_active:
-            raise ValueError('會員帳號衝突')
+    if user.email.lower() != order.fields[EMAIL] or not User.objects.select_for_update().filter(
+        pk=user.pk, is_active=True,
+    ).exists():
+        raise ValueError('會員帳號衝突或已停用')
     member_profile(user, tenant)
     return user
 
 
 def schedule_imported_lessons(batch, group, lessons):
     candidates = [reservation for _, reservation, _ in lessons if reservation.status == 'created']
+    candidate_ids = {reservation.pk for reservation in candidates}
+    same_coach_groups = consecutive_reservation_groups(candidates)
     failed_reason = None
     failed_id = None
     if candidates:
@@ -361,12 +368,14 @@ def schedule_imported_lessons(batch, group, lessons):
             logger.warning('Could not schedule imported order %s in batch %s (%s)', group.pk, batch.pk, type(exc).__name__)
             failed_reason = '排課服務發生錯誤，請在後台重試或由行政安排。'
         if failed_reason:
-            group.reservations.live().filter(pk__in=[r.pk for r in candidates]).update(status='auto_assignment_failed')
+            group.reservations.live().filter(pk__in=candidate_ids).update(status='auto_assignment_failed')
 
-    statuses = dict(group.reservations.live().values_list('pk', 'status'))
+    assignments = {pk: (status, coach_id) for pk, status, coach_id in
+                   group.reservations.live().values_list('pk', 'status', 'preferred_coach_id')}
+    split_coaches = any(len({assignments[pk][1] for pk in ids} - {None}) > 1 for ids in same_coach_groups)
     results = []
     for row, reservation, reason in lessons:
-        status = statuses[reservation.pk]
+        status, _ = assignments[reservation.pk]
         if status == 'pending_coach_confirmation':
             outcome = 'pending_confirmation'
         elif status in ('manually_assigned', 'auto_assigned'):
@@ -380,7 +389,7 @@ def schedule_imported_lessons(batch, group, lessons):
         if reason:
             item['reason'] = reason
         results.append(item)
-    return results
+    return results, split_coaches
 
 
 def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_snapshot):
@@ -393,6 +402,7 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
         booking_contact=contact, marketing_source=SOURCE if marketing is None else marketing, is_test=False,
     )
     lesson_notes = {}
+    lesson_receipts = {}
     schedule_lessons = []
     now = timezone.localtime(timezone=TAIPEI)
     addon_notes = [
@@ -432,6 +442,7 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
                 'coach_fee_known': lesson.coach_fee is not None, 'addon': lesson.addon_fee,
             },
         )
+        lesson_receipts[str(reservation.pk)] = lesson.fee
         schedule_lessons.append((lesson.row_number, reservation, manual_reason))
         notes = [lesson.note] if lesson.note else []
         if index == 0:
@@ -468,7 +479,9 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
             **({'import_lesson_notes': lesson_notes} if lesson_notes else {}),
         },
     )
-    scheduling = schedule_imported_lessons(batch, group, schedule_lessons)
+    scheduling, split_coaches = schedule_imported_lessons(batch, group, schedule_lessons)
+    if split_coaches:
+        reason += '\n' + SPLIT_COACH_WARNING
     revision = record_order_revision(
         group, user=actor, change_type='create', reason=reason, import_metadata=metadata,
         previous_total=order.amount if balance else None,
@@ -480,9 +493,9 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
             previous_total=order.amount, new_total=order.expected_amount,
             difference_amount=balance, balance_amount=balance,
             status='topup_due' if balance > 0 else 'refund_account_due',
-            bank_snapshot=bank_snapshot,
+            bank_snapshot=bank_snapshot, before_snapshot={'lesson_receipts': lesson_receipts},
         )
-    return group, scheduling
+    return group, scheduling, split_coaches
 
 
 class CommitError(ValueError):
@@ -567,7 +580,11 @@ def commit_one(tenant, actor, batch, key, rows, *, campus_ids=None, expected_tar
         return order_result(first, key, 'failed', issues)
     if overbooked and not batch.allow_overbook:
         return order_result(first, key, 'skipped', issues)
-    group, scheduling = create_order(tenant, actor, batch, order, fingerprint, overbooked=overbooked, bank_snapshot=bank_snapshot)
+    group, scheduling, split_coaches = create_order(
+        tenant, actor, batch, order, fingerprint, overbooked=overbooked, bank_snapshot=bank_snapshot,
+    )
+    if split_coaches:
+        issues.append(issue(first, key, 'warning', 'split_coaches', SPLIT_COACH_WARNING))
     if photo:
         issues.append(issue(first, key, 'ok', 'photo_standalone_created',
                             f'已建立獨立攝影訂單。應收 {order.expected_amount:,} 元，實收 {order.amount:,} 元。'))

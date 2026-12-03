@@ -1730,12 +1730,19 @@ def _live_order_reservations(group):
     )
 
 
-def _order_course_category_fields(reservation, tenant_id):
+def reservation_course_category(reservation, tenant_id):
     course_type = reservation.course_type
     if course_type is None and reservation.course_template:
         course_type = reservation.course_template.course_type
     category = getattr(course_type, 'category', None)
     if category is not None and category.client_id == tenant_id:
+        return category
+    return None
+
+
+def _order_course_category_fields(reservation, tenant_id):
+    category = reservation_course_category(reservation, tenant_id)
+    if category is not None:
         return {'course_category_id': category.pk, 'course_category_name': category.name}
     return {'course_category_id': None, 'course_category_name': None}
 
@@ -1888,6 +1895,8 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                 'created_at': revision.created_at,
                 **({'created_by_name': revision.snapshot.get('test_actor_name', '')}
                    if revision.change_type in ('mark_test', 'unmark_test') else {}),
+                **({'adjustment_details': revision.snapshot['adjustment_details']}
+                   if 'adjustment_details' in revision.snapshot else {}),
                 **({'snapshot': revision.snapshot} if is_detail else {}),
             }
             for revision in revisions
@@ -1944,7 +1953,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
     def get_reservations(self, obj):
         items = []
         candidate_coaches = self.context.get('candidate_coaches')
-        for r in _live_order_reservations(obj):
+        for r in sorted(_live_order_reservations(obj), key=lambda reservation: reservation.pk):
             bookings = list(r.bookings.live().all())
             item = {
                 'id': r.id,
@@ -1995,16 +2004,23 @@ class OrderAdminSerializer(serializers.ModelSerializer):
     def get_coach_candidates(self, reservation, bookings, coaches):
         try:
             from booking.scheduler import check_manual_assignment, manual_assignment_occupancy
+            from .order_scheduling import manual_assignment_details
 
             slots = [(booking.date, booking.start_time, booking.end_time) for booking in bookings]
-            busy = manual_assignment_occupancy([coach.pk for coach in coaches], {date for date, _, _ in slots})
+            busy = manual_assignment_occupancy(
+                {coach.pk for coach in coaches}, {date for date, _, _ in slots},
+                hold_client_id=reservation.group.client_id,
+            )
             available = []
             unavailable = []
             for candidate in check_manual_assignment(reservation, bookings, coaches, busy, slots=slots):
                 coach = candidate.coach
                 item = {'id': coach.pk, 'name': coach.name or f'教練 #{coach.pk}'}
                 if candidate.reason_codes:
-                    unavailable.append({**item, 'reason_codes': candidate.reason_codes})
+                    unavailable.append({
+                        **item, 'reason_codes': candidate.reason_codes,
+                        'reason_details': manual_assignment_details(candidate.reason_slots),
+                    })
                 else:
                     available.append({
                         **item,
@@ -2032,7 +2048,8 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         return p.bank_account if p else ''
 
     def get_total_fee(self, obj):
-        return sum((r.payment_amount or 0) for r in obj.reservations.live().all())
+        return sum(r.payment_amount or 0 for r in _live_order_reservations(obj)
+                   if r.status not in ('cancelled', 'deleted'))
 
 
 class OrderRevisionAdminSerializer(serializers.ModelSerializer):

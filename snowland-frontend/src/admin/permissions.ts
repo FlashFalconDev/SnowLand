@@ -7,7 +7,7 @@ export interface AdminPermissionDefinition {
   description: string
 }
 
-export const orderBalancePermissions = ['order_charge_operate', 'order_amendment_refund_request', 'order_amendment_refund_review']
+export const orderBalancePermissions = ['order_charge_operate', 'order_amendment_refund_request', 'order_amendment_refund_review', 'order_balance_waive']
 
 export function canUseFrontendSupport(basePath: string, user?: AdminUser | null): boolean {
   return basePath === '/flashfalcon' && !!user?.is_superuser
@@ -20,6 +20,10 @@ export function hasAdminPermission(user: AdminUser | null | undefined, permissio
   }
   if (permission === 'insurance_ledger_finance') {
     return !!user?.is_manager && user.role === 'hq_admin' && !!user.can_view_all_campuses
+      && (user.permissions || []).includes(permission)
+  }
+  if (permission === 'member_merge') {
+    return !!user?.can_view_all_campuses && (!!user.is_superuser || (!!user.is_manager && user.role === 'hq_admin'))
       && (user.permissions || []).includes(permission)
   }
   if (permission === 'vehicle_petty_cash_finance') {

@@ -3,6 +3,7 @@ from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from django.contrib.auth.models import User
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.test import TestCase
@@ -62,10 +63,20 @@ class ImportSnowLandOrdersTests(TestCase):
         self.assertEqual(MemberDetail.objects.filter(reservation__group=group).count(), 2)
         self.assertEqual(Payment.objects.get(reservation_group=group).status, 'paid')
 
+        User.objects.filter(pk=group.user_id).update(is_active=False)
         output = StringIO()
         call_command('import_snowland_orders', str(path), '--commit', stdout=output)
         self.assertIn('已存在略過 1 筆', output.getvalue())
         self.assertEqual(ReservationGroup.objects.count(), 1)
+
+    def test_inactive_account_is_reported_and_skipped_before_import(self):
+        User.objects.create_user('qa-retired', email='member@example.com', is_active=False)
+        directory, path = self.make_workbook()
+        self.addCleanup(directory.cleanup)
+        output = StringIO()
+        call_command('import_snowland_orders', str(path), '--commit', '--skip-invalid', stdout=output)
+        self.assertIn('對應的會員帳號已停用', output.getvalue())
+        self.assertFalse(ReservationGroup.objects.exists())
 
     def test_import_rejects_an_archived_order_number(self):
         directory, path = self.make_workbook()
