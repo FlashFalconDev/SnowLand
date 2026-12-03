@@ -2,6 +2,7 @@
 from datetime import timedelta
 from uuid import uuid4
 
+from django.contrib.auth.models import User
 from django.db import transaction
 from django.utils import timezone
 
@@ -75,6 +76,8 @@ def check_invitation(invitation, user):
 
 @transaction.atomic
 def accept_invitation(tenant, user, token, role):
+    if not User.objects.select_for_update().filter(pk=user.pk, is_active=True).exists():
+        raise InvitationError('會員帳號已停用，請重新登入', 403)
     initial = ParticipantInvitation.objects.filter(token=token, member__reservation__group__client=tenant).first()
     if not initial:
         raise InvitationError('找不到邀請連結，可能已撤銷或重新產生', 404)
