@@ -44,6 +44,9 @@ async function main() {
     assert.equal(request.url, '/orders/')
     for (const [key, value] of Object.entries(expected)) assert.equal(request.params[key], value)
   }
+  await fetchOrdersPaged({ workflow: 'payments', search: '07891' })
+  assert.equal(requests.at(-1).params.search, '07891')
+  assert.equal(requests.at(-1).params.workflow, 'payments')
 
   const Filter = load('components/OrderDateFilters.tsx').default
   const html = renderToStaticMarkup(React.createElement(Filter, { filters, onChange() {} }))
@@ -53,6 +56,8 @@ async function main() {
   assert.match(html, /type="checkbox" checked=""\/>只看未指派教練/)
   assert.match(read('pages/SchedulingPage.tsx'), /<Link to=\{unassignedOrdersUrl\(ordersUrl, rangeStart, rangeEnd\)\}/)
   assert.equal((read('pages/OrdersPage.tsx').match(/readOrderListFilters\(searchParams\)/g) || []).length, 2)
+  assert.match(read('pages/OrdersPage.tsx'), /placeholder="單號、姓名、Email、匯款後五碼"/)
+  assert.match(read('pages/OrdersPage.tsx'), /placeholder="搜尋訂單編號或學員暱稱"/)
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1 })
