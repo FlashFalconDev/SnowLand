@@ -52,6 +52,8 @@ class VehicleConflictTests(TestCase):
 
     def post(self, action, trip, user=None, url=None, expected=200, **kwargs):
         self.api.force_authenticate(user or self.manager)
+        if action == 'approve':
+            kwargs.setdefault('expected_updated_at', trip.updated_at.isoformat())
         response = self.api.post(url or self.url, {'action': action, 'trip': trip.pk, **kwargs}, format='json')
         self.assertEqual(response.status_code, expected, response.data)
         return response.data['data'] if expected == 200 else response.data

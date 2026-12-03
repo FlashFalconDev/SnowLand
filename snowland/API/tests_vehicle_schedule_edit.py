@@ -107,9 +107,11 @@ class VehicleScheduleEditTests(TestCase):
         self.assertEqual(self.audit(trip).count(), 1)
         personal = self.payload(trip, user=self.driver.user, url=self.personal)
         self.assertEqual((personal['status'], personal['vehicle'], personal['vehicle_name']), ('pending', None, ''))
+        self.assertNotIn('updated_at', personal)
         self.api.force_authenticate(self.manager)
         occupied = self.trip(vehicle=self.spare)
-        approval = {'action': 'approve', 'trip': trip.pk, 'vehicle': self.spare.pk}
+        approval = {'action': 'approve', 'trip': trip.pk, 'vehicle': self.spare.pk,
+                    'expected_updated_at': edited['updated_at']}
         response = self.api.post(self.url, approval, format='json')
         self.assertEqual(response.status_code, 400)
         self.assertIn('占用', str(response.data))
@@ -127,6 +129,31 @@ class VehicleScheduleEditTests(TestCase):
         personal = self.payload(rejected, user=self.driver.user, url=self.personal)
         self.assertEqual((personal['status'], personal['vehicle']), ('rejected', None))
         self.assertTrue(self.audit(rejected).exists())
+
+    def test_stale_or_missing_approval_version_cannot_replace_saved_vehicle(self):
+        trip = self.trip(status='pending', approved_by=None)
+        previous = self.payload(trip)
+        edited = self.edit(trip, user=self.admin, vehicle=self.spare.pk)['data']
+        self.api.force_authenticate(self.manager)
+        approval = {'action': 'approve', 'trip': trip.pk, 'vehicle': self.original.pk}
+
+        for payload in ({**approval, 'expected_updated_at': previous['updated_at']}, approval):
+            with self.subTest(payload=payload):
+                response = self.api.post(self.url, payload, format='json')
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertIn('重新載入', str(response.data))
+                trip.refresh_from_db()
+                self.assertEqual((trip.status, trip.vehicle_id, trip.approved_by_id),
+                                 ('pending', self.spare.pk, None))
+
+        current = self.payload(trip)
+        self.assertEqual(current['updated_at'], edited['schedule_edit']['updated_at'])
+        response = self.api.post(self.url, {
+            **approval, 'vehicle': current['vehicle'], 'expected_updated_at': current['updated_at'],
+        }, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual((response.json()['data']['status'], response.json()['data']['vehicle']),
+                         ('approved', self.spare.pk))
 
     def test_same_vehicle_ignores_own_booking_and_rejects_overlapping_other_booking(self):
         trip = self.trip()

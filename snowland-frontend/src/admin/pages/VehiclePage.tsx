@@ -19,6 +19,7 @@ type Trip = {
   id: number; campus: number; campus_name: string; driver: string; vehicle: number | null; vehicle_name: string; purpose: string; status: string
   starts_at: string; ends_at: string; resort: string; note: string; decision_note: string; owner: boolean; participants: string[]
   revoked: boolean; can_revoke: boolean; vehicle_options?: VehicleOption[]
+  updated_at?: string
   schedule_edit?: { resort: number | null; updated_at: string }
   departure_km: string | null; return_km: string | null; departure_photo: string | null; return_photo: string | null
   amount_yen: number; amount_twd: number; expenses: Expense[]
@@ -269,7 +270,10 @@ function VehicleAssignment({ trip, vehicles, submit, busy }: { trip: Trip; vehic
   return <div className="space-y-2">
     <form className="flex flex-wrap items-end gap-2" onSubmit={event => {
       event.preventDefault()
-      submit({ action: 'approve', trip: trip.id, vehicle: new FormData(event.currentTarget).get('vehicle') })
+      submit({
+        action: 'approve', trip: trip.id, vehicle: new FormData(event.currentTarget).get('vehicle'),
+        expected_updated_at: trip.updated_at ?? trip.schedule_edit?.updated_at,
+      })
     }}>
       <Field title="安排車輛"><select className={input} name="vehicle" required defaultValue={
         available.some(option => option.vehicle === trip.vehicle) ? trip.vehicle ?? '' : ''
@@ -511,7 +515,8 @@ export default function VehiclePage({ mode }: { mode: Mode }) {
         <h2 className="text-lg font-semibold">用車紀錄</h2>
         {data.trips.length === 0 && <p className="text-sm">目前沒有用車紀錄。</p>}
         {[...data.trips].sort((a, b) => mode === 'review' ? Number(b.status === 'pending' && b.purpose === 'lesson') - Number(a.status === 'pending' && a.purpose === 'lesson') : 0)
-          .map(trip => <TripCard key={trip.id + '-' + revision} trip={trip} data={data} mode={mode} submit={submit} busy={busy}/>)}
+          .map(trip => <TripCard key={[trip.id, revision, trip.schedule_edit?.updated_at ?? trip.updated_at].join('-')}
+            trip={trip} data={data} mode={mode} submit={submit} busy={busy}/>)}
       </section>
     </>}
   </div>

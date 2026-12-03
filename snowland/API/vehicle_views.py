@@ -260,8 +260,11 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
                          'last_month': charge.last_month, 'manual_due': self.manual_due(charge)}
                         for charge in charges],
         }
-        if not self.personal and self.review and can_edit_schedule(trip, timezone.now()):
-            payload['schedule_edit'] = {'resort': trip.resort_id, 'updated_at': trip.updated_at}
+        if not self.personal and self.review:
+            if trip.status == 'pending':
+                payload['updated_at'] = trip.updated_at
+            if can_edit_schedule(trip, timezone.now()):
+                payload['schedule_edit'] = {'resort': trip.resort_id, 'updated_at': trip.updated_at}
         return payload
 
     @staticmethod
@@ -498,6 +501,9 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
                 trip.status, trip.approved_by = 'rejected', request.user
                 trip.decision_note = serializers.CharField(max_length=500).run_validation(request.data.get('note'))
             elif action == 'approve' and trip.status == 'pending':
+                expected = request.data.get('expected_updated_at')
+                if not expected or serializers.DateTimeField().run_validation(expected) != trip.updated_at:
+                    raise ValidationError('此用車紀錄版本已變更，請重新載入頁面後再核准')
                 self.assign_vehicle(trip, request.data.get('vehicle'))
                 trip.status, trip.approved_by = 'approved', request.user
             else:

@@ -69,6 +69,8 @@ class VehicleTests(TestCase):
 
     def post(self, action, user, url=None, expected=200, **data):
         self.api.force_authenticate(user)
+        if action == 'approve':
+            data.setdefault('expected_updated_at', VehicleTrip.objects.get(pk=data['trip']).updated_at.isoformat())
         response = self.api.post(url or self.url, {'action': action, **data}, format='json')
         self.assertEqual(response.status_code, expected, response.data)
         return response.data['data'] if expected < 300 else None
