@@ -237,6 +237,38 @@ class LearnerHistoryTests(TestCase):
             'field': 'evaluation_display_name', 'old': '原學員暱稱', 'new': None,
         })
 
+    def test_django_admin_deleting_accounts_clears_names_on_surviving_seats(self):
+        admin = User.objects.create_superuser('seat-owner-removal-admin')
+        self.client.force_login(admin)
+        group = ReservationGroup.objects.create(client=self.school, user=self.owner)
+        reservation = Reservation.objects.create(group=group)
+        untouched = MemberDetail.objects.create(reservation=reservation, user=self.owner, evaluation_display_name='保留暱稱')
+        for bulk in (False, True):
+            with self.subTest(bulk=bulk):
+                guardian = User.objects.create_user(f'seat-guardian-{bulk}')
+                profile = LearnerProfile.objects.create(client=self.school, owner=guardian, name='QA learner')
+                place = MemberDetail.objects.create(reservation=reservation, guardian=guardian, learner=profile,
+                                                    evaluation_display_name='原學員暱稱')
+                if bulk:
+                    result = self.client.post(reverse('admin:auth_user_changelist'), {
+                        'action': 'delete_selected', '_selected_action': [guardian.pk], 'post': 'yes',
+                    })
+                else:
+                    result = self.client.post(reverse('admin:auth_user_delete', args=[guardian.pk]), {'post': 'yes'})
+                self.assertEqual(result.status_code, 302)
+                place.refresh_from_db()
+                self.assertIsNone(place.guardian_id)
+                self.assertIsNone(place.learner_id)
+                self.assertIsNone(place.evaluation_display_name)
+                audit = LogEntry.objects.get(content_type=ContentType.objects.get_for_model(MemberDetail),
+                                             object_id=str(place.pk))
+                self.assertEqual(audit.user_id, admin.pk)
+                self.assertEqual(json.loads(audit.change_message), {
+                    'field': 'evaluation_display_name', 'old': '原學員暱稱', 'new': None,
+                })
+        untouched.refresh_from_db()
+        self.assertEqual(untouched.evaluation_display_name, '保留暱稱')
+
 
 class CoachPreCourseSummaryTests(TestCase):
     def setUp(self):
