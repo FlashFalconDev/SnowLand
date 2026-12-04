@@ -436,7 +436,7 @@ class OrderArchiveTests(TestCase):
         NotificationDelivery.objects.filter(pk=self.manual.pk).update(
             template=manual_template, status='sent', sent_at=overdue,
         )
-        with patch('booking.management.commands.process_snowland_jobs.send_mail', return_value=1) as send:
+        with patch('booking.management.commands.process_snowland_jobs.send_tenant_email', return_value=1) as send:
             self.apply()
             group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus, user=self.owner)
             reservation = Reservation.objects.create(group=group, status='completed')

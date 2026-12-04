@@ -8,18 +8,11 @@ from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, CoachResort
 from Resorts.models import Campus, Resorts
 from booking.models import Booking, Payment
 from booking.order_testing import exclude_test_orders
+from booking.schedule_publication import photo_lessons
 
 
 def photography_booking_filter():
-    fields = (
-        'reservation__course_type__category__name', 'reservation__course_type__name',
-        'reservation__course_template__name', 'course_type', 'course_name',
-    )
-    query = Q(reservation__course_type__category__service_type='photo')
-    for field in fields:
-        for name in ('攝影', 'Photography', 'Photo'):
-            query |= Q(**{f'{field}__icontains': name})
-    return query
+    return photo_lessons()
 
 
 def workload_resorts(tenant, campus_ids):

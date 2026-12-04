@@ -103,7 +103,7 @@ class OrderEmailNotificationTests(TestCase):
     def test_revoked_binding_during_transport_is_not_granted_a_new_copy(self):
         adult = User.objects.create_user('mail-adult',email='adult@example.test')
         member = MemberDetail.objects.create(reservation=self.reservation,user=adult)
-        def revoke(*args):
+        def revoke(*args, **kwargs):
             member.user = None; member.save(update_fields=['user'])
             return 'ok'
         with patch('booking.scheduler.send_gmail', side_effect=revoke):
@@ -153,7 +153,7 @@ class OrderEmailNotificationTests(TestCase):
         campus = Campus.objects.create(client=self.client_tenant,name='Other',code='other')
         self.assertEqual(self.api.get(self.url,HTTP_X_CAMPUS_ID=str(campus.pk)).status_code,404)
 
-    @patch('django.core.mail.send_mail',return_value=0)
+    @patch('django.core.mail.EmailMessage.send',return_value=0)
     def test_zero_transport_confirmation_is_failure_not_false_success(self, transport):
         response = self.api.post(self.url,self.data,format='json')
         self.assertEqual(response.status_code,502,response.data)

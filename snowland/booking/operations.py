@@ -15,6 +15,7 @@ from .models import (
     Booking, CancellationRequest, CourseEvaluation, NotificationDelivery, OrderLoyalty, OrderRevision, Payment,
     Reservation, ReservationGroup, SharedCourseClass,
 )
+from .schedule_publication import visible_assignments
 
 
 PAYMENT_RECONCILIATION = (
@@ -33,6 +34,7 @@ class CourseCompletionError(ValueError):
 
 def coach_course_reservations(tenant, actor):
     return Reservation.objects.live().filter(
+        visible_assignments(),
         group__client=tenant, preferred_coach__client=tenant, preferred_coach__user=actor,
     )
 
@@ -246,13 +248,15 @@ def order_snapshot(group):
 
 def record_order_revision(
     group, user=None, change_type='modify', reason='', previous_total=None, *, test_override_reasons=(),
-    import_metadata=None, adjustment_details=None, completed_reservation_id=None,
+    import_metadata=None, adjustment_details=None, displaced_reservation_ids=(), completed_reservation_id=None,
 ):
     if group.is_deleted:
         raise ValueError('封存訂單不能新增版本')
     snapshot = order_snapshot(group)
     if import_metadata:
         snapshot.update(import_metadata)
+    if displaced_reservation_ids:
+        snapshot['displaced_reservation_ids'] = sorted(displaced_reservation_ids)
     if adjustment_details:
         snapshot['adjustment_details'] = adjustment_details
     if completed_reservation_id is not None:

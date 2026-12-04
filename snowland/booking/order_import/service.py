@@ -359,7 +359,7 @@ def schedule_imported_lessons(batch, group, lessons):
     if candidates:
         try:
             with transaction.atomic():
-                success, report = assign_coachs(reservations_to_assign=candidates, same_coach_groups=same_coach_groups)
+                success, report = assign_coachs(reservations_to_assign=candidates, new_order=True)
                 if not success:
                     transaction.set_rollback(True)
                     failed_id = report.get('reservation_id')

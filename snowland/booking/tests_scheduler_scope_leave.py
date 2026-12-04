@@ -47,6 +47,8 @@ class SchedulerScopeLeaveTests(TestCase):
         )
 
     def assign_target(self, expected):
+        Reservation.objects.filter(pk=self.row.pk).update(status='created', preferred_coach=None)
+        self.row.bookings.update(is_scheduled=False)
         success, report = assign_coachs([self.row])
         self.assertTrue(success, report)
         self.row.refresh_from_db()
@@ -150,8 +152,13 @@ class SchedulerScopeLeaveTests(TestCase):
         self.private_template.allowed_coaches.set([first, second])
         restricted = CourseTemplate.objects.create(course_type=self.row.course_type, name='Restricted', duration_hours=4)
         restricted.allowed_coaches.set([first, third])
-        others = [self.lesson(monday, 9, 13, template=restricted, status='created', scheduled=False).reservation
-                  for _ in range(2)]
+        others = [
+            self.lesson(
+                monday, 9, 13, template=restricted, status='created', scheduled=False,
+                group=ReservationGroup.objects.create(client=self.client_record, campus=self.campus),
+            ).reservation
+            for _ in range(2)
+        ]
         actual_load = _weekly_coach_load({first.pk, second.pk, third.pk}, {monday})
         with patch('booking.scheduler._weekly_coach_load', return_value=actual_load):
             success, report = assign_coachs([self.row, *others])
@@ -201,7 +208,7 @@ class SchedulerScopeLeaveTests(TestCase):
         success,_=assign_coachs(reservations_to_assign=[self.row]);self.assertFalse(success)
         self.booking.refresh_from_db();self.assertFalse(self.booking.is_scheduled)
 
-    def test_cross_day_leave_failure_explains_different_coach_fallback(self):
+    def test_cross_day_leave_automatically_uses_different_coaches(self):
         from datetime import timedelta
         day2=self.booking.date+timedelta(days=1)
         Booking.objects.create(reservation=self.row,date=day2,start_time='09:00',end_time='13:00')
@@ -209,8 +216,10 @@ class SchedulerScopeLeaveTests(TestCase):
         CoachLeaveRequest.objects.create(coach=first,start_date=day2,end_date=day2,status='approved',reason='QA')
         CoachLeaveRequest.objects.create(coach=second,start_date=self.booking.date,end_date=self.booking.date,status='approved',reason='QA')
         success,report=assign_coachs(reservations_to_assign=[self.row])
-        self.assertFalse(success);self.assertIn('同一位教練',report['conflict_details']['reason'])
-        self.assertIn('進階排課',report['conflict_details']['reason'])
+        self.assertTrue(success, report)
+        self.assertEqual(list(Booking.objects.filter(reservation__group=self.group).order_by('date')
+                              .values_list('reservation__preferred_coach_id', 'is_scheduled')),
+                         [(first.pk, True), (second.pk, True)])
 
     def test_candidate_lookup_excludes_foreign_coach_despite_stale_links(self):
         from booking.scheduler import get_feasible_coaches

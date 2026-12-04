@@ -15,6 +15,8 @@ from Coursekit.models import CourseCategory, CoursePricing, CourseTemplate, Cour
 from Resorts.models import Campus, Resorts
 from booking.loyalty import DEFAULT_RULES, start_order_loyalty, sync_order_loyalty
 from booking.models import Booking, CourseEvaluation, MemberDetail, Payment, Reservation, ReservationGroup
+from booking.schedule_publication import TAIPEI, movable_assignments
+from booking.scheduler import assign_coachs
 
 
 class CoachEvaluationTests(TestCase):
@@ -339,6 +341,51 @@ class CoachCourseCompletionTests(TestCase):
 
     def test_admin_can_confirm_the_existing_assessment_for_the_reassigned_coach(self):
         self.check_reassigned_assessment(admin_confirms=True)
+
+    def test_locked_automatic_assignment_publishes_on_schedule_and_hands_off_assessment(self):
+        reservation, booking, member, replacement, replacement_api = self.editable_course()
+        replacement.auto_assignment_enabled = False
+        replacement.save(update_fields=['auto_assignment_enabled'])
+        reservation.status = 'created'
+        reservation.preferred_coach = None
+        reservation.save(update_fields=['status', 'preferred_coach'])
+        booking.date = timezone.localdate() + timedelta(days=30)
+        booking.is_scheduled = False
+        booking.save(update_fields=['date', 'is_scheduled'])
+
+        assigned, report = assign_coachs([reservation], new_order=True)
+        self.assertTrue(assigned, report)
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.preferred_coach_id, self.coach.pk)
+        self.assertEqual(reservation.status, 'auto_assigned')
+        deadline = datetime.combine(booking.date - timedelta(days=14), time.min, tzinfo=TAIPEI)
+        self.assertEqual(reservation.assignment_unpublished_until, deadline)
+        self.assertTrue(movable_assignments().filter(pk=reservation.pk).exists())
+        self.assertEqual(self.rows(), [])
+
+        lock_url = f'/api/admin/snowland/orders/{reservation.group_id}/reservations/{reservation.pk}/scheduling-lock/'
+        locked = self.admin.put(lock_url, {'locked': True}, format='json')
+        self.assertEqual(locked.status_code, 200, locked.data)
+        self.assertFalse(movable_assignments().filter(pk=reservation.pk).exists())
+        with patch('booking.schedule_publication.timezone.now', return_value=deadline - timedelta(seconds=1)):
+            self.assertEqual(self.rows(booking=booking.pk), [])
+        with patch('booking.schedule_publication.timezone.now', return_value=deadline):
+            self.assertIn('尚未結束', self.rows(booking=booking.pk)[0]['blocked_reason'])
+
+        lesson_end = datetime.combine(booking.date, booking.end_time, tzinfo=TAIPEI)
+        with patch('booking.operations.timezone.now', return_value=lesson_end):
+            submitted = self.submit_assessment(booking, member)
+            replacement.auto_assignment_enabled = True
+            replacement.save(update_fields=['auto_assignment_enabled'])
+            changed = self.reassign(reservation, replacement)
+            self.assertEqual(changed.status_code, 200, changed.data)
+            self.assertEqual(self.rows(booking=booking.pk), [])
+            inherited = self.rows(api=replacement_api, booking=booking.pk)[0]['evaluations'][0]
+            self.assertEqual((inherited['id'], inherited['coach']), (submitted['id'], replacement.pk))
+        reservation.refresh_from_db()
+        self.assertTrue(reservation.scheduling_locked)
+        self.assertIsNone(reservation.assignment_unpublished_until)
+        self.assertEqual(CourseEvaluation.objects.get(pk=submitted['id']).coach_id, replacement.pk)
 
     def check_reassigned_assessment(self, *, admin_confirms):
         reservation, booking, member, replacement, replacement_api = self.editable_course()

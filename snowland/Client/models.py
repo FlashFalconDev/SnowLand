@@ -11,6 +11,24 @@ def one_month_later():
     return timezone.now() + timedelta(days=30)
 
 
+class ClientOutboundEmailSettings(models.Model):
+    client = models.OneToOneField('Client', on_delete=models.CASCADE, related_name='outbound_email_settings')
+    enabled = models.BooleanField(default=False)
+    smtp_host = models.CharField(max_length=253, default='smtp.gmail.com')
+    smtp_port = models.PositiveIntegerField(default=587)
+    smtp_mode = models.CharField(max_length=8, choices=[('starttls', 'STARTTLS'), ('ssl', 'SSL')], default='starttls')
+    smtp_user = models.EmailField(blank=True)
+    smtp_password_ciphertext = models.TextField(blank=True, editable=False)
+    from_email = models.EmailField(blank=True)
+    from_display_name = models.CharField(max_length=120, blank=True)
+    last_tested_fingerprint = models.CharField(max_length=64, blank=True, editable=False)
+    pending_test_fingerprint = models.CharField(max_length=64, blank=True, editable=False)
+    pending_test_password_ciphertext = models.TextField(blank=True, editable=False)
+    recent_test_attempts = models.JSONField(default=list, blank=True, editable=False)
+    # Rate-limit reservations do not advance the configuration version.
+    updated_at = models.DateTimeField(null=True, blank=True, editable=False)
+
+
 class ContactInboxSettings(models.Model):
     client = models.OneToOneField('Client', on_delete=models.CASCADE, related_name='contact_inbox_settings')
     enabled = models.BooleanField(default=False)

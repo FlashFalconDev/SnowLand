@@ -88,6 +88,7 @@ export const consoleNavigation = [
   { id: 'settings', label: '設定', icon: Settings, pages: [
     { path: 'campuses', label: '校區與營運規則', access: 'campuses' },
     { path: 'staff', label: '員工與權限', access: 'staff' },
+    { path: 'email-settings', label: '寄件信箱設定', access: 'email_settings' },
     { path: 'cms/policies', label: '訂課條款與隱私政策', access: 'checkout_policies' },
     { path: 'booking-form-settings', label: '訂單表單選項', access: 'booking_form_options' },
   ] },

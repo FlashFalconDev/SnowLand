@@ -4,11 +4,12 @@ import json
 import uuid
 
 from django.db import IntegrityError, transaction
-from django.conf import settings
 from django.utils import timezone
 from rest_framework import serializers
 
+from Client.email_settings import EmailSettingsError
 from Client.models import Client
+from Client.outbound_email import record_email_failure, uses_local_email_backend
 from booking.models import MemberDetail, NotificationDelivery, NotificationTemplate
 from booking.notification_recipients import channel_recipient
 from .manual_notifications import NotificationConflict
@@ -22,10 +23,7 @@ class OrderEmailInput(serializers.Serializer):
 
 
 def mail_mode():
-    local_test = settings.EMAIL_BACKEND in {'django.core.mail.backends.console.EmailBackend',
-        'django.core.mail.backends.locmem.EmailBackend', 'django.core.mail.backends.filebased.EmailBackend',
-        'django.core.mail.backends.dummy.EmailBackend'}
-    return {'local_test': local_test}
+    return {'local_test': uses_local_email_backend()}
 
 
 def sync_accounts(group, recipient):
@@ -115,9 +113,10 @@ def deliver_order_email(delivery_id):
     # No database locks are held across SMTP. A crashed process remains "result unconfirmed", never auto-resends.
     try:
         from booking.scheduler import send_gmail
-        if send_gmail(delivery.template.subject, delivery.template.body, delivery.recipient) != 'ok':
-            raise RuntimeError('mail not confirmed')
-    except Exception:
+        if send_gmail(delivery.template.subject, delivery.template.body, delivery.recipient, client_id=delivery.group.client_id) != 'ok':
+            raise EmailSettingsError('smtp_not_accepted')
+    except Exception as exc:
+        record_email_failure(delivery.group.client_id, delivery.template.event, exc)
         with transaction.atomic():
             delivery = NotificationDelivery.objects.select_for_update().get(pk=delivery_id)
             delivery.status = 'failed'

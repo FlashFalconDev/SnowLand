@@ -12,6 +12,7 @@ from django.views.decorators.csrf import csrf_exempt
 from .models import UserProfile
 from Control.funcNav import get_nav_list
 from booking.models import ReservationGroup, Reservation, Payment, Booking
+from booking.schedule_publication import visible_assignments
 from booking.order_testing import exclude_test_orders
 from Coach.models import Coach, CoachResort, CoachCourseLevel, CoachLeaveRequest
 from Resorts.models import Resorts, ResortFee, EquipmentPricingTier, EquipmentAssistanceTimeSlot
@@ -969,7 +970,7 @@ def coach_courses(request, Client_Info=None):
     ).prefetch_related(
         'bookings'
     ).filter(
-        preferred_coach=coach  # 只顯示該教練的課程
+        visible_assignments(), preferred_coach=coach
     ).exclude(
         status='deleted'  # 排除狀態為'deleted'的預約
     )
@@ -1119,8 +1120,13 @@ def reservation_detail(request, Client_Info=None):
         return JsonResponse({'code': 400, 'msg': '缺少預約ID參數'})
 
     try:
+        current_user = Client_Info.get('user')
+        control_user = UserProfile.objects.get(user=current_user)
+        reservations = Reservation.objects.live()
+        if not control_user.is_manager:
+            reservations = reservations.filter(visible_assignments())
         # 獲取預約詳細信息
-        reservation = Reservation.objects.live().select_related(
+        reservation = reservations.select_related(
             'group',
             'group__user',
             'preferred_coach'
@@ -1183,8 +1189,6 @@ def reservation_detail(request, Client_Info=None):
         # 獲取付款信息
         latest_payment = group.payments.live().first()
         payment_info = None
-        current_user = Client_Info.get('user')
-        control_user = UserProfile.objects.get(user=current_user)
         if control_user.is_manager:
             payment_info = {
                 'status': latest_payment.status,
@@ -1260,6 +1264,8 @@ def calendar_courses(request, Client_Info=None):
             bookings__date__lte=last_day,
             preferred_coach__isnull=False  # 只顯示有指定教練的課程
         ).distinct().exclude(status='deleted')
+        if not UserProfile.objects.get(user=Client_Info.get('user')).is_manager:
+            reservations = reservations.filter(visible_assignments())
         
         # 按日期組織課程數據
         courses_by_date = {}
@@ -1384,6 +1390,7 @@ def coach_calendar(request, Client_Info=None):
         ).prefetch_related(
             'bookings'
         ).filter(
+            visible_assignments(),
             bookings__date__gte=first_day,
             bookings__date__lte=last_day,
             preferred_coach=coach  # 只顯示該教練的課程
@@ -2347,6 +2354,9 @@ def leave_review(request, Client_Info=None):
                         from booking.scheduler import reassign_single_reservation
 
                         for reservation in affected_reservations:
+                            if reservation.scheduling_locked:
+                                failed_reassignments.append(reservation)
+                                continue
                             print(f"  -> 正在處理預約 ID: {reservation.id}")
                             coach_on_leave = leave_request.coach
                             reservation.rejected_coaches.add(coach_on_leave)

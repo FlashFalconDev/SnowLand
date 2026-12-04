@@ -25,7 +25,7 @@ from django.contrib.auth.models import User
 from django.contrib.auth.tokens import default_token_generator
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.core.mail import send_mail
+from django.core.mail import EmailMessage
 from django.core.validators import validate_email
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
@@ -35,6 +35,7 @@ import logging
 from uuid import UUID
 
 from Client.models import Client, SiteContent
+from Client.outbound_email import record_email_failure, send_tenant_email
 from Client.coach_profiles import read_coach_profile
 from Client.coach_reviews import public_coach_reviews
 from Coach.models import (
@@ -2545,7 +2546,7 @@ class CreateReservationAPI(APIView):
 
                 success, report = measure_scheduling(
                     tenant_client.pk, SchedulingSource.CHECKOUT, assign_coachs,
-                    reservations_to_assign=reservations_need_scheduling,
+                    reservations_to_assign=reservations_need_scheduling, new_order=True,
                 )
 
                 if not success:
@@ -2573,6 +2574,9 @@ class CreateReservationAPI(APIView):
                     }, status=status.HTTP_200_OK)
 
                 msg = f'成功創建 {len(created_group_ids)} 個預約並完成教練分配'
+                for original_id, split_ids in report.get('split_reservation_ids', {}).items():
+                    for split_id in split_ids:
+                        reservation_discount_rules[split_id] = reservation_discount_rules.get(original_id, ())
             else:
                 # 雪場未啟用自動排課
                 msg = f'成功創建 {len(created_group_ids)} 個預約（等待手動分配教練）'
@@ -2601,7 +2605,7 @@ class CreateReservationAPI(APIView):
                     'shared_class_status': 'collecting',
                 }, status=status.HTTP_200_OK)
 
-            if has_pending_coach_confirmation(created_reservations):
+            if any(group_has_pending_coach_confirmation(group) for group in reservation_groups):
                 return Response({
                     'code': 200,
                     'msg': PENDING_COACH_CONFIRMATION_MESSAGE,
@@ -4292,7 +4296,7 @@ class SuperScheduleAPI(APIView):
 
                 success, report = measure_scheduling(
                     tenant_client.pk, SchedulingSource.CHECKOUT, assign_coachs,
-                    reservations_to_assign=reservations_need_scheduling,
+                    reservations_to_assign=reservations_need_scheduling, fallback=False,
                 )
 
                 if not success:
@@ -5130,19 +5134,13 @@ class MemberAuthAPI(APIView):
                     f'/{client_code or "snowland"}/membership?reset_uid={uid}&reset_token={token}'
                 )
                 try:
-                    sent = send_mail(
+                    send_tenant_email(EmailMessage(
                         f'{tenant.name} 會員密碼重設',
                         f'請開啟以下連結重設密碼：\n{reset_url}',
-                        None,
-                        [user.email],
-                        fail_silently=False,
-                    )
+                        to=[user.email],
+                    ), client_id=tenant.pk)
                 except Exception as exc:
-                    # SMTP exception text may include recipient addresses or server replies.
-                    logger.error('Password reset email failed for tenant %s (%s)', tenant.pk, type(exc).__name__)
-                else:
-                    if sent == 0:
-                        logger.error('Password reset email backend returned zero sent for tenant %s', tenant.pk)
+                    record_email_failure(tenant.pk, 'password_reset', exc)
             return Response({'message': '已收到申請。若此信箱已註冊，請查看信箱中的密碼重設信。'})
 
         if action == 'reset_password':

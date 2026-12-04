@@ -6,7 +6,7 @@ import { currentClientCode, campusScopeKey } from '@/utils/tenant'
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query'
 import { Search, X, Eye, Edit2, Calendar, User, CreditCard, MapPin, Loader2, AlertCircle, Save, Zap, Mail, Link2, ChevronLeft, ChevronRight } from 'lucide-react'
-import { fetchOrder, fetchOrdersPaged, fetchCampusManagerOrdersPaged, fetchGuestPaymentLink, updateOrder, completeOrderCourse, saveClassGroupLink, previewOrderRefund, requestOrderCancellation, changeOrderTestStatus, type Order, type OrderTestStatusBlockReason, type PaymentStatus } from '../api/orders'
+import { fetchOrder, fetchOrdersPaged, fetchCampusManagerOrdersPaged, fetchGuestPaymentLink, updateOrder, setOrderSchedulingLock, completeOrderCourse, saveClassGroupLink, previewOrderRefund, requestOrderCancellation, changeOrderTestStatus, type Order, type OrderTestStatusBlockReason, type PaymentStatus } from '../api/orders'
 import { fetchAdminMe } from '../api/auth'
 import { useSearchParams } from 'react-router-dom'
 import { fetchOrderEmailMode, sendOrderEmail } from '../api/extras'
@@ -712,6 +712,15 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
   const [amending, setAmending] = useState(false)
   const { data: noticeAdmin } = useQuery({ queryKey: ['admin', 'me'], queryFn: fetchAdminMe })
   const canEdit = !readOnly && (!workflow || workflow === 'edit') && hasAdminPermission(noticeAdmin?.user, 'order_edit')
+  const schedulingLock = useMutation({
+    mutationFn: ({ reservationId, locked }: { reservationId: number; locked: boolean }) =>
+      setOrderSchedulingLock(order.id, reservationId, locked),
+    onSuccess: async (response) => {
+      await qc.invalidateQueries({ queryKey: ['admin', 'orders'] })
+      notify.success(response.msg)
+    },
+    onError: () => notify.error('無法更新自動重排鎖定，請重新載入訂單。'),
+  })
   const mayReconcile = hasAdminPermission(noticeAdmin?.user, 'order_payments')
   const balanceWorkflowAccess = {
     enabled: noticeAdmin?.user?.order_refund_charge_enabled === true,
@@ -1039,7 +1048,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
   const hasOrderChanges = hasBookingChanges || hasCoachChanges || hasPaymentChanges
   const canScheduleUnassigned = order.can_schedule_unassigned ?? order.reservations.some(reservation =>
     reservation.status === 'created' && !reservation.preferred_coach_id &&
-    !reservation.shared_course_class_id && reservation.bookings.length > 0,
+    !reservation.scheduling_locked && !reservation.shared_course_class_id && reservation.bookings.length > 0,
   )
 
   return (
@@ -1219,6 +1228,16 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                 <span className={`inline-flex items-center rounded-full px-2.5 py-1 text-xs font-medium ${reservationStatusPill.cls}`}>
                   {reservationStatusPill.label}
                 </span>
+                {r.scheduling_locked && <span className="rounded-full bg-amber-100 px-2.5 py-1 text-xs font-medium text-amber-900 dark:bg-amber-900/40 dark:text-amber-100">
+                  已鎖定自動重排
+                </span>}
+                {canEdit && !editing && !r.shared_course_class_id && !['completed', 'cancelled', 'deleted'].includes(r.status) && (
+                  <button type="button" disabled={schedulingLock.isPending}
+                    onClick={() => schedulingLock.mutate({ reservationId: r.id, locked: !r.scheduling_locked })}
+                    className="min-h-11 rounded-lg border border-gray-300 px-3 text-xs text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-700">
+                    {r.scheduling_locked ? '解除重排鎖定' : '鎖定自動重排'}
+                  </button>
+                )}
               </div>
               {r.shared_course_class_id && <p className="mb-3 rounded-lg border border-violet-200 bg-violet-50 p-3 text-sm leading-6 text-violet-900 dark:border-violet-700 dark:bg-violet-900/20 dark:text-violet-100">
                 跨訂單團體班（{r.shared_class_status === 'ready' ? '已成班' : r.shared_class_status === 'collecting' ? '湊班中' : '已取消'}）：時段與教練需整班調整，不能只修改這張訂單。{r.shared_class_status === 'collecting' ? '成班後才能確認付款。' : '付款狀態可依這張訂單單獨編輯。'}
