@@ -152,6 +152,59 @@ class PaymentExpiryRaceTests(TestCase):
         self.assertEqual(self.payment.status, 'pending')
         self.assertEqual(self.reservation.status, 'auto_assigned')
 
+    def test_cron_keeps_customer_report_after_deadline(self):
+        Payment.objects.filter(pk=self.payment.pk).update(expires_at=timezone.now()+timedelta(days=1))
+        self.assertEqual(self.report().status_code, 200)
+        Payment.objects.filter(pk=self.payment.pk).update(expires_at=timezone.now())
+        call_command('expire_unpaid_payments', stdout=StringIO())
+        self.payment.refresh_from_db()
+        self.reservation.refresh_from_db()
+        self.assertEqual((self.payment.status, self.reservation.status), ('pending', 'auto_assigned'))
+
+    def test_cron_keeps_order_when_older_attempt_has_pending_report(self):
+        self.assertEqual(self.report().status_code, 200)
+        latest = Payment.objects.create(reservation_group=self.group, status='unpaid', expires_at=timezone.now())
+        call_command('expire_unpaid_payments', stdout=StringIO())
+        self.payment.refresh_from_db()
+        latest.refresh_from_db()
+        self.reservation.refresh_from_db()
+        self.assertEqual((self.payment.status, latest.status, self.reservation.status),
+                         ('pending', 'expired', 'auto_assigned'))
+
+    def test_cron_keeps_order_with_only_transfer_digits_after_status_returns_to_unpaid(self):
+        self.assertEqual(self.report().status_code, 200)
+        Payment.objects.filter(pk=self.payment.pk).update(status='unpaid', DataJSON={})
+        now = timezone.now()
+        Payment.objects.filter(pk=self.payment.pk).update(expires_at=now)
+        out = StringIO()
+        call_command('expire_unpaid_payments', stdout=out)
+        self.payment.refresh_from_db()
+        self.reservation.refresh_from_db()
+        self.assertEqual((self.payment.status, self.reservation.status), ('unpaid', 'auto_assigned'))
+        self.assertIn('Expired 0 unpaid payments', out.getvalue())
+
+    def test_admin_can_explicitly_reject_report_and_release_expired_order(self):
+        self.assertEqual(self.report().status_code, 200)
+        admin = User.objects.create_superuser('expiry-admin', 'expiry-admin@example.test')
+        api = APIClient()
+        api.force_authenticate(admin)
+        detail = f'/api/admin/snowland/orders/{self.group.pk}/'
+        response = api.patch(detail, {'payment_status': 'unpaid', 'reject_transfer_report': True}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.DataJSON['transfer_report_rejected_by_id'], admin.pk)
+        self.assertEqual(expire_unpaid_payment(self.payment.pk), (1, 1))
+
+    def test_customer_can_report_again_before_deadline_after_rejection(self):
+        self.assertEqual(self.report().status_code, 200)
+        Payment.objects.filter(pk=self.payment.pk).update(
+            status='unpaid', DataJSON={'transfer_report_rejected_at': timezone.now().isoformat()},
+        )
+        self.assertEqual(self.report().status_code, 200)
+        self.payment.refresh_from_db()
+        self.assertNotIn('transfer_report_rejected_at', self.payment.DataJSON)
+        self.assertEqual(expire_unpaid_payment(self.payment.pk), (0, 0))
+
     def test_expiry_wins_then_report_cannot_reopen_cancelled_order(self):
         self.assertEqual(expire_unpaid_payment(self.payment.pk), (1, 1))
         result = self.report()

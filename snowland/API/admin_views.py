@@ -2505,11 +2505,12 @@ class OrderAdminViewSet(ModelViewSet):
         data = request.data
         action = data.get('action', 'save')
         payment_status = data.get('payment_status')
+        reject_transfer = data.get('reject_transfer_report') is True
         posting_date_supplied = 'bank_posted_date' in data
         reservation_updates = data.get('reservation_updates', []) or []
         booking_updates = data.get('booking_updates', []) or []
         permissions = set(get_user_admin_permissions(request.user, request.tenant))
-        if (payment_status or posting_date_supplied) and 'order_payments' not in permissions:
+        if (payment_status or posting_date_supplied or reject_transfer) and 'order_payments' not in permissions:
             raise PermissionDenied('需要對帳與差額權限')
         if payment_status == 'refunded' and 'order_refunds' not in permissions:
             raise PermissionDenied('需要取消與退款權限')
@@ -2529,6 +2530,11 @@ class OrderAdminViewSet(ModelViewSet):
         if payment_status:
             # A group may retain historical attempts. Lock and validate the same record we update.
             payment = instance.payments.live().select_for_update().order_by('-created_at', '-pk').first()
+        if reject_transfer:
+            from booking.operations import UNREJECTED_TRANSFER_REPORT
+            if (payment_status != 'unpaid' or not payment or payment.status not in ('pending', 'unpaid')
+                    or not instance.payments.live().filter(UNREJECTED_TRANSFER_REPORT, pk=payment.pk).exists()):
+                return Response({'code': 409, 'msg': '目前沒有可駁回的匯款回報，請重新載入核對'}, status=409)
         was_paid = bool(payment and payment.status == 'paid')
         if was_paid and payment_status != 'paid':
             from booking.amendment_workflow import active_refunds
@@ -2694,6 +2700,12 @@ class OrderAdminViewSet(ModelViewSet):
                 return
             current = payment if payment is not None else Payment(reservation_group=instance, user=instance.user)
             current.status = payment_status
+            if reject_transfer:
+                current.DataJSON = {
+                    **(current.DataJSON if isinstance(current.DataJSON, dict) else {}),
+                    'transfer_report_rejected_at': timezone.now().isoformat(),
+                    'transfer_report_rejected_by_id': request.user.pk,
+                }
             if posting_date_supplied:
                 current.bank_posted_date = bank_posted_date
             receipt = foreign_receipt

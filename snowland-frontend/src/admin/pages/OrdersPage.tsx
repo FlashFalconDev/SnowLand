@@ -792,6 +792,9 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
     return init
   })
   const [paymentStatus, setPaymentStatus] = useState<PaymentStatus>(order.payment_status)
+  const [rejectTransfer, setRejectTransfer] = useState(false)
+  const canRejectTransfer = /(^[0-9]{5}$)/.test(order.bank_account ?? '') &&
+    (order.payment_status === 'pending' || order.payment_status === 'unpaid')
   const [bankPostedDate, setBankPostedDate] = useState(order.bank_posted_date ?? '')
   const [editing, setEditing] = useState(false)
   const sharedPaymentHeld = order.reservations.some((r) => r.shared_course_class_id && r.shared_class_status === 'collecting')
@@ -799,7 +802,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
   const canEnterPostingDate = editing && canReconcile && !sharedPaymentHeld && paymentStatus === 'paid'
     && (postingDateMode === 'optional' || postingDateMode === 'required')
   const postingDateChanged = canEnterPostingDate && bankPostedDate !== (order.bank_posted_date ?? '')
-  const hasPaymentChanges = paymentStatus !== order.payment_status || postingDateChanged
+  const hasPaymentChanges = paymentStatus !== order.payment_status || postingDateChanged || rejectTransfer
   const postingDateRequired = canEnterPostingDate && postingDateMode === 'required' && hasPaymentChanges
   const todayInTaipei = taipeiDate.format(new Date())
   let postingDateError = ''
@@ -838,6 +841,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
     setCoachAssignments(assignments)
     setBookingEdits(bookings)
     setPaymentStatus(order.payment_status)
+    setRejectTransfer(false)
     setBankPostedDate(order.bank_posted_date ?? '')
   }
 
@@ -1007,6 +1011,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
         action,
         payment_status: hasPaymentChanges ? paymentStatus : undefined,
         bank_posted_date: postingDateChanged ? bankPostedDate || null : undefined,
+        reject_transfer_report: rejectTransfer || undefined,
         payment_currency:requiresJpyReceipt&&jpyReceiptConfirmed?order.settlement?.currency:undefined,
         payment_received_amount:requiresJpyReceipt&&jpyReceiptConfirmed?order.settlement?.amount:undefined,
         reservation_updates: updates,
@@ -1352,18 +1357,25 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                 {canReconcile && editing && !sharedPaymentHeld ? (
                   <select
                     aria-label="訂單付款狀態"
-                    value={paymentStatus}
-                    onChange={(e) => {setJpyReceiptConfirmed(false);setPaymentStatus(e.target.value as PaymentStatus)}}
+                    value={rejectTransfer ? 'reject-transfer' : paymentStatus}
+                    onChange={(e) => {
+                      const reject = e.target.value === 'reject-transfer'
+                      setJpyReceiptConfirmed(false)
+                      setRejectTransfer(reject)
+                      setPaymentStatus(reject ? 'unpaid' : e.target.value as PaymentStatus)
+                    }}
                     className="px-2 py-1 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-600 rounded text-sm text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#8b5cf6]/30"
                   >
                     {Object.entries(PAYMENT_LABEL).filter(([key]) => key !== 'refunded' || mayRefund || paymentStatus === key).map(([k, v]) => (
                       <option key={k} value={k}>{v.label}</option>
                     ))}
+                    {canRejectTransfer && <option value="reject-transfer">駁回匯款回報（恢復未付款）</option>}
                   </select>
                 ) : (
                   <span className={`px-2.5 py-0.5 text-xs font-medium rounded-full ${paymentPill.cls}`}>{paymentPill.label}</span>
                 )}
               </div>
+              {rejectTransfer && <p role="status">儲存後，若付款已逾期，排程可取消訂單並釋出時段。</p>}
               {canEnterPostingDate ? (
                 <div className="space-y-1">
                   <label className="flex flex-wrap items-center justify-between gap-2 text-gray-500 dark:text-gray-300">

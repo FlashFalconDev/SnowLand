@@ -290,6 +290,7 @@ export async function updateOrder(
     action: 'save' | 'schedule'
     payment_status?: PaymentStatus
     bank_posted_date?: string | null
+    reject_transfer_report?: boolean
     payment_currency?: PaymentCurrency
     payment_received_amount?: number
     reservation_updates?: { reservation_id: number; coach_id: number | null }[]
