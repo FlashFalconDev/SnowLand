@@ -10,6 +10,7 @@ from rest_framework.test import APIClient
 
 from Client.models import Client
 from Coach.models import Coach
+from Control.models import TenantStaffMembership
 from Resorts.models import Campus, OperatingPolicy
 from booking.capacity import customer_coach_occupancy
 from booking.models import Booking, Payment, Reservation, ReservationGroup
@@ -291,6 +292,70 @@ class PaymentExpiryRaceTests(TestCase):
             {'transfer_report_rejected_at': rejected_at, 'transfer_report_rejected_by_id': self.group.user_id},
         ])
         self.assertEqual(expire_unpaid_payment(self.payment.pk), (0, 0))
+
+    def rejection_url(self, payment, group=None):
+        group = group or self.group
+        return f'/api/admin/snowland/orders/{group.pk}/payments/{payment.pk}/reject-transfer-report/'
+
+    def test_admin_can_reject_older_and_latest_report_independently(self):
+        Payment.objects.filter(pk=self.payment.pk).update(bank_account='12345', DataJSON={'history': 'QA'})
+        latest = Payment.objects.create(reservation_group=self.group, status='pending', bank_account='54321')
+        api, admin = self.admin_api()
+        detail_url = f'/api/admin/snowland/orders/{self.group.pk}/'
+        detail = api.get(detail_url, {'workflow': 'payments'}).data['data']
+        self.assertEqual([row['id'] for row in detail['older_unrejected_transfer_reports']], [self.payment.pk])
+
+        response = api.post(self.rejection_url(self.payment))
+        self.assertEqual(response.status_code, 200, response.data)
+        self.payment.refresh_from_db()
+        latest.refresh_from_db()
+        self.assertEqual(self.payment.status, 'unpaid')
+        self.assertEqual(self.payment.DataJSON['history'], 'QA')
+        self.assertEqual(self.payment.DataJSON['transfer_report_rejected_by_id'], admin.pk)
+        self.assertEqual((latest.status, latest.DataJSON), ('pending', {}))
+        detail = api.get(detail_url, {'workflow': 'payments'}).data['data']
+        self.assertEqual(detail['older_unrejected_transfer_reports'], [])
+        self.assertEqual(api.post(self.rejection_url(self.payment)).status_code, 409)
+
+        response = api.post(self.rejection_url(latest))
+        self.assertEqual(response.status_code, 200, response.data)
+        latest.refresh_from_db()
+        self.assertEqual(latest.status, 'unpaid')
+        self.assertEqual(latest.DataJSON['transfer_report_rejected_by_id'], admin.pk)
+
+    def test_targeted_report_rejection_rejects_cross_tenant_payment_and_order(self):
+        foreign = Client.objects.create(name='QA Other', internal_code='expiry-other')
+        order = ReservationGroup.objects.create(client=foreign)
+        payment = Payment.objects.create(reservation_group=order, status='pending', bank_account='12345')
+        api, _ = self.admin_api()
+        self.assertEqual(api.post(self.rejection_url(payment)).status_code, 404)
+        self.assertEqual(api.post(self.rejection_url(payment, group=order)).status_code, 404)
+        payment.refresh_from_db()
+        self.assertEqual((payment.status, payment.DataJSON), ('pending', {}))
+
+    def test_targeted_report_rejection_requires_payment_permission(self):
+        self.assertEqual(self.report().status_code, 200)
+        staff = User.objects.create_user('expiry-edit-only')
+        TenantStaffMembership.objects.create(
+            user=staff, client=self.group.client, is_manager=True, role='assistant',
+            all_campuses=True, admin_permissions=['order_view', 'order_edit'],
+        )
+        api = APIClient()
+        api.force_authenticate(staff)
+        detail = api.get(f'/api/admin/snowland/orders/{self.group.pk}/')
+        self.assertEqual(detail.status_code, 200)
+        self.assertNotIn('older_unrejected_transfer_reports', detail.data['data'])
+        self.assertEqual(api.post(self.rejection_url(self.payment)).status_code, 403)
+
+    def test_targeted_report_rejection_enforces_csrf(self):
+        self.assertEqual(self.report().status_code, 200)
+        _, admin = self.admin_api()
+        api = APIClient(enforce_csrf_checks=True)
+        api.force_authenticate(admin)
+        self.assertEqual(api.post(self.rejection_url(self.payment)).status_code, 403)
+        self.assertEqual(api.get(f'/api/admin/snowland/orders/{self.group.pk}/').status_code, 200)
+        token = api.cookies['csrftoken'].value
+        self.assertEqual(api.post(self.rejection_url(self.payment), HTTP_X_CSRFTOKEN=token).status_code, 200)
 
     def test_order_lists_flag_an_unrejected_transfer_on_an_older_live_attempt(self):
         self.assertEqual(self.report().status_code, 200)

@@ -136,6 +136,7 @@ export interface Order {
   payment_status: PaymentStatus
   has_unrejected_transfer_report: boolean
   latest_payment_has_unrejected_transfer_report: boolean
+  older_unrejected_transfer_reports?: { id: number; bank_account: string; created_at: string }[]
   amendment_balance?: { amount: number; statuses: string[]; refund_action?: AmendmentRefundAction | null; settlement?: {currency:ForeignPaymentCurrency;amount:number} } | null
   payment_method: string
   capacity_conflict?: OrderCapacityConflict | null
@@ -305,6 +306,10 @@ export async function updateOrder(
 
 export async function setOrderSchedulingLock(orderId: number, reservationId: number, locked: boolean) {
   return await adminApi.put(`/orders/${orderId}/reservations/${reservationId}/scheduling-lock/`, { locked }) as unknown as ActionResp
+}
+
+export async function rejectOrderTransferReport(orderId: number, paymentId: number) {
+  return await adminApi.post(`/orders/${orderId}/payments/${paymentId}/reject-transfer-report/`) as unknown as ActionResp
 }
 
 import type { ForeignPaymentCurrency, PaymentCurrency } from '../../utils/settlementPreview'
