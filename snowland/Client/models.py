@@ -18,12 +18,11 @@ class ClientOutboundEmailSettings(models.Model):
     smtp_port = models.PositiveIntegerField(default=587)
     smtp_mode = models.CharField(max_length=8, choices=[('starttls', 'STARTTLS'), ('ssl', 'SSL')], default='starttls')
     smtp_user = models.EmailField(blank=True)
-    smtp_password_ciphertext = models.TextField(blank=True, editable=False)
+    smtp_password = models.CharField(max_length=512, blank=True, default='', editable=False)
     from_email = models.EmailField(blank=True)
     from_display_name = models.CharField(max_length=120, blank=True)
     last_tested_fingerprint = models.CharField(max_length=64, blank=True, editable=False)
     pending_test_fingerprint = models.CharField(max_length=64, blank=True, editable=False)
-    pending_test_password_ciphertext = models.TextField(blank=True, editable=False)
     recent_test_attempts = models.JSONField(default=list, blank=True, editable=False)
     # Rate-limit reservations do not advance the configuration version.
     updated_at = models.DateTimeField(null=True, blank=True, editable=False)

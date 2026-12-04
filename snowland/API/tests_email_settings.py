@@ -5,7 +5,6 @@ from datetime import timedelta
 from email.utils import formataddr
 from unittest.mock import patch
 
-from cryptography.fernet import Fernet
 from django.contrib.auth.models import User
 from django.core.mail import EmailMessage
 from django.test import SimpleTestCase, TestCase, override_settings
@@ -13,14 +12,13 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from API.staff_positions import position_permissions, usable_permissions
-from Client.email_settings import EmailSettingsError, save_configuration, smtp_password
+from Client.email_settings import EmailSettingsError, save_configuration
 from Client.models import Client, ClientOutboundEmailSettings
 from Client.outbound_email import LOCAL_BACKENDS, PublicSMTP, send_tenant_email, uses_local_email_backend
 from Control.models import TenantStaffMembership, TenantStaffPosition
 
 SMTP_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
 TEST_PASSWORD = 'synthetic-application-password'
-KEY_NAME = 'EMAIL_SETTINGS_FERNET_KEY'
 CANDIDATE = {
     'from_email': 'alias@example.test',
     'from_display_name': '雪地測試',
@@ -34,10 +32,6 @@ class EmailSettingsAPITests(TestCase):
     def setUp(self):
         self.tenant = Client.objects.create(internal_code='snowland', name='Test school')
         self.other = Client.objects.create(internal_code='other', name='Other school')
-        self.key = Fernet.generate_key().decode()
-        env = patch.dict(os.environ, {KEY_NAME: self.key})
-        env.start()
-        self.addCleanup(env.stop)
         self.staff = self.operator('settings-admin')
         self.api = APIClient()
         self.api.force_authenticate(self.staff.user)
@@ -66,11 +60,11 @@ class EmailSettingsAPITests(TestCase):
             'updated_at': self.current()['updated_at'], **(CANDIDATE if values is None else values),
         }, format='json')
 
-    def assert_safe(self, response, ciphertext=''):
+    def assert_safe(self, response):
         text = response.content.decode()
-        for secret in filter(None, (TEST_PASSWORD, ciphertext, self.key)):
-            self.assertNotIn(secret, text)
-        self.assertNotIn('smtp_password_ciphertext', text)
+        self.assertNotIn(TEST_PASSWORD, text)
+        self.assertNotIn('"smtp_password":', text)
+        self.assertNotIn('fingerprint', text)
 
     def test_permission_applies_to_every_method_and_position_defaults(self):
         self.assertNotIn('email_settings', position_permissions(TenantStaffPosition(role='hq_admin', all_campuses=True)))
@@ -102,8 +96,10 @@ class EmailSettingsAPITests(TestCase):
         self.assertEqual(api.patch(self.url, {'updated_at': None}, format='json',
                                    HTTP_X_CSRFTOKEN=api.cookies['csrftoken'].value).status_code, 200)
 
+    @patch.dict(os.environ, clear=True)
+    @override_settings(EMAIL_BACKEND=SMTP_BACKEND)
     @patch('Client.outbound_email.TenantSMTPBackend.send_messages', autospec=True, return_value=1)
-    def test_successful_candidate_only_applies_when_saved_and_unlocks_enable(self, send):
+    def test_settings_work_without_email_secrets_and_test_unlocks_saved_sender(self, send):
         initial = self.current()
         self.assertFalse(initial['configured'])
         self.assertEqual((initial['smtp_host'], initial['smtp_port'], initial['smtp_mode']),
@@ -123,10 +119,11 @@ class EmailSettingsAPITests(TestCase):
         self.assertEqual(messages[0].to, [CANDIDATE['from_email']])
         self.assertEqual(messages[0].from_email, formataddr((CANDIDATE['from_display_name'], CANDIDATE['from_email'])))
         row = self.row()
-        self.assertFalse(row.enabled or row.from_email or row.smtp_password_ciphertext)
-        pending = row.pending_test_password_ciphertext
-        self.assertTrue(pending and TEST_PASSWORD not in pending)
-        self.assert_safe(result, pending)
+        self.assertFalse(row.enabled or row.from_email or row.smtp_password)
+        self.assertTrue(row.pending_test_fingerprint)
+        self.assert_safe(result)
+        untested = self.patch_settings(**{**CANDIDATE, 'enabled': True, 'smtp_password': 'synthetic-replacement'})
+        self.assertEqual(untested.data['data']['reason'], 'test_required')
 
         stale = self.api.patch(self.url, {'updated_at': initial['updated_at'], **CANDIDATE}, format='json')
         self.assertEqual(stale.status_code, 409)
@@ -135,11 +132,19 @@ class EmailSettingsAPITests(TestCase):
         self.assertTrue(saved.data['data']['password_set'] and saved.data['data']['tested'])
         row = self.row()
         self.assertTrue(row.enabled)
-        self.assertTrue(smtp_password(row) == TEST_PASSWORD)
-        self.assertTrue(row.smtp_password_ciphertext == pending)
-        self.assertFalse(row.pending_test_password_ciphertext)
-        self.assert_safe(saved, pending)
-        self.assert_safe(self.api.get(self.url), pending)
+        self.assertTrue(row.smtp_password == TEST_PASSWORD)
+        self.assertFalse(row.pending_test_fingerprint)
+        self.assert_safe(saved)
+        current = self.api.get(self.url)
+        self.assertTrue(current.data['data']['password_set'])
+        self.assert_safe(current)
+
+        message = EmailMessage('Test', 'Body', to=['member@example.test'])
+        self.assertEqual(send_tenant_email(message, client_id=self.tenant.pk), 1)
+        backend, messages = send.call_args.args
+        self.assertTrue(backend.password == TEST_PASSWORD)
+        self.assertEqual(messages, [message])
+        self.assertEqual(message.from_email, formataddr((CANDIDATE['from_display_name'], CANDIDATE['from_email'])))
 
         send.reset_mock()
         # Testing replacement credentials never switches off the current sender.
@@ -150,9 +155,9 @@ class EmailSettingsAPITests(TestCase):
     @patch('Client.outbound_email.TenantSMTPBackend.send_messages', return_value=1)
     def test_blank_reuses_password_but_identity_changes_require_new_password(self, send):
         self.assertEqual(self.patch_settings(**CANDIDATE).status_code, 200)
-        ciphertext = self.row().smtp_password_ciphertext
+        self.assertTrue(self.row().smtp_password == TEST_PASSWORD)
         self.assertEqual(self.patch_settings(smtp_password='  ').status_code, 200)
-        self.assertTrue(self.row().smtp_password_ciphertext == ciphertext)
+        self.assertTrue(self.row().smtp_password == TEST_PASSWORD)
         for change in ({'smtp_user': 'new@example.test'}, {'smtp_mode': 'ssl', 'smtp_port': 465}):
             for response in (self.patch_settings(**change), self.test_send(change)):
                 self.assertEqual(response.data['data']['reason'], 'password_required')
@@ -169,7 +174,7 @@ class EmailSettingsAPITests(TestCase):
         self.assertTrue(self.patch_settings(enabled=True).data['data']['enabled'])
         cleared = self.patch_settings(clear_password=True).data['data']
         self.assertFalse(cleared['enabled'] or cleared['password_set'] or cleared['tested'])
-        self.assertFalse(self.row().smtp_password_ciphertext)
+        self.assertFalse(self.row().smtp_password)
 
     @patch('Client.outbound_email.TenantSMTPBackend.send_messages', autospec=True)
     def test_non_ascii_password_is_rejected_without_echo_or_connection(self, send):
@@ -240,7 +245,7 @@ class EmailSettingsAPITests(TestCase):
             {'from_email': 'invalid'}, {'from_display_name': 'bad\nBcc:'},
             {'from_display_name': 'x' * 121}, {'from_display_name': '\r\n'},
             {'smtp_password': '\r\n'}, {'smtp_password': TEST_PASSWORD + '\r\n'},
-            {'smtp_password': TEST_PASSWORD * 40}, {'smtp_password_ciphertext': TEST_PASSWORD},
+            {'smtp_password': TEST_PASSWORD * 40}, {'pending_test_fingerprint': TEST_PASSWORD},
         ):
             with self.subTest(fields=tuple(payload)):
                 for response in (self.patch_settings(**{**CANDIDATE, **payload}), self.test_send({**CANDIDATE, **payload})):
@@ -266,26 +271,6 @@ class EmailSettingsAPITests(TestCase):
         self.assertEqual(result.data['data']['reason'], 'settings_unavailable')
         self.assert_safe(result)
         self.assertNotIn(TEST_PASSWORD, ' '.join(logs.output))
-
-    def test_dedicated_key_required_and_rotation_reads_old_credentials(self):
-        self.assertEqual(self.patch_settings(**CANDIDATE).status_code, 200)
-        old = self.row().smtp_password_ciphertext
-        new = Fernet.generate_key().decode()
-        for invalid in ('', 'invalid', self.key + ',invalid'):
-            with patch.dict(os.environ, {KEY_NAME: invalid}):
-                self.assertFalse(self.current()['runtime_ready'])
-                result = self.patch_settings(smtp_password=TEST_PASSWORD)
-                self.assertEqual(result.status_code, 503)
-                self.assert_safe(result, old)
-                self.assertTrue(self.row().smtp_password_ciphertext == old)
-        with patch.dict(os.environ, {KEY_NAME: f'{new},{self.key}'}):
-            self.assertTrue(smtp_password(self.row()) == TEST_PASSWORD)
-            self.assertEqual(self.patch_settings(smtp_password=TEST_PASSWORD).status_code, 200)
-        with patch.dict(os.environ, {KEY_NAME: new}):
-            self.assertTrue(smtp_password(self.row()) == TEST_PASSWORD)
-            transplant = ClientOutboundEmailSettings(client=self.other, smtp_password_ciphertext=self.row().smtp_password_ciphertext)
-            with self.assertRaisesMessage(EmailSettingsError, 'credential_unavailable'):
-                smtp_password(transplant)
 
 
 class SMTPDestinationTests(SimpleTestCase):
@@ -322,7 +307,7 @@ class SMTPDestinationTests(SimpleTestCase):
 class NoPlatformFallbackTests(TestCase):
     @patch('Client.outbound_email.get_connection')
     @patch('Client.outbound_email.TenantSMTPBackend')
-    def test_missing_tenant_settings_disabled_and_missing_key_fail_before_connection(self, tenant_backend, default_backend):
+    def test_missing_tenant_settings_disabled_and_incomplete_fail_before_connection(self, tenant_backend, default_backend):
         tenant = Client.objects.create(internal_code='snowland', name='Test school')
         message = EmailMessage('Test', 'Body', to=['member@example.test'])
 
@@ -334,8 +319,7 @@ class NoPlatformFallbackTests(TestCase):
             send_tenant_email(message, client_id=tenant.pk)
         row.enabled = True
         row.save()
-        with patch.dict(os.environ, {KEY_NAME: ''}):
-            with self.assertRaisesMessage(EmailSettingsError, 'service_not_ready'):
-                send_tenant_email(message, client_id=tenant.pk)
+        with self.assertRaisesMessage(EmailSettingsError, 'settings_incomplete'):
+            send_tenant_email(message, client_id=tenant.pk)
         tenant_backend.assert_not_called()
         default_backend.assert_not_called()

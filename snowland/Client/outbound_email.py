@@ -12,7 +12,7 @@ from django.core.mail import get_connection
 from django.core.mail.backends.smtp import EmailBackend
 from django.views.decorators.debug import sensitive_variables
 
-from .email_settings import EmailSettingsError, smtp_password, validate_configuration
+from .email_settings import EmailSettingsError, validate_configuration
 from .models import ClientOutboundEmailSettings
 
 logger = logging.getLogger(__name__)
@@ -94,9 +94,8 @@ def sender(row):
 @sensitive_variables()
 def _smtp_connection(row, timeout):
     validate_configuration(row, complete=True)
-    password = smtp_password(row)
     return TenantSMTPBackend(
-        host=row.smtp_host, port=row.smtp_port, username=row.smtp_user, password=password,
+        host=row.smtp_host, port=row.smtp_port, username=row.smtp_user, password=row.smtp_password,
         use_tls=row.smtp_mode == 'starttls', use_ssl=row.smtp_mode == 'ssl', timeout=timeout,
     )
 
