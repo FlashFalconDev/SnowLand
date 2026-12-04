@@ -1,6 +1,6 @@
 import csv
 import io
-from datetime import timedelta
+from datetime import time, timedelta
 
 from django.contrib.auth.models import User
 from django.core import mail
@@ -10,10 +10,11 @@ from rest_framework.test import APIClient
 
 from API import tests_operations as fixtures
 from Client.models import Client
+from Coach.models import Coach
 from Coach.payroll import calculate_payroll_statement
 from Coursekit.models import CourseCategory
 from Resorts.models import PaymentAccount, Resorts
-from booking.models import CancellationRequest, NotificationDelivery, Payment, ReservationGroup
+from booking.models import Booking, CancellationRequest, NotificationDelivery, Payment, Reservation, ReservationGroup
 
 
 @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
@@ -148,6 +149,75 @@ class OrderFeedbackTests(TestCase):
         self.assertEqual(rows[1][3], day)
         self.assertEqual(self.member.get(url, {'start': day, 'end': day}).status_code, 403)
         self.assertEqual(self.admin.get(url, {'start': day, 'end': today}).status_code, 400)
+
+    def test_order_export_appends_contact_coach_and_elapsed_hours(self):
+        coach = Coach.objects.create(client=self.client_tenant, name='QA Coach')
+        self.booking_1.reservation.preferred_coach = coach
+        self.booking_1.reservation.save(update_fields=['preferred_coach'])
+        self.booking_1.start_time = time(9)
+        self.booking_1.end_time = time(12)
+        self.booking_1.save(update_fields=['start_time', 'end_time'])
+        self.booking_2.start_time = time(9)
+        self.booking_2.end_time = time(15)
+        self.booking_2.save(update_fields=['start_time', 'end_time'])
+        pending = Reservation.objects.create(group=self.group, preferred_coach=coach, status='pending_coach_confirmation')
+        short = Booking.objects.create(reservation=pending, date=self.booking_2.date + timedelta(days=1),
+                                       start_time=time(9), end_time=time(10, 30))
+        unassigned = Reservation.objects.create(group=self.group)
+        rounded = Booking.objects.create(reservation=unassigned, date=short.date + timedelta(days=1),
+                                         start_time=time(9), end_time=time(10, 20))
+        self.group.booking_contact = {'name': 'QA Booker'}
+        self.group.save(update_fields=['booking_contact'])
+        Payment.objects.create(reservation_group=self.group, DataJSON={'contact': {'name': 'QA Payer'}})
+
+        header, *rows = self.order_export_rows(include_test='1')
+        self.assertEqual(header, ['訂單編號', '下單時間', '校區', '上課日期', '開始時間', '結束時間', '雪場', '課程',
+                                  '入帳日期', '測試訂單', '訂課人', '上課教練', '上課時數'])
+        indexed = {row[3]: row[-3:] for row in rows}
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(indexed[self.booking_1.date.isoformat()], ['QA Booker', 'QA Coach', '3'])
+        self.assertEqual(indexed[self.booking_2.date.isoformat()][::2], ['QA Booker', '6'])
+        self.assertEqual(indexed[short.date.isoformat()], ['QA Booker', '', '1.5'])
+        self.assertEqual(indexed[rounded.date.isoformat()], ['QA Booker', '', '1.33'])
+
+    def test_order_export_legacy_contact_fallback_and_spreadsheet_escaping(self):
+        self.user.first_name = 'QA'
+        self.user.last_name = 'Account'
+        self.user.save(update_fields=['first_name', 'last_name'])
+        self.group.booking_contact = {}
+        self.group.save(update_fields=['booking_contact'])
+        payment = Payment.objects.create(reservation_group=self.group, DataJSON={'contact': {'name': '@QA Payer'}})
+        coach = Coach.objects.create(client=self.client_tenant, name='-QA Coach')
+        Reservation.objects.filter(pk=self.booking_1.reservation_id).update(preferred_coach=coach)
+        _, first, *_ = self.order_export_rows()
+        self.assertEqual(first[-3:-1], ["'@QA Payer", "'-QA Coach"])
+
+        for prefix in ('=', '+', '-', '@'):
+            with self.subTest(prefix=prefix):
+                self.group.booking_contact = {'name': f' {prefix}QA Booker'}
+                self.group.save(update_fields=['booking_contact'])
+                _, first, *_ = self.order_export_rows()
+                self.assertEqual(first[-3], f"'{prefix}QA Booker")
+
+        self.group.booking_contact = {'name': '  '}
+        self.group.save(update_fields=['booking_contact'])
+        payment.DataJSON = {'contact': {'name': '  '}}
+        payment.save(update_fields=['DataJSON'])
+        _, first, *_ = self.order_export_rows()
+        self.assertEqual(first[-3], 'QA Account')
+
+    def test_order_export_ignores_a_foreign_coach_on_a_local_reservation(self):
+        other = Client.objects.create(name='QA Foreign', internal_code='foreign-csv')
+        coach = Coach.objects.create(client=other, name='QA Foreign Coach')
+        Reservation.objects.filter(pk=self.booking_1.reservation_id).update(preferred_coach=coach)
+        _, first, *_ = self.order_export_rows()
+        self.assertEqual(first[-2], '')
+
+    def order_export_rows(self, **params):
+        day = timezone.localdate(self.group.created_at).isoformat()
+        response = self.admin.get(self.admin_base + '/orders/export/', {'start': day, 'end': day, **params})
+        self.assertEqual(response.status_code, 200)
+        return list(csv.reader(io.StringIO(response.content.decode('utf-8-sig'))))
 
     def test_admin_can_order_booking_resorts_and_course_categories(self):
         second = Resorts.objects.create(client=self.client_tenant, name='second', display_name='Second')
