@@ -118,7 +118,9 @@ def _assignment(reservation,item,busy,levels):
                     else None if removes_specification else reservation.preferred_coach_id)
     if not coach_id:return None,'created',False
     coach=Coach.objects.get(pk=coach_id)
-    if coach.client_id!=reservation.group.client_id or coach.availability_status=='unavailable' or not coach.campuses.filter(pk=reservation.group.campus_id).exists():
+    campus_id = reservation.group.campus_id
+    if (coach.client_id != reservation.group.client_id or coach.availability_status == 'unavailable'
+            or (campus_id and not coach.campuses.filter(pk=campus_id).exists())):
         raise NotificationConflict('原教練目前不能接此校區，請先選擇可接課的教練或重新排課')
     required_level=max(levels,key=ABILITY_LEVEL_KEYS.index) if levels else reservation.max_ability_level or 'no_exp'
     for template in CourseTemplate.objects.filter(pk__in={row['template_id'] for row in item['courses']}):

@@ -187,6 +187,36 @@ class AmendmentFullDayTests(TestCase):
         self.assertFalse(self.reservation.is_preferred_coach)
         self.assertEqual(self.reservation.preferred_coach_id, alternate.pk)
 
+    def test_removing_specification_keeps_previewed_coach_for_order_without_campus(self):
+        self.group.campus = None
+        self.group.save(update_fields=['campus'])
+        original = self.specified_coach()
+        draft = self.draft(is_preferred_coach=False, preferred_coach_id=None)
+        quote = self.quote(draft)
+        self.assertEqual(quote['items'][0]['coach_availability']['retained_coach_id'], original.pk)
+
+        response = self.confirm(draft, quote)
+        self.assertEqual(response.status_code, 201, response.data)
+        self.reservation.refresh_from_db()
+        self.booking.refresh_from_db()
+        self.assertFalse(self.reservation.is_preferred_coach)
+        self.assertEqual(self.reservation.preferred_coach_id, original.pk)
+        self.assertEqual(self.booking.course_template_id, self.full.pk)
+        self.assertTrue(self.booking.is_scheduled)
+
+    def test_removing_specification_blocks_confirmation_if_coach_loses_order_campus(self):
+        original = self.specified_coach()
+        draft = self.draft(is_preferred_coach=False, preferred_coach_id=None)
+        quote = self.quote(draft)
+        self.assertEqual(quote['items'][0]['coach_availability']['retained_coach_id'], original.pk)
+        original.campuses.remove(self.campus_a)
+
+        self.assertEqual(self.confirm(draft, quote).status_code, 409)
+        self.reservation.refresh_from_db()
+        self.booking.refresh_from_db()
+        self.assertTrue(self.reservation.is_preferred_coach)
+        self.assertEqual(self.booking.end_time, time(12))
+
     def test_removing_specification_blocks_save_when_no_coach_is_available(self):
         original = self.specified_coach()
         self.occupy(original)
