@@ -18,6 +18,7 @@ export function hasAdminPermission(user: AdminUser | null | undefined, permissio
   if (permission === 'referral_fees') {
     return !!user?.is_manager && user.role === 'hq_admin' && (user.permissions || []).includes(permission)
   }
+  if (permission === 'email_settings' && user?.is_superuser) return true
   if (permission === 'insurance_ledger_finance' || permission === 'email_settings') {
     return !!user?.is_manager && user.role === 'hq_admin' && !!user.can_view_all_campuses
       && (user.permissions || []).includes(permission)
