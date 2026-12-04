@@ -180,6 +180,17 @@ class OrderFeedbackTests(TestCase):
         self.assertEqual(indexed[short.date.isoformat()], ['QA Booker', '', '1.5'])
         self.assertEqual(indexed[rounded.date.isoformat()], ['QA Booker', '', '1.33'])
 
+    def test_order_export_leaves_nonpositive_hours_blank(self):
+        for start, end in ((time(11), time(9)), (time(9), time(9)), (time(23), time(1))):
+            with self.subTest(start=start, end=end):
+                self.booking_1.start_time = start
+                self.booking_1.end_time = end
+                self.booking_1.save(update_fields=['start_time', 'end_time'])
+                _, *rows = self.order_export_rows()
+                row = next(row for row in rows if row[3] == self.booking_1.date.isoformat())
+                self.assertEqual(row[4:6], [start.strftime('%H:%M'), end.strftime('%H:%M')])
+                self.assertEqual(row[-1], '')
+
     def test_order_export_legacy_contact_fallback_and_spreadsheet_escaping(self):
         self.user.first_name = 'QA'
         self.user.last_name = 'Account'

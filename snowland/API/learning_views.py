@@ -197,7 +197,7 @@ class EvaluationLearnerLinkViewSet(CourseEvaluationAdminViewSet):
             get_object_or_404(Reservation.objects.live().select_for_update(), pk=place.reservation_id)
             place = get_object_or_404(MemberDetail.objects.live().select_for_update(), pk=place.pk)
             try:
-                bind_profile(place, request.data.get('profile_id'), client=request.tenant)
+                bind_profile(place, request.data.get('profile_id'), client=request.tenant, actor=request.user)
             except ValueError as exc:
                 return Response({'msg': str(exc)}, status=400)
         return Response({'code': 200, 'data': {'current_id': place.learner_id}})

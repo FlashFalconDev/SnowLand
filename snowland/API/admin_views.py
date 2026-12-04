@@ -69,6 +69,7 @@ from booking.order_testing import (
     set_order_test_status,
 )
 from booking.course_documents import INSURANCE_RECHECK_STATUSES
+from booking.evaluation_display_names import set_evaluation_display_name
 from booking.insurance_identity import (
     ID_CONFLICT, ID_LOCKED, ID_REQUIRED, ID_TYPES, identity_changes_locked, identity_deductions, identity_version,
     insurance_id_ready, mask_id_number, masked_correction_reason,
@@ -3330,18 +3331,7 @@ class CourseEvaluationAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         except ValidationError as exc:
             raise ValidationError({field: exc.detail[0]}) from exc
 
-        old_value = member.evaluation_display_name
-        if old_value != value:
-            member.evaluation_display_name = value
-            member.save(update_fields=[field])
-            LogEntry.objects.create(
-                user=request.user,
-                content_type=ContentType.objects.get_for_model(MemberDetail),
-                object_id=str(member.pk),
-                object_repr=f'課程名額 #{member.pk}',
-                action_flag=CHANGE,
-                change_message=json.dumps({'field': field, 'old': old_value, 'new': value}, ensure_ascii=False),
-            )
+        set_evaluation_display_name(member, value, actor=request.user)
         return Response({'code': 200, 'data': {field: value}})
 
     @action(detail=True, methods=['get', 'patch'], url_path='upload', parser_classes=[MultiPartParser])

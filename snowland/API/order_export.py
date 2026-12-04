@@ -66,7 +66,8 @@ def _lesson_hours(lesson):
     if lesson.start_time is None or lesson.end_time is None:
         return ''
     duration = datetime.combine(lesson.date, lesson.end_time) - datetime.combine(lesson.date, lesson.start_time)
-    return f'{duration.total_seconds() / 3600:.2f}'.rstrip('0').rstrip('.')
+    hours = duration.total_seconds() / 3600
+    return f'{hours:.2f}'.rstrip('0').rstrip('.') if hours > 0 else ''
 
 
 def export_orders(queryset, params):

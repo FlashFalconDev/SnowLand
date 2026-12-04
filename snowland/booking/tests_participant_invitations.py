@@ -1,8 +1,11 @@
+import json
 from datetime import time, timedelta
 from uuid import uuid4
 from unittest.mock import patch
 
+from django.contrib.admin.models import LogEntry
 from django.contrib.auth.models import User
+from django.contrib.contenttypes.models import ContentType
 from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -111,6 +114,28 @@ class ParticipantInvitationTests(TestCase):
         self.assertIsNotNone(self.member.invitation.accepted_at)
         self.assertEqual(self.api.post(self.center, {'action': 'revoke_participant_invitation', 'member_id': self.member.pk}, format='json').status_code, 409)
 
+    def test_acceptance_clears_previous_owners_display_name_and_replay_keeps_new_name(self):
+        self.member.evaluation_display_name = '原學員暱稱'
+        self.member.save(update_fields=['evaluation_display_name'])
+        token = self.issue()['token']
+        self.accept(token)
+        self.member.refresh_from_db()
+        self.assertIsNone(self.member.evaluation_display_name)
+        audits = LogEntry.objects.filter(content_type=ContentType.objects.get_for_model(MemberDetail),
+                                         object_id=str(self.member.pk))
+        audit = audits.get()
+        self.assertEqual(audit.user_id, self.participant.pk)
+        self.assertEqual(json.loads(audit.change_message), {
+            'field': 'evaluation_display_name', 'old': '原學員暱稱', 'new': None,
+        })
+
+        self.member.evaluation_display_name = '新學員暱稱'
+        self.member.save(update_fields=['evaluation_display_name'])
+        self.accept(token)
+        self.member.refresh_from_db()
+        self.assertEqual(self.member.evaluation_display_name, '新學員暱稱')
+        self.assertEqual(audits.count(), 1)
+
     def test_child_must_bind_to_guardian_and_guardian_can_manage_child_not_other_students(self):
         self.member.insurance_data['birth_date'] = (timezone.localdate()-timedelta(days=365*10)).isoformat()
         self.member.save(update_fields=['insurance_data'])
@@ -146,12 +171,16 @@ class ParticipantInvitationTests(TestCase):
 
     def test_binding_failure_rolls_back_identity_and_keeps_pending_invitation(self):
         from booking.participant_invitations import accept_invitation
+        self.member.evaluation_display_name = '原學員暱稱'
+        self.member.save(update_fields=['evaluation_display_name'])
         invitation = self.issue()
         with patch('booking.models.ParticipantInvitation.save', side_effect=RuntimeError('QA save failure')):
             with self.assertRaises(RuntimeError):
                 accept_invitation(self.tenant, self.participant, invitation['token'], 'self')
         self.member.refresh_from_db()
         self.assertEqual(self.member.user_id, self.owner.pk)
+        self.assertEqual(self.member.evaluation_display_name, '原學員暱稱')
+        self.assertFalse(LogEntry.objects.exists())
         self.assertIsNone(self.member.invitation.accepted_at)
         self.accept(invitation['token'])
 

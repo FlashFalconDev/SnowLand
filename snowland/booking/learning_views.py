@@ -83,7 +83,7 @@ class LearnerProfileAPI(PrivateLearningAPI):
                 return Response({'error': '已結束的課程須請學校核對學員紀錄'}, status=409)
             if place.learner_id:
                 return Response({'error': '此名額已連結學員，若需更正請聯繫學校'}, status=409)
-            bind_profile(place, request.data.get('profile_id'), client=tenant)
+            bind_profile(place, request.data.get('profile_id'), client=tenant, actor=request.user)
         except ValueError as exc:
             return Response({'error': str(exc)}, status=400)
         return Response({'id': place.learner_id})

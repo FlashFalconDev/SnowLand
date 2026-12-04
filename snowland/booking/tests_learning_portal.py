@@ -1,11 +1,15 @@
+import json
 from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from django.contrib.admin.models import LogEntry
 from django.contrib.auth.models import User
+from django.contrib.contenttypes.models import ContentType
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
+from django.urls import reverse
 from django.utils import timezone
 from PIL import Image
 from rest_framework.test import APIClient
@@ -170,6 +174,68 @@ class LearnerHistoryTests(TestCase):
         self.assertEqual(self.api.patch(path, {'profile_id': self.child_a}, format='json').status_code, 400)
         self.assertEqual(self.api.patch(path, {'profile_id': self.child_a, 'verified': True}, format='json').status_code, 200)
         self.assertEqual(MemberDetail.objects.get(pk=evaluation.member_id).learner_id, self.child_a)
+
+    def test_staff_rebind_clears_display_name_but_selecting_same_profile_keeps_it(self):
+        result = self.book_with_profiles(self.child_a, None)
+        self.assertEqual(result.status_code, 200, result.data)
+        reservation = Reservation.objects.get(group_id=result.data['reservation_group_ids'][0])
+        evaluation, = self.evaluate(reservation, self.coach_a, 1, ['heel-leaf'])
+        place = evaluation.member
+        place.evaluation_display_name = '原學員暱稱'
+        place.save(update_fields=['evaluation_display_name'])
+        hq = User.objects.create_user('learning-rebind-hq')
+        TenantStaffMembership.objects.create(user=hq, client=self.school, role='hq_admin', is_manager=True)
+        self.api.force_authenticate(hq)
+        path = f'/api/admin/snowland/evaluations/{evaluation.pk}/learner-profile/'
+        audits = LogEntry.objects.filter(content_type=ContentType.objects.get_for_model(MemberDetail), object_id=str(place.pk))
+
+        kept = self.api.patch(path, {'profile_id': self.child_a, 'verified': True}, format='json')
+        self.assertEqual(kept.status_code, 200, kept.data)
+        place.refresh_from_db()
+        self.assertEqual(place.evaluation_display_name, '原學員暱稱')
+        self.assertFalse(audits.exists())
+
+        before = timezone.now()
+        changed = self.api.patch(path, {'profile_id': self.child_b, 'verified': True}, format='json')
+        self.assertEqual(changed.status_code, 200, changed.data)
+        place.refresh_from_db()
+        self.assertEqual(place.learner_id, self.child_b)
+        self.assertIsNone(place.evaluation_display_name)
+        audit = audits.get()
+        self.assertEqual(audit.user_id, hq.pk)
+        self.assertLessEqual(before, audit.action_time)
+        self.assertLessEqual(audit.action_time, timezone.now())
+        self.assertEqual(json.loads(audit.change_message), {
+            'field': 'evaluation_display_name', 'old': '原學員暱稱', 'new': None,
+        })
+
+    def test_django_admin_only_clears_display_name_when_seat_identity_changes(self):
+        group = ReservationGroup.objects.create(client=self.school, user=self.owner)
+        reservation = Reservation.objects.create(group=group)
+        place = MemberDetail.objects.create(reservation=reservation, user=self.owner, evaluation_display_name='原學員暱稱')
+        admin = User.objects.create_superuser('seat-rebind-admin')
+        self.client.force_login(admin)
+        path = reverse('admin:booking_memberdetail_change', args=[place.pk])
+        form = {'reservation': reservation.pk, 'filled_by': place.filled_by, 'age_range': '19-24y', 'is_active': 'on'}
+        audits = LogEntry.objects.filter(content_type=ContentType.objects.get_for_model(MemberDetail),
+                                         object_id=str(place.pk), change_message__startswith='{')
+        same = self.client.post(path, {**form, 'user': self.owner.pk})
+        self.assertEqual(same.status_code, 302)
+        place.refresh_from_db()
+        self.assertEqual(place.evaluation_display_name, '原學員暱稱')
+        self.assertFalse(audits.exists())
+
+        new_owner = User.objects.create_user('seat-new-owner')
+        changed = self.client.post(path, {**form, 'user': new_owner.pk})
+        self.assertEqual(changed.status_code, 302)
+        place.refresh_from_db()
+        self.assertEqual(place.user_id, new_owner.pk)
+        self.assertIsNone(place.evaluation_display_name)
+        audit = audits.get()
+        self.assertEqual(audit.user_id, admin.pk)
+        self.assertEqual(json.loads(audit.change_message), {
+            'field': 'evaluation_display_name', 'old': '原學員暱稱', 'new': None,
+        })
 
 
 class CoachPreCourseSummaryTests(TestCase):

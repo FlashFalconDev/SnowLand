@@ -2,6 +2,7 @@ from django import forms
 from django.contrib import admin
 from django.db.models import FileField
 
+from .evaluation_display_names import set_evaluation_display_name
 from .media_files import PrivateCourseMediaStorage
 from .models import (
     InsuranceLedgerEntry, InsurancePrepaidAccount, InsuranceReconciliation, Reservation, ReservationGroup,
@@ -119,6 +120,16 @@ class MemberDetailAdmin(ArchivedOrderAdmin):
         'insurance_premium_amount', 'insurance_premium_currency',
         'insurance_processing_status', 'insurance_premium_ledger_key',
     ]
+
+    def save_model(self, request, obj, form, change):
+        if change:
+            saved = self.model.all_objects.select_for_update().only(
+                'user', 'guardian', 'learner', 'evaluation_display_name',
+            ).get(pk=obj.pk)
+            obj.evaluation_display_name = saved.evaluation_display_name
+        super().save_model(request, obj, form, change)
+        if change and (saved.user_id, saved.guardian_id, saved.learner_id) != (obj.user_id, obj.guardian_id, obj.learner_id):
+            set_evaluation_display_name(obj, None, actor=request.user)
 
 
 @admin.register(ReservationGroup)

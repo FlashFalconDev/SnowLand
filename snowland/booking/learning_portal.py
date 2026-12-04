@@ -7,6 +7,7 @@ from Client.tenant_settings import learner_rename_policy
 
 from .assessment import learning_reports
 from .coach_pre_course_summary import configured_summary_fields, member_pre_course_summary, summary_settings
+from .evaluation_display_names import set_evaluation_display_name
 from .models import CourseEvaluation, LearnerProfile, MemberDetail
 
 
@@ -70,11 +71,18 @@ def set_checkout_learners(reservation, choices, user):
         raise ValueError('課程名額已變更，請重新確認學員')
     for place, value in zip(places, choices):
         if value is not None:
-            place.learner = profiles[value]
-            place.save(update_fields=['learner'])
+            _set_place_learner(place, profiles[value], actor=user)
 
 
-def bind_profile(place, value, *, client):
+def _set_place_learner(place, profile, *, actor):
+    if place.learner_id == profile.pk:
+        return
+    place.learner = profile
+    place.save(update_fields=['learner'])
+    set_evaluation_display_name(place, None, actor=actor)
+
+
+def bind_profile(place, value, *, client, actor):
     # Caller locks the reservation first, then the seat. Both member and
     # administrative edits take the same locks to prevent duplicate seats.
     owner_id = place_owner_id(place)
@@ -85,8 +93,7 @@ def bind_profile(place, value, *, client):
         raise ValueError('找不到這個帳號可使用的學員檔案')
     if MemberDetail.objects.live().filter(reservation_id=place.reservation_id, learner=profile).exclude(pk=place.pk).exists():
         raise ValueError('這個學員檔案已用於同一堂課的另一個名額')
-    place.learner = profile
-    place.save(update_fields=['learner'])
+    _set_place_learner(place, profile, actor=actor)
 
 
 def ended_sessions(now=None):
