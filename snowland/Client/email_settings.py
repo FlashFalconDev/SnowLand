@@ -1,16 +1,14 @@
 """Validate and update tenant SMTP settings without exposing credentials."""
-import hashlib
 import hmac
 import json
-import os
 import re
 from datetime import timedelta
 
-from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import transaction
 from django.utils import timezone
+from django.utils.crypto import salted_hmac
 from django.views.decorators.debug import sensitive_variables
 
 from .models import Client, ClientOutboundEmailSettings
@@ -20,7 +18,6 @@ SMTP_IDENTITY_FIELDS = ('smtp_host', 'smtp_port', 'smtp_mode', 'smtp_user')
 CONFIGURATION_FIELDS = (*SMTP_IDENTITY_FIELDS, 'from_email', 'from_display_name')
 FQDN = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}', re.ASCII)
 CONTROL_CHARACTER = re.compile(r'[\x00-\x1f\x7f]')
-FERNET_KEY = re.compile(r'[A-Za-z0-9_-]{43}=')
 TEST_WINDOW = timedelta(minutes=1)
 TESTS_PER_ACTOR = 2
 TESTS_PER_TENANT = 5
@@ -33,34 +30,6 @@ class EmailSettingsError(Exception):
         super().__init__(code)
         self.code = code
         self.field = field
-
-
-@sensitive_variables()
-def _cipher():
-    keys = [key.strip() for key in os.environ.get('EMAIL_SETTINGS_FERNET_KEY', '').split(',')]
-    if not all(FERNET_KEY.fullmatch(key) for key in keys):
-        return None
-    try:
-        return MultiFernet([Fernet(key.encode('ascii')) for key in keys])
-    except ValueError:
-        return None
-
-
-@sensitive_variables()
-def smtp_password(row, ciphertext=None, *, cipher=None):
-    cipher = cipher if cipher is not None else _cipher()
-    if cipher is None:
-        raise EmailSettingsError('service_not_ready')
-    ciphertext = row.smtp_password_ciphertext if ciphertext is None else ciphertext
-    if not ciphertext:
-        raise EmailSettingsError('settings_incomplete', 'smtp_password')
-    try:
-        data = json.loads(cipher.decrypt(ciphertext.encode('ascii')))
-        if data['client'] == row.client_id and data['password']:
-            return data['password']
-    except (InvalidToken, ValueError, KeyError, TypeError):
-        pass
-    raise EmailSettingsError('credential_unavailable', 'smtp_password')
 
 
 def valid_smtp_address(value):
@@ -80,6 +49,7 @@ def validate_endpoint(host, port, mode):
         raise EmailSettingsError('invalid_smtp_transport', 'smtp_port')
 
 
+@sensitive_variables()
 def validate_configuration(row, *, complete=False):
     validate_endpoint(row.smtp_host, row.smtp_port, row.smtp_mode)
     if CONTROL_CHARACTER.search(row.from_display_name):
@@ -90,37 +60,31 @@ def validate_configuration(row, *, complete=False):
             raise EmailSettingsError('invalid_email', field)
         if not address and complete:
             raise EmailSettingsError('settings_incomplete', field)
+    if complete and not row.smtp_password:
+        raise EmailSettingsError('settings_incomplete', 'smtp_password')
 
 
 @sensitive_variables()
 def _fingerprint(row):
-    values = [getattr(row, field) for field in CONFIGURATION_FIELDS]
-    values.append(hashlib.sha256(row.smtp_password_ciphertext.encode('ascii')).hexdigest())
-    return hashlib.sha256(json.dumps(values, ensure_ascii=False).encode('utf-8')).hexdigest()
+    # Bind a successful test to the draft without persisting its unsaved password.
+    fields = (*CONFIGURATION_FIELDS, 'smtp_password')
+    values = [row.client_id, *(getattr(row, field) for field in fields)]
+    return salted_hmac('Client.tenant_smtp_settings', json.dumps(values), algorithm='sha256').hexdigest()
 
 
 def _tested(row, fingerprint):
-    return bool(fingerprint and row.smtp_password_ciphertext and hmac.compare_digest(fingerprint, _fingerprint(row)))
+    return bool(fingerprint and row.smtp_password and hmac.compare_digest(fingerprint, _fingerprint(row)))
 
 
 def configuration_status(client, row=None):
     if row is None:
         row = ClientOutboundEmailSettings.objects.filter(client=client).first() or ClientOutboundEmailSettings(client=client)
-    cipher = _cipher()
-    tested = cipher is not None and (
-        _tested(row, row.last_tested_fingerprint) or _tested(row, row.pending_test_fingerprint)
-    )
-    if tested:
-        try:
-            smtp_password(row, cipher=cipher)
-        except EmailSettingsError:
-            tested = False
+    tested = _tested(row, row.last_tested_fingerprint) or _tested(row, row.pending_test_fingerprint)
     return {
         **{field: getattr(row, field) for field in CONFIGURATION_FIELDS},
         'enabled': row.enabled,
-        'configured': bool(row.from_email or row.smtp_user or row.smtp_password_ciphertext),
-        'password_set': bool(row.smtp_password_ciphertext),
-        'runtime_ready': cipher is not None,
+        'configured': bool(row.from_email or row.smtp_user or row.smtp_password),
+        'password_set': bool(row.smtp_password),
         'tested': tested,
         'updated_at': row.updated_at.isoformat() if row.updated_at else None,
     }
@@ -148,25 +112,11 @@ def _candidate(row, payload):
 
     password = payload.get('smtp_password')
     if password:
-        cipher = _cipher()
-        if cipher is None:
-            raise EmailSettingsError('service_not_ready')
-        if row.pending_test_password_ciphertext:
-            try:
-                if hmac.compare_digest(
-                    password.encode('utf-8'), smtp_password(row, row.pending_test_password_ciphertext, cipher=cipher).encode('utf-8'),
-                ):
-                    candidate.smtp_password_ciphertext = row.pending_test_password_ciphertext
-                    return candidate
-            except EmailSettingsError:
-                pass
-        candidate.smtp_password_ciphertext = cipher.encrypt(
-            json.dumps({'client': row.client_id, 'password': password}).encode('utf-8'),
-        ).decode('ascii')
+        candidate.smtp_password = password
     else:
         if any(getattr(candidate, field) != getattr(row, field) for field in SMTP_IDENTITY_FIELDS):
             raise EmailSettingsError('password_required', 'smtp_password')
-        candidate.smtp_password_ciphertext = row.smtp_password_ciphertext
+        candidate.smtp_password = row.smtp_password
     return candidate
 
 
@@ -182,15 +132,13 @@ def save_configuration(client, payload):
         enabled = False
     if enabled:
         validate_configuration(candidate, complete=True)
-        smtp_password(candidate)
         if not tested:
             raise EmailSettingsError('test_required')
-    for field in (*CONFIGURATION_FIELDS, 'smtp_password_ciphertext'):
+    for field in (*CONFIGURATION_FIELDS, 'smtp_password'):
         setattr(row, field, getattr(candidate, field))
     row.enabled = enabled
     row.last_tested_fingerprint = _fingerprint(candidate) if tested else ''
     row.pending_test_fingerprint = ''
-    row.pending_test_password_ciphertext = ''
     row.updated_at = timezone.now()
     row.save()
     return configuration_status(client, row)
@@ -202,7 +150,6 @@ def prepare_test(client, actor_id, payload):
     row = _locked_row(client, payload['updated_at'])
     candidate = _candidate(row, payload)
     validate_configuration(candidate, complete=True)
-    smtp_password(candidate)
 
     now = timezone.now()
     cutoff = (now - TEST_WINDOW).timestamp()
@@ -222,9 +169,6 @@ def prepare_test(client, actor_id, payload):
 def record_test_success(client, expected_version, candidate):
     row = _locked_row(client, expected_version)
     row.pending_test_fingerprint = _fingerprint(candidate)
-    row.pending_test_password_ciphertext = (
-        candidate.smtp_password_ciphertext if candidate.smtp_password_ciphertext != row.smtp_password_ciphertext else ''
-    )
     row.updated_at = timezone.now()
-    row.save(update_fields=['pending_test_fingerprint', 'pending_test_password_ciphertext', 'updated_at'])
+    row.save(update_fields=['pending_test_fingerprint', 'updated_at'])
     return row.updated_at.isoformat()

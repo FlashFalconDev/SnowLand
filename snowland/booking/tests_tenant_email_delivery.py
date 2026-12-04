@@ -1,4 +1,3 @@
-import os
 from contextlib import redirect_stdout
 from datetime import timedelta
 from email.utils import formataddr
@@ -8,7 +7,6 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from uuid import uuid4
 
-from cryptography.fernet import Fernet
 from django.contrib.auth.models import User
 from django.core import mail
 from django.core.management import call_command
@@ -30,15 +28,13 @@ SMTP_SEND = 'Client.outbound_email.TenantSMTPBackend.send_messages'
 
 class SenderAssertions:
     def configure_sender(self, tenant, actor_id):
-        key_env = patch.dict(os.environ, {'EMAIL_SETTINGS_FERNET_KEY': Fernet.generate_key().decode()})
-        key_env.start()
-        self.addCleanup(key_env.stop)
         self.sender = 'alias@example.test'
         self.username = 'smtp@example.test'
         self.display_name = '測試雪校'
+        self.password = 'local-synthetic-secret'
         draft = {
             'updated_at': None, 'from_email': self.sender, 'smtp_user': self.username,
-            'from_display_name': self.display_name, 'smtp_password': 'local-synthetic-secret',
+            'from_display_name': self.display_name, 'smtp_password': self.password,
         }
         candidate = prepare_test(tenant, actor_id, draft)
         record_test_success(tenant, None, candidate)
@@ -50,6 +46,7 @@ class SenderAssertions:
         self.assertEqual(backend.host, 'smtp.gmail.com')
         self.assertEqual((backend.port, backend.use_tls, backend.use_ssl, backend.username, backend.timeout),
                          (587, True, False, self.username, timeout))
+        self.assertTrue(backend.password == self.password)
         self.assertEqual(messages[0].from_email, formataddr((self.display_name, self.sender)))
         return messages[0]
 
@@ -76,13 +73,13 @@ class TenantEmailDeliveryTests(SenderAssertions, TestCase):
         self.assertEqual(result.data, missing.data)
         self.assertIn(f'client_id={other.pk} type=password_reset reason=settings_missing', logs.output[0])
         send.assert_called_once()
-        send.side_effect = TimeoutError('SMTP response with sensitive content')
+        send.side_effect = TimeoutError(self.password)
         with self.assertLogs('Client.outbound_email', 'WARNING') as logs:
             timeout = api.post('/booking/snowland/api/member-auth/', payload, format='json')
         self.assertEqual(result.data, timeout.data)
         self.assertIn('reason=smtp_timeout', logs.output[0])
         self.assertNotIn(self.user.email, logs.output[0])
-        self.assertNotIn('sensitive content', logs.output[0])
+        self.assertNotIn(self.password, logs.output[0])
 
     @patch('django.core.mail.backends.smtp.EmailBackend.open')
     @patch(SMTP_SEND, autospec=True, return_value=1)

@@ -91,7 +91,7 @@
 
 這些不是本地程式錯誤，必須等正式環境資料／帳號才能完成：
 
-1. 正式 Email、LINE Channel、Google OAuth 金鑰與實際收發驗證。
+1. 準備正式 Email 寄件帳號、LINE Channel 金鑰與 Google OAuth 金鑰，並驗證實際收發。
 2. 正式主機把 `process_snowland_jobs` 接到每分鐘或每五分鐘的排程服務。
 3. Apple Pay／Google Pay 只有資料結構與開關，尚未串正式金流商，因此目前不對客人顯示。
 4. Google 評論目前沿用既有 CMS 手動管理；若要自動同步，需要 Google Business Profile 權限。
