@@ -68,7 +68,7 @@ def save_reopened_payment(group, payment):
                     if not (class_id and class_id == other_class and slot == other)]
         if is_conflict(*slot, occupied):
             period = format_lesson_slots([slot])
-            raise PaymentReopenConflict(f'{period} 教練撞期或時段已暫留。請先調整時段或改派教練，再改回未付款。')
+            raise PaymentReopenConflict(f'{period} 教練撞期或時段已暫留。請先調整時段或改派教練，再重試。')
         busy[coach_id].append((class_id, slot))
 
 

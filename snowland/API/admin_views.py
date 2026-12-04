@@ -2232,7 +2232,8 @@ class OrderAdminViewSet(ModelViewSet):
                 detail['marketing_source_options'] = _get_booking_form_options(request.tenant)['referral_source_options']
         if referral_fees.can_manage_referrals(request):
             detail['referral'] = referral_fees.order_referral_data(self._order_scope(), instance)
-        if not instance.is_test and user_has_admin_permission(request.user, 'order_payments', request.tenant):
+        if (not is_campus_viewer and not instance.is_test
+                and user_has_admin_permission(request.user, 'order_payments', request.tenant)):
             detail['older_unrejected_transfer_reports'] = [
                 {'id': payment.pk, 'bank_account': payment.bank_account, 'created_at': payment.created_at}
                 for payment in instance.payments_by_recency[1:] if payment.unrejected_transfer_report
@@ -2574,7 +2575,8 @@ class OrderAdminViewSet(ModelViewSet):
             if (payment_status != 'unpaid' or not payment
                     or not instance.payments.live().filter(UNREJECTED_TRANSFER_REPORT, pk=payment.pk).exists()):
                 return Response({'code': 409, 'msg': '目前沒有可駁回的匯款回報，請重新載入核對'}, status=409)
-        reopening_payment = payment is not None and payment.status == 'expired' and payment_status == 'unpaid'
+        reopening_payment = (payment is not None and payment.status == 'expired'
+                             and payment_status in ('unpaid', 'pending'))
         was_paid = bool(payment and payment.status == 'paid')
         if was_paid and payment_status != 'paid':
             from booking.amendment_workflow import active_refunds

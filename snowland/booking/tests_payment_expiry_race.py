@@ -171,21 +171,22 @@ class PaymentExpiryRaceTests(TestCase):
                                end_time=time(12), is_scheduled=True)
         api, _ = self.admin_api()
 
-        response = api.patch(f'/api/admin/snowland/orders/{self.group.pk}/', {'payment_status': 'unpaid'}, format='json')
-
-        self.assertEqual(response.status_code, 409, response.data)
-        self.assertIn('撞期', str(response.data))
-        self.payment.refresh_from_db()
-        self.assertEqual(self.payment.status, 'expired')
-        self.assertFalse(self.group.revisions.exists())
-        self.assertEqual(manual_assignment_occupancy([coach_id], [booking.date])[coach_id],
-                         [(occupied.pk, (booking.date, time(10), time(12)))])
+        detail_url = f'/api/admin/snowland/orders/{self.group.pk}/'
+        for status in ('pending', 'unpaid'):
+            with self.subTest(payment_status=status):
+                response = api.patch(detail_url, {'payment_status': status}, format='json')
+                self.assertEqual(response.status_code, 409, response.data)
+                self.assertIn('撞期', str(response.data))
+                self.payment.refresh_from_db()
+                self.assertEqual(self.payment.status, 'expired')
+                self.assertFalse(self.group.revisions.exists())
+                self.assertEqual(manual_assignment_occupancy([coach_id], [booking.date])[coach_id],
+                                 [(occupied.pk, (booking.date, time(10), time(12)))])
 
         # A separate older report may already keep the order visible to scheduling.
         older = Payment.objects.create(reservation_group=self.group, status='unpaid', bank_account='54321')
         Payment.objects.filter(pk=older.pk).update(created_at=self.payment.created_at - timedelta(days=1))
-        response = api.patch(f'/api/admin/snowland/orders/{self.group.pk}/',
-                             {'action': 'schedule', 'payment_status': 'unpaid'}, format='json')
+        response = api.patch(detail_url, {'action': 'schedule', 'payment_status': 'unpaid'}, format='json')
         self.assertEqual(response.status_code, 409, response.data)
         self.payment.refresh_from_db()
         self.assertEqual(self.payment.status, 'expired')
@@ -202,6 +203,19 @@ class PaymentExpiryRaceTests(TestCase):
         self.payment.refresh_from_db()
         self.assertEqual(self.payment.status, 'unpaid')
         self.assertGreater(self.payment.expires_at, timezone.now())
+        self.assertEqual(manual_assignment_occupancy([coach_id], [booking.date])[coach_id],
+                         [(self.reservation.pk, (booking.date, time(9), time(11)))])
+
+    def test_admin_can_move_expired_payment_to_pending_when_coach_slot_is_free(self):
+        booking = self.expired_coach_booking(reported=True)
+        coach_id = self.reservation.preferred_coach_id
+        api, _ = self.admin_api()
+
+        response = api.patch(f'/api/admin/snowland/orders/{self.group.pk}/', {'payment_status': 'pending'}, format='json')
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, 'pending')
         self.assertEqual(manual_assignment_occupancy([coach_id], [booking.date])[coach_id],
                          [(self.reservation.pk, (booking.date, time(9), time(11)))])
 
@@ -346,6 +360,51 @@ class PaymentExpiryRaceTests(TestCase):
         self.assertEqual(detail.status_code, 200)
         self.assertNotIn('older_unrejected_transfer_reports', detail.data['data'])
         self.assertEqual(api.post(self.rejection_url(self.payment)).status_code, 403)
+
+    def test_campus_roles_with_default_permissions_do_not_see_older_transfer_reports(self):
+        Booking.objects.create(
+            reservation=self.reservation, date=timezone.localdate() + timedelta(days=1),
+            start_time=time(9), end_time=time(11), is_scheduled=True,
+        )
+        Payment.objects.filter(pk=self.payment.pk).update(status='pending', bank_account='12345')
+        Payment.objects.create(reservation_group=self.group, status='pending')
+        api = APIClient()
+        detail_url = f'/api/admin/snowland/orders/{self.group.pk}/'
+        for role in ('campus_principal', 'campus_manager'):
+            with self.subTest(role=role):
+                staff = User.objects.create_user(role)
+                membership = TenantStaffMembership.objects.create(
+                    user=staff, client=self.group.client, is_manager=True, role=role,
+                )
+                membership.campuses.add(self.group.campus)
+                api.force_authenticate(staff)
+
+                response = api.get(detail_url)
+
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn('older_unrejected_transfer_reports', response.data['data'])
+                self.assertNotIn(b'12345', response.content)
+                self.assertEqual(api.post(self.rejection_url(self.payment)).status_code, 403)
+
+    def test_administrative_staff_with_payment_permission_can_see_older_transfer_reports(self):
+        Payment.objects.filter(pk=self.payment.pk).update(bank_account='12345')
+        self.payment.refresh_from_db()
+        Payment.objects.create(reservation_group=self.group, status='pending')
+        staff = User.objects.create_user('expiry-payments')
+        membership = TenantStaffMembership.objects.create(
+            user=staff, client=self.group.client, is_manager=True, role='assistant',
+            admin_permissions=['order_view', 'order_payments'],
+        )
+        membership.campuses.add(self.group.campus)
+        api = APIClient()
+        api.force_authenticate(staff)
+
+        response = api.get(f'/api/admin/snowland/orders/{self.group.pk}/', {'workflow': 'payments'})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['data']['older_unrejected_transfer_reports'], [
+            {'id': self.payment.pk, 'bank_account': '12345', 'created_at': self.payment.created_at},
+        ])
 
     def test_targeted_report_rejection_enforces_csrf(self):
         self.assertEqual(self.report().status_code, 200)
