@@ -469,6 +469,7 @@ class MemberDetail(SoftDeleteModel):
     objects = ActiveMemberDetailManager()
     is_active = models.BooleanField(default=True,db_index=True,verbose_name='目前參課學員')
     archived_at = models.DateTimeField(null=True,blank=True,verbose_name='退出課程留底時間')
+    evaluation_display_name = models.CharField(max_length=60, null=True, blank=True, editable=False)
     """
     用來儲存單一位學員的資訊，如年齡、單板程度、雙板程度。
     透過 ForeignKey 連到 Reservation (或 User)，看你需求。

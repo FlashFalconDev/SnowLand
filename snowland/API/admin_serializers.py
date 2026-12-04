@@ -2452,6 +2452,7 @@ class CourseEvaluationAdminSerializer(serializers.ModelSerializer):
     media = CourseMediaAdminSerializer(many=True, read_only=True)
     new_media = serializers.JSONField(write_only=True, required=False)
     member_name = serializers.SerializerMethodField()
+    evaluation_display_name = serializers.CharField(source='member.evaluation_display_name', read_only=True)
     coach_name = serializers.CharField(source='coach.name', read_only=True, default='')
     course_date = serializers.DateField(source='booking.date', read_only=True)
     order_date = serializers.SerializerMethodField()
@@ -2462,7 +2463,7 @@ class CourseEvaluationAdminSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = CourseEvaluation
-        fields = ['id', 'booking', 'member', 'member_name', 'coach', 'coach_name', 'course_date', 'order_date', 'order_number', 'course_name', 'campus_name', 'resort_name', 'self_assessment', 'coach_assessment', 'skill_review', 'skill_snapshot', 'learning_progress', 'trail_names', 'available_trails', 'coach_notes', 'completed_at', 'media', 'new_media', 'created_at', 'updated_at', 'can_edit_assessment']
+        fields = ['id', 'booking', 'member', 'member_name', 'evaluation_display_name', 'coach', 'coach_name', 'course_date', 'order_date', 'order_number', 'course_name', 'campus_name', 'resort_name', 'self_assessment', 'coach_assessment', 'skill_review', 'skill_snapshot', 'learning_progress', 'trail_names', 'available_trails', 'coach_notes', 'completed_at', 'media', 'new_media', 'created_at', 'updated_at', 'can_edit_assessment']
         read_only_fields = ['id', 'member_name', 'coach_name', 'course_date', 'order_number', 'course_name', 'campus_name', 'resort_name', 'media', 'created_at', 'updated_at']
 
     def validate_new_media(self, value):
@@ -2523,7 +2524,7 @@ class CourseEvaluationAdminSerializer(serializers.ModelSerializer):
         return instance
 
     def get_member_name(self, obj):
-        return obj.member.display_name
+        return obj.member.evaluation_display_name or obj.member.display_name
 
     def get_order_date(self, obj):
         return timezone.localdate(obj.booking.reservation.group.created_at, ZoneInfo('Asia/Taipei')).isoformat()

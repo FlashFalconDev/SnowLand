@@ -51,14 +51,15 @@ export interface PayrollStatement {
 export interface Evaluation {
   can_edit_assessment: boolean
   skill_snapshot?: SkillSnapshot | null
-  id: number; booking: number; member_name: string; member_nickname?: string; coach_name: string; course_date: string
+  id: number; booking: number; member: number; member_name: string; member_nickname?: string; coach_name: string; course_date: string
+  evaluation_display_name?: string | null
   order_date?: string; order_number: string; course_name: string; campus_name: string; resort_name: string
   coach_notes: string; self_assessment: Record<string, unknown>; coach_assessment: Record<string, unknown>
   learning_progress: Record<string, unknown>; trail_names: string[]; available_trails?: string[]; completed_at: string | null
   media: { id: number; media_type: 'photo' | 'video'; url: string; caption: string; is_public: boolean }[]
 }
 
-export type PendingEvaluation = Omit<Evaluation, 'id'> & { id: number | null; member: number }
+export type PendingEvaluation = Omit<Evaluation, 'id'> & { id: number | null }
 
 export interface CoachCourseCompletion {
   reservation_id: number
@@ -345,6 +346,12 @@ export async function updateEvaluation(id: number, data: EvaluationUpdate, coach
 
 export async function savePendingEvaluation(booking: number, member: number, data: EvaluationUpdate) {
   await adminApi.patch(`/coach/evaluations/lesson-assessment/${booking}/${member}/`, data)
+}
+
+export async function saveEvaluationDisplayName(member: number, value: string, coachView: boolean) {
+  await adminApi.patch(`/${coachView ? 'coach/' : ''}evaluations/display-name/${member}/`, {
+    evaluation_display_name: value,
+  })
 }
 
 export async function addEvaluationMedia(id: number, data: { media_type: 'photo' | 'video'; url: string; caption?: string; is_public?: boolean }) {

@@ -1,6 +1,7 @@
 import { currentClientCode, campusScopeKey } from '@/utils/tenant'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
+import type { AxiosError } from 'axios'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router-dom'
 import { Bell, Calculator, ClipboardCheck, Link2, Loader2, Plus, Save } from 'lucide-react'
@@ -14,7 +15,7 @@ import {
   correctInsuranceDocument, fetchInsuranceDocumentNumber,
   fetchCourseUploadLimits, uploadCourseFile,
   previewStaffBookingLink, updateStaffBookingLink, releaseStaffBookingLinkHold, type StaffBookingLink,
-  confirmCoachCourseCompletion, fetchCoachCourseCompletion, savePendingEvaluation,
+  confirmCoachCourseCompletion, fetchCoachCourseCompletion, saveEvaluationDisplayName, savePendingEvaluation,
   updateEvaluation, type Evaluation, type EvaluationDateFilters, type EvaluationPage, type PendingEvaluation,
 } from '../api/operations'
 import { useNotification } from '../context'
@@ -442,6 +443,43 @@ function CoachCourseCompletionPanel({ client, booking, date, rubric }: {
   </section>
 }
 
+function EvaluationDisplayNameEditor({ member, name, coachView }: { member: number; name: string | null; coachView: boolean }) {
+  const qc = useQueryClient()
+  const notify = useNotification()
+  const [draft, setDraft] = useState<string>()
+  const save = useMutation({
+    mutationFn: (value: string) => saveEvaluationDisplayName(member, value, coachView),
+    onSuccess: async () => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['coach', 'evaluations'] }),
+        qc.invalidateQueries({ queryKey: ['coach', 'course-completion'] }),
+        qc.invalidateQueries({ queryKey: ['admin', 'evaluations'] }),
+      ])
+      setDraft(undefined)
+      notify.success('學員顯示名已儲存')
+    },
+    onError: (error: AxiosError<{ evaluation_display_name?: string; detail?: string; msg?: string }>) => {
+      const data = error.response?.data
+      notify.error(data?.evaluation_display_name || data?.detail || data?.msg || '學員顯示名未儲存，請稍後再試')
+    },
+  })
+  if (draft === undefined) return <button type="button" onClick={() => setDraft(name || '')}
+    className="min-h-11 text-xs font-semibold text-violet-700 hover:underline dark:text-violet-300">編輯學員顯示名</button>
+  const tooLong = Array.from(draft.trim()).length > 60
+  return <form className="mt-3 space-y-2" onSubmit={event => {
+    event.preventDefault()
+    if (!save.isPending && !tooLong) save.mutate(draft.trim())
+  }}>
+    <Field label="學員顯示名"><input autoFocus className={inputClass} value={draft} disabled={save.isPending}
+      onChange={event => setDraft(event.target.value)} aria-invalid={tooLong} /></Field>
+    <p className="text-xs text-gray-600 dark:text-gray-300">{tooLong ? '評量顯示名最多 60 字。' : '留空會恢復原本的顯示名稱。'}</p>
+    <div className="flex flex-wrap gap-2">
+      <button type="submit" disabled={save.isPending || tooLong} className="min-h-11 rounded-lg bg-violet-600 px-3 text-xs font-semibold text-white disabled:opacity-40">{save.isPending ? '儲存中…' : '儲存顯示名'}</button>
+      <button type="button" disabled={save.isPending} onClick={() => setDraft(undefined)} className="min-h-11 px-3 text-xs text-gray-700 dark:text-gray-200">取消</button>
+    </div>
+  </form>
+}
+
 function EvaluationCard({ row, coachView = false, rubric, albumUrl, unconfirmedMember }: {
   row: Evaluation | PendingEvaluation; coachView?: boolean; rubric?: RubricConfig; albumUrl?: string; unconfirmedMember?: number
 }) {
@@ -488,13 +526,15 @@ function EvaluationCard({ row, coachView = false, rubric, albumUrl, unconfirmedM
   return <article className="rounded-xl border border-gray-100 p-4 dark:border-gray-700">
     <div className="flex items-start justify-between gap-3">
       <div className="min-w-0">
-        <b className="break-words">{row.member_name}{row.member_nickname && `（${row.member_nickname}）`}</b>
+        <b className="break-words">{row.member_name}{!row.evaluation_display_name && row.member_nickname && `（${row.member_nickname}）`}</b>
         {unconfirmedMember === undefined && <p className="mt-1 break-all text-xs text-violet-700 dark:text-violet-300">{row.order_number}</p>}
         <p className="mt-1 text-xs text-gray-600 dark:text-gray-300">{!coachView && row.order_date ? `下單日期 ${row.order_date} · 上課日期 ${row.course_date}` : row.course_date} · {row.course_name || '未設定課程'}</p>
         <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">{row.campus_name || '未指定校區'} · {row.resort_name || '未指定雪場'} · 教練：{row.coach_name || '尚未指定'}</p>
       </div>
       <button disabled={uploading || save.isPending} onClick={() => setEditing(!editing)} className="min-h-11 shrink-0 rounded-lg border border-violet-200 px-3 py-1.5 text-xs font-semibold text-violet-700 disabled:opacity-40 dark:border-violet-400 dark:text-violet-300">{editing ? '收起' : canEditAssessment ? '填寫評量' : '管理課程附件'}</button>
     </div>
+    {canEditAssessment && row.evaluation_display_name !== undefined &&
+      <EvaluationDisplayNameEditor member={row.member} name={row.evaluation_display_name} coachView={coachView} />}
     {albumUrl && <Link to={albumUrl} aria-label={`開啟課程相簿，${row.course_date}，${row.order_number}`} className="inline-flex min-h-11 items-center text-sm font-semibold text-violet-700 hover:underline dark:text-violet-300">開啟課程相簿</Link>}
     {(!editing || !canEditAssessment) && <><p className="mt-3 whitespace-pre-wrap break-words text-sm text-gray-600 dark:text-gray-300">{row.coach_notes || '尚無評語'}</p>{learningProgressToText(row.learning_progress || {}) && <p className="mt-2 whitespace-pre-wrap break-words text-xs text-gray-600 dark:text-gray-300">學習進度：{learningProgressToText(row.learning_progress || {})}</p>}{row.trail_names?.length > 0 && <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">完成雪道：{row.trail_names.join('、')}</p>}<p className="mt-2 text-xs text-gray-500 dark:text-gray-400">媒體 {row.media?.length || 0} 個 · {row.completed_at ? '已完成' : '待填寫'}{!canEditAssessment && ' · 評量僅供查看，可另外加入課程附件'}</p></>}
     {(!editing || !canEditAssessment) && row.skill_snapshot && <SkillSnapshotSummary snapshot={row.skill_snapshot} />}
