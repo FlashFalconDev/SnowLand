@@ -4,10 +4,14 @@
 
 ## 上線前兩步確認
 
-先由發布人員將以下兩項列進同一份部署計畫，逐項向小陌說明影響、執行順序與回退方法。小陌明確同意後，才在核准的環境執行。
+先由發布人員將兩支 migration 列進同一份部署計畫，向小陌說明影響、執行順序與回退方法。小陌明確同意後，才在核准的環境執行。
 
 1. 備份並核對待套用的 `Client.0020_clientoutboundemailsettings`，再依發布手冊套用。此 migration 接在 `Client.0019_frontend_deployment_cli_request_id`，只建立 `Client_clientoutboundemailsettings`，每個 Client 最多一列。新表的外鍵在建表時指向既有 Client，可能等待 metadata lock。既有表和資料維持原狀，舊版可與新表共存。若回退應用程式，先保留新表與憑證。反向 migration 會刪除新表及其中的設定，須另經小陌核准。
-2. 由有權限的管理員將 `EMAIL_SETTINGS_FERNET_KEY` 加入後端的受管秘密設定。使用 Python 的 `cryptography.fernet.Fernet.generate_key()` 產生獨立金鑰，再將 ASCII 值直接存入秘密管理工具和受控備份。測試與正式各用一把，與 Django、藍新、IG 的金鑰分開。更新時可用逗號分隔，第一把寫入、所有列出的金鑰可讀取。換主金鑰後，各租戶重填應用程式密碼、測試並儲存，完成重新加密後再移除舊金鑰。若金鑰遺失，請設定新金鑰並請各租戶重填密碼。
+2. 接著套用 `Client.0021_tenant_smtp_password`。它只變更上述寄件設定表，加入 FF 同款的 SMTP 密碼欄位，並刪除舊的密文欄位。曾試用 0020 的環境保留寄件者及 SMTP 欄位，寄件停用，需重填密碼、測試並啟用。從 Release 4 升級時，0020 剛建立的新表是空表。
+
+租戶直接在後台填寄件資料和應用程式密碼即可使用。SMTP 密碼比照 FF 以明文存在資料庫欄位，資料庫及備份的讀取權限也涵蓋該密碼。GET 只以 `password_set` 表示密碼是否已設定。測試成功後先記下驗證結果，儲存時才更新實際寄件密碼。
+
+回退到 Release 4 應用程式版本可保留新表。若需單獨反向套用 0021，會移除新密碼欄位並停用寄件，舊密文無法從 migration 恢復。需要保留憑證時依發布計畫使用核准的備份。
 
 發布後請小陌到「設定 → 員工與權限 → 職位設定」，對 Lily 的全校區總部管理員職位手動勾選「寄件信箱設定」並儲存。既有職位維持原授權。只有具本租戶全校區總部角色及明確 `email_settings` 授權的人可查看、修改與測試。
 
@@ -22,7 +26,7 @@
 
 ## 寄送狀態及 Workspace 限制
 
-- 正式寄信只從所屬租戶已啟用的設定寄出。舊的 `/accounts/` 帳號信沒有租戶路徑，只在啟用中的租戶合計恰好有一筆已啟用寄件設定時使用該設定。符合條件的設定為零筆或多筆時，系統記錄 `legacy_account_email`／`tenant_missing`、不連線，並維持相同的受理回覆。租戶歸屬缺失、未設定、停用或缺少可用金鑰時，出站在連線前失敗。全站 `EMAIL_*` 或 localhost SMTP 沒有備援用途。明確選用 Django 的 console、locmem、filebased、dummy backend 時，普通出站走該 backend，舊帳號信可在沒有寄件設定時本機寄送。設定頁的測試寄送直接驗證候選 SMTP。
+- 正式寄信只從所屬租戶已啟用的設定寄出。舊的 `/accounts/` 帳號信沒有租戶路徑，只在啟用中的租戶合計恰好有一筆已啟用寄件設定時使用該設定。符合條件的設定為零筆或多筆時，系統記錄 `legacy_account_email`／`tenant_missing`、不連線，並維持相同的受理回覆。租戶歸屬缺失、未設定、停用或設定不完整時，出站在連線前失敗。全站 `EMAIL_*` 或 localhost SMTP 沒有備援用途。明確選用 Django 的 console、locmem、filebased、dummy backend 時，普通出站走該 backend，舊帳號信可在沒有寄件設定時本機寄送。設定頁的測試寄送直接驗證候選 SMTP。
 - 訂單、付款、到期取消、排課及聯絡留言的業務結果與 SMTP 寄送分開。寄送失敗會留下安全原因及原本的失敗狀態，密碼重設維持一般受理回覆。SMTP 已接受只代表伺服器接手，實際投遞請核對收件匣。
 - 付費 Workspace 帳號一般限滾動 24 小時約 2,000 封，試用帳號通常 500 封。手動寄信、別名共用同一使用者配額，另有收件人及短時間流量限制。[Google Workspace 寄信上限](https://knowledge.workspace.google.com/admin/gmail/gmail-sending-limits-in-google-workspace)
 - 如果 Workspace 政策限制應用程式密碼，由 Workspace 管理員評估 SMTP relay 或 OAuth，再另訂 SnowLand 的設定與驗證。第一版的允許主機僅 `smtp.gmail.com`。[Google SMTP relay](https://knowledge.workspace.google.com/admin/gmail/advanced/route-outgoing-smtp-relay-messages-through-google)

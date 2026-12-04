@@ -35,7 +35,7 @@ function EmailSettingsForm({
   const hasPassword = /[^ ]/.test(password)
   const changed = Object.entries(draft).some(([key, value]) => saved[key as keyof EmailSenderFields] !== value)
     || hasPassword
-  const canEnable = saved.runtime_ready && (draftTested || (!changed && saved.tested))
+  const canEnable = draftTested || (!changed && saved.tested)
   const dirty = changed || enabled !== saved.enabled
   const activeState = !saved.configured ? '尚未設定' : saved.enabled ? '已啟用' : '已停用'
   const candidate = { ...draft, updated_at: version, ...(hasPassword ? { smtp_password: password } : {}) }
@@ -86,7 +86,6 @@ function EmailSettingsForm({
   >
     <div className="space-y-1">
       <p className="font-semibold">目前寄件狀態　{activeState}</p>
-      {!saved.runtime_ready && <p role="alert" className="text-amber-800 dark:text-amber-300">寄件服務設定尚未就緒，請聯絡管理員</p>}
     </div>
 
     <fieldset disabled={Boolean(busy || feedback?.conflict)} className="grid gap-4 sm:grid-cols-2">
@@ -149,7 +148,7 @@ function EmailSettingsForm({
             : '儲存後將停用寄件，需重新測試才能再啟用。'}
         </p>}
         <div className="flex flex-wrap gap-2">
-          <button className={secondary} type="button" disabled={!saved.runtime_ready || !draft.from_email.trim()}
+          <button className={secondary} type="button" disabled={!draft.from_email.trim()}
             onClick={() => void submit('test')}>{busy === 'test' ? '寄送中…' : '測試寄送'}</button>
           <button type="submit" className={primary} disabled={!dirty}>
             {busy === 'save' ? '儲存中…' : '儲存設定'}

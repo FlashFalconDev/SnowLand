@@ -17,7 +17,7 @@ function load(source, req) {
 }
 
 const initial = {
-  configured: false, enabled: false, runtime_ready: true, tested: false, password_set: false,
+  configured: false, enabled: false, tested: false, password_set: false,
   smtp_host: 'smtp.gmail.com', smtp_port: 587, smtp_mode: 'starttls', smtp_user: '',
   from_email: '', from_display_name: '', updated_at: null,
 }
@@ -80,7 +80,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve))
   assert.equal(control(empty, 'role', 'switch').props.disabled, true)
   assert.equal(button(empty, '測試寄送').props.disabled, true)
   assert.match(renderToStaticMarkup(empty), /尚未設定.*smtp\.gmail\.com/)
-  assert.match(renderToStaticMarkup(setup({ ...initial, runtime_ready: false }).tree()), /寄件服務設定尚未就緒，請聯絡管理員/)
+  assert.doesNotMatch(renderToStaticMarkup(empty), /寄件服務設定尚未就緒/)
 
   const active = setup({ ...saved, enabled: true, tested: true })
   const disableWarning = /儲存後將停用寄件/

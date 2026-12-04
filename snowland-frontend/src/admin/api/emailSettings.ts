@@ -12,7 +12,6 @@ export interface EmailSenderFields {
 export interface EmailSettingsStatus extends EmailSenderFields {
   enabled: boolean
   configured: boolean
-  runtime_ready: boolean
   password_set: boolean
   tested: boolean
   updated_at: string | null

@@ -91,8 +91,6 @@ MESSAGES = {
     'invalid_smtp_password': '應用程式密碼僅允許 ASCII 字元，請移除不換行空白或全形字元後重新輸入。',
     'password_required': '變更 SMTP 主機、連接埠、加密方式或帳號時，請重新輸入密碼。',
     'settings_incomplete': '寄件設定不完整，請填寫寄件地址、SMTP 帳號與密碼。',
-    'service_not_ready': '寄件服務設定尚未就緒，請聯絡管理員',
-    'credential_unavailable': '已設定的密碼無法使用，請重新輸入密碼並測試。',
     'settings_conflict': '設定已更新，請重新載入後再操作。',
     'test_required': '請先以目前的設定成功寄出測試信。',
     'rate_limited': '測試寄送過於頻繁，請稍後再試。',
@@ -104,7 +102,7 @@ MESSAGES = {
 }
 ERROR_STATUS = {
     'settings_conflict': 409, 'rate_limited': 429, 'settings_unavailable': 500,
-    'service_not_ready': 503, 'smtp_timeout': 504,
+    'smtp_timeout': 504,
 }
 
 

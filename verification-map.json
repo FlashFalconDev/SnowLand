@@ -781,7 +781,7 @@
         "testApi": "/api/admin/{client_code}/email-settings/test/"
       },
       "permission": "限具有 email_settings 明確授權的本租戶全校區總部管理員。",
-      "testEnvironment": "記憶體 SQLite 或隔離 MySQL 8.4。SMTP 使用測試替身與合成資料。瀏覽器使用隔離套件及測試 API 回應。",
+      "testEnvironment": "記憶體 SQLite 或隔離 MySQL 8.4。使用合成 SMTP 憑證及測試替身。瀏覽器使用隔離套件及測試 API 回應。",
       "checks": [
         {
           "id": "tenant-email-configuration-and-delivery",
@@ -789,7 +789,7 @@
             "cd snowland; python manage.py test API.tests_email_settings booking.tests_tenant_email_delivery --settings=snowland.test_settings",
             "cd snowland; python manage.py test API.tests_email_settings booking.tests_tenant_email_delivery --settings=snowland.test_settings_mysql --parallel 1"
           ],
-          "expected": "候選寄送先測後存，驗證租戶角色、版本、遮罩、金鑰與限流。舊帳號信在啟用中的租戶合計僅有一筆已啟用寄件設定時使用該設定。零筆或多筆時記 tenant_missing、無 SMTP 連線且回覆相同。明確選用的本機 backend 在沒有寄件設定時仍可寄出舊帳號信。出站失敗記固定 SMTP 錯誤碼或安全的應用程式訊息，付款到期、取消與改單結果保留。"
+          "expected": "無須額外系統金鑰即可儲存、測試、啟用並寄出。密碼比照 FF 存在租戶欄位，GET 只回 password_set，密碼留空沿用既有值，日誌與錯誤回應不含密碼。驗證 Session、租戶範圍、明確權限、版本、SMTP 白名單、公網解析與限流。舊帳號信在啟用中的租戶合計僅有一筆已啟用寄件設定時使用該設定。零筆或多筆時記 tenant_missing、無 SMTP 連線且回覆相同。明確選用的本機 backend 在沒有寄件設定時仍可寄出舊帳號信。出站失敗記固定 SMTP 錯誤碼或安全的應用程式訊息，付款到期、取消與改單結果保留。"
         },
         {
           "id": "console-tenant-email-settings",
@@ -805,7 +805,7 @@
             "由全校區總部帳號確認設定入口、密碼遮罩、測試收件人與啟用開關。",
             "測試寄送並儲存啟用。修改欄位後確認停用警告與開關狀態，再次測試並勾選啟用時警告消失。清除密碼後寄件停用。換未授權帳號確認側欄和直接網址都受保護。"
           ],
-          "expected": "設定只在儲存時套用，只有測試成功可開啟，清除後停用。未就緒時顯示聯絡管理員的提示。"
+          "expected": "輸入寄件地址即可操作測試寄送，表單會驗證必要的 SMTP 欄位。設定只在儲存時套用，只有測試成功可開啟，密碼清除後停用。"
         }
       ]
     }
