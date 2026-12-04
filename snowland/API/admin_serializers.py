@@ -36,6 +36,7 @@ from booking.assessment import RUBRIC_LOCATION, TECHNICAL_KEY, school_rubric, te
 from booking.coach_pre_course_summary import COACH_SUMMARY_LOCATION, summary_settings, validate_summary_fields
 from booking.legal_documents import INSURANCE_NOTICE_LOCATION_KEY, WAIVER_LOCATION_KEY, versioned_insurance_notice_metadata, versioned_waiver_metadata
 from booking.marketing_source import display_marketing_source
+from booking.operations import UNREJECTED_TRANSFER_REPORT
 from booking.insurance_identity import (
     ID_REQUIRED, identity_changes_locked, identity_deductions, identity_version,
     insurance_id_ready, insurance_id_valid, mask_id_number, normalize_id_number,
@@ -1845,6 +1846,8 @@ class OrderAdminSerializer(serializers.ModelSerializer):
     reservations = serializers.SerializerMethodField()
     payment_status = serializers.SerializerMethodField()
     payment_method = serializers.SerializerMethodField()
+    has_unrejected_transfer_report = serializers.SerializerMethodField()
+    latest_payment_has_unrejected_transfer_report = serializers.SerializerMethodField()
     capacity_conflict = serializers.SerializerMethodField()
     bank_account = serializers.SerializerMethodField()
     bank_posted_date = serializers.DateField(source='latest_live_payment.bank_posted_date', read_only=True, allow_null=True)
@@ -1866,6 +1869,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
             'id', 'sn', 'order_number', 'name', 'user', 'user_name', 'user_email', 'booking_contact',
             'campus', 'campus_name', 'marketing_source', 'marketing_source_detail', 'line_group_url', 'line_group_qr_url',
             'reservations', 'total_fee', 'payment_status', 'payment_method', 'capacity_conflict',
+            'has_unrejected_transfer_report', 'latest_payment_has_unrejected_transfer_report',
             'bank_account', 'bank_posted_date', 'settlement', 'received_settlement', 'revisions', 'cancellation', 'amendment_balance', 'created_at', 'is_test',
         ]
         read_only_fields = fields
@@ -2042,6 +2046,19 @@ class OrderAdminSerializer(serializers.ModelSerializer):
     def get_payment_method(self, obj):
         p = obj.latest_live_payment()
         return p.payment_method if p else 'TT'
+
+    def get_has_unrejected_transfer_report(self, obj):
+        if hasattr(obj, 'payments_by_recency'):
+            return any(payment.unrejected_transfer_report for payment in obj.payments_by_recency)
+        return obj.payments.live().filter(UNREJECTED_TRANSFER_REPORT).exists()
+
+    def get_latest_payment_has_unrejected_transfer_report(self, obj):
+        payment = obj.latest_live_payment()
+        if payment is None:
+            return False
+        if hasattr(payment, 'unrejected_transfer_report'):
+            return payment.unrejected_transfer_report
+        return obj.payments.live().filter(UNREJECTED_TRANSFER_REPORT, pk=payment.pk).exists()
 
     def get_bank_account(self, obj):
         p = obj.latest_live_payment()

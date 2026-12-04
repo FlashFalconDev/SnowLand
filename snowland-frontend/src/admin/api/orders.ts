@@ -134,6 +134,8 @@ export interface Order {
   reservations: OrderReservation[]
   total_fee: number
   payment_status: PaymentStatus
+  has_unrejected_transfer_report: boolean
+  latest_payment_has_unrejected_transfer_report: boolean
   amendment_balance?: { amount: number; statuses: string[]; refund_action?: AmendmentRefundAction | null; settlement?: {currency:ForeignPaymentCurrency;amount:number} } | null
   payment_method: string
   capacity_conflict?: OrderCapacityConflict | null
@@ -290,6 +292,7 @@ export async function updateOrder(
     action: 'save' | 'schedule'
     payment_status?: PaymentStatus
     bank_posted_date?: string | null
+    reject_transfer_report?: boolean
     payment_currency?: PaymentCurrency
     payment_received_amount?: number
     reservation_updates?: { reservation_id: number; coach_id: number | null }[]
@@ -319,6 +322,7 @@ export interface OrderAmendmentItem {
   equipment_assistance_time_slot_id?: number | null
   is_preferred_coach?: boolean; preferred_coach_id?: number | null
   reprice_coach_fee?: boolean
+  replacement_coach_id?: number
   discount_amount?: number
   retained_member_ids?: number[]
   ability_level_counts?: Record<string, number>
@@ -349,6 +353,7 @@ export interface OrderAmendmentQuote {
     course_fee: number; coach_fee: number; language_fee: number; equipment_fee: number; discount_amount: number
     addon_fee: number | null
     resort_change: OrderAmendmentResortChange | null
+    coach_availability?: { message: string; blocked: boolean; candidates: { id: number; name: string }[]; selected_coach_id?: number } | null
     previous_amount: number; new_amount: number; price_basis_changed: boolean
     price_mode: 'standard' | 'preserve' | 'coach_fee' | 'addon_fees'
     coach_fee_change: { previous_fee: number; new_fee: number; difference_amount: number } | null
@@ -373,7 +378,7 @@ export interface OrderAmendmentConfirmation {
   resort_operations_reviewed?: boolean
 }
 interface OrderAmendmentResortSettings {
-  templates: { id: number; name: string; is_active: boolean; duration_hours: number; minimum_group_size: number; max_capacity: number; sessions: { start_time: string; end_time: string }[] }[]
+  templates: { id: number; name: string; is_active: boolean; duration_hours: number; course_type_id: number; course_type_name: string; minimum_group_size: number; max_capacity: number; sessions: { start_time: string; end_time: string }[] }[]
   coaches: { id: number; name: string; customer_selectable: boolean }[]
   equipment_slots: { id: number; name: string }[]
 }
@@ -381,7 +386,7 @@ export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmend
   addon_fee: number | null
   coach_fee_known: boolean
   courses: (OrderAmendmentCourse & { booking_id: number; can_remove: boolean })[]
-  resort: string; course_type: string; blocked_reason: string
+  resort: string; course_type: string; course_type_id: number | null; blocked_reason: string
   resort_options: (OrderAmendmentResortSettings & { id: number; name: string })[]
   resort_blocked_reason: string
   members: { id: number; name: string }[]

@@ -68,6 +68,9 @@ def _verify_quote(group,data,actor,original):
         raise NotificationConflict('訂單、學員、付款或價格已變更，請重新預覽後確認')
     quote=quote_order_amendment(group,draft,actor)
     quote.pop('quote_token')
+    for item in quote['items']:
+        if item['coach_availability'] and item['coach_availability']['blocked']:
+            raise NotificationConflict(item['coach_availability']['message'])
     if original.get('quote')!=amendment_digest(quote):
         raise NotificationConflict('訂單、學員、付款或價格已變更，請重新預覽後確認')
     return quote
@@ -107,15 +110,20 @@ def _assignment(reservation,item,busy,levels):
     from booking.api_views import ABILITY_LEVEL_KEYS
     from booking.scheduler import can_assign_all_bookings, get_feasible_coaches
     removes_specification=reservation.is_preferred_coach and not item['is_preferred_coach']
-    coach_id=item['preferred_coach_id'] if item['is_preferred_coach'] else None if removes_specification else reservation.preferred_coach_id
+    availability = item['coach_availability']
+    if availability is not None:
+        coach_id = availability.get('selected_coach_id') or availability.get('retained_coach_id')
+    else:
+        coach_id = (item['preferred_coach_id'] if item['is_preferred_coach']
+                    else None if removes_specification else reservation.preferred_coach_id)
     if not coach_id:return None,'created',False
     coach=Coach.objects.get(pk=coach_id)
     if coach.client_id!=reservation.group.client_id or coach.availability_status=='unavailable' or not coach.campuses.filter(pk=reservation.group.campus_id).exists():
         raise NotificationConflict('原教練目前不能接此校區，請先選擇可接課的教練或重新排課')
     required_level=max(levels,key=ABILITY_LEVEL_KEYS.index) if levels else reservation.max_ability_level or 'no_exp'
-    for template_id in {course['template_id'] for course in item['courses']}:
-        feasible=get_feasible_coaches(item['language'],reservation.resort,reservation.course_type_id,
-            required_level,course_template=CourseTemplate.objects.get(pk=template_id))
+    for template in CourseTemplate.objects.filter(pk__in={row['template_id'] for row in item['courses']}):
+        feasible=get_feasible_coaches(item['language'],reservation.resort,template.course_type_id,
+            required_level,course_template=template,coach_ids=[coach_id])
         if coach_id not in {candidate.pk for candidate in feasible}:
             raise NotificationConflict('原教練不符合新語言、程度或模板條件，請重新選擇教練')
     course_slots=[SimpleNamespace(reservation=reservation,date=course['date'],start_time=course['start_time'],end_time=course['end_time']) for course in item['courses']]
@@ -169,6 +177,7 @@ def confirm_order_amendment(request,group_id,data,scope):
     changed_ids = {change['reservation_id'] for change in data['changes']}
     coach_ids = {row.preferred_coach_id for row in reservations.values() if row.pk in changed_ids and row.preferred_coach_id}
     coach_ids.update(change['preferred_coach_id'] for change in data['changes'] if change.get('preferred_coach_id'))
+    coach_ids.update(change['replacement_coach_id'] for change in data['changes'] if change.get('replacement_coach_id'))
     coach_ids.update(original.get('move_coaches', ()))
     template_ids = {course['template_id'] for change in data['changes'] for course in change['courses']}
     template_ids.update(
@@ -287,14 +296,18 @@ def confirm_order_amendment(request,group_id,data,scope):
                 booking.fee_snapshot=course['fee_snapshot']
                 booking.save(update_fields=['is_scheduled','fee_snapshot'] if coach_fee_changed else ['is_scheduled'])
             continue
-        from booking.api_views import select_cart_group_course_template, resolve_equipment_assistance_time_slot
+        from booking.api_views import resolve_equipment_assistance_time_slot
         reservation.resort_id = item['resort_id']
         if item['resort_change'] and item['price_mode'] == 'preserve':
             protected_prices[reservation.pk] = {'payment_amount':reservation.payment_amount,'total_fee':reservation.total_fee}
-        reservation.course_template=select_cart_group_course_template([{'courseTemplateId':course['template_id']} for course in item['courses']],reservation.course_type,reservation.resort)
+        reservation.course_type_id = item['course_type_id']
+        reservation.course_template_id = item['representative_template_id']
+        templates = CourseTemplate.objects.select_related('course_type').in_bulk(
+            {course['template_id'] for course in item['courses']},
+        )
         try:
             slot,label=resolve_equipment_assistance_time_slot(reservation.resort,item['equipment'],item['equipment_assistance_time_slot_id'],
-                duration_hours=CourseTemplate.objects.get(pk=item['courses'][0]['template_id']).duration_hours,session_start_time=item['courses'][0]['start_time'],course_template_id=item['courses'][0]['template_id'])
+                duration_hours=templates[item['courses'][0]['template_id']].duration_hours,session_start_time=item['courses'][0]['start_time'],course_template_id=item['courses'][0]['template_id'])
         except ValueError:
             raise NotificationConflict('裝備協助時段已變更，請重新預覽；原訂單未變更')
         reservation.equipment_assistance_time_slot=slot;reservation.equipment_assistance_time_label=label
@@ -306,7 +319,8 @@ def confirm_order_amendment(request,group_id,data,scope):
             booking = old.get(course['booking_id'])
             previous_slot = (booking.date, booking.start_time, booking.end_time) if booking else None
             if booking is None:
-                booking = Booking(reservation=reservation, course_type=reservation.course_type.name)
+                booking = Booking(reservation=reservation)
+            booking.course_type = templates[course['template_id']].course_type.name[:50]
             booking.date=course['date'];booking.start_time=course['start_time'];booking.end_time=course['end_time']
             booking.course_template_id=course['template_id'];booking.course_name=course['template_name'];booking.is_scheduled=scheduled
             booking.fee_snapshot = course['fee_snapshot']

@@ -64,6 +64,15 @@ function getPaymentPill({ payment_status, received_settlement, amendment_balance
   }
   return PAYMENT_LABEL[payment_status] || { label: payment_status, cls: 'bg-gray-100 text-gray-700' }
 }
+function OrderListPaymentPills({ order }: { order: Order }) {
+  const payment = getPaymentPill(order)
+  const reported = order.has_unrejected_transfer_report
+  const pendingOrUnpaid = order.payment_status === 'pending' || order.payment_status === 'unpaid'
+  return <div className="flex flex-wrap gap-1">
+    {(!reported || !pendingOrUnpaid) && <span className={`rounded-full px-2 py-1 text-xs font-medium ${payment.cls}`}>{payment.label}</span>}
+    {reported && <span className={`rounded-full px-2 py-1 text-xs font-medium ${PAYMENT_LABEL.pending.cls}`}>已回報待確認</span>}
+  </div>
+}
 const PAYMENT_METHOD_LABEL: Record<string, string> = {
   newebpay: '藍新支付', TT: '銀行匯款', bank_transfer: '銀行匯款', credit_card: '信用卡', apple_pay: 'Apple Pay', google_pay: 'Google Pay',
 }
@@ -424,7 +433,6 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
           <div className="space-y-3 p-3 md:hidden">
             {orders.map((order) => {
               const statusPill = order.reservations[0] ? getStatusPill(order.reservations[0].status) : { label: '無', cls: '' }
-              const paymentPill = getPaymentPill(order)
               return <div key={order.id} className="rounded-lg border border-gray-200 p-4 dark:border-gray-700">
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
@@ -441,7 +449,7 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
                   {workflow === 'payments' && <div><div className="text-xs text-gray-500 dark:text-gray-400">入帳日期</div>{order.bank_posted_date}</div>}
                 </div>
                 <div className="mt-3 flex items-center justify-between gap-2 border-t border-gray-200 pt-3 dark:border-gray-700">
-                  <span className={`rounded-full px-2 py-1 text-xs font-medium ${paymentPill.cls}`}>{paymentPill.label}</span>
+                  <OrderListPaymentPills order={order} />
                   {order.cancellation?.status === 'requested' && <span className="rounded-full bg-amber-100 px-2 py-1 text-xs text-amber-900">申請取消・待審核</span>}
                   {order.amendment_balance && <span className="rounded-full bg-amber-100 px-2 py-1 text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-200">{amendmentBalanceLabel(order.amendment_balance)} {formatPaymentValue(Math.abs(order.amendment_balance.settlement?.amount??order.amendment_balance.amount),order.amendment_balance.settlement?.currency)}</span>}
                   <button type="button" aria-label={`查看訂單 ${order.sn}`} onClick={() => setViewingId(order.id)} className="min-h-11 rounded-lg px-4 text-sm font-medium text-white" style={{ backgroundColor: PRIMARY }}>查看訂單</button>
@@ -468,7 +476,6 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
                 {orders.map((order) => {
                   const firstR = order.reservations[0]
                   const statusPill = firstR ? getStatusPill(firstR.status) : { label: '無', cls: '' }
-                  const paymentPill = getPaymentPill(order)
                   return (
                     <tr key={order.id} className="hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors">
                       <td className="px-5 py-3 font-mono whitespace-nowrap" style={{ color: PRIMARY }}>
@@ -503,7 +510,7 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
                         <span className={`inline-flex items-center px-2.5 py-1 text-xs font-medium rounded-full ${statusPill.cls}`}>{statusPill.label}</span>
                       </td>
                       <td className="px-5 py-3 hidden md:table-cell whitespace-nowrap">
-                        <span className={`inline-flex items-center px-2.5 py-1 text-xs font-medium rounded-full ${paymentPill.cls}`}>{paymentPill.label}</span>
+                        <OrderListPaymentPills order={order} />
                         {workflow === 'payments' && order.bank_posted_date && <div className="mt-1 text-xs text-gray-600 dark:text-gray-300">入帳日期 {order.bank_posted_date}</div>}
                         {order.amendment_balance && <div className="mt-1 text-xs text-amber-800 dark:text-amber-200">{amendmentBalanceLabel(order.amendment_balance)} {formatPaymentValue(Math.abs(order.amendment_balance.settlement?.amount??order.amendment_balance.amount),order.amendment_balance.settlement?.currency)}</div>}
                       </td>
@@ -792,6 +799,8 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
     return init
   })
   const [paymentStatus, setPaymentStatus] = useState<PaymentStatus>(order.payment_status)
+  const [rejectTransfer, setRejectTransfer] = useState(false)
+  const canRejectTransfer = order.latest_payment_has_unrejected_transfer_report
   const [bankPostedDate, setBankPostedDate] = useState(order.bank_posted_date ?? '')
   const [editing, setEditing] = useState(false)
   const sharedPaymentHeld = order.reservations.some((r) => r.shared_course_class_id && r.shared_class_status === 'collecting')
@@ -799,7 +808,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
   const canEnterPostingDate = editing && canReconcile && !sharedPaymentHeld && paymentStatus === 'paid'
     && (postingDateMode === 'optional' || postingDateMode === 'required')
   const postingDateChanged = canEnterPostingDate && bankPostedDate !== (order.bank_posted_date ?? '')
-  const hasPaymentChanges = paymentStatus !== order.payment_status || postingDateChanged
+  const hasPaymentChanges = paymentStatus !== order.payment_status || postingDateChanged || rejectTransfer
   const postingDateRequired = canEnterPostingDate && postingDateMode === 'required' && hasPaymentChanges
   const todayInTaipei = taipeiDate.format(new Date())
   let postingDateError = ''
@@ -838,6 +847,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
     setCoachAssignments(assignments)
     setBookingEdits(bookings)
     setPaymentStatus(order.payment_status)
+    setRejectTransfer(false)
     setBankPostedDate(order.bank_posted_date ?? '')
   }
 
@@ -1007,6 +1017,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
         action,
         payment_status: hasPaymentChanges ? paymentStatus : undefined,
         bank_posted_date: postingDateChanged ? bankPostedDate || null : undefined,
+        reject_transfer_report: rejectTransfer || undefined,
         payment_currency:requiresJpyReceipt&&jpyReceiptConfirmed?order.settlement?.currency:undefined,
         payment_received_amount:requiresJpyReceipt&&jpyReceiptConfirmed?order.settlement?.amount:undefined,
         reservation_updates: updates,
@@ -1352,18 +1363,25 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                 {canReconcile && editing && !sharedPaymentHeld ? (
                   <select
                     aria-label="訂單付款狀態"
-                    value={paymentStatus}
-                    onChange={(e) => {setJpyReceiptConfirmed(false);setPaymentStatus(e.target.value as PaymentStatus)}}
+                    value={rejectTransfer ? 'reject-transfer' : paymentStatus}
+                    onChange={(e) => {
+                      const reject = e.target.value === 'reject-transfer'
+                      setJpyReceiptConfirmed(false)
+                      setRejectTransfer(reject)
+                      setPaymentStatus(reject ? 'unpaid' : e.target.value as PaymentStatus)
+                    }}
                     className="px-2 py-1 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-600 rounded text-sm text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#8b5cf6]/30"
                   >
                     {Object.entries(PAYMENT_LABEL).filter(([key]) => key !== 'refunded' || mayRefund || paymentStatus === key).map(([k, v]) => (
                       <option key={k} value={k}>{v.label}</option>
                     ))}
+                    {canRejectTransfer && <option value="reject-transfer">駁回匯款回報（恢復未付款）</option>}
                   </select>
                 ) : (
                   <span className={`px-2.5 py-0.5 text-xs font-medium rounded-full ${paymentPill.cls}`}>{paymentPill.label}</span>
                 )}
               </div>
+              {rejectTransfer && <p role="status">儲存後，若付款已逾期，排程可取消訂單並釋出時段。</p>}
               {canEnterPostingDate ? (
                 <div className="space-y-1">
                   <label className="flex flex-wrap items-center justify-between gap-2 text-gray-500 dark:text-gray-300">

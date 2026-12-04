@@ -7,7 +7,9 @@ from django.utils import timezone
 
 from Client.models import Client
 from .models import Payment, ReservationGroup, SharedCourseClass
-from .operations import PAYMENT_RECONCILIATION, PAYMENT_WINDOW_STATUSES, get_operating_policy
+from .operations import (
+    PAYMENT_RECONCILIATION, PAYMENT_WINDOW_STATUSES, UNREJECTED_TRANSFER_REPORT, get_operating_policy,
+)
 
 
 def expire_unpaid_payment(payment_id, now=None):
@@ -27,6 +29,8 @@ def expire_unpaid_payment(payment_id, now=None):
             return 0, 0
         payment = Payment.objects.live().select_for_update().filter(pk=payment_id, reservation_group=group).first()
         if payment is None or payment.status != 'unpaid':
+            return 0, 0
+        if group.payments.live().filter(UNREJECTED_TRANSFER_REPORT, pk=payment_id).exists():
             return 0, 0
         active = group.reservations.live().exclude(status__in=['cancelled', 'deleted', 'completed'])
         if active.exclude(status__in=PAYMENT_WINDOW_STATUSES).exists():
@@ -70,7 +74,7 @@ def auto_cancel_unpaid_reservations():
         status='unpaid',
     ).filter(
         Q(expires_at__lte=now) | Q(expires_at__isnull=True),
-    ).values_list('pk', flat=True)
+    ).exclude(UNREJECTED_TRANSFER_REPORT).values_list('pk', flat=True)
 
     expired_payments = 0
     cancelled_reservations = 0

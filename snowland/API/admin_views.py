@@ -20,7 +20,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.conf import settings
 from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
-from django.db.models import Sum, Count, Exists, Max, Q, Prefetch, OuterRef, Subquery, Value
+from django.db.models import Case, Count, Exists, Max, OuterRef, Prefetch, Q, Subquery, Sum, Value, When
 from django.db.models.functions import Coalesce, Concat
 from django.utils import timezone
 from django.views.decorators.debug import sensitive_variables
@@ -60,7 +60,7 @@ from booking.models import (
 )
 from booking.payment_access import PAYMENT_LINK_MAX_AGE, payment_url_for_group
 from booking.operations import (
-    COURSE_COMPLETION_STATUSES, CourseCompletionError, coach_course_reservations,
+    COURSE_COMPLETION_STATUSES, UNREJECTED_TRANSFER_REPORT, CourseCompletionError, coach_course_reservations,
     confirm_course_completion, course_completion_block_reason,
     reset_rescheduled_assessment, sync_pending_assessment_coach,
 )
@@ -2093,8 +2093,9 @@ class OrderAdminViewSet(ModelViewSet):
                 ).prefetch_related('bookings', 'members', 'rejected_coaches'),
                 to_attr='live_order_reservations' if self.action in ('list', 'retrieve') else None,
             ),
-            Prefetch('payments', queryset=Payment.objects.live().order_by('-created_at', '-pk'),
-                     to_attr='payments_by_recency'),
+            Prefetch('payments', queryset=Payment.objects.live().order_by('-created_at', '-pk').annotate(
+                unrejected_transfer_report=Case(When(UNREJECTED_TRANSFER_REPORT, then=True), default=False),
+            ), to_attr='payments_by_recency'),
         )
 
         # 伺服端搜尋與過濾(分頁後前端只看得到當前頁,所以搜尋一定要在後端做)
@@ -2505,11 +2506,12 @@ class OrderAdminViewSet(ModelViewSet):
         data = request.data
         action = data.get('action', 'save')
         payment_status = data.get('payment_status')
+        reject_transfer = data.get('reject_transfer_report') is True
         posting_date_supplied = 'bank_posted_date' in data
         reservation_updates = data.get('reservation_updates', []) or []
         booking_updates = data.get('booking_updates', []) or []
         permissions = set(get_user_admin_permissions(request.user, request.tenant))
-        if (payment_status or posting_date_supplied) and 'order_payments' not in permissions:
+        if (payment_status or posting_date_supplied or reject_transfer) and 'order_payments' not in permissions:
             raise PermissionDenied('需要對帳與差額權限')
         if payment_status == 'refunded' and 'order_refunds' not in permissions:
             raise PermissionDenied('需要取消與退款權限')
@@ -2529,6 +2531,10 @@ class OrderAdminViewSet(ModelViewSet):
         if payment_status:
             # A group may retain historical attempts. Lock and validate the same record we update.
             payment = instance.payments.live().select_for_update().order_by('-created_at', '-pk').first()
+        if reject_transfer:
+            if (payment_status != 'unpaid' or not payment
+                    or not instance.payments.live().filter(UNREJECTED_TRANSFER_REPORT, pk=payment.pk).exists()):
+                return Response({'code': 409, 'msg': '目前沒有可駁回的匯款回報，請重新載入核對'}, status=409)
         was_paid = bool(payment and payment.status == 'paid')
         if was_paid and payment_status != 'paid':
             from booking.amendment_workflow import active_refunds
@@ -2694,6 +2700,12 @@ class OrderAdminViewSet(ModelViewSet):
                 return
             current = payment if payment is not None else Payment(reservation_group=instance, user=instance.user)
             current.status = payment_status
+            if reject_transfer:
+                current.DataJSON = {
+                    **(current.DataJSON if isinstance(current.DataJSON, dict) else {}),
+                    'transfer_report_rejected_at': timezone.now().isoformat(),
+                    'transfer_report_rejected_by_id': request.user.pk,
+                }
             if posting_date_supplied:
                 current.bank_posted_date = bank_posted_date
             receipt = foreign_receipt

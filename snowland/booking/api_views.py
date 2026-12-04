@@ -383,15 +383,18 @@ def select_cart_group_course_template(courses, course_type, resort):
     if not templates:
         raise ValueError('此組預約沒有課程模板')
 
-    return sorted(
+    return representative_course_template(templates)
+
+
+def representative_course_template(templates):
+    return max(
         templates,
         key=lambda template: (
             _coach_price_level_rank(template.minimum_coach_price_level),
             int(getattr(template, 'duration_hours', 0) or 0),
             template.id,
         ),
-        reverse=True,
-    )[0]
+    )
 
 
 def normalize_discount_code(value):
@@ -5041,16 +5044,27 @@ class ProcessPaymentAPI(APIView):
         if payment is None:
             payment = Payment(reservation_group=group)
 
-        if payment.status != 'pending' or payment.payment_method != 'TT' or payment.bank_account != sender_account:
+        payment_data = payment.DataJSON if isinstance(payment.DataJSON, dict) else {}
+        if (payment.status != 'pending' or payment.payment_method != 'TT'
+                or payment.bank_account != sender_account or 'transfer_report_rejected_at' in payment_data):
             payment.status = 'pending'
             payment.bank_account = sender_account
             payment.user = user
             payment.payment_method = 'TT'
             from .currency import order_settlement
             payment.DataJSON = {
-                **(payment.DataJSON if isinstance(payment.DataJSON, dict) else {}),
+                **payment_data,
                 'settlement': order_settlement(group),
             }
+            rejection = {
+                key: payment.DataJSON.pop(key)
+                for key in ('transfer_report_rejected_at', 'transfer_report_rejected_by_id')
+                if key in payment.DataJSON
+            }
+            if rejection:
+                payment.DataJSON['transfer_report_rejections'] = [
+                    *payment_data.get('transfer_report_rejections', []), rejection,
+                ]
             payment.save()
 
         from .order_management_notices import prepare_management_notice
