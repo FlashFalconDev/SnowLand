@@ -78,7 +78,8 @@ def _candidate_coaches(reservation, bookings, check, *, existing=False, selected
         return []
     primary = min(templates, key=lambda template: (template is None, template.pk if template else 0))
     candidates = scheduler.get_feasible_coaches(
-        reservation.language, reservation.resort, reservation.course_type_id, reservation.max_ability_level,
+        reservation.language, reservation.resort, primary.course_type_id if primary else reservation.course_type_id,
+        reservation.max_ability_level,
         rejected_coach_ids=rejected_ids, course_template=primary,
         automatic_only=not reservation.is_preferred_coach,
         coach_ids=[selected_id] if selected_id is not None else None,
@@ -94,7 +95,7 @@ def _candidate_coaches(reservation, bookings, check, *, existing=False, selected
             continue
         if existing and coach.availability_status != 'active':
             continue
-        if all(scheduler.coach_matches_course_template(coach, template) for template in templates - {primary}):
+        if scheduler.coach_matches_booking_templates(coach, reservation, bookings, qualified_template=primary):
             result.append(coach)
     return result
 
@@ -414,9 +415,10 @@ def _assign_new(reservation, segments, now, new_order):
         if original_fields:
             templates = [b.course_template for b in bookings if b.course_template_id]
             if templates:
-                fields['course_template_id'] = max(templates, key=lambda template: (
+                representative = max(templates, key=lambda template: (
                     scheduler._price_level_rank(template.minimum_coach_price_level), template.duration_hours, template.pk,
-                )).pk
+                ))
+                fields.update(course_template_id=representative.pk, course_type_id=representative.course_type_id)
             if index:
                 fields.update(equipment_assistance_time_slot_id=None, equipment_assistance_time_label='')
                 row = Reservation(**original_fields)

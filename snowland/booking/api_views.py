@@ -383,15 +383,18 @@ def select_cart_group_course_template(courses, course_type, resort):
     if not templates:
         raise ValueError('此組預約沒有課程模板')
 
-    return sorted(
+    return representative_course_template(templates)
+
+
+def representative_course_template(templates):
+    return max(
         templates,
         key=lambda template: (
             _coach_price_level_rank(template.minimum_coach_price_level),
             int(getattr(template, 'duration_hours', 0) or 0),
             template.id,
         ),
-        reverse=True,
-    )[0]
+    )
 
 
 def normalize_discount_code(value):

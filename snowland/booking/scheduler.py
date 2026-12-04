@@ -296,7 +296,7 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
                 resv.language, resv.resort, resv.course_type_id,
                 resv.max_ability_level, course_template=resv.course_template, check=check,
             )
-            if coach not in qualified_coaches or not _matches_booking_templates(coach, resv, specified_bookings):
+            if coach not in qualified_coaches or not coach_matches_booking_templates(coach, resv, specified_bookings, qualified_template=resv.course_template):
                 _restore_reservation_snapshots(state_snapshots)
                 reason = '指定教練不符合此課程、語言或學員程度，請重新選擇教練'
                 return False, {
@@ -354,7 +354,7 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
         bookings = list(resv.bookings.live())
         covering_ids = coaches_covering_bookings(bookings, [coach.pk for coach in fi], check=check)
         fi = [coach for coach in fi if coach.pk in covering_ids
-              and _matches_booking_templates(coach, resv, bookings)]
+              and coach_matches_booking_templates(coach, resv, bookings, qualified_template=resv.course_template)]
         if not fi:
             # 細化原因，讓前端 / 後台能看出卡在哪
             reason = ('目前沒有同一位教練可上完這組所有日期；教練可能已請假，或未開放此校區。可嘗試進階排課，分日安排不同教練。' if had_candidates else _diagnose_no_feasible_coach(resv))
@@ -953,9 +953,18 @@ def can_assign_all_bookings(bookings_list, coach_id, coach_busy_map, *, check=_n
     return True
 
 
-def _matches_booking_templates(coach, reservation, bookings):
-    templates = {b.course_template for b in bookings if b.course_template_id != reservation.course_template_id}
-    return all(coach_matches_course_template(coach, template) for template in templates)
+def coach_matches_booking_templates(coach, reservation, bookings, *, qualified_template=None):
+    templates = {booking.course_template or reservation.course_template for booking in bookings}
+    qualified_type_id = qualified_template.course_type_id if qualified_template else reservation.course_type_id
+    for template in templates - {qualified_template}:
+        template_type_id = template.course_type_id if template else reservation.course_type_id
+        if template_type_id != qualified_type_id:
+            if not get_feasible_coaches(reservation.language, reservation.resort, template_type_id,
+                    reservation.max_ability_level, course_template=template, coach_ids=[coach.pk]):
+                return False
+        elif not coach_matches_course_template(coach, template):
+            return False
+    return True
 
 
 def bookings_overlap(bookings):
@@ -1274,7 +1283,8 @@ def reassign_single_reservation(reservation_id):
         print(f"嘗試分配教練：{coach.name} (ID: {coach.id})")
         
         # 檢查是否可以分配所有時段
-        if can_assign_all_bookings(bookings_list, coach.id, coach_busy_map):
+        if (coach_matches_booking_templates(coach, reservation, bookings_list, qualified_template=reservation.course_template)
+                and can_assign_all_bookings(bookings_list, coach.id, coach_busy_map)):
             print(f"教練 {coach.name} 無時間衝突，進行分配")
             
             # 分配成功
