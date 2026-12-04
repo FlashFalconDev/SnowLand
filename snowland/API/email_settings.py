@@ -75,6 +75,8 @@ class CanManageEmailSettings(IsTenantManager):
     def has_permission(self, request, view):
         if not super().has_permission(request, view):
             return False
+        if request.user.is_superuser:
+            return True
         profile = staff_profile(request.user, request.tenant)
         return bool(
             profile and profile.is_manager and profile.role == 'hq_admin' and _staff_all_campuses(profile)

@@ -16,6 +16,7 @@ from Client.email_settings import EmailSettingsError, save_configuration
 from Client.models import Client, ClientOutboundEmailSettings
 from Client.outbound_email import LOCAL_BACKENDS, PublicSMTP, send_tenant_email, uses_local_email_backend
 from Control.models import TenantStaffMembership, TenantStaffPosition
+from Resorts.models import Campus
 
 SMTP_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
 TEST_PASSWORD = 'synthetic-application-password'
@@ -70,12 +71,17 @@ class EmailSettingsAPITests(TestCase):
         self.assertNotIn('email_settings', position_permissions(TenantStaffPosition(role='hq_admin', all_campuses=True)))
         self.assertNotIn('email_settings', usable_permissions(['email_settings'], 'assistant', True))
         self.assertNotIn('email_settings', usable_permissions(['email_settings'], 'hq_admin', False))
+        campus = Campus.objects.create(client=self.tenant, name='Test campus', code='test')
+        limited = self.operator('limited', all_campuses=False)
+        limited.campuses.add(campus)
         for user, code in (
             (None, 'snowland'), (self.staff.user, 'other'),
             (self.operator('defaults', admin_permissions=None).user, 'snowland'),
+            (self.operator('without-grant', admin_permissions=[]).user, 'snowland'),
             (self.operator('assistant', role='assistant').user, 'snowland'),
-            (self.operator('limited', all_campuses=False).user, 'snowland'),
-            (User.objects.create_superuser('platform-no-grant'), 'snowland'),
+            (self.operator('campus-manager', role='campus_manager').user, 'snowland'),
+            (self.operator('coach', role='coach', is_manager=False, is_coach=True).user, 'snowland'),
+            (limited.user, 'snowland'),
         ):
             with self.subTest(user_id=getattr(user, 'pk', None), tenant=code):
                 self.api.force_authenticate(user)
@@ -84,6 +90,24 @@ class EmailSettingsAPITests(TestCase):
                 self.assertEqual(self.api.patch(path, {}, format='json').status_code, 403)
                 self.assertEqual(self.api.post(path + 'test/', {}, format='json').status_code, 403)
         self.assertFalse(ClientOutboundEmailSettings.objects.exists())
+
+    @patch('API.email_settings.send_tenant_email')
+    def test_superuser_coach_without_position_grant_can_manage_tenant_email_settings(self, send):
+        user = User.objects.create_superuser('superuser-coach')
+        TenantStaffMembership.objects.create(
+            user=user, client=self.tenant, role='coach', is_coach=True, is_manager=False,
+            all_campuses=False, admin_permissions=[],
+        )
+        save_configuration(self.other, {'updated_at': None, 'from_display_name': 'Other sender'})
+        self.api.force_authenticate(user)
+
+        self.assertEqual(self.current()['from_display_name'], '')
+        self.assertEqual(self.test_send().status_code, 200)
+        self.assertEqual(send.call_args.kwargs['client_id'], self.tenant.pk)
+        self.assertEqual(self.patch_settings(from_display_name='School sender').status_code, 200)
+        self.assertEqual(self.current()['from_display_name'], 'School sender')
+        self.assertEqual(ClientOutboundEmailSettings.objects.get(client=self.other).from_display_name, 'Other sender')
+        self.assertEqual(self.api.get('/api/admin/missing/email-settings/').status_code, 403)
 
     def test_session_writes_require_csrf_and_authorized_get_sets_cookie(self):
         api = APIClient(enforce_csrf_checks=True)

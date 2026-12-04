@@ -24,14 +24,49 @@ const initial = {
 const saved = { ...initial, configured: true, password_set: true, smtp_user: 'sender@example.test',
   from_email: 'sender@example.test', updated_at: 'saved-version' }
 
-const { hasAdminPermission } = load(read('permissions.ts'))
+const permissions = load(read('permissions.ts'))
+const { hasAdminPermission } = permissions
+const navigation = load(read('consoleNavigation.ts'), name => name === './permissions' ? permissions : require(name))
+const { canOpenConsolePage, consoleNavigation } = navigation
+const emailPage = consoleNavigation.find(group => group.id === 'settings').pages.find(page => page.path === 'email-settings')
+assert.equal(emailPage.label, '寄件信箱設定')
+assert.equal(emailPage.access, 'email_settings')
+
 const hq = { is_manager: true, role: 'hq_admin', can_view_all_campuses: true, permissions: ['email_settings'] }
-assert.equal(hasAdminPermission(hq, 'email_settings'), true)
-for (const user of [null, { ...hq, permissions: [] }, { ...hq, role: 'assistant' },
-  { ...hq, can_view_all_campuses: false }, { is_superuser: true }]) {
-  assert.equal(hasAdminPermission(user, 'email_settings'), false)
+const coach = { is_coach: true, is_manager: false, role: 'coach', can_view_all_campuses: false, permissions: [] }
+const superuser = { ...coach, is_superuser: true }
+const cases = [
+  ['superuser coach without grant', superuser, true],
+  ['all-campus HQ with grant', hq, true],
+  ['signed out', null, false],
+  ['HQ without grant', { ...hq, permissions: [] }, false],
+  ['HQ with limited campuses', { ...hq, can_view_all_campuses: false }, false],
+  ['campus manager with grant', { ...hq, role: 'campus_manager' }, false],
+  ['assistant with grant', { ...hq, role: 'assistant' }, false],
+  ['coach', coach, false],
+]
+const basePath = '/snowland'
+let guardUser
+const { default: RoleGuard } = load(read('components/RoleGuard.tsx'), name => ({
+  react: { ...React, useEffect() {}, useState: () => [guardUser], useContext: () => basePath },
+  'react-router-dom': {
+    Outlet: () => React.createElement('div', null, 'EmailSettingsPage'),
+    useLocation: () => ({ pathname: `${basePath}/console/${emailPage.path}` }),
+    useNavigate: () => () => {},
+  },
+  '@/components/site/SiteLink': {},
+  '../api/auth': {},
+  '../consoleNavigation': navigation,
+  'lucide-react': require('lucide-react'),
+})[name])
+for (const [label, user, allowed] of cases) {
+  assert.equal(hasAdminPermission(user, 'email_settings'), allowed, label)
+  assert.equal(canOpenConsolePage(emailPage, user, basePath), allowed, label)
+  guardUser = user
+  const route = renderToStaticMarkup(React.createElement(RoleGuard, { page: emailPage }))
+  assert.match(route, allowed ? /EmailSettingsPage/ : user ? /沒有功能權限/ : /請先登入/, label)
 }
-assert.match(read('consoleNavigation.ts'), /path: 'email-settings', label: '寄件信箱設定', access: 'email_settings'/)
+assert.equal(hasAdminPermission(superuser, 'insurance_ledger_finance'), false)
 assert.match(read('AdminRoutes.tsx'), /'email-settings': <EmailSettingsPage \/>/)
 assert.match(read('pages/StaffPermissionsPage.tsx'), /寄件信箱設定需在此手動勾選/)
 
