@@ -147,6 +147,63 @@ class PaymentExpiryRaceTests(TestCase):
         latest.refresh_from_db()
         self.assertEqual((self.reservation.status, latest.status), ('auto_assigned', 'unpaid'))
 
+    def expired_coach_booking(self, *, reported=False):
+        coach = Coach.objects.create(client=self.group.client, name='QA coach')
+        self.reservation.preferred_coach = coach
+        self.reservation.save(update_fields=['preferred_coach'])
+        booking = Booking.objects.create(
+            reservation=self.reservation, date=timezone.localdate() + timedelta(days=10),
+            start_time=time(9), end_time=time(11), is_scheduled=True,
+        )
+        Payment.objects.filter(pk=self.payment.pk).update(
+            status='expired', expires_at=timezone.now() - timedelta(days=1),
+            bank_account='12345' if reported else None,
+        )
+        return booking
+
+    def test_admin_cannot_reopen_expired_payment_when_coach_slot_has_been_taken(self):
+        booking = self.expired_coach_booking(reported=True)
+        coach_id = self.reservation.preferred_coach_id
+        group = ReservationGroup.objects.create(client=self.group.client, campus=self.group.campus)
+        occupied = Reservation.objects.create(group=group, preferred_coach_id=coach_id, status='manually_assigned')
+        Booking.objects.create(reservation=occupied, date=booking.date, start_time=time(10),
+                               end_time=time(12), is_scheduled=True)
+        api, _ = self.admin_api()
+
+        response = api.patch(f'/api/admin/snowland/orders/{self.group.pk}/', {'payment_status': 'unpaid'}, format='json')
+
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertIn('撞期', str(response.data))
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, 'expired')
+        self.assertFalse(self.group.revisions.exists())
+        self.assertEqual(manual_assignment_occupancy([coach_id], [booking.date])[coach_id],
+                         [(occupied.pk, (booking.date, time(10), time(12)))])
+
+        # A separate older report may already keep the order visible to scheduling.
+        older = Payment.objects.create(reservation_group=self.group, status='unpaid', bank_account='54321')
+        Payment.objects.filter(pk=older.pk).update(created_at=self.payment.created_at - timedelta(days=1))
+        response = api.patch(f'/api/admin/snowland/orders/{self.group.pk}/',
+                             {'action': 'schedule', 'payment_status': 'unpaid'}, format='json')
+        self.assertEqual(response.status_code, 409, response.data)
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, 'expired')
+
+    def test_admin_can_reopen_expired_payment_and_hold_free_coach_slot(self):
+        booking = self.expired_coach_booking()
+        coach_id = self.reservation.preferred_coach_id
+        self.assertFalse(manual_assignment_occupancy([coach_id], [booking.date]).get(coach_id))
+        api, _ = self.admin_api()
+
+        response = api.patch(f'/api/admin/snowland/orders/{self.group.pk}/', {'payment_status': 'unpaid'}, format='json')
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, 'unpaid')
+        self.assertGreater(self.payment.expires_at, timezone.now())
+        self.assertEqual(manual_assignment_occupancy([coach_id], [booking.date])[coach_id],
+                         [(self.reservation.pk, (booking.date, time(9), time(11)))])
+
     def test_latest_attempt_accepts_report_and_old_attempt_cannot_cancel_it(self):
         latest = Payment.objects.create(reservation_group=self.group, user=self.group.user,
             status='unpaid', expires_at=timezone.now()+timedelta(days=1))

@@ -48,7 +48,7 @@ from Client.tenant_settings import (
 from .payroll_security import PayrollCsrfMixin
 from . import referral_fees
 from .coach_workload import coach_workload, photography_booking_filter, workload_resorts
-from .order_scheduling import console_schedule_choices, photography_reservations
+from .order_scheduling import PaymentReopenConflict, console_schedule_choices, photography_reservations, save_reopened_payment
 from Coach.course_summary import summarize_course_payroll
 from Coach.models import Coach, CoachLeaveRequest, CoachPayRule, PayrollStatement, StaffIncentiveRule
 from Resorts.models import Resorts, Campus, PaymentAccount, OperatingPolicy
@@ -2535,6 +2535,7 @@ class OrderAdminViewSet(ModelViewSet):
             if (payment_status != 'unpaid' or not payment
                     or not instance.payments.live().filter(UNREJECTED_TRANSFER_REPORT, pk=payment.pk).exists()):
                 return Response({'code': 409, 'msg': '目前沒有可駁回的匯款回報，請重新載入核對'}, status=409)
+        reopening_payment = payment is not None and payment.status == 'expired' and payment_status == 'unpaid'
         was_paid = bool(payment and payment.status == 'paid')
         if was_paid and payment_status != 'paid':
             from booking.amendment_workflow import active_refunds
@@ -2718,7 +2719,10 @@ class OrderAdminViewSet(ModelViewSet):
                 confirmations=list(payload.get('settlement_confirmations',[]))
                 confirmations.append(receipt)
                 current.DataJSON={**payload,'settlement':receipt,'settlement_confirmations':confirmations}
-            current.save()
+            if reopening_payment:
+                save_reopened_payment(instance, current)
+            else:
+                current.save()
             if payment_status == 'paid' and not was_paid:
                 from booking.capacity import record_paid_capacity_conflict
                 record_paid_capacity_conflict(instance, current, user=request.user)
@@ -2920,6 +2924,8 @@ class OrderAdminViewSet(ModelViewSet):
                     'code': 200,
                     'msg': f'排課成功！已處理 {len(reservations_to_assign)} 組待排課程',
                 })
+            except PaymentReopenConflict:
+                raise
             except Exception as exc:
                 logging.getLogger(__name__).warning(
                     'Console scheduling failed for order %s (%s)', instance.pk, type(exc).__name__,

@@ -1,11 +1,15 @@
+from collections import defaultdict
 from zoneinfo import ZoneInfo
 
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
+from rest_framework.exceptions import APIException
 
+from booking.capacity import coach_occupancy_bookings, held_coach_slots, lock_booking_resources
 from booking.models import Booking
+from booking.operations import payment_expiration_for
 from booking.schedule_publication import photo_lessons
-from booking.scheduler import ManualAssignmentReason as Reason
+from booking.scheduler import ManualAssignmentReason as Reason, is_conflict
 
 
 _ASSIGNMENT_FEEDBACK = {
@@ -28,6 +32,44 @@ _ASSIGNMENT_FEEDBACK = {
 
 def format_lesson_slots(slots):
     return '、'.join(f'{day:%Y-%m-%d} {start:%H:%M}–{end:%H:%M}' for day, start, end in sorted(set(slots)))
+
+
+class PaymentReopenConflict(APIException):
+    status_code = 409
+
+
+def save_reopened_payment(group, payment):
+    """Validate the final lessons held by the reopened payment in the same transaction."""
+    coach_ids = set(group.reservations.live().exclude(preferred_coach_id=None).values_list('preferred_coach_id', flat=True))
+    lock_booking_resources(coach_ids=coach_ids)
+    if payment.expires_at is None or payment.expires_at <= timezone.now():
+        payment.expires_at = payment_expiration_for(group)
+    payment.save()
+
+    occupancy = coach_occupancy_bookings(coach_ids)
+    slot_fields = ('reservation__preferred_coach_id', 'reservation__shared_course_class_id', 'date', 'start_time', 'end_time')
+    reopened = list(occupancy.filter(reservation__group=group).exclude(
+        reservation__status='completed',
+    ).values_list('pk', *slot_fields))
+    if not reopened:
+        return
+    dates = {day for _, _, _, day, _, _ in reopened}
+    busy = defaultdict(list)
+    for coach_id, class_id, day, start, end in occupancy.filter(date__in=dates).exclude(
+        pk__in=[booking_id for booking_id, *_ in reopened],
+    ).values_list(*slot_fields):
+        busy[coach_id].append((class_id, (day, start, end)))
+    for coach_id, slot in held_coach_slots(client_id=group.client_id, dates=dates):
+        busy[coach_id].append((None, slot))
+    for _, coach_id, class_id, day, start, end in reopened:
+        slot = (day, start, end)
+        # Members of the same shared class and lesson use one coach slot.
+        occupied = [other for other_class, other in busy[coach_id]
+                    if not (class_id and class_id == other_class and slot == other)]
+        if is_conflict(*slot, occupied):
+            period = format_lesson_slots([slot])
+            raise PaymentReopenConflict(f'{period} 教練撞期或時段已暫留。請先調整時段或改派教練，再改回未付款。')
+        busy[coach_id].append((class_id, slot))
 
 
 def manual_assignment_details(reason_slots):
