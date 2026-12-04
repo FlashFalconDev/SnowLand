@@ -37,6 +37,14 @@ class CourseCompletionError(ValueError):
     pass
 
 
+def transfer_report_rejection_data(payment, actor):
+    return {
+        **(payment.DataJSON if isinstance(payment.DataJSON, dict) else {}),
+        'transfer_report_rejected_at': timezone.now().isoformat(),
+        'transfer_report_rejected_by_id': actor.pk,
+    }
+
+
 def coach_course_reservations(tenant, actor):
     return Reservation.objects.live().filter(
         visible_assignments(),

@@ -6,7 +6,7 @@ import { currentClientCode, campusScopeKey } from '@/utils/tenant'
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query'
 import { Search, X, Eye, Edit2, Calendar, User, CreditCard, MapPin, Loader2, AlertCircle, Save, Zap, Mail, Link2, ChevronLeft, ChevronRight } from 'lucide-react'
-import { fetchOrder, fetchOrdersPaged, fetchCampusManagerOrdersPaged, fetchGuestPaymentLink, updateOrder, setOrderSchedulingLock, completeOrderCourse, saveClassGroupLink, previewOrderRefund, requestOrderCancellation, changeOrderTestStatus, type Order, type OrderTestStatusBlockReason, type PaymentStatus } from '../api/orders'
+import { fetchOrder, fetchOrdersPaged, fetchCampusManagerOrdersPaged, fetchGuestPaymentLink, updateOrder, rejectOrderTransferReport, setOrderSchedulingLock, completeOrderCourse, saveClassGroupLink, previewOrderRefund, requestOrderCancellation, changeOrderTestStatus, type Order, type OrderTestStatusBlockReason, type PaymentStatus } from '../api/orders'
 import { fetchAdminMe } from '../api/auth'
 import { useSearchParams } from 'react-router-dom'
 import { fetchOrderEmailMode, sendOrderEmail } from '../api/extras'
@@ -994,6 +994,16 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
     onError: (error: any) => notify.error(error?.response?.data?.msg || error?.response?.data?.detail || '完課確認失敗'),
   })
 
+  const rejectOlderReport = useMutation({
+    mutationFn: (paymentId: number) => rejectOrderTransferReport(order.id, paymentId),
+    onSuccess: (response) => notify.success(response.msg),
+    onError: (error) => notify.error(getOrderResponseMessage(error) || '無法駁回匯款回報'),
+    onSettled: () => Promise.all([
+      qc.invalidateQueries({ queryKey: ['admin', 'orders'] }),
+      qc.invalidateQueries({ queryKey: ['admin', 'bookings'] }),
+    ]),
+  })
+
   const saveMutation = useMutation({
     mutationFn: (action: 'save' | 'schedule') => {
       const studentSpecifiedIds = new Set(
@@ -1382,6 +1392,27 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                 )}
               </div>
               {rejectTransfer && <p role="status">儲存後，若付款已逾期，排程可取消訂單並釋出時段。</p>}
+              {canReconcile && !editing && !sharedPaymentHeld && Boolean(order.older_unrejected_transfer_reports?.length) && (
+                <div className="space-y-2">
+                  <p className="font-medium">較早的匯款回報</p>
+                  <ul className="space-y-2">
+                    {order.older_unrejected_transfer_reports?.map((report) => (
+                      <li key={report.id} className="flex flex-wrap items-center justify-between gap-2">
+                        <span>{taipeiDate.format(new Date(report.created_at))} · 付款紀錄 #{report.id} · 末五碼 {report.bank_account}</span>
+                        <button
+                          type="button"
+                          aria-label={`駁回付款紀錄 #${report.id} 的匯款回報`}
+                          disabled={rejectOlderReport.isPending}
+                          onClick={() => rejectOlderReport.mutate(report.id)}
+                          className="min-h-11 rounded border border-gray-300 px-2 py-1 text-sm text-gray-900 disabled:opacity-50 dark:border-gray-500 dark:text-white"
+                        >
+                          駁回回報
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               {canEnterPostingDate ? (
                 <div className="space-y-1">
                   <label className="flex flex-wrap items-center justify-between gap-2 text-gray-500 dark:text-gray-300">

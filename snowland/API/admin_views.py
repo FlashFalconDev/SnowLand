@@ -48,7 +48,7 @@ from Client.tenant_settings import (
 from .payroll_security import PayrollCsrfMixin
 from . import referral_fees
 from .coach_workload import coach_workload, photography_booking_filter, workload_resorts
-from .order_scheduling import console_schedule_choices, photography_reservations
+from .order_scheduling import PaymentReopenConflict, console_schedule_choices, photography_reservations, save_reopened_payment
 from Coach.course_summary import summarize_course_payroll
 from Coach.models import Coach, CoachLeaveRequest, CoachPayRule, PayrollStatement, StaffIncentiveRule
 from Resorts.models import Resorts, Campus, PaymentAccount, OperatingPolicy
@@ -62,7 +62,7 @@ from booking.payment_access import PAYMENT_LINK_MAX_AGE, payment_url_for_group
 from booking.operations import (
     COURSE_COMPLETION_STATUSES, UNREJECTED_TRANSFER_REPORT, CourseCompletionError, coach_course_reservations,
     confirm_course_completion, course_completion_block_reason,
-    reset_rescheduled_assessment, sync_pending_assessment_coach,
+    reset_rescheduled_assessment, sync_pending_assessment_coach, transfer_report_rejection_data,
 )
 from booking.order_testing import (
     FinancialHistoryTestOrderError, InsuranceLedgerTestOrderError, exclude_test_orders, financial_history_reasons,
@@ -1886,6 +1886,7 @@ class OrderAdminViewSet(ModelViewSet):
                 'referral': referral_fees.PERMISSION,
                 'referral_report': referral_fees.PERMISSION,
                 'payment_link': 'order_payments',
+                'reject_transfer_report': 'order_payments',
                 'amendment_balances': 'order_payments',
                 'amendment_workflow': 'order_payments',
                 'refund_preview': 'order_refunds',
@@ -2231,6 +2232,12 @@ class OrderAdminViewSet(ModelViewSet):
                 detail['marketing_source_options'] = _get_booking_form_options(request.tenant)['referral_source_options']
         if referral_fees.can_manage_referrals(request):
             detail['referral'] = referral_fees.order_referral_data(self._order_scope(), instance)
+        if (not is_campus_viewer and not instance.is_test
+                and user_has_admin_permission(request.user, 'order_payments', request.tenant)):
+            detail['older_unrejected_transfer_reports'] = [
+                {'id': payment.pk, 'bank_account': payment.bank_account, 'created_at': payment.created_at}
+                for payment in instance.payments_by_recency[1:] if payment.unrejected_transfer_report
+            ]
         return Response({'code': 200, 'msg': 'OK', 'data': detail})
 
     @action(detail=True, methods=['post'], url_path='test-status')
@@ -2484,6 +2491,36 @@ class OrderAdminViewSet(ModelViewSet):
         return Response({'code': 200, 'msg': '群組 QR 碼已更新' if upload else '群組 QR 碼已移除',
                          'data': {'line_group_qr_url': group_qr_url(saved)}})
 
+    @action(detail=True, methods=['post'], url_path=r'payments/(?P<payment_id>\d+)/reject-transfer-report')
+    @transaction.atomic
+    def reject_transfer_report(self, request, pk=None, payment_id=None, **kwargs):
+        from rest_framework.authentication import SessionAuthentication
+        from booking.models import OrderLoyalty
+        from booking.operations import record_order_revision
+
+        SessionAuthentication().enforce_csrf(request)
+        Client.objects.select_for_update().get(pk=request.tenant.pk)
+        order = self.get_object()
+        group = get_object_or_404(self._order_scope().select_for_update(), pk=order.pk)
+        payments = group.payments.live()
+        payment = get_object_or_404(payments.select_for_update(), pk=payment_id)
+        if group.is_test:
+            return Response({'code': 409, 'msg': '測試訂單不能變更正式付款紀錄'}, status=409)
+        if not payments.filter(UNREJECTED_TRANSFER_REPORT, pk=payment.pk).exists():
+            return Response({'code': 409, 'msg': '此筆匯款回報已不可駁回，請重新載入核對'}, status=409)
+        if group.reservations.live().filter(shared_course_class__status='collecting').exists():
+            return Response({'code': 400, 'msg': '團體班仍在湊班中，成班後才能修改付款狀態'}, status=400)
+        if payment.pk == group.latest_live_payment().pk and OrderLoyalty.objects.filter(
+            group=group, paid_base__isnull=False,
+        ).exists():
+            return Response({'code': 400, 'msg': '此訂單已結算會員紅利，請使用正式退款流程核對'}, status=400)
+
+        payment.status = 'unpaid'
+        payment.DataJSON = transfer_report_rejection_data(payment, request.user)
+        payment.save(update_fields=['status', 'DataJSON', 'updated_at'])
+        record_order_revision(group, user=request.user, reason=f'駁回匯款回報（付款紀錄 #{payment.pk}）')
+        return Response({'code': 200, 'msg': '已駁回所選匯款回報'})
+
     @collect_scheduling_metrics
     @transaction.atomic
     def update(self, request, *args, **kwargs):
@@ -2513,6 +2550,9 @@ class OrderAdminViewSet(ModelViewSet):
         permissions = set(get_user_admin_permissions(request.user, request.tenant))
         if (payment_status or posting_date_supplied or reject_transfer) and 'order_payments' not in permissions:
             raise PermissionDenied('需要對帳與差額權限')
+        if reject_transfer:
+            from rest_framework.authentication import SessionAuthentication
+            SessionAuthentication().enforce_csrf(request)
         if payment_status == 'refunded' and 'order_refunds' not in permissions:
             raise PermissionDenied('需要取消與退款權限')
         if (reservation_updates or booking_updates or action == 'schedule' or not payment_status) and 'order_edit' not in permissions:
@@ -2535,6 +2575,8 @@ class OrderAdminViewSet(ModelViewSet):
             if (payment_status != 'unpaid' or not payment
                     or not instance.payments.live().filter(UNREJECTED_TRANSFER_REPORT, pk=payment.pk).exists()):
                 return Response({'code': 409, 'msg': '目前沒有可駁回的匯款回報，請重新載入核對'}, status=409)
+        reopening_payment = (payment is not None and payment.status == 'expired'
+                             and payment_status in ('unpaid', 'pending'))
         was_paid = bool(payment and payment.status == 'paid')
         if was_paid and payment_status != 'paid':
             from booking.amendment_workflow import active_refunds
@@ -2701,11 +2743,7 @@ class OrderAdminViewSet(ModelViewSet):
             current = payment if payment is not None else Payment(reservation_group=instance, user=instance.user)
             current.status = payment_status
             if reject_transfer:
-                current.DataJSON = {
-                    **(current.DataJSON if isinstance(current.DataJSON, dict) else {}),
-                    'transfer_report_rejected_at': timezone.now().isoformat(),
-                    'transfer_report_rejected_by_id': request.user.pk,
-                }
+                current.DataJSON = transfer_report_rejection_data(current, request.user)
             if posting_date_supplied:
                 current.bank_posted_date = bank_posted_date
             receipt = foreign_receipt
@@ -2718,7 +2756,10 @@ class OrderAdminViewSet(ModelViewSet):
                 confirmations=list(payload.get('settlement_confirmations',[]))
                 confirmations.append(receipt)
                 current.DataJSON={**payload,'settlement':receipt,'settlement_confirmations':confirmations}
-            current.save()
+            if reopening_payment:
+                save_reopened_payment(instance, current)
+            else:
+                current.save()
             if payment_status == 'paid' and not was_paid:
                 from booking.capacity import record_paid_capacity_conflict
                 record_paid_capacity_conflict(instance, current, user=request.user)
@@ -2920,6 +2961,8 @@ class OrderAdminViewSet(ModelViewSet):
                     'code': 200,
                     'msg': f'排課成功！已處理 {len(reservations_to_assign)} 組待排課程',
                 })
+            except PaymentReopenConflict:
+                raise
             except Exception as exc:
                 logging.getLogger(__name__).warning(
                     'Console scheduling failed for order %s (%s)', instance.pk, type(exc).__name__,
