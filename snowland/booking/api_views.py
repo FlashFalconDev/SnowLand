@@ -5041,14 +5041,16 @@ class ProcessPaymentAPI(APIView):
         if payment is None:
             payment = Payment(reservation_group=group)
 
-        if payment.status != 'pending' or payment.payment_method != 'TT' or payment.bank_account != sender_account:
+        payment_data = payment.DataJSON if isinstance(payment.DataJSON, dict) else {}
+        if (payment.status != 'pending' or payment.payment_method != 'TT'
+                or payment.bank_account != sender_account or 'transfer_report_rejected_at' in payment_data):
             payment.status = 'pending'
             payment.bank_account = sender_account
             payment.user = user
             payment.payment_method = 'TT'
             from .currency import order_settlement
             payment.DataJSON = {
-                **(payment.DataJSON if isinstance(payment.DataJSON, dict) else {}),
+                **payment_data,
                 'settlement': order_settlement(group),
             }
             payment.DataJSON.pop('transfer_report_rejected_at', None)

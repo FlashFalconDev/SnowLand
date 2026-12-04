@@ -793,7 +793,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
   })
   const [paymentStatus, setPaymentStatus] = useState<PaymentStatus>(order.payment_status)
   const [rejectTransfer, setRejectTransfer] = useState(false)
-  const canRejectTransfer = /(^[0-9]{5}$)/.test(order.bank_account ?? '') &&
+  const canRejectTransfer = order.payment_method === 'TT' && /^[0-9]{5}$/.test(order.bank_account ?? '') &&
     (order.payment_status === 'pending' || order.payment_status === 'unpaid')
   const [bankPostedDate, setBankPostedDate] = useState(order.bank_posted_date ?? '')
   const [editing, setEditing] = useState(false)
