@@ -110,11 +110,12 @@ def _assignment(reservation,item,busy,levels):
     from booking.api_views import ABILITY_LEVEL_KEYS
     from booking.scheduler import can_assign_all_bookings, get_feasible_coaches
     removes_specification=reservation.is_preferred_coach and not item['is_preferred_coach']
-    replacement = (item['coach_availability'] or {}).get('selected_coach_id')
-    coach_id = replacement or (
-        item['preferred_coach_id'] if item['is_preferred_coach']
-        else None if removes_specification else reservation.preferred_coach_id
-    )
+    availability = item['coach_availability']
+    if availability is not None:
+        coach_id = availability.get('selected_coach_id') or availability.get('retained_coach_id')
+    else:
+        coach_id = (item['preferred_coach_id'] if item['is_preferred_coach']
+                    else None if removes_specification else reservation.preferred_coach_id)
     if not coach_id:return None,'created',False
     coach=Coach.objects.get(pk=coach_id)
     if coach.client_id!=reservation.group.client_id or coach.availability_status=='unavailable' or not coach.campuses.filter(pk=reservation.group.campus_id).exists():

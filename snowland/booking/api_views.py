@@ -5056,8 +5056,15 @@ class ProcessPaymentAPI(APIView):
                 **payment_data,
                 'settlement': order_settlement(group),
             }
-            payment.DataJSON.pop('transfer_report_rejected_at', None)
-            payment.DataJSON.pop('transfer_report_rejected_by_id', None)
+            rejection = {
+                key: payment.DataJSON.pop(key)
+                for key in ('transfer_report_rejected_at', 'transfer_report_rejected_by_id')
+                if key in payment.DataJSON
+            }
+            if rejection:
+                payment.DataJSON['transfer_report_rejections'] = [
+                    *payment_data.get('transfer_report_rejections', []), rejection,
+                ]
             payment.save()
 
         from .order_management_notices import prepare_management_notice

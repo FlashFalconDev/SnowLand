@@ -153,10 +153,15 @@ def _preserve_move_fees(reservation, existing, courses):
         first['addon'] = (first.get('addon') or 0) + reservation.addon_fee - allocated
 
 
-def _same_resort_templates(group, resort, current_templates=()):
-    return CourseTemplate.objects.filter(course_type__category__client_id=group.client_id,
+def _same_resort_templates(reservation, current_templates):
+    course_type = reservation.course_type or (reservation.course_template and reservation.course_template.course_type)
+    service_types = [course_type.category.service_type] if course_type else CourseTemplate.objects.filter(
+        pk__in=current_templates, course_type__category__client_id=reservation.group.client_id,
+    ).values_list('course_type__category__service_type', flat=True)
+    return CourseTemplate.objects.filter(course_type__category__client_id=reservation.group.client_id,
+        course_type__category__service_type__in=service_types,
         shared_class_enabled=False).filter(Q(is_active=True) | Q(pk__in=current_templates)).filter(
-        Q(resorts=resort) | Q(resorts__isnull=True),
+        Q(resorts__pk=reservation.resort_id) | Q(resorts__isnull=True),
     ).distinct()
 
 
@@ -195,7 +200,8 @@ def _coach_availability(reservation, courses, change, course_coach_id, *, langua
     checks = check_manual_assignment(proposed, bookings, coaches, busy, slots=slots)
     original_check = next((candidate for candidate in checks if candidate.coach.pk == course_coach_id), None)
     if original_check is not None and not original_check.reason_codes and not replacement:
-        return {'message': f'保留教練 {original.name}', 'blocked': False, 'candidates': []}
+        return {'message': f'保留教練 {original.name}', 'blocked': False, 'candidates': [],
+                'retained_coach_id': original.pk}
 
     if reservation.scheduling_locked:
         return {'message': '此課程已鎖定排課。原教練須可排，更換教練前請先解鎖。',
@@ -287,13 +293,13 @@ def _quote_item(group,reservation,change, *, imported=False):
     template_or_duration_changed = False
     courses=[];templates=[]
     current_templates = {booking.course_template_id or reservation.course_template_id for booking in existing.values()}
-    template_source = move_templates(reservation, resort) if moving else _same_resort_templates(group, resort, current_templates)
+    template_source = move_templates(reservation, resort) if moving else _same_resort_templates(reservation, current_templates)
     for item in change['courses']:
         booking=existing.get(item.get('booking_id'))
         template=template_source.select_related('course_type__category').prefetch_related('resorts','allowed_coaches','sessions').filter(
             pk=item['template_id'],course_type__category__client=group.client).first()
         if not template or (template.resorts.exists() and not template.resorts.filter(pk=resort.pk).exists()):
-            _fail('課程模板已停用或不適用此公司或雪場')
+            _fail('課程模板已停用或不適用此公司、雪場或服務類型')
         if item['end_time']<=item['start_time']:_fail('課程結束時間必須晚於開始時間')
         duration=_seconds(item['start_time'],item['end_time'])
         old_duration=_seconds(booking.start_time,booking.end_time) if booking else None
@@ -351,8 +357,6 @@ def _quote_item(group,reservation,change, *, imported=False):
         if availability.get('selected_coach_id'):
             specified, coach_id, coach = False, None, None
             coach_changed = reservation.is_preferred_coach
-        elif requested_coach_id and removes_specification:
-            _fail('原指定教練已指派。請保留原指定，或在預覽中明確選擇候補教練')
     elif coach and not moving and any(not coach_matches_course_template(coach, template) or
                        template.allowed_coaches.exists() and not template.allowed_coaches.filter(pk=coach.pk).exists()
                        for template in templates):
@@ -562,10 +566,12 @@ def amendment_editor_options(group):
     imported = _was_imported(group)
     now=timezone.localtime()
     blocked_move = move_block_reason(group)
-    for reservation in group.reservations.live().select_related('resort','course_type').prefetch_related('bookings','members'):
+    for reservation in group.reservations.live().select_related(
+        'group', 'resort', 'course_type__category', 'course_template__course_type__category',
+    ).prefetch_related('bookings','members'):
         bookings=list(reservation.bookings.live().all())
         current_templates={booking.course_template_id or reservation.course_template_id for booking in bookings}
-        templates = _same_resort_templates(group, reservation.resort, current_templates).select_related('course_type').prefetch_related('sessions')
+        templates = _same_resort_templates(reservation, current_templates).select_related('course_type').prefetch_related('sessions')
         blocked='此課程已結束或取消，不能直接修改' if reservation.status in {'completed','cancelled','deleted'} else '跨訂單團體班請使用整班調整' if reservation.shared_course_class_id else ''
         targets = []
         if not (blocked or blocked_move) and reservation.resort_id and reservation.resort.client_id == group.client_id:
@@ -651,7 +657,9 @@ def check_amendment_capacity(group, reservations, items):
 def quote_order_amendment(group,data,actor):
     if group.cancellation_requests.filter(status__in=['requested','approved','refunded']).exists():
         raise NotificationConflict('訂單已有取消或退款流程，請先處理完成再修改')
-    reservations={reservation.pk:reservation for reservation in group.reservations.live().all()}
+    reservations={reservation.pk:reservation for reservation in group.reservations.live().select_related(
+        'group', 'resort', 'course_type__category', 'course_template__course_type__category',
+    )}
     ids=[change['reservation_id'] for change in data['changes']]
     if len(set(ids))!=len(ids) or any(pk not in reservations for pk in ids):
         _fail('預約必須屬於這張訂單，且不可重複')

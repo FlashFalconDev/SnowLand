@@ -53,6 +53,12 @@ class AmendmentFullDayTests(TestCase):
         return Booking.objects.create(reservation=reservation, date=self.day, start_time=time(12),
             end_time=time(14), is_scheduled=True)
 
+    def specified_coach(self):
+        coach = self.coach('specified', assign=True)
+        self.reservation.is_preferred_coach = True
+        self.reservation.save(update_fields=['is_preferred_coach'])
+        return coach
+
     def draft(self, **changes):
         return {'changes': [{'reservation_id': self.reservation.pk, 'courses': [{
             'booking_id': self.booking.pk, 'template_id': self.full.pk, 'date': str(self.day),
@@ -145,6 +151,55 @@ class AmendmentFullDayTests(TestCase):
         self.assertEqual(self.booking.end_time, time(12))
         self.assertFalse(OrderAmendment.objects.exists())
 
+    def test_removing_specification_keeps_available_coach_on_same_type_six_hour_upgrade(self):
+        original = self.specified_coach()
+        self.full.course_type = self.template.course_type
+        self.full.duration_hours = 6
+        self.full.save(update_fields=['course_type', 'duration_hours'])
+        draft = self.draft(is_preferred_coach=False, preferred_coach_id=None)
+        quote = self.quote(draft)
+        self.assertFalse(quote['items'][0]['coach_availability']['blocked'])
+        response = self.confirm(draft, quote)
+        self.assertEqual(response.status_code, 201, response.data)
+        self.reservation.refresh_from_db()
+        self.booking.refresh_from_db()
+        self.assertFalse(self.reservation.is_preferred_coach)
+        self.assertEqual(self.reservation.preferred_coach_id, original.pk)
+        self.assertTrue(self.booking.is_scheduled)
+        self.assertEqual((self.booking.course_template_id, self.booking.end_time), (self.full.pk, time(15)))
+
+    def test_removing_specification_allows_alternate_when_original_coach_conflicts(self):
+        original = self.specified_coach()
+        alternate = self.coach('alternate')
+        self.occupy(original)
+        change = {'is_preferred_coach': False, 'preferred_coach_id': None}
+        draft = self.draft(**change)
+        quote = self.quote(draft)
+        availability = quote['items'][0]['coach_availability']
+        self.assertTrue(availability['blocked'])
+        self.assertEqual(availability['candidates'], [{'id': alternate.pk, 'name': alternate.name}])
+        self.assertEqual(self.confirm(draft, quote).status_code, 409)
+
+        draft = self.draft(**change, replacement_coach_id=alternate.pk)
+        response = self.confirm(draft, self.quote(draft))
+        self.assertEqual(response.status_code, 201, response.data)
+        self.reservation.refresh_from_db()
+        self.assertFalse(self.reservation.is_preferred_coach)
+        self.assertEqual(self.reservation.preferred_coach_id, alternate.pk)
+
+    def test_removing_specification_blocks_save_when_no_coach_is_available(self):
+        original = self.specified_coach()
+        self.occupy(original)
+        draft = self.draft(is_preferred_coach=False, preferred_coach_id=None)
+        quote = self.quote(draft)
+        availability = quote['items'][0]['coach_availability']
+        self.assertTrue(availability['blocked'])
+        self.assertEqual(availability['candidates'], [])
+        self.assertEqual(self.confirm(draft, quote).status_code, 409)
+        self.reservation.refresh_from_db()
+        self.assertTrue(self.reservation.is_preferred_coach)
+        self.assertEqual(self.reservation.preferred_coach_id, original.pk)
+
     def test_locked_time_edit_keeps_original_coach_and_blocks_replacement(self):
         original = self.coach('locked', assign=True)
         alternate = self.coach('alternate')
@@ -175,15 +230,21 @@ class AmendmentFullDayTests(TestCase):
         self.assertEqual(self.reservation.payment_amount, 17500)
         self.assertIsNone(self.reservation.preferred_coach_id)
 
-    def test_only_current_resort_and_tenant_active_templates_are_selectable(self):
+    def test_only_active_templates_for_current_resort_tenant_and_service_are_selectable(self):
         other = CourseType.objects.create(category=CourseCategory.objects.create(client=self.other_tenant, name='QA'), name='QA')
         external = CourseTemplate.objects.create(course_type=other, name='跨租戶', duration_hours=5)
         other_resort = CourseTemplate.objects.create(course_type=self.kind, name='其他雪場', duration_hours=5)
         other_resort.resorts.add(self.resort_b)
         inactive = CourseTemplate.objects.create(course_type=self.kind, name='停用', duration_hours=5, is_active=False)
+        photo_kind = CourseType.objects.create(category=CourseCategory.objects.create(
+            client=self.tenant, name='攝影', service_type=CourseCategory.SERVICE_TYPE_PHOTO), name='外拍')
+        photo = CourseTemplate.objects.create(course_type=photo_kind, name='雪地攝影', duration_hours=6, max_capacity=4)
+        photo.resorts.add(self.resort_a)
+        self.pricing.templates.add(photo)
         options = self.api.get(self.url.replace('amendment-quote/', 'amendment-options/'))
         ids = {row['id'] for row in options.data['data']['items'][0]['templates']}
-        for template in (external, other_resort, inactive):
+        self.assertIn(self.full.pk, ids)
+        for template in (external, other_resort, inactive, photo):
             with self.subTest(template=template.name):
                 self.assertNotIn(template.pk, ids)
                 draft = self.draft()

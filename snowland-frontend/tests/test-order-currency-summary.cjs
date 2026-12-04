@@ -18,13 +18,26 @@ const ordersSource = fs.readFileSync(path.join(root, 'src/admin/pages/OrdersPage
 const ordersAst = ts.createSourceFile('OrdersPage.tsx', ordersSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
 const pillCode = ordersAst.statements.filter(node =>
   (ts.isVariableStatement(node) && node.declarationList.declarations[0].name.getText(ordersAst) === 'PAYMENT_LABEL')
-  || (ts.isFunctionDeclaration(node) && node.name?.text === 'getPaymentPill')
+  || (ts.isFunctionDeclaration(node) && ['getPaymentPill', 'OrderListPaymentPills'].includes(node.name?.text))
 ).map(node => node.getText(ordersAst)).join('\n')
-const paymentPill = vm.runInNewContext(ts.transpileModule(pillCode + '\ngetPaymentPill', {}).outputText)
+const { getPaymentPill: paymentPill, OrderListPaymentPills } = vm.runInNewContext(ts.transpileModule(
+  pillCode + '\n({ getPaymentPill, OrderListPaymentPills })', { compilerOptions: { jsx: ts.JsxEmit.React } },
+).outputText, { React })
 const pending = {payment_status:'paid', received_settlement:twdReceipt, amendment_balance:{amount:300}}
 assert.equal(paymentPill(pending).label, '原款已收，差額待結清')
 assert.equal(paymentPill({...pending, amendment_balance:null}).label, '已付款')
 assert.equal(paymentPill({...pending, received_settlement:settlement}).label, '已付款')
+
+const listPayment = (payment_status, has_unrejected_transfer_report) => renderToStaticMarkup(
+  React.createElement(OrderListPaymentPills, { order: { payment_status, has_unrejected_transfer_report } }),
+)
+assert.match(listPayment('unpaid', true), /已回報待確認/)
+assert.match(listPayment('pending', true), /已回報待確認/)
+assert.match(listPayment('expired', true), /已過期.*已回報待確認/)
+assert.match(listPayment('unpaid', false), /未付款/)
+assert.doesNotMatch(listPayment('unpaid', false), /已回報待確認/)
+assert.doesNotMatch(listPayment('expired', false), /已回報待確認/)
+assert.equal((ordersSource.match(/<OrderListPaymentPills order=\{order\}/g) ?? []).length, 2)
 
 const ready=panel({settlement}),readyHtml=renderToStaticMarkup(ready)
 assert.ok(readyHtml.includes('日幣 JPY ¥ 45,000'))

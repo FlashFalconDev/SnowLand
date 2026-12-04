@@ -134,6 +134,8 @@ export interface Order {
   reservations: OrderReservation[]
   total_fee: number
   payment_status: PaymentStatus
+  has_unrejected_transfer_report: boolean
+  latest_payment_has_unrejected_transfer_report: boolean
   amendment_balance?: { amount: number; statuses: string[]; refund_action?: AmendmentRefundAction | null; settlement?: {currency:ForeignPaymentCurrency;amount:number} } | null
   payment_method: string
   capacity_conflict?: OrderCapacityConflict | null

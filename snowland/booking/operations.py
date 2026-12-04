@@ -19,7 +19,7 @@ from .schedule_publication import visible_assignments
 
 
 UNREJECTED_TRANSFER_REPORT = Q(
-    payment_method='TT', bank_account__regex=r'^[0-9]{5}$',
+    status__in=('pending', 'unpaid'), payment_method='TT', bank_account__regex=r'^[0-9]{5}$',
     DataJSON__transfer_report_rejected_at__isnull=True,
 )
 PAYMENT_RECONCILIATION = (
@@ -27,7 +27,7 @@ PAYMENT_RECONCILIATION = (
     | Q(bank_posted_date__isnull=False)
     | Q(DataJSON__settlement__confirmed_at__isnull=False)
     | Q(DataJSON__gateway_response__Status='SUCCESS')
-    | UNREJECTED_TRANSFER_REPORT
+    | (Q(status='unpaid') & UNREJECTED_TRANSFER_REPORT)
 )
 PAYMENT_WINDOW_STATUSES = ('auto_assigned', 'manually_assigned', 'form_filled')
 COURSE_COMPLETION_STATUSES = ('auto_assigned', 'manually_assigned', 'form_filled')
