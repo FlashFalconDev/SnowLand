@@ -491,8 +491,10 @@ def amendment_editor_options(group):
 
 
 def amendment_state(group):
+    # Evaluation-only display changes must not invalidate an order amendment preview.
+    member_fields = [field.attname for field in MemberDetail._meta.concrete_fields if field.name != 'evaluation_display_name']
     return amendment_digest({'order':order_snapshot(group),
-        'members':list(MemberDetail.objects.live().filter(reservation__group=group).order_by('pk').values()),
+        'members':list(MemberDetail.objects.live().filter(reservation__group=group).order_by('pk').values(*member_fields)),
         'payments':list(group.payments.live().order_by('pk').values('pk','status','updated_at')),
         'amendments':list(group.amendments.order_by('pk').values('pk','status','balance_amount','updated_at'))})
 

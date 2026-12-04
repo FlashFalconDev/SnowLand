@@ -12,7 +12,7 @@ from rest_framework.response import Response
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework import status
 from rest_framework.exceptions import PermissionDenied, ValidationError, NotFound
-from rest_framework.fields import IntegerField
+from rest_framework.fields import CharField, IntegerField
 from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.models import User
@@ -60,7 +60,8 @@ from booking.models import (
 )
 from booking.payment_access import PAYMENT_LINK_MAX_AGE, payment_url_for_group
 from booking.operations import (
-    CourseCompletionError, coach_course_reservations, confirm_course_completion, course_completion_block_reason,
+    COURSE_COMPLETION_STATUSES, CourseCompletionError, coach_course_reservations,
+    confirm_course_completion, course_completion_block_reason,
     reset_rescheduled_assessment, sync_pending_assessment_coach,
 )
 from booking.order_testing import (
@@ -3288,6 +3289,61 @@ class CourseEvaluationAdminViewSet(PayrollCsrfMixin, ModelViewSet):
             if not (media_action or media_only_patch):
                 raise PermissionDenied('行政僅能查看評量及加入課程附件，不能修改評語、進度或完成狀態')
 
+    @action(detail=False, methods=['patch'], url_path=r'display-name/(?P<member_id>[0-9]+)')
+    @transaction.atomic
+    def display_name(self, request, member_id, *args, **kwargs):
+        member_id = IntegerField(min_value=1, max_value=2**63 - 1).run_validation(member_id)
+        target = get_object_or_404(
+            MemberDetail.objects.live().filter(reservation__group__client=request.tenant)
+            .values('reservation_id', 'reservation__group_id'),
+            pk=member_id,
+        )
+        group = get_object_or_404(
+            ReservationGroup.objects.live().select_for_update(), pk=target['reservation__group_id'], client=request.tenant,
+        )
+        reservation = get_object_or_404(
+            Reservation.objects.live().exclude(status__in=('cancelled', 'deleted')).select_for_update(),
+            pk=target['reservation_id'], group=group,
+        )
+        if getattr(self, 'coach_scoped', False):
+            assigned = coach_course_reservations(request.tenant, request.user).filter(
+                pk=reservation.pk, status__in=(*COURSE_COMPLETION_STATUSES, 'completed'),
+            ).exists()
+            if not assigned:
+                raise PermissionDenied('只能編輯目前指派給自己的課程名額')
+        elif (not request.can_view_all_campuses or request.selected_campus_id is not None):
+            if group.campus_id not in _campus_ids(request):
+                raise NotFound('找不到這筆課程名額')
+        member = get_object_or_404(reservation.members.live().select_for_update(), pk=member_id)
+
+        field = 'evaluation_display_name'
+        if not isinstance(request.data, dict) or set(request.data) != {field}:
+            raise ValidationError({field: '請指定要儲存的評量顯示名'})
+        value = request.data[field]
+        if value is not None and not isinstance(value, str):
+            raise ValidationError({field: '評量顯示名必須是文字'})
+        try:
+            value = CharField(
+                allow_null=True, allow_blank=True, max_length=60,
+                error_messages={'max_length': '評量顯示名最多 60 字'},
+            ).run_validation(value) or None
+        except ValidationError as exc:
+            raise ValidationError({field: exc.detail[0]}) from exc
+
+        old_value = member.evaluation_display_name
+        if old_value != value:
+            member.evaluation_display_name = value
+            member.save(update_fields=[field])
+            LogEntry.objects.create(
+                user=request.user,
+                content_type=ContentType.objects.get_for_model(MemberDetail),
+                object_id=str(member.pk),
+                object_repr=f'課程名額 #{member.pk}',
+                action_flag=CHANGE,
+                change_message=json.dumps({'field': field, 'old': old_value, 'new': value}, ensure_ascii=False),
+            )
+        return Response({'code': 200, 'data': {field: value}})
+
     @action(detail=True, methods=['get', 'patch'], url_path='upload', parser_classes=[MultiPartParser])
     def upload_media(self, request, *args, **kwargs):
         from booking.media_files import course_media_url, save_course_upload
@@ -3392,6 +3448,7 @@ class CourseEvaluationAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         qs = qs.alias(member_full_name=Concat('member__user__first_name', Value(' '), 'member__user__last_name'))
         match = (
             Q(booking__reservation__group__order_number__icontains=search)
+            | Q(member__evaluation_display_name__icontains=search)
             | Q(member__insurance_data__full_name__icontains=search)
             | Q(member__learner__name__icontains=search, member__learner__client=self.request.tenant,
                 member__learner__owner_id=Coalesce('member__guardian_id', 'member__user_id'))

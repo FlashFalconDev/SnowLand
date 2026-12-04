@@ -1,12 +1,16 @@
+import json
 from datetime import datetime, time, timedelta
 from unittest.mock import patch
 from uuid import uuid4
 
+from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.auth.models import User
+from django.contrib.contenttypes.models import ContentType
 from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from API.order_amendments import amendment_state
 from Client.models import Client
 from Coach.course_summary import summarize_course_payroll
 from Coach.models import Coach, CoachCourseLevel, CoachResort
@@ -160,6 +164,102 @@ class CoachCourseCompletionTests(TestCase):
 
     def lesson_url(self, booking, member):
         return f'{self.evaluations_url}lesson-assessment/{booking.pk}/{member.pk}/'
+
+    def display_name_url(self, member, *, admin=False):
+        prefix = '/api/admin/snowland/evaluations/' if admin else self.evaluations_url
+        return f'{prefix}display-name/{member.pk}/'
+
+    def test_evaluation_display_name_updates_only_the_reservation_member_and_audits_changes(self):
+        reservation, booking, member = self.course(status='completed')
+        member.insurance_data = {'full_name': 'QA Legal Name', 'nickname': 'QA Legacy Nickname'}
+        member.save(update_fields=['insurance_data'])
+        evaluation = CourseEvaluation.objects.create(booking=booking, member=member, coach=self.coach)
+        _, other_booking, other_member = self.course(status='completed')
+        other = CourseEvaluation.objects.create(booking=other_booking, member=other_member, coach=self.coach)
+        admin_list = '/api/admin/snowland/evaluations/'
+        state = amendment_state(reservation.group)
+
+        url = self.display_name_url(member)
+        before = timezone.now()
+        response = self.api.patch(url, {'evaluation_display_name': '  QA Snow Name  '}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['data']['evaluation_display_name'], 'QA Snow Name')
+        for client, list_url in ((self.api, self.evaluations_url), (self.admin, admin_list)):
+            rows = client.get(list_url).data['data']['list']
+            names = {row['id']: row['member_name'] for row in rows}
+            self.assertEqual(names[evaluation.pk], 'QA Snow Name')
+            self.assertEqual(names[other.pk], other_member.display_name)
+        search = self.admin.get(admin_list, {'search': 'QA Snow Name'})
+        self.assertEqual([row['id'] for row in search.data['data']['list']], [evaluation.pk])
+        member.refresh_from_db()
+        self.assertEqual(member.display_name, 'QA Legal Name')
+        self.assertEqual(member.insurance_data, {'full_name': 'QA Legal Name', 'nickname': 'QA Legacy Nickname'})
+        self.assertEqual(amendment_state(reservation.group), state)
+        self.assertEqual(self.api.patch(url, {'evaluation_display_name': 'QA Snow Name'}, format='json').status_code, 200)
+
+        response = self.admin.patch(self.display_name_url(member, admin=True), {'evaluation_display_name': ''}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertIsNone(response.data['data']['evaluation_display_name'])
+        row = self.api.get(f'{self.evaluations_url}{evaluation.pk}/').data
+        self.assertEqual((row['member_name'], row['member_nickname']), ('QA Legal Name', 'QA Legacy Nickname'))
+        audit = list(LogEntry.objects.filter(
+            content_type=ContentType.objects.get_for_model(MemberDetail), object_id=str(member.pk),
+        ).order_by('pk'))
+        self.assertEqual([entry.user_id for entry in audit], [self.coach_user.pk, self.admin_user.pk])
+        self.assertTrue(all(entry.action_flag == CHANGE and before <= entry.action_time <= timezone.now() for entry in audit))
+        self.assertEqual([json.loads(entry.change_message) for entry in audit], [
+            {'field': 'evaluation_display_name', 'old': None, 'new': 'QA Snow Name'},
+            {'field': 'evaluation_display_name', 'old': 'QA Snow Name', 'new': None},
+        ])
+
+    def test_evaluation_display_name_permissions_scope_and_live_slot(self):
+        reservation, _, member = self.course(status='completed')
+        other_coach_user = User.objects.create_user('display-name-other-coach')
+        other_coach = Coach.objects.create(client=self.school, user=other_coach_user)
+        TenantStaffMembership.objects.create(client=self.school, user=other_coach_user, is_coach=True, role='coach')
+        outsider = APIClient()
+        outsider.force_authenticate(other_coach_user)
+        url = self.display_name_url(member)
+        data = {'evaluation_display_name': 'QA Name'}
+        self.assertEqual(outsider.patch(url, data, format='json').status_code, 403)
+        outsider.force_authenticate(self.learner)
+        self.assertEqual(outsider.patch(url, data, format='json').status_code, 403)
+        self.assertEqual(outsider.patch(self.display_name_url(member, admin=True), data, format='json').status_code, 403)
+
+        assistant = User.objects.create_user('display-name-assistant')
+        TenantStaffMembership.objects.create(client=self.school, user=assistant, is_manager=True, role='assistant')
+        outsider.force_authenticate(assistant)
+        self.assertEqual(outsider.patch(self.display_name_url(member, admin=True), data, format='json').status_code, 403)
+        foreign_school = Client.objects.create(name='QA Outside School', internal_code='outside-display-name')
+        _, _, foreign_member = self.course(tenant=foreign_school, status='completed')
+        self.assertEqual(self.api.patch(self.display_name_url(foreign_member), data, format='json').status_code, 404)
+        self.assertEqual(self.admin.patch(self.display_name_url(foreign_member, admin=True), data, format='json').status_code, 404)
+
+        reservation.preferred_coach = other_coach
+        reservation.save(update_fields=['preferred_coach'])
+        self.assertEqual(self.api.patch(url, data, format='json').status_code, 403)
+        outsider.force_authenticate(other_coach_user)
+        self.assertEqual(outsider.patch(url, data, format='json').status_code, 200)
+        member.is_active = False
+        member.save(update_fields=['is_active'])
+        self.assertEqual(outsider.patch(url, data, format='json').status_code, 404)
+        self.assertEqual(self.admin.patch(self.display_name_url(member, admin=True), data, format='json').status_code, 404)
+
+    def test_evaluation_display_name_validates_and_works_before_an_evaluation_exists(self):
+        _, booking, member = self.course()
+        url = self.display_name_url(member)
+        for data in ({}, {'evaluation_display_name': 42}, {'evaluation_display_name': '雪' * 61}):
+            with self.subTest(data=data):
+                self.assertEqual(self.api.patch(url, data, format='json').status_code, 400)
+        self.assertFalse(LogEntry.objects.exists())
+        maximum = '雪' * 60
+        response = self.api.patch(url, {'evaluation_display_name': f'  {maximum}  '}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertFalse(CourseEvaluation.objects.filter(booking=booking, member=member).exists())
+        self.assertEqual(self.rows()[0]['evaluations'][0]['member_name'], maximum)
+        response = self.api.patch(url, {'evaluation_display_name': None}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.rows()[0]['evaluations'][0]['member_name'], member.display_name)
 
     def test_coach_and_admin_confirm_with_the_same_effects_and_keep_the_first_actor(self):
         for coach_confirms in (True, False):
