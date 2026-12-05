@@ -5207,6 +5207,10 @@ class MemberAuthAPI(APIView):
         }
 
 
+def google_login_error(error_code, message, status, *, code=None):
+    return Response({'code': status if code is None else code, 'msg': message, 'error_code': error_code}, status=status)
+
+
 class GoogleLoginAPI(APIView):
     """
     POST /booking/<client_code>/api/google-login/
@@ -5274,7 +5278,7 @@ class GoogleLoginAPI(APIView):
         except TenantResolutionError as exc:
             return Response({'error': str(exc)}, status=404)
         import json
-        import time
+        from google.auth.exceptions import TransportError
         from django.contrib.auth.models import User
         from Control.models import UserProfile
 
@@ -5284,21 +5288,31 @@ class GoogleLoginAPI(APIView):
         if request.body:
             try:
                 body = json.loads(request.body)
-                credential = body.get('credential')
+                if isinstance(body, dict):
+                    credential = body.get('credential')
             except json.JSONDecodeError:
                 pass
 
         # 方式 1: 前端發送 Google JWT credential
         if credential:
+            if not isinstance(credential, str):
+                return google_login_error('credential_rejected', 'Google 登入憑證格式不正確', 400)
             try:
                 from snowland.google_auth import verify_google_oauth2_token
 
                 # 驗證 Google JWT token
                 configured_google_client_id = google_client_id(tenant)
                 if not configured_google_client_id:
-                    return Response({'code': 503, 'msg': 'Google 登入尚未完成設定'}, status=503)
+                    return google_login_error('configuration', 'Google 登入尚未完成設定', 503)
 
-                idinfo = verify_google_oauth2_token(credential, configured_google_client_id)
+                try:
+                    idinfo = verify_google_oauth2_token(credential, configured_google_client_id, timeout=4)
+                except TransportError:
+                    return google_login_error('verification_unavailable', 'Google 驗證服務暫時無法使用，請稍後重試', 503)
+                except ValueError as error:
+                    if 'audience' in str(error).lower():
+                        return google_login_error('audience_mismatch', 'Google 登入設定與此學校不符，請聯絡客服', 400)
+                    return google_login_error('credential_rejected', 'Google 登入憑證無法驗證，請重新登入', 400)
 
                 # 獲取用戶資訊
                 email = idinfo.get('email')
@@ -5306,7 +5320,7 @@ class GoogleLoginAPI(APIView):
                 picture = idinfo.get('picture')
 
                 if not email:
-                    return Response({'code': 400, 'msg': 'Google token 中缺少 email'})
+                    return google_login_error('credential_rejected', 'Google token 中缺少 email', 200, code=400)
 
                 # 獲取或創建 Django User
                 user, _ = User.objects.get_or_create(
@@ -5321,7 +5335,7 @@ class GoogleLoginAPI(APIView):
                 with transaction.atomic():
                     user = User.objects.select_for_update().get(pk=user.pk)
                     if not user.is_active:
-                        return Response({'code': 403, 'msg': '會員帳號已停用'}, status=403)
+                        return google_login_error('account_disabled', '會員帳號已停用', 403)
                     UserProfile.objects.get_or_create(user=user)
                     profile = school_member_profile(user, tenant)
                     user.backend = 'django.contrib.auth.backends.ModelBackend'
@@ -5346,10 +5360,11 @@ class GoogleLoginAPI(APIView):
                     'jwt': jwt_token,
                 })
 
-            except Exception as e:
-                import traceback
-                traceback.print_exc()
-                return Response({'code': 400, 'msg': f'Google token 驗證失敗: {str(e)}'})
+            except User.MultipleObjectsReturned:
+                return google_login_error('account_conflict', '此 Google 帳號對應多筆會員資料，請聯絡客服核對', 409)
+            except Exception as error:
+                logger.error('Google login could not establish a session (%s)', type(error).__name__)
+                return google_login_error('session_unavailable', '無法建立登入工作階段，請稍後重試', 500)
 
         # 方式 2: 檢查是否已登入（Django allauth session）
         if request.user.is_authenticated:
