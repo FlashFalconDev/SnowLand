@@ -5,9 +5,12 @@ async function check(stored,preLogin){
   const window={location:{pathname:'/auth/callback',search:'',href:'original'}}
   const storage={getItem:k=>values.get(k)||null,setItem:(k,v)=>values.set(k,v),removeItem:k=>values.delete(k)}
   const tenant=require('./helpers/tenant-harness.cjs')(window,storage)
-  const scope={React,exports:{},window,localStorage:storage,URLSearchParams,console:{error(){}},setTimeout:fn=>fn(),
+  const scope={React,exports:{},window,localStorage:storage,URLSearchParams,console:{error(){}},setTimeout:fn=>fn(),clearTimeout,AbortController,
     fetch:async(url,options)=>{calls.push({url,options});return{ok:true,json:async()=>({code:200,user:{email:'qa@example.test',name:'School A'}})}},
-    require:name=>name==='react'?{...React,useState:initial=>[initial,value=>status.push(value)],useEffect:fn=>fn()}:name==='@/utils/tenant'?tenant:require(name)}
+    require:name=>name==='react'?{...React,useState:initial=>[initial,value=>status.push(value)],useEffect:fn=>fn()}:name==='@/utils/tenant'?tenant:
+      name==='@/utils/requestDeadline'?{requestJsonWithDeadline:async(url,options)=>{
+        const response=await scope.fetch(url,options);return{response,data:await response.json()}
+      }}:require(name)}
   vm.runInNewContext(ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.React,target:ts.ScriptTarget.ES2020}}).outputText,scope)
   scope.exports.default();await new Promise(setImmediate)
   return{calls,window,values,status}

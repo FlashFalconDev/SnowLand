@@ -7,6 +7,7 @@ from django.core.exceptions import ValidationError as InvalidEmail
 from rest_framework import serializers
 from .manual_notifications import NotificationConflict
 from .order_email_notifications import mail_mode
+from booking.insurance_cutoff import insurance_cutoff_date, insurance_intake_closed
 from booking.legal_documents import get_current_waiver, waiver_requires_resign
 from booking.pre_course_questions import insurance_questions_need_update
 
@@ -42,6 +43,8 @@ def reminder_preview(member, field):
     if field == 'insurance' and member.insurance_processing_status == 'ineligible':
         raise NotificationConflict('不符投保資格的學員不發送保險資料提醒')
     group = member.reservation.group
+    if field == 'insurance' and insurance_intake_closed(member, insurance_cutoff_date(group.client)):
+        raise NotificationConflict('已超過加保截止時間，無法發送保險資料提醒。')
     document = get_current_waiver(group.client)
     requires_resign = field == 'waiver' and waiver_requires_resign(member, document)
     requires_update = field == 'insurance' and insurance_questions_need_update(member, document)

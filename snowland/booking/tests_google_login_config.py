@@ -66,3 +66,25 @@ class GoogleLoginConfigurationTests(TestCase):
                     verify_google_oauth2_token('qa', 'qa-audience')
                 verify_token.assert_called_once()
         sleep.assert_not_called()
+
+    @patch('snowland.google_auth.verify_google_oauth2_token')
+    def test_member_login_categorizes_verifier_errors_without_echoing_raw_details(self, verify_token):
+        from Client.models import Client
+        from google.auth.exceptions import TransportError
+
+        Client.objects.create(name='QA', internal_code='snowland')
+        for error, http_status, category in (
+            (ValueError('Wrong audience: internal dummy detail'), 400, 'audience_mismatch'),
+            (ValueError('Invalid credential: internal dummy detail'), 400, 'credential_rejected'),
+            (TransportError('HTTP timeout: internal dummy detail'), 503, 'verification_unavailable'),
+        ):
+            with self.subTest(category=category):
+                verify_token.side_effect = error
+                request = APIRequestFactory().post(
+                    '/booking/snowland/api/google-login/', {'credential': 'qa'}, format='json',
+                )
+                response = GoogleLoginAPI.as_view()(request, client_code='snowland')
+                self.assertEqual(response.status_code, http_status)
+                self.assertEqual(response.data['error_code'], category)
+                self.assertNotIn('internal dummy detail', str(response.data))
+                self.assertEqual(verify_token.call_args.kwargs['timeout'], 4)

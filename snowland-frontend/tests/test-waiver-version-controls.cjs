@@ -13,7 +13,10 @@ function harness(patch={}, eligibilityEnabled=false, additionalRows=[]){
  const context=vm.createContext({React,exports:{},cardClass:'',inputClass:'',
   useQueryClient:()=>({invalidateQueries(){}}),useNotification:()=>({success(){},error(){}}),
   useState:initial=>{const slot=cursor++;if(!(slot in states))states[slot]=initial;return[states[slot],value=>states[slot]=typeof value==='function'?value(states[slot]):value]},
-  useMemo:callback=>callback(),useQuery:()=>({data:{rows:[row,...additionalRows],eligibilityEnabled},isLoading:false,isError:false,refetch(){}}),
+  useMemo:callback=>callback(),useQuery:({queryKey})=>{
+   const rows=[row,...additionalRows].filter(record=>queryKey.at(-1)===true||record.insurance_processing_status!=='ineligible')
+   return {data:{rows,eligibilityEnabled},isLoading:false,isError:false,refetch(){}}
+  },
   fetchAdminMe:()=>{}, useSiteLink:path=>path, hasAdminPermission:()=>false,
   useMutation:()=>({isPending:false,mutate(){}}),InsuranceCalendar:()=>null,InsuranceDetail:()=>null,
   InsuranceReminderDialog:Dialog,insuranceDayRecords:rows=>rows,Empty:()=>null,Loader2:()=>null,
@@ -36,12 +39,16 @@ assert.ok(html.includes('提醒補聲明書'));assert.ok(html.includes('標記�
 html=renderToStaticMarkup(harness({can_remind:false,can_mark_complete:false}).render())
 assert.ok(html.includes('需重新簽署'));assert.ok(!html.includes('提醒重新簽署'));assert.ok(!html.includes('標記聲明書完成'))
 assert.doesNotMatch(renderToStaticMarkup(harness().render()),/<option value="ineligible"/)
-assert.match(renderToStaticMarkup(harness({},true).render()),/<option value="ineligible">不符投保資格/)
+assert.doesNotMatch(renderToStaticMarkup(harness({},true).render()),/<option value="ineligible"/)
 app=harness({insurance_processing_status:'ineligible',insurance_completed_at:null,waiver_completed_at:null,
   waiver_requires_resign:false},false,[{id:43,member_name:'QA 其他學員',course_dates:[],insurance_processing_status:'pending'}])
 tree=app.render();html=renderToStaticMarkup(tree)
 assert.match(html,/全部投保進度/)
 assert.match(html,/QA 其他學員/)
+assert.doesNotMatch(html,/QA學員/)
+const toggle = tree => find(tree,node=>node.type==='input'&&node.props.type==='checkbox')
+toggle(tree).props.onChange({target:{checked:true}})
+tree=app.render();html=renderToStaticMarkup(tree)
 assert.match(html,/<option value="ineligible">不符投保資格/)
 assert.match(html,/投保進度：<\/span>不符投保資格/)
 assert.doesNotMatch(html,/提醒補保險資料/)
@@ -50,6 +57,10 @@ find(tree,node=>node.type==='select'&&node.props['aria-label']==='投保作業�
 html=renderToStaticMarkup(app.render())
 assert.match(html,/QA學員/)
 assert.doesNotMatch(html,/QA 其他學員/)
+toggle(app.render()).props.onChange({target:{checked:false}})
+html=renderToStaticMarkup(app.render())
+assert.match(html,/QA 其他學員/)
+assert.doesNotMatch(html,/QA學員/)
 async function testDialogRejections(){
  const dialogSource=fs.readFileSync(path.join(root,'src/admin/components/InsuranceReminderDialog.tsx'),'utf8')
  for(const status of [400,401,403,404,409,502,undefined]){

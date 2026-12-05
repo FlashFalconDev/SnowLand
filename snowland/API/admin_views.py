@@ -53,6 +53,10 @@ from Coach.course_summary import summarize_course_payroll
 from Coach.models import Coach, CoachLeaveRequest, CoachPayRule, PayrollStatement, StaffIncentiveRule
 from Resorts.models import Resorts, Campus, PaymentAccount, OperatingPolicy
 from Coursekit.models import CourseCategory, CourseType, CourseTemplate, CourseSession, CoursePricing, SeasonSetting, DiscountCode
+from booking.insurance_cutoff import (
+    INSURANCE_CUTOFF_MESSAGE, insurance_cutoff_date, insurance_intake_closed,
+    preserve_insurance_intake, with_insurance_history,
+)
 from booking.models import (
     ReservationGroup, Reservation, Booking, MemberDetail, Payment, SharedCourseClass,
     CancellationRequest, CourseEvaluation, NotificationTemplate, NotificationDelivery,
@@ -418,12 +422,13 @@ BOOKING_EDIT_RESET_STATUSES = ('auto_assigned', 'manually_assigned', 'pending_co
 COACH_VISIBLE_PAYMENT_STATUSES = ['pending', 'paid']
 
 
-def _with_current_schedule_payment(queryset, group_field, *, historical=False):
+def _with_current_schedule_payment(queryset, group_field, *, historical=False, unpaid_scope=None):
     payments = Payment.all_objects.all() if historical else Payment.objects.live()
     latest = payments.filter(reservation_group_id=OuterRef(group_field)).order_by('-created_at', '-pk')
-    return queryset.alias(_schedule_payment_status=Subquery(latest.values('status')[:1])).filter(
-        _schedule_payment_status__in=COACH_VISIBLE_PAYMENT_STATUSES,
-    )
+    visible = Q(_schedule_payment_status__in=COACH_VISIBLE_PAYMENT_STATUSES)
+    if unpaid_scope is not None:
+        visible |= Q(_schedule_payment_status='unpaid') & unpaid_scope
+    return queryset.alias(_schedule_payment_status=Subquery(latest.values('status')[:1])).filter(visible)
 
 
 def _equipment_assistance_calendar_items(
@@ -2106,34 +2111,54 @@ class OrderAdminViewSet(ModelViewSet):
         search = (params.get('search') or '').strip()
         if search:
             # SN 是序列化器算出來的虛擬欄位(YYYYMMDD-NNNN),DB 無法直接查
-            # 解法:從輸入末尾抓最後一段純數字當訂單 id,可兼容新格式 / 舊 SL 格式 / 純數字
+            # 完整比對新格式、舊 SL 格式或純數字，避免把聯絡人電話尾碼當成訂單 ID。
             import re
+            order_id_match = re.fullmatch(r'(?:\d{8}-|SL-\d{8}-)?(\d+)', search)
             if self._is_campus_order_viewer():
                 search_q = (
                     Q(order_number__icontains=search)
                     | Q(user__first_name__icontains=search)
                     | Q(user__isnull=True, name__icontains=search)
                 )
-                tail_digits = re.fullmatch(r'(?:\d{8}-|SL-\d{8}-)?(\d+)', search)
             else:
+                members = MemberDetail.objects.live().filter(reservation__group_id=OuterRef('pk')).alias(
+                    participant_name=Concat('user__first_name', Value(' '), 'user__last_name'),
+                ).filter(
+                    Q(insurance_data__full_name__icontains=search)
+                    | Q(participant_name__icontains=search)
+                    | Q(user__username__icontains=search, user__first_name='', user__last_name='')
+                    | Q(learner__name__icontains=search, learner__client=self.request.tenant,
+                        learner__owner_id=Coalesce('guardian_id', 'user_id'))
+                )
+                legacy_contacts = Payment.objects.live().filter(reservation_group_id=OuterRef('pk')).filter(
+                    Q(DataJSON__contact__name__icontains=search)
+                    | Q(DataJSON__contact__email__icontains=search)
+                    | Q(DataJSON__contact__phone__icontains=search)
+                )
+                qs = qs.alias(orderer_name=Concat('user__first_name', Value(' '), 'user__last_name'))
                 search_q = (
                     Q(order_number__icontains=search)
                     | Q(user__username__icontains=search)
                     | Q(user__first_name__icontains=search)
                     | Q(user__last_name__icontains=search)
+                    | Q(orderer_name__icontains=search)
                     | Q(user__email__icontains=search)
                     | Q(name__icontains=search)
+                    | Q(booking_contact__name__icontains=search)
+                    | Q(booking_contact__email__icontains=search)
+                    | Q(booking_contact__phone__icontains=search)
+                    | (Q(booking_contact={}) & Exists(legacy_contacts))
+                    | Exists(members)
                 )
-                tail_digits = re.search(r'(\d+)\s*$', search)
                 if self.action in ('list', 'export') and re.fullmatch(r'[0-9]{5}', search):
                     latest_bank_account = Payment.objects.live().filter(reservation_group_id=OuterRef('pk')).order_by(
                         '-created_at', '-pk',
                     ).values('bank_account')[:1]
                     qs = qs.alias(order_bank_account=Subquery(latest_bank_account))
                     search_q |= Q(order_bank_account=search)
-            if tail_digits:
+            if order_id_match:
                 try:
-                    search_q |= Q(id=int(tail_digits.group(1)))
+                    search_q |= Q(id=int(order_id_match.group(1)))
                 except ValueError:
                     pass
             qs = qs.filter(search_q)
@@ -3711,6 +3736,8 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         ).select_related(
             'user', 'guardian', 'reservation__group__campus', 'reservation__group__client'
         ).prefetch_related('reservation__bookings')
+        if self.action in ('list', 'retrieve'):
+            qs = with_insurance_history(qs)
         if _campus_ids(self.request) and (
             not self.request.can_view_all_campuses or self.request.selected_campus_id is not None
         ):
@@ -3734,6 +3761,8 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         elif status_filter == 'completed':
             qs = qs.filter(insurance_completed_at__isnull=False, waiver_completed_at__isnull=False).exclude(stale_signature | stale_insurance)
         if self.action == 'list':
+            if self.request.query_params.get('include_ineligible') != '1':
+                qs = qs.exclude(insurance_processing_status='ineligible')
             processing_status = self.request.query_params.get('processing_status')
             if processing_status in dict(MemberDetail.INSURANCE_PROCESSING_CHOICES):
                 qs = qs.filter(insurance_processing_status=processing_status)
@@ -3757,7 +3786,30 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             response.data['data'].update(list=rows, total=len(rows))
         enabled, _ = insurance_eligibility_settings(request.tenant)
         response.data['data']['insurance_eligibility_enabled'] = enabled
+        if request.query_params.get('export') == 'csv':
+            return self._export_summary(response.data['data']['list'], request.query_params)
         return response
+
+    @staticmethod
+    def _export_summary(records, params):
+        from .dashboard_reports import csv_report
+
+        date = params.get('course_date')
+        search = (params.get('search') or '').strip().lower()
+        labels = dict(MemberDetail.INSURANCE_PROCESSING_CHOICES)
+        rows = [['學員', '訂單編號', '校區', '課程日期', '投保進度']]
+        for record in records:
+            course_dates = [str(course_date) for course_date in record['course_dates']]
+            if date and date not in course_dates:
+                continue
+            searchable = ' '.join(record[key] or '' for key in ('member_name', 'sn', 'order_number', 'campus_name'))
+            if search and search not in searchable.lower():
+                continue
+            rows.append([
+                record['member_name'], record['sn'] or record['order_number'], record['campus_name'],
+                '、'.join(course_dates), labels.get(record['insurance_processing_status'], '待行政確認'),
+            ])
+        return csv_report(rows, 'insurance-records.csv')
 
     @action(detail=True, methods=['get'], url_path='document-number')
     @sensitive_variables()
@@ -3792,6 +3844,8 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             return Response({'msg': ID_CONFLICT}, status=409)
         if member.reservation.status in {'cancelled', 'deleted'}:
             return Response({'msg': '此課程已取消，無法更正保險證件'}, status=409)
+        if not existing.get('id_number') and insurance_intake_closed(member, insurance_cutoff_date(client)):
+            return Response({'msg': INSURANCE_CUTOFF_MESSAGE}, status=400)
         if identity_changes_locked(member, has_deduction=identity_deductions(client.pk).filter(
             member_record_id=member.pk,
         ).exists()):
@@ -3808,6 +3862,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                 changes[key] = {'before': before, 'after': after}
         if not changes:
             return Response({'msg': '證件資料相同，請核對要更正的內容'}, status=400)
+        member.pre_course_answers = preserve_insurance_intake(member, member.pre_course_answers)
         member.insurance_data = {**existing, 'id_type': corrected['id_type'], 'id_number': corrected['id_number'], 'id_version': version + 1}
         member.insurance_completed_at = None
         if member.insurance_processing_status != 'ineligible':
@@ -3815,7 +3870,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         member.insurance_processing_updated_at = timezone.now()
         member.insurance_processing_updated_by = request.user
         member.save(update_fields=[
-            'insurance_data', 'insurance_completed_at', 'insurance_processing_status',
+            'pre_course_answers', 'insurance_data', 'insurance_completed_at', 'insurance_processing_status',
             'insurance_processing_updated_at', 'insurance_processing_updated_by',
         ])
         InsuranceIdentityCorrection.objects.create(
@@ -3898,12 +3953,22 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                     return Response({'code': 400, 'msg': '不符投保資格時無法新增投保金額'}, status=400)
             elif previous_status == 'ineligible' and next_status != 'checking':
                 return Response({'code': 400, 'msg': '不符投保資格僅能復原為對資料中'}, status=400)
+            starts_insurance = (
+                next_status in {'processing', 'insured'}
+                or (next_status != 'ineligible' and (data['premium_amount'] or 0) > 0)
+            )
+            if starts_insurance and insurance_intake_closed(member, insurance_cutoff_date(client)):
+                return Response({'code': 400, 'msg': INSURANCE_CUTOFF_MESSAGE}, status=400)
             if next_status == 'insured' and previous_status != 'insured' and not data['confirm_insured']:
                 return Response({'code': 400, 'msg': '請確認已在保險公司完成投保；系統只記錄狀態，不會自動投保'}, status=400)
             if (client.internal_code == 'snowland' and next_status == 'insured' and previous_status != 'insured'
                     and not insurance_id_ready(member.insurance_data)):
                 return Response({'code': 400, 'msg': ID_REQUIRED}, status=400)
             fields = ['insurance_processing_status', 'insurance_processing_updated_at', 'insurance_processing_updated_by']
+            answers = preserve_insurance_intake(member, member.pre_course_answers)
+            if answers != member.pre_course_answers:
+                member.pre_course_answers = answers
+                fields.append('pre_course_answers')
             if next_status != 'ineligible':
                 record_premium(member, account_for_update(client), insurance_ledger_settings(client),
                                request.user, data, fingerprint, can_deduct=can_deduct)
@@ -3931,6 +3996,8 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         document = get_current_waiver(request.tenant)
         if field == 'waiver' and (waiver_requires_resign(member, document) or document['questions'] and not member.waiver_signature):
             return Response({'code': 409, 'msg': '課程或文件已更新，須由會員重新簽署，不能人工標記略過'}, status=409)
+        if field == 'insurance' and insurance_intake_closed(member, insurance_cutoff_date(request.tenant)):
+            return Response({'code': 400, 'msg': INSURANCE_CUTOFF_MESSAGE}, status=400)
         if field == 'insurance' and insurance_questions_need_update(member, document):
             return Response({'code': 409, 'msg': '請先由學員補齊保險必填題目'}, status=409)
         if field == 'insurance' and request.tenant.internal_code == 'snowland' and not insurance_id_ready(member.insurance_data):
@@ -4638,12 +4705,18 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
             Q(reservation__preferred_coach__isnull=False) &
             Q(reservation__status__in=SCHEDULED_RESERVATION_STATUSES)
         )
+        photo = photography_booking_filter()
+        needs_assignment = Q(reservation__status__in=('created', 'manual_assignment_needed', 'auto_assignment_failed'))
+        has_no_coach = Q(reservation__preferred_coach__isnull=True)
+        unassigned_courses = (
+            needs_assignment | (has_no_coach & Q(reservation__status__in=('pending_coach_confirmation', 'form_filled')))
+        ) & ~photo
         qs = Booking.objects.live().filter(
             reservation__group__client=tenant,
         ).exclude(
-            reservation__status__in=['deleted', 'cancelled', 'auto_assignment_failed'],
-        ).filter(
-            scheduled_course_q | photography_booking_filter()
+            reservation__status__in=['deleted', 'cancelled'],
+        ).exclude(reservation__shared_course_class__status='cancelled').filter(
+            scheduled_course_q | (photo & ~Q(reservation__status='auto_assignment_failed')) | unassigned_courses
         ).select_related(
             'reservation',
             'reservation__resort',
@@ -4653,8 +4726,13 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
             'reservation__course_type',
             'reservation__course_type__category',
             'reservation__course_template',
+        ).annotate(
+            preferred_coach_unassigned=needs_assignment & ~has_no_coach & ~photo,
         ).distinct().order_by('date', 'start_time')
-        qs = _with_current_schedule_payment(qs, 'reservation__group_id')
+        qs = _with_current_schedule_payment(qs, 'reservation__group_id', unpaid_scope=unassigned_courses)
+        profile = staff_profile(self.request.user, tenant)
+        if not (profile and profile.role in ('campus_manager', 'campus_principal')):
+            qs = qs.annotate(is_unpaid=Q(_schedule_payment_status='unpaid'))
         if _campus_ids(self.request) and (
             not self.request.can_view_all_campuses or self.request.selected_campus_id is not None
         ):

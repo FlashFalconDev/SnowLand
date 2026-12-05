@@ -1,0 +1,85 @@
+from datetime import timedelta
+from zoneinfo import ZoneInfo
+
+from django.db.models import Exists, OuterRef
+from django.utils import timezone
+
+from Client.tenant_settings import insurance_cutoff_days
+
+from .insurance_identity import identity_deductions
+from .models import MemberCourseDocumentRevision
+
+
+INSURANCE_CUTOFF_MESSAGE = '已超過加保截止時間，無法新增保險。'
+INSURANCE_ONLY_FIELDS = ('id_type', 'id_number', 'address')
+INSURANCE_INTAKE_STARTED = 'insurance_intake_started'
+STARTED_STATUSES = ('processing', 'insured')
+TAIPEI = ZoneInfo('Asia/Taipei')
+
+
+def insurance_cutoff_date(tenant):
+    return timezone.localdate(timezone=TAIPEI) + timedelta(days=insurance_cutoff_days(tenant))
+
+
+def insurance_course_dates(reservation):
+    if reservation.status in {'cancelled', 'deleted'}:
+        return []
+    # The reverse booking manager includes archived rows, even when prefetched.
+    return sorted({booking.date for booking in reservation.bookings.all() if not booking.is_deleted})
+
+
+def _has_current_intake_evidence(member):
+    answers = member.pre_course_answers
+    return (
+        (isinstance(answers, dict) and answers.get(INSURANCE_INTAKE_STARTED) is True)
+        or bool(member.insurance_completed_at)
+        or (member.insurance_premium_amount or 0) > 0
+        or member.insurance_processing_status in STARTED_STATUSES
+    )
+
+
+def preserve_insurance_intake(member, answers):
+    """Carry forward proof before a form or processing change clears the original fields."""
+    if _has_current_intake_evidence(member):
+        return {**(answers if isinstance(answers, dict) else {}), INSURANCE_INTAKE_STARTED: True}
+    return answers
+
+
+def _course_insurance_history(member_id):
+    return MemberCourseDocumentRevision.objects.live().filter(
+        member_id=member_id, snapshot__insurance_processing_status__in=STARTED_STATUSES,
+    )
+
+
+def with_insurance_history(queryset):
+    return queryset.annotate(_has_insurance_history=(
+        Exists(_course_insurance_history(OuterRef('pk')))
+        | Exists(identity_deductions(OuterRef('reservation__group__client_id')).filter(member_record_id=OuterRef('pk')))
+    ))
+
+
+def insurance_intake_closed(member, cutoff, *, dates=None):
+    if _has_current_intake_evidence(member):
+        return False
+    if dates is None:
+        dates = insurance_course_dates(member.reservation)
+    if not dates or min(dates) > cutoff:
+        return False
+    if hasattr(member, '_has_insurance_history'):
+        return not member._has_insurance_history
+    if member.pk is None:
+        return True
+    return not (
+        _course_insurance_history(member.pk).exists()
+        or identity_deductions(member.reservation.group.client_id).filter(member_record_id=member.pk).exists()
+    )
+
+
+def changes_insurance_fields(submitted, previous):
+    if not isinstance(submitted, dict):
+        return False
+    previous = previous if isinstance(previous, dict) else {}
+    return any(
+        str(submitted.get(key) or '').strip() not in ('', str(previous.get(key) or '').strip())
+        for key in INSURANCE_ONLY_FIELDS
+    )
