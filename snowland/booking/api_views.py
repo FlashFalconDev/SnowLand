@@ -32,6 +32,8 @@ from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from collections import deque
 from datetime import datetime, time as dt_time, timedelta
 import logging
+from pathlib import Path
+from traceback import extract_tb
 from uuid import UUID
 
 from Client.models import Client, SiteContent
@@ -70,7 +72,7 @@ from .insurance_identity import (
 )
 from .insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, INSURANCE_ONLY_FIELDS, changes_insurance_fields, insurance_cutoff_date,
-    insurance_intake_closed,
+    insurance_intake_closed, preserve_insurance_intake, with_insurance_history,
 )
 from .participant_forms import GUARDIAN_AGE_LIMIT, insurance_details_complete, participant_age, signer_details_complete
 from .participant_invitations import InvitationError, accept_invitation, binding_status, check_invitation, issue_invitation
@@ -3191,7 +3193,7 @@ class MemberCenterAPI(APIView):
                 'reservations': reservations,
             })
 
-        member_details = list(MemberDetail.objects.live().filter(
+        member_details = list(with_insurance_history(MemberDetail.objects.live().filter(
             Q(user=request.user) | Q(guardian=request.user),
             reservation__group__client=tenant,
         ).select_related(
@@ -3199,7 +3201,7 @@ class MemberCenterAPI(APIView):
             'reservation__course_template', 'reservation__preferred_coach', 'user',
         ).prefetch_related('reservation__bookings').order_by(
             '-reservation__group__created_at', 'reservation_id', 'id',
-        ))
+        )))
         student_counts = {}
         student_numbers = {}
         # Number seats across the whole course, not just the current viewer's visible learners.
@@ -3666,7 +3668,7 @@ class MemberCenterAPI(APIView):
             member.snowboard_skills = snowboard_skills
             member.ski_skills = ski_skills
             member.insurance_data = insurance_data
-            member.pre_course_answers = answers_snapshot
+            member.pre_course_answers = preserve_insurance_intake(member, answers_snapshot)
             member.waiver_signature = waiver_signature if waiver_agreed else ''
             member.waiver_document_version = waiver_document['version'] if waiver_agreed else ''
             member.waiver_document_snapshot = waiver_document['body'] if waiver_agreed else ''
@@ -5363,7 +5365,9 @@ class GoogleLoginAPI(APIView):
             except User.MultipleObjectsReturned:
                 return google_login_error('account_conflict', '此 Google 帳號對應多筆會員資料，請聯絡客服核對', 409)
             except Exception as error:
-                logger.error('Google login could not establish a session (%s)', type(error).__name__)
+                location = extract_tb(error.__traceback__, limit=-1)[0]
+                logger.error('Google login could not establish a session (%s at %s:%s in %s)',
+                             type(error).__name__, Path(location.filename).name, location.lineno, location.name)
                 return google_login_error('session_unavailable', '無法建立登入工作階段，請稍後重試', 500)
 
         # 方式 2: 檢查是否已登入（Django allauth session）

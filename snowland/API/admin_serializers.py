@@ -2915,10 +2915,13 @@ class CustomerAdminSerializer(serializers.Serializer):
 
 class BookingScheduleAdminSerializer(serializers.ModelSerializer):
     reservation_id = serializers.IntegerField(read_only=True)
-    coach_id = serializers.IntegerField(source='reservation.preferred_coach_id', read_only=True, allow_null=True)
+    coach_id = serializers.SerializerMethodField()
     ability_level = serializers.CharField(source='reservation.max_ability_level', read_only=True, default='')
     is_preferred_coach = serializers.BooleanField(source='reservation.is_preferred_coach', read_only=True, default=False)
-    coach_name = serializers.CharField(source='reservation.preferred_coach.name', read_only=True, default='')
+    coach_name = serializers.SerializerMethodField()
+    preferred_coach_unassigned = serializers.BooleanField(read_only=True, default=False)
+    is_unpaid = serializers.BooleanField(read_only=True, default=False)
+    is_scheduled = serializers.SerializerMethodField()
     group_id = serializers.SerializerMethodField()
     order_number = serializers.CharField(source='reservation.group.order_number', read_only=True, default='')
     sn = serializers.SerializerMethodField()
@@ -2936,7 +2939,7 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'reservation_id', 'group_id', 'order_number', 'sn', 'date', 'start_time', 'end_time',
             'course_name', 'coach_name', 'coach_id', 'ability_level', 'is_preferred_coach', 'user_name', 'resort', 'campus_name', 'campus_is_active',
-            'number_of_people', 'is_scheduled', 'status', 'event_type',
+            'number_of_people', 'is_scheduled', 'preferred_coach_unassigned', 'is_unpaid', 'status', 'event_type',
             'service_type',
         ]
         read_only_fields = fields
@@ -2959,6 +2962,17 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
     def get_group_id(self, obj):
         return obj.reservation.group_id if obj.reservation else None
 
+    def get_coach_id(self, obj):
+        if getattr(obj, 'preferred_coach_unassigned', False):
+            return None
+        return obj.reservation.preferred_coach_id
+
+    def get_coach_name(self, obj):
+        return obj.reservation.preferred_coach.name if self.get_coach_id(obj) else ''
+
+    def get_is_scheduled(self, obj):
+        return obj.is_scheduled and not getattr(obj, 'preferred_coach_unassigned', False)
+
     def get_sn(self, obj):
         group = obj.reservation.group if obj.reservation else None
         if not group:
@@ -2975,7 +2989,7 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
     def get_status(self, obj):
         if obj.reservation and obj.reservation.status == 'completed':
             return 'completed'
-        if obj.is_scheduled:
+        if self.get_is_scheduled(obj):
             return 'scheduled'
         return obj.reservation.status if obj.reservation else 'pending'
 

@@ -10,7 +10,7 @@ import { assignSharedClassCoach, fetchGroupCandidates, fetchScheduleCalendar, fe
 import { fetchAdminMe } from '../api/auth'
 import { fetchOrder, type Order } from '../api/orders'
 import { OrderDetailDrawer, OrderDetailStatusDrawer } from './OrdersPage'
-import CoachScheduleTable from './CoachScheduleTable'
+import CoachScheduleTable, { getUnassignedCoachLabel } from './CoachScheduleTable'
 import { getOrderDayBadge, getOrderDaysSummary, ORDER_DAY_BADGE_CLASS } from './scheduleOrderDays'
 import { hasAdminPermission } from '../permissions'
 import { unassignedOrdersUrl } from '../orderListFilters'
@@ -64,7 +64,7 @@ function getEventColor(booking: ScheduleBooking) {
 function getCalendarEventTitle(booking: ScheduleBooking) {
   if (booking.event_type === 'equipment_assistance') return '裝備協助'
   if (booking.event_type === 'photo') return '攝影'
-  return booking.coach_name || '未排教練'
+  return booking.coach_name || getUnassignedCoachLabel(booking)
 }
 
 function getEventDetailCoachLabel(booking: ScheduleBooking) {
@@ -420,6 +420,7 @@ export default function SchedulingPage() {
               <span className="sr-only">{orderDay.label}</span>
             </>}
             <span className="min-w-0 flex-1 basis-10 truncate">{booking.start_time?.substring(0, 5)} {getCalendarEventTitle(booking)}</span>
+            {booking.is_unpaid && <span className="shrink-0 font-semibold">未付款</span>}
           </span>
         ) : (
           <>
@@ -430,6 +431,7 @@ export default function SchedulingPage() {
               </span>
             </div>
             <div className="mt-1 truncate text-sm font-semibold">{getCalendarEventTitle(booking)}</div>
+            {booking.is_unpaid && <div className="font-semibold">未付款</div>}
             <div className="mt-0.5 truncate text-gray-600 dark:text-gray-300">{booking.course_name}</div>
             <div className="mt-0.5 truncate text-gray-500 dark:text-gray-400">
               {booking.resort || '未填雪場'} · {booking.user_name || '未填姓名'} · {booking.number_of_people} 人
@@ -884,8 +886,9 @@ export default function SchedulingPage() {
                               <div className="mt-1 text-sm font-medium text-gray-900 dark:text-white">{b.course_name}</div>
                               <div className="mt-1 space-y-0.5 text-xs text-gray-500 dark:text-gray-400">
                                 {!b.coach_id && b.event_type === 'course' ? (
-                                  <span className="inline-block rounded-full bg-rose-100 px-2 py-0.5 font-semibold text-rose-800 dark:bg-rose-900/50 dark:text-rose-200">未排教練</span>
+                                  <span className="inline-block rounded-full bg-rose-100 px-2 py-0.5 font-semibold text-rose-800 dark:bg-rose-900/50 dark:text-rose-200">{getUnassignedCoachLabel(b)}</span>
                                 ) : <div>{getEventDetailCoachLabel(b)}</div>}
+                                {b.is_unpaid && <div className="font-semibold">未付款</div>}
                                 <div>學員：{b.user_name || '—'}（{b.number_of_people} 人）</div>
                                 {isEquipment && b.equipment_assistance_time_label && <div>協助時段：{b.equipment_assistance_time_label}</div>}
                                 {isEquipment && b.linked_course_date && <div>對應課程：{b.linked_course_date}</div>}

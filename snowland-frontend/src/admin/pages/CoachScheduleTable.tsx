@@ -1,6 +1,10 @@
 import type { ScheduleBooking, ScheduleCalendarData, ScheduleLeave } from '../api/schedule'
 import { getOrderDayBadge, ORDER_DAY_BADGE_CLASS } from './scheduleOrderDays'
 
+export function getUnassignedCoachLabel(booking: ScheduleBooking) {
+  return booking.preferred_coach_unassigned ? '指定教練未排定' : '未排教練'
+}
+
 export function getCoachScheduleRows(coaches: ScheduleCalendarData['coaches'], bookings: ScheduleBooking[], coachFilter: string) {
   const rows = new Map(coaches.map(coach => [`coach-${coach.id}`, { key: `coach-${coach.id}`, id: coach.id as number | null, name: coach.name || `教練 #${coach.id}` }]))
   for (const booking of bookings) {
@@ -46,19 +50,20 @@ export default function CoachScheduleTable({ coaches, leaves, bookings, days, co
                   {onLeave && <p className="rounded-md bg-rose-100 px-2 py-2 text-xs font-semibold text-rose-800 dark:bg-rose-900/40 dark:text-rose-200">休假（已核准）</p>}
                   {dayBookings.map(booking => {
                     const unassigned = !booking.coach_id && booking.event_type === 'course'
-                    const label = unassigned ? '未排教練' : booking.event_type === 'equipment_assistance' ? '裝備協助' : booking.event_type === 'photo' ? '攝影' : booking.is_preferred_coach ? '指定' : '一般課程'
+                    const label = unassigned ? getUnassignedCoachLabel(booking) : booking.event_type === 'equipment_assistance' ? '裝備協助' : booking.event_type === 'photo' ? '攝影' : booking.is_preferred_coach ? '指定' : '一般課程'
                     const level = booking.ability_level === 'no_exp' ? '零經驗' : /^level[1-6]$/.test(booking.ability_level || '') ? `Lv${booking.ability_level!.slice(5)}` : '程度未填'
                     const colors = unassigned ? 'bg-rose-100 text-rose-800 dark:bg-rose-900/40 dark:text-rose-200'
                       : booking.is_preferred_coach ? 'bg-orange-100 text-orange-900 dark:bg-orange-900/40 dark:text-orange-200' : 'bg-violet-100 text-violet-900 dark:bg-violet-900/40 dark:text-violet-200'
                     const orderDay = getOrderDayBadge(booking)
                     const orderNumber = booking.sn || booking.order_number
                     return <button type="button" key={booking.id} onClick={() => onOpenOrder(booking)}
-                      aria-label={`${day.dateStr} ${row.name} ${booking.start_time.slice(0,5)} ${label}${orderDay ? ` ${orderDay.label}` : ''} 查看訂單`}
+                      aria-label={`${day.dateStr} ${row.name} ${booking.start_time.slice(0,5)} ${label}${booking.is_unpaid ? ' 未付款' : ''}${orderDay ? ` ${orderDay.label}` : ''} 查看訂單`}
                       className={`block min-h-11 w-full break-words rounded-lg p-2 text-left text-xs leading-5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-500 ${colors}`}
                       style={{ borderLeft: orderDay ? `3px solid ${orderDay.color}` : undefined }}>
                       <span className="block font-semibold">{booking.start_time.slice(0,5)}–{booking.end_time.slice(0,5)} · {label}</span>
                       <span className="block">{booking.course_name} · {level}</span>
                       <span className="block">{booking.resort} · {booking.number_of_people} 人</span>
+                      {booking.is_unpaid && <span className="block font-semibold">未付款</span>}
                       {orderDay && <span className={`mt-1 inline-block ${ORDER_DAY_BADGE_CLASS}`}>{orderDay.label}</span>}
                       {orderDay && orderNumber && <span className="block truncate" title={orderNumber}>{orderNumber}</span>}
                     </button>

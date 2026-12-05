@@ -2613,6 +2613,12 @@ class CampusScopeApiTests(TestCase):
             reservation=later_reservation, date=today + timedelta(days=12),
             start_time=time(9), end_time=time(11), course_type='雙板', course_name='未來課程',
         )
+        phone = '+886-900-000-111'
+        ReservationGroup.objects.filter(pk=created[0].pk).update(booking_contact={'phone': phone})
+        MemberDetail.objects.create(
+            reservation=created[0].reservations.exclude(pk=later_reservation.pk).get(),
+            insurance_data={'full_name': 'QA 摘要不公開學員'},
+        )
 
         client = self.authenticated(self.manager)
         response = client.get('/api/admin/snowland/orders/')
@@ -2629,7 +2635,8 @@ class CampusScopeApiTests(TestCase):
         for forbidden in ('user_email', 'total_fee', 'payment_status', 'bank_account', 'revisions'):
             self.assertNotIn(forbidden, item)
 
-        self.assertEqual(client.get('/api/admin/snowland/orders/', {'search': 'private@example.com'}).data['data']['total'], 0)
+        for term in ('private@example.com', phone, 'QA 摘要不公開學員'):
+            self.assertEqual(client.get('/api/admin/snowland/orders/', {'search': term}).data['data']['total'], 0)
         self.assertEqual(client.get('/api/admin/snowland/orders/', {'search': item['sn']}).data['data']['total'], 1)
         Payment.objects.create(reservation_group=created[0], bank_account='07891')
         self.assertEqual(client.get('/api/admin/snowland/orders/', {'search': '07891'}).data['data']['total'], 0)

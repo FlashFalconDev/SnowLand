@@ -84,3 +84,33 @@ class SchedulePaymentHistoryTests(TestCase):
         self.latest.status = 'paid'
         self.latest.save(update_fields=['status'])
         self.assertEqual(self.api.get(url, params).data['data']['list'], [])
+
+    def test_preferred_coach_pending_assignment_is_visible_without_coach_occupancy(self):
+        self.api.force_authenticate(self.hq)
+        url = '/api/admin/snowland/bookings/'
+        params = {'start': str(self.day), 'end': str(self.day)}
+        self.reservation.is_preferred_coach = True
+        self.reservation.bookings.update(is_scheduled=True)
+        for status in ('created', 'manual_assignment_needed', 'auto_assignment_failed'):
+            self.reservation.status = status
+            self.reservation.save(update_fields=['is_preferred_coach', 'status'])
+            for payment_status in ('unpaid', 'pending', 'paid', 'expired', 'refunded'):
+                with self.subTest(status=status, payment=payment_status):
+                    self.latest.status = payment_status
+                    self.latest.save(update_fields=['status'])
+                    response = self.api.get(url, params)
+                    self.assertEqual(response.status_code, 200)
+                    data = response.data['data']
+                    if payment_status in ('expired', 'refunded'):
+                        self.assertEqual(data['list'], [])
+                    else:
+                        self.assertEqual(len(data['list']), self.reservation.bookings.count())
+                        for row in data['list']:
+                            self.assertEqual(row['event_type'], 'course')
+                            self.assertEqual(row['status'], status)
+                            self.assertIsNone(row['coach_id'])
+                            self.assertEqual(row['coach_name'], '')
+                            self.assertFalse(row['is_scheduled'])
+                            self.assertTrue(row['preferred_coach_unassigned'])
+                            self.assertEqual(row['is_unpaid'], payment_status == 'unpaid')
+                    self.assertEqual(data['daily_summary'][0]['booked_coaches'], 0)
