@@ -14,7 +14,7 @@ from booking.order_archive import (
 
 
 class Command(BaseCommand):
-    help = '預覽、標記或還原一個精確租戶的訂單及其從屬營運資料'
+    help = '預覽、標記或還原同租戶白名單匯入訂單及其從屬營運資料'
 
     def add_arguments(self, parser):
         parser.add_argument('--client-code', required=True)
@@ -26,6 +26,9 @@ class Command(BaseCommand):
         parser.add_argument('--expected-plan-digest')
         parser.add_argument('--actor-id', type=int)
         parser.add_argument('--batch', type=UUID)
+        selector = parser.add_mutually_exclusive_group()
+        selector.add_argument('--order-ids', nargs='+', type=int)
+        selector.add_argument('--import-batch', type=int)
 
     def handle(self, *args, **options):
         code = options['client_code']
@@ -35,10 +38,14 @@ class Command(BaseCommand):
         try:
             if options['dry_run']:
                 tenant = self.tenant(Client.objects.all(), code)
-                plan = build_archive_plan(tenant)
+                plan = build_archive_plan(tenant, options['order_ids'], import_batch=options['import_batch'])
                 for label, counts in plan.counts.items():
                     totals = ' '.join(f'{key}={value}' for key, value in counts.items())
                     self.stdout.write(f'{label} {totals}')
+                if plan.counts['Coach.PayrollLine']['pending'] and plan.counts['Coach.PayrollStatement']['financial_statement']:
+                    self.stdout.write(self.style.WARNING(
+                        '提醒：將封存保留中報酬單的明細，母單總額照舊；重匯的新堂次可能再次計薪，請先核對。',
+                    ))
                 self.stdout.write(f'plan_digest={plan.digest}')
                 return
             result = self.write_archive(code, options)
@@ -53,6 +60,20 @@ class Command(BaseCommand):
         # Enforce mutual exclusivity for call_command keyword arguments as well.
         if sum(bool(options[mode]) for mode in ('dry_run', 'apply', 'restore')) != 1:
             raise CommandError('請指定且只指定一個模式')
+        selectors = [options['order_ids'] is not None, options['import_batch'] is not None]
+        if options['restore']:
+            if any(selectors):
+                raise CommandError('--restore 只使用原封存批次，不接受白名單')
+        elif sum(selectors) != 1:
+            raise CommandError('必須指定 --order-ids 或 --import-batch')
+        ids, batch_id = options['order_ids'], options['import_batch']
+        if ids is not None and (
+            not ids or any(type(pk) is not int or pk <= 0 for pk in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            raise CommandError('--order-ids 需要不重複的正整數 ID')
+        if batch_id is not None and (type(batch_id) is not int or batch_id <= 0):
+            raise CommandError('--import-batch 需要正整數 ID')
         if options['apply']:
             digest = options['expected_plan_digest']
             if (options['confirm_client_code'] != options['client_code']
@@ -64,7 +85,7 @@ class Command(BaseCommand):
         if options['restore'] and not options['batch']:
             raise CommandError('--restore 需要批次 UUID')
         if options['dry_run'] and (options['actor_id'] or options['batch']):
-            raise CommandError('--dry-run 只接受租戶代碼')
+            raise CommandError('--dry-run 不接受操作人或封存批次')
 
     @staticmethod
     def tenant(queryset, code):
@@ -93,7 +114,7 @@ class Command(BaseCommand):
                 raise CommandError('此租戶找不到該批次')
             restore_archive(tenant, batch, actor)
             return f'restored_batch={batch.pk}'
-        plan = build_archive_plan(tenant)
+        plan = build_archive_plan(tenant, options['order_ids'], import_batch=options['import_batch'])
         if not compare_digest(plan.digest, options['expected_plan_digest']):
             raise CommandError('租戶範圍或計畫已變動，請重新預覽並核准摘要')
         batch = apply_archive(tenant, actor, plan)
