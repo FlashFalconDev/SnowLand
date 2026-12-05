@@ -68,6 +68,10 @@ from .insurance_identity import (
     identity_version, insurance_id_ready, insurance_id_valid, mask_id_number, normalize_id_number,
     stored_identity_fields,
 )
+from .insurance_cutoff import (
+    INSURANCE_CUTOFF_MESSAGE, INSURANCE_ONLY_FIELDS, changes_insurance_fields, insurance_cutoff_date,
+    insurance_intake_closed,
+)
 from .participant_forms import GUARDIAN_AGE_LIMIT, insurance_details_complete, participant_age, signer_details_complete
 from .participant_invitations import InvitationError, accept_invitation, binding_status, check_invitation, issue_invitation
 from .payment_access import can_access_payment, payment_url_for_group
@@ -3211,8 +3215,10 @@ class MemberCenterAPI(APIView):
         charged_members = set(identity_deductions(tenant.pk).filter(
             member_record_id__in=[member.pk for member in member_details],
         ).values_list('member_record_id', flat=True)) if snowland_insurance else set()
+        cutoff = insurance_cutoff_date(tenant) if member_details else None
         pre_course_forms = [{
             'id': member.id,
+            'insurance_cutoff_error': INSURANCE_CUTOFF_MESSAGE if insurance_intake_closed(member, cutoff) else '',
             'reservation_id': member.reservation_id,
             'learner_id': member.learner_id,
             'can_link_learner': member.reservation.status not in {'completed', 'cancelled', 'deleted'},
@@ -3450,10 +3456,22 @@ class MemberCenterAPI(APIView):
             if not isinstance(insurance_data, dict):
                 return Response({'error': '保險資料格式不正確'}, status=400)
             snowland_insurance = tenant.internal_code == 'snowland'
+            cutoff_closed = insurance_intake_closed(member, insurance_cutoff_date(tenant))
+            existing_insurance = member.insurance_data or {}
+            if cutoff_closed:
+                if changes_insurance_fields(insurance_data, existing_insurance):
+                    return Response({'error': INSURANCE_CUTOFF_MESSAGE}, status=400)
+                insurance_data = {
+                    **insurance_data,
+                    **{key: existing_insurance.get(key) for key in INSURANCE_ONLY_FIELDS},
+                }
+                if snowland_insurance:
+                    insurance_data.pop('id_type', None)
+                    insurance_data.pop('id_number', None)
             document_fields = {}
             document_changed = False
             if snowland_insurance:
-                existing = member.insurance_data or {}
+                existing = existing_insurance
                 document_fields = stored_identity_fields(existing)
                 version = identity_version(existing)
                 submitted = request.data.get('insurance_id_version')
@@ -3555,6 +3573,12 @@ class MemberCenterAPI(APIView):
                     'questions': fields,
                     'answers': {field['key']: answers[field['key']] for field in fields if field['key'] in answers},
                 }
+            if cutoff_closed:
+                previous_answers = saved_section_answers(member, waiver_document, 'insurance')
+                if any(value != previous_answers.get(key)
+                       for key, value in answers_snapshot['insurance']['answers'].items()):
+                    return Response({'error': INSURANCE_CUTOFF_MESSAGE}, status=400)
+                answers_snapshot['insurance'] = member.pre_course_answers.get('insurance', answers_snapshot['insurance'])
             existing_experience = member.pre_course_answers.get('experience')
             if existing_experience is not None:
                 answers_snapshot['experience'] = existing_experience
@@ -3575,10 +3599,11 @@ class MemberCenterAPI(APIView):
                 uses_handwritten_form = member.online_waiver_signatures.filter(signed_at=member.waiver_completed_at).exists()
             guardian_id_missing = (uses_handwritten_form and tenant.internal_code == 'snowland'
                                    and requires_guardian and not guardian_id_number)
-            insurance_complete = insurance_details_complete(insurance_data, require_valid_id=snowland_insurance) and required_answers_complete(
-                answers_snapshot['insurance']['questions'], answers,
-            )
-            if waiver_agreed and not required_answers_complete(questions, answers):
+            insurance_complete = not cutoff_closed and insurance_details_complete(
+                insurance_data, require_valid_id=snowland_insurance,
+            ) and required_answers_complete(answers_snapshot['insurance']['questions'], answers)
+            signing_questions = section_questions(waiver_document, 'waiver') if cutoff_closed else questions
+            if waiver_agreed and not required_answers_complete(signing_questions, answers):
                 return Response({'error': '請先填寫課前表單中的必填題目'}, status=400)
             media_consent = str(request.data.get('media_consent') or '')
             if waiver_agreed and signer_role == 'guardian' and (not guardian_name or not guardian_relationship):
@@ -3646,7 +3671,7 @@ class MemberCenterAPI(APIView):
             member.waiver_document_version = waiver_document['version'] if waiver_agreed else ''
             member.waiver_document_snapshot = waiver_document['body'] if waiver_agreed else ''
             member.media_consent = media_consent if waiver_agreed else ''
-            member.insurance_completed_at = timezone.now() if insurance_complete else None
+            member.insurance_completed_at = (member.insurance_completed_at or timezone.now()) if insurance_complete else None
             member.waiver_completed_at = signed_at
             if waiver_agreed:
                 member.waiver_resign_required = False

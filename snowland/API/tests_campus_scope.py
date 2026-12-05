@@ -356,7 +356,8 @@ class CampusScopeApiTests(TestCase):
             start_time=time(9), end_time=time(11),
         )
         member = MemberDetail.objects.create(reservation=reservation,
-            insurance_data={'id_type': 'national_id', 'id_number': 'I234567895'})
+            insurance_data={'id_type': 'national_id', 'id_number': 'I234567895'},
+            insurance_processing_status='processing')
         evaluation = CourseEvaluation.objects.create(booking=booking, member=member)
         cancellation = CancellationRequest.objects.create(group=group, reason='schedule')
         template = NotificationTemplate.objects.create(

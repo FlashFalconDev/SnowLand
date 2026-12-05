@@ -53,6 +53,7 @@ from Coach.course_summary import summarize_course_payroll
 from Coach.models import Coach, CoachLeaveRequest, CoachPayRule, PayrollStatement, StaffIncentiveRule
 from Resorts.models import Resorts, Campus, PaymentAccount, OperatingPolicy
 from Coursekit.models import CourseCategory, CourseType, CourseTemplate, CourseSession, CoursePricing, SeasonSetting, DiscountCode
+from booking.insurance_cutoff import INSURANCE_CUTOFF_MESSAGE, insurance_cutoff_date, insurance_intake_closed
 from booking.models import (
     ReservationGroup, Reservation, Booking, MemberDetail, Payment, SharedCourseClass,
     CancellationRequest, CourseEvaluation, NotificationTemplate, NotificationDelivery,
@@ -3753,14 +3754,15 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         labels = dict(MemberDetail.INSURANCE_PROCESSING_CHOICES)
         rows = [['學員', '訂單編號', '校區', '課程日期', '投保進度']]
         for record in records:
-            if date and date not in record['course_dates']:
+            course_dates = [str(course_date) for course_date in record['course_dates']]
+            if date and date not in course_dates:
                 continue
             searchable = ' '.join(record[key] or '' for key in ('member_name', 'sn', 'order_number', 'campus_name'))
             if search and search not in searchable.lower():
                 continue
             rows.append([
                 record['member_name'], record['sn'] or record['order_number'], record['campus_name'],
-                '、'.join(record['course_dates']), labels.get(record['insurance_processing_status'], '待行政確認'),
+                '、'.join(course_dates), labels.get(record['insurance_processing_status'], '待行政確認'),
             ])
         return csv_report(rows, 'insurance-records.csv')
 
@@ -3797,6 +3799,8 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             return Response({'msg': ID_CONFLICT}, status=409)
         if member.reservation.status in {'cancelled', 'deleted'}:
             return Response({'msg': '此課程已取消，無法更正保險證件'}, status=409)
+        if not existing.get('id_number') and insurance_intake_closed(member, insurance_cutoff_date(client)):
+            return Response({'msg': INSURANCE_CUTOFF_MESSAGE}, status=400)
         if identity_changes_locked(member, has_deduction=identity_deductions(client.pk).filter(
             member_record_id=member.pk,
         ).exists()):
@@ -3903,6 +3907,12 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                     return Response({'code': 400, 'msg': '不符投保資格時無法新增投保金額'}, status=400)
             elif previous_status == 'ineligible' and next_status != 'checking':
                 return Response({'code': 400, 'msg': '不符投保資格僅能復原為對資料中'}, status=400)
+            starts_insurance = (
+                next_status in {'processing', 'insured'}
+                or (next_status != 'ineligible' and (data['premium_amount'] or 0) > 0)
+            )
+            if starts_insurance and insurance_intake_closed(member, insurance_cutoff_date(client)):
+                return Response({'code': 400, 'msg': INSURANCE_CUTOFF_MESSAGE}, status=400)
             if next_status == 'insured' and previous_status != 'insured' and not data['confirm_insured']:
                 return Response({'code': 400, 'msg': '請確認已在保險公司完成投保；系統只記錄狀態，不會自動投保'}, status=400)
             if (client.internal_code == 'snowland' and next_status == 'insured' and previous_status != 'insured'
@@ -3936,6 +3946,8 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         document = get_current_waiver(request.tenant)
         if field == 'waiver' and (waiver_requires_resign(member, document) or document['questions'] and not member.waiver_signature):
             return Response({'code': 409, 'msg': '課程或文件已更新，須由會員重新簽署，不能人工標記略過'}, status=409)
+        if field == 'insurance' and insurance_intake_closed(member, insurance_cutoff_date(request.tenant)):
+            return Response({'code': 400, 'msg': INSURANCE_CUTOFF_MESSAGE}, status=400)
         if field == 'insurance' and insurance_questions_need_update(member, document):
             return Response({'code': 409, 'msg': '請先由學員補齊保險必填題目'}, status=409)
         if field == 'insurance' and request.tenant.internal_code == 'snowland' and not insurance_id_ready(member.insurance_data):

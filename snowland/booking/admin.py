@@ -3,6 +3,9 @@ from django.contrib import admin
 from django.db.models import FileField
 
 from .evaluation_display_names import set_evaluation_display_name
+from .insurance_cutoff import (
+    INSURANCE_CUTOFF_MESSAGE, changes_insurance_fields, insurance_course_dates, insurance_cutoff_date, insurance_intake_closed,
+)
 from .media_files import PrivateCourseMediaStorage
 from .models import (
     InsuranceLedgerEntry, InsurancePrepaidAccount, InsuranceReconciliation, Reservation, ReservationGroup,
@@ -114,7 +117,33 @@ class PaymentArchiveAdmin(ArchivedOrderAdmin):
     form = PaymentAdminForm
 
 
+class MemberDetailAdminForm(forms.ModelForm):
+    def clean(self):
+        data = super().clean()
+        reservation = data.get('reservation')
+        if not reservation or not reservation.group.client_id:
+            return data
+        saved = self.instance
+        answers = data.get('pre_course_answers')
+        old_answers = saved.pre_course_answers
+        new_answers = isinstance(answers, dict) and answers.get('insurance', {}) != (
+            old_answers.get('insurance', {}) if isinstance(old_answers, dict) else {}
+        )
+        new_request = (
+            (data.get('insurance_completed_at') and not saved.insurance_completed_at)
+            or changes_insurance_fields(data.get('insurance_data'), saved.insurance_data)
+            or new_answers
+        )
+        if new_request and insurance_intake_closed(
+            saved, insurance_cutoff_date(reservation.group.client),
+            dates=insurance_course_dates(reservation),
+        ):
+            raise forms.ValidationError(INSURANCE_CUTOFF_MESSAGE)
+        return data
+
+
 class MemberDetailAdmin(ArchivedOrderAdmin):
+    form = MemberDetailAdminForm
     readonly_fields = [
         *ArchivedOrderAdmin.readonly_fields,
         'insurance_premium_amount', 'insurance_premium_currency',
