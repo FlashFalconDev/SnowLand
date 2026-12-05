@@ -1,6 +1,9 @@
+import csv
 import json
 from datetime import date, time, timedelta
 from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
@@ -155,6 +158,71 @@ class OrderArchiveTests(TestCase):
     def assert_live(self, row, visible):
         self.assertEqual(type(row).all_objects.live().filter(pk=row.pk).exists(), visible, type(row)._meta.label)
 
+    def test_archive_protects_a_revision_referenced_by_another_orders_amendment(self):
+        self.import_evidence()
+        revision = OrderRevision.objects.create(group=self.group, version=2, change_type='add')
+        outside = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        adjustment = OrderAmendment.objects.create(
+            group=outside, revision=revision, request_key=uuid4(), previous_total=100, new_total=200,
+            difference_amount=100,
+        )
+        preview = self.command('--dry-run', '--order-ids', str(self.group.pk))
+        self.assertIn('amendment_ownership_conflict=1', preview)
+        with self.assertRaisesMessage(CommandError, '歸戶矛盾'):
+            self.apply_whitelist()
+        for row in (self.group, revision, outside, adjustment):
+            self.assert_live(row, True)
+
+    def test_import_adjustment_csv_before_and_after_archive(self):
+        batch = self.import_evidence()
+        posted = date(2026, 1, 14)
+        extra = Payment.objects.create(
+            reservation_group=self.group, status='paid', DataJSON={'amount': 90}, bank_posted_date=posted,
+        )
+        settled_at = timezone.now().replace(microsecond=0)
+        OrderAmendment.all_objects.filter(pk=self.amendment.pk).update(
+            status='settled', difference_amount=300, balance_amount=300, settled_at=settled_at,
+            reason='fixture note@example.test',
+        )
+        outside_payment = Payment.objects.create(reservation_group=self.other_group, status='paid', DataJSON={'amount': 40})
+
+        def export(*args):
+            output = StringIO()
+            call_command('export_import_adjustments', '--client-code', self.tenant.internal_code, *args, stdout=output)
+            return output.getvalue().strip()
+
+        by_batch = ('--import-batch', str(batch.pk))
+        by_order = ('--order-ids', str(self.group.pk))
+        self.assertEqual(export(*by_batch), 'dry_run=1 root_orders=1 csv_rows=2')
+        preview = self.command('--dry-run', *by_batch)
+        self.assertIn('root_orders=1 amendments=1 payments=2', preview)
+        self.assert_live(self.group, True)
+        with self.assertRaisesMessage(CommandError, '跨租戶'):
+            export('--order-ids', str(self.group.pk), str(self.other_group.pk))
+        with self.assertRaisesMessage(CommandError, 'unrecognized arguments: --apply'):
+            export(*by_batch, '--apply')
+
+        with TemporaryDirectory() as directory:
+            before, after = Path(directory) / 'before.csv', Path(directory) / 'after.csv'
+            export(*by_batch, '--csv', str(before))
+            self.apply_whitelist()
+            export('--dry-run', *by_order, '--csv', str(after))
+            self.assertEqual(before.read_bytes(), after.read_bytes())
+            with after.open(encoding='utf-8-sig', newline='') as file:
+                header, amendment, payment = list(csv.reader(file))
+        self.assertEqual(header, [
+            '來源訂單編號', '系統單號', '差額／改單編號', '差額金額（TWD）', '已付金額', '已付幣別', '付款時間', '說明',
+        ])
+        self.assertEqual(amendment, [
+            'SYNTHETIC-ARCHIVE', self.group.order_number, f'改單 #{self.amendment.pk}', '300', '300', 'TWD',
+            settled_at.isoformat(), '匯入差額／已結清',
+        ])
+        self.assertEqual(payment[:7], [
+            'SYNTHETIC-ARCHIVE', self.group.order_number, f'付款 #{extra.pk}', '', '90', 'TWD', posted.isoformat(),
+        ])
+        self.assert_live(extra, False)
+        self.assert_live(outside_payment, True)
+
     def test_preview_apply_restore_whitelist_and_preserve_history(self):
         self.assertEqual(len(SCOPES), 24)
         batch_source = self.import_evidence({'3': {
@@ -163,6 +231,7 @@ class OrderArchiveTests(TestCase):
         batch_source.status = 'previewed'
         batch_source.save(update_fields=['status'])
         preview = self.command('--dry-run', '--import-batch', str(batch_source.pk))
+        self.assertIn('root_orders=1 amendments=1 payments=1', preview)
         self.assertIn('booking.MemberDetail scope_total=2 already_deleted=0 pending=2', preview)
         self.assertIn('trip_ownership_unproven=1', preview)
         self.assertIn('重匯的新堂次可能再次計薪', preview)

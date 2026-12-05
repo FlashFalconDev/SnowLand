@@ -10,13 +10,14 @@ from time import monotonic
 from cryptography.fernet import InvalidToken
 from django.contrib.auth.models import User
 from django.db import DatabaseError, transaction
+from django.db.models import F, Q
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
 
 from Client.models import Client, ClientMemberProfile
 from Client.tenant_settings import order_import_enabled
 from Coach.models import Coach
-from booking.models import Booking, OrderAmendment, OrderImportBatch, Payment, Reservation, ReservationGroup
+from booking.models import Booking, OrderAmendment, OrderAmendmentEvent, OrderImportBatch, Payment, Reservation, ReservationGroup
 from booking.order_scheduler import CoursePart, ReoptimizationTimedOut, _deadline_check, _solve
 from booking.scheduler import check_manual_assignment, coaches_covering_bookings, get_feasible_coaches, is_conflict, manual_assignment_occupancy
 
@@ -27,8 +28,8 @@ from .service import (
     serialize,
 )
 from .validation import (
-    ABILITY, ADDON_FEE, CAMPUS, COACH, COACH_FEE, CUSTOMER_COACH, DAY, DISCOUNT, EMAIL, END, EQUIPMENT, FEE, KEY,
-    LANGUAGE, ORIGINAL, PEOPLE, PHONE, RECEIVED, RESORT, START, TAIPEI, TEMPLATE,
+    ABILITY, ADDON_FEE, CAMPUS, COACH, COACH_FEE, CUSTOMER_COACH, DAY, DISCOUNT, EMAIL, END, EQUIPMENT, FEE,
+    IMPORT_CURRENCY, KEY, LANGUAGE, METHOD, ORIGINAL, PEOPLE, PHONE, RECEIVED, RESORT, START, TAIPEI, TEMPLATE,
     Validator, group_rows, issue, redact,
 )
 
@@ -210,6 +211,25 @@ def price_lessons(candidate):
     candidate.order = replace(order, lessons=priced)
 
 
+def replacement_history_archived(original, receipts, tenant):
+    group_ids = {original.reservation_group_id, *(original.DataJSON.get('import_predecessor_ids') or [])}
+    if any(payment.reservation_group_id not in group_ids for payment in receipts):
+        return False
+    archived = ReservationGroup.all_objects.filter(pk__in=group_ids, client=tenant, is_deleted=True, is_test=False)
+    if archived.count() != len(group_ids):
+        return False
+    # The live managers hide descendants of an archived order even when the
+    # descendants themselves were never archived. Check their own flags.
+    amendments = OrderAmendment.all_objects.filter(Q(group_id__in=group_ids) | Q(revision__group_id__in=group_ids))
+    return (
+        not Payment.all_objects.filter(reservation_group_id__in=group_ids, is_deleted=False).exists()
+        and not amendments.filter(
+            Q(is_deleted=False) | Q(revision__is_deleted=False) | ~Q(group_id=F('revision__group_id')),
+        ).exists()
+        and not OrderAmendmentEvent.all_objects.filter(amendment__in=amendments, is_deleted=False).exists()
+    )
+
+
 def check_source(validator, candidate, *, lock):
     order = candidate.order
     fingerprint = order_fingerprint(order)
@@ -221,26 +241,30 @@ def check_source(validator, candidate, *, lock):
     # Older imports can have a source key in their original payment without a
     # fingerprint. Multiple archived receipts are never silently consolidated.
     receipts = Payment.all_objects.filter(
-        reservation_group__client=validator.tenant, reservation_group__is_deleted=True,
-        reservation_group__is_test=False, DataJSON__source_order_number=order.key,
+        reservation_group__client=validator.tenant, reservation_group__is_test=False,
+        DataJSON__source_order_number=order.key,
     )
     if lock:
         receipts = receipts.select_for_update()
     receipts = [payment for payment in receipts.order_by('pk') if payment.DataJSON.get('source_order_number') == order.key]
     if not receipts:
         return
-    original = receipts[0]
+    originals = [payment for payment in receipts if payment.DataJSON.get('import_source') in (
+        SOURCE, '2627_訂單清單表_匯入系統',
+    )]
+    original = originals[0] if len(originals) == 1 else None
+    settlement = original.DataJSON.get('settlement') if original else None
     same_receipt = (
-        len(receipts) == 1 and original.is_deleted and original.status == 'paid'
-        and original.DataJSON.get('import_source') in (SOURCE, '2627_訂單清單表_匯入系統')
-        and original.DataJSON.get('amount') == order.amount and original.payment_method == order.fields['付款方式']
+        original and original.is_deleted and original.status == 'paid'
+        and original.DataJSON.get('amount') == order.amount and original.payment_method == order.fields[METHOD]
         and (original.user_id == getattr(order.user, 'pk', None)
              or any(user.pk == original.user_id for user in candidate.phone_members.values()))
-        and not original.DataJSON.get('settlement') and not order.balance_amount
-        and not Payment.all_objects.filter(reservation_group_id=original.reservation_group_id).exclude(pk=original.pk).exists()
-        and not OrderAmendment.all_objects.filter(group_id=original.reservation_group_id).exists()
+        and (settlement in (None, {}) or (
+            isinstance(settlement, dict) and settlement.get('currency') == IMPORT_CURRENCY
+            and settlement.get('base_amount') == settlement.get('amount') == order.amount
+        ))
     )
-    if not same_receipt:
+    if not same_receipt or not replacement_history_archived(original, receipts, validator.tenant):
         candidate.add_issue('replacement_receipt_conflict', '原收款與本列無法安全核對。請先由財務確認同源款項。', KEY)
         return
     candidate.paid = original
