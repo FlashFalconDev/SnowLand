@@ -40,6 +40,7 @@ export interface PayrollStatement {
   period_start: string; period_end: string; course_pay: number; specified_fees: number
   referral_commission: number; assistance_pay: number; supervisor_allowance: number
   adjustment: number; total_amount: number; status: string
+  includes_archived_lines?: boolean
   settlement_snapshot?: Partial<PayrollSettlement>
   published_at: string | null; confirmation_deadline: string | null; review_token: string | null
   confirmed_at: string | null; confirmation_method: string
@@ -208,6 +209,7 @@ export interface StaffIncentiveStatement {
   id: number; user: number; user_name: string; campus: number; campus_name: string; month: string
   percent: string; currency: string; revenue: number; earned_amount: number; refund_deduction: number
   monthly_salary_amount: number
+  includes_archived_lines?: boolean
   monthly_salary_snapshot: Partial<{ monthly_salary: number; employed_days: number; month_days: number; start: string | null; end: string | null }>
   adjustment: number; adjustment_note: string; total_amount: number; status: 'draft' | 'confirmed' | 'paid'
   confirmed_at: string | null; paid_at: string | null; updated_at: string

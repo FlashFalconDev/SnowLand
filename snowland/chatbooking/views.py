@@ -22,6 +22,7 @@ from .models import (
     ChatBookingMessage,
     ChatBookingSession,
 )
+from .order_visibility import redact_order_metadata, redact_order_text, visible_draft_orders
 from .services import (
     ChatBookingConflict,
     confirm_quoted_session,
@@ -39,6 +40,7 @@ def token_hash(raw_token):
 
 def session_payload(session, include_messages=False):
     draft = getattr(session, "draft", None)
+    group_ids, hidden = visible_draft_orders(draft)
     payload = {
         "id": str(session.pk),
         "channel": session.channel,
@@ -58,15 +60,15 @@ def session_payload(session, include_messages=False):
             "quote_expires_at": draft.quote_expires_at,
             "status": draft.status,
         } if draft.quote else None
-        payload["reservation_group_ids"] = draft.reservation_group_ids
+        payload["reservation_group_ids"] = group_ids
     if include_messages:
         payload["messages"] = [
             {
                 "id": message.id,
                 "direction": message.direction,
                 "sender_type": message.sender_type,
-                "content": message.content,
-                "metadata": message.metadata,
+                "content": redact_order_text(message.content, hidden),
+                "metadata": redact_order_metadata(message.metadata, hidden),
                 "created_at": message.created_at,
             }
             for message in session.messages.order_by("-created_at")[:50][::-1]

@@ -71,7 +71,7 @@ async function main() {
 
   const ready = panel(['', 10, preview, false, false, ''])
   const emailWarning = /來源信箱合併後無法用密碼或 Google 登入、無法重新註冊、申請重設密碼不會寄信（客人畫面仍顯示已收到）、含此信箱的訂單匯入會被拒。請先通知會員改用保留信箱。/
-  assert.match(ready.html, /QA-ORDER-12（已封存）/)
+  assert.doesNotMatch(ready.html, /QA-ORDER-12/)
   assert.match(ready.html, /付款紀錄 1 筆/)
   assert.match(ready.html, /來源推薦碼將停用/)
   assert.match(ready.html, /來源信箱：source@example\.test/)

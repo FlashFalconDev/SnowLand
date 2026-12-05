@@ -56,6 +56,7 @@ export default function InsuranceLedgerPanel() {
         <h2 className="font-semibold">目前餘額</h2>
         <p className="text-2xl font-semibold tabular-nums">{data.balance === null ? '尚未開帳' : `${data.currency} ${data.balance}`}</p>
       </div>
+      {data.includes_archived_entries && <p className="text-sm">餘額含已封存項目，帳本明細已隱藏相關分錄。</p>}
       {data.low_balance && <p role="status" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">預付保費已達低餘額門檻，請核對並安排儲值。</p>}
       {!data.writable && <p className="text-sm text-gray-600 dark:text-gray-300">{data.enabled ? '租戶設定幣別缺漏或與帳戶不符。' : '帳本已停用，目前僅供查閱。'}</p>}
     </section>
@@ -153,9 +154,9 @@ function ReversalForm({ entry, onSaved, onCancel }: { entry: LedgerEntry; onSave
 }
 
 function downloadReconciliation(data: Reconciliation, currency: string) {
-  const header = '月份,幣別,期初,儲值,扣款,沖正淨額,期末,截止序號,確認時間'
+  const header = '月份,幣別,期初,儲值,扣款,沖正淨額,期末,截止序號,確認時間' + (data.includes_archived_entries ? ',帳務範圍' : '')
   const values = [data.month, currency, data.opening, data.top_ups, data.deductions, data.reversals,
-    data.closing, data.cutoff_sequence, data.confirmed_at].join(',')
+    data.closing, data.cutoff_sequence, data.confirmed_at, ...(data.includes_archived_entries ? ['含已封存項目'] : [])].join(',')
   const url = URL.createObjectURL(new Blob([`\uFEFF${header}\r\n${values}\r\n`], { type: 'text/csv;charset=utf-8' }))
   const link = document.createElement('a')
   link.href = url
@@ -190,6 +191,7 @@ function ReconciliationPanel({ tenant, month, currency, canConfirm, onSaved }: {
     {preview.isFetching && <p role="status">載入對帳資料中…</p>}
     {preview.isError && <p role="alert">{errorMessage(preview.error, '月對帳載入失敗。')}</p>}
     {data && <>
+      {data.includes_archived_entries && <p className="text-sm">對帳金額含已封存項目。</p>}
       <dl className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-5">
         {([['期初', data.opening], ['儲值', data.top_ups], ['扣款', data.deductions], ['沖正淨額', data.reversals], ['期末', data.closing]]).map(([label, value]) =>
           <div key={label}><dt>{label}</dt><dd className="font-semibold tabular-nums">{currency} {value}</dd></div>)}

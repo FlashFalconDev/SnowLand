@@ -22,6 +22,9 @@ from .models import (
 )
 
 
+from .order_visibility import redact_order_metadata, redact_order_text, visible_draft_orders
+
+
 def _display_name(user):
     if not user:
         return None
@@ -50,19 +53,20 @@ def _handoff_payload(handoff):
     }
 
 
-def _message_payload(message):
+def _message_payload(message, hidden=()):
     return {
         "id": message.id,
         "direction": message.direction,
         "sender_type": message.sender_type,
-        "content": message.content,
-        "metadata": message.metadata or {},
+        "content": redact_order_text(message.content, hidden),
+        "metadata": redact_order_metadata(message.metadata or {}, hidden),
         "created_at": message.created_at,
     }
 
 
 def _session_payload(session, *, include_messages=False):
     draft = getattr(session, "draft", None)
+    group_ids, hidden = visible_draft_orders(draft)
     handoff = _handoff_for(session)
     values = session.slot_values or {}
     contact = draft.contact if draft and isinstance(draft.contact, dict) else {}
@@ -78,16 +82,16 @@ def _session_payload(session, *, include_messages=False):
         "current_step": session.current_step,
         "ai_enabled": session.ai_enabled,
         "updated_at": session.updated_at,
-        "last_message": getattr(session, "last_message_content", "") or "",
+        "last_message": redact_order_text(getattr(session, "last_message_content", "") or "", hidden),
         "last_message_at": getattr(session, "last_message_at", None),
         "last_sender_type": getattr(session, "last_sender_type", "") or "",
         "handoff": _handoff_payload(handoff),
         "cart_item_count": len(draft.cart or []) if draft else 0,
-        "reservation_group_ids": draft.reservation_group_ids if draft else [],
+        "reservation_group_ids": group_ids,
     }
     if include_messages:
         payload["messages"] = [
-            _message_payload(message)
+            _message_payload(message, hidden)
             for message in session.messages.order_by("created_at", "id")[:500]
         ]
     return payload
@@ -173,9 +177,24 @@ class ChatSupportViewSet(ViewSet):
 
         search = str(request.query_params.get("search") or "").strip()[:100]
         if search:
+            # Search only the visible projection for conversations with archived references.
+            matching_messages = ChatBookingMessage.objects.filter(
+                session_id__in=queryset.values("pk"), content__icontains=search,
+            ).select_related("session__draft")
+            visible_matches = set()
+            hidden_by_session = {}
+            for message in matching_messages.iterator():
+                if message.session_id not in hidden_by_session:
+                    _, hidden_by_session[message.session_id] = visible_draft_orders(
+                        getattr(message.session, "draft", None),
+                    )
+                if search.casefold() in redact_order_text(
+                    message.content, hidden_by_session[message.session_id],
+                ).casefold():
+                    visible_matches.add(message.session_id)
             queryset = queryset.filter(
                 Q(external_user_id__icontains=search)
-                | Q(messages__content__icontains=search)
+                | Q(pk__in=visible_matches)
                 | Q(slot_values__contact_name__icontains=search)
                 | Q(slot_values__contact_phone__icontains=search)
             ).distinct()

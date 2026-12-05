@@ -356,7 +356,7 @@ class OrderArchiveTests(TestCase):
             self.assertEqual(member.get(prefix + route).status_code, 404)
             self.assertEqual(member.post(prefix + route, {}, format='json').status_code, 404)
 
-    def test_coach_evaluation_and_payroll_hide_archive_while_special_files_remain_readable(self):
+    def test_coach_evaluation_payroll_and_albums_hide_archived_orders(self):
         api = APIClient()
         api.force_authenticate(self.coach_user)
         prefix = '/api/admin/archive-fixture/coach/'
@@ -371,13 +371,13 @@ class OrderArchiveTests(TestCase):
         self.assertEqual(api.get(evaluation).status_code, 404)
         self.assertEqual(api.get(payroll).status_code, 404)
         self.assertEqual(api.post(payroll + 'confirm/', {}, format='json').status_code, 404)
-        self.assertEqual(api.get(album).data['data']['assets'][0]['id'], self.album.pk)
+        self.assertEqual(api.get(album).status_code, 404)
         with patch('API.payroll_documents.signature_response', return_value=HttpResponse('fixture')):
-            self.assertContains(api.get(payroll + 'signature-file/'), 'fixture')
+            self.assertEqual(api.get(payroll + 'signature-file/').status_code, 404)
             api.force_authenticate(self.owner)
             self.assertEqual(api.get(payroll + 'signature-file/').status_code, 403)
         albums = api.get('/booking/archive-fixture/api/course-albums/')
-        self.assertEqual(albums.data['albums'][0]['members'][0]['id'], self.member.pk)
+        self.assertEqual(albums.data['albums'], [])
 
     def test_legacy_member_detail_route_keeps_archived_rows_unchanged(self):
         live_group = ReservationGroup.objects.create(client=self.other, user=self.owner)
@@ -422,6 +422,53 @@ class OrderArchiveTests(TestCase):
         self.assertEqual([row['id'] for row in api.get(prefix + 'vehicles/').data['data']['trips']], [trip.pk])
         result = api.post(prefix + 'vehicles/', {'action': 'approve', 'trip': self.trip.pk}, format='json')
         self.assertEqual(result.status_code, 404, result.data)
+
+    def test_financial_statements_hide_detail_and_signed_snapshot_keep_original_totals(self):
+        self.payroll.document_snapshot = {'lines': [{'description': 'archive-fixture-secret'}]}
+        self.payroll.signature_file = 'private/fixture-signature.png'
+        self.payroll.signed_at = timezone.now()
+        self.payroll.total_amount = 900
+        self.payroll.save()
+        self.incentive.total_amount = 90
+        self.incentive.save()
+        ReservationGroup.all_objects.filter(pk=self.group.pk).update(is_deleted=True)
+        api = APIClient()
+        api.force_authenticate(self.actor)
+        prefix = '/api/admin/archive-fixture/'
+        payroll_path = f'{prefix}payroll-statements/{self.payroll.pk}/'
+        payroll = api.get(payroll_path).data
+        self.assertEqual(payroll['total_amount'], 900)
+        self.assertEqual(payroll['lines'], [])
+        self.assertEqual(payroll['document_snapshot'], {})
+        self.assertEqual(payroll['signature_file_url'], '')
+        self.assertTrue(payroll['includes_archived_lines'])
+        self.assertEqual(api.get(payroll_path + 'signature-file/').status_code, 404)
+        incentive = api.get(f'{prefix}staff-incentive-statements/{self.incentive.pk}/').data
+        self.assertEqual(incentive['total_amount'], 90)
+        self.assertEqual(incentive['lines'], [])
+        self.assertTrue(incentive['includes_archived_lines'])
+        self.payroll.refresh_from_db()
+        self.assertEqual(self.payroll.document_snapshot['lines'][0]['description'], 'archive-fixture-secret')
+
+    def test_customer_directory_hides_archive_only_accounts_until_a_live_order_exists(self):
+        from Client.memberships import member_profile
+        member_profile(self.owner, self.tenant)
+        never_ordered = User.objects.create_user('fixture-never-ordered')
+        member_profile(never_ordered, self.tenant)
+        api = APIClient()
+        api.force_authenticate(self.actor)
+        url = '/api/admin/archive-fixture/customers/'
+        initial = api.get(url)
+        self.assertContains(initial, self.owner.username)
+        self.assertContains(initial, never_ordered.username)
+        ReservationGroup.all_objects.filter(pk=self.group.pk).update(is_deleted=True)
+        archived = api.get(url)
+        self.assertNotContains(archived, self.owner.username)
+        self.assertContains(archived, never_ordered.username)
+        self.owner.refresh_from_db()
+        self.assertTrue(self.owner.is_active)
+        ReservationGroup.objects.create(client=self.tenant, campus=self.campus, user=self.owner)
+        self.assertContains(api.get(url), self.owner.username)
 
     def test_jobs_skip_archived_deliveries_evaluations_and_payroll(self):
         from booking.management.commands.process_snowland_jobs import Command as JobsCommand
@@ -532,10 +579,12 @@ class OrderArchiveTests(TestCase):
         rule.delete()
         self.assertTrue(OrderDiscountUsage.objects.filter(reservation=self.reservation, rule_id=rule_id).exists())
 
-    def test_private_media_and_album_file_authorize_historical_orders(self):
-        self.apply()
+    def test_private_media_album_and_qr_links_hide_archived_orders(self):
+        self.group.line_group_qr = 'archive-qr.png'
+        self.group.save(update_fields=['line_group_qr'])
         self.client.force_login(self.owner)
         for name, kwargs, handler in (
+            ('api_class_group_qr_client', {'group_id': self.group.pk}, 'booking.class_group_qr.private_file_response'),
             ('api_course_media_file_client', {'media_id': self.media.pk}, 'booking.api_views.private_file_response'),
             ('api_course_album_file_client', {'asset_id': self.album.pk}, 'booking.learning_views.private_file_response'),
         ):
@@ -543,6 +592,21 @@ class OrderArchiveTests(TestCase):
             with self.subTest(name=name), patch(handler, return_value=HttpResponse('fixture')) as response:
                 self.assertContains(self.client.get(route), 'fixture')
                 response.assert_called_once()
+        self.apply()
+        for user in (self.owner, self.coach_user, self.actor):
+            self.client.force_login(user)
+            for route in (
+                reverse('booking:api_class_group_qr_client', args=[self.tenant.internal_code, self.group.pk]),
+                reverse('booking:api_course_media_file_client', args=[self.tenant.internal_code, self.media.pk]),
+                reverse('booking:api_course_album_file_client', args=[self.tenant.internal_code, self.album.pk]),
+                f'/api/admin/{self.tenant.internal_code}/course-albums/{self.booking.pk}/',
+            ):
+                if user == self.owner and '/course-albums/' in route and route.startswith('/api/admin/'):
+                    continue
+                if user == self.coach_user and route.startswith('/api/admin/'):
+                    continue
+                with self.subTest(user=user.pk, route=route):
+                    self.assertEqual(self.client.get(route).status_code, 404)
 
     def test_late_callback_and_expiry_never_mutate_archived_order(self):
         self.payment.status = 'unpaid'

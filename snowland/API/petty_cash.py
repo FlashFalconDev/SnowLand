@@ -103,6 +103,18 @@ def lock_source(tenant, user, source_id, amount, category):
         raise ValidationError('來源金額或分類不符，或已進入薪資扣抵流程')
 
 
+def archived_vehicle_expenses():
+    return VehicleExpense.all_objects.exclude(VehicleExpense.live_filter()).values('pk')
+
+
+def visible_expenses(rows):
+    return rows.exclude(vehicle_expense_id__in=archived_vehicle_expenses())
+
+
+def visible_entries(rows):
+    return rows.exclude(expense__vehicle_expense_id__in=archived_vehicle_expenses())
+
+
 def ledger_status(entry):
     if entry.kind == Kind.DEPOSIT:
         return None
@@ -177,9 +189,11 @@ class PettyCashDesk(PettyCashAccess):
         account = PettyCashAccount.objects.filter(client=self.tenant).first()
         expenses = PettyCashExpense.objects.none()
         entries = PettyCashEntry.objects.none()
+        includes_archived = False
         if account:
-            expenses = account.expenses.select_related('applicant').prefetch_related('entries')
-            entries = account.entries.select_related('actor')
+            includes_archived = account.entries.filter(expense__vehicle_expense_id__in=archived_vehicle_expenses()).exists()
+            expenses = visible_expenses(account.expenses.all()).select_related('applicant').prefetch_related('entries')
+            entries = visible_entries(account.entries.all()).select_related('actor')
         if personal:
             expenses = expenses.filter(applicant=request.user)
             entries = entries.filter(expense__applicant=request.user)
@@ -191,6 +205,7 @@ class PettyCashDesk(PettyCashAccess):
             entries = entries.exclude(kind=Kind.DEPOSIT).filter(posted_at__isnull=entry_status == 'pending')
         data = {
             'balance': str(account.balance if account else 0), 'currency': 'JPY',
+            'includes_archived_entries': includes_archived,
             'expenses': page_data(expenses.order_by('-pk'), request.query_params, 'expenses_page', self.expense_payload),
             'entries': page_data(entries.order_by('-pk'), request.query_params, 'entries_page', self.entry_payload),
         }
@@ -229,6 +244,7 @@ class PettyCashDesk(PettyCashAccess):
         applicant = self.request.user
         existing = account.expenses.filter(request_id=values['request_id']).first()
         if existing:
+            get_object_or_404(visible_expenses(account.expenses.all()), pk=existing.pk)
             if existing.applicant_id != applicant.pk or any(getattr(existing, key) != value for key, value in values.items()):
                 raise ValidationError('申請識別碼已使用')
             return existing, False
@@ -254,7 +270,7 @@ class PettyCashDecision(PettyCashAccess):
     @transaction.atomic
     def post(self, request, client_code, expense_id, action):
         account = self.lock_account()
-        expense = get_object_or_404(account.expenses.select_for_update(), pk=expense_id)
+        expense = get_object_or_404(visible_expenses(account.expenses.select_for_update()), pk=expense_id)
         if expense.applicant_id == request.user.pk:
             raise PermissionDenied('申請人不可審核自己的申請')
         if action == 'reverse':
@@ -294,7 +310,7 @@ class PettyCashReceipt(PettyCashAccess):
         if deposit:
             item = get_object_or_404(PettyCashEntry, account__client=self.tenant, kind=Kind.DEPOSIT, pk=item_id)
         else:
-            item = get_object_or_404(PettyCashExpense, account__client=self.tenant, pk=item_id)
+            item = get_object_or_404(visible_expenses(PettyCashExpense.objects.all()), account__client=self.tenant, pk=item_id)
             if personal and item.applicant_id != request.user.pk:
                 raise PermissionDenied('只有申請人可以從此處讀取收據')
         if not item.receipt:
@@ -309,7 +325,7 @@ class PettyCashLedger(PettyCashAccess):
     @transaction.atomic
     def post(self, request, client_code, entry_id):
         account = self.lock_account()
-        entry = get_object_or_404(account.entries.select_for_update().exclude(kind=Kind.DEPOSIT), pk=entry_id)
+        entry = get_object_or_404(visible_entries(account.entries.select_for_update()).exclude(kind=Kind.DEPOSIT), pk=entry_id)
         form = LedgerRefForm(data=request.data)
         form.is_valid(raise_exception=True)
         ref = form.validated_data['ledger_ref']
@@ -332,9 +348,9 @@ class PettyCashExport(PettyCashAccess):
             'source_id', 'type', 'currency', 'expense_amount', 'expense_date', 'recorded_at',
             'category', 'purpose', 'expense_id', 'vehicle_expense_id', 'reverses_source_id', 'note',
         ]]
-        pending = PettyCashEntry.objects.filter(
+        pending = visible_entries(PettyCashEntry.objects.filter(
             account__client=self.tenant, posted_at__isnull=True,
-        ).exclude(kind=Kind.DEPOSIT).select_related('expense').order_by('pk')
+        )).exclude(kind=Kind.DEPOSIT).select_related('expense').order_by('pk')
         for entry in pending.iterator():
             expense = entry.expense
             reversed_source = expense.entries.get(kind=Kind.EXPENSE).ledger_source if entry.kind == Kind.REVERSAL else ''

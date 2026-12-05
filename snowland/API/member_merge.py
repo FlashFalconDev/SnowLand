@@ -280,7 +280,7 @@ class MergePlan:
         return {
             'accounts': [{'id': user.pk, 'email': user.email, 'name': names.get(user.pk) or user.username}
                          for user in (source, target)],
-            'orders': self.orders,
+            'orders': [row for row in self.orders if not row['is_deleted']],
             'counts': {key: len(rows) for key, rows in self.moves.items()},
             'conflicts': self.conflicts,
             'retired_referral_code': self.retired_referral_code,

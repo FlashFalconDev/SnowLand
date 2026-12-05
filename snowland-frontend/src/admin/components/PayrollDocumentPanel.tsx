@@ -12,6 +12,7 @@ export default function PayrollDocumentPanel({statement,coachView=false}:{statem
   const mutation = useMutation({mutationFn:()=>coachView&&file?uploadPayrollSignature(statement.id,file,name.trim(),statement.document_digest,setProgress):generatePayrollDocument(statement.id),
     onSuccess:async()=>{setError('');setFile(null);setAccepted(false);await qc.invalidateQueries({queryKey:['admin','payroll']});await qc.invalidateQueries({queryKey:['coach','payroll']})},
     onError:(e:any)=>setError(e?.response?.data?.msg||'操作未完成，請重新載入核對結果後再試')})
+  if (statement.includes_archived_lines) return <p className="my-4 text-sm">薪資總額含已封存項目，原始報酬單與簽名僅供平台管理查核。</p>
   if(!['confirmed','paid'].includes(statement.status))return null
   const doc=statement.document_snapshot
   return <section className="my-4 rounded-lg border border-gray-200 p-4 text-sm dark:border-gray-700"><h3 className="font-semibold">報酬單與簽名</h3>

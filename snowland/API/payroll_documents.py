@@ -1,9 +1,11 @@
 from django.db import transaction
+from django.http import Http404
 from rest_framework import serializers
 from rest_framework.response import Response
 
-from Coach.models import PayrollDocumentSettings
+from Coach.models import PayrollDocumentSettings, PayrollLine
 from Coach.payroll_documents import ensure_document, save_signature, signature_response
+from .finance_visibility import has_archived_lines
 
 
 class DocumentSettingsInput(serializers.ModelSerializer):
@@ -35,9 +37,17 @@ def document_settings(view, request):
     return Response({'code': 200, 'msg': '文件內容已儲存，既有報酬單不會改變', 'data': serializer.data})
 
 
+def visible_statement(view):
+    statement = view.get_object()
+    if has_archived_lines(statement, PayrollLine):
+        raise Http404('含封存項目的原始報酬單僅供平台管理查核')
+    return statement
+
+
 def generate_document(view, request):
+    statement = visible_statement(view)
     try:
-        statement = ensure_document(view.get_object())
+        statement = ensure_document(statement)
     except ValueError as exc:
         return Response({'code': 409, 'msg': str(exc)}, status=409)
     return Response({'code': 200, 'data': view.get_serializer(statement).data})
@@ -50,7 +60,7 @@ class SignatureInput(serializers.Serializer):
 
 
 def upload_signature(view, request):
-    statement = view.get_object()
+    statement = visible_statement(view)
     serializer = SignatureInput(data=request.data)
     serializer.is_valid(raise_exception=True)
     try:
@@ -64,7 +74,7 @@ def upload_signature(view, request):
 
 
 def read_signature(view):
-    statement = view.get_object()
+    statement = visible_statement(view)
     try:
         response = signature_response(statement)
     except OSError:

@@ -4,7 +4,7 @@ from django.http import JsonResponse
 from django.contrib.auth.hashers import check_password
 from django.contrib.auth.models import User
 from django.utils import timezone
-from django.db.models import Q, Exists, OuterRef
+from django.db.models import Q, Exists, OuterRef, Prefetch
 from django.db import transaction
 from django.contrib import messages
 from django.views.decorators.csrf import csrf_exempt
@@ -525,10 +525,10 @@ def all_course_info(request, Client_Info=None):
     
     # 創建基本查詢集 - 查詢ReservationGroup並關聯相關資料
     query = exclude_test_orders(ReservationGroup.objects.live()).select_related('user').prefetch_related(
-        'reservations',
-        'reservations__preferred_coach',
-        'reservations__bookings',
-        'payments'
+        Prefetch('reservations', Reservation.objects.live().select_related('preferred_coach').prefetch_related(
+            Prefetch('bookings', Booking.objects.live()),
+        )),
+        Prefetch('payments', Payment.objects.live()),
     ).all()
     
     # 排除軟刪除的預約群組（即所有預約都是已取消狀態的群組）
@@ -550,16 +550,18 @@ def all_course_info(request, Client_Info=None):
         )
         
     if payment_status_search:
-        query = query.filter(payments__status=payment_status_search)
+        query = query.filter(Exists(Payment.objects.live().filter(reservation_group_id=OuterRef('pk'), status=payment_status_search)))
         
     if reservation_status_search:
-        query = query.filter(reservations__status=reservation_status_search)
+        query = query.filter(Exists(Reservation.objects.live().filter(group_id=OuterRef('pk'), status=reservation_status_search)))
         
     if coach_name_search:
-        query = query.filter(reservations__preferred_coach__name__icontains=coach_name_search)
+        query = query.filter(Exists(Reservation.objects.live().filter(
+            group_id=OuterRef('pk'), preferred_coach__name__icontains=coach_name_search,
+        )))
         
     if date_search:
-        query = query.filter(reservations__bookings__date=date_search)
+        query = query.filter(Exists(Booking.objects.live().filter(reservation__group_id=OuterRef('pk'), date=date_search)))
         
     # 去重並計算總數量
     query = query.distinct()
@@ -904,10 +906,10 @@ def all_course_permission(request, Client_Info=None):
 
     try:
         group = ReservationGroup.objects.live().select_related('user').prefetch_related(
-            'reservations',
-            'reservations__preferred_coach',
-            'reservations__bookings',
-            'payments'
+            Prefetch('reservations', Reservation.objects.live().select_related('preferred_coach').prefetch_related(
+                Prefetch('bookings', Booking.objects.live()),
+            )),
+            Prefetch('payments', Payment.objects.live()),
         ).get(pk=group_id)
         
         # 獲取所有教練
@@ -968,7 +970,7 @@ def coach_courses(request, Client_Info=None):
         'group__user',
         'preferred_coach'
     ).prefetch_related(
-        'bookings'
+        Prefetch('bookings', Booking.objects.live()),
     ).filter(
         visible_assignments(), preferred_coach=coach
     ).exclude(
@@ -991,7 +993,9 @@ def coach_courses(request, Client_Info=None):
         # 解析日期範圍
         try:
             start_date, end_date = date_search.split(' - ')
-            query = query.filter(bookings__date__gte=start_date, bookings__date__lte=end_date)
+            query = query.filter(Exists(Booking.objects.live().filter(
+                reservation_id=OuterRef('pk'), date__range=(start_date, end_date),
+            )))
         except:
             pass
         

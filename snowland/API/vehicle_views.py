@@ -202,7 +202,7 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
             Q(campus__in=campuses) | Q(shared_campuses__in=campuses)).distinct()
 
     def trips(self):
-        trips = VehicleTrip.objects.filter(campus__client=self.tenant)
+        trips = VehicleTrip.objects.live().filter(campus__client=self.tenant)
         if self.personal:
             return trips.filter(Q(driver=self.coach) | Q(participants=self.coach)).distinct()
         return trips.filter(campus__in=self.campuses())
@@ -336,7 +336,7 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
         resorts = Resorts.objects.filter(client=self.tenant).prefetch_related('campuses')
         campus_ids = {campus.pk for campus in campuses}
         exempt = list(self.exempt_resorts(policy).values_list('pk', flat=True))
-        trips = self.trips().live().select_related('campus', 'driver', 'vehicle', 'resort').prefetch_related(
+        trips = self.trips().select_related('campus', 'driver', 'vehicle', 'resort').prefetch_related(
             'participants', 'charges__coach',
             Prefetch('expenses', queryset=VehicleExpense.objects.live().select_related('petty_cash_claim'), to_attr='live_expenses'),
         )
@@ -399,7 +399,7 @@ class VehicleDesk(PayrollCsrfMixin, APIView):
         trip_id = serializers.IntegerField(min_value=1).run_validation(request.data.get('trip'))
         # Avoid SELECT FOR UPDATE on a DISTINCT result or on nullable joined tables.
         try:
-            scoped_trip = self.trips().live().get(pk=trip_id)
+            scoped_trip = self.trips().get(pk=trip_id)
             trip = VehicleTrip.objects.live().select_for_update().get(pk=scoped_trip.pk)
         except VehicleTrip.DoesNotExist as exc:
             raise NotFound('找不到可操作的用車行程') from exc
@@ -754,7 +754,7 @@ class VehicleFile(VehicleDesk):
         elif file_key.isascii() and file_key.isdecimal() and len(file_key) <= 19:
             if self.personal and trip.driver_id != self.coach.pk:
                 raise PermissionDenied('僅駕駛與管理人員可讀取收據')
-            file = get_object_or_404(trip.expenses, pk=file_key).receipt
+            file = get_object_or_404(trip.expenses.live(), pk=file_key).receipt
         else:
             raise ValidationError('附件識別碼無效')
         if not file:
