@@ -14,9 +14,10 @@ function SiteFooter() {
   const {clientCode,clientInfo,clientName}=useClientInfo();
   const [showScrollTop, setShowScrollTop] = useState(false);
   const [isChatOpen, setIsChatOpen] = useState(false);
-  const {items, isLoading, error, refetch} = useSiteContent('site.footer', {limit:1});
+  const {items, isLoading, error, refetch} = useSiteContent(clientCode ? 'site.footer' : null, {limit:1});
   const settings = footerSettings(items[0]);
   const chatLinks = settings.links.filter(link => ['line','whatsapp'].includes(link.key));
+  const legalLink = pathname => !clientCode || clientCode === 'snowland' ? { pathname } : pathname;
 
   useEffect(() => {
     const onScroll = () => {
@@ -35,9 +36,9 @@ function SiteFooter() {
         <div className="grid grid-cols-1 md:grid-cols-3 gap-10 md:gap-16 text-sm text-white/85 text-left">
           <div className="space-y-6 flex flex-col items-start">
             <div className="w-36">
-              {clientInfo?.logo_url || clientCode === 'snowland' ? <img loading="lazy" decoding="async"
+              {clientInfo?.logo_url || !clientCode || clientCode === 'snowland' ? <img loading="lazy" decoding="async"
                 src={clientInfo?.logo_url || logo}
-                alt={clientName}
+                alt={clientCode ? clientName : 'SnowLand'}
                 className="w-full h-auto"
               /> : <span className="font-semibold">{clientName}</span>}
             </div>
@@ -52,7 +53,9 @@ function SiteFooter() {
               {[
               { label: "常見問題", href: faqLink },
               { label: "會員條款", href: "/membership-terms" },
-              { label: "隱私權政策", href: "/privacy-policy" },
+              { label: "隱私權政策", href: legalLink('/privacy') },
+              { label: "服務條款", href: legalLink('/terms') },
+              { label: "結帳隱私政策", href: "/privacy-policy" },
               { label: "取消更改規定", href: "/cancellation-policy" },
             ].map((item) => (
               <SiteLink
@@ -60,7 +63,7 @@ function SiteFooter() {
                 to={item.href}
                 className="group relative flex items-center text-sm text-white/85"
               >
-                <span className="absolute -left-4 top-1/2 -translate-y-1/2 text-white/60 opacity-0 -translate-x-2 transition-all duration-200 group-hover:opacity-100 group-hover:translate-x-0">
+                <span aria-hidden="true" className="absolute -left-4 top-1/2 -translate-y-1/2 text-white/60 opacity-0 -translate-x-2 transition-all duration-200 group-hover:opacity-100 group-hover:translate-x-0">
                   &gt;
                 </span>
                 <span className="transition-colors duration-200 group-hover:text-white">
@@ -81,7 +84,7 @@ function SiteFooter() {
                 to={item.href}
                 className="group relative flex items-center text-sm text-white/85"
               >
-                <span className="absolute -left-4 top-1/2 -translate-y-1/2 text-white/60 opacity-0 -translate-x-2 transition-all duration-200 group-hover:opacity-100 group-hover:translate-x-0">
+                <span aria-hidden="true" className="absolute -left-4 top-1/2 -translate-y-1/2 text-white/60 opacity-0 -translate-x-2 transition-all duration-200 group-hover:opacity-100 group-hover:translate-x-0">
                   &gt;
                 </span>
                 <span className="transition-colors duration-200 group-hover:text-white">

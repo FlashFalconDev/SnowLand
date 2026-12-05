@@ -54,6 +54,7 @@ function SiteHeader({
   forceCompact = false,
 }) {
   const {clientCode,clientInfo,clientName}=useClientInfo();
+  const siteName = clientCode ? clientName : 'SnowLand';
   const logoColor = `${homepageAssetBase}/LOGO_250903_color.png`;
   const bookingUrl = "/booking";
   const [isScrollCompact, setIsScrollCompact] = useState(() => {
@@ -67,8 +68,8 @@ function SiteHeader({
   const [openDesktopSection, setOpenDesktopSection] = useState(null);
   const {t,navText=t}=useSiteLocale();
   const location = useLocation();
-  const courseAreas = useSiteContent('course.areas', {contentType:'page'});
-  const showSummerPhotography = useSummerPhotographyAvailable();
+  const courseAreas = useSiteContent(clientCode ? 'course.areas' : null, {contentType:'page'});
+  const showSummerPhotography = useSummerPhotographyAvailable(Boolean(clientCode));
   const photographyMenuItems = [
     { label: "冬季雪地攝影", to: "/photography/winter" },
     ...(showSummerPhotography ? [{ label: "夏季旅拍攝影", to: "/photography/summer" }] : []),
@@ -157,11 +158,11 @@ function SiteHeader({
         <SiteLink
           to="/"
           className={`shrink-0 transition-all duration-300 ${isNavCompact ? "w-28 md:w-32" : "w-28 sm:w-32 md:w-40 lg:w-48"}`}
-          aria-label={`${clientName} home`}
+          aria-label={`${siteName} home`}
         >
-          {clientInfo?.logo_url || clientCode === 'snowland' ? <img loading="eager" decoding="async"
+          {clientInfo?.logo_url || !clientCode || clientCode === 'snowland' ? <img loading="eager" decoding="async"
             src={clientInfo?.logo_url || (isNavCompact || forceLogoColor ? logoColor : logo)}
-            alt={clientName}
+            alt={siteName}
             className={`w-full h-auto ${isNavCompact || forceLogoColor ? "opacity-100" : "drop-shadow-md opacity-90"} transition-opacity duration-300`}
           /> : <span className="font-semibold">{clientName}</span>}
         </SiteLink>

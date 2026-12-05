@@ -14,6 +14,8 @@
 
 ## 正式啟用設定
 
+`/privacy`、`/terms` 及帶學校代碼的相同路徑由 React Router 處理。網站入口須以 HTTP 200 回傳根目錄的 `index.html`，並保留瀏覽器原路徑。CloudFront 已提供此 SPA 回退行為。支援 `_redirects` 的靜態主機可使用建置產物內既有的 `/* /index.html 200` 規則。發布後請在未登入的視窗直接開啟及重整 `/privacy`、`/terms`，確認網址與頁面標題相符。
+
 這些設定須由部署管理者確認，不會從通用媒體 bucket 自動推測：
 
 | 環境變數 | 內容 |

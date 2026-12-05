@@ -8,13 +8,13 @@ for(const invalid of ['javascript:alert(1)','//example.test','http://example.tes
 assert.equal(settings.safeFooterLink('https://example.test/a?b=1&c=2'),'https://example.test/a?b=1&c=2')
 function find(node,p){if(!node||typeof node!=='object')return null;if(p(node))return node;if(typeof node.type==='function')return find(node.type(node.props),p);for(const child of React.Children.toArray(node.props?.children)){const match=find(child,p);if(match)return match}return null}
 const defaults=JSON.parse(fs.readFileSync(path.join(__dirname,'../../snowland/Client/fixtures/site_footer_defaults.json'),'utf8'))
-function setup(result={items:[defaults]},scrolled=false,language='zh-Hant'){
+function setup(result={items:[defaults]},scrolled=false,language='zh-Hant',clientCode='snowland'){
  let index=0,open=false,retries=0,topCalls=0
  const motion=new Proxy({},{get:(_,tag)=>p=>{const{initial,animate,exit,transition,...props}=p;return React.createElement(tag,props)}})
- const ctx=vm.createContext({exports:{},window:{scrollTo:()=>topCalls++},require:name=>{if(name.includes('hooks/useClient'))return{useClientInfo:()=>({clientCode:'snowland',clientName:'SnowLand',clientInfo:{}})};
+ const ctx=vm.createContext({exports:{},window:{scrollTo:()=>topCalls++},require:name=>{if(name.includes('hooks/useClient'))return{useClientInfo:()=>({clientCode,clientName:'SnowLand',clientInfo:{}})};
   if(name==='react')return{...React,useEffect(){},useState(){const slot=index++;return slot%2===0?[scrolled,()=>{}]:[open,v=>open=typeof v==='function'?v(open):v]}}
   if(name==='framer-motion')return{motion,AnimatePresence:p=>p.children}
-  if(name==='./SiteLink')return p=>React.createElement('a',{href:'/snowland'+p.to},p.children)
+  if(name==='./SiteLink')return p=>React.createElement('a',{href:typeof p.to==='string'?`/${clientCode}${p.to}`:p.to.pathname},p.children)
   if(name.includes('logo-white'))return'/logo-white.png'
   if(name.includes('assetPaths'))return{homepageAssetBase:'/homepage'}
   if(name.includes('navigationLinks'))return{faqLink:'/faq'}
@@ -35,12 +35,18 @@ find(app.render(),n=>n.props?.['aria-label']==='開啟客服連結').props.onCli
 html=renderToStaticMarkup(app.render());assert.ok(html.includes('aria-label="客服 LINE"'));assert.ok(!html.includes('客服 WhatsApp'));assert.ok(!html.includes('snowlandcz'))
 find(app.render(),n=>n.props?.['aria-label']==='回到頂部').props.onClick();assert.equal(app.topCalls(),1)
 app=setup({items:[]},true);html=renderToStaticMarkup(app.render());assert.ok(!html.includes('land110602'));assert.ok(!html.includes('開啟客服連結'));assert.ok(html.includes('/snowland/privacy-policy'));assert.ok(html.includes('回到頂部'))
+assert.match(html, /href="\/privacy"[^>]*>.*?隱私權政策/)
+assert.match(html, /href="\/terms"[^>]*>.*?服務條款/)
+const tenantFooter=renderToStaticMarkup(setup({items:[]},false,'zh-Hant','school-a').render())
+assert.match(tenantFooter, /href="\/school-a\/privacy"/)
+assert.match(tenantFooter, /href="\/school-a\/terms"/)
 html=renderToStaticMarkup(setup({items:[],isLoading:true}).render());assert.ok(html.includes('載入聯絡資訊'));assert.ok(!html.includes('snowlandcz'))
 app=setup({items:[],error:Error('QA')});html=renderToStaticMarkup(app.render());assert.ok(html.includes('聯絡資訊暫時無法載入'));find(app.render(),n=>n.type==='button'&&n.props.children==='重新載入聯絡資訊').props.onClick();assert.equal(app.retries(),1)
 html=renderToStaticMarkup(setup({items:[{metadata:{social_links:{line:'javascript:alert(1)'},email:'bad\nBcc:x'}}]},true).render());assert.ok(!html.includes('javascript:'));assert.ok(!html.includes('mailto:'));assert.ok(!html.includes('開啟客服連結'))
 for(const language of ['en','ja']){
   const translated=renderToStaticMarkup(setup({items:[custom]},true,language).render())
   assert.ok(translated.includes(language==='en'?'Privacy policy':'プライバシーポリシー'))
+  assert.ok(translated.includes(language==='en'?'Terms of service':'利用規約'))
   assert.ok(translated.includes(language==='en'?'Open support links':'お問い合わせ先を開く'))
   assert.ok(translated.includes('QA新公司')&&translated.includes('https://instagram.com/qa/'),'Do not translate customer company names or social URLs')
 }

@@ -1,0 +1,73 @@
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const vm = require('node:vm')
+const React = require('react')
+const router = require('react-router-dom')
+const { renderToStaticMarkup } = require('react-dom/server')
+const ts = require('typescript')
+
+const root = path.resolve(__dirname, '..')
+function load(file, resolve) {
+  const source = fs.readFileSync(path.join(root, 'src', file), 'utf8')
+  const { outputText } = ts.transpileModule(source, { compilerOptions: {
+    module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true,
+  } })
+  const context = { exports: {}, require: resolve }
+  vm.runInNewContext(outputText, context, { filename: file })
+  return context.exports
+}
+
+const documents = load('data/site/publicLegalDocuments.ts', require)
+const siteBasePath = load('hooks/useSiteBasePath.ts', require)
+const basePathContext = React.createContext('')
+const Stub = () => null
+const SiteHeader = () => React.createElement('header', null, React.useContext(basePathContext))
+let locale = 'zh-Hant'
+const page = load('pages/site/PublicLegalPage.tsx', name => {
+  if (name === '@/data/site/publicLegalDocuments') return documents
+  if (name === '@/hooks/useSiteBasePath') return siteBasePath
+  if (name === '@/components/site/SiteLink') return { SiteBasePathContext: basePathContext }
+  if (name === '@/components/site/SiteHeader') return SiteHeader
+  if (name === '@/contexts/SiteLocale') return { useSiteLocale: () => ({ locale, t: text => text }) }
+  if (name.startsWith('@/components/site/')) return Stub
+  return require(name)
+})
+const { default: App } = load('App.tsx', name => {
+  if (name === '@/pages/site/PublicLegalPage') return page
+  if (name === '@/hooks/useAuth') return { useAuth: () => assert.fail('Public documents must render without calling useAuth') }
+  if (name.startsWith('@/')) return Stub
+  return require(name)
+})
+
+const cases = [
+  ['/privacy', '隱私權政策', 'Google 帳號基本資料', '/snowland'],
+  ['/terms', '服務條款', '取消、改期與退款', '/snowland'],
+  ['/school-a/privacy', '隱私權政策', '保存期間與保護', '/school-a'],
+  ['/school-a/terms', '服務條款', '課程安全與保險', '/school-a'],
+]
+function render(url) {
+  return renderToStaticMarkup(React.createElement(router.StaticRouter, { location: url }, React.createElement(App)))
+}
+for (const [url, title, copy, basePath] of cases) {
+  const html = render(url)
+  assert.ok(html.includes(`${title}</h1>`), url)
+  assert.ok(html.includes(copy), url)
+  assert.ok(html.includes(`<header>${basePath}</header>`), url)
+  assert.ok(html.includes('mailto:land110602@gmail.com'), url)
+  assert.ok(html.includes('2026-12-06'), url)
+  assert.ok(!html.includes('待確認後替換'), url)
+}
+
+for (const [language, privacyTitle, termsTitle] of [
+  ['en', 'Privacy policy', 'Terms of service'],
+  ['ja', 'プライバシーポリシー', '利用規約'],
+]) {
+  locale = language
+  assert.ok(render('/privacy').includes(`${privacyTitle}</h1>`))
+  assert.ok(render('/school-a/terms').includes(`${termsTitle}</h1>`))
+}
+
+const redirects = fs.readFileSync(path.join(root, 'public', '_redirects'), 'utf8')
+assert.match(redirects, /^\/\*\s+\/index\.html\s+200\s*$/m)
+console.log('PASS direct public and tenant legal routes, static localized copy and SPA host fallback')

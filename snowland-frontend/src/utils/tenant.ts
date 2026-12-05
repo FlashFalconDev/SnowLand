@@ -1,6 +1,7 @@
 // Authentication is shared; application data and browser state are school-scoped.
 const reserved = new Set(['auth', 'api', 'booking', 'control', 'admin', 'login', 'payment'])
 export function clientCodeFromPath(pathname: string): string | null {
+  if (/^\/(?:privacy|terms)\/*$/i.test(pathname)) return null
   const first = pathname.split('/').filter(Boolean)[0] || ''
   return /^[A-Za-z0-9][A-Za-z0-9_-]{0,49}$/.test(first) && !reserved.has(first.toLowerCase()) ? first : null
 }

@@ -1140,6 +1140,9 @@ const messages: Record<string, { en: string; ja: string }> = {
   "回到頂部": { en: "Back to top", ja: "ページ上部へ" },
   "會員條款": { en: "Membership terms", ja: "会員規約" },
   "隱私權政策": { en: "Privacy policy", ja: "プライバシーポリシー" },
+  "服務條款": { en: "Terms of service", ja: "利用規約" },
+  "結帳隱私政策": { en: "Checkout privacy policy", ja: "予約時のプライバシーポリシー" },
+  "更新日期": { en: "Last updated", ja: "最終更新日" },
   "取消更改規定": { en: "Cancellation and changes", ja: "取消・変更規則" },
   "關於SnowLand": { en: "About SnowLand", ja: "SnowLandについて" },
   "訂課條款確認": { en: "Booking terms confirmation", ja: "予約規約の確認" },
@@ -1727,7 +1730,7 @@ export const siteNavigationSources = [
   '滑雪課程', '海外攝影', '滑雪攻略', '最新消息', '關於Snowland', '會員專區',
   '冬季雪地攝影', '夏季旅拍攝影', '攝影作品', '預約攝影流程', '北海道所有雪場', '野雪嚮導', '預約流程',
   '雪場攻略', '行前須知', '滑雪裝備', '常見問題', '滑雪精選文章', '限定優惠',
-  '滑雪學校介紹', '教練團隊', '成為教練', '聯絡我們', '會員條款', '隱私權政策', '取消更改規定', '關於SnowLand',
+  '滑雪學校介紹', '教練團隊', '成為教練', '聯絡我們', '會員條款', '隱私權政策', '服務條款', '結帳隱私政策', '取消更改規定', '關於SnowLand',
 ];
 
 export function translateSiteText(locale: SiteLocale, source: string, values: Record<string, string | number> = {}, override?: string): string {
