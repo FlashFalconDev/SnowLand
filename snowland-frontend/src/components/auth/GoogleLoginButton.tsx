@@ -4,7 +4,7 @@ import { RequestTimeoutError, requestJsonWithDeadline } from '@/utils/requestDea
 import { useEffect, useRef, useState } from 'react'
 import { useSiteLocale } from '../../contexts/SiteLocale'
 import { googleIdentity, GoogleSdkTimeoutError, loadGoogleIdentity, type GoogleCredential } from './googleIdentity'
-import { detectInAppBrowser, lineExternalBrowserUrl } from './inAppBrowser'
+import { detectInAppBrowser, lineExternalBrowserUrl, withoutPasswordResetParams } from './inAppBrowser'
 
 interface GoogleLoginButtonProps {
   onLogin?: () => void
@@ -38,7 +38,7 @@ export default function GoogleLoginButton(props: GoogleLoginButtonProps) {
 
 function InAppBrowserNotice({ userAgent }: { userAgent: string }) {
   const { t } = useSiteLocale()
-  const href = window.location.href
+  const href = withoutPasswordResetParams(window.location.href)
   const externalUrl = lineExternalBrowserUrl(href, userAgent)
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'manual'>('idle')
 

@@ -4,6 +4,7 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { Bell, CalendarDays, ChevronRight, ClipboardCheck, Gift, GraduationCap, LogOut, ShoppingBag, Star, UserRound } from 'lucide-react';
 import GoogleLoginButton from '../../components/auth/GoogleLoginButton';
+import { withoutPasswordResetParams } from '../../components/auth/inAppBrowser';
 import ClassGroupQRImage from '../../components/ClassGroupQRImage';
 import SettlementSummary, { settlementAmount } from '../../components/booking/SettlementSummary';
 import OrderAmendmentBalance from '../../components/OrderAmendmentBalance';
@@ -106,6 +107,14 @@ function AuthPanel({ onAuthenticated }) {
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
 
+  const backToLogin = () => {
+    const href = window.location.href;
+    const loginUrl = withoutPasswordResetParams(href);
+    if (loginUrl !== href) window.history.replaceState(window.history.state, '', loginUrl);
+    setPassword('');
+    setMode('login');
+  };
+
   const submit = async (event) => {
     event.preventDefault();
     setBusy(true); setError(''); setMessage('');
@@ -119,8 +128,7 @@ function AuthPanel({ onAuthenticated }) {
       });
       if (mode === 'forgot') setMessage(data.message);
       else if (mode === 'reset') {
-        window.history.replaceState({}, '', window.location.pathname);
-        setMode('login'); setPassword(''); setMessage(data.message);
+        backToLogin(); setMessage(data.message);
       } else {
         if (remember) localStorage.setItem('remembered_member_email', email.trim());
         else localStorage.removeItem('remembered_member_email');
@@ -168,7 +176,7 @@ function AuthPanel({ onAuthenticated }) {
           {error && <p role="alert" className="rounded-sm bg-red-50 px-4 py-3 text-sm text-red-700">{t(error)}</p>}
           {message && <p role="status" className="rounded-sm bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{t(message)}</p>}
           <button type="submit" disabled={busy} className="w-full rounded-full bg-[#2b5f8f] px-6 py-3.5 font-semibold text-white hover:bg-[#1c4f7b] disabled:opacity-55">{t(busy ? '處理中…' : mode === 'forgot' ? '寄送重設信' : mode === 'reset' ? '更新密碼' : mode === 'register' ? '建立帳號' : '會員登入')}</button>
-          {['forgot', 'reset'].includes(mode) && <button type="button" onClick={() => setMode('login')} className="min-h-11 w-full text-sm font-semibold text-[#64748b]">{t('返回登入')}</button>}
+          {['forgot', 'reset'].includes(mode) && <button type="button" onClick={backToLogin} className="min-h-11 w-full text-sm font-semibold text-[#64748b]">{t('返回登入')}</button>}
         </form>
         {['login', 'register'].includes(mode) && <div className="mt-7 border-t border-[#e2e8f0] pt-6">
           <p className="mb-4 text-center text-xs font-semibold uppercase tracking-[0.2em] text-[#94a3b8]">{t('或使用')}</p>

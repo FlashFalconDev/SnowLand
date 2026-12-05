@@ -9,7 +9,7 @@ const scope = { exports: {}, URL }
 vm.runInNewContext(ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText, scope)
-const { detectInAppBrowser, lineExternalBrowserUrl } = scope.exports
+const { detectInAppBrowser, lineExternalBrowserUrl, withoutPasswordResetParams } = scope.exports
 
 const ios = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko)'
 const android = 'Mozilla/5.0 (Linux; Android 15; Pixel 9'
@@ -42,4 +42,7 @@ assert.equal(lineExternalBrowserUrl(externalUrl.replace('Browser=1', 'Browser=0'
 for (const [ua, expected] of cases) {
   if (expected !== 'line') assert.equal(lineExternalBrowserUrl(url, ua), null)
 }
+assert.equal(withoutPasswordResetParams(url), url)
+const resetPage = new URL(withoutPasswordResetParams('https://www.example.test/team-a/membership?reset_uid=qa&lang=ja&reset_token=fixture#details'))
+assert.equal(resetPage.href, 'https://www.example.test/team-a/membership?lang=ja#details')
 console.log('PASS in-app browser classification and LINE URL handoff with query, hash, tenant path and loop guard')

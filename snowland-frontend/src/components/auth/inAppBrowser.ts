@@ -6,6 +6,14 @@ export function detectInAppBrowser(userAgent: string): 'line' | 'facebook' | 'in
   return null
 }
 
+export function withoutPasswordResetParams(href: string): string {
+  const url = new URL(href)
+  if (!url.searchParams.has('reset_uid') && !url.searchParams.has('reset_token')) return href
+  url.searchParams.delete('reset_uid')
+  url.searchParams.delete('reset_token')
+  return url.href
+}
+
 export function lineExternalBrowserUrl(href: string, userAgent: string): string | null {
   if (detectInAppBrowser(userAgent) !== 'line') return null
   const url = new URL(href)
