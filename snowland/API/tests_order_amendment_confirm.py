@@ -655,6 +655,41 @@ class OrderAmendmentConfirmTests(TestCase):
         self.assertNotIn('document_history',str(self.api.get(self.url.split('amendment-quote/')[0]).data))
         self.assertEqual(self.api.get(detail_url,HTTP_X_CAMPUS_ID=str(self.campus_b.pk)).status_code,404)
 
+    def test_insured_course_moved_to_cutoff_can_continue_recheck_without_new_intake(self):
+        from API.tests_insurance_identity import NATIONAL, document_data
+        from API.tests_insurance_ledger import premium_data
+        from booking.insurance_cutoff import insurance_cutoff_date
+
+        self.member.insurance_processing_status = 'insured'
+        self.member.insurance_data = document_data(NATIONAL)
+        self.member.save(update_fields=['insurance_processing_status', 'insurance_data'])
+        draft = fixtures.OrderAmendmentQuoteTests.draft(self, number_of_people=1)
+        draft['changes'][0]['courses'][0]['date'] = str(insurance_cutoff_date(self.tenant))
+        quote = self.api.post(self.url, draft, format='json')
+        self.assertEqual(quote.status_code, 200, quote.data)
+        confirmed = self.api.post(self.url_confirm, {
+            **draft, 'quote_token': quote.data['data']['quote_token'], 'request_key': str(uuid.uuid4()),
+            'reason': 'QA 改期', 'confirmed': True,
+        }, format='json')
+        self.assertEqual(confirmed.status_code, 201, confirmed.data)
+        self.member.refresh_from_db()
+        self.assertEqual(self.member.insurance_processing_status, 'checking')
+        self.assertIsNone(self.member.insurance_completed_at)
+        self.assertIsNone(self.member.insurance_premium_amount)
+        self.assertEqual(self.member.course_document_revisions.get().snapshot['insurance_processing_status'], 'insured')
+
+        url = '/api/admin/snowland/insurance-records/'
+        self.assertEqual(self.api.get(f'{url}{self.member.pk}/').data['insurance_cutoff_error'], '')
+        continued = self.api.post(f'{url}{self.member.pk}/processing/', premium_data(
+            None, status='insured', confirm_insured=True,
+            expected=self.member.insurance_processing_updated_at.isoformat(),
+        ), format='json')
+        self.assertEqual(continued.status_code, 200, continued.data)
+        new_member = MemberDetail.objects.create(reservation=self.member.reservation, insurance_data=document_data(NATIONAL))
+        rejected = self.api.post(f'{url}{new_member.pk}/processing/', premium_data(None), format='json')
+        self.assertEqual(rejected.status_code, 400, rejected.data)
+        self.assertIn('加保截止', rejected.data['msg'])
+
     def test_time_only_change_does_not_invalidate_documents_or_insurance(self):
         self.member.waiver_signature='QA保留';self.member.insurance_processing_status='ineligible';self.member.save()
         body=self.body(number_of_people=1)

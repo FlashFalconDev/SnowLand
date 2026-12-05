@@ -56,7 +56,7 @@ async function main() {
   assert.match(html, /type="checkbox" checked=""\/>只看未指派教練/)
   assert.match(read('pages/SchedulingPage.tsx'), /<Link to=\{unassignedOrdersUrl\(ordersUrl, rangeStart, rangeEnd\)\}/)
   assert.equal((read('pages/OrdersPage.tsx').match(/readOrderListFilters\(searchParams\)/g) || []).length, 2)
-  assert.match(read('pages/OrdersPage.tsx'), /placeholder="單號、姓名、Email、匯款後五碼"/)
+  assert.match(read('pages/OrdersPage.tsx'), /placeholder="單號、聯絡人／訂課人／學員、Email、電話、匯款後五碼"/)
   assert.match(read('pages/OrdersPage.tsx'), /placeholder="搜尋訂單編號或學員暱稱"/)
 }
 

@@ -1,5 +1,5 @@
 from booking.tests_policy_support import checkout_policy_acknowledgement
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone as utc
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
@@ -307,6 +307,56 @@ class MemberEnrollmentTests(TestCase):
         self.assertTrue(center_form['insurance_completed'])
         member.refresh_from_db()
         self.assertFalse(member.waiver_completed_at)
+
+    def test_insurance_cutoff_uses_taipei_midnight_and_preserves_waiver(self):
+        reservation = self.legacy_order(people=1)
+        self.prepare(reservation.id)
+        member = reservation.members.get()
+        earlier = Booking.objects.create(reservation=reservation, date=date(2026, 12, 5),
+                                         start_time='09:00', end_time='13:00')
+        Booking.objects.create(reservation=reservation, date=date(2026, 12, 10),
+                               start_time='09:00', end_time='13:00')
+        payload = {'action': 'update_pre_course_form', 'member_id': member.id, 'age_range': '25-35y',
+                   'insurance_data': {'full_name': 'QA 學員', 'birth_date': '1995-01-01',
+                                      'id_type': 'national_id', 'id_number': 'I234567895', 'phone': 'QA-PHONE'}}
+        # UTC is still Dec 4. Taipei is already Dec 5, so Dec 6 is tomorrow.
+        with timezone.override('UTC'), patch('django.utils.timezone.now',
+                                              return_value=datetime(2026, 12, 4, 16, 5, tzinfo=utc.utc)):
+            for day in (5, 6):
+                with self.subTest(day=day):
+                    earlier.date = date(2026, 12, day)
+                    earlier.save(update_fields=['date'])
+                    blocked = self.api.post(self.url, payload, format='json')
+                    self.assertEqual(blocked.status_code, 400)
+                    self.assertIn('加保截止', blocked.data['error'])
+                    form = self.api.get(self.url).data['pre_course_forms'][0]
+                    self.assertIn('加保截止', form['insurance_cutoff_error'])
+            document = self.api.get(self.url).data['waiver_document']
+            waiver = {'waiver_agreed': True, 'waiver_signature': 'QA 學員', 'media_consent': 'decline',
+                      'waiver_document_version': document['version']}
+            common = {key: val for key, val in payload['insurance_data'].items() if not key.startswith('id_')}
+            response = self.api.post(self.url, {**payload, **waiver, 'insurance_data': common}, format='json')
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertTrue(response.data['waiver_completed'])
+            self.assertFalse(response.data['insurance_completed'])
+            member.refresh_from_db()
+            self.assertNotIn('id_number', member.insurance_data)
+
+            earlier.date = date(2026, 12, 7)
+            earlier.save(update_fields=['date'])
+            self.assertEqual(self.api.get(self.url).data['pre_course_forms'][0]['insurance_cutoff_error'], '')
+            Booking.objects.create(reservation=reservation, date=date(2026, 12, 5),
+                                   start_time='09:00', end_time='13:00', is_deleted=True)
+            self.assertEqual(self.api.get(self.url).data['pre_course_forms'][0]['insurance_cutoff_error'], '')
+            response = self.api.post(self.url, {**payload, **waiver}, format='json')
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertTrue(response.data['insurance_completed'])
+
+            earlier.date = date(2026, 12, 6)
+            earlier.save(update_fields=['date'])
+            response = self.api.post(self.url, {**payload, **waiver}, format='json')
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertTrue(response.data['insurance_completed'])
 
     def test_invalid_or_future_birth_date_and_signing_without_birth_date_are_rejected(self):
         reservation = self.legacy_order(people=1)

@@ -122,6 +122,7 @@ export interface InsuranceRecord {
   can_mark_complete: boolean
   can_process_insurance?: boolean
   insurance_id_needs_review?: boolean
+  insurance_cutoff_error?: string
   id: number; member_name: string; order_number: string; sn: string; campus_name: string; age_range: string
   insurance_completed_at: string | null; insurance_requires_update?: boolean; waiver_completed_at: string | null; waiver_requires_resign: boolean; course_dates: string[]
   insurance_processing_status: InsuranceProcessingStatus
@@ -245,11 +246,23 @@ export async function fetchStaffBookingLinks() {
   }>
   return data
 }
-export async function fetchInsuranceRecords(status = 'missing') {
-  const { data } = await adminApi.get('/insurance-records/', { params: { status } }) as unknown as DetailResponse<{
+export async function fetchInsuranceRecords(status = 'missing', includeIneligible = false) {
+  const { data } = await adminApi.get('/insurance-records/', {
+    params: { status, include_ineligible: includeIneligible ? '1' : undefined },
+  }) as unknown as DetailResponse<{
     list: InsuranceRecord[]; insurance_eligibility_enabled?: boolean
   }>
   return { rows: data?.list ?? [], eligibilityEnabled: data?.insurance_eligibility_enabled === true }
+}
+
+export async function exportInsuranceRecords(status: string, includeIneligible: boolean, processingStatus: string, date: string, search: string) {
+  return await adminApi.get('/insurance-records/', {
+    params: {
+      status, include_ineligible: includeIneligible ? '1' : undefined,
+      processing_status: processingStatus, course_date: date, search, export: 'csv',
+    },
+    responseType: 'blob',
+  }) as unknown as Blob
 }
 
 export async function saveInsuranceProcessing(id: number, data: {
