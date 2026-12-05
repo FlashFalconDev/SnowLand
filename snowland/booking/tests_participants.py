@@ -345,6 +345,9 @@ class MemberEnrollmentTests(TestCase):
             earlier.date = date(2026, 12, 7)
             earlier.save(update_fields=['date'])
             self.assertEqual(self.api.get(self.url).data['pre_course_forms'][0]['insurance_cutoff_error'], '')
+            Booking.objects.create(reservation=reservation, date=date(2026, 12, 5),
+                                   start_time='09:00', end_time='13:00', is_deleted=True)
+            self.assertEqual(self.api.get(self.url).data['pre_course_forms'][0]['insurance_cutoff_error'], '')
             response = self.api.post(self.url, {**payload, **waiver}, format='json')
             self.assertEqual(response.status_code, 200, response.data)
             self.assertTrue(response.data['insurance_completed'])

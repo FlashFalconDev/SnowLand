@@ -18,7 +18,8 @@ def insurance_cutoff_date(tenant):
 def insurance_course_dates(reservation):
     if reservation.status in {'cancelled', 'deleted'}:
         return []
-    return sorted({booking.date for booking in reservation.bookings.all()})
+    # The reverse booking manager includes archived rows, even when prefetched.
+    return sorted({booking.date for booking in reservation.bookings.all() if not booking.is_deleted})
 
 
 def insurance_intake_closed(member, cutoff, *, dates=None):
