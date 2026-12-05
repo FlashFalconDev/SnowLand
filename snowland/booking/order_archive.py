@@ -419,6 +419,10 @@ def restore_archive(tenant, batch, actor):
             pk__in=ids, is_deleted=True, deleted_at=batch.deleted_at, deleted_by_id=batch.actor_id,
         )
         if rows.count() != len(ids):
+            if scope.model is Payment:
+                # A replacement can reuse the archived receipt. Report that
+                # relationship before returning the generic membership error.
+                check_restore_conflicts(tenant, batch.targets)
             raise ArchiveError(f'{scope.label} 的歸戶、旗標或批次資料已變動')
     check_restore_conflicts(tenant, batch.targets)
     for scope in SCOPES:

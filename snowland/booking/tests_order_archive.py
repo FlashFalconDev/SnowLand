@@ -276,6 +276,9 @@ class OrderArchiveTests(TestCase):
         Payment.objects.create(reservation_group=replacement, status='paid')
         with self.assertRaisesMessage(CommandError, '付款與還原衝突'):
             self.command('--restore', '--batch', str(batch.pk))
+        Payment.all_objects.filter(pk=self.payment.pk).update(reservation_group=replacement, is_deleted=False)
+        with self.assertRaisesMessage(CommandError, '付款與還原衝突'):
+            self.command('--restore', '--batch', str(batch.pk))
         self.assert_live(self.group, False)
         batch.refresh_from_db()
         self.assertIsNone(batch.restored_at)
