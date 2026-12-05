@@ -439,7 +439,7 @@ class OrderArchiveTests(TestCase):
         payroll = api.get(payroll_path).data
         self.assertEqual(payroll['total_amount'], 900)
         self.assertEqual(payroll['lines'], [])
-        self.assertEqual(payroll['document_snapshot'], {})
+        self.assertEqual(payroll['document_snapshot']['lines'], [])
         self.assertEqual(payroll['signature_file_url'], '')
         self.assertTrue(payroll['includes_archived_lines'])
         self.assertEqual(api.get(payroll_path + 'signature-file/').status_code, 404)
@@ -449,6 +449,32 @@ class OrderArchiveTests(TestCase):
         self.assertTrue(incentive['includes_archived_lines'])
         self.payroll.refresh_from_db()
         self.assertEqual(self.payroll.document_snapshot['lines'][0]['description'], 'archive-fixture-secret')
+
+    def test_primary_console_queries_exclude_archived_ancestors_and_children(self):
+        api = APIClient()
+        api.force_authenticate(self.actor)
+        prefix = '/api/admin/archive-fixture/'
+        date_range = {'start': self.day, 'end': self.day}
+        bookings = prefix + 'bookings/'
+        order = prefix + f'orders/{self.group.pk}/'
+        routes = [bookings + f'{self.booking.pk}/', prefix + f'evaluations/{self.evaluation.pk}/',
+                  prefix + f'insurance-records/{self.member.pk}/']
+        for route in routes:
+            self.assertEqual(api.get(route).status_code, 200, route)
+        self.assertIn(self.booking.pk, [row['id'] for row in api.get(bookings, date_range).data['data']['list']])
+
+        Booking.all_objects.filter(pk=self.booking.pk).update(is_deleted=True)
+        self.assertEqual(api.get(routes[0]).status_code, 404)
+        self.assertNotIn(self.booking.pk, [row['id'] for row in api.get(bookings, date_range).data['data']['list']])
+        self.assertEqual(api.get(order).status_code, 200)
+        Booking.all_objects.filter(pk=self.booking.pk).update(is_deleted=False)
+
+        # Archive only the parent. Descendants keep their own flags and must
+        # still disappear from viewsets whose root models are different.
+        ReservationGroup.all_objects.filter(pk=self.group.pk).update(is_deleted=True)
+        for route in [order, *routes]:
+            self.assertEqual(api.get(route).status_code, 404, route)
+        self.assertNotIn(self.booking.pk, [row['id'] for row in api.get(bookings, date_range).data['data']['list']])
 
     def test_payroll_settlement_snapshot_hides_archived_vehicle_references_only(self):
         self.payroll.document_snapshot = {'lines': [{'description': 'fixture-original'}]}
@@ -469,7 +495,7 @@ class OrderArchiveTests(TestCase):
         VehicleTrip.all_objects.filter(pk=self.trip.pk).update(is_deleted=True)
         data = api.get(route).data
         self.assertTrue(data['includes_archived_lines'])
-        self.assertEqual(data['document_snapshot'], {})
+        self.assertEqual(data['document_snapshot']['lines'], [])
         self.assertEqual(data['settlement_snapshot'], {
             **original, 'vehicle_deductions': [original['vehicle_deductions'][1]], 'note': '',
         })

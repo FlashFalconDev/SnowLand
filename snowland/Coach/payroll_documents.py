@@ -48,7 +48,7 @@ def ensure_document(statement, required=True):
     return statement
 
 
-def save_signature(statement, user, upload, digest, signer_name, accepted):
+def save_signature(statement, user, upload, digest, signer_name, accepted, *, visible_document=None):
     signer_name = str(signer_name or '').strip()
     if accepted is not True or not signer_name or len(signer_name) > 100:
         raise ValueError('請填寫簽署姓名並確認本人已核對報酬單')
@@ -70,7 +70,8 @@ def save_signature(statement, user, upload, digest, signer_name, accepted):
             statement = PayrollStatement.objects.live().select_for_update().get(pk=statement.pk)
             if statement.coach.user_id != user.pk or statement.status not in {'confirmed', 'paid'}:
                 raise ValueError('只能簽署自己已確認的報酬單')
-            if not statement.document_snapshot or not digest or digest != document_digest(statement.document_snapshot):
+            snapshot = visible_document(statement) if visible_document else statement.document_snapshot
+            if not snapshot or not digest or digest != document_digest(snapshot):
                 raise ValueError('報酬單版本已變更，請重新載入核對後再簽署')
             if statement.signed_at:
                 if statement.signature_sha256 == sha and statement.signer_name == signer_name:

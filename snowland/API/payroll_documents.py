@@ -5,7 +5,7 @@ from rest_framework.response import Response
 
 from Coach.models import PayrollDocumentSettings
 from Coach.payroll_documents import ensure_document, save_signature, signature_response
-from .finance_visibility import payroll_console_settlement
+from .finance_visibility import payroll_console_document, payroll_console_settlement
 
 
 class DocumentSettingsInput(serializers.ModelSerializer):
@@ -46,7 +46,7 @@ def visible_statement(view):
 
 
 def generate_document(view, request):
-    statement = visible_statement(view)
+    statement = view.get_object()
     try:
         statement = ensure_document(statement)
     except ValueError as exc:
@@ -61,12 +61,15 @@ class SignatureInput(serializers.Serializer):
 
 
 def upload_signature(view, request):
-    statement = visible_statement(view)
+    statement = view.get_object()
     serializer = SignatureInput(data=request.data)
     serializer.is_valid(raise_exception=True)
     try:
-        statement = save_signature(statement, request.user, request.FILES.get('file'),
-            serializer.validated_data['document_digest'], serializer.validated_data['signer_name'], serializer.validated_data['accepted'])
+        statement = save_signature(
+            statement, request.user, request.FILES.get('file'), serializer.validated_data['document_digest'],
+            serializer.validated_data['signer_name'], serializer.validated_data['accepted'],
+            visible_document=payroll_console_document,
+        )
     except ValueError as exc:
         return Response({'code': 400, 'msg': str(exc)}, status=400)
     except OSError:

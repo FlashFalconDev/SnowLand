@@ -9,7 +9,7 @@ from django.test import TestCase, override_settings
 from PIL import Image
 
 from API import tests_payroll_review as fixtures
-from Coach.models import PayrollDocumentSettings, PayrollStatement
+from Coach.models import PayrollDocumentSettings, PayrollLine, PayrollStatement
 from Coach.payroll_documents import document_digest
 from Coach.payroll_review import publish_statement, confirm_statement
 
@@ -55,6 +55,32 @@ class PayrollDocumentTests(TestCase):
         self.statement.refresh_from_db()
         self.assertEqual(self.statement.document_snapshot, original)
         self.assertEqual(response.data['data']['document_digest'], document_digest(original))
+
+    def test_active_payroll_document_and_signature_work_with_archived_detail(self):
+        PayrollLine.objects.create(statement=self.statement, line_type='adjustment', description='QA-visible-detail')
+        self.confirm()
+        original = deepcopy(self.statement.document_snapshot)
+        PayrollLine.all_objects.filter(statement=self.statement, line_type='course').update(is_deleted=True)
+
+        self.api.force_authenticate(self.hq)
+        response = self.api.post(self.admin_url + 'document/')
+        self.assertEqual(response.status_code, 200, response.data)
+        data = response.data['data']
+        document = data['document_snapshot']
+        self.assertTrue(data['includes_archived_lines'])
+        self.assertEqual([line['description'] for line in document['lines']], ['QA-visible-detail'])
+        self.assertEqual(document['total_amount'], original['total_amount'])
+        self.assertEqual(data['document_digest'], document_digest(document))
+        self.assertNotEqual(data['document_digest'], document_digest(original))
+
+        self.api.force_authenticate(self.coach_user)
+        self.assertEqual(self.upload().status_code, 400)
+        response = self.upload(data={'document_digest': data['document_digest']})
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.data['data']['signed_at'])
+        self.statement.refresh_from_db()
+        self.assertEqual(self.statement.document_snapshot, original)
+        self.assertEqual(self.statement.total_amount, original['total_amount'])
 
     def test_private_signature_and_identical_retry_preserve_timestamp_file_and_snapshot(self):
         self.confirm()
