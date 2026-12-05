@@ -417,12 +417,13 @@ BOOKING_EDIT_RESET_STATUSES = ('auto_assigned', 'manually_assigned', 'pending_co
 COACH_VISIBLE_PAYMENT_STATUSES = ['pending', 'paid']
 
 
-def _with_current_schedule_payment(queryset, group_field, *, historical=False):
+def _with_current_schedule_payment(queryset, group_field, *, historical=False, unpaid_scope=None):
     payments = Payment.all_objects.all() if historical else Payment.objects.live()
     latest = payments.filter(reservation_group_id=OuterRef(group_field)).order_by('-created_at', '-pk')
-    return queryset.alias(_schedule_payment_status=Subquery(latest.values('status')[:1])).filter(
-        _schedule_payment_status__in=COACH_VISIBLE_PAYMENT_STATUSES,
-    )
+    visible = Q(_schedule_payment_status__in=COACH_VISIBLE_PAYMENT_STATUSES)
+    if unpaid_scope is not None:
+        visible |= Q(_schedule_payment_status='unpaid') & unpaid_scope
+    return queryset.alias(_schedule_payment_status=Subquery(latest.values('status')[:1])).filter(visible)
 
 
 def _equipment_assistance_calendar_items(
@@ -4642,12 +4643,20 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
             Q(reservation__preferred_coach__isnull=False) &
             Q(reservation__status__in=SCHEDULED_RESERVATION_STATUSES)
         )
+        photo = photography_booking_filter()
+        unassigned_courses = Q(
+            reservation__preferred_coach__isnull=True,
+            reservation__status__in=(
+                'created', 'manual_assignment_needed', 'auto_assignment_failed',
+                'pending_coach_confirmation', 'form_filled',
+            ),
+        ) & ~photo
         qs = Booking.objects.live().filter(
             reservation__group__client=tenant,
         ).exclude(
-            reservation__status__in=['deleted', 'cancelled', 'auto_assignment_failed'],
-        ).filter(
-            scheduled_course_q | photography_booking_filter()
+            reservation__status__in=['deleted', 'cancelled'],
+        ).exclude(reservation__shared_course_class__status='cancelled').filter(
+            scheduled_course_q | (photo & ~Q(reservation__status='auto_assignment_failed')) | unassigned_courses
         ).select_related(
             'reservation',
             'reservation__resort',
@@ -4658,7 +4667,7 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
             'reservation__course_type__category',
             'reservation__course_template',
         ).distinct().order_by('date', 'start_time')
-        qs = _with_current_schedule_payment(qs, 'reservation__group_id')
+        qs = _with_current_schedule_payment(qs, 'reservation__group_id', unpaid_scope=unassigned_courses)
         if _campus_ids(self.request) and (
             not self.request.can_view_all_campuses or self.request.selected_campus_id is not None
         ):

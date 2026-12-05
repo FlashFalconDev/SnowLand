@@ -5,7 +5,7 @@ export function getCoachScheduleRows(coaches: ScheduleCalendarData['coaches'], b
   const rows = new Map(coaches.map(coach => [`coach-${coach.id}`, { key: `coach-${coach.id}`, id: coach.id as number | null, name: coach.name || `教練 #${coach.id}` }]))
   for (const booking of bookings) {
     const key = booking.coach_id ? `coach-${booking.coach_id}` : 'unassigned'
-    if (!rows.has(key)) rows.set(key, { key, id: booking.coach_id || null, name: booking.coach_name || '尚未指派' })
+    if (!rows.has(key)) rows.set(key, { key, id: booking.coach_id || null, name: booking.coach_name || '未排教練' })
   }
   return Array.from(rows.values()).filter(row => !coachFilter || row.name === coachFilter)
 }
@@ -45,9 +45,11 @@ export default function CoachScheduleTable({ coaches, leaves, bookings, days, co
                 {outside ? <p className="py-2 text-xs text-gray-400">超出可查看期間</p> : <div className="space-y-2">
                   {onLeave && <p className="rounded-md bg-rose-100 px-2 py-2 text-xs font-semibold text-rose-800 dark:bg-rose-900/40 dark:text-rose-200">休假（已核准）</p>}
                   {dayBookings.map(booking => {
-                    const label = booking.event_type === 'equipment_assistance' ? '裝備協助' : booking.event_type === 'photo' ? '攝影' : booking.is_preferred_coach ? '指定' : '一般課程'
+                    const unassigned = !booking.coach_id && booking.event_type === 'course'
+                    const label = unassigned ? '未排教練' : booking.event_type === 'equipment_assistance' ? '裝備協助' : booking.event_type === 'photo' ? '攝影' : booking.is_preferred_coach ? '指定' : '一般課程'
                     const level = booking.ability_level === 'no_exp' ? '零經驗' : /^level[1-6]$/.test(booking.ability_level || '') ? `Lv${booking.ability_level!.slice(5)}` : '程度未填'
-                    const colors = booking.is_preferred_coach ? 'bg-orange-100 text-orange-900 dark:bg-orange-900/40 dark:text-orange-200' : 'bg-violet-100 text-violet-900 dark:bg-violet-900/40 dark:text-violet-200'
+                    const colors = unassigned ? 'bg-rose-100 text-rose-800 dark:bg-rose-900/40 dark:text-rose-200'
+                      : booking.is_preferred_coach ? 'bg-orange-100 text-orange-900 dark:bg-orange-900/40 dark:text-orange-200' : 'bg-violet-100 text-violet-900 dark:bg-violet-900/40 dark:text-violet-200'
                     const orderDay = getOrderDayBadge(booking)
                     const orderNumber = booking.sn || booking.order_number
                     return <button type="button" key={booking.id} onClick={() => onOpenOrder(booking)}

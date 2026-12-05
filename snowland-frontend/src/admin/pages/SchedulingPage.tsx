@@ -55,10 +55,10 @@ const STATUS_LABEL: Record<string, string> = {
   equipment_assistance: '裝備協助',
 }
 
-function getEventColor(eventType?: string) {
-  if (eventType === 'equipment_assistance') return EQUIPMENT_COLOR
-  if (eventType === 'photo') return PHOTO_COLOR
-  return PRIMARY
+function getEventColor(booking: ScheduleBooking) {
+  if (booking.event_type === 'equipment_assistance') return EQUIPMENT_COLOR
+  if (booking.event_type === 'photo') return PHOTO_COLOR
+  return booking.coach_id ? PRIMARY : '#be123c'
 }
 
 function getCalendarEventTitle(booking: ScheduleBooking) {
@@ -391,7 +391,7 @@ export default function SchedulingPage() {
     }
   }
   const renderEventButton = (booking: ScheduleBooking, compact = false) => {
-    const eventColor = getEventColor(booking.event_type)
+    const eventColor = getEventColor(booking)
     const orderDay = getOrderDayBadge(booking)
     const openOrderLabel = !adminMe?.user || isCampusOrderViewer ? '查看訂單' : '開啟訂單詳細資訊'
     return (
@@ -865,7 +865,7 @@ export default function SchedulingPage() {
                       <div className="space-y-2">
                         {group.bookings.map((b, index) => {
                           const isEquipment = b.event_type === 'equipment_assistance'
-                          const eventColor = getEventColor(b.event_type)
+                          const eventColor = getEventColor(b)
                           return (
                             <button
                               key={b.id}
@@ -883,7 +883,9 @@ export default function SchedulingPage() {
                               </div>
                               <div className="mt-1 text-sm font-medium text-gray-900 dark:text-white">{b.course_name}</div>
                               <div className="mt-1 space-y-0.5 text-xs text-gray-500 dark:text-gray-400">
-                                <div>{getEventDetailCoachLabel(b)}</div>
+                                {!b.coach_id && b.event_type === 'course' ? (
+                                  <span className="inline-block rounded-full bg-rose-100 px-2 py-0.5 font-semibold text-rose-800 dark:bg-rose-900/50 dark:text-rose-200">未排教練</span>
+                                ) : <div>{getEventDetailCoachLabel(b)}</div>}
                                 <div>學員：{b.user_name || '—'}（{b.number_of_people} 人）</div>
                                 {isEquipment && b.equipment_assistance_time_label && <div>協助時段：{b.equipment_assistance_time_label}</div>}
                                 {isEquipment && b.linked_course_date && <div>對應課程：{b.linked_course_date}</div>}

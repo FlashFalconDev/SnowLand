@@ -57,3 +57,30 @@ class SchedulePaymentHistoryTests(TestCase):
         self.group.is_deleted = True
         self.group.save(update_fields=['is_deleted'])
         self.assert_views(False)
+
+    def test_unassigned_courses_are_visible_to_staff_without_occupying_a_coach(self):
+        self.reservation.preferred_coach = None
+        self.api.force_authenticate(self.hq)
+        url = '/api/admin/snowland/bookings/'
+        params = {'start': str(self.day), 'end': str(self.day)}
+        for status in ('created', 'manual_assignment_needed', 'auto_assignment_failed', 'pending_coach_confirmation'):
+            self.reservation.status = status
+            self.reservation.save(update_fields=['preferred_coach', 'status'])
+            for payment_status in ('unpaid', 'pending', 'paid', 'expired', 'refunded'):
+                with self.subTest(status=status, payment=payment_status):
+                    self.latest.status = payment_status
+                    self.latest.save(update_fields=['status'])
+                    response = self.api.get(url, params)
+                    self.assertEqual(response.status_code, 200)
+                    data = response.data['data']
+                    if payment_status in ('unpaid', 'pending', 'paid'):
+                        self.assertTrue(data['list'])
+                        self.assertTrue(all(row['coach_id'] is None for row in data['list']))
+                    else:
+                        self.assertEqual(data['list'], [])
+                    self.assertEqual(data['daily_summary'][0]['booked_coaches'], 0)
+        self.reservation.status = 'cancelled'
+        self.reservation.save(update_fields=['status'])
+        self.latest.status = 'paid'
+        self.latest.save(update_fields=['status'])
+        self.assertEqual(self.api.get(url, params).data['data']['list'], [])
