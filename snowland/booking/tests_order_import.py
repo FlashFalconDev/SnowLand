@@ -1928,6 +1928,33 @@ class OrderImportTests(ImportFixtures, TestCase):
 
 
 class ImportStagingTests(ImportFixtures, TestCase):
+    def test_conflicting_designations_keep_the_requested_coach_out_of_automatic_assignment(self):
+        requested = self.coach()
+        self.template.max_capacity = 5
+        self.template.save(update_fields=['max_capacity'])
+        rows = (
+            self.row(**{CUSTOMER_COACH: requested.pk, ORIGINAL: 1000}),
+            self.row(**{KEY: 'automatic'}),
+            self.row(**{KEY: 'second-designation', CUSTOMER_COACH: requested.pk, ORIGINAL: 1000}),
+        )
+
+        preview = self.preview(*rows)
+        approved = self.commit_response(preview).data['data']
+        by_row = {row['row_number']: row for row in approved['order_results']}
+        self.assertEqual(by_row[4]['code'], 'no_available_coach')
+        self.assertEqual(approved['summary']['pending'], 3)
+        self.assertFalse(Payment.objects.exists())
+        for number in (3, 5):
+            self.assertEqual(by_row[number]['code'], 'coach_conflict')
+            self.assertTrue(by_row[number]['can_defer_assignment'])
+
+        alternative = self.coach()
+        preview = self.preview(*rows)
+        approved = self.commit_response(preview).data['data']
+        self.assertEqual(approved['summary']['pending'], 2)
+        payment = Payment.objects.get(DataJSON__source_order_number='automatic')
+        self.assertEqual(payment.reservation_group.reservations.get().preferred_coach_id, alternative.pk)
+
     def test_bulk_approval_keeps_the_available_designation_of_a_partly_conflicting_order(self):
         busy_coach, requested_coach = self.coach(), self.coach()
         self.template.max_capacity = 5

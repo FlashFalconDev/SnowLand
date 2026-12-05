@@ -46,7 +46,10 @@ const state = { r, canEdit: true, editing: false, assignImportedCoach: { mutate:
 const panelElement = context.exports.render(state)
 const markup = renderToStaticMarkup(panelElement)
 assert.match(markup, /原指定教練.*測試指定教練/)
-assert.match(markup, /2027-01-01 09:00–12:00.*教練時段重疊/)
+assert.match(markup, /2027-01-01 09:00–12:00.*匯入時原因：教練時段重疊/)
+const rescheduled = { ...r, bookings: [{ ...r.bookings[0], date: '2027-01-02' }] }
+assert.match(renderToStaticMarkup(context.exports.render({ ...state, r: rescheduled })),
+  /2027-01-02 09:00–12:00.*匯入時原因：教練時段重疊/)
 assert.match(markup, /修改課程／人數與差額/)
 const button = React.Children.toArray(panelElement.props.children).find((child) => child.type === 'button')
 button.props.onClick()
