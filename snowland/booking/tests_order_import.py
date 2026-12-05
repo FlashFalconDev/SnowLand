@@ -1955,6 +1955,70 @@ class ImportStagingTests(ImportFixtures, TestCase):
         payment = Payment.objects.get(DataJSON__source_order_number='automatic')
         self.assertEqual(payment.reservation_group.reservations.get().preferred_coach_id, alternative.pk)
 
+    def test_conflicting_designations_block_administrative_assignment_even_with_alternatives(self):
+        requested = self.coach()
+        self.template.max_capacity = 5
+        self.template.save(update_fields=['max_capacity'])
+        rows = (
+            self.row(**{KEY: 'designation-a', CUSTOMER_COACH: requested.pk, COACH_FEE: 1000, ORIGINAL: 2000, FEE: 2000}),
+            self.row(**{KEY: 'designation-c', CUSTOMER_COACH: requested.pk, COACH_FEE: 1000, ORIGINAL: 2000, FEE: 2000}),
+            self.row(**{KEY: 'administrative-d', COACH: requested.pk,
+                        EMAIL: 'manual-d@example.test', PHONE: '0900000004'}),
+        )
+
+        for coach_count in (1, 3):
+            with self.subTest(coach_count=coach_count):
+                if coach_count == 3:
+                    self.coach()
+                    self.coach()
+                preview = self.preview(*rows)
+                self.assertEqual(preview['summary']['blocked_orders'], 3)
+                approved = self.commit_response(preview).data['data']
+                self.assertEqual(approved['summary']['created'], 0)
+                self.assertEqual(approved['summary']['pending'], 3)
+                self.assertCountEqual([order['row_number'] for order in approved['order_results']], [3, 4, 5])
+                for order in approved['order_results']:
+                    self.assertEqual((order['status'], order['code']), ('error', 'coach_conflict'))
+                    self.assertTrue(order['review_required'])
+                    self.assertTrue(order['can_defer_assignment'])
+                    self.assertIsNone(order['lesson_details'][0]['coach'])
+
+        self.assertFalse(Payment.objects.exists())
+        deferred = self.review(preview, 'confirm', 5, defer_assignment=True)
+        self.assertEqual(deferred['summary']['created'], 1)
+        administrative = Payment.objects.get(DataJSON__source_order_number='administrative-d')
+        reservation = administrative.reservation_group.reservations.get()
+        self.assertEqual(reservation.status, 'manual_assignment_needed')
+        self.assertIsNone(reservation.preferred_coach_id)
+        self.assertFalse(reservation.bookings.get().is_scheduled)
+
+        deferred = self.review(deferred, 'confirm', 3, defer_assignment=True)
+        self.assertEqual(deferred['summary']['created'], 2)
+        designated = Payment.objects.get(DataJSON__source_order_number='designation-a')
+        reservation = designated.reservation_group.reservations.get()
+        self.assertEqual(reservation.status, 'manual_assignment_needed')
+        self.assertIsNone(reservation.preferred_coach_id)
+        self.assertTrue(reservation.is_preferred_coach)
+
+    def test_single_designation_still_takes_priority_over_administrative_assignment(self):
+        requested = self.coach()
+        self.template.max_capacity = 5
+        self.template.save(update_fields=['max_capacity'])
+        preview = self.preview(
+            self.row(**{KEY: 'administrative-d', COACH: requested.pk}),
+            self.row(**{KEY: 'designation-a', CUSTOMER_COACH: requested.pk, COACH_FEE: 1000, ORIGINAL: 2000, FEE: 2000}),
+        )
+
+        approved = self.commit_response(preview).data['data']
+        self.assertEqual(approved['summary']['created'], 1)
+        self.assertEqual(approved['summary']['pending'], 1)
+        blocked = next(row for row in approved['order_results'] if row['row_number'] == 3)
+        self.assertEqual((blocked['status'], blocked['code']), ('error', 'coach_conflict'))
+        self.assertTrue(blocked['review_required'])
+        payment = Payment.objects.get()
+        self.assertEqual(payment.DataJSON['source_order_number'], 'designation-a')
+        self.assertEqual(payment.reservation_group.reservations.get().preferred_coach_id, requested.pk)
+
     def test_bulk_approval_keeps_the_available_designation_of_a_partly_conflicting_order(self):
         busy_coach, requested_coach = self.coach(), self.coach()
         self.template.max_capacity = 5
