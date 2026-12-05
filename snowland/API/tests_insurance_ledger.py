@@ -15,6 +15,7 @@ from django.db import close_old_connections, connection, connections, models, tr
 from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
 from rest_framework.exceptions import ValidationError as ApiValidationError
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from Client.models import Client, ModuleInfo, ModuleSetting
@@ -114,6 +115,27 @@ class LedgerFixtures:
 class InsuranceLedgerTests(LedgerFixtures, TestCase):
     def setUp(self):
         self.setup_ledger()
+
+    def test_archive_hides_ledger_sources_and_reversal_without_changing_balances(self):
+        opening = self.deposit()
+        self.assertEqual(self.submit('20').status_code, 200)
+        debit = InsuranceLedgerEntry.objects.get(kind=KIND.DEDUCTION)
+        reverse_url = f'{LEDGER}entries/{debit.pk}/reverse/'
+        reversal = {'reference': 'fixture reversal', 'note': 'archive-fixture-detail', 'idempotency_key': str(uuid4())}
+        self.assertEqual(self.finance.post(reverse_url, reversal, format='json').status_code, 200)
+        topup = self.deposit('25', kind=KIND.TOP_UP)
+        ReservationGroup.all_objects.filter(pk=self.member.reservation.group_id).update(is_deleted=True)
+        data = self.finance.get(LEDGER).data['data']
+        self.assertEqual([entry['id'] for entry in data['entries']], [topup['id'], opening['id']])
+        self.assertEqual(data['balance'], '125.00')
+        self.assertTrue(data['includes_archived_entries'])
+        month = timezone.localdate().strftime('%Y-%m')
+        reconciliation = self.finance.get(LEDGER + 'reconciliation/', {'month': month}).data['data']
+        self.assertTrue(reconciliation['includes_archived_entries'])
+        self.assertEqual(reconciliation['closing'], '125.00')
+        self.assertEqual(self.finance.post(reverse_url, reversal, format='json').status_code, 404)
+        self.assertEqual(InsuranceLedgerEntry.objects.count(), 4)
+        self.assert_balance('125.00')
 
     def test_settings_are_typed_scoped_and_safe_when_missing_or_inactive(self):
         self.assertEqual(tuple(insurance_ledger_settings(self.other)), (False, '', None))

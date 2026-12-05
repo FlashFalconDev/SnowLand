@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 
 def coach_bookings(request):
-    return Booking.objects.filter(
+    return Booking.objects.live().filter(
         visible_assignments('reservation__'),
         reservation__group__client=request.tenant,
         reservation__status__in=CONFIRMED_COURSE_STATES,
@@ -43,19 +43,19 @@ def coach_bookings(request):
 
 def coach_album_bookings(request):
     return _with_current_schedule_payment(
-        coach_bookings(request).filter(ended_sessions()), 'reservation__group_id', historical=True,
+        coach_bookings(request).filter(ended_sessions()), 'reservation__group_id',
     )
 
 
 def manager_album_bookings(request):
-    bookings = Booking.objects.filter(reservation__group__client=request.tenant)
+    bookings = Booking.objects.live().filter(reservation__group__client=request.tenant)
     if not request.can_view_all_campuses or request.selected_campus_id is not None:
         bookings = bookings.filter(reservation__group__campus_id__in=request.campus_ids)
     return bookings
 
 
 def album_response(request, booking, can_delete):
-    places = list(booking.reservation.members.select_related('learner', 'user').order_by('pk'))
+    places = list(booking.reservation.members.live().select_related('learner', 'user').order_by('pk'))
     ids = {row.pk for row in places}
     return Response({'code': 200, 'data': {
         'photo_limit_bytes': settings.COURSE_MEDIA_MAX_PHOTO_BYTES,
@@ -107,7 +107,7 @@ class CoachLearnerHistoryAPI(APIView):
 
     def get(self, request, client_code, reservation_id):
         bookings = _with_current_schedule_payment(
-            coach_bookings(request).live().filter(reservation_id=reservation_id), 'reservation__group_id',
+            coach_bookings(request).filter(reservation_id=reservation_id), 'reservation__group_id',
         )
         booking = bookings.first()
         if not booking:
@@ -151,7 +151,7 @@ class CoachCourseAlbumAPI(PayrollCsrfMixin, APIView):
         except ValueError as exc:
             return Response({'msg': str(exc)}, status=400)
         asset = get_object_or_404(booking.album_assets, pk=asset_id)
-        place = get_object_or_404(booking.reservation.members.select_for_update(), pk=member_id)
+        place = get_object_or_404(booking.reservation.members.live().select_for_update(), pk=member_id)
         if request.data['tagged']:
             asset.tagged_members.add(place)
         else:
@@ -197,7 +197,7 @@ class EvaluationLearnerLinkViewSet(CourseEvaluationAdminViewSet):
             get_object_or_404(Reservation.objects.live().select_for_update(), pk=place.reservation_id)
             place = get_object_or_404(MemberDetail.objects.live().select_for_update(), pk=place.pk)
             try:
-                bind_profile(place, request.data.get('profile_id'), client=request.tenant)
+                bind_profile(place, request.data.get('profile_id'), client=request.tenant, actor=request.user)
             except ValueError as exc:
                 return Response({'msg': str(exc)}, status=400)
         return Response({'code': 200, 'data': {'current_id': place.learner_id}})

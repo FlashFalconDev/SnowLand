@@ -19,6 +19,7 @@ from rest_framework.response import Response
 from Client.models import Client, ClientMemberProfile
 from Coach.models import Coach
 from Control.models import TenantStaffMembership, UserProfile
+from booking.evaluation_display_names import set_evaluation_display_name
 from booking.models import (
     LearnerProfile, MemberDetail, MemberLoyaltyAccount, MemberLoyaltyEntry, MemberLoyaltyReview,
     MemberProfile, NotificationDelivery, OrderLoyalty, ParticipantInvitation, Payment, ReservationGroup,
@@ -279,7 +280,7 @@ class MergePlan:
         return {
             'accounts': [{'id': user.pk, 'email': user.email, 'name': names.get(user.pk) or user.username}
                          for user in (source, target)],
-            'orders': self.orders,
+            'orders': [row for row in self.orders if not row['is_deleted']],
             'counts': {key: len(rows) for key, rows in self.moves.items()},
             'conflicts': self.conflicts,
             'retired_referral_code': self.retired_referral_code,
@@ -293,6 +294,10 @@ class MergePlan:
     def apply(self, actor):
         for qs, changes in self.changes:
             qs.update(**changes)
+        seat_ids = set(self.moves.get('participant_accounts', ())) | set(self.moves.get('participant_guardians', ()))
+        seats_with_display_names = MemberDetail.all_objects.filter(pk__in=seat_ids, evaluation_display_name__isnull=False)
+        for seat in seats_with_display_names.only('evaluation_display_name'):
+            set_evaluation_display_name(seat, None, actor=actor)
         User.objects.filter(pk=self.source.pk).update(is_active=False)
         return LogEntry.objects.create(
             user=actor, content_type=ContentType.objects.get_for_model(User), object_id=str(self.source.pk),

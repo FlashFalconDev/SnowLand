@@ -83,6 +83,7 @@ export default function StaffIncentiveStatementsPanel() {
         {salary.start && salary.end && <p className="mt-1">計薪期間 {salary.start} ～ {salary.end}</p>}
       </div>}
       <p className="mt-3 font-semibold">本期合計 {money(detail.total_amount)}</p>
+      {detail.includes_archived_lines && <p className="mt-1 text-sm">月結總額含已封存項目，相關明細已隱藏。</p>}
       <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">先按每月營收總額四捨五入，再分攤至訂單明細；退款以原已發獎金為上限。確認後保留快照，新比例不回改舊單。</p>
       <div className="mt-3 grid gap-2 lg:grid-cols-2">{detail.lines.map(line => <article key={line.id} className="min-w-0 rounded-lg bg-gray-50 p-3 text-sm dark:bg-gray-900/50"><p className="font-medium">{line.line_type === 'refund' ? '退款扣回' : '完成訂單獎金'}</p><p className="break-all text-gray-500 dark:text-gray-400">{line.order_number}</p><p className="text-gray-500 dark:text-gray-400">{line.event_date}</p><p className="mt-1">計算基礎 {money(line.base_amount)} × {line.percent}%</p><p className="mt-1 font-semibold">{money(line.amount)}</p></article>)}</div>
       {detail.adjustment_note && <p className="mt-3 break-words text-sm">調整原因：{detail.adjustment_note}</p>}

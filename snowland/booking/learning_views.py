@@ -28,8 +28,8 @@ def tenant_for(code):
 
 
 def member_album_bookings(tenant, user):
-    reservations = MemberDetail.objects.filter(owned_places(user), reservation__group__client=tenant).values('reservation_id')
-    return Booking.objects.filter(
+    reservations = MemberDetail.objects.live().filter(owned_places(user), reservation__group__client=tenant).values('reservation_id')
+    return Booking.objects.live().filter(
         ended_sessions(), reservation_id__in=reservations,
         reservation__status__in=CONFIRMED_COURSE_STATES, reservation__group__client=tenant,
     )
@@ -83,7 +83,7 @@ class LearnerProfileAPI(PrivateLearningAPI):
                 return Response({'error': '已結束的課程須請學校核對學員紀錄'}, status=409)
             if place.learner_id:
                 return Response({'error': '此名額已連結學員，若需更正請聯繫學校'}, status=409)
-            bind_profile(place, request.data.get('profile_id'), client=tenant)
+            bind_profile(place, request.data.get('profile_id'), client=tenant, actor=request.user)
         except ValueError as exc:
             return Response({'error': str(exc)}, status=400)
         return Response({'id': place.learner_id})
@@ -114,7 +114,7 @@ class MemberCourseAlbumsAPI(PrivateLearningAPI):
         ).order_by('-date', 'start_time', 'pk')
         albums = []
         for booking in bookings:
-            own = [place for place in booking.reservation.members.all() if (place.guardian_id or place.user_id) == request.user.pk]
+            own = [place for place in booking.reservation.members.live() if (place.guardian_id or place.user_id) == request.user.pk]
             ids = {place.pk for place in own}
             albums.append({
                 'id': booking.pk, 'date': str(booking.date), 'start_time': str(booking.start_time)[:5],
@@ -139,7 +139,7 @@ class MemberCourseAlbumsAPI(PrivateLearningAPI):
             return Response({'error': str(exc)}, status=400)
         asset = get_object_or_404(CourseAlbumAsset.objects.select_for_update(), pk=asset_id,
                                   booking__in=member_album_bookings(tenant, request.user))
-        place = get_object_or_404(MemberDetail.objects.select_for_update().filter(owned_places(request.user)),
+        place = get_object_or_404(MemberDetail.objects.live().select_for_update().filter(owned_places(request.user)),
                                    pk=member_id, reservation_id=asset.booking.reservation_id)
         if request.data['tagged']:
             asset.tagged_members.add(place)
@@ -154,7 +154,7 @@ class CourseAlbumFileAPI(PrivateLearningAPI):
     def get(self, request, client_code, asset_id):
         tenant = tenant_for(client_code)
         asset = get_object_or_404(CourseAlbumAsset.objects.select_related('booking__reservation'),
-                                  pk=asset_id, booking__reservation__group__client=tenant)
+                                  Booking.live_filter('booking'), pk=asset_id, booking__reservation__group__client=tenant)
         from API.admin_views import IsTenantCoach, IsTenantManager
         from API.learning_views import coach_album_bookings, manager_album_bookings
 

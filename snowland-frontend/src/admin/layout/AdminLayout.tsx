@@ -404,9 +404,9 @@ function AdminLayoutContent() {
   // 這樣 GoogleLoginButton 登入完一定會跳回後台
   useEffect(() => {
     if (typeof window !== 'undefined' && location.pathname.includes('/console')) {
-      localStorage.setItem('pre_login_url', location.pathname)
+      localStorage.setItem('pre_login_url', location.pathname + location.search + location.hash)
     }
-  }, [location.pathname])
+  }, [location.pathname, location.search, location.hash])
 
   // 根據使用者角色組 NAV
   const isManager = !!(adminCheck?.user?.is_superuser || adminCheck?.user?.is_manager)

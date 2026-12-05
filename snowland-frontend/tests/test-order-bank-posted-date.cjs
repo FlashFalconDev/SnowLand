@@ -31,15 +31,16 @@ const saveButton = find(drawer, node => ts.isJsxElement(node) && node.openingEle
   && node.children.some(child => ts.isJsxText(child) && child.text.includes('只儲存')))
 const scheduleButton = find(drawer, node => ts.isJsxElement(node) && node.openingElement.tagName.getText(ast) === 'button'
   && node.children.some(child => ts.isJsxText(child) && child.text.includes('儲存並 AI 排課')))
-const updateCall = find(drawer, node => ts.isCallExpression(node) && node.expression.getText(ast) === 'updateOrder')
+const updateCall = find(declaration(drawer, 'saveMutation'),
+  node => ts.isCallExpression(node) && node.expression.getText(ast) === 'updateOrder')
 
 run(`exports.taipeiDate = ${declaration(ast, 'taipeiDate').initializer.getText(ast)}`)
 assert.equal(ctx.exports.taipeiDate.format(new Date('2026-01-01T16:00:00Z')), '2026-01-02')
 
-function render(mode, draft, { saved = null, status = 'paid', editing = true, previous = 'pending', hasCoachChanges = false } = {}) {
+function render(mode, draft, { saved = null, status = 'paid', editing = true, previous = 'pending', hasCoachChanges = false, rejectTransfer = false } = {}) {
   Object.assign(ctx, {
     order: { payment_status: previous, bank_posted_date: saved, manual_payment_posting_date_mode: mode },
-    bankPostedDate: draft, paymentStatus: status, editing, canReconcile: true, sharedPaymentHeld: false,
+    bankPostedDate: draft, paymentStatus: status, editing, rejectTransfer, canReconcile: true, sharedPaymentHeld: false,
     todayInTaipei: '2026-01-02', saveMutation: { isPending: false }, setBankPostedDate() {},
     hasBookingChanges: false, hasCoachChanges, invalidBooking: false, canScheduleUnassigned: false,
     requiresJpyReceipt: false, jpyReceiptConfirmed: false, action: 'save', updates: [], bookingUpdates: [],
@@ -90,4 +91,8 @@ assert.equal(result.save.props.disabled, false)
 assert.equal(result.payload.bank_posted_date, undefined)
 assert.doesNotMatch(render('optional', '', { status: 'pending' }).html, /<input/)
 assert.match(render('optional', '', { editing: false, saved: '2025-12-31' }).html, /入帳日期.*2025-12-31/)
+result = render('required', '', { previous: 'unpaid', status: 'unpaid', rejectTransfer: true })
+assert.equal(result.save.props.disabled, false)
+assert.equal(result.payload.payment_status, 'unpaid')
+assert.equal(result.payload.reject_transfer_report, true)
 console.log('PASS 訂單明細的入帳日期、台北日期限制、必填提示與舊單補登')

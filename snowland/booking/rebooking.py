@@ -2,6 +2,7 @@
 from django.db import transaction
 from django.db.models import Q
 
+from .evaluation_display_names import set_evaluation_display_name
 from .models import MemberDetail, Reservation
 from .participants import ensure_reservation_members
 
@@ -52,9 +53,12 @@ def copy_rebook_learners(reservation, reference, user):
         current.snowboard_skills = previous.snowboard_skills
         current.ski_skills = previous.ski_skills
         # Existing parent authority may carry forward; other adults must accept a new invitation.
+        previous_binding = (current.user_id, current.guardian_id)
         current.guardian_id = user.pk if previous.guardian_id == user.pk else None
         current.user_id = None if current.guardian_id else user.pk
         current.save(update_fields=['insurance_data','age_range','snowboard_skills','ski_skills','guardian','user'])
+        if previous_binding != (current.user_id, current.guardian_id):
+            set_evaluation_display_name(current, None, actor=user)
         copied += 1
     contact = dict(reservation.group.booking_contact or {})
     contact['rebook'] = {'source_reservation_id': source.pk, 'copied_learner_count': copied}

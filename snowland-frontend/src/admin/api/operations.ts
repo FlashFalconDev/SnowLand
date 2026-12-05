@@ -40,6 +40,7 @@ export interface PayrollStatement {
   period_start: string; period_end: string; course_pay: number; specified_fees: number
   referral_commission: number; assistance_pay: number; supervisor_allowance: number
   adjustment: number; total_amount: number; status: string
+  includes_archived_lines?: boolean
   settlement_snapshot?: Partial<PayrollSettlement>
   published_at: string | null; confirmation_deadline: string | null; review_token: string | null
   confirmed_at: string | null; confirmation_method: string
@@ -51,14 +52,15 @@ export interface PayrollStatement {
 export interface Evaluation {
   can_edit_assessment: boolean
   skill_snapshot?: SkillSnapshot | null
-  id: number; booking: number; member_name: string; member_nickname?: string; coach_name: string; course_date: string
+  id: number; booking: number; member: number; member_name: string; member_nickname?: string; coach_name: string; course_date: string
+  evaluation_display_name?: string | null
   order_date?: string; order_number: string; course_name: string; campus_name: string; resort_name: string
   coach_notes: string; self_assessment: Record<string, unknown>; coach_assessment: Record<string, unknown>
   learning_progress: Record<string, unknown>; trail_names: string[]; available_trails?: string[]; completed_at: string | null
   media: { id: number; media_type: 'photo' | 'video'; url: string; caption: string; is_public: boolean }[]
 }
 
-export type PendingEvaluation = Omit<Evaluation, 'id'> & { id: number | null; member: number }
+export type PendingEvaluation = Omit<Evaluation, 'id'> & { id: number | null }
 
 export interface CoachCourseCompletion {
   reservation_id: number
@@ -120,6 +122,7 @@ export interface InsuranceRecord {
   can_mark_complete: boolean
   can_process_insurance?: boolean
   insurance_id_needs_review?: boolean
+  insurance_cutoff_error?: string
   id: number; member_name: string; order_number: string; sn: string; campus_name: string; age_range: string
   insurance_completed_at: string | null; insurance_requires_update?: boolean; waiver_completed_at: string | null; waiver_requires_resign: boolean; course_dates: string[]
   insurance_processing_status: InsuranceProcessingStatus
@@ -207,6 +210,7 @@ export interface StaffIncentiveStatement {
   id: number; user: number; user_name: string; campus: number; campus_name: string; month: string
   percent: string; currency: string; revenue: number; earned_amount: number; refund_deduction: number
   monthly_salary_amount: number
+  includes_archived_lines?: boolean
   monthly_salary_snapshot: Partial<{ monthly_salary: number; employed_days: number; month_days: number; start: string | null; end: string | null }>
   adjustment: number; adjustment_note: string; total_amount: number; status: 'draft' | 'confirmed' | 'paid'
   confirmed_at: string | null; paid_at: string | null; updated_at: string
@@ -242,11 +246,23 @@ export async function fetchStaffBookingLinks() {
   }>
   return data
 }
-export async function fetchInsuranceRecords(status = 'missing') {
-  const { data } = await adminApi.get('/insurance-records/', { params: { status } }) as unknown as DetailResponse<{
+export async function fetchInsuranceRecords(status = 'missing', includeIneligible = false) {
+  const { data } = await adminApi.get('/insurance-records/', {
+    params: { status, include_ineligible: includeIneligible ? '1' : undefined },
+  }) as unknown as DetailResponse<{
     list: InsuranceRecord[]; insurance_eligibility_enabled?: boolean
   }>
   return { rows: data?.list ?? [], eligibilityEnabled: data?.insurance_eligibility_enabled === true }
+}
+
+export async function exportInsuranceRecords(status: string, includeIneligible: boolean, processingStatus: string, date: string, search: string) {
+  return await adminApi.get('/insurance-records/', {
+    params: {
+      status, include_ineligible: includeIneligible ? '1' : undefined,
+      processing_status: processingStatus, course_date: date, search, export: 'csv',
+    },
+    responseType: 'blob',
+  }) as unknown as Blob
 }
 
 export async function saveInsuranceProcessing(id: number, data: {
@@ -345,6 +361,12 @@ export async function updateEvaluation(id: number, data: EvaluationUpdate, coach
 
 export async function savePendingEvaluation(booking: number, member: number, data: EvaluationUpdate) {
   await adminApi.patch(`/coach/evaluations/lesson-assessment/${booking}/${member}/`, data)
+}
+
+export async function saveEvaluationDisplayName(member: number, value: string, coachView: boolean) {
+  await adminApi.patch(`/${coachView ? 'coach/' : ''}evaluations/display-name/${member}/`, {
+    evaluation_display_name: value,
+  })
 }
 
 export async function addEvaluationMedia(id: number, data: { media_type: 'photo' | 'video'; url: string; caption?: string; is_public?: boolean }) {

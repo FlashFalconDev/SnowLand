@@ -26,6 +26,7 @@ from Resorts.models import (
     Campus, PaymentAccount, OperatingPolicy,
 )
 from Coursekit.models import CourseCategory, CourseType, CourseTemplate, CourseSession, CoursePricing, CoursePricingTier, SeasonSetting, DiscountCode
+from booking.insurance_cutoff import INSURANCE_CUTOFF_MESSAGE, insurance_course_dates, insurance_cutoff_date, insurance_intake_closed
 from booking.models import (
     ReservationGroup, Reservation, Booking, MemberDetail, Payment,
     CancellationRequest, CourseEvaluation, CourseMedia, NotificationTemplate,
@@ -36,11 +37,13 @@ from booking.assessment import RUBRIC_LOCATION, TECHNICAL_KEY, school_rubric, te
 from booking.coach_pre_course_summary import COACH_SUMMARY_LOCATION, summary_settings, validate_summary_fields
 from booking.legal_documents import INSURANCE_NOTICE_LOCATION_KEY, WAIVER_LOCATION_KEY, versioned_insurance_notice_metadata, versioned_waiver_metadata
 from booking.marketing_source import display_marketing_source
+from booking.operations import UNREJECTED_TRANSFER_REPORT
 from booking.insurance_identity import (
     ID_REQUIRED, identity_changes_locked, identity_deductions, identity_version,
     insurance_id_ready, insurance_id_valid, mask_id_number, normalize_id_number,
 )
 from .admin_permissions import can_correct_insurance_id, user_has_admin_permission
+from .order_scheduling import deferred_import_designation, import_manual_assignments, is_unassigned_designation
 
 
 logger = logging.getLogger(__name__)
@@ -1845,6 +1848,8 @@ class OrderAdminSerializer(serializers.ModelSerializer):
     reservations = serializers.SerializerMethodField()
     payment_status = serializers.SerializerMethodField()
     payment_method = serializers.SerializerMethodField()
+    has_unrejected_transfer_report = serializers.SerializerMethodField()
+    latest_payment_has_unrejected_transfer_report = serializers.SerializerMethodField()
     capacity_conflict = serializers.SerializerMethodField()
     bank_account = serializers.SerializerMethodField()
     bank_posted_date = serializers.DateField(source='latest_live_payment.bank_posted_date', read_only=True, allow_null=True)
@@ -1866,6 +1871,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
             'id', 'sn', 'order_number', 'name', 'user', 'user_name', 'user_email', 'booking_contact',
             'campus', 'campus_name', 'marketing_source', 'marketing_source_detail', 'line_group_url', 'line_group_qr_url',
             'reservations', 'total_fee', 'payment_status', 'payment_method', 'capacity_conflict',
+            'has_unrejected_transfer_report', 'latest_payment_has_unrejected_transfer_report',
             'bank_account', 'bank_posted_date', 'settlement', 'received_settlement', 'revisions', 'cancellation', 'amendment_balance', 'created_at', 'is_test',
         ]
         read_only_fields = fields
@@ -1897,7 +1903,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                    if revision.change_type in ('mark_test', 'unmark_test') else {}),
                 **({'adjustment_details': revision.snapshot['adjustment_details']}
                    if 'adjustment_details' in revision.snapshot else {}),
-                **({'snapshot': revision.snapshot} if is_detail else {}),
+                **({'snapshot': console_revision_snapshot(revision)} if is_detail else {}),
             }
             for revision in revisions
         ]
@@ -1953,6 +1959,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
     def get_reservations(self, obj):
         items = []
         candidate_coaches = self.context.get('candidate_coaches')
+        import_assignments = None
         for r in sorted(_live_order_reservations(obj), key=lambda reservation: reservation.pk):
             bookings = list(r.bookings.live().all())
             item = {
@@ -1998,6 +2005,18 @@ class OrderAdminSerializer(serializers.ModelSerializer):
             }
             if candidate_coaches is not None:
                 item.update(self.get_coach_candidates(r, bookings, candidate_coaches))
+                if is_unassigned_designation(r):
+                    if import_assignments is None:
+                        import_assignments = import_manual_assignments(obj)
+                    designation = deferred_import_designation(bookings, import_assignments)
+                    if designation:
+                        coach_id, reasons = designation
+                        coach = Coach.objects.filter(pk=coach_id, client_id=obj.client_id).values('name').first()
+                        item['import_designation'] = {
+                            'coach_id': coach_id if coach else None,
+                            'coach_name': (coach['name'] or f'教練 #{coach_id}') if coach else None,
+                            'reasons': reasons,
+                        }
             items.append(item)
         return items
 
@@ -2043,6 +2062,19 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         p = obj.latest_live_payment()
         return p.payment_method if p else 'TT'
 
+    def get_has_unrejected_transfer_report(self, obj):
+        if hasattr(obj, 'payments_by_recency'):
+            return any(payment.unrejected_transfer_report for payment in obj.payments_by_recency)
+        return obj.payments.live().filter(UNREJECTED_TRANSFER_REPORT).exists()
+
+    def get_latest_payment_has_unrejected_transfer_report(self, obj):
+        payment = obj.latest_live_payment()
+        if payment is None:
+            return False
+        if hasattr(payment, 'unrejected_transfer_report'):
+            return payment.unrejected_transfer_report
+        return obj.payments.live().filter(UNREJECTED_TRANSFER_REPORT, pk=payment.pk).exists()
+
     def get_bank_account(self, obj):
         p = obj.latest_live_payment()
         return p.bank_account if p else ''
@@ -2052,7 +2084,19 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                    if r.status not in ('cancelled', 'deleted'))
 
 
+IMPORT_AUDIT_FIELDS = frozenset({'import_predecessor_ids', 'import_source_order_number', 'import_payment_id'})
+
+
+def console_revision_snapshot(revision):
+    return {key: value for key, value in revision.snapshot.items() if key not in IMPORT_AUDIT_FIELDS}
+
+
 class OrderRevisionAdminSerializer(serializers.ModelSerializer):
+    snapshot = serializers.SerializerMethodField()
+
+    def get_snapshot(self, obj):
+        return console_revision_snapshot(obj)
+
     created_by_name = serializers.CharField(source='created_by.username', read_only=True, default='')
 
     class Meta:
@@ -2265,11 +2309,13 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
     sn = serializers.SerializerMethodField()
     campus_name = serializers.CharField(source='reservation.group.campus.name', read_only=True, default='')
     course_dates = serializers.SerializerMethodField()
+    insurance_cutoff_error = serializers.SerializerMethodField()
 
     class Meta:
         model = MemberDetail
         fields = ['id', 'member_name', 'order_number', 'sn', 'campus_name', 'age_range', 'guardian', 'insurance_completed_at', 'insurance_requires_update', 'insurance_id_needs_review', 'waiver_completed_at', 'waiver_requires_resign', 'course_dates', 'can_mark_complete', 'can_remind', 'can_process_insurance',
-                  'insurance_processing_status', 'insurance_premium_amount', 'insurance_premium_currency', 'insurance_processing_updated_at']
+                  'insurance_processing_status', 'insurance_premium_amount', 'insurance_premium_currency', 'insurance_processing_updated_at',
+                  'insurance_cutoff_error']
         read_only_fields = [name for name in fields if name != 'age_range']
 
     def update(self, instance, validated_data):
@@ -2319,9 +2365,14 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
         return bool(request and user_has_admin_permission(request.user, 'insurance_records', getattr(request, 'tenant', None)))
 
     def get_course_dates(self, obj):
-        if obj.reservation.status in {'cancelled','deleted'}:
-            return []
-        return list(obj.reservation.bookings.live().order_by('date').values_list('date', flat=True).distinct())
+        return insurance_course_dates(obj.reservation)
+
+    def get_insurance_cutoff_error(self, obj):
+        if not hasattr(self, '_insurance_cutoff'):
+            self._insurance_cutoff = insurance_cutoff_date(obj.reservation.group.client)
+        if insurance_intake_closed(obj, self._insurance_cutoff):
+            return INSURANCE_CUTOFF_MESSAGE
+        return ''
 
     def get_can_remind(self, obj):
         request = self.context.get('request')
@@ -2350,7 +2401,8 @@ class InsuranceRecordDetailAdminSerializer(InsuranceRecordAdminSerializer):
         return {
             'version': identity_version(obj.insurance_data or {}),
             'can_correct': obj.reservation.status not in {'cancelled', 'deleted'}
-                           and can_correct_insurance_id(request.user, request.tenant),
+                           and can_correct_insurance_id(request.user, request.tenant)
+                           and (bool((obj.insurance_data or {}).get('id_number')) or not self.get_insurance_cutoff_error(obj)),
             'locked': identity_changes_locked(obj, has_deduction=identity_deductions(request.tenant.pk).filter(
                 member_record_id=obj.pk,
             ).exists()),
@@ -2452,6 +2504,7 @@ class CourseEvaluationAdminSerializer(serializers.ModelSerializer):
     media = CourseMediaAdminSerializer(many=True, read_only=True)
     new_media = serializers.JSONField(write_only=True, required=False)
     member_name = serializers.SerializerMethodField()
+    evaluation_display_name = serializers.CharField(source='member.evaluation_display_name', read_only=True)
     coach_name = serializers.CharField(source='coach.name', read_only=True, default='')
     course_date = serializers.DateField(source='booking.date', read_only=True)
     order_date = serializers.SerializerMethodField()
@@ -2462,7 +2515,7 @@ class CourseEvaluationAdminSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = CourseEvaluation
-        fields = ['id', 'booking', 'member', 'member_name', 'coach', 'coach_name', 'course_date', 'order_date', 'order_number', 'course_name', 'campus_name', 'resort_name', 'self_assessment', 'coach_assessment', 'skill_review', 'skill_snapshot', 'learning_progress', 'trail_names', 'available_trails', 'coach_notes', 'completed_at', 'media', 'new_media', 'created_at', 'updated_at', 'can_edit_assessment']
+        fields = ['id', 'booking', 'member', 'member_name', 'evaluation_display_name', 'coach', 'coach_name', 'course_date', 'order_date', 'order_number', 'course_name', 'campus_name', 'resort_name', 'self_assessment', 'coach_assessment', 'skill_review', 'skill_snapshot', 'learning_progress', 'trail_names', 'available_trails', 'coach_notes', 'completed_at', 'media', 'new_media', 'created_at', 'updated_at', 'can_edit_assessment']
         read_only_fields = ['id', 'member_name', 'coach_name', 'course_date', 'order_number', 'course_name', 'campus_name', 'resort_name', 'media', 'created_at', 'updated_at']
 
     def validate_new_media(self, value):
@@ -2523,7 +2576,7 @@ class CourseEvaluationAdminSerializer(serializers.ModelSerializer):
         return instance
 
     def get_member_name(self, obj):
-        return obj.member.display_name
+        return obj.member.evaluation_display_name or obj.member.display_name
 
     def get_order_date(self, obj):
         return timezone.localdate(obj.booking.reservation.group.created_at, ZoneInfo('Asia/Taipei')).isoformat()
@@ -2724,6 +2777,20 @@ class PayrollLineAdminSerializer(serializers.ModelSerializer):
 
 
 class PayrollStatementAdminSerializer(serializers.ModelSerializer):
+    includes_archived_lines = serializers.BooleanField(read_only=True)
+
+    def to_representation(self, instance):
+        from Coach.payroll_documents import document_digest
+        from .finance_visibility import payroll_console_document, payroll_console_settlement
+        data = super().to_representation(instance)
+        snapshot, hidden = payroll_console_settlement(instance)
+        data.update(settlement_snapshot=snapshot, includes_archived_lines=hidden)
+        document = payroll_console_document(instance, hidden=hidden)
+        data.update(document_snapshot=document, document_digest=document_digest(document))
+        if hidden:
+            data.update(signature_file_url='', notes='')
+        return data
+
     settlement_snapshot = serializers.JSONField(read_only=True)
     coach_name = serializers.CharField(source='coach.name', read_only=True)
     campus_name = serializers.CharField(source='campus.name', read_only=True)
@@ -2749,7 +2816,7 @@ class PayrollStatementAdminSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = PayrollStatement
-        fields = ['id', 'coach', 'coach_name', 'campus', 'campus_name', 'period_start', 'period_end', 'course_pay', 'specified_fees', 'referral_commission', 'assistance_pay', 'supervisor_allowance', 'adjustment', 'total_amount', 'settlement_snapshot', 'status', 'notes', 'lines', 'published_at', 'confirmation_deadline', 'review_token', 'confirmed_at', 'confirmation_method', 'confirmation_timezone', 'document_snapshot', 'document_digest', 'signature_file_url', 'signer_name', 'signed_at', 'created_at', 'updated_at']
+        fields = ['id', 'coach', 'coach_name', 'campus', 'campus_name', 'period_start', 'period_end', 'course_pay', 'specified_fees', 'referral_commission', 'assistance_pay', 'supervisor_allowance', 'adjustment', 'total_amount', 'settlement_snapshot', 'status', 'notes', 'lines', 'published_at', 'confirmation_deadline', 'review_token', 'confirmed_at', 'confirmation_method', 'confirmation_timezone', 'document_snapshot', 'document_digest', 'signature_file_url', 'signer_name', 'signed_at', 'includes_archived_lines', 'created_at', 'updated_at']
         read_only_fields = fields
 
     def validate(self, attrs):
@@ -2888,10 +2955,13 @@ class CustomerAdminSerializer(serializers.Serializer):
 
 class BookingScheduleAdminSerializer(serializers.ModelSerializer):
     reservation_id = serializers.IntegerField(read_only=True)
-    coach_id = serializers.IntegerField(source='reservation.preferred_coach_id', read_only=True, allow_null=True)
+    coach_id = serializers.SerializerMethodField()
     ability_level = serializers.CharField(source='reservation.max_ability_level', read_only=True, default='')
     is_preferred_coach = serializers.BooleanField(source='reservation.is_preferred_coach', read_only=True, default=False)
-    coach_name = serializers.CharField(source='reservation.preferred_coach.name', read_only=True, default='')
+    coach_name = serializers.SerializerMethodField()
+    preferred_coach_unassigned = serializers.BooleanField(read_only=True, default=False)
+    is_unpaid = serializers.BooleanField(read_only=True, default=False)
+    is_scheduled = serializers.SerializerMethodField()
     group_id = serializers.SerializerMethodField()
     order_number = serializers.CharField(source='reservation.group.order_number', read_only=True, default='')
     sn = serializers.SerializerMethodField()
@@ -2909,7 +2979,7 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'reservation_id', 'group_id', 'order_number', 'sn', 'date', 'start_time', 'end_time',
             'course_name', 'coach_name', 'coach_id', 'ability_level', 'is_preferred_coach', 'user_name', 'resort', 'campus_name', 'campus_is_active',
-            'number_of_people', 'is_scheduled', 'status', 'event_type',
+            'number_of_people', 'is_scheduled', 'preferred_coach_unassigned', 'is_unpaid', 'status', 'event_type',
             'service_type',
         ]
         read_only_fields = fields
@@ -2932,6 +3002,17 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
     def get_group_id(self, obj):
         return obj.reservation.group_id if obj.reservation else None
 
+    def get_coach_id(self, obj):
+        if getattr(obj, 'preferred_coach_unassigned', False):
+            return None
+        return obj.reservation.preferred_coach_id
+
+    def get_coach_name(self, obj):
+        return obj.reservation.preferred_coach.name if self.get_coach_id(obj) else ''
+
+    def get_is_scheduled(self, obj):
+        return obj.is_scheduled and not getattr(obj, 'preferred_coach_unassigned', False)
+
     def get_sn(self, obj):
         group = obj.reservation.group if obj.reservation else None
         if not group:
@@ -2948,7 +3029,7 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
     def get_status(self, obj):
         if obj.reservation and obj.reservation.status == 'completed':
             return 'completed'
-        if obj.is_scheduled:
+        if self.get_is_scheduled(obj):
             return 'scheduled'
         return obj.reservation.status if obj.reservation else 'pending'
 

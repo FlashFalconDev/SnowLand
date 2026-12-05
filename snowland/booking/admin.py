@@ -2,6 +2,11 @@ from django import forms
 from django.contrib import admin
 from django.db.models import FileField
 
+from .evaluation_display_names import set_evaluation_display_name
+from .insurance_cutoff import (
+    INSURANCE_CUTOFF_MESSAGE, INSURANCE_INTAKE_STARTED, changes_insurance_fields,
+    insurance_course_dates, insurance_cutoff_date, insurance_intake_closed, preserve_insurance_intake,
+)
 from .media_files import PrivateCourseMediaStorage
 from .models import (
     InsuranceLedgerEntry, InsurancePrepaidAccount, InsuranceReconciliation, Reservation, ReservationGroup,
@@ -113,12 +118,52 @@ class PaymentArchiveAdmin(ArchivedOrderAdmin):
     form = PaymentAdminForm
 
 
+class MemberDetailAdminForm(forms.ModelForm):
+    def clean(self):
+        data = super().clean()
+        reservation = data.get('reservation')
+        if not reservation or not reservation.group.client_id:
+            return data
+        saved = self.instance
+        answers = data.get('pre_course_answers')
+        old_answers = saved.pre_course_answers
+        new_answers = isinstance(answers, dict) and answers.get('insurance', {}) != (
+            old_answers.get('insurance', {}) if isinstance(old_answers, dict) else {}
+        )
+        new_request = (
+            (data.get('insurance_completed_at') and not saved.insurance_completed_at)
+            or changes_insurance_fields(data.get('insurance_data'), saved.insurance_data)
+            or new_answers
+        )
+        if new_request and insurance_intake_closed(
+            saved, insurance_cutoff_date(reservation.group.client),
+            dates=insurance_course_dates(reservation),
+        ):
+            raise forms.ValidationError(INSURANCE_CUTOFF_MESSAGE)
+        if 'pre_course_answers' in data:
+            if isinstance(answers, dict):
+                answers = {key: value for key, value in answers.items() if key != INSURANCE_INTAKE_STARTED}
+            data['pre_course_answers'] = preserve_insurance_intake(saved, answers)
+        return data
+
+
 class MemberDetailAdmin(ArchivedOrderAdmin):
+    form = MemberDetailAdminForm
     readonly_fields = [
         *ArchivedOrderAdmin.readonly_fields,
         'insurance_premium_amount', 'insurance_premium_currency',
         'insurance_processing_status', 'insurance_premium_ledger_key',
     ]
+
+    def save_model(self, request, obj, form, change):
+        if change:
+            saved = self.model.all_objects.select_for_update().only(
+                'user', 'guardian', 'learner', 'evaluation_display_name',
+            ).get(pk=obj.pk)
+            obj.evaluation_display_name = saved.evaluation_display_name
+        super().save_model(request, obj, form, change)
+        if change and (saved.user_id, saved.guardian_id, saved.learner_id) != (obj.user_id, obj.guardian_id, obj.learner_id):
+            set_evaluation_display_name(obj, None, actor=request.user)
 
 
 @admin.register(ReservationGroup)

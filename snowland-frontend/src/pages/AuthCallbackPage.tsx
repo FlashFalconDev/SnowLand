@@ -1,80 +1,72 @@
 import { currentClientCode, tenantReturnPath } from '@/utils/tenant'
+import { RequestTimeoutError, requestJsonWithDeadline } from '@/utils/requestDeadline'
 import { useEffect, useState } from 'react'
 
 export default function AuthCallbackPage() {
   const [status, setStatus] = useState<'loading' | 'success' | 'error'>('loading')
   const [message, setMessage] = useState('處理登入中...')
 
-  useEffect(() => {
-    const handleCallback = async () => {
-      try {
-        // 檢查URL參數是否有錯誤
-        const params = new URLSearchParams(window.location.search)
-        const error = params.get('error')
+  const [attempt, setAttempt] = useState(0)
+  const [loginPath, setLoginPath] = useState('/')
+  const [canRetry, setCanRetry] = useState(false)
 
-        if (error) {
+  useEffect(() => {
+    const controller = new AbortController()
+    let cancelled = false
+    let redirect: ReturnType<typeof setTimeout> | undefined
+    setStatus('loading')
+    setMessage('處理登入中...')
+    setCanRetry(false)
+
+    const handleCallback = async () => {
+      let clientCode: string
+      try {
+        clientCode = currentClientCode()
+      } catch {
+        window.location.href = '/'
+        return
+      }
+      setLoginPath('/' + clientCode + '/membership')
+      const callbackError = new URLSearchParams(window.location.search).get('error')
+      if (callbackError) {
+        setStatus('error')
+        setMessage(callbackError === 'access_denied' ? 'Google 登入已取消，請重新登入。' : 'Google 登入未完成，請重新登入。')
+        return
+      }
+      try {
+        const { response, data } = await requestJsonWithDeadline(
+          '/booking/' + clientCode + '/api/google-login/',
+          { method: 'GET', credentials: 'include' },
+          controller,
+        )
+        if (cancelled || currentClientCode() !== clientCode) return
+        const member = data.user || data.data
+        if (!response.ok || (data.code !== 100 && data.code !== 200) || !member) {
           setStatus('error')
-          setMessage(`登入失敗：${error}`)
-          setTimeout(() => {
-            window.location.href = '/'
-          }, 2000)
+          setMessage('登入工作階段未建立，請重新登入。')
           return
         }
-
-        // 走相對路徑（同 origin），避免跨站 cookie 問題
-        const clientCode = currentClientCode()
-        const response = await fetch(`/booking/${clientCode}/api/google-login/`, {
-          method: 'GET',
-          credentials: 'include', // 重要：包含cookies
-          headers: {
-            'Content-Type': 'application/json',
-          },
-        })
-
-        if (response.ok) {
-          const data = await response.json()
-          // 🔥 檢查 code 100 表示成功
-          const member = data.user || data.data
-          if ((data.code === 100 || data.code === 200) && member) {
-            const userData = {
-              email: member.email,
-              name: member.name,
-              picture: member.picture,
-            }
-            // 保存用戶資訊到localStorage
-            localStorage.setItem('user', JSON.stringify(userData))
-
-            setStatus('success')
-            setMessage('登入成功！正在跳轉...')
-
-            // 🔥 跳轉回登入前的頁面
-            const preLoginUrl = localStorage.getItem('pre_login_url')
-            localStorage.removeItem('pre_login_url')
-
-            // 決定要跳轉到哪裡
-            const redirectUrl = tenantReturnPath(preLoginUrl, clientCode)
-
-            setTimeout(() => {
-              window.location.href = redirectUrl
-            }, 1000)
-          } else {
-            throw new Error('無法獲取用戶資訊')
-          }
-        } else {
-          throw new Error('無法獲取用戶資訊')
-        }
-      } catch (err) {
-        console.error('登入callback錯誤:', err)
+        const { email, name, picture } = member
+        localStorage.setItem('user', JSON.stringify({ email, name, picture }))
+        const redirectUrl = tenantReturnPath(localStorage.getItem('pre_login_url'), clientCode)
+        localStorage.removeItem('pre_login_url')
+        setStatus('success')
+        setMessage('登入成功！正在跳轉...')
+        redirect = setTimeout(() => { window.location.href = redirectUrl }, 1000)
+      } catch (error) {
+        if (cancelled) return
         setStatus('error')
-        setMessage('登入處理失敗，請重試')
-        setTimeout(() => {
-          window.location.href = '/'
-        }, 2000)
+        setMessage(error instanceof RequestTimeoutError ? '確認登入工作階段逾時，請重試。' : '無法確認登入工作階段，請重試。')
+        setCanRetry(true)
       }
     }
-
-    handleCallback()
-  }, [])
+    void handleCallback()
+    return () => {
+      cancelled = true
+      controller.abort()
+      clearTimeout(redirect)
+    }
+  }, [attempt])
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-blue-50 via-purple-50 to-pink-50 flex items-center justify-center">
@@ -107,7 +99,12 @@ export default function AuthCallbackPage() {
               </svg>
             </div>
             <h2 className="text-xl font-bold text-gray-800 mb-2">登入失敗</h2>
-            <p className="text-gray-600">{message}</p>
+            <p role="alert" className="text-gray-600">{message}</p>
+            <div className="mt-4 flex flex-wrap justify-center gap-4">
+              {canRetry && <button type="button" className="min-h-11 text-blue-700 underline"
+                onClick={() => setAttempt(value => value + 1)}>重試確認登入</button>}
+              <a href={loginPath} className="inline-flex min-h-11 items-center text-blue-700 underline">返回登入</a>
+            </div>
           </>
         )}
       </div>

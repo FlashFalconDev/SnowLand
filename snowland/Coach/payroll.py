@@ -10,9 +10,15 @@ from booking.order_testing import exclude_test_orders
 from .models import Coach, CoachPayRule, PayrollLine, PayrollStatement
 
 
+def _lesson_course_type(booking):
+    template = booking.course_template
+    return template.course_type if template else booking.reservation.course_type
+
+
 def discipline_for(booking):
-    category = getattr(getattr(booking.reservation.course_type, 'category', None), 'name', '')
-    service_type = getattr(getattr(booking.reservation.course_type, 'category', None), 'service_type', '')
+    category = getattr(_lesson_course_type(booking), 'category', None)
+    service_type = getattr(category, 'service_type', '')
+    category = getattr(category, 'name', '')
     text = f'{category} {booking.course_type} {booking.course_name}'.lower()
     if service_type == 'photo' or '攝影' in text or 'photo' in text:
         return 'photo'
@@ -31,8 +37,15 @@ def _money(value):
     return int(Decimal(value).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
 
 
+def _payroll_template(booking):
+    individual = booking.course_template
+    if individual and individual.course_type_id != booking.reservation.course_type_id:
+        return individual
+    return booking.reservation.course_template
+
+
 def payroll_hours(booking):
-    template = booking.reservation.course_template
+    template = _payroll_template(booking)
     if template is not None and template.payroll_hours is not None:
         return template.payroll_hours
     return _hours(booking)
@@ -45,8 +58,9 @@ def pay_rule_for(booking, discipline, *, coach=None):
         discipline=discipline,
         is_active=True,
     ).filter(Q(effective_from__isnull=True) | Q(effective_from__lte=booking.date))
-    specific = rules.filter(course_type_id=booking.reservation.course_type_id)
-    applicable = specific if booking.reservation.course_type_id and specific.exists() else rules.filter(course_type__isnull=True)
+    course_type = _lesson_course_type(booking)
+    specific = rules.filter(course_type=course_type)
+    applicable = specific if course_type and specific.exists() else rules.filter(course_type__isnull=True)
     matches = list(applicable.order_by(F('effective_from').desc(nulls_last=True), 'pk')[:2])
     if len(matches) > 1 and matches[0].effective_from == matches[1].effective_from:
         raise ValueError(f'{coach.name} 的同一工作類型及適用課程有多筆啟用薪資規則，請先停用不適用的規則再結算')
@@ -161,7 +175,10 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
         reservation__group__campus=campus,
         reservation__status='completed',
         date__range=(period_start, period_end),
-    ).select_related('reservation__course_type__category', 'reservation__course_template', 'reservation__group').order_by('date', 'start_time'))
+    ).select_related(
+        'reservation__course_type__category', 'reservation__course_template', 'reservation__group',
+        'course_template__course_type__category',
+    ).order_by('date', 'start_time'))
     for booking in bookings:
         discipline = discipline_for(booking)
         rule = pay_rule_for(booking, discipline)
@@ -194,6 +211,7 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
         discipline = discipline_for(booking)
         rule = pay_rule_for(booking, discipline)
         hours = payroll_hours(booking)
+        payroll_template = _payroll_template(booking)
         course_total = _money(hours * rule.hourly_rate)
         reservation = booking.reservation
         course_key = payroll_course_key(booking)
@@ -204,7 +222,7 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
                 quantity=hours, unit_amount=rule.hourly_rate, total_amount=course_total,
                 metadata={'discipline': discipline, 'certification_level': rule.certification_level,
                           'scheduled_hours': str(_hours(booking)),
-                          'payroll_hours_source': 'template' if reservation.course_template and reservation.course_template.payroll_hours is not None else 'schedule'},
+                          'payroll_hours_source': 'template' if payroll_template and payroll_template.payroll_hours is not None else 'schedule'},
             )
             totals['course'] += course_total
             used_courses.add(course_key)

@@ -3,6 +3,7 @@ from decimal import Decimal
 
 from django.core.paginator import Paginator
 from django.db import transaction
+from django.db.models import Exists, OuterRef, Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import serializers
@@ -15,7 +16,9 @@ from booking.insurance_ledger import (
     Kind, account_for_update, deposit, entry_change, ledger_writable, month_bounds,
     reconciliation_totals, replay_entry, require_writable, reverse_entry,
 )
-from booking.models import InsuranceLedgerEntry, InsurancePrepaidAccount, InsuranceReconciliation
+from booking.models import (
+    InsuranceLedgerEntry, InsurancePrepaidAccount, InsuranceReconciliation, MemberDetail, ReservationGroup,
+)
 from Client.models import Client
 from Client.tenant_settings import insurance_ledger_settings
 from Control.tenant_memberships import staff_profile
@@ -73,6 +76,18 @@ def actor_name(actor):
     return actor.get_full_name() or actor.username
 
 
+def archived_entry_filter():
+    def source_is_archived(prefix):
+        # The ledger keeps source IDs independently of the nullable member FK.
+        groups = ReservationGroup.all_objects.filter(pk=OuterRef(f'{prefix}order_id'), is_deleted=True)
+        members = MemberDetail.all_objects.filter(pk=OuterRef(f'{prefix}member_record_id')).exclude(
+            MemberDetail.live_filter(),
+        )
+        return Q(Exists(groups)) | Q(Exists(members)) | Q(**{f'{prefix}member__is_deleted': True})
+
+    return source_is_archived('') | source_is_archived('reverses__')
+
+
 def entry_data(entry, reversed_ids=()):
     return {
         'id': entry.pk, 'sequence': entry.sequence, 'kind': entry.kind,
@@ -94,14 +109,21 @@ def month_data(month, totals, snapshot=None):
     }
 
 
-def saved_month_data(snapshot):
-    keys = ('opening', 'top_ups', 'deductions', 'reversals', 'closing', 'cutoff_sequence')
-    return month_data(snapshot.month, {key: getattr(snapshot, key) for key in keys}, snapshot)
-
-
-def reconciliation_data(account, month):
-    snapshot = account.reconciliations.filter(month=month).select_related('confirmed_by').first()
-    return saved_month_data(snapshot) if snapshot else month_data(month, reconciliation_totals(account, month))
+def reconciliation_data(account, month, snapshot=None):
+    snapshot = snapshot or account.reconciliations.filter(month=month).select_related('confirmed_by').first()
+    if snapshot:
+        keys = ('opening', 'top_ups', 'deductions', 'reversals', 'closing', 'cutoff_sequence')
+        totals = {key: getattr(snapshot, key) for key in keys}
+    else:
+        totals = reconciliation_totals(account, month)
+    start, end = month_bounds(month)
+    includes_archived = account.entries.filter(
+        created_at__gte=start, created_at__lt=end, sequence__lte=totals['cutoff_sequence'],
+    ).filter(archived_entry_filter()).exists()
+    data = month_data(month, totals, snapshot)
+    if includes_archived:
+        data['note'] = ''
+    return {**data, 'includes_archived_entries': includes_archived}
 
 
 class InsuranceLedgerAdminViewSet(PayrollCsrfMixin, GenericViewSet):
@@ -124,9 +146,11 @@ class InsuranceLedgerAdminViewSet(PayrollCsrfMixin, GenericViewSet):
         account = InsurancePrepaidAccount.objects.filter(client=request.tenant).first()
         page = None
         entries = []
+        includes_archived = False
         if account:
+            includes_archived = account.entries.filter(archived_entry_filter()).exists()
             start, end = month_bounds(month)
-            rows = account.entries.filter(created_at__gte=start, created_at__lt=end).select_related(
+            rows = account.entries.filter(created_at__gte=start, created_at__lt=end).exclude(archived_entry_filter()).select_related(
                 'actor', 'reverses',
             ).order_by('-sequence')
             page = Paginator(rows, 50).get_page(page_number)
@@ -140,6 +164,7 @@ class InsuranceLedgerAdminViewSet(PayrollCsrfMixin, GenericViewSet):
             'currency': account.currency if account else config.currency,
             'balance': money(account.balance) if account else None,
             'low_balance': bool(account and config.low_balance is not None and account.balance <= config.low_balance),
+            'includes_archived_entries': includes_archived,
             'entries': entries, 'page': page.number if page else 1,
             'pages': page.paginator.num_pages if page else 1,
             'can_confirm_month': bool(account and ledger_writable(config, account) and month < today.replace(day=1)),
@@ -162,10 +187,10 @@ class InsuranceLedgerAdminViewSet(PayrollCsrfMixin, GenericViewSet):
         data = validated(ReversalInput, request.data)
         config, account = self.locked_account()
         fingerprint = self.fingerprint('reverse', {**data, 'entry_id': entry_id})
+        target = get_object_or_404(InsuranceLedgerEntry.objects.exclude(archived_entry_filter()), account=account, pk=entry_id)
         entry = replay_entry(request.tenant, data['idempotency_key'], fingerprint)
         if entry is None:
             require_writable(config, account)
-            target = get_object_or_404(InsuranceLedgerEntry, account=account, pk=entry_id)
             entry = reverse_entry(account, target, request.user, key=data['idempotency_key'],
                                   fingerprint=fingerprint, reference=data['reference'], note=data['note'])
         return Response({'code': 200, 'data': entry_data(entry)})
@@ -189,14 +214,14 @@ class InsuranceLedgerAdminViewSet(PayrollCsrfMixin, GenericViewSet):
         if snapshot:
             if data['cutoff_sequence'] != snapshot.cutoff_sequence or data['statement_balance'] != snapshot.closing:
                 raise ValidationError({'msg': '本月已確認，請查看已保存的快照。'})
-            return Response({'code': 200, 'data': saved_month_data(snapshot)})
+            return Response({'code': 200, 'data': reconciliation_data(account, month, snapshot)})
         totals = reconciliation_totals(account, month)
         if data['cutoff_sequence'] != totals['cutoff_sequence'] or data['statement_balance'] != totals['closing']:
             raise ValidationError({'msg': '分錄已變更或對帳單餘額不符，請重新產生快照並核對。'})
         snapshot = InsuranceReconciliation.objects.create(
             account=account, month=month, confirmed_by=request.user, note=data.get('note', ''), **totals,
         )
-        return Response({'code': 200, 'data': saved_month_data(snapshot)})
+        return Response({'code': 200, 'data': reconciliation_data(account, month, snapshot)})
 
     def locked_account(self):
         client = Client.objects.select_for_update().get(pk=self.request.tenant.pk)

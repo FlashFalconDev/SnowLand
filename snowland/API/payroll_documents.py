@@ -1,9 +1,11 @@
 from django.db import transaction
+from django.http import Http404
 from rest_framework import serializers
 from rest_framework.response import Response
 
 from Coach.models import PayrollDocumentSettings
 from Coach.payroll_documents import ensure_document, save_signature, signature_response
+from .finance_visibility import payroll_console_document, payroll_console_settlement
 
 
 class DocumentSettingsInput(serializers.ModelSerializer):
@@ -35,9 +37,18 @@ def document_settings(view, request):
     return Response({'code': 200, 'msg': '文件內容已儲存，既有報酬單不會改變', 'data': serializer.data})
 
 
+def visible_statement(view):
+    statement = view.get_object()
+    _, hidden = payroll_console_settlement(statement)
+    if hidden:
+        raise Http404('含封存項目的原始報酬單僅供平台管理查核')
+    return statement
+
+
 def generate_document(view, request):
+    statement = view.get_object()
     try:
-        statement = ensure_document(view.get_object())
+        statement = ensure_document(statement)
     except ValueError as exc:
         return Response({'code': 409, 'msg': str(exc)}, status=409)
     return Response({'code': 200, 'data': view.get_serializer(statement).data})
@@ -54,8 +65,11 @@ def upload_signature(view, request):
     serializer = SignatureInput(data=request.data)
     serializer.is_valid(raise_exception=True)
     try:
-        statement = save_signature(statement, request.user, request.FILES.get('file'),
-            serializer.validated_data['document_digest'], serializer.validated_data['signer_name'], serializer.validated_data['accepted'])
+        statement = save_signature(
+            statement, request.user, request.FILES.get('file'), serializer.validated_data['document_digest'],
+            serializer.validated_data['signer_name'], serializer.validated_data['accepted'],
+            visible_document=payroll_console_document,
+        )
     except ValueError as exc:
         return Response({'code': 400, 'msg': str(exc)}, status=400)
     except OSError:
@@ -64,7 +78,7 @@ def upload_signature(view, request):
 
 
 def read_signature(view):
-    statement = view.get_object()
+    statement = visible_statement(view)
     try:
         response = signature_response(statement)
     except OSError:

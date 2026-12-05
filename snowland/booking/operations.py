@@ -18,11 +18,16 @@ from .models import (
 from .schedule_publication import visible_assignments
 
 
+UNREJECTED_TRANSFER_REPORT = Q(
+    status__in=('pending', 'unpaid'), payment_method='TT', bank_account__regex=r'^[0-9]{5}$',
+    DataJSON__transfer_report_rejected_at__isnull=True,
+)
 PAYMENT_RECONCILIATION = (
     Q(status__in=('paid', 'pending', 'refunded'))
     | Q(bank_posted_date__isnull=False)
     | Q(DataJSON__settlement__confirmed_at__isnull=False)
     | Q(DataJSON__gateway_response__Status='SUCCESS')
+    | (Q(status='unpaid') & UNREJECTED_TRANSFER_REPORT)
 )
 PAYMENT_WINDOW_STATUSES = ('auto_assigned', 'manually_assigned', 'form_filled')
 COURSE_COMPLETION_STATUSES = ('auto_assigned', 'manually_assigned', 'form_filled')
@@ -30,6 +35,14 @@ COURSE_COMPLETION_STATUSES = ('auto_assigned', 'manually_assigned', 'form_filled
 
 class CourseCompletionError(ValueError):
     pass
+
+
+def transfer_report_rejection_data(payment, actor):
+    return {
+        **(payment.DataJSON if isinstance(payment.DataJSON, dict) else {}),
+        'transfer_report_rejected_at': timezone.now().isoformat(),
+        'transfer_report_rejected_by_id': actor.pk,
+    }
 
 
 def coach_course_reservations(tenant, actor):

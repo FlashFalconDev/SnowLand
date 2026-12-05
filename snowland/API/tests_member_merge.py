@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from django.contrib.admin.models import LogEntry
 from django.contrib.auth.models import User
+from django.contrib.contenttypes.models import ContentType
 from django.core.management.base import CommandError
 from django.db import connections
 from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
@@ -115,8 +116,10 @@ class MemberMergeTests(TestCase):
         archived = ReservationGroup.objects.create(client=self.tenant, user=self.source, is_deleted=True)
         lesson = Reservation.objects.create(group=self.order)
         learner = LearnerProfile.objects.create(client=self.tenant, owner=self.source, name='QA Learner')
-        seat = MemberDetail.objects.create(reservation=lesson, guardian=self.source, learner=learner)
+        seat = MemberDetail.objects.create(reservation=lesson, guardian=self.source, learner=learner,
+                                           evaluation_display_name='原學員暱稱')
         MemberDetail.all_objects.create(reservation=lesson, user=self.source, is_active=False)
+        untouched = MemberDetail.objects.create(reservation=lesson, user=self.target, evaluation_display_name='保留暱稱')
         invitation = ParticipantInvitation.objects.create(
             member=seat, accepted_by=self.source, accepted_at=timezone.now(),
             expires_at=timezone.now() + timedelta(days=2), binding_role='guardian',
@@ -128,8 +131,7 @@ class MemberMergeTests(TestCase):
         ClientMemberProfile.objects.filter(client=self.tenant, user=self.source).update(line_user_id='qa-line')
         preview = self.preview()
         self.assertEqual(preview['conflicts'], [])
-        self.assertEqual([row['pk'] for row in preview['orders']], [self.order.pk, archived.pk])
-        self.assertTrue(preview['orders'][1]['is_deleted'])
+        self.assertEqual([row['pk'] for row in preview['orders']], [self.order.pk])
         self.assertEqual(preview['counts']['payments'], 1)
         self.assertTrue(preview['retired_referral_code'])
         self.check_unmerged()
@@ -149,6 +151,9 @@ class MemberMergeTests(TestCase):
         self.assertEqual(self.payment.DataJSON, {'amount': 1234})
         self.assertEqual((learner.owner_id, seat.guardian_id, invitation.accepted_by_id), (self.target.pk,) * 3)
         self.assertEqual(seat.learner_id, learner.pk)
+        self.assertIsNone(seat.evaluation_display_name)
+        untouched.refresh_from_db()
+        self.assertEqual(untouched.evaluation_display_name, '保留暱稱')
         self.assertEqual(signature.signer_id, self.source.pk)
         self.assertTrue(MemberDetail.all_objects.filter(reservation=lesson, user=self.target, is_active=False).exists())
         self.assertEqual(ClientMemberProfile.objects.get(client=self.tenant, user=self.target).line_user_id, 'qa-line')
@@ -162,8 +167,14 @@ class MemberMergeTests(TestCase):
         self.assertEqual(message['moved']['orders'], [self.order.pk, archived.pk])
         self.assertEqual(message['moved']['participant_guardians'], [seat.pk])
         self.assertNotIn('@example.test', audit.change_message)
+        name_audit = LogEntry.objects.get(content_type=ContentType.objects.get_for_model(MemberDetail),
+                                          object_id=str(seat.pk))
+        self.assertEqual(name_audit.user_id, self.staff.pk)
+        self.assertEqual(json.loads(name_audit.change_message), {
+            'field': 'evaluation_display_name', 'old': '原學員暱稱', 'new': None,
+        })
         self.assertEqual(self.request_merge('confirm', preview_token=preview['preview_token']).status_code, 409)
-        self.assertEqual(LogEntry.objects.count(), 1)
+        self.assertEqual(LogEntry.objects.count(), 2)
 
     def test_pristine_target_keeps_source_loyalty_and_referral_history(self):
         account = MemberLoyaltyAccount.objects.create(client=self.tenant, user=self.source, points=10, reward_balance=-2)

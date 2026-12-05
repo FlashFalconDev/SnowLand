@@ -86,6 +86,29 @@ class PettyCashFixture:
 
 
 class PettyCashTests(PettyCashFixture, TestCase):
+    def test_archived_trip_hides_expense_receipt_and_export_without_reposting(self):
+        self.deposit(2000)
+        source = self.linkable()
+        linked = self.apply(vehicle_expense_id=source.pk).data['data']
+        stand_alone = self.apply(amount=200).data['data']
+        for row in (linked, stand_alone):
+            self.decision(row['id'], reason='')
+        source.trip.is_deleted = True
+        source.trip.save(update_fields=['is_deleted'])
+        for user, path in ((self.finance, self.management), (self.applicant, self.personal)):
+            data = self.call(user, 'get', path).data['data']
+            self.assertEqual([row['id'] for row in data['expenses']['rows']], [stand_alone['id']])
+            self.assertEqual(data['balance'], '1200')
+            self.assertTrue(data['includes_archived_entries'])
+        self.call(self.applicant, 'get', linked['receipt_url'], expected=404)
+        export = self.call(self.finance, 'get', self.management + 'export/')
+        body = export.content if not export.streaming else b''.join(export.streaming_content)
+        linked_entry = PettyCashEntry.objects.get(expense_id=linked['id'])
+        standalone_entry = PettyCashEntry.objects.get(expense_id=stand_alone['id'])
+        self.assertNotIn(linked_entry.ledger_source.encode(), body)
+        self.assertIn(standalone_entry.ledger_source.encode(), body)
+        self.state(1200, 3)
+
     def test_deposit_and_approval_are_idempotent_and_preserve_running_balance(self):
         self.assertEqual(self.call(self.applicant, 'get', self.personal).data['data']['balance'], '0')
         self.assertFalse(PettyCashAccount.objects.exists())

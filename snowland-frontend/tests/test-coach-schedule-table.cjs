@@ -110,6 +110,17 @@ const twoOrders = renderSchedule('week', 'calendar', baseCourse, { ...baseCourse
 assert.equal(new Set(twoOrders.match(/border-left:3px solid #[a-f0-9]{6}/g)).size, 2)
 
 const oneDay = { ...baseCourse, order_day_index: 1, order_day_count: 1, order_dates: [dates[2]] }
+const pendingPreference = {
+  ...oneDay, coach_id: null, coach_name: '', preferred_coach_unassigned: true,
+  is_unpaid: true, status: 'auto_assignment_failed',
+}
+const pendingTable = renderSchedule('week', 'coaches', pendingPreference)
+assert.match(pendingTable, /scope="row"[^>]*>未排教練[\s\S]*指定教練未排定[\s\S]*未付款/)
+assert.equal((pendingTable.match(/aria-label="2026-12-16 未排教練 09:00 指定教練未排定 未付款 查看訂單"/g) || []).length, 1)
+const pendingCalendar = renderSchedule('week', 'calendar', pendingPreference)
+assert.match(pendingCalendar, /指定教練未排定/)
+assert.match(pendingCalendar, />未付款</)
+
 for (const [mode, layout] of [['week', 'calendar'], ['month', 'calendar'], ['week', 'coaches']]) {
   const oneDayHtml = renderSchedule(mode, layout, oneDay)
   assert.doesNotMatch(oneDayHtml, /1\/1|連續 1 天|border-left:3px solid/)

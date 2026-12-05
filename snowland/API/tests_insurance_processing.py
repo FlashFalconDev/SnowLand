@@ -1,3 +1,6 @@
+from datetime import date, datetime, timezone as utc
+from unittest.mock import patch
+
 from django.contrib.auth.models import User
 from django.test import TestCase
 from django.utils import timezone
@@ -182,15 +185,77 @@ class InsuranceProcessingTests(TestCase):
         self.member.save(update_fields=['insurance_processing_status'])
         other = MemberDetail.objects.create(reservation=self.member.reservation)
         url = '/api/admin/snowland/insurance-records/'
-        all_rows = self.api.get(url, {'status': 'all', 'processing_status': 'all'}).data['data']
+        default = self.api.get(url, {'status': 'all'}).data['data']
+        self.assertEqual([row['id'] for row in default['list']], [other.pk])
+        self.assertEqual(self.api.get(url, {'processing_status': 'ineligible'}).data['data']['list'], [])
+        all_rows = self.api.get(url, {'status': 'all', 'include_ineligible': '1'}).data['data']
         self.assertIs(all_rows['insurance_eligibility_enabled'], False)
         self.assertEqual({row['id']: row['insurance_processing_status'] for row in all_rows['list']},
                          {self.member.pk: 'ineligible', other.pk: 'pending'})
-        filtered = self.api.get(url, {'processing_status': 'ineligible'}).data['data']
+        filters = {'processing_status': 'ineligible', 'include_ineligible': '1'}
+        filtered = self.api.get(url, filters).data['data']
         self.assertEqual([row['id'] for row in filtered['list']], [self.member.pk])
         self.assertEqual(self.api.get(self.url).data['insurance_eligibility'], {'can_mark': False, 'can_restore': True})
         self.assertEqual(self.report('checking').status_code, 200)
-        self.assertEqual(self.api.get(url, {'processing_status': 'ineligible'}).data['data']['list'], [])
+        self.assertEqual(self.api.get(url, filters).data['data']['list'], [])
+
+    def test_export_uses_same_eligibility_filter_and_only_exports_summary(self):
+        Booking.objects.create(reservation=self.member.reservation, date=date(2026, 12, 7),
+                               start_time='09:00', end_time='13:00')
+        self.member.insurance_processing_status = 'ineligible'
+        self.member.save(update_fields=['insurance_processing_status'])
+        MemberDetail.objects.create(reservation=self.member.reservation, insurance_data={'full_name': 'QA 可投保'})
+        url = '/api/admin/snowland/insurance-records/'
+        default = self.api.get(url, {'export': 'csv'})
+        self.assertEqual(default.status_code, 200)
+        self.assertIn('QA 可投保', default.content.decode('utf-8-sig'))
+        self.assertNotIn('QA 原學員', default.content.decode('utf-8-sig'))
+        filters = {'export': 'csv', 'include_ineligible': '1', 'processing_status': 'ineligible'}
+        included = self.api.get(url, {**filters, 'course_date': '2026-12-07'})
+        csv = included.content.decode('utf-8-sig')
+        self.assertIn('QA 原學員', csv)
+        self.assertIn('2026-12-07', csv)
+        wrong_day = self.api.get(url, {**filters, 'course_date': '2026-12-08'})
+        self.assertNotIn('QA 原學員', wrong_day.content.decode('utf-8-sig'))
+        self.assertIn('不符投保資格', csv)
+        self.assertNotIn('QA 可投保', csv)
+        self.assertNotIn(self.document['id_number'], csv)
+        self.assertNotIn('QA 原簽名', csv)
+
+    def test_cutoff_blocks_new_processing_premium_and_confirmation(self):
+        self.member.insurance_completed_at = None
+        self.member.save(update_fields=['insurance_completed_at'])
+        booking = Booking.objects.create(reservation=self.member.reservation,
+            date=date(2026, 12, 6), start_time='09:00', end_time='13:00')
+        with patch('django.utils.timezone.now', return_value=datetime(2026, 12, 4, 16, 5, tzinfo=utc.utc)):
+            self.assertIn('加保截止', self.api.get(self.url).data['insurance_cutoff_error'])
+            for response in (
+                self.report('processing'),
+                self.report('insured', confirm_insured=True),
+                self.report('checking', premium_amount='100', currency='TWD'),
+                self.api.post(self.url + 'complete/', {'field': 'insurance'}, format='json'),
+            ):
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertIn('加保截止', response.data['msg'])
+            self.member.refresh_from_db()
+            self.assertEqual(self.member.insurance_processing_status, 'pending')
+            self.assertIsNone(self.member.insurance_premium_amount)
+            self.assertIsNone(self.member.insurance_completed_at)
+
+            self.configure_eligibility(insurance_cutoff_days=True)
+            self.assertIn('加保截止', self.report('processing').data['msg'])
+
+            # An explicit per-school setting of zero permits tomorrow.
+            self.configure_eligibility(insurance_cutoff_days=0)
+            allowed = self.report('processing')
+            self.assertEqual(allowed.status_code, 200, allowed.data)
+            self.configure_eligibility(insurance_cutoff_days=1)
+            booking.date = date(2026, 12, 5)
+            booking.save(update_fields=['date'])
+            self.member.refresh_from_db()
+            response = self.report('insured', confirm_insured=True,
+                                   expected_updated_at=self.member.insurance_processing_updated_at.isoformat())
+            self.assertEqual(response.status_code, 200, response.data)
 
     def test_filled_member_data_does_not_mean_insurance_has_been_purchased(self):
         response=self.api.get(self.url)

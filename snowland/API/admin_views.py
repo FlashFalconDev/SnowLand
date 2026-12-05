@@ -12,7 +12,7 @@ from rest_framework.response import Response
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework import status
 from rest_framework.exceptions import PermissionDenied, ValidationError, NotFound
-from rest_framework.fields import IntegerField
+from rest_framework.fields import CharField, IntegerField
 from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.models import User
@@ -20,8 +20,10 @@ from django.contrib.contenttypes.models import ContentType
 from django.conf import settings
 from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
-from django.db.models import Sum, Count, Exists, Max, Q, Prefetch, OuterRef, Subquery, Value
-from django.db.models.functions import Coalesce, Concat
+from django.db.models import Case, Count, Exists, Max, OuterRef, Prefetch, Q, Subquery, Sum, Value, When
+from django.db.models import CharField as ModelCharField
+from django.db.models.fields.json import KeyTextTransform
+from django.db.models.functions import Cast, Coalesce, Concat, Lower, Replace
 from django.utils import timezone
 from django.views.decorators.debug import sensitive_variables
 from django.shortcuts import get_object_or_404
@@ -48,11 +50,18 @@ from Client.tenant_settings import (
 from .payroll_security import PayrollCsrfMixin
 from . import referral_fees
 from .coach_workload import coach_workload, photography_booking_filter, workload_resorts
-from .order_scheduling import console_schedule_choices, photography_reservations
+from .order_scheduling import (
+    PaymentReopenConflict, console_schedule_choices, deferred_import_designation, import_manual_assignments,
+    is_unassigned_designation, photography_reservations, save_reopened_payment,
+)
 from Coach.course_summary import summarize_course_payroll
-from Coach.models import Coach, CoachLeaveRequest, CoachPayRule, PayrollStatement, StaffIncentiveRule
+from Coach.models import Coach, CoachLeaveRequest, CoachPayRule, PayrollLine, PayrollStatement, StaffIncentiveRule
 from Resorts.models import Resorts, Campus, PaymentAccount, OperatingPolicy
 from Coursekit.models import CourseCategory, CourseType, CourseTemplate, CourseSession, CoursePricing, SeasonSetting, DiscountCode
+from booking.insurance_cutoff import (
+    INSURANCE_CUTOFF_MESSAGE, insurance_cutoff_date, insurance_intake_closed,
+    preserve_insurance_intake, with_insurance_history,
+)
 from booking.models import (
     ReservationGroup, Reservation, Booking, MemberDetail, Payment, SharedCourseClass,
     CancellationRequest, CourseEvaluation, NotificationTemplate, NotificationDelivery,
@@ -60,14 +69,17 @@ from booking.models import (
 )
 from booking.payment_access import PAYMENT_LINK_MAX_AGE, payment_url_for_group
 from booking.operations import (
-    CourseCompletionError, coach_course_reservations, confirm_course_completion, course_completion_block_reason,
-    reset_rescheduled_assessment, sync_pending_assessment_coach,
+    COURSE_COMPLETION_STATUSES, UNREJECTED_TRANSFER_REPORT, CourseCompletionError, coach_course_reservations,
+    confirm_course_completion, course_completion_block_reason,
+    reset_rescheduled_assessment, sync_pending_assessment_coach, transfer_report_rejection_data,
 )
+from booking.order_recovery import pending_expiry_source, preview_recovery, recovery_base_amount, restore_order
 from booking.order_testing import (
     FinancialHistoryTestOrderError, InsuranceLedgerTestOrderError, exclude_test_orders, financial_history_reasons,
     set_order_test_status,
 )
 from booking.course_documents import INSURANCE_RECHECK_STATUSES
+from booking.evaluation_display_names import set_evaluation_display_name
 from booking.insurance_identity import (
     ID_CONFLICT, ID_LOCKED, ID_REQUIRED, ID_TYPES, identity_changes_locked, identity_deductions, identity_version,
     insurance_id_ready, mask_id_number, masked_correction_reason,
@@ -89,6 +101,7 @@ from booking.coach_pre_course_summary import (
     COACH_SUMMARY_LOCATION, MAX_LABEL_LENGTH, configured_summary_fields, default_summary_fields, summary_settings,
 )
 
+from .finance_visibility import with_archived_lines
 from .admin_serializers import (
     BookingClosureAdminSerializer,
     SiteContentAdminSerializer,
@@ -415,12 +428,12 @@ BOOKING_EDIT_RESET_STATUSES = ('auto_assigned', 'manually_assigned', 'pending_co
 COACH_VISIBLE_PAYMENT_STATUSES = ['pending', 'paid']
 
 
-def _with_current_schedule_payment(queryset, group_field, *, historical=False):
-    payments = Payment.all_objects.all() if historical else Payment.objects.live()
-    latest = payments.filter(reservation_group_id=OuterRef(group_field)).order_by('-created_at', '-pk')
-    return queryset.alias(_schedule_payment_status=Subquery(latest.values('status')[:1])).filter(
-        _schedule_payment_status__in=COACH_VISIBLE_PAYMENT_STATUSES,
-    )
+def _with_current_schedule_payment(queryset, group_field, *, unpaid_scope=None):
+    latest = Payment.objects.live().filter(reservation_group_id=OuterRef(group_field)).order_by('-created_at', '-pk')
+    visible = Q(_schedule_payment_status__in=COACH_VISIBLE_PAYMENT_STATUSES)
+    if unpaid_scope is not None:
+        visible |= Q(_schedule_payment_status='unpaid') & unpaid_scope
+    return queryset.alias(_schedule_payment_status=Subquery(latest.values('status')[:1])).filter(visible)
 
 
 def _equipment_assistance_calendar_items(
@@ -1884,6 +1897,7 @@ class OrderAdminViewSet(ModelViewSet):
                 'referral': referral_fees.PERMISSION,
                 'referral_report': referral_fees.PERMISSION,
                 'payment_link': 'order_payments',
+                'reject_transfer_report': 'order_payments',
                 'amendment_balances': 'order_payments',
                 'amendment_workflow': 'order_payments',
                 'refund_preview': 'order_refunds',
@@ -2091,8 +2105,9 @@ class OrderAdminViewSet(ModelViewSet):
                 ).prefetch_related('bookings', 'members', 'rejected_coaches'),
                 to_attr='live_order_reservations' if self.action in ('list', 'retrieve') else None,
             ),
-            Prefetch('payments', queryset=Payment.objects.live().order_by('-created_at', '-pk'),
-                     to_attr='payments_by_recency'),
+            Prefetch('payments', queryset=Payment.objects.live().order_by('-created_at', '-pk').annotate(
+                unrejected_transfer_report=Case(When(UNREJECTED_TRANSFER_REPORT, then=True), default=False),
+            ), to_attr='payments_by_recency'),
         )
 
         # 伺服端搜尋與過濾(分頁後前端只看得到當前頁,所以搜尋一定要在後端做)
@@ -2101,34 +2116,54 @@ class OrderAdminViewSet(ModelViewSet):
         search = (params.get('search') or '').strip()
         if search:
             # SN 是序列化器算出來的虛擬欄位(YYYYMMDD-NNNN),DB 無法直接查
-            # 解法:從輸入末尾抓最後一段純數字當訂單 id,可兼容新格式 / 舊 SL 格式 / 純數字
+            # 完整比對新格式、舊 SL 格式或純數字，避免把聯絡人電話尾碼當成訂單 ID。
             import re
+            order_id_match = re.fullmatch(r'(?:\d{8}-|SL-\d{8}-)?(\d+)', search)
             if self._is_campus_order_viewer():
                 search_q = (
                     Q(order_number__icontains=search)
                     | Q(user__first_name__icontains=search)
                     | Q(user__isnull=True, name__icontains=search)
                 )
-                tail_digits = re.fullmatch(r'(?:\d{8}-|SL-\d{8}-)?(\d+)', search)
             else:
+                members = MemberDetail.objects.live().filter(reservation__group_id=OuterRef('pk')).alias(
+                    participant_name=Concat('user__first_name', Value(' '), 'user__last_name'),
+                ).filter(
+                    Q(insurance_data__full_name__icontains=search)
+                    | Q(participant_name__icontains=search)
+                    | Q(user__username__icontains=search, user__first_name='', user__last_name='')
+                    | Q(learner__name__icontains=search, learner__client=self.request.tenant,
+                        learner__owner_id=Coalesce('guardian_id', 'user_id'))
+                )
+                legacy_contacts = Payment.objects.live().filter(reservation_group_id=OuterRef('pk')).filter(
+                    Q(DataJSON__contact__name__icontains=search)
+                    | Q(DataJSON__contact__email__icontains=search)
+                    | Q(DataJSON__contact__phone__icontains=search)
+                )
+                qs = qs.alias(orderer_name=Concat('user__first_name', Value(' '), 'user__last_name'))
                 search_q = (
                     Q(order_number__icontains=search)
                     | Q(user__username__icontains=search)
                     | Q(user__first_name__icontains=search)
                     | Q(user__last_name__icontains=search)
+                    | Q(orderer_name__icontains=search)
                     | Q(user__email__icontains=search)
                     | Q(name__icontains=search)
+                    | Q(booking_contact__name__icontains=search)
+                    | Q(booking_contact__email__icontains=search)
+                    | Q(booking_contact__phone__icontains=search)
+                    | (Q(booking_contact={}) & Exists(legacy_contacts))
+                    | Exists(members)
                 )
-                tail_digits = re.search(r'(\d+)\s*$', search)
                 if self.action in ('list', 'export') and re.fullmatch(r'[0-9]{5}', search):
                     latest_bank_account = Payment.objects.live().filter(reservation_group_id=OuterRef('pk')).order_by(
                         '-created_at', '-pk',
                     ).values('bank_account')[:1]
                     qs = qs.alias(order_bank_account=Subquery(latest_bank_account))
                     search_q |= Q(order_bank_account=search)
-            if tail_digits:
+            if order_id_match:
                 try:
-                    search_q |= Q(id=int(tail_digits.group(1)))
+                    search_q |= Q(id=int(order_id_match.group(1)))
                 except ValueError:
                     pass
             qs = qs.filter(search_q)
@@ -2211,6 +2246,13 @@ class OrderAdminViewSet(ModelViewSet):
         detail = serializer.data
         if not is_campus_viewer:
             detail['manual_payment_posting_date_mode'] = manual_payment_posting_date_mode(request.tenant)
+            expiry = pending_expiry_source(instance, instance.latest_live_payment())
+            if expiry:
+                from booking.currency import settlement_summary
+                detail['expired_course_recovery'] = {
+                    'can_restore': self._can_restore_expired_order(request),
+                    'payable': settlement_summary(instance, base_amount=recovery_base_amount(instance, expiry)),
+                }
             if user_has_admin_permission(request.user, 'order_edit', request.tenant):
                 detail['can_schedule_unassigned'] = console_schedule_choices(instance).exists()
             import_payment = instance.payments.live().filter(DataJSON__has_key='import_lesson_notes').first()
@@ -2228,7 +2270,38 @@ class OrderAdminViewSet(ModelViewSet):
                 detail['marketing_source_options'] = _get_booking_form_options(request.tenant)['referral_source_options']
         if referral_fees.can_manage_referrals(request):
             detail['referral'] = referral_fees.order_referral_data(self._order_scope(), instance)
+        if (not is_campus_viewer and not instance.is_test
+                and user_has_admin_permission(request.user, 'order_payments', request.tenant)):
+            detail['older_unrejected_transfer_reports'] = [
+                {'id': payment.pk, 'bank_account': payment.bank_account, 'created_at': payment.created_at}
+                for payment in instance.payments_by_recency[1:] if payment.unrejected_transfer_report
+            ]
         return Response({'code': 200, 'msg': 'OK', 'data': detail})
+
+    def _can_restore_expired_order(self, request):
+        return _is_headquarters(request) and user_has_admin_permission(request.user, 'order_edit', request.tenant)
+
+    @action(detail=True, methods=['get', 'post'], url_path='restore-expired')
+    @transaction.atomic
+    def restore_expired(self, request, *args, **kwargs):
+        from rest_framework.authentication import SessionAuthentication
+
+        if not self._can_restore_expired_order(request):
+            raise PermissionDenied('只有具備修改與排課權限的總部管理員可復原逾期取消訂單')
+        if request.method == 'GET':
+            return Response({'code': 200, 'data': preview_recovery(self.get_object(), request.user)})
+
+        SessionAuthentication().enforce_csrf(request)
+        data = request.data
+        if (not isinstance(data, dict) or set(data) - {'quote_token', 'legacy_verified'}
+                or not isinstance(data.get('quote_token'), str) or not 0 < len(data['quote_token']) <= 2000
+                or type(data.get('legacy_verified', False)) is not bool):
+            raise ValidationError('請先取得復原預覽，再確認復原。')
+        Client.objects.select_for_update().get(pk=request.tenant.pk)
+        group = get_object_or_404(self._order_scope().select_for_update(), pk=kwargs['pk'])
+        result = restore_order(group, request.user, data['quote_token'], legacy_verified=data.get('legacy_verified', False))
+        message = '此訂單的逾期課程已復原' if result.get('already_restored') else '已復原逾期取消的課程'
+        return Response({'code': 200, 'msg': message, 'data': result})
 
     @action(detail=True, methods=['post'], url_path='test-status')
     @transaction.atomic
@@ -2481,6 +2554,36 @@ class OrderAdminViewSet(ModelViewSet):
         return Response({'code': 200, 'msg': '群組 QR 碼已更新' if upload else '群組 QR 碼已移除',
                          'data': {'line_group_qr_url': group_qr_url(saved)}})
 
+    @action(detail=True, methods=['post'], url_path=r'payments/(?P<payment_id>\d+)/reject-transfer-report')
+    @transaction.atomic
+    def reject_transfer_report(self, request, pk=None, payment_id=None, **kwargs):
+        from rest_framework.authentication import SessionAuthentication
+        from booking.models import OrderLoyalty
+        from booking.operations import record_order_revision
+
+        SessionAuthentication().enforce_csrf(request)
+        Client.objects.select_for_update().get(pk=request.tenant.pk)
+        order = self.get_object()
+        group = get_object_or_404(self._order_scope().select_for_update(), pk=order.pk)
+        payments = group.payments.live()
+        payment = get_object_or_404(payments.select_for_update(), pk=payment_id)
+        if group.is_test:
+            return Response({'code': 409, 'msg': '測試訂單不能變更正式付款紀錄'}, status=409)
+        if not payments.filter(UNREJECTED_TRANSFER_REPORT, pk=payment.pk).exists():
+            return Response({'code': 409, 'msg': '此筆匯款回報已不可駁回，請重新載入核對'}, status=409)
+        if group.reservations.live().filter(shared_course_class__status='collecting').exists():
+            return Response({'code': 400, 'msg': '團體班仍在湊班中，成班後才能修改付款狀態'}, status=400)
+        if payment.pk == group.latest_live_payment().pk and OrderLoyalty.objects.filter(
+            group=group, paid_base__isnull=False,
+        ).exists():
+            return Response({'code': 400, 'msg': '此訂單已結算會員紅利，請使用正式退款流程核對'}, status=400)
+
+        payment.status = 'unpaid'
+        payment.DataJSON = transfer_report_rejection_data(payment, request.user)
+        payment.save(update_fields=['status', 'DataJSON', 'updated_at'])
+        record_order_revision(group, user=request.user, reason=f'駁回匯款回報（付款紀錄 #{payment.pk}）')
+        return Response({'code': 200, 'msg': '已駁回所選匯款回報'})
+
     @collect_scheduling_metrics
     @transaction.atomic
     def update(self, request, *args, **kwargs):
@@ -2503,12 +2606,16 @@ class OrderAdminViewSet(ModelViewSet):
         data = request.data
         action = data.get('action', 'save')
         payment_status = data.get('payment_status')
+        reject_transfer = data.get('reject_transfer_report') is True
         posting_date_supplied = 'bank_posted_date' in data
         reservation_updates = data.get('reservation_updates', []) or []
         booking_updates = data.get('booking_updates', []) or []
         permissions = set(get_user_admin_permissions(request.user, request.tenant))
-        if (payment_status or posting_date_supplied) and 'order_payments' not in permissions:
+        if (payment_status or posting_date_supplied or reject_transfer) and 'order_payments' not in permissions:
             raise PermissionDenied('需要對帳與差額權限')
+        if reject_transfer:
+            from rest_framework.authentication import SessionAuthentication
+            SessionAuthentication().enforce_csrf(request)
         if payment_status == 'refunded' and 'order_refunds' not in permissions:
             raise PermissionDenied('需要取消與退款權限')
         if (reservation_updates or booking_updates or action == 'schedule' or not payment_status) and 'order_edit' not in permissions:
@@ -2527,7 +2634,15 @@ class OrderAdminViewSet(ModelViewSet):
         if payment_status:
             # A group may retain historical attempts. Lock and validate the same record we update.
             payment = instance.payments.live().select_for_update().order_by('-created_at', '-pk').first()
+        if reject_transfer:
+            if (payment_status != 'unpaid' or not payment
+                    or not instance.payments.live().filter(UNREJECTED_TRANSFER_REPORT, pk=payment.pk).exists()):
+                return Response({'code': 409, 'msg': '目前沒有可駁回的匯款回報，請重新載入核對'}, status=409)
+        reopening_payment = (payment is not None and payment.status == 'expired'
+                             and payment_status in ('unpaid', 'pending'))
         was_paid = bool(payment and payment.status == 'paid')
+        expiry = pending_expiry_source(instance, payment) if payment_status == 'paid' else None
+        recovery_hint = bool(expiry and not was_paid)
         if was_paid and payment_status != 'paid':
             from booking.amendment_workflow import active_refunds
             if active_refunds(instance).exists():
@@ -2555,7 +2670,8 @@ class OrderAdminViewSet(ModelViewSet):
             loyalty = OrderLoyalty.objects.filter(group=instance).first()
             if loyalty and (
                 (loyalty.paid_base is not None and payment_status != 'paid')
-                or (payment_status == 'paid' and not instance.reservations.live().exclude(status__in=('cancelled', 'deleted')).exists())
+                or (payment_status == 'paid' and not expiry
+                    and not instance.reservations.live().exclude(status__in=('cancelled', 'deleted')).exists())
             ):
                 return Response({'code':400,'msg':'此訂單已結算會員紅利或已取消，請使用正式退款流程核對'}, status=400)
         foreign_receipt = None
@@ -2563,11 +2679,12 @@ class OrderAdminViewSet(ModelViewSet):
         if payment_status == 'paid' and foreign_currency((instance.currency_snapshot or {}).get('currency')):
             if not was_paid:
                 from booking.currency import order_settlement
-                expected=order_settlement(instance)
+                expected=order_settlement(instance, base_amount=recovery_base_amount(instance, expiry) if expiry else None)
                 if data.get('payment_currency') != expected['currency'] or type(data.get('payment_received_amount')) is not int or data['payment_received_amount'] != expected['amount']:
                     return Response({'code':400,'msg':'請核對銀行實收原幣金額，確認幣別及金額與本單相同後再標記已付款'},status=400)
                 foreign_receipt={**expected,'confirmed_at':timezone.now().isoformat(),'confirmed_by_id':request.user.pk}
-        if payment_status and instance.reservations.live().filter(shared_course_class__status='collecting').exists():
+        collecting = instance.reservations.live().filter(shared_course_class__status='collecting')
+        if payment_status and (collecting.exclude(pk__in=expiry['previous_statuses']) if expiry else collecting).exists():
             return Response({'code': 400, 'msg': '團體班仍在湊班中，成班後才能修改付款狀態'}, status=400)
         if not isinstance(reservation_updates, list) or not isinstance(booking_updates, list):
             return Response({'code': 400, 'msg': '訂單變更格式錯誤'}, status=400)
@@ -2650,27 +2767,31 @@ class OrderAdminViewSet(ModelViewSet):
                     }, status=400)
                 if r.status == 'completed':
                     return Response({'code': 400, 'msg': '課程已完課，不能直接更換教練；請先核對評量與薪資紀錄'}, status=400)
-                if r.is_preferred_coach:
-                    return Response({
-                        'code': 400,
-                        'msg': '此課程為客人指定教練，後台不可更換教練',
-                    }, status=status.HTTP_400_BAD_REQUEST)
                 coach_id = None
                 if new_coach_id not in (None, ''):
                     try:
                         coach_id = int(new_coach_id)
                     except (TypeError, ValueError):
                         return Response({'code': 400, 'msg': '教練編號格式錯誤'}, status=400)
-                    if action == 'schedule':
-                        coaches = Coach.objects.filter(pk=coach_id, client=instance.client).exclude(
-                            availability_status='unavailable'
-                        )
-                        if instance.campus_id:
-                            coaches = coaches.filter(campuses__id=instance.campus_id)
-                        if r.resort_id:
-                            coaches = coaches.filter(coachresort__resort_id=r.resort_id)
-                        if not coaches.exists():
-                            return Response({'code': 400, 'msg': '這位教練不能接此校區或雪場的課程'}, status=400)
+                if r.is_preferred_coach:
+                    designation = None
+                    if action == 'save' and coach_id is not None and is_unassigned_designation(r):
+                        designation = deferred_import_designation(r.bookings.live(), import_manual_assignments(instance))
+                    if not designation or coach_id != designation[0]:
+                        return Response({
+                            'code': 400,
+                            'msg': '此課程為客人指定教練，後台不可更換教練',
+                        }, status=status.HTTP_400_BAD_REQUEST)
+                if coach_id is not None and action == 'schedule':
+                    coaches = Coach.objects.filter(pk=coach_id, client=instance.client).exclude(
+                        availability_status='unavailable'
+                    )
+                    if instance.campus_id:
+                        coaches = coaches.filter(campuses__id=instance.campus_id)
+                    if r.resort_id:
+                        coaches = coaches.filter(coachresort__resort_id=r.resort_id)
+                    if not coaches.exists():
+                        return Response({'code': 400, 'msg': '這位教練不能接此校區或雪場的課程'}, status=400)
                 coach_changes.append({
                     'reservation': r,
                     'new_coach_id': coach_id,
@@ -2692,28 +2813,40 @@ class OrderAdminViewSet(ModelViewSet):
                 return
             current = payment if payment is not None else Payment(reservation_group=instance, user=instance.user)
             current.status = payment_status
+            if reject_transfer:
+                current.DataJSON = transfer_report_rejection_data(current, request.user)
             if posting_date_supplied:
                 current.bank_posted_date = bank_posted_date
             receipt = foreign_receipt
             if payment_status == 'paid' and not was_paid and receipt is None:
                 from booking.currency import settlement_summary
-                receipt = {**settlement_summary(instance), 'confirmed_at': timezone.now().isoformat(),
+                receipt = {**settlement_summary(instance, base_amount=recovery_base_amount(instance, expiry) if expiry else None),
+                           'confirmed_at': timezone.now().isoformat(),
                            'confirmed_by_id': request.user.pk}
             if receipt is not None:
                 payload=current.DataJSON if isinstance(current.DataJSON,dict) else {}
                 confirmations=list(payload.get('settlement_confirmations',[]))
                 confirmations.append(receipt)
                 current.DataJSON={**payload,'settlement':receipt,'settlement_confirmations':confirmations}
-            current.save()
-            if payment_status == 'paid' and not was_paid:
+            if reopening_payment:
+                save_reopened_payment(instance, current)
+            else:
+                current.save()
+            if payment_status == 'paid' and not was_paid and not expiry:
                 from booking.capacity import record_paid_capacity_conflict
                 record_paid_capacity_conflict(instance, current, user=request.user)
-            if payment_status == 'paid' and not (was_paid and posting_date_supplied):
+            if payment_status == 'paid' and not expiry and not (was_paid and posting_date_supplied):
                 from booking.currency import settlement_summary
                 from booking.loyalty import sync_order_loyalty
                 sync_order_loyalty(instance, confirmed_base=settlement_summary(instance)['base_amount'])
                 from booking.operations import schedule_group_notifications
                 schedule_group_notifications(instance, 'payment_confirmed')
+
+        def save_response(message):
+            if recovery_hint:
+                return Response({'code': 200, 'msg': f'{message}。逾期取消的課程須另行預覽並確認復原。',
+                                 'restore_expired_courses': True})
+            return Response({'code': 200, 'msg': message})
 
         if booking_changes:
             from booking.scheduler import ManualAssignmentReason, is_conflict, manual_assignment_occupancy
@@ -2811,7 +2944,6 @@ class OrderAdminViewSet(ModelViewSet):
                 if new_coach_id is not None:
                     coach = coaches_by_id[new_coach_id]
                     r.preferred_coach = coach
-                    r.is_preferred_coach = False
                     r.status = 'pending_coach_confirmation' if coach.availability_status == 'passive' else 'manually_assigned'
                     r.bookings.live().update(is_scheduled=True)
                 else:
@@ -2837,14 +2969,14 @@ class OrderAdminViewSet(ModelViewSet):
                 message = f'已儲存付款狀態及 {changed_count} 筆課程資料'
             else:
                 message = f'已儲存（更新 {changed_count} 筆資料）'
-            return Response({'code': 200, 'msg': message})
+            return save_response(message)
 
         elif action == 'schedule':
             edited_ids = {change['reservation'].pk for change in coach_changes}
             edited_ids.update(change['booking'].reservation_id for change in booking_changes)
             if not edited_ids and not console_schedule_choices(instance).exists():
                 save_payment_status()
-                return Response({'code': 200, 'msg': '付款狀態已儲存' if payment_status else '沒有變更，無需排課'})
+                return save_response('付款狀態已儲存' if payment_status else '沒有變更，無需排課')
             if edited_ids and photography_reservations(instance).filter(pk__in=edited_ids).exists():
                 return Response({'code': 400, 'msg': '攝影課請使用「只儲存」由行政安排'}, status=400)
 
@@ -2902,10 +3034,9 @@ class OrderAdminViewSet(ModelViewSet):
                     if reservations_to_assign:
                         sync_group_payment_window(instance)
                     record_order_revision(instance, user=request.user, change_type='modify', reason=data.get('reason', '後台修改並重新排課'))
-                return Response({
-                    'code': 200,
-                    'msg': f'排課成功！已處理 {len(reservations_to_assign)} 組待排課程',
-                })
+                return save_response(f'排課成功！已處理 {len(reservations_to_assign)} 組待排課程')
+            except PaymentReopenConflict:
+                raise
             except Exception as exc:
                 logging.getLogger(__name__).warning(
                     'Console scheduling failed for order %s (%s)', instance.pk, type(exc).__name__,
@@ -3288,6 +3419,50 @@ class CourseEvaluationAdminViewSet(PayrollCsrfMixin, ModelViewSet):
             if not (media_action or media_only_patch):
                 raise PermissionDenied('行政僅能查看評量及加入課程附件，不能修改評語、進度或完成狀態')
 
+    @action(detail=False, methods=['patch'], url_path=r'display-name/(?P<member_id>[0-9]+)')
+    @transaction.atomic
+    def display_name(self, request, member_id, *args, **kwargs):
+        member_id = IntegerField(min_value=1, max_value=2**63 - 1).run_validation(member_id)
+        target = get_object_or_404(
+            MemberDetail.objects.live().filter(reservation__group__client=request.tenant)
+            .values('reservation_id', 'reservation__group_id'),
+            pk=member_id,
+        )
+        group = get_object_or_404(
+            ReservationGroup.objects.live().select_for_update(), pk=target['reservation__group_id'], client=request.tenant,
+        )
+        reservation = get_object_or_404(
+            Reservation.objects.live().exclude(status__in=('cancelled', 'deleted')).select_for_update(),
+            pk=target['reservation_id'], group=group,
+        )
+        if getattr(self, 'coach_scoped', False):
+            assigned = coach_course_reservations(request.tenant, request.user).filter(
+                pk=reservation.pk, status__in=(*COURSE_COMPLETION_STATUSES, 'completed'),
+            ).exists()
+            if not assigned:
+                raise PermissionDenied('只能編輯目前指派給自己的課程名額')
+        elif (not request.can_view_all_campuses or request.selected_campus_id is not None):
+            if group.campus_id not in _campus_ids(request):
+                raise NotFound('找不到這筆課程名額')
+        member = get_object_or_404(reservation.members.live().select_for_update(), pk=member_id)
+
+        field = 'evaluation_display_name'
+        if not isinstance(request.data, dict) or set(request.data) != {field}:
+            raise ValidationError({field: '請指定要儲存的評量顯示名'})
+        value = request.data[field]
+        if value is not None and not isinstance(value, str):
+            raise ValidationError({field: '評量顯示名必須是文字'})
+        try:
+            value = CharField(
+                allow_null=True, allow_blank=True, max_length=60,
+                error_messages={'max_length': '評量顯示名最多 60 字'},
+            ).run_validation(value) or None
+        except ValidationError as exc:
+            raise ValidationError({field: exc.detail[0]}) from exc
+
+        set_evaluation_display_name(member, value, actor=request.user)
+        return Response({'code': 200, 'data': {field: value}})
+
     @action(detail=True, methods=['get', 'patch'], url_path='upload', parser_classes=[MultiPartParser])
     def upload_media(self, request, *args, **kwargs):
         from booking.media_files import course_media_url, save_course_upload
@@ -3392,6 +3567,7 @@ class CourseEvaluationAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         qs = qs.alias(member_full_name=Concat('member__user__first_name', Value(' '), 'member__user__last_name'))
         match = (
             Q(booking__reservation__group__order_number__icontains=search)
+            | Q(member__evaluation_display_name__icontains=search)
             | Q(member__insurance_data__full_name__icontains=search)
             | Q(member__learner__name__icontains=search, member__learner__client=self.request.tenant,
                 member__learner__owner_id=Coalesce('member__guardian_id', 'member__user_id'))
@@ -3568,6 +3744,8 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         ).select_related(
             'user', 'guardian', 'reservation__group__campus', 'reservation__group__client'
         ).prefetch_related('reservation__bookings')
+        if self.action in ('list', 'retrieve'):
+            qs = with_insurance_history(qs)
         if _campus_ids(self.request) and (
             not self.request.can_view_all_campuses or self.request.selected_campus_id is not None
         ):
@@ -3591,6 +3769,8 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         elif status_filter == 'completed':
             qs = qs.filter(insurance_completed_at__isnull=False, waiver_completed_at__isnull=False).exclude(stale_signature | stale_insurance)
         if self.action == 'list':
+            if self.request.query_params.get('include_ineligible') != '1':
+                qs = qs.exclude(insurance_processing_status='ineligible')
             processing_status = self.request.query_params.get('processing_status')
             if processing_status in dict(MemberDetail.INSURANCE_PROCESSING_CHOICES):
                 qs = qs.filter(insurance_processing_status=processing_status)
@@ -3614,7 +3794,30 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             response.data['data'].update(list=rows, total=len(rows))
         enabled, _ = insurance_eligibility_settings(request.tenant)
         response.data['data']['insurance_eligibility_enabled'] = enabled
+        if request.query_params.get('export') == 'csv':
+            return self._export_summary(response.data['data']['list'], request.query_params)
         return response
+
+    @staticmethod
+    def _export_summary(records, params):
+        from .dashboard_reports import csv_report
+
+        date = params.get('course_date')
+        search = (params.get('search') or '').strip().lower()
+        labels = dict(MemberDetail.INSURANCE_PROCESSING_CHOICES)
+        rows = [['學員', '訂單編號', '校區', '課程日期', '投保進度']]
+        for record in records:
+            course_dates = [str(course_date) for course_date in record['course_dates']]
+            if date and date not in course_dates:
+                continue
+            searchable = ' '.join(record[key] or '' for key in ('member_name', 'sn', 'order_number', 'campus_name'))
+            if search and search not in searchable.lower():
+                continue
+            rows.append([
+                record['member_name'], record['sn'] or record['order_number'], record['campus_name'],
+                '、'.join(course_dates), labels.get(record['insurance_processing_status'], '待行政確認'),
+            ])
+        return csv_report(rows, 'insurance-records.csv')
 
     @action(detail=True, methods=['get'], url_path='document-number')
     @sensitive_variables()
@@ -3649,6 +3852,8 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             return Response({'msg': ID_CONFLICT}, status=409)
         if member.reservation.status in {'cancelled', 'deleted'}:
             return Response({'msg': '此課程已取消，無法更正保險證件'}, status=409)
+        if not existing.get('id_number') and insurance_intake_closed(member, insurance_cutoff_date(client)):
+            return Response({'msg': INSURANCE_CUTOFF_MESSAGE}, status=400)
         if identity_changes_locked(member, has_deduction=identity_deductions(client.pk).filter(
             member_record_id=member.pk,
         ).exists()):
@@ -3665,6 +3870,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                 changes[key] = {'before': before, 'after': after}
         if not changes:
             return Response({'msg': '證件資料相同，請核對要更正的內容'}, status=400)
+        member.pre_course_answers = preserve_insurance_intake(member, member.pre_course_answers)
         member.insurance_data = {**existing, 'id_type': corrected['id_type'], 'id_number': corrected['id_number'], 'id_version': version + 1}
         member.insurance_completed_at = None
         if member.insurance_processing_status != 'ineligible':
@@ -3672,7 +3878,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         member.insurance_processing_updated_at = timezone.now()
         member.insurance_processing_updated_by = request.user
         member.save(update_fields=[
-            'insurance_data', 'insurance_completed_at', 'insurance_processing_status',
+            'pre_course_answers', 'insurance_data', 'insurance_completed_at', 'insurance_processing_status',
             'insurance_processing_updated_at', 'insurance_processing_updated_by',
         ])
         InsuranceIdentityCorrection.objects.create(
@@ -3755,12 +3961,22 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                     return Response({'code': 400, 'msg': '不符投保資格時無法新增投保金額'}, status=400)
             elif previous_status == 'ineligible' and next_status != 'checking':
                 return Response({'code': 400, 'msg': '不符投保資格僅能復原為對資料中'}, status=400)
+            starts_insurance = (
+                next_status in {'processing', 'insured'}
+                or (next_status != 'ineligible' and (data['premium_amount'] or 0) > 0)
+            )
+            if starts_insurance and insurance_intake_closed(member, insurance_cutoff_date(client)):
+                return Response({'code': 400, 'msg': INSURANCE_CUTOFF_MESSAGE}, status=400)
             if next_status == 'insured' and previous_status != 'insured' and not data['confirm_insured']:
                 return Response({'code': 400, 'msg': '請確認已在保險公司完成投保；系統只記錄狀態，不會自動投保'}, status=400)
             if (client.internal_code == 'snowland' and next_status == 'insured' and previous_status != 'insured'
                     and not insurance_id_ready(member.insurance_data)):
                 return Response({'code': 400, 'msg': ID_REQUIRED}, status=400)
             fields = ['insurance_processing_status', 'insurance_processing_updated_at', 'insurance_processing_updated_by']
+            answers = preserve_insurance_intake(member, member.pre_course_answers)
+            if answers != member.pre_course_answers:
+                member.pre_course_answers = answers
+                fields.append('pre_course_answers')
             if next_status != 'ineligible':
                 record_premium(member, account_for_update(client), insurance_ledger_settings(client),
                                request.user, data, fingerprint, can_deduct=can_deduct)
@@ -3788,6 +4004,8 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         document = get_current_waiver(request.tenant)
         if field == 'waiver' and (waiver_requires_resign(member, document) or document['questions'] and not member.waiver_signature):
             return Response({'code': 409, 'msg': '課程或文件已更新，須由會員重新簽署，不能人工標記略過'}, status=409)
+        if field == 'insurance' and insurance_intake_closed(member, insurance_cutoff_date(request.tenant)):
+            return Response({'code': 400, 'msg': INSURANCE_CUTOFF_MESSAGE}, status=400)
         if field == 'insurance' and insurance_questions_need_update(member, document):
             return Response({'code': 409, 'msg': '請先由學員補齊保險必填題目'}, status=409)
         if field == 'insurance' and request.tenant.internal_code == 'snowland' and not insurance_id_ready(member.insurance_data):
@@ -3990,7 +4208,7 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         return read_signature(self)
 
     def get_queryset(self):
-        statements = PayrollStatement.all_objects.all() if self.action == 'signature_file' else PayrollStatement.objects.live()
+        statements = with_archived_lines(PayrollStatement.objects.live(), PayrollLine)
         qs = statements.filter(coach__client=self.request.tenant).select_related('coach', 'campus').prefetch_related('lines')
         if _campus_ids(self.request) and (
             not self.request.can_view_all_campuses or self.request.selected_campus_id is not None
@@ -4100,7 +4318,7 @@ class CoachPayrollViewSet(PayrollCsrfMixin, ReadOnlyModelViewSet):
     coach_scoped = True
 
     def get_queryset(self):
-        statements = PayrollStatement.all_objects.all() if self.action == 'signature_file' else PayrollStatement.objects.live()
+        statements = with_archived_lines(PayrollStatement.objects.live(), PayrollLine)
         return statements.filter(coach__user=self.request.user,
             coach__client=self.request.tenant, status__in=['review', 'confirmed', 'paid']).select_related('coach', 'campus').prefetch_related('lines').order_by('-period_start', '-pk')
 
@@ -4149,7 +4367,12 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
     permission_key = 'booking_links'
 
     def get_queryset(self):
-        qs = StaffBookingLink.objects.filter(client=self.request.tenant).select_related('campus', 'created_by')
+        groups = ReservationGroup.all_objects.filter(client_id=self.request.tenant.pk).alias(
+            _link_key=Replace(Lower(Cast(KeyTextTransform('staff_link_token', 'booking_contact'), ModelCharField())), Value('-'), Value('')),
+        ).filter(_link_key=Cast(OuterRef('token'), ModelCharField()))
+        qs = StaffBookingLink.objects.filter(client=self.request.tenant).filter(
+            ~Exists(groups.filter(is_deleted=True)) | Exists(groups.live()),
+        ).select_related('campus', 'created_by')
         if getattr(self.request, 'own_staff_booking_links_only', False):
             qs = qs.filter(created_by=self.request.user)
         if _campus_ids(self.request) and (
@@ -4356,7 +4579,7 @@ def customers_list(request, client_code):
         scoped_groups = scoped_groups.filter(campus_id__in=_campus_ids(request))
     from .member_loyalty import visible_customer_ids
     from booking.models import MemberLoyaltyAccount
-    user_ids = visible_customer_ids(request)
+    user_ids = visible_customer_ids(request, hide_archived_only=True)
     users = User.objects.filter(id__in=[uid for uid in user_ids if uid])
     loyalty_accounts = {account.user_id: account for account in MemberLoyaltyAccount.objects.filter(client=tenant, user_id__in=user_ids)}
     from Client.models import ClientMemberProfile
@@ -4495,12 +4718,18 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
             Q(reservation__preferred_coach__isnull=False) &
             Q(reservation__status__in=SCHEDULED_RESERVATION_STATUSES)
         )
+        photo = photography_booking_filter()
+        needs_assignment = Q(reservation__status__in=('created', 'manual_assignment_needed', 'auto_assignment_failed'))
+        has_no_coach = Q(reservation__preferred_coach__isnull=True)
+        unassigned_courses = (
+            needs_assignment | (has_no_coach & Q(reservation__status__in=('pending_coach_confirmation', 'form_filled')))
+        ) & ~photo
         qs = Booking.objects.live().filter(
             reservation__group__client=tenant,
         ).exclude(
-            reservation__status__in=['deleted', 'cancelled', 'auto_assignment_failed'],
-        ).filter(
-            scheduled_course_q | photography_booking_filter()
+            reservation__status__in=['deleted', 'cancelled'],
+        ).exclude(reservation__shared_course_class__status='cancelled').filter(
+            scheduled_course_q | (photo & ~Q(reservation__status='auto_assignment_failed')) | unassigned_courses
         ).select_related(
             'reservation',
             'reservation__resort',
@@ -4510,8 +4739,13 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
             'reservation__course_type',
             'reservation__course_type__category',
             'reservation__course_template',
+        ).annotate(
+            preferred_coach_unassigned=needs_assignment & ~has_no_coach & ~photo,
         ).distinct().order_by('date', 'start_time')
-        qs = _with_current_schedule_payment(qs, 'reservation__group_id')
+        qs = _with_current_schedule_payment(qs, 'reservation__group_id', unpaid_scope=unassigned_courses)
+        profile = staff_profile(self.request.user, tenant)
+        if not (profile and profile.role in ('campus_manager', 'campus_principal')):
+            qs = qs.annotate(is_unpaid=Q(_schedule_payment_status='unpaid'))
         if _campus_ids(self.request) and (
             not self.request.can_view_all_campuses or self.request.selected_campus_id is not None
         ):
