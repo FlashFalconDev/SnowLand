@@ -4,21 +4,41 @@
 
 平台管理者可在 Django [/admin/](/admin/) 選擇「封存狀態」，可查有效紀錄、含已刪除或僅已刪除。此路由在 `snowland/snowland/urls.py` 掛接 `admin.site.urls`。Django AdminSite 先要求使用者啟用且具 `is_staff`，封存篩選另要求 `is_superuser`。封存明細可讀，編輯和刪除入口關閉。既有訂單管理頁仍依 Django 權限供有效資料使用，新註冊的封存模型僅供平台管理者查看。
 
-`/:clientCode/console/` 的總部管理員（`hq_admin`）由 `Control.TenantStaffMembership` 授權存取該租戶及其校區。Console 的列表、詳情、匯出及操作統一使用有效訂單，即使由平台管理者登入 Console 亦同。`/control/` 是舊管理介面，平台限定的部分路由另由 `Control/legacy_access.py` 守門。會員及教練一般頁面的封存訂單會隱藏，原相簿、簽名及專用檔案入口延續既有授權。
+`/:clientCode/console/` 的總部管理員（`hq_admin`）由 `Control.TenantStaffMembership` 授權存取該租戶及其校區。Console 的列表、詳情、匯出及操作統一使用有效訂單，即使由平台管理者登入 Console 亦同。`/control/` 是舊管理介面，平台限定的部分路由另由 `Control/legacy_access.py` 守門。會員與教練的課程紀錄和相簿、管理者相簿、上課群組 QR、薪資簽名及車趟附件均需通過有效狀態及既有權限檢查。會員合併仍會搬移封存關聯，預覽的訂單清單只列有效訂單。保險預付帳本、車輛零用金和薪資／獎金母單隱藏封存關聯的明細。影響報酬單時，完整快照和簽名僅供平台管理查核。已儲存的餘額、月結快照與薪資／獎金總額維持原值，畫面標註「含已封存項目」。會員清單隱藏該租戶只有封存訂單的會員，有有效訂單即重新列出。登入和帳號狀態照常。
+
+## Console 查詢與附件
+
+下表以 \`/api/admin/{client_code}/\` 為管理 API 前綴。帳務與排課採租戶及角色原有的存取範圍。
+
+| 畫面與 API | 可見範圍 |
+| --- | --- |
+| \`orders/\` 列表、搜尋、詳情、付款與差額、匯出，\`cancellations/\`，儀表板與對帳報表 | 以有效訂單、預約與付款為準，子表及彙總均套用有效條件。 |
+| \`bookings/\`、教練課表與可用時段、\`coach/vehicles/lesson-resorts/\` | 有效堂次、預約及訂單才顯示與占用時段。 |
+| \`insurance-records/\`、\`evaluations/\`、\`coach/evaluations/\`、\`notification-deliveries/\` | 同時檢查子列與訂單有效狀態。 |
+| \`course-albums/{id}/\`、\`coach/course-albums/{id}/\`、會員相簿與私有檔案、QR 圖片 | 透過有效堂次／訂單查找，媒體刪除、上傳、標籤與直接連結使用相同範圍。 |
+| \`payroll-statements/\`、\`coach/payroll/\`、\`staff-incentive-statements/\` | 列示有效明細。原始報酬單有封存明細時，文件與簽名僅供平台管理查核。 |
+| \`insurance-ledger/\`、\`vehicle-petty-cash/\`、\`coach/vehicle-petty-cash/\`、零用金匯出和收據 | 隱藏以 FK 或保存的來源 ID 可辨認的封存明細。沖正依原始分錄判定。對帳仍用完整帳務數字。 |
+| \`customers/\`、\`customers/merge/preview/\`、會員訂單與課前紀錄 | 會員目錄隱藏僅有封存單的帳號。合併預覽只列有效單，合併照常更新歷史歸屬。 |
+| \`vehicles/\`、\`coach/vehicles/\`、\`staff-booking-links/\` | 用車附件沿用有效車趟範圍。員工訂課連結僅在對應訂單全已封存時隱藏。 |
+| \`chat-support/\`、客戶聊天付款與建單重試 | 報表、會話與付款讀取排除封存訂單，已封存付款無法透過會話連結重送。 |
+| \`/control/\` 訂單及教練課程查詢 | 訂單根查詢、搜尋關聯與預先載入的課程／付款都採有效條件。 |
+| \`order-import/\` 預覽與結果重試 | 隨匯入待確認功能更新，封存單號與付款引用只在內部留痕。 |
 
 ## 批次指令
 
 在 `snowland/` 執行。以下示例使用隔離環境及合成租戶。
 
 ```powershell
-python manage.py soft_delete_tenant_orders --client-code archive-fixture --dry-run
-python manage.py soft_delete_tenant_orders --client-code archive-fixture --apply --confirm-client-code archive-fixture --expected-plan-digest <digest> --actor-id <platform-user-id>
+python manage.py soft_delete_tenant_orders --client-code archive-fixture --order-ids 101 102 --dry-run
+python manage.py soft_delete_tenant_orders --client-code archive-fixture --order-ids 101 102 --apply --confirm-client-code archive-fixture --expected-plan-digest <digest> --actor-id <platform-user-id>
+python manage.py soft_delete_tenant_orders --client-code archive-fixture --import-batch 31 --dry-run
 python manage.py soft_delete_tenant_orders --client-code archive-fixture --restore --batch <uuid>
-```
+\`\`\`
 
-1. **預覽**列出 24 個模型的租戶總列、已標、待標、保留、歸戶矛盾及在途列數，附 `plan_digest`。手動無訂單通知及訂單租戶未知的通知另列。代碼必須完整且區分大小寫。
-2. **標記**由啟用中的平台管理者 ID 留痕。指令鎖定租戶與相關資料列，在交易內重新核對摘要。歸戶矛盾、在途確認付款、已簽發且未付的藍新表單或寄送中的通知會讓整批停止。成功時回傳 UUID，原來已標記的列維持其既有批次。客人成班只有在標記後無有效訂單時納入，校方預開班保留。
-3. **還原**須提供相同租戶及該次 UUID，核對精確的列、旗標、標記時間與操作人，並檢查薪資期間重疊及既有業務唯一鍵。成功後重新計算有效資料，保存還原時間。可加 `--actor-id` 記錄執行還原的平台管理者。
+1. **預覽**必須提供精確訂單 ID 或已結束的匯入批次。批次只展開成功新建的同租戶訂單。工具拒絕測試單、缺少匯入證據的單及已封存的單。預覽按 24 個模型列出待標、已標、需保護、歸戶矛盾和在途筆數及計畫摘要。
+2. **標記**使用原白名單、同一租戶代碼、摘要及啟用中的平台管理者 ID。指令持租戶鎖重新驗證。歸戶矛盾、在途付款或寄送中通知會擋下整批。存在白名單外有效預約的共班和校方預開班保留。薪資與獎金母單保留原值。車趟缺少直接訂單關聯，預覽列出範圍校區的可能共用資源並保留。
+3. **還原**使用原封存批次 UUID，核對逐列歸戶、旗標、時間與操作人。還原前檢查教練撞期、替代單／款項衝突、薪資期間和業務唯一鍵。可加 \`--actor-id\` 留痕。
+
 4. **營運結果**是資料可見性與帳務彙總更新。既有金流紀錄及附件持續保存。已驗證的晚到藍新回呼若指向封存單，回 409 並留下供核對的訂單識別，付款與點數維持原樣。薪資與獎金草稿刪除會封存明細並留批次，同一期間或月份須還原原單。已封存共班仍占用既有唯一時段。
 
 ## 重算與歷史資料

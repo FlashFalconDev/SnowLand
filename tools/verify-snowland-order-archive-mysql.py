@@ -94,14 +94,21 @@ def verify_archive():
         rule = DiscountCode.objects.create(client=tenant, code='MYSQL-FIXTURE', used_count=ORDER_COUNT,
                                           legacy_used_count=0)
         incentive = StaffIncentiveStatement.objects.create(campus=campus, user=staff, month=date(2026, 1, 1))
+        order_ids = []
         for i in range(ORDER_COUNT):
             day = date(2026, 1, 1) + timedelta(days=i)
-            group = ReservationGroup.objects.create(client=tenant, campus=campus, user=buyer)
+            group = ReservationGroup.objects.create(
+                client=tenant, campus=campus, user=buyer, order_number=f'SYNTHETIC-{i}',
+                marketing_source_detail='既有訂單匯入',
+            )
+            order_ids.append(str(group.pk))
             reservation = Reservation.objects.create(group=group, status='completed', course_fee=900)
             booking = Booking.objects.create(reservation=reservation, date=day, start_time=time(9), end_time=time(11))
             MemberDetail.objects.bulk_create([MemberDetail(reservation=reservation, user=buyer),
                                               MemberDetail(reservation=reservation, is_active=False)])
-            Payment.objects.create(reservation_group=group, status='paid')
+            Payment.objects.create(reservation_group=group, status='paid', DataJSON={
+                'import_source': '2627_訂單清單表_匯入系統', 'source_order_number': group.order_number,
+            })
             callback_payment = Payment.objects.create(reservation_group=group, status='unpaid')
             payroll = PayrollStatement.objects.create(
                 campus=campus, coach=coach, period_start=day, period_end=day, status='confirmed',
@@ -124,18 +131,18 @@ def verify_archive():
         return output.getvalue().strip(), perf_counter() - start
 
     expected = dict.fromkeys((scope.label for scope in SCOPES), 0)
-    for model in (ReservationGroup, Reservation, Booking, PayrollStatement, PayrollLine,
+    for model in (ReservationGroup, Reservation, Booking, PayrollLine,
                   StaffIncentiveLine, OrderLoyalty, MemberLoyaltyEntry):
         expected[model._meta.label] = ORDER_COUNT
     expected[Payment._meta.label] = expected[MemberDetail._meta.label] = ORDER_COUNT * 2
-    expected[StaffIncentiveStatement._meta.label] = 1
-    preview, preview_seconds = run('--dry-run')
+    selector = ('--order-ids', *order_ids)
+    preview, preview_seconds = run('--dry-run', *selector)
     report = preview.splitlines()
     assert {line.split()[0]: int(line.split('pending=')[1].split()[0]) for line in report[:-1]} == expected
     assert all('conflicts=0' in line and 'in_flight=0' in line for line in report[:-1])
     assert not TenantOrderArchiveBatch.objects.filter(client=tenant).exists()
     digest = report[-1].removeprefix('plan_digest=')
-    args = ('--apply', '--confirm-client-code', TENANT, '--expected-plan-digest', digest, '--actor-id', str(actor.pk))
+    args = ('--apply', *selector, '--confirm-client-code', TENANT, '--expected-plan-digest', digest, '--actor-id', str(actor.pk))
 
     winner_has_locks, contender_started = Event(), Event()
     original_apply, original_tenant = command_module.apply_archive, command_module.Command.tenant
@@ -166,12 +173,16 @@ def verify_archive():
         declined, declined_seconds = contender.result(timeout=45)
 
     assert applied.startswith('batch='), applied
-    assert '計畫已變動' in declined, declined
+    assert '已封存' in declined, declined
     batch = TenantOrderArchiveBatch.objects.get(client=tenant)
     assert str(batch.pk) == applied.removeprefix('batch=')
     assert {label: len(ids) for label, ids in batch.targets.items()} == expected
+    preserved = {PayrollStatement._meta.label: ORDER_COUNT, StaffIncentiveStatement._meta.label: 1}
     for scope in SCOPES:
         rows = scope.tenant_rows(tenant)
+        if scope.label in preserved:
+            assert rows.live().count() == preserved[scope.label]
+            continue
         assert rows.count() == rows.filter(is_deleted=True, deleted_by=actor).count() == expected[scope.label]
         assert not rows.live().exists(), scope.label
     assert ReservationGroup.objects.filter(pk=other_order.pk).exists()
@@ -193,14 +204,13 @@ def verify_archive():
     assert callback_payment.status == 'unpaid' and callback_payment.DataJSON == {}
     account.refresh_from_db()
     assert (account.points, account.reward_balance) == (20, -4)
-    assert run('--apply', '--confirm-client-code', TENANT, '--actor-id', str(actor.pk),
-               '--expected-plan-digest', run('--dry-run')[0].split('plan_digest=')[1])[0] == 'pending=0'
+    assert '已封存' in run(*args)[0]
 
     restored, restore_seconds = run('--restore', '--batch', str(batch.pk), '--actor-id', str(actor.pk))
     assert restored == f'restored_batch={batch.pk}', restored
     for scope in SCOPES:
         rows = scope.tenant_rows(tenant)
-        assert rows.live().filter(deleted_at=None, deleted_by=None).count() == expected[scope.label], scope.label
+        assert rows.live().filter(deleted_at=None, deleted_by=None).count() == preserved.get(scope.label, expected[scope.label]), scope.label
     account.refresh_from_db()
     rule.refresh_from_db()
     batch.refresh_from_db()
@@ -222,7 +232,7 @@ def verify_archive():
           f'{sum(count > 0 for count in expected.values())}/24 populated scopes')
     print(f'dry-run={preview_seconds:.3f}s apply={apply_seconds:.3f}s contender={declined_seconds:.3f}s '
           f'restore={restore_seconds:.3f}s callback={callback.status_code}')
-    print('PASS stale digest rejected, one batch, retry is no-op, callback unchanged, balances and unique keys restored')
+    print('PASS concurrent retry refused, one batch, callback unchanged, balances and unique keys restored')
 
     # Reuse the same restored rows to race a normal write against a fresh apply.
     winner_has_locks.clear()

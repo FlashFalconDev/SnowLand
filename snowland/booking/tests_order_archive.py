@@ -34,11 +34,11 @@ from .discount_usage import rebuild_discount_usage, record_checkout_discount_usa
 from .models import (
     Booking, CancellationRequest, CourseAlbumAsset, CourseEvaluation, CourseMedia, MemberCourseDocumentRevision,
     MemberDetail, MemberLoyaltyAccount, MemberLoyaltyEntry, MemberWaiverSignature, NotificationDelivery,
-    NotificationTemplate, OrderAmendment, OrderAmendmentEvent, OrderDiscountUsage, OrderLoyalty, OrderRevision, ParticipantInvitation,
+    NotificationTemplate, OrderAmendment, OrderAmendmentEvent, OrderDiscountUsage, OrderLoyalty, OrderImportBatch, OrderRevision, ParticipantInvitation,
     Payment, Reservation, ReservationGroup, SharedCourseClass, TenantOrderArchiveBatch,
 )
 from .operations import calculate_refund
-from .order_archive import SCOPES, build_archive_plan
+from .order_archive import SCOPES, build_archive_plan, mark_archive_rows, reconcile_archive
 from .payment_access import payment_access_token
 from .tasks import expire_unpaid_payment
 
@@ -119,19 +119,53 @@ class OrderArchiveTests(TestCase):
         call_command('soft_delete_tenant_orders', '--client-code', code, *args, stdout=output)
         return output.getvalue()
 
-    def apply(self, digest=None):
-        digest = digest or self.command('--dry-run').split('plan_digest=')[1].strip()
-        return self.command('--apply', '--confirm-client-code', self.tenant.internal_code,
+    def import_evidence(self, extra_results=None):
+        batch = OrderImportBatch.objects.create(client=self.tenant, status='committed', commit_results={
+            '2': {'status': 'created', 'order_id': self.group.pk}, **(extra_results or {}),
+        })
+        OrderRevision.objects.filter(group=self.group, version=1).update(
+            change_type='create', reason='內部導入', snapshot={'import_batch_id': batch.pk},
+        )
+        Payment.objects.filter(pk=self.payment.pk).update(DataJSON={
+            'import_source': '內部導入', 'import_batch_id': batch.pk,
+            'source_order_number': 'SYNTHETIC-ARCHIVE', 'import_fingerprint': 'synthetic',
+        })
+        return batch
+
+    def apply_whitelist(self, digest=None):
+        selector = ['--order-ids', str(self.group.pk)]
+        digest = digest or self.command('--dry-run', *selector).split('plan_digest=')[1].strip()
+        return self.command('--apply', *selector, '--confirm-client-code', self.tenant.internal_code,
                             '--expected-plan-digest', digest, '--actor-id', str(self.actor.pk))
+
+    def apply(self):
+        # Visibility and historical-restore tests still exercise batches created
+        # before the whitelist requirement. Build those states only as fixtures.
+        targets = {}
+        for scope in SCOPES:
+            rows = scope.valid_rows(self.tenant).live()
+            if scope.model is SharedCourseClass:
+                rows = rows.filter(opening_mode='customer')
+            targets[scope.label] = list(rows.values_list('pk', flat=True))
+        with transaction.atomic():
+            batch = mark_archive_rows(self.tenant, self.actor, targets, 'fixture')
+            reconcile_archive(self.tenant)
+        return f'batch={batch.pk}'
 
     def assert_live(self, row, visible):
         self.assertEqual(type(row).all_objects.live().filter(pk=row.pk).exists(), visible, type(row)._meta.label)
 
-    def test_preview_apply_restore_all_tables_and_preserve_history(self):
+    def test_preview_apply_restore_whitelist_and_preserve_history(self):
         self.assertEqual(len(SCOPES), 24)
-        preview = self.command('--dry-run')
-        self.assertIn('booking.MemberDetail tenant_total=2 already_deleted=0 pending=2', preview)
-        self.assertIn('without_group=1 unknown_group_owner=1', preview)
+        batch_source = self.import_evidence({'3': {
+            'status': 'created', 'photo_mode': 'attach', 'order_id': self.other_group.pk,
+        }, '4': {'status': 'skipped', 'order_id': self.other_group.pk}})
+        batch_source.status = 'previewed'
+        batch_source.save(update_fields=['status'])
+        preview = self.command('--dry-run', '--import-batch', str(batch_source.pk))
+        self.assertIn('booking.MemberDetail scope_total=2 already_deleted=0 pending=2', preview)
+        self.assertIn('trip_ownership_unproven=1', preview)
+        self.assertIn('重匯的新堂次可能再次計薪', preview)
         self.assertFalse(TenantOrderArchiveBatch.objects.exists())
         self.assert_live(self.group, True)
         cache_key = f'course_data_optimized_v2_{self.tenant.internal_code}'
@@ -140,7 +174,7 @@ class OrderArchiveTests(TestCase):
         post_delete.connect(deleted)
         try:
             with self.captureOnCommitCallbacks(execute=True):
-                output = self.apply()
+                output = self.apply_whitelist()
         finally:
             post_delete.disconnect(deleted)
         deleted.assert_not_called()
@@ -148,6 +182,10 @@ class OrderArchiveTests(TestCase):
         batch = TenantOrderArchiveBatch.objects.get(pk=output.split('batch=')[1].strip())
         for scope in SCOPES:
             ids = batch.targets[scope.label]
+            if scope.model in (PayrollStatement, StaffIncentiveStatement, VehicleTrip,
+                               VehicleExpense, VehicleCharge, VehicleDeduction):
+                self.assertEqual(ids, [], scope.label)
+                continue
             self.assertTrue(ids, scope.label)
             self.assertEqual(scope.rows().filter(pk__in=ids, is_deleted=True, deleted_by=self.actor).count(), len(ids))
             self.assertFalse(scope.rows().live().filter(pk__in=ids).exists())
@@ -161,7 +199,9 @@ class OrderArchiveTests(TestCase):
         self.assertEqual(self.expense.receipt.name, 'vehicle-receipts/test.png')
         self.account.refresh_from_db()
         self.assertEqual((self.account.points, self.account.reward_balance), (50, 5))
-        self.assertEqual(self.apply().strip(), 'pending=0')
+        with self.assertRaisesMessage(CommandError, '已封存'):
+            self.apply_whitelist()
+
         self.assertIn('restored_batch=', self.command('--restore', '--batch', str(batch.pk)))
         for scope in SCOPES:
             ids = batch.targets[scope.label]
@@ -172,37 +212,81 @@ class OrderArchiveTests(TestCase):
         self.assertEqual((self.account.points, self.account.reward_balance), (260, 35))
 
     def test_validation_drift_and_unsafe_scope_leave_flags_unchanged(self):
+        self.import_evidence()
+        selector = ['--order-ids', str(self.group.pk)]
+        with self.assertRaisesMessage(CommandError, '必須指定'):
+            self.command('--dry-run')
         for invalid in ('*', 'archive', 'Archive-Fixture', 'archive-fixture '):
             with self.subTest(code=invalid), self.assertRaises(CommandError):
-                self.command('--dry-run', code=invalid)
-        digest = build_archive_plan(self.tenant).digest
-        new = ReservationGroup.objects.create(client=self.tenant)
+                self.command('--dry-run', *selector, code=invalid)
+        for group in (self.other_group, self.unknown_group):
+            with self.assertRaisesMessage(CommandError, '跨租戶'):
+                self.command('--dry-run', '--order-ids', str(group.pk))
+        manual = ReservationGroup.objects.create(client=self.tenant)
+        with self.assertRaisesMessage(CommandError, '缺少成功新建'):
+            self.command('--dry-run', '--order-ids', str(manual.pk))
+        test_order = ReservationGroup.objects.create(client=self.tenant, is_test=True)
+        with self.assertRaisesMessage(CommandError, '測試資料'):
+            self.command('--dry-run', '--order-ids', str(test_order.pk))
+        digest = build_archive_plan(self.tenant, [self.group.pk]).digest
+        Reservation.objects.create(group=self.group)
         with self.assertRaisesMessage(CommandError, '計畫已變動'):
-            self.apply(digest)
-        self.assert_live(new, True)
+            self.apply_whitelist(digest)
         self.delivery.status = 'sending'
         self.delivery.save(update_fields=['status'])
         with self.assertRaisesMessage(CommandError, '尚未結案'):
-            self.apply()
+            self.apply_whitelist()
         self.assert_live(self.group, True)
         self.delivery.status = 'scheduled'
         self.delivery.save(update_fields=['status'])
-        other_reservation = Reservation.objects.create(group=self.other_group, shared_course_class=self.customer_class)
-        plan = build_archive_plan(self.tenant)
-        self.assertNotIn(self.customer_class.pk, plan.targets['booking.SharedCourseClass'])
-        with self.assertRaisesMessage(CommandError, '歸戶矛盾'):
-            self.apply()
-        self.assert_live(other_reservation, True)
+        surviving = Reservation.objects.create(group=manual, shared_course_class=self.customer_class)
+        plan = build_archive_plan(self.tenant, [self.group.pk])
+        self.assertEqual(plan.counts['booking.SharedCourseClass']['outside_reservations'], 1)
+        self.apply_whitelist()
+        self.assert_live(self.customer_class, True)
+        self.assert_live(surviving, True)
+        self.assert_live(test_order, True)
 
     def test_reconciliation_failure_rolls_back_all_flags_and_batch(self):
+        self.import_evidence()
         with patch('booking.order_archive.rebuild_discount_usage', side_effect=IntegrityError):
             with self.assertRaisesMessage(CommandError, '所有變更已回滾'):
-                self.apply()
+                self.apply_whitelist()
         self.assertFalse(TenantOrderArchiveBatch.objects.exists())
         self.assert_live(self.group, True)
         self.assert_live(self.incentive, True)
         self.account.refresh_from_db()
         self.assertEqual((self.account.points, self.account.reward_balance), (260, 35))
+
+    def test_restore_blocks_new_paid_replacement_and_overlapping_lesson(self):
+        source = self.import_evidence()
+        source.status = 'previewed'
+        source.save(update_fields=['status'])
+        self.booking.is_scheduled = True
+        self.booking.save(update_fields=['is_scheduled'])
+        self.apply_whitelist()
+        batch = TenantOrderArchiveBatch.objects.get()
+        replacement = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        reserved = Reservation.objects.create(
+            group=replacement, preferred_coach=self.coach, status='auto_assigned',
+        )
+        overlap = Booking.objects.create(
+            reservation=reserved, date=self.day, start_time=time(10), end_time=time(12), is_scheduled=True,
+        )
+        with self.assertRaisesMessage(CommandError, '撞期'):
+            self.command('--restore', '--batch', str(batch.pk))
+        overlap.delete()
+        OrderRevision.objects.create(group=replacement, version=1, change_type='create',
+                                     snapshot={'import_predecessor_ids': [self.group.pk]})
+        Payment.objects.create(reservation_group=replacement, status='paid')
+        with self.assertRaisesMessage(CommandError, '付款與還原衝突'):
+            self.command('--restore', '--batch', str(batch.pk))
+        Payment.all_objects.filter(pk=self.payment.pk).update(reservation_group=replacement, is_deleted=False)
+        with self.assertRaisesMessage(CommandError, '付款與還原衝突'):
+            self.command('--restore', '--batch', str(batch.pk))
+        self.assert_live(self.group, False)
+        batch.refresh_from_db()
+        self.assertIsNone(batch.restored_at)
 
     def test_payroll_and_incentive_keys_stay_occupied_and_restore_checks_overlap(self):
         self.apply()
@@ -356,7 +440,7 @@ class OrderArchiveTests(TestCase):
             self.assertEqual(member.get(prefix + route).status_code, 404)
             self.assertEqual(member.post(prefix + route, {}, format='json').status_code, 404)
 
-    def test_coach_evaluation_and_payroll_hide_archive_while_special_files_remain_readable(self):
+    def test_coach_evaluation_payroll_and_albums_hide_archived_orders(self):
         api = APIClient()
         api.force_authenticate(self.coach_user)
         prefix = '/api/admin/archive-fixture/coach/'
@@ -371,13 +455,13 @@ class OrderArchiveTests(TestCase):
         self.assertEqual(api.get(evaluation).status_code, 404)
         self.assertEqual(api.get(payroll).status_code, 404)
         self.assertEqual(api.post(payroll + 'confirm/', {}, format='json').status_code, 404)
-        self.assertEqual(api.get(album).data['data']['assets'][0]['id'], self.album.pk)
+        self.assertEqual(api.get(album).status_code, 404)
         with patch('API.payroll_documents.signature_response', return_value=HttpResponse('fixture')):
-            self.assertContains(api.get(payroll + 'signature-file/'), 'fixture')
+            self.assertEqual(api.get(payroll + 'signature-file/').status_code, 404)
             api.force_authenticate(self.owner)
             self.assertEqual(api.get(payroll + 'signature-file/').status_code, 403)
         albums = api.get('/booking/archive-fixture/api/course-albums/')
-        self.assertEqual(albums.data['albums'][0]['members'][0]['id'], self.member.pk)
+        self.assertEqual(albums.data['albums'], [])
 
     def test_legacy_member_detail_route_keeps_archived_rows_unchanged(self):
         live_group = ReservationGroup.objects.create(client=self.other, user=self.owner)
@@ -422,6 +506,105 @@ class OrderArchiveTests(TestCase):
         self.assertEqual([row['id'] for row in api.get(prefix + 'vehicles/').data['data']['trips']], [trip.pk])
         result = api.post(prefix + 'vehicles/', {'action': 'approve', 'trip': self.trip.pk}, format='json')
         self.assertEqual(result.status_code, 404, result.data)
+
+    def test_financial_statements_hide_detail_and_signed_snapshot_keep_original_totals(self):
+        self.payroll.document_snapshot = {'lines': [{'description': 'archive-fixture-secret'}]}
+        self.payroll.signature_file = 'private/fixture-signature.png'
+        self.payroll.signed_at = timezone.now()
+        self.payroll.total_amount = 900
+        self.payroll.save()
+        self.incentive.total_amount = 90
+        self.incentive.save()
+        ReservationGroup.all_objects.filter(pk=self.group.pk).update(is_deleted=True)
+        api = APIClient()
+        api.force_authenticate(self.actor)
+        prefix = '/api/admin/archive-fixture/'
+        payroll_path = f'{prefix}payroll-statements/{self.payroll.pk}/'
+        payroll = api.get(payroll_path).data
+        self.assertEqual(payroll['total_amount'], 900)
+        self.assertEqual(payroll['lines'], [])
+        self.assertEqual(payroll['document_snapshot']['lines'], [])
+        self.assertEqual(payroll['signature_file_url'], '')
+        self.assertTrue(payroll['includes_archived_lines'])
+        self.assertEqual(api.get(payroll_path + 'signature-file/').status_code, 404)
+        incentive = api.get(f'{prefix}staff-incentive-statements/{self.incentive.pk}/').data
+        self.assertEqual(incentive['total_amount'], 90)
+        self.assertEqual(incentive['lines'], [])
+        self.assertTrue(incentive['includes_archived_lines'])
+        self.payroll.refresh_from_db()
+        self.assertEqual(self.payroll.document_snapshot['lines'][0]['description'], 'archive-fixture-secret')
+
+    def test_primary_console_queries_exclude_archived_ancestors_and_children(self):
+        api = APIClient()
+        api.force_authenticate(self.actor)
+        prefix = '/api/admin/archive-fixture/'
+        date_range = {'start': self.day, 'end': self.day}
+        bookings = prefix + 'bookings/'
+        order = prefix + f'orders/{self.group.pk}/'
+        routes = [bookings + f'{self.booking.pk}/', prefix + f'evaluations/{self.evaluation.pk}/',
+                  prefix + f'insurance-records/{self.member.pk}/']
+        for route in routes:
+            self.assertEqual(api.get(route).status_code, 200, route)
+        self.assertIn(self.booking.pk, [row['id'] for row in api.get(bookings, date_range).data['data']['list']])
+
+        Booking.all_objects.filter(pk=self.booking.pk).update(is_deleted=True)
+        self.assertEqual(api.get(routes[0]).status_code, 404)
+        self.assertNotIn(self.booking.pk, [row['id'] for row in api.get(bookings, date_range).data['data']['list']])
+        self.assertEqual(api.get(order).status_code, 200)
+        Booking.all_objects.filter(pk=self.booking.pk).update(is_deleted=False)
+
+        # Archive only the parent. Descendants keep their own flags and must
+        # still disappear from viewsets whose root models are different.
+        ReservationGroup.all_objects.filter(pk=self.group.pk).update(is_deleted=True)
+        for route in [order, *routes]:
+            self.assertEqual(api.get(route).status_code, 404, route)
+        self.assertNotIn(self.booking.pk, [row['id'] for row in api.get(bookings, date_range).data['data']['list']])
+
+    def test_payroll_settlement_snapshot_hides_archived_vehicle_references_only(self):
+        self.payroll.document_snapshot = {'lines': [{'description': 'fixture-original'}]}
+        active_trip = VehicleTrip.objects.create(
+            campus=self.campus, driver=self.coach, purpose='lesson',
+            starts_at=self.trip.starts_at, ends_at=self.trip.ends_at,
+        )
+        original = {'vehicle_deductions': [
+            {'trip_id': self.trip.pk, 'amount': 20},
+            {'trip_id': active_trip.pk, 'amount': 30},
+        ], 'vehicle_deduction_amount': 50, 'net_after_vehicle': 850, 'note': 'fixture-archived-vehicle'}
+        self.payroll.settlement_snapshot = original
+        self.payroll.save(update_fields=['settlement_snapshot', 'document_snapshot'])
+        api = APIClient()
+        api.force_authenticate(self.actor)
+        route = f'/api/admin/archive-fixture/payroll-statements/{self.payroll.pk}/'
+        self.assertEqual(api.get(route).data['settlement_snapshot'], original)
+        VehicleTrip.all_objects.filter(pk=self.trip.pk).update(is_deleted=True)
+        data = api.get(route).data
+        self.assertTrue(data['includes_archived_lines'])
+        self.assertEqual(data['document_snapshot']['lines'], [])
+        self.assertEqual(data['settlement_snapshot'], {
+            **original, 'vehicle_deductions': [original['vehicle_deductions'][1]], 'note': '',
+        })
+        self.payroll.refresh_from_db()
+        self.assertEqual(self.payroll.settlement_snapshot, original)
+
+    def test_customer_directory_hides_archive_only_accounts_until_a_live_order_exists(self):
+        from Client.memberships import member_profile
+        member_profile(self.owner, self.tenant)
+        never_ordered = User.objects.create_user('fixture-never-ordered')
+        member_profile(never_ordered, self.tenant)
+        api = APIClient()
+        api.force_authenticate(self.actor)
+        url = '/api/admin/archive-fixture/customers/'
+        initial = api.get(url)
+        self.assertContains(initial, self.owner.username)
+        self.assertContains(initial, never_ordered.username)
+        ReservationGroup.all_objects.filter(pk=self.group.pk).update(is_deleted=True)
+        archived = api.get(url)
+        self.assertNotContains(archived, self.owner.username)
+        self.assertContains(archived, never_ordered.username)
+        self.owner.refresh_from_db()
+        self.assertTrue(self.owner.is_active)
+        ReservationGroup.objects.create(client=self.tenant, campus=self.campus, user=self.owner)
+        self.assertContains(api.get(url), self.owner.username)
 
     def test_jobs_skip_archived_deliveries_evaluations_and_payroll(self):
         from booking.management.commands.process_snowland_jobs import Command as JobsCommand
@@ -532,10 +715,12 @@ class OrderArchiveTests(TestCase):
         rule.delete()
         self.assertTrue(OrderDiscountUsage.objects.filter(reservation=self.reservation, rule_id=rule_id).exists())
 
-    def test_private_media_and_album_file_authorize_historical_orders(self):
-        self.apply()
+    def test_private_media_album_and_qr_links_hide_archived_orders(self):
+        self.group.line_group_qr = 'archive-qr.png'
+        self.group.save(update_fields=['line_group_qr'])
         self.client.force_login(self.owner)
         for name, kwargs, handler in (
+            ('api_class_group_qr_client', {'group_id': self.group.pk}, 'booking.class_group_qr.private_file_response'),
             ('api_course_media_file_client', {'media_id': self.media.pk}, 'booking.api_views.private_file_response'),
             ('api_course_album_file_client', {'asset_id': self.album.pk}, 'booking.learning_views.private_file_response'),
         ):
@@ -543,6 +728,21 @@ class OrderArchiveTests(TestCase):
             with self.subTest(name=name), patch(handler, return_value=HttpResponse('fixture')) as response:
                 self.assertContains(self.client.get(route), 'fixture')
                 response.assert_called_once()
+        self.apply()
+        for user in (self.owner, self.coach_user, self.actor):
+            self.client.force_login(user)
+            for route in (
+                reverse('booking:api_class_group_qr_client', args=[self.tenant.internal_code, self.group.pk]),
+                reverse('booking:api_course_media_file_client', args=[self.tenant.internal_code, self.media.pk]),
+                reverse('booking:api_course_album_file_client', args=[self.tenant.internal_code, self.album.pk]),
+                f'/api/admin/{self.tenant.internal_code}/course-albums/{self.booking.pk}/',
+            ):
+                if user == self.owner and '/course-albums/' in route and route.startswith('/api/admin/'):
+                    continue
+                if user == self.coach_user and route.startswith('/api/admin/'):
+                    continue
+                with self.subTest(user=user.pk, route=route):
+                    self.assertEqual(self.client.get(route).status_code, 404)
 
     def test_late_callback_and_expiry_never_mutate_archived_order(self):
         self.payment.status = 'unpaid'

@@ -27,6 +27,7 @@ export interface InsuranceLedger {
   page: number
   pages: number
   can_confirm_month: boolean
+  includes_archived_entries?: boolean
 }
 
 export interface Reconciliation {
@@ -37,6 +38,7 @@ export interface Reconciliation {
   reversals: string
   closing: string
   cutoff_sequence: number
+  includes_archived_entries?: boolean
   confirmed_at: string | null
   confirmed_by: string | null
   note: string
