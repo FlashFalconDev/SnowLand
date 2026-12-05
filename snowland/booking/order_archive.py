@@ -148,26 +148,53 @@ def archive_order_ids(tenant, order_ids=None, import_batch=None):
     if bool(order_ids) == bool(import_batch):
         raise ArchiveError('請指定非空的 --order-ids 或一個 --import-batch')
     if import_batch:
+        if type(import_batch) is not int or import_batch <= 0:
+            raise ArchiveError('--import-batch 需要正整數 ID')
         batch = OrderImportBatch.objects.filter(client=tenant, pk=import_batch).first()
         if not batch:
             raise ArchiveError('找不到此租戶的匯入批次')
         order_ids = successful_import_ids(batch)
     if not order_ids:
         raise ArchiveError('白名單沒有符合條件的訂單')
+    if any(type(pk) is not int or pk <= 0 for pk in order_ids) or len(set(order_ids)) != len(order_ids):
+        raise ArchiveError('--order-ids 需要不重複的正整數 ID')
     return sorted(set(order_ids))
 
 
-def confirm_import_evidence(tenant, groups):
+def confirm_import_evidence(tenant, groups, *, include_archived=False):
+    """Validate the whitelist and return its original source order numbers."""
     ids = [group.pk for group in groups]
-    revisions = OrderRevision.objects.live().filter(group_id__in=ids, change_type='create')
+    revisions = OrderRevision.all_objects.filter(group_id__in=ids, change_type='create')
+    payments = Payment.all_objects.filter(reservation_group__client=tenant, reservation_group__is_test=False)
+    receipt_scope = Q(reservation_group_id__in=ids)
+    if include_archived:
+        receipt_scope |= Q(DataJSON__import_original_receipt__group_id__in=ids)
+    else:
+        revisions = revisions.live()
+        payments = payments.live()
+    payments = payments.filter(receipt_scope, DataJSON__import_source__in=('內部導入', '2627_訂單清單表_匯入系統'))
     original_payments = {}
-    for group_id, source in Payment.objects.live().filter(
-        reservation_group_id__in=ids, DataJSON__import_source='內部導入',
-    ).values_list('reservation_group_id', 'DataJSON'):
-        if source.get('source_order_number') and source.get('import_fingerprint') and type(source.get('import_batch_id')) is int:
-            original_payments.setdefault(group_id, set()).add(source.get('import_batch_id'))
+    legacy = {group.pk: group.order_number for group in groups if group.marketing_source_detail == '既有訂單匯入'}
+    verified = {}
+    for group_id, source in payments.values_list('reservation_group_id', 'DataJSON'):
+        source_number = source.get('source_order_number')
+        if not isinstance(source_number, str) or not source_number:
+            continue
+        history = source.get('import_original_receipt') or {}
+        origin = history.get('group_id')
+        if not include_archived or origin not in (source.get('import_predecessor_ids') or []):
+            origin = None
+        if source.get('import_source') == '2627_訂單清單表_匯入系統':
+            for owner_id in (group_id, origin):
+                if legacy.get(owner_id) == source_number:
+                    verified[owner_id] = source_number
+        elif source.get('import_source') == '內部導入':
+            batch_id = source.get('import_batch_id')
+            if type(batch_id) is int and source.get('import_fingerprint'):
+                original_payments[group_id, batch_id] = source_number
+            if origin in ids and type(history.get('batch_id')) is int and history.get('fingerprint'):
+                original_payments[origin, history['batch_id']] = source_number
     batches = {}
-    verified = set()
     for revision in revisions:
         snapshot = revision.snapshot
         batch_id = snapshot.get('import_batch_id')
@@ -176,21 +203,15 @@ def confirm_import_evidence(tenant, groups):
         if batch_id not in batches:
             batch = OrderImportBatch.objects.filter(client=tenant, pk=batch_id).first()
             batches[batch_id] = successful_import_ids(batch) if batch else set()
-        has_original_receipt = batch_id in original_payments.get(revision.group_id, ())
+        source_number = original_payments.get((revision.group_id, batch_id))
         has_inherited_receipt = bool(snapshot.get('import_source_order_number') and snapshot.get('import_payment_id')
                                      and snapshot.get('import_predecessor_ids'))
-        if revision.group_id in batches[batch_id] and (has_original_receipt or has_inherited_receipt):
-            verified.add(revision.group_id)
-
-    legacy = {group.pk: group.order_number for group in groups if group.marketing_source_detail == '既有訂單匯入'}
-    for group_id, metadata in Payment.objects.live().filter(
-        reservation_group_id__in=legacy, DataJSON__import_source='2627_訂單清單表_匯入系統',
-    ).values_list('reservation_group_id', 'DataJSON'):
-        if metadata.get('source_order_number') and metadata['source_order_number'] == legacy[group_id]:
-            verified.add(group_id)
-    missing = sorted(set(ids) - verified)
+        if revision.group_id in batches[batch_id] and (source_number or has_inherited_receipt):
+            verified[revision.group_id] = source_number or snapshot['import_source_order_number']
+    missing = sorted(set(ids) - verified.keys())
     if missing:
         raise ArchiveError(f'缺少成功新建的匯入證據：{missing}')
+    return verified
 
 
 def archive_scope_rows(scope, ids, shared_ids, campus_ids):
@@ -203,6 +224,10 @@ def archive_scope_rows(scope, ids, shared_ids, campus_ids):
         condition = Q(booking__reservation__group_id__in=ids)
     elif model is StaffIncentiveLine:
         condition = Q(group_id__in=ids)
+    elif model is OrderAmendment:
+        # Inspect both directions of the ownership link. A revision referenced
+        # by another order's amendment cannot be archived on its own.
+        condition = Q(group_id__in=ids) | Q(revision__group_id__in=ids)
     elif model in (PayrollStatement, StaffIncentiveStatement):
         relation = 'lines__booking__reservation' if model is PayrollStatement else 'lines'
         condition = Q(**{f'{relation}__group_id__in': ids})
@@ -238,7 +263,10 @@ def build_archive_plan(tenant, order_ids=None, *, import_batch=None):
         valid = scope.valid_rows(tenant).filter(pk__in=scoped.values('pk'))
         flags = list(scoped.values_list('pk', 'is_deleted'))
         protected = {}
-        pending = valid.live()
+        # Archive financial rows by their own flags, including events hidden by
+        # a parent that was already archived separately.
+        pending = (valid.filter(is_deleted=False) if scope.model in (OrderAmendment, OrderAmendmentEvent)
+                   else valid.live())
         if scope.model is SharedCourseClass:
             protected['school_class'] = list(pending.filter(opening_mode='school').values_list('pk', flat=True))
             protected['outside_reservations'] = list(pending.filter(
@@ -248,6 +276,10 @@ def build_archive_plan(tenant, order_ids=None, *, import_batch=None):
             shared_lines = StaffIncentiveLine.objects.live().exclude(group_id__in=ids).exclude(source_line_id=None)
             protected['outside_incentive_lines'] = list(pending.filter(
                 pk__in=shared_lines.values('source_line_id'),
+            ).values_list('pk', flat=True))
+        elif scope.model is OrderAmendment:
+            protected['amendment_ownership_conflict'] = list(scoped.exclude(
+                group_id=F('revision__group_id'),
             ).values_list('pk', flat=True))
         elif scope.model in (PayrollStatement, StaffIncentiveStatement):
             protected['financial_statement'] = list(pending.values_list('pk', flat=True))

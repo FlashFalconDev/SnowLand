@@ -7,7 +7,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import IntegrityError, transaction
 
 from Client.models import Client
-from booking.models import TenantOrderArchiveBatch
+from booking.models import OrderAmendment, Payment, ReservationGroup, TenantOrderArchiveBatch
 from booking.order_archive import (
     ArchiveError, apply_archive, build_archive_plan, lock_archive_scope, restore_archive,
 )
@@ -39,6 +39,12 @@ class Command(BaseCommand):
             if options['dry_run']:
                 tenant = self.tenant(Client.objects.all(), code)
                 plan = build_archive_plan(tenant, options['order_ids'], import_batch=options['import_batch'])
+                self.stdout.write(' '.join(
+                    f'{name}={plan.counts[model._meta.label]["pending"]}'
+                    for name, model in (
+                        ('root_orders', ReservationGroup), ('amendments', OrderAmendment), ('payments', Payment),
+                    )
+                ))
                 for label, counts in plan.counts.items():
                     totals = ' '.join(f'{key}={value}' for key, value in counts.items())
                     self.stdout.write(f'{label} {totals}')

@@ -7,6 +7,8 @@ from threading import Event
 from datetime import date, datetime, time, timedelta
 from urllib.parse import parse_qs, urlsplit
 from itertools import repeat
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
 from unittest import skipUnless
 from unittest.mock import patch
@@ -18,7 +20,7 @@ from django.core import mail
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import IntegrityError, close_old_connections, connections
+from django.db import IntegrityError, close_old_connections, connections, transaction
 from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
 from openpyxl import Workbook, load_workbook
@@ -34,7 +36,7 @@ from booking.amendment_workflow import available_refund
 from booking.capacity import Slot, occupied_count
 from booking.currency import received_settlement_summary
 from booking.models import (
-    Booking, BookingClosure, NotificationDelivery, NotificationTemplate, OrderAmendment, OrderImportBatch, OrderLoyalty,
+    Booking, BookingClosure, NotificationDelivery, NotificationTemplate, OrderAmendment, OrderAmendmentEvent, OrderImportBatch, OrderLoyalty,
     OrderRevision, Payment, Reservation, ReservationGroup, StaffBookingLink,
 )
 from booking import order_archive
@@ -200,6 +202,17 @@ class ImportFixtures:
                                               status='manually_assigned')
         return Booking.objects.create(reservation=existing, date=day, start_time=time(9), end_time=time(12),
                                       is_scheduled=True)
+
+    def add_settled_amendment(self, group):
+        revision = OrderRevision.objects.create(group=group, version=2, change_type='add')
+        amendment = OrderAmendment.objects.create(
+            group=group, revision=revision, request_key=uuid4(), previous_total=1000, new_total=1250,
+            difference_amount=250, balance_amount=250, status='settled', settled_at=timezone.now(),
+        )
+        event = OrderAmendmentEvent.objects.create(
+            amendment=amendment, request_key=uuid4(), action='record_topup', status='settled',
+        )
+        return amendment, event
 
 
 class OrderImportTests(ImportFixtures, TestCase):
@@ -2395,6 +2408,87 @@ class ImportStagingTests(ImportFixtures, TestCase):
         duplicate = self.preview(self.row(**{COACH: coach.pk}))
         self.assertEqual(duplicate['order_results'][0]['code'], 'source_order_conflict')
 
+    def test_reimport_archived_adjustments_reuses_the_main_receipt_and_exports_history(self):
+        self.flags(order_refund_charge_enabled=True)
+        bank = PaymentAccount.objects.create(
+            client=self.tenant, name='Fixture bank', bank_name='Fixture bank',
+            account_number='FIXTURE-001', account_holder='Fixture account',
+        )
+        bank.campuses.add(self.campus)
+        bank.resorts.add(self.resort)
+        row = self.row(**{ORIGINAL: 1300, RECEIVED: 1000})
+        first = self.commit(self.preview(row))
+        payment = Payment.objects.get()
+        original_group = payment.reservation_group
+        receipt = payment.DataJSON['settlement']
+        amendment, event = self.add_settled_amendment(original_group)
+        extra_payment = Payment.objects.create(
+            reservation_group=original_group, status='paid', DataJSON={'source_order_number': row[KEY], 'amount': 50},
+        )
+        with transaction.atomic():
+            archive = order_archive.apply_archive(self.tenant, self.actor, order_archive.build_archive_plan(
+                self.tenant, import_batch=first['batch_id'],
+            ))
+        for item in (amendment, event, extra_payment, payment):
+            item.refresh_from_db()
+            self.assertTrue(item.is_deleted)
+
+        preview = self.preview(row)
+        result, = preview['order_results']
+        self.assertIn('replacement_receipt', [issue['code'] for issue in result['issues']])
+        self.assertEqual(self.commit_response(preview).data['data']['summary']['created'], 0)
+        replacement, = self.review(preview, 'confirm', 3)['commit_results']
+        new_group = ReservationGroup.objects.live().get(pk=replacement['order_id'])
+        payment.refresh_from_db()
+        self.assertEqual((payment.reservation_group_id, payment.user_id), (new_group.pk, original_group.user_id))
+        self.assertEqual(payment.DataJSON['settlement'], receipt)
+        self.assertEqual(payment.DataJSON['import_predecessor_ids'], [original_group.pk])
+        self.assertEqual(available_refund(new_group, payment, 'TWD'), 1000)
+        self.assertEqual(new_group.amendments.live().get().status, 'topup_due')
+        self.assertEqual(Payment.all_objects.count(), 2)
+        self.assertEqual(Payment.objects.live().count(), 1)
+        with self.assertRaisesMessage(order_archive.ArchiveError, '付款與還原衝突'):
+            order_archive.restore_archive(self.tenant, archive, self.actor)
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'history.csv'
+            call_command('export_import_adjustments', '--client-code', self.tenant.internal_code,
+                         '--order-ids', str(original_group.pk), '--csv', str(path), stdout=io.StringIO())
+            with path.open(encoding='utf-8-sig', newline='') as source:
+                exported = list(csv.DictReader(source))
+        self.assertEqual(len(exported), 3)
+        self.assertEqual({entry['來源訂單編號'] for entry in exported}, {row[KEY]})
+        self.assertEqual({entry['已付金額'] for entry in exported}, {'0', '50', '250'})
+
+    def test_unarchived_adjustment_or_payment_blocks_even_single_review(self):
+        row = self.row()
+        self.commit(self.preview(row))
+        original = Payment.objects.get()
+        group = original.reservation_group
+        amendment, event = self.add_settled_amendment(group)
+        extra = Payment.objects.create(reservation_group=group, status='paid')
+
+        def assert_blocked(code):
+            preview = self.preview(row)
+            result, = preview['order_results']
+            self.assertEqual(result['status'], 'error')
+            self.assertTrue(result['review_required'])
+            self.assertIn(code, [issue['code'] for issue in result['issues']])
+            self.assertEqual(self.commit_response(preview).data['data']['summary']['created'], 0)
+            self.assertEqual(self.review(preview, 'confirm', 3)['summary']['created'], 0)
+
+        assert_blocked('source_order_conflict')
+        with transaction.atomic():
+            order_archive.apply_archive(self.tenant, self.actor, order_archive.build_archive_plan(self.tenant, [group.pk]))
+        for child in (amendment, amendment.revision, event, extra):
+            with self.subTest(model=type(child).__name__):
+                manager = type(child).all_objects
+                manager.filter(pk=child.pk).update(is_deleted=False)
+                assert_blocked('replacement_receipt_conflict')
+                manager.filter(pk=child.pk).update(is_deleted=True)
+        self.assertEqual(ReservationGroup.all_objects.count(), 1)
+        self.assertEqual(Payment.all_objects.count(), 2)
+
     def test_confirmation_writes_one_reservation_for_compatible_days(self):
         coach = self.coach()
         staged = self.preview(
@@ -2414,10 +2508,7 @@ class ImportStagingTests(ImportFixtures, TestCase):
 
 
 class ConcurrentImportStagingTests(ImportFixtures, TransactionTestCase):
-    @skipUnlessDBFeature('has_select_for_update')
-    def test_distinct_batches_and_same_batch_retry_post_once(self):
-        first = preview_general(self.tenant, self.actor, 'synthetic.xlsx', xlsx([self.row()]))
-        second = preview_general(self.tenant, self.actor, 'synthetic.xlsx', xlsx([self.row()]))
+    def compete(self, first, second, **review_options):
         winner_writing = Event()
         competitor_started = Event()
 
@@ -2432,7 +2523,7 @@ class ConcurrentImportStagingTests(ImportFixtures, TransactionTestCase):
             try:
                 if competitor:
                     competitor_started.set()
-                batch = review_batch(self.tenant, self.actor, batch_id, operation='bulk')
+                batch = review_batch(self.tenant, self.actor, batch_id, **review_options)
                 return batch.summary
             finally:
                 connections.close_all()
@@ -2443,9 +2534,35 @@ class ConcurrentImportStagingTests(ImportFixtures, TransactionTestCase):
             competing = pool.submit(worker, second.pk, competitor=True)
             self.assertEqual(winning.result(timeout=30)['created'], 1)
             self.assertEqual(competing.result(timeout=30)['created'], 0)
+        return worker
 
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_distinct_batches_and_same_batch_retry_post_once(self):
+        first = preview_general(self.tenant, self.actor, 'synthetic.xlsx', xlsx([self.row()]))
+        second = preview_general(self.tenant, self.actor, 'synthetic.xlsx', xlsx([self.row()]))
+        worker = self.compete(first, second, operation='bulk')
         with ThreadPoolExecutor(max_workers=2) as pool:
             retries = [pool.submit(worker, first.pk) for _ in range(2)]
             self.assertEqual([retry.result(timeout=30)['created'] for retry in retries], [1, 1])
         self.assertEqual(Payment.objects.count(), 1)
         self.assertEqual(ReservationGroup.objects.count(), 1)
+
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_distinct_batches_reimport_one_archived_adjusted_order_once(self):
+        content = xlsx([self.row()])
+        original = preview_general(self.tenant, self.actor, 'synthetic.xlsx', content)
+        review_batch(self.tenant, self.actor, original.pk, operation='bulk')
+        payment = Payment.objects.live().get()
+        group = payment.reservation_group
+        amendment, _ = self.add_settled_amendment(group)
+        with transaction.atomic():
+            order_archive.apply_archive(self.tenant, self.actor, order_archive.build_archive_plan(self.tenant, [group.pk]))
+        first = preview_general(self.tenant, self.actor, 'synthetic.xlsx', content)
+        second = preview_general(self.tenant, self.actor, 'synthetic.xlsx', content)
+        self.compete(first, second, operation='confirm', row_number=3)
+        current = ReservationGroup.objects.live().get()
+        self.assertEqual(Payment.all_objects.count(), 1)
+        self.assertEqual(current.payments.live().get().pk, payment.pk)
+        self.assertEqual(ReservationGroup.all_objects.count(), 2)
+        amendment.refresh_from_db()
+        self.assertTrue(amendment.is_deleted)
