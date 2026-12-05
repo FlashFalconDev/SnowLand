@@ -25,7 +25,7 @@ from .parser import HEADERS, blank
 (
     FLAG, KEY, NAME, PHONE, EMAIL, CAMPUS, RESORT, TEMPLATE, DAY, START, END, PEOPLE, ABILITY, NAMES, LANGUAGE,
     COACH, FEE, PAID, METHOD, POSTED, NOTE, LESSON_NOTE, EQUIPMENT, BANK_LAST_FIVE, ORIGINAL, DISCOUNT,
-    DISCOUNT_NOTE, RECEIVED, MARKETING, COACH_FEE, ADDON_FEE,
+    DISCOUNT_NOTE, RECEIVED, MARKETING, COACH_FEE, ADDON_FEE, CUSTOMER_COACH,
 ) = HEADERS
 ORDER_FIELDS = (NAME, PHONE, EMAIL, CAMPUS, PAID, METHOD, POSTED, BANK_LAST_FIVE, RECEIVED, MARKETING)
 REQUIRED_ORDER_FIELDS = (NAME, PHONE, EMAIL, CAMPUS, PAID, METHOD)
@@ -255,10 +255,12 @@ class Lesson:
     note: str | None
     coach_fee: int | None
     addon_fee: int | None
+    designated: bool = False
+    equipment_fee: int = 0
 
     @property
     def course_fee(self):
-        return base_course_fee(self.original, self.coach_fee, self.addon_fee)
+        return base_course_fee(self.original, self.coach_fee, self.addon_fee) - self.equipment_fee
 
     @property
     def highest_level(self):
@@ -501,9 +503,9 @@ class Validator:
         # Login identities are global. Prefer the tenant's school membership,
         # and provision local membership for an existing shared login if needed.
         candidates = list(User.objects.filter(email__iexact=address).order_by('pk')[:2])
-        if len(candidates) > 1 or (candidates and not candidates[0].is_active):
-            raise ValueError('此信箱對應多個帳號或帳號已停用，請先由行政核對會員')
         user = candidates[0] if candidates else None
+        if len(candidates) > 1 or (user is not None and not user.is_active):
+            raise ValueError('此信箱對應多個帳號或帳號已停用，請先由行政核對會員')
         if user and ClientMemberProfile.objects.filter(client=self.tenant, user=user).exists():
             return user, 'existing_member'
         return user, 'new_membership' if user else 'new_account'
@@ -628,7 +630,7 @@ class Validator:
             )
             resort = read(RESORT, lambda v: self.resort(v, order_fields[CAMPUS]), required=not addon)
             if addon:
-                scheduling = [field for field in (DAY, START, END, PEOPLE, ABILITY, NAMES, LANGUAGE, COACH, EQUIPMENT)
+                scheduling = [field for field in (DAY, START, END, PEOPLE, ABILITY, NAMES, LANGUAGE, COACH, CUSTOMER_COACH, EQUIPMENT)
                               if not blank(values[field])]
                 money_fields = [field for field in (FEE, ORIGINAL, DISCOUNT)
                                 if not blank(values[field]) and read(field, discount_amount) != 0]
@@ -665,12 +667,14 @@ class Validator:
             if LANGUAGE not in invalid and isinstance(values[LANGUAGE], str) and choice_token(values[LANGUAGE]) in LANGUAGE_ALIASES:
                 issues.append(row_issue('warning', 'choice_normalized',
                                         f'已整理為「{dict(Reservation.SINGLE_LANGUAGE_CHOICES)[language]}」，請核對。', LANGUAGE))
-            coach = None
-            if COACH not in invalid and isinstance(values[COACH], str) and choice_token(values[COACH]) in PAYMENT_TOKENS:
-                issues.append(row_issue('warning', 'coach_pending',
-                                        '教練欄填了付款方式，已視為不指定。符合條件的課程會在匯入時自動排課。', COACH))
-            else:
-                coach = read(COACH, self.coach)
+            specified_coach = read(CUSTOMER_COACH, self.coach)
+            coach = specified_coach
+            if not specified_coach:
+                if COACH not in invalid and isinstance(values[COACH], str) and choice_token(values[COACH]) in PAYMENT_TOKENS:
+                    issues.append(row_issue('warning', 'coach_pending',
+                                            '教練欄填了付款方式，已視為不指定。符合條件的課程會在匯入時自動排課。', COACH))
+                else:
+                    coach = read(COACH, self.coach)
             fee = read(FEE, lambda v: integer(v, 0), required=True)
             fees[row.number] = fee
             split_entered = any(not blank(values[field]) or field in invalid for field in (COACH_FEE, ADDON_FEE))
@@ -683,6 +687,10 @@ class Validator:
             discount = 0 if blank(values[DISCOUNT]) and DISCOUNT not in invalid else read(DISCOUNT, discount_amount)
             discount_note = read(DISCOUNT_NOTE, lambda v: text(v, 255), default='')
             equipment_option = read(EQUIPMENT, equipment, warning=('equipment_pending', None))
+            if not self.photo and isinstance(values[EQUIPMENT], str) and choice_token(values[EQUIPMENT]) in (
+                'purchaseassistancetime', '加購協助時間',
+            ):
+                equipment_option = 'purchaseAssistanceTime'
             payable = None
             if discount is not None:
                 if not original_required and original is None and blank(values[ORIGINAL]) and ORIGINAL not in invalid and fee is not None:
@@ -772,7 +780,7 @@ class Validator:
                 labels.add(lesson_note or (order_fields[NOTE] if not index else None))
                 lessons.append(Lesson(
                     row.number, resort, slot, people, abilities, names, language, coach, fee, original, discount,
-                    discount_note, equipment_option, lesson_note, coach_fee, addon_fee,
+                    discount_note, equipment_option, lesson_note, coach_fee, addon_fee, designated=bool(specified_coach),
                 ))
 
         amount = None if not fees or None in fees.values() else sum(fees.values())

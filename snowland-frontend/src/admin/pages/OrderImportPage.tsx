@@ -1,9 +1,12 @@
 import { useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import OrderImportReview from '../components/OrderImportReview'
 import { Link } from 'react-router-dom'
 import { CheckCircle2, Download, Upload } from 'lucide-react'
 import { currentClientCode } from '@/utils/tenant'
 import {
-  commitOrderImport, downloadOrderImportTemplate, previewOrderImport, type ImportBatch, type ImportIssue, type OrderImportType,
+  commitOrderImport, downloadOrderImportTemplate, fetchOrderImport, fetchPendingOrderImports, previewOrderImport,
+  reviewOrderImport, type ImportBatch, type ImportIssue, type ImportReview, type OrderImportType,
 } from '../api/orderImport'
 
 const card = 'rounded-xl border border-gray-200 bg-white p-5 dark:border-gray-700 dark:bg-gray-800'
@@ -140,10 +143,13 @@ function CommitResults({ batch, clientCode }: { batch: ImportBatch, clientCode: 
     <ul className="mt-4 space-y-3 text-sm">
       {batch.commit_results?.map(order => <li key={order.row_number} className="break-words rounded-lg bg-gray-50 p-3 dark:bg-gray-900">
         <p className="font-semibold">第 {order.row_number} 列 · {order.group_key} · {
-          order.status === 'created' ? '匯入成功' : order.status === 'skipped' ? '已跳過' : '匯入失敗'
+          order.discarded ? '已剔除' : order.status === 'created' ? '匯入成功' : order.status === 'skipped' ? '已跳過' : '匯入失敗'
         }</p>
         {order.order_id && <Link className="inline-flex min-h-11 items-center font-semibold text-violet-700 underline dark:text-violet-300"
           to={'/' + clientCode + '/console/orders/edit?order_id=' + order.order_id}>{order.order_number}</Link>}
+        {order.reviewed_at && <p className="text-gray-600 dark:text-gray-300">
+          操作者 #{order.reviewed_by_id} · {new Date(order.reviewed_at).toLocaleString('zh-TW')}
+        </p>}
         {order.overbooked && <p className="text-amber-800 dark:text-amber-300">已記錄超賣匯入</p>}
         {order.scheduling?.map(lesson => <p key={lesson.row_number}>
           第 {lesson.row_number} 列 · {schedulingLabels[lesson.status]}{lesson.reason && ` · ${lesson.reason}`}
@@ -154,15 +160,15 @@ function CommitResults({ batch, clientCode }: { batch: ImportBatch, clientCode: 
       </li>)}
       {ungrouped.map(issue => <li key={issue.row_number}>第 {issue.row_number} 列 · {issue.message_zh}</li>)}
     </ul>
-    <p className="mt-4 text-sm">客人可用表內的聯絡信箱登入<Link className="mx-1 font-medium text-violet-700 underline dark:text-violet-300"
-      to={'/' + clientCode + '/membership'}>會員專區</Link>查看訂單並填寫課前資料。可複製會員專區網址給客人。</p>
+    {Boolean(summary.created) && <p className="mt-4 text-sm">客人可用原有帳號登入<Link className="mx-1 font-medium text-violet-700 underline dark:text-violet-300"
+      to={'/' + clientCode + '/membership'}>會員專區</Link>查看訂單並填寫課前資料。可複製會員專區網址給客人。</p>}
   </section>
 }
 
 export default function OrderImportPage() {
   const [file, setFile] = useState<File | null>(null)
   const [batch, setBatch] = useState<ImportBatch | null>(null)
-  const [action, setAction] = useState<'download' | 'preview' | 'commit' | null>(null)
+  const [action, setAction] = useState<'download' | 'preview' | 'commit' | 'review' | null>(null)
   const [error, setError] = useState('')
   const [confirmed, setConfirmed] = useState(false)
   const [allowOverbook, setAllowOverbook] = useState(false)
@@ -170,6 +176,9 @@ export default function OrderImportPage() {
   const [importType, setImportType] = useState<OrderImportType>('general')
   const photo = importType === 'photo'
   const clientCode = currentClientCode()
+  const pendingList = useQuery({
+    queryKey: ['order-import-pending', clientCode], queryFn: fetchPendingOrderImports, enabled: !photo,
+  })
   const eligibleCount = batch ? batch.summary.committable + (allowOverbook ? batch.summary.skipped_full : 0) : 0
   const eligibleAmount = batch ? batch.summary.amount + (allowOverbook ? batch.summary.full_amount : 0) : 0
 
@@ -217,6 +226,7 @@ export default function OrderImportPage() {
     setError('')
     try {
       setBatch(await previewOrderImport(file, importType))
+      if (!photo) void pendingList.refetch()
     } catch (err) {
       setError(errorMessage(err, '預覽失敗，請重試或重新選擇檔案。'))
     } finally {
@@ -224,12 +234,42 @@ export default function OrderImportPage() {
     }
   }
 
+  async function openPending(batchId: number) {
+    setAction('review')
+    setError('')
+    try {
+      setBatch(await fetchOrderImport(batchId))
+    } catch (err) {
+      setError(errorMessage(err, '無法讀取待確認批次。'))
+    } finally {
+      setAction(null)
+    }
+  }
+
+  async function review(operation: ImportReview) {
+    if (!batch || action) return false
+    setAction('review')
+    setError('')
+    try {
+      setBatch(await reviewOrderImport(batch.batch_id, operation))
+      void pendingList.refetch()
+      return true
+    } catch (err) {
+      setError(errorMessage(err, '待確認操作未完成，請重試。'))
+      return false
+    } finally {
+      setAction(null)
+    }
+  }
+
   async function commit() {
-    if (!batch || !confirmed || !eligibleCount || (allowOverbook && !reason.trim()) || action) return
+    if (!batch || (!photo && !batch.summary.committable) || action) return
+    if (photo && (!confirmed || !eligibleCount || (allowOverbook && !reason.trim()))) return
     setAction('commit')
     setError('')
     try {
-      setBatch(await commitOrderImport(batch.batch_id, allowOverbook, reason.trim()))
+      setBatch(await commitOrderImport(batch.batch_id, photo && allowOverbook, photo ? reason.trim() : ''))
+      if (!photo) void pendingList.refetch()
     } catch (err) {
       setError(errorMessage(err, '暫時無法取得匯入結果。請用相同設定重試確認。'))
     } finally {
@@ -253,7 +293,7 @@ export default function OrderImportPage() {
         <p><strong>掛回主課</strong>　填校區、單號類型及主課訂單編號，依預覽確認主堂及已記錄的加購。攝影費依一般課程範本填在主課列。掛回只補記項目，無新增收款。</p>
         <p><strong>獨立攝影</strong>　依範本填攝影項目、雪場、拍攝日期與時段、聯絡、應收和實收。每列建立自己的攝影訂單、預約與收款，攝影人員待行政安排。</p>
       </div> : <>
-      <p className="mt-3 text-sm text-gray-600 dark:text-gray-300">從最後一列範例的下一列開始填。一堂填一列，同一團連續天要合成一張單時，各堂 B 欄複製相同的匯入訂單編號。聯絡和付款資料只填首列。已安排的教練可填姓名或 ID。留空或填「不指定」時，符合條件的同單連續天會優先排同一位教練。</p>
+      <p className="mt-3 text-sm text-gray-600 dark:text-gray-300">從最後一列範例的下一列開始填。一堂填一列，同一團連續天要合成一張單時，各堂 B 欄複製相同的匯入訂單編號。聯絡和付款資料只填首列。行政安排填 P 欄，客人指定填 AF 欄，兩欄填姓名或 ID。客人指定優先，兩欄留空時系統會安排符合條件的教練。</p>
       <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">同單攝影另填一列，沿用主課單號，堂次備註整格只寫「隨單加購」，排課資料和金額留空。攝影應收計入對應主課列的 Y 原價，新版範本另在 AE 填加購金額以拆帳。攝影已收的部分也要計入同一堂 Q 實收。</p>
       <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">多堂或有差價時，首列 AB 填整單實收，須等於各堂 Q 加總。各堂實收相同或有差價時，請逐堂填 Y 原價與適用的 Z 折扣。待補款或待退款會列在「對帳與差額」。</p>
       <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">新版範本的 AD 指定費與 AE 加購留空表示未知，填 0 表示確認無費用。填了 AD 或 AE 時，Y 原價須包含這些費用。舊版範本也能上傳。</p>
@@ -282,7 +322,18 @@ export default function OrderImportPage() {
 
     {error && <p role="alert" className="rounded-lg bg-red-50 p-4 text-sm text-red-800 dark:bg-red-950 dark:text-red-200">{error}</p>}
     {action === 'commit' && <p role="status" className="text-sm">正在重新驗證並逐單匯入，請保留此頁。</p>}
-    {batch?.status === 'previewed' && <>
+    {!photo && Boolean(pendingList.data?.length) && <section className={card}>
+      <label className="grid max-w-md gap-2">開啟待確認批次
+        <select className={secondary} value={batch?.status === 'previewed' ? batch.batch_id : ''} disabled={Boolean(action)}
+          onChange={event => { if (event.target.value) void openPending(Number(event.target.value)) }}>
+          <option value="">選擇批次</option>
+          {pendingList.data?.map(row => <option key={row.id} value={row.id}>#{row.id} · {row.filename}</option>)}
+        </select>
+      </label>
+    </section>}
+    {!photo && batch?.status === 'previewed' && <OrderImportReview key={batch.batch_id}
+      batch={batch} busy={Boolean(action)} bulk={commit} review={review} />}
+    {photo && batch?.status === 'previewed' && <>
       <PreviewDetails key={batch.batch_id} batch={batch} />
       {batch.summary.committable + batch.summary.skipped_full > 0 && <section className={card}>
         <h2 className="text-lg font-semibold">確認匯入</h2>
@@ -311,6 +362,6 @@ export default function OrderImportPage() {
         </button>
       </section>}
     </>}
-    {batch && batch.status !== 'previewed' && <CommitResults batch={batch} clientCode={clientCode} />}
+    {batch && (batch.status !== 'previewed' || Boolean(batch.commit_results?.length)) && <CommitResults batch={batch} clientCode={clientCode} />}
   </div>
 }

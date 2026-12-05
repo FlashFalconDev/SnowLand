@@ -6,6 +6,7 @@ const React = require('react')
 const { renderToStaticMarkup } = require('react-dom/server')
 const ts = require('typescript')
 
+let ReviewPanel
 let states = []
 let cursor = 0
 let previewCalls = []
@@ -24,7 +25,7 @@ const overpaid = issue('order_price_gap', 'warning', '待退款 200 元，匯入
 const preview = {
   batch_id: 17, status: 'previewed',
   summary: {
-    orders: 3, lessons: 4, amount: 3000, errors: 1, full: 1, closed: 1, skipped_examples: 2,
+    staging_version: 1, pending: 3, orders: 3, lessons: 4, amount: 3000, errors: 1, full: 1, closed: 1, skipped_examples: 2,
     committable: 1, warning_orders: 2, blocked_orders: 1, skipped_full: 1, already_imported: 0, full_amount: 1200,
   },
   row_results: [
@@ -32,7 +33,7 @@ const preview = {
   ],
   order_results: [
     {
-      row_number: 3, group_key: 'EXT-3', status: 'ready', lessons: 2, amount: 3000, reported_amount: 3000, amount_difference: 0,
+      row_number: 3, review_required: false, issues: [], group_key: 'EXT-3', status: 'ready', lessons: 2, amount: 3000, reported_amount: 3000, amount_difference: 0,
       price_gap: { expected_amount: 3500, balance_amount: 500 },
       lesson_amounts: [
         { row_number: 3, amount: 1000, expected_amount: 1500, balance_amount: 500, course_fee: 1300, coach_fee: 0, addon_fee: 200 },
@@ -40,8 +41,8 @@ const preview = {
       ],
       member: issue('existing_member', 'ok', '綁定既有會員'),
     },
-    { row_number: 6, group_key: 'EXT-6', status: 'error', amount: 1600, reported_amount: 1400, amount_difference: 200 },
-    { row_number: 7, group_key: 'EXT-7', status: 'full', amount: 1200, reported_amount: 1200,
+    { row_number: 6, review_required: true, issues: [coachConflict], group_key: 'EXT-6', status: 'error', amount: 1600, reported_amount: 1400, amount_difference: 200 },
+    { row_number: 7, review_required: true, issues: [full], group_key: 'EXT-7', status: 'full', amount: 1200, reported_amount: 1200,
       price_gap: { expected_amount: 1000, balance_amount: -200 } },
   ],
 }
@@ -96,6 +97,11 @@ const fakeApi = {
     commitCalls.push(args)
     return args[0] === photoPreview.batch_id ? photoResult : result
   },
+  async fetchOrderImportFields(batchId, rowNumber) {
+    assert.equal(batchId, 17)
+    assert.equal(rowNumber, 6)
+    return { 6: { 指定教練: 'QA 教練' } }
+  },
 }
 const context = vm.createContext({
   React, exports: {}, Intl,
@@ -117,6 +123,8 @@ const context = vm.createContext({
     if (name === 'lucide-react') return { CheckCircle2: () => null, Download: () => null, Upload: () => null }
     if (name === '@/utils/tenant') return { currentClientCode: () => 'test-school' }
     if (name === '../api/orderImport') return fakeApi
+    if (name === '@tanstack/react-query') return { useQuery: () => ({ data: [], refetch() {} }) }
+    if (name === '../components/OrderImportReview') return { default: ReviewPanel }
     throw new Error(name)
   },
 })
@@ -125,6 +133,9 @@ function transpile(file) {
     compilerOptions: { jsx: ts.JsxEmit.React, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText
 }
+const reviewContext = vm.createContext({ React, Intl, exports: {}, require: context.require })
+vm.runInContext(transpile('src/admin/components/OrderImportReview.tsx') + '\nexports.PendingOrder = PendingOrder', reviewContext)
+ReviewPanel = reviewContext.exports.default
 vm.runInContext(transpile('src/admin/pages/OrderImportPage.tsx') + '\nexports.PreviewDetails = PreviewDetails', context)
 
 function nodes(element, predicate) {
@@ -149,10 +160,10 @@ async function verify() {
   let tree = page()
   const instructions = renderToStaticMarkup(nodes(tree, node => node.type === 'section')[0])
   assert.match(instructions, /從最後一列範例的下一列開始填/)
-  assert.match(instructions, /留空或填「不指定」時/)
+  assert.match(instructions, /行政安排填 P 欄，客人指定填 AF 欄/)
   assert.match(instructions, /同單攝影另填一列，沿用主課單號，堂次備註整格只寫「隨單加購」，排課資料和金額留空/)
   assert.match(instructions, /連續天要合成一張單時，各堂 B 欄複製相同的匯入訂單編號/)
-  assert.match(instructions, /同單連續天會優先排同一位教練/)
+  assert.match(instructions, /兩欄留空時系統會安排符合條件的教練/)
   assert.match(instructions, /Y 原價，新版範本另在 AE 填加購金額以拆帳。攝影已收的部分也要計入同一堂 Q 實收/)
   assert.match(instructions, /AD 指定費與 AE 加購留空表示未知，填 0 表示確認無費用/)
   assert.equal(button(tree, '一般課程').props['aria-pressed'], true)
@@ -168,17 +179,13 @@ async function verify() {
   assert.deepEqual(previewCalls, [[fakeFile, 'general']])
 
   tree = page()
-  assert.match(renderToStaticMarkup(tree), /預計處理 1 張，實收 \$3,000/)
-  assert.equal(button(tree, '確認匯入已購訂單').props.disabled, true)
-  const [confirm, allow] = nodes(tree, node => node.type === 'input' && node.props.type === 'checkbox')
-  confirm.props.onChange({ target: { checked: true } })
-  assert.equal(button(page(), '確認匯入已購訂單').props.disabled, false)
-  allow.props.onChange({ target: { checked: true } })
-  assert.match(renderToStaticMarkup(page()), /預計處理 2 張，實收 \$4,200/)
-  assert.equal(button(page(), '確認匯入已購訂單').props.disabled, true)
-  nodes(page(), node => node.type === 'textarea')[0].props.onChange({ target: { value: ' 紙本已收款 ' } })
-  await button(page(), '確認匯入已購訂單').props.onClick()
-  assert.deepEqual(commitCalls, [[17, true, '紙本已收款']])
+  assert.match(renderToStaticMarkup(tree), /待確認 3 張 · 可全部通過 1 張/)
+  assert.match(renderToStaticMarkup(tree), /須逐筆確認/)
+  const reviewPanel = nodes(tree, node => node.type === ReviewPanel)[0]
+  const bulkReview = () => ReviewPanel(reviewPanel.props)
+  assert.equal(button(bulkReview(), '全部通過').props.disabled, false)
+  await reviewPanel.props.bulk()
+  assert.deepEqual(commitCalls, [[17, false, '']])
   const finalHtml = renderToStaticMarkup(page())
   assert.match(finalHtml, /成功 1 張，跳過 0 張，失敗 1 張/)
   assert.match(finalHtml, /\/test-school\/console\/orders\/edit\?order_id=9/)
@@ -219,9 +226,40 @@ async function verify() {
   states[0] = fakeFile
   states[1] = { ...preview, summary: { ...preview.summary, committable: 0, amount: 0 } }
   tree = page()
-  nodes(tree, node => node.type === 'input' && node.props.type === 'checkbox')[0].props.onChange({ target: { checked: true } })
-  assert.equal(button(page(), '確認匯入已購訂單').props.disabled, true)
-  assert.match(renderToStaticMarkup(page()), /預計處理 0 張/)
+  const emptyReview = nodes(tree, node => node.type === ReviewPanel)[0]
+  assert.equal(button(ReviewPanel(emptyReview.props), '全部通過').props.disabled, true)
+  assert.match(renderToStaticMarkup(tree), /可全部通過 0 張/)
+
+  const reviews = []
+  const pending = {
+    ...preview.order_results[1], can_defer_assignment: true,
+    member_choices: [{ ref: 'masked-ref', label: 'q＊＊＊@e＊＊＊' }],
+    lesson_details: [{ row_number: 6, date: '2026-12-20', start: '09:00', end: '12:00',
+      course: '私人課', resort: '測試雪場', coach: null }],
+  }
+  states = []
+  const pendingCard = () => {
+    cursor = 0
+    return reviewContext.exports.PendingOrder({ batchId: 17, order: pending, busy: false,
+      review: operation => { reviews.push(JSON.parse(JSON.stringify(operation))); return Promise.resolve(true) } })
+  }
+  assert.match(renderToStaticMarkup(pendingCard()), /2026-12-20 09:00–12:00 · 私人課 · 測試雪場/)
+  assert.equal(button(pendingCard(), '先建單，待人工排課').props.disabled, true)
+  nodes(pendingCard(), node => node.type === 'select')[0].props.onChange({ target: { value: 'masked-ref' } })
+  button(pendingCard(), '先建單，待人工排課').props.onClick()
+  assert.equal(reviews[0].member_choice, 'masked-ref')
+  assert.equal(reviews[0].defer_assignment, true)
+  button(pendingCard(), '修改欄位').props.onClick()
+  await new Promise(resolve => setImmediate(resolve))
+  const editValue = () => nodes(pendingCard(), node => node.type === 'input')[0]
+  assert.equal(editValue().props.value, 'QA 教練')
+  editValue().props.onChange({ target: { value: ' ' } })
+  assert.equal(button(pendingCard(), '儲存並重新核對').props.disabled, true)
+  button(pendingCard(), '清除此欄').props.onClick()
+  assert.equal(editValue().props.value, '')
+  await button(pendingCard(), '儲存並重新核對').props.onClick()
+  assert.deepEqual(reviews[1].edits, [{ row_number: 6, column: '指定教練', value: '', clear: true }])
+  states = []
 
   const upload = () => nodes(page(), node => node.type === 'input' && node.props.type === 'file')[0]
   const choose = file => upload().props.onChange({ target: { files: [file] } })

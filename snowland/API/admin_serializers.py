@@ -1902,7 +1902,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                    if revision.change_type in ('mark_test', 'unmark_test') else {}),
                 **({'adjustment_details': revision.snapshot['adjustment_details']}
                    if 'adjustment_details' in revision.snapshot else {}),
-                **({'snapshot': revision.snapshot} if is_detail else {}),
+                **({'snapshot': console_revision_snapshot(revision)} if is_detail else {}),
             }
             for revision in revisions
         ]
@@ -2070,7 +2070,19 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                    if r.status not in ('cancelled', 'deleted'))
 
 
+IMPORT_AUDIT_FIELDS = frozenset({'import_predecessor_ids', 'import_source_order_number', 'import_payment_id'})
+
+
+def console_revision_snapshot(revision):
+    return {key: value for key, value in revision.snapshot.items() if key not in IMPORT_AUDIT_FIELDS}
+
+
 class OrderRevisionAdminSerializer(serializers.ModelSerializer):
+    snapshot = serializers.SerializerMethodField()
+
+    def get_snapshot(self, obj):
+        return console_revision_snapshot(obj)
+
     created_by_name = serializers.CharField(source='created_by.username', read_only=True, default='')
 
     class Meta:
