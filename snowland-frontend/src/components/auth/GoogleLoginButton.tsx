@@ -4,9 +4,11 @@ import { RequestTimeoutError, requestJsonWithDeadline } from '@/utils/requestDea
 import { useEffect, useRef, useState } from 'react'
 import { useSiteLocale } from '../../contexts/SiteLocale'
 import { googleIdentity, GoogleSdkTimeoutError, loadGoogleIdentity, type GoogleCredential } from './googleIdentity'
+import { detectInAppBrowser, lineExternalBrowserUrl, withoutPasswordResetParams } from './inAppBrowser'
 
 interface GoogleLoginButtonProps {
   onLogin?: () => void
+  returnTo?: string
 }
 
 const messages: Record<string, string> = {
@@ -27,7 +29,47 @@ const messages: Record<string, string> = {
 let sdkClientId = ''
 let activeCredentialHandler: ((response: GoogleCredential) => void) | null = null
 
-export default function GoogleLoginButton({ onLogin }: GoogleLoginButtonProps) {
+export default function GoogleLoginButton(props: GoogleLoginButtonProps) {
+  const userAgent = navigator.userAgent
+  return detectInAppBrowser(userAgent)
+    ? <InAppBrowserNotice userAgent={userAgent} />
+    : <GoogleIdentityButton {...props} />
+}
+
+function InAppBrowserNotice({ userAgent }: { userAgent: string }) {
+  const { t } = useSiteLocale()
+  const href = withoutPasswordResetParams(window.location.href)
+  const externalUrl = lineExternalBrowserUrl(href, userAgent)
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'manual'>('idle')
+
+  async function copyLink() {
+    try {
+      await navigator.clipboard.writeText(href)
+      setCopyState('copied')
+    } catch {
+      setCopyState('manual')
+    }
+  }
+
+  return (
+    <div className="rounded-lg border border-[#dbe3ec] bg-[#f8fafc] p-4 text-sm text-[#334155]">
+      <p>{t('請用 Safari 或 Chrome 開啟此頁，再使用 Google 登入。')}</p>
+      <div className="mt-2 flex flex-wrap items-center gap-x-4 font-semibold text-[#2b5f8f]">
+        {externalUrl && <a className="inline-flex min-h-11 items-center underline" href={externalUrl}>{t('在外部瀏覽器開啟')}</a>}
+        <button type="button" className="min-h-11 underline" onClick={copyLink}>{t('複製連結')}</button>
+      </div>
+      {copyState === 'copied' && <p role="status">{t('已複製連結')}</p>}
+      {copyState === 'manual' && (
+        <label className="block">
+          <span role="status">{t('請選取下方網址並手動複製。')}</span>
+          <input type="text" className="mt-2 min-h-11 w-full rounded border border-[#cbd5e1] bg-white px-2 text-base" readOnly value={href} onFocus={event => event.currentTarget.select()} />
+        </label>
+      )}
+    </div>
+  )
+}
+
+function GoogleIdentityButton({ onLogin, returnTo }: GoogleLoginButtonProps) {
   const { locale, t } = useSiteLocale()
   const { clientCode: schoolCode, clientInfo, isLoading: clientInfoLoading, error: clientInfoError, refetch } = useClientInfo()
   const clientId = clientInfo?.google_client_id || ''
@@ -37,7 +79,6 @@ export default function GoogleLoginButton({ onLogin }: GoogleLoginButtonProps) {
   const [phase, setPhase] = useState<'sdk' | 'ready' | 'google' | 'submitting'>('sdk')
   const [error, setError] = useState('')
   const [attempt, setAttempt] = useState(0)
-  const inAppBrowser = /\bLine\/|Instagram|FBAN|FBAV/i.test(navigator.userAgent)
 
   useEffect(() => {
     if (!clientId || !schoolCode) return
@@ -78,7 +119,7 @@ export default function GoogleLoginButton({ onLogin }: GoogleLoginButtonProps) {
         }
         const { email, name, picture } = data.data
         localStorage.setItem('user', JSON.stringify({ email, name, picture }))
-        const returnPath = tenantReturnPath(localStorage.getItem('pre_login_url'), schoolCode)
+        const returnPath = tenantReturnPath(returnTo ?? localStorage.getItem('pre_login_url'), schoolCode)
         localStorage.removeItem('pre_login_url')
         onLoginRef.current?.()
         window.location.href = returnPath
@@ -143,14 +184,13 @@ export default function GoogleLoginButton({ onLogin }: GoogleLoginButtonProps) {
       container.replaceChildren()
       if (activeCredentialHandler === handleCredential) activeCredentialHandler = null
     }
-  }, [attempt, clientId, locale, schoolCode])
+  }, [attempt, clientId, locale, returnTo, schoolCode])
 
   const configError = !clientId && !clientInfoLoading
   const errorMessage = configError ? clientInfoError || messages.configuration : messages[error]
   return (
     <div className="w-full">
       <div ref={buttonRef} className="flex w-full justify-center" />
-      {inAppBrowser && <p className="mt-2 text-sm text-gray-600">{t('若在 LINE 或其他 App 內開啟此頁，請用 Safari 或 Chrome 登入。')}</p>}
       {(clientInfoLoading || (clientId && phase !== 'ready')) && (
         <p role="status" className="mt-3 text-center text-sm text-gray-600">
           {t(phase === 'submitting' ? '登入中,請稍候...' : phase === 'google' ? '等待 Google 回應…' : '正在載入 Google 登入…')}

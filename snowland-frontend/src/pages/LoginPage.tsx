@@ -11,9 +11,11 @@ export default function LoginPage({ returnTo = 'booking' }: { returnTo?: 'bookin
   // 🔥 使用 hook 獲取客戶資訊
   const { clientName } = useClientInfo()
   const location = useLocation()
+  const currentPath = location.pathname + location.search + location.hash
   const staffLink = new URLSearchParams(location.search).get('staff_link')
   const membershipParams = new URLSearchParams({ return_to: returnTo })
   if (staffLink) membershipParams.set('staff_link', staffLink)
+  membershipParams.set('return_path', currentPath)
   const membershipLoginUrl = useSiteLink(`/membership?${membershipParams}`)
 
   // 🔥 更新頁面標題
@@ -28,9 +30,9 @@ export default function LoginPage({ returnTo = 'booking' }: { returnTo?: 'bookin
 
   useEffect(() => {
     if (returnTo === 'booking') {
-      localStorage.setItem('pre_login_url', `${location.pathname}${location.search}`)
+      localStorage.setItem('pre_login_url', currentPath)
     }
-  }, [location.pathname, location.search, returnTo, staffLink])
+  }, [currentPath, returnTo])
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-blue-50 via-purple-50 to-pink-50 flex items-center justify-center px-4">

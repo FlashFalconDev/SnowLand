@@ -20,6 +20,7 @@ import GuestAmendmentTopupPage from '@/pages/GuestAmendmentTopupPage'
 import HistoryPage from '@/pages/HistoryPage'
 import ClientSelectionPage from '@/pages/ClientSelectionPage'
 import SiteRoutes from '@/pages/site/SiteRoutes'
+import PublicLegalPage from '@/pages/site/PublicLegalPage'
 import { SiteBasePathContext } from '@/components/site/SiteLink'
 import SiteTracking from '@/components/site/SiteTracking'
 // @ts-ignore
@@ -56,6 +57,18 @@ const paymentPathFromUrl = (url?: string) => {
 }
 
 function App() {
+  return (
+    <Routes>
+      <Route path="/privacy" element={<PublicLegalPage document="privacy" />} />
+      <Route path="/terms" element={<PublicLegalPage document="terms" />} />
+      <Route path="/:clientCode/privacy" element={<PublicLegalPage document="privacy" />} />
+      <Route path="/:clientCode/terms" element={<PublicLegalPage document="terms" />} />
+      <Route path="*" element={<ExistingAppRoutes />} />
+    </Routes>
+  )
+}
+
+function ExistingAppRoutes() {
   const navigate = useNavigate()
   const location = useLocation()
   const [currentModal, setCurrentModal] = useState<ModalStep>('none')

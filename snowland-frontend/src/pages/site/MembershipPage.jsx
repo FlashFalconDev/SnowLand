@@ -1,9 +1,10 @@
-import { schoolBookingApiPath } from '../../utils/tenant';
+import { currentClientCode, schoolBookingApiPath, tenantReturnPath } from '../../utils/tenant';
 import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { Bell, CalendarDays, ChevronRight, ClipboardCheck, Gift, GraduationCap, LogOut, ShoppingBag, Star, UserRound } from 'lucide-react';
 import GoogleLoginButton from '../../components/auth/GoogleLoginButton';
+import { withoutPasswordResetParams } from '../../components/auth/inAppBrowser';
 import ClassGroupQRImage from '../../components/ClassGroupQRImage';
 import SettlementSummary, { settlementAmount } from '../../components/booking/SettlementSummary';
 import OrderAmendmentBalance from '../../components/OrderAmendmentBalance';
@@ -86,7 +87,15 @@ function EmptyState({ title, description, action }) {
 
 function AuthPanel({ onAuthenticated }) {
   const {t}=useSiteLocale();
-  const params = new URLSearchParams(window.location.search);
+  const { pathname, search, hash } = window.location;
+  const params = new URLSearchParams(search);
+  const requestedReturn = ['booking', 'console'].includes(params.get('return_to'))
+    ? params.get('return_path') || localStorage.getItem('pre_login_url')
+    : null;
+  const returnPath = requestedReturn && tenantReturnPath(requestedReturn, currentClientCode()) === requestedReturn
+    ? requestedReturn
+    : pathname + search + hash;
+  const hasCart = useBookingStore(state => state.cart.length > 0);
   const resetUid = params.get('reset_uid');
   const resetToken = params.get('reset_token');
   const [mode, setMode] = useState(resetUid && resetToken ? 'reset' : 'login');
@@ -97,6 +106,14 @@ function AuthPanel({ onAuthenticated }) {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+
+  const backToLogin = () => {
+    const href = window.location.href;
+    const loginUrl = withoutPasswordResetParams(href);
+    if (loginUrl !== href) window.history.replaceState(window.history.state, '', loginUrl);
+    setPassword('');
+    setMode('login');
+  };
 
   const submit = async (event) => {
     event.preventDefault();
@@ -111,8 +128,7 @@ function AuthPanel({ onAuthenticated }) {
       });
       if (mode === 'forgot') setMessage(data.message);
       else if (mode === 'reset') {
-        window.history.replaceState({}, '', window.location.pathname);
-        setMode('login'); setPassword(''); setMessage(data.message);
+        backToLogin(); setMessage(data.message);
       } else {
         if (remember) localStorage.setItem('remembered_member_email', email.trim());
         else localStorage.removeItem('remembered_member_email');
@@ -142,7 +158,9 @@ function AuthPanel({ onAuthenticated }) {
           <h2 className="text-xl font-semibold text-[#1f2937]">{t(mode === 'forgot' ? '忘記密碼' : mode === 'reset' ? '設定新密碼' : mode === 'register' ? '建立 SnowLand 帳號' : '歡迎回來')}</h2>
           <p className="mt-2 text-sm text-[#64748b]">{t(mode === 'forgot' ? '輸入註冊信箱，我們會寄送重設連結。' : mode === 'reset' ? '新密碼至少需要 8 個字元。' : '登入後即可查看只屬於您的課程資料。')}</p>
         </div>
-        {params.get('resume_checkout') === '1' && <p role="status" className="mb-5 rounded-sm bg-[#eef4fa] px-4 py-3 text-sm leading-6 text-[#2b5f8f]">{t('請重新登入後送出訂單。購物車已保留，登入後會回到資料確認頁。')}</p>}
+        {params.get('resume_checkout') === '1' && <p role="status" className="mb-5 rounded-sm bg-[#eef4fa] px-4 py-3 text-sm leading-6 text-[#2b5f8f]">{t(hasCart
+          ? '請重新登入後送出訂單。購物車已保留，登入後會回到資料確認頁。'
+          : '請重新登入後送出訂單。若切換瀏覽器，可能需要重新加入課程。')}</p>}
         {params.get('invite') && <p role="status" className="mb-5 rounded-sm bg-[#eef4fa] px-4 py-3 text-sm leading-6 text-[#2b5f8f]">{t('您收到同行學員邀請。請登入您自己的帳號；登入後仍需確認綁定，不會自動認領。')}</p>}
         <form onSubmit={submit} className="space-y-5">
           {mode === 'register' && <label className="block text-sm font-semibold text-[#334155]">{t('會員姓名')}
@@ -158,11 +176,11 @@ function AuthPanel({ onAuthenticated }) {
           {error && <p role="alert" className="rounded-sm bg-red-50 px-4 py-3 text-sm text-red-700">{t(error)}</p>}
           {message && <p role="status" className="rounded-sm bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{t(message)}</p>}
           <button type="submit" disabled={busy} className="w-full rounded-full bg-[#2b5f8f] px-6 py-3.5 font-semibold text-white hover:bg-[#1c4f7b] disabled:opacity-55">{t(busy ? '處理中…' : mode === 'forgot' ? '寄送重設信' : mode === 'reset' ? '更新密碼' : mode === 'register' ? '建立帳號' : '會員登入')}</button>
-          {['forgot', 'reset'].includes(mode) && <button type="button" onClick={() => setMode('login')} className="min-h-11 w-full text-sm font-semibold text-[#64748b]">{t('返回登入')}</button>}
+          {['forgot', 'reset'].includes(mode) && <button type="button" onClick={backToLogin} className="min-h-11 w-full text-sm font-semibold text-[#64748b]">{t('返回登入')}</button>}
         </form>
         {['login', 'register'].includes(mode) && <div className="mt-7 border-t border-[#e2e8f0] pt-6">
           <p className="mb-4 text-center text-xs font-semibold uppercase tracking-[0.2em] text-[#94a3b8]">{t('或使用')}</p>
-          <GoogleLoginButton onLogin={onAuthenticated} />
+          <GoogleLoginButton onLogin={onAuthenticated} returnTo={returnPath} />
           <button type="button" disabled title={t('需設定 LINE Login Channel')} className="mt-3 flex w-full cursor-not-allowed items-center justify-center gap-3 rounded-sm bg-[#e2e8f0] px-4 py-3 text-sm font-semibold text-[#64748b]"><span className="flex h-6 w-6 items-center justify-center rounded bg-white text-[#06c755]">L</span>{t('LINE 登入尚未啟用')}</button>
         </div>}
       </div>
