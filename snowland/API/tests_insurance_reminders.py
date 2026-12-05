@@ -1,4 +1,5 @@
 import uuid
+from datetime import time, timedelta
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
@@ -10,7 +11,8 @@ from rest_framework.test import APIClient
 
 from API import tests_campus_scope as fixtures
 from Client.models import SiteContent
-from booking.models import MemberDetail, NotificationDelivery, Reservation, ReservationGroup
+from booking.insurance_cutoff import insurance_cutoff_date
+from booking.models import Booking, MemberDetail, NotificationDelivery, Reservation, ReservationGroup
 
 
 class InsuranceReminderTests(TestCase):
@@ -37,6 +39,25 @@ class InsuranceReminderTests(TestCase):
         self.assertEqual(NotificationDelivery.objects.filter(template__channel='email',recipient=self.owner.email).count(), 1)
         self.assertEqual(NotificationDelivery.objects.filter(payload__has_key='in_app_mirror_of').count(), 1)
         self.member.refresh_from_db(); self.assertIsNone(self.member.insurance_completed_at)
+
+    @patch('booking.scheduler.send_gmail', return_value='ok')
+    def test_cutoff_rejects_insurance_preview_and_stale_send_without_blocking_waiver(self, send):
+        cutoff = insurance_cutoff_date(self.tenant)
+        lesson = Booking.objects.create(
+            reservation=self.member.reservation, date=cutoff + timedelta(days=1),
+            start_time=time(9), end_time=time(12),
+        )
+        self.assertEqual(self.api.get(self.url, {'field': 'insurance'}).status_code, 200)
+        lesson.date = cutoff
+        lesson.save(update_fields=['date'])
+        preview = self.api.get(self.url, {'field': 'insurance'})
+        stale_send = self.api.post(self.url, self.payload, format='json')
+        for result in (preview, stale_send):
+            self.assertEqual(result.status_code, 409, result.data)
+            self.assertIn('加保截止', str(result.data))
+        self.assertEqual(self.api.get(self.url, {'field': 'waiver'}).status_code, 200)
+        self.assertFalse(NotificationDelivery.objects.exists())
+        send.assert_not_called()
 
     @patch('booking.scheduler.send_gmail', return_value='ok')
     def test_ineligible_invalidates_an_open_insurance_reminder_but_allows_waiver_reminders(self, send):

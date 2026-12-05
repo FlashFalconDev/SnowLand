@@ -26,6 +26,7 @@ from Resorts.models import (
     Campus, PaymentAccount, OperatingPolicy,
 )
 from Coursekit.models import CourseCategory, CourseType, CourseTemplate, CourseSession, CoursePricing, CoursePricingTier, SeasonSetting, DiscountCode
+from booking.insurance_cutoff import INSURANCE_CUTOFF_MESSAGE, insurance_course_dates, insurance_cutoff_date, insurance_intake_closed
 from booking.models import (
     ReservationGroup, Reservation, Booking, MemberDetail, Payment,
     CancellationRequest, CourseEvaluation, CourseMedia, NotificationTemplate,
@@ -2294,11 +2295,13 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
     sn = serializers.SerializerMethodField()
     campus_name = serializers.CharField(source='reservation.group.campus.name', read_only=True, default='')
     course_dates = serializers.SerializerMethodField()
+    insurance_cutoff_error = serializers.SerializerMethodField()
 
     class Meta:
         model = MemberDetail
         fields = ['id', 'member_name', 'order_number', 'sn', 'campus_name', 'age_range', 'guardian', 'insurance_completed_at', 'insurance_requires_update', 'insurance_id_needs_review', 'waiver_completed_at', 'waiver_requires_resign', 'course_dates', 'can_mark_complete', 'can_remind', 'can_process_insurance',
-                  'insurance_processing_status', 'insurance_premium_amount', 'insurance_premium_currency', 'insurance_processing_updated_at']
+                  'insurance_processing_status', 'insurance_premium_amount', 'insurance_premium_currency', 'insurance_processing_updated_at',
+                  'insurance_cutoff_error']
         read_only_fields = [name for name in fields if name != 'age_range']
 
     def update(self, instance, validated_data):
@@ -2348,9 +2351,14 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
         return bool(request and user_has_admin_permission(request.user, 'insurance_records', getattr(request, 'tenant', None)))
 
     def get_course_dates(self, obj):
-        if obj.reservation.status in {'cancelled','deleted'}:
-            return []
-        return list(obj.reservation.bookings.live().order_by('date').values_list('date', flat=True).distinct())
+        return insurance_course_dates(obj.reservation)
+
+    def get_insurance_cutoff_error(self, obj):
+        if not hasattr(self, '_insurance_cutoff'):
+            self._insurance_cutoff = insurance_cutoff_date(obj.reservation.group.client)
+        if insurance_intake_closed(obj, self._insurance_cutoff):
+            return INSURANCE_CUTOFF_MESSAGE
+        return ''
 
     def get_can_remind(self, obj):
         request = self.context.get('request')
@@ -2379,7 +2387,8 @@ class InsuranceRecordDetailAdminSerializer(InsuranceRecordAdminSerializer):
         return {
             'version': identity_version(obj.insurance_data or {}),
             'can_correct': obj.reservation.status not in {'cancelled', 'deleted'}
-                           and can_correct_insurance_id(request.user, request.tenant),
+                           and can_correct_insurance_id(request.user, request.tenant)
+                           and (bool((obj.insurance_data or {}).get('id_number')) or not self.get_insurance_cutoff_error(obj)),
             'locked': identity_changes_locked(obj, has_deduction=identity_deductions(request.tenant.pk).filter(
                 member_record_id=obj.pk,
             ).exists()),
@@ -2918,10 +2927,13 @@ class CustomerAdminSerializer(serializers.Serializer):
 
 class BookingScheduleAdminSerializer(serializers.ModelSerializer):
     reservation_id = serializers.IntegerField(read_only=True)
-    coach_id = serializers.IntegerField(source='reservation.preferred_coach_id', read_only=True, allow_null=True)
+    coach_id = serializers.SerializerMethodField()
     ability_level = serializers.CharField(source='reservation.max_ability_level', read_only=True, default='')
     is_preferred_coach = serializers.BooleanField(source='reservation.is_preferred_coach', read_only=True, default=False)
-    coach_name = serializers.CharField(source='reservation.preferred_coach.name', read_only=True, default='')
+    coach_name = serializers.SerializerMethodField()
+    preferred_coach_unassigned = serializers.BooleanField(read_only=True, default=False)
+    is_unpaid = serializers.BooleanField(read_only=True, default=False)
+    is_scheduled = serializers.SerializerMethodField()
     group_id = serializers.SerializerMethodField()
     order_number = serializers.CharField(source='reservation.group.order_number', read_only=True, default='')
     sn = serializers.SerializerMethodField()
@@ -2939,7 +2951,7 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'reservation_id', 'group_id', 'order_number', 'sn', 'date', 'start_time', 'end_time',
             'course_name', 'coach_name', 'coach_id', 'ability_level', 'is_preferred_coach', 'user_name', 'resort', 'campus_name', 'campus_is_active',
-            'number_of_people', 'is_scheduled', 'status', 'event_type',
+            'number_of_people', 'is_scheduled', 'preferred_coach_unassigned', 'is_unpaid', 'status', 'event_type',
             'service_type',
         ]
         read_only_fields = fields
@@ -2962,6 +2974,17 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
     def get_group_id(self, obj):
         return obj.reservation.group_id if obj.reservation else None
 
+    def get_coach_id(self, obj):
+        if getattr(obj, 'preferred_coach_unassigned', False):
+            return None
+        return obj.reservation.preferred_coach_id
+
+    def get_coach_name(self, obj):
+        return obj.reservation.preferred_coach.name if self.get_coach_id(obj) else ''
+
+    def get_is_scheduled(self, obj):
+        return obj.is_scheduled and not getattr(obj, 'preferred_coach_unassigned', False)
+
     def get_sn(self, obj):
         group = obj.reservation.group if obj.reservation else None
         if not group:
@@ -2978,7 +3001,7 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
     def get_status(self, obj):
         if obj.reservation and obj.reservation.status == 'completed':
             return 'completed'
-        if obj.is_scheduled:
+        if self.get_is_scheduled(obj):
             return 'scheduled'
         return obj.reservation.status if obj.reservation else 'pending'
 

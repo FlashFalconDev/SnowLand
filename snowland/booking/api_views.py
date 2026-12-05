@@ -32,6 +32,8 @@ from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from collections import deque
 from datetime import datetime, time as dt_time, timedelta
 import logging
+from pathlib import Path
+from traceback import extract_tb
 from uuid import UUID
 
 from Client.models import Client, SiteContent
@@ -67,6 +69,10 @@ from .insurance_identity import (
     ID_CONFLICT, ID_LOCKED, ID_REQUIRED, ID_TYPES, identity_changes_locked, identity_deductions,
     identity_version, insurance_id_ready, insurance_id_valid, mask_id_number, normalize_id_number,
     stored_identity_fields,
+)
+from .insurance_cutoff import (
+    INSURANCE_CUTOFF_MESSAGE, INSURANCE_ONLY_FIELDS, changes_insurance_fields, insurance_cutoff_date,
+    insurance_intake_closed, preserve_insurance_intake, with_insurance_history,
 )
 from .participant_forms import GUARDIAN_AGE_LIMIT, insurance_details_complete, participant_age, signer_details_complete
 from .participant_invitations import InvitationError, accept_invitation, binding_status, check_invitation, issue_invitation
@@ -3187,7 +3193,7 @@ class MemberCenterAPI(APIView):
                 'reservations': reservations,
             })
 
-        member_details = list(MemberDetail.objects.live().filter(
+        member_details = list(with_insurance_history(MemberDetail.objects.live().filter(
             Q(user=request.user) | Q(guardian=request.user),
             reservation__group__client=tenant,
         ).select_related(
@@ -3195,7 +3201,7 @@ class MemberCenterAPI(APIView):
             'reservation__course_template', 'reservation__preferred_coach', 'user',
         ).prefetch_related('reservation__bookings').order_by(
             '-reservation__group__created_at', 'reservation_id', 'id',
-        ))
+        )))
         student_counts = {}
         student_numbers = {}
         # Number seats across the whole course, not just the current viewer's visible learners.
@@ -3211,8 +3217,10 @@ class MemberCenterAPI(APIView):
         charged_members = set(identity_deductions(tenant.pk).filter(
             member_record_id__in=[member.pk for member in member_details],
         ).values_list('member_record_id', flat=True)) if snowland_insurance else set()
+        cutoff = insurance_cutoff_date(tenant) if member_details else None
         pre_course_forms = [{
             'id': member.id,
+            'insurance_cutoff_error': INSURANCE_CUTOFF_MESSAGE if insurance_intake_closed(member, cutoff) else '',
             'reservation_id': member.reservation_id,
             'learner_id': member.learner_id,
             'can_link_learner': member.reservation.status not in {'completed', 'cancelled', 'deleted'},
@@ -3450,10 +3458,22 @@ class MemberCenterAPI(APIView):
             if not isinstance(insurance_data, dict):
                 return Response({'error': '保險資料格式不正確'}, status=400)
             snowland_insurance = tenant.internal_code == 'snowland'
+            cutoff_closed = insurance_intake_closed(member, insurance_cutoff_date(tenant))
+            existing_insurance = member.insurance_data or {}
+            if cutoff_closed:
+                if changes_insurance_fields(insurance_data, existing_insurance):
+                    return Response({'error': INSURANCE_CUTOFF_MESSAGE}, status=400)
+                insurance_data = {
+                    **insurance_data,
+                    **{key: existing_insurance.get(key) for key in INSURANCE_ONLY_FIELDS},
+                }
+                if snowland_insurance:
+                    insurance_data.pop('id_type', None)
+                    insurance_data.pop('id_number', None)
             document_fields = {}
             document_changed = False
             if snowland_insurance:
-                existing = member.insurance_data or {}
+                existing = existing_insurance
                 document_fields = stored_identity_fields(existing)
                 version = identity_version(existing)
                 submitted = request.data.get('insurance_id_version')
@@ -3555,6 +3575,12 @@ class MemberCenterAPI(APIView):
                     'questions': fields,
                     'answers': {field['key']: answers[field['key']] for field in fields if field['key'] in answers},
                 }
+            if cutoff_closed:
+                previous_answers = saved_section_answers(member, waiver_document, 'insurance')
+                if any(value != previous_answers.get(key)
+                       for key, value in answers_snapshot['insurance']['answers'].items()):
+                    return Response({'error': INSURANCE_CUTOFF_MESSAGE}, status=400)
+                answers_snapshot['insurance'] = member.pre_course_answers.get('insurance', answers_snapshot['insurance'])
             existing_experience = member.pre_course_answers.get('experience')
             if existing_experience is not None:
                 answers_snapshot['experience'] = existing_experience
@@ -3575,10 +3601,11 @@ class MemberCenterAPI(APIView):
                 uses_handwritten_form = member.online_waiver_signatures.filter(signed_at=member.waiver_completed_at).exists()
             guardian_id_missing = (uses_handwritten_form and tenant.internal_code == 'snowland'
                                    and requires_guardian and not guardian_id_number)
-            insurance_complete = insurance_details_complete(insurance_data, require_valid_id=snowland_insurance) and required_answers_complete(
-                answers_snapshot['insurance']['questions'], answers,
-            )
-            if waiver_agreed and not required_answers_complete(questions, answers):
+            insurance_complete = not cutoff_closed and insurance_details_complete(
+                insurance_data, require_valid_id=snowland_insurance,
+            ) and required_answers_complete(answers_snapshot['insurance']['questions'], answers)
+            signing_questions = section_questions(waiver_document, 'waiver') if cutoff_closed else questions
+            if waiver_agreed and not required_answers_complete(signing_questions, answers):
                 return Response({'error': '請先填寫課前表單中的必填題目'}, status=400)
             media_consent = str(request.data.get('media_consent') or '')
             if waiver_agreed and signer_role == 'guardian' and (not guardian_name or not guardian_relationship):
@@ -3641,12 +3668,12 @@ class MemberCenterAPI(APIView):
             member.snowboard_skills = snowboard_skills
             member.ski_skills = ski_skills
             member.insurance_data = insurance_data
-            member.pre_course_answers = answers_snapshot
+            member.pre_course_answers = preserve_insurance_intake(member, answers_snapshot)
             member.waiver_signature = waiver_signature if waiver_agreed else ''
             member.waiver_document_version = waiver_document['version'] if waiver_agreed else ''
             member.waiver_document_snapshot = waiver_document['body'] if waiver_agreed else ''
             member.media_consent = media_consent if waiver_agreed else ''
-            member.insurance_completed_at = timezone.now() if insurance_complete else None
+            member.insurance_completed_at = (member.insurance_completed_at or timezone.now()) if insurance_complete else None
             member.waiver_completed_at = signed_at
             if waiver_agreed:
                 member.waiver_resign_required = False
@@ -5182,6 +5209,10 @@ class MemberAuthAPI(APIView):
         }
 
 
+def google_login_error(error_code, message, status, *, code=None):
+    return Response({'code': status if code is None else code, 'msg': message, 'error_code': error_code}, status=status)
+
+
 class GoogleLoginAPI(APIView):
     """
     POST /booking/<client_code>/api/google-login/
@@ -5249,7 +5280,7 @@ class GoogleLoginAPI(APIView):
         except TenantResolutionError as exc:
             return Response({'error': str(exc)}, status=404)
         import json
-        import time
+        from google.auth.exceptions import TransportError
         from django.contrib.auth.models import User
         from Control.models import UserProfile
 
@@ -5259,21 +5290,31 @@ class GoogleLoginAPI(APIView):
         if request.body:
             try:
                 body = json.loads(request.body)
-                credential = body.get('credential')
+                if isinstance(body, dict):
+                    credential = body.get('credential')
             except json.JSONDecodeError:
                 pass
 
         # 方式 1: 前端發送 Google JWT credential
         if credential:
+            if not isinstance(credential, str):
+                return google_login_error('credential_rejected', 'Google 登入憑證格式不正確', 400)
             try:
                 from snowland.google_auth import verify_google_oauth2_token
 
                 # 驗證 Google JWT token
                 configured_google_client_id = google_client_id(tenant)
                 if not configured_google_client_id:
-                    return Response({'code': 503, 'msg': 'Google 登入尚未完成設定'}, status=503)
+                    return google_login_error('configuration', 'Google 登入尚未完成設定', 503)
 
-                idinfo = verify_google_oauth2_token(credential, configured_google_client_id)
+                try:
+                    idinfo = verify_google_oauth2_token(credential, configured_google_client_id, timeout=4)
+                except TransportError:
+                    return google_login_error('verification_unavailable', 'Google 驗證服務暫時無法使用，請稍後重試', 503)
+                except ValueError as error:
+                    if 'audience' in str(error).lower():
+                        return google_login_error('audience_mismatch', 'Google 登入設定與此學校不符，請聯絡客服', 400)
+                    return google_login_error('credential_rejected', 'Google 登入憑證無法驗證，請重新登入', 400)
 
                 # 獲取用戶資訊
                 email = idinfo.get('email')
@@ -5281,7 +5322,7 @@ class GoogleLoginAPI(APIView):
                 picture = idinfo.get('picture')
 
                 if not email:
-                    return Response({'code': 400, 'msg': 'Google token 中缺少 email'})
+                    return google_login_error('credential_rejected', 'Google token 中缺少 email', 200, code=400)
 
                 # 獲取或創建 Django User
                 user, _ = User.objects.get_or_create(
@@ -5296,7 +5337,7 @@ class GoogleLoginAPI(APIView):
                 with transaction.atomic():
                     user = User.objects.select_for_update().get(pk=user.pk)
                     if not user.is_active:
-                        return Response({'code': 403, 'msg': '會員帳號已停用'}, status=403)
+                        return google_login_error('account_disabled', '會員帳號已停用', 403)
                     UserProfile.objects.get_or_create(user=user)
                     profile = school_member_profile(user, tenant)
                     user.backend = 'django.contrib.auth.backends.ModelBackend'
@@ -5321,10 +5362,13 @@ class GoogleLoginAPI(APIView):
                     'jwt': jwt_token,
                 })
 
-            except Exception as e:
-                import traceback
-                traceback.print_exc()
-                return Response({'code': 400, 'msg': f'Google token 驗證失敗: {str(e)}'})
+            except User.MultipleObjectsReturned:
+                return google_login_error('account_conflict', '此 Google 帳號對應多筆會員資料，請聯絡客服核對', 409)
+            except Exception as error:
+                location = extract_tb(error.__traceback__, limit=-1)[0]
+                logger.error('Google login could not establish a session (%s at %s:%s in %s)',
+                             type(error).__name__, Path(location.filename).name, location.lineno, location.name)
+                return google_login_error('session_unavailable', '無法建立登入工作階段，請稍後重試', 500)
 
         # 方式 2: 檢查是否已登入（Django allauth session）
         if request.user.is_authenticated:

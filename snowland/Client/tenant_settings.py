@@ -174,6 +174,14 @@ def _vehicle_review_settings(client):
     return config if isinstance(config, dict) else {}
 
 
+def insurance_cutoff_days(client):
+    config = ModuleSetting.objects.filter(
+        client=client, module__module_sid='booking', module__is_active=True, is_active=True,
+    ).values_list('settings', flat=True).first()
+    days = config.get('insurance_cutoff_days') if isinstance(config, dict) else None
+    return days if type(days) is int and 0 <= days <= 365 else 1
+
+
 def insurance_eligibility_settings(client) -> tuple[bool, bool]:
     """Return explicit (enabled, allow_admin) flags from the active booking settings."""
     config = ModuleSetting.objects.filter(

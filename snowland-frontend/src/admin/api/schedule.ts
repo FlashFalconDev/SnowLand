@@ -23,6 +23,8 @@ export interface ScheduleBooking {
   coach_id?: number | null
   ability_level?: string
   is_preferred_coach?: boolean
+  preferred_coach_unassigned?: boolean
+  is_unpaid?: boolean
   user_name: string
   resort: string
   campus_name: string

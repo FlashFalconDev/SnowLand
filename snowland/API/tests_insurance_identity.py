@@ -1,9 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import time, timedelta
 from threading import Barrier
 from uuid import uuid4
 
 from django.contrib.auth.models import User
 from django.db import connections
+from django.forms import modelform_factory
 from django.test import SimpleTestCase, TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
 
@@ -12,10 +14,12 @@ from API.tests_insurance_ledger import authenticated, premium_data
 from Client.models import Client, ModuleInfo, ModuleSetting
 from Control.models import TenantStaffMembership, TenantStaffPosition
 from Resorts.models import Campus
+from booking.admin import MemberDetailAdminForm
+from booking.insurance_cutoff import insurance_cutoff_date
 from booking.insurance_identity import insurance_id_valid
 from booking.insurance_ledger import append_entry
 from booking.models import (
-    InsuranceIdentityCorrection, InsuranceLedgerEntry, InsurancePrepaidAccount, MemberDetail,
+    Booking, InsuranceIdentityCorrection, InsuranceLedgerEntry, InsurancePrepaidAccount, MemberDetail,
     MemberWaiverSignature, Reservation, ReservationGroup,
 )
 
@@ -79,6 +83,72 @@ class InsuranceIdentityFixtures:
 
 
 class InsuranceIdentityApiTests(InsuranceIdentityFixtures, TestCase):
+    def add_lesson_at_cutoff(self):
+        return Booking.objects.create(
+            reservation=self.member.reservation, date=insurance_cutoff_date(self.tenant),
+            start_time=time(9), end_time=time(12),
+        )
+
+    def test_existing_processing_continues_after_document_correction_at_cutoff(self):
+        self.add_lesson_at_cutoff()
+        self.member.insurance_data = {'id_number': LEGACY}
+        self.member.insurance_processing_status = 'processing'
+        self.member.save(update_fields=['insurance_data', 'insurance_processing_status'])
+
+        self.assertEqual(self.admin.post(self.correct_url, self.correction(), format='json').status_code, 200)
+        self.member.refresh_from_db()
+        self.assertEqual(self.member.insurance_processing_status, 'checking')
+        self.assertIsNone(self.member.insurance_completed_at)
+        self.assertIsNone(self.member.insurance_premium_amount)
+        self.assertEqual(self.admin.get(self.detail_url).data['insurance_cutoff_error'], '')
+        self.assertEqual(self.site.get(MEMBER_URL).data['pre_course_forms'][0]['insurance_cutoff_error'], '')
+        processed = self.admin.post(self.detail_url + 'processing/', premium_data(
+            None, expected=self.member.insurance_processing_updated_at.isoformat(),
+        ), format='json')
+        self.assertEqual(processed.status_code, 200, processed.data)
+        self.assertEqual(self.admin.post(self.detail_url + 'complete/', {'field': 'insurance'}, format='json').status_code, 200)
+
+    def test_document_correction_alone_does_not_open_new_intake_at_cutoff(self):
+        self.add_lesson_at_cutoff()
+        self.member.insurance_data = {'id_number': LEGACY}
+        self.member.save(update_fields=['insurance_data'])
+
+        self.assertEqual(self.admin.post(self.correct_url, self.correction(), format='json').status_code, 200)
+        self.member.refresh_from_db()
+        processed = self.admin.post(self.detail_url + 'processing/', premium_data(
+            None, expected=self.member.insurance_processing_updated_at.isoformat(),
+        ), format='json')
+        self.assertEqual(processed.status_code, 400, processed.data)
+        self.assertIn('加保截止', processed.data['msg'])
+
+    def test_member_can_finish_an_existing_form_after_saving_an_incomplete_draft_at_cutoff(self):
+        lesson = self.add_lesson_at_cutoff()
+        lesson.date += timedelta(days=1)
+        lesson.save(update_fields=['date'])
+        first = self.site.post(MEMBER_URL, self.member_payload(document_data(NATIONAL)), format='json')
+        self.assertTrue(first.data['insurance_completed'])
+
+        lesson.date -= timedelta(days=1)
+        lesson.save(update_fields=['date'])
+        draft = self.site.post(MEMBER_URL, self.member_payload({'full_name': ''}, insurance_id_version=1), format='json')
+        self.assertEqual(draft.status_code, 200, draft.data)
+        self.assertFalse(draft.data['insurance_completed'])
+        finished = self.site.post(MEMBER_URL, self.member_payload({'address': 'QA 地址'}, insurance_id_version=1), format='json')
+        self.assertEqual(finished.status_code, 200, finished.data)
+        self.assertTrue(finished.data['insurance_completed'])
+
+    def test_django_admin_blocks_new_documents_at_cutoff(self):
+        self.add_lesson_at_cutoff()
+        form_class = modelform_factory(MemberDetail, form=MemberDetailAdminForm,
+            fields=('reservation', 'insurance_data', 'pre_course_answers'))
+        form = form_class(instance=self.member, data={
+            'reservation': self.member.reservation_id,
+            'insurance_data': document_data(NATIONAL),
+            'pre_course_answers': {'insurance_intake_started': True},
+        })
+        self.assertFalse(form.is_valid())
+        self.assertIn('加保截止', str(form.non_field_errors()))
+
     def test_member_can_save_blank_then_normalized_documents(self):
         draft = self.site.post(MEMBER_URL, self.member_payload(), format='json')
         self.assertEqual(draft.status_code, 200)
