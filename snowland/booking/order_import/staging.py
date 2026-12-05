@@ -265,6 +265,7 @@ def proposed_assignments(tenant, candidates):
     coach_ids = {lesson.coach.pk for _, lesson in fixed}
     dates = {lesson.slot.date for _, lesson in fixed}
     busy = manual_assignment_occupancy(coach_ids, dates, hold_client_id=tenant.pk) if coach_ids else defaultdict(list)
+    planned = defaultdict(list)
     for designated in (True, False):
         eligible = defaultdict(list)
         for candidate, lesson in fixed:
@@ -280,6 +281,8 @@ def proposed_assignments(tenant, candidates):
                 eligible[lesson.coach.pk].append((candidate, lesson, slot))
         for coach_id, lessons in eligible.items():
             for index, (candidate, lesson, slot) in enumerate(lessons):
+                # Automatic orders must avoid eligible fixed slots, including conflicts awaiting review.
+                planned[coach_id].append(slot)
                 if is_conflict(*slot, (other for i, (_, _, other) in enumerate(lessons) if i != index)):
                     candidate.add_issue(
                         'coach_conflict', '同批次有同優先級的訂單指定此教練在重疊時段上課。',
@@ -288,13 +291,6 @@ def proposed_assignments(tenant, candidates):
                 else:
                     busy[coach_id].append((0, slot))
                     candidate.assignments[lesson.row_number] = lesson.coach
-    planned = defaultdict(list)
-    for candidate, lesson in fixed:
-        # Keep valid fixed lessons ahead of automatic orders even if another
-        # lesson in the same order needs manual assignment.
-        if lesson.row_number in candidate.assignments:
-            slot = lesson.slot
-            planned[lesson.coach.pk].append((slot.date, slot.start_time, slot.end_time))
 
     requested_slots = Counter()
     now = timezone.localtime(timezone=TAIPEI)

@@ -1348,7 +1348,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                   <p className="font-medium">原指定教練　{importDesignation.coach_name || '教練資料已無法取得'}</p>
                   <ul className="space-y-1">
                     {r.bookings.map((booking) => (
-                      <li key={booking.id}>{booking.date} {formatTime(booking.start_time)}–{formatTime(booking.end_time)}　{importDesignation.reasons[booking.id]}</li>
+                      <li key={booking.id}>{booking.date} {formatTime(booking.start_time)}–{formatTime(booking.end_time)}　匯入時原因：{importDesignation.reasons[booking.id]}</li>
                     ))}
                   </ul>
                   {canEdit && !editing && typeof originalCoachId === 'number' && (
