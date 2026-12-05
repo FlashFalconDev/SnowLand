@@ -66,6 +66,7 @@ from booking.operations import (
     confirm_course_completion, course_completion_block_reason,
     reset_rescheduled_assessment, sync_pending_assessment_coach, transfer_report_rejection_data,
 )
+from booking.order_recovery import pending_expiry_source, preview_recovery, recovery_base_amount, restore_order
 from booking.order_testing import (
     FinancialHistoryTestOrderError, InsuranceLedgerTestOrderError, exclude_test_orders, financial_history_reasons,
     set_order_test_status,
@@ -2217,6 +2218,13 @@ class OrderAdminViewSet(ModelViewSet):
         detail = serializer.data
         if not is_campus_viewer:
             detail['manual_payment_posting_date_mode'] = manual_payment_posting_date_mode(request.tenant)
+            expiry = pending_expiry_source(instance, instance.latest_live_payment())
+            if expiry:
+                from booking.currency import settlement_summary
+                detail['expired_course_recovery'] = {
+                    'can_restore': self._can_restore_expired_order(request),
+                    'payable': settlement_summary(instance, base_amount=recovery_base_amount(instance, expiry)),
+                }
             if user_has_admin_permission(request.user, 'order_edit', request.tenant):
                 detail['can_schedule_unassigned'] = console_schedule_choices(instance).exists()
             import_payment = instance.payments.live().filter(DataJSON__has_key='import_lesson_notes').first()
@@ -2241,6 +2249,31 @@ class OrderAdminViewSet(ModelViewSet):
                 for payment in instance.payments_by_recency[1:] if payment.unrejected_transfer_report
             ]
         return Response({'code': 200, 'msg': 'OK', 'data': detail})
+
+    def _can_restore_expired_order(self, request):
+        return _is_headquarters(request) and user_has_admin_permission(request.user, 'order_edit', request.tenant)
+
+    @action(detail=True, methods=['get', 'post'], url_path='restore-expired')
+    @transaction.atomic
+    def restore_expired(self, request, *args, **kwargs):
+        from rest_framework.authentication import SessionAuthentication
+
+        if not self._can_restore_expired_order(request):
+            raise PermissionDenied('只有具備修改與排課權限的總部管理員可復原逾期取消訂單')
+        if request.method == 'GET':
+            return Response({'code': 200, 'data': preview_recovery(self.get_object(), request.user)})
+
+        SessionAuthentication().enforce_csrf(request)
+        data = request.data
+        if (not isinstance(data, dict) or set(data) - {'quote_token', 'legacy_verified'}
+                or not isinstance(data.get('quote_token'), str) or not 0 < len(data['quote_token']) <= 2000
+                or type(data.get('legacy_verified', False)) is not bool):
+            raise ValidationError('請先取得復原預覽，再確認復原。')
+        Client.objects.select_for_update().get(pk=request.tenant.pk)
+        group = get_object_or_404(self._order_scope().select_for_update(), pk=kwargs['pk'])
+        result = restore_order(group, request.user, data['quote_token'], legacy_verified=data.get('legacy_verified', False))
+        message = '此訂單的逾期課程已復原' if result.get('already_restored') else '已復原逾期取消的課程'
+        return Response({'code': 200, 'msg': message, 'data': result})
 
     @action(detail=True, methods=['post'], url_path='test-status')
     @transaction.atomic
@@ -2580,6 +2613,8 @@ class OrderAdminViewSet(ModelViewSet):
         reopening_payment = (payment is not None and payment.status == 'expired'
                              and payment_status in ('unpaid', 'pending'))
         was_paid = bool(payment and payment.status == 'paid')
+        expiry = pending_expiry_source(instance, payment) if payment_status == 'paid' else None
+        recovery_hint = bool(expiry and not was_paid)
         if was_paid and payment_status != 'paid':
             from booking.amendment_workflow import active_refunds
             if active_refunds(instance).exists():
@@ -2607,7 +2642,8 @@ class OrderAdminViewSet(ModelViewSet):
             loyalty = OrderLoyalty.objects.filter(group=instance).first()
             if loyalty and (
                 (loyalty.paid_base is not None and payment_status != 'paid')
-                or (payment_status == 'paid' and not instance.reservations.live().exclude(status__in=('cancelled', 'deleted')).exists())
+                or (payment_status == 'paid' and not expiry
+                    and not instance.reservations.live().exclude(status__in=('cancelled', 'deleted')).exists())
             ):
                 return Response({'code':400,'msg':'此訂單已結算會員紅利或已取消，請使用正式退款流程核對'}, status=400)
         foreign_receipt = None
@@ -2615,11 +2651,12 @@ class OrderAdminViewSet(ModelViewSet):
         if payment_status == 'paid' and foreign_currency((instance.currency_snapshot or {}).get('currency')):
             if not was_paid:
                 from booking.currency import order_settlement
-                expected=order_settlement(instance)
+                expected=order_settlement(instance, base_amount=recovery_base_amount(instance, expiry) if expiry else None)
                 if data.get('payment_currency') != expected['currency'] or type(data.get('payment_received_amount')) is not int or data['payment_received_amount'] != expected['amount']:
                     return Response({'code':400,'msg':'請核對銀行實收原幣金額，確認幣別及金額與本單相同後再標記已付款'},status=400)
                 foreign_receipt={**expected,'confirmed_at':timezone.now().isoformat(),'confirmed_by_id':request.user.pk}
-        if payment_status and instance.reservations.live().filter(shared_course_class__status='collecting').exists():
+        collecting = instance.reservations.live().filter(shared_course_class__status='collecting')
+        if payment_status and (collecting.exclude(pk__in=expiry['previous_statuses']) if expiry else collecting).exists():
             return Response({'code': 400, 'msg': '團體班仍在湊班中，成班後才能修改付款狀態'}, status=400)
         if not isinstance(reservation_updates, list) or not isinstance(booking_updates, list):
             return Response({'code': 400, 'msg': '訂單變更格式錯誤'}, status=400)
@@ -2751,7 +2788,8 @@ class OrderAdminViewSet(ModelViewSet):
             receipt = foreign_receipt
             if payment_status == 'paid' and not was_paid and receipt is None:
                 from booking.currency import settlement_summary
-                receipt = {**settlement_summary(instance), 'confirmed_at': timezone.now().isoformat(),
+                receipt = {**settlement_summary(instance, base_amount=recovery_base_amount(instance, expiry) if expiry else None),
+                           'confirmed_at': timezone.now().isoformat(),
                            'confirmed_by_id': request.user.pk}
             if receipt is not None:
                 payload=current.DataJSON if isinstance(current.DataJSON,dict) else {}
@@ -2762,15 +2800,21 @@ class OrderAdminViewSet(ModelViewSet):
                 save_reopened_payment(instance, current)
             else:
                 current.save()
-            if payment_status == 'paid' and not was_paid:
+            if payment_status == 'paid' and not was_paid and not expiry:
                 from booking.capacity import record_paid_capacity_conflict
                 record_paid_capacity_conflict(instance, current, user=request.user)
-            if payment_status == 'paid' and not (was_paid and posting_date_supplied):
+            if payment_status == 'paid' and not expiry and not (was_paid and posting_date_supplied):
                 from booking.currency import settlement_summary
                 from booking.loyalty import sync_order_loyalty
                 sync_order_loyalty(instance, confirmed_base=settlement_summary(instance)['base_amount'])
                 from booking.operations import schedule_group_notifications
                 schedule_group_notifications(instance, 'payment_confirmed')
+
+        def save_response(message):
+            if recovery_hint:
+                return Response({'code': 200, 'msg': f'{message}。逾期取消的課程須另行預覽並確認復原。',
+                                 'restore_expired_courses': True})
+            return Response({'code': 200, 'msg': message})
 
         if booking_changes:
             from booking.scheduler import ManualAssignmentReason, is_conflict, manual_assignment_occupancy
@@ -2894,14 +2938,14 @@ class OrderAdminViewSet(ModelViewSet):
                 message = f'已儲存付款狀態及 {changed_count} 筆課程資料'
             else:
                 message = f'已儲存（更新 {changed_count} 筆資料）'
-            return Response({'code': 200, 'msg': message})
+            return save_response(message)
 
         elif action == 'schedule':
             edited_ids = {change['reservation'].pk for change in coach_changes}
             edited_ids.update(change['booking'].reservation_id for change in booking_changes)
             if not edited_ids and not console_schedule_choices(instance).exists():
                 save_payment_status()
-                return Response({'code': 200, 'msg': '付款狀態已儲存' if payment_status else '沒有變更，無需排課'})
+                return save_response('付款狀態已儲存' if payment_status else '沒有變更，無需排課')
             if edited_ids and photography_reservations(instance).filter(pk__in=edited_ids).exists():
                 return Response({'code': 400, 'msg': '攝影課請使用「只儲存」由行政安排'}, status=400)
 
@@ -2959,10 +3003,7 @@ class OrderAdminViewSet(ModelViewSet):
                     if reservations_to_assign:
                         sync_group_payment_window(instance)
                     record_order_revision(instance, user=request.user, change_type='modify', reason=data.get('reason', '後台修改並重新排課'))
-                return Response({
-                    'code': 200,
-                    'msg': f'排課成功！已處理 {len(reservations_to_assign)} 組待排課程',
-                })
+                return save_response(f'排課成功！已處理 {len(reservations_to_assign)} 組待排課程')
             except PaymentReopenConflict:
                 raise
             except Exception as exc:
