@@ -18,7 +18,7 @@ from booking.order_testing import exclude_test_orders
 from .admin_views import IsTenantManager, _require_admin_permission, _campus_ids
 
 
-def visible_customer_ids(request):
+def visible_customer_ids(request, *, hide_archived_only=False):
     groups = exclude_test_orders(ReservationGroup.objects.live()).filter(client=request.tenant)
     scoped = not request.can_view_all_campuses or request.selected_campus_id is not None
     if scoped:
@@ -28,8 +28,15 @@ def visible_customer_ids(request):
         return set(ids)
     # A returning student must be reviewable before placing their first new order.
     from Client.models import ClientMemberProfile
-    return (set(ids) | set(MemberLoyaltyAccount.objects.filter(client=request.tenant).values_list('user_id', flat=True))
-        | set(ClientMemberProfile.objects.filter(client=request.tenant).values_list('user_id', flat=True)))
+    active_ids = set(ids)
+    profile_ids = set(MemberLoyaltyAccount.objects.filter(client=request.tenant).values_list('user_id', flat=True))
+    profile_ids.update(ClientMemberProfile.objects.filter(client=request.tenant).values_list('user_id', flat=True))
+    if hide_archived_only:
+        archived_ids = ReservationGroup.all_objects.filter(
+            client=request.tenant, is_deleted=True,
+        ).exclude(user=None).values_list('user_id', flat=True)
+        profile_ids.difference_update(archived_ids)
+    return active_ids | profile_ids
 
 
 def can_review_loyalty(user, tenant):

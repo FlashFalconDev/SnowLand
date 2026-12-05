@@ -32,6 +32,7 @@ type Entry = {
 type VehicleExpense = { id: number; kind: keyof typeof categories; amount_yen: number; trip_id: number; trip__starts_at: string }
 type Page<T> = { rows: T[]; page: number; pages: number }
 type Desk = {
+  includes_archived_entries?: boolean
   balance: string; currency: 'JPY'; expenses: Page<Expense>; entries: Page<Entry>; vehicle_expenses?: VehicleExpense[]
 }
 type Save = (endpoint: string, body: FormData | object) => Promise<boolean>
@@ -216,6 +217,7 @@ export default function VehiclePettyCashPage({ personal = false }: { personal?: 
       <section className={card} aria-label="可用餘額">
         <p className={muted}>全校車輛零用金可用餘額（JPY）</p>
         <p className="text-3xl font-bold tabular-nums">{formatAmount(data.balance)}</p>
+        {data.includes_archived_entries && <p className={muted}>餘額含已封存項目，相關明細已隱藏。</p>}
       </section>
       <CashForm personal={personal} sources={data.vehicle_expenses ?? []} busy={actionsBusy} save={save} />
       <section className={card} aria-labelledby="cash-expenses-heading">

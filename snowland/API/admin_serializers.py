@@ -2751,6 +2751,20 @@ class PayrollLineAdminSerializer(serializers.ModelSerializer):
 
 
 class PayrollStatementAdminSerializer(serializers.ModelSerializer):
+    includes_archived_lines = serializers.BooleanField(read_only=True)
+
+    def to_representation(self, instance):
+        from Coach.payroll_documents import document_digest
+        from .finance_visibility import payroll_console_document, payroll_console_settlement
+        data = super().to_representation(instance)
+        snapshot, hidden = payroll_console_settlement(instance)
+        data.update(settlement_snapshot=snapshot, includes_archived_lines=hidden)
+        document = payroll_console_document(instance, hidden=hidden)
+        data.update(document_snapshot=document, document_digest=document_digest(document))
+        if hidden:
+            data.update(signature_file_url='', notes='')
+        return data
+
     settlement_snapshot = serializers.JSONField(read_only=True)
     coach_name = serializers.CharField(source='coach.name', read_only=True)
     campus_name = serializers.CharField(source='campus.name', read_only=True)
@@ -2776,7 +2790,7 @@ class PayrollStatementAdminSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = PayrollStatement
-        fields = ['id', 'coach', 'coach_name', 'campus', 'campus_name', 'period_start', 'period_end', 'course_pay', 'specified_fees', 'referral_commission', 'assistance_pay', 'supervisor_allowance', 'adjustment', 'total_amount', 'settlement_snapshot', 'status', 'notes', 'lines', 'published_at', 'confirmation_deadline', 'review_token', 'confirmed_at', 'confirmation_method', 'confirmation_timezone', 'document_snapshot', 'document_digest', 'signature_file_url', 'signer_name', 'signed_at', 'created_at', 'updated_at']
+        fields = ['id', 'coach', 'coach_name', 'campus', 'campus_name', 'period_start', 'period_end', 'course_pay', 'specified_fees', 'referral_commission', 'assistance_pay', 'supervisor_allowance', 'adjustment', 'total_amount', 'settlement_snapshot', 'status', 'notes', 'lines', 'published_at', 'confirmation_deadline', 'review_token', 'confirmed_at', 'confirmation_method', 'confirmation_timezone', 'document_snapshot', 'document_digest', 'signature_file_url', 'signer_name', 'signed_at', 'includes_archived_lines', 'created_at', 'updated_at']
         read_only_fields = fields
 
     def validate(self, attrs):

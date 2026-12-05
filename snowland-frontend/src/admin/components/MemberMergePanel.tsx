@@ -110,10 +110,10 @@ export default function MemberMergePanel({ customer, targets, onBusy, onCancel, 
             </div>
           )}
           <h4 className="font-semibold">待移轉的訂單</h4>
-          {plan.orders.length ? (
+          {plan.orders.some(order => !order.is_deleted) ? (
             <ul className="max-h-40 list-disc overflow-auto pl-5">
-              {plan.orders.map((order) => <li key={order.pk}>{order.order_number || `#${order.pk}`}
-                {order.is_deleted && '（已封存）'}{order.is_test && '（測試）'}</li>)}
+              {plan.orders.filter(order => !order.is_deleted).map((order) => <li key={order.pk}>{order.order_number || `#${order.pk}`}
+                {order.is_test && '（測試）'}</li>)}
             </ul>
           ) : <p>來源帳號沒有訂單。</p>}
           <h4 className="font-semibold">資料異動</h4>

@@ -7,7 +7,7 @@ from datetime import timedelta
 
 from django.contrib.auth.models import AnonymousUser
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Prefetch, Q
 from django.http import QueryDict
 from django.utils import timezone
 
@@ -26,7 +26,7 @@ from booking.api_views import (
     get_group_payment_hold,
 )
 from booking.capacity import PAYMENT_CAPACITY_CODE
-from booking.models import Payment, ReservationGroup
+from booking.models import Payment, Reservation, ReservationGroup
 
 from .flow import (
     checkout_missing_fields,
@@ -875,9 +875,10 @@ def require_payment_capacity(groups):
 
 
 def payment_snapshot_for_groups(client, group_ids, *, recheck_capacity=True):
-    groups = ReservationGroup.objects.filter(client=client, id__in=group_ids).prefetch_related(
-        "reservations",
-        "payments",
+    groups = ReservationGroup.objects.live().filter(client=client, id__in=group_ids).prefetch_related(
+        Prefetch("reservations", Reservation.objects.live().exclude(status__in=["deleted", "cancelled"]),
+                 to_attr="payment_reservations"),
+        Prefetch("payments", Payment.objects.live().order_by("-created_at", "-pk"), to_attr="payment_rows"),
     )
     by_id = {group.id: group for group in groups}
     if set(int(group_id) for group_id in group_ids) != set(by_id):
@@ -889,10 +890,10 @@ def payment_snapshot_for_groups(client, group_ids, *, recheck_capacity=True):
     total_amount = 0
     for group_id in group_ids:
         group = by_id[int(group_id)]
-        payment = group.payments.order_by("-created_at").first()
+        payment = next(iter(group.payment_rows), None)
         details = []
         group_total = 0
-        for reservation in group.reservations.exclude(status__in=["deleted", "cancelled"]):
+        for reservation in group.payment_reservations:
             details.append({
                 "reservation_id": reservation.id,
                 "course_fee": reservation.course_fee,
@@ -945,7 +946,7 @@ def submit_bank_transfer(session, sender_account):
         raise ValueError("訂單歸屬驗證失敗")
     require_payment_capacity(groups)
     for group in groups:
-        payment, _ = Payment.objects.get_or_create(
+        payment, _ = Payment.objects.live().get_or_create(
             reservation_group=group,
             defaults={"user": session.user, "status": "pending", "payment_method": "TT"},
         )
@@ -1053,11 +1054,15 @@ def confirm_quoted_session(
         if invocation.status == ChatBookingToolInvocation.STATUS_SUCCEEDED:
             output = invocation.output_data
             group_ids = output.get("reservation_group_ids", [])
+            if group_ids:
+                groups = list(ReservationGroup.objects.live().filter(
+                    client_id=locked_session.client_id, pk__in=group_ids,
+                ))
+                if {group.pk for group in groups} != set(group_ids):
+                    return ConfirmBookingResult(False, {}, 409, "原訂單已無法使用", replayed=True)
             if output.get("requires_payment") and group_ids:
                 try:
-                    require_payment_capacity(ReservationGroup.objects.live().filter(
-                        client_id=locked_session.client_id, pk__in=group_ids,
-                    ))
+                    require_payment_capacity(groups)
                 except ChatBookingConflict as exc:
                     # Replay the created order, but keep stale payment instructions out of the reply.
                     output = {

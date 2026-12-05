@@ -21,7 +21,9 @@ from django.conf import settings
 from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
 from django.db.models import Case, Count, Exists, Max, OuterRef, Prefetch, Q, Subquery, Sum, Value, When
-from django.db.models.functions import Coalesce, Concat
+from django.db.models import CharField as ModelCharField
+from django.db.models.fields.json import KeyTextTransform
+from django.db.models.functions import Cast, Coalesce, Concat, Lower, Replace
 from django.utils import timezone
 from django.views.decorators.debug import sensitive_variables
 from django.shortcuts import get_object_or_404
@@ -50,7 +52,7 @@ from . import referral_fees
 from .coach_workload import coach_workload, photography_booking_filter, workload_resorts
 from .order_scheduling import PaymentReopenConflict, console_schedule_choices, photography_reservations, save_reopened_payment
 from Coach.course_summary import summarize_course_payroll
-from Coach.models import Coach, CoachLeaveRequest, CoachPayRule, PayrollStatement, StaffIncentiveRule
+from Coach.models import Coach, CoachLeaveRequest, CoachPayRule, PayrollLine, PayrollStatement, StaffIncentiveRule
 from Resorts.models import Resorts, Campus, PaymentAccount, OperatingPolicy
 from Coursekit.models import CourseCategory, CourseType, CourseTemplate, CourseSession, CoursePricing, SeasonSetting, DiscountCode
 from booking.insurance_cutoff import (
@@ -96,6 +98,7 @@ from booking.coach_pre_course_summary import (
     COACH_SUMMARY_LOCATION, MAX_LABEL_LENGTH, configured_summary_fields, default_summary_fields, summary_settings,
 )
 
+from .finance_visibility import with_archived_lines
 from .admin_serializers import (
     BookingClosureAdminSerializer,
     SiteContentAdminSerializer,
@@ -422,9 +425,8 @@ BOOKING_EDIT_RESET_STATUSES = ('auto_assigned', 'manually_assigned', 'pending_co
 COACH_VISIBLE_PAYMENT_STATUSES = ['pending', 'paid']
 
 
-def _with_current_schedule_payment(queryset, group_field, *, historical=False, unpaid_scope=None):
-    payments = Payment.all_objects.all() if historical else Payment.objects.live()
-    latest = payments.filter(reservation_group_id=OuterRef(group_field)).order_by('-created_at', '-pk')
+def _with_current_schedule_payment(queryset, group_field, *, unpaid_scope=None):
+    latest = Payment.objects.live().filter(reservation_group_id=OuterRef(group_field)).order_by('-created_at', '-pk')
     visible = Q(_schedule_payment_status__in=COACH_VISIBLE_PAYMENT_STATUSES)
     if unpaid_scope is not None:
         visible |= Q(_schedule_payment_status='unpaid') & unpaid_scope
@@ -4200,7 +4202,7 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         return read_signature(self)
 
     def get_queryset(self):
-        statements = PayrollStatement.all_objects.all() if self.action == 'signature_file' else PayrollStatement.objects.live()
+        statements = with_archived_lines(PayrollStatement.objects.live(), PayrollLine)
         qs = statements.filter(coach__client=self.request.tenant).select_related('coach', 'campus').prefetch_related('lines')
         if _campus_ids(self.request) and (
             not self.request.can_view_all_campuses or self.request.selected_campus_id is not None
@@ -4310,7 +4312,7 @@ class CoachPayrollViewSet(PayrollCsrfMixin, ReadOnlyModelViewSet):
     coach_scoped = True
 
     def get_queryset(self):
-        statements = PayrollStatement.all_objects.all() if self.action == 'signature_file' else PayrollStatement.objects.live()
+        statements = with_archived_lines(PayrollStatement.objects.live(), PayrollLine)
         return statements.filter(coach__user=self.request.user,
             coach__client=self.request.tenant, status__in=['review', 'confirmed', 'paid']).select_related('coach', 'campus').prefetch_related('lines').order_by('-period_start', '-pk')
 
@@ -4359,7 +4361,12 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
     permission_key = 'booking_links'
 
     def get_queryset(self):
-        qs = StaffBookingLink.objects.filter(client=self.request.tenant).select_related('campus', 'created_by')
+        groups = ReservationGroup.all_objects.filter(client_id=self.request.tenant.pk).alias(
+            _link_key=Replace(Lower(Cast(KeyTextTransform('staff_link_token', 'booking_contact'), ModelCharField())), Value('-'), Value('')),
+        ).filter(_link_key=Cast(OuterRef('token'), ModelCharField()))
+        qs = StaffBookingLink.objects.filter(client=self.request.tenant).filter(
+            ~Exists(groups.filter(is_deleted=True)) | Exists(groups.live()),
+        ).select_related('campus', 'created_by')
         if getattr(self.request, 'own_staff_booking_links_only', False):
             qs = qs.filter(created_by=self.request.user)
         if _campus_ids(self.request) and (
@@ -4566,7 +4573,7 @@ def customers_list(request, client_code):
         scoped_groups = scoped_groups.filter(campus_id__in=_campus_ids(request))
     from .member_loyalty import visible_customer_ids
     from booking.models import MemberLoyaltyAccount
-    user_ids = visible_customer_ids(request)
+    user_ids = visible_customer_ids(request, hide_archived_only=True)
     users = User.objects.filter(id__in=[uid for uid in user_ids if uid])
     loyalty_accounts = {account.user_id: account for account in MemberLoyaltyAccount.objects.filter(client=tenant, user_id__in=user_ids)}
     from Client.models import ClientMemberProfile

@@ -3981,7 +3981,9 @@ class CourseMediaFileAPI(APIView):
             'evaluation__member', 'evaluation__coach',
             'evaluation__booking__reservation__group__client',
             'evaluation__booking__reservation__preferred_coach',
-        ), pk=media_id, evaluation__booking__reservation__group__client=tenant)
+        ), CourseEvaluation.live_filter('evaluation'),
+            pk=media_id, evaluation__booking__reservation__group__client=tenant,
+        )
         if not media.file:
             return Response({'error': '找不到課程附件'}, status=404)
         evaluation = media.evaluation

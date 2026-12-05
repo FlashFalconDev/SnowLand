@@ -4,7 +4,25 @@
 
 平台管理者可在 Django [/admin/](/admin/) 選擇「封存狀態」，可查有效紀錄、含已刪除或僅已刪除。此路由在 `snowland/snowland/urls.py` 掛接 `admin.site.urls`。Django AdminSite 先要求使用者啟用且具 `is_staff`，封存篩選另要求 `is_superuser`。封存明細可讀，編輯和刪除入口關閉。既有訂單管理頁仍依 Django 權限供有效資料使用，新註冊的封存模型僅供平台管理者查看。
 
-`/:clientCode/console/` 的總部管理員（`hq_admin`）由 `Control.TenantStaffMembership` 授權存取該租戶及其校區。Console 的列表、詳情、匯出及操作統一使用有效訂單，即使由平台管理者登入 Console 亦同。`/control/` 是舊管理介面，平台限定的部分路由另由 `Control/legacy_access.py` 守門。會員及教練一般頁面的封存訂單會隱藏，原相簿、簽名及專用檔案入口延續既有授權。
+`/:clientCode/console/` 的總部管理員（`hq_admin`）由 `Control.TenantStaffMembership` 授權存取該租戶及其校區。Console 的列表、詳情、匯出及操作統一使用有效訂單，即使由平台管理者登入 Console 亦同。`/control/` 是舊管理介面，平台限定的部分路由另由 `Control/legacy_access.py` 守門。會員與教練的課程紀錄和相簿、管理者相簿、上課群組 QR、薪資簽名及車趟附件均需通過有效狀態及既有權限檢查。會員合併仍會搬移封存關聯，預覽的訂單清單只列有效訂單。保險預付帳本、車輛零用金和薪資／獎金母單隱藏封存關聯的明細。影響報酬單時，完整快照和簽名僅供平台管理查核。已儲存的餘額、月結快照與薪資／獎金總額維持原值，畫面標註「含已封存項目」。會員清單隱藏該租戶只有封存訂單的會員，有有效訂單即重新列出。登入和帳號狀態照常。
+
+## Console 查詢與附件
+
+下表以 \`/api/admin/{client_code}/\` 為管理 API 前綴。帳務與排課採租戶及角色原有的存取範圍。
+
+| 畫面與 API | 可見範圍 |
+| --- | --- |
+| \`orders/\` 列表、搜尋、詳情、付款與差額、匯出，\`cancellations/\`，儀表板與對帳報表 | 以有效訂單、預約與付款為準，子表及彙總均套用有效條件。 |
+| \`bookings/\`、教練課表與可用時段、\`coach/vehicles/lesson-resorts/\` | 有效堂次、預約及訂單才顯示與占用時段。 |
+| \`insurance-records/\`、\`evaluations/\`、\`coach/evaluations/\`、\`notification-deliveries/\` | 同時檢查子列與訂單有效狀態。 |
+| \`course-albums/{id}/\`、\`coach/course-albums/{id}/\`、會員相簿與私有檔案、QR 圖片 | 透過有效堂次／訂單查找，媒體刪除、上傳、標籤與直接連結使用相同範圍。 |
+| \`payroll-statements/\`、\`coach/payroll/\`、\`staff-incentive-statements/\` | 列示有效明細。原始報酬單有封存明細時，文件與簽名僅供平台管理查核。 |
+| \`insurance-ledger/\`、\`vehicle-petty-cash/\`、\`coach/vehicle-petty-cash/\`、零用金匯出和收據 | 隱藏以 FK 或保存的來源 ID 可辨認的封存明細。沖正依原始分錄判定。對帳仍用完整帳務數字。 |
+| \`customers/\`、\`customers/merge/preview/\`、會員訂單與課前紀錄 | 會員目錄隱藏僅有封存單的帳號。合併預覽只列有效單，合併照常更新歷史歸屬。 |
+| \`vehicles/\`、\`coach/vehicles/\`、\`staff-booking-links/\` | 用車附件沿用有效車趟範圍。員工訂課連結僅在對應訂單全已封存時隱藏。 |
+| \`chat-support/\`、客戶聊天付款與建單重試 | 報表、會話與付款讀取排除封存訂單，已封存付款無法透過會話連結重送。 |
+| \`/control/\` 訂單及教練課程查詢 | 訂單根查詢、搜尋關聯與預先載入的課程／付款都採有效條件。 |
+| \`order-import/\` 預覽與結果重試 | 隨匯入待確認功能更新，封存單號與付款引用只在內部留痕。 |
 
 ## 批次指令
 

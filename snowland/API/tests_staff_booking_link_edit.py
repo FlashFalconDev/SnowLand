@@ -102,6 +102,23 @@ class StaffLinkFixture:
 
 
 class StaffBookingLinkEditTests(StaffLinkFixture, TestCase):
+    def test_console_hides_link_for_archived_order_but_allows_live_sibling(self):
+        api = self.api_for(self.author)
+        order = ReservationGroup.objects.create(
+            client=self.tenant, campus=self.campus, booking_contact={'staff_link_token': str(self.link.token)},
+        )
+        self.assertEqual(api.get(self.admin_url).status_code, 200)
+        ReservationGroup.all_objects.filter(pk=order.pk).update(is_deleted=True)
+        self.assertEqual(api.get(self.admin_url).status_code, 404)
+        ReservationGroup.objects.create(
+            client=self.other_tenant, booking_contact={'staff_link_token': str(self.link.token)},
+        )
+        self.assertEqual(api.get(self.admin_url).status_code, 404)
+        ReservationGroup.objects.create(
+            client=self.tenant, campus=self.campus, booking_contact={'staff_link_token': str(self.link.token)},
+        )
+        self.assertEqual(api.get(self.admin_url).status_code, 200)
+
     def test_creator_and_campus_manager_update_the_same_link(self):
         StaffBookingLink.objects.filter(pk=self.link.pk).update(
             cart_snapshot=[{**self.cart[0], 'internal_note': '舊版欄位'}],

@@ -15,6 +15,7 @@ from Coach.staff_incentives import (
 from Resorts.models import Campus
 from .admin_views import IsTenantManager, _campus_ids, wrap_list
 from .payroll_security import PayrollCsrfMixin
+from .finance_visibility import has_archived_lines, with_archived_lines
 
 
 class StaffIncentiveLineSerializer(serializers.ModelSerializer):
@@ -27,6 +28,17 @@ class StaffIncentiveLineSerializer(serializers.ModelSerializer):
 class StaffIncentiveStatementSerializer(serializers.ModelSerializer):
     lines = StaffIncentiveLineSerializer(many=True, read_only=True)
     currency = serializers.SerializerMethodField()
+    includes_archived_lines = serializers.SerializerMethodField()
+
+    def get_includes_archived_lines(self, obj):
+        return has_archived_lines(obj, StaffIncentiveLine)
+
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if data['includes_archived_lines']:
+            data['adjustment_note'] = ''
+        return data
 
     def get_currency(self, obj):
         return 'TWD'
@@ -37,7 +49,7 @@ class StaffIncentiveStatementSerializer(serializers.ModelSerializer):
                   'revenue', 'earned_amount', 'monthly_salary_amount', 'monthly_salary_snapshot',
                   'refund_deduction', 'adjustment', 'adjustment_note',
                   'total_amount', 'status', 'confirmed_at', 'confirmed_by', 'paid_at', 'paid_by',
-                  'created_at', 'updated_at', 'lines']
+                  'created_at', 'updated_at', 'lines', 'includes_archived_lines']
         read_only_fields = fields
 
 
@@ -70,7 +82,8 @@ class StaffIncentiveStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         return qs
 
     def get_queryset(self):
-        return StaffIncentiveStatement.objects.filter(campus__in=self._campuses()).prefetch_related('lines').order_by('-month', 'user_name', 'pk')
+        statements = StaffIncentiveStatement.objects.live().filter(campus__in=self._campuses())
+        return with_archived_lines(statements, StaffIncentiveLine).prefetch_related('lines').order_by('-month', 'user_name', 'pk')
 
     def list(self, request, *args, **kwargs):
         return wrap_list(self.get_queryset(), self.get_serializer_class(), request)
