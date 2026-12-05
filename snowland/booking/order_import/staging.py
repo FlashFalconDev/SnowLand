@@ -280,6 +280,9 @@ def proposed_assignments(tenant, candidates):
             else:
                 eligible[lesson.coach.pk].append((candidate, lesson, slot))
         for coach_id, lessons in eligible.items():
+            if designated:
+                # Eligible designations awaiting review still block lower-priority manual assignments.
+                busy[coach_id].extend((0, slot) for _, _, slot in lessons)
             for index, (candidate, lesson, slot) in enumerate(lessons):
                 # Automatic orders must avoid eligible fixed slots, including conflicts awaiting review.
                 planned[coach_id].append(slot)
@@ -289,7 +292,6 @@ def proposed_assignments(tenant, candidates):
                         CUSTOMER_COACH if designated else COACH, row=lesson.row_number,
                     )
                 else:
-                    busy[coach_id].append((0, slot))
                     candidate.assignments[lesson.row_number] = lesson.coach
 
     requested_slots = Counter()
