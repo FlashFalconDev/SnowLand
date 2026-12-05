@@ -481,7 +481,7 @@ const messages: Record<string, { en: string; ja: string }> = {
   '換算參考價': { en: 'Estimated reference price', ja: '換算参考価格' },
   '預約雪地攝影': { en: 'Book snow photography', ja: '雪上撮影を予約' },
   '查看預約流程細節': { en: 'View booking details', ja: '予約手順の詳細を見る' },
-  'SnowLand 未滿 14 歲學員不提供保險，仍須完成課前資料及聲明書。': { en: 'SnowLand does not provide insurance to students under 14. Please still complete the pre-course information and declaration.', ja: 'SnowLandでは14歳未満の受講者に保険を提供していません。事前情報と同意書はご記入ください。' },
+  'SnowLand 未滿 15 歲學員不提供保險，仍須完成課前資料及聲明書。': { en: 'SnowLand does not provide insurance to students under 15. Please still complete the pre-course information and declaration.', ja: 'SnowLandでは15歳未満の受講者に保険を提供していません。事前情報と同意書はご記入ください。' },
   '程度自評': { en: 'Ability self-assessment', ja: 'レベルの自己評価' },
   '學員類型': { en: 'Student type', ja: '受講者区分' },
   '請先完成程度自評再簽署聲明書，沒有經驗也可以選「沒有」。': { en: 'Complete the self-assessment before signing. You can select No if you have no experience.', ja: '署名前に自己評価を完了してください。経験がない場合は「いいえ」を選択できます。' },
