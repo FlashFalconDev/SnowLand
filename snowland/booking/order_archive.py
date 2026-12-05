@@ -15,10 +15,12 @@ from .discount_usage import rebuild_discount_usage
 from .loyalty import rebuild_tenant_loyalty
 from .models import (
     Booking, CancellationRequest, CourseEvaluation, MemberCourseDocumentRevision, MemberDetail,
-    MemberLoyaltyEntry, NotificationDelivery, OrderAmendment, OrderAmendmentEvent, OrderLoyalty,
+    MemberLoyaltyEntry, NotificationDelivery, OrderImportBatch, OrderAmendment, OrderAmendmentEvent, OrderLoyalty,
     OrderRevision, ParticipantInvitation, Payment, Reservation, ReservationGroup, SharedCourseClass,
     TenantOrderArchiveBatch,
 )
+
+from .scheduler import manual_assignment_occupancy
 
 
 class ArchiveError(ValueError):
@@ -134,42 +136,141 @@ class ArchivePlan:
     digest: str
 
 
-def build_archive_plan(tenant):
+def successful_import_ids(batch):
+    return {
+        result['order_id'] for result in batch.commit_results.values()
+        if result.get('status') == 'created' and result.get('photo_mode') != 'attach'
+        and type(result.get('order_id')) is int
+    }
+
+
+def archive_order_ids(tenant, order_ids=None, import_batch=None):
+    if bool(order_ids) == bool(import_batch):
+        raise ArchiveError('請指定非空的 --order-ids 或一個 --import-batch')
+    if import_batch:
+        batch = OrderImportBatch.objects.filter(client=tenant, pk=import_batch).exclude(status='previewed').first()
+        if not batch:
+            raise ArchiveError('找不到此租戶已結束的匯入批次')
+        order_ids = successful_import_ids(batch)
+    if not order_ids:
+        raise ArchiveError('白名單沒有符合條件的訂單')
+    return sorted(set(order_ids))
+
+
+def confirm_import_evidence(tenant, groups):
+    ids = [group.pk for group in groups]
+    revisions = OrderRevision.objects.live().filter(group_id__in=ids, change_type='create')
+    original_payments = {}
+    for group_id, source in Payment.objects.live().filter(
+        reservation_group_id__in=ids, DataJSON__import_source='內部導入',
+    ).values_list('reservation_group_id', 'DataJSON'):
+        if source.get('source_order_number') and source.get('import_fingerprint') and type(source.get('import_batch_id')) is int:
+            original_payments.setdefault(group_id, set()).add(source.get('import_batch_id'))
+    batches = {}
+    verified = set()
+    for revision in revisions:
+        snapshot = revision.snapshot
+        batch_id = snapshot.get('import_batch_id')
+        if type(batch_id) is not int or not revision.reason.startswith('內部導入'):
+            continue
+        if batch_id not in batches:
+            batch = OrderImportBatch.objects.filter(client=tenant, pk=batch_id).exclude(status='previewed').first()
+            batches[batch_id] = successful_import_ids(batch) if batch else set()
+        has_original_receipt = batch_id in original_payments.get(revision.group_id, ())
+        has_inherited_receipt = bool(snapshot.get('import_source_order_number') and snapshot.get('import_payment_id')
+                                     and snapshot.get('import_predecessor_ids'))
+        if revision.group_id in batches[batch_id] and (has_original_receipt or has_inherited_receipt):
+            verified.add(revision.group_id)
+
+    legacy = {group.pk: group.order_number for group in groups if group.marketing_source_detail == '既有訂單匯入'}
+    for group_id, metadata in Payment.objects.live().filter(
+        reservation_group_id__in=legacy, DataJSON__import_source='2627_訂單清單表_匯入系統',
+    ).values_list('reservation_group_id', 'DataJSON'):
+        if metadata.get('source_order_number') and metadata['source_order_number'] == legacy[group_id]:
+            verified.add(group_id)
+    missing = sorted(set(ids) - verified)
+    if missing:
+        raise ArchiveError(f'缺少成功新建的匯入證據：{missing}')
+
+
+def archive_scope_rows(scope, ids, shared_ids, campus_ids):
+    model = scope.model
+    if model is ReservationGroup:
+        condition = Q(pk__in=ids)
+    elif model is SharedCourseClass:
+        condition = Q(pk__in=shared_ids)
+    elif model is PayrollLine:
+        condition = Q(booking__reservation__group_id__in=ids)
+    elif model is StaffIncentiveLine:
+        condition = Q(group_id__in=ids)
+    elif model in (PayrollStatement, StaffIncentiveStatement):
+        relation = 'lines__booking__reservation' if model is PayrollStatement else 'lines'
+        condition = Q(**{f'{relation}__group_id__in': ids})
+    elif model in (VehicleTrip, VehicleExpense, VehicleCharge, VehicleDeduction):
+        relation = {VehicleTrip: '', VehicleExpense: 'trip__', VehicleCharge: 'trip__',
+                    VehicleDeduction: 'charge__trip__'}[model]
+        condition = Q(**{f'{relation}campus_id__in': campus_ids, f'{relation}purpose': 'lesson'})
+    else:
+        parent = scope.owner.removesuffix('__client_id')
+        condition = Q(**{f'{parent}_id__in': ids})
+    return scope.rows().filter(condition).distinct()
+
+
+def build_archive_plan(tenant, order_ids=None, *, import_batch=None):
+    ids = archive_order_ids(tenant, order_ids, import_batch)
+    groups = list(ReservationGroup.objects.live().filter(pk__in=ids, client=tenant, is_test=False))
+    missing = sorted(set(ids) - {group.pk for group in groups})
+    if missing:
+        raise ArchiveError(f'訂單不存在、跨租戶、已封存或屬於測試資料：{missing}')
+    confirm_import_evidence(tenant, groups)
+    reservations = Reservation.objects.live().filter(group_id__in=ids)
+    shared_ids = reservations.exclude(shared_course_class_id=None).values('shared_course_class_id')
+    survivors = Reservation.objects.live().exclude(group_id__in=ids).exclude(
+        status__in=['cancelled', 'deleted'],
+    ).exclude(shared_course_class_id=None)
+    campus_ids = {group.campus_id for group in groups if group.campus_id is not None}
+
     targets = {}
     counts = {}
     memberships = {}
     for scope in SCOPES:
-        tenant_rows = scope.tenant_rows(tenant)
-        valid = scope.valid_rows(tenant)
-        scoped_flags = list(tenant_rows.values_list('pk', 'is_deleted'))
-        inbound = list(scope.inbound_conflicts(tenant).values_list('pk', flat=True))
-        conflicts = tenant_rows.count() - valid.count() + len(inbound)
-        pending = valid.filter(is_deleted=False)
+        scoped = archive_scope_rows(scope, ids, shared_ids, campus_ids)
+        valid = scope.valid_rows(tenant).filter(pk__in=scoped.values('pk'))
+        flags = list(scoped.values_list('pk', 'is_deleted'))
+        protected = {}
+        pending = valid.live()
         if scope.model is SharedCourseClass:
-            surviving = Reservation.all_objects.live().exclude(status__in=['cancelled', 'deleted']).exclude(
-                group__client_id=tenant.pk,
-            )
-            pending = pending.filter(opening_mode='customer').exclude(pk__in=surviving.values('shared_course_class_id'))
-        ids = list(pending.values_list('pk', flat=True))
-        targets[scope.label] = ids
+            protected['school_class'] = list(pending.filter(opening_mode='school').values_list('pk', flat=True))
+            protected['outside_reservations'] = list(pending.filter(
+                pk__in=survivors.values('shared_course_class_id'),
+            ).values_list('pk', flat=True))
+        elif scope.model is StaffIncentiveLine:
+            shared_lines = StaffIncentiveLine.objects.live().exclude(group_id__in=ids).exclude(source_line_id=None)
+            protected['outside_incentive_lines'] = list(pending.filter(
+                pk__in=shared_lines.values('source_line_id'),
+            ).values_list('pk', flat=True))
+        elif scope.model in (PayrollStatement, StaffIncentiveStatement):
+            protected['financial_statement'] = list(pending.values_list('pk', flat=True))
+        elif scope.model in (VehicleTrip, VehicleExpense, VehicleCharge, VehicleDeduction):
+            # There is no order FK. Even a matching campus/date/coach does not prove ownership.
+            protected['trip_ownership_unproven'] = list(pending.values_list('pk', flat=True))
+        pending = pending.exclude(pk__in={pk for rows in protected.values() for pk in rows})
+        target_ids = list(pending.values_list('pk', flat=True).distinct())
+        targets[scope.label] = target_ids
         inflight = 0
         if scope.model is Payment:
             inflight = pending.filter(Q(status='pending') | Q(status='unpaid', reservation_group__newebpay_form_issued=True)).count()
-        if scope.model is NotificationDelivery:
+        elif scope.model is NotificationDelivery:
             inflight = pending.filter(status='sending').count()
-        archived = sum(deleted for _, deleted in scoped_flags)
         counts[scope.label] = {
-            'tenant_total': len(scoped_flags), 'already_deleted': archived, 'pending': len(ids),
-            'retained': len(scoped_flags) - archived - len(ids), 'conflicts': conflicts, 'in_flight': inflight,
+            'scope_total': len(flags), 'already_deleted': sum(deleted for _, deleted in flags),
+            'pending': len(target_ids), 'protected': len({pk for rows in protected.values() for pk in rows}),
+            'conflicts': len(flags) - valid.distinct().count(), 'in_flight': inflight,
+            **{reason: len(rows) for reason, rows in protected.items()},
         }
-        if scope.model is NotificationDelivery:
-            counts[scope.label]['without_group'] = scope.rows().filter(group_id=None, template__client=tenant).count()
-            counts[scope.label]['unknown_group_owner'] = scope.rows().filter(
-                group_id__isnull=False, group__client_id=None, template__client=tenant,
-            ).count()
-        memberships[scope.label] = [scoped_flags, inbound]
+        memberships[scope.label] = [flags, protected]
     digest = hashlib.sha256(json.dumps(
-        [tenant.pk, tenant.internal_code, targets, counts, memberships],
+        [tenant.pk, tenant.internal_code, ids, targets, counts, memberships],
         sort_keys=True, separators=(',', ':'),
     ).encode()).hexdigest()
     return ArchivePlan(targets, counts, digest)
@@ -252,7 +353,42 @@ def archive_failed_order(tenant, actor, group):
     return mark_archive_rows(tenant, actor, targets, digest)
 
 
-def check_restore_conflicts(targets):
+def check_restore_conflicts(tenant, targets):
+    group_ids = targets[ReservationGroup._meta.label]
+    archived_slots = list(Booking.all_objects.filter(
+        reservation__group_id__in=group_ids, reservation__preferred_coach_id__isnull=False, is_scheduled=True,
+    ).filter(Q(is_deleted=False) | Q(pk__in=targets[Booking._meta.label])).filter(
+        Q(reservation__is_deleted=False) | Q(reservation_id__in=targets[Reservation._meta.label]),
+    ).exclude(reservation__status__in=['cancelled', 'deleted']).values_list(
+        'reservation__preferred_coach_id', 'date', 'start_time', 'end_time',
+    ))
+    coaches = {coach for coach, _, _, _ in archived_slots}
+    list(Coach.objects.select_for_update().filter(client=tenant, pk__in=coaches).order_by('pk'))
+    occupied = manual_assignment_occupancy(
+        coaches, {day for _, day, _, _ in archived_slots}, hold_client_id=tenant.pk,
+    )
+    conflicts = set()
+    for coach, day, start, end in archived_slots:
+        if any(day == other_day and start < other_end and other_start < end
+               for _, (other_day, other_start, other_end) in occupied[coach]):
+            conflicts.add(f'教練 #{coach} {day} {start:%H:%M}–{end:%H:%M} 撞期')
+    revisions = OrderRevision.all_objects.filter(group__client=tenant, change_type='create')
+    archived = revisions.filter(group_id__in=group_ids)
+    predecessor_ids = set(group_ids)
+    for snapshot in archived.values_list('snapshot', flat=True):
+        predecessor_ids.update(snapshot.get('import_predecessor_ids') or [])
+    paid_groups = Payment.all_objects.filter(
+        reservation_group__client=tenant, status__in=['paid', 'refunded', 'pending'],
+    ).values('reservation_group_id')
+    replacements = revisions.exclude(group_id__in=group_ids).filter(
+        Q(OrderRevision.live_filter()) | Q(group_id__in=paid_groups),
+    )
+    for group_id, snapshot in replacements.values_list('group_id', 'snapshot'):
+        if predecessor_ids.intersection(snapshot.get('import_predecessor_ids') or []):
+            conflicts.add(f'訂單 #{group_id} 的替代單狀態或付款與還原衝突')
+    if conflicts:
+        raise ArchiveError('；'.join(sorted(conflicts)))
+
     payroll = PayrollStatement.all_objects.filter(pk__in=targets[PayrollStatement._meta.label])
     for statement in payroll:
         if PayrollStatement.all_objects.live().filter(
@@ -284,7 +420,7 @@ def restore_archive(tenant, batch, actor):
         )
         if rows.count() != len(ids):
             raise ArchiveError(f'{scope.label} 的歸戶、旗標或批次資料已變動')
-    check_restore_conflicts(batch.targets)
+    check_restore_conflicts(tenant, batch.targets)
     for scope in SCOPES:
         ids = batch.targets[scope.label]
         scope.rows().filter(pk__in=ids).update(is_deleted=False, deleted_at=None, deleted_by=None)

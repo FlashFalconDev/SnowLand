@@ -34,11 +34,11 @@ from .discount_usage import rebuild_discount_usage, record_checkout_discount_usa
 from .models import (
     Booking, CancellationRequest, CourseAlbumAsset, CourseEvaluation, CourseMedia, MemberCourseDocumentRevision,
     MemberDetail, MemberLoyaltyAccount, MemberLoyaltyEntry, MemberWaiverSignature, NotificationDelivery,
-    NotificationTemplate, OrderAmendment, OrderAmendmentEvent, OrderDiscountUsage, OrderLoyalty, OrderRevision, ParticipantInvitation,
+    NotificationTemplate, OrderAmendment, OrderAmendmentEvent, OrderDiscountUsage, OrderLoyalty, OrderImportBatch, OrderRevision, ParticipantInvitation,
     Payment, Reservation, ReservationGroup, SharedCourseClass, TenantOrderArchiveBatch,
 )
 from .operations import calculate_refund
-from .order_archive import SCOPES, build_archive_plan
+from .order_archive import SCOPES, build_archive_plan, mark_archive_rows, reconcile_archive
 from .payment_access import payment_access_token
 from .tasks import expire_unpaid_payment
 
@@ -119,19 +119,50 @@ class OrderArchiveTests(TestCase):
         call_command('soft_delete_tenant_orders', '--client-code', code, *args, stdout=output)
         return output.getvalue()
 
-    def apply(self, digest=None):
-        digest = digest or self.command('--dry-run').split('plan_digest=')[1].strip()
-        return self.command('--apply', '--confirm-client-code', self.tenant.internal_code,
+    def import_evidence(self, extra_results=None):
+        batch = OrderImportBatch.objects.create(client=self.tenant, status='committed', commit_results={
+            '2': {'status': 'created', 'order_id': self.group.pk}, **(extra_results or {}),
+        })
+        OrderRevision.objects.filter(group=self.group, version=1).update(
+            change_type='create', reason='內部導入', snapshot={'import_batch_id': batch.pk},
+        )
+        Payment.objects.filter(pk=self.payment.pk).update(DataJSON={
+            'import_source': '內部導入', 'import_batch_id': batch.pk,
+            'source_order_number': 'SYNTHETIC-ARCHIVE', 'import_fingerprint': 'synthetic',
+        })
+        return batch
+
+    def apply_whitelist(self, digest=None):
+        selector = ['--order-ids', str(self.group.pk)]
+        digest = digest or self.command('--dry-run', *selector).split('plan_digest=')[1].strip()
+        return self.command('--apply', *selector, '--confirm-client-code', self.tenant.internal_code,
                             '--expected-plan-digest', digest, '--actor-id', str(self.actor.pk))
+
+    def apply(self):
+        # Visibility and historical-restore tests still exercise batches created
+        # before the whitelist requirement. Build those states only as fixtures.
+        targets = {}
+        for scope in SCOPES:
+            rows = scope.valid_rows(self.tenant).live()
+            if scope.model is SharedCourseClass:
+                rows = rows.filter(opening_mode='customer')
+            targets[scope.label] = list(rows.values_list('pk', flat=True))
+        with transaction.atomic():
+            batch = mark_archive_rows(self.tenant, self.actor, targets, 'fixture')
+            reconcile_archive(self.tenant)
+        return f'batch={batch.pk}'
 
     def assert_live(self, row, visible):
         self.assertEqual(type(row).all_objects.live().filter(pk=row.pk).exists(), visible, type(row)._meta.label)
 
-    def test_preview_apply_restore_all_tables_and_preserve_history(self):
+    def test_preview_apply_restore_whitelist_and_preserve_history(self):
         self.assertEqual(len(SCOPES), 24)
-        preview = self.command('--dry-run')
-        self.assertIn('booking.MemberDetail tenant_total=2 already_deleted=0 pending=2', preview)
-        self.assertIn('without_group=1 unknown_group_owner=1', preview)
+        batch_source = self.import_evidence({'3': {
+            'status': 'created', 'photo_mode': 'attach', 'order_id': self.other_group.pk,
+        }})
+        preview = self.command('--dry-run', '--import-batch', str(batch_source.pk))
+        self.assertIn('booking.MemberDetail scope_total=2 already_deleted=0 pending=2', preview)
+        self.assertIn('trip_ownership_unproven=1', preview)
         self.assertFalse(TenantOrderArchiveBatch.objects.exists())
         self.assert_live(self.group, True)
         cache_key = f'course_data_optimized_v2_{self.tenant.internal_code}'
@@ -140,7 +171,7 @@ class OrderArchiveTests(TestCase):
         post_delete.connect(deleted)
         try:
             with self.captureOnCommitCallbacks(execute=True):
-                output = self.apply()
+                output = self.apply_whitelist()
         finally:
             post_delete.disconnect(deleted)
         deleted.assert_not_called()
@@ -148,6 +179,10 @@ class OrderArchiveTests(TestCase):
         batch = TenantOrderArchiveBatch.objects.get(pk=output.split('batch=')[1].strip())
         for scope in SCOPES:
             ids = batch.targets[scope.label]
+            if scope.model in (PayrollStatement, StaffIncentiveStatement, VehicleTrip,
+                               VehicleExpense, VehicleCharge, VehicleDeduction):
+                self.assertEqual(ids, [], scope.label)
+                continue
             self.assertTrue(ids, scope.label)
             self.assertEqual(scope.rows().filter(pk__in=ids, is_deleted=True, deleted_by=self.actor).count(), len(ids))
             self.assertFalse(scope.rows().live().filter(pk__in=ids).exists())
@@ -161,7 +196,9 @@ class OrderArchiveTests(TestCase):
         self.assertEqual(self.expense.receipt.name, 'vehicle-receipts/test.png')
         self.account.refresh_from_db()
         self.assertEqual((self.account.points, self.account.reward_balance), (50, 5))
-        self.assertEqual(self.apply().strip(), 'pending=0')
+        with self.assertRaisesMessage(CommandError, '已封存'):
+            self.apply_whitelist()
+
         self.assertIn('restored_batch=', self.command('--restore', '--batch', str(batch.pk)))
         for scope in SCOPES:
             ids = batch.targets[scope.label]
@@ -172,37 +209,76 @@ class OrderArchiveTests(TestCase):
         self.assertEqual((self.account.points, self.account.reward_balance), (260, 35))
 
     def test_validation_drift_and_unsafe_scope_leave_flags_unchanged(self):
+        self.import_evidence()
+        selector = ['--order-ids', str(self.group.pk)]
+        with self.assertRaisesMessage(CommandError, '必須指定'):
+            self.command('--dry-run')
         for invalid in ('*', 'archive', 'Archive-Fixture', 'archive-fixture '):
             with self.subTest(code=invalid), self.assertRaises(CommandError):
-                self.command('--dry-run', code=invalid)
-        digest = build_archive_plan(self.tenant).digest
-        new = ReservationGroup.objects.create(client=self.tenant)
+                self.command('--dry-run', *selector, code=invalid)
+        for group in (self.other_group, self.unknown_group):
+            with self.assertRaisesMessage(CommandError, '跨租戶'):
+                self.command('--dry-run', '--order-ids', str(group.pk))
+        manual = ReservationGroup.objects.create(client=self.tenant)
+        with self.assertRaisesMessage(CommandError, '缺少成功新建'):
+            self.command('--dry-run', '--order-ids', str(manual.pk))
+        test_order = ReservationGroup.objects.create(client=self.tenant, is_test=True)
+        with self.assertRaisesMessage(CommandError, '測試資料'):
+            self.command('--dry-run', '--order-ids', str(test_order.pk))
+        digest = build_archive_plan(self.tenant, [self.group.pk]).digest
+        Reservation.objects.create(group=self.group)
         with self.assertRaisesMessage(CommandError, '計畫已變動'):
-            self.apply(digest)
-        self.assert_live(new, True)
+            self.apply_whitelist(digest)
         self.delivery.status = 'sending'
         self.delivery.save(update_fields=['status'])
         with self.assertRaisesMessage(CommandError, '尚未結案'):
-            self.apply()
+            self.apply_whitelist()
         self.assert_live(self.group, True)
         self.delivery.status = 'scheduled'
         self.delivery.save(update_fields=['status'])
-        other_reservation = Reservation.objects.create(group=self.other_group, shared_course_class=self.customer_class)
-        plan = build_archive_plan(self.tenant)
-        self.assertNotIn(self.customer_class.pk, plan.targets['booking.SharedCourseClass'])
-        with self.assertRaisesMessage(CommandError, '歸戶矛盾'):
-            self.apply()
-        self.assert_live(other_reservation, True)
+        surviving = Reservation.objects.create(group=manual, shared_course_class=self.customer_class)
+        plan = build_archive_plan(self.tenant, [self.group.pk])
+        self.assertEqual(plan.counts['booking.SharedCourseClass']['outside_reservations'], 1)
+        self.apply_whitelist()
+        self.assert_live(self.customer_class, True)
+        self.assert_live(surviving, True)
+        self.assert_live(test_order, True)
 
     def test_reconciliation_failure_rolls_back_all_flags_and_batch(self):
+        self.import_evidence()
         with patch('booking.order_archive.rebuild_discount_usage', side_effect=IntegrityError):
             with self.assertRaisesMessage(CommandError, '所有變更已回滾'):
-                self.apply()
+                self.apply_whitelist()
         self.assertFalse(TenantOrderArchiveBatch.objects.exists())
         self.assert_live(self.group, True)
         self.assert_live(self.incentive, True)
         self.account.refresh_from_db()
         self.assertEqual((self.account.points, self.account.reward_balance), (260, 35))
+
+    def test_restore_blocks_new_paid_replacement_and_overlapping_lesson(self):
+        self.import_evidence()
+        self.booking.is_scheduled = True
+        self.booking.save(update_fields=['is_scheduled'])
+        self.apply_whitelist()
+        batch = TenantOrderArchiveBatch.objects.get()
+        replacement = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        reserved = Reservation.objects.create(
+            group=replacement, preferred_coach=self.coach, status='auto_assigned',
+        )
+        overlap = Booking.objects.create(
+            reservation=reserved, date=self.day, start_time=time(10), end_time=time(12), is_scheduled=True,
+        )
+        with self.assertRaisesMessage(CommandError, '撞期'):
+            self.command('--restore', '--batch', str(batch.pk))
+        overlap.delete()
+        OrderRevision.objects.create(group=replacement, version=1, change_type='create',
+                                     snapshot={'import_predecessor_ids': [self.group.pk]})
+        Payment.objects.create(reservation_group=replacement, status='paid')
+        with self.assertRaisesMessage(CommandError, '付款與還原衝突'):
+            self.command('--restore', '--batch', str(batch.pk))
+        self.assert_live(self.group, False)
+        batch.refresh_from_db()
+        self.assertIsNone(batch.restored_at)
 
     def test_payroll_and_incentive_keys_stay_occupied_and_restore_checks_overlap(self):
         self.apply()

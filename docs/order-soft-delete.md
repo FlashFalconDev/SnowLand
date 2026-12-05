@@ -11,14 +11,16 @@
 在 `snowland/` 執行。以下示例使用隔離環境及合成租戶。
 
 ```powershell
-python manage.py soft_delete_tenant_orders --client-code archive-fixture --dry-run
-python manage.py soft_delete_tenant_orders --client-code archive-fixture --apply --confirm-client-code archive-fixture --expected-plan-digest <digest> --actor-id <platform-user-id>
+python manage.py soft_delete_tenant_orders --client-code archive-fixture --order-ids 101 102 --dry-run
+python manage.py soft_delete_tenant_orders --client-code archive-fixture --order-ids 101 102 --apply --confirm-client-code archive-fixture --expected-plan-digest <digest> --actor-id <platform-user-id>
+python manage.py soft_delete_tenant_orders --client-code archive-fixture --import-batch 31 --dry-run
 python manage.py soft_delete_tenant_orders --client-code archive-fixture --restore --batch <uuid>
-```
+\`\`\`
 
-1. **預覽**列出 24 個模型的租戶總列、已標、待標、保留、歸戶矛盾及在途列數，附 `plan_digest`。手動無訂單通知及訂單租戶未知的通知另列。代碼必須完整且區分大小寫。
-2. **標記**由啟用中的平台管理者 ID 留痕。指令鎖定租戶與相關資料列，在交易內重新核對摘要。歸戶矛盾、在途確認付款、已簽發且未付的藍新表單或寄送中的通知會讓整批停止。成功時回傳 UUID，原來已標記的列維持其既有批次。客人成班只有在標記後無有效訂單時納入，校方預開班保留。
-3. **還原**須提供相同租戶及該次 UUID，核對精確的列、旗標、標記時間與操作人，並檢查薪資期間重疊及既有業務唯一鍵。成功後重新計算有效資料，保存還原時間。可加 `--actor-id` 記錄執行還原的平台管理者。
+1. **預覽**必須提供精確訂單 ID 或已結束的匯入批次。批次只展開成功新建的同租戶訂單。工具拒絕測試單、缺少匯入證據的單及已封存的單。預覽按 24 個模型列出待標、已標、需保護、歸戶矛盾和在途筆數及計畫摘要。
+2. **標記**使用原白名單、同一租戶代碼、摘要及啟用中的平台管理者 ID。指令持租戶鎖重新驗證。歸戶矛盾、在途付款或寄送中通知會擋下整批。存在白名單外有效預約的共班和校方預開班保留。薪資與獎金母單保留原值。車趟缺少直接訂單關聯，預覽列出範圍校區的可能共用資源並保留。
+3. **還原**使用原封存批次 UUID，核對逐列歸戶、旗標、時間與操作人。還原前檢查教練撞期、替代單／款項衝突、薪資期間和業務唯一鍵。可加 \`--actor-id\` 留痕。
+
 4. **營運結果**是資料可見性與帳務彙總更新。既有金流紀錄及附件持續保存。已驗證的晚到藍新回呼若指向封存單，回 409 並留下供核對的訂單識別，付款與點數維持原樣。薪資與獎金草稿刪除會封存明細並留批次，同一期間或月份須還原原單。已封存共班仍占用既有唯一時段。
 
 ## 重算與歷史資料
