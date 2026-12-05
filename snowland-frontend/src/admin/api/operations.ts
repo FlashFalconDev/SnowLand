@@ -243,11 +243,23 @@ export async function fetchStaffBookingLinks() {
   }>
   return data
 }
-export async function fetchInsuranceRecords(status = 'missing') {
-  const { data } = await adminApi.get('/insurance-records/', { params: { status } }) as unknown as DetailResponse<{
+export async function fetchInsuranceRecords(status = 'missing', includeIneligible = false) {
+  const { data } = await adminApi.get('/insurance-records/', {
+    params: { status, include_ineligible: includeIneligible ? '1' : undefined },
+  }) as unknown as DetailResponse<{
     list: InsuranceRecord[]; insurance_eligibility_enabled?: boolean
   }>
   return { rows: data?.list ?? [], eligibilityEnabled: data?.insurance_eligibility_enabled === true }
+}
+
+export async function exportInsuranceRecords(status: string, includeIneligible: boolean, processingStatus: string, date: string, search: string) {
+  return await adminApi.get('/insurance-records/', {
+    params: {
+      status, include_ineligible: includeIneligible ? '1' : undefined,
+      processing_status: processingStatus, course_date: date, search, export: 'csv',
+    },
+    responseType: 'blob',
+  }) as unknown as Blob
 }
 
 export async function saveInsuranceProcessing(id: number, data: {

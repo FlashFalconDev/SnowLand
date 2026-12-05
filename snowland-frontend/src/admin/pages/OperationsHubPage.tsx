@@ -11,7 +11,7 @@ import { hasAdminPermission } from '../permissions'
 import {
   calculatePayroll, createStaffBookingLink, fetchEvaluations, fetchNotificationDeliveries,
   fetchNotificationTemplates, fetchNotificationCourseOptions, fetchPayrollStatements, fetchPayrollCoaches, fetchStaffBookingLinks, fetchPayRules, saveNotificationTemplate, addPayrollAdjustment, editPayrollAdjustment, removePayrollAdjustment, deletePayrollDraft,
-  fetchInsuranceRecords, fetchInsuranceRecord, completeInsuranceRecord, fetchCoachEvaluations, saveInsuranceProcessing, type InsuranceProcessingStatus, type InsuranceRecordDetail, type PreCourseFormSnapshot,
+  fetchInsuranceRecords, exportInsuranceRecords, fetchInsuranceRecord, completeInsuranceRecord, fetchCoachEvaluations, saveInsuranceProcessing, type InsuranceProcessingStatus, type InsuranceRecordDetail, type PreCourseFormSnapshot,
   correctInsuranceDocument, fetchInsuranceDocumentNumber,
   fetchCourseUploadLimits, uploadCourseFile,
   previewStaffBookingLink, updateStaffBookingLink, releaseStaffBookingLinkHold, type StaffBookingLink,
@@ -798,10 +798,12 @@ function InsurancePanel() {
   const [selectedDate, setSelectedDate] = useState('')
   const [reminder, setReminder] = useState<{id:number;field:'insurance'|'waiver'}|null>(null)
   const [expandedId, setExpandedId] = useState<number | null>(null)
-  const { data, isLoading, isError, refetch } = useQuery({ queryKey: ['admin', 'insurance-records', status], queryFn: () => fetchInsuranceRecords(status) })
+  const [showIneligible, setShowIneligible] = useState(false)
+  const { data, isLoading, isError, refetch } = useQuery({
+    queryKey: ['admin', 'insurance-records', status, showIneligible],
+    queryFn: () => fetchInsuranceRecords(status, showIneligible),
+  })
   const rows = data?.rows ?? []
-  const showIneligible = data?.eligibilityEnabled || processingStatus === 'ineligible'
-    || rows.some(row => row.insurance_processing_status === 'ineligible')
   const [search, setSearch] = useState('')
   const [page, setPage] = useState(1)
   const filteredRows = useMemo(() => {
@@ -814,6 +816,18 @@ function InsurancePanel() {
   const pageCount = Math.max(Math.ceil(datedRows.length / pageSize), 1)
   const currentPage = Math.min(page, pageCount)
   const visibleRows = datedRows.slice((currentPage - 1) * pageSize, currentPage * pageSize)
+  const exportList = useMutation({
+    mutationFn: () => exportInsuranceRecords(status, showIneligible, processingStatus, selectedDate, search),
+    onSuccess: (blob) => {
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'insurance-records.csv'
+      link.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    },
+    onError: () => notify.error('保險名單匯出失敗，請稍後重試'),
+  })
   const complete = useMutation({ mutationFn: ({ id, field }: { id: number; field: 'insurance' | 'waiver' }) => completeInsuranceRecord(id, field), onSuccess: (_, { id }) => { qc.invalidateQueries({ queryKey: ['admin', 'insurance-records'] }); qc.invalidateQueries({ queryKey: ['admin', 'insurance-detail', id] }); notify.success('完成狀態已更新') }, onError: (e: any) => notify.error(e?.response?.data?.msg || '更新失敗') })
   return <section className={cardClass}>
     <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
@@ -823,6 +837,18 @@ function InsurancePanel() {
         <label className="sr-only" htmlFor="insurance-status">資料完成狀態</label>
         <select id="insurance-status" className={`${inputClass} sm:w-auto`} value={status} onChange={event => { setStatus(event.target.value); setPage(1); setExpandedId(null) }}><option value="missing">待補資料</option><option value="all">全部資料</option><option value="completed">已標記完成</option></select>
         <select aria-label="投保作業狀態" className={`${inputClass} sm:w-auto`} value={processingStatus} onChange={event => { setProcessingStatus(event.target.value); setPage(1); setExpandedId(null) }}><option value="all">全部投保進度</option>{Object.entries(insuranceStatuses).filter(([value]) => value !== 'ineligible' || showIneligible).map(([value,label]) => <option key={value} value={value}>{label}</option>)}</select>
+        <label className="flex min-h-11 items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
+          <input type="checkbox" checked={showIneligible} onChange={event => {
+            setShowIneligible(event.target.checked)
+            if (!event.target.checked && processingStatus === 'ineligible') setProcessingStatus('all')
+            setPage(1)
+            setExpandedId(null)
+          }} />
+          顯示不符投保資格者
+        </label>
+        <button type="button" className={inputClass} disabled={isLoading || isError || exportList.isPending} onClick={() => exportList.mutate()}>
+          {exportList.isPending ? '匯出中…' : '匯出名單 CSV'}
+        </button>
         <input aria-label="搜尋學員、訂單或校區" className={`${inputClass} sm:max-w-xs`} placeholder="搜尋學員、訂單或校區" value={search} onChange={event => { setSearch(event.target.value); setPage(1); setExpandedId(null) }} />
       </div>
     </div>

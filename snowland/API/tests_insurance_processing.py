@@ -182,15 +182,36 @@ class InsuranceProcessingTests(TestCase):
         self.member.save(update_fields=['insurance_processing_status'])
         other = MemberDetail.objects.create(reservation=self.member.reservation)
         url = '/api/admin/snowland/insurance-records/'
-        all_rows = self.api.get(url, {'status': 'all', 'processing_status': 'all'}).data['data']
+        default = self.api.get(url, {'status': 'all'}).data['data']
+        self.assertEqual([row['id'] for row in default['list']], [other.pk])
+        self.assertEqual(self.api.get(url, {'processing_status': 'ineligible'}).data['data']['list'], [])
+        all_rows = self.api.get(url, {'status': 'all', 'include_ineligible': '1'}).data['data']
         self.assertIs(all_rows['insurance_eligibility_enabled'], False)
         self.assertEqual({row['id']: row['insurance_processing_status'] for row in all_rows['list']},
                          {self.member.pk: 'ineligible', other.pk: 'pending'})
-        filtered = self.api.get(url, {'processing_status': 'ineligible'}).data['data']
+        filters = {'processing_status': 'ineligible', 'include_ineligible': '1'}
+        filtered = self.api.get(url, filters).data['data']
         self.assertEqual([row['id'] for row in filtered['list']], [self.member.pk])
         self.assertEqual(self.api.get(self.url).data['insurance_eligibility'], {'can_mark': False, 'can_restore': True})
         self.assertEqual(self.report('checking').status_code, 200)
-        self.assertEqual(self.api.get(url, {'processing_status': 'ineligible'}).data['data']['list'], [])
+        self.assertEqual(self.api.get(url, filters).data['data']['list'], [])
+
+    def test_export_uses_same_eligibility_filter_and_only_exports_summary(self):
+        self.member.insurance_processing_status = 'ineligible'
+        self.member.save(update_fields=['insurance_processing_status'])
+        MemberDetail.objects.create(reservation=self.member.reservation, insurance_data={'full_name': 'QA 可投保'})
+        url = '/api/admin/snowland/insurance-records/'
+        default = self.api.get(url, {'export': 'csv'})
+        self.assertEqual(default.status_code, 200)
+        self.assertIn('QA 可投保', default.content.decode('utf-8-sig'))
+        self.assertNotIn('QA 原學員', default.content.decode('utf-8-sig'))
+        included = self.api.get(url, {'export': 'csv', 'include_ineligible': '1', 'processing_status': 'ineligible'})
+        csv = included.content.decode('utf-8-sig')
+        self.assertIn('QA 原學員', csv)
+        self.assertIn('不符投保資格', csv)
+        self.assertNotIn('QA 可投保', csv)
+        self.assertNotIn(self.document['id_number'], csv)
+        self.assertNotIn('QA 原簽名', csv)
 
     def test_filled_member_data_does_not_mean_insurance_has_been_purchased(self):
         response=self.api.get(self.url)

@@ -3714,6 +3714,8 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         elif status_filter == 'completed':
             qs = qs.filter(insurance_completed_at__isnull=False, waiver_completed_at__isnull=False).exclude(stale_signature | stale_insurance)
         if self.action == 'list':
+            if self.request.query_params.get('include_ineligible') != '1':
+                qs = qs.exclude(insurance_processing_status='ineligible')
             processing_status = self.request.query_params.get('processing_status')
             if processing_status in dict(MemberDetail.INSURANCE_PROCESSING_CHOICES):
                 qs = qs.filter(insurance_processing_status=processing_status)
@@ -3737,7 +3739,29 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             response.data['data'].update(list=rows, total=len(rows))
         enabled, _ = insurance_eligibility_settings(request.tenant)
         response.data['data']['insurance_eligibility_enabled'] = enabled
+        if request.query_params.get('export') == 'csv':
+            return self._export_summary(response.data['data']['list'], request.query_params)
         return response
+
+    @staticmethod
+    def _export_summary(records, params):
+        from .dashboard_reports import csv_report
+
+        date = params.get('course_date')
+        search = (params.get('search') or '').strip().lower()
+        labels = dict(MemberDetail.INSURANCE_PROCESSING_CHOICES)
+        rows = [['學員', '訂單編號', '校區', '課程日期', '投保進度']]
+        for record in records:
+            if date and date not in record['course_dates']:
+                continue
+            searchable = ' '.join(record[key] or '' for key in ('member_name', 'sn', 'order_number', 'campus_name'))
+            if search and search not in searchable.lower():
+                continue
+            rows.append([
+                record['member_name'], record['sn'] or record['order_number'], record['campus_name'],
+                '、'.join(record['course_dates']), labels.get(record['insurance_processing_status'], '待行政確認'),
+            ])
+        return csv_report(rows, 'insurance-records.csv')
 
     @action(detail=True, methods=['get'], url_path='document-number')
     @sensitive_variables()
