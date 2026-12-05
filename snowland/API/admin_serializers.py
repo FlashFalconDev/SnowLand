@@ -2742,16 +2742,15 @@ class PayrollLineAdminSerializer(serializers.ModelSerializer):
 
 
 class PayrollStatementAdminSerializer(serializers.ModelSerializer):
-    includes_archived_lines = serializers.SerializerMethodField()
-
-    def get_includes_archived_lines(self, obj):
-        from .finance_visibility import has_archived_lines
-        return has_archived_lines(obj, PayrollLine)
+    includes_archived_lines = serializers.BooleanField(read_only=True)
 
     def to_representation(self, instance):
+        from .finance_visibility import payroll_console_settlement
         data = super().to_representation(instance)
-        if data['includes_archived_lines']:
-            data.update(document_snapshot={}, document_digest='', signature_file_url='', signer_name='', signed_at=None)
+        snapshot, hidden = payroll_console_settlement(instance)
+        data.update(settlement_snapshot=snapshot, includes_archived_lines=hidden)
+        if hidden:
+            data.update(document_snapshot={}, document_digest='', signature_file_url='', signer_name='', signed_at=None, notes='')
         return data
 
     settlement_snapshot = serializers.JSONField(read_only=True)

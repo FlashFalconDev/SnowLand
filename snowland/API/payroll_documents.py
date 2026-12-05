@@ -3,9 +3,9 @@ from django.http import Http404
 from rest_framework import serializers
 from rest_framework.response import Response
 
-from Coach.models import PayrollDocumentSettings, PayrollLine
+from Coach.models import PayrollDocumentSettings
 from Coach.payroll_documents import ensure_document, save_signature, signature_response
-from .finance_visibility import has_archived_lines
+from .finance_visibility import payroll_console_settlement
 
 
 class DocumentSettingsInput(serializers.ModelSerializer):
@@ -39,7 +39,8 @@ def document_settings(view, request):
 
 def visible_statement(view):
     statement = view.get_object()
-    if has_archived_lines(statement, PayrollLine):
+    _, hidden = payroll_console_settlement(statement)
+    if hidden:
         raise Http404('含封存項目的原始報酬單僅供平台管理查核')
     return statement
 

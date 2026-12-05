@@ -34,6 +34,12 @@ class StaffIncentiveStatementSerializer(serializers.ModelSerializer):
         return has_archived_lines(obj, StaffIncentiveLine)
 
 
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if data['includes_archived_lines']:
+            data['adjustment_note'] = ''
+        return data
+
     def get_currency(self, obj):
         return 'TWD'
 

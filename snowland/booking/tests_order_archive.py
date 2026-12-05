@@ -450,6 +450,32 @@ class OrderArchiveTests(TestCase):
         self.payroll.refresh_from_db()
         self.assertEqual(self.payroll.document_snapshot['lines'][0]['description'], 'archive-fixture-secret')
 
+    def test_payroll_settlement_snapshot_hides_archived_vehicle_references_only(self):
+        self.payroll.document_snapshot = {'lines': [{'description': 'fixture-original'}]}
+        active_trip = VehicleTrip.objects.create(
+            campus=self.campus, driver=self.coach, purpose='lesson',
+            starts_at=self.trip.starts_at, ends_at=self.trip.ends_at,
+        )
+        original = {'vehicle_deductions': [
+            {'trip_id': self.trip.pk, 'amount': 20},
+            {'trip_id': active_trip.pk, 'amount': 30},
+        ], 'vehicle_deduction_amount': 50, 'net_after_vehicle': 850, 'note': 'fixture-archived-vehicle'}
+        self.payroll.settlement_snapshot = original
+        self.payroll.save(update_fields=['settlement_snapshot', 'document_snapshot'])
+        api = APIClient()
+        api.force_authenticate(self.actor)
+        route = f'/api/admin/archive-fixture/payroll-statements/{self.payroll.pk}/'
+        self.assertEqual(api.get(route).data['settlement_snapshot'], original)
+        VehicleTrip.all_objects.filter(pk=self.trip.pk).update(is_deleted=True)
+        data = api.get(route).data
+        self.assertTrue(data['includes_archived_lines'])
+        self.assertEqual(data['document_snapshot'], {})
+        self.assertEqual(data['settlement_snapshot'], {
+            **original, 'vehicle_deductions': [original['vehicle_deductions'][1]], 'note': '',
+        })
+        self.payroll.refresh_from_db()
+        self.assertEqual(self.payroll.settlement_snapshot, original)
+
     def test_customer_directory_hides_archive_only_accounts_until_a_live_order_exists(self):
         from Client.memberships import member_profile
         member_profile(self.owner, self.tenant)
