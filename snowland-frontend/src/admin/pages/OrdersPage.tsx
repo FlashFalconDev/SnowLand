@@ -19,6 +19,7 @@ import CancellationStatusPanel from '../components/CancellationStatusPanel'
 import OrderExportForm from '../components/OrderExportForm'
 import OrderDateFilters from '../components/OrderDateFilters'
 import { readOrderListFilters, updateOrderListFilters } from '../orderListFilters'
+import { ExpiredOrderRecoveryPanel } from '../components/ExpiredOrderRecoveryPanel'
 import { openDashboardRefreshChannel } from '../dashboardRefresh'
 import OrderAmendmentDialog from '../components/OrderAmendmentDialog'
 import AmendmentBalancesPanel, { amendmentBalanceLabel } from '../components/AmendmentBalancesPanel'
@@ -803,7 +804,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
   const canRejectTransfer = order.latest_payment_has_unrejected_transfer_report
   const [bankPostedDate, setBankPostedDate] = useState(order.bank_posted_date ?? '')
   const [editing, setEditing] = useState(false)
-  const sharedPaymentHeld = order.reservations.some((r) => r.shared_course_class_id && r.shared_class_status === 'collecting')
+  const sharedPaymentHeld = !order.expired_course_recovery && order.reservations.some((r) => r.shared_course_class_id && r.shared_class_status === 'collecting')
   const postingDateMode = order.manual_payment_posting_date_mode
   const canEnterPostingDate = editing && canReconcile && !sharedPaymentHeld && paymentStatus === 'paid'
     && (postingDateMode === 'optional' || postingDateMode === 'required')
@@ -818,8 +819,10 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
     postingDateError = '入帳日期不可晚於今天（台北時間）'
   }
   const [jpyReceiptConfirmed,setJpyReceiptConfirmed]=useState(false)
-  const requiresJpyReceipt=paymentStatus==='paid'&&order.payment_status!=='paid'&&order.settlement&&order.settlement.currency!=='TWD'
-  useEffect(()=>{setJpyReceiptConfirmed(false)},[order.id,order.payment_status,order.settlement?.amount,editing])
+  const receiptSettlement = editing && paymentStatus === 'paid' && order.payment_status !== 'paid'
+    ? order.expired_course_recovery?.payable ?? order.settlement : order.settlement
+  const requiresJpyReceipt = paymentStatus === 'paid' && order.payment_status !== 'paid' && receiptSettlement?.currency !== 'TWD' && Boolean(receiptSettlement)
+  useEffect(()=>{setJpyReceiptConfirmed(false)},[order.id,order.payment_status,receiptSettlement?.amount,editing])
   const [groupLinkDraft, setGroupLinkDraft] = useState(order.line_group_url || '')
   const [groupLinkError, setGroupLinkError] = useState('')
   useEffect(() => { setGroupLinkDraft(order.line_group_url || ''); setGroupLinkError('') }, [order.id, order.line_group_url])
@@ -1028,8 +1031,8 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
         payment_status: hasPaymentChanges ? paymentStatus : undefined,
         bank_posted_date: postingDateChanged ? bankPostedDate || null : undefined,
         reject_transfer_report: rejectTransfer || undefined,
-        payment_currency:requiresJpyReceipt&&jpyReceiptConfirmed?order.settlement?.currency:undefined,
-        payment_received_amount:requiresJpyReceipt&&jpyReceiptConfirmed?order.settlement?.amount:undefined,
+        payment_currency:requiresJpyReceipt&&jpyReceiptConfirmed?receiptSettlement?.currency:undefined,
+        payment_received_amount:requiresJpyReceipt&&jpyReceiptConfirmed?receiptSettlement?.amount:undefined,
         reservation_updates: updates,
         booking_updates: bookingUpdates,
       })
@@ -1038,7 +1041,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
       qc.invalidateQueries({ queryKey: ['admin', 'orders'] })
       qc.invalidateQueries({ queryKey: ['admin', 'bookings'] })
       if (res.code === 200) {
-        notify.success(res.msg)
+        notify.success(res.restore_expired_courses ? '付款已儲存。請在明細預覽逾期課程復原，或交由總部管理員處理。' : res.msg)
         setEditing(false)
       } else {
         notify.error(res.msg)
@@ -1112,6 +1115,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
 
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
           <CapacityConflictBanner conflict={order.capacity_conflict} />
+          {!readOnly && !editing && workflow !== 'refunds' && <ExpiredOrderRecoveryPanel key={order.id} order={order} />}
           {canRefund && cancellationExpired && <p role="status" className="text-sm">首堂課已開始，無法新增取消申請。</p>}
           {canRefund && canStartCancellation && cancellationMode === 'reconcile' && <p role="status" className="text-sm">請先核對匯款、金流或補款紀錄，再取消訂單。</p>}
           {canRefund && refundPreviewError && <p role="alert" className="text-sm">無法確認取消資格。 <button type="button" className="underline" onClick={() => reloadRefundPreview()}>重試</button></p>}
@@ -1366,7 +1370,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
 
           <section>
             <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3 flex items-center gap-2"><CreditCard size={14} style={{ color: PRIMARY }} />付款資訊</h3>
-            <OrderCurrencySummary settlement={order.settlement} receivedSettlement={order.received_settlement} confirmationRequired={editing&&requiresJpyReceipt} confirmed={jpyReceiptConfirmed} onConfirmChange={setJpyReceiptConfirmed} busy={saveMutation.isPending} />
+            <OrderCurrencySummary settlement={receiptSettlement} receivedSettlement={order.received_settlement} confirmationRequired={editing&&requiresJpyReceipt} confirmed={jpyReceiptConfirmed} onConfirmChange={setJpyReceiptConfirmed} busy={saveMutation.isPending} />
             <div className="bg-gray-50 dark:bg-gray-700 rounded-lg p-4 space-y-2 text-sm">
               <div className="flex justify-between items-center">
                 <span className="text-gray-500">付款狀態</span>
@@ -1391,6 +1395,9 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                   <span className={`px-2.5 py-0.5 text-xs font-medium rounded-full ${paymentPill.cls}`}>{paymentPill.label}</span>
                 )}
               </div>
+              {editing && hasPaymentChanges && paymentStatus === 'paid' && order.expired_course_recovery && (
+                <p role="status">這張訂單的課程已逾期取消。儲存付款後，請另行預覽並確認復原課程。</p>
+              )}
               {rejectTransfer && <p role="status">儲存後，若付款已逾期，排程可取消訂單並釋出時段。</p>}
               {canReconcile && !editing && !sharedPaymentHeld && Boolean(order.older_unrejected_transfer_reports?.length) && (
                 <div className="space-y-2">

@@ -126,6 +126,7 @@ export interface Order {
   can_schedule_unassigned?: boolean
   can_mark_test?: boolean
   can_check_test_status?: boolean
+  expired_course_recovery?: { can_restore: boolean; payable: OrderSettlement }
   name: string
   user: number | null
   user_name: string
@@ -168,7 +169,7 @@ interface ListResp {
   code: number; msg: string
   data: { list: Order[]; total: number; page?: number; page_size?: number; total_pages?: number }
 }
-interface ActionResp { code: number; msg: string }
+interface ActionResp { code: number; msg: string; restore_expired_courses?: boolean }
 
 export interface CampusManagerOrder {
   id: number
@@ -299,9 +300,43 @@ export async function updateOrder(
     reservation_updates?: { reservation_id: number; coach_id: number | null }[]
     booking_updates?: { booking_id: number; date: string; start_time: string; end_time: string }[]
   }
-): Promise<{ code: number; msg: string }> {
+): Promise<ActionResp> {
   const res = (await adminApi.put(`/orders/${id}/`, payload)) as unknown as ActionResp
   return res
+}
+
+export interface ExpiredOrderRecovery {
+  legacy: boolean
+  already_restored?: boolean
+  audit_id?: number
+  quote_token?: string
+  payment_status: PaymentStatus
+  receipt_base: number | null
+  payable: OrderSettlement
+  courses: {
+    reservation_id: number
+    original_coach_name: string | null
+    coach_retained: boolean
+    reason_codes: string[]
+    lessons: { id: number; date: string; start_time: string; end_time: string; started: boolean }[]
+  }[]
+  capacity: {
+    kind: 'private' | 'shared'; label: string; date: string; start_time: string; end_time: string
+    occupied: number; added: number; limit: number; after_status?: 'ready' | 'collecting'
+  }[]
+  redemption: { points_delta: number; rewards_delta: number }
+}
+
+export async function previewExpiredOrderRecovery(id: number) {
+  const response = await adminApi.get(`/orders/${id}/restore-expired/`) as unknown as { data: ExpiredOrderRecovery }
+  return response.data
+}
+
+export async function confirmExpiredOrderRecovery(id: number, token: string, legacyVerified: boolean) {
+  const response = await adminApi.post(`/orders/${id}/restore-expired/`, {
+    quote_token: token, legacy_verified: legacyVerified,
+  }) as unknown as { data: ExpiredOrderRecovery }
+  return response.data
 }
 
 export async function setOrderSchedulingLock(orderId: number, reservationId: number, locked: boolean) {
