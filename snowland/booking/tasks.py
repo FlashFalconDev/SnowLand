@@ -10,6 +10,7 @@ from .models import Payment, ReservationGroup, SharedCourseClass
 from .operations import (
     PAYMENT_RECONCILIATION, PAYMENT_WINDOW_STATUSES, UNREJECTED_TRANSFER_REPORT, get_operating_policy,
 )
+from .order_recovery import EXPIRY_KEY, payment_data
 
 
 def expire_unpaid_payment(payment_id, now=None):
@@ -47,14 +48,22 @@ def expire_unpaid_payment(payment_id, now=None):
         if any(shared.status == 'collecting' for shared in shared_classes):
             return 0, 0
         cancelled = 0
+        payment_fields = ['status', 'updated_at']
         if payment.pk == group.latest_live_payment().pk and not group.payments.live().filter(PAYMENT_RECONCILIATION).exists():
+            previous_statuses = dict(reservations.values_list('pk', 'status'))
             cancelled = reservations.update(status='cancelled')
+            if cancelled:
+                payment.DataJSON = {
+                    **payment_data(payment),
+                    EXPIRY_KEY: {'event': now.isoformat(), 'previous_statuses': previous_statuses},
+                }
+                payment_fields.append('DataJSON')
             from .loyalty import release_unpaid_redemption
             release_unpaid_redemption(group)
             for shared in shared_classes:
                 shared.refresh_readiness()
         payment.status = 'expired'
-        payment.save(update_fields=['status', 'updated_at'])
+        payment.save(update_fields=payment_fields)
     return 1, cancelled
 
 
