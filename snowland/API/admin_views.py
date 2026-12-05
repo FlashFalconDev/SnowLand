@@ -50,7 +50,10 @@ from Client.tenant_settings import (
 from .payroll_security import PayrollCsrfMixin
 from . import referral_fees
 from .coach_workload import coach_workload, photography_booking_filter, workload_resorts
-from .order_scheduling import PaymentReopenConflict, console_schedule_choices, photography_reservations, save_reopened_payment
+from .order_scheduling import (
+    PaymentReopenConflict, console_schedule_choices, deferred_import_designation, import_manual_assignments,
+    is_unassigned_designation, photography_reservations, save_reopened_payment,
+)
 from Coach.course_summary import summarize_course_payroll
 from Coach.models import Coach, CoachLeaveRequest, CoachPayRule, PayrollLine, PayrollStatement, StaffIncentiveRule
 from Resorts.models import Resorts, Campus, PaymentAccount, OperatingPolicy
@@ -2764,27 +2767,31 @@ class OrderAdminViewSet(ModelViewSet):
                     }, status=400)
                 if r.status == 'completed':
                     return Response({'code': 400, 'msg': '課程已完課，不能直接更換教練；請先核對評量與薪資紀錄'}, status=400)
-                if r.is_preferred_coach:
-                    return Response({
-                        'code': 400,
-                        'msg': '此課程為客人指定教練，後台不可更換教練',
-                    }, status=status.HTTP_400_BAD_REQUEST)
                 coach_id = None
                 if new_coach_id not in (None, ''):
                     try:
                         coach_id = int(new_coach_id)
                     except (TypeError, ValueError):
                         return Response({'code': 400, 'msg': '教練編號格式錯誤'}, status=400)
-                    if action == 'schedule':
-                        coaches = Coach.objects.filter(pk=coach_id, client=instance.client).exclude(
-                            availability_status='unavailable'
-                        )
-                        if instance.campus_id:
-                            coaches = coaches.filter(campuses__id=instance.campus_id)
-                        if r.resort_id:
-                            coaches = coaches.filter(coachresort__resort_id=r.resort_id)
-                        if not coaches.exists():
-                            return Response({'code': 400, 'msg': '這位教練不能接此校區或雪場的課程'}, status=400)
+                if r.is_preferred_coach:
+                    designation = None
+                    if action == 'save' and coach_id is not None and is_unassigned_designation(r):
+                        designation = deferred_import_designation(r.bookings.live(), import_manual_assignments(instance))
+                    if not designation or coach_id != designation[0]:
+                        return Response({
+                            'code': 400,
+                            'msg': '此課程為客人指定教練，後台不可更換教練',
+                        }, status=status.HTTP_400_BAD_REQUEST)
+                if coach_id is not None and action == 'schedule':
+                    coaches = Coach.objects.filter(pk=coach_id, client=instance.client).exclude(
+                        availability_status='unavailable'
+                    )
+                    if instance.campus_id:
+                        coaches = coaches.filter(campuses__id=instance.campus_id)
+                    if r.resort_id:
+                        coaches = coaches.filter(coachresort__resort_id=r.resort_id)
+                    if not coaches.exists():
+                        return Response({'code': 400, 'msg': '這位教練不能接此校區或雪場的課程'}, status=400)
                 coach_changes.append({
                     'reservation': r,
                     'new_coach_id': coach_id,
@@ -2937,7 +2944,6 @@ class OrderAdminViewSet(ModelViewSet):
                 if new_coach_id is not None:
                     coach = coaches_by_id[new_coach_id]
                     r.preferred_coach = coach
-                    r.is_preferred_coach = False
                     r.status = 'pending_coach_confirmation' if coach.availability_status == 'passive' else 'manually_assigned'
                     r.bookings.live().update(is_scheduled=True)
                 else:

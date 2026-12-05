@@ -31,7 +31,8 @@ const saveButton = find(drawer, node => ts.isJsxElement(node) && node.openingEle
   && node.children.some(child => ts.isJsxText(child) && child.text.includes('只儲存')))
 const scheduleButton = find(drawer, node => ts.isJsxElement(node) && node.openingElement.tagName.getText(ast) === 'button'
   && node.children.some(child => ts.isJsxText(child) && child.text.includes('儲存並 AI 排課')))
-const updateCall = find(drawer, node => ts.isCallExpression(node) && node.expression.getText(ast) === 'updateOrder')
+const updateCall = find(declaration(drawer, 'saveMutation'),
+  node => ts.isCallExpression(node) && node.expression.getText(ast) === 'updateOrder')
 
 run(`exports.taipeiDate = ${declaration(ast, 'taipeiDate').initializer.getText(ast)}`)
 assert.equal(ctx.exports.taipeiDate.format(new Date('2026-01-01T16:00:00Z')), '2026-01-02')

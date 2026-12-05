@@ -128,6 +128,33 @@ def imported_payments(group):
     return group.payments.live().filter(DataJSON__has_keys=('import_source', 'source_order_number'))
 
 
+def is_unassigned_designation(reservation):
+    return (reservation.is_preferred_coach and reservation.preferred_coach_id is None
+            and reservation.status == 'manual_assignment_needed' and not reservation.shared_course_class_id)
+
+
+def import_manual_assignments(group):
+    snapshot = group.revisions.live().filter(
+        change_type='create', snapshot__has_key='import_manual_assignments',
+    ).values_list('snapshot', flat=True).first()
+    return snapshot['import_manual_assignments'] if snapshot else {}
+
+
+def deferred_import_designation(bookings, assignments):
+    reasons = {}
+    coach_ids = set()
+    for booking in bookings:
+        entry = assignments.get(str(booking.pk), {})
+        coach_id = entry.get('requested_coach_id')
+        if booking.is_scheduled or entry.get('designated') is not True or type(coach_id) is not int:
+            return None
+        coach_ids.add(coach_id)
+        reasons[str(booking.pk)] = entry['reason']
+    if len(coach_ids) == 1:
+        return coach_ids.pop(), reasons
+    return None
+
+
 def console_schedule_choices(group, *, edited_ids=()):
     """Find explicit retry candidates for this order only."""
     now = timezone.localtime(timezone=ZoneInfo('Asia/Taipei'))

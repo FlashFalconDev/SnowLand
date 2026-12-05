@@ -43,6 +43,7 @@ from booking.insurance_identity import (
     insurance_id_ready, insurance_id_valid, mask_id_number, normalize_id_number,
 )
 from .admin_permissions import can_correct_insurance_id, user_has_admin_permission
+from .order_scheduling import deferred_import_designation, import_manual_assignments, is_unassigned_designation
 
 
 logger = logging.getLogger(__name__)
@@ -1958,6 +1959,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
     def get_reservations(self, obj):
         items = []
         candidate_coaches = self.context.get('candidate_coaches')
+        import_assignments = None
         for r in sorted(_live_order_reservations(obj), key=lambda reservation: reservation.pk):
             bookings = list(r.bookings.live().all())
             item = {
@@ -2003,6 +2005,18 @@ class OrderAdminSerializer(serializers.ModelSerializer):
             }
             if candidate_coaches is not None:
                 item.update(self.get_coach_candidates(r, bookings, candidate_coaches))
+                if is_unassigned_designation(r):
+                    if import_assignments is None:
+                        import_assignments = import_manual_assignments(obj)
+                    designation = deferred_import_designation(bookings, import_assignments)
+                    if designation:
+                        coach_id, reasons = designation
+                        coach = Coach.objects.filter(pk=coach_id, client_id=obj.client_id).values('name').first()
+                        item['import_designation'] = {
+                            'coach_id': coach_id if coach else None,
+                            'coach_name': (coach['name'] or f'教練 #{coach_id}') if coach else None,
+                            'reasons': reasons,
+                        }
             items.append(item)
         return items
 

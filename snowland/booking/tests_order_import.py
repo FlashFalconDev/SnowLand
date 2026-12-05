@@ -1928,6 +1928,81 @@ class OrderImportTests(ImportFixtures, TestCase):
 
 
 class ImportStagingTests(ImportFixtures, TestCase):
+    def test_bulk_approval_keeps_the_available_designation_of_a_partly_conflicting_order(self):
+        busy_coach, requested_coach = self.coach(), self.coach()
+        self.template.max_capacity = 5
+        self.template.save(update_fields=['max_capacity'])
+        next_day = self.day + timedelta(days=1)
+        self.occupy_coach(busy_coach, self.day)
+        self.occupy_coach(busy_coach, next_day)
+        preview = self.preview(
+            self.row(**{CUSTOMER_COACH: busy_coach.pk, ORIGINAL: 1000, RECEIVED: 2000}),
+            self.row(**{DAY: next_day, CUSTOMER_COACH: requested_coach.pk, ORIGINAL: 1000}),
+            self.row(**{KEY: 'automatic', DAY: next_day}),
+        )
+
+        approved = self.commit_response(preview).data['data']
+        self.assertFalse(Payment.objects.filter(DataJSON__source_order_number='automatic').exists())
+        self.assertEqual([row['code'] for row in approved['order_results']], ['coach_conflict', 'no_available_coach'])
+        self.assertEqual(approved['summary']['created'], 0)
+
+        reviewed = self.review(approved, 'confirm', 3, defer_assignment=True)
+        self.assertEqual(reviewed['summary']['created'], 1)
+        reservations = Payment.objects.get().reservation_group.reservations
+        self.assertEqual(reservations.get(bookings__date=self.day).status, 'manual_assignment_needed')
+        self.assertEqual(reservations.get(bookings__date=next_day).preferred_coach_id, requested_coach.pk)
+
+    def test_order_detail_and_manual_save_use_the_original_deferred_designation(self):
+        coach, alternative = self.coach(), self.coach()
+        coach.customer_selectable = False
+        coach.save(update_fields=['customer_selectable'])
+        busy = self.occupy_coach(coach, self.day)
+        ResortFee.objects.create(resort=self.resort, fee_type='coach_general', price=100)
+        preview = self.preview(self.row(**{CUSTOMER_COACH: coach.pk, COACH_FEE: 100, ORIGINAL: 1100, FEE: 1100}))
+        confirmed = self.review(preview, 'confirm', 3, defer_assignment=True)
+        self.assertEqual(confirmed['summary']['created'], 1)
+        payment = Payment.objects.get()
+        reservation = payment.reservation_group.reservations.get()
+        booking = reservation.bookings.get()
+        order_url = f'/api/admin/snowland/orders/{payment.reservation_group_id}/'
+
+        def assign(target, *, api=self.hq, action='save'):
+            return api.put(order_url, {'action': action, 'reservation_updates': [
+                {'reservation_id': reservation.pk, 'coach_id': target},
+            ]}, format='json')
+
+        detail, = self.hq.get(order_url).data['data']['reservations']
+        reason = preview['order_results'][0]['message_zh']
+        self.assertEqual(detail['import_designation'], {
+            'coach_id': coach.pk, 'coach_name': coach.name, 'reasons': {str(booking.pk): reason},
+        })
+        _, reader = self.client_for('designation-reader', 'hq_admin', grants=['order_view'])
+        self.assertEqual(assign(coach.pk, api=reader).status_code, 403)
+        self.assertEqual(assign(alternative.pk).status_code, 400)
+        self.assertEqual(assign(coach.pk, action='schedule').status_code, 400)
+        blocked = assign(coach.pk)
+        self.assertEqual(blocked.status_code, 400)
+        self.assertIn('schedule_conflict', blocked.data['reason_codes'])
+        reservation.refresh_from_db()
+        self.assertIsNone(reservation.preferred_coach_id)
+        self.assertEqual(reservation.group.revisions.count(), 1)
+
+        busy.delete()
+        self.assertEqual(assign(coach.pk).status_code, 200)
+        reservation.refresh_from_db()
+        booking.refresh_from_db()
+        payment.refresh_from_db()
+        self.assertEqual((reservation.preferred_coach_id, reservation.is_preferred_coach, reservation.status),
+                         (coach.pk, True, 'manually_assigned'))
+        self.assertTrue(booking.is_scheduled)
+        self.assertEqual((reservation.coach_fee, reservation.payment_amount), (100, 1100))
+        self.assertEqual((payment.status, payment.expires_at, payment.DataJSON['amount']), ('paid', None, 1100))
+        self.assertEqual(reservation.group.revisions.get(version=2).difference_amount, 0)
+        self.assertEqual(assign(alternative.pk).status_code, 400)
+        self.assertEqual(assign(None).status_code, 400)
+        updated, = self.hq.get(order_url).data['data']['reservations']
+        self.assertNotIn('import_designation', updated)
+
     def test_automatic_import_respects_publication_and_can_move_for_new_designation(self):
         coach, alternative = self.coach(), self.coach()
         Coach.objects.filter(pk__in=[coach.pk, alternative.pk]).update(schedule_visibility='fourteen_days')
