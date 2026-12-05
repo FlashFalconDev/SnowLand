@@ -305,11 +305,11 @@ def _lesson_plan(group, reservations, lessons, classes, source):
 def _plan(group, *, lock=False):
     payments = group.payments.live().order_by('-created_at', '-pk')
     payment = (payments.select_for_update() if lock else payments).first()
+    _check_refunds(group)
     source = expiry_source(group, payment)
     previous = _previous_recovery(group, payment, source)
     if previous:
         return previous, None, None
-    _check_refunds(group)
     if not source:
         raise RecoveryConflict('找不到符合條件的自動逾期取消紀錄。')
     ids = source['previous_statuses']

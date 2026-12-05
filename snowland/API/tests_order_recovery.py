@@ -136,6 +136,11 @@ class ExpiredOrderRecoveryTests(RecoveryFixtures, TestCase):
         self.assertTrue(again.data['data']['already_restored'])
         self.assertEqual(again.data['data']['audit_id'], audit.pk)
         self.assertEqual(self.audit_entries().count(), 1)
+        Payment.objects.filter(pk=self.payment.pk).update(status='refunded')
+        refunded = self.restore(plan)
+        self.assertEqual(refunded.status_code, 409, refunded.data)
+        self.assertIn('退款', str(refunded.data))
+        self.assertEqual(self.audit_entries().count(), 1)
 
     def test_paid_hint_requires_separate_confirmation_and_normal_orders_have_no_hint(self):
         normal = self.mark_paid()
