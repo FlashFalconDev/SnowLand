@@ -16,6 +16,7 @@ from booking.group_qr_notifications import (
 )
 from booking.models import Booking, CourseEvaluation, NotificationDelivery, NotificationTemplate, Payment, ReservationGroup
 from booking.operations import notification_template_matches_group, schedule_group_notifications
+from booking.order_recovery import recovered_courses_await_assignment
 from booking.order_testing import exclude_test_orders
 from booking.notification_recipients import COURSE_RECIPIENT_EVENTS, channel_recipient, course_notification_recipients, email_notification_account_ids, group_documents_missing
 from booking.tasks import auto_cancel_unpaid_reservations
@@ -271,10 +272,13 @@ class Command(BaseCommand):
             return group.payments.live().filter(status='unpaid').exists() and group.reservations.live().filter(
                 shared_course_class__status='ready',
             ).exclude(status__in=['cancelled', 'deleted']).exists()
-        if event in {'pre_course', 'missing_documents', 'line_group'} and not Booking.objects.live().filter(
-            reservation__group=group, date__gte=timezone.localdate(),
-        ).exclude(reservation__status__in=['cancelled', 'deleted']).exists():
-            return False
+        if event in COURSE_RECIPIENT_EVENTS:
+            if recovered_courses_await_assignment(group):
+                return False
+            if not Booking.objects.live().filter(
+                reservation__group=group, date__gte=timezone.localdate(),
+            ).exclude(reservation__status__in=['cancelled', 'deleted']).exists():
+                return False
         if event == 'line_group':
             return bool(group.line_group_url or group.line_group_qr)
         if event == 'evaluation_due':
