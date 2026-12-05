@@ -373,7 +373,7 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
         <div className="flex flex-col sm:flex-row gap-3">
           <div className="relative flex-1">
             <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
-            <input type="text" aria-label="搜尋訂單" value={searchInput} onChange={(e) => setSearchInput(e.target.value)} placeholder="單號、姓名、Email、匯款後五碼"
+            <input type="text" aria-label="搜尋訂單" value={searchInput} onChange={(e) => setSearchInput(e.target.value)} placeholder="單號、聯絡人／訂課人／學員、Email、電話、匯款後五碼"
               className="w-full pl-9 pr-4 py-2 bg-gray-50 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 rounded-lg text-sm dark:text-white focus:outline-none focus:ring-2 focus:ring-[#8b5cf6]/30" />
           </div>
           <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}

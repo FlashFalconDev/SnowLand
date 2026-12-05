@@ -2115,13 +2115,34 @@ class OrderAdminViewSet(ModelViewSet):
                 )
                 tail_digits = re.fullmatch(r'(?:\d{8}-|SL-\d{8}-)?(\d+)', search)
             else:
+                members = MemberDetail.objects.live().filter(reservation__group_id=OuterRef('pk')).alias(
+                    participant_name=Concat('user__first_name', Value(' '), 'user__last_name'),
+                ).filter(
+                    Q(insurance_data__full_name__icontains=search)
+                    | Q(participant_name__icontains=search)
+                    | Q(user__username__icontains=search, user__first_name='', user__last_name='')
+                    | Q(learner__name__icontains=search, learner__client=self.request.tenant,
+                        learner__owner_id=Coalesce('guardian_id', 'user_id'))
+                )
+                legacy_contacts = Payment.objects.live().filter(reservation_group_id=OuterRef('pk')).filter(
+                    Q(DataJSON__contact__name__icontains=search)
+                    | Q(DataJSON__contact__email__icontains=search)
+                    | Q(DataJSON__contact__phone__icontains=search)
+                )
+                qs = qs.alias(orderer_name=Concat('user__first_name', Value(' '), 'user__last_name'))
                 search_q = (
                     Q(order_number__icontains=search)
                     | Q(user__username__icontains=search)
                     | Q(user__first_name__icontains=search)
                     | Q(user__last_name__icontains=search)
+                    | Q(orderer_name__icontains=search)
                     | Q(user__email__icontains=search)
                     | Q(name__icontains=search)
+                    | Q(booking_contact__name__icontains=search)
+                    | Q(booking_contact__email__icontains=search)
+                    | Q(booking_contact__phone__icontains=search)
+                    | (Q(booking_contact={}) & Exists(legacy_contacts))
+                    | Exists(members)
                 )
                 tail_digits = re.search(r'(\d+)\s*$', search)
                 if self.action in ('list', 'export') and re.fullmatch(r'[0-9]{5}', search):
