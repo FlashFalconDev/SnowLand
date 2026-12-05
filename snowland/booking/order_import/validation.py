@@ -499,21 +499,13 @@ class Validator:
         matches = matches.filter(pk=integer(token, 1)) if re.fullmatch(r'[0-9]+', token) else matches.filter(name=token)
         return unique(matches, '找不到此學校的唯一教練，請核對姓名或改填教練 ID。不指定教練可留空或填「不指定」。')
 
-    def pick_member(self, address, telephone=None):
+    def pick_member(self, address):
         # Login identities are global. Prefer the tenant's school membership,
         # and provision local membership for an existing shared login if needed.
         candidates = list(User.objects.filter(email__iexact=address).order_by('pk')[:2])
-        phone_ids = set()
-        if telephone:
-            # Phone-only matching is tenant-scoped, including archived history.
-            records = ReservationGroup.all_objects.filter(
-                client=self.tenant, is_test=False, user_id__isnull=False, booking_contact__phone=telephone,
-            ).values_list('user_id', flat=True).distinct()[:2]
-            phone_ids.update(records)
-        ids = phone_ids | {member.pk for member in candidates}
-        user = User.objects.filter(pk__in=ids).first() if len(ids) == 1 else None
-        if len(ids) > 1 or (user is not None and not user.is_active):
-            raise ValueError('此信箱或電話對應多個帳號或帳號已停用，請先由行政核對會員')
+        user = candidates[0] if candidates else None
+        if len(candidates) > 1 or (user is not None and not user.is_active):
+            raise ValueError('此信箱對應多個帳號或帳號已停用，請先由行政核對會員')
         if user and ClientMemberProfile.objects.filter(client=self.tenant, user=user).exists():
             return user, 'existing_member'
         return user, 'new_membership' if user else 'new_account'
@@ -871,7 +863,7 @@ class Validator:
         if any(item['level'] == 'error' for item in issues):
             return None, issues, totals
         try:
-            user, member_code = self.pick_member(order_fields[EMAIL], order_fields[PHONE] if not self.photo else None)
+            user, member_code = self.pick_member(order_fields[EMAIL])
         except ValueError as exc:
             issues.append(issue(first, key, 'error', 'member_conflict', str(exc), EMAIL))
             return None, issues, totals

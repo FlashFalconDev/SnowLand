@@ -8,26 +8,40 @@ from dataclasses import dataclass, field, replace
 from time import monotonic
 
 from cryptography.fernet import InvalidToken
+from django.contrib.auth.models import User
 from django.db import DatabaseError, transaction
 from django.utils import timezone
+from django.utils.crypto import salted_hmac
 
-from Client.models import Client
+from Client.models import Client, ClientMemberProfile
 from Client.tenant_settings import order_import_enabled
 from Coach.models import Coach
 from booking.models import Booking, OrderAmendment, OrderImportBatch, Payment, Reservation, ReservationGroup
 from booking.order_scheduler import CoursePart, ReoptimizationTimedOut, _deadline_check, _solve
-from booking.scheduler import check_manual_assignment, coaches_covering_bookings, get_feasible_coaches, manual_assignment_occupancy
+from booking.scheduler import check_manual_assignment, coaches_covering_bookings, get_feasible_coaches, is_conflict, manual_assignment_occupancy
 
-from .parser import GENERAL, HEADERS, MAX_CELL, InputRow, parse_file
+from .parser import GENERAL, HEADERS, MAX_CELL, InputRow, blank, parse_file
 from .service import (
     COACH_MESSAGES, MEMBER_MESSAGES, PREVIEW_TTL, SOURCE, CommitError, already_imported, batch_cipher, create_order, has_error,
     import_balance_setup, json_bytes, lesson_units, lock_batch, order_fingerprint, order_result, placement_issues, purge_expired_previews,
+    serialize,
 )
-from .validation import ADDON_FEE, CAMPUS, COACH, COACH_FEE, CUSTOMER_COACH, EMAIL, KEY, ORIGINAL, PHONE, TAIPEI, Validator, group_rows, issue, redact
+from .validation import (
+    ABILITY, ADDON_FEE, CAMPUS, COACH, COACH_FEE, CUSTOMER_COACH, DAY, DISCOUNT, EMAIL, END, EQUIPMENT, FEE, KEY,
+    LANGUAGE, ORIGINAL, PEOPLE, PHONE, RECEIVED, RESORT, START, TAIPEI, TEMPLATE,
+    Validator, group_rows, issue, redact,
+)
 
 STAGING_VERSION = 1
-REVIEW_CODES = {'price_mismatch', 'lesson_price_gap', 'order_price_gap', 'equipment_pending',
-                'replacement_receipt', 'closed', 'full', 'manual_schedule', 'use_first_contact', 'use_first_campus'}
+REVIEW_CODES = {'price_mismatch', 'price_unavailable', 'lesson_price_gap', 'order_price_gap', 'equipment_pending',
+                'replacement_receipt', 'closed', 'full', 'manual_schedule', 'use_first_contact', 'use_first_campus',
+                'member_phone_review', 'member_changed_during_review', 'issues_changed_during_review'}
+MANUAL_ASSIGNMENT_CODES = {'coach_conflict', 'no_available_coach'}
+PREVIEW_FIELDS = {
+    CUSTOMER_COACH, COACH, CAMPUS, RESORT, TEMPLATE, DAY, START, END, PEOPLE, ABILITY,
+    FEE, RECEIVED, ORIGINAL, DISCOUNT, COACH_FEE, ADDON_FEE, EQUIPMENT, LANGUAGE,
+}
+AUDIT_VALUE_FIELDS = {DAY, START, END, PEOPLE, FEE, RECEIVED, ORIGINAL, DISCOUNT, COACH_FEE, ADDON_FEE}
 
 
 @dataclass
@@ -41,6 +55,9 @@ class Candidate:
     fingerprint: str = ''
     paid: Payment | None = None
     bank: dict = field(default_factory=dict)
+    phone_members: dict = field(default_factory=dict)
+    shared_phone: bool = False
+    has_phone_match: bool = False
 
     @property
     def first(self):
@@ -59,12 +76,79 @@ class Candidate:
             review_required=status in ('error', 'full') or any(item['code'] in REVIEW_CODES for item in self.issues),
             **({'member': issue(self.first, self.key, 'ok', self.order.member_code,
                                MEMBER_MESSAGES[self.order.member_code], EMAIL)} if self.order else {}),
+            **({
+                'member_snapshot': self.member_snapshot,
+                'member_choices': [{'ref': ref, 'label': masked_account(user)} for ref, user in self.phone_members.items()]
+                if self.phone_review else None,
+                'lesson_details': [
+                    {'row_number': lesson.row_number, 'date': lesson.slot.date.isoformat(),
+                     'start': serialize(lesson.slot.start_time), 'end': serialize(lesson.slot.end_time),
+                     'course': lesson.slot.template.name, 'resort': lesson.resort.display_name or lesson.resort.name,
+                     'coach': self.assignments[lesson.row_number].name if lesson.row_number in self.assignments else None}
+                    for lesson in self.order.lessons
+                ],
+            } if self.order else {}),
+            can_defer_assignment=bool(self.manual_reasons) and all(
+                item['code'] in MANUAL_ASSIGNMENT_CODES for item in self.issues if item['level'] == 'error'
+            ),
             **self.totals, **extra,
         )
 
     @property
     def full(self):
         return any(item['code'] == 'full' for item in self.issues)
+
+    @property
+    def phone_review(self):
+        return self.has_phone_match or self.shared_phone
+
+    @property
+    def member_snapshot(self):
+        if self.order is None:
+            return None
+        order = self.order
+        identity = [order.member_code, getattr(order.user, 'pk', None), order.fields[EMAIL],
+                    list(self.phone_members), self.phone_review]
+        return salted_hmac('snowland.order_import.member', json.dumps(identity), algorithm='sha256').hexdigest()
+
+    @property
+    def manual_reasons(self):
+        return {item['row_number']: item['message_zh'] for item in self.issues if item['code'] in MANUAL_ASSIGNMENT_CODES}
+
+
+def masked_account(user):
+    local, _, domain = user.email.partition('@')
+    suffix = local[-1:] if len(local) > 2 else ''
+    return f'{local[:1]}＊＊＊{suffix}@{domain[:1]}＊＊＊' if domain else '未設定信箱'
+
+
+def prepare_member_choices(tenant, candidates):
+    addresses = defaultdict(set)
+    for candidate in candidates:
+        if candidate.order:
+            fields = candidate.order.fields
+            addresses[fields[PHONE]].add(fields[EMAIL])
+    for candidate in candidates:
+        order = candidate.order
+        if order is None or order.user is not None:
+            continue
+        phone = order.fields[PHONE]
+        phone_users = ReservationGroup.all_objects.filter(
+            client=tenant, is_test=False, user_id__isnull=False, booking_contact__phone=phone,
+        ).values('user_id')
+        # The opaque reference changes when the actual login identity changes.
+        matched_users = list(User.objects.filter(pk__in=phone_users).order_by('pk'))
+        candidate.has_phone_match = bool(matched_users)
+        candidate.phone_members = {
+            salted_hmac('snowland.order_import.phone_match', f'{tenant.pk}:{user.pk}:{user.email}',
+                        algorithm='sha256').hexdigest(): user
+            for user in matched_users if user.is_active
+        }
+        candidate.shared_phone = len(addresses[phone]) > 1
+        if candidate.phone_review:
+            candidate.add_issue(
+                'member_phone_review', '同一電話對應不同信箱，請逐筆核對並選擇帳號。', PHONE, EMAIL, warning=True,
+            )
 
 
 def price_lessons(candidate):
@@ -100,20 +184,23 @@ def price_lessons(candidate):
         if adjusted.course_fee < 0:
             candidate.add_issue('fee_split_exceeds_original', '系統費用加總超過 Excel 原價，請核對原價與加購。',
                                 COACH_FEE, ADDON_FEE, warning=False, row=lesson.row_number)
-        if lesson.designated or coach_fee or equipment_fee:
-            try:
-                course_price = compute_course_price_authoritative(
-                    template_id=template.pk, resort_name=lesson.resort.name, people_count=lesson.people,
-                    course_date=lesson.slot.date, client=lesson.resort.client,
+        try:
+            course_price = compute_course_price_authoritative(
+                template_id=template.pk, resort_name=lesson.resort.name, people_count=lesson.people,
+                course_date=lesson.slot.date, client=lesson.resort.client,
+            )
+        except PriceCalculationError:
+            candidate.add_issue(
+                'price_unavailable', f'系統無法計算此堂原價，請核對 Excel 原價 {lesson.original:,} 元。',
+                ORIGINAL, warning=True, row=lesson.row_number,
+            )
+        else:
+            system_total = course_price + coach_fee + equipment_fee + (addon_fee or 0)
+            if system_total != lesson.original:
+                candidate.add_issue(
+                    'price_mismatch', f'折扣前總額：系統 {system_total:,} 元，Excel {lesson.original:,} 元。',
+                    ORIGINAL, warning=True, row=lesson.row_number,
                 )
-            except PriceCalculationError:
-                course_price = None
-            if course_price is not None:
-                system_total = course_price + coach_fee + equipment_fee + (addon_fee or 0)
-                if system_total != lesson.original:
-                    candidate.add_issue('price_mismatch',
-                                        f'折扣前總額：系統 {system_total:,} 元，Excel {lesson.original:,} 元。',
-                                        ORIGINAL, warning=True, row=lesson.row_number)
         priced.append(adjusted)
     amounts = {row['row_number']: row for row in candidate.totals.get('lesson_amounts', [])}
     for lesson in priced:
@@ -147,7 +234,8 @@ def check_source(validator, candidate, *, lock):
         len(receipts) == 1 and original.is_deleted and original.status == 'paid'
         and original.DataJSON.get('import_source') in (SOURCE, '2627_訂單清單表_匯入系統')
         and original.DataJSON.get('amount') == order.amount and original.payment_method == order.fields['付款方式']
-        and original.user_id == getattr(order.user, 'pk', None)
+        and (original.user_id == getattr(order.user, 'pk', None)
+             or any(user.pk == original.user_id for user in candidate.phone_members.values()))
         and not original.DataJSON.get('settlement') and not order.balance_amount
         and not Payment.all_objects.filter(reservation_group_id=original.reservation_group_id).exclude(pk=original.pk).exists()
         and not OrderAmendment.all_objects.filter(group_id=original.reservation_group_id).exists()
@@ -177,16 +265,29 @@ def proposed_assignments(tenant, candidates):
     coach_ids = {lesson.coach.pk for _, lesson in fixed}
     dates = {lesson.slot.date for _, lesson in fixed}
     busy = manual_assignment_occupancy(coach_ids, dates, hold_client_id=tenant.pk) if coach_ids else defaultdict(list)
-    for candidate, lesson in sorted(fixed, key=lambda item: (not item[1].designated, item[1].row_number)):
-        booking = lesson_booking(tenant, candidate.order, lesson)
-        slot = (booking.date, booking.start_time, booking.end_time)
-        checked, = check_manual_assignment(booking.reservation, [booking], [lesson.coach], busy, slots=[slot])
-        if checked.reason_codes:
-            message = '、'.join(COACH_MESSAGES.get(code, '教練不符合指派條件') for code in checked.reason_codes)
-            candidate.add_issue('coach_conflict', message, CUSTOMER_COACH if lesson.designated else COACH, row=lesson.row_number)
-        else:
-            busy[lesson.coach.pk].append((0, slot))
-            candidate.assignments[lesson.row_number] = lesson.coach
+    for designated in (True, False):
+        eligible = defaultdict(list)
+        for candidate, lesson in fixed:
+            if lesson.designated != designated:
+                continue
+            booking = lesson_booking(tenant, candidate.order, lesson)
+            slot = (booking.date, booking.start_time, booking.end_time)
+            checked, = check_manual_assignment(booking.reservation, [booking], [lesson.coach], busy, slots=[slot])
+            if checked.reason_codes:
+                message = '、'.join(COACH_MESSAGES.get(code, '教練不符合指派條件') for code in checked.reason_codes)
+                candidate.add_issue('coach_conflict', message, CUSTOMER_COACH if designated else COACH, row=lesson.row_number)
+            else:
+                eligible[lesson.coach.pk].append((candidate, lesson, slot))
+        for coach_id, lessons in eligible.items():
+            for index, (candidate, lesson, slot) in enumerate(lessons):
+                if is_conflict(*slot, (other for i, (_, _, other) in enumerate(lessons) if i != index)):
+                    candidate.add_issue(
+                        'coach_conflict', '同批次有同優先級的訂單指定此教練在重疊時段上課。',
+                        CUSTOMER_COACH if designated else COACH, row=lesson.row_number,
+                    )
+                else:
+                    busy[coach_id].append((0, slot))
+                    candidate.assignments[lesson.row_number] = lesson.coach
     planned = defaultdict(list)
     for candidate, lesson in fixed:
         if not has_error(candidate.issues):
@@ -200,7 +301,9 @@ def proposed_assignments(tenant, candidates):
         if row.order else 3, row.first,
     ))
     for candidate in prioritized:
-        if candidate.order is None or has_error(candidate.issues):
+        if candidate.order is None or any(
+            item['level'] == 'error' and item['code'] not in MANUAL_ASSIGNMENT_CODES for item in candidate.issues
+        ):
             continue
         order = candidate.order
         candidate.issues.extend(placement_issues(tenant, order, prior_slots=requested_slots, check_coach=False))
@@ -222,8 +325,6 @@ def proposed_assignments(tenant, candidates):
 
 
 def assign_automatic(tenant, candidate, automatic, planned):
-    from booking.scheduler import is_conflict
-
     days = {lesson.slot.date for lesson in automatic}
     check = _deadline_check(monotonic() + min(10, 2 * len(days)))
     parts = []
@@ -267,6 +368,8 @@ def prepare_candidates(tenant, entries, *, lock=False):
         key_counts[key] += 1
         candidate.order, findings, candidate.totals = validator.validate(key, rows)
         candidate.issues.extend(findings)
+    prepare_member_choices(tenant, candidates)
+    for candidate in candidates:
         if candidate.order is None:
             continue
         check_source(validator, candidate, lock=lock)
@@ -346,42 +449,114 @@ def decode_rows(batch):
     return [[InputRow(number, tuple(values), tuple(invalid)) for number, values, invalid in rows] for rows in raw]
 
 
+def close_expired_batch(batch, now):
+    for result in batch.order_results:
+        number = str(result['row_number'])
+        if number not in batch.commit_results:
+            finding = issue(result['row_number'], result['group_key'], 'warning', 'expired', '待確認已逾 24 小時，自動結案。')
+            batch.commit_results[number] = {**finding, 'status': 'skipped', 'issues': [finding]}
+    batch.summary['expired'] = True
+    summarize(batch)
+    batch.status = 'partial' if batch.summary['skipped'] else 'committed'
+    batch.committed_at = now
+    batch.staged_input = None
+    batch.save(update_fields=['commit_results', 'summary', 'status', 'committed_at', 'staged_input'])
+
+
+def review_field_values(batch, *, order_row_number=None):
+    if batch.status != 'previewed' or batch.summary.get('staging_version') != STAGING_VERSION:
+        return {}
+    try:
+        entries = decode_rows(batch)
+    except CommitError:
+        return {}
+    fields_by_order = {}
+    for rows in entries:
+        first = rows[0].number
+        if order_row_number is not None and first != order_row_number:
+            continue
+        columns = HEADERS[1:] if order_row_number is not None else PREVIEW_FIELDS
+        fields_by_order[first] = {
+            row.number: {
+                column: '' if value is None else str(value if isinstance(value, (str, int, float, bool)) else serialize(value))
+                for column, value in zip(HEADERS, row.values) if column in columns
+            }
+            for row in rows
+        }
+    return fields_by_order
+
+
+def audit_value(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value if re.fullmatch(r'[0-9]{1,10}(?:[-:./][0-9]{1,4}){0,2}', value) else None
+    return value if isinstance(value, (int, float)) else serialize(value)
+
+
 def edited_rows(rows, edits):
     existing = {row.number: row for row in rows}
     changes = defaultdict(dict)
     for edit in edits:
         number, column, value = edit.get('row_number'), edit.get('column'), edit.get('value')
+        clear = edit.get('clear', False)
         if (type(number) is not int or number not in existing or column not in HEADERS
                 or not isinstance(value, str) or len(value) > MAX_CELL or value.lstrip().startswith('=')
+                or type(clear) is not bool or (blank(value) != clear)
                 or re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', value)):
-            raise CommitError('欄位修改無效，請輸入一般文字或數字。')
-        changes[number][HEADERS.index(column)] = value
+            raise CommitError('欄位修改無效，請輸入內容，或明確選擇清除欄位。')
+        changes[number][HEADERS.index(column)] = None if clear else value
     result = []
+    audit = []
     for row in rows:
         replacements = changes[row.number]
+        for index, value in replacements.items():
+            before = row.values[index]
+            if before != value or index in row.invalid_cells:
+                column = HEADERS[index]
+                item = {'row_number': row.number, 'column': column, 'cleared': value is None}
+                if column in AUDIT_VALUE_FIELDS:
+                    item.update(before=audit_value(before), after=audit_value(value))
+                audit.append(item)
         values = tuple(replacements.get(index, value) for index, value in enumerate(row.values))
         result.append(InputRow(row.number, values, tuple(index for index in row.invalid_cells if index not in replacements)))
-    return result
+    return result, audit
+
+
+def issue_keys(findings):
+    return {(item['level'], item['code'], item['row_number'], item['message_zh'], tuple(item['columns'])) for item in findings}
+
+
+def review_result_token(result):
+    content = [result.get('member_snapshot'), result['issues'], result.get('can_defer_assignment')]
+    return salted_hmac('snowland.order_import.review', json_bytes(content), algorithm='sha256').hexdigest()
 
 
 @transaction.atomic
-def review_batch(tenant, actor, batch_id, *, operation, row_number=None, edits=(), allow_overbook=False, reason=''):
+def review_batch(tenant, actor, batch_id, *, operation, row_number=None, edits=(), allow_overbook=False, reason='',
+                 member_choice=None, defer_assignment=False, expected_review=None):
     tenant = Client.objects.select_for_update().get(pk=tenant.pk)
     if not order_import_enabled(tenant):
-        raise CommitError('此學校已停用訂單匯入。')
+        raise CommitError('此學校已停用訂單匯入')
     batch = lock_batch(tenant, batch_id, include_input=True)
     if batch.summary.get('staging_version') != STAGING_VERSION:
         raise CommitError('匯入規則已更新，請重新上傳。')
     if batch.status != 'previewed':
         return batch
+    now = timezone.now()
+    if now - batch.created_at >= PREVIEW_TTL:
+        close_expired_batch(batch, now)
+        return batch
 
     old = {result['row_number']: result for result in batch.order_results}
     pending = set(old) - {int(number) for number in batch.commit_results}
     if row_number is not None and row_number not in old:
-        raise CommitError('找不到此批次的待確認單。')
+        raise CommitError('找不到所選批次的這筆訂單。')
     if row_number is not None and row_number not in pending:
         return batch
-    stamp = {'reviewed_by_id': actor.pk, 'reviewed_at': timezone.now().isoformat()}
+    if expected_review is not None and expected_review != review_result_token(old[row_number]):
+        return batch
+    stamp = {'reviewed_by_id': actor.pk, 'reviewed_at': now.isoformat()}
     if operation == 'discard':
         for number in ({row_number} if row_number is not None else pending):
             batch.commit_results[str(number)] = {**old[number], 'status': 'skipped', 'discarded': True, **stamp}
@@ -390,52 +565,85 @@ def review_batch(tenant, actor, batch_id, *, operation, row_number=None, edits=(
     else:
         entries = decode_rows(batch)
         if edits:
-            entries = [edited_rows(rows, edits) if rows[0].number == row_number else rows for rows in entries]
+            for index, rows in enumerate(entries):
+                if rows[0].number == row_number:
+                    entries[index], audit = edited_rows(rows, edits)
+                    if audit:
+                        batch.summary.setdefault('edit_history', []).append({**stamp, 'changes': audit})
+                    break
         # Serialize occupancy changes against the other tenant-locked booking
         # paths and lock coach rows before taking the validation snapshot.
         list(Coach.objects.select_for_update().filter(client=tenant).order_by('pk').values_list('pk', flat=True))
         candidates = prepare_candidates(tenant, entries, lock=True)
         results = []
-        validator = Validator(tenant)
         for candidate in candidates:
             result = candidate.result()
-            if old[candidate.first]['review_required']:
+            previous = old[candidate.first]
+            if previous['review_required']:
                 result['review_required'] = True
             results.append(result)
             selected = (operation == 'confirm' and row_number == candidate.first) or (
                 operation == 'bulk' and not result['review_required']
             )
-            if not selected or has_error(candidate.issues) or (candidate.full and not allow_overbook):
+            if not selected:
                 continue
-            if operation == 'confirm':
-                priced_codes = {'price_mismatch', 'lesson_price_gap', 'order_price_gap', 'replacement_receipt'}
-                previous_prices = {(item['code'], item['row_number'], item['message_zh'])
-                                   for item in old[candidate.first]['issues'] if item['code'] in priced_codes}
-                current_prices = {(item['code'], item['row_number'], item['message_zh'])
-                                  for item in candidate.issues if item['code'] in priced_codes}
-                if current_prices - previous_prices:
-                    candidate.add_issue('price_changed_during_review', '金額或收款來源有變動，請核對更新後的數字再確認。', warning=True)
-                    results[-1] = {**candidate.result(), 'review_required': True}
-                    continue
-            batch.overbook_reason = redact(reason) if candidate.full else ''
-            try:
-                with transaction.atomic():
-                    fields = candidate.order.fields
-                    user, member_code = validator.pick_member(fields[EMAIL], fields[PHONE])
-                    candidate.order = replace(candidate.order, user=user, member_code=member_code)
-                    group, scheduling, split = create_order(
-                        tenant, actor, batch, candidate.order, candidate.fingerprint, overbooked=candidate.full,
-                        bank_snapshot=candidate.bank, assignments=candidate.assignments, inherited_payment=candidate.paid,
-                    )
-            except (DatabaseError, ValueError):
-                candidate.add_issue('write_failed', '這張訂單的資料未寫入，請重新核對後再確認。')
+            if result.get('member_snapshot') != previous.get('member_snapshot'):
+                candidate.add_issue(
+                    'member_changed_during_review', '會員帳號比對結果已變更，請重新核對後確認。', EMAIL, warning=True,
+                )
                 results[-1] = candidate.result()
                 continue
+            if operation == 'confirm' and issue_keys(candidate.issues) - issue_keys(previous['issues']):
+                candidate.add_issue(
+                    'issues_changed_during_review', '重新核對時發現新問題，請查看更新後的內容再確認。', warning=True,
+                )
+                results[-1] = candidate.result()
+                continue
+
+            manual_reasons = candidate.manual_reasons if defer_assignment and result['can_defer_assignment'] else {}
+            if ((has_error(candidate.issues) and not manual_reasons) or (candidate.full and not allow_overbook)
+                    or (defer_assignment and not manual_reasons)):
+                continue
+            order = candidate.order
+            if candidate.phone_review:
+                user = candidate.phone_members.get(member_choice)
+                if member_choice != 'new' and user is None:
+                    continue
+                if candidate.paid and candidate.paid.user_id != getattr(user, 'pk', None):
+                    candidate.add_issue('replacement_account_required', '承接原收款時須選擇原訂單帳號。', EMAIL, warning=True)
+                    results[-1] = {**candidate.result(), 'review_required': True}
+                    continue
+                if user:
+                    member_code = ('existing_member' if ClientMemberProfile.objects.filter(client=tenant, user=user).exists()
+                                   else 'new_membership')
+                    order = replace(order, user=user, member_code=member_code)
+            if manual_reasons:
+                manual_reasons.update({
+                    lesson.row_number: '同單堂次有排課問題，請由行政安排。'
+                    for lesson in order.lessons
+                    if lesson.row_number not in candidate.assignments and lesson.row_number not in manual_reasons
+                })
+            overbook_reason = redact(reason) if candidate.full else ''
+            try:
+                with transaction.atomic():
+                    group, scheduling, split = create_order(
+                        tenant, actor, batch, order, candidate.fingerprint, overbooked=candidate.full,
+                        bank_snapshot=candidate.bank, assignments=candidate.assignments, inherited_payment=candidate.paid,
+                        manual_reasons=manual_reasons, overbook_reason=overbook_reason,
+                    )
+            except (DatabaseError, ValueError):
+                candidate.add_issue('write_failed', '這張訂單的資料未寫入，請重新核對後再試。')
+                results[-1] = candidate.result()
+                continue
+            if candidate.full:
+                batch.overbook_reason = overbook_reason
+            candidate.order = order
             if split:
                 candidate.add_issue('split_coaches', '同日或連續天已安排不同教練，請核對。', warning=True)
             batch.commit_results[str(candidate.first)] = {
                 **candidate.result('created', order_id=group.pk, order_number=group.order_number,
-                                   overbooked=candidate.full, scheduling=scheduling), **stamp,
+                                   overbooked=candidate.full, scheduling=scheduling),
+                **({'overbook_reason': overbook_reason} if overbook_reason else {}), **stamp,
             }
         updates = {row['row_number']: row for row in results}
         old.update(updates)

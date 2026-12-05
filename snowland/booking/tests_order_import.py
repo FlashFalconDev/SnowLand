@@ -8,6 +8,7 @@ from datetime import date, datetime, time, timedelta
 from urllib.parse import parse_qs, urlsplit
 from itertools import repeat
 from time import monotonic
+from unittest import skipUnless
 from unittest.mock import patch
 from uuid import uuid4
 from zipfile import ZipFile
@@ -16,6 +17,7 @@ from django.contrib.auth.models import User
 from django.core import mail
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.db import IntegrityError, close_old_connections, connections
 from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
@@ -35,6 +37,7 @@ from booking.models import (
     Booking, BookingClosure, NotificationDelivery, NotificationTemplate, OrderAmendment, OrderImportBatch, OrderLoyalty,
     OrderRevision, Payment, Reservation, ReservationGroup, StaffBookingLink,
 )
+from booking import order_archive
 from booking.order_import.parser import (
     ACTUAL, ADDON_FEE, ADDON_ID, ATTACH, COACH_FEE, CUSTOMER_COACH, EXPECTED, GENERAL, HEADERS, LEGACY_HEADERS, MAIN_BOOKING, MAIN_NUMBER, MAX_BYTES,
     MAX_ROWS, NUMBER_TYPE, PHOTO, PHOTO_DAY, PHOTO_HEADERS, PHOTO_MODE, PHOTO_PEOPLE, PHOTO_TEMPLATE, SHEET_NAME,
@@ -49,6 +52,7 @@ from booking.order_import.validation import (
     RESORT, START, TEMPLATE,
 )
 from booking.participant_invitations import issue_invitation
+from booking.schedule_publication import TAIPEI, visible_assignments
 from booking.scheduler import assign_coachs
 from booking.staff_link_holds import create_holds
 
@@ -80,7 +84,7 @@ class ImportFixtures:
         self.template.resorts.add(self.resort)
         self.session = CourseSession.objects.create(template=self.template, start_time=time(9), end_time=time(12))
         price = CoursePricing.objects.create(
-            resort=self.resort, base_price_off_peak=1000, peak_season_surcharge=0, additional_person_fee=500,
+            resort=self.resort, base_price_off_peak=1000, peak_season_surcharge=0, additional_person_fee=0,
             max_capacity=3,
         )
         price.templates.add(self.template)
@@ -146,6 +150,9 @@ class ImportFixtures:
             if row['status'] == 'full' and not changes.get('allow_overbook'):
                 continue
             result = self.review(result, 'confirm', row['row_number'], **changes)
+            issues = next(order['issues'] for order in result['order_results'] if order['row_number'] == row['row_number'])
+            if any(item['code'] in ('member_changed_during_review', 'issues_changed_during_review') for item in issues):
+                result = self.review(result, 'confirm', row['row_number'], **changes)
         return result
 
     def flags(self, **settings):
@@ -702,8 +709,9 @@ class OrderImportTests(ImportFixtures, TestCase):
         other = self.row(**{KEY: 'other', DAY: self.day + timedelta(days=2)})
         last = self.row(**{FEE: 1400, DAY: self.day + timedelta(days=1)})
         preview = self.preview(first, other, last)
-        self.assertEqual(preview['summary']['committable'], 2)
+        self.assertEqual(preview['summary']['committable'], 1)
         grouped, single = preview['order_results']
+        self.assertTrue(grouped['review_required'])
         self.assertEqual([grouped[key] for key in ('amount', 'reported_amount', 'amount_difference', 'expected_amount', 'balance_amount')],
                          [2300, 2300, 0, 2300, 0])
         self.assertEqual([(item['row_number'], item['amount'], item['expected_amount'], item['balance_amount'])
@@ -1101,7 +1109,7 @@ class OrderImportTests(ImportFixtures, TestCase):
             EMAIL: 'different@example.test', MARKETING: '虛構後列來源', DAY: self.day + timedelta(days=1),
         }))
         warnings = {item['code']: item for item in preview['row_results'] if item['level'] == 'warning'}
-        self.assertEqual(set(warnings), {'coach_pending', 'use_first_campus', 'use_first_contact'})
+        self.assertEqual(set(warnings), {'coach_pending', 'use_first_campus', 'use_first_contact', 'price_mismatch'})
         self.assertEqual(warnings['use_first_contact']['columns'], [NAME, PHONE, EMAIL, MARKETING])
         self.assertEqual(warnings['coach_pending']['row_number'], 4)
         self.assertIn('已視為不指定', warnings['coach_pending']['message_zh'])
@@ -1672,17 +1680,19 @@ class OrderImportTests(ImportFixtures, TestCase):
         busy.refresh_from_db()
         self.assertEqual(busy.reservation.preferred_coach, coach)
 
-    def test_coach_assignment_is_administrative_and_conflicts_with_earlier_orders(self):
+    def test_both_same_priority_administrative_assignments_need_review(self):
         coach = self.coach()
         preview = self.preview(self.row(**{COACH: coach.name}), self.row(**{KEY: '0002', COACH: coach.pk}))
-        self.assertIn('coach_conflict', [issue['code'] for issue in preview['order_results'][0]['issues']])
-        self.assertEqual(preview['summary']['committable'], 1)
-        self.assertEqual(preview['summary']['blocked_orders'], 1)
-        self.assertEqual((preview['summary']['amount'], preview['summary']['skipped_full']), (1000, 0))
+        self.assertEqual([order['code'] for order in preview['order_results']], ['coach_conflict', 'coach_conflict'])
+        self.assertEqual(preview['summary']['committable'], 0)
+        self.assertEqual(preview['summary']['blocked_orders'], 2)
         stored = OrderImportBatch.objects.get(pk=preview['batch_id'])
         self.assertEqual(len(json.loads(batch_cipher().decrypt(bytes(stored.staged_input)))), 2)
         result = self.commit_response(preview).data['data']
-        self.assertEqual([item['status'] for item in result['commit_results']], ['created'])
+        self.assertEqual(result['commit_results'], [])
+        result = self.review(result, 'discard', 4)
+        result = self.review(result, 'confirm', 3)
+        self.assertEqual([item['status'] for item in result['commit_results']], ['created', 'skipped'])
         reservation = ReservationGroup.objects.get().reservations.get()
         self.assertEqual(reservation.preferred_coach, coach)
         self.assertFalse(reservation.is_preferred_coach)
@@ -1891,8 +1901,10 @@ class OrderImportTests(ImportFixtures, TestCase):
         self.assertFalse(NotificationDelivery.objects.exists())
         pending = OrderImportBatch.objects.get(pk=expiring['batch_id'])
         self.assertIsNone(pending.staged_input)
-        self.assertEqual(pending.status, 'previewed')
-        self.assertEqual(self.commit_response(expiring).status_code, 409)
+        self.assertEqual(pending.status, 'partial')
+        self.assertTrue(pending.summary['expired'])
+        self.assertEqual(pending.commit_results['3']['code'], 'expired')
+        self.assertEqual(self.commit_response(expiring).data['data']['summary']['created'], 0)
 
     def test_commit_rolls_back_one_order_without_blocking_the_rest(self):
         from booking.order_import import staging
@@ -1916,6 +1928,223 @@ class OrderImportTests(ImportFixtures, TestCase):
 
 
 class ImportStagingTests(ImportFixtures, TestCase):
+    def test_automatic_import_respects_publication_and_can_move_for_new_designation(self):
+        coach, alternative = self.coach(), self.coach()
+        Coach.objects.filter(pk__in=[coach.pk, alternative.pk]).update(schedule_visibility='fourteen_days')
+        self.template.max_capacity = 5
+        self.template.save(update_fields=['max_capacity'])
+        day = timezone.localdate(timezone=TAIPEI) + timedelta(days=15)
+        preview = self.preview(self.row(**{DAY: day}))
+        self.assertEqual(self.commit_response(preview).data['data']['summary']['created'], 1)
+        imported = Reservation.objects.get()
+        self.assertEqual(imported.status, 'auto_assigned')
+        self.assertEqual(imported.assignment_unpublished_until, datetime.combine(day - timedelta(days=14), time.min, TAIPEI))
+        self.assertFalse(Reservation.objects.filter(visible_assignments(), pk=imported.pk).exists())
+
+        requested = imported.preferred_coach
+        group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        designated = Reservation.objects.create(
+            group=group, resort=self.resort, course_template=self.template, course_type=self.kind,
+            preferred_coach=requested, is_preferred_coach=True, language=imported.language,
+            max_ability_level=imported.max_ability_level,
+        )
+        Booking.objects.create(reservation=designated, date=day, start_time=time(9), end_time=time(12))
+        success, report = assign_coachs([designated], new_order=True)
+        self.assertTrue(success, report)
+        self.assertEqual(report['displaced_reservation_ids'], [imported.pk])
+        imported.refresh_from_db()
+        designated.refresh_from_db()
+        self.assertEqual(designated.preferred_coach, requested)
+        self.assertNotEqual(imported.preferred_coach, requested)
+
+    def test_partial_batch_expires_and_preserves_created_result(self):
+        preview = self.preview(self.row(), self.row(**{KEY: 'unfinished', DAY: None}))
+        partial = self.commit_response(preview).data['data']
+        created, = partial['commit_results']
+        self.assertEqual(partial['status'], 'previewed')
+        OrderImportBatch.objects.filter(pk=preview['batch_id']).update(created_at=timezone.now() - timedelta(hours=25))
+        self.assertEqual(self.hq.get(self.url + 'pending/').data['data'], [])
+        expired = self.hq.get(self.url + str(preview['batch_id']) + '/').data['data']
+        self.assertEqual(expired['status'], 'partial')
+        self.assertTrue(expired['summary']['expired'])
+        self.assertEqual(expired['summary']['pending'], 0)
+        self.assertEqual(expired['commit_results'][0], created)
+        self.assertEqual(expired['commit_results'][1]['code'], 'expired')
+        self.assertNotIn('field_values', expired['order_results'][0])
+        self.assertIsNone(OrderImportBatch.objects.get(pk=preview['batch_id']).staged_input)
+
+    @skipUnless(hasattr(order_archive, 'successful_import_ids'), 'Requires whitelist archive support (#156).')
+    def test_partial_import_whitelist_archive_reimport_and_restore_guard(self):
+        row = self.row()
+        preview = self.preview(row, self.row(**{KEY: 'unfinished', DAY: None}))
+        partial = self.commit_response(preview).data['data']
+        self.assertEqual((partial['status'], partial['summary']['pending']), ('previewed', 1))
+        payment = Payment.objects.get()
+        original_order_id = payment.reservation_group_id
+        actor = User.objects.create_superuser('fixture-archive-actor')
+
+        def archive(*args):
+            output = io.StringIO()
+            call_command('soft_delete_tenant_orders', '--client-code', self.tenant.internal_code, *args, stdout=output)
+            return output.getvalue().strip()
+
+        by_batch = ['--import-batch', str(preview['batch_id'])]
+        by_order = ['--order-ids', str(original_order_id)]
+        batch_preview = archive('--dry-run', *by_batch)
+        self.assertEqual(archive('--dry-run', *by_order), batch_preview)
+        digest = batch_preview.split('plan_digest=')[1]
+        archive_id = archive(
+            '--apply', *by_batch, '--confirm-client-code', self.tenant.internal_code,
+            '--expected-plan-digest', digest, '--actor-id', str(actor.pk),
+        ).split('batch=')[1]
+
+        replacement = self.preview(row)
+        self.assertIn('replacement_receipt', [item['code'] for item in replacement['order_results'][0]['issues']])
+        new_order, = self.review(replacement, 'confirm', 3)['commit_results']
+        payment.refresh_from_db()
+        self.assertEqual(Payment.all_objects.count(), 1)
+        self.assertEqual(payment.reservation_group_id, new_order['order_id'])
+        self.assertEqual(payment.DataJSON['import_predecessor_ids'], [original_order_id])
+        with self.assertRaisesMessage(CommandError, '付款與還原衝突'):
+            archive('--restore', '--batch', archive_id)
+        self.assertTrue(ReservationGroup.all_objects.get(pk=original_order_id).is_deleted)
+        self.assertEqual(OrderImportBatch.objects.get(pk=preview['batch_id']).status, 'previewed')
+
+    def test_phone_only_match_is_masked_and_requires_a_choice(self):
+        owner = User.objects.create_user('old-account', email='fixture-owner@example.test')
+        row = self.row(**{EMAIL: 'fixture-buyer@example.test'})
+        phone = '0912345678'
+        ReservationGroup.objects.create(client=self.tenant, user=owner, booking_contact={'phone': phone})
+        preview = self.preview(row)
+        result, = preview['order_results']
+        self.assertTrue(result['review_required'])
+        self.assertEqual(result['code'], 'member_phone_review')
+        existing, = result['member_choices']
+        self.assertNotIn(owner.email, json.dumps(result, ensure_ascii=False))
+        self.assertIn('＊＊＊', existing['label'])
+        self.assertEqual(self.commit_response(preview).data['data']['summary']['created'], 0)
+        self.assertEqual(self.review(preview, 'confirm', 3)['summary']['created'], 0)
+        self.assertEqual(self.review(preview, 'confirm', 3, member_choice=existing['ref'])['summary']['created'], 1)
+        self.assertEqual(Payment.objects.get().user, owner)
+
+    def test_same_batch_different_emails_can_create_separate_accounts_after_refresh(self):
+        first_email, second_email = 'fixture-first@example.test', 'fixture-second@example.test'
+        preview = self.preview(
+            self.row(**{EMAIL: first_email}),
+            self.row(**{EMAIL: second_email, KEY: 'share-phone', DAY: self.day + timedelta(days=1)}),
+        )
+        self.assertEqual([order['member_choices'] for order in preview['order_results']], [[], []])
+        self.assertEqual(self.commit_response(preview).data['data']['summary']['created'], 0)
+        self.assertEqual(self.review(preview, 'confirm', 3, member_choice='new')['summary']['created'], 1)
+        refreshed = self.review(preview, 'confirm', 4, member_choice='new')
+        self.assertEqual(refreshed['summary']['created'], 1)
+        self.assertIn('member_changed_during_review', [item['code'] for item in refreshed['order_results'][1]['issues']])
+        confirmed = self.review(refreshed, 'confirm', 4, member_choice='new')
+        self.assertEqual(confirmed['summary']['created'], 2)
+        self.assertCountEqual(Payment.objects.values_list('user__email', flat=True), [first_email, second_email])
+
+    def test_new_exact_email_match_during_review_requires_fresh_confirmation(self):
+        preview = self.preview(self.row())
+        owner = User.objects.create_user('late-account', email=self.row()[EMAIL])
+        stale = preview['order_results'][0]['review_token']
+        refreshed = self.review(preview, 'confirm', 3, review_token=stale)
+        self.assertEqual(refreshed['summary']['created'], 0)
+        self.assertEqual(refreshed['order_results'][0]['code'], 'member_changed_during_review')
+        self.assertEqual(self.review(preview, 'confirm', 3, review_token=stale)['summary']['created'], 0)
+        current = refreshed['order_results'][0]['review_token']
+        self.assertEqual(self.review(refreshed, 'confirm', 3, review_token=current)['summary']['created'], 1)
+        self.assertEqual(Payment.objects.get().user, owner)
+
+    def test_standard_lesson_price_mismatch_and_unavailable_price_require_confirmation(self):
+        pricing = CoursePricing.objects.get(templates=self.template)
+        pricing.additional_person_fee = 500
+        pricing.save(update_fields=['additional_person_fee'])
+        self.template.max_capacity = 3
+        self.template.save(update_fields=['max_capacity'])
+        row = self.row(**{ORIGINAL: 1, FEE: 1})
+        preview = self.preview(row)
+        order, = preview['order_results']
+        self.assertEqual(order['code'], 'price_mismatch')
+        self.assertIn('系統 1,500 元，Excel 1 元', order['message_zh'])
+        self.assertEqual(self.commit_response(preview).data['data']['summary']['created'], 0)
+        pricing.is_active = False
+        pricing.save(update_fields=['is_active'])
+        refreshed = self.review(preview, 'confirm', 3)
+        self.assertEqual(refreshed['summary']['created'], 0)
+        self.assertIn('price_unavailable', [item['code'] for item in refreshed['order_results'][0]['issues']])
+        self.assertEqual(self.review(refreshed, 'confirm', 3)['summary']['created'], 1)
+        self.assertEqual(Payment.objects.get().DataJSON['amount'], 1)
+
+    def test_conflicting_designation_or_unavailable_coach_can_be_deferred_explicitly(self):
+        coach = self.coach()
+        busy = self.occupy_coach(coach, self.day)
+        self.template.max_capacity = 5
+        self.template.save(update_fields=['max_capacity'])
+        preview = self.preview(self.row(**{CUSTOMER_COACH: coach.pk}), self.row(**{KEY: 'unavailable'}))
+        self.assertEqual([order['code'] for order in preview['order_results']], ['coach_conflict', 'no_available_coach'])
+        self.assertTrue(all(order['can_defer_assignment'] for order in preview['order_results']))
+        self.assertEqual(self.commit_response(preview).data['data']['summary']['created'], 0)
+        self.assertEqual(self.review(preview, 'confirm', 3)['summary']['created'], 0)
+        confirmed = self.review(preview, 'confirm', 3, defer_assignment=True)
+        designated = Payment.objects.get().reservation_group.reservations.get()
+        self.assertEqual(designated.status, 'manual_assignment_needed')
+        self.assertTrue(designated.is_preferred_coach)
+        self.assertIsNone(designated.preferred_coach)
+        booking = designated.bookings.get()
+        self.assertFalse(booking.is_scheduled)
+        intent = designated.group.revisions.get().snapshot['import_manual_assignments'][str(booking.pk)]
+        self.assertEqual(intent['requested_coach_id'], coach.pk)
+        self.assertTrue(intent['reason'])
+        self.assertEqual(busy.reservation.preferred_coach_id, coach.pk)
+        refreshed = self.review(confirmed, 'confirm', 4, defer_assignment=True)
+        self.assertEqual(refreshed['summary']['created'], 1)
+        completed = self.review(refreshed, 'confirm', 4, defer_assignment=True)
+        self.assertEqual(completed['summary']['created'], 2)
+        self.assertEqual(Payment.objects.get(DataJSON__source_order_number='unavailable').reservation_group.reservations.get().status,
+                         'manual_assignment_needed')
+
+    def test_confirmation_refreshes_new_closure_and_manual_schedule_warnings(self):
+        preview = self.preview(self.row())
+        BookingClosure.objects.create(client=self.tenant, resort=self.resort, date_from=self.day, date_to=self.day)
+        refreshed = self.review(preview, 'confirm', 3)
+        self.assertEqual(refreshed['summary']['created'], 0)
+        self.assertIn('closed', [item['code'] for item in refreshed['order_results'][0]['issues']])
+        self.resort.auto_scheduling_enabled = True
+        self.resort.save(update_fields=['auto_scheduling_enabled'])
+        future = datetime.combine(self.day + timedelta(days=1), time(9), TAIPEI)
+        with patch('booking.order_import.staging.timezone.localtime', return_value=future):
+            refreshed = self.review(refreshed, 'confirm', 3)
+        self.assertEqual(refreshed['summary']['created'], 0)
+        self.assertIn('manual_schedule', [item['code'] for item in refreshed['order_results'][0]['issues']])
+
+    def test_edit_values_are_prefilled_and_audited_and_overbook_reason_survives(self):
+        preview = self.preview(self.row(), self.row(**{KEY: 'second'}), self.row(**{KEY: 'third', DAY: self.day + timedelta(days=1)}))
+        first = next(order for order in preview['order_results'] if order['row_number'] == 3)
+        self.assertEqual(first['field_values'][3][START], '09:00')
+        self.assertNotIn(EMAIL, first['field_values'][3])
+        fields = self.hq.get(self.url + f"{preview['batch_id']}/fields/", {'row_number': 3})
+        self.assertEqual(fields.status_code, 200)
+        self.assertEqual(fields['Cache-Control'], 'private, no-store')
+        self.assertEqual(fields.data['data'][3][EMAIL], self.row()[EMAIL])
+        self.assertEqual(first['lesson_details'][0]['resort'], self.resort.display_name)
+        rejected = self.hq.post(self.url + 'review/', {
+            'batch_id': preview['batch_id'], 'operation': 'edit', 'row_number': 3,
+            'edits': [{'row_number': 3, 'column': START, 'value': ''}],
+        }, format='json')
+        self.assertEqual(rejected.status_code, 409)
+        changed = self.review(preview, 'edit', 3, edits=[{'row_number': 3, 'column': ORIGINAL, 'value': '1000'}])
+        entry, = changed['summary']['edit_history']
+        self.assertEqual(entry['reviewed_by_id'], self.actor.pk)
+        self.assertTrue(entry['reviewed_at'])
+        self.assertEqual(entry['changes'], [{'row_number': 3, 'column': ORIGINAL, 'before': None, 'after': '1000', 'cleared': False}])
+
+        confirmed = self.review(changed, 'confirm', 4, allow_overbook=True, overbook_reason='合成收款資料')
+        created, = confirmed['commit_results']
+        self.assertEqual(created['overbook_reason'], '合成收款資料')
+        refreshed = self.review(confirmed, 'confirm', 5)
+        self.assertEqual(self.review(refreshed, 'confirm', 5)['summary']['created'], 2)
+        self.assertEqual(OrderImportBatch.objects.get(pk=preview['batch_id']).overbook_reason, '合成收款資料')
+
     def test_priority_fees_bulk_guard_and_pending_edit(self):
         requested, manual, alternative = self.coach(), self.coach(), self.coach()
         self.template.max_capacity = 20
@@ -1939,13 +2168,17 @@ class ImportStagingTests(ImportFixtures, TestCase):
         automatic_coach = Payment.objects.get().reservation_group.reservations.get().preferred_coach
         self.assertNotEqual(automatic_coach, requested)
         self.assertEqual(bulk['summary']['pending'], 3)
-        confirmed = self.review(bulk, 'confirm', 5)
+        refreshed = self.review(bulk, 'confirm', 5)
+        self.assertEqual(refreshed['summary']['created'], 1)
+        confirmed = self.review(refreshed, 'confirm', 5)
         designated = Payment.objects.get(DataJSON__source_order_number='SYNTHETIC-CUSTOMER').reservation_group.reservations.get()
         self.assertEqual((designated.preferred_coach, designated.is_preferred_coach, designated.coach_fee), (requested, True, 100))
         self.assertEqual(designated.payment_amount, 1000)
         edited = self.review(confirmed, 'edit', 4, edits=[{'row_number': 4, 'column': COACH, 'value': str((alternative if automatic_coach == manual else manual).pk)}])
         self.assertEqual(self.commit_response(edited).data['data']['summary']['created'], 2)
-        self.review(edited, 'discard', 6)
+        confirmed = self.review(edited, 'confirm', 4)
+        self.assertEqual(confirmed['summary']['created'], 3)
+        self.review(confirmed, 'discard', 6)
         self.assertFalse(Payment.objects.filter(DataJSON__source_order_number='SYNTHETIC-MISSING').exists())
 
     def test_unavailable_and_late_collision_do_not_write(self):
@@ -1980,7 +2213,9 @@ class ImportStagingTests(ImportFixtures, TestCase):
         self.assertIn('replacement_receipt', [item['code'] for item in preview['order_results'][0]['issues']])
         self.assertNotIn(original_number, json.dumps(preview))
         self.assertEqual(self.commit_response(preview).data['data']['summary']['created'], 0)
-        data = self.review(preview, 'confirm', 3)
+        ref = preview['order_results'][0]['member_choices'][0]['ref']
+        self.assertEqual(self.review(preview, 'confirm', 3, member_choice='new')['summary']['created'], 0)
+        data = self.review(preview, 'confirm', 3, member_choice=ref)
         new = data['commit_results'][0]
         self.assertNotEqual(new['order_id'], group_id)
         payment.refresh_from_db()
@@ -1997,8 +2232,8 @@ class ImportStagingTests(ImportFixtures, TestCase):
     def test_confirmation_writes_one_reservation_for_compatible_days(self):
         coach = self.coach()
         staged = self.preview(
-            self.row(**{KEY: 'SYNTHETIC-MULTIDAY', COACH: coach.pk, RECEIVED: 2200}),
-            self.row(**{KEY: 'SYNTHETIC-MULTIDAY', DAY: self.day + timedelta(days=2), COACH: coach.pk, FEE: 1200}),
+            self.row(**{KEY: 'SYNTHETIC-MULTIDAY', COACH: coach.pk, ORIGINAL: 1000, RECEIVED: 2000}),
+            self.row(**{KEY: 'SYNTHETIC-MULTIDAY', DAY: self.day + timedelta(days=2), COACH: coach.pk, ORIGINAL: 1000}),
         )
         self.assertFalse(ReservationGroup.objects.exists())
         self.assertEqual(staged['summary']['committable'], 1)
@@ -2006,7 +2241,7 @@ class ImportStagingTests(ImportFixtures, TestCase):
         reservation = Reservation.objects.get()
         self.assertEqual(reservation.bookings.count(), 2)
         self.assertEqual(reservation.members.count(), 2)
-        self.assertEqual(reservation.payment_amount, 2200)
+        self.assertEqual(reservation.payment_amount, 2000)
         result, = confirmed['commit_results']
         self.assertEqual(result['reviewed_by_id'], self.actor.pk)
         self.assertTrue(result['reviewed_at'])

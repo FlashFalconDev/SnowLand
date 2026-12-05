@@ -13,6 +13,7 @@ from django.conf import settings
 from django.contrib.auth.hashers import make_password
 from django.contrib.auth.models import User
 from django.db import DatabaseError, transaction
+from django.db.models import Q
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
 
@@ -27,6 +28,7 @@ from booking.currency import initialize_order_currency, settlement_summary
 from booking.models import Booking, OrderAmendment, OrderImportBatch, Payment, Reservation, ReservationGroup
 from booking.operations import record_order_revision, resolve_payment_account
 from booking.participants import ensure_reservation_members
+from booking.schedule_publication import initial_publication_deadline
 from booking.scheduler import (
     _assignment_status_for_coach, assign_coachs, check_manual_assignment, consecutive_reservation_groups, manual_assignment_occupancy,
 )
@@ -237,12 +239,23 @@ def order_result(row, key, status, issues, **details):
 
 
 def purge_expired_previews(*, tenant=None, now=None):
+    from .staging import STAGING_VERSION, close_expired_batch
+
+    now = now or timezone.now()
     expired = OrderImportBatch.objects.filter(
-        status='previewed', created_at__lt=(now or timezone.now()) - PREVIEW_TTL, staged_input__isnull=False,
+        status='previewed', created_at__lte=now - PREVIEW_TTL,
     )
     if tenant is not None:
         expired = expired.filter(client=tenant)
-    expired.update(staged_input=None)
+    general = expired.filter(summary__staging_version=STAGING_VERSION)
+    for batch_id in general.values_list('pk', flat=True):
+        with transaction.atomic():
+            batch = general.select_for_update().defer('staged_input').filter(pk=batch_id).first()
+            if batch:
+                close_expired_batch(batch, now)
+    expired.filter(staged_input__isnull=False).filter(
+        Q(summary__staging_version__isnull=True) | ~Q(summary__staging_version=STAGING_VERSION),
+    ).update(staged_input=None)
 
 
 def preview_batch(tenant, actor, filename, content, *, import_type=GENERAL, campus_ids=None):
@@ -420,7 +433,8 @@ def lesson_units(lessons, assignments):
         identity = (
             lesson.resort.pk, template.pk, lesson.people, tuple(sorted(lesson.abilities.items())),
             lesson.learner_names, lesson.language, coach.pk if coach else None,
-            lesson.designated, bool(lesson.coach), lesson.equipment, lesson.discount_note,
+            lesson.designated, getattr(lesson.coach, 'pk', None),
+            lesson.equipment, lesson.discount_note,
         )
         units = grouped[identity]
         unit = next((unit for unit in units if all(other.slot.date != lesson.slot.date for other in unit)), None)
@@ -432,7 +446,7 @@ def lesson_units(lessons, assignments):
 
 
 def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_snapshot,
-                 assignments=None, inherited_payment=None):
+                 assignments=None, inherited_payment=None, manual_reasons=None, overbook_reason=None):
     contact = order.contact
     balance = order.balance_amount
     user = member_for_order(tenant, order)
@@ -444,6 +458,8 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
     lesson_notes = {}
     lesson_receipts = {}
     schedule_lessons = []
+    manual_assignments = {}
+    manual_reasons = manual_reasons or {}
     now = timezone.localtime(timezone=TAIPEI)
     addon_notes = [
         f'第 {addon.row_number} 列隨單加購，待後台補記（{addon.label}）'
@@ -456,7 +472,9 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
         coach = lesson.coach if assignments is None else assignments.get(lesson.row_number)
         status = 'manual_assignment_needed'
         manual_reason = None
-        if template.course_type.category.service_type == CourseCategory.SERVICE_TYPE_PHOTO:
+        if lesson.row_number in manual_reasons:
+            manual_reason = manual_reasons[lesson.row_number]
+        elif template.course_type.category.service_type == CourseCategory.SERVICE_TYPE_PHOTO:
             manual_reason = '攝影人員待行政安排。'
         elif coach:
             status = _assignment_status_for_coach(coach, 'manually_assigned' if lesson.coach else 'created')
@@ -477,6 +495,7 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
             language=lesson.language, preferred_coach=coach,
             is_preferred_coach=lesson.designated, status=status,
         )
+        bookings = []
         for row in unit:
             booking = Booking.objects.create(
                 reservation=reservation, course_template=template, course_type=template.course_type.name,
@@ -487,12 +506,24 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
                     **({'equipment': row.equipment_fee} if row.equipment_fee else {}),
                 },
             )
-            schedule_lessons.append((row.row_number, reservation, manual_reason))
+            bookings.append(booking)
+            schedule_lessons.append((row.row_number, reservation, manual_reasons.get(row.row_number, manual_reason)))
+            if row.row_number in manual_reasons:
+                manual_assignments[str(booking.pk)] = {
+                    'reason': manual_reasons[row.row_number],
+                    'requested_coach_id': row.coach.pk if row.coach else None,
+                    'designated': row.designated,
+                }
             notes = [row.note] if row.note else []
             if index == 0 and row == lesson:
                 notes.extend(addon_notes)
             if notes:
                 lesson_notes[str(booking.pk)] = '\n'.join(notes)
+        if status == 'auto_assigned':
+            deadline = initial_publication_deadline(reservation, bookings, coach, now, status=status)
+            if deadline:
+                reservation.assignment_unpublished_until = deadline
+                reservation.save(update_fields=['assignment_unpublished_until'])
         lesson_receipts[str(reservation.pk)] = sum(row.fee for row in unit)
         members = ensure_reservation_members(reservation)
         for member, name in zip(members, lesson.learner_names):
@@ -501,6 +532,8 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
 
     initialize_order_currency(group, IMPORT_CURRENCY)
     metadata = {'import_batch_id': batch.pk}
+    if manual_assignments:
+        metadata['import_manual_assignments'] = manual_assignments
     reason = SOURCE
     if order.fields[NOTE]:
         reason += '：' + order.fields[NOTE]
@@ -508,7 +541,7 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
         reason += '\n' + '\n'.join(addon_notes)
     if overbooked:
         metadata['overbooked_import'] = True
-        reason += f'（超賣匯入：{batch.overbook_reason}）'
+        reason += f'（超賣匯入：{overbook_reason if overbook_reason is not None else batch.overbook_reason}）'
     receipt = {}
     if balance:
         receipt['settlement'] = {

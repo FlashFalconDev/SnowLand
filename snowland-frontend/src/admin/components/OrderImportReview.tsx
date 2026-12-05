@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { fetchOrderImportFields } from '../api/orderImport'
 import type { ImportBatch, ImportEdit, ImportOrderResult, ImportReview } from '../api/orderImport'
 
 const secondary = 'min-h-11 rounded-lg border border-gray-300 px-4 text-sm font-medium dark:border-gray-600 disabled:opacity-50'
@@ -12,27 +13,61 @@ const fields = [
 ]
 const currency = new Intl.NumberFormat('zh-TW', { style: 'currency', currency: 'TWD', maximumFractionDigits: 0 })
 
-function PendingOrder({ order, busy, review }: {
+function PendingOrder({ batchId, order, busy, review }: {
+  batchId: number
   order: ImportOrderResult
   busy: boolean
   review: (operation: ImportReview) => Promise<boolean>
 }) {
   const [editing, setEditing] = useState(false)
+  const [loadingFields, setLoadingFields] = useState(false)
+  const [fieldError, setFieldError] = useState('')
+  const [editFields, setEditFields] = useState<ImportOrderResult['field_values']>()
   const [row, setRow] = useState(order.row_number)
   const [column, setColumn] = useState('')
-  const [value, setValue] = useState('')
+  const [draft, setDraft] = useState<string>()
   const [edits, setEdits] = useState<ImportEdit[]>([])
   const [overbookReason, setOverbookReason] = useState('')
+  const [memberChoice, setMemberChoice] = useState('')
   const columns = Array.from(new Set([...order.issues.flatMap(issue => issue.columns), ...fields]))
   const field = column || columns[0]
   const rows = order.source_row_numbers ?? [order.row_number]
   const full = order.issues.some(issue => issue.code === 'full')
   const blocked = order.issues.some(issue => issue.level === 'error')
-  const pendingEdit = () => [...edits.filter(item => item.row_number !== row || item.column !== field), {
-    row_number: row, column: field, value,
-  }]
+  const currentValue = editFields?.[row]?.[field] ?? ''
+  const queuedValue = edits.find(item => item.row_number === row && item.column === field)?.value
+  const value = draft ?? queuedValue ?? currentValue
+  const changed = Boolean(draft?.trim()) && draft !== (queuedValue ?? currentValue)
+  const withEdit = (clear = false): ImportEdit[] => [
+    ...edits.filter(item => item.row_number !== row || item.column !== field),
+    { row_number: row, column: field, value: clear ? '' : value, ...(clear ? { clear: true } : {}) },
+  ]
+  const validChoice = memberChoice === 'new' || order.member_choices?.some(choice => choice.ref === memberChoice)
+  const cannotConfirm = busy || (full && !overbookReason.trim()) || Boolean(order.member_choices && !validChoice)
+  function confirm(deferAssignment = false) {
+    void review({
+      operation: 'confirm', row_number: order.row_number, allow_overbook: full, overbook_reason: overbookReason.trim(),
+      member_choice: order.member_choices ? memberChoice : undefined, defer_assignment: deferAssignment,
+      review_token: order.review_token,
+    })
+  }
   function cancelEdit() {
-    setEditing(false); setEdits([]); setValue('')
+    setEditing(false)
+    setEditFields(undefined)
+    setEdits([])
+    setDraft(undefined)
+  }
+  async function openEditor() {
+    setLoadingFields(true)
+    setFieldError('')
+    try {
+      setEditFields(await fetchOrderImportFields(batchId, order.row_number))
+      setEditing(true)
+    } catch {
+      setFieldError('無法取得待確認欄位，請重新開啟批次。')
+    } finally {
+      setLoadingFields(false)
+    }
   }
   return <article className={'space-y-2 rounded-lg border p-4 text-sm ' + (order.review_required
     ? 'border-red-300 bg-red-50 dark:border-red-800 dark:bg-red-950/50'
@@ -41,7 +76,16 @@ function PendingOrder({ order, busy, review }: {
       {' · '}{order.review_required ? '須逐筆確認' : '可通過'}{order.lessons != null && ' · ' + order.lessons + ' 堂'}</h3>
     {order.amount != null && <p>Excel 實收 {currency.format(order.amount)}
       {order.expected_amount != null && ' · 議定應收 ' + currency.format(order.expected_amount)}</p>}
-    {order.member && <p>{order.member.message_zh}</p>}
+    {order.member && !order.member_choices && <p>{order.member.message_zh}</p>}
+    <ul className="space-y-1">
+      {order.lesson_details?.length ? order.lesson_details.map(lesson => <li key={lesson.row_number}>
+        第 {lesson.row_number} 列 · {lesson.date} {lesson.start}–{lesson.end} · {lesson.course} · {lesson.resort}
+        {' · '}預定教練 {lesson.coach ?? '待安排'}
+      </li>) : Object.entries(order.field_values ?? {}).map(([number, values]) => <li key={number}>
+        第 {number} 列 · {values['上課日期'] || '日期待核對'} {values['開始時間'] || '—'}–{values['結束時間'] || '—'}
+        {' · '}{values['課程代碼或名稱'] || '課程待核對'} · {values['雪場'] || '雪場待核對'} · 預定教練待安排
+      </li>)}
+    </ul>
     {order.lesson_amounts && order.lesson_amounts.length > 1 && <details>
       <summary className="cursor-pointer">逐堂金額</summary>
       <ul className="mt-1 space-y-1">{order.lesson_amounts.map(lesson => <li key={lesson.row_number}>
@@ -56,35 +100,48 @@ function PendingOrder({ order, busy, review }: {
     {editing ? <div className="space-y-2">
       <div className="flex flex-wrap items-end gap-2">
         <label className="grid gap-1">列號<select className={fieldClass} value={row} disabled={busy}
-          onChange={event => setRow(Number(event.target.value))}>{rows.map(number => <option key={number}>{number}</option>)}</select></label>
+          onChange={event => { setRow(Number(event.target.value)); setDraft(undefined) }}>{rows.map(number => <option key={number}>{number}</option>)}</select></label>
         <label className="grid gap-1">欄位<select className={fieldClass} value={field} disabled={busy}
-          onChange={event => setColumn(event.target.value)}>{columns.map(name => <option key={name}>{name}</option>)}</select></label>
-        <label className="grid flex-1 gap-1">新值（空白會清除）<input className={fieldClass} value={value} maxLength={2000}
-          disabled={busy} onChange={event => setValue(event.target.value)} /></label>
+          onChange={event => { setColumn(event.target.value); setDraft(undefined) }}>{columns.map(name => <option key={name}>{name}</option>)}</select></label>
+        <label className="grid flex-1 gap-1">欄位內容<input className={fieldClass} value={value} maxLength={2000}
+          disabled={busy} onChange={event => setDraft(event.target.value)} /></label>
       </div>
+      <p className="break-words">目前內容：{currentValue || '空白'}</p>
       {edits.length > 0 && <p>另有 {edits.length} 項修改待儲存。</p>}
       <div className="flex flex-wrap gap-2">
-        <button type="button" className={secondary} disabled={busy}
-          onClick={() => { setEdits(pendingEdit()); setValue('') }}>加入欄位修改</button>
-        <button type="button" className={primary} disabled={busy || !edits.length} onClick={async () => {
-          if (await review({ operation: 'edit', row_number: order.row_number, edits })) cancelEdit()
+        <button type="button" className={secondary} disabled={busy || !changed}
+          onClick={() => { setEdits(withEdit()); setDraft(undefined) }}>加入欄位修改</button>
+        <button type="button" className={secondary} disabled={busy || !currentValue}
+          onClick={() => { setEdits(withEdit(true)); setDraft(undefined) }}>清除此欄</button>
+        <button type="button" className={primary} disabled={busy || (!edits.length && !changed)} onClick={async () => {
+          if (await review({ operation: 'edit', row_number: order.row_number, edits: changed ? withEdit() : edits })) cancelEdit()
         }}>儲存並重新核對</button>
         <button type="button" className={secondary} disabled={busy} onClick={cancelEdit}>取消修改</button>
       </div>
     </div> : <>
+      {order.member_choices && <label className="grid max-w-lg gap-1">訂單所屬帳號
+        <select className={fieldClass} value={validChoice ? memberChoice : ''} disabled={busy}
+          onChange={event => setMemberChoice(event.target.value)}>
+          <option value="">請核對後選擇</option>
+          {order.member_choices.map(choice => <option key={choice.ref} value={choice.ref}>接回既有帳號（{choice.label}）</option>)}
+          <option value="new">另建帳號</option>
+        </select>
+      </label>}
       {full && <label className="grid max-w-lg gap-1">超賣原因（逐筆確認時必填）
         <input className={fieldClass} value={overbookReason} disabled={busy} maxLength={1000} onChange={e => setOverbookReason(e.target.value)} />
       </label>}
       <div className="flex flex-wrap gap-2">
-        <button type="button" className={primary} disabled={busy || (full && !overbookReason.trim())}
-          onClick={() => void review({ operation: 'confirm', row_number: order.row_number,
-            allow_overbook: full, overbook_reason: overbookReason.trim() })}>
+        <button type="button" className={primary} disabled={cannotConfirm} onClick={() => confirm()}>
           {blocked ? '重新核對並嘗試確認' : '確認這張訂單'}
         </button>
-        <button type="button" className={secondary} disabled={busy} onClick={() => setEditing(true)}>修改欄位</button>
+        {order.can_defer_assignment && <button type="button" className={secondary} disabled={cannotConfirm}
+          onClick={() => confirm(true)}>先建單，待人工排課</button>}
+        <button type="button" className={secondary} disabled={busy || loadingFields}
+          onClick={() => void openEditor()}>{loadingFields ? '讀取欄位中…' : '修改欄位'}</button>
         <button type="button" className={secondary} disabled={busy}
           onClick={() => void review({ operation: 'discard', row_number: order.row_number })}>剔除</button>
       </div>
+      {fieldError && <p role="alert">{fieldError}</p>}
     </>}
   </article>
 }
@@ -101,7 +158,7 @@ export default function OrderImportReview({ batch, busy, bulk, review }: {
     aria-labelledby="pending-review">
     <h2 id="pending-review" className="text-lg font-semibold">待確認區</h2>
     <p className="mt-2 text-sm" role="status">待確認 {pending.length} 張 · 可全部通過 {batch.summary.committable} 張。
-      待確認期間保留 24 小時，確認後才建立訂單並占用時段。</p>
+      待確認列保留 24 小時，逾期自動結案。確認後才建立訂單。</p>
     {pending.length > 0 && <div className="my-4 flex flex-wrap gap-2">
       <button type="button" className={primary} onClick={() => void bulk()}
         disabled={busy || !batch.summary.committable}>全部通過</button>
@@ -109,6 +166,8 @@ export default function OrderImportReview({ batch, busy, bulk, review }: {
         if (window.confirm('剔除這批所有尚未確認的訂單？')) void review({ operation: 'discard' })
       }}>剔除本批待確認單</button>
     </div>}
-    <div className="space-y-3">{pending.map(order => <PendingOrder key={order.row_number} order={order} busy={busy} review={review} />)}</div>
+    <div className="space-y-3">{pending.map(order =>
+      <PendingOrder key={order.row_number} batchId={batch.batch_id} order={order} busy={busy} review={review} />)}
+    </div>
   </section>
 }

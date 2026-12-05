@@ -22,6 +22,19 @@ export interface ImportOrderResult {
   reviewed_at?: string
   discarded?: boolean
   member?: ImportIssue
+  member_choices?: { ref: string; label: string }[] | null
+  can_defer_assignment?: boolean
+  review_token?: string
+  field_values?: Record<number, Record<string, string>>
+  lesson_details?: {
+    row_number: number
+    date: string
+    start: string
+    end: string
+    course: string
+    resort: string
+    coach: string | null
+  }[]
   lessons?: number
   amount?: number | null
   reported_amount?: number | null
@@ -76,6 +89,7 @@ export interface ImportBatch {
     created?: number
     skipped?: number
     failed?: number
+    expired?: boolean
   }
   row_results: ImportIssue[]
   order_results: ImportOrderResult[]
@@ -106,13 +120,16 @@ export async function commitOrderImport(batchId: number, allowOverbook: boolean,
   return data
 }
 
-export type ImportEdit = { row_number: number; column: string; value: string }
+export type ImportEdit = { row_number: number; column: string; value: string; clear?: true }
 export type ImportReview = {
   operation: 'edit' | 'confirm' | 'discard'
   row_number?: number
   edits?: ImportEdit[]
   allow_overbook?: boolean
   overbook_reason?: string
+  member_choice?: string
+  defer_assignment?: boolean
+  review_token?: string
 }
 
 export async function reviewOrderImport(batchId: number, review: ImportReview) {
@@ -131,5 +148,12 @@ export async function fetchPendingOrderImports() {
 
 export async function fetchOrderImport(batchId: number) {
   const { data } = await adminApi.get('/order-import/' + batchId + '/') as unknown as { data: ImportBatch }
+  return data
+}
+
+export async function fetchOrderImportFields(batchId: number, rowNumber: number) {
+  const { data } = await adminApi.get('/order-import/' + batchId + '/fields/', {
+    params: { row_number: rowNumber },
+  }) as unknown as { data: Record<number, Record<string, string>> }
   return data
 }

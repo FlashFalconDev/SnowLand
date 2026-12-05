@@ -13,8 +13,8 @@ from rest_framework.viewsets import ViewSet
 
 from booking.models import Booking, OrderImportBatch, ReservationGroup
 from booking.order_import.parser import FileError, GENERAL, MAX_BYTES, PHOTO
-from booking.order_import.service import PREVIEW_TTL, CommitError, commit_batch, preview_batch
-from booking.order_import.staging import STAGING_VERSION, preview_general, review_batch
+from booking.order_import.service import PREVIEW_TTL, CommitError, commit_batch, preview_batch, purge_expired_previews
+from booking.order_import.staging import STAGING_VERSION, preview_general, review_batch, review_field_values, review_result_token
 from booking.order_import.template import PHOTO_TEMPLATE_FILENAME, TEMPLATE_PATH, workbook_for_tenant
 from Client.tenant_settings import order_import_enabled
 
@@ -29,7 +29,7 @@ def import_type_from(values):
     return import_type
 
 
-def visible_import_results(batch, results):
+def visible_import_results(batch, results, *, field_values=None):
     order_ids = {result.get('order_id') for result in results if result.get('order_id')}
     live_orders = set(ReservationGroup.objects.live().filter(
         client_id=batch.client_id, pk__in=order_ids,
@@ -46,12 +46,19 @@ def visible_import_results(batch, results):
                        'level': 'ok', 'code': 'not_available', 'message_zh': '此列目前無可顯示的結果。', 'columns': []}
             rendered.append({**neutral, 'issues': [neutral]})
         else:
-            rendered.append(result)
+            row = {key: value for key, value in result.items() if key != 'member_snapshot'}
+            if field_values is not None and result['row_number'] in field_values:
+                row['field_values'] = field_values[result['row_number']]
+                row['review_token'] = review_result_token(result)
+            else:
+                row.pop('member_choices', None)
+                row.pop('lesson_details', None)
+            rendered.append(row)
     return rendered
 
 
 def batch_response(batch, *, committed=False):
-    order_results = visible_import_results(batch, batch.order_results)
+    order_results = visible_import_results(batch, batch.order_results, field_values=review_field_values(batch))
     hidden = {row['row_number'] for row in order_results if row['code'] == 'not_available'}
     data = {
         'batch_id': batch.pk, 'file_sha256': batch.file_sha256, 'status': batch.status,
@@ -148,19 +155,34 @@ class OrderImportAdminViewSet(ViewSet):
 
     @action(detail=False, methods=['get'])
     def pending(self, request, client_code=None):
+        purge_expired_previews(tenant=request.tenant)
         batches = OrderImportBatch.objects.filter(
             client=request.tenant, status='previewed', staged_input__isnull=False,
             created_at__gte=timezone.now() - PREVIEW_TTL, summary__staging_version=STAGING_VERSION,
         ).order_by('-pk')
         return Response({'code': 200, 'data': list(batches.values('id', 'filename', 'created_at')[:50])})
 
-    def retrieve(self, request, pk=None, client_code=None):
+    def requested_batch(self, pk):
         if not (pk and pk.isascii() and pk.isdecimal() and len(pk) <= 19 and 0 < int(pk) < 2**63):
             raise NotFound('找不到此學校的匯入批次')
-        batch = OrderImportBatch.objects.defer('staged_input').filter(pk=pk, client=request.tenant).first()
+        batch = OrderImportBatch.objects.filter(pk=pk, client=self.request.tenant).first()
         if batch is None:
             raise NotFound('找不到此學校的匯入批次')
-        return batch_response(batch)
+        return batch
+
+    def retrieve(self, request, pk=None, client_code=None):
+        return batch_response(self.requested_batch(pk))
+
+    @action(detail=True, methods=['get'])
+    def fields(self, request, pk=None, client_code=None):
+        row = request.query_params.get('row_number', '')
+        if not (row.isascii() and row.isdecimal() and len(row) <= 4 and int(row) >= 3):
+            raise NotFound('找不到此批次的待確認資料列')
+        batch = self.requested_batch(pk)
+        field_values = review_field_values(batch, order_row_number=int(row)).get(int(row))
+        if field_values is None:
+            raise NotFound('找不到此批次的待確認資料列')
+        return Response({'code': 200, 'data': field_values}, headers={'Cache-Control': 'private, no-store'})
 
     @action(detail=False, methods=['post'], parser_classes=[JSONParser])
     def review(self, request, client_code=None):
@@ -170,18 +192,26 @@ class OrderImportAdminViewSet(ViewSet):
         operation = data.get('operation')
         row_number = data.get('row_number')
         edits = data.get('edits', [])
+        member_choice = data.get('member_choice')
+        defer_assignment = data.get('defer_assignment', False)
+        expected_review = data.get('review_token')
         if (operation not in ('edit', 'confirm', 'discard')
                 or (row_number is None and operation != 'discard')
                 or (row_number is not None and (type(row_number) is not int or row_number < 3))
                 or not isinstance(edits, list) or len(edits) > 2000
                 or any(not isinstance(edit, dict) for edit in edits)
+                or type(defer_assignment) is not bool
+                or (member_choice is not None and (not isinstance(member_choice, str) or len(member_choice) > 64))
+                or (expected_review is not None and (not isinstance(expected_review, str) or len(expected_review) != 64))
+                or ((member_choice is not None or defer_assignment or expected_review is not None) and operation != 'confirm')
                 or (not edits and operation == 'edit') or (edits and operation != 'edit')):
             raise ValidationError({'detail': '無效的待確認操作'})
         allow, reason = overbook_settings(data)
         try:
             batch = review_batch(request.tenant, request.user, request_batch_id(data),
                                  operation=operation, row_number=row_number, edits=edits,
-                                 allow_overbook=allow and operation == 'confirm', reason=reason)
+                                 allow_overbook=allow and operation == 'confirm', reason=reason,
+                                 member_choice=member_choice, defer_assignment=defer_assignment, expected_review=expected_review)
         except OrderImportBatch.DoesNotExist:
             raise NotFound('找不到此學校的匯入批次')
         except CommitError as exc:

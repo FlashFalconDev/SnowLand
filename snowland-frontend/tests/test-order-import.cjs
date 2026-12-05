@@ -97,6 +97,11 @@ const fakeApi = {
     commitCalls.push(args)
     return args[0] === photoPreview.batch_id ? photoResult : result
   },
+  async fetchOrderImportFields(batchId, rowNumber) {
+    assert.equal(batchId, 17)
+    assert.equal(rowNumber, 6)
+    return { 6: { 指定教練: 'QA 教練' } }
+  },
 }
 const context = vm.createContext({
   React, exports: {}, Intl,
@@ -129,7 +134,7 @@ function transpile(file) {
   }).outputText
 }
 const reviewContext = vm.createContext({ React, Intl, exports: {}, require: context.require })
-vm.runInContext(transpile('src/admin/components/OrderImportReview.tsx'), reviewContext)
+vm.runInContext(transpile('src/admin/components/OrderImportReview.tsx') + '\nexports.PendingOrder = PendingOrder', reviewContext)
 ReviewPanel = reviewContext.exports.default
 vm.runInContext(transpile('src/admin/pages/OrderImportPage.tsx') + '\nexports.PreviewDetails = PreviewDetails', context)
 
@@ -225,6 +230,36 @@ async function verify() {
   assert.equal(button(ReviewPanel(emptyReview.props), '全部通過').props.disabled, true)
   assert.match(renderToStaticMarkup(tree), /可全部通過 0 張/)
 
+  const reviews = []
+  const pending = {
+    ...preview.order_results[1], can_defer_assignment: true,
+    member_choices: [{ ref: 'masked-ref', label: 'q＊＊＊@e＊＊＊' }],
+    lesson_details: [{ row_number: 6, date: '2026-12-20', start: '09:00', end: '12:00',
+      course: '私人課', resort: '測試雪場', coach: null }],
+  }
+  states = []
+  const pendingCard = () => {
+    cursor = 0
+    return reviewContext.exports.PendingOrder({ batchId: 17, order: pending, busy: false,
+      review: operation => { reviews.push(JSON.parse(JSON.stringify(operation))); return Promise.resolve(true) } })
+  }
+  assert.match(renderToStaticMarkup(pendingCard()), /2026-12-20 09:00–12:00 · 私人課 · 測試雪場/)
+  assert.equal(button(pendingCard(), '先建單，待人工排課').props.disabled, true)
+  nodes(pendingCard(), node => node.type === 'select')[0].props.onChange({ target: { value: 'masked-ref' } })
+  button(pendingCard(), '先建單，待人工排課').props.onClick()
+  assert.equal(reviews[0].member_choice, 'masked-ref')
+  assert.equal(reviews[0].defer_assignment, true)
+  button(pendingCard(), '修改欄位').props.onClick()
+  await new Promise(resolve => setImmediate(resolve))
+  const editValue = () => nodes(pendingCard(), node => node.type === 'input')[0]
+  assert.equal(editValue().props.value, 'QA 教練')
+  editValue().props.onChange({ target: { value: ' ' } })
+  assert.equal(button(pendingCard(), '儲存並重新核對').props.disabled, true)
+  button(pendingCard(), '清除此欄').props.onClick()
+  assert.equal(editValue().props.value, '')
+  await button(pendingCard(), '儲存並重新核對').props.onClick()
+  assert.deepEqual(reviews[1].edits, [{ row_number: 6, column: '指定教練', value: '', clear: true }])
+  states = []
 
   const upload = () => nodes(page(), node => node.type === 'input' && node.props.type === 'file')[0]
   const choose = file => upload().props.onChange({ target: { files: [file] } })
