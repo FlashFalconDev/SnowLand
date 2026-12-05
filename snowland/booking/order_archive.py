@@ -148,9 +148,9 @@ def archive_order_ids(tenant, order_ids=None, import_batch=None):
     if bool(order_ids) == bool(import_batch):
         raise ArchiveError('請指定非空的 --order-ids 或一個 --import-batch')
     if import_batch:
-        batch = OrderImportBatch.objects.filter(client=tenant, pk=import_batch).exclude(status='previewed').first()
+        batch = OrderImportBatch.objects.filter(client=tenant, pk=import_batch).first()
         if not batch:
-            raise ArchiveError('找不到此租戶已結束的匯入批次')
+            raise ArchiveError('找不到此租戶的匯入批次')
         order_ids = successful_import_ids(batch)
     if not order_ids:
         raise ArchiveError('白名單沒有符合條件的訂單')
@@ -174,7 +174,7 @@ def confirm_import_evidence(tenant, groups):
         if type(batch_id) is not int or not revision.reason.startswith('內部導入'):
             continue
         if batch_id not in batches:
-            batch = OrderImportBatch.objects.filter(client=tenant, pk=batch_id).exclude(status='previewed').first()
+            batch = OrderImportBatch.objects.filter(client=tenant, pk=batch_id).first()
             batches[batch_id] = successful_import_ids(batch) if batch else set()
         has_original_receipt = batch_id in original_payments.get(revision.group_id, ())
         has_inherited_receipt = bool(snapshot.get('import_source_order_number') and snapshot.get('import_payment_id')

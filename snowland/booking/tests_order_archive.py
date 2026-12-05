@@ -159,10 +159,13 @@ class OrderArchiveTests(TestCase):
         self.assertEqual(len(SCOPES), 24)
         batch_source = self.import_evidence({'3': {
             'status': 'created', 'photo_mode': 'attach', 'order_id': self.other_group.pk,
-        }})
+        }, '4': {'status': 'skipped', 'order_id': self.other_group.pk}})
+        batch_source.status = 'previewed'
+        batch_source.save(update_fields=['status'])
         preview = self.command('--dry-run', '--import-batch', str(batch_source.pk))
         self.assertIn('booking.MemberDetail scope_total=2 already_deleted=0 pending=2', preview)
         self.assertIn('trip_ownership_unproven=1', preview)
+        self.assertIn('重匯的新堂次可能再次計薪', preview)
         self.assertFalse(TenantOrderArchiveBatch.objects.exists())
         self.assert_live(self.group, True)
         cache_key = f'course_data_optimized_v2_{self.tenant.internal_code}'
@@ -256,7 +259,9 @@ class OrderArchiveTests(TestCase):
         self.assertEqual((self.account.points, self.account.reward_balance), (260, 35))
 
     def test_restore_blocks_new_paid_replacement_and_overlapping_lesson(self):
-        self.import_evidence()
+        source = self.import_evidence()
+        source.status = 'previewed'
+        source.save(update_fields=['status'])
         self.booking.is_scheduled = True
         self.booking.save(update_fields=['is_scheduled'])
         self.apply_whitelist()

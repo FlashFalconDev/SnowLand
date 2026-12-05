@@ -42,6 +42,10 @@ class Command(BaseCommand):
                 for label, counts in plan.counts.items():
                     totals = ' '.join(f'{key}={value}' for key, value in counts.items())
                     self.stdout.write(f'{label} {totals}')
+                if plan.counts['Coach.PayrollLine']['pending'] and plan.counts['Coach.PayrollStatement']['financial_statement']:
+                    self.stdout.write(self.style.WARNING(
+                        '提醒：將封存保留中報酬單的明細，母單總額照舊；重匯的新堂次可能再次計薪，請先核對。',
+                    ))
                 self.stdout.write(f'plan_digest={plan.digest}')
                 return
             result = self.write_archive(code, options)
