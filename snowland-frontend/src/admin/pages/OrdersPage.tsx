@@ -1007,6 +1007,20 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
     ]),
   })
 
+  const assignImportedCoach = useMutation({
+    mutationFn: ({ reservationId, coachId }: { reservationId: number; coachId: number }) => updateOrder(order.id, {
+      action: 'save',
+      reservation_updates: [{ reservation_id: reservationId, coach_id: coachId }],
+    }),
+    onSuccess: async (response) => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['admin', 'orders'] }),
+        qc.invalidateQueries({ queryKey: ['admin', 'bookings'] }),
+      ])
+      notify.success(response.msg)
+    },
+  })
+
   const saveMutation = useMutation({
     mutationFn: (action: 'save' | 'schedule') => {
       const studentSpecifiedIds = new Set(
@@ -1240,7 +1254,9 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
             const selectedCoachMissing = !!selectedCoachId && !availableCoaches.some((coach) => coach.id === selectedCoachId)
             const reservationStatusPill = getStatusPill(r.status)
             const isSchedulingFailed = r.status === 'auto_assignment_failed' || r.status === 'manual_assignment_needed'
-            const isStudentSpecifiedCoach = Boolean(r.is_preferred_coach && r.preferred_coach_id)
+            const isStudentSpecifiedCoach = r.is_preferred_coach
+            const importDesignation = r.import_designation
+            const originalCoachId = importDesignation?.coach_id
             const canEditCourse = canEdit && editing && !['completed', 'cancelled', 'deleted'].includes(r.status) && !r.shared_course_class_id
             const canComplete = canEdit && !editing && order.payment_status === 'paid' &&
               ['auto_assigned', 'manually_assigned', 'form_filled'].includes(r.status) &&
@@ -1277,7 +1293,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                   {canEditCourse && isStudentSpecifiedCoach ? (
                     <div className="text-right">
                       <div className="flex flex-wrap items-center justify-end gap-2">
-                        <span className="text-gray-900 dark:text-white">{r.preferred_coach || '指定教練'}</span>
+                        <span className="text-gray-900 dark:text-white">{r.preferred_coach || '尚未排定'}</span>
                         <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-900/40 dark:text-amber-200">
                           客人指定
                         </span>
@@ -1310,7 +1326,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                     </select>
                   ) : (
                     <div className="flex flex-wrap items-center justify-end gap-2">
-                      <span className="text-gray-900 dark:text-white">{r.preferred_coach || '不指定'}</span>
+                      <span className="text-gray-900 dark:text-white">{r.preferred_coach || (isStudentSpecifiedCoach ? '尚未排定' : '不指定')}</span>
                       {isStudentSpecifiedCoach && (
                         <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-900/40 dark:text-amber-200">
                           客人指定
@@ -1326,6 +1342,28 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                 )}
                 <div className="flex justify-between"><span className="text-gray-500">人數</span><span className="text-gray-900 dark:text-white">{r.number_of_people} 人</span></div>
               </div>
+
+              {importDesignation && (
+                <div className="mt-3 space-y-2 rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-900/25 dark:text-amber-100">
+                  <p className="font-medium">原指定教練　{importDesignation.coach_name || '教練資料已無法取得'}</p>
+                  <ul className="space-y-1">
+                    {r.bookings.map((booking) => (
+                      <li key={booking.id}>{booking.date} {formatTime(booking.start_time)}–{formatTime(booking.end_time)}　{importDesignation.reasons[booking.id]}</li>
+                    ))}
+                  </ul>
+                  {canEdit && !editing && typeof originalCoachId === 'number' && (
+                    <button type="button" disabled={assignImportedCoach.isPending}
+                      className="min-h-11 rounded-lg border border-amber-300 px-3 font-medium hover:bg-amber-100 disabled:opacity-50 dark:border-amber-700 dark:hover:bg-amber-900/50"
+                      onClick={() => assignImportedCoach.mutate({ reservationId: r.id, coachId: originalCoachId })}>
+                      指派原指定教練
+                    </button>
+                  )}
+                  {assignImportedCoach.isError && assignImportedCoach.variables?.reservationId === r.id && (
+                    <p role="alert" className="text-red-700 dark:text-red-300">{getOrderResponseMessage(assignImportedCoach.error) || '指派失敗，請重新核對。'}</p>
+                  )}
+                  {canEdit && <p className="text-xs">如需更換教練，請使用「修改課程／人數與差額」。</p>}
+                </div>
+              )}
 
               {isSchedulingFailed && (
                 <div className="mt-3 rounded-lg border border-red-200 bg-red-50 p-3 text-xs leading-5 text-red-700 dark:border-red-900/60 dark:bg-red-900/20 dark:text-red-300">

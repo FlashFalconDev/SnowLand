@@ -47,6 +47,7 @@ export interface OrderReservation {
   preferred_coach_id: number | null
   preferred_coach: string | null
   is_preferred_coach: boolean
+  import_designation?: { coach_id: number | null; coach_name: string | null; reasons: Record<string, string> }
   scheduling_locked?: boolean
   shared_course_class_id?: number | null
   shared_class_status?: 'collecting' | 'ready' | 'cancelled' | null

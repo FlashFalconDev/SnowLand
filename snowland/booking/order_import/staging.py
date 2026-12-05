@@ -290,7 +290,9 @@ def proposed_assignments(tenant, candidates):
                     candidate.assignments[lesson.row_number] = lesson.coach
     planned = defaultdict(list)
     for candidate, lesson in fixed:
-        if not has_error(candidate.issues):
+        # Keep valid fixed lessons ahead of automatic orders even if another
+        # lesson in the same order needs manual assignment.
+        if lesson.row_number in candidate.assignments:
             slot = lesson.slot
             planned[lesson.coach.pk].append((slot.date, slot.start_time, slot.end_time))
 
