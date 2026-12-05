@@ -58,6 +58,7 @@ for (const [url, title, copy, basePath] of cases) {
   assert.ok(html.includes('2026-12-06'), url)
   assert.ok(!html.includes('待確認後替換'), url)
 }
+assert.ok(render('/privacy').includes('供登入後顯示的會員資料'))
 
 for (const [language, privacyTitle, termsTitle] of [
   ['en', 'Privacy policy', 'Terms of service'],
