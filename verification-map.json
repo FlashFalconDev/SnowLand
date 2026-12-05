@@ -714,7 +714,7 @@
     },
     {
       "id": "order-import-receipt-validation",
-      "name": "已購訂單匯入金額核對",
+      "name": "已購訂單匯入金額核對與待確認",
       "routes": {
         "console": "/{client_code}/console/orders/import"
       },
@@ -727,7 +727,16 @@
             "cd snowland; python manage.py test booking.tests_order_import API.tests_manual_schedule_lock --settings=snowland.test_settings",
             "cd snowland-frontend; cmd /c npm test"
           ],
-          "expected": "多堂首列 AB 等於各堂 Q 加總。攝影同單時 Y、AE 記錄應收，已收部分計入主課 Q，加購備註列金額留空。預覽顯示整單、各堂金額及每張單的堂數。同 B 單號建一單，匯入及後台重試的連續天優先同教練。"
+          "expected": "多堂首列 AB 等於各堂 Q 加總。攝影同單時 Y、AE 記錄應收，已收部分計入主課 Q，加購備註列金額留空。預覽顯示整單、各堂金額及每張單的堂數。同 B 單號建一單，同教練、課程與學員配置的跨日堂次共用預約。"
+        },
+        {
+          "id": "order-import-review-queue",
+          "commands": [
+            "cd snowland; python manage.py test booking.tests_order_import.ImportStagingTests --settings=snowland.test_settings",
+            "cd snowland; python manage.py test booking.tests_order_import.ConcurrentImportStagingTests --settings=snowland.test_settings_mysql",
+            "cd snowland-frontend; node tests/test-order-import.cjs"
+          ],
+          "expected": "客人指定 AF 優先於行政指派 P 和自動安排。預覽零占位，問題單置頂且不能全部通過。逐筆修改、確認與剔除須有匯入權限。撞期在確認時重驗。封存前身的替代單沿用同一筆可核對的原收款與會員帳號，並行匯入只建立一張有效訂單。"
         }
       ]
     },

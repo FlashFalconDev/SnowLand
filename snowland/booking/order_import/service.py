@@ -28,7 +28,7 @@ from booking.models import Booking, OrderAmendment, OrderImportBatch, Payment, R
 from booking.operations import record_order_revision, resolve_payment_account
 from booking.participants import ensure_reservation_members
 from booking.scheduler import (
-    assign_coachs, check_manual_assignment, consecutive_reservation_groups, manual_assignment_occupancy,
+    _assignment_status_for_coach, assign_coachs, check_manual_assignment, consecutive_reservation_groups, manual_assignment_occupancy,
 )
 
 from .parser import ATTACH, GENERAL, PHOTO, InputRow, parse_file
@@ -98,6 +98,8 @@ def order_fingerprint(order, *, include_addons=True):
             lesson.people, lesson.abilities, lesson.learner_names, lesson.language, lesson.coach.pk if lesson.coach else None,
             lesson.fee,
         ]
+        if lesson.designated:
+            fields.append({'customer_designation': True})
         if lesson.discount or lesson.discount_note or lesson.equipment or lesson.note:
             fields.extend((lesson.discount, lesson.discount_note, lesson.equipment, lesson.note))
         # Equal-price rows retain their legacy hash. Include the explicit
@@ -121,21 +123,35 @@ def order_fingerprint(order, *, include_addons=True):
 
 
 def already_imported(validator, order, fingerprint):
-    payments = Payment.all_objects.filter(
+    payments = Payment.objects.live().filter(
         reservation_group__client=validator.tenant, DataJSON__source_order_number=order.key,
     ).select_related('reservation_group').order_by('pk')
+    matched = []
+    conflict = False
     for payment in payments:
         # Keep the source key case-sensitive, including on case-insensitive MySQL.
         if payment.DataJSON.get('source_order_number') != order.key:
             continue
-        if payment.DataJSON.get('import_fingerprint') == fingerprint:
-            return payment, issue(order.first_row, order.key, 'ok', 'already_imported', '此單已匯入')
-        if (order.addons and payment.DataJSON.get('import_fingerprint') == order_fingerprint(order, include_addons=False)
-            and all(addon_recorded(validator, payment, photo_identity(validator, addon.label)) for addon in order.addons)):
-            return payment, issue(order.first_row, order.key, 'ok', 'photo_addon_already_recorded',
-                                  '此主課已匯入，且已有相同攝影項目的留痕，本次跳過。')
+        previous_hash = payment.DataJSON.get('import_fingerprint')
+        if previous_hash == fingerprint:
+            matched.append((payment, 'already_imported'))
+        elif (order.addons and previous_hash == order_fingerprint(order, include_addons=False)
+              and all(addon_recorded(validator, payment, photo_identity(validator, addon.label)) for addon in order.addons)):
+            matched.append((payment, 'photo_addon_already_recorded'))
+        else:
+            conflict = True
+    if conflict or len(matched) > 1:
         return None, issue(order.first_row, order.key, 'error', 'source_order_conflict',
-                           '此單號已存在，內容不同或無法核對。請核對原訂單及本檔單號後再上傳。', KEY)
+                           '此單號已存在，內容不同或無法核對。請核對原訂單及本檔單號。', KEY)
+    if matched:
+        payment, code = matched[0]
+        return payment, issue(order.first_row, order.key, 'ok', code, '此單已匯入')
+    if validator.photo and Payment.all_objects.filter(
+        reservation_group__client=validator.tenant, reservation_group__is_deleted=True,
+        DataJSON__source_order_number=order.key,
+    ).exists():
+        return None, issue(order.first_row, order.key, 'error', 'source_order_conflict',
+                           '此單號的原收款需要先由財務核對。', KEY)
     return None, None
 
 
@@ -161,15 +177,15 @@ def import_balance_setup(tenant, order, *, lock=False):
     return snapshot, []
 
 
-def placement_issues(tenant, order, *, prior_slots=None, prior_coaches=None, lock_coaches=False):
+def placement_issues(tenant, order, *, prior_slots=None, prior_coaches=None, lock_coaches=False, check_coach=True):
     requested = Counter(lesson.slot for lesson in order.lessons)
     dates = [slot.date for slot in requested]
     closures = active_booking_closures(tenant, min(dates), max(dates))
-    assigned = [lesson for lesson in order.lessons if lesson.coach]
+    assigned = [lesson for lesson in order.lessons if check_coach and lesson.coach]
     ids = {lesson.coach.pk for lesson in assigned}
     if lock_coaches and ids:
         list(Coach.objects.select_for_update().filter(client=tenant, pk__in=ids).order_by('pk').values_list('pk', flat=True))
-    busy = manual_assignment_occupancy(ids, {lesson.slot.date for lesson in assigned})
+    busy = manual_assignment_occupancy(ids, {lesson.slot.date for lesson in assigned}, hold_client_id=tenant.pk) if ids else {}
     for coach_id in ids:
         busy[coach_id].extend((0, slot) for slot in (prior_coaches or {}).get(coach_id, ()))
 
@@ -188,7 +204,7 @@ def placement_issues(tenant, order, *, prior_slots=None, prior_coaches=None, loc
                 if reason.code == 'full' else reason.message_zh
             )
             issues.append(issue(lesson.row_number, order.key, 'warning', reason.code, message, TEMPLATE, DAY, START, END))
-        if lesson.coach:
+        if check_coach and lesson.coach:
             reservation = Reservation(
                 group=group, resort=lesson.resort, course_template=slot.template, course_type=slot.template.course_type,
                 max_ability_level=lesson.highest_level, language=lesson.language,
@@ -342,7 +358,9 @@ def member_for_order(tenant, order):
         user, _ = User.objects.get_or_create(username=username, defaults={
             'email': address, 'first_name': order.fields[NAME], 'password': make_password(None),
         })
-    if user.email.lower() != order.fields[EMAIL] or not User.objects.select_for_update().filter(
+        if user.email.casefold() != address:
+            raise ValueError('會員帳號衝突，請先核對信箱')
+    if not User.objects.select_for_update().filter(
         pk=user.pk, is_active=True,
     ).exists():
         raise ValueError('會員帳號衝突或已停用')
@@ -389,10 +407,32 @@ def schedule_imported_lessons(batch, group, lessons):
         if reason:
             item['reason'] = reason
         results.append(item)
-    return results, split_coaches
+    return sorted(results, key=lambda row: row['row_number']), split_coaches
 
 
-def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_snapshot):
+def lesson_units(lessons, assignments):
+    if assignments is None:
+        return [[lesson] for lesson in lessons]
+    grouped = defaultdict(list)
+    for lesson in lessons:
+        template = lesson.slot.template
+        coach = assignments.get(lesson.row_number)
+        identity = (
+            lesson.resort.pk, template.pk, lesson.people, tuple(sorted(lesson.abilities.items())),
+            lesson.learner_names, lesson.language, coach.pk if coach else None,
+            lesson.designated, bool(lesson.coach), lesson.equipment, lesson.discount_note,
+        )
+        units = grouped[identity]
+        unit = next((unit for unit in units if all(other.slot.date != lesson.slot.date for other in unit)), None)
+        if unit is None:
+            units.append([lesson])
+        else:
+            unit.append(lesson)
+    return sorted((unit for units in grouped.values() for unit in units), key=lambda unit: unit[0].row_number)
+
+
+def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_snapshot,
+                 assignments=None, inherited_payment=None):
     contact = order.contact
     balance = order.balance_amount
     user = member_for_order(tenant, order)
@@ -410,45 +450,50 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
         + (f'。{addon.note}' if addon.note and addon.note != ADDON_MARKER else '')
         for addon in order.addons
     ]
-    for index, lesson in enumerate(order.lessons):
+    for index, unit in enumerate(lesson_units(order.lessons, assignments)):
+        lesson = unit[0]
         template = lesson.slot.template
+        coach = lesson.coach if assignments is None else assignments.get(lesson.row_number)
         status = 'manual_assignment_needed'
         manual_reason = None
         if template.course_type.category.service_type == CourseCategory.SERVICE_TYPE_PHOTO:
             manual_reason = '攝影人員待行政安排。'
-        elif lesson.coach:
-            status = 'pending_coach_confirmation' if lesson.coach.availability_status == 'passive' else 'manually_assigned'
+        elif coach:
+            status = _assignment_status_for_coach(coach, 'manually_assigned' if lesson.coach else 'created')
         elif (lesson.slot.date, lesson.slot.start_time) <= (now.date(), now.time()):
             manual_reason = '上課時間已到，請由行政核對。'
         elif not lesson.resort.auto_scheduling_enabled:
             manual_reason = '此雪場未開啟自動排課，請由行政安排。'
         else:
             status = 'created'
-        # In the locked template, 「指定教練」 is an administrative assignment.
         reservation = Reservation.objects.create(
             group=group, resort=lesson.resort, course_template=template, course_type=template.course_type,
             number_of_people=lesson.people, ability_level_counts=lesson.abilities, max_ability_level=lesson.highest_level,
-            course_fee=lesson.course_fee, coach_fee=lesson.coach_fee or 0, addon_fee=lesson.addon_fee,
-            discount_amount=lesson.discount, discount_name=lesson.discount_note,
-            equipment=lesson.equipment, need_equipment=lesson.equipment in ('rentWithoutyourself', 'assistDuringCourse'),
-            language=lesson.language, preferred_coach=lesson.coach,
-            is_preferred_coach=False, status=status,
+            course_fee=sum(row.course_fee for row in unit), coach_fee=sum(row.coach_fee or 0 for row in unit),
+            addon_fee=sum(row.addon_fee or 0 for row in unit) if any(row.addon_fee is not None for row in unit) else None,
+            equipment_rental_fee=sum(row.equipment_fee for row in unit),
+            discount_amount=sum(row.discount for row in unit), discount_name=lesson.discount_note,
+            equipment=lesson.equipment, need_equipment=lesson.equipment in ('rentWithoutyourself', 'assistDuringCourse', 'purchaseAssistanceTime'),
+            language=lesson.language, preferred_coach=coach,
+            is_preferred_coach=lesson.designated, status=status,
         )
-        booking = Booking.objects.create(
-            reservation=reservation, course_template=template, course_type=template.course_type.name,
-            course_name=template.name, date=lesson.slot.date, start_time=lesson.slot.start_time, end_time=lesson.slot.end_time,
-            is_scheduled=bool(lesson.coach), fee_snapshot={
-                'course': lesson.course_fee, 'coach': lesson.coach_fee or 0,
-                'coach_fee_known': lesson.coach_fee is not None, 'addon': lesson.addon_fee,
-            },
-        )
-        lesson_receipts[str(reservation.pk)] = lesson.fee
-        schedule_lessons.append((lesson.row_number, reservation, manual_reason))
-        notes = [lesson.note] if lesson.note else []
-        if index == 0:
-            notes.extend(addon_notes)
-        if notes:
-            lesson_notes[str(booking.pk)] = '\n'.join(notes)
+        for row in unit:
+            booking = Booking.objects.create(
+                reservation=reservation, course_template=template, course_type=template.course_type.name,
+                course_name=template.name, date=row.slot.date, start_time=row.slot.start_time, end_time=row.slot.end_time,
+                is_scheduled=bool(coach), fee_snapshot={
+                    'course': row.course_fee, 'coach': row.coach_fee or 0,
+                    'coach_fee_known': row.coach_fee is not None, 'addon': row.addon_fee,
+                    **({'equipment': row.equipment_fee} if row.equipment_fee else {}),
+                },
+            )
+            schedule_lessons.append((row.row_number, reservation, manual_reason))
+            notes = [row.note] if row.note else []
+            if index == 0 and row == lesson:
+                notes.extend(addon_notes)
+            if notes:
+                lesson_notes[str(booking.pk)] = '\n'.join(notes)
+        lesson_receipts[str(reservation.pk)] = sum(row.fee for row in unit)
         members = ensure_reservation_members(reservation)
         for member, name in zip(members, lesson.learner_names):
             member.insurance_data = {'full_name': name}
@@ -471,15 +516,44 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
             'confirmed_at': timezone.now().isoformat(),
             'confirmed_by_id': actor.pk,
         }
-    Payment.objects.create(
-        reservation_group=group, user=user, status='paid', expires_at=None, payment_method=order.fields[METHOD],
-        bank_posted_date=order.fields[POSTED], bank_account=order.fields[BANK_LAST_FIVE], DataJSON={
-            'amount': order.amount, 'contact': contact, 'source_order_number': order.key,
-            'import_source': SOURCE, 'import_fingerprint': fingerprint, **metadata, **receipt,
-            **({'import_lesson_notes': lesson_notes} if lesson_notes else {}),
-        },
-    )
+    payment_data = {
+        'amount': order.amount, 'contact': contact, 'source_order_number': order.key,
+        'import_source': SOURCE, 'import_fingerprint': fingerprint, **metadata, **receipt,
+        **({'import_lesson_notes': lesson_notes} if lesson_notes else {}),
+    }
+    if inherited_payment is None:
+        Payment.objects.create(
+            reservation_group=group, user=user, status='paid', expires_at=None, payment_method=order.fields[METHOD],
+            bank_posted_date=order.fields[POSTED], bank_account=order.fields[BANK_LAST_FIVE], DataJSON=payment_data,
+        )
+    else:
+        previous = inherited_payment.reservation_group_id
+        history = inherited_payment.DataJSON
+        predecessors = sorted({previous, *history.get('import_predecessor_ids', [])})
+        metadata.update(import_predecessor_ids=predecessors, import_source_order_number=order.key,
+                        import_payment_id=inherited_payment.pk)
+        original = history.get('import_original_receipt', {
+            'group_id': previous, 'batch_id': history.get('import_batch_id'),
+            'fingerprint': history.get('import_fingerprint'),
+        })
+        # Reuse the original receipt, including its original dates and amount. A
+        # queryset update avoids posting, notification, and payment-save hooks.
+        Payment.all_objects.filter(pk=inherited_payment.pk).update(
+            reservation_group=group, is_deleted=False, deleted_at=None, deleted_by=None, DataJSON={
+                **history, 'import_batch_id': batch.pk, 'import_fingerprint': fingerprint,
+                'import_predecessor_ids': predecessors, 'import_original_receipt': original,
+                'import_lesson_notes': lesson_notes,
+            },
+        )
     scheduling, split_coaches = schedule_imported_lessons(batch, group, schedule_lessons)
+    if assignments is not None:
+        ordered = sorted(order.lessons, key=lambda row: (row.slot.date, row.slot.start_time))
+        split_coaches = any(
+            not left.coach and not right.coach and (right.slot.date - left.slot.date).days <= 1
+            and assignments.get(left.row_number) != assignments.get(right.row_number)
+            and assignments.get(left.row_number) is not None and assignments.get(right.row_number) is not None
+            for left, right in zip(ordered, ordered[1:])
+        )
     if split_coaches:
         reason += '\n' + SPLIT_COACH_WARNING
     revision = record_order_revision(

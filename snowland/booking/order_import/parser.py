@@ -19,8 +19,9 @@ LEGACY_HEADERS = (
     '學員姓名', '上課語言', '指定教練', '本堂已付金額', '付款狀態', '付款方式', '入帳日', '備註',
 )
 COACH_FEE, ADDON_FEE = '指定費金額（台幣）', '加購金額（台幣）'
+CUSTOMER_COACH = '客人指定教練'
 OPTIONAL_HEADERS = ('堂次備註', '協助狀況', '後五碼', '原價', '折扣金額', '扣內容', '已收款金額', '行銷統計',
-                    COACH_FEE, ADDON_FEE)
+                    COACH_FEE, ADDON_FEE, CUSTOMER_COACH)
 HEADERS = LEGACY_HEADERS + OPTIONAL_HEADERS
 GENERAL, PHOTO = 'general', 'photo'
 PHOTO_TEMPLATE, PHOTO_DAY, PHOTO_PEOPLE, EXPECTED, ACTUAL = '攝影項目', '拍攝日期', '拍攝人數', '應收金額', '實收金額'

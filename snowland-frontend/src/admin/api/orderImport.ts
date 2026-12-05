@@ -16,6 +16,11 @@ export interface ImportOrderResult {
   row_number: number
   group_key: string
   status: 'ready' | 'error' | 'full' | 'created' | 'skipped' | 'failed'
+  review_required?: boolean
+  source_row_numbers?: number[]
+  reviewed_by_id?: number
+  reviewed_at?: string
+  discarded?: boolean
   member?: ImportIssue
   lessons?: number
   amount?: number | null
@@ -53,6 +58,8 @@ export interface ImportBatch {
   status: 'previewed' | 'committed' | 'partial' | 'failed'
   summary: {
     import_type?: OrderImportType
+    staging_version?: number
+    pending?: number
     orders: number
     lessons: number
     amount: number
@@ -96,5 +103,33 @@ export async function commitOrderImport(batchId: number, allowOverbook: boolean,
   const { data } = await adminApi.post('/order-import/commit/', {
     batch_id: batchId, confirm: true, allow_overbook: allowOverbook, overbook_reason: reason,
   }, { timeout: 180000 }) as unknown as { data: ImportBatch }
+  return data
+}
+
+export type ImportEdit = { row_number: number; column: string; value: string }
+export type ImportReview = {
+  operation: 'edit' | 'confirm' | 'discard'
+  row_number?: number
+  edits?: ImportEdit[]
+  allow_overbook?: boolean
+  overbook_reason?: string
+}
+
+export async function reviewOrderImport(batchId: number, review: ImportReview) {
+  const { data } = await adminApi.post('/order-import/review/', {
+    batch_id: batchId, ...review,
+  }, { timeout: 180000 }) as unknown as { data: ImportBatch }
+  return data
+}
+
+export async function fetchPendingOrderImports() {
+  const { data } = await adminApi.get('/order-import/pending/') as unknown as {
+    data: { id: number; filename: string; created_at: string }[]
+  }
+  return data
+}
+
+export async function fetchOrderImport(batchId: number) {
+  const { data } = await adminApi.get('/order-import/' + batchId + '/') as unknown as { data: ImportBatch }
   return data
 }

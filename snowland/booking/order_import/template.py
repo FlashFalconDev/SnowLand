@@ -17,6 +17,7 @@ from Resorts.models import Campus, Resorts
 from booking.models import ABILITY_LEVEL_CHOICES, Payment, Reservation
 
 from .parser import (
+    CUSTOMER_COACH,
     ACTUAL, ADDON_FEE, ADDON_ID, ATTACH, COACH_FEE, EXPECTED, GENERAL, MAIN_BOOKING, MAIN_NUMBER, NUMBER_TYPE, PHOTO, PHOTO_DAY,
     PHOTO_HEADERS, PHOTO_MODE, PHOTO_PEOPLE, PHOTO_TEMPLATE, SHEET_NAME, SOURCE_NUMBER, STANDALONE, SYSTEM_NUMBER,
 )
@@ -110,7 +111,7 @@ def build_template():
     sheet['A2'] = '正式留空\n從第 7 列開始填。'
     sheet['B2'] = '每堂必填\n同一團連續天要合成一單時，各堂複製相同單號。不同單號會各自建單。'
     sheet['H2'] = f'每列必填\n主課照「選項」填。同單攝影另列填項目，堂次備註寫「{ADDON_MARKER}」。'
-    sheet['P2'] = '選填\n填已安排的教練姓名或 ID。留空或填「不指定」，符合條件時自動排課。'
+    sheet['P2'] = '選填\n填行政安排的教練姓名或 ID。客人指定填 AF 欄。兩欄留空或填「不指定」會自動排課。'
     sheet['Q2'] = '每堂必填\n填這一堂分到的台幣實收，含這堂已收的攝影加購。整單實收填首列 AB。同價多堂請填 Y 與適用的 Z。'
     sheet['R2'] = '只填首列\n必填「已付款」，表示回填已收款項。'
     sheet['V2'] = f'選填／可後補\n同單攝影整格只寫「{ADDON_MARKER}」。日期、時間、人數、程度、金額留空。'
@@ -123,6 +124,11 @@ def build_template():
         for row in (1, 2):
             sheet[f'{column}{row}']._style = copy(sheet[f'Y{row}']._style)
         sheet.column_dimensions[column].width = 24
+    sheet['AF1'] = CUSTOMER_COACH
+    sheet['AF2'] = '選填\n填客人指定的教練姓名或 ID。此欄優先於 P 欄，依現行規則計算指定費。'
+    for row in (1, 2):
+        sheet[f'AF{row}']._style = copy(sheet[f'P{row}']._style)
+    sheet.column_dimensions['AF'].width = 26
     sheet.row_dimensions[2].height = 84
 
     for example_row, source_row in ((5, 3), (6, 4)):
