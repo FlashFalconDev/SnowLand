@@ -16,6 +16,20 @@ class CheckoutPolicyTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(set(response.data['documents']), {'terms', 'privacy'})
         self.assertEqual(len(response.data['pages']), 3)
+        cancellation = response.data['pages']['cancellationPolicy']
+        self.assertEqual(cancellation['title'], '取消更改政策')
+        for clause in (
+            '訂單總金額 5% 作為行政及金流手續費',
+            '61 天（含）以上取消：退費 100%',
+            '31～60 天內取消：退費 70%',
+            '15～30 天內取消：退費 50%',
+            '8～14 天內取消：退費 30%',
+            '0～7 天內取消：不予退款',
+            '若經協調後仍無法安排，始可申請退款。',
+        ):
+            self.assertIn(clause, cancellation['html'])
+            self.assertIn(clause, response.data['documents']['terms']['body'])
+        self.assertNotIn('退款80%', cancellation['body'])
         for document in response.data['documents'].values():
             self.assertTrue(document['body'])
             self.assertEqual(len(document['version']), 64)

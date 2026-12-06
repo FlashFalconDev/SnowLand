@@ -2,8 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import SiteFooter from '../../components/site/SiteFooter';
 import SiteHeader from '../../components/site/SiteHeader';
+import SiteLink from '../../components/site/SiteLink';
 import coaches from '../../data/site/coaches';
-import footerPagesContent from '../../data/site/footerPagesContent';
 
 const steps = [
   { id: 1, title: "服務選擇" },
@@ -1566,7 +1566,7 @@ function BookingPage() {
     if (!formState.contactPhone.trim()) nextErrors.contactPhone = "請填寫電話";
     if (!formState.paymentMethod) nextErrors.paymentMethod = "請選擇付款方式";
     if (!formState.cancellationPolicyAccepted) {
-      nextErrors.cancellationPolicyAccepted = "請勾選同意取消及修改政策";
+      nextErrors.cancellationPolicyAccepted = "請勾選同意取消更改政策";
     }
     setErrors(nextErrors);
     return Object.keys(nextErrors).length === 0;
@@ -4702,12 +4702,9 @@ function BookingPage() {
                     <p className="text-base font-semibold text-[#1f2937] font-display mb-3">
                       注意事項
                     </p>
-                    <div
-                      className="policy-content"
-                      dangerouslySetInnerHTML={{
-                        __html: footerPagesContent.cancellationPolicy?.html || "",
-                      }}
-                    />
+                    <SiteLink to="/cancellation-policy" target="_blank" rel="noopener" className="underline">
+                      查看取消更改政策（另開視窗）
+                    </SiteLink>
                   </div>
                   <label className="mt-4 flex items-start justify-center gap-3 text-sm text-[#1f2937]">
                     <input
@@ -4716,7 +4713,7 @@ function BookingPage() {
                       onChange={(event) => setField("cancellationPolicyAccepted", event.target.checked)}
                       className="mt-1 h-4 w-4 accent-[#2b5f8f]"
                     />
-                    <span>我已閱讀並同意取消及更改政策</span>
+                    <span>我已閱讀並同意取消更改政策</span>
                   </label>
                   {errors.cancellationPolicyAccepted && (
                     <p className="mt-2 text-xs text-[#ef4444] text-center">

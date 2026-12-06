@@ -6,10 +6,11 @@ const tenant=require('./helpers/tenant-harness.cjs')(window,global.localStorage)
 assert.equal(tenant.currentClientCode(),'school-a')
 values.set('client_code','school-b')
 assert.equal(tenant.currentClientCode(),'school-a','URL must win over stale browser school')
-for(const path of ['/','/auth/callback','/api/admin/test','/booking/test','/privacy','/Terms/']) {
+for(const path of ['/','/auth/callback','/api/admin/test','/booking/test','/privacy','/Terms/','/cancellation-policy/']) {
   assert.equal(tenant.clientCodeFromPath(path),null)
 }
 assert.equal(tenant.clientCodeFromPath('/school-a/privacy'),'school-a')
+assert.equal(tenant.clientCodeFromPath('/school-a/cancellation-policy'),'school-a')
 assert.equal(tenant.clientCodeFromPath('/privacy/booking'),'privacy','Only the exact public alias takes precedence over a tenant path')
 const filename=path.resolve(__dirname,'../src/store/bookingStore.ts')
 const loaded=new Module(filename,module);loaded.filename=filename;loaded.paths=Module._nodeModulePaths(path.dirname(filename))

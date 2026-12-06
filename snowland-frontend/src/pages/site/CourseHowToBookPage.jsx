@@ -79,8 +79,8 @@ const steps = [
 
 const notes = [
   {
-    title: '取消與更改規定',
-    desc: '請先查看取消與更改規定；會員訂單的取消試算為預估值，實際退款仍須核對實收款及行政審核。',
+    title: '取消更改政策',
+    desc: '請先查看取消更改政策；會員訂單的取消試算為預估值，實際退款仍須核對實收款及行政審核。',
     href: '/cancellation-policy',
   },
   {
@@ -190,7 +190,7 @@ function CourseHowToBookPage() {
                   <p className="mt-3 text-sm text-[#6b7280] leading-relaxed">
                     {t(note.desc)}
                   </p>
-                  {note.href && <SiteLink to={note.href} className="mt-2 inline-flex min-h-11 items-center text-sm font-semibold text-[#2b5f8f] underline underline-offset-4">{t('查看取消與更改規定')}</SiteLink>}
+                  {note.href && <SiteLink to={note.href} className="mt-2 inline-flex min-h-11 items-center text-sm font-semibold text-[#2b5f8f] underline underline-offset-4">{t('查看取消更改政策')}</SiteLink>}
                 </div>
               ))}
             </div>

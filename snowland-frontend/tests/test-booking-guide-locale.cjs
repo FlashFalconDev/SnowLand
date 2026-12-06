@@ -26,6 +26,6 @@ for(const language of ['en','ja']){
  for(const old of ['NT$300','NT$200','NT$500','70%','14 天','5小時','付款完成後預約即正式成立'])assert.ok(!html.includes(old),'No invented/static operating rules: '+old)
  assert.ok(html.includes(language==='en'?'Do not pay while':'まだお支払いしないでください'))
  assert.ok(html.includes(language==='en'?'Entering details does not mean insurance is active.':'入力のみでは保険加入は完了しません。'))
- assert.ok(html.includes(language==='en'?'Read cancellation and change policy':'キャンセル・変更規則を読む'))
+ assert.ok(html.includes(language==='en'?'Read cancellation and change policy':'キャンセル・変更ポリシーを読む'))
 }
 console.log('PASS actual booking guide en/ja: six steps, tenant links, configurable payment/discount guidance and no legacy refund/price promises')
