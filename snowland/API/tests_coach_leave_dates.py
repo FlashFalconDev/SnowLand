@@ -8,7 +8,7 @@ from rest_framework.test import APIClient
 from Client.models import Client
 from Coach.models import Coach, CoachLeaveRequest
 from Resorts.models import Campus, OperatingPolicy
-from booking.models import Booking, Reservation, ReservationGroup
+from booking.models import Booking, Payment, Reservation, ReservationGroup
 
 
 @override_settings(TIME_ZONE='Asia/Taipei')
@@ -170,3 +170,103 @@ class CoachLeaveCalendarDateTests(TestCase):
         # Retrying after recovery must create exactly one complete application.
         self.assertEqual(self.post().status_code,200)
         self.assertEqual(CoachLeaveRequest.objects.count(),1)
+
+
+class MyCalendarLeaveTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.tenant = Client.objects.create(name='Calendar School', internal_code='calendar')
+        cls.campus = Campus.objects.create(client=cls.tenant, code='a', name='A')
+        cls.user = User.objects.create_user('calendar-coach')
+        profile = cls.user.userprofile
+        profile.is_coach = True
+        profile.save()
+        cls.coach = Coach.objects.create(
+            client=cls.tenant, user=cls.user, name='Calendar coach', schedule_visibility='fourteen_days',
+        )
+        cls.coach.campuses.add(cls.campus)
+
+    def setUp(self):
+        self.api = APIClient()
+        self.api.force_authenticate(self.user)
+
+    def leave(self, start, end=None, *, coach=None, status='approved'):
+        CoachLeaveRequest.objects.create(
+            coach=coach or self.coach, start_date=start, end_date=end or start,
+            status=status, reason='PRIVATE-QA-REASON', processing_result='PRIVATE-QA-REVIEW',
+        )
+
+    def calendar(self, start='2026-12-01', end='2026-12-31', *, tenant='calendar', **headers):
+        response = self.api.get(
+            f'/api/admin/{tenant}/coach/my-calendar/', {'start': start, 'end': end}, **headers,
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        return response.json()['data']
+
+    def test_only_approved_leave_dates_are_returned(self):
+        self.leave('2026-12-07')
+        for day, status in enumerate(('pending', 'rejected', 'cancelled'), start=8):
+            self.leave(f'2026-12-{day:02}', status=status)
+        self.leave('2026-11-30')
+        self.leave('2027-01-01')
+
+        data = self.calendar()
+        self.assertEqual(data['leaves'], [{'start_date': '2026-12-07', 'end_date': '2026-12-07'}])
+        self.assertEqual(data['list'], [])
+        self.assertEqual(data['total'], 0)
+        self.assertEqual(data['visibility_mode'], 'recent_14_days')
+        self.assertEqual(self.calendar(start='', end='')['leaves'], [])
+
+    def test_multiday_leave_is_clipped_to_each_month_beyond_course_window(self):
+        self.leave('2026-12-30', '2027-01-03')
+        group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus, user=self.user)
+        reservation = Reservation.objects.create(group=group, preferred_coach=self.coach, status='manually_assigned')
+        for day in ('2026-12-15', '2026-12-16'):
+            Booking.objects.create(
+                reservation=reservation, date=day, start_time='09:00', end_time='12:00', is_scheduled=True,
+            )
+        Payment.objects.create(reservation_group=group, status='paid')
+
+        now = datetime(2026, 12, 1, 4, tzinfo=datetime_timezone.utc)
+        with patch('django.utils.timezone.now', return_value=now):
+            december = self.calendar()
+            january = self.calendar('2027-01-01', '2027-01-31')
+            past = self.calendar('2026-11-01', '2026-11-30')
+
+        self.assertEqual(december['leaves'], [{'start_date': '2026-12-30', 'end_date': '2026-12-31'}])
+        self.assertEqual([row['date'] for row in december['list']], ['2026-12-15'])
+        self.assertEqual(december['total'], 1)
+        self.assertEqual(january['leaves'], [{'start_date': '2027-01-01', 'end_date': '2027-01-03'}])
+        self.assertEqual(january['total'], 0)
+        self.assertEqual(past['leaves'], [])
+
+    def test_campus_selection_cannot_expose_colleagues_leave(self):
+        other_campus = Campus.objects.create(client=self.tenant, code='b', name='B')
+        self.coach.campuses.add(other_campus)
+        for day, campus in ((8, self.campus), (9, other_campus)):
+            colleague = Coach.objects.create(client=self.tenant, name=self.coach.name)
+            colleague.campuses.add(campus)
+            self.leave(f'2026-12-{day:02}', coach=colleague)
+        self.leave('2026-12-07')
+
+        for campus in (self.campus, other_campus):
+            with self.subTest(campus=campus.code):
+                self.assertEqual(
+                    self.calendar(HTTP_X_CAMPUS_ID=str(campus.pk))['leaves'],
+                    [{'start_date': '2026-12-07', 'end_date': '2026-12-07'}],
+                )
+
+    def test_tenant_scope_keeps_the_same_users_coach_profiles_separate(self):
+        other_tenant = Client.objects.create(name='Other Calendar School', internal_code='other-calendar')
+        other_coach = Coach.objects.create(client=other_tenant, user=self.user, name=self.coach.name)
+        self.leave('2026-12-07')
+        self.leave('2026-12-10', coach=other_coach)
+
+        self.assertEqual(self.calendar()['leaves'], [{'start_date': '2026-12-07', 'end_date': '2026-12-07'}])
+        self.assertEqual(
+            self.calendar(tenant='other-calendar')['leaves'],
+            [{'start_date': '2026-12-10', 'end_date': '2026-12-10'}],
+        )
+        foreign = Client.objects.create(name='Foreign Calendar School', internal_code='foreign-calendar')
+        response = self.api.get(f'/api/admin/{foreign.internal_code}/coach/my-calendar/')
+        self.assertEqual(response.status_code, 403)
