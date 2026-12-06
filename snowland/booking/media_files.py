@@ -3,6 +3,7 @@ import re
 import uuid
 from contextlib import nullcontext
 from io import BytesIO
+from struct import Struct, unpack_from
 from struct import error as StructError
 
 from django.conf import settings
@@ -120,6 +121,66 @@ def _validate_course_media(upload, video_ext, *, album):
     return 'photo', extension
 
 
+def _heif_boxes(data):
+    offset = 0
+    while offset < len(data):
+        size, kind = unpack_from('>I4s', data, offset)
+        header_size = 8
+        if size == 1:
+            size, = unpack_from('>Q', data, offset + header_size)
+            header_size = 16
+        elif size == 0:
+            size = len(data) - offset
+        end = offset + size
+        if size < header_size or end > len(data):
+            raise ValueError(HEIC_DECODE_ERROR)
+        yield kind, data[offset + header_size:end]
+        offset = end
+
+
+def _heif_primary_has_orientation(data):
+    # pillow-heif 0.22 applies HEIF transforms during decode without exposing
+    # them. Look up rotation/mirroring properties associated with the primary item.
+    meta = next((payload for kind, payload in _heif_boxes(memoryview(data)) if kind == b'meta'), None)
+    if meta is None:
+        return False
+    items = dict(_heif_boxes(meta[4:]))  # Skip the FullBox version and flags.
+    if b'pitm' not in items or b'iprp' not in items:
+        return False
+    primary = items[b'pitm']
+    primary_id, = unpack_from('>H' if primary[0] == 0 else '>I', primary, 4)
+    properties = items[b'iprp']
+    property_container = next((payload for kind, payload in _heif_boxes(properties) if kind == b'ipco'), b'')
+    orientation_indexes = {
+        index for index, (kind, _) in enumerate(_heif_boxes(property_container), start=1)
+        if kind in (b'irot', b'imir')
+    }
+    if not orientation_indexes:
+        return False
+
+    for kind, entries in _heif_boxes(properties):
+        if kind != b'ipma':
+            continue
+        item_header = Struct('>HB' if entries[0] == 0 else '>IB')
+        property_index = Struct('>H' if entries[3] & 1 else '>B')
+        index_mask = 0x7fff if property_index.size == 2 else 0x7f
+        entry_count, = unpack_from('>I', entries, 4)
+        offset = 8
+        for _ in range(entry_count):
+            item_id, count = item_header.unpack_from(entries, offset)
+            offset += item_header.size
+            end = offset + count * property_index.size
+            if end > len(entries):
+                raise ValueError(HEIC_DECODE_ERROR)
+            if item_id == primary_id:
+                if any((index & index_mask) in orientation_indexes
+                       for index, in property_index.iter_unpack(entries[offset:end])):
+                    return True
+                break
+            offset = end
+    return False
+
+
 def _convert_album_heic(upload):
     limit = settings.COURSE_MEDIA_MAX_PHOTO_BYTES
     if upload.size > limit:
@@ -127,7 +188,8 @@ def _convert_album_heic(upload):
     try:
         from pillow_heif import open_heif
 
-        container = open_heif(upload)
+        data = upload.read()
+        container = open_heif(data)
         primary = container[container.primary_index]
         width, height = primary.size
     except ImportError:
@@ -141,14 +203,13 @@ def _convert_album_heic(upload):
 
     with BytesIO() as jpeg:
         try:
-            has_container_orientation = any(kind != 'clap' for kind, *_ in primary._c_image.transformations)
             decoded = primary.to_pillow()
             del primary, container
             with decoded as image:
                 orientation = image.info.get('original_orientation')
                 # libheif applies container rotation/mirroring during decode. Restore
                 # EXIF-only orientation, which pillow-heif resets when making the Pillow image.
-                if orientation and not has_container_orientation:
+                if orientation and not _heif_primary_has_orientation(data):
                     image.getexif()[ExifTags.Base.Orientation] = orientation
                 ImageOps.exif_transpose(image, in_place=True)
                 # Preserve color rendering while excluding EXIF, GPS, XMP and other metadata.

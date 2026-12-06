@@ -12,7 +12,7 @@ from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
 from django.utils import timezone
-from PIL import ExifTags, Image
+from PIL import ExifTags, Image, ImageCms
 from rest_framework.test import APIClient
 
 from Client.models import Client, ModuleInfo, ModuleSetting
@@ -185,7 +185,7 @@ class CourseAlbumManagementTests(TestCase):
         self.assertFalse(LogEntry.objects.filter(object_id=str(asset.pk), action_flag=DELETION).exists())
         self.assertEqual(self.delete_asset(self.coach_url, asset.pk).status_code, 204)
 
-    def make_heic(self, *, orientation=None, exif_only=False, size=(48, 32)):
+    def make_heic(self, *, orientation=None, exif_only=False, size=(48, 32), icc_profile=None):
         try:
             from pillow_heif import HeifFile, libheif_info
             libheif_info()
@@ -196,6 +196,8 @@ class CourseAlbumManagementTests(TestCase):
             image.paste('red', (0, 0, size[0] // 2, size[1]))
             heif = HeifFile()
             frame = heif.add_frombytes(image.mode, image.size, image.tobytes())
+        if icc_profile:
+            frame.info['icc_profile'] = icc_profile
         if orientation:
             exif = Image.Exif()
             exif[ExifTags.Base.Orientation] = orientation
@@ -236,10 +238,12 @@ class CourseAlbumManagementTests(TestCase):
         root = Path(settings.PRIVATE_COURSE_MEDIA_ROOT)
         self.assertEqual(sorted(path.suffix for path in root.rglob('*') if path.is_file()), ['.jpg'] * 3)
 
-    def test_heic_orientation_is_applied_once_and_gps_and_exif_are_removed(self):
+    def test_heic_orientation_is_applied_once_with_icc_and_without_exif_or_gps(self):
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
         for exif_only in (True, False):
             with self.subTest(exif_only=exif_only):
-                result = self.post_file('camera.heic', self.make_heic(orientation=6, exif_only=exif_only), 'image/heic')
+                content = self.make_heic(orientation=6, exif_only=exif_only, icc_profile=profile)
+                result = self.post_file('camera.heic', content, 'image/heic')
                 self.assertEqual(result.status_code, 201, result.data)
                 preview = self.api.get(result.data['data']['url'])
                 with Image.open(BytesIO(b''.join(preview.streaming_content))) as image:
@@ -249,6 +253,7 @@ class CourseAlbumManagementTests(TestCase):
                     self.assertGreater(image.getpixel((16, 40))[1], 180)
                     self.assertFalse(image.getexif())
                     self.assertNotIn('exif', image.info)
+                    self.assertEqual(image.info.get('icc_profile'), profile)
 
     def test_heic_pixel_and_input_limits_apply_before_decoding(self):
         data = self.make_heic()
