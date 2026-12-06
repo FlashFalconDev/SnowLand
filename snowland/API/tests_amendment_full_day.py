@@ -105,6 +105,33 @@ class AmendmentFullDayTests(TestCase):
         rows = calendar.data['data']['list']
         self.assertEqual([(row['start_time'][:5], row['end_time'][:5]) for row in rows], [('09:00', '15:00')])
 
+    def test_editor_options_use_each_template_category_including_original_lessons(self):
+        category = self.template.course_type.category
+        other_category = CourseCategory.objects.create(client=self.tenant, name='另測板類', service_type='ski')
+        other_type = CourseType.objects.create(category=other_category, name=self.template.course_type.name)
+        other_template = CourseTemplate.objects.create(
+            name=self.template.name, duration_hours=self.template.duration_hours, course_type=other_type,
+        )
+        self.booking.course_template = other_template
+        self.booking.save(update_fields=['course_template'])
+        legacy = Booking.objects.create(reservation=self.reservation, date=self.day + timedelta(days=1),
+                                        start_time=time(9), end_time=time(12))
+        options = self.api.get(self.url.replace('amendment-quote/', 'amendment-options/'))
+        self.assertEqual(options.status_code, 200, options.data)
+        item = options.data['data']['items'][0]
+        templates = {row['id']: row for row in item['templates']}
+        for template, expected in ((self.template, category), (other_template, other_category)):
+            self.assertEqual(templates[template.pk]['course_category_id'], expected.pk)
+            self.assertEqual(templates[template.pk]['course_category_name'], expected.name)
+        courses = {row['booking_id']: row for row in item['courses']}
+        for booking, template, expected in ((self.booking, other_template, other_category),
+                                            (legacy, self.template, category)):
+            self.assertEqual(courses[booking.pk]['template_id'], template.pk)
+            self.assertEqual(courses[booking.pk]['template_name'], template.name)
+            self.assertEqual(courses[booking.pk]['template_duration_hours'], template.duration_hours)
+            self.assertEqual(courses[booking.pk]['course_category_id'], expected.pk)
+            self.assertEqual(courses[booking.pk]['course_category_name'], expected.name)
+
     def test_conflict_lists_qualified_alternates_and_requires_choice(self):
         original = self.coach('original', assign=True)
         alternate = self.coach('alternate')

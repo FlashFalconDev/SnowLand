@@ -547,6 +547,7 @@ def _editor_resort_settings(group, reservation, resort, templates):
         'templates': [
             {'id':template.pk,'name':template.name,'is_active':template.is_active,'duration_hours':template.duration_hours,
              'course_type_id':template.course_type_id,'course_type_name':template.course_type.name,
+             'course_category_id':template.course_type.category_id,'course_category_name':template.course_type.category.name,
              'minimum_group_size':template.minimum_group_size,'max_capacity':template.max_capacity,
              'sessions':[{'start_time':_editor_time(session.start_time),'end_time':_editor_time(session.end_time)}
                          for session in template.sessions.all() if session.is_active]}
@@ -568,18 +569,31 @@ def amendment_editor_options(group):
     blocked_move = move_block_reason(group)
     for reservation in group.reservations.live().select_related(
         'group', 'resort', 'course_type__category', 'course_template__course_type__category',
-    ).prefetch_related('bookings','members'):
-        bookings=list(reservation.bookings.live().all())
+    ).prefetch_related('members'):
+        bookings = list(reservation.bookings.live().select_related('course_template__course_type__category'))
         current_templates={booking.course_template_id or reservation.course_template_id for booking in bookings}
-        templates = _same_resort_templates(reservation, current_templates).select_related('course_type').prefetch_related('sessions')
+        templates = _same_resort_templates(reservation, current_templates).select_related('course_type__category').prefetch_related('sessions')
         blocked='此課程已結束或取消，不能直接修改' if reservation.status in {'completed','cancelled','deleted'} else '跨訂單團體班請使用整班調整' if reservation.shared_course_class_id else ''
         targets = []
         if not (blocked or blocked_move) and reservation.resort_id and reservation.resort.client_id == group.client_id:
             for resort in move_resorts(group, reservation).order_by('display_name', 'pk'):
-                candidates = list(move_templates(reservation, resort).select_related('course_type').prefetch_related('sessions'))
+                candidates = list(move_templates(reservation, resort).select_related('course_type__category').prefetch_related('sessions'))
                 if candidates:
                     targets.append({'id':resort.pk,'name':resort.display_name,
                                     **_editor_resort_settings(group, reservation, resort, candidates)})
+        courses = []
+        for booking in bookings:
+            template = booking.course_template or reservation.course_template
+            category = template.course_type.category if template else None
+            courses.append({
+                'booking_id': booking.pk, 'can_remove': _can_remove_booking(booking, now),
+                'template_id': booking.course_template_id or reservation.course_template_id,
+                'template_name': template.name if template else '',
+                'template_duration_hours': template.duration_hours if template else None,
+                'course_category_id': category.pk if category else None,
+                'course_category_name': category.name if category else '',
+                'date': str(booking.date), 'start_time': _editor_time(booking.start_time), 'end_time': _editor_time(booking.end_time),
+            })
         result.append({'reservation_id':reservation.pk,'resort':reservation.resort.display_name if reservation.resort else '',
             'resort_id':reservation.resort_id,'resort_options':targets,'resort_blocked_reason':blocked_move,
             'course_type_id':reservation.course_type_id,
@@ -590,8 +604,7 @@ def amendment_editor_options(group):
             'coach_fee_known':_coach_fee_known(bookings, imported),'addon_fee':reservation.addon_fee,
             'discount_amount':reservation.discount_amount,'ability_level_counts':reservation.ability_level_counts or {reservation.max_ability_level or 'no_exp':reservation.number_of_people},
             'members':[{'id':member.pk,'name':member.display_name} for member in reservation.members.live().all()],
-            'courses':[{'booking_id':booking.pk,'can_remove':_can_remove_booking(booking,now),'template_id':booking.course_template_id or reservation.course_template_id,
-                'date':str(booking.date),'start_time':_editor_time(booking.start_time),'end_time':_editor_time(booking.end_time)} for booking in bookings],
+            'courses': courses,
             **_editor_resort_settings(group, reservation, reservation.resort, templates)})
     return {'items':result}
 

@@ -54,17 +54,27 @@ async function main(){
   assert.match(nativeHtml,/台幣計價基準/)
 
   const renderMarkup=localRequire('react-dom/server').renderToStaticMarkup
-  const half = {id: 5, name: '原半天', is_active: true, duration_hours: 3, course_type_id: 30, course_type_name: '半天3H', sessions: []}
-  const full = {id: 6, name: '全天方案', is_active: true, duration_hours: 5, course_type_id: 20, course_type_name: '全天5H',
+  const half = {id: 5, name: '雙板原半天', is_active: true, duration_hours: 3, course_type_id: 30,
+    course_type_name: '半天3H', course_category_name: '雙板', sessions: []}
+  const full = {id: 6, name: '全天方案', is_active: true, duration_hours: 5, course_type_id: 20,
+    course_type_name: '全天5H', course_category_name: '雙板',
     sessions: [{start_time: '08:30', end_time: '14:30'}]}
-  const flexible = {...full, id: 7, sessions: [], duration_hours: 6}
-  const upgradeItem = {...item, courses: [course], templates: [full, flexible, half], course_type_id: 30, ability_level_counts: {no_exp: 1}}
+  const flexible = {...full, id: 7, sessions: [], duration_hours: 6, course_category_name: undefined}
+  const original = {...course, template_id: 5, template_name: half.name, template_duration_hours: 3, course_category_name: '雙板'}
+  const upgradeItem = {...item, courses: [original], templates: [full, flexible, half,
+    {...full, id: 8}, {...full, id: 9, course_category_name: '單板'},
+    {...flexible, id: 10, is_active: false}], course_type_id: 30, ability_level_counts: {no_exp: 1}}
   const upgrade = harness([], [upgradeItem])
   upgrade.find(upgrade.render(), node => node.type === 'select').props.onChange({target: {value: '1'}})
   const templates = () => upgrade.find(upgrade.render(), node => node.type === 'select' && typeof node.props.value === 'number' && node.props.value !== 1)
   const rendered = renderMarkup(upgrade.render())
   assert.ok(rendered.indexOf('<optgroup label="半天3H">') < rendered.indexOf('<optgroup label="全天5H">'))
-  assert.match(rendered, /全天方案 · 5小時/)
+  assert.match(rendered, /原課程模板：雙板原半天・3小時/)
+  assert.match(rendered, /<option value="5" selected="">雙板原半天・3小時<\/option>/)
+  assert.match(rendered, /<option value="6">雙板・全天方案・5小時 #6<\/option>/)
+  assert.match(rendered, /<option value="8">雙板・全天方案・5小時 #8<\/option>/)
+  assert.match(rendered, /<option value="9">單板・全天方案・5小時<\/option>/)
+  assert.match(rendered, /<option value="7">板類待核對・全天方案・6小時<\/option>/)
   templates().props.onChange({target: {value: '7'}})
   assert.equal(upgrade.state[1].courses[0].end_time, '15:00')
   templates().props.onChange({target: {value: '6'}})
