@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link } from 'react-router-dom'
 import AmendmentNoticeStatus from '../../components/AmendmentNoticeStatus'
 import { confirmOrderAmendment, fetchOrderAmendmentOptions, previewOrderAmendment, type OrderAmendmentCourse, type OrderAmendmentEditorItem, type OrderAmendmentItem, type OrderAmendmentQuote, type OrderAmendmentResortChange, type OrderAmendmentResult, type PreservedAmendmentBalance } from '../api/orders'
 import { confirmPartialCancellation, previewPartialCancellation, type PartialCancellationQuote } from '../api/orders'
@@ -104,7 +105,7 @@ function ResortPreview({move}:{move:OrderAmendmentResortChange}) {
   </section>
 }
 
-export default function OrderAmendmentDialog({orderId,onClose}:{orderId:number;onClose:()=>void}) {
+export default function OrderAmendmentDialog({orderId,onClose,paymentsHref}:{orderId:number;onClose:()=>void;paymentsHref?:string}) {
   const {data,isLoading,error:loadError,refetch}=useQuery({queryKey:['admin','order-amendment-options',orderId],queryFn:()=>fetchOrderAmendmentOptions(orderId),retry:false,gcTime:0})
   const [selected,setSelected]=useState<number|null>(null),[draft,setDraft]=useState<OrderAmendmentItem|null>(null)
   const [quote,setQuote]=useState<OrderAmendmentQuote|null>(null),[result,setResult]=useState<OrderAmendmentResult|null>(null)
@@ -116,6 +117,11 @@ export default function OrderAmendmentDialog({orderId,onClose}:{orderId:number;o
   const [refund, setRefund] = useState('')
   const key=useRef(crypto.randomUUID()),busy=useRef(false),dialog=useRef<HTMLDivElement>(null),qc=useQueryClient()
   const item=data?.items.find(row=>row.reservation_id===selected)
+  const resortBlockedReason = item?.resort_blocked_reason
+  const resortPaymentBlocked = !item?.resort_options?.length && (
+    resortBlockedReason === '請先核對付款、退款或結清原有差額，再更換雪場' ||
+    resortBlockedReason === '已送出刷卡付款表單，請先從訂單對帳確認付款結果'
+  )
   const target=item?.resort_options?.find(row=>row.id===draft?.resort_id)
   const settings=target??item
   const resortMoves=quote?.items.flatMap(row=>row.resort_change?[row.resort_change]:[])??[]
@@ -236,17 +242,23 @@ export default function OrderAmendmentDialog({orderId,onClose}:{orderId:number;o
       } else setUncertain(true)
     } finally { busy.current = false; setPending(false) }
   }
+  const paymentsEntry = paymentsHref
+    ? <Link to={paymentsHref} className="inline-flex min-h-11 items-center font-semibold underline">前往對帳與差額</Link>
+    : <p className="text-sm">請由具對帳權限的人員處理</p>
+
   return <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/60 p-2 sm:p-4">
     <div ref={dialog} role="dialog" aria-modal="true" aria-labelledby="amendment-title" tabIndex={-1} className="flex max-h-[calc(100dvh-16px)] w-full max-w-3xl flex-col overflow-hidden rounded-xl bg-white text-gray-800 shadow-xl outline-none dark:bg-gray-800 dark:text-gray-100" onKeyDown={event=>{
       if(event.key==='Escape'&&!pending&&!uncertain){onClose();return}
       if(event.key!=='Tab')return
-      const elements=Array.from(event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex="0"]')).filter(element=>element.getClientRects().length>0)
+      const elements=Array.from(event.currentTarget.querySelectorAll<HTMLElement>('a[href],button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex="0"]')).filter(element=>element.getClientRects().length>0)
       const first=elements[0],last=elements[elements.length-1]
       if(event.shiftKey&&(document.activeElement===first||document.activeElement===dialog.current)){event.preventDefault();last?.focus()}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first?.focus()}
     }}>
-      <header className="border-b border-gray-200 px-5 py-4 dark:border-gray-700"><h2 id="amendment-title" className="text-lg font-semibold">{cancellingGroup ? '取消此組，保留其他課程' : '修改課程與核對差額'}</h2><p className="mt-1 text-xs text-gray-500 dark:text-gray-400">{cancellingGroup ? '原付款保留。確認後依試算建立待退差額。' : '先選課程 → 調整內容 → 預覽差額 → 確認保存。原付款與修改紀錄都會保留。'}</p></header>
+      <header className="border-b border-gray-200 px-5 py-4 dark:border-gray-700"><h2 id="amendment-title" className="text-lg font-semibold">{cancellingGroup ? '取消此組，保留其他課程' : '修改課程與試算差額'}</h2><p className="mt-1 text-xs text-gray-500 dark:text-gray-400">{cancellingGroup ? '原付款保留。確認後依試算建立待退差額。' : '先選課程 → 調整內容 → 預覽差額 → 確認保存。原付款與修改紀錄都會保留。'}</p></header>
       <div className="space-y-5 overflow-y-auto p-4 sm:p-5">
-        {isLoading?<p role="status">正在讀取原訂單與可用設定…</p>:loadError?<div role="alert">{errorMessage(loadError)}<button onClick={()=>refetch()} className={`${button} ml-2`}>重新載入</button></div>:result?<section role="status" className="space-y-3 rounded-lg bg-green-50 p-4 text-green-900 dark:bg-green-950 dark:text-green-100"><h3 className="font-semibold">已保存第 {result.version} 版</h3>{result.resort_changes?.map(move=><p key={move.new_id}>上課雪場：{move.previous_name} → {move.new_name}</p>)}<p>新訂單金額：{money(result.settlement?.new_total??result.new_total,result.settlement?.currency)}</p><p>{resultBalance>0?`待補款 ${money(resultBalance,result.settlement?.currency)}`:resultBalance<0?`待退款 ${money(-resultBalance,result.settlement?.currency)}`:'本次沒有待收退差額'}</p><PreservedBalances balances={result.preserved_balances}/>{result.settlement&&<p className="text-sm">台幣計價基準 {money(result.new_total)}；沿用訂單匯率1 TWD＝{result.settlement.rate} {result.settlement.currency}。</p>}<p className="text-sm">{result.notice}</p><AmendmentNoticeStatus receipt={result.notification}/><p className="text-sm">會員可在訂單詳情回報差額，行政請至「差額回報與核對」處理。這裡不會自動扣款或退款。</p></section>:<>
+        {isLoading?<p role="status">正在讀取原訂單與可用設定…</p>:loadError?<div role="alert">{errorMessage(loadError)}<button onClick={()=>refetch()} className={`${button} ml-2`}>重新載入</button></div>:result?<section role="status" className="space-y-3 rounded-lg bg-green-50 p-4 text-green-900 dark:bg-green-950 dark:text-green-100"><h3 className="font-semibold">已保存第 {result.version} 版</h3>{result.resort_changes?.map(move=><p key={move.new_id}>上課雪場：{move.previous_name} → {move.new_name}</p>)}<p>新訂單金額：{money(result.settlement?.new_total??result.new_total,result.settlement?.currency)}</p><p>{resultBalance>0?`待補款 ${money(resultBalance,result.settlement?.currency)}`:resultBalance<0?`待退款 ${money(-resultBalance,result.settlement?.currency)}`:'本次沒有待收退差額'}</p><PreservedBalances balances={result.preserved_balances}/>{result.settlement&&<p className="text-sm">台幣計價基準 {money(result.new_total)}；沿用訂單匯率1 TWD＝{result.settlement.rate} {result.settlement.currency}。</p>}<p className="text-sm">{result.notice}</p><AmendmentNoticeStatus receipt={result.notification}/><p className="text-sm">會員可在訂單詳情回報差額，行政請至「差額回報與核對」處理。這裡不會自動扣款或退款。</p>
+          {paymentsEntry}
+        </section>:<>
           <label className="block text-sm font-medium">要修改哪一組課程？<select className={field} value={selected||''} disabled={pending||uncertain||cancellingGroup||!data?.items.some(row=>!row.blocked_reason)} onChange={event=>choose(Number(event.target.value))}><option value="">請選擇課程</option>{data?.items.map((row, index)=><option key={row.reservation_id} value={row.reservation_id} disabled={!!row.blocked_reason}>課程 #{index + 1} · {row.resort}／{row.course_type} · {row.number_of_people}人{row.blocked_reason?`（${row.blocked_reason}）`:''}</option>)}</select></label>
           {item && !cancellingGroup && <button type="button" className={button} disabled={pending || uncertain} onClick={() => {
             setCancellingGroup(true); setReason(''); setReviewed(false)
@@ -282,7 +294,14 @@ export default function OrderAmendmentDialog({orderId,onClose}:{orderId:number;o
               <option value="">沿用 {item.resort}</option>
               {item.resort_options.map(resort=><option key={resort.id} value={resort.id}>{resort.name}</option>)}
             </select></label>}
-            {item.resort_blocked_reason&&<p className="text-sm">更換雪場：{item.resort_blocked_reason}</p>}
+            {resortPaymentBlocked ? <section role="status" className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm leading-6 text-amber-900 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-100">
+              <p className="font-semibold">原有待結差額</p>
+              <p>這張訂單先前的待補、待退或待核對款項，須先到「對帳與差額」處理。目前不能選新雪場。</p>
+              <p>{resortBlockedReason}</p>
+              <p className="font-semibold">本次改課的試算差額</p>
+              <p>目前無法試算換場差額。結清後請重新開啟此視窗。換場預設沿用原價，舊差額仍在對帳頁處理。</p>
+              {!pending && !uncertain && paymentsEntry}
+            </section> : resortBlockedReason && <p className="text-sm">更換雪場：{resortBlockedReason}</p>}
             {target&&<label className="flex min-h-11 items-center gap-3 text-sm">
               <input type="checkbox" checked={draft.reprice_resort??false} onChange={event=>edit({reprice_resort:event.target.checked})}/>
               <span>依目標雪場另計差額 <span className="block text-xs text-gray-500 dark:text-gray-400">預設沿用原議定應收，已付款的差額依原單幣別辦理。</span></span>

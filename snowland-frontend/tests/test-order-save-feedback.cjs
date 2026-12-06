@@ -3,7 +3,7 @@ const root=path.resolve(__dirname,'..'),req=Module.createRequire(path.join(root,
 const source=fs.readFileSync(path.join(root,'src/admin/pages/OrdersPage.tsx'),'utf8'),ast=ts.createSourceFile('OrdersPage.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX)
 const drawer=ast.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='OrderDetailDrawer')
 assert.ok(drawer)
-let payment,feedback,editable,missingCoach,saveButton,retryable,scheduleButton
+let payment,feedback,editable,missingCoach,saveButton,retryable,scheduleButton,statusRow,paymentsHref,amendmentDialog
 function walk(node){
  if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='paymentPill')payment=node.initializer
  if(ts.isJsxExpression(node)&&node.expression?.getText(ast).startsWith('saveMutation.isError &&'))feedback=node.expression
@@ -12,6 +12,10 @@ function walk(node){
  if(ts.isJsxExpression(node)&&node.expression?.getText(ast).startsWith('selectedCoachMissing &&'))missingCoach=node.expression
  if(ts.isJsxElement(node)&&node.openingElement.tagName.getText(ast)==='button'&&node.children.some(child=>ts.isJsxText(child)&&child.text.includes('只儲存')))saveButton=node
  if(ts.isJsxElement(node)&&node.openingElement.tagName.getText(ast)==='button'&&node.children.some(child=>ts.isJsxText(child)&&child.text.includes('儲存並 AI 排課')))scheduleButton=node
+ if(ts.isJsxElement(node)&&node.children.some(child=>ts.isJsxElement(child)&&child.children.some(
+   part=>ts.isJsxExpression(part)&&part.expression?.getText(ast)==='reservationStatusPill.label')))statusRow=node
+ if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='paymentsHref')paymentsHref=node.initializer
+ if(ts.isJsxSelfClosingElement(node)&&node.tagName.getText(ast)==='OrderAmendmentDialog')amendmentDialog=node
  ts.forEachChild(node,walk)
 }
 walk(drawer)
@@ -56,5 +60,36 @@ ctx.canScheduleUnassigned=true;ctx.saveMutation.isPending=true;vm.runInContext('
 ctx.saveMutation.isPending=false;ctx.requiresJpyReceipt=true;ctx.jpyReceiptConfirmed=false
 vm.runInContext('exports.disabled='+disabled.getText(ast),ctx);assert.equal(ctx.exports.disabled,true,'JPY cannot be marked paid without explicit receipt confirmation')
 ctx.jpyReceiptConfirmed=true;vm.runInContext('exports.disabled='+disabled.getText(ast),ctx);assert.equal(ctx.exports.disabled,false)
-for(const text of ['不指定（等待排課）','不會在背景立即重排','人工排定已鎖定教練'])assert.ok(source.includes(text))
+for(const text of ['不指定（等待排課）','不會在背景立即重排','人工排定會保留現有教練。其他訂單自動排課時也會保留這個安排。要重新安排，請用這張訂單的「修改排課」。'])assert.ok(source.includes(text))
+
+assert.ok(statusRow)
+vm.runInContext(ts.transpileModule('exports.statusRow=()=>('+statusRow.getText(ast)+')',{
+ compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS},
+}).outputText,ctx)
+ctx.editing=false
+ctx.reservationStatusPill={label:'人工排定',cls:''}
+ctx.schedulingLock={isPending:false}
+for (const [locked,label] of [[false,'加鎖，禁止自動重排'],[true,'解除額外鎖定']]) {
+ ctx.r={status:'manually_assigned',scheduling_locked:locked}
+ const html=renderToStaticMarkup(ctx.exports.statusRow())
+ assert.match(html,/人工排定<\/span>\s*<span[^>]*>保留現有教練，要重新安排請用修改排課<\/span>/)
+ assert.match(html,new RegExp(`<button[^>]*>${label}</button>`))
+}
+ctx.r={status:'auto_assigned',scheduling_locked:false}
+assert.doesNotMatch(renderToStaticMarkup(ctx.exports.statusRow()),/保留現有教練，要重新安排請用修改排課/)
+
+assert.ok(paymentsHref)
+const paymentsProp=amendmentDialog?.attributes.properties.find(prop=>prop.name?.text==='paymentsHref')
+assert.equal(paymentsProp?.initializer.expression.getText(ast),'paymentsHref')
+ctx.currentClientCode=()=> 'qa'
+for (const [allowed,isTest,href] of [
+ [true,false,'/qa/console/orders/payments?search=QA%20%2B42'],
+ [true,true,'/qa/console/orders/payments?search=QA%20%2B42&include_test=1'],
+ [false,true,undefined],
+]) {
+ ctx.mayReconcile=allowed
+ ctx.order={sn:'QA +42',is_test:isTest}
+ vm.runInContext('exports.paymentsHref='+paymentsHref.getText(ast),ctx)
+ assert.equal(ctx.exports.paymentsHref,href)
+}
 console.log('PASS actual order drawer: saved payment badge remains authoritative; rejected edits keep a persistent unsaved error')
