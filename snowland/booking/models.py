@@ -917,6 +917,7 @@ class OrderRevision(SoftDeleteModel):
 
 class OrderAmendment(SoftDeleteModel):
     soft_delete_parents = ('group', 'revision', 'revision__group',)
+    NEGOTIATED_RESORT_DIFFERENCE = 'resort_negotiated_difference'
 
     STATUS_CHOICES=[('included_in_order','併入原訂單付款'),('no_difference','無待收退差額'),('topup_due','待補款'),
         ('topup_reported','補款待核對'),('refund_account_due','待填退款帳戶'),('refund_due','待退款'),('settled','已結清'),('superseded','已由新版取代'),('cancelled','已併入取消結算')]
@@ -941,6 +942,11 @@ class OrderAmendment(SoftDeleteModel):
     updated_at=models.DateTimeField(default=timezone.now)
     settled_at=models.DateTimeField(null=True,blank=True)
     settled_by=models.ForeignKey(User,on_delete=models.SET_NULL,null=True,blank=True,related_name='order_amendments_settled')
+
+    @property
+    def is_resort_negotiated(self):
+        details = self.revision.snapshot.get('adjustment_details') or {}
+        return details.get('kind') == self.NEGOTIATED_RESORT_DIFFERENCE
 
     class Meta(SoftDeleteModel.Meta):
         ordering=['-created_at','-id']

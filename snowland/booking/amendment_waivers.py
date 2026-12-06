@@ -27,6 +27,8 @@ def _waiver_allocation(row, reservations):
 def waive_topup(row, payment, actor, data, fingerprint):
     """Apply under the tenant and order locks held by process_balance."""
     group = row.group
+    if row.is_resort_negotiated:
+        raise serializers.ValidationError({'action': '手動協商差額不能使用確認折讓／免補。'})
     if not data.get('note'):
         raise serializers.ValidationError({'note': '請填寫折讓／免補原因'})
     if not payment or payment.status != 'paid':

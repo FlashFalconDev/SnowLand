@@ -94,7 +94,17 @@ interface PartialCancellationDetails {
   refund_allowed: boolean
 }
 
-type OrderAdjustmentDetails = WaiverDetails | (PartialCancellationDetails & {
+type NegotiatedResortDetails = {
+  kind: 'resort_negotiated_difference'
+  system_amount: number
+  amount: number
+  reason: string
+  actor_id: number
+  recorded_at: string
+  currency: 'TWD'
+}
+
+type OrderAdjustmentDetails = WaiverDetails | NegotiatedResortDetails | (PartialCancellationDetails & {
   approved_by: string
   approved_at: string
   retained_cancellation_amount: number
@@ -357,6 +367,7 @@ export interface OrderAmendmentItem {
   reservation_id: number
   resort_id?: number
   reprice_resort?: boolean
+  negotiated_difference?: { amount: number; reason: string }
   number_of_people?: number
   language?: 'zh' | 'en' | 'yue'
   equipment?: 'rentWithoutyourself' | 'ownWithoutAssistance' | 'assistDuringCourse' | 'purchaseAssistanceTime' | null
@@ -385,6 +396,8 @@ export interface OrderAmendmentQuote {
   preserved_balances?: PreservedAmendmentBalance[]
   closure_warnings?: string[]
   payment_review_required?: boolean
+  negotiated_difference?: Pick<NegotiatedResortDetails, 'system_amount' | 'amount'>
+  balance_amount?: number
   previous_total: number; new_total: number; difference_amount: number
   status: 'preview_only'; notice: string; quote_token: string
   items: {
@@ -441,8 +454,9 @@ export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmend
   resort_blocked_reason: string
   members: { id: number; name: string }[]
 }
-export async function fetchOrderAmendmentOptions(orderId: number): Promise<{ items: OrderAmendmentEditorItem[] }> {
-  const result = await adminApi.get(`/orders/${orderId}/amendment-options/`) as unknown as { data: { items: OrderAmendmentEditorItem[] } }
+type OrderAmendmentOptions = { items: OrderAmendmentEditorItem[]; negotiated_difference_available?: boolean }
+export async function fetchOrderAmendmentOptions(orderId: number): Promise<OrderAmendmentOptions> {
+  const result = await adminApi.get(`/orders/${orderId}/amendment-options/`) as unknown as { data: OrderAmendmentOptions }
   return result.data
 }
 export interface OrderAmendmentResult {
@@ -489,6 +503,7 @@ export interface AmendmentSettlement {
 }
 export interface AmendmentBalance {
   settlement?: AmendmentSettlement
+  is_resort_negotiated?: boolean
   adjustment_details?: OrderAdjustmentDetails & { reason: string }
   id: number; version: number; previous_total: number; new_total: number; difference_amount: number; balance_amount: number
   status: OrderAmendmentResult['status']; updated_at: string; settled_at: string | null
@@ -550,7 +565,7 @@ export async function saveClassGroupQR(orderId: number, file: File | null, onPro
 
 export interface CancellationSettlement { currency:ForeignPaymentCurrency;base_currency:'TWD';rate:string;locked_at?:string|null;original_amount:number;refund_amount:number|null;actual_received_amount?:number;cash_review?:{accounting_mode:'original_receipt_ratio';actual_received_amount:number;refund_amount:number;actual_received_base_amount:number;refund_base_amount:number} }
 export type CancellationMode = 'direct' | 'refund' | 'reconcile'
-export interface RefundPreview { cancellation_mode: CancellationMode; settlement?:CancellationSettlement;original_amount: number; days_before: number; course_started?: boolean; refund_percent: number; handling_fee_percent: number; refund_amount: number | null; requires_cash_review:boolean; available_rules: { days_before: number; refund_percent: number }[] }
+export interface RefundPreview { cancellation_mode: CancellationMode; settlement?:CancellationSettlement;original_amount: number; days_before: number; course_started?: boolean; refund_percent: number; handling_fee_percent: number; refund_amount: number | null; requires_cash_review:boolean; has_settled_resort_negotiations?: boolean; available_rules: { days_before: number; refund_percent: number }[] }
 export async function previewOrderRefund(id: number): Promise<RefundPreview> {
   const res = await adminApi.get(`/orders/${id}/refund-preview/`) as any
   return res.data

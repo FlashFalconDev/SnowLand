@@ -11,12 +11,13 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from API import tests_order_amendments as fixtures
-from Resorts.models import EquipmentAssistanceTimeSlot, EquipmentPricingTier, PaymentAccount, ResortFee
-from booking.models import Booking, BookingClosure, MemberDetail, OrderAmendment, Payment, Reservation, ReservationGroup
+from Resorts.models import EquipmentAssistanceTimeSlot, EquipmentPricingTier, PaymentAccount, ResortFee, Resorts
+from booking.currency import settlement_summary
+from booking.models import Booking, BookingClosure, CancellationRequest, MemberDetail, OrderAmendment, Payment, Reservation, ReservationGroup
 from booking.operations import record_order_revision
 from Coach.models import Coach, CoachCourseLevel, CoachResort
 from Coach.payroll import specified_payroll_fee
-from Coursekit.models import SeasonSetting
+from Coursekit.models import CoursePricing, SeasonSetting
 
 
 class OrderAmendmentConfirmTests(TestCase):
@@ -68,6 +69,107 @@ class OrderAmendmentConfirmTests(TestCase):
     def confirm_body(self, draft, quote):
         return {**draft, 'quote_token': quote['quote_token'], 'request_key': str(uuid.uuid4()),
             'reason': 'QA客人指定教練', 'confirmed': True}
+
+    def negotiated_refund_draft(self, amount):
+        target = Resorts.objects.create(client=self.tenant, name='qa-destination', display_name='QA雪場')
+        self.campus_a.resorts.add(target)
+        self.template.resorts.add(target)
+        pricing = CoursePricing.objects.create(
+            resort=target, base_price_off_peak=13000, peak_season_surcharge=0, additional_person_fee=0, max_capacity=4,
+        )
+        pricing.templates.add(self.template)
+        coach = Coach.objects.create(client=self.tenant, name='QA教練', languages=['zh'], customer_selectable=True)
+        coach.campuses.add(self.campus_a)
+        CoachResort.objects.create(coach=coach, resort=target)
+        CoachCourseLevel.objects.create(coach=coach, course_type=self.template.course_type, ability_levels=['no_exp'])
+        receipt = {**settlement_summary(self.group, base_amount=9500), 'confirmed_at': timezone.now().isoformat()}
+        Payment.objects.filter(pk=self.payment.pk).update(DataJSON={'settlement': receipt})
+        return fixtures.OrderAmendmentQuoteTests.draft(
+            self, resort_id=target.pk, number_of_people=1, equipment=None,
+            negotiated_difference={'amount': amount, 'reason': 'QA 內部原因'},
+        )
+
+    def test_negotiated_quote_binds_amount_and_exact_reason_and_rechecks_receipt_in_confirm(self):
+        draft = self.negotiated_refund_draft(-3000)
+        preview = self.api.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        body = self.confirm_body(draft, preview.data['data'])
+        change = draft['changes'][0]
+        for override in ({'amount': -4000}, {'reason': 'QA 不同原因'}, {'reason': 'QA 內部原因 '}):
+            with self.subTest(override=override):
+                updated = {**change, 'negotiated_difference': {**change['negotiated_difference'], **override}}
+                refused = self.api.post(self.url_confirm, {**body, 'changes': [updated]}, format='json')
+                self.assertEqual(refused.status_code, 409, refused.data)
+
+        # A receipt source can change without writing a new payment version.
+        receipt = {**settlement_summary(self.group, base_amount=2000), 'confirmed_at': timezone.now().isoformat()}
+        Payment.objects.filter(pk=self.payment.pk).update(DataJSON={'settlement': receipt})
+        for url, payload in ((self.url, draft), (self.url_confirm, body)):
+            exceeded = self.api.post(url, payload, format='json')
+            self.assertEqual(exceeded.status_code, 400, exceeded.data)
+            self.assertIn('超過可確認的實收餘額', str(exceeded.data))
+        self.assertFalse(self.group.amendments.exists())
+        self.assertFalse(self.group.revisions.exists())
+
+    def test_negotiated_legacy_refund_checks_settled_balance_and_whole_cancellation_requires_review(self):
+        draft = self.negotiated_refund_draft(-3000)
+        order_url = self.url.removesuffix('amendment-quote/')
+        balance_url = order_url + 'amendment-balances/'
+        revision = record_order_revision(self.group)
+        prior = OrderAmendment.objects.create(
+            group=self.group, revision=revision, request_key=uuid.uuid4(), previous_total=9500,
+            new_total=2900, difference_amount=-6600, balance_amount=-6600, status='settled', settled_at=timezone.now(),
+        )
+        too_much = self.api.post(self.url, draft, format='json')
+        self.assertEqual(too_much.status_code, 400, too_much.data)
+        self.assertIn('超過可確認的實收餘額', str(too_much.data))
+        prior.delete()
+        preview = self.api.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        body = self.confirm_body(draft, preview.data['data'])
+        self.assertEqual(self.api.post(self.url_confirm, body, format='json').status_code, 400)
+        saved = self.api.post(self.url_confirm, {**body, 'resort_operations_reviewed': True}, format='json')
+        self.assertEqual(saved.status_code, 201, saved.data)
+        row = self.group.amendments.get()
+        member = APIClient()
+        member.force_authenticate(self.manager)
+        bank = {'bank_name': 'QA銀行', 'account_number': 'QA-REFUND', 'account_holder': 'QA會員'}
+        sent = member.post(f'/booking/snowland/api/member-amendments/{self.group.pk}/', {
+            'amendment_id': row.pk, 'action': 'refund_account', 'request_key': str(uuid.uuid4()),
+            'expected_updated_at': row.updated_at.isoformat(), 'bank': bank,
+        }, format='json')
+        self.assertEqual(sent.status_code, 200, sent.data)
+        row.refresh_from_db()
+        body = {'amendment_id': row.pk, 'action': 'confirm_refund', 'request_key': str(uuid.uuid4()),
+                'expected_updated_at': row.updated_at.isoformat(), 'confirmed': True, 'note': 'QA核對退款'}
+        original = Payment.objects.get(pk=self.payment.pk).DataJSON
+        Payment.objects.filter(pk=self.payment.pk).update(DataJSON={})
+        refused = self.api.post(balance_url, body, format='json')
+        self.assertEqual(refused.status_code, 409, refused.data)
+        self.assertIn('超過可確認的實收餘額', str(refused.data))
+        row.refresh_from_db()
+        self.assertEqual(row.status, 'refund_due')
+        Payment.objects.filter(pk=self.payment.pk).update(DataJSON=original)
+        settled = self.api.post(balance_url, body, format='json')
+        self.assertEqual(settled.status_code, 200, settled.data)
+        self.assertEqual(settled.data['data']['status'], 'settled')
+
+        refund_preview = self.api.get(order_url + 'refund-preview/').data['data']
+        self.assertTrue(refund_preview['requires_cash_review'])
+        self.assertTrue(refund_preview['has_settled_resort_negotiations'])
+        self.assertIsNone(refund_preview['refund_amount'])
+        requested = self.api.post(order_url + 'cancel/', {'reason': 'schedule', 'refund_bank': bank}, format='json')
+        self.assertEqual(requested.status_code, 200, requested.data)
+        cancellation = CancellationRequest.objects.get(group=self.group)
+        self.assertTrue(cancellation.requires_cash_review)
+        self.assertEqual(cancellation.cash_review_snapshot['settled_resort_negotiations'], [
+            {'id': row.pk, 'balance_amount': -3000},
+        ])
+        process_url = f'/api/admin/snowland/cancellations/{cancellation.pk}/process/'
+        review = {'status': 'approved', 'actual_received_amount': 6500, 'cash_review_note': 'QA核對實收',
+                  'confirmed_received': True}
+        self.assertEqual(self.api.post(process_url, {**review, 'refund_amount': 6501}, format='json').status_code, 400)
+        self.assertEqual(self.api.post(process_url, {**review, 'refund_amount': 6500}, format='json').status_code, 200)
 
     def confirm_fee_change(self, draft, previous_total, difference, reason, *, reschedule=False):
         payment_before = Payment.objects.filter(pk=self.payment.pk).values().get()

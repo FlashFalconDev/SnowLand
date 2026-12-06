@@ -180,9 +180,12 @@ export default function AmendmentBalancesPanel({ order, canReconcile, canRefund,
       const refundPending = ['refund_account_due', 'refund_due'].includes(row.status) && amount < 0
       const waitingTopup = row.status === 'topup_due' && amount > 0
       const reportedTopup = row.status === 'topup_reported' && amount > 0
-      const canWaive = workflowAccess?.waive && order.payment_status === 'paid'
+      const canWaive = workflowAccess?.waive && order.payment_status === 'paid' && !row.is_resort_negotiated
       const waiver = row.adjustment_details?.kind === 'waive_topup' ? row.adjustment_details : null
       const partialRefund = row.adjustment_details?.kind === 'partial_cancel'
+      const negotiatedLabel = row.is_resort_negotiated
+        ? amount > 0 ? '本次協商補款 ' : amount < 0 ? '本次協商退款 ' : '本次協商不收退 '
+        : ''
       const hasRefundRequest = row.refund_action === 'request_refund' || row.refund_action === 'approve_refund'
       const charge = workflowAccess?.enabled && workflowAccess.charge
       const actions: AmendmentWorkflowAction[] = []
@@ -195,7 +198,7 @@ export default function AmendmentBalancesPanel({ order, canReconcile, canRefund,
         }
       }
       return <article key={row.id} className="space-y-3 rounded-lg border border-gray-200 p-4 text-sm text-gray-800 dark:border-gray-600 dark:text-gray-100">
-      <div className="flex flex-wrap justify-between gap-2"><strong>第 {row.version} 版 · {waiver ? '確認折讓／免補' : money(amount, row.settlement?.currency)}</strong><span>{(row.refund_action && refundStages[row.refund_action]) || labels[row.status] || row.status}</span></div>
+      <div className="flex flex-wrap justify-between gap-2"><strong>第 {row.version} 版 · {waiver ? '確認折讓／免補' : negotiatedLabel + money(row.is_resort_negotiated ? Math.abs(amount) : amount, row.settlement?.currency)}</strong><span>{(row.refund_action && refundStages[row.refund_action]) || labels[row.status] || row.status}</span></div>
       {waiver && <p className="whitespace-pre-wrap break-words">折讓 {money(waiver.waived_amount)} · {waiver.approved_by} · {new Date(waiver.approved_at).toLocaleString('zh-TW')}<br />{waiver.reason}</p>}
       {row.settlement&&<p className="text-xs leading-6 text-gray-500 dark:text-gray-300">台幣差額基準 {money(row.balance_amount)}；沿用原訂單匯率1 TWD＝{row.settlement.rate} {row.settlement.currency}，請核對原幣實收退金額。</p>}
       <AmendmentNoticeStatus receipt={row.notification}/>
@@ -203,6 +206,7 @@ export default function AmendmentBalancesPanel({ order, canReconcile, canRefund,
       {row.topup_notified && <p>已登記補款通知</p>}
       {waitingTopup && charge && !order.is_test && <TopupLink orderId={orderId} amendmentId={row.id} />}
       {waitingTopup && canWaive && <button className={button} onClick={() => setReview({row, action:'waive_topup'})}>確認折讓／免補</button>}
+      {waitingTopup && row.is_resort_negotiated && workflowAccess?.waive && <p>手動協商差額不能使用確認折讓／免補。</p>}
       {reportedTopup && canWaive && <p>會員已回報補款。請先完成核對或退回該回報，再處理折讓。</p>}
       {row.topup_reference&&<p>會員回報帳號末五碼：{row.topup_reference}</p>}
       {row.balance_amount<0&&row.refund_bank?.account_number&&<div className="space-y-1 break-all rounded-lg bg-gray-50 p-3 dark:bg-gray-900"><p>退款銀行：{row.refund_bank.bank_name}</p><p>退款帳號：{row.refund_bank.account_number}</p><p>戶名：{row.refund_bank.account_holder}</p></div>}

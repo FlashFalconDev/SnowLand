@@ -138,6 +138,16 @@ def user_has_admin_permission(user, permission_key, tenant=None):
     return set(LEGACY_PERMISSIONS.get(permission_key, (permission_key,))).issubset(permissions)
 
 
+def can_negotiate_resort_difference(user, tenant):
+    from Control.tenant_memberships import staff_profile
+
+    if not tenant or not all(user_has_admin_permission(user, key, tenant)
+                             for key in ('order_edit', 'order_payments')):
+        return False
+    profile = staff_profile(user, tenant)
+    return not profile or profile.role not in ('coach', 'campus_manager', 'campus_principal')
+
+
 def console_permissions_for_user(user, tenant):
     permissions = get_user_admin_permissions(user, tenant)
     grants = set(permissions)

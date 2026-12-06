@@ -36,6 +36,8 @@ def _content(row,event=None):
     balance_amount=settlement['balance_amount'] if native else row.balance_amount
     label='JPY ¥' if currency=='JPY' else currency
     amount=f'{label} {format_payment_amount(abs(balance_amount),currency)}' if native else f'NT$ {abs(balance_amount):,}'
+    negotiated_label = ('本次協商補款' if balance_amount > 0 else '本次協商退款' if balance_amount < 0
+                        else '本次協商不收退') if row.is_resort_negotiated else ''
     if event:
         title,text={
             'report_topup':('補款資料已收到',f'已收到您回報的補款資料，金額{amount}。目前等待 SnowLand 核對，請勿重複匯款。'),
@@ -45,6 +47,8 @@ def _content(row,event=None):
             'confirm_refund':('差額退款已記錄完成',f'SnowLand 已記錄本次差額{amount}於系統外完成退款。實際入帳時間請以銀行或金流紀錄為準。'),
             'waive_topup': ('已確認折讓／免補', f'SnowLand 已免收這筆{amount}補款差額。請依最新訂單版本查看應收。'),
         }[event.action]
+        if negotiated_label:
+            text = f'{negotiated_label}：{amount}\n{text}'
     else:
         title = ('已取消部分課程' if row.revision.snapshot.get('adjustment_details', {}).get('kind') == 'partial_cancel'
                  else '訂單課程已修改')
@@ -53,7 +57,11 @@ def _content(row,event=None):
         elif not balance_amount:
             balance=('本次未新增差額，原有差額仍待處理，請至訂單詳情查看。'
                      if row.before_snapshot.get('preserved_balances') else '目前沒有待收退差額。')
-        text=f'原訂單金額：NT$ {row.previous_total:,}\n新訂單金額：NT$ {row.new_total:,}\n本次價差：NT$ {row.difference_amount:+,}\n待收退差額：{amount}\n{balance}'
+        text=f'原訂單金額：NT$ {row.previous_total:,}\n新訂單金額：NT$ {row.new_total:,}\n'
+        if negotiated_label:
+            text += f'{negotiated_label}：{amount}\n{balance}'
+        else:
+            text += f'本次價差：NT$ {row.difference_amount:+,}\n待收退差額：{amount}\n{balance}'
         if native:
             text=(f'台幣計價基準\n{text}\n原總額：{label} {format_payment_amount(settlement["previous_total"],currency)}'
                   f'\n新總額：{label} {format_payment_amount(settlement["new_total"],currency)}'
