@@ -418,15 +418,24 @@ export interface OrderAmendmentConfirmation {
   reschedule?: boolean
   resort_operations_reviewed?: boolean
 }
+interface OrderAmendmentTemplateCategory {
+  course_category_id?: number | null
+  course_category_name?: string
+}
 interface OrderAmendmentResortSettings {
-  templates: { id: number; name: string; is_active: boolean; duration_hours: number; course_type_id: number; course_type_name: string; minimum_group_size: number; max_capacity: number; sessions: { start_time: string; end_time: string }[] }[]
+  templates: (OrderAmendmentTemplateCategory & {
+    id: number; name: string; is_active: boolean; duration_hours: number; course_type_id: number; course_type_name: string
+    minimum_group_size: number; max_capacity: number; sessions: { start_time: string; end_time: string }[]
+  })[]
   coaches: { id: number; name: string; customer_selectable: boolean }[]
   equipment_slots: { id: number; name: string }[]
 }
 export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmendmentResortSettings {
   addon_fee: number | null
   coach_fee_known: boolean
-  courses: (OrderAmendmentCourse & { booking_id: number; can_remove: boolean })[]
+  courses: (OrderAmendmentCourse & OrderAmendmentTemplateCategory & {
+    booking_id: number; can_remove: boolean; template_name?: string; template_duration_hours?: number | null
+  })[]
   resort: string; course_type: string; course_type_id: number | null; blocked_reason: string
   resort_options: (OrderAmendmentResortSettings & { id: number; name: string })[]
   resort_blocked_reason: string

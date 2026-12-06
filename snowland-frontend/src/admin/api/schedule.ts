@@ -34,8 +34,11 @@ export interface ScheduleBooking {
   status: 'scheduled' | 'pending' | string
   event_type?: 'course' | 'equipment_assistance' | 'photo' | string
   service_type?: 'ski' | 'photo' | string
+  equipment?: string | null
   equipment_assistance_time_label?: string
+  equipment_assistance_day_type?: 'same_day' | 'previous_day'
   linked_course_date?: string
+  linked_course?: { booking_id: number; course_name: string; start_time: string; end_time: string }
 }
 
 export interface DailyCoachSummary {

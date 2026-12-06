@@ -213,8 +213,12 @@ export interface MyCalendarBooking {
   linked_course_date?: string
 }
 
+type MyCalendar = CoachSchedule<MyCalendarBooking> & {
+  leaves?: { start_date: string; end_date: string }[]
+}
+
 export async function fetchMyCalendar(params?: { start?: string; end?: string }) {
-  const res = await adminApi.get('/coach/my-calendar/', { params }) as unknown as { data: CoachSchedule<MyCalendarBooking> }
+  const res = await adminApi.get('/coach/my-calendar/', { params }) as unknown as { data: MyCalendar }
   return res.data
 }
 

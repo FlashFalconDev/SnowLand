@@ -407,7 +407,14 @@ def _equipment_assistance_calendar_item(reservation, booking, include_coach=True
         'status': 'equipment_assistance',
         'event_type': 'equipment_assistance',
         'equipment_assistance_time_label': time_label,
+        'equipment_assistance_day_type': slot.day_type,
         'linked_course_date': str(booking.date),
+        'linked_course': {
+            'booking_id': booking.pk,
+            'course_name': booking.course_name,
+            'start_time': _format_calendar_time(booking.start_time),
+            'end_time': _format_calendar_time(booking.end_time),
+        },
     }
     if include_coach:
         item['coach_name'] = reservation.preferred_coach.name if reservation.preferred_coach else ''
@@ -513,6 +520,20 @@ def _calendar_date_keys(start_date, end_date):
     return days
 
 
+def _calendar_approved_leave_ranges(coach_ids, start_date, end_date):
+    if not start_date or not end_date or end_date < start_date:
+        return []
+    leaves = CoachLeaveRequest.objects.filter(
+        coach_id__in=coach_ids, status='approved',
+        start_date__lte=end_date, end_date__gte=start_date,
+    ).order_by('coach_id', 'start_date', 'pk').values_list('coach_id', 'start_date', 'end_date')
+    # Calendar access does not grant access to medical or other private leave reasons.
+    return [(coach_id, {
+        'start_date': max(leave_start, start_date).isoformat(),
+        'end_date': min(leave_end, end_date).isoformat(),
+    }) for coach_id, leave_start, leave_end in leaves]
+
+
 def _calendar_coach_roster(*, tenant, start_date, end_date, campus_ids=None):
     if not tenant or not start_date or not end_date or end_date < start_date:
         return [], []
@@ -520,16 +541,10 @@ def _calendar_coach_roster(*, tenant, start_date, end_date, campus_ids=None):
     if campus_ids is not None:
         coaches = coaches.filter(campuses__id__in=campus_ids)
     roster = list(coaches.order_by('name', 'pk').values('id', 'name').distinct())
-    leaves = CoachLeaveRequest.objects.filter(
-        coach_id__in=[row['id'] for row in roster], status='approved',
-        start_date__lte=end_date, end_date__gte=start_date,
-    ).select_related('coach').order_by('coach_id', 'start_date', 'pk')
-    # Calendar access does not grant access to medical or other private leave reasons.
+    coach_names = {row['id']: row['name'] for row in roster}
     return roster, [{
-        'coach_id': leave.coach_id, 'coach_name': leave.coach.name,
-        'start_date': max(leave.start_date, start_date).isoformat(),
-        'end_date': min(leave.end_date, end_date).isoformat(),
-    } for leave in leaves]
+        'coach_id': coach_id, 'coach_name': coach_names[coach_id], **dates,
+    } for coach_id, dates in _calendar_approved_leave_ranges(coach_names, start_date, end_date)]
 
 
 def _daily_coach_availability_summary(*, tenant, start_date, end_date, campus_ids=None):
@@ -6163,7 +6178,7 @@ def coach_my_course_summary(request, client_code):
 @permission_classes([IsTenantCoach])
 def coach_my_calendar(request, client_code):
     """
-    教練本人的月曆 booking 列表
+    教練本人的月曆課程及已核准休假
     GET /api/admin/<client>/coach/my-calendar/?start=&end=
     """
     try:
@@ -6235,6 +6250,8 @@ def coach_my_calendar(request, client_code):
         require_booking_scheduled=False,
     ))
     items = _sort_calendar_items(items)
+    # Leave is personal across campuses and follows the requested month, not the course visibility window.
+    leaves = [dates for _, dates in _calendar_approved_leave_ranges([coach.pk], query_start, query_end)]
 
     return Response({
         'code': 200,
@@ -6243,6 +6260,7 @@ def coach_my_calendar(request, client_code):
             'list': items,
             'total': len(items),
             'visibility_mode': _coach_schedule_visibility_mode(coach),
+            'leaves': leaves,
         },
     })
 

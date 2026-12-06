@@ -1,21 +1,25 @@
 from datetime import timedelta
 from io import BytesIO
+from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from botocore.exceptions import ClientError
+from django.conf import settings
 from django.contrib.admin.models import DELETION, LogEntry
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
 from django.utils import timezone
-from PIL import Image
+from PIL import ExifTags, Image, ImageCms
 from rest_framework.test import APIClient
 
 from Client.models import Client, ModuleInfo, ModuleSetting
 from Coach.models import Coach
 from Control.models import TenantStaffMembership
 from Resorts.models import Campus
+from booking.media_files import validate_course_upload
 from booking.models import Booking, CourseAlbumAsset, MemberDetail, Payment, Reservation, ReservationGroup
 
 
@@ -181,22 +185,115 @@ class CourseAlbumManagementTests(TestCase):
         self.assertFalse(LogEntry.objects.filter(object_id=str(asset.pk), action_flag=DELETION).exists())
         self.assertEqual(self.delete_asset(self.coach_url, asset.pk).status_code, 204)
 
-    def test_heic_heif_extension_mime_and_disguised_content_get_named_help(self):
-        heic_header = b'\x00\x00\x00\x14ftypisom\x00\x00\x00\x00heic'
-        for name, content_type, data in (
-            ('camera.HEIC', 'application/octet-stream', self.png),
-            ('camera.heif', 'image/png', b''),
-            ('camera.jpg', 'image/heic', self.png),
-            ('camera.png', 'image/heif', self.png),
-            ('disguised.mp4', 'video/mp4', heic_header),
+    def make_heic(self, *, orientation=None, exif_only=False, size=(48, 32), icc_profile=None):
+        try:
+            from pillow_heif import HeifFile, libheif_info
+            libheif_info()
+        except ImportError:
+            self.skipTest('此環境無法載入 pillow-heif 原生解碼器')
+
+        with Image.new('RGB', size, 'white') as image:
+            image.paste('red', (0, 0, size[0] // 2, size[1]))
+            heif = HeifFile()
+            frame = heif.add_frombytes(image.mode, image.size, image.tobytes())
+        if icc_profile:
+            frame.info['icc_profile'] = icc_profile
+        if orientation:
+            exif = Image.Exif()
+            exif[ExifTags.Base.Orientation] = orientation
+            exif[ExifTags.Base.GPSInfo] = {1: 'N', 2: (0, 0, 1)}
+            frame.info['exif'] = exif.tobytes()
+        with BytesIO() as encoded:
+            if exif_only:
+                # Some files carry EXIF orientation without an equivalent HEIF transform.
+                with patch('pillow_heif.heif._get_orientation_for_encoder', return_value=1):
+                    heif.save(encoded)
+            else:
+                heif.save(encoded)
+            return encoded.getvalue()
+
+    def test_heic_and_disguised_heif_store_only_a_jpeg(self):
+        data = self.make_heic()
+        # Accept a generic HEIF major brand as well as the native HEIC brand.
+        heif = data[:8] + b'mif1' + data[12:]
+        for name, mime, content in (
+            ('camera.HEIC', 'image/heic', data),
+            ('camera.heif', 'image/heif', heif),
+            ('disguised.jpeg', 'image/jpeg', data),
         ):
-            with self.subTest(name=name, mime=content_type):
-                result = self.post_file(name, data, content_type)
-                self.assertEqual(result.status_code, 400, result.data)
-                self.assertIn(name, result.data['msg'])
-                self.assertIn('HEIC 格式暫不支援', result.data['msg'])
-                self.assertIn('最相容', result.data['msg'])
-                self.assertIn('JPG', result.data['msg'])
+            with self.subTest(name=name):
+                result = self.post_file(name, content, mime)
+                self.assertEqual(result.status_code, 201, result.data)
+                saved = result.data['data']
+                asset = CourseAlbumAsset.objects.get(pk=saved['id'])
+                self.assertEqual(saved['type'], 'photo')
+                self.assertEqual(saved['filename'], Path(name).with_suffix('.jpg').name)
+                self.assertTrue(asset.file.name.endswith('.jpg'))
+                preview = self.api.get(saved['url'])
+                self.assertEqual(preview['Content-Type'], 'image/jpeg')
+                payload = b''.join(preview.streaming_content)
+                with Image.open(BytesIO(payload)) as image:
+                    self.assertEqual((image.format, image.size), ('JPEG', (48, 32)))
+                    image.verify()
+        root = Path(settings.PRIVATE_COURSE_MEDIA_ROOT)
+        self.assertEqual(sorted(path.suffix for path in root.rglob('*') if path.is_file()), ['.jpg'] * 3)
+
+    def test_heic_orientation_is_applied_once_with_icc_and_without_exif_or_gps(self):
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
+        for exif_only in (True, False):
+            with self.subTest(exif_only=exif_only):
+                content = self.make_heic(orientation=6, exif_only=exif_only, icc_profile=profile)
+                result = self.post_file('camera.heic', content, 'image/heic')
+                self.assertEqual(result.status_code, 201, result.data)
+                preview = self.api.get(result.data['data']['url'])
+                with Image.open(BytesIO(b''.join(preview.streaming_content))) as image:
+                    self.assertEqual(image.size, (32, 48))
+                    self.assertGreater(image.getpixel((16, 8))[0], 180)
+                    self.assertLess(image.getpixel((16, 8))[1], 80)
+                    self.assertGreater(image.getpixel((16, 40))[1], 180)
+                    self.assertFalse(image.getexif())
+                    self.assertNotIn('exif', image.info)
+                    self.assertEqual(image.info.get('icc_profile'), profile)
+
+    def test_heic_pixel_and_input_limits_apply_before_decoding(self):
+        data = self.make_heic()
+        with patch('booking.media_files.HEIC_MAX_PIXELS', 1), patch(
+            'pillow_heif.heif.HeifImage.to_pillow', side_effect=AssertionError('must reject before decoding'),
+        ):
+            result = self.post_file('large.heic', data, 'image/heic')
+            self.assertEqual(result.status_code, 400, result.data)
+            self.assertIn('照片解析度過高', result.data['msg'])
+        with override_settings(COURSE_MEDIA_MAX_PHOTO_BYTES=len(data) - 1), patch(
+            'pillow_heif.open_heif', side_effect=AssertionError('must reject before parsing'),
+        ):
+            result = self.post_file('large.heic', data, 'image/heic')
+            self.assertEqual(result.status_code, 400, result.data)
+            self.assertIn('照片不可超過', result.data['msg'])
+        self.assertFalse(CourseAlbumAsset.objects.exists())
+
+    def test_heic_jpeg_output_limit_and_corrupt_file_rejection(self):
+        data = self.make_heic(size=(256, 256))
+        with override_settings(COURSE_MEDIA_MAX_PHOTO_BYTES=len(data)):
+            result = self.post_file('large-after-conversion.heic', data, 'image/heic')
+            self.assertEqual(result.status_code, 400, result.data)
+            self.assertIn('轉為 JPEG 後超過', result.data['msg'])
+        header_size = int.from_bytes(data[:4], 'big')
+        result = self.post_file('damaged.heic', data[:header_size], 'image/heic')
+        self.assertEqual(result.status_code, 400, result.data)
+        self.assertIn('照片格式無法讀取，請重新選擇或改用 JPEG', result.data['msg'])
+        self.assertFalse(CourseAlbumAsset.objects.exists())
+
+    def test_heic_reports_missing_decoder_and_does_not_change_non_album_validation(self):
+        heic_header = b'\x00\x00\x00\x14ftypisom\x00\x00\x00\x00heic'
+        with patch.dict(sys.modules, {'pillow_heif': None}):
+            result = self.post_file('disguised.jpeg', heic_header, 'image/jpeg')
+            self.assertEqual(result.status_code, 400, result.data)
+            self.assertIn('「disguised.jpeg」：HEIC 格式暫不支援', result.data['msg'])
+            self.assertIn('最相容', result.data['msg'])
+        self.assertEqual(validate_course_upload(SimpleUploadedFile('camera.heic', heic_header, 'image/heic')),
+                         ('video', '.mp4'))
+        self.assertEqual(validate_course_upload(SimpleUploadedFile('photo.png', self.png, 'image/png')),
+                         ('photo', '.png'))
         self.assertFalse(CourseAlbumAsset.objects.exists())
 
     def test_unsupported_or_disguised_files_get_named_format_errors(self):
@@ -217,10 +314,11 @@ class CourseAlbumManagementTests(TestCase):
             ('movie.mp4', 'video/mp4', b'\x00\x00\x00\x10ftypisom\x00\x00\x00\x00'),
             ('movie.mov', 'video/quicktime', b'\x00\x00\x00\x10ftypqt  \x00\x00\x00\x00'),
             ('movie.webm', 'video/webm', b'\x1aE\xdf\xa3\x87\x42\x82\x84webm'),
+            ('video-with-empty-mime.jpg', 'video/mp4', b'\x00\x00\x00\x10ftypisom\x00\x00\x00\x00'),
         ):
             with self.subTest(name=name):
                 with override_settings(COURSE_MEDIA_MAX_VIDEO_BYTES=len(header)):
-                    result = self.post_file(name, header, mime)
+                    result = self.post_file(name, header, '' if name.endswith('.jpg') else mime)
                     self.assertEqual(result.status_code, 201, result.data)
                     self.assertEqual(result.data['data']['type'], 'video')
                     preview = self.api.get(result.data['data']['url'])
@@ -233,4 +331,4 @@ class CourseAlbumManagementTests(TestCase):
             result = self.post_file()
         self.assertEqual(result.status_code, 400, result.data)
         self.assertIn('「photo.png」：照片不可超過', result.data['msg'])
-        self.assertEqual(CourseAlbumAsset.objects.count(), 3)
+        self.assertEqual(CourseAlbumAsset.objects.count(), 4)

@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { Routes, Route, useNavigate, useLocation, useParams } from 'react-router-dom'
+import { Routes, Route, Navigate, useNavigate, useLocation, useParams } from 'react-router-dom'
 import CourseCategoryModal from '@/components/booking/CourseCategoryModal'
 import ResortModal from '@/components/booking/ResortModal'
 import CourseTypeModal from '@/components/booking/CourseTypeModal'
@@ -34,6 +34,7 @@ import { ShoppingCart, User, LogOut, History, Award, Bot, Sliders } from 'lucide
 import { useBookingStore } from '@/store/bookingStore'
 import { useAuth } from '@/hooks/useAuth'
 import { createReservation, superSchedule } from '@/api/booking'
+import { clientCodeFromHostname, rememberedClientCode } from '@/utils/tenant'
 
 type ModalStep =
   | 'courseCategory'
@@ -56,11 +57,19 @@ const paymentPathFromUrl = (url?: string) => {
   return `/payment?${next}`
 }
 
+function CancellationPolicyRedirect() {
+  const { search, hash } = useLocation()
+  const domainClientCode = typeof window === 'undefined' ? null : clientCodeFromHostname(window.location.hostname)
+  const clientCode = domainClientCode || rememberedClientCode() || 'snowland'
+  return <Navigate to={{ pathname: '/' + clientCode + '/cancellation-policy', search, hash }} replace />
+}
+
 function App() {
   return (
     <Routes>
       <Route path="/privacy" element={<PublicLegalPage document="privacy" />} />
       <Route path="/terms" element={<PublicLegalPage document="terms" />} />
+      <Route path="/cancellation-policy" element={<CancellationPolicyRedirect />} />
       <Route path="/:clientCode/privacy" element={<PublicLegalPage document="privacy" />} />
       <Route path="/:clientCode/terms" element={<PublicLegalPage document="terms" />} />
       <Route path="*" element={<ExistingAppRoutes />} />

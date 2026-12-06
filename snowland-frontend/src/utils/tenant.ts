@@ -1,18 +1,30 @@
 // Authentication is shared; application data and browser state are school-scoped.
 const reserved = new Set(['auth', 'api', 'booking', 'control', 'admin', 'login', 'payment'])
 export function clientCodeFromPath(pathname: string): string | null {
-  if (/^\/(?:privacy|terms)\/*$/i.test(pathname)) return null
+  if (/^\/(?:privacy|terms|cancellation-policy)\/*$/i.test(pathname)) return null
   const first = pathname.split('/').filter(Boolean)[0] || ''
   return /^[A-Za-z0-9][A-Za-z0-9_-]{0,49}$/.test(first) && !reserved.has(first.toLowerCase()) ? first : null
 }
+export function clientCodeFromHostname(hostname: string): string | null {
+  return ['snowland.tw', 'www.snowland.tw'].includes(hostname.toLowerCase()) ? 'snowland' : null
+}
+
+export function rememberedClientCode(): string | null {
+  try {
+    const stored = localStorage.getItem('client_code')
+    return stored && clientCodeFromPath('/' + stored) === stored ? stored : null
+  } catch {
+    return null
+  }
+}
+
 export function currentClientCode(): string {
   const fromPath = typeof window !== 'undefined' ? clientCodeFromPath(window.location.pathname) : null
   if (fromPath) return fromPath
   // Only authentication callbacks may resume a previously selected school.
   if (typeof window !== 'undefined' && window.location.pathname.startsWith('/auth/')) {
-    const stored = localStorage.getItem('client_code') || ''
-    const code = clientCodeFromPath('/' + stored)
-    if (code && code === stored) return code
+    const code = rememberedClientCode()
+    if (code) return code
   }
   throw new Error('請先選擇學校，再繼續操作')
 }

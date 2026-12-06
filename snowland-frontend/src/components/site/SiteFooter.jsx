@@ -52,11 +52,11 @@ function SiteFooter() {
           <div className="space-y-2 flex flex-col items-start border-t border-white/20 pt-6 md:border-t-0 md:pt-0">
               {[
               { label: "常見問題", href: faqLink },
-              { label: "會員條款", href: "/membership-terms" },
+              { label: "結帳會員條款", href: "/membership-terms" },
               { label: "隱私權政策", href: legalLink('/privacy') },
-              { label: "服務條款", href: legalLink('/terms') },
+              { label: "會員條款", href: legalLink('/terms') },
               { label: "結帳隱私政策", href: "/privacy-policy" },
-              { label: "取消更改規定", href: "/cancellation-policy" },
+              { label: "取消更改政策", href: "/cancellation-policy" },
             ].map((item) => (
               <SiteLink
                 key={item.label}

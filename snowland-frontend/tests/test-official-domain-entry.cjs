@@ -19,7 +19,7 @@ function render(hostname) {
       if (name === 'react-router-dom') return {
         Navigate: 'redirect', useLocation: () => location, useNavigate: () => () => {},
       }
-      if (name === '@/utils/tenant') return {}
+      if (name === '@/utils/tenant') return require('./helpers/tenant-harness.cjs')()
       throw new Error(name)
     },
   }

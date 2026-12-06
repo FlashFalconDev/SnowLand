@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 import logging
+from os.path import splitext
 
 from botocore.exceptions import BotoCoreError, ClientError
 from django.conf import settings
@@ -130,13 +131,17 @@ class CoachCourseAlbumAPI(PayrollCsrfMixin, APIView):
     @transaction.atomic
     def post(self, request, client_code, booking_id):
         booking = get_object_or_404(coach_album_bookings(request).select_for_update(), pk=booking_id)
+        upload = request.FILES.get('file')
         try:
-            asset = save_album_upload(booking, request.user, request.FILES.get('file'))
+            asset = save_album_upload(booking, request.user, upload)
         except ValueError as exc:
             return Response({'msg': str(exc)}, status=400)
         except (OSError, BotoCoreError, ClientError):
             return Response({'msg': '檔案暫時無法儲存，請稍後再試'}, status=503)
-        return Response({'code': 201, 'data': album_asset_payload(asset, request.tenant, set())}, status=201)
+        data = album_asset_payload(asset, request.tenant, set())
+        source_name = splitext(upload.name)[0]
+        data['filename'] = f'{source_name}{splitext(asset.file.name)[1]}' if asset.media_type == 'photo' else upload.name
+        return Response({'code': 201, 'data': data}, status=201)
 
     @transaction.atomic
     def patch(self, request, client_code, booking_id):
