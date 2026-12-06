@@ -299,11 +299,8 @@ class ImportOrder:
         return {'name': self.fields[NAME], 'phone': self.fields[PHONE], 'email': self.fields[EMAIL]}
 
 
-def unique(matches, message):
-    matches = list(matches[:2])
-    if len(matches) != 1:
-        raise ValueError(message)
-    return matches[0]
+class AmbiguousCoachError(ValueError):
+    pass
 
 
 class CourseError(ValueError):
@@ -491,13 +488,21 @@ class Validator:
             raise CourseError('course_name_too_long', '課程名稱超過可匯入的長度，請由行政個別處理')
         return template
 
-    def coach(self, value):
+    def coach(self, value, *, allow_missing=False):
         token = identifier(value, 150)
         if token == '不指定':
             return None
         matches = Coach.objects.filter(client=self.tenant)
         matches = matches.filter(pk=integer(token, 1)) if re.fullmatch(r'[0-9]+', token) else matches.filter(name=token)
-        return unique(matches, '找不到此學校的唯一教練，請核對姓名或改填教練 ID。不指定教練可留空或填「不指定」。')
+        matches = list(matches[:2])
+        if len(matches) == 1:
+            return matches[0]
+        message = '找不到此學校的唯一教練，請核對姓名或改填教練 ID。不指定教練可留空或填「不指定」。'
+        if matches:
+            raise AmbiguousCoachError(message)
+        if allow_missing:
+            return None
+        raise ValueError(message)
 
     def pick_member(self, address):
         # Login identities are global. Prefer the tenant's school membership,
@@ -669,12 +674,19 @@ class Validator:
                                         f'已整理為「{dict(Reservation.SINGLE_LANGUAGE_CHOICES)[language]}」，請核對。', LANGUAGE))
             specified_coach = read(CUSTOMER_COACH, self.coach)
             coach = specified_coach
-            if not specified_coach:
-                if COACH not in invalid and isinstance(values[COACH], str) and choice_token(values[COACH]) in PAYMENT_TOKENS:
-                    issues.append(row_issue('warning', 'coach_pending',
-                                            '教練欄填了付款方式，已視為不指定。符合條件的課程會在匯入時自動排課。', COACH))
+            if not specified_coach and COACH not in invalid and not blank(values[COACH]):
+                value = values[COACH]
+                payment_token = isinstance(value, str) and choice_token(value) in PAYMENT_TOKENS
+                try:
+                    coach = self.coach(value, allow_missing=payment_token)
+                except AmbiguousCoachError:
+                    issues.append(row_issue('error', 'coach_ambiguous', '本學校有多位同名教練，請改填教練 ID。', COACH))
+                except ValueError as exc:
+                    issues.append(row_issue('error', 'invalid_value', str(exc), COACH))
                 else:
-                    coach = read(COACH, self.coach)
+                    if coach is None and payment_token:
+                        issues.append(row_issue('warning', 'coach_pending',
+                                                '教練欄填了付款方式，已視為不指定。符合條件的課程會在匯入時自動排課。', COACH))
             fee = read(FEE, lambda v: integer(v, 0), required=True)
             fees[row.number] = fee
             split_entered = any(not blank(values[field]) or field in invalid for field in (COACH_FEE, ADDON_FEE))

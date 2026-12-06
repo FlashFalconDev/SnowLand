@@ -187,10 +187,10 @@ class ImportFixtures:
         self.assertEqual(response.status_code, 200, response.data)
         return response.data['data']
 
-    def coach(self):
+    def coach(self, name='行政已排教練'):
         self.resort.auto_scheduling_enabled = True
         self.resort.save(update_fields=['auto_scheduling_enabled'])
-        coach = Coach.objects.create(client=self.tenant, name='行政已排教練', languages=['zh'], availability_status='active')
+        coach = Coach.objects.create(client=self.tenant, name=name, languages=['zh'], availability_status='active')
         coach.campuses.add(self.campus)
         CoachResort.objects.create(coach=coach, resort=self.resort, assignment_score=1)
         CoachCourseLevel.objects.create(coach=coach, course_type=self.kind, ability_levels=['level1'], price_level='Lv1')
@@ -1115,7 +1115,6 @@ class OrderImportTests(ImportFixtures, TestCase):
         self.assertEqual(OrderAmendment.objects.count(), 1)
 
     def test_coach_payment_token_and_later_contact_campus_use_first_row(self):
-        Coach.objects.create(client=self.tenant, name='Cash')
         Campus.objects.create(client=self.tenant, name='另一校區', code='other')
         preview = self.preview(self.row(**{MARKETING: '虛構來源', FEE: 900, RECEIVED: 1900}), self.row(**{
             COACH: 'Ｃａｓｈ', CAMPUS: 'other', PHONE: '0900-000-000', NAME: '虛構後列',
@@ -1941,6 +1940,67 @@ class OrderImportTests(ImportFixtures, TestCase):
 
 
 class ImportStagingTests(ImportFixtures, TestCase):
+    def test_administrative_coach_name_takes_priority_over_payment_token(self):
+        expected = self.coach('Cash')
+        self.coach('測試備援教練')
+        preview = self.preview(self.row(**{COACH: 'Cash'}))
+        order, = preview['order_results']
+        self.assertEqual(order['status'], 'ready')
+        self.assertNotIn('coach_pending', {item['code'] for item in order['issues']})
+        self.assertEqual(order['lesson_details'][0]['coach'], expected.name)
+
+        self.assertEqual(self.commit_response(preview).data['data']['summary']['created'], 1)
+        reservation = Reservation.objects.get()
+        self.assertEqual(reservation.preferred_coach_id, expected.pk)
+        self.assertFalse(reservation.is_preferred_coach)
+        self.assertTrue(reservation.bookings.get().is_scheduled)
+
+    def test_payment_token_without_a_local_coach_remains_a_bulk_approvable_warning(self):
+        other_school = Client.objects.create(name='另一測試學校', internal_code='other-import-school')
+        Coach.objects.create(client=other_school, name='Cash')
+        preview = self.preview(self.row(**{COACH: 'Cash'}))
+        order, = preview['order_results']
+        warning, = order['issues']
+        self.assertEqual((warning['code'], warning['level'], warning['columns']), ('coach_pending', 'warning', [COACH]))
+        self.assertFalse(order['review_required'])
+        self.assertIsNone(order['lesson_details'][0]['coach'])
+
+        self.assertEqual(self.commit_response(preview).data['data']['summary']['created'], 1)
+        reservation = Reservation.objects.get()
+        self.assertIsNone(reservation.preferred_coach_id)
+        self.assertFalse(reservation.bookings.get().is_scheduled)
+
+    def test_ambiguous_administrative_coach_name_blocks_bulk_and_individual_approval(self):
+        for name in ('Cash', '測試同名教練'):
+            with self.subTest(name=name):
+                self.coach(name)
+                self.coach(name)
+                preview = self.preview(self.row(**{COACH: name}))
+                order, = preview['order_results']
+                error, = order['issues']
+                self.assertEqual(order['status'], 'error')
+                self.assertEqual((error['code'], error['level'], error['columns']), ('coach_ambiguous', 'error', [COACH]))
+                self.assertIn('教練 ID', error['message_zh'])
+                self.assertEqual(self.commit_response(preview).data['data']['summary']['created'], 0)
+                self.assertEqual(self.review(preview, 'confirm', 3)['summary']['created'], 0)
+                self.assertFalse(ReservationGroup.objects.exists())
+
+    def test_administrative_coach_id_and_customer_designation_keep_existing_priority(self):
+        administrative = self.coach('Cash')
+        designated = self.coach('測試指定教練')
+        preview = self.preview(
+            self.row(**{COACH: administrative.pk, ORIGINAL: 1000, RECEIVED: 2000}),
+            self.row(**{DAY: self.day + timedelta(days=1), COACH: 'Cash', CUSTOMER_COACH: designated.pk, ORIGINAL: 1000}),
+        )
+        order, = preview['order_results']
+        self.assertEqual(order['status'], 'ready', [item['code'] for item in order['issues']])
+        self.assertEqual([lesson['coach'] for lesson in order['lesson_details']], [administrative.name, designated.name])
+        self.assertEqual(self.commit(preview)['summary']['created'], 1)
+        self.assertEqual(
+            list(Reservation.objects.order_by('pk').values_list('preferred_coach_id', 'is_preferred_coach')),
+            [(administrative.pk, False), (designated.pk, True)],
+        )
+
     def test_conflicting_designations_keep_the_requested_coach_out_of_automatic_assignment(self):
         requested = self.coach()
         self.template.max_capacity = 5
