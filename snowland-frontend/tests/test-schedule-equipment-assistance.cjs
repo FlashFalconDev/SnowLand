@@ -36,15 +36,23 @@ const assistance = {
 function render(bookings) {
   return renderToStaticMarkup(context.render([{key: 'group', groupId: 1, bookings}]))
 }
+const photography = {...card, id: 2, event_type: 'photo', course_name: '測試旅拍', user_name: '測試學員'}
+const photoOnly = render([photography])
+assert.match(photoOnly, />測試學員<\/div>/)
+assert.match(photoOnly, />攝影<\/span>.*測試旅拍/)
+assert.doesNotMatch(photoOnly, /堂課|第\s*\d*\s*堂/)
+
 const html = render([
   assistance,
   {...card, id: 1, event_type: 'course', course_name: '基礎滑行'},
-  {...card, id: 2, event_type: 'photo', course_name: '測試旅拍'},
+  photography,
   {...card, id: 3, event_type: 'course', course_name: '第二堂', equipment: 'assistDuringCourse'},
 ])
 assert.match(html, /共 2 堂課/)
-assert.match(html, /加購裝備協助（課程當日）.*對應正課：2026-12-14 09:00–15:00 基礎滑行.*堂課 1.*堂課 2.*含課內協助/)
-assert.doesNotMatch(html, /堂課 3|小單/)
+assert.match(html, /加購裝備協助（課程當日）.*對應正課：2026-12-14 09:00–15:00 基礎滑行.*堂課 1.*基礎滑行.*攝影.*測試旅拍.*堂課 2.*第二堂.*含課內協助/)
+assert.deepEqual([...html.matchAll(/>堂課 ([^<]*)<\/span>/g)].map(([, number]) => number), ['1', '2'])
+assert.doesNotMatch(html, /小單/)
 const previousDay = render([{...assistance, equipment_assistance_day_type: 'previous_day'}])
-assert.match(previousDay, /共 0 堂課.*加購裝備協助（課程前一日）.*對應正課：2026-12-14 09:00–15:00 基礎滑行/)
-assert.doesNotMatch(previousDay, /堂課 1/)
+assert.match(previousDay, /加購裝備協助（課程前一日）.*對應正課：2026-12-14 09:00–15:00 基礎滑行/)
+assert.doesNotMatch(previousDay, /堂課|第\s*\d*\s*堂/)
+assert.doesNotMatch(previousDay, /<span[^>]*font-semibold[^>]*><\/span>/)

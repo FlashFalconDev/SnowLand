@@ -848,7 +848,8 @@ export default function SchedulingPage() {
                           </div>
                           {orderDaysSummary && <div className="mt-1 text-xs font-medium text-gray-700 dark:text-gray-200">{orderDaysSummary}</div>}
                           <div className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                            {firstBooking?.user_name || '—'} · 共 {courseNumbers.size} 堂課
+                            {firstBooking?.user_name || '—'}
+                            {courseNumbers.size > 0 && ` · 共 ${courseNumbers.size} 堂課`}
                           </div>
                           {firstBooking?.campus_name && (
                             <div className="mt-1 text-xs text-gray-500 dark:text-gray-300">
@@ -872,6 +873,7 @@ export default function SchedulingPage() {
                           const isEquipment = b.event_type === 'equipment_assistance'
                           const eventColor = getEventColor(b)
                           const courseNumber = courseNumbers.get(b.id)
+                          const eventLabel = courseNumber ? `堂課 ${courseNumber}` : b.event_type === 'photo' ? '攝影' : null
                           const linkedCourse = b.linked_course
                           const assistanceDay = b.equipment_assistance_day_type === 'previous_day' ? '課程前一日'
                             : b.equipment_assistance_day_type === 'same_day' ? '課程當日' : ''
@@ -886,10 +888,10 @@ export default function SchedulingPage() {
                               className="w-full rounded-lg border border-gray-200 bg-white p-2 text-left transition-colors hover:border-[#8b5cf6] focus:outline-none focus:ring-2 focus:ring-[#8b5cf6]/40 dark:border-gray-600 dark:bg-gray-800 dark:hover:border-[#8b5cf6]"
                             >
                               <div className="mb-1 flex items-center justify-between gap-2">
-                                <span className="text-xs font-semibold text-gray-500 dark:text-gray-400">
-                                  {courseNumber ? `堂課 ${courseNumber}` : b.event_type === 'photo' ? '攝影' : ''}
-                                </span>
-                                <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${STATUS_CLS[b.status] || STATUS_CLS.pending}`}>{STATUS_LABEL[b.status] || b.status}</span>
+                                {eventLabel && (
+                                  <span className="text-xs font-semibold text-gray-500 dark:text-gray-400">{eventLabel}</span>
+                                )}
+                                <span className={`ml-auto rounded-full px-2 py-0.5 text-xs font-medium ${STATUS_CLS[b.status] || STATUS_CLS.pending}`}>{STATUS_LABEL[b.status] || b.status}</span>
                               </div>
                               <div className="flex items-center justify-between gap-2">
                                 <span className="text-sm font-mono font-medium" style={{ color: eventColor }}>{b.start_time?.substring(0, 5)} - {b.end_time?.substring(0, 5)}</span>
