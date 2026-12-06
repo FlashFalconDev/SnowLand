@@ -12,6 +12,8 @@ import { formatAbilityLevel } from '@/utils/learningProgress'
 
 const PRIMARY = '#8b5cf6'
 const EQUIPMENT_COLOR = '#d97706'
+const APPROVED_LEAVE_LABEL = '休假（已核准）'
+const LEAVE_COLOR_CLASSES = 'bg-rose-100 text-rose-800 dark:bg-rose-900/40 dark:text-rose-200'
 
 function getEventColor(eventType?: string) {
   return eventType === 'equipment_assistance' ? EQUIPMENT_COLOR : PRIMARY
@@ -58,6 +60,7 @@ export default function MyCalendarPage() {
     queryFn: () => fetchMyCalendar({ start: monthStart, end: monthEnd }),
   })
   const bookings = calendar?.list ?? []
+  const leaves = calendar?.leaves ?? []
 
   const firstDay = new Date(year, month, 1).getDay()
   const daysInMonth = new Date(year, month + 1, 0).getDate()
@@ -71,8 +74,14 @@ export default function MyCalendarPage() {
   }
 
   const getBookingsForDate = (dateStr: string) => bookings.filter((b) => b.date === dateStr)
+  const isOnLeave = (dateStr: string) => leaves.some(({ start_date, end_date }) => start_date <= dateStr && dateStr <= end_date)
   const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`
   const selectedBookings = selectedDate ? getBookingsForDate(selectedDate) : []
+  const selectedOnLeave = selectedDate !== null && isOnLeave(selectedDate)
+  const changeMonth = (offset: number) => {
+    setCurrentMonth(new Date(year, month + offset, 1))
+    setSelectedDate(null)
+  }
   const selectDate = (date: string) => {
     setSelectedDate(date)
     if (window.matchMedia('(max-width: 1023px)').matches) {
@@ -94,7 +103,7 @@ export default function MyCalendarPage() {
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-bold text-gray-900 dark:text-white">我的月曆</h1>
-        <p className="text-gray-500 dark:text-gray-400 mt-1">您本月的課程行事曆</p>
+        <p className="text-gray-500 dark:text-gray-400 mt-1">查看課程與已核准休假</p>
         <p className="mt-1 text-xs text-yellow-600 dark:text-yellow-400">僅列已回報付款或已付款課程。{coachScheduleVisibilityLabel(calendar?.visibility_mode)}</p>
       </div>
 
@@ -105,8 +114,8 @@ export default function MyCalendarPage() {
             <div className="flex items-center gap-2">
               <button onClick={() => { setCurrentMonth(new Date(today.getFullYear(), today.getMonth(), 1)); setSelectedDate(todayStr) }}
                 className="min-h-11 px-3 text-sm border border-gray-300 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-300">今天</button>
-              <button aria-label="月曆上一個月" onClick={() => setCurrentMonth(new Date(year, month - 1, 1))} className="min-h-11 min-w-11 p-1.5 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><ChevronLeft size={16} /></button>
-              <button aria-label="月曆下一個月" onClick={() => setCurrentMonth(new Date(year, month + 1, 1))} className="min-h-11 min-w-11 p-1.5 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><ChevronRight size={16} /></button>
+              <button aria-label="月曆上一個月" onClick={() => changeMonth(-1)} className="min-h-11 min-w-11 p-1.5 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><ChevronLeft size={16} /></button>
+              <button aria-label="月曆下一個月" onClick={() => changeMonth(1)} className="min-h-11 min-w-11 p-1.5 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><ChevronRight size={16} /></button>
             </div>
           </div>
 
@@ -123,6 +132,7 @@ export default function MyCalendarPage() {
                 {cells.map((cell, i) => {
                   if (!cell.date) return <div key={i} className="min-h-[68px] bg-gray-50 dark:bg-gray-900 sm:min-h-[100px]" />
                   const dayBookings = getBookingsForDate(cell.dateStr)
+                  const onLeave = isOnLeave(cell.dateStr)
                   const isToday = cell.dateStr === todayStr
                   const isSelected = cell.dateStr === selectedDate
 
@@ -131,7 +141,7 @@ export default function MyCalendarPage() {
                       key={i}
                       onClick={() => selectDate(cell.dateStr)}
                       role="button"
-                      aria-label={`${cell.dateStr}，${dayBookings.length} 項課程`}
+                      aria-label={`${cell.dateStr}，${dayBookings.length} 項課程${onLeave ? `，${APPROVED_LEAVE_LABEL}` : ''}`}
                       tabIndex={0}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' || e.key === ' ') {
@@ -146,6 +156,11 @@ export default function MyCalendarPage() {
                           style={isToday ? { backgroundColor: PRIMARY } : undefined}>{cell.date.getDate()}</span>
                         {dayBookings.length > 0 && <span className="text-[10px] text-violet-600 dark:text-violet-300 sm:text-xs sm:text-gray-500">{dayBookings.length} 項</span>}
                       </div>
+                      {onLeave && (
+                        <p className={`mt-1 rounded-md px-0.5 py-0.5 text-center text-[10px] font-semibold sm:text-[11px] ${LEAVE_COLOR_CLASSES}`}>
+                          休假<span className="hidden sm:inline-block">（已核准）</span>
+                        </p>
+                      )}
                       <div className="mt-1 hidden space-y-0.5 sm:block">
                         {dayBookings.slice(0, 2).map((b) => {
                           const eventColor = getEventColor(b.event_type)
@@ -182,10 +197,13 @@ export default function MyCalendarPage() {
           </div>
           {!selectedDate ? (
             <div className="p-8 text-center text-sm text-gray-500">點選左側日期</div>
-          ) : selectedBookings.length === 0 ? (
+          ) : selectedBookings.length === 0 && !selectedOnLeave ? (
             <div className="p-8 text-center text-sm text-gray-500">當天沒有排課</div>
           ) : (
             <div className="p-3 space-y-2 max-h-[500px] overflow-y-auto">
+              {selectedOnLeave && (
+                <p className={`rounded-lg p-3 text-sm font-semibold ${LEAVE_COLOR_CLASSES}`}>{APPROVED_LEAVE_LABEL}・全天</p>
+              )}
               {selectedBookings.map((b) => {
                 const isEquipment = b.event_type === 'equipment_assistance'
                 const eventColor = getEventColor(b.event_type)
