@@ -199,9 +199,15 @@ class Command(BaseCommand):
         if dry_run:
             return 1, 0
         try:
-            body = self._render(delivery.template.body, delivery)
+            # Tenant templates can mention insurance even when the only outstanding
+            # document for this recipient is an exempt learner's waiver.
+            if (delivery.payload or {}).get('waiver_only') and delivery.template.event == 'missing_documents':
+                subject = '課前聲明書待完成提醒'
+                body = '您的課前聲明書尚未完成。請登入會員專區，在課前資料頁閱讀並簽署聲明書。'
+            else:
+                subject = self._render(delivery.template.subject, delivery)
+                body = self._render(delivery.template.body, delivery)
             body = body_with_group_qr(body, delivery)
-            subject = self._render(delivery.template.subject, delivery)
             if notification_qr_name(delivery):
                 delivery.payload = {**(delivery.payload or {}), 'in_app_group_qr_name': notification_qr_name(delivery)}
             if delivery.template.channel == 'email':
@@ -250,7 +256,8 @@ class Command(BaseCommand):
                 continue
             member_subject, member_body = subject, body
             participant = user_id != delivery.group.user_id
-            if participant and (delivery.payload or {}).get('audience') != 'participant':
+            payload = delivery.payload or {}
+            if participant and payload.get('audience') != 'participant' and not payload.get('waiver_only'):
                 # A shared contact email can represent several bound accounts; each gets their own greeting.
                 member_delivery = copy(delivery)
                 member_delivery.payload = {**(delivery.payload or {}), 'audience': 'participant'}

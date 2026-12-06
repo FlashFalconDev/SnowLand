@@ -1,8 +1,11 @@
 """Resolve course reminder recipients from current learner ownership, not a saved email list."""
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
+from django.db.models import Prefetch
 from django.utils import timezone
 
+from .insurance_cutoff import insurance_course_dates, with_insurance_history
+from .insurance_eligibility import insurance_operation_block, member_insurance_eligibility
 from .legal_documents import get_current_waiver
 from .models import MemberDetail
 from .participant_forms import insurance_details_complete, signer_details_complete
@@ -12,16 +15,23 @@ from .pre_course_questions import insurance_questions_need_update
 COURSE_RECIPIENT_EVENTS = {'pre_course', 'missing_documents', 'line_group'}
 
 
-def documents_missing(member, document):
+def _document_reminder(member, document, *, dates):
     insurance = member.insurance_data if isinstance(member.insurance_data, dict) else {}
+    eligibility, _ = member_insurance_eligibility(member, dates=dates)
     # Existing reminder eligibility should not start a new mailing for a
     # historical acknowledgement. Insurance operations check the document separately.
-    return not (
+    insurance_waived = bool(insurance_operation_block(eligibility))
+    insurance_done = insurance_waived or (
         member.insurance_completed_at and insurance_details_complete(insurance, require_valid_id=False)
         and not insurance_questions_need_update(member, document)
-        and member.waiver_completed_at and member.waiver_signature and not member.waiver_resign_required
+    )
+    waiver_done = (
+        member.waiver_completed_at and member.waiver_signature and not member.waiver_resign_required
         and member.waiver_document_version == document['version'] and signer_details_complete(insurance)
     )
+    if insurance_done and waiver_done:
+        return None
+    return 'waiver_only' if insurance_waived else 'documents'
 
 
 def group_documents_missing(group):
@@ -29,10 +39,14 @@ def group_documents_missing(group):
     today = timezone.localdate()
     reservations = group.reservations.live().exclude(status__in=['cancelled', 'deleted']).filter(
         bookings__is_deleted=False, bookings__date__gte=today,
-    ).prefetch_related('members').distinct()
+    ).select_related('group__client').prefetch_related('bookings', Prefetch(
+        'members', queryset=with_insurance_history(MemberDetail.objects.live()), to_attr='live_members',
+    )).distinct()
     for reservation in reservations:
-        members = list(reservation.members.live().all())
-        if reservation.number_of_people > len(members) or any(documents_missing(member, document) for member in members):
+        dates = insurance_course_dates(reservation)
+        if reservation.number_of_people > len(reservation.live_members) or any(
+            _document_reminder(member, document, dates=dates) for member in reservation.live_members
+        ):
             return True
     return False
 
@@ -91,14 +105,17 @@ def course_notification_recipients(group, template, *, channel=None):
     reservations = list(reservations.prefetch_related('bookings', 'members'))
     if not reservations:
         return {}
-    first_dates = {
-        reservation.pk: min(booking.date for booking in reservation.bookings.live().all() if booking.date >= today)
-        for reservation in reservations
-    }
-    members = list(MemberDetail.objects.live().filter(reservation_id__in=first_dates).select_related(
-        'user__snowland_member_profile', 'guardian__snowland_member_profile',
-    ))
+    dates = {reservation.pk: insurance_course_dates(reservation) for reservation in reservations}
+    first_dates = {reservation_id: next(day for day in days if day >= today) for reservation_id, days in dates.items()}
+    queryset = MemberDetail.objects.live().filter(reservation_id__in=first_dates).select_related(
+        'user__snowland_member_profile', 'guardian__snowland_member_profile', 'reservation__group__client',
+    )
     document = get_current_waiver(group.client) if template.event == 'missing_documents' else None
+    members = list(with_insurance_history(queryset) if document is not None else queryset)
+    missing_members = {
+        member.pk: reminder for member in members
+        if document is not None and (reminder := _document_reminder(member, document, dates=dates[member.reservation_id]))
+    }
     contact_data = payment.DataJSON if isinstance(payment.DataJSON, dict) else {}
     contact = contact_data.get('contact') if isinstance(contact_data.get('contact'), dict) else {}
     booking_contact = group.booking_contact if isinstance(group.booking_contact, dict) else {}
@@ -109,33 +126,40 @@ def course_notification_recipients(group, template, *, channel=None):
     }.get(channel, '')
     destinations = {}
 
-    def add(recipient, member=None, *, organizer=False, first_date=None):
+    def add(recipient, member=None, *, organizer=False, first_date=None, waiver_only=False):
         recipient = channel_recipient(channel, recipient)
         if not recipient:
             return
         first_date = first_date or (first_dates[member.reservation_id] if member else min(first_dates.values()))
-        context = destinations.setdefault(recipient, {'first_course': first_date, 'payload': {'audience': 'participant'}})
+        payload = {'audience': 'participant'}
+        if waiver_only:
+            payload['waiver_only'] = True
+        context = destinations.setdefault(recipient, {'first_course': first_date, 'payload': payload})
         context['first_course'] = min(context['first_course'], first_date)
         if organizer:
-            context['payload'] = {}
+            context['payload'].pop('audience', None)
+        if not waiver_only:
+            context['payload'].pop('waiver_only', None)
 
     owned_members = [member for member in members if group.user_id and (
         member.user_id == group.user_id or member.guardian_id == group.user_id
         or (not member.user_id and not member.guardian_id)
     )]
-    owner_missing_courses = {
-        member.reservation_id for member in owned_members if document is not None and documents_missing(member, document)
-    } | {reservation.pk for reservation in reservations if reservation.number_of_people > len(reservation.members.live().all())}
+    owner_missing = [member for member in owned_members if member.pk in missing_members]
+    unfilled_courses = {reservation.pk for reservation in reservations if reservation.number_of_people > len(reservation.members.live().all())}
+    owner_missing_courses = {member.reservation_id for member in owner_missing} | unfilled_courses
     if template.event != 'missing_documents':
         add(primary, organizer=True)
     elif owner_missing_courses:
-        add(primary, organizer=True, first_date=min(first_dates[pk] for pk in owner_missing_courses))
+        add(primary, organizer=True, first_date=min(first_dates[pk] for pk in owner_missing_courses),
+            waiver_only=not unfilled_courses and all(missing_members[member.pk] == 'waiver_only' for member in owner_missing))
     for member in members:
-        if document is not None and not documents_missing(member, document):
+        if document is not None and member.pk not in missing_members:
             continue
         for user in [member.user, member.guardian]:
             if user and user.pk != group.user_id:
-                add(account_recipient(user, channel, group.client), member)
+                add(account_recipient(user, channel, group.client), member,
+                    waiver_only=missing_members.get(member.pk) == 'waiver_only')
     return destinations
 
 

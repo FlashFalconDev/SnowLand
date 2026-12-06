@@ -1,4 +1,4 @@
-from datetime import date, datetime, timezone as utc
+from datetime import date, datetime, timedelta, timezone as utc
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
@@ -15,7 +15,7 @@ from booking.models import Booking, MemberDetail, Reservation, ReservationGroup
 
 
 class InsuranceProcessingTests(TestCase):
-    document = {'full_name': 'QA 原學員', 'id_type': 'national_id', 'id_number': 'I234567895'}
+    document = {'full_name': 'QA 原學員', 'birth_date': '1990-01-01', 'id_type': 'national_id', 'id_number': 'I234567895'}
 
     def setUp(self):
         fixtures.CampusScopeApiTests.setUp(self)
@@ -298,6 +298,8 @@ class InsuranceProcessingTests(TestCase):
         self.assertEqual(self.member.insurance_processing_status,'pending')
 
     def test_mark_insured_requires_explicit_confirmation_and_never_sets_form_or_signature(self):
+        Booking.objects.create(reservation=self.member.reservation, date=timezone.localdate() + timedelta(days=7),
+                               start_time='09:00', end_time='12:00')
         self.member.insurance_completed_at=None
         self.member.save(update_fields=['insurance_completed_at'])
         response=self.api.post(self.report_url,self.payload(status='insured'),format='json')
@@ -341,6 +343,8 @@ class InsuranceProcessingTests(TestCase):
         self.assertEqual(self.member.waiver_document_snapshot,'QA 原文件')
 
     def test_assistant_insured_report_still_needs_confirmation_and_cannot_forge_form_fields(self):
+        Booking.objects.create(reservation=self.member.reservation, date=timezone.localdate() + timedelta(days=7),
+                               start_time='09:00', end_time='12:00')
         self.profile.role='assistant';self.profile.admin_permissions=None;self.profile.save()
         self.api.force_authenticate(User.objects.get(pk=self.manager.pk))
         self.assertEqual(self.api.post(self.report_url,self.payload(status='insured'),format='json').status_code,400)

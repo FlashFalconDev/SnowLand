@@ -3801,7 +3801,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             qs = qs.filter(Q(insurance_completed_at__isnull=True) | Q(waiver_completed_at__isnull=True) | stale_signature | stale_insurance)
         elif status_filter == 'completed':
             qs = qs.filter(insurance_completed_at__isnull=False, waiver_completed_at__isnull=False).exclude(stale_signature | stale_insurance)
-        if self.action == 'list':
+        if self.action == 'list' and self.request.tenant.internal_code != 'snowland':
             if self.request.query_params.get('include_ineligible') != '1':
                 qs = qs.exclude(insurance_processing_status='ineligible')
             processing_status = self.request.query_params.get('processing_status')
@@ -3813,32 +3813,45 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         return qs.order_by('id').distinct()
 
     def list(self, request, *args, **kwargs):
+        from booking.insurance_eligibility import insurance_exempt
+
         response = wrap_list(self.get_queryset(), self.get_serializer_class(), request)
         status_filter = request.query_params.get('status')
-        if request.tenant.internal_code == 'snowland' and status_filter in {'missing', 'completed'}:
-            rows = [
-                row for row in response.data['data']['list']
-                if (status_filter == 'completed') == bool(
-                    row['insurance_completed_at'] and row['waiver_completed_at']
-                    and not row['insurance_id_needs_review'] and not row['insurance_requires_update']
-                    and not row['waiver_requires_resign']
-                )
-            ]
+        snowland = request.tenant.internal_code == 'snowland'
+        if snowland:
+            rows = response.data['data']['list']
+            if request.query_params.get('include_ineligible') != '1':
+                rows = [row for row in rows if not insurance_exempt(row['insurance_qualification'])]
+            processing_status = request.query_params.get('processing_status')
+            if processing_status == 'ineligible':
+                rows = [row for row in rows if insurance_exempt(row['insurance_qualification'])]
+            elif processing_status in dict(MemberDetail.INSURANCE_PROCESSING_CHOICES):
+                rows = [row for row in rows if row['insurance_processing_status'] == processing_status]
+            if status_filter in {'missing', 'completed'}:
+                rows = [row for row in rows if (status_filter == 'completed') == bool(
+                    row['waiver_completed_at'] and not row['waiver_requires_resign']
+                    and (insurance_exempt(row['insurance_qualification']) or (
+                        row['insurance_completed_at'] and not row['insurance_id_needs_review']
+                        and not row['insurance_requires_update']
+                    ))
+                )]
             response.data['data'].update(list=rows, total=len(rows))
         enabled, _ = insurance_eligibility_settings(request.tenant)
         response.data['data']['insurance_eligibility_enabled'] = enabled
         if request.query_params.get('export') == 'csv':
-            return self._export_summary(response.data['data']['list'], request.query_params)
+            return self._export_summary(response.data['data']['list'], request.query_params, snowland=snowland)
         return response
 
     @staticmethod
-    def _export_summary(records, params):
+    def _export_summary(records, params, *, snowland):
         from .dashboard_reports import csv_report
 
         date = params.get('course_date')
         search = (params.get('search') or '').strip().lower()
         labels = dict(MemberDetail.INSURANCE_PROCESSING_CHOICES)
         rows = [['學員', '訂單編號', '校區', '課程日期', '投保進度']]
+        if snowland:
+            rows[0].append('投保資格')
         for record in records:
             course_dates = [str(course_date) for course_date in record['course_dates']]
             if date and date not in course_dates:
@@ -3850,17 +3863,24 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                 record['member_name'], record['sn'] or record['order_number'], record['campus_name'],
                 '、'.join(course_dates), labels.get(record['insurance_processing_status'], '待行政確認'),
             ])
+            if snowland:
+                rows[-1].append(record['insurance_qualification']['label'])
         return csv_report(rows, 'insurance-records.csv')
 
     @action(detail=True, methods=['get'], url_path='document-number')
     @sensitive_variables()
     def document_number(self, request, *args, **kwargs):
+        from booking.insurance_eligibility import insurance_operation_block, member_insurance_eligibility
+
         # Existing authorized detail readers can copy the number for manual submission.
         if request.tenant.internal_code != 'snowland':
             raise Http404
         if not user_has_admin_permission(request.user, 'insurance_records', request.tenant):
             raise PermissionDenied('沒有查閱保險證件的權限')
         member = self.get_object()
+        blocked = insurance_operation_block(member_insurance_eligibility(member)[0])
+        if blocked:
+            return Response({'code': 409, 'msg': f'{blocked}，無法複製投保證號'}, status=409)
         number = (member.insurance_data or {}).get('id_number') or ''
         return Response({'id_number': number}, headers={'Cache-Control': 'no-store'})
 
@@ -3953,6 +3973,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
     @action(detail=True, methods=['post'], url_path='processing')
     def processing(self, request, *args, **kwargs):
         from .admin_permissions import can_change_insurance_eligibility
+        from booking.insurance_eligibility import insurance_operation_block, member_insurance_eligibility
 
         member = self.get_object()
         serializer = InsuranceProcessingInputSerializer(data=request.data)
@@ -3998,6 +4019,12 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                 next_status in {'processing', 'insured'}
                 or (next_status != 'ineligible' and (data['premium_amount'] or 0) > 0)
             )
+            eligibility, _ = member_insurance_eligibility(member)
+            blocked = insurance_operation_block(eligibility)
+            if blocked and eligibility['reason'] == 'needs_manual_review' and next_status != previous_status:
+                return Response({'code': 400, 'msg': f'{blocked}，請先核對再變更投保進度'}, status=400)
+            if blocked and next_status in {'processing', 'insured'} and next_status != previous_status:
+                return Response({'code': 400, 'msg': f'{blocked}，無法開始或確認投保'}, status=400)
             if starts_insurance and insurance_intake_closed(member, insurance_cutoff_date(client)):
                 return Response({'code': 400, 'msg': INSURANCE_CUTOFF_MESSAGE}, status=400)
             if next_status == 'insured' and previous_status != 'insured' and not data['confirm_insured']:
@@ -4005,6 +4032,8 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             if (client.internal_code == 'snowland' and next_status == 'insured' and previous_status != 'insured'
                     and not insurance_id_ready(member.insurance_data)):
                 return Response({'code': 400, 'msg': ID_REQUIRED}, status=400)
+            if eligibility and eligibility['status'] == 'review' and next_status == 'insured' and previous_status != 'insured':
+                return Response({'code': 400, 'msg': '投保資格待核對，請先補齊出生日期、課程日期及居民證件資料'}, status=400)
             fields = ['insurance_processing_status', 'insurance_processing_updated_at', 'insurance_processing_updated_by']
             answers = preserve_insurance_intake(member, member.pre_course_answers)
             if answers != member.pre_course_answers:
@@ -4012,7 +4041,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                 fields.append('pre_course_answers')
             if next_status != 'ineligible':
                 record_premium(member, account_for_update(client), insurance_ledger_settings(client),
-                               request.user, data, fingerprint, can_deduct=can_deduct)
+                               request.user, data, fingerprint, can_deduct=can_deduct, eligibility=eligibility)
                 member.insurance_premium_amount = data['premium_amount']
                 member.insurance_premium_currency = data['currency']
                 fields.extend(['insurance_premium_amount', 'insurance_premium_currency', 'insurance_premium_ledger_key'])
@@ -4025,6 +4054,8 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
     @action(detail=True, methods=['post'], url_path='complete')
     @transaction.atomic
     def complete(self, request, *args, **kwargs):
+        from booking.insurance_eligibility import insurance_operation_block, member_insurance_eligibility
+
         Client.objects.select_for_update().get(pk=request.tenant.pk)
         member = self.get_object()
         ReservationGroup.objects.live().select_for_update().get(pk=member.reservation.group_id)
@@ -4037,6 +4068,10 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         document = get_current_waiver(request.tenant)
         if field == 'waiver' and (waiver_requires_resign(member, document) or document['questions'] and not member.waiver_signature):
             return Response({'code': 409, 'msg': '課程或文件已更新，須由會員重新簽署，不能人工標記略過'}, status=409)
+        if field == 'insurance':
+            blocked = insurance_operation_block(member_insurance_eligibility(member)[0])
+            if blocked:
+                return Response({'code': 409, 'msg': f'{blocked}，無法確認保險資料'}, status=409)
         if field == 'insurance' and insurance_intake_closed(member, insurance_cutoff_date(request.tenant)):
             return Response({'code': 400, 'msg': INSURANCE_CUTOFF_MESSAGE}, status=400)
         if field == 'insurance' and insurance_questions_need_update(member, document):

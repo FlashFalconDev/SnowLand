@@ -41,7 +41,14 @@ def signer_details_complete(data):
     return role == 'self'
 
 
-def insurance_details_complete(data, *, require_valid_id=True):
+def insurance_details_complete(data, *, require_valid_id=True, insurance_exempt=False, experience_complete=True):
+    if insurance_exempt:
+        return bool(
+            experience_complete and all(str(data.get(key) or '').strip() for key in (
+                'full_name', 'birth_date', 'phone', 'emergency_contact', 'emergency_phone',
+            ))
+            and signer_details_complete(data)
+        )
     return bool(
         all(str(data.get(key) or '').strip() for key in ('full_name', 'birth_date', 'id_number', 'phone'))
         and (not require_valid_id or insurance_id_ready(data))

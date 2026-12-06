@@ -8,6 +8,7 @@ from rest_framework import serializers
 from .manual_notifications import NotificationConflict
 from .order_email_notifications import mail_mode
 from booking.insurance_cutoff import insurance_cutoff_date, insurance_intake_closed
+from booking.insurance_eligibility import insurance_operation_block, member_insurance_eligibility
 from booking.legal_documents import get_current_waiver, waiver_requires_resign
 from booking.pre_course_questions import insurance_questions_need_update
 
@@ -42,6 +43,10 @@ def reminder_preview(member, field):
         raise NotificationConflict('課程已取消或刪除，不發送課前資料提醒')
     if field == 'insurance' and member.insurance_processing_status == 'ineligible':
         raise NotificationConflict('不符投保資格的學員不發送保險資料提醒')
+    if field == 'insurance':
+        blocked = insurance_operation_block(member_insurance_eligibility(member)[0])
+        if blocked:
+            raise NotificationConflict(f'{blocked}，不發送保險資料提醒')
     group = member.reservation.group
     if field == 'insurance' and insurance_intake_closed(member, insurance_cutoff_date(group.client)):
         raise NotificationConflict('已超過加保截止時間，無法發送保險資料提醒。')
