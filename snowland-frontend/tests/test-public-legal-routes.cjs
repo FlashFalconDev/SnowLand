@@ -4,16 +4,20 @@ const path = require('node:path')
 const vm = require('node:vm')
 const React = require('react')
 const router = require('react-router-dom')
+const testRouter = {
+  ...router,
+  Navigate: ({ to, replace }) => React.createElement('output', { 'data-replace': replace }, typeof to === 'string' ? to : router.createPath(to)),
+}
 const { renderToStaticMarkup } = require('react-dom/server')
 const ts = require('typescript')
 
 const root = path.resolve(__dirname, '..')
-function load(file, resolve) {
+function load(file, resolve, globals = {}) {
   const source = fs.readFileSync(path.join(root, 'src', file), 'utf8')
   const { outputText } = ts.transpileModule(source, { compilerOptions: {
     module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true,
   } })
-  const context = { exports: {}, require: resolve }
+  const context = { exports: {}, require: resolve, ...globals }
   vm.runInNewContext(outputText, context, { filename: file })
   return context.exports
 }
@@ -33,12 +37,28 @@ const page = load('pages/site/PublicLegalPage.tsx', name => {
   if (name.startsWith('@/components/site/')) return Stub
   return require(name)
 })
+let hostname = 'booking.example.test'
+let rememberedSchool
+let canReadStorage = true
+const browser = {
+  location: { get hostname() { return hostname } },
+  localStorage: {
+    getItem(key) {
+      assert.equal(key, 'client_code')
+      if (!canReadStorage) throw new Error('Storage unavailable')
+      return rememberedSchool ?? null
+    },
+  },
+}
+const tenant = load('utils/tenant.ts', require, { localStorage: browser.localStorage })
 const { default: App } = load('App.tsx', name => {
+  if (name === 'react-router-dom') return testRouter
+  if (name === '@/utils/tenant') return tenant
   if (name === '@/pages/site/PublicLegalPage') return page
   if (name === '@/hooks/useAuth') return { useAuth: () => assert.fail('Public documents must render without calling useAuth') }
   if (name.startsWith('@/')) return Stub
   return require(name)
-})
+}, { window: browser })
 
 const cases = [
   ['/privacy', '隱私權政策', '客戶隱私權保障', '/snowland'],
@@ -83,6 +103,26 @@ for (const [language, privacyTitle, termsTitle] of [
   assert.ok(render('/school-a/terms').includes(`${termsTitle}</h1>`))
 }
 
+function assertCancellationRedirect(url, destination) {
+  assert.equal(render(url), '<output data-replace="true">' + destination + '</output>')
+}
+
+assertCancellationRedirect('/cancellation-policy', '/snowland/cancellation-policy')
+rememberedSchool = 'school-a'
+assertCancellationRedirect('/cancellation-policy?source=guide#changes', '/school-a/cancellation-policy?source=guide#changes')
+assert.ok(render('/privacy').includes('<header>/snowland</header>'))
+assert.ok(render('/terms').includes('<header>/snowland</header>'))
+
+hostname = 'WWW.SNOWLAND.TW'
+assertCancellationRedirect('/cancellation-policy', '/snowland/cancellation-policy')
+hostname = 'booking.example.test'
+for (const invalid of ['', 'auth', 'terms', 'cancellation-policy', '../school-a', 'school-a/booking']) {
+  rememberedSchool = invalid
+  assertCancellationRedirect('/cancellation-policy', '/snowland/cancellation-policy')
+}
+canReadStorage = false
+assertCancellationRedirect('/cancellation-policy', '/snowland/cancellation-policy')
+
 const redirects = fs.readFileSync(path.join(root, 'public', '_redirects'), 'utf8')
 assert.match(redirects, /^\/\*\s+\/index\.html\s+200\s*$/m)
-console.log('PASS direct public and tenant legal routes, static localized copy and SPA host fallback')
+console.log('PASS direct public and tenant legal routes, static localized copy, tenant cancellation redirects and SPA host fallback')
