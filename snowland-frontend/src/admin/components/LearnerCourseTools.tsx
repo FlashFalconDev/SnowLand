@@ -19,7 +19,8 @@ type History = Person & {
 type Asset = { id: number; type: 'photo' | 'video'; url: string; tagged_member_ids: number[]; can_delete: boolean }
 type Album = { assets: Asset[]; members: Person[]; photo_limit_bytes: number; video_limit_bytes: number }
 type AlbumUpload = { file: File } & (
-  { status: 'ready' | 'uploaded' }
+  { status: 'checking' | 'ready' }
+  | { status: 'uploaded'; filename?: string }
   | { status: 'invalid' | 'failed'; error: string }
   | { status: 'uploading'; progress: number | null }
 )
@@ -77,19 +78,37 @@ export function CoachLearnerHistory({ reservationId }: { reservationId: number }
   </div>
 }
 
-const albumAccept = '.jpg,.jpeg,.png,.webp,.mp4,.mov,.webm,image/jpeg,image/png,image/webp,video/mp4,video/quicktime,video/webm'
+const albumAccept = '.jpg,.jpeg,.png,.webp,.heic,.heif,.mp4,.mov,.webm,image/jpeg,image/png,image/webp,image/heic,image/heif,video/mp4,video/quicktime,video/webm'
+const heifBrands = new Set(['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'msf1'])
+const videoBrands = new Set(['qt  ', 'isom', 'mp41', 'mp42', 'avc1', 'dash', 'M4V ', 'MSNV', 'hvc1', 'hev1', 'F4V '])
 
-function albumUploadError(file: File, album: Album) {
-  const type = file.type.toLowerCase()
-  if (/\.(heic|heif)$/i.test(file.name) || /^image\/hei[cf]$/.test(type)) {
-    return 'HEIC 格式暫不支援，請先在手機「設定 → 相機 → 格式」改為「最相容」，或轉成 JPG 後再上傳'
+// Match the album endpoint's header precedence. The server still validates and decodes the file.
+function albumMediaType(header: ArrayBuffer) {
+  const bytes = String.fromCharCode(...new Uint8Array(header))
+  if (bytes.length >= 16 && bytes.slice(4, 8) === 'ftyp') {
+    const size = new DataView(header).getUint32(0)
+    if (size < 16 || size % 4 || size > bytes.length) return
+    const brands = [bytes.slice(8, 12)]
+    for (let offset = 16; offset < size; offset += 4) brands.push(bytes.slice(offset, offset + 4))
+    if (brands.some(brand => heifBrands.has(brand))) return 'photo'
+    if (brands.some(brand => videoBrands.has(brand) || /^iso[1-9]$/.test(brand))) return 'video'
+    return
   }
+  if (bytes.startsWith('\x1a\x45\xdf\xa3')) return bytes.includes('\x42\x82\x84webm') ? 'video' : undefined
+  if (bytes.startsWith('\xff\xd8\xff') || bytes.startsWith('\x89PNG\r\n\x1a\n')
+    || (bytes.startsWith('RIFF') && /^WEBP(?:VP8 |VP8L|VP8X)/.test(bytes.slice(8)))) return 'photo'
+}
+
+async function albumUploadError(file: File, album: Album) {
   if (!file.size) return '檔案是空的，請重新選擇。'
-  const photoName = /\.(jpe?g|png|webp)$/i.test(file.name)
-  const video = /\.(mp4|mov|webm)$/i.test(file.name) || (!photoName && /^video\/(mp4|quicktime|webm)$/.test(type))
-  if (!video && !photoName && !/^image\/(jpeg|png|webp)$/.test(type)) {
-    return '格式不支援。照片支援 JPEG、PNG、WebP，影片支援 MP4、MOV、WebM。'
+  let type
+  try {
+    type = albumMediaType(await file.slice(0, 4096).arrayBuffer())
+  } catch {
+    return '無法讀取檔案，請重新選擇。'
   }
+  if (!type) return '格式不支援。照片支援 JPEG、PNG、WebP、HEIC、HEIF，影片支援 MP4、MOV、WebM。'
+  const video = type === 'video'
   const limit = video ? album.video_limit_bytes : album.photo_limit_bytes
   if (file.size > limit) return `${video ? '影片' : '照片'}不可超過 ${(limit / 1048576).toLocaleString('zh-TW')} MB。`
   return ''
@@ -110,7 +129,11 @@ export function CoachCourseAlbum({ bookingId, coachView = true }: { bookingId: n
   const query = useQuery({ queryKey, queryFn: () => get<Album>(path) })
   const [uploads, setUploads] = useState<AlbumUpload[]>([])
   const uploadController = useRef<AbortController>()
-  useEffect(() => () => uploadController.current?.abort(), [client, path])
+  const selection = useRef<symbol>()
+  useEffect(() => () => {
+    uploadController.current?.abort()
+    selection.current = undefined
+  }, [client, path])
   const updateUpload = (index: number, item: AlbumUpload) => setUploads(items =>
     items.map((current, i) => i === index ? item : current))
 
@@ -127,7 +150,7 @@ export function CoachCourseAlbum({ bookingId, coachView = true }: { bookingId: n
         const body = new FormData()
         body.append('file', file)
         try {
-          await adminApi.post(path, body, {
+          const response = await adminApi.post(path, body, {
             headers: { 'Content-Type': undefined }, timeout: 180000, signal: controller.signal,
             onUploadProgress: ({ loaded, total }) => {
               if (!controller.signal.aborted && total) {
@@ -135,9 +158,9 @@ export function CoachCourseAlbum({ bookingId, coachView = true }: { bookingId: n
                   ? { ...current, progress: Math.min(100, Math.round(100 * loaded / total)) } : current))
               }
             },
-          })
+          }) as unknown as Detail<{ filename?: string }>
           if (controller.signal.aborted) break
-          updateUpload(index, { file, status: 'uploaded' })
+          updateUpload(index, { file, status: 'uploaded', filename: response.data?.filename })
           uploaded++
         } catch (error) {
           if (controller.signal.aborted) break
@@ -174,20 +197,25 @@ export function CoachCourseAlbum({ bookingId, coachView = true }: { bookingId: n
         <div className="mt-3 flex flex-wrap items-end gap-2">
           <label className="min-w-0 max-w-full text-sm">選擇共用照片或影片<input type="file" multiple accept={albumAccept} disabled={busy}
             className="mt-1 block min-h-11 max-w-full"
-            onChange={event => {
+            onChange={async event => {
               const files = Array.from(event.currentTarget.files ?? [])
               event.currentTarget.value = ''
-              setUploads(files.map(file => {
-                const error = albumUploadError(file, album)
+              const current = Symbol()
+              selection.current = current
+              setUploads(files.map(file => ({ file, status: 'checking' })))
+              const checkedFiles = await Promise.all(files.map(async (file): Promise<AlbumUpload> => {
+                const error = await albumUploadError(file, album)
                 return error ? { file, status: 'invalid', error } : { file, status: 'ready' }
               }))
+              if (selection.current === current) setUploads(checkedFiles)
             }} /></label>
           <button type="button" className={actionClass} disabled={busy || !uploads.some(item => item.status === 'ready')} onClick={() => upload.mutate('ready')}>{upload.isPending ? '上傳中…' : '上傳到共用相簿'}</button>
           {uploads.some(item => item.status === 'failed') && <button type="button" className={actionClass} disabled={busy} onClick={() => upload.mutate('failed')}>重試失敗檔案</button>}
         </div>
         {uploads.length > 0 && <ul aria-label="檔案上傳進度" className="mt-2 space-y-2 text-sm">
           {uploads.map((item, index) => <li key={index} className="break-words rounded border border-gray-200 p-2 dark:border-gray-700">
-            <p className="font-medium">{item.file.name}</p>
+            <p className="font-medium">{item.status === 'uploaded' ? item.filename || item.file.name : item.file.name}</p>
+            {item.status === 'checking' && <p>正在檢查檔案…</p>}
             {item.status === 'ready' && <p>等待上傳</p>}
             {item.status === 'uploading' && <>
               <progress max={100} value={item.progress ?? undefined} aria-label={`${item.file.name} 上傳進度`} className="w-full max-w-xs" />

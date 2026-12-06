@@ -836,6 +836,9 @@ export default function SchedulingPage() {
                 {selectedBookingGroups.map((group) => {
                   const firstBooking = group.bookings[0]
                   const orderDaysSummary = getOrderDaysSummary(firstBooking)
+                  const courseNumbers = new Map(group.bookings
+                    .filter((booking) => !booking.event_type || booking.event_type === 'course')
+                    .map((booking, index) => [booking.id, index + 1]))
                   return (
                     <div key={group.key} className="rounded-lg bg-gray-50 p-3 dark:bg-gray-700">
                       <div className="mb-3 flex items-start justify-between gap-3">
@@ -845,7 +848,8 @@ export default function SchedulingPage() {
                           </div>
                           {orderDaysSummary && <div className="mt-1 text-xs font-medium text-gray-700 dark:text-gray-200">{orderDaysSummary}</div>}
                           <div className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                            {firstBooking?.user_name || '—'} · 共 {group.bookings.length} 小單
+                            {firstBooking?.user_name || '—'}
+                            {courseNumbers.size > 0 && ` · 共 ${courseNumbers.size} 堂課`}
                           </div>
                           {firstBooking?.campus_name && (
                             <div className="mt-1 text-xs text-gray-500 dark:text-gray-300">
@@ -865,9 +869,17 @@ export default function SchedulingPage() {
                       </div>
 
                       <div className="space-y-2">
-                        {group.bookings.map((b, index) => {
+                        {group.bookings.map((b) => {
                           const isEquipment = b.event_type === 'equipment_assistance'
                           const eventColor = getEventColor(b)
+                          const courseNumber = courseNumbers.get(b.id)
+                          const eventLabel = courseNumber ? `堂課 ${courseNumber}` : b.event_type === 'photo' ? '攝影' : null
+                          const linkedCourse = b.linked_course
+                          const assistanceDay = b.equipment_assistance_day_type === 'previous_day' ? '課程前一日'
+                            : b.equipment_assistance_day_type === 'same_day' ? '課程當日' : ''
+                          const courseTitle = isEquipment
+                            ? (assistanceDay ? `加購裝備協助（${assistanceDay}）` : `加購${b.course_name || '裝備協助'}`)
+                            : b.course_name
                           return (
                             <button
                               key={b.id}
@@ -876,14 +888,18 @@ export default function SchedulingPage() {
                               className="w-full rounded-lg border border-gray-200 bg-white p-2 text-left transition-colors hover:border-[#8b5cf6] focus:outline-none focus:ring-2 focus:ring-[#8b5cf6]/40 dark:border-gray-600 dark:bg-gray-800 dark:hover:border-[#8b5cf6]"
                             >
                               <div className="mb-1 flex items-center justify-between gap-2">
-                                <span className="text-xs font-semibold text-gray-500 dark:text-gray-400">小單 {index + 1}</span>
-                                <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${STATUS_CLS[b.status] || STATUS_CLS.pending}`}>{STATUS_LABEL[b.status] || b.status}</span>
+                                {eventLabel && (
+                                  <span className="text-xs font-semibold text-gray-500 dark:text-gray-400">{eventLabel}</span>
+                                )}
+                                <span className={`ml-auto rounded-full px-2 py-0.5 text-xs font-medium ${STATUS_CLS[b.status] || STATUS_CLS.pending}`}>{STATUS_LABEL[b.status] || b.status}</span>
                               </div>
                               <div className="flex items-center justify-between gap-2">
                                 <span className="text-sm font-mono font-medium" style={{ color: eventColor }}>{b.start_time?.substring(0, 5)} - {b.end_time?.substring(0, 5)}</span>
                                 <span className="truncate text-xs text-gray-500 dark:text-gray-400">{b.resort}</span>
                               </div>
-                              <div className="mt-1 text-sm font-medium text-gray-900 dark:text-white">{b.course_name}</div>
+                              <div className="mt-1 text-sm font-medium text-gray-900 dark:text-white">{courseTitle}</div>
+                              {courseNumber && b.equipment === 'assistDuringCourse' &&
+                                <span className="mt-1 inline-block rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-800 dark:bg-amber-900/30 dark:text-amber-200">含課內協助</span>}
                               <div className="mt-1 space-y-0.5 text-xs text-gray-500 dark:text-gray-400">
                                 {!b.coach_id && b.event_type === 'course' ? (
                                   <span className="inline-block rounded-full bg-rose-100 px-2 py-0.5 font-semibold text-rose-800 dark:bg-rose-900/50 dark:text-rose-200">{getUnassignedCoachLabel(b)}</span>
@@ -891,7 +907,10 @@ export default function SchedulingPage() {
                                 {b.is_unpaid && <div className="font-semibold">未付款</div>}
                                 <div>學員：{b.user_name || '—'}（{b.number_of_people} 人）</div>
                                 {isEquipment && b.equipment_assistance_time_label && <div>協助時段：{b.equipment_assistance_time_label}</div>}
-                                {isEquipment && b.linked_course_date && <div>對應課程：{b.linked_course_date}</div>}
+                                {isEquipment && b.linked_course_date && <div>
+                                  對應正課：{b.linked_course_date}
+                                  {linkedCourse && ` ${linkedCourse.start_time.slice(0, 5)}–${linkedCourse.end_time.slice(0, 5)} ${linkedCourse.course_name}`}
+                                </div>}
                               </div>
                             </button>
                           )

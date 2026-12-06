@@ -57,6 +57,8 @@ function harness() {
         failUpload = false
         throw {response: {data: {msg: '「retry.jpg」：儲存暫時失敗'}}}
       }
+      const filename = body.file.name === 'iphone.HEIF' ? 'iphone.jpg' : body.file.name
+      return {data: {filename}}
     },
     delete: async (path, config) => {
       removed.push([path, config.params.asset_id])
@@ -133,28 +135,50 @@ function harness() {
 
 const input = tree => walk(tree, node => node.type === 'input')[0]
 const button = (tree, text) => walk(tree, node => node.type === 'button' && node.props.children === text)[0]
-const file = (name, type, size = 1) => ({name, type, size})
+const headers = {
+  png: '\x89PNG\r\n\x1a\n',
+  jpeg: '\xff\xd8\xff',
+  heic: '\0\0\0\x14ftypmif1\0\0\0\0heic',
+  webp: 'RIFF\0\0\0\0WEBPVP8 ',
+  mp4: '\0\0\0\x10ftypisom\0\0\0\0',
+  mov: '\0\0\0\x10ftypqt  \0\0\0\0',
+  gif: 'GIF89a',
+}
+function file(name, type, header, size = header.length) {
+  const bytes = Uint8Array.from(Buffer.from(header, 'latin1'))
+  return {name, type, size, slice: (start, end) => ({arrayBuffer: async () => bytes.slice(start, end).buffer})}
+}
 
 async function testUploads() {
   const demo = harness()
   const setup = demo.render()
   const picker = input(setup)
   assert.equal(picker.props.multiple, true)
+  for (const type of ['.heic', '.heif', 'image/heic', 'image/heif']) {
+    assert.ok(picker.props.accept.split(',').includes(type))
+  }
   assert.equal(button(setup, '上傳到共用相簿').props.disabled, true)
-  const first = file('first.png', '', photoLimit)
-  const retry = file('retry.jpg', 'image/jpeg')
-  const last = file('last.MOV', 'video/quicktime', videoLimit)
+  const first = file('first.png', '', headers.png, photoLimit)
+  const retry = file('retry.jpg', 'image/jpeg', headers.jpeg)
+  const last = file('last.MOV', 'video/quicktime', headers.mov, videoLimit)
   const selection = {value: 'selected', files: [
-    first, retry, last, file('iphone.HEIF', ''), file('mislabeled.jpg', 'image/heic'),
-    file('oversized.webp', 'image/webp', photoLimit + 1), file('oversized.mp4', 'video/mp4', videoLimit + 1),
-    file('unsupported.gif', 'image/gif'),
+    first, retry, last, file('iphone.HEIF', '', headers.heic), file('mislabeled.jpg', 'image/jpeg', headers.heic),
+    file('mislabeled-video.jpg', '', headers.mp4, videoLimit),
+    file('oversized.heic', 'image/heic', headers.heic, photoLimit + 1),
+    file('oversized.webp', 'image/webp', headers.webp, photoLimit + 1),
+    file('oversized.mp4', 'video/mp4', headers.mp4, videoLimit + 1),
+    file('unsupported.gif', 'image/gif', headers.gif),
   ]}
-  picker.props.onChange({currentTarget: selection})
+  const checking = picker.props.onChange({currentTarget: selection})
   assert.equal(selection.value, '')
+  assert.equal(button(demo.render(), '上傳到共用相簿').props.disabled, true)
+  await checking
   const selected = demo.render()
   const html = renderToStaticMarkup(selected)
-  assert.match(html, /iphone\.HEIF.*HEIC 格式暫不支援/)
-  assert.match(html, /mislabeled\.jpg.*最相容/)
+  assert.match(html, /iphone\.HEIF<\/p><p>等待上傳/)
+  assert.match(html, /mislabeled\.jpg<\/p><p>等待上傳/)
+  assert.match(html, /mislabeled-video\.jpg<\/p><p>等待上傳/)
+  assert.match(html, /oversized\.heic.*照片不可超過 20 MB/)
   assert.match(html, /oversized\.webp.*照片不可超過 20 MB/)
   assert.match(html, /oversized\.mp4.*影片不可超過 100 MB/)
   assert.match(html, /unsupported\.gif.*格式不支援/)
@@ -166,18 +190,20 @@ async function testUploads() {
 
   demo.finishUpload()
   await demo.result(0)
-  assert.deepEqual(demo.posted.map(([, name]) => name), ['first.png', 'retry.jpg', 'last.MOV'])
+  const posted = ['first.png', 'retry.jpg', 'last.MOV', 'iphone.HEIF', 'mislabeled.jpg', 'mislabeled-video.jpg']
+  assert.deepEqual(demo.posted.map(([, name]) => name), posted)
   const finished = demo.render()
   const resultHtml = renderToStaticMarkup(finished)
   assert.match(resultHtml, /first\.png.*已上傳.*retry\.jpg.*儲存暫時失敗.*last\.MOV.*已上傳/)
+  assert.match(resultHtml, /iphone\.jpg<\/p><p[^>]*>已上傳/)
   assert.equal(demo.refetches(), 1)
   button(finished, '重試失敗檔案').props.onClick()
   await demo.result(0)
-  assert.deepEqual(demo.posted.map(([, name]) => name), ['first.png', 'retry.jpg', 'last.MOV', 'retry.jpg'])
+  assert.deepEqual(demo.posted.map(([, name]) => name), [...posted, 'retry.jpg'])
   assert.equal(button(demo.render(), '重試失敗檔案'), undefined)
 
   const sameFile = {value: first.name, files: [first]}
-  input(demo.render()).props.onChange({currentTarget: sameFile})
+  await input(demo.render()).props.onChange({currentTarget: sameFile})
   assert.equal(sameFile.value, '')
   button(demo.render(), '上傳到共用相簿').props.onClick()
   await demo.result(0)

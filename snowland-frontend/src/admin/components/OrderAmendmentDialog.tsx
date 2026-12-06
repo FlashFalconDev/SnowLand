@@ -17,6 +17,11 @@ function timeInSeconds(time: string): number {
 
 type EditorTemplate = OrderAmendmentEditorItem['templates'][number]
 
+function templateLabel(name: string, hours: number, categoryName?: string) {
+  const category = categoryName?.trim() || '板類待核對'
+  return `${name.includes(category) ? '' : `${category}・`}${name}・${hours}小時`
+}
+
 function templateGroups(templates: EditorTemplate[], originalType: number | null, originalId?: number) {
   const groups = new Map<number, { label: string; templates: EditorTemplate[] }>()
   for (const template of templates) {
@@ -291,18 +296,42 @@ export default function OrderAmendmentDialog({orderId,onClose}:{orderId:number;o
             <section className="rounded-lg border border-gray-200 p-3 dark:border-gray-600"><h3 className="text-sm font-semibold">保留哪些原學員？</h3><p className="mt-1 text-xs leading-6 text-gray-500 dark:text-gray-400">取消勾選的人會退出本課程，舊資料與簽署仍留底。增加人數會建立空白學員欄位，請稍後補資料，不會猜測姓名或代簽。</p>{item.members.map(member=><label key={member.id} className="mt-2 flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" checked={draft.retained_member_ids?.includes(member.id)||false} onChange={event=>edit({retained_member_ids:event.target.checked?[...(draft.retained_member_ids||[]),member.id]:(draft.retained_member_ids||[]).filter(id=>id!==member.id)})}/>{member.name}</label>)}</section>
             {draft.courses.map((course, index) => {
               const original = course.booking_id === null ? undefined : item.courses.find(row => row.booking_id === course.booking_id)
-              const originalType = item.templates.find(row => row.id === original?.template_id)?.course_type_id ?? item.course_type_id
+              const originalTemplate = item.templates.find(row => row.id === original?.template_id)
+              const originalType = originalTemplate?.course_type_id ?? item.course_type_id
+              const originalName = original?.template_name || originalTemplate?.name
+              const originalHours = original?.template_duration_hours ?? originalTemplate?.duration_hours
+              const originalCategory = original?.course_category_name ?? originalTemplate?.course_category_name
+              const originalLabel = originalName && originalHours != null
+                ? templateLabel(originalName, originalHours, originalCategory) : ''
+              const originalOptionUnavailable = original?.template_id && course.template_id === original.template_id
+                && !settings.templates.some(template => template.id === original.template_id)
+              const groups = templateGroups(settings.templates, originalType, original?.template_id)
+              const labelCounts = new Map<string, number>()
+              for (const [, group] of groups) {
+                for (const template of group.templates) {
+                  const label = templateLabel(template.name, template.duration_hours, template.course_category_name)
+                  labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1)
+                }
+              }
               return <section key={course.booking_id ?? `new-${index}`} className="space-y-3 rounded-lg bg-gray-50 p-3 dark:bg-gray-900">
                 <h3 className="text-sm font-semibold">第 {index + 1} 堂{course.booking_id === null ? '（新增）' : ''}</h3>
+                {originalLabel && <p className="text-xs text-gray-600 dark:text-gray-300">
+                  原課程模板：{originalLabel}
+                </p>}
                 <label className="block text-sm">課程模板<select className={field} value={course.template_id || ''} onChange={event => {
                   const next = selectTemplate(course, Number(event.target.value), settings.templates, original)
                   edit({ courses: draft.courses.map((row, i) => i === index ? next : row) })
                 }}>
                   <option value="">請核對課程模板</option>
-                  {templateGroups(settings.templates, originalType, original?.template_id).map(([type, group]) =>
-                    <optgroup key={type} label={group.label}>{group.templates.map(template =>
-                      <option key={template.id} value={template.id}>{template.name} · {template.duration_hours}小時{template.is_active ? '' : '（已停用）'}</option>
-                    )}</optgroup>
+                  {originalOptionUnavailable && originalLabel && <option value={original.template_id} disabled>{originalLabel}（原模板）</option>}
+                  {groups.map(([type, group]) =>
+                    <optgroup key={type} label={group.label}>{group.templates.map(template => {
+                      const label = templateLabel(template.name, template.duration_hours, template.course_category_name)
+                      const duplicate = (labelCounts.get(label) ?? 0) > 1
+                      return <option key={template.id} value={template.id}>
+                        {label}{duplicate ? ` #${template.id}` : ''}{template.is_active ? '' : '（已停用）'}
+                      </option>
+                    })}</optgroup>
                   )}
                 </select></label>
                 <div className="grid gap-3 sm:grid-cols-3">{(['date', 'start_time', 'end_time'] as const).map((key, i) =>
