@@ -202,7 +202,7 @@ def confirm_order_amendment(request,group_id,data,scope):
     paid = (previous and previous.status == 'paid') or (
         can_rehearse(group, previous) and order_refund_charge_enabled(group.client)
     )
-    balance=quote['difference_amount']+sum(row.balance_amount for row in pending) if paid else 0
+    balance=quote.get('balance_amount', quote['difference_amount'])+sum(row.balance_amount for row in pending) if paid else 0
     status=('topup_due' if balance>0 else 'refund_account_due' if balance<0 else 'no_difference') if paid else 'included_in_order'
     from booking.currency import amendment_settlement
     try:settlement=amendment_settlement(group,quote['previous_total'],quote['new_total'],pending=pending)
@@ -341,7 +341,15 @@ def confirm_order_amendment(request,group_id,data,scope):
     group=ReservationGroup.objects.live().get(pk=group.pk)
     if moves and previous is None:
         sync_group_payment_window(group)
-    revision=record_order_revision(group,user=request.user,change_type='modify',reason=data['reason'],previous_total=quote['previous_total'])
+    adjustment_details = None
+    if negotiated := quote.get('negotiated_difference'):
+        adjustment_details = {
+            'kind': OrderAmendment.NEGOTIATED_RESORT_DIFFERENCE, **negotiated,
+            'reason': data['changes'][0]['negotiated_difference']['reason'],
+            'actor_id': request.user.pk, 'recorded_at': timezone.now().isoformat(), 'currency': 'TWD',
+        }
+    revision=record_order_revision(group,user=request.user,change_type='modify',reason=data['reason'],
+                                   previous_total=quote['previous_total'],adjustment_details=adjustment_details)
     group.amendments.filter(pk__in=[row.pk for row in pending]).update(status='superseded',updated_at=timezone.now())
     try:
         with transaction.atomic():

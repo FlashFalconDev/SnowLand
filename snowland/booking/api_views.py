@@ -4038,11 +4038,12 @@ class GuestAmendmentTopupAPI(APIView):
                 ReservationGroup.objects.live().select_for_update(),
                 pk=group_id, client=tenant, user__isnull=True, is_test=False,
             )
-            row = get_object_or_404(OrderAmendment.objects.all(), pk=amendment_id, group=group)
+            row = get_object_or_404(OrderAmendment.objects.select_related('revision'), pk=amendment_id, group=group)
             if not topup_is_payable(row):
                 return unavailable
             currency, amount = cash_amount(row)
-            return Response({'currency': currency, 'amount': amount, 'bank': row.bank_snapshot})
+            return Response({'currency': currency, 'amount': amount, 'bank': row.bank_snapshot,
+                             **({'is_resort_negotiated': True} if row.is_resort_negotiated else {})})
 
 
 class MemberAmendmentsAPI(APIView):

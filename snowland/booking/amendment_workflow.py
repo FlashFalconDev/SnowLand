@@ -171,12 +171,14 @@ def original_receipt(group, payment, currency):
     return OrderLoyalty.objects.filter(group=group).values_list('paid_base', flat=True).first()
 
 
-def available_refund(group, payment, currency):
+def available_refund(group, payment, currency, *, require_receipt=False):
     """Original receipt plus settled adjustments in the receipt currency."""
     receipt = received_settlement_summary(group)
     if receipt and receipt['currency'] != currency:
         return 0
     original = original_receipt(group, payment, currency)
+    if original is None and require_receipt:
+        return 0
     if original is None and group.is_test:
         first = group.amendments.exclude(status='included_in_order').order_by('revision__version').first()
         original = order_settlement(group, base_amount=first.previous_total)['amount'] if first else 0
@@ -236,7 +238,7 @@ def apply_workflow(row, payment, data):
     if action != 'reject_refund':
         if active_refunds(row.group).exclude(pk=row.pk).exists():
             raise NotificationConflict('此訂單已有其他差額退款處理中')
-        if abs(amount) > available_refund(row.group, payment, currency):
+        if abs(amount) > available_refund(row.group, payment, currency, require_receipt=row.is_resort_negotiated):
             raise NotificationConflict('退款金額超過可確認的實收餘額，請先核對原收款及已結清差額')
     if action == 'record_refund':
         row.status = 'settled'

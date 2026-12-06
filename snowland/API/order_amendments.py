@@ -9,15 +9,17 @@ from django.core import signing
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied
 
 from Coach.models import Coach
 from Coursekit.models import CoursePricing, CourseTemplate, SeasonSetting
 from Resorts.models import EquipmentPricingTier, ResortFee
 from booking.capacity import Slot, booking_slot, reschedule_capacity_conflicts
 from booking.closures import active_booking_closures, closed_slot_message, matching_booking_closure
-from booking.models import Booking, EQUIPMENT_CHOICES, MemberDetail, Payment
+from booking.models import Booking, EQUIPMENT_CHOICES, MemberDetail, OrderAmendment, Payment
 from booking.course_documents import INSURANCE_RECHECK_STATUSES
 from booking.operations import order_snapshot, outstanding_amendments
+from .admin_permissions import can_negotiate_resort_difference
 from .manual_notifications import NotificationConflict
 from .order_amendment_resorts import (
     check_destination_slots, choose_move_coach, has_location_addons, move_block_reason,
@@ -47,10 +49,34 @@ class AmendmentCourseInput(StrictInput):
     end_time=serializers.TimeField()
 
 
+class NegotiatedDifferenceInput(StrictInput):
+    amount = serializers.IntegerField(
+        min_value=-2147483648, max_value=2147483647,
+        error_messages={
+            'required': '請填寫協商金額', 'null': '請填寫協商金額',
+            'min_value': '協商金額超出可記錄範圍', 'max_value': '協商金額超出可記錄範圍',
+        },
+    )
+    reason = serializers.CharField(
+        max_length=1000, trim_whitespace=False,
+        error_messages={'required': '請填寫協商原因', 'null': '請填寫協商原因',
+                        'max_length': '協商原因須為 1000 字以內'},
+    )
+
+    def to_internal_value(self, data):
+        if isinstance(data, dict):
+            if 'amount' in data and data['amount'] is not None and type(data['amount']) is not int:
+                raise serializers.ValidationError({'amount': '協商金額須為台幣整數'})
+            if 'reason' in data and (not isinstance(data['reason'], str) or not data['reason'].strip()):
+                raise serializers.ValidationError({'reason': '請填寫協商原因'})
+        return super().to_internal_value(data)
+
+
 class AmendmentItemInput(StrictInput):
     reservation_id=WholeNumber(min_value=1)
     resort_id=WholeNumber(min_value=1,required=False)
     reprice_resort=serializers.BooleanField(required=False)
+    negotiated_difference = NegotiatedDifferenceInput(required=False, error_messages={'null': '請填寫協商金額與原因'})
     number_of_people=WholeNumber(min_value=1,required=False)
     language=serializers.ChoiceField(choices=['zh','en','yue'],required=False)
     equipment=serializers.ChoiceField(choices=[key for key,_ in EQUIPMENT_CHOICES],allow_null=True,required=False)
@@ -70,6 +96,13 @@ class AmendmentQuoteInput(StrictInput):
     changes=AmendmentItemInput(many=True,allow_empty=False,max_length=50)
 
 
+def require_negotiated_difference_permission(request, data):
+    changes = data.get('changes') if isinstance(data, dict) else None
+    if isinstance(changes, list) and any(isinstance(change, dict) and 'negotiated_difference' in change for change in changes):
+        if not can_negotiate_resort_difference(request.user, request.tenant):
+            raise PermissionDenied('手動協商差額需要「修改與排課」及「對帳與差額」權限')
+
+
 def _seconds(start,end):
     return (datetime.combine(date.min,end)-datetime.combine(date.min,start)).total_seconds()
 
@@ -83,6 +116,15 @@ def _fail(message):
 
 
 _RESORT_PRESERVE_CONFLICT = '保價換雪場時不可同時變更計價條件。請拆成兩次改單，或勾選「依目標雪場另計差額」。'
+_RESORT_NEGOTIATED_CONFLICT = '手動協商差額僅適用單純換雪場，不能同時變更其他課程條件。'
+
+
+def negotiated_difference_block_reason(group, payment):
+    if not payment or payment.status != 'paid':
+        return '手動協商差額僅適用已付款訂單。'
+    if (group.currency_snapshot or {}).get('currency', 'TWD') != 'TWD':
+        return '手動協商差額僅適用台幣訂單。'
+    return ''
 
 
 def _can_remove_booking(booking, now):
@@ -238,6 +280,7 @@ def _quote_item(group,reservation,change, *, imported=False):
     moving = change.get('resort_id', resort.pk) != resort.pk
     reprice = change.get('reprice_resort', False)
     preserve_resort_price = moving and not reprice
+    negotiated = 'negotiated_difference' in change
     if reprice and not moving:
         _fail('另計雪場差額須先選擇不同的目標雪場')
     if moving:
@@ -288,7 +331,7 @@ def _quote_item(group,reservation,change, *, imported=False):
         or any(course.get('booking_id') is None for course in change['courses'])
         or (slot_id is not None and equipment != 'purchaseAssistanceTime')
     ):
-        _fail(_RESORT_PRESERVE_CONFLICT)
+        _fail(_RESORT_NEGOTIATED_CONFLICT if negotiated else _RESORT_PRESERVE_CONFLICT)
     same_slots=not removed_ids
     template_or_duration_changed = False
     courses=[];templates=[]
@@ -308,7 +351,7 @@ def _quote_item(group,reservation,change, *, imported=False):
             _fail('課程模板已停用，請先確認可使用的課程與定價')
         same_date_and_duration = booking is not None and item['date'] == booking.date and duration == old_duration
         if preserve_resort_price and not same_date_and_duration:
-            _fail(_RESORT_PRESERVE_CONFLICT)
+            _fail(_RESORT_NEGOTIATED_CONFLICT if negotiated else _RESORT_PRESERVE_CONFLICT)
         if booking is None and (item['date'],item['start_time'])<=(now.date(),now.time()):
             _fail('新加堂次須安排在未來的上課時段')
         allowed={template.duration_hours*3600,*(_seconds(session.start_time,session.end_time) for session in template.sessions.all() if session.is_active)}
@@ -678,10 +721,36 @@ def quote_order_amendment(group,data,actor):
         _fail('預約必須屬於這張訂單，且不可重複')
     moving = any(change.get('resort_id', reservations[change['reservation_id']].resort_id)
                  != reservations[change['reservation_id']].resort_id for change in data['changes'])
+    negotiated = next((change['negotiated_difference'] for change in data['changes']
+                       if 'negotiated_difference' in change), None)
+    if negotiated is not None:
+        if not moving or len(ids) != 1:
+            _fail('手動協商差額僅適用單一課程組更換雪場。')
+        change = data['changes'][0]
+        if change.get('reprice_resort'):
+            _fail('手動協商差額與依目標雪場另計差額只能選一種。')
     if moving:
         blocked_move = move_block_reason(group)
         if blocked_move:
             raise NotificationConflict(blocked_move)
+    if negotiated is not None:
+        payment = group.latest_live_payment()
+        if reason := negotiated_difference_block_reason(group, payment):
+            _fail(reason)
+        if negotiated['amount'] < 0:
+            from booking.amendment_workflow import available_refund
+            if -negotiated['amount'] > available_refund(group, payment, 'TWD', require_receipt=True):
+                _fail('協商退款超過可確認的實收餘額，請先核對原收款及已結清差額。')
+        reservation = reservations[ids[0]]
+        member_ids = change.get('retained_member_ids')
+        levels = change.get('ability_level_counts')
+        original_levels = reservation.ability_level_counts or {
+            reservation.max_ability_level or 'no_exp': reservation.number_of_people,
+        }
+        if (member_ids is not None and sorted(member_ids) != sorted(reservation.members.live().values_list('pk', flat=True))
+                or levels is not None and {key: value for key, value in levels.items() if value}
+                != {key: value for key, value in original_levels.items() if value}):
+            _fail(_RESORT_NEGOTIATED_CONFLICT)
     imported = _was_imported(group)
     items=[_quote_item(group,reservations[change['reservation_id']],change,imported=imported) for change in data['changes']]
     from booking.models import OrderLoyalty
@@ -701,7 +770,10 @@ def quote_order_amendment(group,data,actor):
                       if row.status not in {'cancelled','deleted'}]
         result['payment_review_required'] = payment_resort_review(group, resort_ids)
     from booking.currency import amendment_settlement, foreign_currency
-    if difference==0 and all(item['price_mode']!='standard' for item in items):
+    if negotiated is not None:
+        result['negotiated_difference'] = {'system_amount': difference, 'amount': negotiated['amount']}
+        result['balance_amount'] = negotiated['amount']
+    elif difference==0 and all(item['price_mode']!='standard' for item in items):
         result['preserved_balances']=[]
         for row in outstanding_amendments(group).order_by('pk'):
             currency=row.currency_snapshot.get('currency')
@@ -709,6 +781,10 @@ def quote_order_amendment(group,data,actor):
                 result['preserved_balances'].append({'amount':row.currency_snapshot['balance_amount'],'currency':currency})
             else:
                 result['preserved_balances'].append({'amount':row.balance_amount,'currency':'TWD'})
+    elif outstanding_amendments(group).filter(
+        revision__snapshot__adjustment_details__kind=OrderAmendment.NEGOTIATED_RESORT_DIFFERENCE,
+    ).exists():
+        raise NotificationConflict('請先結清原有協商差額，再進行會合併待結差額的修改。')
     try:settlement=amendment_settlement(group,previous,previous+difference)
     except ValueError as error:_fail(str(error))
     if settlement:result['settlement']=settlement

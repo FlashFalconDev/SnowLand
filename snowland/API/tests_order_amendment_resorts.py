@@ -2,8 +2,10 @@ from datetime import datetime, time, timedelta
 from decimal import Decimal
 from uuid import uuid4
 
+from django.contrib.auth.models import User
 from django.test import TestCase
 from django.utils import timezone
+from rest_framework.test import APIClient
 
 from API import tests_order_amendments as fixtures
 from API.tests_insurance_ledger import premium_data
@@ -11,15 +13,18 @@ from Client.models import ModuleInfo, ModuleSetting
 from Coach.models import Coach, CoachCourseLevel, CoachResort
 from Coach.vehicle_models import VehicleTrip
 from Coach.vehicle_payroll import JAPAN_TIME
+from Control.models import TenantStaffMembership
 from Coursekit.models import CoursePricing, CourseTemplate
 from Resorts.models import EquipmentAssistanceTimeSlot, PaymentAccount, ResortFee, Resorts
 from booking.amendment_notifications import _content
 from booking.capacity import Slot, checkout_booking_conflicts, group_capacity_conflicts, occupied_by_interval, occupied_count
+from booking.currency import settlement_summary
 from booking.insurance_ledger import Kind, append_entry
 from booking.models import (
     Booking, BookingClosure, InsuranceLedgerEntry, InsurancePrepaidAccount, MemberDetail, OrderAmendment,
-    Payment, Reservation, ReservationGroup, SharedCourseClass, StaffBookingLink, StaffLinkCapacityHold,
+    OrderAmendmentEvent, Payment, Reservation, ReservationGroup, SharedCourseClass, StaffBookingLink, StaffLinkCapacityHold,
 )
+from booking.operations import record_order_revision
 
 
 class OrderAmendmentResortTests(TestCase):
@@ -87,6 +92,217 @@ class OrderAmendmentResortTests(TestCase):
     def add_lesson(self, draft):
         courses = draft['changes'][0]['courses']
         courses.append({**courses[0], 'booking_id': None, 'date': str(self.day + timedelta(days=1))})
+
+    def paid_with_receipt(self, amount=9500):
+        self.coach(self.target)
+        return Payment.objects.create(reservation_group=self.group, status='paid', DataJSON={
+            'settlement': {**settlement_summary(self.group, base_amount=amount), 'confirmed_at': timezone.now().isoformat()},
+        })
+
+    def negotiated_draft(self, amount=0, **changes):
+        return self.draft(negotiated_difference={'amount': amount, 'reason': 'QA內部協商原因'}, **changes)
+
+    def staff(self, name, permissions, *, role='hq_admin', campus=None):
+        user = User.objects.create_user(name)
+        profile = TenantStaffMembership.objects.create(
+            client=self.tenant, user=user, role=role, is_manager=True,
+            all_campuses=campus is None, admin_permissions=permissions,
+        )
+        if campus:
+            profile.campuses.add(campus)
+        api = APIClient()
+        api.force_authenticate(user)
+        return api
+
+    def test_negotiation_requires_both_permissions_and_existing_order_scope(self):
+        self.paid_with_receipt()
+        draft = self.negotiated_draft()
+        both = ['order_edit', 'order_payments']
+        editor = self.staff('qa-negotiated-editor', ['order_edit'], campus=self.campus_a)
+        finance = self.staff('qa-negotiated-finance', ['order_payments'], campus=self.campus_a)
+        principal = self.staff('qa-negotiated-principal', both, role='campus_principal', campus=self.campus_a)
+        outside = self.staff('qa-negotiated-outside', both, campus=self.campus_b)
+        authorized = self.staff('qa-negotiated-dual', both, campus=self.campus_a)
+        self.assertNotIn('negotiated_difference_available', editor.get(self.url_options).data['data'])
+        self.assertTrue(authorized.get(self.url_options).data['data']['negotiated_difference_available'])
+        regular = editor.post(self.url, self.draft(), format='json')
+        self.assertEqual(regular.status_code, 200, regular.data)
+        self.assertNotIn('negotiated_difference', regular.data['data'])
+        preview = authorized.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        body = {**draft, 'quote_token': preview.data['data']['quote_token'], 'request_key': str(uuid4()),
+                'reason': 'QA換場', 'confirmed': True, 'resort_operations_reviewed': True}
+        for api, status in ((editor, 403), (finance, 403), (principal, 403), (outside, 404)):
+            with self.subTest(status=status):
+                for url, data in ((self.url, draft), (self.url_confirm, body)):
+                    response = api.post(url, data, format='json')
+                    self.assertEqual(response.status_code, status, response.data)
+        self.assertEqual(authorized.post(self.url.replace('/snowland/', '/other/'), draft, format='json').status_code, 403)
+        self.assert_unchanged()
+        saved = authorized.post(self.url_confirm, body, format='json')
+        self.assertEqual(saved.status_code, 201, saved.data)
+        TenantStaffMembership.objects.filter(user__username='qa-negotiated-dual', client=self.tenant).update(
+            admin_permissions=['order_edit'],
+        )
+        retry = authorized.post(self.url_confirm, body, format='json')
+        self.assertEqual(retry.status_code, 403, retry.data)
+        self.assertEqual(self.group.amendments.count(), 1)
+
+    def test_negotiation_rejects_bad_amount_and_reason_on_both_endpoints(self):
+        self.paid_with_receipt()
+        quote = self.preview(self.negotiated_draft())
+        for override in (
+            {'reason': 'QA'}, {'amount': 0}, {'amount': 0, 'reason': '  '},
+            {'amount': 0, 'reason': 12}, {'amount': 1.5, 'reason': 'QA'}, {'amount': 1.0, 'reason': 'QA'},
+            {'amount': True, 'reason': 'QA'}, {'amount': '5', 'reason': 'QA'},
+            {'amount': 2147483648, 'reason': 'QA'}, {'amount': -2147483649, 'reason': 'QA'}, None, [],
+        ):
+            with self.subTest(negotiated=override):
+                draft = self.draft(negotiated_difference=override)
+                for response in (self.api.post(self.url, draft, format='json'), self.confirm(draft, quote)):
+                    self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(self.preview(self.negotiated_draft(2147483647))['balance_amount'], 2147483647)
+        self.assert_unchanged()
+
+    def test_negotiation_only_for_paid_twd_and_one_simple_move(self):
+        draft = self.negotiated_draft()
+        for status in (None, 'unpaid'):
+            if status:
+                Payment.objects.create(reservation_group=self.group, status=status)
+            unpaid = self.api.post(self.url, draft, format='json')
+            self.assertEqual(unpaid.status_code, 400, unpaid.data)
+            self.assertIn('已付款', str(unpaid.data))
+            self.assertFalse(self.api.get(self.url_options).data['data']['negotiated_difference_available'])
+        self.paid_with_receipt()
+        self.group.currency_snapshot = {'currency': 'JPY', 'rate': '4'}
+        self.group.save(update_fields=['currency_snapshot'])
+        foreign = self.api.post(self.url, draft, format='json')
+        self.assertEqual(foreign.status_code, 400, foreign.data)
+        self.assertIn('台幣', str(foreign.data))
+        self.assertFalse(self.api.get(self.url_options).data['data']['negotiated_difference_available'])
+        self.group.currency_snapshot = {}
+        self.group.save(update_fields=['currency_snapshot'])
+        added = self.negotiated_draft()
+        self.add_lesson(added)
+        changed_date = self.negotiated_draft()
+        changed_date['changes'][0]['courses'][0]['date'] = str(self.day + timedelta(days=1))
+        another = self.competing_booking(self.resort_a).reservation
+        another.group = self.group
+        another.save(update_fields=['group'])
+        multi = self.negotiated_draft()
+        multi['changes'].append({**self.draft()['changes'][0], 'reservation_id': another.pk})
+        for rejected, message in (
+            (self.negotiated_draft(reprice_resort=True), '只能選一種'),
+            (self.negotiated_draft(resort_id=self.resort_a.pk), '單一課程組'),
+            (multi, '單一課程組'), (added, '其他課程條件'), (changed_date, '其他課程條件'),
+            (self.negotiated_draft(number_of_people=2), '其他課程條件'),
+            (self.negotiated_draft(language='en'), '其他課程條件'),
+            (self.negotiated_draft(equipment='ownWithoutAssistance'), '其他課程條件'),
+            (self.negotiated_draft(retained_member_ids=[]), '其他課程條件'),
+        ):
+            with self.subTest(message=message, change=rejected):
+                result = self.api.post(self.url, rejected, format='json')
+                self.assertEqual(result.status_code, 400, result.data)
+                self.assertIn(message, str(result.data))
+        self.assert_unchanged()
+
+    def test_negotiation_posts_positive_negative_and_zero_outside_course_prices(self):
+        from django.db import transaction
+
+        self.paid_with_receipt()
+        PaymentAccount.objects.create(client=self.tenant, name='QA收款', bank_name='QA銀行',
+                                      account_number='QA-12345', account_holder='QA戶名', is_default=True)
+        for amount, status, label in ((1200, 'topup_due', '本次協商補款'), (-1200, 'refund_account_due', '本次協商退款'),
+                                      (0, 'no_difference', '本次協商不收退')):
+            with self.subTest(amount=amount), transaction.atomic():
+                draft = self.negotiated_draft(amount)
+                preview = self.preview(draft)
+                self.assertEqual(preview['negotiated_difference'], {'system_amount': 0, 'amount': amount})
+                self.assertEqual(preview['balance_amount'], amount)
+                self.assertNotIn('preserved_balances', preview)
+                self.assertEqual(preview['items'][0]['resort_change']['standard_difference'], 4000)
+                key = str(uuid4())
+                saved = self.confirm(draft, preview, request_key=key, resort_operations_reviewed=True)
+                self.assertEqual(saved.status_code, 201, saved.data)
+                row = self.group.amendments.get()
+                self.assertEqual((row.previous_total, row.new_total, row.difference_amount), (9500, 9500, 0))
+                self.assertEqual((row.balance_amount, row.status), (amount, status))
+                self.assertEqual(Reservation.objects.get(pk=self.reservation.pk).payment_amount, 9500)
+                details = row.revision.snapshot['adjustment_details']
+                self.assertEqual(saved.data['data']['adjustment_details'], details)
+                self.assertEqual(details['kind'], 'resort_negotiated_difference')
+                self.assertEqual((details['actor_id'], details['reason'], details['currency']),
+                                 (self.superuser.pk, 'QA內部協商原因', 'TWD'))
+                self.assertIsNotNone(datetime.fromisoformat(details['recorded_at']).tzinfo)
+                notice = _content(row)[1]
+                self.assertIn(label, notice)
+                self.assertNotIn('QA內部協商原因', notice)
+                retry = self.confirm(draft, preview, request_key=key, resort_operations_reviewed=True)
+                self.assertEqual(retry.status_code, 200, retry.data)
+                self.assertTrue(retry.data['data']['duplicate'])
+                self.assertEqual((self.group.amendments.count(), self.group.revisions.count()), (1, 2))
+                transaction.set_rollback(True)
+
+    def test_existing_move_guard_rejects_zero_and_unsettled_changes_after_quote(self):
+        self.paid_with_receipt()
+        draft = self.negotiated_draft()
+        preview = self.preview(draft)
+        previous = OrderAmendment.objects.create(
+            group=self.group, revision=record_order_revision(self.group), request_key=uuid4(),
+            previous_total=9500, new_total=9500, difference_amount=0, balance_amount=1000, status='topup_due',
+        )
+        for status in ('topup_due', 'topup_reported', 'refund_account_due', 'refund_due'):
+            with self.subTest(status=status):
+                OrderAmendment.objects.filter(pk=previous.pk).update(status=status)
+                blocked = self.api.post(self.url, draft, format='json')
+                self.assertEqual(blocked.status_code, 409, blocked.data)
+                self.assertIn('結清原有差額', str(blocked.data))
+        rejected = self.confirm(draft, preview)
+        self.assertEqual(rejected.status_code, 409, rejected.data)
+        self.assertEqual(self.group.amendments.count(), 1)
+        self.assertEqual(Reservation.objects.get(pk=self.reservation.pk).resort_id, self.resort_a.pk)
+
+    def test_negotiated_topup_cannot_be_waived_or_merged_and_private_details_are_filtered(self):
+        self.paid_with_receipt()
+        PaymentAccount.objects.create(client=self.tenant, name='QA收款', bank_name='QA銀行',
+                                      account_number='QA-12345', account_holder='QA戶名', is_default=True)
+        draft = self.negotiated_draft(1000)
+        saved = self.confirm(draft, self.preview(draft), resort_operations_reviewed=True)
+        self.assertEqual(saved.status_code, 201, saved.data)
+        row = self.group.amendments.get()
+        order_url = self.url.removesuffix('amendment-quote/')
+        balance_url = order_url + 'amendment-balances/'
+        finance = self.staff('qa-waive', ['order_payments', 'order_balance_waive', 'order_view'])
+        refused = finance.post(balance_url, {
+            'amendment_id': row.pk, 'action': 'waive_topup', 'expected_updated_at': row.updated_at.isoformat(),
+            'request_key': str(uuid4()), 'note': 'QA嘗試折讓',
+        }, format='json')
+        self.assertEqual(refused.status_code, 400, refused.data)
+        self.assertIn('手動協商差額不能使用', str(refused.data))
+        self.assertFalse(OrderAmendmentEvent.objects.exists())
+        row.refresh_from_db()
+        self.assertEqual((row.status, row.balance_amount), ('topup_due', 1000))
+        reprice = self.api.post(self.url, self.draft(number_of_people=2), format='json')
+        self.assertEqual(reprice.status_code, 409, reprice.data)
+        self.assertIn('會合併待結差額', str(reprice.data))
+        ordinary = self.preview(self.draft())
+        self.assertEqual(ordinary['preserved_balances'], [{'amount': 1000, 'currency': 'TWD'}])
+        for url in (order_url, order_url + 'revisions/', balance_url):
+            with self.subTest(url=url):
+                private = self.api.get(url)
+                restricted = finance.get(url)
+                self.assertEqual(private.status_code, 200, private.data)
+                self.assertEqual(restricted.status_code, 200, restricted.data)
+                self.assertIn('QA內部協商原因', str(private.data))
+                self.assertIn('system_amount', str(private.data))
+                self.assertNotIn('QA內部協商原因', str(restricted.data))
+                self.assertNotIn('system_amount', str(restricted.data))
+        member = APIClient()
+        member.force_authenticate(self.manager)
+        public = member.get(f'/booking/snowland/api/member-amendments/{self.group.pk}/')
+        self.assertEqual(public.status_code, 200, public.data)
+        self.assertEqual((public.data['items'][0]['balance_amount'], public.data['items'][0]['is_resort_negotiated']), (1000, True))
+        self.assertNotIn('adjustment_details', public.data['items'][0])
 
     def test_same_campus_preserves_negotiated_total_and_versions_destination_template(self):
         target_template = CourseTemplate.objects.create(
