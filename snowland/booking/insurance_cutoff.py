@@ -58,6 +58,15 @@ def with_insurance_history(queryset):
     ))
 
 
+def insurance_history_exists(member):
+    if hasattr(member, '_has_insurance_history'):
+        return member._has_insurance_history
+    return member.pk is not None and (
+        _course_insurance_history(member.pk).exists()
+        or identity_deductions(member.reservation.group.client_id).filter(member_record_id=member.pk).exists()
+    )
+
+
 def insurance_intake_closed(member, cutoff, *, dates=None):
     if _has_current_intake_evidence(member):
         return False
@@ -65,14 +74,7 @@ def insurance_intake_closed(member, cutoff, *, dates=None):
         dates = insurance_course_dates(member.reservation)
     if not dates or min(dates) > cutoff:
         return False
-    if hasattr(member, '_has_insurance_history'):
-        return not member._has_insurance_history
-    if member.pk is None:
-        return True
-    return not (
-        _course_insurance_history(member.pk).exists()
-        or identity_deductions(member.reservation.group.client_id).filter(member_record_id=member.pk).exists()
-    )
+    return not insurance_history_exists(member)
 
 
 def changes_insurance_fields(submitted, previous):

@@ -123,6 +123,7 @@ export interface InsuranceRecord {
   can_process_insurance?: boolean
   insurance_id_needs_review?: boolean
   insurance_cutoff_error?: string
+  insurance_qualification?: { status: 'eligible' | 'ineligible' | 'review'; reason: string; label: string } | null
   id: number; member_name: string; order_number: string; sn: string; campus_name: string; age_range: string
   insurance_completed_at: string | null; insurance_requires_update?: boolean; waiver_completed_at: string | null; waiver_requires_resign: boolean; course_dates: string[]
   insurance_processing_status: InsuranceProcessingStatus

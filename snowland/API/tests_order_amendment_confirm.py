@@ -757,13 +757,39 @@ class OrderAmendmentConfirmTests(TestCase):
         self.assertNotIn('document_history',str(self.api.get(self.url.split('amendment-quote/')[0]).data))
         self.assertEqual(self.api.get(detail_url,HTTP_X_CAMPUS_ID=str(self.campus_b.pk)).status_code,404)
 
+    def test_moving_insured_learner_before_fifteenth_birthday_retains_policy_and_flags_review(self):
+        from datetime import timedelta
+        from API.tests_insurance_identity import NATIONAL, document_data
+
+        self.member.insurance_data = {**document_data(NATIONAL), 'birth_date': self.day.replace(year=self.day.year - 15).isoformat()}
+        self.member.insurance_processing_status = 'insured'
+        self.member.insurance_premium_amount = 300
+        self.member.insurance_premium_currency = 'TWD'
+        self.member.save()
+        detail_url = f'/api/admin/snowland/insurance-records/{self.member.pk}/'
+        self.assertEqual(self.api.get(detail_url).data['insurance_qualification']['status'], 'eligible')
+        draft = fixtures.OrderAmendmentQuoteTests.draft(self, number_of_people=1)
+        draft['changes'][0]['courses'][0]['date'] = str(self.day - timedelta(days=1))
+        quote = self.api.post(self.url, draft, format='json')
+        self.assertEqual(quote.status_code, 200, quote.data)
+        response = self.api.post(self.url_confirm, {
+            **draft, 'quote_token': quote.data['data']['quote_token'], 'request_key': str(uuid.uuid4()),
+            'reason': 'QA 改期', 'confirmed': True,
+        }, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.member.refresh_from_db()
+        self.assertEqual(self.member.insurance_processing_status, 'insured')
+        self.assertEqual(self.member.insurance_premium_amount, 300)
+        self.assertEqual(self.member.course_document_revisions.get().snapshot['insurance_processing_status'], 'insured')
+        self.assertEqual(self.api.get(detail_url).data['insurance_qualification']['reason'], 'needs_manual_review')
+
     def test_insured_course_moved_to_cutoff_can_continue_recheck_without_new_intake(self):
         from API.tests_insurance_identity import NATIONAL, document_data
         from API.tests_insurance_ledger import premium_data
         from booking.insurance_cutoff import insurance_cutoff_date
 
         self.member.insurance_processing_status = 'insured'
-        self.member.insurance_data = document_data(NATIONAL)
+        self.member.insurance_data = {**document_data(NATIONAL), 'birth_date': '1990-01-01'}
         self.member.save(update_fields=['insurance_processing_status', 'insurance_data'])
         draft = fixtures.OrderAmendmentQuoteTests.draft(self, number_of_people=1)
         draft['changes'][0]['courses'][0]['date'] = str(insurance_cutoff_date(self.tenant))

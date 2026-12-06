@@ -103,11 +103,16 @@ def guard_paused_premium(config, *, has_history):
         raise ValidationError({'msg': '預付保費帳本已停用，請啟用帳本後再變更保費。'})
 
 
-def record_premium(member, account, config, actor, data, fingerprint, *, can_deduct):
+def record_premium(member, account, config, actor, data, fingerprint, *, can_deduct, eligibility):
+    from .insurance_eligibility import insurance_operation_block
+
     amount = data['premium_amount']
     previous = member.insurance_premium_amount
     if (amount, data['currency']) == (previous, member.insurance_premium_currency):
         return
+    blocked = insurance_operation_block(eligibility)
+    if blocked:
+        raise ValidationError({'msg': f'{blocked}，無法變更投保金額，請先核對投保紀錄。'})
     if amount and (member.insurance_processing_status == 'ineligible' or data['status'] == 'ineligible'):
         raise ValidationError({'msg': '不符投保資格時無法新增投保金額，請先復原為對資料中。'})
     if amount and member.reservation.group.client.internal_code == 'snowland' and not insurance_id_ready(member.insurance_data):

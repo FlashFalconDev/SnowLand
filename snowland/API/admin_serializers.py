@@ -2331,12 +2331,13 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
     campus_name = serializers.CharField(source='reservation.group.campus.name', read_only=True, default='')
     course_dates = serializers.SerializerMethodField()
     insurance_cutoff_error = serializers.SerializerMethodField()
+    insurance_qualification = serializers.SerializerMethodField()
 
     class Meta:
         model = MemberDetail
         fields = ['id', 'member_name', 'order_number', 'sn', 'campus_name', 'age_range', 'guardian', 'insurance_completed_at', 'insurance_requires_update', 'insurance_id_needs_review', 'waiver_completed_at', 'waiver_requires_resign', 'course_dates', 'can_mark_complete', 'can_remind', 'can_process_insurance',
                   'insurance_processing_status', 'insurance_premium_amount', 'insurance_premium_currency', 'insurance_processing_updated_at',
-                  'insurance_cutoff_error']
+                  'insurance_cutoff_error', 'insurance_qualification']
         read_only_fields = [name for name in fields if name != 'age_range']
 
     def update(self, instance, validated_data):
@@ -2367,6 +2368,11 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
     def get_insurance_requires_update(self, obj):
         from booking.pre_course_questions import insurance_questions_need_update
         return bool(obj.insurance_completed_at and insurance_questions_need_update(obj, self._document(obj)))
+
+    def get_insurance_qualification(self, obj):
+        from booking.insurance_eligibility import member_insurance_eligibility
+
+        return member_insurance_eligibility(obj)[0]
 
     def get_insurance_id_needs_review(self, obj):
         return self.context['request'].tenant.internal_code == 'snowland' and not insurance_id_ready(obj.insurance_data)
