@@ -1,17 +1,23 @@
 import os
 import re
 import uuid
+from contextlib import nullcontext
+from io import BytesIO
+from struct import error as StructError
 
 from django.conf import settings
 from django.core.files.storage import FileSystemStorage
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.http import FileResponse, HttpResponse, StreamingHttpResponse
 from django.urls import reverse
-from PIL import Image, UnidentifiedImageError
+from PIL import ExifTags, Image, ImageOps, UnidentifiedImageError
 from storages.backends.s3 import S3Storage
 
 
 HEIC_UPLOAD_ERROR = 'HEIC 格式暫不支援，請先在手機「設定 → 相機 → 格式」改為「最相容」，或轉成 JPG 後再上傳'
-ALBUM_FORMAT_ERROR = '檔案內容無效或格式不支援。照片支援 JPEG、PNG、WebP，影片支援 MP4、MOV、WebM'
+ALBUM_FORMAT_ERROR = '檔案內容無效或格式不支援。照片支援 JPEG、PNG、WebP、HEIC、HEIF，影片支援 MP4、MOV、WebM'
+HEIC_DECODE_ERROR = '照片格式無法讀取，請重新選擇或改用 JPEG'
+HEIC_MAX_PIXELS = 40_000_000
 HEIC_BRANDS = {b'heic', b'heix', b'hevc', b'hevx', b'heim', b'heis', b'hevm', b'hevs', b'mif1', b'msf1'}
 MP4_BRANDS = {b'isom', b'mp41', b'mp42', b'avc1', b'dash', b'M4V ', b'MSNV', b'hvc1', b'hev1', b'F4V '}
 MP4_BRANDS.update(f'iso{version}'.encode() for version in range(1, 10))
@@ -57,11 +63,7 @@ def course_media_url(media):
     })
 
 
-def album_video_extension(upload):
-    name_extension = os.path.splitext(upload.name)[1].lower()
-    content_type = (upload.content_type or '').lower()
-    if name_extension in {'.heic', '.heif'} or content_type in {'image/heic', 'image/heif'}:
-        raise ValueError(HEIC_UPLOAD_ERROR)
+def _album_container_extension(upload):
     header = upload.read(4096)
     upload.seek(0)
     if len(header) >= 16 and header[4:8] == b'ftyp':
@@ -70,7 +72,7 @@ def album_video_extension(upload):
             raise ValueError(ALBUM_FORMAT_ERROR)
         brands = {header[8:12], *(header[i:i + 4] for i in range(16, box_size, 4))}
         if brands & HEIC_BRANDS:
-            raise ValueError(HEIC_UPLOAD_ERROR)
+            return '.heic'
         if b'qt  ' in brands:
             return '.mov'
         if brands & MP4_BRANDS:
@@ -84,7 +86,13 @@ def album_video_extension(upload):
 
 
 def validate_course_upload(upload, *, album=False):
-    video_ext = album_video_extension(upload) if album and upload else None
+    video_ext = _album_container_extension(upload) if album and upload else None
+    if video_ext == '.heic':
+        raise ValueError(HEIC_UPLOAD_ERROR)
+    return _validate_course_media(upload, video_ext, album=album)
+
+
+def _validate_course_media(upload, video_ext, *, album):
     if not upload or not upload.size:
         raise ValueError('請選擇要上傳的照片或影片')
     if not album:
@@ -112,6 +120,50 @@ def validate_course_upload(upload, *, album=False):
     return 'photo', extension
 
 
+def _convert_album_heic(upload):
+    limit = settings.COURSE_MEDIA_MAX_PHOTO_BYTES
+    if upload.size > limit:
+        raise ValueError(f'照片不可超過 {limit // (1024 * 1024)} MB')
+    try:
+        from pillow_heif import open_heif
+
+        container = open_heif(upload)
+        primary = container[container.primary_index]
+        width, height = primary.size
+    except ImportError:
+        raise ValueError(HEIC_UPLOAD_ERROR) from None
+    except (EOFError, IndexError, OSError, RuntimeError, SyntaxError, ValueError):
+        raise ValueError(HEIC_DECODE_ERROR) from None
+
+    pixel_limit = min(HEIC_MAX_PIXELS, Image.MAX_IMAGE_PIXELS or HEIC_MAX_PIXELS)
+    if width <= 0 or height <= 0 or width * height > pixel_limit:
+        raise ValueError(f'照片解析度過高（上限 {pixel_limit:,} 像素），請縮小後重新上傳')
+
+    with BytesIO() as jpeg:
+        try:
+            has_container_orientation = any(kind != 'clap' for kind, *_ in primary._c_image.transformations)
+            decoded = primary.to_pillow()
+            del primary, container
+            with decoded as image:
+                orientation = image.info.get('original_orientation')
+                # libheif applies container rotation/mirroring during decode. Restore
+                # EXIF-only orientation, which pillow-heif resets when making the Pillow image.
+                if orientation and not has_container_orientation:
+                    image.getexif()[ExifTags.Base.Orientation] = orientation
+                ImageOps.exif_transpose(image, in_place=True)
+                # Preserve color rendering while excluding EXIF, GPS, XMP and other metadata.
+                icc_profile = image.info.get('icc_profile')
+                image.info.clear()
+                with (nullcontext(image) if image.mode == 'RGB' else image.convert('RGB')) as rgb:
+                    rgb.save(jpeg, format='JPEG', quality=90, icc_profile=icc_profile)
+        except (EOFError, IndexError, OSError, RuntimeError, SyntaxError, TypeError, ValueError, StructError,
+                Image.DecompressionBombError):
+            raise ValueError(HEIC_DECODE_ERROR) from None
+        if jpeg.tell() > limit:
+            raise ValueError(f'照片轉為 JPEG 後超過 {limit // (1024 * 1024)} MB，請縮小後重新上傳')
+        return SimpleUploadedFile(f'{os.path.splitext(upload.name)[0]}.jpg', jpeg.getvalue(), 'image/jpeg')
+
+
 def save_course_upload(evaluation, user, upload):
     from .models import CourseMedia
     media_type, extension = validate_course_upload(upload)
@@ -129,20 +181,29 @@ def save_course_upload(evaluation, user, upload):
 def save_album_upload(booking, user, upload):
     from .models import CourseAlbumAsset
 
+    prepared = upload
     try:
-        media_type, extension = validate_course_upload(upload, album=True)
+        container_extension = _album_container_extension(upload) if upload else None
+        if container_extension == '.heic':
+            prepared = _convert_album_heic(upload)
+            media_type, extension = 'photo', '.jpg'
+        else:
+            media_type, extension = _validate_course_media(upload, container_extension, album=True)
     except ValueError as exc:
         if upload:
             raise ValueError(f'「{upload.name}」：{exc}') from exc
         raise
     asset = CourseAlbumAsset(booking=booking, uploaded_by=user, media_type=media_type)
     try:
-        asset.file.save(f'{booking.pk}/{uuid.uuid4().hex}{extension}', upload, save=False)
+        asset.file.save(f'{booking.pk}/{uuid.uuid4().hex}{extension}', prepared, save=False)
         asset.save()
     except Exception:
         if asset.file.name:
             asset.file.storage.delete(asset.file.name)
         raise
+    finally:
+        if prepared is not upload:
+            prepared.close()
     return asset
 
 
