@@ -41,10 +41,10 @@ const { default: App } = load('App.tsx', name => {
 })
 
 const cases = [
-  ['/privacy', '隱私權政策', 'Google 帳號基本資料', '/snowland'],
-  ['/terms', '服務條款', '取消、改期與退款', '/snowland'],
-  ['/school-a/privacy', '隱私權政策', '保存期間與保護', '/school-a'],
-  ['/school-a/terms', '服務條款', '課程安全與保險', '/school-a'],
+  ['/privacy', '隱私權政策', '客戶隱私權保障', '/snowland'],
+  ['/terms', '會員條款', '客戶服務與權利義務', '/snowland'],
+  ['/school-a/privacy', '隱私權政策', '與第三人共用個人資料之政策', '/school-a'],
+  ['/school-a/terms', '會員條款', '滑雪課程安全性免責聲明', '/school-a'],
 ]
 function render(url) {
   return renderToStaticMarkup(React.createElement(router.StaticRouter, { location: url }, React.createElement(App)))
@@ -56,9 +56,23 @@ for (const [url, title, copy, basePath] of cases) {
   assert.ok(html.includes(`<header>${basePath}</header>`), url)
   assert.ok(html.includes('mailto:land110602@gmail.com'), url)
   assert.ok(html.includes('2026-12-06'), url)
+  assert.ok(html.includes('SnowLand 滑雪學校'), url)
   assert.ok(!html.includes('待確認後替換'), url)
 }
-assert.ok(render('/privacy').includes('供登入後顯示的會員資料'))
+for (const url of ['/privacy', '/school-a/privacy']) {
+  const html = render(url)
+  const lilyEnd = html.indexOf('修正後的條款將刊登於網站上。')
+  assert.ok(lilyEnd >= 0, url)
+  for (const disclosure of [
+    '用於驗證身分的憑證及 Google 帳號基本資料，例如電子郵件、顯示名稱和大頭照網址。',
+    'Google 帳號資料用於驗證身分、建立或登入帳號及顯示會員資料。',
+    '不會出售 Google 帳號資料或用於廣告。',
+    '供登入後顯示的會員資料',
+  ]) {
+    assert.ok(html.indexOf(disclosure) > lilyEnd, url)
+  }
+  assert.ok(html.includes('<li>前項但書之情形包括不限於：<ul><li>經由您書面同意。</li>'), url)
+}
 
 for (const [language, privacyTitle, termsTitle] of [
   ['en', 'Privacy policy', 'Terms of service'],

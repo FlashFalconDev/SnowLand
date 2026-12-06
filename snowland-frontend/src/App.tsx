@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { Routes, Route, useNavigate, useLocation, useParams } from 'react-router-dom'
+import { Routes, Route, Navigate, useNavigate, useLocation, useParams } from 'react-router-dom'
 import CourseCategoryModal from '@/components/booking/CourseCategoryModal'
 import ResortModal from '@/components/booking/ResortModal'
 import CourseTypeModal from '@/components/booking/CourseTypeModal'
@@ -61,6 +61,7 @@ function App() {
     <Routes>
       <Route path="/privacy" element={<PublicLegalPage document="privacy" />} />
       <Route path="/terms" element={<PublicLegalPage document="terms" />} />
+      <Route path="/cancellation-policy" element={<Navigate to="/snowland/cancellation-policy" replace />} />
       <Route path="/:clientCode/privacy" element={<PublicLegalPage document="privacy" />} />
       <Route path="/:clientCode/terms" element={<PublicLegalPage document="terms" />} />
       <Route path="*" element={<ExistingAppRoutes />} />

@@ -5,8 +5,23 @@ import SiteHeader from '@/components/site/SiteHeader'
 import { SiteBasePathContext } from '@/components/site/SiteLink'
 import { useSiteLocale } from '@/contexts/SiteLocale'
 import { legalContact, legalUpdatedOn, publicLegalDocuments } from '@/data/site/publicLegalDocuments'
-import type { LegalDocument } from '@/data/site/publicLegalDocuments'
+import type { LegalDocument, LegalListItem } from '@/data/site/publicLegalDocuments'
 import { useSiteBasePath } from '@/hooks/useSiteBasePath'
+
+function LegalList({ items }: { items: LegalListItem[] }) {
+  return (
+    <ul>
+      {items.map(item => typeof item === 'string' ? (
+        <li key={item}>{item}</li>
+      ) : (
+        <li key={item[0]}>
+          {item[0]}
+          <LegalList items={item[1]} />
+        </li>
+      ))}
+    </ul>
+  )
+}
 
 export default function PublicLegalPage({ document: documentKey }: { document: LegalDocument }) {
   const { locale, t } = useSiteLocale()
@@ -31,10 +46,14 @@ export default function PublicLegalPage({ document: documentKey }: { document: L
           </div>
           <article className="mx-auto max-w-3xl space-y-7 px-6 py-9 text-base leading-relaxed text-[#475569] md:px-10 md:py-12 print:max-w-none print:space-y-4 print:px-0 print:py-5 print:text-black">
             <p>{introduction}</p>
-            {sections.map(([heading, text]) => (
+            {sections.map(([heading, content]) => (
               <section key={heading} className="print:break-inside-avoid">
                 <h2 className="mb-2 font-display text-lg font-semibold text-[#1f2937]">{heading}</h2>
-                <p>{text}</p>
+                {typeof content === 'string' ? (
+                  <p>{content}</p>
+                ) : (
+                  <div className="policy-content"><LegalList items={content} /></div>
+                )}
               </section>
             ))}
             <section className="print:break-inside-avoid">
