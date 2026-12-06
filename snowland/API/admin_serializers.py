@@ -2955,6 +2955,7 @@ class CustomerAdminSerializer(serializers.Serializer):
 
 class BookingScheduleAdminSerializer(serializers.ModelSerializer):
     reservation_id = serializers.IntegerField(read_only=True)
+    equipment = serializers.CharField(source='reservation.equipment', read_only=True, default='')
     coach_id = serializers.SerializerMethodField()
     ability_level = serializers.CharField(source='reservation.max_ability_level', read_only=True, default='')
     is_preferred_coach = serializers.BooleanField(source='reservation.is_preferred_coach', read_only=True, default=False)
@@ -2980,7 +2981,7 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
             'id', 'reservation_id', 'group_id', 'order_number', 'sn', 'date', 'start_time', 'end_time',
             'course_name', 'coach_name', 'coach_id', 'ability_level', 'is_preferred_coach', 'user_name', 'resort', 'campus_name', 'campus_is_active',
             'number_of_people', 'is_scheduled', 'preferred_coach_unassigned', 'is_unpaid', 'status', 'event_type',
-            'service_type',
+            'service_type', 'equipment',
         ]
         read_only_fields = fields
 

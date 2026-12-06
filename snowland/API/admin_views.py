@@ -407,7 +407,14 @@ def _equipment_assistance_calendar_item(reservation, booking, include_coach=True
         'status': 'equipment_assistance',
         'event_type': 'equipment_assistance',
         'equipment_assistance_time_label': time_label,
+        'equipment_assistance_day_type': slot.day_type,
         'linked_course_date': str(booking.date),
+        'linked_course': {
+            'booking_id': booking.pk,
+            'course_name': booking.course_name,
+            'start_time': _format_calendar_time(booking.start_time),
+            'end_time': _format_calendar_time(booking.end_time),
+        },
     }
     if include_coach:
         item['coach_name'] = reservation.preferred_coach.name if reservation.preferred_coach else ''

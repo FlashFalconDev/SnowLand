@@ -142,6 +142,34 @@ class ScheduleOrderDaysTests(TestCase):
         self.assertEqual([row['id'] for row in rows], [visible.pk])
         self.assert_order_days(rows, [14])
 
+    def test_equipment_display_metadata_keeps_the_calendar_coach_summary(self):
+        slot = EquipmentAssistanceTimeSlot.objects.create(
+            resort=self.resort, label='測試裝備協助', day_type='previous_day', start_time=time(8), end_time=time(8, 30),
+        )
+        addon = self.add_reservation(equipment='purchaseAssistanceTime', equipment_assistance_time_slot=slot)
+        in_course = self.add_reservation(equipment='assistDuringCourse')
+        lesson = self.add_booking(14, addon)
+        other_lesson = self.add_booking(14, in_course, hour=13)
+
+        response = self.api.get(self.url, {'start': '2026-12-13', 'end': '2026-12-14'})
+        self.assertEqual(response.status_code, 200)
+        assistance, course, other_course = response.data['data']['list']
+        self.assertLess(assistance['id'], 0)
+        self.assertEqual(assistance['event_type'], 'equipment_assistance')
+        self.assertEqual(assistance['equipment_assistance_day_type'], 'previous_day')
+        self.assertEqual(assistance['linked_course_date'], '2026-12-14')
+        self.assertEqual(assistance['linked_course'], {
+            'booking_id': lesson.pk, 'course_name': lesson.course_name,
+            'start_time': '09:00:00', 'end_time': '11:00:00',
+        })
+        self.assertEqual((course['id'], other_course['id']), (lesson.pk, other_lesson.pk))
+        self.assertEqual(other_course['equipment'], 'assistDuringCourse')
+        for event in (assistance, course, other_course):
+            self.assertEqual(event['coach_id'], self.coach.pk)
+            self.assertTrue(event['is_scheduled'])
+        self.assertEqual([day['booked_coaches'] for day in response.data['data']['daily_summary']], [1, 1])
+        self.assertEqual(Booking.objects.filter(reservation__in=(addon, in_course)).count(), 2)
+
     def test_campus_manager_only_gets_in_window_cards_and_own_order_summary(self):
         other_campus = Campus.objects.create(client=self.tenant, name='測試校區乙', code='qa-b')
         foreign = Client.objects.create(name='測試租戶乙', internal_code='other')
