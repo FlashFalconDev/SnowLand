@@ -767,7 +767,7 @@
       "routes": {
         "edit": "/{client_code}/console/orders/edit"
       },
-      "permission": "沿用修改與排課的權限及校區範圍。",
+      "permission": "系統計價沿用修改與排課權限。手動協商須同時具修改與排課、對帳與差額，沿用租戶及校區範圍與校區主管限制。",
       "testEnvironment": "隔離 MySQL 8.4 或記憶體 SQLite，使用原議定應收與現價不同的合成訂單。",
       "checks": [
         {
@@ -777,6 +777,14 @@
             "cd snowland-frontend; cmd /c npm test"
           ],
           "expected": "課程條件相同時，以原議定應收加減指定費、裝備協助費與人工折抵差額。已購協助換時段保留原費用，確認與排課後的應收一致，原付款及必填修改原因保留。"
+        },
+        {
+          "id": "resort-negotiated-difference",
+          "commands": [
+            "cd snowland; python manage.py test API.tests_order_amendment_resorts API.tests_order_amendment_confirm API.tests_amendment_balances API.tests_amendment_workflow API.tests_amendment_notifications API.tests_cancellation_cash_review API.tests_order_financial_adjustments --settings=snowland.test_settings",
+            "cd snowland-frontend; cmd /c npm test"
+          ],
+          "expected": "雙權限人員可在已付款台幣單的單組單純換場試算協商補退或零元，課程應收照舊。改金額、原因或換場條件須重新預覽。操作核對、原有待結差額守門及原實收退款上限有效。協商差額不可免補，已結清的協商差額觸發整單取消實收覆核。會員及無雙權限人員看不到協商原因及稽核的原算金額。"
         }
       ]
     },

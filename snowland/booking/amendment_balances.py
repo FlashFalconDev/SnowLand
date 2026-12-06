@@ -11,7 +11,7 @@ from Client.models import Client
 from Client.tenant_settings import order_refund_charge_enabled
 from Control.tenant_memberships import staff_profile
 from .amendment_workflow import (
-    ACTION_PERMISSIONS, CANCELLATION_STATUSES, REFUND_ACTIONS, apply_workflow, cash_amount,
+    ACTION_PERMISSIONS, CANCELLATION_STATUSES, REFUND_ACTIONS, apply_workflow, available_refund, cash_amount,
     payment_allows_workflow, refund_event, require_workflow_access,
 )
 from .currency import PAYMENT_CURRENCY_CODES, foreign_currency
@@ -38,7 +38,7 @@ class BalanceActionInput(StrictInput):
     expected_amount=WholeNumber(min_value=0,max_value=9007199254740991,required=False)
 
 
-def balance_data(row, *, staff=False):
+def balance_data(row, *, staff=False, include_negotiation=False):
     from .amendment_notifications import notice_receipt
     latest_event=row.events.exclude(action__in=ACTION_PERMISSIONS).order_by('-created_at','-pk').first()
     result={**({'settlement':row.currency_snapshot} if row.currency_snapshot else {}),'id':row.pk,'version':row.revision.version,'previous_total':row.previous_total,'new_total':row.new_total,
@@ -47,12 +47,18 @@ def balance_data(row, *, staff=False):
         'topup_reference':row.topup_reference,'refund_bank':row.refund_bank,'notification':notice_receipt(row,latest_event)}
     last_rejection=row.events.filter(action='reject_topup').order_by('-created_at','-pk').first() if row.status=='topup_due' else None
     result['review_message']=last_rejection.payload.get('note','') if last_rejection else ''
+    if row.is_resort_negotiated:
+        result['is_resort_negotiated'] = True
     if not staff and row.status in ('refund_account_due', 'refund_due'):
         current_refund = refund_event(row)
         result['refund_account_locked'] = bool(current_refund and current_refund.action == 'approve_refund')
     if staff:
         if details := row.revision.snapshot.get('adjustment_details'):
-            result['adjustment_details'] = {**details, 'reason': row.reason}
+            if row.is_resort_negotiated:
+                if include_negotiation:
+                    result['adjustment_details'] = details
+            else:
+                result['adjustment_details'] = {**details, 'reason': row.reason}
         events = list(row.events.select_related('actor'))
         result['events'] = [
             {'action': event.action, 'previous_status': event.previous_status, 'status': event.status,
@@ -67,8 +73,9 @@ def balance_data(row, *, staff=False):
     return result
 
 
-def group_balances(group, *, staff=False):
-    return [balance_data(row,staff=staff) for row in group.amendments.select_related('revision').order_by('-created_at','-pk')]
+def group_balances(group, *, staff=False, include_negotiation=False):
+    return [balance_data(row,staff=staff,include_negotiation=include_negotiation)
+            for row in group.amendments.select_related('revision').order_by('-created_at','-pk')]
 
 
 @transaction.atomic
@@ -136,6 +143,10 @@ def process_balance(group, actor, data, *, staff=False, scope=None, workflow=Fal
                     and not user_has_admin_permission(actor, 'order_refunds', group.client)):
                 raise PermissionDenied('部分取消的差額退款須同時具備取消與退款權限。')
             if not data.get('confirmed'):raise serializers.ValidationError({'confirmed':'請確認已於系統外完成實際退款，這裡只記錄核對結果'})
+            if row.is_resort_negotiated and -row.balance_amount > available_refund(
+                group, payment, 'TWD', require_receipt=True,
+            ):
+                raise NotificationConflict('協商退款超過可確認的實收餘額，請先核對原收款及已結清差額。')
             row.status='settled'
         else:raise NotificationConflict('目前差額狀態不能執行這項核對，請重新載入')
     else:

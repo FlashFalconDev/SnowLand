@@ -11,6 +11,9 @@ function BalanceRow({row,requestJson,url,onReload,onRefresh}) {
   const requestKey=useRef(crypto.randomUUID()),locked=useRef(false);
   const isTopup=row.status==='topup_due',isRefund=['refund_account_due','refund_due'].includes(row.status)&&!row.refund_account_locked;
   const settlement=row.settlement, nativeBalance=settlement?settlement.balance_amount:row.balance_amount;
+  const balanceLabel = row.is_resort_negotiated
+    ? nativeBalance>0?'本次協商補款':nativeBalance<0?'本次協商退款':'本次協商不收退'
+    : nativeBalance>0?'補款':nativeBalance<0?'退還差額':'差額';
   const bankKeys=['bank_name','account_number','account_holder'];
   const bankChanged=[...bankKeys,'overseas_details'].some(key=>(bank[key]||'').trim()!==(row.refund_bank?.[key]||'').trim());
   const valid=isTopup?/^[0-9]{5}$/.test(reference):bankKeys.every(key=>bank[key]?.trim())&&(row.status==='refund_account_due'||bankChanged||uncertain);
@@ -27,7 +30,7 @@ function BalanceRow({row,requestJson,url,onReload,onRefresh}) {
   };
   return <article id={`amendment-${row.id}`} className="scroll-mt-20 space-y-4 rounded-sm border border-[#dbe3ec] bg-white p-5 text-[#1f2937]">
     <div className="flex flex-wrap justify-between gap-2"><h4 className="font-semibold">第 {row.version} 版修改差額</h4><span className="rounded-full bg-[#eef4fa] px-3 py-1 text-xs font-semibold text-[#2b5f8f]">{labels[row.status]||row.status}</span></div>
-    <p className="text-sm">{nativeBalance>0?'補款':nativeBalance<0?'退還差額':'差額'}：<strong>{amount(nativeBalance,settlement?.currency)}</strong></p>
+    <p className="text-sm">{balanceLabel}：<strong>{amount(nativeBalance,settlement?.currency)}</strong></p>
     {settlement&&<p className="text-sm leading-7 text-[#64748b]">台幣計價差額基準 {amount(row.balance_amount)}；沿用訂單匯率1 TWD＝{settlement.rate} {settlement.currency}。差額以上方原幣金額收退。</p>}
     {row.review_message&&<p role="status" className="rounded bg-amber-50 p-3 text-sm text-amber-900">上次回報未通過：{row.review_message}</p>}
     {isTopup&&<section className="space-y-2 rounded bg-[#f5f8fc] p-4 text-sm"><h5 className="font-semibold">請匯款至此帳戶</h5>{['bank_name','bank_branch','account_number','account_holder'].map((key,index)=><p key={key} className="break-all">{['銀行','分行','帳號','戶名'][index]}：{row.bank_snapshot?.[key]||(key==='bank_branch'?'—':'未設定，請聯絡客服確認')}</p>)}{row.bank_snapshot?.overseas_details&&<p className="whitespace-pre-wrap">{row.bank_snapshot.overseas_details}</p>}<p className="pt-2 text-xs leading-6 text-[#64748b]">這是修改當時的收款帳戶。請確認金額並完成匯款後，再回報帳號末五碼；此頁不會自動扣款。</p></section>}

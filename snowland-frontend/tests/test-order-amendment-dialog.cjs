@@ -5,7 +5,7 @@ const compiled=ts.transpileModule(fs.readFileSync(path.join(root,'src/admin/comp
 const item={reservation_id:1,resort:'QA',course_type:'QA課程',number_of_people:1,members:[{id:4,name:'原學員'}],templates:[],coaches:[],equipment_slots:[]}
 const quote={quote_token:'signed',previous_total:9500,new_total:11500,difference_amount:2000,items:[{waiver_resign_count:2,insurance_recheck_count:1}]}
 const draft={reservation_id:1,number_of_people:2,ability_level_counts:{no_exp:2},retained_member_ids:[4],courses:[]}
-function harness(initial,items=[item]){
+function harness(initial,items=[item],paymentsHref,{canNegotiate=false,eligible=false}={}){
   const state=[...initial],refs=[],calls=[];let si=0,ri=0,fail,nextQuote=quote
   const api={fetchOrderAmendmentOptions:async()=>({items:[item]}),previewOrderAmendment:async(...args)=>{calls.push(['preview',...args]);return nextQuote},confirmOrderAmendment:async(...args)=>{calls.push(['confirm',...args]);if(fail)throw fail;return {version:2,new_total:11500,balance_amount:2000,notice:'尚未收退款'}}}
   api.previewPartialCancellation = async (id, input) => {
@@ -19,9 +19,16 @@ function harness(initial,items=[item]){
     calls.push(['partial-confirm', id, input]);return {version:3,new_total:6000,balance_amount:-input.refund_amount,notice:'QA'}
   }
   const hooks={useEffect(){},useState(initialValue){const i=si++;if(!(i in state))state[i]=typeof initialValue==='function'?initialValue():initialValue;return [state[i],value=>state[i]=typeof value==='function'?value(state[i]):value]},useRef(value){const i=ri++;return refs[i]||(refs[i]={current:value})}}
-  const context=vm.createContext({React,crypto,exports:{},require:name=>name.includes('settlementPreview')?require('./helpers/settlement-harness.cjs'):name.includes('AmendmentNoticeStatus')?{default:()=>null}:name==='react'?hooks:name==='@tanstack/react-query'?{useQuery:()=>({data:{items},isLoading:false}),useQueryClient:()=>({invalidateQueries(){}})}:api})
+  const context=vm.createContext({React,crypto,exports:{},require(name){
+    if (name==='react-router-dom') return {Link:({to,...props})=>React.createElement('a',{...props,href:to})}
+    if (name.includes('settlementPreview')) return require('./helpers/settlement-harness.cjs')
+    if (name.includes('AmendmentNoticeStatus')) return {default:()=>null}
+    if (name==='react') return hooks
+    if (name==='@tanstack/react-query') return {useQuery:()=>({data:{items,negotiated_difference_available:eligible},isLoading:false}),useQueryClient:()=>({invalidateQueries(){}})}
+    return api
+  }})
   vm.runInContext(compiled,context)
-  function render(){si=0;ri=0;return context.exports.default({orderId:42,onClose(){}})}
+  function render(){si=0;ri=0;return context.exports.default({orderId:42,onClose(){},paymentsHref,canNegotiate})}
   function find(node,predicate){if(!node||typeof node!=='object')return null;if(predicate(node))return node;for(const child of React.Children.toArray(node.props?.children)){const found=find(child,predicate);if(found)return found}return null}
   const button=name=>find(render(),node=>node.type==='button'&&node.props.children===name)
   return {state,calls,refs,render,find,button,setFailure(value){fail=value},setQuote(value){nextQuote=value}}
@@ -42,8 +49,11 @@ async function main(){
   days.button('移除這堂課').props.onClick()
   assert.equal(days.state[1].removed_booking_ids[0],9)
   assert.equal(days.button('移除這堂課').props.disabled,true,'At least one lesson must remain')
-  let ui=harness(states)
+  const paymentsHref='/qa/console/orders/payments?search=QA-42&include_test=1'
+  const paymentsLink=/<a [^>]*href="\/qa\/console\/orders\/payments\?search=QA-42&amp;include_test=1"[^>]*>前往對帳與差額<\/a>/
+  let ui=harness(states,[item],paymentsHref)
   const previewHtml=localRequire('react-dom/server').renderToStaticMarkup(ui.render())
+  assert.match(previewHtml,/<h2 id="amendment-title"[^>]*>修改課程與試算差額<\/h2>/)
   assert.match(previewHtml,/舊簽署留底/)
   assert.match(previewHtml,/本次須重新簽署：2 位；投保重新核對：1 位/)
   const nativeQuote={...quote,settlement:{currency:'JPY',rate:'4.50000000',previous_total:42750,new_total:51750,difference_amount:9000,balance_amount:9000}}
@@ -140,6 +150,21 @@ async function main(){
   const targetTemplate={...resortTemplate,id:6,name:'QA 目標模板'}
   const resortItem={...coachItem,resort_id:11,templates:[resortTemplate],discount_amount:500,
     resort_options:[{id:12,name:'QA 新雪場',templates:[targetTemplate],coaches:[],equipment_slots:[]}]}
+  for (const reason of ['請先核對付款、退款或結清原有差額，再更換雪場','已送出刷卡付款表單，請先從訂單對帳確認付款結果']) {
+    const paymentBlockedItem={...resortItem,resort_options:[],resort_blocked_reason:reason}
+    const blockedState=[1,{...draft,courses:[course]}]
+    const blockedHtml=renderMarkup(harness(blockedState,[paymentBlockedItem],paymentsHref).render())
+    assert.match(blockedHtml,/原有待結差額.*本次改課的試算差額/)
+    assert.match(blockedHtml,paymentsLink)
+    assert.doesNotMatch(blockedHtml,/上課雪場<select/)
+    const restrictedHtml=renderMarkup(harness(blockedState,[paymentBlockedItem]).render())
+    assert.match(restrictedHtml,/原有待結差額.*請由具對帳權限的人員處理/)
+    assert.doesNotMatch(restrictedHtml,/前往對帳與差額/)
+  }
+  const unavailableItem={...resortItem,resort_options:[],resort_blocked_reason:'沒有可定價模板'}
+  const unavailableHtml=renderMarkup(harness([1,{...draft,courses:[course]}],[unavailableItem],paymentsHref).render())
+  assert.match(unavailableHtml,/更換雪場：沒有可定價模板/)
+  assert.doesNotMatch(unavailableHtml,/原有待結差額|前往對帳與差額/)
   const resortUi=harness([], [resortItem])
   resortUi.find(resortUi.render(),node=>node.type==='select').props.onChange({target:{value:'1'}})
   const resortPicker=resortUi.find(resortUi.render(),node=>node.type==='select'&&React.Children.toArray(node.props.children).some(child=>child.props?.value===12))
@@ -162,6 +187,83 @@ async function main(){
   assert.equal(resortUi.calls[1][2].resort_operations_reviewed,true)
 
   const moveDraft = { ...resortUi.state[1] }
+  const invoiceState = [1,moveDraft,null,null,'QA更換雪場']
+  for(const capabilities of [{canNegotiate:false,eligible:true},{canNegotiate:true,eligible:false}]){
+    const restricted = harness(invoiceState,[resortItem],paymentsHref,capabilities)
+    assert.doesNotMatch(renderMarkup(restricted.render()),/手動協商差額|協商金額|協商原因/)
+    assert.match(renderMarkup(restricted.render()),/依目標雪場另計差額/)
+  }
+  const eligible = {canNegotiate:true,eligible:true}
+  const manual = harness(invoiceState,[resortItem],paymentsHref,eligible)
+  const mode = name=>manual.find(manual.render(),node=>node.type==='input'&&node.props.type==='radio'&&node.props.value===name)
+  assert.match(renderMarkup(manual.render()),/沿用原價.*依目標雪場另計差額.*手動協商差額/)
+  assert.equal(mode('preserve').props.checked,true)
+  mode('negotiate').props.onChange()
+  assert.equal(mode('negotiate').props.checked,true)
+  assert.equal(mode('reprice').props.checked,false)
+  const fill = (type,value)=>manual.find(manual.render(),node=>node.type===type&&node.props.required).props.onChange({target:{value}})
+  assert.equal(manual.button('預覽差額').props.disabled,true)
+  fill('input','0')
+  fill('textarea','   ')
+  assert.equal(manual.button('預覽差額').props.disabled,true)
+  fill('textarea','  QA 協商原因  ')
+  for(const amount of ['','2.5','2147483648']){
+    fill('input',amount)
+    assert.equal(manual.button('預覽差額').props.disabled,true)
+  }
+  fill('input','0')
+  const negotiatedQuote = {
+    ...preserve, preserved_balances:undefined, negotiated_difference:{system_amount:0,amount:0}, balance_amount:0,
+    items:[{...preserve.items[0],resort_change:resortMove}],
+  }
+  manual.setQuote(negotiatedQuote)
+  await manual.button('預覽差額').props.onClick()
+  const quotedChange = manual.calls[0][2][0]
+  assert.equal(quotedChange.reprice_resort,false)
+  assert.deepEqual({...quotedChange.negotiated_difference},{amount:0,reason:'QA 協商原因'})
+  assert.match(renderMarkup(manual.render()),/系統預設差額.*本次協商不收退.*目標雪場標準價/)
+
+  const review = text=>manual.find(manual.render(),node=>node.type==='label'&&node.props.children?.[1]===text)
+    .props.children[0].props.onChange({target:{checked:true}})
+  review('已核對課程、學員、原價、新價及差額')
+  review('已核對並處理上述適用事項')
+  fill('input','-500')
+  assert.equal(manual.state[2],null)
+  assert.equal(manual.state[5],false)
+  assert.equal(manual.state[10],false)
+  assert.equal(manual.button('確認保存修改').props.disabled,true)
+  manual.setQuote({...negotiatedQuote,negotiated_difference:{system_amount:0,amount:-500},balance_amount:-500})
+  await manual.button('預覽差額').props.onClick()
+  review('已核對課程、學員、原價、新價及差額')
+  fill('textarea','QA 新協商原因')
+  assert.equal(manual.state[2],null)
+  assert.equal(manual.state[5],false)
+  await manual.button('預覽差額').props.onClick()
+  const changeDate = value=>manual.find(manual.render(),node=>node.type==='input'&&node.props.type==='date')
+    .props.onChange({target:{value}})
+  changeDate('2027-01-21')
+  assert.equal(manual.state[2],null)
+  assert.equal(mode('negotiate'),null)
+  assert.match(renderMarkup(manual.render()),/僅適用單純換雪場/)
+  assert.equal(manual.button('預覽差額').props.disabled,true)
+  changeDate(course.date)
+  mode('reprice').props.onChange()
+  await manual.button('預覽差額').props.onClick()
+  const repricedChange = manual.calls.at(-1)[2][0]
+  assert.equal(repricedChange.reprice_resort,true)
+  assert.equal('negotiated_difference' in repricedChange,false)
+  mode('negotiate').props.onChange()
+  fill('input','-500')
+  fill('textarea','QA 新協商原因')
+  await manual.button('預覽差額').props.onClick()
+  review('已核對課程、學員、原價、新價及差額')
+  assert.equal(manual.button('確認保存修改').props.disabled,true)
+  review('已核對並處理上述適用事項')
+  await manual.button('確認保存修改').props.onClick()
+  const confirmation = manual.calls.at(-1)[2]
+  assert.deepEqual(confirmation.changes[0],manual.calls.at(-2)[2][0])
+  assert.equal(confirmation.resort_operations_reviewed,true)
+
   const addedCourse = { ...moveDraft.courses[0], booking_id:null, date:'2027-01-21' }
   for (const changes of [
     {number_of_people:2, ability_level_counts:{no_exp:2}},
@@ -186,6 +288,10 @@ async function main(){
   await ui.button('確認保存修改').props.onClick()
   assert.equal(ui.calls[0][1],42);assert.equal(ui.calls[0][2].changes[0],draft)
   assert.equal(ui.calls[0][2].confirmed,true);assert.equal(ui.state[3].version,2)
+  assert.match(renderMarkup(ui.render()),paymentsLink)
+  const savedWithoutHref=renderMarkup(harness(ui.state).render())
+  assert.match(savedWithoutHref,/已保存第 2 版.*請由具對帳權限的人員處理/)
+  assert.doesNotMatch(savedWithoutHref,/前往對帳與差額/)
   for(const [reason,reviewed] of [['',true],['QA',false]]){ui=harness([1,draft,quote,null,reason,reviewed,false,false,'',false]);assert.equal(ui.button('確認保存修改').props.disabled,true)}
   ui=harness([1,{...draft,ability_level_counts:{no_exp:1}},null,null,'QA',false,false,false,'',false])
   await ui.button('預覽差額').props.onClick();assert.match(ui.state[8],/加總/);assert.equal(ui.calls.length,0)
@@ -203,6 +309,7 @@ async function main(){
   const partial = harness([1,{...draft,courses:[course]}],[{...item,courses:[course]},{...item,reservation_id:2}])
   assert.equal(partial.button('移除這堂課').props.disabled,true)
   await partial.button('取消此組，保留其他課程').props.onClick()
+  assert.match(renderMarkup(partial.render()),/<h2 id="amendment-title"[^>]*>取消此組，保留其他課程<\/h2>/)
   assert.match(renderMarkup(partial.render()),/核對保險預付帳本/)
   assert.match(renderMarkup(partial.render()),/保留課程 #2/)
   assert.equal(partial.button('確認只取消此組').props.disabled,true)

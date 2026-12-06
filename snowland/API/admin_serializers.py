@@ -1888,6 +1888,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
 
     def get_revisions(self, obj):
         is_detail = getattr(self.context.get('view'), 'action', '') == 'retrieve'
+        include_negotiation = can_view_resort_negotiation(self.context)
         revisions = obj.revisions.all()
         if not is_detail:
             revisions = revisions[:20]
@@ -1901,9 +1902,9 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                 'created_at': revision.created_at,
                 **({'created_by_name': revision.snapshot.get('test_actor_name', '')}
                    if revision.change_type in ('mark_test', 'unmark_test') else {}),
-                **({'adjustment_details': revision.snapshot['adjustment_details']}
-                   if 'adjustment_details' in revision.snapshot else {}),
-                **({'snapshot': console_revision_snapshot(revision)} if is_detail else {}),
+                **({'adjustment_details': details}
+                   if (details := console_adjustment_details(revision, include_negotiation)) is not None else {}),
+                **({'snapshot': console_revision_snapshot(revision, include_negotiation)} if is_detail else {}),
             }
             for revision in revisions
         ]
@@ -2087,15 +2088,35 @@ class OrderAdminSerializer(serializers.ModelSerializer):
 IMPORT_AUDIT_FIELDS = frozenset({'import_predecessor_ids', 'import_source_order_number', 'import_payment_id'})
 
 
-def console_revision_snapshot(revision):
-    return {key: value for key, value in revision.snapshot.items() if key not in IMPORT_AUDIT_FIELDS}
+def can_view_resort_negotiation(context):
+    from .admin_permissions import can_negotiate_resort_difference
+
+    request = context.get('request')
+    return bool(request and can_negotiate_resort_difference(request.user, getattr(request, 'tenant', None)))
+
+
+def console_adjustment_details(revision, include_negotiation):
+    from booking.models import OrderAmendment
+
+    details = revision.snapshot.get('adjustment_details')
+    if (details and details.get('kind') == OrderAmendment.NEGOTIATED_RESORT_DIFFERENCE
+            and not include_negotiation):
+        return None
+    return details
+
+
+def console_revision_snapshot(revision, include_negotiation=False):
+    snapshot = {key: value for key, value in revision.snapshot.items() if key not in IMPORT_AUDIT_FIELDS}
+    if console_adjustment_details(revision, include_negotiation) is None:
+        snapshot.pop('adjustment_details', None)
+    return snapshot
 
 
 class OrderRevisionAdminSerializer(serializers.ModelSerializer):
     snapshot = serializers.SerializerMethodField()
 
     def get_snapshot(self, obj):
-        return console_revision_snapshot(obj)
+        return console_revision_snapshot(obj, can_view_resort_negotiation(self.context))
 
     created_by_name = serializers.CharField(source='created_by.username', read_only=True, default='')
 

@@ -19,6 +19,15 @@ async function main(){
   assert.equal(calls[1][0],'/orders/42/amendment-confirm/')
   assert.equal(calls[1][1],payload);assert.equal(calls[2][1].request_key,payload.request_key)
   assert.equal(JSON.stringify(payload),payloadBefore)
-  console.log('PASS actual order amendment client: separate preview/confirm endpoints, immutable draft, unchanged retry key and authoritative backend result')
+  const negotiated = [{...changes[0],resort_id:2,reprice_resort:false,negotiated_difference:{amount:0,reason:'QA 協商原因'}}]
+  const manualQuote = {...quote,difference_amount:0,negotiated_difference:{system_amount:0,amount:0},balance_amount:0}
+  Object.assign(quote,manualQuote)
+  const quoted = await context.exports.previewOrderAmendment(42,negotiated)
+  assert.deepEqual(quoted,manualQuote)
+  await context.exports.confirmOrderAmendment(42,{...payload,changes:negotiated})
+  assert.deepEqual(calls[3][1].changes[0].negotiated_difference,{amount:0,reason:'QA 協商原因'})
+  assert.equal(calls[4][1].changes,negotiated)
+  assert.equal(calls[4][1].changes[0].reprice_resort,false)
+  console.log('PASS actual order amendment client: separate endpoints, stable retry key, exact negotiated amount and reason')
 }
 main().catch(error=>{console.error(error);process.exitCode=1})

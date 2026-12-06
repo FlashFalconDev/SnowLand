@@ -1968,8 +1968,11 @@ class OrderAdminViewSet(ModelViewSet):
     @action(detail=True,methods=['post'],url_path='amendment-quote')
     def amendment_quote(self,request,*args,**kwargs):
         from rest_framework.authentication import SessionAuthentication
-        from .order_amendments import AmendmentQuoteInput, amendment_closure_warnings, quote_order_amendment
+        from .order_amendments import (
+            AmendmentQuoteInput, amendment_closure_warnings, quote_order_amendment, require_negotiated_difference_permission,
+        )
         SessionAuthentication().enforce_csrf(request)
+        require_negotiated_difference_permission(request, request.data)
         group=self.get_object()
         serializer=AmendmentQuoteInput(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -1979,13 +1982,15 @@ class OrderAdminViewSet(ModelViewSet):
 
     @action(detail=True,methods=['get','post'],url_path='amendment-balances')
     def amendment_balances(self,request,*args,**kwargs):
+        from .admin_permissions import can_negotiate_resort_difference
         from booking.amendment_balances import BalanceActionInput, balance_data, group_balances, process_balance
         from rest_framework.authentication import SessionAuthentication
         group=self.get_object()
+        include_negotiation = can_negotiate_resort_difference(request.user, request.tenant)
         if request.method=='GET':
             from django.middleware.csrf import get_token
             get_token(request._request)
-            return Response({'code':200,'data':{'items':group_balances(group,staff=True)}})
+            return Response({'code':200,'data':{'items':group_balances(group,staff=True,include_negotiation=include_negotiation)}})
         SessionAuthentication().enforce_csrf(request)
         serializer=BalanceActionInput(data=request.data);serializer.is_valid(raise_exception=True)
         row,duplicate,event=process_balance(group,request.user,serializer.validated_data,staff=True,scope=self.get_queryset())
@@ -1993,10 +1998,11 @@ class OrderAdminViewSet(ModelViewSet):
         deliver_amendment_notice(row,event)
         message = ('已確認折讓／免補，原付款保留。' if event.action == 'waive_topup'
                    else '差額核對已留底；系統沒有執行轉帳。')
-        return Response({'code':200,'data':balance_data(row,staff=True),'duplicate':duplicate,'msg':message})
+        return Response({'code':200,'data':balance_data(row,staff=True,include_negotiation=include_negotiation),'duplicate':duplicate,'msg':message})
 
     @action(detail=True, methods=['get', 'post'], url_path='amendment-workflow')
     def amendment_workflow(self, request, *args, **kwargs):
+        from .admin_permissions import can_negotiate_resort_difference
         from rest_framework.authentication import SessionAuthentication
         from booking.amendment_balances import balance_data, process_balance
         from booking.amendment_workflow import WorkflowInput, require_workflow_access, topup_path
@@ -2017,18 +2023,30 @@ class OrderAdminViewSet(ModelViewSet):
         row, duplicate, _ = process_balance(
             group, request.user, serializer.validated_data, staff=True, scope=self.get_queryset(), workflow=True,
         )
-        return Response({'code': 200, 'data': balance_data(row, staff=True), 'duplicate': duplicate})
+        return Response({'code': 200, 'data': balance_data(
+            row, staff=True, include_negotiation=can_negotiate_resort_difference(request.user, request.tenant),
+        ), 'duplicate': duplicate})
 
     @action(detail=True,methods=['get'],url_path='amendment-options')
     def amendment_options(self,request,*args,**kwargs):
-        from .order_amendments import amendment_editor_options
-        return Response({'code':200,'data':amendment_editor_options(self.get_object())})
+        from .admin_permissions import can_negotiate_resort_difference
+        from .order_amendments import amendment_editor_options, negotiated_difference_block_reason
+
+        group = self.get_object()
+        options = amendment_editor_options(group)
+        if can_negotiate_resort_difference(request.user, request.tenant):
+            options['negotiated_difference_available'] = not negotiated_difference_block_reason(
+                group, group.latest_live_payment(),
+            )
+        return Response({'code':200,'data':options})
 
     @action(detail=True,methods=['post'],url_path='amendment-confirm')
     def amendment_confirm(self,request,*args,**kwargs):
         from rest_framework.authentication import SessionAuthentication
         from .order_amendment_commit import AmendmentConfirmInput, amendment_summary, confirm_order_amendment
+        from .order_amendments import require_negotiated_difference_permission
         SessionAuthentication().enforce_csrf(request)
+        require_negotiated_difference_permission(request, request.data)
         serializer=AmendmentConfirmInput(data=request.data);serializer.is_valid(raise_exception=True)
         row,duplicate=confirm_order_amendment(request,kwargs['pk'],serializer.validated_data,self.get_queryset())
         from booking.amendment_notifications import deliver_amendment_notice

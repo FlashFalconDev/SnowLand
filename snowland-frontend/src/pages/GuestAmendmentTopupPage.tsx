@@ -5,6 +5,7 @@ import { formatPaymentValue, type PaymentCurrency } from '@/utils/settlementPrev
 type Instructions = {
   currency: PaymentCurrency
   amount: number
+  is_resort_negotiated?: boolean
   bank: { bank_name: string; bank_branch?: string; account_number: string; account_holder: string; overseas_details?: string }
 }
 
@@ -60,7 +61,7 @@ export default function GuestAmendmentTopupPage() {
     {error ? <p role="alert" className="rounded-lg bg-amber-50 p-4">{error}</p>
       : !instructions ? <p role="status">正在確認補款資訊…</p>
         : <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5">
-          <p>應補款金額 <strong className="text-xl">{formatPaymentValue(instructions.amount, instructions.currency)}</strong></p>
+          <p>{instructions.is_resort_negotiated ? '本次協商補款' : '應補款金額'} <strong className="text-xl">{formatPaymentValue(instructions.amount, instructions.currency)}</strong></p>
           <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2">
             <dt>銀行</dt><dd className="break-words">{instructions.bank.bank_name}</dd>
             {instructions.bank.bank_branch && <><dt>分行</dt><dd className="break-words">{instructions.bank.bank_branch}</dd></>}

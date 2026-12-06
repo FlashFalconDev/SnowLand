@@ -12,7 +12,7 @@ from django.shortcuts import get_object_or_404
 from Resorts.models import OperatingPolicy, PaymentAccount
 
 from .models import (
-    Booking, CancellationRequest, CourseEvaluation, NotificationDelivery, OrderLoyalty, OrderRevision, Payment,
+    Booking, CancellationRequest, CourseEvaluation, NotificationDelivery, OrderAmendment, OrderLoyalty, OrderRevision, Payment,
     Reservation, ReservationGroup, SharedCourseClass,
 )
 from .schedule_publication import visible_assignments
@@ -376,6 +376,12 @@ def first_course_start(group):
         'bookings__date', 'bookings__start_time').first()
 
 
+def settled_resort_negotiations(group):
+    return group.amendments.filter(
+        status='settled', revision__snapshot__adjustment_details__kind=OrderAmendment.NEGOTIATED_RESORT_DIFFERENCE,
+    )
+
+
 def calculate_refund(group):
     active_courses = group.reservations.live().exclude(status__in=['deleted', 'cancelled'])
     now = timezone.localtime()
@@ -393,7 +399,8 @@ def calculate_refund(group):
     refundable = Decimal(original_amount) * Decimal(refund_percent) / Decimal(100)
     handling_fee = Decimal(original_amount) * Decimal(policy.cancellation_fee_percent) / Decimal(100)
     refund_amount = max(Decimal(0), refundable - handling_fee).quantize(Decimal('1'), rounding=ROUND_HALF_UP)
-    requires_cash_review = outstanding_amendments(group).exists()
+    has_settled_resort_negotiations = settled_resort_negotiations(group).exists()
+    requires_cash_review = has_settled_resort_negotiations or outstanding_amendments(group).exists()
     from .currency import foreign_currency, received_settlement_summary
     if foreign_currency((group.currency_snapshot or {}).get('currency')):
         receipt=received_settlement_summary(group)
@@ -408,6 +415,8 @@ def calculate_refund(group):
         'requires_cash_review': requires_cash_review,
         'available_rules': rules,
     }
+    if has_settled_resort_negotiations:
+        result['has_settled_resort_negotiations'] = True
     from .currency import cancellation_settlement
     settlement=cancellation_settlement(group,original_amount,result['refund_amount'])
     if settlement and 'refund_base_amount' in settlement:
@@ -453,6 +462,7 @@ def request_cancellation(group, *, reason, reason_note='', bank=None, user=None,
     overseas=overseas.strip()
     bank = {key: bank.get(key, '').strip() for key in ('bank_name', 'account_number', 'account_holder')}
     preview = calculate_refund(group)
+    has_settled_resort_negotiations = preview.pop('has_settled_resort_negotiations', False)
     if preview.pop('course_started'):
         raise ValueError('首堂課已開始或已過，無法申請取消，請聯絡客服')
     quoted_settlement = preview.pop('settlement', None)
@@ -460,11 +470,18 @@ def request_cancellation(group, *, reason, reason_note='', bank=None, user=None,
     values = preview
     if preview['requires_cash_review']:
         if manual_refund_amount is not None or selected_rule_days_before is not None:
+            if has_settled_resort_negotiations:
+                raise ValueError('訂單有已結清的協商差額，請先建立取消申請，再由行政核對實收款及退款金額')
             raise ValueError('訂單有未結清差額，請先建立取消申請，再由行政核對實收款及退款金額')
         # Zero is only a storage placeholder, never a quoted or approved refund.
         values['refund_amount'] = 0
         values['cash_review_snapshot'] = {'outstanding_amendments': list(
             outstanding_amendments(group).values('id','balance_amount','status','currency_snapshot'))}
+        if has_settled_resort_negotiations:
+            values['cash_review_snapshot']['settled_resort_negotiations'] = [
+                {'id': pk, 'balance_amount': amount}
+                for pk, amount in settled_resort_negotiations(group).values_list('id', 'balance_amount')
+            ]
     calculation_mode = 'auto'
     if manual_refund_amount is not None and selected_rule_days_before is not None:
         raise ValueError('指定方案與手動金額只能選一種')

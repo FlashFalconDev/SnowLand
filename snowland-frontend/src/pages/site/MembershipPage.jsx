@@ -414,7 +414,7 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
       {insuranceNotice?.status === 'active' && !insuranceNotice.is_draft && insuranceNotice.body && (
         <section className="min-w-0 rounded-sm border border-[#b6d6ec] bg-[#eef4fa] p-4 [overflow-wrap:anywhere]">
           <h6 className="font-semibold text-[#1e4e73]">{insuranceNotice.title}</h6>
-          <p className="mt-2 whitespace-pre-wrap text-sm leading-7 text-[#475569]">{insuranceNotice.body}</p>
+          <p className="mt-3 max-h-72 overflow-y-auto rounded-sm border border-[#dbe3ec] bg-white p-4 text-sm leading-7 text-[#475569] whitespace-pre-wrap">{insuranceNotice.body}</p>
         </section>
       )}
       {insuranceClosed && <p role="status" className="rounded-sm bg-amber-50 p-3 text-sm text-amber-900">
