@@ -66,7 +66,10 @@ export interface CoachCourseCompletion {
   reservation_id: number
   order_number: string
   course_name: string
-  sessions: { id: number; date: string; start_time: string; end_time: string }[]
+  sessions: {
+    id: number; date: string; start_time: string; end_time: string
+    can_save_draft: boolean; draft_blocked_reason: string
+  }[]
   completed: boolean
   blocked_reason: string
   evaluations: PendingEvaluation[]

@@ -7,6 +7,7 @@ from rest_framework import serializers
 
 from Client.models import Client
 from booking.amendment_workflow import CANCELLATION_STATUSES, available_refund, original_receipt
+from booking.assessment import UNSUBMITTED_COACH_DRAFT
 from booking.capacity import lock_booking_resources
 from booking.course_cache import clear_course_data_cache
 from booking.currency import amendment_settlement, order_settlement
@@ -49,7 +50,7 @@ def quote_partial_cancellation(group, data, actor):
     if (target.status == 'completed' or not bookings.exists()
             or any((lesson.date, lesson.start_time) <= (now.date(), now.time()) for lesson in bookings)):
         raise NotificationConflict('此組已開始、已完課，或缺少可確認的上課時間。')
-    if any(lesson.evaluations.exists() or lesson.payroll_lines.exists() for lesson in bookings):
+    if any(lesson.evaluations.exclude(UNSUBMITTED_COACH_DRAFT).exists() or lesson.payroll_lines.exists() for lesson in bookings):
         raise NotificationConflict('此組已留有評量或薪資紀錄，請先由承辦核對。')
 
     payment = group.latest_live_payment()

@@ -33,7 +33,10 @@ from booking.models import (
     NotificationDelivery, OrderRevision, StaffBookingLink, BookingClosure,
 )
 from booking.staff_link_snapshot import public_staff_cart_snapshot
-from booking.assessment import RUBRIC_LOCATION, TECHNICAL_KEY, school_rubric, technical_snapshot, validate_review
+from booking.assessment import (
+    COACH_DRAFT_KEY, RUBRIC_LOCATION, TECHNICAL_KEY, public_coach_assessment,
+    school_rubric, technical_snapshot, validate_review,
+)
 from booking.coach_pre_course_summary import COACH_SUMMARY_LOCATION, summary_settings, validate_summary_fields
 from booking.legal_documents import INSURANCE_NOTICE_LOCATION_KEY, WAIVER_LOCATION_KEY, versioned_insurance_notice_metadata, versioned_waiver_metadata
 from booking.marketing_source import display_marketing_source
@@ -2575,8 +2578,7 @@ class CourseEvaluationAdminSerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         result = super().to_representation(instance)
-        if isinstance(result['coach_assessment'], dict):
-            result['coach_assessment'] = {key: value for key, value in result['coach_assessment'].items() if key != TECHNICAL_KEY}
+        result['coach_assessment'] = public_coach_assessment(result['coach_assessment'])
         return result
 
     def get_available_trails(self, obj):
@@ -2647,6 +2649,8 @@ class CourseEvaluationAdminSerializer(serializers.ModelSerializer):
         if 'coach_assessment' in attrs:
             if not isinstance(attrs['coach_assessment'], dict) or TECHNICAL_KEY in attrs['coach_assessment']:
                 raise serializers.ValidationError({'coach_assessment': '技術評分必須使用學習評量表單'})
+            if COACH_DRAFT_KEY in attrs['coach_assessment']:
+                raise serializers.ValidationError({'coach_assessment': '不能修改評量草稿狀態'})
             if existing:
                 attrs['coach_assessment'][TECHNICAL_KEY] = existing
         if 'skill_review' in attrs:
@@ -2667,6 +2671,14 @@ class CourseEvaluationAdminSerializer(serializers.ModelSerializer):
             attrs['coach_assessment'] = assessment
             existing = snapshot
         completed_at = attrs.get('completed_at', getattr(self.instance, 'completed_at', None))
+        previous_assessment = getattr(self.instance, 'coach_assessment', None)
+        if isinstance(previous_assessment, dict) and COACH_DRAFT_KEY in previous_assessment:
+            if completed_at:
+                assessment = dict(attrs.get('coach_assessment', previous_assessment))
+                assessment.pop(COACH_DRAFT_KEY, None)
+                attrs['coach_assessment'] = assessment
+            elif 'coach_assessment' in attrs:
+                attrs['coach_assessment'][COACH_DRAFT_KEY] = True
         if completed_at:
             notes = attrs.get('coach_notes', getattr(self.instance, 'coach_notes', ''))
             progress = attrs.get('learning_progress', getattr(self.instance, 'learning_progress', {}))
@@ -2697,11 +2709,24 @@ class CoachCourseEvaluationSerializer(CourseEvaluationAdminSerializer):
         return CourseMediaAdminSerializer(obj.media.all(), many=True, context=self.context).data
 
     def validate(self, attrs):
+        from booking.operations import evaluation_start_block_reason
+
         protected = {'booking', 'member', 'coach', 'self_assessment'} & set(self.initial_data)
         if protected:
             raise serializers.ValidationError({field: '教練不能修改此欄位' for field in protected})
         if attrs.get('new_media', {}).get('is_public'):
             raise serializers.ValidationError({'new_media': '教練課程媒體僅供會員查看，不能直接公開'})
+        booking = self.instance.booking
+        if booking.reservation.status == 'completed':
+            now = timezone.localtime()
+            reason = evaluation_start_block_reason(booking, now)
+            if reason:
+                raise serializers.ValidationError({'msg': reason})
+            if attrs.get('completed_at') and any(
+                (lesson.date, lesson.end_time) > (now.date(), now.time())
+                for lesson in booking.reservation.bookings.live()
+            ):
+                raise serializers.ValidationError({'msg': '還有課程尚未結束，不能送出評量'})
         return super().validate(attrs)
 
 

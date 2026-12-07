@@ -66,6 +66,25 @@ def course_completion_block_reason(reservation, bookings, paid, now):
     return ''
 
 
+def evaluation_start_block_reason(booking, now):
+    if (booking.date, booking.start_time) > (now.date(), now.time()):
+        return '課程尚未開始，還不能填寫評量'
+    return ''
+
+
+def evaluation_draft_block_reason(reservation, booking, paid, now):
+    if reservation.status in ('cancelled', 'deleted'):
+        return '此課程已取消，無法填寫評量'
+    if reservation.status != 'completed':
+        if reservation.status not in COURSE_COMPLETION_STATUSES:
+            return '請先完成排課與教練確認'
+        if not paid:
+            return '付款尚未確認，不能填寫評量'
+        if not reservation.preferred_coach_id or not booking.is_scheduled:
+            return '請先排定這堂課的教練與時段'
+    return evaluation_start_block_reason(booking, now)
+
+
 def sync_pending_assessment_coach(reservation):
     """Keep existing assessments with the current assignment under the order lock."""
     if reservation.status == 'completed' or not reservation.preferred_coach_id:

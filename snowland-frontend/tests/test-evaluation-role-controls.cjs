@@ -33,7 +33,7 @@ function render(canEdit, editing, mediaUrl = '', selectedTrails) {
   })
   vm.runInContext(compile(card, 'evaluation.tsx'), context)
   const html = renderToStaticMarkup(React.createElement(context.EvaluationCard, { row: { ...row, can_edit_assessment: canEdit } }))
-  return { html, calls, save: () => mutation.mutationFn() }
+  return { html, calls, save: () => mutation.mutationFn('submit') }
 }
 
 async function main() {

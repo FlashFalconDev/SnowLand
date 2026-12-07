@@ -54,7 +54,7 @@ from Control.views import login_required_control
 from .funcNewebpay import neweb_pay_request
 from .legal_documents import INSURANCE_NOTICE_LOCATION_KEY, get_current_insurance_notice, get_current_waiver, course_waiver_revision
 from .pre_course_questions import required_answers_complete, saved_section_answers, section_questions, validate_answers
-from .assessment import RUBRIC_LOCATION, TECHNICAL_KEY, learning_reports
+from .assessment import RUBRIC_LOCATION, learning_reports, public_coach_assessment
 from .coach_pre_course_summary import COACH_SUMMARY_LOCATION, experience_assessment_enabled
 from .capacity import (
     PAYMENT_CAPACITY_CODE, Slot, capacity_payment_hold, cart_booking_slots, checkout_booking_conflicts,
@@ -3341,12 +3341,11 @@ class MemberCenterAPI(APIView):
             'learner_id': evaluation.member.learner_id,
             'coach': evaluation.coach.name if evaluation.coach else '教練',
             'self_assessment': evaluation.self_assessment,
-            'coach_assessment': {key: value for key, value in evaluation.coach_assessment.items() if key != TECHNICAL_KEY}
-            if isinstance(evaluation.coach_assessment, dict) else evaluation.coach_assessment,
+            'coach_assessment': public_coach_assessment(evaluation.coach_assessment) if evaluation.completed_at else {},
             'technical_assessment': skill_reports.get(evaluation.pk, []),
-            'learning_progress': evaluation.learning_progress,
-            'trail_names': trail_names_as_list(evaluation.trail_names),
-            'coach_notes': evaluation.coach_notes,
+            'learning_progress': evaluation.learning_progress if evaluation.completed_at else {},
+            'trail_names': trail_names_as_list(evaluation.trail_names) if evaluation.completed_at else [],
+            'coach_notes': evaluation.coach_notes if evaluation.completed_at else '',
             'completed_at': evaluation.completed_at.isoformat() if evaluation.completed_at else None,
             'media': [{
                 'id': media.id,
