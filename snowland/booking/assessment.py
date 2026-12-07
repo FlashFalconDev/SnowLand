@@ -18,6 +18,10 @@ DISCIPLINES = ('snowboard', 'ski')
 RATINGS = ('1', '2', '3')
 
 
+def has_coach_draft(assessment):
+    return isinstance(assessment, dict) and COACH_DRAFT_KEY in assessment
+
+
 def public_coach_assessment(assessment):
     if not isinstance(assessment, dict):
         return assessment

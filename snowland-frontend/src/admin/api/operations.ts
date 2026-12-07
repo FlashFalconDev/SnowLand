@@ -51,6 +51,7 @@ export interface PayrollStatement {
 
 export interface Evaluation {
   can_edit_assessment: boolean
+  is_coach_draft?: boolean
   skill_snapshot?: SkillSnapshot | null
   id: number; booking: number; member: number; member_name: string; member_nickname?: string; coach_name: string; course_date: string
   evaluation_display_name?: string | null

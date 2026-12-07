@@ -72,6 +72,12 @@ def evaluation_start_block_reason(booking, now):
     return ''
 
 
+def evaluation_end_block_reason(bookings, now):
+    if any((lesson.date, lesson.end_time) > (now.date(), now.time()) for lesson in bookings):
+        return '還有課程尚未結束，不能送出評量或加入課程附件'
+    return ''
+
+
 def evaluation_draft_block_reason(reservation, booking, paid, now):
     if reservation.status in ('cancelled', 'deleted'):
         return '此課程已取消，無法填寫評量'

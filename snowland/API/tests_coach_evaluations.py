@@ -20,6 +20,7 @@ from Coach.payroll import calculate_payroll_statement
 from Control.models import TenantStaffMembership, UserProfile
 from Coursekit.models import CourseCategory, CoursePricing, CourseTemplate, CourseType
 from Resorts.models import Campus, Resorts
+from booking.assessment import COACH_DRAFT_KEY
 from booking.insurance_cutoff import insurance_course_dates
 from booking.loyalty import DEFAULT_RULES, start_order_loyalty, sync_order_loyalty
 from booking.models import (
@@ -363,7 +364,7 @@ class CoachCourseCompletionTests(TestCase):
                 self.assertEqual(response.status_code, 400, response.data)
                 self.assertIn(message, response.data['msg'])
                 denied = self.api.patch(self.lesson_url(booking, member), {'coach_notes': '不可存草稿'}, format='json')
-                self.assertEqual(denied.status_code, 400, denied.data)
+                self.assertEqual(denied.status_code, 400)
                 self.assertFalse(self.rows(booking=booking.pk)[0]['sessions'][0]['can_save_draft'])
                 self.assertFalse(reservation.group.revisions.exists())
                 self.assertFalse(CourseEvaluation.objects.filter(member=member).exists())
@@ -376,15 +377,16 @@ class CoachCourseCompletionTests(TestCase):
         )
         start = datetime.combine(booking.date, booking.start_time, tzinfo=TAIPEI).astimezone(datetime_timezone.utc)
         url = self.lesson_url(booking, member)
-        with timezone.override(TAIPEI), patch('booking.operations.timezone.now', return_value=start - timedelta(seconds=1)):
+        with timezone.override(datetime_timezone.utc), patch('booking.operations.timezone.now', return_value=start - timedelta(seconds=1)):
             course = self.rows(booking=booking.pk)[0]
             self.assertFalse(course['sessions'][0]['can_save_draft'])
             self.assertEqual(course['evaluations'], [])
             for data in ({'coach_notes': 'QA'}, {'completed_at': start.isoformat()}):
                 denied = self.api.patch(url, data, format='json')
-                self.assertEqual((denied.status_code, denied.data['msg']), (400, '課程尚未開始，還不能填寫評量'))
+                self.assertEqual(denied.status_code, 400)
+                self.assertEqual(denied.data['msg'], '課程尚未開始，還不能填寫評量')
             self.assertFalse(CourseEvaluation.objects.filter(booking=booking).exists())
-        with timezone.override(TAIPEI), patch('booking.operations.timezone.now', return_value=start):
+        with timezone.override(datetime_timezone.utc), patch('booking.operations.timezone.now', return_value=start):
             course = self.rows(booking=booking.pk)[0]
             self.assertEqual([session['can_save_draft'] for session in course['sessions']], [True, False])
             self.assertEqual({(row['booking'], row['member']) for row in course['evaluations']},
@@ -429,6 +431,7 @@ class CoachCourseCompletionTests(TestCase):
         _, legacy_booking, legacy_member = self.course(status='completed')
         legacy = CourseEvaluation.objects.create(
             booking=legacy_booking, member=legacy_member, coach=self.coach, coach_notes='舊評語', trail_names=['舊雪道'],
+            coach_assessment={'turn': '舊評量'}, learning_progress={'brake': '舊進度'},
         )
         clients = [APIClient(), APIClient()]
         for client, viewer in zip(clients, (self.learner, guardian)):
@@ -448,8 +451,11 @@ class CoachCourseCompletionTests(TestCase):
             'action': 'submit_satisfaction', 'evaluation_id': evaluation.pk, 'rating': 4,
         }, format='json')
         self.assertEqual(feedback.status_code, 200, feedback.data)
-        self.assertEqual(learning_record(clients[0], legacy.pk)['coach_notes'], '')
-        self.assertEqual(learning_record(clients[0], legacy.pk)['trail_names'], [])
+        legacy_record = learning_record(clients[0], legacy.pk)
+        self.assertEqual(legacy_record['coach_notes'], '舊評語')
+        self.assertEqual(legacy_record['trail_names'], ['舊雪道'])
+        self.assertEqual(legacy_record['coach_assessment'], {'turn': '舊評量'})
+        self.assertEqual(legacy_record['learning_progress'], {'brake': '舊進度'})
         for client in clients:
             row = learning_record(client, evaluation.pk)
             self.assertEqual(row['coach_notes'], '')
@@ -465,11 +471,165 @@ class CoachCourseCompletionTests(TestCase):
             'completed_at': timezone.now().isoformat(),
         }, format='json')
         self.assertEqual(submitted.status_code, 200, submitted.data)
+        evaluation.refresh_from_db()
+        self.assertNotIn(COACH_DRAFT_KEY, evaluation.coach_assessment)
         for client in clients:
             row = learning_record(client, evaluation.pk)
             for field in ('coach_notes', 'coach_assessment', 'learning_progress', 'trail_names'):
                 self.assertEqual(row[field], saved.data[field])
             self.assertEqual(row['technical_assessment'][0]['level'], 1)
+
+    def test_stale_draft_cannot_overwrite_a_submitted_assessment(self):
+        reservation, booking, member = self.course()
+        stale_tab = APIClient()
+        stale_tab.force_authenticate(self.coach_user)
+        self.assertIsNone(self.rows(api=stale_tab, booking=booking.pk)[0]['evaluations'][0]['completed_at'])
+        submitted = self.submit_assessment(booking, member)
+        url = self.lesson_url(booking, member)
+        stale = {'coach_notes': '私人草稿', 'trail_names': ['草稿雪道']}
+        for confirmed in (False, True):
+            with self.subTest(confirmed=confirmed):
+                if confirmed:
+                    self.assertEqual(self.confirm(reservation).status_code, 200)
+                denied = stale_tab.patch(url, stale, format='json')
+                self.assertEqual(denied.status_code, 400, denied.data)
+                self.assertEqual(denied.data['code'], 'evaluation_already_submitted')
+        member_api = APIClient()
+        member_api.force_authenticate(self.learner)
+        member_url = '/booking/snowland/api/member-center/'
+        row = member_api.get(member_url).data['learning_records'][0]
+        self.assertEqual((row['coach_notes'], row['trail_names']), (submitted['coach_notes'], []))
+        corrected = self.api.patch(url, {
+            'coach_notes': '教練正式修正', 'completed_at': submitted['completed_at'],
+        }, format='json')
+        self.assertEqual(corrected.status_code, 200, corrected.data)
+        row = member_api.get(member_url).data['learning_records'][0]
+        self.assertEqual(row['coach_notes'], '教練正式修正')
+
+    def test_draft_marks_prefilled_and_legacy_rows_and_admin_edits_preserve_it(self):
+        reservation, booking, member = self.course()
+        legacy_member = MemberDetail.objects.create(reservation=reservation, user=self.learner)
+        legacy = CourseEvaluation.objects.create(
+            booking=booking, member=legacy_member, coach=self.coach,
+            coach_assessment={'legacy': '內容'}, coach_notes='舊評語',
+        )
+        self.assertEqual(self.confirm(reservation).status_code, 200)
+        prefilled = CourseEvaluation.objects.get(booking=booking, member=member)
+        member_api = APIClient()
+        member_api.force_authenticate(self.learner)
+        member_url = '/booking/snowland/api/member-center/'
+        admin_prefix = '/api/admin/snowland/evaluations/'
+        rejected = self.admin.patch(f'{admin_prefix}{legacy.pk}/', {
+            'coach_assessment': {COACH_DRAFT_KEY: True},
+        }, format='json')
+        self.assertEqual(rejected.status_code, 400, rejected.data)
+        self.assertIn('coach_assessment', rejected.data)
+        for evaluation in (prefilled, legacy):
+            with self.subTest(evaluation=evaluation.pk):
+                saved = self.api.patch(self.lesson_url(booking, evaluation.member), {
+                    'coach_notes': '私人草稿',
+                }, format='json')
+                self.assertEqual(saved.status_code, 200, saved.data)
+                self.assertEqual(saved.data['id'], evaluation.pk)
+                self.assertTrue(saved.data['is_coach_draft'])
+                evaluation.refresh_from_db()
+                self.assertIs(evaluation.coach_assessment.get(COACH_DRAFT_KEY), True)
+                admin_url = f'{admin_prefix}{evaluation.pk}/'
+                denied = self.admin.patch(admin_url, {
+                    'coach_assessment': {COACH_DRAFT_KEY: False},
+                }, format='json')
+                self.assertEqual(denied.status_code, 400, denied.data)
+                edited = self.admin.patch(admin_url, {
+                    'coach_assessment': {'turn': '已評估'}, 'coach_notes': '仍為私人草稿',
+                }, format='json')
+                self.assertEqual(edited.status_code, 200, edited.data)
+                self.assertEqual(edited.data['coach_assessment'], {'turn': '已評估'})
+                evaluation.refresh_from_db()
+                self.assertIs(evaluation.coach_assessment.get(COACH_DRAFT_KEY), True)
+                records = member_api.get(member_url).data['learning_records']
+                row = next(record for record in records if record['id'] == evaluation.pk)
+                self.assertEqual((row['coach_notes'], row['coach_assessment']), ('', {}))
+
+    def test_early_admin_completion_does_not_unlock_coach_submission_or_correction(self):
+        reservation, booking, member = self.course()
+        last_lesson = Booking.objects.create(
+            reservation=reservation, date=booking.date, start_time=time(13), end_time=time(15), is_scheduled=True,
+        )
+        start = datetime.combine(booking.date, booking.start_time, tzinfo=TAIPEI)
+        end = datetime.combine(last_lesson.date, last_lesson.end_time, tzinfo=TAIPEI)
+        url = self.lesson_url(booking, member)
+        media_only = {'new_media': {'media_type': 'photo', 'url': 'https://example.test/lesson.jpg'}}
+        # Completed data can already exist before the scheduled end, e.g. from the admin API.
+        Reservation.objects.filter(pk=reservation.pk).update(status='completed')
+        evaluation = CourseEvaluation.objects.create(booking=booking, member=member, coach=self.coach)
+        with patch('booking.operations.timezone.now', return_value=start - timedelta(seconds=1)):
+            other_member = MemberDetail.objects.create(reservation=reservation)
+            other_evaluation = CourseEvaluation.objects.create(booking=last_lesson, member=other_member, coach=self.coach)
+            admin_updated = self.admin.patch(f'/api/admin/snowland/evaluations/{other_evaluation.pk}/', {
+                'coach_notes': '後台評量', 'completed_at': start.isoformat(),
+            }, format='json')
+            self.assertEqual(admin_updated.status_code, 200, admin_updated.data)
+            detail = f'{self.evaluations_url}{evaluation.pk}/'
+            for target in (url, detail):
+                denied = self.api.patch(target, {'coach_notes': '過早'}, format='json')
+                self.assertEqual(denied.status_code, 400, denied.data)
+                self.assertIn('尚未開始', str(denied.data))
+        review = {'coach_notes': '已評估', 'completed_at': end.isoformat()}
+        with patch('booking.operations.timezone.now', return_value=end - timedelta(seconds=1)):
+            saved = self.api.patch(url, {'coach_notes': '私人草稿'}, format='json')
+            self.assertEqual(saved.status_code, 200, saved.data)
+            for target in (url, detail):
+                for data in (review, media_only):
+                    denied = self.api.patch(target, data, format='json')
+                    self.assertEqual(denied.status_code, 400, denied.data)
+                    self.assertIn('尚未結束', str(denied.data))
+        with patch('booking.operations.timezone.now', return_value=end):
+            attached = self.api.patch(url, media_only, format='json')
+            self.assertEqual(attached.status_code, 200, attached.data)
+            self.assertIsNone(attached.data['completed_at'])
+            self.assertTrue(attached.data['is_coach_draft'])
+            evaluation.refresh_from_db()
+            self.assertEqual(evaluation.coach_notes, '私人草稿')
+            self.assertEqual(evaluation.media.count(), 1)
+            submitted = self.api.patch(url, review, format='json')
+            self.assertEqual(submitted.status_code, 200, submitted.data)
+            self.assertFalse(submitted.data['is_coach_draft'])
+            corrected = self.api.patch(detail, {'coach_notes': '正式修正'}, format='json')
+            self.assertEqual(corrected.status_code, 200, corrected.data)
+
+    def test_empty_completed_at_is_rejected_and_does_not_create_a_draft(self):
+        _, booking, member = self.course()
+        response = self.api.patch(self.lesson_url(booking, member), {
+            'completed_at': '', 'coach_notes': '不得保存',
+        }, format='json')
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('completed_at', response.data)
+        self.assertFalse(CourseEvaluation.objects.filter(booking=booking, member=member).exists())
+
+    def test_draft_endpoint_refuses_other_coaches_tenants_and_removed_learners(self):
+        reservation, booking, member = self.course()
+        another_user = User.objects.create_user('different-coach')
+        Coach.objects.create(client=self.school, user=another_user, name='QA Other')
+        TenantStaffMembership.objects.create(client=self.school, user=another_user, is_coach=True, role='coach')
+        another_api = APIClient()
+        another_api.force_authenticate(another_user)
+        tenant = Client.objects.create(name='Other School', internal_code='other')
+        foreign_coach = Coach.objects.create(client=tenant, user=self.coach_user, name='QA Foreign')
+        TenantStaffMembership.objects.create(client=tenant, user=self.coach_user, is_coach=True, role='coach')
+        _, foreign_booking, foreign_member = self.course(coach=foreign_coach, tenant=tenant)
+        inactive = MemberDetail.objects.create(reservation=reservation, is_active=False)
+        removed = MemberDetail.objects.create(reservation=reservation)
+        removed.delete()
+        for api, url in (
+            (another_api, self.lesson_url(booking, member)),
+            (self.api, self.lesson_url(foreign_booking, foreign_member)),
+            (self.api, self.lesson_url(booking, inactive)),
+            (self.api, self.lesson_url(booking, removed)),
+        ):
+            with self.subTest(url=url):
+                response = api.patch(url, {'coach_notes': '不得保存'}, format='json')
+                self.assertEqual(response.status_code, 404, getattr(response, 'data', None))
+        self.assertFalse(CourseEvaluation.objects.exists())
 
     def test_draft_keeps_payroll_loyalty_insurance_and_reminder_eligibility_tied_to_course_completion(self):
         reservation, booking, member = self.course()
@@ -707,7 +867,9 @@ class CoachCourseCompletionTests(TestCase):
             confirmed = self.confirm(reservation, admin=True)
         else:
             notes = '已能安全煞車並換刃'
-            saved = replacement_api.patch(lesson_url, {'coach_notes': notes}, format='json')
+            saved = replacement_api.patch(lesson_url, {
+                'coach_notes': notes, 'completed_at': submitted['completed_at'],
+            }, format='json')
             self.assertEqual(saved.status_code, 200, saved.data)
             confirmed = replacement_api.patch(self.completion_url, {'reservation_id': reservation.pk}, format='json')
         self.assertEqual(confirmed.status_code, 200, confirmed.data)
@@ -734,7 +896,9 @@ class CoachCourseCompletionTests(TestCase):
         self.assertEqual((row['id'], row['coach']), (submitted['id'], replacement.pk))
         self.assertEqual(CourseEvaluation.objects.get(pk=submitted['id']).coach_id, self.coach.pk)
 
-        saved = replacement_api.patch(self.lesson_url(booking, member), {'coach_notes': '已複核評語'}, format='json')
+        saved = replacement_api.patch(self.lesson_url(booking, member), {
+            'coach_notes': '已複核評語', 'completed_at': submitted['completed_at'],
+        }, format='json')
         self.assertEqual(saved.status_code, 200, saved.data)
         self.assertEqual(CourseEvaluation.objects.get(pk=submitted['id']).coach_id, replacement.pk)
         CourseEvaluation.objects.filter(pk=submitted['id']).update(coach=self.coach)

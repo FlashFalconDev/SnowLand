@@ -348,11 +348,11 @@ function EvaluationsPanel({ coachView = false }: { coachView?: boolean }) {
   const currentPage = data?.page || 1
   const totalPages = data?.total_pages || 0
   const renderCards = (rows: Evaluation[]) => <div className="grid gap-3 xl:grid-cols-2">{rows.map(row =>
-    <EvaluationCard key={row.id} row={row} coachView={coachView} rubric={rubric.data}
+    <EvaluationCard key={`${row.id}-${Boolean(row.completed_at)}`} row={row} coachView={coachView} rubric={rubric.data}
       albumUrl={dateFilters ? `${evaluationsUrl}?booking=${row.booking}` : undefined} />)}</div>
   return <section className={cardClass}>
     <h2 className="font-semibold text-gray-900 dark:text-white">{booking ? '這堂課的學員評量' : '學員進度與課程紀錄'}</h2>
-    <p className="mb-4 mt-1 text-xs text-gray-500 dark:text-gray-400">{coachView ? '每堂開始後可以儲存私人草稿。整組課程結束後，可分開送出評量和確認完課。會員可在確認完課後查看已送出的評量。' : '評量依角色開放填寫；行政可查看內容並補上照片／影片，不更改教學紀錄。'}</p>
+    <p className="mb-4 mt-1 text-xs text-gray-500 dark:text-gray-400">{coachView ? '每堂開始後可以儲存私人草稿。整組課程結束後，可分開送出評量和確認完課。私人草稿只有教練端與授權後台可查看。' : '評量依角色開放填寫；行政可查看內容並補上照片／影片，不更改教學紀錄。'}</p>
     {booking && <Link to={evaluationsUrl} className="mb-3 inline-flex min-h-11 items-center text-sm font-semibold text-violet-700 hover:underline dark:text-violet-300">查看全部評量</Link>}
     {booking && /^\d+$/.test(booking) && <CoachCourseAlbum key={booking} bookingId={Number(booking)} coachView={coachView} />}
     {dateFilters && <EvaluationFilterForm
@@ -404,8 +404,29 @@ function CoachCourseCompletionPanel({ client, booking, date, rubric }: {
     queryFn: () => fetchCoachCourseCompletion(booking),
     refetchOnMount: 'always',
     refetchOnWindowFocus: 'always',
-    refetchInterval: query => query.state.data?.some(course => !course.completed && course.blocked_reason) ? 15_000 : false,
   })
+  const { data: courseRows, dataUpdatedAt, refetch } = courses
+  useEffect(() => {
+    const now = Date.now()
+    let next = Infinity
+    for (const course of courseRows ?? []) {
+      if (course.completed || !course.blocked_reason) continue
+      const starts = course.sessions.filter(session => !session.can_save_draft)
+        .map(session => Date.parse(`${session.date}T${session.start_time}+08:00`))
+      const lastEnd = Math.max(...course.sessions.map(session => Date.parse(`${session.date}T${session.end_time}+08:00`)))
+      for (const boundary of [...starts, lastEnd]) {
+        if (boundary > now) next = Math.min(next, boundary)
+      }
+    }
+    if (!Number.isFinite(next)) return
+    let timer: number
+    const schedule = () => {
+      const remaining = next - Date.now()
+      timer = window.setTimeout(() => Date.now() < next ? schedule() : void refetch(), Math.min(remaining, 2_147_483_647))
+    }
+    schedule()
+    return () => window.clearTimeout(timer)
+  }, [courseRows, dataUpdatedAt, refetch])
   const confirm = useMutation({
     mutationFn: confirmCoachCourseCompletion,
     onSuccess: async response => {
@@ -449,7 +470,7 @@ function CoachCourseCompletionPanel({ client, booking, date, rubric }: {
           {session.date} {session.start_time.slice(0, 5)} · {session.draft_blocked_reason}
         </p>)}
       {course.evaluations.filter(row => booking ? String(row.booking) === booking : !date || row.course_date === date).map(row =>
-        <EvaluationCard key={`${row.booking}-${row.member}`} row={row} coachView rubric={rubric} pendingCourseCanSubmit={!course.blocked_reason} />)}
+        <EvaluationCard key={`${row.booking}-${row.member}-${Boolean(row.completed_at)}`} row={row} coachView rubric={rubric} pendingCourseCanSubmit={!course.blocked_reason} />)}
     </section>)}
   </section>
 }
@@ -514,7 +535,13 @@ function EvaluationCard({ row, coachView = false, rubric, albumUrl, pendingCours
   const [mediaType, setMediaType] = useState<'photo' | 'video'>('photo')
   const [uploading, setUploading] = useState(false)
   const [skillEntries, setSkillEntries] = useState<SkillEntries>(row.skill_snapshot?.entries || {})
-  const [draftSaved, setDraftSaved] = useState(false)
+  const [savedDraftContent, setSavedDraftContent] = useState<string>()
+  const hasDraft = row.is_coach_draft || savedDraftContent !== undefined
+  const formContent = JSON.stringify([notes, progress, trails, skillEntries])
+  const storedContent = savedDraftContent ?? JSON.stringify([
+    row.coach_notes || '', learningProgressToText(row.learning_progress || {}), row.trail_names || [], row.skill_snapshot?.entries || {},
+  ])
+  const draftChanged = formContent !== storedContent
   const skillConfig = row.skill_snapshot || rubric
   const hasSkills = Object.values(skillEntries).some(entry => Object.keys(entry.scores).length || entry.next_steps.length)
   const skillChanged = JSON.stringify(skillEntries) !== JSON.stringify(row.skill_snapshot?.entries || {})
@@ -532,26 +559,31 @@ function EvaluationCard({ row, coachView = false, rubric, albumUrl, pendingCours
     const content = { coach_notes: notes, learning_progress, trail_names: trails, ...skills }
     if (action === 'draft') {
       await savePendingEvaluation(row.booking, row.member, content)
-      return
+      return formContent
     }
 
     const media = mediaUrl.trim() ? { new_media: { media_type: mediaType, url: mediaUrl.trim(), is_public: false } } : {}
     const data = canEditAssessment ? { ...content, completed_at: new Date().toISOString(), ...media } : media
     if (pendingCourse) await savePendingEvaluation(row.booking, row.member, data)
     else if (row.id !== null) await updateEvaluation(row.id, data, coachView)
-  }, onSuccess: (_, action) => {
+  }, onSuccess: (savedContent, action) => {
     qc.invalidateQueries({ queryKey: [coachView ? 'coach' : 'admin', 'evaluations'] })
     if (pendingCourse) qc.invalidateQueries({ queryKey: ['coach', 'course-completion'] })
-    setSelectedTrails(trails); setExtraTrails('')
     if (action === 'draft') {
-      setDraftSaved(true)
+      setSavedDraftContent(savedContent)
       return
     }
-    setDraftSaved(false); setEditing(false); setMediaUrl('')
+    setSelectedTrails(trails); setExtraTrails('')
+    setSavedDraftContent(undefined); setEditing(false); setMediaUrl('')
     notify.success(canEditAssessment ? '評量已儲存' : '課程附件已加入，評量內容未變更')
   }, onError: (e: any) => {
-    if (pendingCourse) void qc.invalidateQueries({ queryKey: ['coach', 'course-completion'] })
     const data = e?.response?.data
+    const alreadySubmitted = data?.code === 'evaluation_already_submitted'
+    if (pendingCourse || alreadySubmitted) void qc.invalidateQueries({ queryKey: ['coach', 'course-completion'] })
+    if (alreadySubmitted) {
+      setEditing(false)
+      void qc.invalidateQueries({ queryKey: ['coach', 'evaluations'] })
+    }
     notify.error(data?.new_media?.url?.[0] || data?.skill_review?.[0] || data?.completed_at?.[0]
       || data?.detail || (Array.isArray(data?.msg) ? data.msg[0] : data?.msg) || '資料未儲存，請稍後再試')
   } })
@@ -565,13 +597,13 @@ function EvaluationCard({ row, coachView = false, rubric, albumUrl, pendingCours
       </div>
       {canOpenEditor && <button disabled={uploading || save.isPending} onClick={() => setEditing(!editing)} className="min-h-11 shrink-0 rounded-lg border border-violet-200 px-3 py-1.5 text-xs font-semibold text-violet-700 disabled:opacity-40 dark:border-violet-400 dark:text-violet-300">{editing ? '收起' : canEditAssessment ? '填寫評量' : '管理課程附件'}</button>}
     </div>
-    {canSaveDraft && draftSaved && <p role="status" className="mt-2 text-sm text-emerald-700 dark:text-emerald-300">
-      {canSubmit ? '草稿已儲存，你可以稍後再送出。' : '草稿已儲存，整組課程結束後才能送出。'}
+    {editing && canSaveDraft && hasDraft && <p role="status" className="mt-2 text-sm text-gray-700 dark:text-gray-300">
+      {draftChanged ? '有未儲存的變更。' : canSubmit ? '草稿已儲存，你可以稍後再送出。' : '草稿已儲存，整組課程結束後才能送出。'}
     </p>}
     {canEditAssessment && row.evaluation_display_name !== undefined &&
       <EvaluationDisplayNameEditor member={row.member} name={row.evaluation_display_name} coachView={coachView} />}
     {albumUrl && <Link to={albumUrl} aria-label={`開啟課程相簿，${row.course_date}，${row.order_number}`} className="inline-flex min-h-11 items-center text-sm font-semibold text-violet-700 hover:underline dark:text-violet-300">開啟課程相簿</Link>}
-    {(!editing || !canEditAssessment) && <><p className="mt-3 whitespace-pre-wrap break-words text-sm text-gray-600 dark:text-gray-300">{row.coach_notes || '尚無評語'}</p>{learningProgressToText(row.learning_progress || {}) && <p className="mt-2 whitespace-pre-wrap break-words text-xs text-gray-600 dark:text-gray-300">學習進度：{learningProgressToText(row.learning_progress || {})}</p>}{row.trail_names?.length > 0 && <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">完成雪道：{row.trail_names.join('、')}</p>}<p className="mt-2 text-xs text-gray-500 dark:text-gray-400">媒體 {row.media?.length || 0} 個 · {row.completed_at ? '已完成' : '待填寫'}{!canEditAssessment && ' · 評量僅供查看，可另外加入課程附件'}</p></>}
+    {(!editing || !canEditAssessment) && <><p className="mt-3 whitespace-pre-wrap break-words text-sm text-gray-600 dark:text-gray-300">{row.coach_notes || '尚無評語'}</p>{learningProgressToText(row.learning_progress || {}) && <p className="mt-2 whitespace-pre-wrap break-words text-xs text-gray-600 dark:text-gray-300">學習進度：{learningProgressToText(row.learning_progress || {})}</p>}{row.trail_names?.length > 0 && <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">完成雪道：{row.trail_names.join('、')}</p>}<p className="mt-2 text-xs text-gray-500 dark:text-gray-400">媒體 {row.media?.length || 0} 個 · {row.completed_at ? '已完成' : hasDraft ? '已有草稿' : '待填寫'}{!canEditAssessment && ' · 評量僅供查看，可另外加入課程附件'}</p></>}
     {(!editing || !canEditAssessment) && row.skill_snapshot && <SkillSnapshotSummary snapshot={row.skill_snapshot} />}
     {editing && canOpenEditor && <div className="mt-4 space-y-3">
       {canEditAssessment && <>

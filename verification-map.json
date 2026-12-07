@@ -152,15 +152,15 @@
       "checks": [
         {
           "id": "coach-course-completion-api",
-          "command": "cd snowland; python manage.py test API.tests_coach_evaluations.CoachCourseCompletionTests --settings=snowland.test_settings",
-          "tests": ["snowland/API/tests_coach_evaluations.py"],
-          "expected": "以台北時間判定每堂開課後可存私人草稿，會員端只顯示已送出的教學內容。所有有效堂次結束後，授權教練可送出單堂評量，教練及後台可確認已付款且已排課的整組課程。確認完課沿用草稿列，重複確認保留首次紀錄，計薪與點數維持既有條件。"
+          "command": "cd snowland; python manage.py test API.tests_coach_evaluations API.tests_evaluation_trails API.tests_order_amendment_confirm API.tests_order_financial_adjustments API.tests_order_amendment_resorts booking.tests_order_scheduler --settings=snowland.test_settings",
+          "tests": ["snowland/API/tests_coach_evaluations.py", "snowland/API/tests_evaluation_trails.py", "snowland/API/tests_order_amendment_confirm.py", "snowland/API/tests_order_financial_adjustments.py", "snowland/API/tests_order_amendment_resorts.py", "snowland/booking/tests_order_scheduler.py"],
+          "expected": "以台北時間判定每堂開課後可存私人草稿，會員端隱藏有草稿標記的教學內容，保留舊有評語與雪道的可見性。整組有效堂次結束後可送出評量與確認完課。確認完課沿用草稿列，草稿無法覆寫已送出的評量，換教練保留草稿，移除堂次、部分取消及更換雪場仍可處理只有草稿的課程。"
         },
         {
           "id": "coach-course-completion-console",
           "command": "cd snowland-frontend; node tests/test-coach-course-completion.cjs",
           "tests": ["tests/test-coach-course-completion.cjs"],
-          "expected": "未開始時表單未開放。單堂開始後可儲存草稿並看到儲存狀態。全組所有有效堂次結束後，可分開送出評量及確認完課。已完課顯示狀態，後台訂單提供標記課程完成操作。"
+          "expected": "畫面在開課或整組結束時重抓一次。草稿卡片可辨識已有草稿與未儲存的變更，遇到另一分頁已送出時會提示並刷新評量。全組所有有效堂次結束後，可分開送出評量及確認完課。"
         }
       ]
     },

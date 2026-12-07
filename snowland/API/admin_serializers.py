@@ -34,13 +34,14 @@ from booking.models import (
 )
 from booking.staff_link_snapshot import public_staff_cart_snapshot
 from booking.assessment import (
-    COACH_DRAFT_KEY, RUBRIC_LOCATION, TECHNICAL_KEY, public_coach_assessment,
+    COACH_DRAFT_KEY, RUBRIC_LOCATION, TECHNICAL_KEY, has_coach_draft, public_coach_assessment,
     school_rubric, technical_snapshot, validate_review,
 )
 from booking.coach_pre_course_summary import COACH_SUMMARY_LOCATION, summary_settings, validate_summary_fields
 from booking.legal_documents import INSURANCE_NOTICE_LOCATION_KEY, WAIVER_LOCATION_KEY, versioned_insurance_notice_metadata, versioned_waiver_metadata
 from booking.marketing_source import display_marketing_source
-from booking.operations import UNREJECTED_TRANSFER_REPORT
+from booking.operations import UNREJECTED_TRANSFER_REPORT, evaluation_end_block_reason, evaluation_start_block_reason
+from booking.schedule_publication import TAIPEI
 from booking.insurance_identity import (
     ID_REQUIRED, identity_changes_locked, identity_deductions, identity_version,
     insurance_id_ready, insurance_id_valid, mask_id_number, normalize_id_number,
@@ -2672,13 +2673,14 @@ class CourseEvaluationAdminSerializer(serializers.ModelSerializer):
             existing = snapshot
         completed_at = attrs.get('completed_at', getattr(self.instance, 'completed_at', None))
         previous_assessment = getattr(self.instance, 'coach_assessment', None)
-        if isinstance(previous_assessment, dict) and COACH_DRAFT_KEY in previous_assessment:
-            if completed_at:
-                assessment = dict(attrs.get('coach_assessment', previous_assessment))
+        if self.context.get('save_coach_draft') or has_coach_draft(previous_assessment):
+            assessment = attrs.get('coach_assessment', previous_assessment)
+            assessment = dict(assessment) if isinstance(assessment, dict) else {}
+            if attrs.get('completed_at'):
                 assessment.pop(COACH_DRAFT_KEY, None)
-                attrs['coach_assessment'] = assessment
-            elif 'coach_assessment' in attrs:
-                attrs['coach_assessment'][COACH_DRAFT_KEY] = True
+            else:
+                assessment[COACH_DRAFT_KEY] = True
+            attrs['coach_assessment'] = assessment
         if completed_at:
             notes = attrs.get('coach_notes', getattr(self.instance, 'coach_notes', ''))
             progress = attrs.get('learning_progress', getattr(self.instance, 'learning_progress', {}))
@@ -2691,11 +2693,12 @@ class CourseEvaluationAdminSerializer(serializers.ModelSerializer):
 
 
 class CoachCourseEvaluationSerializer(CourseEvaluationAdminSerializer):
+    is_coach_draft = serializers.SerializerMethodField()
     member_nickname = serializers.SerializerMethodField()
     media = serializers.SerializerMethodField()
 
     class Meta(CourseEvaluationAdminSerializer.Meta):
-        fields = CourseEvaluationAdminSerializer.Meta.fields + ['member_nickname']
+        fields = CourseEvaluationAdminSerializer.Meta.fields + ['member_nickname', 'is_coach_draft']
         read_only_fields = CourseEvaluationAdminSerializer.Meta.read_only_fields + ['booking', 'member', 'coach', 'self_assessment']
 
     def get_member_nickname(self, obj):
@@ -2708,25 +2711,24 @@ class CoachCourseEvaluationSerializer(CourseEvaluationAdminSerializer):
             return []
         return CourseMediaAdminSerializer(obj.media.all(), many=True, context=self.context).data
 
-    def validate(self, attrs):
-        from booking.operations import evaluation_start_block_reason
+    def get_is_coach_draft(self, obj):
+        return has_coach_draft(obj.coach_assessment)
 
+    def validate(self, attrs):
         protected = {'booking', 'member', 'coach', 'self_assessment'} & set(self.initial_data)
         if protected:
             raise serializers.ValidationError({field: '教練不能修改此欄位' for field in protected})
         if attrs.get('new_media', {}).get('is_public'):
             raise serializers.ValidationError({'new_media': '教練課程媒體僅供會員查看，不能直接公開'})
-        booking = self.instance.booking
-        if booking.reservation.status == 'completed':
-            now = timezone.localtime()
-            reason = evaluation_start_block_reason(booking, now)
+        # The lesson endpoint checks timing under the reservation lock.
+        if not self.context.get('allow_unconfirmed_assessment'):
+            booking = self.instance.booking
+            now = timezone.localtime(timezone=TAIPEI)
+            reason = evaluation_start_block_reason(booking, now) or evaluation_end_block_reason(
+                booking.reservation.bookings.live(), now,
+            )
             if reason:
                 raise serializers.ValidationError({'msg': reason})
-            if attrs.get('completed_at') and any(
-                (lesson.date, lesson.end_time) > (now.date(), now.time())
-                for lesson in booking.reservation.bookings.live()
-            ):
-                raise serializers.ValidationError({'msg': '還有課程尚未結束，不能送出評量'})
         return super().validate(attrs)
 
 
