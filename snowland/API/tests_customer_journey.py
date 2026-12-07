@@ -295,6 +295,42 @@ class CustomerJourneyTests(TestCase):
         self.assertEqual(response.data['journey']['completed_course_days'],2)
         self.assertEqual(len(response.data['learning_records']),2)
 
+    def test_learning_record_uses_seat_display_name_only_for_authorized_members(self):
+        reservation = self.create_order()
+        reservation.status = 'completed'
+        reservation.save(update_fields=['status'])
+        booking = reservation.bookings.get()
+        booking.date = timezone.localdate() - timedelta(days=1)
+        booking.save(update_fields=['date'])
+        member, other_member = reservation.members.order_by('pk')
+        member.user = self.owner
+        member.save(update_fields=['user'])
+        other_member.user = self.participant
+        other_member.guardian = None
+        other_member.evaluation_display_name = 'QA other seat'
+        other_member.save(update_fields=['user', 'guardian', 'evaluation_display_name'])
+        evaluation = CourseEvaluation.objects.create(booking=booking, member=member, coach=self.coach)
+        other_evaluation = CourseEvaluation.objects.create(booking=booking, member=other_member, coach=self.coach)
+
+        for value in ('ZZ', '', '   ', None):
+            with self.subTest(value=value):
+                member.evaluation_display_name = value
+                member.save(update_fields=['evaluation_display_name'])
+                response = self.api.get(self.center)
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertEqual(
+                    [(row['id'], row['member_name']) for row in response.data['learning_records']],
+                    [(evaluation.pk, 'ZZ' if value == 'ZZ' else member.display_name)],
+                )
+                self.assertEqual(response.data['pre_course_forms'][0]['member_name'], member.display_name)
+
+        participant = self.login(self.participant).get(self.center)
+        self.assertEqual(participant.status_code, 200, participant.data)
+        self.assertEqual(
+            [(row['id'], row['member_name']) for row in participant.data['learning_records']],
+            [(other_evaluation.pk, 'QA other seat')],
+        )
+
     def test_same_order_real_sessions_payment_binding_completion_feedback_and_payroll(self):
         reservation = self.create_order()
         group = reservation.group
