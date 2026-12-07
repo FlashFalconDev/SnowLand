@@ -5,13 +5,27 @@ import re
 from functools import lru_cache
 from pathlib import Path
 
+from django.db.models import Q
+
 from Client.models import SiteContent
 
 
 RUBRIC_LOCATION = 'internal.course-assessment'
 TECHNICAL_KEY = 'technical_skills'
+COACH_DRAFT_KEY = '_snowland_coach_draft'
+UNSUBMITTED_COACH_DRAFT = Q(completed_at__isnull=True, coach_assessment__has_key=COACH_DRAFT_KEY)
 DISCIPLINES = ('snowboard', 'ski')
 RATINGS = ('1', '2', '3')
+
+
+def has_coach_draft(assessment):
+    return isinstance(assessment, dict) and COACH_DRAFT_KEY in assessment
+
+
+def public_coach_assessment(assessment):
+    if not isinstance(assessment, dict):
+        return assessment
+    return {key: value for key, value in assessment.items() if key not in {TECHNICAL_KEY, COACH_DRAFT_KEY}}
 
 
 def _rows(value, limit):

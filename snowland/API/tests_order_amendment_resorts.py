@@ -17,11 +17,12 @@ from Control.models import TenantStaffMembership
 from Coursekit.models import CoursePricing, CourseTemplate
 from Resorts.models import EquipmentAssistanceTimeSlot, PaymentAccount, ResortFee, Resorts
 from booking.amendment_notifications import _content
+from booking.assessment import COACH_DRAFT_KEY
 from booking.capacity import Slot, checkout_booking_conflicts, group_capacity_conflicts, occupied_by_interval, occupied_count
 from booking.currency import settlement_summary
 from booking.insurance_ledger import Kind, append_entry
 from booking.models import (
-    Booking, BookingClosure, InsuranceLedgerEntry, InsurancePrepaidAccount, MemberDetail, OrderAmendment,
+    Booking, BookingClosure, CourseEvaluation, InsuranceLedgerEntry, InsurancePrepaidAccount, MemberDetail, OrderAmendment,
     OrderAmendmentEvent, Payment, Reservation, ReservationGroup, SharedCourseClass, StaffBookingLink, StaffLinkCapacityHold,
 )
 from booking.operations import record_order_revision
@@ -453,6 +454,18 @@ class OrderAmendmentResortTests(TestCase):
         )
         Reservation.objects.filter(pk=self.reservation.pk).update(shared_course_class=shared)
         self.assertEqual(self.api.post(self.url, self.draft(), format='json').status_code, 409)
+
+    def test_resort_move_ignores_draft_but_blocks_legacy_evaluation(self):
+        evaluation = CourseEvaluation.objects.create(
+            booking=self.booking, member=self.member, coach_notes='改期後的草稿',
+            coach_assessment={COACH_DRAFT_KEY: True},
+        )
+        self.preview(self.draft())
+        evaluation.coach_assessment = {}
+        evaluation.save(update_fields=['coach_assessment'])
+        blocked = self.api.post(self.url, self.draft(), format='json')
+        self.assertEqual(blocked.status_code, 409, blocked.data)
+        self.assertIn('評量', str(blocked.data))
 
     def test_refuses_unresolved_finance_import_history_and_mismatched_unpaid_account(self):
         payment = Payment.objects.create(reservation_group=self.group, status='refunded')

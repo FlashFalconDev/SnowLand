@@ -33,6 +33,7 @@ function harness({ coachView = false, booking = null } = {}) {
     exports: {}, require: () => ({default: client}), React, cardClass: '', inputClass: '',
     FormData: class { get(name) { return form[name] } },
     window: {localStorage: {getItem: () => '5'}},
+    useEffect: React.useEffect,
     useState(initial) {
       const index = stateIndex++
       const values = activeState

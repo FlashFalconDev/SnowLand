@@ -15,8 +15,9 @@ from Coach.models import CoachLeaveRequest, CoachResort
 from Coursekit.models import CoursePricing, CourseTemplate
 
 from . import order_scheduler
+from .assessment import COACH_DRAFT_KEY
 from .models import (
-    Booking, MemberDetail, NotificationDelivery, NotificationTemplate, OrderDiscountUsage, Payment, Reservation,
+    Booking, CourseEvaluation, MemberDetail, NotificationDelivery, NotificationTemplate, OrderDiscountUsage, Payment, Reservation,
     ReservationGroup, StaffBookingLink,
 )
 from .scheduler import assign_coachs
@@ -113,7 +114,11 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
         for booking, fee in zip((first_day, middle, last), (80, 203, 90)):
             booking.fee_snapshot = {'course': fee}
             booking.save(update_fields=['fee_snapshot'])
-        MemberDetail.objects.create(reservation=target, age_range='25-35y')
+        member = MemberDetail.objects.create(reservation=target, age_range='25-35y')
+        draft = CourseEvaluation.objects.create(
+            booking=first_day, member=member, coach=self.first,
+            coach_notes='改期後的草稿', coach_assessment={COACH_DRAFT_KEY: True},
+        )
         checkout_key = uuid4()
         OrderDiscountUsage.objects.create(reservation=target, rule_id=1, checkout_key=checkout_key)
         # Existing irrelevant work still contributes weekly minutes.
@@ -127,6 +132,8 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
         self.assertTrue(success, report)
         self.assertEqual(self.assignments(target), [(self.second.pk, True)] * 2 + [(self.first.pk, True)])
         pieces = list(target.group.reservations.live().order_by('pk'))
+        draft.refresh_from_db()
+        self.assertEqual((draft.member_id, draft.coach_id, draft.coach_notes), (member.pk, self.second.pk, '改期後的草稿'))
         self.assertEqual([row.course_fee for row in pieces], [283, 90])
         self.assertEqual([row.members.get().age_range for row in pieces], ['25-35y', '25-35y'])
         self.assertEqual([row.number_of_people for row in pieces], [2, 2])
@@ -305,10 +312,17 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
         old = self.reservation_for([MIXED[1]], template=self.restrict(self.first, self.third),
                                    coach=self.first, status='auto_assigned', scheduling_locked=True)
         target = self.reservation_for([MIXED[1]], template=self.restrict(self.first))
+        member = MemberDetail.objects.create(reservation=old)
+        draft = CourseEvaluation.objects.create(
+            booking=old.bookings.get(), member=member, coach=self.first,
+            coach_notes='改期後的草稿', coach_assessment={COACH_DRAFT_KEY: True},
+        )
         self.assertFalse(assign_coachs([target])[0])
         Reservation.objects.filter(pk=old.pk).update(scheduling_locked=False)
         self.assertTrue(assign_coachs([target])[0])
         self.assertEqual(self.old_coach(old), self.third.pk)
+        draft.refresh_from_db()
+        self.assertEqual((draft.member_id, draft.coach_id, draft.coach_notes), (member.pk, self.third.pk, '改期後的草稿'))
 
     def test_daily_cap_applies_only_to_moves_and_allows_exactly_three(self):
         day = DAYS[0]
