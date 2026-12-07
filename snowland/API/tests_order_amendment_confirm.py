@@ -17,7 +17,7 @@ from booking.models import Booking, BookingClosure, CancellationRequest, MemberD
 from booking.operations import record_order_revision
 from Coach.models import Coach, CoachCourseLevel, CoachResort
 from Coach.payroll import specified_payroll_fee
-from Coursekit.models import CoursePricing, SeasonSetting
+from Coursekit.models import CoursePricing, CourseTemplate, SeasonSetting
 
 
 class OrderAmendmentConfirmTests(TestCase):
@@ -69,6 +69,107 @@ class OrderAmendmentConfirmTests(TestCase):
     def confirm_body(self, draft, quote):
         return {**draft, 'quote_token': quote['quote_token'], 'request_key': str(uuid.uuid4()),
             'reason': 'QA客人指定教練', 'confirmed': True}
+
+    def test_imported_photography_time_and_equally_priced_template_keep_original_price_on_confirm(self):
+        draft = fixtures.OrderAmendmentQuoteTests.photography_draft(self, switch_template=True)
+        self.payment.DataJSON = {'amount': 12000, 'import_fingerprint': 'qa-photo'}
+        self.payment.save(update_fields=['DataJSON'])
+        snapshot = self.booking.fee_snapshot
+        target = CourseTemplate.objects.get(pk=draft['changes'][0]['courses'][0]['template_id'])
+
+        preview = self.api.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        quote = preview.data['data']
+        item = quote['items'][0]
+        self.assertEqual((item['price_mode'], item['new_amount'], quote['difference_amount']), ('preserve', 12000, 0))
+        self.assertFalse(item['price_basis_changed'])
+        self.assertEqual(item['courses'][0]['fee_snapshot'], snapshot)
+
+        body = {**self.confirm_body(draft, quote), 'reason': 'QA攝影換時段'}
+        response = self.api.post(self.url_confirm, body, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        amendment = self.group.amendments.get()
+        self.assertEqual((amendment.status, amendment.difference_amount, amendment.balance_amount), ('no_difference', 0, 0))
+        self.reservation.refresh_from_db()
+        self.booking.refresh_from_db()
+        self.assertEqual((self.reservation.course_fee, self.reservation.payment_amount), (12000, 12000))
+        self.assertEqual(self.reservation.course_type_id, target.course_type_id)
+        self.assertEqual(self.reservation.course_template_id, target.pk)
+        self.assertEqual(self.booking.course_template_id, target.pk)
+        self.assertEqual(self.booking.course_type, target.course_type.name)
+        self.assertEqual((str(self.booking.start_time), str(self.booking.end_time)), ('12:00:00', '13:00:00'))
+        self.assertEqual(self.booking.fee_snapshot, snapshot)
+
+    def test_saving_only_a_new_time_keeps_the_stored_payable_even_if_fee_fields_differ(self):
+        Reservation.objects.filter(pk=self.reservation.pk).update(payment_amount=9000)
+        draft = fixtures.OrderAmendmentQuoteTests.draft(
+            self, number_of_people=1, equipment=self.reservation.equipment,
+        )
+        draft['changes'][0]['courses'][0].update(start_time='10:00', end_time='13:00')
+
+        self.confirm_fee_change(draft, 9000, 0, 'QA改時間')
+        self.booking.refresh_from_db()
+        self.assertEqual(str(self.booking.start_time), '10:00:00')
+        self.assertEqual(self.reservation.course_fee, 10000)
+
+    def test_time_only_rescheduling_restores_stored_prices_before_assignment(self):
+        original_payable, original_total = 9000, 9900
+        Reservation.objects.filter(pk=self.reservation.pk).update(payment_amount=original_payable, total_fee=original_total)
+        coach = Coach.objects.create(client=self.tenant, name='QA排課教練', languages=['zh'], auto_assignment_enabled=True)
+        coach.campuses.add(self.campus_a)
+        CoachResort.objects.create(coach=coach, resort=self.resort_a)
+        CoachCourseLevel.objects.create(coach=coach, course_type=self.reservation.course_type,
+            price_level='Lv1', ability_levels=['no_exp'])
+        draft = fixtures.OrderAmendmentQuoteTests.draft(self, number_of_people=1, equipment=self.reservation.equipment)
+        draft['changes'][0]['courses'][0].update(start_time='10:00', end_time='13:00')
+
+        save_booking = Booking.save
+
+        def save_booking_with_fee_recalculation(booking, *args, **kwargs):
+            save_booking(booking, *args, **kwargs)
+            if kwargs.get('update_fields') is None:
+                # Simulate a recalculation after saving the new time and before the scheduler reads the fees.
+                Reservation.objects.get(pk=booking.reservation_id).save()
+
+        with patch.object(Booking, 'save', autospec=True, side_effect=save_booking_with_fee_recalculation):
+            self.confirm_fee_change(draft, original_payable, 0, 'QA只改時間並排課', reschedule=True)
+        self.booking.refresh_from_db()
+        self.assertEqual((self.reservation.payment_amount, self.reservation.total_fee), (original_payable, original_total))
+        self.assertEqual(self.reservation.preferred_coach_id, coach.pk)
+        self.assertTrue(self.booking.is_scheduled)
+        self.assertEqual(str(self.booking.start_time), '10:00:00')
+
+    def test_time_only_preserves_pending_topup_before_and_after_report(self):
+        revision = record_order_revision(self.group, user=self.superuser)
+        outstanding = OrderAmendment.objects.create(group=self.group, revision=revision, request_key=uuid.uuid4(),
+            previous_total=8500, new_total=9500, difference_amount=1000, balance_amount=1000, status='topup_due',
+            bank_snapshot={'bank_name': 'QA原銀行', 'account_number': 'QA-9000', 'account_holder': 'QA原戶名'})
+        draft = fixtures.OrderAmendmentQuoteTests.draft(self, number_of_people=1, equipment=self.reservation.equipment)
+        expected_balance = [{'amount': 1000, 'currency': 'TWD'}]
+        payment_before = Payment.objects.filter(pk=self.payment.pk).values().get()
+
+        for status, reference, start, end in (
+            ('topup_due', '', '10:00', '13:00'), ('topup_reported', '12345', '11:00', '14:00'),
+        ):
+            with self.subTest(status=status):
+                OrderAmendment.objects.filter(pk=outstanding.pk).update(status=status, topup_reference=reference)
+                balance_before = OrderAmendment.objects.filter(pk=outstanding.pk).values().get()
+                draft['changes'][0]['courses'][0].update(start_time=start, end_time=end)
+                preview = self.api.post(self.url, draft, format='json')
+                self.assertEqual(preview.status_code, 200, preview.data)
+                quote = preview.data['data']
+                self.assertEqual((quote['items'][0]['price_mode'], quote['difference_amount']), ('preserve', 0))
+                self.assertEqual(quote['preserved_balances'], expected_balance)
+
+                response = self.api.post(self.url_confirm, self.confirm_body(draft, quote), format='json')
+                self.assertEqual(response.status_code, 201, response.data)
+                saved = response.data['data']
+                self.assertEqual((saved['status'], saved['difference_amount'], saved['balance_amount']), ('no_difference', 0, 0))
+                self.assertEqual(saved['preserved_balances'], expected_balance)
+                self.assertEqual(OrderAmendment.objects.filter(pk=outstanding.pk).values().get(), balance_before)
+                self.assertEqual(Payment.objects.filter(pk=self.payment.pk).values().get(), payment_before)
+                self.booking.refresh_from_db()
+                self.assertEqual(str(self.booking.start_time), f'{start}:00')
 
     def negotiated_refund_draft(self, amount):
         target = Resorts.objects.create(client=self.tenant, name='qa-destination', display_name='QA雪場')

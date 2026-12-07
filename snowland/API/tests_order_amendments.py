@@ -6,7 +6,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from API import tests_campus_scope as fixtures
-from Coach.models import Coach, CoachResort
+from Coach.models import Coach, CoachCourseLevel, CoachResort
 from Coursekit.models import CourseCategory, CoursePricing, CourseTemplate, CourseType, DiscountCode, SeasonSetting
 from Resorts.models import EquipmentAssistanceTimeSlot, EquipmentPricingTier, ResortFee
 from booking.models import Booking, CancellationRequest, MemberDetail, NotificationDelivery, OrderRevision, Payment, Reservation, ReservationGroup, SharedCourseClass
@@ -33,6 +33,100 @@ class OrderAmendmentQuoteTests(TestCase):
             'is_preferred_coach':False,'preferred_coach_id':None,'courses':[{'booking_id':self.booking.pk,'template_id':self.template.pk,
             'date':str(self.day),'start_time':'09:00','end_time':'12:00'}],**changes}]}
 
+    def photography_draft(self, *, switch_template=False):
+        category = self.template.course_type.category
+        category.service_type = CourseCategory.SERVICE_TYPE_PHOTO
+        category.save(update_fields=['service_type'])
+        self.template.duration_hours = 1
+        self.template.save(update_fields=['duration_hours'])
+        self.reservation.number_of_people = 2
+        self.reservation.course_fee = 12000
+        self.reservation.discount_amount = 0
+        self.reservation.save()
+        self.booking.course_template = self.template
+        self.booking.start_time, self.booking.end_time = time(11, 30), time(12, 30)
+        self.booking.fee_snapshot = {'course': 12000, 'coach': 0, 'coach_fee_known': True}
+        self.booking.save()
+        self.pricing.base_price_off_peak = 15000
+        self.pricing.peak_season_surcharge = self.pricing.additional_person_fee = 0
+        self.pricing.save()
+        template = self.template
+        if switch_template:
+            kind = CourseType.objects.create(category=category, name='攝影午間場')
+            template = CourseTemplate.objects.create(course_type=kind, name='攝影午間場一小時', duration_hours=1)
+            template.resorts.add(self.resort_a)
+            self.pricing.templates.add(template)
+        draft = OrderAmendmentQuoteTests.draft(self, equipment=self.reservation.equipment)
+        draft['changes'][0]['courses'][0].update(template_id=template.pk, start_time='12:00', end_time='13:00')
+        return draft
+
+    def test_imported_photography_time_only_keeps_original_price(self):
+        draft = self.photography_draft()
+        Payment.objects.create(reservation_group=self.group, user=self.manager, status='paid',
+                               DataJSON={'amount': 12000, 'import_fingerprint': 'qa-photo'})
+        response = self.api.post(self.url, draft, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        quote = response.data['data']
+        item = quote['items'][0]
+        self.assertEqual((item['price_mode'], item['new_amount'], item['course_fee'], quote['difference_amount']),
+                         ('preserve', 12000, 12000, 0))
+        self.assertFalse(item['price_basis_changed'])
+        self.assertEqual(item['courses'][0]['fee_snapshot'], self.booking.fee_snapshot)
+
+    def test_time_only_keeps_regular_catalog_price(self):
+        self.reservation.discount_amount = 0
+        self.reservation.save()
+        draft = self.draft(number_of_people=1, equipment=self.reservation.equipment)
+        draft['changes'][0]['courses'][0].update(start_time='10:00', end_time='13:00')
+        response = self.api.post(self.url, draft, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        quote = response.data['data']
+        self.assertEqual((quote['items'][0]['price_mode'], quote['new_total'], quote['difference_amount']),
+                         ('preserve', 10000, 0))
+
+    def two_lesson_draft(self):
+        other_template = CourseTemplate.objects.create(course_type=self.template.course_type, name='QA另一堂原模板',
+                                                       duration_hours=3, max_capacity=4)
+        other_pricing = CoursePricing.objects.create(resort=self.resort_a, base_price_off_peak=13000,
+                                                     peak_season_surcharge=0, additional_person_fee=0, max_capacity=4)
+        other_pricing.templates.add(other_template)
+        self.reservation.course_template = other_template
+        self.reservation.course_fee = 21000
+        self.reservation.save()
+        self.booking.course_template = self.template
+        self.booking.fee_snapshot = {'course': 9000, 'coach': 0}
+        self.booking.save()
+        other = Booking.objects.create(reservation=self.reservation, course_template=other_template,
+            date=self.day + timedelta(days=1), start_time=time(9), end_time=time(12),
+            fee_snapshot={'course': 12000, 'coach': 0})
+        draft = self.draft(number_of_people=1, equipment=self.reservation.equipment)
+        courses = draft['changes'][0]['courses']
+        courses.append({**courses[0], 'booking_id': other.pk, 'template_id': other_template.pk, 'date': str(other.date)})
+        courses[0].update(start_time='10:00', end_time='13:00')
+        return draft, other
+
+    def test_moving_only_one_of_two_lessons_keeps_both_prices(self):
+        draft, other = self.two_lesson_draft()
+        self.assert_two_lesson_preserve_quote(draft, other)
+
+    def test_time_and_template_change_compares_each_lessons_own_template(self):
+        draft, other = self.two_lesson_draft()
+        target = CourseTemplate.objects.create(course_type=self.template.course_type, name='QA改時段模板',
+                                               duration_hours=3, max_capacity=4)
+        self.pricing.templates.add(target)
+        draft['changes'][0]['courses'][0]['template_id'] = target.pk
+        self.assert_two_lesson_preserve_quote(draft, other)
+
+    def assert_two_lesson_preserve_quote(self, draft, other):
+        response = self.api.post(self.url, draft, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        quote = response.data['data']
+        item = quote['items'][0]
+        self.assertEqual((item['price_mode'], quote['new_total'], quote['difference_amount']), ('preserve', 20500, 0))
+        self.assertFalse(item['price_basis_changed'])
+        self.assertEqual([(course['booking_id'], course['fee_snapshot']) for course in item['courses']],
+                         [(self.booking.pk, self.booking.fee_snapshot), (other.pk, other.fee_snapshot)])
+
     def test_people_quote_uses_backend_prices_preserves_discount_and_never_changes_order(self):
         before=(Payment.objects.count(),OrderRevision.objects.count(),NotificationDelivery.objects.count())
         response=self.api.post(self.url,self.draft(),format='json')
@@ -40,6 +134,7 @@ class OrderAmendmentQuoteTests(TestCase):
         data=response.data['data']
         self.assertEqual((data['previous_total'],data['new_total'],data['difference_amount']),(9500,11500,2000))
         self.assertEqual(data['items'][0]['course_fee'],12000)
+        self.assertEqual(data['items'][0]['price_mode'], 'standard')
         self.assertTrue(data['quote_token'])
         self.reservation.refresh_from_db();self.member.refresh_from_db()
         self.assertEqual(self.reservation.number_of_people,1);self.assertEqual(self.reservation.payment_amount,9500)
@@ -82,22 +177,177 @@ class OrderAmendmentQuoteTests(TestCase):
         self.assertEqual((self.reservation.discount_amount, self.reservation.payment_amount, payment.status),
                          (1220, 10980, 'paid'))
 
-    def test_date_change_reprices_peak_and_full_day_uses_its_own_configured_price(self):
+    def test_date_only_change_reprices_for_peak_even_with_same_template_and_duration(self):
         peak=self.day+timedelta(days=1)
         SeasonSetting.objects.create(name='QA旺季',season_type='peak',start_date=peak,end_date=peak)
-        data=self.draft(number_of_people=1)
+        data=self.draft(number_of_people=1,equipment=self.reservation.equipment)
         data['changes'][0]['courses'][0]['date']=str(peak)
         response=self.api.post(self.url,data,format='json')
         self.assertEqual(response.status_code,200,getattr(response,'data',None))
         self.assertEqual(response.data['data']['difference_amount'],3000)
+        self.assertEqual(response.data['data']['items'][0]['price_mode'], 'standard')
+
+    def test_full_day_uses_its_own_configured_price(self):
         full=CourseTemplate.objects.create(course_type=self.template.course_type,name='全天',duration_hours=6,max_capacity=4)
         full.resorts.add(self.resort_a)
         price=CoursePricing.objects.create(resort=self.resort_a,base_price_off_peak=18000,peak_season_surcharge=0,additional_person_fee=1000,max_capacity=4)
         price.templates.add(full)
-        data['changes'][0]['courses'][0].update(template_id=full.pk,date=str(self.day),end_time='15:00')
+        data=self.draft(number_of_people=1)
+        data['changes'][0]['courses'][0].update(template_id=full.pk,end_time='15:00')
         response=self.api.post(self.url,data,format='json')
         self.assertEqual(response.status_code,200,getattr(response,'data',None))
         self.assertEqual(response.data['data']['difference_amount'],8000)
+
+    def test_longer_photography_lesson_reprices_with_two_hour_template(self):
+        draft = self.photography_draft(switch_template=True)
+        course = draft['changes'][0]['courses'][0]
+        CourseTemplate.objects.filter(pk=course['template_id']).update(duration_hours=2)
+        course.update(end_time='14:00')
+        self.assert_standard_quote(draft, 3000)
+
+    def test_switching_to_template_with_different_price_reprices(self):
+        draft = self.photography_draft(switch_template=True)
+        template_id = draft['changes'][0]['courses'][0]['template_id']
+        self.pricing.templates.remove(template_id)
+        pricing = CoursePricing.objects.create(
+            resort=self.resort_a, base_price_off_peak=18000, peak_season_surcharge=0,
+            additional_person_fee=0, max_capacity=4,
+        )
+        pricing.templates.add(template_id)
+        self.assert_standard_quote(draft, 6000)
+
+    def test_switching_to_director_template_reprices_even_when_lesson_fee_matches(self):
+        draft = self.photography_draft(switch_template=True)
+        template_id = draft['changes'][0]['courses'][0]['template_id']
+        CourseTemplate.objects.filter(pk=template_id).update(minimum_coach_price_level='director')
+        ResortFee.objects.create(resort=self.resort_a, fee_type='coach_director', price=5000)
+
+        quote = self.assert_standard_quote(draft, 8000)
+        self.assertEqual(quote['items'][0]['coach_fee'], 5000)
+        self.assertEqual(quote['items'][0]['courses'][0]['fee_snapshot']['coach'], 5000)
+
+    def test_specified_coach_with_higher_level_on_new_course_type_reprices(self):
+        draft = self.photography_draft(switch_template=True)
+        change = draft['changes'][0]
+        target = CourseTemplate.objects.get(pk=change['courses'][0]['template_id'])
+        coach = Coach.objects.create(client=self.tenant, name='QA指定', languages=['zh'], customer_selectable=True)
+        coach.campuses.add(self.campus_a)
+        CoachResort.objects.create(coach=coach, resort=self.resort_a)
+        CoachCourseLevel.objects.create(coach=coach, course_type=self.template.course_type, price_level='Lv1')
+        CoachCourseLevel.objects.create(coach=coach, course_type=target.course_type, price_level='director')
+        ResortFee.objects.create(resort=self.resort_a, fee_type='coach_general', price=1000)
+        ResortFee.objects.create(resort=self.resort_a, fee_type='coach_director', price=5000)
+
+        self.reservation.is_preferred_coach = True
+        self.reservation.preferred_coach = coach
+        self.reservation.coach_fee = 1000
+        self.reservation.save()
+        self.booking.fee_snapshot['coach'] = 1000
+        self.booking.save(update_fields=['fee_snapshot'])
+        change.update(is_preferred_coach=True, preferred_coach_id=coach.pk)
+
+        quote = self.assert_standard_quote(draft, 7000)
+        self.assertEqual(quote['items'][0]['coach_fee'], 5000)
+
+    def test_switching_to_director_template_preserves_imported_coach_fee_when_repricing(self):
+        draft = self.photography_draft(switch_template=True)
+        template_id = draft['changes'][0]['courses'][0]['template_id']
+        CourseTemplate.objects.filter(pk=template_id).update(minimum_coach_price_level='director')
+        ResortFee.objects.create(resort=self.resort_a, fee_type='coach_director', price=5000)
+        self.reservation.coach_fee = 1200
+        self.reservation.save()
+        self.booking.fee_snapshot['coach'] = 1200
+        self.booking.save(update_fields=['fee_snapshot'])
+        Payment.objects.create(reservation_group=self.group, user=self.manager, status='paid',
+                               DataJSON={'amount': 13200, 'import_fingerprint': 'qa-photo'})
+
+        quote = self.assert_standard_quote(draft, 3000)
+        self.assertEqual(quote['items'][0]['coach_fee'], 1200)
+        self.assertEqual(quote['items'][0]['courses'][0]['fee_snapshot']['coach'], 1200)
+
+    def test_changing_representative_to_an_allowed_director_list_reprices_the_group(self):
+        draft, _ = self.two_lesson_draft()
+        target = CourseTemplate.objects.create(course_type=self.template.course_type, name='QA限定名單新模板',
+                                               duration_hours=3, max_capacity=4)
+        self.pricing.templates.add(target)
+        coach = Coach.objects.create(client=self.tenant, name='QA總監教練')
+        CoachCourseLevel.objects.create(coach=coach, course_type=self.template.course_type, price_level='director')
+        self.template.allowed_coaches.add(coach)
+        target.allowed_coaches.add(coach)
+        ResortFee.objects.create(resort=self.resort_a, fee_type='coach_director', price=5000)
+        draft['changes'][0]['courses'][0]['template_id'] = target.pk
+
+        quote = self.assert_standard_quote(draft, 12000)
+        self.assertEqual(quote['items'][0]['coach_fee'], 10000)
+
+    def test_missing_old_coach_price_falls_back_to_new_template_pricing(self):
+        draft = self.photography_draft(switch_template=True)
+        self.template.minimum_coach_price_level = 'director'
+        self.template.save(update_fields=['minimum_coach_price_level'])
+        target = CourseTemplate.objects.get(pk=draft['changes'][0]['courses'][0]['template_id'])
+        target.minimum_coach_price_level = 'Lv2'
+        target.save(update_fields=['minimum_coach_price_level'])
+        ResortFee.objects.create(resort=self.resort_a, fee_type='coach_lv2', price=1000)
+
+        quote = self.assert_standard_quote(draft, 4000)
+        self.assertEqual(quote['items'][0]['coach_fee'], 1000)
+
+    def test_changing_billing_mode_reprices_even_when_the_current_lesson_fee_matches(self):
+        draft = self.photography_draft(switch_template=True)
+        template_id = draft['changes'][0]['courses'][0]['template_id']
+        CourseTemplate.objects.filter(pk=template_id).update(billing_mode='per_person')
+        self.pricing.templates.remove(template_id)
+        pricing = CoursePricing.objects.create(
+            resort=self.resort_a, base_price_off_peak=7500, peak_season_surcharge=0,
+            additional_person_fee=0, max_capacity=4,
+        )
+        pricing.templates.add(template_id)
+        self.assert_standard_quote(draft, 3000)
+
+    def test_changing_configured_template_duration_reprices_even_with_equal_elapsed_time(self):
+        draft = self.photography_draft(switch_template=True)
+        target = CourseTemplate.objects.get(pk=draft['changes'][0]['courses'][0]['template_id'])
+        target.duration_hours = 2
+        target.save(update_fields=['duration_hours'])
+        target.sessions.create(start_time=time(12), end_time=time(13))
+        self.assert_standard_quote(draft, 3000)
+
+    def test_switching_to_unpriced_template_returns_the_original_pricing_error(self):
+        draft = self.photography_draft(switch_template=True)
+        self.pricing.templates.remove(draft['changes'][0]['courses'][0]['template_id'])
+        response = self.api.post(self.url, draft, format='json')
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('找不到這個雪場與課程的有效定價，請先在課程定價設定', str(response.data))
+
+    def test_switching_from_unpriced_template_still_quotes_the_new_price(self):
+        draft = self.photography_draft(switch_template=True)
+        self.pricing.templates.remove(self.template)
+        self.assert_standard_quote(draft, 3000)
+
+    def test_adding_a_lesson_uses_catalog_price_for_the_new_lesson(self):
+        draft = self.photography_draft()
+        courses = draft['changes'][0]['courses']
+        courses[0].update(start_time='11:30', end_time='12:30')
+        courses.append({**courses[0], 'booking_id': None, 'date': str(self.day + timedelta(days=1))})
+        self.assert_standard_quote(draft, 15000)
+
+    def test_removing_a_lesson_uses_its_historical_fee(self):
+        draft = self.photography_draft()
+        draft['changes'][0]['courses'][0].update(start_time='11:30', end_time='12:30')
+        removed = Booking.objects.create(reservation=self.reservation, course_template=self.template,
+            date=self.day + timedelta(days=1), start_time=time(11, 30), end_time=time(12, 30),
+            fee_snapshot={'course': 8000, 'coach': 0})
+        self.reservation.course_fee = 20000
+        self.reservation.save()
+        draft['changes'][0]['removed_booking_ids'] = [removed.pk]
+        self.assert_standard_quote(draft, -8000)
+
+    def assert_standard_quote(self, draft, difference):
+        response = self.api.post(self.url, draft, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        quote = response.data['data']
+        self.assertEqual((quote['items'][0]['price_mode'], quote['difference_amount']), ('standard', difference))
+        return quote
 
     def test_invalid_fields_counts_times_and_unpriced_extra_hours_are_rejected(self):
         for update in ({'number_of_people':0},{'number_of_people':True},{'number_of_people':1.2},{'number_of_people':5},

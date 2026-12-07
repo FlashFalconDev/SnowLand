@@ -157,6 +157,43 @@ def _lesson_fee(resort, template, people, day):
         _fail(str(error))
 
 
+def _same_template_coach_fee(resort, previous, template, people, *, coach, language):
+    from booking.api_views import compute_addon_fees_authoritative
+
+    if previous == template:
+        return True
+    fees = []
+    try:
+        for candidate in (previous, template):
+            _configured_addons(resort, coach, candidate, people, None)
+            coach_fee, _, _ = compute_addon_fees_authoritative(
+                resort=resort, coach=coach, course_type=candidate.course_type, language=language,
+                equipment_value=None, people_count=people, bookings_count=1, course_template=candidate,
+            )
+            fees.append(coach_fee)
+    except Exception:
+        # A failed comparison must not replace the standard quote or its error.
+        return False
+    return fees[0] == fees[1]
+
+
+def _price_neutral_template(resort, previous, template, people, day, *, coach, language):
+    if previous is None or (previous.duration_hours, previous.billing_mode) != (template.duration_hours, template.billing_mode):
+        return False
+    try:
+        same_lesson_fee = _lesson_fee(resort, previous, people, day) == _lesson_fee(resort, template, people, day)
+    except Exception:
+        # Let standard repricing report any error that applies to the new template.
+        return False
+    return same_lesson_fee and _same_template_coach_fee(resort, previous, template, people, coach=coach, language=language)
+
+
+def booking_schedule_changed(course, booking, reservation_template_id):
+    return (course['template_id'], course['date'], course['start_time'], course['end_time']) != (
+        booking.course_template_id or reservation_template_id, booking.date, booking.start_time, booking.end_time,
+    )
+
+
 def _historical_lesson_fees(reservation, bookings):
     fees = {pk: row.fee_snapshot for pk, row in bookings.items() if row.fee_snapshot is not None}
     remaining = {key: total - sum(fee[key] for fee in fees.values())
@@ -333,6 +370,7 @@ def _quote_item(group,reservation,change, *, imported=False):
     ):
         _fail(_RESORT_NEGOTIATED_CONFLICT if negotiated else _RESORT_PRESERVE_CONFLICT)
     same_slots=not removed_ids
+    time_only_change = not moving and same_price_basis and not removed_ids
     template_or_duration_changed = False
     courses=[];templates=[]
     current_templates = {booking.course_template_id or reservation.course_template_id for booking in existing.values()}
@@ -373,12 +411,14 @@ def _quote_item(group,reservation,change, *, imported=False):
         if booking is not None:
             template_or_duration_changed |= not unchanged_template or duration != old_duration
             same_course_basis = same_course_basis and unchanged_template and same_date_and_duration
+        # Every original lesson must stay on the same date and keep its exact duration.
+        # A date-only change reprices because it can cross a season boundary.
+        time_only_change = time_only_change and same_date_and_duration
         same_slots=same_slots and booking is not None and (item['start_time'],item['end_time'])==(booking.start_time,booking.end_time)
         templates.append(template);courses.append({**item,'booking_id':booking.pk if booking else None,'template_name':template.name})
     dates_changed=bool(removed_ids) or any(course['booking_id'] is None for course in courses)
     schedule_changed = dates_changed or any(
-        (row['template_id'], row['date'], row['start_time'], row['end_time'])
-        != (old.course_template_id or reservation.course_template_id, old.date, old.start_time, old.end_time)
+        booking_schedule_changed(row, old, reservation.course_template_id)
         for row in courses if (old := existing.get(row['booking_id'])) is not None
     )
     if dates_changed or moving:
@@ -406,8 +446,24 @@ def _quote_item(group,reservation,change, *, imported=False):
         _fail('指定教練不符合這個課程模板的等級或名單')
     representative = representative_course_template(templates)
     course_type = representative.course_type
-    same_price_basis = same_price_basis and same_course_basis
-    preserve_agreed_price = (not moving and same_course_basis and same_slots
+    # A simultaneous coach change continues to use the existing pricing rules.
+    time_only_change = time_only_change and not coach_changed
+    if time_only_change and template_or_duration_changed:
+        previous_templates = [existing[row['booking_id']].course_template or reservation.course_template for row in courses]
+        time_only_change = all(
+            previous == template or _price_neutral_template(
+                resort, previous, template, people, row['date'], coach=coach, language=language,
+            )
+            for previous, template, row in zip(previous_templates, templates, courses)
+        )
+        if time_only_change and len(templates) > 1:
+            # A template swap can change which template supplies the fee for all lessons.
+            time_only_change = _same_template_coach_fee(
+                resort, representative_course_template(previous_templates), representative, people,
+                coach=coach, language=language,
+            )
+    same_price_basis = same_price_basis and (same_course_basis or time_only_change)
+    preserve_agreed_price = time_only_change or (not moving and same_course_basis and same_slots
                              and (same_price_basis or coach_changed or equipment_changed))
     if not coach_fee_known and (change.get('reprice_coach_fee') or (coach_changed and not preserve_agreed_price)):
         _fail('原指定費金額未知。請先人工核對原單，或單獨更換教練以保留原議價。')
@@ -415,7 +471,7 @@ def _quote_item(group,reservation,change, *, imported=False):
     coach_fee_change=None
     equipment_slot_id = slot_id
     equipment_slot_label = reservation.equipment_assistance_time_label
-    if not preserve_agreed_price or equipment_changed:
+    if not preserve_agreed_price or equipment_changed or schedule_changed:
         try:
             equipment_slot, equipment_slot_label = resolve_equipment_assistance_time_slot(resort,equipment,slot_id,
                 duration_hours=templates[0].duration_hours,session_start_time=courses[0]['start_time'],course_template_id=templates[0].pk)
