@@ -290,7 +290,12 @@ export default function OrderImportPage() {
           }}>{label}</button>)}
       </div>
       {photo ? <div className="mt-3 space-y-2 text-sm text-gray-600 dark:text-gray-300">
-        <p><strong>掛回主課</strong>　填校區、單號類型及主課訂單編號，依預覽確認主堂及已記錄的加購。攝影費依一般課程範本填在主課列。掛回只補記項目，無新增收款。</p>
+        <p><strong>掛回主課</strong>　填主課的校區代碼或名稱、單號類型及主課訂單編號。選「全部校區」仍會依這一列填的校區比對。</p>
+        <ul className="list-disc space-y-1 pl-5">
+          <li>系統訂單編號：從主課訂單詳情複製「系統訂單編號」。請勿填訂單列表上的 YYYYMMDD-NNNN。</li>
+          <li>原匯入訂單編號：填當初匯入主課的檔案 B 欄「匯入訂單編號」。</li>
+        </ul>
+        <p>依預覽確認主堂及已記錄的加購。攝影費填在一般課程範本的主課列，掛回只補記項目。</p>
         <p><strong>獨立攝影</strong>　依範本填攝影項目、雪場、拍攝日期與時段、聯絡、應收和實收。每列建立自己的攝影訂單、預約與收款，攝影人員待行政安排。</p>
       </div> : <>
       <p className="mt-3 text-sm text-gray-600 dark:text-gray-300">從最後一列範例的下一列開始填。一堂填一列，同一團連續天要合成一張單時，各堂 B 欄複製相同的匯入訂單編號。聯絡和付款資料只填首列。行政安排填 P 欄，客人指定填 AF 欄，兩欄填姓名或 ID。客人指定優先，兩欄留空時系統會安排符合條件的教練。</p>

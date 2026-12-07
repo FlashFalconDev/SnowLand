@@ -3337,7 +3337,7 @@ class MemberCenterAPI(APIView):
                 evaluation.booking.reservation.resort.display_name
                 if evaluation.booking.reservation.resort else '未指定'
             ),
-            'member_name': evaluation.member.display_name,
+            'member_name': (evaluation.member.evaluation_display_name or '').strip() or evaluation.member.display_name,
             'learner_id': evaluation.member.learner_id,
             'coach': evaluation.coach.name if evaluation.coach else '教練',
             'self_assessment': evaluation.self_assessment,

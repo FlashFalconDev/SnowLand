@@ -120,8 +120,13 @@ def target_order(validator, campus, number_type, number, *, lock):
             reservation_group__in=groups, status='paid', DataJSON__source_order_number=number,
         ).values_list('reservation_group_id', 'DataJSON')
         group_ids = {pk for pk, data in candidates if data.get('source_order_number') == number}
-    if len(group_ids) != 1:
-        raise ValueError('找不到唯一的已付款主課訂單。請核對校區、單號類型及主課訂單編號。')
+    if not group_ids:
+        if number_type == SYSTEM_NUMBER:
+            raise ValueError('在這一列的校區找不到符合的系統訂單編號。請從主課訂單詳情複製系統訂單編號，'
+                             '勿填列表上的 YYYYMMDD-NNNN，並核對校區。')
+        raise ValueError('在這一列的校區找不到使用此原匯入訂單編號的已付款主課。請核對原始匯入檔及校區。')
+    if len(group_ids) > 1:
+        raise ValueError(f'在這一列的校區找到多筆符合此{number_type}的主課訂單。請核對單號或改填其他可唯一識別的單號。')
 
     if lock:
         groups = groups.select_for_update()
@@ -133,13 +138,13 @@ def target_order(validator, campus, number_type, number, *, lock):
         payments = payments.select_for_update()
     latest = payments.first()
     if not latest or latest.status != 'paid':
-        raise ValueError('主課訂單須有有效的已付款紀錄。')
+        raise ValueError('主課訂單的最新有效付款須為已付款。請先核對主課付款狀態。')
     original = [
         payment for payment in payments.filter(status='paid', DataJSON__has_key='source_order_number')
         if number_type == SYSTEM_NUMBER or payment.DataJSON.get('source_order_number') == number
     ]
     if len(original) > 1 or (number_type == SOURCE_NUMBER and not original):
-        raise ValueError('無法唯一核對主課原付款，請核對主課訂單。')
+        raise ValueError('無法唯一核對主課的原匯入付款。請先核對主課付款紀錄。')
     return group, original[0] if original else latest
 
 
@@ -163,8 +168,10 @@ def validate_attachment(validator, key, row, *, lock=False):
         number_type = '' if blank(values[NUMBER_TYPE]) else text(values[NUMBER_TYPE], 40)
         if number_type not in (SYSTEM_NUMBER, SOURCE_NUMBER):
             raise ValueError(f'單號類型請填「{SYSTEM_NUMBER}」或「{SOURCE_NUMBER}」。')
-        if blank(values[CAMPUS]) or blank(values[PHOTO_TEMPLATE]):
-            raise ValueError('掛回須填校區與攝影項目。')
+        if blank(values[CAMPUS]):
+            return None, [row_issue('error', 'invalid_photo_attachment', '請填主課的校區代碼或名稱。選「全部校區」也須逐列填寫。', CAMPUS)]
+        if blank(values[PHOTO_TEMPLATE]):
+            return None, [row_issue('error', 'invalid_photo_attachment', '請填攝影項目。', PHOTO_TEMPLATE)]
         campus = validator.campus(values[CAMPUS])
         label = identifier(values[PHOTO_TEMPLATE], 302)
         note = '' if blank(values[NOTE]) else text(values[NOTE], 1000)

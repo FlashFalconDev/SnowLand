@@ -3,11 +3,13 @@ const root=path.resolve(__dirname,'..'),req=Module.createRequire(path.join(root,
 const source=fs.readFileSync(path.join(root,'src/admin/pages/OrdersPage.tsx'),'utf8'),ast=ts.createSourceFile('OrdersPage.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX)
 const drawer=ast.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='OrderDetailDrawer')
 assert.ok(drawer)
-let payment,feedback,editable,missingCoach,saveButton,retryable,scheduleButton,statusRow,paymentsHref,amendmentDialog
+let payment,feedback,canChangeCourse,editable,specifiedCoachHelp,missingCoach,saveButton,retryable,scheduleButton,statusRow,paymentsHref,amendmentDialog
 function walk(node){
  if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='paymentPill')payment=node.initializer
  if(ts.isJsxExpression(node)&&node.expression?.getText(ast).startsWith('saveMutation.isError &&'))feedback=node.expression
+ if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='canChangeCourse')canChangeCourse=node.initializer
  if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='canEditCourse')editable=node.initializer
+ if(ts.isJsxExpression(node)&&node.expression?.getText(ast).startsWith('canChangeCourse && isStudentSpecifiedCoach &&'))specifiedCoachHelp=node.expression
  if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='canScheduleUnassigned')retryable=node.initializer
  if(ts.isJsxExpression(node)&&node.expression?.getText(ast).startsWith('selectedCoachMissing &&'))missingCoach=node.expression
  if(ts.isJsxElement(node)&&node.openingElement.tagName.getText(ast)==='button'&&node.children.some(child=>ts.isJsxText(child)&&child.text.includes('只儲存')))saveButton=node
@@ -38,9 +40,18 @@ assert.ok(saveButton.openingElement.attributes.getText(ast).includes('min-h-11')
 ctx.editing=true;ctx.canEdit=true
 for(const status of ['created','completed','cancelled','deleted']){
  ctx.r={status,shared_course_class_id:null}
- vm.runInContext('exports.editable='+editable.getText(ast),ctx)
+ vm.runInContext(`canChangeCourse=${canChangeCourse.getText(ast)};exports.editable=${editable.getText(ast)}`,ctx)
  assert.equal(ctx.exports.editable,status==='created')
 }
+vm.runInContext(ts.transpileModule('exports.specifiedCoachHelp=()=>('+specifiedCoachHelp.getText(ast)+')',{
+ compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS},
+}).outputText,ctx)
+ctx.isStudentSpecifiedCoach=true;ctx.editing=false
+assert.equal(renderToStaticMarkup(ctx.exports.specifiedCoachHelp()),'')
+ctx.canChangeCourse=true
+assert.match(renderToStaticMarkup(ctx.exports.specifiedCoachHelp()),/修改課程／人數與差額.*不指定.*修改排課.*新教練/)
+ctx.editing=true
+assert.match(renderToStaticMarkup(ctx.exports.specifiedCoachHelp()),/先結束排課編輯/)
 ctx.selectedCoachMissing=true;ctx.selectedCoachId=5;ctx.r={preferred_coach_id:null,preferred_coach:null}
 vm.runInContext(ts.transpileModule('exports.missing=()=>('+missingCoach.getText(ast)+')',{compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS}}).outputText,ctx)
 assert.ok(renderToStaticMarkup(ctx.exports.missing()).includes('所選教練已不可排，請重新選擇'),'Do not label an unsaved rejected coach as the currently assigned coach')
