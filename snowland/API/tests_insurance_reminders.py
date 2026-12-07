@@ -72,7 +72,7 @@ class InsuranceReminderTests(TestCase):
         self.assertEqual(self.api.post(self.url, {**self.payload, 'field': 'waiver'}, format='json').status_code, 200)
         send.assert_called_once()
 
-    def test_member_center_exposes_only_the_generic_pending_review_status(self):
+    def test_member_center_exposes_eligibility_but_keeps_processing_and_premium_private(self):
         self.member.user = self.owner
         self.member.insurance_processing_status = 'ineligible'
         self.member.insurance_premium_amount = '350.50'
@@ -85,8 +85,8 @@ class InsuranceReminderTests(TestCase):
         self.assertEqual(result.status_code, 200, result.data)
         form = next(row for row in result.data['pre_course_forms'] if row['id'] == self.member.pk)
         self.assertEqual(form['insurance_processing_status'], 'pending_review')
-        self.assertNotIn('ineligible', str(result.data))
-        self.assertTrue({'insurance_premium_amount', 'insurance_premium_currency', 'insurance_eligibility',
+        self.assertEqual(form['insurance_eligibility'], {'status': 'ineligible', 'reason': 'manual', 'label': '不投保：人工標記'})
+        self.assertTrue({'insurance_premium_amount', 'insurance_premium_currency',
                          'insurance_processing_updated_by', 'document_history'}.isdisjoint(form))
 
     @patch('booking.scheduler.send_gmail', return_value='ok')

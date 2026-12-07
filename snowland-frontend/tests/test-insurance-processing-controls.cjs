@@ -15,7 +15,7 @@ function render(states, editable=true, processing, overrides={}) {
   let index=0, mutation
   const calls=[]
   const record={...row,can_mark_complete:editable,...(processing===undefined?{}:{can_process_insurance:processing}),...overrides}
-  const context=vm.createContext({ React, Date, Number, Object, inputClass:'',
+  const context=vm.createContext({ React, Date, Number, Object, inputClass:'', insuranceIdTypes:{}, insuranceIdLocked:'QA locked',
     useQueryClient:()=>({invalidateQueries(){}}), useNotification:()=>({success(){},error(){}}),
     useQuery:()=>({data:record,isLoading:false,isError:false}),
     useState:initial=>[states ? states[index++] : initial,()=>{}],
@@ -105,6 +105,20 @@ async function main(){
   assert.equal(changedLegacy.calls[0][1].idempotency_key,'qa-request-key')
   assert.doesNotMatch(render(['checking','15.5','JPY',false,''],true,true,legacy).html,fullCharge)
   assert.doesNotMatch(render(['checking','0','JPY',false,''],true,true,legacy).html,fullCharge)
+  const ruleExcluded = {
+    insurance_qualification: {status:'ineligible', reason:'non_resident', label:'不投保：非台灣居民'},
+    insurance_document: {version:1, can_correct:false, locked:false},
+  }
+  const excluded = render(null,true,true,ruleExcluded).html
+  assert.match(excluded,/投保資格：不投保：非台灣居民/)
+  assert.match(excluded,/<button[^>]*disabled=""[^>]*title="不投保：非台灣居民"[^>]*>複製證件號碼/)
+  assert.match(excluded,/<input[^>]*type="number"[^>]*disabled=""/)
+  assert.match(excluded,/<button[^>]*type="submit"[^>]*disabled=""[^>]*>儲存投保進度/)
+  assert.doesNotMatch(excluded,/<option value="insured"/)
+  assert.match(source,/insuranceBlocked\(row\) && <button disabled title=\{row\.insurance_qualification\?\.label\}[^>]*>標記保險資料已確認/)
+  const review = render(null,true,true,{insurance_qualification:{status:'review',reason:'missing_lesson_date',label:'待核對'}}).html
+  assert.match(review,/投保資格：待核對/)
+  assert.doesNotMatch(review,/<option value="insured"/)
   console.log('PASS insurance form: permissions, legal status options, preservation of saved premiums, restore and fallback')
 }
 main().catch(error=>{console.error(error);process.exitCode=1})

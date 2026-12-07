@@ -83,6 +83,33 @@ class ParticipantNotificationTests(TestCase):
         scheduled = schedule_group_notifications(self.group, 'missing_documents')
         self.assertEqual([item.recipient for item in scheduled], [self.owner.email])
 
+    def test_missing_documents_skips_insurance_for_exempt_members_but_still_checks_waivers(self):
+        for member in [self.member, *self.children]:
+            self.complete(member)
+        self.member.insurance_data['insurance_residency'] = 'non_resident'
+        self.member.insurance_data.pop('id_number')
+        self.member.insurance_completed_at = None
+        self.member.save(update_fields=['insurance_data', 'insurance_completed_at'])
+        self.children[0].insurance_processing_status = 'ineligible'
+        self.children[0].insurance_completed_at = None
+        self.children[0].save(update_fields=['insurance_processing_status', 'insurance_completed_at'])
+        template = self.template('missing_documents')
+        template.body = '請補齊保險資料及聲明書。'
+        template.save(update_fields=['body'])
+        self.assertFalse(group_documents_missing(self.group))
+        self.assertEqual(schedule_group_notifications(self.group, 'missing_documents'), [])
+
+        self.member.waiver_completed_at = None
+        self.member.save(update_fields=['waiver_completed_at'])
+        self.assertTrue(group_documents_missing(self.group))
+        scheduled = schedule_group_notifications(self.group, 'missing_documents')
+        self.assertEqual([item.recipient for item in scheduled], [self.adult.email])
+        self.jobs()
+        self.assertEqual(NotificationDelivery.objects.get(template=template, recipient=self.adult.email).status, 'sent')
+        self.assertEqual([message.to for message in mail.outbox], [[self.adult.email]])
+        self.assertIn('課前聲明書尚未完成', mail.outbox[0].body)
+        self.assertNotIn('保險', mail.outbox[0].body)
+
     def test_required_insurance_questions_are_checked_when_scheduling_and_sending(self):
         question = {'key': 'emergency', 'title': '緊急聯絡資訊', 'kind': 'text',
                     'required': True, 'section': 'insurance', 'options': []}

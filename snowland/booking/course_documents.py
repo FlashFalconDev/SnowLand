@@ -1,10 +1,12 @@
 """Private evidence and invalidation shared by individual and whole-class changes."""
 import json
+from datetime import date
 from django.core.serializers.json import DjangoJSONEncoder
 from django.utils import timezone
 from Client.tenant_settings import insurance_ledger_settings
 
 from .insurance_ledger import guard_paused_premium
+from .insurance_eligibility import member_insurance_eligibility
 from .models import MemberCourseDocumentRevision
 
 
@@ -35,6 +37,14 @@ def save_course_documents(entries, revision, actor):
         if signed:
             member.waiver_resign_required=True;fields.append('waiver_resign_required')
         if recheck_insurance:
+            eligibility, _ = member_insurance_eligibility(member, dates=[
+                date.fromisoformat(course['date']) for course in snapshot['new_courses']
+            ])
+            # A rules conflict with existing coverage needs reconciliation before
+            # changing the live policy status or premium. The private revision stays available.
+            if eligibility and eligibility['reason'] == 'needs_manual_review':
+                recheck_insurance = False
+        if recheck_insurance:
             if member.insurance_premium_ledger_key and member.insurance_premium_amount:
                 guard_paused_premium(insurance_ledger_settings(member.reservation.group.client), has_history=True)
             member.insurance_processing_status='checking'
@@ -44,4 +54,5 @@ def save_course_documents(entries, revision, actor):
             member.insurance_premium_ledger_key=None
             fields.extend(['insurance_processing_status','insurance_processing_updated_at','insurance_processing_updated_by',
                 'insurance_premium_amount','insurance_premium_currency','insurance_premium_ledger_key'])
-        member.save(update_fields=fields)
+        if fields:
+            member.save(update_fields=fields)

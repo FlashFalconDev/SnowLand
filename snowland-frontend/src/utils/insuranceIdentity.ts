@@ -4,6 +4,8 @@ export const insuranceIdTypes = {
 } as const
 export type InsuranceIdType = keyof typeof insuranceIdTypes
 
+export const nonResidentInsuranceOption = '非台灣居民（不提供保險）'
+
 export const insuranceIdError = '請選擇證件類型並核對號碼格式及檢查碼。'
 export const insuranceIdLocked = '此筆已投保或已有保費紀錄，請交由保險與財務核對證件'
 
