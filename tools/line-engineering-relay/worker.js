@@ -13,9 +13,12 @@ const PROFILE_TIMEOUT_MS = 2000;
 const PROFILE_CONCURRENCY = 4;
 // One budget per webhook for LINE, KV, R2 and relay calls. Only name lookups give way to it.
 const SUBREQUEST_BUDGET = 50;
+// Set aside per history partition: one list and one bulk get for each of the two key prefixes.
+const HISTORY_CALLS = 4;
 // The receiver keeps roughly the first 1,000 characters of the body. These bound the whole summary.
+// "Chars" are JavaScript string length (UTF-16 code units), so an emoji counts at least twice.
 const DEFAULT_SUMMARY_CHARS = 900;
-const DEFAULT_SUMMARY_BYTES = 1350;
+const DEFAULT_SUMMARY_BYTES = 1800;
 // Smallest budgets that always hold the headline, the omission note and the trigger line.
 const MIN_SUMMARY_CHARS = 200;
 const MIN_SUMMARY_BYTES = 400;
@@ -304,32 +307,48 @@ async function readSenderName(userId, groupId, env, budget, signal) {
   }
 }
 
-// Earlier userIds are looked up first. One deadline bounds the batch, even if KV or a body stalls.
-async function readSenderNames(userIds, groupId, env, budget) {
-  const names = new Map();
-  if (!env.LINE_CHANNEL_ACCESS_TOKEN || !env.CHAT_HISTORY) return names;
-
-  const queue = [...new Set(userIds)].filter((userId) => typeof userId === "string" && userId);
+// One per webhook: every batch shares the (group, user) dedupe, the abort signal and one deadline,
+// which starts with the first batch. Batches run one at a time, so lookups never exceed the limit.
+function senderNameLookup(env, budget) {
+  const found = new Map();
+  const tried = new Set();
   const controller = new AbortController();
   let timer;
-  const deadline = new Promise((resolve) => {
-    timer = setTimeout(() => {
-      controller.abort();
-      resolve();
-    }, PROFILE_TIMEOUT_MS);
-  });
-  const drain = async () => {
-    while (!controller.signal.aborted && queue.length > 0) {
-      const userId = queue.shift();
-      const name = await readSenderName(userId, groupId, env, budget, controller.signal);
-      if (name) names.set(userId, name);
-    }
-  };
+  let deadline;
 
-  await Promise.race([Promise.all(Array.from({ length: PROFILE_CONCURRENCY }, drain)), deadline]);
-  clearTimeout(timer);
-  // A snapshot, so a late cache write cannot change names between triggers.
-  return new Map(names);
+  return {
+    // Earlier userIds are looked up first. The deadline holds even if KV or a body stalls.
+    async read(userIds, groupId) {
+      const keys = new Map([...new Set(userIds)]
+        .filter((userId) => typeof userId === "string" && userId)
+        .map((userId) => [userId, JSON.stringify([groupId, userId])]));
+      if (!env.LINE_CHANNEL_ACCESS_TOKEN || !env.CHAT_HISTORY) return new Map();
+
+      const queue = [...keys].filter(([, key]) => !tried.has(key));
+      const drain = async () => {
+        while (!controller.signal.aborted && queue.length > 0) {
+          const [userId, key] = queue.shift();
+          tried.add(key);
+          const name = await readSenderName(userId, groupId, env, budget, controller.signal);
+          if (name) found.set(key, name);
+        }
+      };
+      if (queue.length > 0) {
+        deadline ??= new Promise((resolve) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            resolve();
+          }, PROFILE_TIMEOUT_MS);
+        });
+        await Promise.race([Promise.all(Array.from({ length: PROFILE_CONCURRENCY }, drain)), deadline]);
+      }
+      // A snapshot, so a late cache write cannot change names between triggers.
+      return new Map([...keys].filter(([, key]) => found.has(key)).map(([userId, key]) => [userId, found.get(key)]));
+    },
+    close() {
+      clearTimeout(timer);
+    },
+  };
 }
 
 // Quotes and backslashes become look-alikes so JSON escaping cannot inflate the body prefix.
@@ -358,21 +377,26 @@ function messageIndex(records, triggerId, names, maxChars, maxBytes) {
       content: record.type === "text" ? oneLine(record.text) : "",
     };
   });
-  const size = (text) => ({ chars: [...text].length, bytes: Buffer.byteLength(text) });
+  const size = (text) => ({ chars: text.length, bytes: Buffer.byteLength(text) });
   const fits = ({ chars, bytes }) => chars <= maxChars && bytes <= maxBytes;
 
-  const render = ({ head, content }, limit) =>
-    limit && content ? `${head} ${preview(content, limit)}` : head;
+  const render = ({ head, content }, limit, cut = preview) =>
+    [head, limit && content ? cut(content, limit) : ""].filter(Boolean).join(" ");
+  const bare = (text, limit) => limitText({ text }, limit).text;
   const lines = entries.map((entry) => render(entry, INDEX_TEXT_LIMIT));
   const total = size(lines.join("\n"));
   // Every older line drops to 10 before any line loses its text, so the most messages stay readable.
   for (const limit of INDEX_SHORTER_LIMITS) {
     for (let i = 0; i < lines.length && !fits(total); i++) {
-      const shorter = render(entries[i], limit);
       const before = size(lines[i]);
-      const after = size(shorter);
-      // The ellipsis can make a barely-over-limit text no shorter; keep the original then.
-      if (after.bytes >= before.bytes) continue;
+      let shorter = render(entries[i], limit);
+      let after = size(shorter);
+      // For a barely-over-limit text the ellipsis cancels the saving; cut without it then,
+      // so every line reaches this limit before any line goes further.
+      if (after.chars >= before.chars || after.bytes >= before.bytes) {
+        shorter = render(entries[i], limit, bare);
+        after = size(shorter);
+      }
       total.chars += after.chars - before.chars;
       total.bytes += after.bytes - before.bytes;
       lines[i] = shorter;
@@ -414,7 +438,7 @@ function relayBody(buildIndex, limits, fields, recent, context, groupFields, tru
     (reasons.length ? `；原因：${reasons.join("、")}` : "");
   // Size the index against the longest headline, so payload eviction never changes it.
   const longest = `${headline([...truncatedReasons, "payload_limit"])}\n`;
-  const index = buildIndex(summaryChars - [...longest].length, summaryBytes - Buffer.byteLength(longest));
+  const index = buildIndex(summaryChars - longest.length, summaryBytes - Buffer.byteLength(longest));
   const metadata = () => ({
     summary: `${headline(truncatedReasons)}\n${index}`,
     truncated: truncatedReasons.length > 0,
@@ -585,19 +609,24 @@ async function relayEvents(rawBody, origin, env) {
     if (record.text?.includes("工程")) group.triggers.push(record);
   }
 
+  const triggered = [...groups].filter(([, group]) => group.triggers.length > 0);
+  if (triggered.length === 0) return;
+  if (!env.RELAY_SIGNING_SECRET || !env.RELAY_WEBHOOK_URL) {
+    console.warn("Relay configuration incomplete");
+    return;
+  }
+
   const configuredLimit = env.RELAY_HISTORY_LIMIT;
   const limit = typeof configuredLimit === "string" || typeof configuredLimit === "number"
     ? positiveInteger(configuredLimit, HISTORY_LIMIT)
     : HISTORY_LIMIT;
-  // Read every history and set aside every relay POST before spending anything on optional names.
-  const pending = [];
-  for (const [keyScope, group] of groups) {
-    if (group.triggers.length === 0) continue;
-    if (!env.RELAY_SIGNING_SECRET || !env.RELAY_WEBHOOK_URL) {
-      console.warn("Relay configuration incomplete");
-      return;
-    }
-
+  // Set aside every history read and relay POST before spending anything on optional names, so each
+  // partition can be sent as soon as it is ready without waiting for the reads of later ones.
+  for (const [, group] of triggered) budget.used += HISTORY_CALLS + group.triggers.length;
+  const lookup = senderNameLookup(env, budget);
+  for (const [keyScope, group] of triggered) {
+    // The read counts its actual calls in place of the amount set aside.
+    budget.used -= HISTORY_CALLS;
     const triggerIds = new Set(group.triggers.map(({ messageId }) => messageId));
     const { records, interrupted } = await readHistory(env.CHAT_HISTORY, keyScope, triggerIds, budget, limit);
     for (const [id, record] of group.records) records.set(id, record);
@@ -606,20 +635,16 @@ async function relayEvents(rawBody, origin, env) {
       interrupted,
       limit,
     };
-    budget.used += group.triggers.length;
-    pending.push({ group, history });
-  }
-
-  for (const { group, history } of pending) {
-    // One batch per group: trigger senders first, then the newest messages.
+    // Trigger senders first, then the newest messages.
     const senders = group.triggers.concat(group.triggers
       .flatMap((trigger) => selectHistory(trigger, history).selected)
       .sort((a, b) => b.timestampMs - a.timestampMs));
-    const names = await readSenderNames(senders.map(({ userId }) => userId), group.groupId, env, budget);
+    const names = await lookup.read(senders.map(({ userId }) => userId), group.groupId);
     for (const trigger of group.triggers) {
       await forwardEvent(trigger, group, history, names, origin, env);
     }
   }
+  lookup.close();
 }
 
 export default {

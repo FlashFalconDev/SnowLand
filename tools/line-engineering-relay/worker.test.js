@@ -1640,12 +1640,12 @@ test("bounds the whole summary by both code points and UTF-8 bytes, with default
     assert.ok(headline({ summary }).includes("歷史最多取 800 則"));
     assert.ok(indexLines({ summary })[0].startsWith("（另有 "));
     assert.ok(indexLines({ summary }).at(-1).startsWith("★"));
-    return { chars: chars(summary), bytes: Buffer.byteLength(summary) };
+    return { chars: summary.length, bytes: Buffer.byteLength(summary) };
   }
 
-  // Chinese names would be needed to hit bytes first; ASCII lines hit the character limit first.
+  // ASCII lines hit the character limit first; the byte limit is covered with long Chinese below.
   const standard = await summaryWith("sample", {});
-  assert.ok(standard.chars <= 900 && standard.chars > 840 && standard.bytes <= 1350);
+  assert.ok(standard.chars <= 900 && standard.chars > 840 && standard.bytes <= 1800);
   for (const invalid of ["", "0", "-1", "2.5", "invalid", true, [9000]]) {
     assert.deepEqual(await summaryWith("sample",
       { RELAY_SUMMARY_MAX_CHARS: invalid, RELAY_SUMMARY_MAX_BYTES: invalid }), standard);
@@ -1708,8 +1708,8 @@ async function relayScenario(t, { count, names, images, textLength, settings = {
   const { summary } = JSON.parse(body);
   const prefix = `{"summary":${JSON.stringify(summary)}`;
   assert.ok(body.startsWith(prefix));
-  t.diagnostic(`summary ${chars(summary)} chars / ${Buffer.byteLength(summary)} bytes; ` +
-    `prefix ${chars(prefix)} chars / ${Buffer.byteLength(prefix)} bytes`);
+  t.diagnostic(`summary ${summary.length} UTF-16 units / ${Buffer.byteLength(summary)} bytes; ` +
+    `prefix ${prefix.length} UTF-16 units / ${Buffer.byteLength(prefix)} bytes`);
   return { summary, prefix, lines: indexLines({ summary }) };
 }
 
@@ -1717,9 +1717,9 @@ async function relayScenario(t, { count, names, images, textLength, settings = {
 const DECEMBER_8 = { count: 29, images: [0, 3, 6, 9, 12] };
 
 function assertDefaultBudget({ summary, prefix }) {
-  assert.ok(chars(summary) <= 900, String(chars(summary)));
-  assert.ok(Buffer.byteLength(summary) <= 1350, String(Buffer.byteLength(summary)));
-  assert.ok(chars(prefix) <= 950, String(chars(prefix)));
+  assert.ok(summary.length <= 900, String(summary.length));
+  assert.ok(Buffer.byteLength(summary) <= 1800, String(Buffer.byteLength(summary)));
+  assert.ok(prefix.length <= 950, String(prefix.length));
 }
 
 for (const [label, names] of NAME_SETS) {
@@ -1733,11 +1733,9 @@ for (const [label, names] of NAME_SETS) {
     assert.equal(result.lines.at(-1), `★10:00 ${names[0].slice(0, 6)} 工程請幫忙確認課程時`);
   });
 
-  // 11 lines of 20 plus 13 of 10 Chinese characters is 1,050 bytes of text alone, so 1,350 cannot hold it.
-  test(`shortens only the oldest lines of long 12/8 sentences at 1800 bytes: ${label}`, async (t) => {
-    const result = await relayScenario(t,
-      { ...DECEMBER_8, names, textLength: 24, settings: { RELAY_SUMMARY_MAX_BYTES: "1800" } });
-    assert.ok(chars(result.summary) <= 900 && Buffer.byteLength(result.summary) <= 1800);
+  test(`shortens only the oldest lines of long 12/8 sentences at the default budget: ${label}`, async (t) => {
+    const result = await relayScenario(t, { ...DECEMBER_8, names, textLength: 24 });
+    assertDefaultBudget(result);
     assert.equal(result.lines.length, 29);
     const texts = result.lines.filter((line) => !line.endsWith(" [圖]")).map(contentLength);
     assert.equal(texts.length, 24);
@@ -1745,9 +1743,10 @@ for (const [label, names] of NAME_SETS) {
     assert.deepEqual(texts.slice(-11), Array(11).fill(20));
   });
 
-  test(`drops the oldest long 12/8 sentences first at the default budget: ${label}`, async (t) => {
-    const result = await relayScenario(t, { ...DECEMBER_8, names, textLength: 24 });
-    assertDefaultBudget(result);
+  test(`drops the oldest long 12/8 sentences first at 1350 bytes: ${label}`, async (t) => {
+    const result = await relayScenario(t,
+      { ...DECEMBER_8, names, textLength: 24, settings: { RELAY_SUMMARY_MAX_BYTES: "1350" } });
+    assert.ok(result.summary.length <= 900 && Buffer.byteLength(result.summary) <= 1350);
     assert.equal(result.lines.length, 29);
     const texts = result.lines.filter((line) => !line.endsWith(" [圖]")).map(contentLength);
     const emptied = texts.filter((length) => length === 0).length;
@@ -1758,6 +1757,70 @@ for (const [label, names] of NAME_SETS) {
     assert.equal(contentLength(result.lines.at(-1)), 10);
   });
 }
+
+test("falls back to the default byte limit for invalid settings when bytes are the binding limit", async (t) => {
+  const scenario = { ...DECEMBER_8, names: NAME_SETS[0][1], textLength: 24 };
+  const standard = await relayScenario(t, scenario);
+  // Bytes bind here: close to 1800 while well under 900 UTF-16 units.
+  assert.ok(Buffer.byteLength(standard.summary) > 1700 && standard.summary.length < 850);
+  for (const invalid of ["", "0", "-1", "2.5", "invalid", true, [9000]]) {
+    t.mock.restoreAll();
+    const result = await relayScenario(t, { ...scenario, settings: { RELAY_SUMMARY_MAX_BYTES: invalid } });
+    assert.equal(result.summary, standard.summary, String(invalid));
+  }
+});
+
+test("counts emoji as UTF-16 code units against the 900 character limit", async (t) => {
+  const { fetch, ctx } = mockRelay(t);
+  await receive([...bulkNotes(40, "🧪".repeat(30)), indexTrigger(`工程${"🧪".repeat(30)}`)], env, ctx);
+  const { summary } = relayPayload(fetch);
+  assert.ok(summary.length <= 900 && summary.length > 850, String(summary.length));
+  assert.ok(Buffer.byteLength(summary) <= 1800);
+  // Far fewer code points than units, so the limit really is measured in UTF-16 units.
+  assert.ok(chars(summary) < 800, String(chars(summary)));
+});
+
+// 49 ASCII notes of 11 to 13 characters plus the trigger: an ellipsis would cancel the cut to 10.
+for (const [bound, setting] of [
+  ["character", (value) => ({ RELAY_SUMMARY_MAX_CHARS: String(value), RELAY_SUMMARY_MAX_BYTES: "8192" })],
+  ["byte", (value) => ({ RELAY_SUMMARY_MAX_CHARS: "8192", RELAY_SUMMARY_MAX_BYTES: String(value) })],
+]) {
+  test(`cuts every 11 to 13 character ASCII line to 10 before emptying any: ${bound} limit`, async (t) => {
+    const { fetch, ctx } = mockRelay(t);
+    const notes = bulkNotes(49, "");
+    notes.forEach((note, i) => { note.message.text = "abcdefghijklm".slice(0, 11 + (i % 3)); });
+    const batch = [...notes, indexTrigger("工程abcdefghij")];
+    let emptiedRuns = 0;
+    let shortenedRuns = 0;
+    for (let max = 700; max <= 1400; max += 25) {
+      fetch.mock.resetCalls();
+      await receive(batch, { ...env, ...setting(max) }, ctx);
+      const { summary } = relayPayload(fetch);
+      assert.ok((bound === "byte" ? Buffer.byteLength(summary) : summary.length) <= max);
+      const lengths = indexLines({ summary }).filter((line) => !line.startsWith("（")).map(contentLength);
+      if (lengths.includes(0)) {
+        emptiedRuns++;
+        assert.ok(lengths.every((length) => length <= 10), `${max}: ${lengths}`);
+      } else if (lengths.includes(10)) {
+        shortenedRuns++;
+      }
+    }
+    assert.ok(emptiedRuns > 0 && shortenedRuns > 0, `${emptiedRuns}/${shortenedRuns}`);
+  });
+}
+
+test("cuts 50 short ASCII lines to 10 before emptying any at the default budget", async (t) => {
+  const { fetch, ctx } = mockRelay(t);
+  const notes = bulkNotes(49, "abcdefghijkl");
+  await receive([...notes, indexTrigger("工程abcdefghij")], env, ctx);
+  const { summary } = relayPayload(fetch);
+  assert.ok(summary.length <= 900);
+  const lengths = indexLines({ summary }).map(contentLength);
+  assert.equal(lengths.length, 50);
+  const emptied = lengths.filter((length) => length === 0).length;
+  assert.ok(emptied > 0);
+  assert.deepEqual(lengths, [...Array(emptied).fill(0), ...Array(50 - emptied).fill(10)]);
+});
 
 test("degrades 50 messages line by line without omitting any at the default budget", async (t) => {
   const result = await relayScenario(t, { count: 50, names: NAME_SETS[0][1], images: [], textLength: 24 });
@@ -1878,4 +1941,112 @@ test("counts the index toward the payload budget and the 512 KiB hard limit", as
   await receive(batch, { ...env, RELAY_MAX_PAYLOAD_BYTES: "1048576" }, ctx);
   assert.equal(fetch.mock.callCount(), 0);
   assert.deepEqual(warn.mock.calls.map(({ arguments: args }) => args), [["Relay payload exceeds hard size limit"]]);
+});
+
+// 23:59 and 00:01 in Taipei: one group, one sender, two history partitions.
+const midnightTriggers = () => [
+  groupMessage("before-midnight", `${DAY}T15:59:00Z`, { text: "工程午夜前" }),
+  groupMessage("after-midnight", `${DAY}T16:01:00Z`, { text: "工程午夜後" }),
+];
+
+const relayed = (fetch) => callsTo(fetch, env.RELAY_WEBHOOK_URL)
+  .map(({ arguments: [, { body }] }) => JSON.parse(body));
+
+const profileReads = (kv) => kv.get.mock.calls.filter(({ arguments: [key] }) => typeof key === "string").length;
+
+test("shares one lookup per group and sender across Taipei midnight", async (t) => {
+  const kv = memoryKV(t);
+  const { fetch, ctx } = mockFetch(t, async (url) => url === env.RELAY_WEBHOOK_URL
+    ? new Response(null, { status: 204 })
+    : Response.json({ displayName: "合成名" }));
+  await receive(midnightTriggers(), { ...env, CHAT_HISTORY: kv, LINE_CHANNEL_ACCESS_TOKEN: "test-only" }, ctx);
+
+  assertOutboundRequests({ mock: { calls: fetch.mock.calls.slice(0, 2) } },
+    [`${LINE_PROFILE_ROOT}group-test/member/user-test`]);
+  assert.equal(fetch.mock.callCount(), 3);
+  assert.equal(profileReads(kv), 1);
+  const delivered = relayed(fetch);
+  assert.deepEqual(delivered.map(({ taipeiDate }) => taipeiDate), ["2026-11-25", "2026-11-26"]);
+  assert.deepEqual(delivered.map(({ senderName }) => senderName), ["合成名", "合成名"]);
+  // History stays isolated per Taipei date.
+  assert.deepEqual(delivered.map(({ contextCount }) => contextCount), [1, 1]);
+});
+
+test("keeps one 2 second deadline across Taipei midnight and starts no LINE request after it", { timeout: 2000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const kv = memoryKV(t);
+  const looking = Promise.withResolvers();
+  const { fetch, ctx } = mockFetch(t, async (url) => {
+    if (url === env.RELAY_WEBHOOK_URL) return new Response(null, { status: 204 });
+    looking.resolve();
+    return new Promise(() => {});
+  });
+  const events = midnightTriggers();
+  // A second sender only on the later date must not be looked up either.
+  events[1].source = { ...events[1].source, userId: "user-late" };
+  await worker.fetch(await signedPost(events),
+    { ...env, CHAT_HISTORY: kv, LINE_CHANNEL_ACCESS_TOKEN: "test-only" }, ctx);
+  await looking.promise;
+  t.mock.timers.tick(2000);
+  await finishBackgroundWork(ctx);
+
+  assert.deepEqual(fetch.mock.calls.map(({ arguments: [, { method }] }) => method), ["GET", "POST", "POST"]);
+  assert.equal(profileReads(kv), 1);
+});
+
+for (const [partition, later] of [
+  ["Taipei date", () => midnightTriggers()],
+  ["group", () => [midnightTriggers()[0],
+    groupMessage("other-group", `${DAY}T15:59:30Z`, { text: "工程另一群" }, "group-other")]],
+]) {
+  test(`sends a ready trigger while the history read of a later ${partition} stalls`, { timeout: 2000 }, async (t) => {
+    const kv = memoryKV(t);
+    const events = later();
+    const slowScope = events[1].source.groupId === "group-test" ? ":2026-11-26:" : "group-other:";
+    const stalled = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const list = kv.list;
+    kv.list = t.mock.fn(async (options) => {
+      if (options.prefix.includes(slowScope)) {
+        stalled.resolve();
+        await release.promise;
+      }
+      return list(options);
+    });
+    const { fetch, ctx } = mockRelay(t);
+    await worker.fetch(await signedPost(events), { ...env, CHAT_HISTORY: kv }, ctx);
+    await stalled.promise;
+    assert.deepEqual(relayed(fetch).map(({ messageId }) => messageId), ["before-midnight"]);
+
+    release.resolve();
+    await finishBackgroundWork(ctx);
+    assert.equal(relayed(fetch).length, 2);
+  });
+}
+
+test("sets aside later history reads and POSTs before spending on names", async (t) => {
+  const kv = memoryKV(t);
+  const respond = async (url) => url === env.RELAY_WEBHOOK_URL
+    ? new Response(null, { status: 204 })
+    : Response.json({ displayName: "合成名" });
+  const metered = meter(t, 50, { kv, bucket: memoryR2(t), respond });
+  const groupIds = ["group-a", "group-b", "group-c"];
+  for (const groupId of groupIds) {
+    const notes = Array.from({ length: 20 }, (_, i) => {
+      const note = groupMessage(`${groupId}-${i}`, `${DAY}T01:${String(i).padStart(2, "0")}:00Z`,
+        { text: "合成資料" }, groupId);
+      note.source.userId = `U-${groupId}-${i}`;
+      return note;
+    });
+    await receive(notes, { ...env, CHAT_HISTORY: kv }, metered.ctx);
+  }
+  const triggers = groupIds.map((groupId) =>
+    groupMessage(`${groupId}-trigger`, `${DAY}T02:00:00Z`, { text: "工程" }, groupId));
+  await receive(triggers,
+    { ...env, CHAT_HISTORY: metered.CHAT_HISTORY, LINE_CHANNEL_ACCESS_TOKEN: "test-only" }, metered.ctx);
+
+  assert.ok(metered.state.used <= 50, String(metered.state.used));
+  assert.deepEqual(relayed(metered.fetch).map(({ messageId }) => messageId),
+    triggers.map(({ message }) => message.id));
+  assert.ok(relayed(metered.fetch).every(({ context, recent }) => context.length + recent.length === 21));
 });
