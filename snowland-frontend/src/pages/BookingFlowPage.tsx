@@ -3615,9 +3615,7 @@ function Step2SkiConfiguration({
                 const sharedLabel = visibleSlot
                   ? (visibleSlot.status === 'ready' ? t('已成班') : t('{registered}/{minimum} 湊班',{registered:visibleSlot.registered_students,minimum:visibleSlot.minimum_students}))
                   : ''
-                const reasonText = reason ? dateStatusExplanation(reason.code, {
-                  shared: selectedTemplateInfo?.shared_class_enabled, slots: sharedSlots, people: state.peopleCount,
-                }, t) : undefined
+                const reasonText = reason ? dateStatusExplanation(reason, selectedTemplateInfo?.shared_class_enabled, t) : undefined
 
                 return (
                   <button
