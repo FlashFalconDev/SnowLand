@@ -2322,6 +2322,10 @@ def masked_insurance_data(data):
     return result
 
 
+def insurance_order_sn(group_id, created_at):
+    return f'{created_at:%Y%m%d}-{group_id:04d}' if created_at else f'00000000-{group_id:04d}'
+
+
 class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
     waiver_requires_resign = serializers.SerializerMethodField()
     insurance_requires_update = serializers.SerializerMethodField()
@@ -2355,7 +2359,7 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
 
     def get_sn(self, obj):
         group = obj.reservation.group
-        return f'{group.created_at:%Y%m%d}-{group.id:04d}' if group.created_at else f'00000000-{group.id:04d}'
+        return insurance_order_sn(group.id, group.created_at)
 
     def _document(self, obj):
         from booking.legal_documents import get_current_waiver

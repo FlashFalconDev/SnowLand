@@ -373,6 +373,63 @@ class InsuranceProcessingTests(TestCase):
         self.assertEqual((row['order_pending_count'], row['order_unbuilt_count']), (1, 4))
         self.assertEqual(MemberDetail.objects.count(), before)
 
+    def order_summaries(self, params=None, **headers):
+        response = self.api.get('/api/admin/snowland/insurance-records/', {'status': 'all', **(params or {})}, **headers)
+        self.assertEqual(response.status_code, 200, response.data)
+        data = response.json()['data']
+        return data['list'], {summary['order_id']: summary for summary in data['order_summaries']}
+
+    def test_order_summaries_cover_unbuilt_only_dates_and_orders_without_learner_rows(self):
+        self.add_session(self.member.reservation, '2026-12-13')
+        self.add_session(Reservation.objects.create(group=self.group, number_of_people=2), '2026-12-14')
+        empty = ReservationGroup.objects.create(client=self.tenant, campus=self.campus_a)
+        self.add_session(Reservation.objects.create(group=empty, number_of_people=3), '2026-12-14')
+        before = MemberDetail.objects.count()
+        for params in ({'status': 'all'}, {'status': 'missing'}, {'status': 'all', 'processing_status': 'insured'}):
+            with self.subTest(params=params):
+                rows, summaries = self.order_summaries(params)
+                self.assertNotIn(empty.pk, {row['order_id'] for row in rows})
+                self.assertEqual(set(summaries), {self.group.pk, empty.pk})
+                mixed, bare = summaries[self.group.pk], summaries[empty.pk]
+                self.assertEqual(mixed['order_course_dates'], ['2026-12-13', '2026-12-14'])
+                self.assertEqual((mixed['order_unbuilt_count'], mixed['order_learner_count']), (2, 1))
+                self.assertEqual(bare['order_course_dates'], ['2026-12-14'])
+                self.assertEqual(
+                    (bare['order_pending_count'], bare['order_unbuilt_count'], bare['order_learner_count']), (0, 3, 0),
+                )
+                self.assertEqual(bare['order_number'], empty.order_number)
+                self.assertEqual(bare['sn'][-4:], f'{empty.pk:04d}')
+                self.assertEqual(set(bare), {
+                    'order_id', 'sn', 'order_number', 'campus_name', 'order_course_dates', 'order_pending_count',
+                    'order_cutoff_missing_count', 'order_unbuilt_count', 'order_learner_count',
+                })
+        self.assertEqual(MemberDetail.objects.count(), before)
+
+    def test_order_summaries_stay_inside_tenant_campus_and_live_order_scope(self):
+        def order(day='2026-12-14', reservation=None, **changes):
+            group = ReservationGroup.objects.create(**{'client': self.tenant, 'campus': self.campus_a, **changes})
+            self.add_session(Reservation.objects.create(group=group, number_of_people=2, **(reservation or {})), day)
+            return group.pk
+
+        visible = order()
+        other_campus = order(campus=self.campus_b)
+        hidden = {order(client=self.other_tenant, campus=None), order(is_test=True),
+                  order(reservation={'status': 'cancelled'}), order(reservation={'status': 'deleted'})}
+        archived = ReservationGroup.objects.create(client=self.tenant, campus=self.campus_a)
+        self.add_session(Reservation.objects.create(group=archived, number_of_people=2), '2026-12-14', is_deleted=True)
+        hidden.add(archived.pk)
+
+        _, summaries = self.order_summaries()
+        self.assertEqual(set(summaries), {visible, other_campus})
+        _, summaries = self.order_summaries(HTTP_X_CAMPUS_ID=str(self.campus_a.pk))
+        self.assertEqual(set(summaries), {visible})
+        # A campus-limited manager sees only the assigned campus.
+        self.sign_in_with_role('campus_manager', ['insurance_records'])
+        self.profile.campuses.set([self.campus_a])
+        _, summaries = self.order_summaries()
+        self.assertEqual(set(summaries), {visible})
+        self.assertFalse(hidden & set(summaries))
+
     def test_save_processing_and_amount_without_mutating_signed_or_member_data(self):
         response=self.api.post(self.report_url,self.payload(status='processing',premium_amount='350.50',currency='jpy'),format='json')
         self.assertEqual(response.status_code,200,response.data)

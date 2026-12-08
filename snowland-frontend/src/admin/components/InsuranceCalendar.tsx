@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import type { InsuranceRecord } from '../api/operations'
+import type { InsuranceOrderSummary, InsuranceRecord } from '../api/operations'
 
 export function insuranceMonthDays(month: string) {
   const [year, number] = month.split('-').map(Number)
@@ -23,6 +23,23 @@ export function groupInsuranceRows(rows: InsuranceRecord[]) {
   return Array.from(groups, ([key, members]) => ({ key, rows: members }))
 }
 
+// 有學員列通過篩選的訂單一律保留；沒有時，只在未限定完成狀態與投保進度下，
+// 保留仍有未建名額或完全沒有學員列的訂單。
+export function insuranceVisibleOrders(orders: InsuranceOrderSummary[], filteredRows: InsuranceRecord[],
+  { status, processingStatus, search }: { status: string; processingStatus: string; search: string }) {
+  const listed = new Set(filteredRows.map(row => row.order_id))
+  const keyword = search.trim().toLowerCase()
+  return orders.filter(order => listed.has(order.order_id) || (status !== 'completed' && processingStatus === 'all'
+    && (order.order_unbuilt_count > 0 || order.order_learner_count === 0)
+    && (!keyword || `${order.sn} ${order.order_number} ${order.campus_name}`.toLowerCase().includes(keyword))))
+}
+
+// 整單在這天有課、但當日沒有學員列可顯示的訂單。
+export function insuranceDayOrders(rows: InsuranceRecord[], orders: InsuranceOrderSummary[], date: string) {
+  const shown = new Set(insuranceDayRecords(rows, date).map(row => row.order_id))
+  return orders.filter(order => !shown.has(order.order_id) && order.order_course_dates.includes(date))
+}
+
 export function insuranceGapRanges(dates: string[]) {
   const shift = (day: string, amount: number) => new Date(Date.parse(`${day}T00:00:00Z`) + amount * 86400000).toISOString().slice(0, 10)
   const sorted = Array.from(new Set(dates.map(day => day.slice(0, 10)))).sort()
@@ -38,10 +55,10 @@ const orderColors = [
 ]
 export const insuranceOrderColor = (key: number | string) => orderColors[(typeof key === 'number' ? key : Array.from(key).reduce((sum, letter) => sum + letter.charCodeAt(0), 0)) % orderColors.length]
 
-export function InsuranceOrderHeader({ rows }: { rows: InsuranceRecord[] }) {
-  const first = rows[0]
+export function InsuranceOrderHeader({ rows, order }: { rows?: InsuranceRecord[]; order?: InsuranceOrderSummary }) {
+  const first = order ?? rows![0]
   const orderDates = first.order_course_dates
-  const dates = orderDates ?? Array.from(new Set(rows.flatMap(row => row.course_dates))).sort()
+  const dates = orderDates ?? Array.from(new Set((rows ?? []).flatMap(row => row.course_dates))).sort()
   const gaps = orderDates ? insuranceGapRanges(orderDates) : []
   return <header className="break-words text-xs leading-6 text-gray-700 dark:text-gray-200">
     <h4 className="text-sm font-semibold text-gray-900 dark:text-white">訂單 {first.sn || first.order_number}</h4>
@@ -56,8 +73,8 @@ export function InsuranceOrderHeader({ rows }: { rows: InsuranceRecord[] }) {
 const ineligibleBadge = 'rounded bg-rose-100 text-rose-900 dark:bg-rose-900/40 dark:text-rose-200'
 const isIneligible = (row: InsuranceRecord) => (row.insurance_qualification?.status ?? row.insurance_processing_status) === 'ineligible'
 
-export default function InsuranceCalendar({ rows, selectedDate, onSelect, showIneligible = rows.some(isIneligible) }: {
-  rows: InsuranceRecord[]; selectedDate: string; onSelect: (date:string)=>void; showIneligible?: boolean
+export default function InsuranceCalendar({ rows, orders = [], selectedDate, onSelect, showIneligible = rows.some(isIneligible) }: {
+  rows: InsuranceRecord[]; orders?: InsuranceOrderSummary[]; selectedDate: string; onSelect: (date:string)=>void; showIneligible?: boolean
 }) {
   const today = new Date()
   const thisMonth = `${today.getFullYear()}-${String(today.getMonth()+1).padStart(2,'0')}`
@@ -74,7 +91,7 @@ export default function InsuranceCalendar({ rows, selectedDate, onSelect, showIn
       <h3 aria-live="polite" className="font-semibold text-gray-900 dark:text-white">{month.replace('-',' 年 ')} 月</h3>
       <div className="flex flex-wrap gap-2"><button aria-label="保險月曆上一個月" className={button} onClick={()=>move(-1)}>上月</button><button className={button} onClick={()=>{setMonth(thisMonth);onSelect('')}}>本月</button><button aria-label="保險月曆下一個月" className={button} onClick={()=>move(1)}>下月</button></div>
     </div>
-    <p className="my-3 text-xs leading-6 text-gray-600 dark:text-gray-300">依上課日期查看目前篩選的學員；點日期看下方名單。同一學員當日只計一次。數字只計保險資料與投保進度，聲明書版本請看下方名單。資料填齊不代表已投保。下方名單依訂單分組，同單同色邊框；整單上課日、中間沒課與待填人數不受篩選影響。待填人數只計有有效堂次的課程組中，已建學員資料、保險資料待填且尚可收件者，已超過加保截止的欠件另列；尚未建立學員資料的名額依已訂人數另計；同一人分在不同課程組會分開計。</p>
+    <p className="my-3 text-xs leading-6 text-gray-600 dark:text-gray-300">依上課日期查看目前篩選的學員；點日期看下方名單。同一學員當日只計一次。數字只計保險資料與投保進度，聲明書版本請看下方名單。資料填齊不代表已投保。下方名單依訂單分組，同單同色邊框；整單上課日、中間沒課與待填人數不受篩選影響。待填人數只計有有效堂次的課程組中，已建學員資料、保險資料待填且尚可收件者，已超過加保截止的欠件另列；尚未建立學員資料的名額依已訂人數另計；同一人分在不同課程組會分開計。選日期後，訂單依整單上課日列出，當天沒有學員資料列的訂單也會顯示摘要；學員人數只計當天的學員資料。</p>
     <div className="mb-3 flex flex-wrap gap-2 text-xs"><span className="rounded bg-amber-100 px-2 py-1 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200">資料待補</span><span className="rounded bg-blue-100 px-2 py-1 text-blue-900 dark:bg-blue-900/40 dark:text-blue-200">資料已填</span><span className="rounded bg-violet-100 px-2 py-1 text-violet-900 dark:bg-violet-900/40 dark:text-violet-200">尚未投保／處理中</span><span className="rounded bg-green-100 px-2 py-1 text-green-900 dark:bg-green-900/40 dark:text-green-200">已投保</span>{showIneligible && <span className={`${ineligibleBadge} px-2 py-1`}>不符</span>}</div>
     <div className="grid grid-cols-7 text-center text-xs text-gray-500 dark:text-gray-400">{['日','一','二','三','四','五','六'].map(day=><span className="py-2" key={day}>{day}</span>)}</div>
     <div className="grid grid-cols-7 gap-1">{days.map((day,index)=>{
@@ -91,6 +108,6 @@ export default function InsuranceCalendar({ rows, selectedDate, onSelect, showIn
         {!!members.length && <span className="mt-1 grid grid-cols-2 gap-1" aria-hidden="true"><span className="rounded bg-amber-100 text-center text-amber-900 dark:bg-amber-900/40 dark:text-amber-200">{missing}</span><span className="rounded bg-blue-100 text-center text-blue-900 dark:bg-blue-900/40 dark:text-blue-200">{needsInsurance.length-missing}</span><span className="rounded bg-violet-100 text-center text-violet-900 dark:bg-violet-900/40 dark:text-violet-200">{outstanding}</span><span className="rounded bg-green-100 text-center text-green-900 dark:bg-green-900/40 dark:text-green-200">{insured}</span>{showIneligible && <span className={`${ineligibleBadge} col-span-2 text-center`}>{ineligible}</span>}</span>}
       </button>
     })}</div>
-    <div className="mt-3 flex min-h-11 flex-wrap items-center justify-between gap-2 text-sm text-gray-700 dark:text-gray-200"><span role="status">{selectedDate ? `${selectedDate}：${insuranceDayRecords(rows,selectedDate).length} 位學員，${groupInsuranceRows(insuranceDayRecords(rows,selectedDate)).length} 張訂單` : '下方顯示全部日期'}</span>{selectedDate && <button className={button} onClick={()=>onSelect('')}>清除日期篩選</button>}</div>
+    <div className="mt-3 flex min-h-11 flex-wrap items-center justify-between gap-2 text-sm text-gray-700 dark:text-gray-200"><span role="status">{selectedDate ? `${selectedDate}：${insuranceDayRecords(rows,selectedDate).length} 位學員，${groupInsuranceRows(insuranceDayRecords(rows,selectedDate)).length + insuranceDayOrders(rows,orders,selectedDate).length} 張訂單` : '下方顯示全部日期'}</span>{selectedDate && <button className={button} onClick={()=>onSelect('')}>清除日期篩選</button>}</div>
   </section>
 }

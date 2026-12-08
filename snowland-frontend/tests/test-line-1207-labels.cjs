@@ -6,11 +6,12 @@ const compile=code=>ts.transpileModule(code,{compilerOptions:{jsx:ts.JsxEmit.Rea
 const load=file=>{const context=vm.createContext({React,exports:{},require:()=>React,Date});vm.runInContext(compile(read(file)),context);return context.exports}
 
 // 前台：圖例只解釋日期格顯示的那個阻擋原因，不對整日下結論。
-const Legend=load('src/components/booking/DateStatusLegend.tsx').default
-const legend=reasons=>renderToStaticMarkup(React.createElement(Legend,{reasons,t:key=>key}))
+const dateStatus=load('src/components/booking/DateStatusLegend.tsx'),Legend=dateStatus.default
+const fill=(key,values={})=>key.replace(/\{(\w+)\}/g,(_,name)=>values[name])
+const legend=reasons=>renderToStaticMarkup(React.createElement(Legend,{reasons,t:fill}))
 const full={'2026-12-13':{code:'full'}},closed={'2026-12-14':{code:'closed'}}
-assert.match(legend(full),/已滿.*所選方案這天可預約的時段，名額不足以接受這次預約的人數（部分時段可能是其他原因不開放）/)
-assert.doesNotMatch(legend(full),/停售/)
+assert.match(legend(full),/已滿.*所選方案這天的可預約名額已滿，或團體班剩餘位數不足這次預約人數；與停售不同（部分時段可能是其他原因不開放）/)
+assert.doesNotMatch(legend(full),/<dt[^>]*>停售/)
 assert.match(legend(closed),/停售.*這天不開放預約此方案/)
 assert.doesNotMatch(legend(closed),/已滿/)
 assert.match(legend({...full,...closed}),/已滿.*停售/)
@@ -19,12 +20,46 @@ assert.equal(legend(undefined),'')
 assert.doesNotMatch(legend({...full,...closed}),/名額賣完|當天名額已滿/,'首個阻擋原因不代表整日')
 assert.match(read('src/pages/BookingFlowPage.tsx'),/<DateStatusLegend reasons=\{dateInfo\?\.unavailable_dates\} t=\{t\} \/>/)
 const locale=read('src/utils/siteLocale.ts')
-for(const key of ['日期標示說明','所選方案這天可預約的時段，名額不足以接受這次預約的人數（部分時段可能是其他原因不開放）。','這天不開放預約此方案。'])
+for(const key of ['日期標示說明','所選方案這天的可預約名額已滿','{full}，或團體班剩餘位數不足這次預約人數；與停售不同（部分時段可能是其他原因不開放）。','這天不開放預約此方案。','剩 {count} 位，不足這次預約人數','所選方案這天的名額不足這次預約人數','此時段已開始上課，請改選其他日期或時段。','所選教練在此時段已被占用，請改選教練或時段。'])
   assert.ok(locale.includes(`'${key}': { en:`),`缺少翻譯：${key}`)
-assert.match(locale,/do not have enough places for the number of people in this booking/)
-assert.match(locale,/残席が今回の予約人数に足りません/)
-assert.match(locale,/some slots may be unavailable for other reasons/)
-assert.match(locale,/一部の時間帯は別の理由で受け付けていない場合があります/)
+
+// 實際日期格：title 與 aria-label 依原因碼和方案類型產生，三語都不沿用後端中文訊息。
+const page=ts.createSourceFile('booking.tsx',read('src/pages/BookingFlowPage.tsx'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX)
+const declarations=page.statements.filter(n=>ts.isVariableStatement(n)||ts.isFunctionDeclaration(n)&&n.name?.text==='Step2SkiConfiguration').map(n=>n.getText(page)).join('\n')
+const day='2099-01-13'
+function dateCell(language,{code='full',shared=false,people=2,remaining=[]}={}){
+  const site=require('./helpers/site-locale-harness.cjs')(React,language)
+  const context=vm.createContext({React,useSiteLocale:site.useSiteLocale,useEffect(){},ChevronLeft:()=>null,ChevronRight:()=>null,
+    DateStatusLegend:Legend,dateStatusExplanation:dateStatus.dateStatusExplanation})
+  vm.runInContext(compile(declarations),context)
+  const tree=context.Step2SkiConfiguration({field:'date',courseCategories:[],courseTypes:[],resorts:[],coaches:[],sessions:[],
+    templates:[{id:1,shared_class_enabled:shared}],actions:{},
+    state:{calendarMonth:new Date(2099,0,1),peopleCount:people,selectedCourseTemplate:1},
+    dateInfo:{month:'2099-01',available_dates:[],unavailable_dates:{[day]:{code,message_zh:'後端原始訊息：此團體班名額已滿'}},
+      shared_class_dates:{[day]:remaining.map(count=>({remaining_capacity:count,status:'collecting',registered_students:6-count,minimum_students:4}))}}})
+  const html=renderToStaticMarkup(tree)
+  const button=html.match(new RegExp(`<button[^>]*aria-label="${day}[^"]*"[^>]*>`))[0]
+  return {html,label:button.match(/aria-label="([^"]*)"/)[1],title:button.match(/title="([^"]*)"/)[1]}
+}
+const cases=[
+  [{},{'zh-Hant':'所選方案這天的可預約名額已滿',en:'No bookable places are left for your selected plan on this day',ja:'選択中のプランは、この日の予約枠が満席です'}],
+  [{shared:true,remaining:[1]},{'zh-Hant':'剩 1 位，不足這次預約人數',en:'Places left: 1, not enough for this booking',ja:'残り1席のため、今回の予約人数に足りません'}],
+  // 剩位足夠的時段（例如指定教練忙碌）不可用來說「不足」。
+  [{shared:true,remaining:[0,1,5]},{'zh-Hant':'剩 1 位，不足這次預約人數'}],
+  [{shared:true},{'zh-Hant':'所選方案這天的名額不足這次預約人數'}],
+  [{code:'closed'},{'zh-Hant':'這天不開放預約此方案。',en:'This plan cannot be booked on that day.'}],
+  [{code:'started'},{'zh-Hant':'此時段已開始上課，請改選其他日期或時段。'}],
+  [{code:'coach_occupied'},{'zh-Hant':'所選教練在此時段已被占用，請改選教練或時段。'}],
+  [{code:'unknown'},{'zh-Hant':'不可預約'}],
+]
+for(const [options,expected] of cases)for(const [language,text] of Object.entries(expected)){
+  const cell=dateCell(language,options)
+  assert.equal(cell.title,text,`${language} ${JSON.stringify(options)}`)
+  assert.equal(cell.label,`${day} · ${text}`)
+  assert.doesNotMatch(cell.html,/後端原始訊息/)
+}
+// 圖例與一般方案日期格共用同一句。
+for(const language of ['zh-Hant','en','ja']){const cell=dateCell(language);assert.ok(cell.html.split('<dd')[1].includes(cell.title))}
 
 // 後台排課：綠紫兩個數字的口徑。
 const ScheduleLegend=load('src/admin/components/ScheduleCountLegend.tsx').default
@@ -68,13 +103,37 @@ assert.match(header([row(1,{order_cutoff_missing_count:2})]),/待填人數：1<\
 const legacy=header([row(1,{order_course_dates:undefined,order_pending_count:undefined})])
 assert.match(legacy,/名單內上課日/);assert.doesNotMatch(legacy,/中間沒課|待填人數/)
 
+// 選到只有未建名額的上課日、或整單零學員列：依整單日期列出訂單。
+const {insuranceDayOrders,insuranceVisibleOrders,default:Calendar}=calendar
+const summary=(id,extra={})=>({order_id:id,sn:`QA-000${id}`,order_number:`QA-ORDER-${id}`,campus_name:'QA 校區',
+  order_course_dates:['2026-12-13','2026-12-14'],order_pending_count:0,order_cutoff_missing_count:0,order_unbuilt_count:2,order_learner_count:1,...extra})
+const orders=[summary(7),summary(9,{order_course_dates:['2026-12-14'],order_learner_count:0}),
+  summary(8,{order_course_dates:['2026-12-13'],order_unbuilt_count:0})]
+const dayRows=[row(1,{course_dates:['2026-12-13']}),other]
+const all={status:'all',processingStatus:'all',search:''}
+const ids=items=>plain(items.map(item=>item.order_id))
+assert.deepEqual(ids(insuranceVisibleOrders(orders,dayRows,all)),[7,9,8])
+assert.deepEqual(ids(insuranceDayOrders(dayRows,orders,'2026-12-14')),[7,9])
+assert.deepEqual(ids(insuranceDayOrders(dayRows,orders,'2026-12-13')),[],'當日已有學員列的訂單不重複列')
+assert.deepEqual(ids(insuranceVisibleOrders(orders,[],{...all,status:'missing'})),[7,9])
+assert.deepEqual(ids(insuranceVisibleOrders(orders,[],{...all,search:'qa-0009'})),[9])
+assert.deepEqual(ids(insuranceVisibleOrders(orders,[],{...all,status:'completed'})),[])
+assert.deepEqual(ids(insuranceVisibleOrders(orders,[],{...all,processingStatus:'insured'})),[])
+assert.deepEqual(ids(insuranceVisibleOrders(orders,dayRows,{...all,status:'completed'})),[7,8])
+assert.deepEqual(ids(insuranceVisibleOrders([summary(5,{order_unbuilt_count:0,order_learner_count:0})],[],all)),[5])
+const calendarContext=vm.createContext({React,exports:{},require:()=>({...React,useState:()=>['2026-12',()=>{}],useMemo:run=>run()}),Date})
+vm.runInContext(compile(read('src/admin/components/InsuranceCalendar.tsx')),calendarContext)
+const status=date=>renderToStaticMarkup(calendarContext.exports.default({rows:dayRows,orders,selectedDate:date,onSelect(){}}))
+assert.match(status('2026-12-14'),/2026-12-14：0 位學員，2 張訂單/)
+assert.match(status('2026-12-13'),/2026-12-13：2 位學員，2 張訂單/)
+
 // 實際保險名單：交錯的資料會依訂單相鄰並各有一個標題。
 const hub=read('src/admin/pages/OperationsHubPage.tsx')
-let cursor=0;const states=[]
+let cursor=0,orderData=[];const states=[]
 const context=vm.createContext({React,exports:{},cardClass:'',inputClass:'',...calendar,InsuranceCalendar:()=>null,
   useQueryClient:()=>({invalidateQueries(){}}),useNotification:()=>({success(){},error(){}}),
   useState:initial=>{const slot=cursor++;if(!(slot in states))states[slot]=initial;return[states[slot],value=>states[slot]=value]},
-  useMemo:callback=>callback(),useQuery:()=>({data:{rows},isLoading:false,isError:false,refetch(){}}),
+  useMemo:callback=>callback(),useQuery:()=>({data:{rows:states.rows??rows,orders:orderData},isLoading:false,isError:false,refetch(){}}),
   useMutation:()=>({isPending:false,mutate(){}}),fetchAdminMe(){},useSiteLink:value=>value,hasAdminPermission:()=>false,
   InsuranceDetail:()=>null,InsuranceReminderDialog:()=>null,Empty:()=>null,Loader2:()=>null})
 vm.runInContext(compile(hub.slice(hub.indexOf('const insuranceStatuses ='),hub.indexOf('function InsuranceDetail('))),context)
@@ -83,4 +142,16 @@ assert.equal(panel.match(/訂單 QA-0007<\/h4>/g).length,1)
 assert.equal(panel.match(/訂單 QA-0008<\/h4>/g).length,1)
 const position=text=>panel.indexOf(text)
 assert.ok(position('QA 學員 1')<position('QA 學員 3')&&position('QA 學員 3')<position('訂單 QA-0008</h4>'))
+// 實際畫面：選 12/14 只有未建名額與零學員列的訂單，仍列出摘要，不顯示空白提示。
+const stateful=date=>{cursor=0;states[2]=date;return renderToStaticMarkup(context.InsurancePanel())}
+context.Empty=({text})=>React.createElement('p',null,text)
+states.rows=dayRows;orderData=orders
+const unbuiltDay=stateful('2026-12-14')
+assert.match(unbuiltDay,/訂單 QA-0007<\/h4>.*尚未建立學員資料的名額：2/)
+assert.match(unbuiltDay,/訂單 QA-0009<\/h4>/)
+assert.doesNotMatch(unbuiltDay,/QA 學員|訂單 QA-0008|找不到符合條件/)
+states.rows=[]
+orderData=[orders[1]]
+assert.match(stateful('2026-12-14'),/訂單 QA-0009<\/h4>/)
+assert.doesNotMatch(stateful(''),/訂單 QA-0009/,'未選日期時維持學員名單')
 console.log('PASS line 1207 labels: plan-full vs closed, calendar count legend, insurance order grouping with skipped day and pending count')

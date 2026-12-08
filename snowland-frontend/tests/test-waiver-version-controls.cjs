@@ -20,7 +20,7 @@ function harness(patch={}, eligibilityEnabled=false, additionalRows=[]){
   fetchAdminMe:()=>{}, useSiteLink:path=>path, hasAdminPermission:()=>false,
   useMutation:()=>({isPending:false,mutate(){}}),InsuranceCalendar:()=>null,InsuranceDetail:()=>null,
   InsuranceReminderDialog:Dialog,insuranceDayRecords:rows=>rows,Empty:()=>null,Loader2:()=>null,
-  groupInsuranceRows:rows=>[{key:0,rows}],insuranceOrderColor:()=>'',InsuranceOrderHeader:()=>null,
+  groupInsuranceRows:rows=>[{key:0,rows}],insuranceVisibleOrders:()=>[],insuranceDayOrders:()=>[],insuranceOrderColor:()=>'',InsuranceOrderHeader:()=>null,
  })
  vm.runInContext(compile(source.slice(source.indexOf('const insuranceStatuses ='),source.indexOf('function InsuranceDetail('))),context)
  const render=()=>{cursor=0;return context.InsurancePanel()}
