@@ -14,6 +14,7 @@ from rest_framework.exceptions import PermissionDenied
 from Coach.models import Coach
 from Coursekit.models import CoursePricing, CourseTemplate, SeasonSetting
 from Resorts.models import EquipmentPricingTier, ResortFee
+from booking.assessment import UNSUBMITTED_COACH_DRAFT
 from booking.capacity import Slot, booking_slot, reschedule_capacity_conflicts
 from booking.closures import active_booking_closures, closed_slot_message, matching_booking_closure
 from booking.models import Booking, EQUIPMENT_CHOICES, MemberDetail, OrderAmendment, Payment
@@ -129,7 +130,7 @@ def negotiated_difference_block_reason(group, payment):
 
 def _can_remove_booking(booking, now):
     return ((booking.date, booking.start_time) > (now.date(), now.time())
-        and not booking.evaluations.exists() and not booking.payroll_lines.exists())
+        and not booking.evaluations.exclude(UNSUBMITTED_COACH_DRAFT).exists() and not booking.payroll_lines.exists())
 
 
 def _configured_addons(resort,coach,template,people,equipment, *, preserve_coach_fee=False):

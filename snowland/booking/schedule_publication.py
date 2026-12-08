@@ -6,7 +6,8 @@ from django.utils import timezone
 
 from Coursekit.models import CourseCategory
 
-from .models import Booking, MemberDetail, NotificationDelivery, Reservation
+from .assessment import UNSUBMITTED_COACH_DRAFT
+from .models import Booking, CourseEvaluation, MemberDetail, NotificationDelivery, Reservation
 
 
 TAIPEI = ZoneInfo('Asia/Taipei')
@@ -46,10 +47,11 @@ def photo_lessons():
 
 def with_course_history(queryset):
     lessons = Booking.all_objects.filter(reservation_id=OuterRef('pk'))
+    evaluations = CourseEvaluation.all_objects.filter(booking_id=OuterRef('pk')).exclude(UNSUBMITTED_COACH_DRAFT)
     members = MemberDetail.all_objects.filter(reservation_id=OuterRef('pk'))
     return queryset.filter(
         Exists(lessons.filter(
-            Q(evaluations__isnull=False) | Q(payroll_lines__isnull=False) | Q(album_assets__isnull=False),
+            Q(Exists(evaluations)) | Q(payroll_lines__isnull=False) | Q(album_assets__isnull=False),
         ))
         | Exists(members.filter(
             Q(filled_by='coach') | Q(insurance_completed_at__isnull=False)

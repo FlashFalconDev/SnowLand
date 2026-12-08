@@ -12,8 +12,9 @@ from rest_framework.test import APIClient
 
 from API import tests_order_amendments as fixtures
 from Resorts.models import EquipmentAssistanceTimeSlot, EquipmentPricingTier, PaymentAccount, ResortFee, Resorts
+from booking.assessment import COACH_DRAFT_KEY
 from booking.currency import settlement_summary
-from booking.models import Booking, BookingClosure, CancellationRequest, MemberDetail, OrderAmendment, Payment, Reservation, ReservationGroup
+from booking.models import Booking, BookingClosure, CancellationRequest, CourseEvaluation, MemberDetail, OrderAmendment, Payment, Reservation, ReservationGroup
 from booking.operations import record_order_revision
 from Coach.models import Coach, CoachCourseLevel, CoachResort
 from Coach.payroll import specified_payroll_fee
@@ -629,7 +630,14 @@ class OrderAmendmentConfirmTests(TestCase):
         self.assertEqual(self.api.post(self.url, omitted, format='json').status_code, 400)
         self.pricing.base_price_off_peak = 18000
         self.pricing.save()
-        removal = self.body(number_of_people=1, equipment=self.reservation.equipment, courses=[kept], removed_booking_ids=[new_booking.pk])
+        evaluation = CourseEvaluation.objects.create(booking=new_booking, member=self.member, coach_notes='私人草稿')
+        changes = {'number_of_people': 1, 'equipment': self.reservation.equipment, 'courses': [kept],
+                   'removed_booking_ids': [new_booking.pk]}
+        blocked = self.api.post(self.url, fixtures.OrderAmendmentQuoteTests.draft(self, **changes), format='json')
+        self.assertEqual(blocked.status_code, 400, blocked.data)
+        evaluation.coach_assessment = {COACH_DRAFT_KEY: True}
+        evaluation.save(update_fields=['coach_assessment'])
+        removal = self.body(**changes)
         response = self.api.post(self.url_confirm, removal, format='json')
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(list(self.reservation.bookings.values_list('pk', flat=True)), [self.booking.pk])

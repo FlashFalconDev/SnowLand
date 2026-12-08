@@ -14,6 +14,7 @@ from Coach.models import Coach, PayrollLine, PayrollStatement, StaffIncentiveRul
 from Coach.staff_incentives import calculate_staff_incentive, confirm_staff_incentive, mark_staff_incentive_paid
 from Control.models import TenantStaffMembership
 from booking.amendment_workflow import available_refund
+from booking.assessment import COACH_DRAFT_KEY
 from booking.capacity import Slot, occupied_count
 from booking.currency import settlement_summary
 from booking.insurance_ledger_models import InsuranceLedgerEntry, InsurancePrepaidAccount
@@ -186,6 +187,10 @@ class OrderFinancialAdjustmentsTests(TestCase):
         self.reservation.save(update_fields=['preferred_coach', 'status'])
         self.booking.is_scheduled = True
         self.booking.save(update_fields=['is_scheduled'])
+        CourseEvaluation.objects.create(
+            booking=self.booking, member=self.member, coach=coach,
+            coach_notes='改期後的草稿', coach_assessment={COACH_DRAFT_KEY: True},
+        )
         slot = Slot(self.template, self.booking.date, self.booking.start_time, self.booking.end_time, self.resort_a.pk)
         self.assertEqual(occupied_count(slot), 1)
         self.assertTrue(manual_assignment_occupancy({coach.pk}, {self.day})[coach.pk])

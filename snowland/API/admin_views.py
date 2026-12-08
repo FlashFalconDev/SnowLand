@@ -70,7 +70,7 @@ from booking.models import (
 from booking.payment_access import PAYMENT_LINK_MAX_AGE, payment_url_for_group
 from booking.operations import (
     COURSE_COMPLETION_STATUSES, UNREJECTED_TRANSFER_REPORT, CourseCompletionError, coach_course_reservations,
-    confirm_course_completion, course_completion_block_reason,
+    confirm_course_completion, course_completion_block_reason, evaluation_draft_block_reason, evaluation_end_block_reason,
     reset_rescheduled_assessment, sync_pending_assessment_coach, transfer_report_rejection_data,
 )
 from booking.order_recovery import pending_expiry_source, preview_recovery, recovery_base_amount, restore_order
@@ -91,7 +91,7 @@ from booking.capacity import (
 from booking.staff_link_holds import create_holds, hold_conflicts, hold_slots_match, private_hold_slots, release_holds
 from booking.staff_link_snapshot import public_staff_cart_snapshot
 from booking.marketing_source import display_marketing_source
-from booking.schedule_publication import visible_assignments
+from booking.schedule_publication import TAIPEI, visible_assignments
 from booking.scheduling_metrics import (
     Source as SchedulingSource, collect_scheduling_metrics, measure_scheduling, scheduling_metrics,
 )
@@ -3671,28 +3671,36 @@ class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
             Prefetch('members', queryset=MemberDetail.objects.live().filter(is_active=True).select_related('user', 'learner')),
         ).annotate(has_paid=Exists(Payment.objects.live().filter(reservation_group_id=OuterRef('group_id'), status='paid')))
 
-        now = timezone.localtime()
+        now = timezone.localtime(timezone=TAIPEI)
         courses = []
         targets = []
         for reservation in reservations.order_by('-pk'):
             bookings = list(reservation.bookings.all())
             completed = reservation.status == 'completed'
             blocked_reason = '' if completed else course_completion_block_reason(reservation, bookings, reservation.has_paid, now)
+            sessions = []
+            for booking in bookings:
+                draft_blocked = evaluation_draft_block_reason(reservation, booking, reservation.has_paid, now)
+                sessions.append({
+                    'id': booking.pk, 'date': booking.date, 'start_time': booking.start_time, 'end_time': booking.end_time,
+                    'can_save_draft': not draft_blocked, 'draft_blocked_reason': draft_blocked,
+                })
             course = {
                 'reservation_id': reservation.pk,
                 'order_number': reservation.group.order_number or f'訂單 #{reservation.group_id}',
                 'course_name': (bookings[0].course_name or bookings[0].course_type) if bookings else '',
-                'sessions': [
-                    {'id': booking.pk, 'date': booking.date, 'start_time': booking.start_time, 'end_time': booking.end_time}
-                    for booking in bookings
-                ],
+                'sessions': sessions,
                 'completed': completed,
                 'blocked_reason': blocked_reason,
                 'evaluations': [],
             }
             courses.append(course)
-            if not completed and not blocked_reason:
-                targets.extend((course, reservation, booking, member) for booking in bookings for member in reservation.members.all())
+            if not completed:
+                targets.extend(
+                    (course, reservation, booking, member)
+                    for booking, session in zip(bookings, sessions) if session['can_save_draft']
+                    for member in reservation.members.all()
+                )
         if targets:
             evaluations = CourseEvaluation.objects.filter(
                 booking_id__in={booking.pk for _, _, booking, _ in targets},
@@ -3719,6 +3727,8 @@ class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
     @action(detail=False, methods=['patch'], url_path=r'lesson-assessment/(?P<booking_id>[0-9]+)/(?P<member_id>[0-9]+)')
     @transaction.atomic
     def lesson_assessment(self, request, booking_id, member_id, *args, **kwargs):
+        if not isinstance(request.data, dict):
+            raise ValidationError('請提供要儲存的評量內容')
         identifier = IntegerField(min_value=1, max_value=2**63 - 1)
         booking_id = identifier.run_validation(booking_id)
         member_id = identifier.run_validation(member_id)
@@ -3730,16 +3740,35 @@ class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
         reservation = get_object_or_404(scope.select_for_update(), pk=booking.reservation_id, group=group)
         booking = get_object_or_404(reservation.bookings.live(), pk=booking_id)
         member = get_object_or_404(reservation.members.live(), pk=member_id, is_active=True)
-        if reservation.status != 'completed':
-            reason = course_completion_block_reason(
-                reservation, list(reservation.bookings.live()), group.payments.live().filter(status='paid').exists(),
-                timezone.localtime(),
+        now = timezone.localtime(timezone=TAIPEI)
+        paid = reservation.status == 'completed' or group.payments.live().filter(status='paid').exists()
+        draft_reason = evaluation_draft_block_reason(reservation, booking, paid, now)
+        if draft_reason:
+            return Response({'code': 400, 'msg': draft_reason}, status=400)
+
+        # A submitted assessment requires an explicit, validated completion timestamp.
+        # The legacy attachment-only payload never edits the assessment.
+        submitting = request.data.get('completed_at') is not None
+        media_only = set(request.data) == {'new_media'}
+        saving_draft = not (submitting or media_only)
+        if saving_draft and 'new_media' in request.data:
+            return Response({'code': 400, 'msg': '評量草稿不能加入課程附件'}, status=400)
+        if not saving_draft:
+            bookings = list(reservation.bookings.live())
+            reason = (
+                evaluation_end_block_reason(bookings, now) if reservation.status == 'completed'
+                else course_completion_block_reason(reservation, bookings, paid, now)
             )
             if reason:
                 return Response({'code': 400, 'msg': reason}, status=400)
+
         evaluation, _ = CourseEvaluation.objects.get_or_create(
             booking=booking, member=member, defaults={'coach': reservation.preferred_coach},
         )
+        if saving_draft and evaluation.completed_at:
+            return Response({
+                'code': 'evaluation_already_submitted', 'msg': '這份評量已送出，不能再儲存為草稿',
+            }, status=400)
         if evaluation.coach_id != reservation.preferred_coach_id:
             if reservation.status == 'completed':
                 raise NotFound('找不到這筆學員評量')
@@ -3747,7 +3776,10 @@ class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
             evaluation.coach = reservation.preferred_coach
         serializer = self.get_serializer(
             evaluation, data=request.data, partial=True,
-            context={**self.get_serializer_context(), 'allow_unconfirmed_assessment': True},
+            context={
+                **self.get_serializer_context(), 'allow_unconfirmed_assessment': True,
+                'save_coach_draft': saving_draft,
+            },
         )
         serializer.is_valid(raise_exception=True)
         serializer.save()

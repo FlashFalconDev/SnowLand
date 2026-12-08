@@ -54,7 +54,7 @@ from Control.views import login_required_control
 from .funcNewebpay import neweb_pay_request
 from .legal_documents import INSURANCE_NOTICE_LOCATION_KEY, get_current_insurance_notice, get_current_waiver, course_waiver_revision
 from .pre_course_questions import required_answers_complete, saved_section_answers, section_questions, validate_answers
-from .assessment import RUBRIC_LOCATION, TECHNICAL_KEY, learning_reports
+from .assessment import RUBRIC_LOCATION, has_coach_draft, learning_reports, public_coach_assessment
 from .coach_pre_course_summary import COACH_SUMMARY_LOCATION, experience_assessment_enabled
 from .capacity import (
     PAYMENT_CAPACITY_CODE, Slot, capacity_payment_hold, cart_booking_slots, checkout_booking_conflicts,
@@ -3327,34 +3327,36 @@ class MemberCenterAPI(APIView):
             'booking__reservation__group', 'booking__reservation__resort', 'member__user', 'member__learner', 'coach',
         ).prefetch_related('media').order_by('-booking__date', '-created_at')
         skill_reports = learning_reports(evaluations)
-        learning_records = [{
-            'id': evaluation.id,
-            'order_id': evaluation.booking.reservation.group_id,
-            'order_number': evaluation.booking.reservation.group.order_number,
-            'date': str(evaluation.booking.date),
-            'course_name': evaluation.booking.course_name,
-            'resort': (
-                evaluation.booking.reservation.resort.display_name
-                if evaluation.booking.reservation.resort else '未指定'
-            ),
-            'member_name': (evaluation.member.evaluation_display_name or '').strip() or evaluation.member.display_name,
-            'learner_id': evaluation.member.learner_id,
-            'coach': evaluation.coach.name if evaluation.coach else '教練',
-            'self_assessment': evaluation.self_assessment,
-            'coach_assessment': {key: value for key, value in evaluation.coach_assessment.items() if key != TECHNICAL_KEY}
-            if isinstance(evaluation.coach_assessment, dict) else evaluation.coach_assessment,
-            'technical_assessment': skill_reports.get(evaluation.pk, []),
-            'learning_progress': evaluation.learning_progress,
-            'trail_names': trail_names_as_list(evaluation.trail_names),
-            'coach_notes': evaluation.coach_notes,
-            'completed_at': evaluation.completed_at.isoformat() if evaluation.completed_at else None,
-            'media': [{
-                'id': media.id,
-                'type': media.media_type,
-                'url': course_media_url(media),
-                'caption': media.caption,
-            } for media in evaluation.media.all()],
-        } for evaluation in evaluations]
+        learning_records = []
+        for evaluation in evaluations:
+            private_draft = has_coach_draft(evaluation.coach_assessment)
+            learning_records.append({
+                'id': evaluation.id,
+                'order_id': evaluation.booking.reservation.group_id,
+                'order_number': evaluation.booking.reservation.group.order_number,
+                'date': str(evaluation.booking.date),
+                'course_name': evaluation.booking.course_name,
+                'resort': (
+                    evaluation.booking.reservation.resort.display_name
+                    if evaluation.booking.reservation.resort else '未指定'
+                ),
+                'member_name': (evaluation.member.evaluation_display_name or '').strip() or evaluation.member.display_name,
+                'learner_id': evaluation.member.learner_id,
+                'coach': evaluation.coach.name if evaluation.coach else '教練',
+                'self_assessment': evaluation.self_assessment,
+                'coach_assessment': {} if private_draft else public_coach_assessment(evaluation.coach_assessment),
+                'technical_assessment': [] if private_draft else skill_reports.get(evaluation.pk, []),
+                'learning_progress': {} if private_draft else evaluation.learning_progress,
+                'trail_names': [] if private_draft else trail_names_as_list(evaluation.trail_names),
+                'coach_notes': '' if private_draft else evaluation.coach_notes,
+                'completed_at': evaluation.completed_at.isoformat() if evaluation.completed_at else None,
+                'media': [{
+                    'id': media.id,
+                    'type': media.media_type,
+                    'url': course_media_url(media),
+                    'caption': media.caption,
+                } for media in evaluation.media.all()],
+            })
 
         completed_dates = {
             item['date'] for item in learning_records
