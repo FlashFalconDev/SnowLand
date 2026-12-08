@@ -3813,11 +3813,11 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             return InsuranceRecordDetailAdminSerializer
         return self.serializer_class
 
-    def _campus_scoped(self, queryset):
+    def _campus_scoped(self, queryset, field='reservation__group__campus_id'):
         if _campus_ids(self.request) and (
             not self.request.can_view_all_campuses or self.request.selected_campus_id is not None
         ):
-            return queryset.filter(reservation__group__campus_id__in=_campus_ids(self.request))
+            return queryset.filter(**{f'{field}__in': _campus_ids(self.request)})
         return queryset
 
     def get_queryset(self):
@@ -4064,14 +4064,15 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         client = Client.objects.select_for_update().get(pk=request.tenant.pk)
         if not self._is_insurance_officer():
             raise PermissionDenied('只有保險承辦或總部管理員能設定加保日')
-        # Same tenant, campus and test-order scope as the insurance list.
-        if not self._campus_scoped(exclude_test_orders(Booking.objects.live(), 'reservation__group').filter(
-            reservation__group_id=data['order_id'], reservation__group__client=client,
-        )).exists():
+        # The locking read applies the list's tenant, campus and test-order scope to the order's current row.
+        group = self._campus_scoped(
+            exclude_test_orders(ReservationGroup.objects.live().select_for_update()), 'campus_id',
+        ).filter(pk=data['order_id'], client=client).first()
+        # Adding needs a live session. Cancelling needs only the recorded day, so archived sessions never strand it.
+        evidence = (Booking.objects.live().filter(reservation__group=group) if data['selected']
+                    else InsuranceExtraDay.objects.filter(group=group, date=data['date']))
+        if not group or not evidence.exists():
             raise NotFound('找不到可設定加保日的訂單')
-        group = get_object_or_404(
-            ReservationGroup.objects.live().select_for_update(), pk=data['order_id'], client=client,
-        )
         try:
             set_extra_day(group, data['date'], data['selected'], request.user)
         except ExtraDayError as exc:
@@ -4086,8 +4087,10 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         if not self._is_insurance_officer():
             raise PermissionDenied('只有保險承辦或總部管理員能結束待處理')
         scoped = self.get_object()
-        lock_order(scoped.reservation.group_id)
-        clear_pending(get_object_or_404(MemberDetail.objects.live(), pk=scoped.pk))
+        order_id = scoped.reservation.group_id
+        lock_order(order_id)
+        # Read again under the lock: school, campus and the place's order must still match.
+        clear_pending(get_object_or_404(self.get_queryset(), pk=scoped.pk, reservation__group_id=order_id))
         return Response({'code': 200, 'msg': '已記錄核對完成，學員資料未變更'})
 
     @action(detail=True, methods=['get'], url_path='document-number')

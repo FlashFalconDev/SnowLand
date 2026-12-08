@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.db import connection, connections
+from django.db.models.query import QuerySet
 from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -77,6 +78,8 @@ class OrderInsuranceSetup:
         payload = {
             'action': 'update_pre_course_form', 'member_id': member.pk, 'age_range': '25-35y',
             'insurance_data': {**FORM, **(data or {})},
+            # A freshly loaded page sends the version it was given.
+            'insurance_form_version': insurance_order_sync.form_version(member),
         }
         if apply_to is not None:
             payload['apply_to_member_ids'] = apply_to
@@ -512,6 +515,49 @@ class FillOnceAcrossCourseGroupsTests(OrderInsuranceFixtures):
         self.assertEqual(list(target.pre_course_answers[insurance_order_sync.PENDING_KEY]), [str(second.pk)])
 
 
+class StaleDraftTests(OrderInsuranceFixtures):
+    def loaded_version(self, member):
+        response = self.member_api.get(MEMBER_URL)
+        self.assertEqual(response.status_code, 200, response.data)
+        return next(form for form in response.data['pre_course_forms'] if form['id'] == member.pk)['insurance_form_version']
+
+    def submit(self, member, version, **data):
+        payload = {'action': 'update_pre_course_form', 'member_id': member.pk, 'age_range': '25-35y',
+                   'insurance_data': {**FORM, **data}}
+        if version is not None:
+            payload['insurance_form_version'] = version
+        return self.member_api.post(MEMBER_URL, payload, format='json')
+
+    def test_a_draft_opened_before_a_copy_is_rejected_and_the_copied_data_stays(self):
+        learner = self.learner()
+        source = self.place(self.course(0), learner)
+        target = self.place(self.course(2), learner, insurance_data={**FORM, 'phone': ''})
+        # Both forms are open before either is saved.
+        source_version, target_version = self.loaded_version(source), self.loaded_version(target)
+        response = self.submit(source, source_version)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assert_copied(target)
+        saved = (target.insurance_data, target.insurance_completed_at, target.pre_course_answers)
+        for version in (target_version, None, str(target_version + 1), True):
+            with self.subTest(version=version):
+                response = self.submit(target, version, phone='')
+                self.assertEqual(response.status_code, 409, response.data)
+                self.assertEqual(response.data['error'], insurance_order_sync.STALE_FORM)
+                target.refresh_from_db()
+                self.assertEqual((target.insurance_data, target.insurance_completed_at, target.pre_course_answers), saved)
+        # After reloading, the same person can edit, and the version survives that save.
+        reloaded = self.loaded_version(target)
+        self.assertEqual(reloaded, target_version + 1)
+        response = self.submit(target, reloaded)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.loaded_version(target), reloaded)
+        self.assertEqual(self.submit(target, target_version, phone='').status_code, 409)
+        # A resend that copies nothing does not expire the other page.
+        response = self.submit(source, self.loaded_version(source))
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.loaded_version(target), reloaded)
+
+
 @skipUnless(connection.vendor == 'mysql', '需要 MySQL 的列鎖；SQLite 沒有 SELECT FOR UPDATE')
 class FormAndBindingConcurrencyTests(OrderInsuranceSetup, TransactionTestCase):
     """Two real connections: whichever locks the order first, the other waits and neither deadlocks."""
@@ -685,6 +731,87 @@ class ExtraInsuranceDayTests(OrderInsuranceFixtures):
         session = APIClient(enforce_csrf_checks=True)
         session.force_login(self.manager)
         self.toggle(api=session, selected=False, expected=403)
+
+    def archive_sessions(self):
+        Booking.objects.filter(reservation__group=self.group).update(is_deleted=True)
+
+    def test_a_day_can_still_be_cancelled_after_every_session_is_archived(self):
+        self.toggle()
+        self.archive_sessions()
+        self.assertEqual(self.summary()['order_extra_days'][0]['date'], str(self.day(1)))
+        self.toggle(expected=404)  # adding still needs a live class day
+        self.toggle(3, selected=False, expected=404)  # nothing was ever recorded on this date
+        officer = self.sign_in('insurance')
+        self.toggle(selected=False, api=officer)
+        self.toggle(selected=False, api=officer)  # repeated request changes nothing
+        removed = InsuranceExtraDay.objects.get()
+        self.assertEqual(removed.removed_by_id, self.manager.pk)
+        self.assertIsNotNone(removed.removed_at)
+
+    def test_a_submitted_day_stays_locked_after_every_session_is_archived(self):
+        self.toggle()
+        self.report_processing(self.member, 'processing')
+        self.archive_sessions()
+        self.toggle(selected=False, expected=409)
+        self.assertIsNone(InsuranceExtraDay.objects.get().removed_at)
+
+    def moved_before_locking(self):
+        """The order changes campus after the request starts and before its row is locked."""
+        original = QuerySet.select_for_update
+
+        def move(queryset, *args, **kwargs):
+            if queryset.model is ReservationGroup:
+                ReservationGroup.objects.filter(pk=self.group.pk).update(campus=self.campus_b)
+            return original(queryset, *args, **kwargs)
+
+        return patch.object(QuerySet, 'select_for_update', move)
+
+    def test_a_campus_change_before_the_order_lock_blocks_adding_and_cancelling(self):
+        officer = self.sign_in('insurance')
+
+        def post(selected):
+            return officer.post(self.url, {'order_id': self.group.pk, 'date': str(self.day(1)), 'selected': selected},
+                                format='json', HTTP_X_CAMPUS_ID=str(self.campus_a.pk))
+
+        with self.moved_before_locking():
+            response = post(True)
+        self.assertEqual(response.status_code, 404, response.data)
+        self.assertEqual(InsuranceExtraDay.objects.count(), 0)
+        ReservationGroup.objects.filter(pk=self.group.pk).update(campus=self.campus_a)
+        self.assertEqual(post(True).status_code, 200)
+        with self.moved_before_locking():
+            response = post(False)
+        self.assertEqual(response.status_code, 404, response.data)
+        self.assertIsNone(InsuranceExtraDay.objects.get().removed_at)
+
+    def test_closing_pending_work_revalidates_campus_and_order_under_the_lock(self):
+        markers = {str(self.member.pk): {'reason': 'conflict', 'at': timezone.now().isoformat()}}
+        MemberDetail.objects.filter(pk=self.later.pk).update(
+            pre_course_answers={insurance_order_sync.PENDING_KEY: markers})
+        officer = self.sign_in('insurance')
+        real_lock = insurance_order_sync.lock_order
+        elsewhere = self.course(0, group=self.new_order())
+        changes = (
+            lambda: ReservationGroup.objects.filter(pk=self.group.pk).update(campus=self.campus_b),
+            lambda: MemberDetail.objects.filter(pk=self.later.pk).update(reservation=elsewhere),
+        )
+        for change in changes:
+            original = MemberDetail.objects.get(pk=self.later.pk).reservation_id
+
+            def lock_after_change(order_id, change=change):
+                change()
+                real_lock(order_id)
+
+            with patch('API.admin_views.lock_order', lock_after_change):
+                response = officer.post(f'{ADMIN_URL}{self.later.pk}/sync-reviewed/',
+                                        HTTP_X_CAMPUS_ID=str(self.campus_a.pk))
+            self.assertEqual(response.status_code, 404, response.data)
+            self.later.refresh_from_db()
+            self.assertEqual(self.later.pre_course_answers[insurance_order_sync.PENDING_KEY], markers)
+            ReservationGroup.objects.filter(pk=self.group.pk).update(campus=self.campus_a)
+            MemberDetail.objects.filter(pk=self.later.pk).update(reservation_id=original)
+        response = officer.post(f'{ADMIN_URL}{self.later.pk}/sync-reviewed/', HTTP_X_CAMPUS_ID=str(self.campus_a.pk))
+        self.assertEqual(response.status_code, 200, response.data)
 
     def test_a_withdrawn_but_insured_learner_row_still_locks_the_order(self):
         MemberDetail.objects.filter(pk=self.later.pk).update(is_active=False, insurance_processing_status='insured')

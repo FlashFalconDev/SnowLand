@@ -20,6 +20,9 @@ from .pre_course_questions import required_answers_complete, validate_answers
 
 
 PENDING_KEY = 'insurance_sync_pending'
+# Counts the copies written into a place, so a draft opened before one cannot overwrite it.
+FORM_VERSION_KEY = 'insurance_form_version'
+STALE_FORM = '保險資料已由同訂單的其他課程更新，請重新載入後再填寫'
 INACTIVE_STATUSES = ('cancelled', 'deleted', 'completed')
 SIGNER_FIELDS = (
     'full_name', 'birth_date', 'waiver_signer_role', 'guardian_name', 'guardian_relationship', 'guardian_id_number',
@@ -38,6 +41,12 @@ SKIP_MESSAGES = {
 }
 INVALID_SELECTION = '勾選的名額無法套用，請重新載入後再選擇'
 DUPLICATE_SELECTION = '同一課程只能勾選一個名額給同一位學員'
+
+
+def form_version(member):
+    answers = member.pre_course_answers if isinstance(member.pre_course_answers, dict) else {}
+    version = answers.get(FORM_VERSION_KEY)
+    return version if type(version) is int else 0
 
 
 def bound_learner_id(member):
@@ -207,6 +216,7 @@ def _apply_to(source, target, *, cutoff, snowland, guardian_id_required):
     if ((not exempt or any(key in fills for key in INSURANCE_ONLY_FIELDS))
             and insurance_intake_closed(target, cutoff)):
         return 'cutoff'
+    answers[FORM_VERSION_KEY] = form_version(target) + 1
     target.insurance_data = data
     if completes:
         target.insurance_completed_at = timezone.now()

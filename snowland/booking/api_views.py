@@ -75,7 +75,9 @@ from .insurance_cutoff import (
     insurance_intake_closed, preserve_insurance_intake, record_insurance_processing, with_insurance_history,
 )
 from .participant_forms import GUARDIAN_AGE_LIMIT, insurance_details_complete, participant_age, signer_details_complete
-from .insurance_order_sync import PENDING_KEY, lock_order, selected_places, sync_order_insurance
+from .insurance_order_sync import (
+    FORM_VERSION_KEY, PENDING_KEY, STALE_FORM, form_version, lock_order, selected_places, sync_order_insurance,
+)
 from .insurance_eligibility import (
     RESIDENCY_CHOICES, RESIDENCY_KEY, has_protected_insurance, insurance_operation_block, member_insurance_eligibility,
 )
@@ -3252,6 +3254,7 @@ class MemberCenterAPI(APIView):
                 'insurance_eligibility': eligibility_by_member[member.pk][0],
                 'insurance_eligibility_reference_date': eligibility_by_member[member.pk][1],
             } if snowland_insurance else {}),
+            'insurance_form_version': form_version(member),
             'insurance_processing_status': (
                 'pending_review' if member.insurance_processing_status == 'ineligible' else member.insurance_processing_status
             ),
@@ -3454,6 +3457,9 @@ class MemberCenterAPI(APIView):
             member = places.filter(reservation__group_id=group_id).first() if group_id else None
             if not member:
                 return Response({'error': '找不到可填寫的學員資料'}, status=404)
+            submitted_form_version = request.data.get('insurance_form_version', 0)
+            if type(submitted_form_version) is not int or submitted_form_version != form_version(member):
+                return Response({'error': STALE_FORM}, status=409)
             # Reject an unusable selection before the form or a signature is written.
             try:
                 apply_to = selected_places(member, request.user, request.data.get('apply_to_member_ids'))
@@ -3724,8 +3730,9 @@ class MemberCenterAPI(APIView):
             member.snowboard_skills = snowboard_skills
             member.ski_skills = ski_skills
             member.insurance_data = insurance_data
-            if PENDING_KEY in (member.pre_course_answers or {}):
-                answers_snapshot[PENDING_KEY] = member.pre_course_answers[PENDING_KEY]
+            for key in (PENDING_KEY, FORM_VERSION_KEY):
+                if key in (member.pre_course_answers or {}):
+                    answers_snapshot[key] = member.pre_course_answers[key]
             member.pre_course_answers = preserve_insurance_intake(member, answers_snapshot)
             member.waiver_signature = waiver_signature if waiver_agreed else ''
             member.waiver_document_version = waiver_document['version'] if waiver_agreed else ''

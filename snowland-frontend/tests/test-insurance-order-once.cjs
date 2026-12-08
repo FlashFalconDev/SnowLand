@@ -56,12 +56,18 @@ const staffOnly=renderToStaticMarkup(React.createElement(memberContext.Insurance
   applied:[],unchanged:[],skipped:[],needs_staff_count:2}}))
 assert.match(staffOnly,/另有 2 個名額需承辦處理/)
 assert.match(between('const save = async','const studentNumber'),/apply_to_member_ids: applyTo/)
+// 草稿帶著開啟當時的版本送出；被拒時提供重新載入。
+assert.match(between('const savedDraft','const [draft'),/insurance_form_version: form\.insurance_form_version/)
+assert.match(between('const save = async','const studentNumber'),/insurance_form_version: draft\.insurance_form_version/)
+const stale=fs.readFileSync(path.join(root,'../snowland/booking/insurance_order_sync.py'),'utf8').match(/^STALE_FORM = '([^']+)'/m)[1]
+const reloadPattern=member.match(/\{\/(課程已變更[^/]+)\/\.test\(message\)/)[1]
+assert.match(stale,new RegExp(reloadPattern),'舊草稿被拒時顯示重新載入按鈕')
 for(const language of ['en','ja']){
   const locale=require('./helpers/site-locale-harness.cjs')(React,language)
   const owned=[...between('function ApplyInsuranceToOrder(','function PreCourseQuestions(').matchAll(/t\('([^']+)'/g)].map(match=>match[1])
   const server=[...fs.readFileSync(path.join(root,'../snowland/booking/insurance_order_sync.py'),'utf8')
-    .matchAll(/^(?:    '\w+': |INVALID_SELECTION = |DUPLICATE_SELECTION = )'([^']+)'/gm)].map(match=>match[1])
-  assert.equal(server.length,8)
+    .matchAll(/^(?:    '\w+': |INVALID_SELECTION = |DUPLICATE_SELECTION = |STALE_FORM = )'([^']+)'/gm)].map(match=>match[1])
+  assert.equal(server.length,9)
   for(const message of [...owned,...server])assert.notEqual(locale.translateSiteText(language,message),message,`${language}: ${message}`)
 }
 

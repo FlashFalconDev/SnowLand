@@ -322,6 +322,7 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
   const savedDraft = () => ({
     age_range: form.age_range, insurance_data: form.insurance_data || {},
     insurance_id_version: insuranceDocument?.version,
+    insurance_form_version: form.insurance_form_version,
     id_type: insuranceDocument?.id_type || '', id_number: '',
     question_answers: form.question_answers || {},
     experience_assessment: form.experience_assessment,
@@ -408,7 +409,7 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
         insuranceData.id_type = draft.id_type;
         insuranceData.id_number = normalizeInsuranceId(draft.id_number);
       }
-      const result = await requestJson('/member-center/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'update_pre_course_form', member_id: form.id, age_range: draft.age_range, snowboard_skills: draft.snowboard_skills, ski_skills: draft.ski_skills, insurance_data: insuranceData, insurance_id_version: draft.insurance_id_version, question_answers: hideInsuranceFields
+      const result = await requestJson('/member-center/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'update_pre_course_form', member_id: form.id, age_range: draft.age_range, snowboard_skills: draft.snowboard_skills, ski_skills: draft.ski_skills, insurance_data: insuranceData, insurance_id_version: draft.insurance_id_version, insurance_form_version: draft.insurance_form_version, question_answers: hideInsuranceFields
         ? Object.fromEntries(Object.entries(draft.question_answers).filter(([key]) => questions.some(question => question.key === key && question.section !== 'insurance')))
         : draft.question_answers, experience_assessment: draft.experience_assessment, waiver_agreed: draft.waiver_agreed, waiver_signature: draft.waiver_signature, waiver_signature_ink: draft.waiver_signature_ink, waiver_document_version: waiverDocument.version, waiver_course_revision: form.waiver_course_revision, media_consent: draft.media_consent, ...(applyTo.length ? { apply_to_member_ids: applyTo } : {}) }) });
       await onSaved(); setMessage(result.message); setSyncResult(result.insurance_sync || null); setEditing(false);
@@ -505,7 +506,7 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
     </div>}
     {message && <p role="status" className="mt-3 text-sm text-[#2b5f8f]">{t(message)}</p>}
     <InsuranceSyncResult result={syncResult} places={orderPlaces} />
-    {/課程已變更|聲明書已有更新|課前題目已更新|證件資料已更新|加保截止/.test(message) && <button type="button" disabled={busy} onClick={() => { setEditing(false); onSaved(); }} className="mt-3 min-h-11 rounded-full border border-[#cbd5e1] px-5 py-2.5 text-sm font-semibold">{t("重新載入（放棄未儲存內容）")}</button>}
+    {/課程已變更|聲明書已有更新|課前題目已更新|證件資料已更新|保險資料已由同訂單|加保截止/.test(message) && <button type="button" disabled={busy} onClick={() => { setEditing(false); onSaved(); }} className="mt-3 min-h-11 rounded-full border border-[#cbd5e1] px-5 py-2.5 text-sm font-semibold">{t("重新載入（放棄未儲存內容）")}</button>}
   </article>;
 }
 

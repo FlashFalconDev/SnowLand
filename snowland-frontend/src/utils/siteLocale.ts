@@ -44,6 +44,7 @@ const messages: Record<string, { en: string; ja: string }> = {
   '同一訂單另有名額由其他帳號填寫，需承辦處理': { en: 'Other places in this order are managed by another account; our staff will follow up', ja: '同じ注文内に別のアカウントが入力する枠があるため、担当者が対応します' },
   '另有 {count} 個名額需承辦處理。': { en: 'Places that our staff need to follow up: {count}.', ja: '担当者の対応が必要な枠：{count}件。' },
   '勾選的名額無法套用，請重新載入後再選擇': { en: 'A selected place cannot be used. Reload the page and choose again.', ja: '選択した枠には反映できません。再読み込みしてから選び直してください。' },
+  '保險資料已由同訂單的其他課程更新，請重新載入後再填寫': { en: 'Another course in this order updated these insurance details. Reload before editing.', ja: '同じ注文の別のレッスンから保険情報が更新されました。再読み込みしてから入力してください。' },
   '同一課程只能勾選一個名額給同一位學員': { en: 'Only one place per course can be selected for the same learner', ja: '同じ受講者には、1つのレッスンにつき1枠のみ選択できます' },
   '教練招募申請': { en: 'Instructor application', ja: 'インストラクター応募' },
   '返回成為教練': { en: 'Back to instructor recruitment', ja: 'インストラクター募集に戻る' },
