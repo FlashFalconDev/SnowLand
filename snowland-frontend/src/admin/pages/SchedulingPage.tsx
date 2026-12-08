@@ -805,7 +805,7 @@ export default function SchedulingPage() {
                 <h3 className="font-semibold text-gray-900 dark:text-white text-sm">{selectedDate || '選擇一天查看排程'}</h3>
                 {selectedSummary && (
                   <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                    {FREE_COACH_LABEL} {selectedSummary.free_coaches} / {selectedSummary.total_coaches} 位（整個校區，不受雪場篩選影響）
+                    {FREE_COACH_LABEL} {selectedSummary.free_coaches} / {selectedSummary.total_coaches} 位（目前授權校區範圍，不受雪場篩選影響）
                     {selectedSummary.booked_coaches > 0 && `，已排教練 ${selectedSummary.booked_coaches} 位`}
                     {selectedSummary.leave_coaches > 0 && `，請假 ${selectedSummary.leave_coaches}`}
                   </p>

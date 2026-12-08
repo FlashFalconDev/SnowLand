@@ -1,5 +1,5 @@
 export const FREE_COACH_LABEL = '校區整日未排且未休教練數'
-export const FREE_COACH_HINT = `${FREE_COACH_LABEL}（整個校區，不受雪場、教練、時間篩選影響）`
+export const FREE_COACH_HINT = `${FREE_COACH_LABEL}（目前授權校區範圍，不受雪場篩選影響）`
 export const EVENT_COUNT_HINT = '符合篩選的事件數'
 
 export default function ScheduleCountLegend() {

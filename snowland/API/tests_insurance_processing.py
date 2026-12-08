@@ -287,8 +287,9 @@ class InsuranceProcessingTests(TestCase):
         other = MemberDetail.objects.create(reservation=Reservation.objects.create(
             group=ReservationGroup.objects.create(client=self.tenant, campus=self.campus_a)))
 
+        before_courses = datetime(2026, 10, 1, tzinfo=utc.utc)
         for params in ({'status': 'all'}, {'status': 'missing'}, {'status': 'all', 'processing_status': 'pending'}):
-            with self.subTest(params=params):
+            with self.subTest(params=params), patch('django.utils.timezone.now', return_value=before_courses):
                 rows = {row['id']: row for row in self.api.get(listing, params).json()['data']['list']}
                 row = rows[waiting.pk]
                 self.assertEqual(row['order_id'], self.group.pk)
@@ -300,6 +301,46 @@ class InsuranceProcessingTests(TestCase):
         waiting.refresh_from_db()
         self.assertIsNone(waiting.insurance_completed_at)
         self.assertEqual(waiting.insurance_processing_status, 'pending')
+
+    def order_summary(self):
+        rows = self.api.get('/api/admin/snowland/insurance-records/', {'status': 'all'}).json()['data']['list']
+        return next(row for row in rows if row['id'] == self.member.pk)
+
+    def add_session(self, reservation, day, **changes):
+        return Booking.objects.create(reservation=reservation, date=day, start_time='09:00',
+                                      end_time='12:00', **changes)
+
+    def test_order_dates_come_from_live_sessions_even_without_learner_rows(self):
+        self.add_session(self.member.reservation, '2026-12-13')
+        no_learners = Reservation.objects.create(group=self.group)
+        self.add_session(no_learners, '2026-12-14')
+        self.add_session(no_learners, '2026-12-16', is_deleted=True)
+        self.add_session(Reservation.objects.create(group=self.group), '2026-12-15')
+        for changes in ({'status': 'cancelled'}, {'status': 'deleted'}, {'is_deleted': True}):
+            self.add_session(Reservation.objects.create(group=self.group, **changes), '2026-12-20')
+        row = self.order_summary()
+        self.assertEqual(row['course_dates'], ['2026-12-13'])
+        self.assertEqual(row['order_course_dates'], ['2026-12-13', '2026-12-14', '2026-12-15'])
+
+    def test_order_pending_count_adds_groups_and_separates_closed_intake(self):
+        self.add_session(self.member.reservation, '2026-12-13')
+        MemberDetail.objects.create(reservation=self.member.reservation)
+        second = Reservation.objects.create(group=self.group)
+        MemberDetail.objects.create(reservation=second)
+        self.add_session(second, '2026-12-15')
+        started = Reservation.objects.create(group=self.group)
+        late = MemberDetail.objects.create(reservation=started)
+        self.add_session(started, '2026-12-06')
+        # 2026-12-05 00:05 in Taipei; the default cutoff closes courses up to 12-06.
+        with patch('django.utils.timezone.now', return_value=datetime(2026, 12, 4, 16, 5, tzinfo=utc.utc)):
+            row = self.order_summary()
+            self.assertEqual((row['order_pending_count'], row['order_cutoff_missing_count']), (2, 1))
+            self.assertEqual(row['order_course_dates'], ['2026-12-06', '2026-12-13', '2026-12-15'])
+            self.configure_eligibility(insurance_cutoff_days=0)
+            row = self.order_summary()
+            self.assertEqual((row['order_pending_count'], row['order_cutoff_missing_count']), (3, 0))
+        late.refresh_from_db()
+        self.assertIsNone(late.insurance_completed_at)
 
     def test_save_processing_and_amount_without_mutating_signed_or_member_data(self):
         response=self.api.post(self.report_url,self.payload(status='processing',premium_amount='350.50',currency='jpy'),format='json')

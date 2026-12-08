@@ -3877,34 +3877,44 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         return response
 
     def _add_order_summaries(self, rows):
-        """Add read-only whole-order dates and pending count, regardless of list filters."""
+        """Add read-only whole-order dates and pending counts, regardless of list filters."""
         from booking.insurance_eligibility import insurance_operation_block
 
         if not rows:
             return
         # Callers pass campus-authorized rows; every member of an order shares its campus.
+        order_ids = {row['order_id'] for row in rows}
+        # Dates come from the sessions: a course group may not have learner rows yet.
+        dates = {}
+        for order_id, day in Booking.objects.live().filter(
+            reservation__group__client=self.request.tenant, reservation__group_id__in=order_ids,
+        ).exclude(reservation__status__in=['cancelled', 'deleted']).values_list('reservation__group_id', 'date'):
+            dates.setdefault(order_id, set()).add(day)
         members = list(with_insurance_history(exclude_test_orders(MemberDetail.objects.live(), 'reservation__group').filter(
             reservation__group__client=self.request.tenant,
-            reservation__group_id__in={row['order_id'] for row in rows},
+            reservation__group_id__in=order_ids,
         ).exclude(reservation__status__in=['cancelled', 'deleted'])).select_related(
             'user', 'guardian', 'reservation__group__campus', 'reservation__group__client',
         ).prefetch_related('reservation__bookings').order_by('id'))
         listed = {row['id']: row for row in rows}
         unlisted = self.get_serializer([member for member in members if member.pk not in listed], many=True).data
-        dates, pending = {}, {}
+        pending, closed = {}, {}
         for row in [listed[member.pk] for member in members if member.pk in listed] + list(unlisted):
-            order_id = row['order_id']
-            dates.setdefault(order_id, set()).update(row['course_dates'])
             qualification = row['insurance_qualification']
             collectable = (not insurance_operation_block(qualification) if qualification
                            else row['insurance_processing_status'] != 'ineligible')
-            pending[order_id] = pending.get(order_id, 0) + bool(collectable and (
+            if collectable and (
                 not row['insurance_completed_at'] or row['insurance_id_needs_review']
                 or row['insurance_requires_update']
-            ))
+            ):
+                # Same intake cutoff that disables the reminder and completion buttons.
+                counts = closed if row['insurance_cutoff_error'] else pending
+                counts[row['order_id']] = counts.get(row['order_id'], 0) + 1
         for row in rows:
-            row['order_course_dates'] = sorted(dates.get(row['order_id'], ()))
-            row['order_pending_count'] = pending.get(row['order_id'], 0)
+            order_id = row['order_id']
+            row['order_course_dates'] = [day.isoformat() for day in sorted(dates.get(order_id, ()))]
+            row['order_pending_count'] = pending.get(order_id, 0)
+            row['order_cutoff_missing_count'] = closed.get(order_id, 0)
 
     @staticmethod
     def _export_summary(records, params, *, snowland):
