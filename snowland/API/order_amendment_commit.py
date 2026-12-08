@@ -294,6 +294,9 @@ def confirm_order_amendment(request,group_id,data,scope):
             coach_fee_changed = item['coach_fee_change'] is not None
             if coach_fee_changed:
                 fields['coach_fee'] = item['coach_fee']
+            supplemented = 'original_coach_fee' in item
+            if supplemented:
+                fields.update(course_fee=item['course_fee'], coach_fee=item['coach_fee'])
             if item['price_mode'] != 'preserve':
                 protected_prices[reservation.pk]={'payment_amount':item['new_amount'],
                     'total_fee':item['course_fee']+item['coach_fee']+item['language_fee']+item['equipment_fee']+(item['addon_fee'] or 0)}
@@ -304,7 +307,8 @@ def confirm_order_amendment(request,group_id,data,scope):
                 booking=old[course['booking_id']]
                 booking.is_scheduled=scheduled
                 booking.fee_snapshot=course['fee_snapshot']
-                booking.save(update_fields=['is_scheduled','fee_snapshot'] if coach_fee_changed else ['is_scheduled'])
+                booking.save(update_fields=['is_scheduled','fee_snapshot'] if coach_fee_changed or supplemented
+                             else ['is_scheduled'])
             continue
         from booking.api_views import resolve_equipment_assistance_time_slot
         reservation.resort_id = item['resort_id']
@@ -356,6 +360,19 @@ def confirm_order_amendment(request,group_id,data,scope):
             'kind': OrderAmendment.NEGOTIATED_RESORT_DIFFERENCE, **negotiated,
             'reason': data['changes'][0]['negotiated_difference']['reason'],
             'actor_id': request.user.pk, 'recorded_at': timezone.now().isoformat(), 'currency': 'TWD',
+        }
+    supplements = {change['reservation_id']: change['original_coach_fee']
+                   for change in data['changes'] if 'original_coach_fee' in change}
+    if supplements:
+        recorded_at = timezone.now().isoformat()
+        adjustment_details = {
+            'kind': 'original_coach_fee', 'currency': 'TWD', 'actor_id': request.user.pk,
+            'approved_by': request.user.get_full_name() or request.user.get_username(),
+            'approved_at': recorded_at, 'recorded_at': recorded_at,
+            'entries': [{**item['original_coach_fee'], 'reservation_id': item['reservation_id'],
+                         'reason': supplements[item['reservation_id']]['reason'],
+                         'booking_ids': [course['booking_id'] for course in item['courses'] if course['booking_id']]}
+                        for item in quote['items'] if 'original_coach_fee' in item],
         }
     revision=record_order_revision(group,user=request.user,change_type='modify',reason=data['reason'],
                                    previous_total=quote['previous_total'],adjustment_details=adjustment_details)

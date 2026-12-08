@@ -1970,9 +1970,11 @@ class OrderAdminViewSet(ModelViewSet):
         from rest_framework.authentication import SessionAuthentication
         from .order_amendments import (
             AmendmentQuoteInput, amendment_closure_warnings, quote_order_amendment, require_negotiated_difference_permission,
+            require_original_coach_fee_permission,
         )
         SessionAuthentication().enforce_csrf(request)
         require_negotiated_difference_permission(request, request.data)
+        require_original_coach_fee_permission(request, request.data)
         group=self.get_object()
         serializer=AmendmentQuoteInput(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -2030,23 +2032,40 @@ class OrderAdminViewSet(ModelViewSet):
     @action(detail=True,methods=['get'],url_path='amendment-options')
     def amendment_options(self,request,*args,**kwargs):
         from .admin_permissions import can_negotiate_resort_difference
-        from .order_amendments import amendment_editor_options, negotiated_difference_block_reason
+        from .order_amendments import (
+            amendment_editor_options, can_record_original_coach_fee, negotiated_difference_block_reason,
+        )
 
         group = self.get_object()
         options = amendment_editor_options(group)
+        if can_record_original_coach_fee(request.user, request.tenant):
+            options['original_coach_fee_available'] = True
         if can_negotiate_resort_difference(request.user, request.tenant):
             options['negotiated_difference_available'] = not negotiated_difference_block_reason(
                 group, group.latest_live_payment(),
             )
         return Response({'code':200,'data':options})
 
+    @action(detail=True, methods=['get'], url_path='amendment-option-prices')
+    def amendment_option_prices(self, request, *args, **kwargs):
+        from .order_amendment_option_prices import amendment_option_prices
+        from .order_amendments import WholeNumber
+
+        group = self.get_object()
+        reservation_id = WholeNumber(min_value=1).run_validation(request.query_params.get('reservation_id'))
+        reservation = get_object_or_404(group.reservations.live().select_related(
+            'group', 'resort', 'course_type__category', 'course_template__course_type__category',
+        ), pk=reservation_id)
+        return Response({'code': 200, 'data': amendment_option_prices(group, reservation)})
+
     @action(detail=True,methods=['post'],url_path='amendment-confirm')
     def amendment_confirm(self,request,*args,**kwargs):
         from rest_framework.authentication import SessionAuthentication
         from .order_amendment_commit import AmendmentConfirmInput, amendment_summary, confirm_order_amendment
-        from .order_amendments import require_negotiated_difference_permission
+        from .order_amendments import require_negotiated_difference_permission, require_original_coach_fee_permission
         SessionAuthentication().enforce_csrf(request)
         require_negotiated_difference_permission(request, request.data)
+        require_original_coach_fee_permission(request, request.data)
         serializer=AmendmentConfirmInput(data=request.data);serializer.is_valid(raise_exception=True)
         row,duplicate=confirm_order_amendment(request,kwargs['pk'],serializer.validated_data,self.get_queryset())
         from booking.amendment_notifications import deliver_amendment_notice
