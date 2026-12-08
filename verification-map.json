@@ -837,19 +837,19 @@
         "edit": "/{client_code}/console/orders/edit",
         "optionPrices": "/api/admin/{client_code}/orders/{id}/amendment-option-prices/"
       },
-      "permission": "試算明細與加價標示沿用修改與排課權限。補登原指定費須同時具修改與排課、對帳與差額，沿用校區主管限制。差額退款申請沿用既有權限。",
+      "permission": "試算明細與加價標示沿用修改與排課權限。補登原指定費須同時具修改與排課、對帳與差額，排除校區主管與教練身分。補登紀錄只有具對帳與差額權限者可讀。差額退款申請沿用既有權限。",
       "testEnvironment": "隔離 MySQL 8.4 或記憶體 SQLite，使用缺指定費紀錄的合成匯入訂單。",
       "checks": [
         {
           "id": "order-amendment-price-breakdown-api",
           "command": "cd snowland; python manage.py test API.tests_order_amendment_breakdown --settings=snowland.test_settings",
-          "expected": "逐項原金額與新金額各自加總等於原應收與新應收，外幣單用原幣。原指定費未記錄時不計退款。有權限人員補登金額與理由後才算指定費差額，退款不超過可確認的實收餘額。預覽不寫入，確認時在同一版本紀錄金額、理由、操作者與時間。加價標示與同一單項變更的試算一致。"
+          "expected": "逐項原金額與新金額各自加總等於原應收與新應收，外幣單用原幣。原指定費未記錄時不計退款。有權限人員補登金額與理由後才算指定費差額，已記錄堂次保留原值，不另計差額時不產生退款。補登後的退款（含合併舊待退）在確認與兩種退款流程都不超過可確認的實收餘額。預覽不寫入，確認時在同一版本紀錄金額、理由、操作者與時間。加價標示與同一單項變更的試算一致。"
         },
         {
           "id": "order-amendment-price-breakdown-console",
           "command": "cd snowland-frontend; cmd /c npm test",
           "tests": ["tests/test-amendment-price-breakdown.cjs"],
-          "expected": "視窗頂端顯示原與新對照及正負差額。無法預先計算的選項標依試算。無補登權限只顯示請財務補登。待退款結果可開啟既有差額退款申請，未啟用工作流時顯示登記方式。"
+          "expected": "視窗頂端顯示原與新對照及正負差額。無法預先計算的選項標依試算。無補登權限只顯示請財務補登。待退款結果可開啟既有差額退款申請，修改訂單頁的連結帶訂單與差額編號直接打開申請表單，未啟用工作流時顯示登記方式。"
         }
       ]
     },
