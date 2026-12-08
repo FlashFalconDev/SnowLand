@@ -17,7 +17,7 @@ from Control.models import TenantStaffMembership
 from Coursekit.models import CourseCategory, CourseSession, CourseTemplate, CourseType
 from . import tests_advanced_booking_scope, tests_tenant_gateway, views
 from .capacity import PAID_CAPACITY_REVISION_REASON, Slot, capacity_payment_hold, occupied_count
-from .models import Booking, MemberDetail, OrderRevision, Payment, Reservation, ReservationGroup, StaffBookingLink
+from .models import Booking, BookingClosure, MemberDetail, OrderRevision, Payment, Reservation, ReservationGroup, StaffBookingLink
 
 
 class CapacityRecheckTests(TestCase):
@@ -244,6 +244,31 @@ class CapacityRecheckTests(TestCase):
         self.assertEqual(result['unavailable_dates'][str(self.day)]['code'], 'full')
         CourseSession.objects.create(template=self.private_template, start_time=time(13), end_time=time(17))
         self.assertIn(str(self.day), self.dates()['available_dates'])
+
+    def test_calendar_reports_only_the_first_reason_when_slots_are_blocked_differently(self):
+        # The date legend explains the shown label only; it must not claim the whole day.
+        self.set_limit(1)
+        self.create_booking()
+        CourseSession.objects.create(template=self.private_template, start_time=time(13), end_time=time(17))
+
+        def close(start, end):
+            return BookingClosure.objects.create(
+                client=self.client_record, resort=self.resort, date_from=self.day, date_to=self.day,
+                start_time=start, end_time=end,
+            )
+
+        def shown_code():
+            result = self.dates()
+            self.assertNotIn(str(self.day), result['available_dates'])
+            return result['unavailable_dates'][str(self.day)]['code']
+
+        later = close(time(13), time(17))
+        self.assertEqual(shown_code(), 'full')  # morning full, afternoon closed
+        later.delete()
+        close(time(9), time(13))
+        self.add_lesson(self.create_booking(start_time=time(13), end_time=time(17)).reservation,
+                        date=self.day + timedelta(days=1))
+        self.assertEqual(shown_code(), 'closed')  # morning closed and full, afternoon full
 
     def test_legacy_page_uses_school_in_url_and_checkout_rejects_stale_session(self):
         self.api.force_login(self.user)

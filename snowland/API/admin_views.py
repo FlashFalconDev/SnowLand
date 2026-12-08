@@ -29,7 +29,7 @@ from django.views.decorators.debug import sensitive_variables
 from django.shortcuts import get_object_or_404
 from calendar import monthrange
 from datetime import timedelta, datetime, date, time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from zoneinfo import ZoneInfo
 import json
 import logging
@@ -134,6 +134,7 @@ from .admin_serializers import (
     StaffBookingLinkAdminSerializer,
     InsuranceRecordAdminSerializer,
     InsuranceRecordDetailAdminSerializer,
+    insurance_order_sn,
     InsuranceProcessingInputSerializer,
     InsuranceIdentityCorrectionInputSerializer,
     reservation_course_category,
@@ -3837,6 +3838,13 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             return InsuranceRecordDetailAdminSerializer
         return self.serializer_class
 
+    def _campus_scoped(self, queryset):
+        if _campus_ids(self.request) and (
+            not self.request.can_view_all_campuses or self.request.selected_campus_id is not None
+        ):
+            return queryset.filter(reservation__group__campus_id__in=_campus_ids(self.request))
+        return queryset
+
     def get_queryset(self):
         qs = exclude_test_orders(MemberDetail.objects.live(), 'reservation__group').filter(
             reservation__group__client=self.request.tenant,
@@ -3845,10 +3853,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         ).prefetch_related('reservation__bookings')
         if self.action in ('list', 'retrieve'):
             qs = with_insurance_history(qs)
-        if _campus_ids(self.request) and (
-            not self.request.can_view_all_campuses or self.request.selected_campus_id is not None
-        ):
-            qs = qs.filter(reservation__group__campus_id__in=_campus_ids(self.request))
+        qs = self._campus_scoped(qs)
         status_filter = self.request.query_params.get('status')
         from booking.legal_documents import get_current_waiver
         from booking.pre_course_questions import section_questions
@@ -3906,7 +3911,68 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         response.data['data']['insurance_eligibility_enabled'] = enabled
         if request.query_params.get('export') == 'csv':
             return self._export_summary(response.data['data']['list'], request.query_params, snowland=snowland)
+        response.data['data']['order_summaries'] = self._add_order_summaries(response.data['data']['list'])
         return response
+
+    def _add_order_summaries(self, rows):
+        """Read-only whole-order summaries for every authorized order with a live session.
+
+        Orders without learner rows are included. List filters do not change the numbers.
+        """
+        from booking.insurance_eligibility import insurance_operation_block
+
+        # Only course groups with a live session count; they may not have learner rows yet.
+        sessions = self._campus_scoped(exclude_test_orders(Booking.objects.live(), 'reservation__group').filter(
+            reservation__group__client=self.request.tenant,
+        )).exclude(reservation__status__in=['cancelled', 'deleted'])
+        orders, dates, booked = {}, defaultdict(set), {}
+        for order_id, reservation_id, people, day, created_at, order_number, campus_name in sessions.values_list(
+            'reservation__group_id', 'reservation_id', 'reservation__number_of_people', 'date',
+            'reservation__group__created_at', 'reservation__group__order_number', 'reservation__group__campus__name',
+        ):
+            orders[order_id] = {
+                'order_id': order_id, 'sn': insurance_order_sn(order_id, created_at),
+                'order_number': order_number, 'campus_name': campus_name or '',
+            }
+            dates[order_id].add(day)
+            booked[reservation_id] = (order_id, people)
+        members = list(with_insurance_history(exclude_test_orders(MemberDetail.objects.live(), 'reservation__group').filter(
+            reservation__group__client=self.request.tenant,
+            reservation_id__in=sessions.values('reservation_id'),
+        )).select_related(
+            'user', 'guardian', 'reservation__group__campus', 'reservation__group__client',
+        ).prefetch_related('reservation__bookings').order_by('id'))
+        listed = {row['id']: row for row in rows}
+        unlisted = self.get_serializer([member for member in members if member.pk not in listed], many=True).data
+        pending, closed = Counter(), Counter()
+        for row in [listed[member.pk] for member in members if member.pk in listed] + list(unlisted):
+            qualification = row['insurance_qualification']
+            collectable = (not insurance_operation_block(qualification) if qualification
+                           else row['insurance_processing_status'] != 'ineligible')
+            if collectable and (
+                not row['insurance_completed_at'] or row['insurance_id_needs_review']
+                or row['insurance_requires_update']
+            ):
+                # Same intake cutoff that disables the reminder and completion buttons.
+                counts = closed if row['insurance_cutoff_error'] else pending
+                counts[row['order_id']] += 1
+        built = Counter(member.reservation_id for member in members)
+        learners, unbuilt = Counter(), Counter()
+        for reservation_id, (order_id, people) in booked.items():
+            learners[order_id] += built[reservation_id]
+            unbuilt[order_id] += max(people - built[reservation_id], 0)
+        for order_id, summary in orders.items():
+            summary.update(
+                order_course_dates=[day.isoformat() for day in sorted(dates[order_id])],
+                order_pending_count=pending[order_id], order_cutoff_missing_count=closed[order_id],
+                order_unbuilt_count=unbuilt[order_id], order_learner_count=learners[order_id],
+            )
+        for row in rows:
+            summary = orders.get(row['order_id'], {})
+            row['order_course_dates'] = summary.get('order_course_dates', [])
+            for key in ('order_pending_count', 'order_cutoff_missing_count', 'order_unbuilt_count'):
+                row[key] = summary.get(key, 0)
+        return list(orders.values())
 
     @staticmethod
     def _export_summary(records, params, *, snowland):

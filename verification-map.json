@@ -890,6 +890,46 @@
           "expected": "輸入寄件地址即可操作測試寄送，表單會驗證必要的 SMTP 欄位。設定只在儲存時套用，只有測試成功可開啟，密碼清除後停用。"
         }
       ]
+    },
+    {
+      "id": "calendar-labels-insurance-order-groups",
+      "name": "訂課與排課日曆口徑說明、保險名單同單分組",
+      "routes": {
+        "booking": "/{client_code}/booking",
+        "scheduling": "/{client_code}/console/scheduling",
+        "insurance": "/{client_code}/console/insurance",
+        "adminApi": "/api/admin/{client_code}/insurance-records/"
+      },
+      "permission": "保險名單沿用 insurance_records、租戶與校區範圍。",
+      "checks": [
+        {
+          "id": "api-insurance-order-summary",
+          "command": "cd snowland; python manage.py test API.tests_insurance_processing --settings=snowland.test_settings",
+          "expected": "清單的唯讀 order_summaries 列出授權租戶與校區內有有效堂次的訂單（含零學員列），order_course_dates、order_pending_count 與 order_unbuilt_count 按整張訂單計算，不受狀態篩選影響，上課日直接取自有效課程組的有效堂次（含尚無學員列的組），排除取消組與封存堂次；待填、截止欠件與未建名額只計至少有一堂有效堂次的課程組，未建名額為已訂人數減已建學員列（最小 0）；待填排除不收件與已截止學員，截止欠件另以 order_cutoff_missing_count 呈現；不寫入資料。"
+        },
+        {
+          "id": "frontend-calendar-labels",
+          "command": "cd snowland-frontend; cmd /c npm test",
+          "tests": [
+            "tests/test-line-1207-labels.cjs",
+            "tests/test-insurance-calendar.cjs"
+          ],
+          "expected": "日期格 title／aria-label 依原因碼與方案類型顯示三語說明：一般方案已滿為所選方案名額已滿，團體班為名額不足這次預約人數（不顯示剩位數字）；停售日顯示暫停接單、團體班取消或完課等具體原因，無對應時用固定停售句；圖例涵蓋兩種並註明與停售不同。保險月曆選日後依整單上課日列出訂單（含當天沒有學員列者），學員人數只計當日學員列。排課月曆說明綠色為目前授權校區範圍的整日未排且未休教練數、紫色為符合篩選的事件數。保險名單同單相鄰，顯示整單上課日、跳天空檔、已建學員資料的待填人數與尚未建立學員資料的名額，深色模式保留左側訂單色。"
+        },
+        {
+          "id": "browser-calendar-labels",
+          "viewports": [
+            "1440x1000",
+            "390x844"
+          ],
+          "steps": [
+            "以合成資料開啟訂課日期步驟，查看含已滿與停售日期的月份。",
+            "開啟排課月曆，切換雪場篩選，核對圖例、紫色數字變動及綠色數字不變。",
+            "開啟保險名單，查看同組兩人、第一與第三天上課的訂單。"
+          ],
+          "expected": "說明可閱讀、無水平溢出，訂單標題標出第二天沒課與待填人數。"
+        }
+      ]
     }
   ]
 }

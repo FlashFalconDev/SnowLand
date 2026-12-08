@@ -6,7 +6,7 @@ const utils={exports:{}}
 for(const file of ['cartService','settlementPreview'])vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(root,'src/utils/'+file+'.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,utils)
 for(const language of ['en','ja']){
  const locale=require('./helpers/site-locale-harness.cjs')(React,language),selected=[]
- const ctx=vm.createContext({React,...utils.exports,useSiteLocale:locale.useSiteLocale,useEffect(){},useNavigate:()=>()=>{},useSiteLink:s=>'/snowland'+s,Check:()=>null,Plus:()=>null,Pencil:()=>null,Trash2:()=>null,MapPin:()=>null,Calendar:()=>null,Users:()=>null,Languages:()=>null,User:()=>null,Package:()=>null,Clock:()=>null,CheckoutPolicyConsent:()=>null,CurrencySelection:()=>null,SettlementSummary:()=>null,settlementAmount:()=> 'JPY ¥ 4,500'})
+ const ctx=vm.createContext({React,...utils.exports,useSiteLocale:locale.useSiteLocale,useEffect(){},useNavigate:()=>()=>{},useSiteLink:s=>'/snowland'+s,Check:()=>null,Plus:()=>null,Pencil:()=>null,Trash2:()=>null,MapPin:()=>null,Calendar:()=>null,Users:()=>null,Languages:()=>null,User:()=>null,Package:()=>null,Clock:()=>null,CheckoutPolicyConsent:()=>null,DateStatusLegend:()=>null,CurrencySelection:()=>null,SettlementSummary:()=>null,settlementAmount:()=> 'JPY ¥ 4,500'})
  vm.runInContext(ts.transpileModule(declarations,{compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,ctx)
  const tree=ctx.Step1ServiceSelection({selected:'ski',onSelect:value=>selected.push(value)}),html=render(tree)
  assert.ok(html.includes(language==='en'?'Choose a service':'サービスを選択'))

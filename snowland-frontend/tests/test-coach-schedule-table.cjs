@@ -66,6 +66,7 @@ const schedulePage = loadPageModule('SchedulingPage.tsx', {
   '../orderListFilters': {},
   './CoachScheduleTable': coachTable,
   './scheduleOrderDays': orderDays,
+  '../components/ScheduleCountLegend': loadPageModule('../components/ScheduleCountLegend.tsx'),
 })
 
 function renderSchedule(viewMode, layout, ...bookings) {
