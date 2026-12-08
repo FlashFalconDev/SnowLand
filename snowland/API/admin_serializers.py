@@ -46,6 +46,7 @@ from booking.insurance_identity import (
     ID_REQUIRED, identity_changes_locked, identity_deductions, identity_version,
     insurance_id_ready, insurance_id_valid, mask_id_number, normalize_id_number,
 )
+from .fee_supplement_mask import is_supplemented, mask_snapshot, supplemented_scope
 from .admin_permissions import can_correct_insurance_id, user_has_admin_permission
 from .order_scheduling import deferred_import_designation, import_manual_assignments, is_unassigned_designation
 
@@ -1895,6 +1896,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         include_negotiation = can_view_resort_negotiation(self.context)
         include_supplement = can_view_fee_supplement(self.context)
         revisions = obj.revisions.all()
+        scope = None if include_supplement else supplemented_scope(revisions)
         if not is_detail:
             revisions = revisions[:20]
         return [
@@ -1910,7 +1912,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                 **({'adjustment_details': details}
                    if (details := console_adjustment_details(revision, include_negotiation, include_supplement))
                    is not None else {}),
-                **({'snapshot': console_revision_snapshot(revision, include_negotiation, include_supplement)}
+                **({'snapshot': console_revision_snapshot(revision, include_negotiation, include_supplement, scope)}
                    if is_detail else {}),
             }
             for revision in revisions
@@ -1968,8 +1970,10 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         items = []
         candidate_coaches = self.context.get('candidate_coaches')
         import_assignments = None
+        scope = None if can_view_fee_supplement(self.context) else supplemented_scope(obj.revisions.all())
         for r in sorted(_live_order_reservations(obj), key=lambda reservation: reservation.pk):
             bookings = list(r.bookings.live().all())
+            hide_split = is_supplemented(scope, r.pk, [booking.pk for booking in bookings])
             item = {
                 'id': r.id,
                 'resort': r.resort.display_name if r.resort else '',
@@ -1989,8 +1993,8 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                 'equipment_assistance_time_label': r.get_equipment_assistance_time_display(),
                 'number_of_people': r.number_of_people,
                 'status': r.status,
-                'course_fee': r.course_fee,
-                'coach_fee': r.coach_fee,
+                'course_fee': None if hide_split else r.course_fee,
+                'coach_fee': None if hide_split else r.coach_fee,
                 'addon_fee': r.addon_fee,
                 'language_fee': r.language_fee,
                 'equipment_rental_fee': r.equipment_rental_fee,
@@ -2130,8 +2134,10 @@ def console_adjustment_details(revision, include_negotiation, include_supplement
     return details
 
 
-def console_revision_snapshot(revision, include_negotiation=False, include_supplement=False):
+def console_revision_snapshot(revision, include_negotiation=False, include_supplement=False, scope=None):
     snapshot = {key: value for key, value in revision.snapshot.items() if key not in IMPORT_AUDIT_FIELDS}
+    if not include_supplement:
+        snapshot = mask_snapshot(snapshot, revision.version, scope)
     if console_adjustment_details(revision, include_negotiation, include_supplement) is None:
         snapshot.pop('adjustment_details', None)
     return snapshot
@@ -2141,8 +2147,12 @@ class OrderRevisionAdminSerializer(serializers.ModelSerializer):
     snapshot = serializers.SerializerMethodField()
 
     def get_snapshot(self, obj):
+        include_supplement = can_view_fee_supplement(self.context)
+        scopes = self.context.setdefault('supplement_scopes', {})
+        if not include_supplement and obj.group_id not in scopes:
+            scopes[obj.group_id] = supplemented_scope(obj.group.revisions.all())
         return console_revision_snapshot(
-            obj, can_view_resort_negotiation(self.context), can_view_fee_supplement(self.context),
+            obj, can_view_resort_negotiation(self.context), include_supplement, scopes.get(obj.group_id),
         )
 
     created_by_name = serializers.SerializerMethodField()

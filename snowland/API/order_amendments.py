@@ -17,7 +17,6 @@ from Control.tenant_memberships import staff_profile
 from Coursekit.models import CourseCategory, CoursePricing, CourseTemplate, SeasonSetting
 from Resorts.models import EquipmentPricingTier, ResortFee
 from booking.assessment import UNSUBMITTED_COACH_DRAFT
-from booking.order_import.photography import PHOTO_NOTES
 from booking.capacity import Slot, booking_slot, reschedule_capacity_conflicts
 from booking.closures import active_booking_closures, closed_slot_message, matching_booking_closure
 from booking.models import Booking, EQUIPMENT_CHOICES, MemberDetail, OrderAmendment, Payment
@@ -300,6 +299,7 @@ def _with_original_coach_fee(reservation, bookings, amount, *, imported):
         _fail(f'本組已有堂次記錄指定費合計 {recorded} 元，原指定費合計不可低於此金額')
     per_lesson, remainder = divmod(amount - recorded, len(unknown))
     revised = dict(bookings)
+    lessons = []
     for index, pk in enumerate(unknown):
         share = per_lesson + (index < remainder)
         lesson_course = historical[pk]['course'] + historical[pk]['coach'] - share
@@ -309,9 +309,10 @@ def _with_original_coach_fee(reservation, bookings, amount, *, imported):
         booking.fee_snapshot = {**(booking.fee_snapshot or {}), 'course': lesson_course, 'coach': share,
                                 'coach_fee_known': True}
         revised[pk] = booking
+        lessons.append({'booking_id': pk, 'course_fee': lesson_course, 'coach_fee': share})
     adjusted = copy.copy(reservation)
     adjusted.course_fee, adjusted.coach_fee = course_fee, amount
-    return adjusted, revised
+    return adjusted, revised, lessons
 
 
 def _designation_fee(resort, coach, representative, people, language, lessons):
@@ -421,6 +422,16 @@ def _coach_availability(reservation, courses, change, course_coach_id, *, langua
             'candidates': [{'id': coach.pk, 'name': coach.name} for coach in candidates]}
 
 
+def _same_participants(reservation, change):
+    """Whether the draft keeps the saved members and ability counts."""
+    member_ids = change.get('retained_member_ids')
+    levels = change.get('ability_level_counts')
+    original = reservation.ability_level_counts or {reservation.max_ability_level or 'no_exp': reservation.number_of_people}
+    return ((member_ids is None or sorted(member_ids) == sorted(reservation.members.live().values_list('pk', flat=True)))
+            and (levels is None or {key: value for key, value in levels.items() if value}
+                 == {key: value for key, value in original.items() if value}))
+
+
 def _quote_item(group,reservation,change, *, imported=False):
     from booking.api_views import compute_addon_fees_authoritative, representative_course_template, resolve_equipment_assistance_time_slot
     from booking.scheduler import coach_matches_course_template
@@ -471,7 +482,7 @@ def _quote_item(group,reservation,change, *, imported=False):
             _fail('這組課程已有原指定費紀錄，不能再補登')
         if moving:
             _fail('更換雪場時不能同時補登原指定費，請分開處理')
-        reservation, existing = _with_original_coach_fee(
+        reservation, existing, supplemented_lessons = _with_original_coach_fee(
             reservation, existing, supplement['amount'], imported=imported,
         )
         coach_fee_known = True
@@ -748,6 +759,15 @@ def _quote_item(group,reservation,change, *, imported=False):
     )
     if supplement and preserve_agreed_price and coach_fee_change is None:
         note += '；原指定費僅補登拆分，不計指定費收退'
+    # A supplement with nothing else changed records fees only; scheduling stays exactly as it was.
+    supplement_only = bool(supplement) and not (
+        moving or coach_changed or schedule_changed or equipment_changed or replacement
+        or people != reservation.number_of_people or language != reservation.language or discount != old_discount
+    ) and _same_participants(reservation, change)
+    # Lesson by lesson: recorded designation fees stay designation fees even while others are unknown.
+    previous_known = _recorded_coach_fee(existing.values(), imported)
+    known = (_recorded_coach_fee([existing[row['booking_id']] for row in courses if row['booking_id']], imported)
+             + sum((row.get('fee_snapshot') or {}).get('coach', 0) for row in courses if not row['booking_id']))
     changed_documents=moving or dates_changed or any(course['date']!=existing[course['booking_id']].date or course['template_id']!=(existing[course['booking_id']].course_template_id or reservation.course_template_id) for course in courses)
     retained=change.get('retained_member_ids')
     reviewed_members=[member for member in reservation.members.live().all() if retained is None or member.pk in retained] if changed_documents else []
@@ -765,8 +785,10 @@ def _quote_item(group,reservation,change, *, imported=False):
                           'discount': old_discount},
         'photography': course_type.category.service_type == CourseCategory.SERVICE_TYPE_PHOTO,
         'coach_fee_known': coach_fee_known, 'keeps_agreed_price': kept, 'price_note': note,
+        'previous_known_coach_fee': previous_known, 'known_coach_fee': known, 'supplement_only': supplement_only,
         **({'original_coach_fee': {'amount': supplement['amount'], 'recorded_course_fee': recorded_fees[0],
-                                   'recorded_coach_fee': recorded_fees[1]}} if supplement else {}),
+                                   'recorded_coach_fee': recorded_fees[1], 'lessons': supplemented_lessons}}
+           if supplement else {}),
         **({'equipment_assistance_time_label': equipment_slot_label} if price_mode == 'addon_fees' else {}),
         'participant_review_required':people!=reservation.number_of_people,
         'discount_changed':discount!=old_discount,'ability_level_counts':change.get('ability_level_counts'),
@@ -911,20 +933,6 @@ def check_amendment_capacity(group, reservations, items):
         raise NotificationConflict(conflicts[0].message_zh)
 
 
-def _photo_addon_bookings(group):
-    """Lessons with a recorded photography add-on. A generic add-on amount alone says nothing about its kind."""
-    found = set()
-    for data in Payment.all_objects.filter(reservation_group=group).values_list('DataJSON', flat=True):
-        if not isinstance(data, dict):
-            continue
-        found.update(entry.get('booking_id') for entry in data.get(PHOTO_NOTES, []))
-        for booking_id, notes in (data.get('import_lesson_notes') or {}).items():
-            labels = re.findall(r'隨單加購，待後台補記（(.+?)）', notes) if isinstance(notes, str) else []
-            if any(hint in label for label in labels for hint in ('攝影', '寫真', '相簿')):
-                found.add(int(booking_id))
-    return found
-
-
 def _check_supplement_refund(group, payment, previous, difference):
     """A refund after a supplemented fee, merged with open balances, stays within the confirmable receipt."""
     from booking.amendment_workflow import available_refund
@@ -939,6 +947,26 @@ def _check_supplement_refund(group, payment, previous, difference):
                          else ('TWD', difference + sum(row.balance_amount for row in pending)))
     if balance < 0 and -balance > available_refund(group, payment, currency, require_receipt=True):
         _fail('補登指定費後的待退款（含原有未結差額）超過可確認的實收餘額，請先核對原收款及已結清差額。')
+
+
+def _check_preserved_refunds(group, payment):
+    """A supplement leaving older refunds open must not leave them above the confirmable receipt."""
+    from booking.amendment_workflow import available_refund, cash_amount, payment_allows_workflow
+    from booking.currency import format_payment_amount
+
+    if not payment_allows_workflow(group, payment):
+        return
+    due = {}
+    for row in outstanding_amendments(group):
+        currency, amount = cash_amount(row)
+        if amount < 0:
+            due[currency] = due.get(currency, 0) - amount
+    for currency, total in due.items():
+        available = available_refund(group, payment, currency, require_receipt=True)
+        if total > available:
+            _fail(f'原有待退款 {currency} {format_payment_amount(total, currency)} 超過可確認的實收餘額 '
+                  f'{currency} {format_payment_amount(available, currency)}，不能補登。'
+                  '請先到「對帳與差額」核對原收款及原有待退款。')
 
 
 def quote_order_amendment(group,data,actor, *, signed=True):
@@ -972,15 +1000,7 @@ def quote_order_amendment(group,data,actor, *, signed=True):
             from booking.amendment_workflow import available_refund
             if -negotiated['amount'] > available_refund(group, payment, 'TWD', require_receipt=True):
                 _fail('協商退款超過可確認的實收餘額，請先核對原收款及已結清差額。')
-        reservation = reservations[ids[0]]
-        member_ids = change.get('retained_member_ids')
-        levels = change.get('ability_level_counts')
-        original_levels = reservation.ability_level_counts or {
-            reservation.max_ability_level or 'no_exp': reservation.number_of_people,
-        }
-        if (member_ids is not None and sorted(member_ids) != sorted(reservation.members.live().values_list('pk', flat=True))
-                or levels is not None and {key: value for key, value in levels.items() if value}
-                != {key: value for key, value in original_levels.items() if value}):
+        if not _same_participants(reservations[ids[0]], change):
             _fail(_RESORT_NEGOTIATED_CONFLICT)
     imported = _was_imported(group)
     items=[_quote_item(group,reservations[change['reservation_id']],change,imported=imported) for change in data['changes']]
@@ -1021,15 +1041,14 @@ def quote_order_amendment(group,data,actor, *, signed=True):
     if settlement:result['settlement']=settlement
     payment = group.latest_live_payment()
     paid = bool(payment and payment.status == 'paid')
-    photo_bookings = _photo_addon_bookings(group) if any(item['addon_fee'] for item in items) else set()
     result['breakdown'] = price_breakdown(
         items, previous_total=previous, new_total=previous + difference, settlement=settlement, paid=paid,
-        photo_addons={item['reservation_id'] for item in items if photo_bookings.intersection(
-            [course['booking_id'] for course in item['courses']] + item['removed_booking_ids'])},
     )
-    if paid and 'preserved_balances' not in result and (
-        any('original_coach_fee' in item for item in items) or OrderAmendment.has_fee_supplement(group)
-    ):
+    supplementing = any('original_coach_fee' in item for item in items)
+    if 'preserved_balances' in result:
+        if supplementing:
+            _check_preserved_refunds(group, payment)
+    elif paid and (supplementing or OrderAmendment.has_fee_supplement(group)):
         _check_supplement_refund(group, payment, previous, difference)
     if not signed:
         return result

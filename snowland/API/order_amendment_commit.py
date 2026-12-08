@@ -45,6 +45,9 @@ def amendment_summary(row,duplicate=False):
     document_notice=' 課程變更的舊文件已留底；已簽學員須重新簽署，已投保者請行政重新核對。' if row.revision.member_document_revisions.exists() else ''
     preserved_balances=row.before_snapshot.get('preserved_balances',[])
     adjustment_details = row.revision.snapshot.get('adjustment_details')
+    notice = '訂單修改已留底；通知狀態另列，系統沒有執行收款或退款。'
+    if adjustment_details and adjustment_details.get('record_only'):
+        notice = '原指定費補登已留底；排課與公開時間未變更，沒有通知客人，系統沒有執行收款或退款。'
     if adjustment_details and adjustment_details.get('insurance_review_required'):
         document_notice += ' 此組有預付保費扣款，請另核對保險預付帳本。'
     return {**({'settlement':row.currency_snapshot} if row.currency_snapshot else {}),'id':row.pk,'version':row.revision.version,'previous_total':row.previous_total,'new_total':row.new_total,
@@ -53,7 +56,7 @@ def amendment_summary(row,duplicate=False):
         'participant_changes':row.participant_changes,'bank_snapshot':row.bank_snapshot,'duplicate':duplicate,
         **({'adjustment_details': adjustment_details} if adjustment_details else {}),
         'notification_status':notice_receipt(row)['email'],'notification':notice_receipt(row),
-        'notice':'訂單修改已留底；通知狀態另列，系統沒有執行收款或退款。'+document_notice}
+        'notice':notice+document_notice}
 
 
 def _load_quote_token(group,data,actor):
@@ -226,7 +229,9 @@ def confirm_order_amendment(request,group_id,data,scope):
             'account_number':original.get('bank_account_number',''),'account_holder':original.get('bank_account_holder',''),'overseas_details':original.get('overseas_details','')}
     if status=='topup_due' and not all(bank_snapshot.get(key) for key in ['bank_name','account_number','account_holder']):
         raise serializers.ValidationError({'bank_snapshot':'補款前請先在後台設定此校區可用的銀行、帳號及戶名'})
-    if not moves:  # Resort previews already ran this check inside _verify_quote under the locks.
+    record_only = all(item['supplement_only'] for item in quote['items'])
+    # Resort previews already ran this check inside _verify_quote under the locks.
+    if not moves and not record_only:
         check_amendment_capacity(group,reservations,quote['items'])
 
     from booking.scheduler import manual_assignment_occupancy
@@ -248,6 +253,9 @@ def confirm_order_amendment(request,group_id,data,scope):
         reservation=reservations[item['reservation_id']]
         bookings=list(reservation.bookings.live().order_by('pk'))
         old={booking.pk:booking for booking in bookings}
+        if item['supplement_only']:
+            plans.append((reservation,item,old,None,None,None,(None,None,None)))
+            continue
         active,keep,levels=_participants(reservation,item)
         if item['course_documents_changed']:
             document_archives.extend(capture_course_documents([member for member in active if member.pk in keep],
@@ -260,6 +268,17 @@ def confirm_order_amendment(request,group_id,data,scope):
     if not group.revisions.exists():record_order_revision(group,user=request.user,change_type='create',reason='首次修改前原單留底')
     participants={};to_schedule=[];protected_prices={}
     for reservation,item,old,active,keep,levels,(coach,next_status,scheduled) in plans:
+        if item['supplement_only']:
+            # Fees only: coach, status, publication time and lesson scheduling are not touched.
+            participants[str(reservation.pk)]={'retained_ids':sorted(
+                MemberDetail.objects.live().filter(reservation=reservation).values_list('pk',flat=True)),
+                'archived_ids':[],'created_ids':[]}
+            Reservation.objects.filter(pk=reservation.pk).update(course_fee=item['course_fee'],coach_fee=item['coach_fee'])
+            for course in item['courses']:
+                booking=old[course['booking_id']]
+                booking.fee_snapshot=course['fee_snapshot']
+                booking.save(update_fields=['fee_snapshot'])
+            continue
         archived=[member.pk for member in active if member.pk not in keep]
         MemberDetail.objects.live().filter(pk__in=archived).update(is_active=False,archived_at=timezone.now())
         created=[MemberDetail.objects.create(reservation=reservation,user=None,filled_by='user',age_range='').pk
@@ -349,7 +368,8 @@ def confirm_order_amendment(request,group_id,data,scope):
         from booking.scheduler import assign_coachs
         ok,_=assign_coachs(reservations_to_assign=to_schedule)
         if not ok:raise NotificationConflict('新條件無法排入教練，已恢復原訂單；請調整後重新預覽')
-    for reservation in group.reservations.live().filter(pk__in=changed_ids):
+    rescheduled_ids = changed_ids - {item['reservation_id'] for item in quote['items'] if item['supplement_only']}
+    for reservation in group.reservations.live().filter(pk__in=rescheduled_ids):
         sync_pending_assessment_coach(reservation)
     group=ReservationGroup.objects.live().get(pk=group.pk)
     if moves and previous is None:
@@ -369,6 +389,7 @@ def confirm_order_amendment(request,group_id,data,scope):
             'kind': 'original_coach_fee', 'currency': 'TWD', 'actor_id': request.user.pk,
             'approved_by': request.user.get_full_name() or request.user.get_username(),
             'approved_at': recorded_at, 'recorded_at': recorded_at,
+            **({'record_only': True} if record_only else {}),
             'entries': [{**item['original_coach_fee'], 'reservation_id': item['reservation_id'],
                          'reason': supplements[item['reservation_id']]['reason'],
                          'booking_ids': [course['booking_id'] for course in item['courses'] if course['booking_id']]}
@@ -385,6 +406,7 @@ def confirm_order_amendment(request,group_id,data,scope):
                 bank_snapshot=bank_snapshot,currency_snapshot=settlement)
     except IntegrityError:raise NotificationConflict('修改識別碼已使用，原訂單未重複修改，請重新載入確認')
     save_course_documents(document_archives,revision,request.user)
-    from booking.amendment_notifications import prepare_amendment_notice
-    prepare_amendment_notice(amendment,request.user)
+    if not record_only:  # Nothing the customer booked changed.
+        from booking.amendment_notifications import prepare_amendment_notice
+        prepare_amendment_notice(amendment,request.user)
     return amendment,False

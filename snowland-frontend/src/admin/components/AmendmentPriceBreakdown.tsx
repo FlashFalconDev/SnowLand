@@ -39,7 +39,7 @@ export default function AmendmentPriceBreakdown({ quote }: { quote: OrderAmendme
     </p>
     <p className="text-xs">正數＝待補款，負數＝待退款。{!paid && '本單尚未付款，差額直接併入應付總額。'}</p>
     {quote.items.map((item, index) => item.coach_fee_known === false && <p key={item.reservation_id} className="text-xs">
-      {quote.items.length > 1 && `第 ${index + 1} 組：`}原指定費未記錄，金額含在上列課程或攝影費用內，本次不計指定費退款。
+      {quote.items.length > 1 && `第 ${index + 1} 組：`}原指定費未記錄的部分，金額含在上列課程或攝影費用內，本次不計指定費退款。
     </p>)}
     {quote.items.map(item => item.price_note && <p key={item.reservation_id} className={item.keeps_agreed_price ? 'font-semibold' : ''}>
       {!item.keeps_agreed_price ? '計價方式' : item.price_mode === 'preserve' ? '沿用原應收' : '以原應收為底'}：{item.price_note}

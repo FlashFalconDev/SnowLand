@@ -946,19 +946,16 @@ class OrderAmendment(SoftDeleteModel):
     ORIGINAL_COACH_FEE = 'original_coach_fee'
 
     @staticmethod
-    def has_fee_supplement(group, *, up_to_version=None):
-        revisions = group.revisions.filter(snapshot__adjustment_details__kind=OrderAmendment.ORIGINAL_COACH_FEE)
-        if up_to_version is not None:
-            revisions = revisions.filter(version__lte=up_to_version)
-        return revisions.exists()
+    def has_fee_supplement(group):
+        return group.revisions.filter(snapshot__adjustment_details__kind=OrderAmendment.ORIGINAL_COACH_FEE).exists()
 
     @property
     def requires_confirmed_receipt(self):
         """Refunds of a negotiated amount, or after a supplemented fee, need a confirmable receipt.
 
-        The supplement stays the source of every later balance, including merged ones.
+        Judged on the order as it is at settlement: a supplement recorded after this balance also counts.
         """
-        return self.is_resort_negotiated or self.has_fee_supplement(self.group, up_to_version=self.revision.version)
+        return self.is_resort_negotiated or self.has_fee_supplement(self.group)
 
     @property
     def is_resort_negotiated(self):

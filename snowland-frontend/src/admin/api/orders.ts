@@ -111,7 +111,11 @@ type OriginalCoachFeeDetails = {
   approved_by: string
   approved_at: string
   recorded_at: string
-  entries: { reservation_id: number; amount: number; reason: string; recorded_course_fee: number; recorded_coach_fee: number }[]
+  record_only?: boolean
+  entries: {
+    reservation_id: number; amount: number; reason: string; recorded_course_fee: number; recorded_coach_fee: number
+    lessons?: { booking_id: number; course_fee: number; coach_fee: number }[]
+  }[]
 }
 
 type OrderAdjustmentDetails = WaiverDetails | NegotiatedResortDetails | OriginalCoachFeeDetails | (PartialCancellationDetails & {
@@ -424,7 +428,8 @@ export interface OrderAmendmentQuote {
     reservation_id: number; number_of_people: number; language: string; equipment: string | null
     is_preferred_coach: boolean; preferred_coach_id: number | null
     courses: (OrderAmendmentCourse & { template_name: string })[]
-    course_fee: number; coach_fee: number; language_fee: number; equipment_fee: number; discount_amount: number
+    /** null: split from a supplemented fee, hidden without the payment permission. */
+    course_fee: number | null; coach_fee: number | null; language_fee: number; equipment_fee: number; discount_amount: number
     addon_fee: number | null
     resort_change: OrderAmendmentResortChange | null
     coach_availability?: { message: string; blocked: boolean; candidates: { id: number; name: string }[]; selected_coach_id?: number } | null

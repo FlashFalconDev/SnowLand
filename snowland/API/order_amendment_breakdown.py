@@ -17,13 +17,14 @@ ROWS = (
 )
 
 
-def _item_amounts(fees, amount, *, photography, photo_addon):
+def _item_amounts(fees, amount, *, photography):
     addon = fees['addon'] or 0
     values = {
         'course': 0 if photography else fees['course'],
         'coach': fees['coach'],
-        'photo': (fees['course'] if photography else 0) + (addon if photography or photo_addon else 0),
-        'addon': 0 if photography or photo_addon else addon,
+        # A generic add-on amount says nothing about its kind: only a photography course counts as photography.
+        'photo': fees['course'] + addon if photography else 0,
+        'addon': 0 if photography else addon,
         'equipment': fees['equipment'],
         'language': fees['language'],
         'discount': -fees['discount'],
@@ -33,22 +34,22 @@ def _item_amounts(fees, amount, *, photography, photo_addon):
     return values
 
 
-def price_breakdown(items, *, previous_total, new_total, settlement, paid, photo_addons=frozenset()):
+def price_breakdown(items, *, previous_total, new_total, settlement, paid):
     previous = dict.fromkeys((key for key, _, _ in ROWS), 0)
     new = dict(previous)
     for item in items:
-        kinds = {'photography': item['photography'], 'photo_addon': item['reservation_id'] in photo_addons}
-        old_values = _item_amounts(item['previous_fees'], item['previous_amount'], **kinds)
+        old_values = _item_amounts(item['previous_fees'], item['previous_amount'], photography=item['photography'])
         new_values = _item_amounts(
             {'course': item['course_fee'], 'coach': item['coach_fee'], 'addon': item['addon_fee'],
              'equipment': item['equipment_fee'], 'language': item['language_fee'], 'discount': item['discount_amount']},
-            item['new_amount'], **kinds,
+            item['new_amount'], photography=item['photography'],
         )
         if not item['coach_fee_known']:
             # This group's unrecorded fee is still inside its agreed amounts. Report that part with its
-            # course (or photography) fee. A known change, and every other group, stays on its own row.
+            # course (or photography) fee. Recorded lessons, a known change and other groups stay as they are.
             host = 'photo' if item['photography'] else 'course'
-            unrecorded_part = min(old_values['coach'], new_values['coach'])
+            unrecorded_part = max(0, min(old_values['coach'] - item.get('previous_known_coach_fee', 0),
+                                         new_values['coach'] - item.get('known_coach_fee', 0)))
             for values in (old_values, new_values):
                 values[host] += unrecorded_part
                 values['coach'] -= unrecorded_part

@@ -157,6 +157,39 @@ async function main() {
   assert.match(failed.html(), /加購裝備協助（依試算）/)
   assert.match(failed.html(), /QA教練乙（依試算）/)
 
+  // A filled supplement turns every single-change tag into an estimate, equipment included.
+  const supplementing = dialog({ canRecord: true })
+  supplementing.open()
+  assert.match(supplementing.html(), /QA全天・6小時（\+NT\$ 8,000）/)
+  supplementing.control('原指定費（台幣整數）', 'input').props.onChange({ target: { value: '1400' } })
+  supplementing.control('補登理由', 'textarea').props.onChange({ target: { value: 'QA收據' } })
+  html = supplementing.html()
+  assert.match(html, /QA全天・6小時（依試算）/)
+  assert.match(html, /加購裝備協助（依試算）/)
+  assert.match(html, /QA教練乙（依試算）/)
+  assert.doesNotMatch(html, /\+NT\$/, 'The server refuses a repricing together with a record-only supplement')
+  supplementing.control('原指定費（台幣整數）', 'input').props.onChange({ target: { value: '' } })
+  supplementing.control('補登理由', 'textarea').props.onChange({ target: { value: '' } })
+  assert.match(supplementing.html(), /QA全天・6小時（\+NT\$ 8,000）/)
+
+  // A missing original fee can be recorded even after the designation was already removed.
+  const undesignated = { ...item, is_preferred_coach: false, preferred_coach_id: null }
+  const later = dialog({ canRecord: true, items: [undesignated] })
+  later.open()
+  assert.match(later.html(), /原指定費：未記錄/)
+  later.control('原指定費（台幣整數）', 'input').props.onChange({ target: { value: '1400' } })
+  later.control('補登理由', 'textarea').props.onChange({ target: { value: 'QA收據' } })
+  await later.button('預覽差額').props.onClick()
+  assert.equal(later.calls[0].original_coach_fee.amount, 1400)
+  assert.equal(later.calls[0].is_preferred_coach, false)
+  assert.equal(later.calls[0].reprice_coach_fee, false)
+  const noAccess = dialog({ items: [undesignated] })
+  noAccess.open()
+  assert.match(noAccess.html(), /原指定費未記錄，請財務補登/)
+  const recorded = dialog({ canRecord: true, items: [{ ...undesignated, coach_fee_known: true }] })
+  recorded.open()
+  assert.doesNotMatch(recorded.html(), /原指定費：未記錄|請財務補登/)
+
   // Without finance permission: only the unrecorded notice.
   const editor = dialog()
   editor.open()

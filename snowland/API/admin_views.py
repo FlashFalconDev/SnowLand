@@ -1972,6 +1972,7 @@ class OrderAdminViewSet(ModelViewSet):
             AmendmentQuoteInput, amendment_closure_warnings, quote_order_amendment, require_negotiated_difference_permission,
             require_original_coach_fee_permission,
         )
+        from .fee_supplement_mask import mask_quote, supplemented_reservation_ids
         SessionAuthentication().enforce_csrf(request)
         require_negotiated_difference_permission(request, request.data)
         require_original_coach_fee_permission(request, request.data)
@@ -1980,6 +1981,8 @@ class OrderAdminViewSet(ModelViewSet):
         serializer.is_valid(raise_exception=True)
         result=quote_order_amendment(group,serializer.validated_data,request.user)
         result['closure_warnings'] = amendment_closure_warnings(group, result['items'])
+        if not user_has_admin_permission(request.user, 'order_payments', request.tenant):
+            mask_quote(result, supplemented_reservation_ids(group))
         return Response({'code':200,'msg':'價格預覽完成，尚未修改訂單','data':result})
 
     @action(detail=True,methods=['get','post'],url_path='amendment-balances')
@@ -2040,6 +2043,9 @@ class OrderAdminViewSet(ModelViewSet):
 
         group = self.get_object()
         options = amendment_editor_options(group)
+        if not user_has_admin_permission(request.user, 'order_payments', request.tenant):
+            for item in options['items']:
+                del item['recorded_course_and_coach_fee'], item['recorded_lesson_coach_fee']
         if can_record_original_coach_fee(request.user, request.tenant):
             options['original_coach_fee_available'] = True
         if can_negotiate_resort_difference(request.user, request.tenant):
@@ -2050,6 +2056,7 @@ class OrderAdminViewSet(ModelViewSet):
 
     @action(detail=True, methods=['get'], url_path='amendment-option-prices')
     def amendment_option_prices(self, request, *args, **kwargs):
+        from .fee_supplement_mask import supplemented_reservation_ids
         from .order_amendment_option_prices import amendment_option_prices
         from .order_amendments import WholeNumber
 
@@ -2058,7 +2065,12 @@ class OrderAdminViewSet(ModelViewSet):
         reservation = get_object_or_404(group.reservations.live().select_related(
             'group', 'resort', 'course_type__category', 'course_template__course_type__category',
         ), pk=reservation_id)
-        return Response({'code': 200, 'data': amendment_option_prices(group, reservation, request.user)})
+        data = amendment_option_prices(group, reservation, request.user)
+        if (not user_has_admin_permission(request.user, 'order_payments', request.tenant)
+                and reservation.pk in supplemented_reservation_ids(group)):
+            # A repriced difference would reveal the supplemented fee.
+            data['coach_reprice'] = dict.fromkeys(data['coach_reprice'])
+        return Response({'code': 200, 'data': data})
 
     @action(detail=True,methods=['post'],url_path='amendment-confirm')
     def amendment_confirm(self,request,*args,**kwargs):

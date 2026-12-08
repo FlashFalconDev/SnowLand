@@ -170,8 +170,9 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
   const negotiationInvalid = Boolean(negotiation && (
     !negotiationAvailable || negotiationConflict || !validNegotiationAmount || !negotiation.reason.trim()
   ))
+  // Same condition as the server: any group whose original fee is missing, designated today or not.
   // A finance record alone is allowed too: without a coach change it never refunds.
-  const feeUnrecorded = Boolean(!target && item?.coach_fee_known === false && (item.is_preferred_coach || coachChanged))
+  const feeUnrecorded = Boolean(!target && item?.coach_fee_known === false)
   const mayRecordFee = Boolean(data?.original_coach_fee_available)
   const originalFeeEntered = feeUnrecorded && mayRecordFee && (originalFee.amount.trim() !== '' || originalFee.reason.trim() !== '')
   const originalFeeAmount = /^[0-9]{1,10}$/.test(originalFee.amount.trim()) ? Number(originalFee.amount) : null
@@ -181,8 +182,9 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     originalFeeAmount === null || originalFeeAmount < originalFeeMin || originalFeeAmount > originalFeeMax
     || !originalFee.reason.trim()
   )
-  // Price tags describe one change from the saved order; other edits make them estimates only.
-  const unchanged = (...except: ('coach' | 'equipment' | 'course')[]) => Boolean(item && draft && !target
+  // Price tags describe one change from the saved order; other edits, including a fee supplement,
+  // make them estimates only.
+  const unchanged = (...except: ('coach' | 'equipment' | 'course')[]) => Boolean(item && draft && !target && !originalFeeEntered
     && draft.number_of_people === item.number_of_people && draft.language === item.language
     && draft.discount_amount === item.discount_amount && !draft.removed_booking_ids?.length
     && draft.retained_member_ids?.length === item.members.length
@@ -219,7 +221,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
       && timeInSeconds(chosen.end_time) === timeInSeconds(priced.end_time))
     return priceTag(priced?.amount, others && sameTimes)
   }
-  const coachTagReliable = unchanged('coach') && !originalFeeEntered
+  const coachTagReliable = unchanged('coach')
   const repriceTag = draft?.is_preferred_coach && draft.preferred_coach_id
     ? priceTag(optionPrices?.coach_reprice?.[String(draft.preferred_coach_id)], coachTagReliable) : ''
   const keepsOriginalPrice=quote?.items.every(row=>row.price_mode==='preserve')
@@ -377,7 +379,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
       <header className="border-b border-gray-200 px-5 py-4 dark:border-gray-700"><h2 id="amendment-title" className="text-lg font-semibold">{cancellingGroup ? '取消此組，保留其他課程' : '修改課程與試算差額'}</h2><p className="mt-1 text-xs text-gray-500 dark:text-gray-400">{cancellingGroup ? '原付款保留。確認後依試算建立待退差額。' : '先選課程 → 調整內容 → 預覽差額 → 確認保存。原付款與修改紀錄都會保留。'}</p></header>
       <div ref={content} className="space-y-5 overflow-y-auto p-4 sm:p-5">
         {quote && !result && !cancellingGroup && <AmendmentPriceBreakdown quote={quote}/>}
-        {isLoading?<p role="status">正在讀取原訂單與可用設定…</p>:loadError?<div role="alert">{errorMessage(loadError)}<button onClick={()=>refetch()} className={`${button} ml-2`}>重新載入</button></div>:result?<section role="status" className="space-y-3 rounded-lg bg-green-50 p-4 text-green-900 dark:bg-green-950 dark:text-green-100"><h3 className="font-semibold">已保存第 {result.version} 版</h3>{result.resort_changes?.map(move=><p key={move.new_id}>上課雪場：{move.previous_name} → {move.new_name}</p>)}<p>新訂單金額：{money(result.settlement?.new_total??result.new_total,result.settlement?.currency)}</p><p>{resultBalanceLabel}{resultBalance!==0&&` ${money(Math.abs(resultBalance),result.settlement?.currency)}`}</p><PreservedBalances balances={result.preserved_balances}/>{result.settlement&&<p className="text-sm">台幣計價基準 {money(result.new_total)}；沿用訂單匯率1 TWD＝{result.settlement.rate} {result.settlement.currency}。</p>}<p className="text-sm">{result.notice}</p><AmendmentNoticeStatus receipt={result.notification}/><p className="text-sm">會員可在訂單詳情回報差額，行政請至「差額回報與核對」處理。這裡不會自動扣款或退款。</p>
+        {isLoading?<p role="status">正在讀取原訂單與可用設定…</p>:loadError?<div role="alert">{errorMessage(loadError)}<button onClick={()=>refetch()} className={`${button} ml-2`}>重新載入</button></div>:result?<section role="status" className="space-y-3 rounded-lg bg-green-50 p-4 text-green-900 dark:bg-green-950 dark:text-green-100"><h3 className="font-semibold">已保存第 {result.version} 版</h3>{result.resort_changes?.map(move=><p key={move.new_id}>上課雪場：{move.previous_name} → {move.new_name}</p>)}<p>新訂單金額：{money(result.settlement?.new_total??result.new_total,result.settlement?.currency)}</p><p>{resultBalanceLabel}{resultBalance!==0&&` ${money(Math.abs(resultBalance),result.settlement?.currency)}`}</p><PreservedBalances balances={result.preserved_balances}/>{result.settlement&&<p className="text-sm">台幣計價基準 {money(result.new_total)}；沿用訂單匯率1 TWD＝{result.settlement.rate} {result.settlement.currency}。</p>}<p className="text-sm">{result.notice}</p>{!(result.adjustment_details?.kind==='original_coach_fee'&&result.adjustment_details.record_only)&&<AmendmentNoticeStatus receipt={result.notification}/>}<p className="text-sm">會員可在訂單詳情回報差額，行政請至「差額回報與核對」處理。這裡不會自動扣款或退款。</p>
           {refundStep}
           {paymentsEntry}
         </section>:<>
@@ -530,7 +532,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
                 {originalFeeInvalid&&<p role="alert">請填寫 {money(originalFeeMin)} 至 {money(originalFeeMax)} 的整數金額與補登理由。</p>}
                 <p className="text-xs leading-6">確認保存修改後，金額、理由、操作者與時間會寫入改單紀錄。</p>
               </section>
-              : coachChanged && <p role="status" className="text-sm">原指定費未記錄，請財務補登。單改教練會保留原議價。</p>)}
+              : <p role="status" className="text-sm">原指定費未記錄，請財務補登。單改教練會保留原議價。</p>)}
             {!target&&coachChanged&&(item.coach_fee_known!==false||originalFeeEntered)&&<label className="flex min-h-11 items-center gap-3 text-sm">
               <input type="checkbox" checked={draft.reprice_coach_fee??false} onChange={event=>edit({reprice_coach_fee:event.target.checked})}/>
               <span>另計指定教練費差額 {repriceTag}<span className="block text-xs text-gray-500 dark:text-gray-400">只改教練時適用，課程費及其他費用沿用原金額。</span></span>
