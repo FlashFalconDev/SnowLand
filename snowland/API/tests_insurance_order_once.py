@@ -16,15 +16,15 @@ from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from API import tests_campus_scope as fixtures
+from API import learning_views as admin_learning_views, tests_campus_scope as fixtures
 from API.staff_positions import apply_position_access
 from Client.models import ModuleInfo, ModuleSetting, SiteContent
 from Control.models import TenantStaffMembership, TenantStaffPosition
-from booking import insurance_order_sync
+from booking import insurance_order_sync, learning_views
 from booking.insurance_cutoff import INSURANCE_EVER_SUBMITTED
 from booking.models import (
-    Booking, InsuranceExtraDay, InsuranceLedgerEntry, InsurancePrepaidAccount, LearnerProfile, MemberDetail,
-    Reservation, ReservationGroup,
+    Booking, CourseEvaluation, InsuranceExtraDay, InsuranceLedgerEntry, InsurancePrepaidAccount, LearnerProfile,
+    MemberDetail, Reservation, ReservationGroup,
 )
 
 
@@ -556,6 +556,83 @@ class StaleDraftTests(OrderInsuranceFixtures):
         response = self.submit(source, self.loaded_version(source))
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(self.loaded_version(target), reloaded)
+
+
+class BindingOrderRelocationTests(OrderInsuranceFixtures):
+    """Django Admin moves records between a binding entry's lookup and its order lock."""
+
+    def setUp(self):
+        super().setUp()
+        self.target_course = self.course(0, status='confirmed')
+        self.target = self.place(self.target_course)
+        self.profile_to_bind = self.learner()
+        self.elsewhere = self.new_order()
+
+    def bind_after(self, module, change, send):
+        locked = []
+
+        def change_then_lock(order_id):
+            change()
+            locked.append(order_id)
+            insurance_order_sync.lock_order(order_id)
+
+        with patch.object(module, 'lock_order', side_effect=change_then_lock):
+            response = send()
+        self.assertEqual(locked, [self.group.pk])
+        return response
+
+    def move_course_group(self):
+        Reservation.objects.filter(pk=self.target_course.pk).update(group=self.elsewhere)
+
+    def move_place(self):
+        other = self.course(0, group=self.elsewhere, status='confirmed')
+        MemberDetail.objects.filter(pk=self.target.pk).update(reservation=other)
+
+    def member_bind(self):
+        return self.member_api.post('/booking/snowland/api/learner-profiles/', {
+            'action': 'bind', 'member_id': self.target.pk, 'profile_id': self.profile_to_bind.pk,
+        }, format='json')
+
+    def admin_bind(self):
+        evaluation, _ = CourseEvaluation.objects.get_or_create(
+            booking=self.target_course.bookings.get(), member=self.target,
+        )
+        return self.api.patch(f'/api/admin/snowland/evaluations/{evaluation.pk}/learner-profile/', {
+            'profile_id': self.profile_to_bind.pk, 'verified': True,
+        }, format='json', HTTP_X_CAMPUS_ID=str(self.campus_a.pk))
+
+    def assert_rejected_without_writing(self, module, change, send):
+        response = self.bind_after(module, change, send)
+        self.assertEqual(response.status_code, 404, response.data)
+        self.target.refresh_from_db()
+        self.assertIsNone(self.target.learner_id)
+
+    def test_member_binding_rejects_a_course_group_moved_to_another_order(self):
+        self.assert_rejected_without_writing(learning_views, self.move_course_group, self.member_bind)
+
+    def test_member_binding_rejects_a_place_moved_to_another_order(self):
+        self.assert_rejected_without_writing(learning_views, self.move_place, self.member_bind)
+
+    def test_admin_binding_rejects_a_course_group_moved_to_another_order(self):
+        self.assert_rejected_without_writing(admin_learning_views, self.move_course_group, self.admin_bind)
+
+    def test_admin_binding_rejects_a_place_moved_to_another_order(self):
+        self.assert_rejected_without_writing(admin_learning_views, self.move_place, self.admin_bind)
+
+    def test_admin_binding_rechecks_campus_access_under_the_lock(self):
+        def move_campus():
+            ReservationGroup.objects.filter(pk=self.group.pk).update(campus=self.campus_b)
+
+        self.assert_rejected_without_writing(admin_learning_views, move_campus, self.admin_bind)
+
+    def test_both_entries_still_bind_when_nothing_moved(self):
+        for module, send in ((learning_views, self.member_bind), (admin_learning_views, self.admin_bind)):
+            with self.subTest(entry=module.__name__):
+                MemberDetail.objects.filter(pk=self.target.pk).update(learner=None)
+                response = self.bind_after(module, lambda: None, send)
+                self.assertEqual(response.status_code, 200, response.data)
+                self.target.refresh_from_db()
+                self.assertEqual(self.target.learner_id, self.profile_to_bind.pk)
 
 
 @skipUnless(connection.vendor == 'mysql', '需要 MySQL 的列鎖；SQLite 沒有 SELECT FOR UPDATE')

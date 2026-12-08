@@ -80,9 +80,11 @@ class LearnerProfileAPI(PrivateLearningAPI):
             member_id = profile_id(request.data.get('member_id'))
             place_query = MemberDetail.objects.live().filter(owned_places(request.user), pk=member_id, reservation__group__client=tenant)
             candidate = get_object_or_404(place_query.select_related('reservation'))
-            lock_order(candidate.reservation.group_id)
-            place = get_object_or_404(place_query)
-            reservation = get_object_or_404(Reservation.objects.live(), pk=place.reservation_id)
+            order_id = candidate.reservation.group_id
+            lock_order(order_id)
+            # Django Admin may have moved the course group or seat out of the locked order.
+            place = get_object_or_404(place_query.filter(reservation__group_id=order_id))
+            reservation = get_object_or_404(Reservation.objects.live(), pk=place.reservation_id, group_id=order_id)
             if reservation.status in {'completed', 'cancelled', 'deleted'} or place.evaluations.filter(completed_at__isnull=False).exists():
                 return Response({'error': '已結束的課程須請學校核對學員紀錄'}, status=409)
             if place.learner_id:

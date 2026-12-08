@@ -200,9 +200,16 @@ class EvaluationLearnerLinkViewSet(CourseEvaluationAdminViewSet):
         if not isinstance(request.data, Mapping) or request.data.get('verified') is not True:
             return Response({'msg': '請先核對這兩筆資料屬於同一位學員'}, status=400)
         with transaction.atomic():
-            lock_order(place.reservation.group_id)
-            get_object_or_404(Reservation.objects.live(), pk=place.reservation_id)
-            place = get_object_or_404(MemberDetail.objects.live(), pk=place.pk)
+            order_id = place.reservation.group_id
+            lock_order(order_id)
+            # Django Admin may have moved records or the campus; repeat the scoped lookup for the locked order.
+            current = get_object_or_404(
+                self.get_queryset().filter(booking__reservation__group_id=order_id), pk=evaluation.pk,
+            )
+            place = get_object_or_404(
+                MemberDetail.objects.live().filter(reservation__group_id=order_id), pk=current.member_id,
+            )
+            get_object_or_404(Reservation.objects.live(), pk=place.reservation_id, group_id=order_id)
             try:
                 bind_profile(place, request.data.get('profile_id'), client=request.tenant, actor=request.user)
             except ValueError as exc:
