@@ -91,6 +91,29 @@ class SharedCourseBookingTests(TestCase):
         self.assertEqual(two['shared_class_dates'][self.date][0]['remaining_capacity'], 1)
         self.assertIn(self.date, calendar(1)['available_dates'])
 
+    def test_date_calendar_remaining_seats_do_not_cover_unopened_slots(self):
+        self.assertEqual(self.book(people=5).status_code, 200)
+        CourseSession.objects.create(template=self.template, start_time='14:00', end_time='18:00')
+        # 已開班的班級仍是上限 6（剩 1）；尚未開班的 14:00 依模板上限可接 2 人。
+        CourseTemplate.objects.filter(pk=self.template.pk).update(max_capacity=2)
+
+        def calendar(people):
+            return self.api.get(f'/booking/snowland/api/course-templates/{self.template.id}/available-dates/', {
+                'month': self.date[:7], 'campus_id': self.campus.id, 'resort': self.resort.name,
+                'ability_level': 'level1', 'language': 'zh', 'people_count': people,
+            }).data
+
+        three = calendar(3)
+        self.assertEqual(three['unavailable_dates'][self.date]['code'], 'full')
+        self.assertEqual([slot['remaining_capacity'] for slot in three['shared_class_dates'][self.date]], [1])
+        self.assertIn(self.date, calendar(2)['available_dates'])
+
+        # 前端依這段訊息對應具體停售原因。
+        SharedCourseClass.objects.update(status='cancelled')
+        self.assertEqual(calendar(3)['unavailable_dates'][self.date], {
+            'code': 'closed', 'message_zh': '此團體班已取消，請選其他時段',
+        })
+
     def test_assigned_class_accepts_remaining_seat_then_rejects_even_with_private_opt_out(self):
         ModuleSetting.objects.create(
             client=self.tenant, module=ModuleInfo.objects.create(module_sid='booking', module_name='預約'),

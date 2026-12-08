@@ -20,14 +20,14 @@ assert.equal(legend(undefined),'')
 assert.doesNotMatch(legend({...full,...closed}),/名額賣完|當天名額已滿/,'首個阻擋原因不代表整日')
 assert.match(read('src/pages/BookingFlowPage.tsx'),/<DateStatusLegend reasons=\{dateInfo\?\.unavailable_dates\} t=\{t\} \/>/)
 const locale=read('src/utils/siteLocale.ts')
-for(const key of ['日期標示說明','所選方案這天的可預約名額已滿','{full}，或團體班剩餘位數不足這次預約人數；與停售不同（部分時段可能是其他原因不開放）。','這天不開放預約此方案。','剩 {count} 位，不足這次預約人數','所選方案這天的名額不足這次預約人數','此時段已開始上課，請改選其他日期或時段。','所選教練在此時段已被占用，請改選教練或時段。'])
+for(const key of ['日期標示說明','所選方案這天的可預約名額已滿','{full}，或團體班剩餘位數不足這次預約人數；與停售不同（部分時段可能是其他原因不開放）。','這天不開放預約此方案。','有時段已暫停接單，這天無法預約此方案。','有時段的團體班已取消，這天無法預約此方案。','有時段的團體班已完課，這天無法預約此方案。','所選方案這天的名額不足這次預約人數','此時段已開始上課，請改選其他日期或時段。','所選教練在此時段已被占用，請改選教練或時段。'])
   assert.ok(locale.includes(`'${key}': { en:`),`缺少翻譯：${key}`)
 
 // 實際日期格：title 與 aria-label 依原因碼和方案類型產生，三語都不沿用後端中文訊息。
 const page=ts.createSourceFile('booking.tsx',read('src/pages/BookingFlowPage.tsx'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX)
 const declarations=page.statements.filter(n=>ts.isVariableStatement(n)||ts.isFunctionDeclaration(n)&&n.name?.text==='Step2SkiConfiguration').map(n=>n.getText(page)).join('\n')
 const day='2099-01-13'
-function dateCell(language,{code='full',shared=false,people=2,remaining=[]}={}){
+function dateCell(language,{code='full',shared=false,people=2,remaining=[],message='後端原始訊息：此團體班名額已滿'}={}){
   const site=require('./helpers/site-locale-harness.cjs')(React,language)
   const context=vm.createContext({React,useSiteLocale:site.useSiteLocale,useEffect(){},ChevronLeft:()=>null,ChevronRight:()=>null,
     DateStatusLegend:Legend,dateStatusExplanation:dateStatus.dateStatusExplanation})
@@ -35,7 +35,7 @@ function dateCell(language,{code='full',shared=false,people=2,remaining=[]}={}){
   const tree=context.Step2SkiConfiguration({field:'date',courseCategories:[],courseTypes:[],resorts:[],coaches:[],sessions:[],
     templates:[{id:1,shared_class_enabled:shared}],actions:{},
     state:{calendarMonth:new Date(2099,0,1),peopleCount:people,selectedCourseTemplate:1},
-    dateInfo:{month:'2099-01',available_dates:[],unavailable_dates:{[day]:{code,message_zh:'後端原始訊息：此團體班名額已滿'}},
+    dateInfo:{month:'2099-01',available_dates:[],unavailable_dates:{[day]:{code,message_zh:message}},
       shared_class_dates:{[day]:remaining.map(count=>({remaining_capacity:count,status:'collecting',registered_students:6-count,minimum_students:4}))}}})
   const html=renderToStaticMarkup(tree)
   const button=html.match(new RegExp(`<button[^>]*aria-label="${day}[^"]*"[^>]*>`))[0]
@@ -43,10 +43,15 @@ function dateCell(language,{code='full',shared=false,people=2,remaining=[]}={}){
 }
 const cases=[
   [{},{'zh-Hant':'所選方案這天的可預約名額已滿',en:'No bookable places are left for your selected plan on this day',ja:'選択中のプランは、この日の予約枠が満席です'}],
-  [{shared:true,remaining:[1]},{'zh-Hant':'剩 1 位，不足這次預約人數',en:'Places left: 1, not enough for this booking',ja:'残り1席のため、今回の予約人数に足りません'}],
-  // 剩位足夠的時段（例如指定教練忙碌）不可用來說「不足」。
-  [{shared:true,remaining:[0,1,5]},{'zh-Hant':'剩 1 位，不足這次預約人數'}],
+  // 團體班不論剩位多少都不帶數字（剩 1 查 2；剩 1 另有未開班時段、查 3）。
+  [{shared:true,remaining:[1]},{'zh-Hant':'所選方案這天的名額不足這次預約人數',en:'Not enough places for this booking on your selected plan that day',ja:'選択中のプランは、この日の残席が今回の予約人数に足りません'}],
+  [{shared:true,people:3,remaining:[1]},{'zh-Hant':'所選方案這天的名額不足這次預約人數',en:'Not enough places for this booking on your selected plan that day',ja:'選択中のプランは、この日の残席が今回の予約人数に足りません'}],
   [{shared:true},{'zh-Hant':'所選方案這天的名額不足這次預約人數'}],
+  // 具體停售原因三語顯示；沒有或不認得的訊息才用固定句。
+  [{code:'closed',message:'2099-01-13 該時段已暫停接單'},{'zh-Hant':'有時段已暫停接單，這天無法預約此方案。',en:'Bookings are paused for a time slot. This plan cannot be booked on that day.',ja:'受付停止中の時間帯があります。この日は当プランをご予約いただけません。'}],
+  [{code:'closed',shared:true,message:'此團體班已取消，請選其他時段'},{'zh-Hant':'有時段的團體班已取消，這天無法預約此方案。',en:'A group class time slot was cancelled. This plan cannot be booked on that day.',ja:'キャンセルされたグループレッスンの時間帯があります。この日は当プランをご予約いただけません。'}],
+  [{code:'closed',shared:true,message:'此團體班已完課，請選其他時段'},{'zh-Hant':'有時段的團體班已完課，這天無法預約此方案。',en:'A group class time slot has already been completed. This plan cannot be booked on that day.',ja:'終了したグループレッスンの時間帯があります。この日は当プランをご予約いただけません。'}],
+  [{code:'closed',message:''},{'zh-Hant':'這天不開放預約此方案。'}],
   [{code:'closed'},{'zh-Hant':'這天不開放預約此方案。',en:'This plan cannot be booked on that day.'}],
   [{code:'started'},{'zh-Hant':'此時段已開始上課，請改選其他日期或時段。'}],
   [{code:'coach_occupied'},{'zh-Hant':'所選教練在此時段已被占用，請改選教練或時段。'}],
@@ -57,6 +62,7 @@ for(const [options,expected] of cases)for(const [language,text] of Object.entrie
   assert.equal(cell.title,text,`${language} ${JSON.stringify(options)}`)
   assert.equal(cell.label,`${day} · ${text}`)
   assert.doesNotMatch(cell.html,/後端原始訊息/)
+  if(options.shared&&!options.code)assert.doesNotMatch(cell.title+cell.label.replace(day,''),/[0-9０-９]/)
 }
 // 圖例與一般方案日期格共用同一句。
 for(const language of ['zh-Hant','en','ja']){const cell=dateCell(language);assert.ok(cell.html.split('<dd')[1].includes(cell.title))}
