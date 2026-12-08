@@ -382,6 +382,8 @@ export interface OrderAmendmentItem {
   reservation_id: number
   resort_id?: number
   reprice_resort?: boolean
+  /** Required when the destination belongs to another campus. */
+  cross_campus?: OrderAmendmentCrossCampus
   negotiated_difference?: { amount: number; reason: string }
   number_of_people?: number
   language?: 'zh' | 'en' | 'yue'
@@ -408,6 +410,11 @@ export interface OrderAmendmentResortChange {
   previous_id: number; previous_name: string; new_id: number; new_name: string; reprice: boolean
   standard_amount: number; standard_difference: number
   coach_id: number | null; coach_name: string
+  previous_campus_name?: string; new_campus_name?: string; dropped_designated_coach?: string
+  cross_campus?: {
+    source_campus_id: number; source_campus_name: string; target_campus_id: number; target_campus_name: string
+    price_mode: 'recalculate' | 'original' | 'manual'; booking_campus: 'target' | 'source'; manual_amount: number | null
+  }
   vehicle: {
     review_required: boolean; target_needs_vehicle: boolean
     shared_occupancy: number
@@ -434,7 +441,7 @@ export interface OrderAmendmentQuote {
     resort_change: OrderAmendmentResortChange | null
     coach_availability?: { message: string; blocked: boolean; candidates: { id: number; name: string }[]; selected_coach_id?: number } | null
     previous_amount: number; new_amount: number; price_basis_changed: boolean
-    price_mode: 'standard' | 'preserve' | 'coach_fee' | 'addon_fees'
+    price_mode: 'standard' | 'preserve' | 'coach_fee' | 'addon_fees' | 'manual'
     keeps_agreed_price?: boolean
     coach_fee_known?: boolean
     price_note?: string
@@ -471,6 +478,13 @@ interface OrderAmendmentResortSettings {
   coaches: { id: number; name: string; customer_selectable: boolean }[]
   equipment_slots: { id: number; name: string }[]
 }
+export interface OrderAmendmentCrossCampus {
+  campus_id: number
+  price_mode: 'recalculate' | 'original' | 'manual'
+  booking_campus: 'target' | 'source'
+  manual_amount?: number
+  manual_reason?: string
+}
 export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmendmentResortSettings {
   addon_fee: number | null
   coach_fee_known: boolean
@@ -481,6 +495,9 @@ export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmend
   })[]
   resort: string; course_type: string; course_type_id: number | null; blocked_reason: string
   resort_options: (OrderAmendmentResortSettings & { id: number; name: string })[]
+  /** Only returned to staff who may edit orders on both campuses. */
+  cross_campus_options?: (OrderAmendmentResortSettings & { id: number; name: string; campus_id: number; campus_name: string })[]
+  campus_name?: string
   resort_blocked_reason: string
   members: { id: number; name: string }[]
 }

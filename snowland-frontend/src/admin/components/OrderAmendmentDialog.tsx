@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 import AmendmentNoticeStatus from '../../components/AmendmentNoticeStatus'
@@ -6,6 +6,7 @@ import { confirmOrderAmendment, fetchOrderAmendmentOptions, previewOrderAmendmen
 import { confirmPartialCancellation, previewPartialCancellation, type PartialCancellationQuote } from '../api/orders'
 import { fetchOrderAmendmentOptionPrices } from '../api/orders'
 import AmendmentPriceBreakdown, { signedMoney } from './AmendmentPriceBreakdown'
+import CrossCampusChoiceDialog, { bookingCampusLabels, crossCampusComplete, crossCampusPayload, defaultCrossCampusForm, priceModeLabels, type CrossCampusForm, type CrossCampusPrice } from './CrossCampusChoiceDialog'
 
 const field='mt-1 min-h-11 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 disabled:opacity-50 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100'
 const button='min-h-11 rounded-lg border border-gray-300 px-4 py-2 text-sm disabled:opacity-40 dark:border-gray-600'
@@ -89,22 +90,34 @@ function PreservedBalances({balances}:{balances?:PreservedAmendmentBalance[]}) {
 const tripStatuses: Record<string,string> = {pending:'待核准',approved:'已排車',driving:'用車中'}
 const tripPurposes: Record<string,string> = {lesson:'課程用車',business:'其他公用',shopping:'生活採買',private:'私用'}
 
+function trapTab(event:ReactKeyboardEvent<HTMLElement>, root:HTMLElement|null) {
+  if(event.key!=='Tab')return
+  const elements=Array.from(event.currentTarget.querySelectorAll<HTMLElement>('a[href],button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex="0"]')).filter(element=>element.getClientRects().length>0)
+  const first=elements[0],last=elements[elements.length-1]
+  if(event.shiftKey&&(document.activeElement===first||document.activeElement===root)){event.preventDefault();last?.focus()}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first?.focus()}
+}
+
 function ResortPreview({move}:{move:OrderAmendmentResortChange}) {
-  const {vehicle}=move
+  const {vehicle,cross_campus:cross}=move
   return <section className="space-y-2 text-sm">
     <p className="font-semibold">{move.previous_name} → {move.new_name}</p>
     <p>目標教練：{move.coach_name||'尚未排課'}</p>
     <p>目標雪場標準價（折抵前）：{money(move.standard_amount)}</p>
     <p>沿用原折抵後與原應收相比：{move.standard_difference>0?'+':''}{money(move.standard_difference)}</p>
-    <p>本次計價：{move.reprice?'依目標雪場另計差額':'沿用原議定應收'}</p>
+    <p>本次計價：{cross?priceModeLabels[cross.price_mode]:move.reprice?'依目標雪場另計差額':'沿用原議定應收'}</p>
+    {cross&&<div className="space-y-1 rounded-lg border border-amber-400 p-3">
+      <p>校區：{cross.source_campus_name} → {cross.target_campus_name}（{bookingCampusLabels[cross.booking_campus]}）</p>
+      {move.dropped_designated_coach&&<p>原指定教練 {move.dropped_designated_coach} 不在 {cross.target_campus_name}，不會保留指定。</p>}
+      <p className="font-medium">跨校區：保險與聲明書需重新辦理。新的集合地點需重新確認。</p>
+    </div>}
     {vehicle.review_required&&<div className="space-y-2 rounded-lg border border-amber-400 p-3">
       <p className="font-medium">排車、集合與通知待核對</p>
       {vehicle.target_needs_vehicle&&<p>目標堂次尚有時段缺少對應排車。請先到車輛管理安排用車或核對接送方式。</p>}
       {vehicle.shared_occupancy>0&&<p>相近時段另有 {vehicle.shared_occupancy} 筆跨校區共用車輛占用。</p>}
       {!!vehicle.trips.length&&<>
-        <p>同校區相近時段的行程，請核對哪些行程需要調整。既有行程須由承辦更新。</p>
+        <p>{cross?'原校區與目標校區':'同校區'}相近時段的行程，請核對哪些行程需要調整。既有行程須由承辦更新。</p>
         <ul className="list-disc space-y-1 pl-5">{vehicle.trips.map(trip=>{
-          const location=trip.resort_id===move.previous_id?move.previous_name:trip.resort_id===move.new_id?move.new_name:'同校區其他用車'
+          const location=trip.resort_id===move.previous_id?move.previous_name:trip.resort_id===move.new_id?move.new_name:cross?'其他用車':'同校區其他用車'
           return <li key={trip.id}>行程 #{trip.id} · {location} · {tripPurposes[trip.purpose]} · {tripStatuses[trip.status]} · {trip.start.slice(0,16).replace('T',' ')} ～ {trip.end.slice(0,16).replace('T',' ')}（日本時間）</li>
         })}</ul>
       </>}
@@ -131,6 +144,10 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
   const [originalFee, setOriginalFee] = useState({ amount: '', reason: '' })
   const key=useRef(crypto.randomUUID()),busy=useRef(false),dialog=useRef<HTMLDivElement>(null),qc=useQueryClient()
   const content=useRef<HTMLDivElement>(null)
+  // Declared after the other state so existing state order is unchanged.
+  const [cross, setCross] = useState<{ resortId: number; campusId: number; choice: CrossCampusForm | null; form: CrossCampusForm | null } | null>(null)
+  const [crossPrice, setCrossPrice] = useState<CrossCampusPrice | null>(null)
+  const crossRequest = useRef(0)
   const { data: optionPrices, isError: optionPricesFailed } = useQuery({
     queryKey: ['admin', 'order-amendment-option-prices', orderId, selected],
     queryFn: () => fetchOrderAmendmentOptionPrices(orderId, selected!),
@@ -138,27 +155,37 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
   })
   const item=data?.items.find(row=>row.reservation_id===selected)
   const resortBlockedReason = item?.resort_blocked_reason
-  const resortPaymentBlocked = !item?.resort_options?.length && (
+  const resortPaymentBlocked = !item?.resort_options?.length && !item?.cross_campus_options?.length && (
     resortBlockedReason === '請先核對付款、退款或結清原有差額，再更換雪場' ||
     resortBlockedReason === '已送出刷卡付款表單，請先從訂單對帳確認付款結果'
   )
-  const target=item?.resort_options?.find(row=>row.id===draft?.resort_id)
+  const crossTarget=cross?item?.cross_campus_options?.find(row=>row.id===cross.resortId&&row.campus_id===cross.campusId):undefined
+  const target=crossTarget??item?.resort_options?.find(row=>row.id===draft?.resort_id)
+  // Preview and saving wait until both choices have been applied.
+  const crossIncomplete=Boolean(cross&&(!cross.choice||cross.form))
+  const hasResortChoices=Boolean(item?.resort_options?.length||item?.cross_campus_options?.length)
+  const droppedCoach=crossTarget&&item?.is_preferred_coach&&!crossTarget.coaches.some(coach=>coach.id===item.preferred_coach_id)
+    ? item.coaches.find(coach=>coach.id===item.preferred_coach_id)?.name??'' : null
   const settings=target??item
   const resortMoves=quote?.items.flatMap(row=>row.resort_change?[row.resort_change]:[])??[]
   const requiresOperationsReview=quote?.payment_review_required||resortMoves.some(row=>row.vehicle.review_required)
   const coachChanged=Boolean(draft&&item&&(draft.is_preferred_coach!==item.is_preferred_coach||draft.preferred_coach_id!==item.preferred_coach_id))
-  const priceBasisChanged = Boolean(target && draft && item && (
+  const priceBasisChangedExceptCoach = Boolean(target && draft && item && (
     draft.number_of_people !== item.number_of_people || draft.language !== item.language || draft.equipment !== item.equipment
     || (draft.equipment_assistance_time_slot_id ?? null) !== (item.equipment_assistance_time_slot_id ?? null)
     || (draft.equipment_assistance_time_slot_id != null && draft.equipment !== 'purchaseAssistanceTime')
-    || coachChanged || draft.removed_booking_ids?.length || draft.courses.some(course => {
+    || draft.removed_booking_ids?.length || draft.courses.some(course => {
       const original = item.courses.find(row => row.booking_id === course.booking_id)
       return !original || course.date !== original.date
         || timeInSeconds(course.end_time) - timeInSeconds(course.start_time) !== timeInSeconds(original.end_time) - timeInSeconds(original.start_time)
     })
   ))
-  const preserveConflict = priceBasisChanged && !draft?.reprice_resort
-  const negotiationAvailable = Boolean(canNegotiate && target && data?.negotiated_difference_available)
+  const priceBasisChanged = priceBasisChangedExceptCoach || Boolean(target && coachChanged)
+  // Another campus may force a coach change, so keeping the original price allows it.
+  const preserveConflict = crossTarget
+    ? cross?.choice?.price_mode === 'original' && priceBasisChangedExceptCoach
+    : priceBasisChanged && !draft?.reprice_resort
+  const negotiationAvailable = Boolean(canNegotiate && target && !crossTarget && data?.negotiated_difference_available)
   const negotiationConflict = Boolean(priceBasisChanged || (draft && item && (
     draft.retained_member_ids?.length !== item.members.length
     || item.members.some(member => !draft.retained_member_ids?.includes(member.id))
@@ -240,7 +267,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
   useEffect(()=>{if(result)dialog.current?.focus()},[result])
   useEffect(()=>{if(quote||result)content.current?.scrollTo?.({top:0})},[quote,result])
   const invalidateQuote=()=>{setQuote(null);setReviewed(false);setOperationsReviewed(false);setError('');key.current=crypto.randomUUID()}
-  const choose=(id:number)=>{const row=data?.items.find(value=>value.reservation_id===id);if(!row)return;setSelected(id);setDraft(initialDraft(row));setNegotiation(null);setOriginalFee({amount:'',reason:''});invalidateQuote()}
+  const choose=(id:number)=>{const row=data?.items.find(value=>value.reservation_id===id);if(!row)return;setSelected(id);setCross(null);setDraft(initialDraft(row));setNegotiation(null);setOriginalFee({amount:'',reason:''});invalidateQuote()}
   const editOriginalFee=(next:typeof originalFee)=>{
     setOriginalFee(next)
     // Filling in the fee is how staff ask for the designation difference. They can still untick it.
@@ -253,7 +280,12 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     setNegotiation(mode==='negotiate'?{amount:'',reason:''}:null)
     edit({reprice_resort:mode==='reprice'})
   }
+  const withCrossCampus=(change:OrderAmendmentItem,form:CrossCampusForm):OrderAmendmentItem=>{
+    const {reprice_resort:_sameCampusOnly,...rest}=change
+    return {...rest,cross_campus:crossCampusPayload(cross!.campusId,form)}
+  }
   const withNegotiation=(change:OrderAmendmentItem):OrderAmendmentItem=>{
+    if(crossTarget&&cross?.choice) return withCrossCampus(change,cross.choice)
     if(originalFeeEntered&&originalFeeAmount!==null) return {...change,reprice_coach_fee:coachChanged&&Boolean(change.reprice_coach_fee),original_coach_fee:{amount:originalFeeAmount,reason:originalFee.reason.trim()}}
     // The server refuses to reprice an unrecorded fee, so never ask without a supplement.
     if(item?.coach_fee_known===false&&change.reprice_coach_fee) return {...change,reprice_coach_fee:false}
@@ -261,9 +293,52 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
       ? {...change,negotiated_difference:{amount:negotiationAmount,reason:negotiation.reason.trim()}}
       : change
   }
-  const chooseResort=(id:number)=>{
+  const loadCrossPrice=async(campusId:number,change:OrderAmendmentItem,form:CrossCampusForm)=>{
+    const request=++crossRequest.current
+    if(!crossCampusComplete(form)){setCrossPrice(null);return}
+    if(change.courses.some(course=>!course.template_id||!course.date||!course.start_time||!course.end_time)){
+      setCrossPrice({error:'請先套用選擇，再選好每堂課的模板與時間後預覽差額。'});return
+    }
+    setCrossPrice({loading:true})
+    const {reprice_resort:_sameCampusOnly,...rest}=change
+    try{
+      const next=await previewOrderAmendment(orderId,[{...rest,cross_campus:crossCampusPayload(campusId,form)}])
+      if(request===crossRequest.current)setCrossPrice({quote:next})
+    }catch(e){if(request===crossRequest.current)setCrossPrice({error:errorMessage(e)})}
+  }
+  const openCrossCampus=()=>{
+    if(!cross||!draft||busy.current)return
+    const form=cross.choice??defaultCrossCampusForm
+    setCross({...cross,form})
+    return loadCrossPrice(cross.campusId,draft,form)
+  }
+  const editCrossForm=(form:CrossCampusForm)=>{
+    if(!cross||!draft)return
+    const previous=cross.form
+    setCross({...cross,form})
+    // Typing a manual amount or reason prices on leaving the field.
+    if(form.price_mode!==previous?.price_mode||form.booking_campus!==previous?.booking_campus)return loadCrossPrice(cross.campusId,draft,form)
+    setCrossPrice(null)
+  }
+  const applyCrossCampus=()=>{
+    if(!cross?.form||!crossCampusComplete(cross.form))return
+    crossRequest.current++
+    setCross({...cross,choice:cross.form,form:null})
+    invalidateQuote()
+    dialog.current?.focus?.()
+  }
+  const cancelCrossCampus=()=>{
+    if(!cross)return
+    crossRequest.current++
+    dialog.current?.focus?.()
+    if(cross.choice)setCross({...cross,form:null})
+    else chooseResort('')
+  }
+  const chooseResort=(value:string)=>{
     if(!item||!draft)return
-    const destination=item.resort_options.find(row=>row.id===id)
+    const [,campusId,resortId]=/^campus:([0-9]+):([0-9]+)$/.exec(value)??[]
+    const other=campusId?item.cross_campus_options?.find(row=>row.id===Number(resortId)&&row.campus_id===Number(campusId)):undefined
+    const destination=other??item.resort_options.find(row=>row.id===Number(value))
     const choices=destination??item
     const requestedCoach=destination?draft.preferred_coach_id:item.preferred_coach_id
     const keepCoach=requestedCoach&&choices.coaches.some(coach=>coach.id===requestedCoach)
@@ -278,12 +353,17 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     })
     setReschedule(false)
     setNegotiation(null)
-    edit({
+    crossRequest.current++
+    setCross(other?{resortId:other.id,campusId:other.campus_id,choice:null,form:defaultCrossCampusForm}:null)
+    setCrossPrice(null)
+    const changes={
       resort_id:destination?.id,reprice_resort:false,reprice_coach_fee:false,courses,
       preferred_coach_id:keepCoach?requestedCoach:null,is_preferred_coach:Boolean(keepCoach),
       equipment_assistance_time_slot_id:destination?null:item.equipment_assistance_time_slot_id,
       discount_amount:item.discount_amount,
-    })
+    }
+    edit(changes)
+    if(other)return loadCrossPrice(other.campus_id,{...draft,replacement_coach_id:undefined,...changes},defaultCrossCampusForm)
   }
   const addCourse=()=>{
     if(!draft)return
@@ -296,7 +376,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     edit({courses:draft.courses.filter((_,i)=>i!==index),removed_booking_ids:booking_id===null?draft.removed_booking_ids:[...(draft.removed_booking_ids||[]),booking_id]})
   }
   const preview=async(nextDraft = draft)=>{
-    if(!nextDraft||busy.current||preserveConflict||negotiationInvalid||originalFeeInvalid)return
+    if(!nextDraft||busy.current||crossIncomplete||preserveConflict||negotiationInvalid||originalFeeInvalid)return
     if(nextDraft.courses.some(course=>!course.template_id||!course.date||!course.start_time||!course.end_time)){setError('請填完每堂課的模板、日期和時間。');return}
     const counts=Object.values(nextDraft.ability_level_counts||{}).reduce((a,b)=>a+b,0)
     if(counts!==nextDraft.number_of_people){setError('各程度人數加總必須等於新的人數。');return}
@@ -310,7 +390,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     return preview({ ...draft, replacement_coach_id: id })
   }
   const confirm=async()=>{
-    if(!draft||!quote||negotiationInvalid||originalFeeInvalid||quote.items?.some(row=>row.coach_availability?.blocked)||!reviewed||!reason.trim()||busy.current||(requiresOperationsReview&&!operationsReviewed))return
+    if(!draft||!quote||crossIncomplete||negotiationInvalid||originalFeeInvalid||quote.items?.some(row=>row.coach_availability?.blocked)||!reviewed||!reason.trim()||busy.current||(requiresOperationsReview&&!operationsReviewed))return
     busy.current=true;setPending(true);setError('')
     try{
       const saved=await confirmOrderAmendment(orderId,{changes:[withNegotiation(draft)],quote_token:quote.quote_token,request_key:key.current,reason:reason.trim(),confirmed:true,reschedule,resort_operations_reviewed:operationsReviewed})
@@ -371,15 +451,12 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
   return <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/60 p-2 sm:p-4">
     <div ref={dialog} role="dialog" aria-modal="true" aria-labelledby="amendment-title" tabIndex={-1} className="flex max-h-[calc(100dvh-16px)] w-full max-w-3xl flex-col overflow-hidden rounded-xl bg-white text-gray-800 shadow-xl outline-none dark:bg-gray-800 dark:text-gray-100" onKeyDown={event=>{
       if(event.key==='Escape'&&!pending&&!uncertain){onClose();return}
-      if(event.key!=='Tab')return
-      const elements=Array.from(event.currentTarget.querySelectorAll<HTMLElement>('a[href],button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex="0"]')).filter(element=>element.getClientRects().length>0)
-      const first=elements[0],last=elements[elements.length-1]
-      if(event.shiftKey&&(document.activeElement===first||document.activeElement===dialog.current)){event.preventDefault();last?.focus()}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first?.focus()}
+      trapTab(event,dialog.current)
     }}>
       <header className="border-b border-gray-200 px-5 py-4 dark:border-gray-700"><h2 id="amendment-title" className="text-lg font-semibold">{cancellingGroup ? '取消此組，保留其他課程' : '修改課程與試算差額'}</h2><p className="mt-1 text-xs text-gray-500 dark:text-gray-400">{cancellingGroup ? '原付款保留。確認後依試算建立待退差額。' : '先選課程 → 調整內容 → 預覽差額 → 確認保存。原付款與修改紀錄都會保留。'}</p></header>
       <div ref={content} className="space-y-5 overflow-y-auto p-4 sm:p-5">
-        {quote && !result && !cancellingGroup && <AmendmentPriceBreakdown quote={quote}/>}
-        {isLoading?<p role="status">正在讀取原訂單與可用設定…</p>:loadError?<div role="alert">{errorMessage(loadError)}<button onClick={()=>refetch()} className={`${button} ml-2`}>重新載入</button></div>:result?<section role="status" className="space-y-3 rounded-lg bg-green-50 p-4 text-green-900 dark:bg-green-950 dark:text-green-100"><h3 className="font-semibold">已保存第 {result.version} 版</h3>{result.resort_changes?.map(move=><p key={move.new_id}>上課雪場：{move.previous_name} → {move.new_name}</p>)}<p>新訂單金額：{money(result.settlement?.new_total??result.new_total,result.settlement?.currency)}</p><p>{resultBalanceLabel}{resultBalance!==0&&` ${money(Math.abs(resultBalance),result.settlement?.currency)}`}</p><PreservedBalances balances={result.preserved_balances}/>{result.settlement&&<p className="text-sm">台幣計價基準 {money(result.new_total)}；沿用訂單匯率1 TWD＝{result.settlement.rate} {result.settlement.currency}。</p>}<p className="text-sm">{result.notice}</p>{!(result.adjustment_details?.kind==='original_coach_fee'&&result.adjustment_details.record_only)&&<AmendmentNoticeStatus receipt={result.notification}/>}<p className="text-sm">會員可在訂單詳情回報差額，行政請至「差額回報與核對」處理。這裡不會自動扣款或退款。</p>
+        {quote && !result && !cancellingGroup && <AmendmentPriceBreakdown quote={quote} onEditCrossCampus={cross && !pending && !uncertain ? openCrossCampus : undefined}/>}
+        {isLoading?<p role="status">正在讀取原訂單與可用設定…</p>:loadError?<div role="alert">{errorMessage(loadError)}<button onClick={()=>refetch()} className={`${button} ml-2`}>重新載入</button></div>:result?<section role="status" className="space-y-3 rounded-lg bg-green-50 p-4 text-green-900 dark:bg-green-950 dark:text-green-100"><h3 className="font-semibold">已保存第 {result.version} 版</h3>{result.resort_changes?.map(move=><p key={move.new_id}>上課雪場：{move.previous_name} → {move.new_name}</p>)}{result.resort_changes?.map(({cross_campus:moved,new_id})=>moved&&<p key={`campus-${new_id}`} className="text-sm">{moved.booking_campus==='target'?`訂單校區：${moved.source_campus_name} → ${moved.target_campus_name}。後台若只篩選原校區，列表將不再顯示此單。`:`訂單校區維持 ${moved.source_campus_name}，上課校區為 ${moved.target_campus_name}。`}保險與聲明書需重新辦理。</p>)}<p>新訂單金額：{money(result.settlement?.new_total??result.new_total,result.settlement?.currency)}</p><p>{resultBalanceLabel}{resultBalance!==0&&` ${money(Math.abs(resultBalance),result.settlement?.currency)}`}</p><PreservedBalances balances={result.preserved_balances}/>{result.settlement&&<p className="text-sm">台幣計價基準 {money(result.new_total)}；沿用訂單匯率1 TWD＝{result.settlement.rate} {result.settlement.currency}。</p>}<p className="text-sm">{result.notice}</p>{!(result.adjustment_details?.kind==='original_coach_fee'&&result.adjustment_details.record_only)&&<AmendmentNoticeStatus receipt={result.notification}/>}<p className="text-sm">會員可在訂單詳情回報差額，行政請至「差額回報與核對」處理。這裡不會自動扣款或退款。</p>
           {refundStep}
           {paymentsEntry}
         </section>:<>
@@ -414,10 +491,24 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
           {!cancellingGroup && <>
           {Boolean(data?.items.length)&&data?.items.every(row=>row.blocked_reason)&&<p role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm leading-6 text-amber-900 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-100">目前沒有可直接修改的課程：{Array.from(new Set(data.items.map(row=>row.blocked_reason))).join('；')}。原訂單與歷史紀錄會保留。</p>}
           {draft&&item&&settings&&<fieldset disabled={pending||uncertain} className="min-w-0 space-y-5 disabled:opacity-60">
-            {!!item.resort_options?.length&&<label className="block text-sm">上課雪場<select className={field} value={target?.id??''} onChange={event=>chooseResort(Number(event.target.value))}>
+            {hasResortChoices&&<label className="block text-sm">上課雪場<select className={field} value={cross?`campus:${cross.campusId}:${cross.resortId}`:target?.id??''} onChange={event=>chooseResort(event.target.value)}>
               <option value="">沿用 {item.resort}</option>
               {item.resort_options.map(resort=><option key={resort.id} value={resort.id}>{resort.name}</option>)}
+              {Array.from(new Set(item.cross_campus_options?.map(row=>row.campus_id))).map(campusId=>{
+                const resorts=item.cross_campus_options!.filter(row=>row.campus_id===campusId)
+                return <optgroup key={campusId} label={`其他校區：${resorts[0].campus_name}`}>{resorts.map(resort=>
+                  <option key={resort.id} value={`campus:${campusId}:${resort.id}`}>{resort.name}（其他校區：{resort.campus_name}）</option>)}</optgroup>
+              })}
             </select></label>}
+            {crossTarget&&cross&&<section aria-label="跨校區選擇" className="space-y-2 rounded-lg border border-amber-400 p-3 text-sm">
+              <p className="font-semibold">跨校區：保險與聲明書需重新辦理</p>
+              <p>新的集合地點與接送需重新確認。</p>
+              {cross.choice
+                ? <p>價格：{priceModeLabels[cross.choice.price_mode]}{cross.choice.price_mode==='manual'&&` ${money(Number(cross.choice.manual_amount))}`}；記帳：{bookingCampusLabels[cross.choice.booking_campus]}</p>
+                : <p role="alert">請先選擇價格與記帳方式，才能預覽差額。</p>}
+              {droppedCoach!==null&&<p role="status">原指定教練 {droppedCoach} 不在 {crossTarget.campus_name} 這個雪場的可指定名單，無法保留。請依客人是否指定教練，在下方改選目標校區教練或維持不指定。{cross.choice?.price_mode==='original'&&'沿用原價仍包含原指定費；要調整金額請改用重算或手動輸入。'}</p>}
+              <button type="button" className={button} onClick={openCrossCampus}>{cross.choice?'修改跨校區選擇':'選擇價格與記帳'}</button>
+            </section>}
             {resortPaymentBlocked ? <section role="status" className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm leading-6 text-amber-900 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-100">
               <p className="font-semibold">原有待結差額</p>
               <p>這張訂單先前的待補、待退或待核對款項，須先到「對帳與差額」處理。目前不能選新雪場。</p>
@@ -448,11 +539,11 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
                     onChange={event=>editNegotiation({...negotiation,reason:event.target.value})}/>
                 </label>
               </>}
-            </fieldset> : target&&<label className="flex min-h-11 items-center gap-3 text-sm">
+            </fieldset> : target&&!crossTarget&&<label className="flex min-h-11 items-center gap-3 text-sm">
               <input type="checkbox" checked={draft.reprice_resort??false} onChange={event=>choosePriceMode(event.target.checked?'reprice':'preserve')}/>
               <span>依目標雪場另計差額 <span className="block text-xs text-gray-500 dark:text-gray-400">預設沿用原議定應收，已付款的差額依原單幣別辦理。</span></span>
             </label>}
-            {preserveConflict&&!negotiation&&<p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-200">{resortPreserveConflict}</p>}
+            {preserveConflict&&!negotiation&&<p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-200">{crossTarget?'沿用原價時不可同時變更日期、時長、人數、語言或裝備。請改用重算或手動輸入，或分兩次改單。':resortPreserveConflict}</p>}
             {item.addon_fee!=null&&<p className="text-sm">原隨單加購 {money(item.addon_fee)} · 課程調整後沿用此金額</p>}
             <p className="rounded-lg bg-amber-50 p-3 text-sm leading-6 text-amber-900 dark:bg-amber-950 dark:text-amber-100">改期、更換模板或雪場時，舊簽署留底，已簽學員須重簽。已投保或標為不符投保資格的資料會轉行政重新核對。</p>
             {quote&&<p role="status" className="text-sm">本次須重新簽署：{quote.items.reduce((sum,row)=>sum+row.waiver_resign_count,0)} 位；投保重新核對：{quote.items.reduce((sum,row)=>sum+row.insurance_recheck_count,0)} 位。</p>}
@@ -599,8 +690,14 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
             onClick={() => previewCancellation(cancellationQuote ? refundAmount ?? undefined : undefined)}>{pending ? '處理中…' : '重新試算退費'}</button>
           <button className={`${button} border-red-600 bg-red-600 text-white`} disabled={pending || !canConfirmCancellation || !reviewed || !reason.trim()}
             onClick={saveCancellation}>{uncertain ? '以相同識別碼查詢／重試' : '確認只取消此組'}</button>
-        </> : <><button className={button} disabled={pending||!draft||uncertain||preserveConflict||negotiationInvalid||originalFeeInvalid} onClick={()=>preview()}>{pending?'處理中…':'預覽差額'}</button><button className={`${button} border-violet-600 bg-violet-600 text-white`} disabled={pending||!quote||negotiationInvalid||originalFeeInvalid||coachAvailability?.blocked||!reviewed||!reason.trim()||(requiresOperationsReview&&!operationsReviewed)} onClick={confirm}>{uncertain?'以相同識別碼查詢／重試':'確認保存修改'}</button></>)}
+        </> : <><button className={button} disabled={pending||!draft||uncertain||crossIncomplete||preserveConflict||negotiationInvalid||originalFeeInvalid} onClick={()=>preview()}>{pending?'處理中…':'預覽差額'}</button><button className={`${button} border-violet-600 bg-violet-600 text-white`} disabled={pending||!quote||crossIncomplete||negotiationInvalid||originalFeeInvalid||coachAvailability?.blocked||!reviewed||!reason.trim()||(requiresOperationsReview&&!operationsReviewed)} onClick={confirm}>{uncertain?'以相同識別碼查詢／重試':'確認保存修改'}</button></>)}
       </footer>
     </div>
+    {crossTarget&&cross?.form&&item&&!result&&!cancellingGroup&&<CrossCampusChoiceDialog
+      route={{fromCampus:item.campus_name??'',toCampus:crossTarget.campus_name,fromResort:item.resort,toResort:crossTarget.name}}
+      form={cross.form} price={crossPrice} onChange={editCrossForm}
+      onPrice={()=>{if(draft&&cross.form)return loadCrossPrice(cross.campusId,draft,cross.form)}}
+      onApply={applyCrossCampus} onCancel={cancelCrossCampus}
+      onKeyDown={event=>{if(event.key==='Escape'){event.stopPropagation();cancelCrossCampus()}else trapTab(event,null)}}/>}
   </div>
 }
