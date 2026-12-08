@@ -2050,3 +2050,96 @@ test("sets aside later history reads and POSTs before spending on names", async 
     triggers.map(({ message }) => message.id));
   assert.ok(relayed(metered.fetch).every(({ context, recent }) => context.length + recent.length === 21));
 });
+
+test("keeps 20 characters on only the newest 3 long 12/8 lines with 6 character Chinese names", async (t) => {
+  const names = ["合成樣本人甲", "合成樣本人乙", "合成樣本人丙", "合成樣本人丁"];
+  const result = await relayScenario(t, { ...DECEMBER_8, names, textLength: 24 });
+  assertDefaultBudget(result);
+  const texts = result.lines.filter((line) => !line.endsWith(" [圖]")).map(contentLength);
+  assert.ok(texts.every((length) => length >= 10));
+  assert.deepEqual(texts.slice(-3), [20, 20, 20]);
+  assert.ok(texts.slice(0, -3).every((length) => length < 20));
+});
+
+// Two groups in one webhook: the later one has more history than one KV page request returns.
+async function laterHistoryScenario(t, { laterCount, settings = {} }) {
+  const kv = memoryKV(t);
+  const respond = async (url) => url === env.RELAY_WEBHOOK_URL
+    ? new Response(null, { status: 204 })
+    : Response.json({ displayName: "合成名" });
+  const metered = meter(t, 50, { kv, bucket: memoryR2(t), respond });
+  for (const [groupId, count] of [["group-a", 40], ["group-b", laterCount]]) {
+    const notes = Array.from({ length: count }, (_, i) => {
+      const note = groupMessage(`${groupId}-${i}`,
+        new Date(Date.parse(`${DAY}T01:00:00Z`) + i * 1000).toISOString(), { text: "合成資料" }, groupId);
+      note.source.userId = `U-${groupId}-${i}`;
+      return note;
+    });
+    await receive(notes, { ...env, CHAT_HISTORY: kv }, metered.ctx);
+  }
+  kv.list.mock.resetCalls();
+  const triggers = ["group-a", "group-b"].map((groupId) =>
+    groupMessage(`${groupId}-trigger`, `${DAY}T02:00:00Z`, { text: "工程" }, groupId));
+  await receive(triggers, {
+    ...env, ...settings, CHAT_HISTORY: metered.CHAT_HISTORY, LINE_CHANNEL_ACCESS_TOKEN: "test-only",
+  }, metered.ctx);
+
+  assert.ok(metered.state.used <= 50, String(metered.state.used));
+  const delivered = relayed(metered.fetch);
+  assert.deepEqual(delivered.map(({ messageId }) => messageId), ["group-a-trigger", "group-b-trigger"]);
+  const laterPages = listedPages(kv, "msgr").filter(({ prefix }) => prefix.includes("group-b")).length;
+  return { delivered, laterPages };
+}
+
+test("reads the second history page of a later partition and still sends both POSTs within 50 calls", async (t) => {
+  const { delivered, laterPages } = await laterHistoryScenario(t, { laterCount: 50 });
+  assert.equal(laterPages, 2);
+  assert.equal(delivered[1].contextCount, 51);
+  assert.ok(!delivered[1].truncatedReasons.includes("read_interrupted"));
+});
+
+test("gives up extra history pages, not POSTs, when the shared budget runs out", async (t) => {
+  const { delivered, laterPages } = await laterHistoryScenario(t,
+    { laterCount: 2500, settings: { RELAY_HISTORY_LIMIT: "2000" } });
+  assert.ok(laterPages > 1 && laterPages < 20, String(laterPages));
+  assert.ok(delivered[1].truncatedReasons.includes("read_interrupted"));
+  assert.ok(delivered[1].contextCount > 11, "keeps the history read before stopping");
+});
+
+test("keeps the fallback name in later partitions when a cache write finishes after the deadline", { timeout: 2000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const kv = memoryKV(t);
+  const writing = Promise.withResolvers();
+  const lateWrite = Promise.withResolvers();
+  const put = kv.put;
+  kv.put = t.mock.fn(async (key, value, options) => {
+    if (key.startsWith("profile:")) {
+      writing.resolve();
+      await lateWrite.promise;
+    }
+    return put(key, value, options);
+  });
+  const sent = Promise.withResolvers();
+  const firstDelivery = Promise.withResolvers();
+  let posts = 0;
+  const { fetch, ctx } = mockFetch(t, async (url) => {
+    if (url !== env.RELAY_WEBHOOK_URL) return Response.json({ displayName: "合成名" });
+    if (++posts > 1) return new Response(null, { status: 204 });
+    sent.resolve();
+    return firstDelivery.promise;
+  });
+  await worker.fetch(await signedPost(midnightTriggers()),
+    { ...env, CHAT_HISTORY: kv, LINE_CHANNEL_ACCESS_TOKEN: "test-only" }, ctx);
+  await writing.promise;
+  t.mock.timers.tick(2000);
+  await sent.promise;
+  // The write lands after the first POST went out and before the second partition is read.
+  lateWrite.resolve();
+  await new Promise(setImmediate);
+  firstDelivery.resolve(new Response(null, { status: 204 }));
+  await finishBackgroundWork(ctx);
+
+  const delivered = relayed(fetch);
+  assert.deepEqual(delivered.map(({ senderName }) => senderName), [undefined, undefined]);
+  assert.ok(delivered.every(({ summary }) => summary.includes("#test") && !summary.includes("合成名")));
+});

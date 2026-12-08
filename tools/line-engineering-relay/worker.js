@@ -11,10 +11,11 @@ const OLDER_TEXT_LIMIT = 200;
 const PROFILE_TTL_SECONDS = 86400;
 const PROFILE_TIMEOUT_MS = 2000;
 const PROFILE_CONCURRENCY = 4;
-// One budget per webhook for LINE, KV, R2 and relay calls. Only name lookups give way to it.
+// One budget per webhook for LINE, KV, R2 and relay calls. History reads and name lookups give way to it.
 const SUBREQUEST_BUDGET = 50;
-// Set aside per history partition: one list and one bulk get for each of the two key prefixes.
-const HISTORY_CALLS = 4;
+// Set aside per history partition, as list + bulk get pairs: two newest-key pages (the triggers take
+// slots in the first one) and one legacy page. Further pages are read only if the budget still allows.
+const HISTORY_CALLS = 6;
 // The receiver keeps roughly the first 1,000 characters of the body. These bound the whole summary.
 // "Chars" are JavaScript string length (UTF-16 code units), so an emoji counts at least twice.
 const DEFAULT_SUMMARY_CHARS = 900;
@@ -204,10 +205,12 @@ async function readHistoryPrefix(kv, prefix, triggerIds, budget, limit = Infinit
   try {
     let cursor;
     for (let page = 0; page < MAX_HISTORY_PAGES; page++) {
-      budget.used++;
+      // Claim the list and its bulk get together, so a listed page can always be read.
+      if (!claimSubrequests(budget, 2)) break;
       const result = await kv.list({ prefix, cursor, limit: Math.min(HISTORY_PAGE_SIZE, limit - records.size) });
-      if (result.keys.length > 0) {
-        budget.used++;
+      if (result.keys.length === 0) {
+        budget.used--;
+      } else {
         const values = await kv.get(result.keys.map(({ name }) => name), "json");
         for (const { name } of result.keys) {
           const record = values.get(name);
@@ -315,6 +318,7 @@ function senderNameLookup(env, budget) {
   const controller = new AbortController();
   let timer;
   let deadline;
+  let expired = false;
 
   return {
     // Earlier userIds are looked up first. The deadline holds even if KV or a body stalls.
@@ -330,7 +334,7 @@ function senderNameLookup(env, budget) {
           const [userId, key] = queue.shift();
           tried.add(key);
           const name = await readSenderName(userId, groupId, env, budget, controller.signal);
-          if (name) found.set(key, name);
+          if (name && !expired) found.set(key, name);
         }
       };
       if (queue.length > 0) {
@@ -341,8 +345,10 @@ function senderNameLookup(env, budget) {
           }, PROFILE_TIMEOUT_MS);
         });
         await Promise.race([Promise.all(Array.from({ length: PROFILE_CONCURRENCY }, drain)), deadline]);
+        // Freeze the names once a batch goes out on the deadline, so late results cannot rename
+        // a sender for later triggers.
+        expired = controller.signal.aborted;
       }
-      // A snapshot, so a late cache write cannot change names between triggers.
       return new Map([...keys].filter(([, key]) => found.has(key)).map(([userId, key]) => [userId, found.get(key)]));
     },
     close() {
@@ -620,12 +626,12 @@ async function relayEvents(rawBody, origin, env) {
   const limit = typeof configuredLimit === "string" || typeof configuredLimit === "number"
     ? positiveInteger(configuredLimit, HISTORY_LIMIT)
     : HISTORY_LIMIT;
-  // Set aside every history read and relay POST before spending anything on optional names, so each
-  // partition can be sent as soon as it is ready without waiting for the reads of later ones.
+  // Set aside the usual history reads and every relay POST before spending anything on optional names,
+  // so each partition can be sent as soon as it is ready without waiting for the reads of later ones.
   for (const [, group] of triggered) budget.used += HISTORY_CALLS + group.triggers.length;
   const lookup = senderNameLookup(env, budget);
   for (const [keyScope, group] of triggered) {
-    // The read counts its actual calls in place of the amount set aside.
+    // The read claims its actual calls in place of the amount set aside, never touching later ones.
     budget.used -= HISTORY_CALLS;
     const triggerIds = new Set(group.triggers.map(({ messageId }) => messageId));
     const { records, interrupted } = await readHistory(env.CHAT_HISTORY, keyScope, triggerIds, budget, limit);
