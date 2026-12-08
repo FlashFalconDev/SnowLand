@@ -29,7 +29,7 @@ from django.views.decorators.debug import sensitive_variables
 from django.shortcuts import get_object_or_404
 from calendar import monthrange
 from datetime import timedelta, datetime, date, time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from zoneinfo import ZoneInfo
 import json
 import logging
@@ -3884,16 +3884,19 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             return
         # Callers pass campus-authorized rows; every member of an order shares its campus.
         order_ids = {row['order_id'] for row in rows}
-        # Dates come from the sessions: a course group may not have learner rows yet.
-        dates = {}
-        for order_id, day in Booking.objects.live().filter(
+        # Only course groups with a live session count; they may not have learner rows yet.
+        dates, booked = {}, {}
+        for order_id, reservation_id, people, day in Booking.objects.live().filter(
             reservation__group__client=self.request.tenant, reservation__group_id__in=order_ids,
-        ).exclude(reservation__status__in=['cancelled', 'deleted']).values_list('reservation__group_id', 'date'):
+        ).exclude(reservation__status__in=['cancelled', 'deleted']).values_list(
+            'reservation__group_id', 'reservation_id', 'reservation__number_of_people', 'date',
+        ):
             dates.setdefault(order_id, set()).add(day)
+            booked[reservation_id] = (order_id, people)
         members = list(with_insurance_history(exclude_test_orders(MemberDetail.objects.live(), 'reservation__group').filter(
             reservation__group__client=self.request.tenant,
-            reservation__group_id__in=order_ids,
-        ).exclude(reservation__status__in=['cancelled', 'deleted'])).select_related(
+            reservation_id__in=booked,
+        )).select_related(
             'user', 'guardian', 'reservation__group__campus', 'reservation__group__client',
         ).prefetch_related('reservation__bookings').order_by('id'))
         listed = {row['id']: row for row in rows}
@@ -3910,8 +3913,13 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                 # Same intake cutoff that disables the reminder and completion buttons.
                 counts = closed if row['insurance_cutoff_error'] else pending
                 counts[row['order_id']] = counts.get(row['order_id'], 0) + 1
+        built = Counter(member.reservation_id for member in members)
+        unbuilt = Counter()
+        for reservation_id, (order_id, people) in booked.items():
+            unbuilt[order_id] += max(people - built[reservation_id], 0)
         for row in rows:
             order_id = row['order_id']
+            row['order_unbuilt_count'] = unbuilt[order_id]
             row['order_course_dates'] = [day.isoformat() for day in sorted(dates.get(order_id, ()))]
             row['order_pending_count'] = pending.get(order_id, 0)
             row['order_cutoff_missing_count'] = closed.get(order_id, 0)

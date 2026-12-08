@@ -881,7 +881,7 @@
         {
           "id": "api-insurance-order-summary",
           "command": "cd snowland; python manage.py test API.tests_insurance_processing --settings=snowland.test_settings",
-          "expected": "清單的唯讀 order_course_dates 與 order_pending_count 按整張訂單計算，不受狀態篩選影響，上課日直接取自有效課程組的有效堂次（含尚無學員列的組），排除取消組與封存堂次；待填排除不收件與已截止學員，截止欠件另以 order_cutoff_missing_count 呈現；不寫入資料。"
+          "expected": "清單的唯讀 order_course_dates、order_pending_count 與 order_unbuilt_count 按整張訂單計算，不受狀態篩選影響，上課日直接取自有效課程組的有效堂次（含尚無學員列的組），排除取消組與封存堂次；待填、截止欠件與未建名額只計至少有一堂有效堂次的課程組，未建名額為已訂人數減已建學員列（最小 0）；待填排除不收件與已截止學員，截止欠件另以 order_cutoff_missing_count 呈現；不寫入資料。"
         },
         {
           "id": "frontend-calendar-labels",
@@ -890,7 +890,7 @@
             "tests/test-line-1207-labels.cjs",
             "tests/test-insurance-calendar.cjs"
           ],
-          "expected": "圖例解釋日期格顯示的阻擋原因：已滿指所選方案可預約時段名額已滿（部分時段可能另有原因），停售指當天不開放預約此方案。排課月曆說明綠色為目前授權校區範圍的整日未排且未休教練數、紫色為符合篩選的事件數。保險名單同單相鄰，顯示整單上課日、跳天空檔與待填人數。"
+          "expected": "圖例解釋日期格顯示的阻擋原因：已滿指所選方案可預約時段的名額不足以接受本次預約人數（部分時段可能另有原因），停售指當天不開放預約此方案。排課月曆說明綠色為目前授權校區範圍的整日未排且未休教練數、紫色為符合篩選的事件數。保險名單同單相鄰，顯示整單上課日、跳天空檔、已建學員資料的待填人數與尚未建立學員資料的名額，深色模式保留左側訂單色。"
         },
         {
           "id": "browser-calendar-labels",

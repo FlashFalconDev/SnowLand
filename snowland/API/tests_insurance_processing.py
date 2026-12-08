@@ -297,7 +297,7 @@ class InsuranceProcessingTests(TestCase):
                 self.assertEqual(row['order_course_dates'], ['2026-10-21', '2026-10-23'])
                 self.assertEqual(row['order_pending_count'], 1)
                 self.assertEqual(rows[other.pk]['order_course_dates'], [])
-                self.assertEqual(rows[other.pk]['order_pending_count'], 1)
+                self.assertEqual(rows[other.pk]['order_pending_count'], 0)  # no live session
         waiting.refresh_from_db()
         self.assertIsNone(waiting.insurance_completed_at)
         self.assertEqual(waiting.insurance_processing_status, 'pending')
@@ -341,6 +341,37 @@ class InsuranceProcessingTests(TestCase):
             self.assertEqual((row['order_pending_count'], row['order_cutoff_missing_count']), (3, 0))
         late.refresh_from_db()
         self.assertIsNone(late.insurance_completed_at)
+
+    def test_order_counts_skip_course_groups_without_a_live_session(self):
+        self.add_session(self.member.reservation, '2026-12-13')
+        archived = Reservation.objects.create(group=self.group, number_of_people=3)
+        MemberDetail.objects.create(reservation=archived)
+        self.add_session(archived, '2026-12-01', is_deleted=True)
+        MemberDetail.objects.create(reservation=Reservation.objects.create(group=self.group, number_of_people=2))
+        for changes in ({'status': 'cancelled'}, {'status': 'deleted'}, {'is_deleted': True}):
+            dropped = Reservation.objects.create(group=self.group, number_of_people=2, **changes)
+            self.add_session(dropped, '2026-12-01')
+        with patch('django.utils.timezone.now', return_value=datetime(2026, 12, 4, 16, 5, tzinfo=utc.utc)):
+            row = self.order_summary()
+        self.assertEqual(row['order_course_dates'], ['2026-12-13'])
+        self.assertEqual(
+            (row['order_pending_count'], row['order_cutoff_missing_count'], row['order_unbuilt_count']), (0, 0, 0),
+        )
+
+    def test_order_unbuilt_places_are_booked_people_minus_learner_rows(self):
+        self.add_session(self.member.reservation, '2026-12-13')  # 0 booked, 1 row: never negative
+        empty = Reservation.objects.create(group=self.group, number_of_people=2)
+        self.add_session(empty, '2026-12-14')
+        self.add_session(empty, '2026-12-15')  # two sessions must not double the places
+        partial = Reservation.objects.create(group=self.group, number_of_people=3)
+        self.add_session(partial, '2026-12-15')
+        MemberDetail.objects.create(reservation=partial)
+        MemberDetail.objects.create(reservation=partial, is_deleted=True)
+        before = MemberDetail.objects.count()
+        with patch('django.utils.timezone.now', return_value=datetime(2026, 12, 1, tzinfo=utc.utc)):
+            row = self.order_summary()
+        self.assertEqual((row['order_pending_count'], row['order_unbuilt_count']), (1, 4))
+        self.assertEqual(MemberDetail.objects.count(), before)
 
     def test_save_processing_and_amount_without_mutating_signed_or_member_data(self):
         response=self.api.post(self.report_url,self.payload(status='processing',premium_amount='350.50',currency='jpy'),format='json')

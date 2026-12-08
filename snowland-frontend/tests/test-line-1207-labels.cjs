@@ -9,7 +9,7 @@ const load=file=>{const context=vm.createContext({React,exports:{},require:()=>R
 const Legend=load('src/components/booking/DateStatusLegend.tsx').default
 const legend=reasons=>renderToStaticMarkup(React.createElement(Legend,{reasons,t:key=>key}))
 const full={'2026-12-13':{code:'full'}},closed={'2026-12-14':{code:'closed'}}
-assert.match(legend(full),/已滿.*你選的方案這天可預約時段的名額已滿（部分時段可能是其他原因不開放）/)
+assert.match(legend(full),/已滿.*所選方案這天可預約的時段，名額不足以接受這次預約的人數（部分時段可能是其他原因不開放）/)
 assert.doesNotMatch(legend(full),/停售/)
 assert.match(legend(closed),/停售.*這天不開放預約此方案/)
 assert.doesNotMatch(legend(closed),/已滿/)
@@ -19,8 +19,10 @@ assert.equal(legend(undefined),'')
 assert.doesNotMatch(legend({...full,...closed}),/名額賣完|當天名額已滿/,'首個阻擋原因不代表整日')
 assert.match(read('src/pages/BookingFlowPage.tsx'),/<DateStatusLegend reasons=\{dateInfo\?\.unavailable_dates\} t=\{t\} \/>/)
 const locale=read('src/utils/siteLocale.ts')
-for(const key of ['日期標示說明','你選的方案這天可預約時段的名額已滿（部分時段可能是其他原因不開放）。','這天不開放預約此方案。'])
+for(const key of ['日期標示說明','所選方案這天可預約的時段，名額不足以接受這次預約的人數（部分時段可能是其他原因不開放）。','這天不開放預約此方案。'])
   assert.ok(locale.includes(`'${key}': { en:`),`缺少翻譯：${key}`)
+assert.match(locale,/do not have enough places for the number of people in this booking/)
+assert.match(locale,/残席が今回の予約人数に足りません/)
 assert.match(locale,/some slots may be unavailable for other reasons/)
 assert.match(locale,/一部の時間帯は別の理由で受け付けていない場合があります/)
 
@@ -55,7 +57,11 @@ const html=header([row(1),row(3)])
 assert.match(html,/訂單 QA-0007/)
 assert.match(html,/整單上課日：2026-12-13、2026-12-15/)
 assert.match(html,/中間沒課：2026-12-14/)
-assert.match(html,/待填人數：1/)
+assert.match(html,/已建學員資料的待填人數：1/)
+assert.doesNotMatch(html,/尚未建立學員資料/)
+assert.match(header([row(1,{order_pending_count:0,order_unbuilt_count:2})]),/已建學員資料的待填人數：0<\/p>.*尚未建立學員資料的名額：2/)
+// 深色模式的整圈灰框不可蓋掉左側訂單色。
+for(const key of [0,1,2,3,4,5]){const [light,dark]=calendar.insuranceOrderColor(key).split(' ');assert.match(light,/^border-l-/);assert.equal(dark,`dark:${light}`)}
 assert.doesNotMatch(html,/已截止欠件/)
 assert.match(header([row(1,{order_cutoff_missing_count:2})]),/待填人數：1<\/p>.*已截止欠件人數：2/)
 // 舊版 API 沒有整單欄位時，不推斷空檔或待填數。

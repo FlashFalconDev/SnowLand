@@ -76,6 +76,21 @@ class SharedCourseBookingTests(TestCase):
     def book(self, **kwargs):
         return self.api.post('/booking/snowland/api/create-reservation/', self.payload(**kwargs), format='json')
 
+    def test_date_calendar_reports_full_with_a_seat_left_for_a_larger_party(self):
+        self.assertEqual(self.book(people=5).status_code, 200)
+
+        def calendar(people):
+            return self.api.get(f'/booking/snowland/api/course-templates/{self.template.id}/available-dates/', {
+                'month': self.date[:7], 'campus_id': self.campus.id, 'resort': self.resort.name,
+                'ability_level': 'level1', 'language': 'zh', 'people_count': people,
+            }).data
+
+        two = calendar(2)
+        self.assertNotIn(self.date, two['available_dates'])
+        self.assertEqual(two['unavailable_dates'][self.date]['code'], 'full')
+        self.assertEqual(two['shared_class_dates'][self.date][0]['remaining_capacity'], 1)
+        self.assertIn(self.date, calendar(1)['available_dates'])
+
     def test_assigned_class_accepts_remaining_seat_then_rejects_even_with_private_opt_out(self):
         ModuleSetting.objects.create(
             client=self.tenant, module=ModuleInfo.objects.create(module_sid='booking', module_name='預約'),

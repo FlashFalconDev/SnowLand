@@ -1350,7 +1350,7 @@ const messages: Record<string, { en: string; ja: string }> = {
   '教練忙碌': { en: 'Coach busy', ja: '講師予約済み' },
   '停售': { en: 'Closed', ja: '受付終了' },
   '日期標示說明': { en: 'Date label guide', ja: '日付表示の説明' },
-  '你選的方案這天可預約時段的名額已滿（部分時段可能是其他原因不開放）。': { en: 'The bookable time slots for your selected plan are full that day (some slots may be unavailable for other reasons).', ja: '選択中のプランは、この日の予約可能な時間帯が満員です（一部の時間帯は別の理由で受け付けていない場合があります）。' },
+  '所選方案這天可預約的時段，名額不足以接受這次預約的人數（部分時段可能是其他原因不開放）。': { en: 'The bookable time slots for your selected plan that day do not have enough places for the number of people in this booking (some slots may be unavailable for other reasons).', ja: '選択中のプランは、この日の予約可能な時間帯の残席が今回の予約人数に足りません（一部の時間帯は別の理由で受け付けていない場合があります）。' },
   '這天不開放預約此方案。': { en: 'This plan cannot be booked on that day.', ja: 'この日は当プランのご予約を受け付けていません。' },
   '正在查詢可預約日期': { en: 'Checking available dates', ja: '予約可能な日程を確認中' },
   '目前無法載入可預約日期，請切換月份重試': { en: 'Unable to load available dates. Switch months to try again.', ja: '予約可能な日程を読み込めません。月を切り替えて再試行してください。' },

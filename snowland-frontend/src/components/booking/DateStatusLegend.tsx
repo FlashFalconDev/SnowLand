@@ -8,7 +8,7 @@ export default function DateStatusLegend({ reasons, t }: { reasons: Reasons; t: 
   return <dl aria-label={t('日期標示說明')} className="mt-3 space-y-1 break-words text-xs leading-5 text-slate-600">
     {codes.has('full') && <div>
       <dt className="inline font-semibold">{t('已滿')}</dt>
-      <dd className="inline"> — {t('你選的方案這天可預約時段的名額已滿（部分時段可能是其他原因不開放）。')}</dd>
+      <dd className="inline"> — {t('所選方案這天可預約的時段，名額不足以接受這次預約的人數（部分時段可能是其他原因不開放）。')}</dd>
     </div>}
     {codes.has('closed') && <div>
       <dt className="inline font-semibold">{t('停售')}</dt>
