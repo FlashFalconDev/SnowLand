@@ -19,7 +19,7 @@ Cloudflare Worker 接收 LINE 群組訊息。含「工程」的文字會觸發�
 - `recent` 是觸發前最近 10 則，從最新開始。文字最多 2000 Unicode code points。`context` 第一則是完整觸發，後面才放較舊的訊息，文字最多 200 code points。實際縮短時標記 `textTruncated`，保留完整 emoji 和 ZWJ 序列。項目新增 `taipeiTime`。
 - `contextCount` 是觸發、`recent` 和較舊 `context` 的總筆數。`truncated` 和 `truncatedReasons` 說明歷史讀取、歷史筆數或 payload 預算造成的截斷。
 - UTF-8 預算預設 24 KiB。`RELAY_MAX_PAYLOAD_BYTES` 可覆寫，非法值回預設，最大 512 KiB。超預算時從 `context` 尾端整則移除最舊訊息。觸發加上 `recent` 仍超預算時會照送並記一則固定警告，超過 512 KiB 硬上限才跳過轉發。
-- 觸發和 `recent` 的選填 `senderName` 與索引的發送者來自 LINE 群組成員個人檔案唯讀 GET。依群組與使用者在 `CHAT_HISTORY` 快取 24 小時，只存顯示名稱。每個 webhook 依群組與使用者去重，同時最多 4 人、共用約 2 秒期限，並與媒體、KV、轉發共用 50 次額度（歷史讀取與轉發 POST 先預留，超出預留的歷史分頁在額度足夠時才讀）。查不到或額度不足時省略 `senderName`，索引改用 userId 末 4 碼。
+- 觸發和 `recent` 的選填 `senderName` 與索引的發送者來自 LINE 群組成員個人檔案唯讀 GET。依群組與使用者在 `CHAT_HISTORY` 快取 24 小時，只存顯示名稱。每個 webhook 依群組與使用者去重，同時最多 4 人、共用約 2 秒期限，並與媒體、KV、轉發共用 50 次額度（歷史讀取與轉發 POST 先預留，超出預留的歷史分頁在額度足夠時才讀）。50 次是 Worker 為選用讀取採用的保守預算，並非平台上限；高量或多分區批次可能提早降級並標 `read_interrupted`，必要呼叫仍會執行。查不到或額度不足時省略 `senderName`，索引改用 userId 末 4 碼。
 
 舊版把由舊到新排列的全部訊息放在 `context`。新版把最新訊息移到 body 前段，讓接收端截取 JSON 前綴時優先保留觸發和最近對話。 [完整欄位與接收端契約](../../docs/line-engineering-relay.md)
 

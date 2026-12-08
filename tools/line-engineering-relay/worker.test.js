@@ -1847,7 +1847,9 @@ test("omits the oldest of 50 messages with a note only after every line lost its
   assert.ok(kept.at(-1).startsWith("★10:00 樣本甲"));
 });
 
-// Counts every LINE, KV, R2 and relay call of one webhook and fails them past the platform limit.
+// Counts every LINE, KV, R2 and relay call of one webhook and fails them past `limit`. The 50 used below
+// is the conservative budget the Worker adopts for optional reads, not a platform limit. High-volume or
+// multi-partition batches may degrade early and mark read_interrupted; required calls still run.
 function meter(t, limit, { kv, bucket, respond }) {
   const state = { used: 0 };
   const spend = () => {
