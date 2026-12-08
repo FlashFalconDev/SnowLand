@@ -8,6 +8,7 @@ from django.db.models import F, Max, Min, Q
 
 from .models import Reservation, Booking
 from .capacity import coach_occupancy_bookings, held_coach_slots
+from .coach_assignment import assign_coach
 from .order_testing import exclude_test_orders
 from Coach.models import (
     Coach, CoachResort, CoachCourseLevel, CoachLeaveRequest,
@@ -57,10 +58,9 @@ def _snapshot_reservation_state(reservation, snapshots):
 
 def _restore_reservation_snapshots(snapshots):
     for reservation_id, snapshot in snapshots.items():
-        Reservation.objects.live().filter(id=reservation_id).update(
-            preferred_coach_id=snapshot['preferred_coach_id'],
-            status=snapshot['status'],
-        )
+        reservation = Reservation.objects.live().filter(id=reservation_id).first()
+        if reservation:
+            assign_coach(reservation, snapshot['preferred_coach_id'], status=snapshot['status'])
         for booking_id, is_scheduled in snapshot['bookings']:
             Booking.objects.live().filter(id=booking_id).update(is_scheduled=is_scheduled)
 
@@ -281,7 +281,7 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
                 rule_label = course_template_restriction_label(resv.course_template) or '教練條件'
                 error_msg = f"錯誤：指定教練 {coach.name} 不符合課程模板教練條件（{rule_label}）"
                 resv.status = 'auto_assignment_failed'
-                resv.save(update_fields=['preferred_coach', 'status'])
+                resv.save(update_fields=['status'])
                 _restore_reservation_snapshots(state_snapshots)
                 return False, {
                     "error": error_msg,
@@ -313,7 +313,7 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
                 if is_conflict(b.date, b.start_time, b.end_time, coach_busy_map[coach.id]):
                     error_msg = f"錯誤：指定教練的預約 {resv.id} 與教練 {coach.name} 現有行程衝突"
                     resv.status = 'auto_assignment_failed'
-                    resv.save(update_fields=['preferred_coach', 'status'])
+                    resv.save(update_fields=['status'])
                     _restore_reservation_snapshots(state_snapshots)
                     return False, {
                         "error": error_msg, "reservation_id": resv.id,
@@ -328,7 +328,7 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
                 booking_ids.append(b.id)
             
             resv.status = _assignment_status_for_coach(coach, resv.status)
-            resv.save(update_fields=['preferred_coach', 'status'])
+            resv.save(update_fields=['status'])
             Booking.objects.live().filter(id__in=booking_ids).update(is_scheduled=True)
             # print(f"成功鎖定指定教練預約 {resv.id} 給 {coach.name}")
 
@@ -360,7 +360,7 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
             reason = ('目前沒有同一位教練可上完這組所有日期；教練可能已請假，或未開放此校區。可嘗試進階排課，分日安排不同教練。' if had_candidates else _diagnose_no_feasible_coach(resv))
             error_msg = f"預約 {resv.id} 找不到可行教練：{reason}"
             resv.status = 'auto_assignment_failed'
-            resv.save(update_fields=['preferred_coach', 'status'])
+            resv.save(update_fields=['status'])
             _restore_reservation_snapshots(state_snapshots)
             return False, {
                 "error": error_msg,
@@ -372,11 +372,10 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
             }
         
         # 重置狀態以便重新分配
-        resv.preferred_coach = None
         for b in bookings:
             b.is_scheduled = False
             b.save(update_fields=['is_scheduled'])
-        resv.save(update_fields=['preferred_coach', 'status'])
+        assign_coach(resv, None, status=resv.status)
         resv_list.append((resv, fi))
         bookings_by_id[resv.pk] = bookings
         lesson_minutes[resv.pk] = _weekly_lesson_minutes(bookings)
@@ -851,10 +850,10 @@ def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes
             for week, added in counted_minutes.items():
                 weekly_load[inst.pk, week] += added
             
-            resv.preferred_coach_id = inst.id
+            next_status = resv.status
             if original_status in SCHEDULER_MUTABLE_STATUSES:
-                resv.status = _assignment_status_for_coach(inst, original_status)
-            resv.save(update_fields=['preferred_coach', 'status'])
+                next_status = _assignment_status_for_coach(inst, original_status)
+            assign_coach(resv, inst.id, status=next_status)
             for b in bookings_list:
                 check()
                 b.is_scheduled = True
@@ -874,9 +873,7 @@ def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes
             for busy_slot in original_busy:
                 coach_busy_map[inst.id].remove(busy_slot)
             coach_busy_map[inst.id].sort(key=lambda x: (x[0], x[1]))
-            resv.preferred_coach_id = original_coach_id
-            resv.status = original_status
-            resv.save(update_fields=['preferred_coach', 'status'])
+            assign_coach(resv, original_coach_id, status=original_status)
             for (b_id, old_sch) in original_scheduled_status:
                 check()
                 b = Booking.objects.live().get(id=b_id)
@@ -887,7 +884,7 @@ def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes
 
     # 設置預約狀態為排課失敗
     resv.status = 'auto_assignment_failed'
-    resv.save(update_fields=['preferred_coach', 'status'])
+    resv.save(update_fields=['status'])
 
     # Generate detailed suggestion report
     conflict_dates = list(set(b.date for b in bookings_list))
@@ -1233,9 +1230,7 @@ def reassign_single_reservation(reservation_id):
     )
     if not feasible_coaches:
         print(f"預約 {reservation_id} 沒有可行的教練，設為需要人工處理")
-        reservation.status = 'auto_assignment_failed'  # 需人工排定教練
-        reservation.preferred_coach = None
-        reservation.save()
+        assign_coach(reservation, None, status='auto_assignment_failed')  # 需人工排定教練
         
         # 清除 booking 的排程狀態
         for booking in reservation.bookings.live().all():
@@ -1251,8 +1246,7 @@ def reassign_single_reservation(reservation_id):
     original_bookings_scheduled = [(b.id, b.is_scheduled) for b in reservation.bookings.live().all()]
     
     # 4. 清除當前預約的教練和排程狀態
-    reservation.preferred_coach = None
-    reservation.save()
+    assign_coach(reservation, None)
     for booking in reservation.bookings.live().all():
         booking.is_scheduled = False
         booking.save()
@@ -1288,17 +1282,15 @@ def reassign_single_reservation(reservation_id):
             print(f"教練 {coach.name} 無時間衝突，進行分配")
             
             # 分配成功
-            reservation.preferred_coach = coach
-            
             # 根據教練狀態設置預約狀態
             if coach.availability_status == 'passive':
-                reservation.status = 'pending_coach_confirmation' # 等待教練確認
+                next_status = 'pending_coach_confirmation' # 等待教練確認
                 print(f"教練 {coach.name} 為 passive 狀態，設置為等待確認")
             else:
-                reservation.status = 'auto_assigned' # 已自動排定教練
+                next_status = 'auto_assigned' # 已自動排定教練
                 print(f"教練 {coach.name} 為 active 狀態，直接確認")
             
-            reservation.save()
+            assign_coach(reservation, coach, status=next_status)
             
             # 設置 booking 為已排程
             for booking in bookings_list:
@@ -1313,9 +1305,7 @@ def reassign_single_reservation(reservation_id):
     # 7. 如果所有教練都無法分配，恢復原狀態並設為需人工處理
     print(f"無法為預約 {reservation_id} 找到合適的教練")
     
-    reservation.preferred_coach_id = original_coach_id
-    reservation.status = 'manual_assignment_needed' # 需人工排定教練
-    reservation.save()
+    assign_coach(reservation, original_coach_id, status='manual_assignment_needed')  # 需人工排定教練
     
     # 恢復 booking 狀態
     for booking_id, was_scheduled in original_bookings_scheduled:

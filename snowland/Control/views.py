@@ -12,7 +12,7 @@ from django.views.decorators.csrf import csrf_exempt
 from .models import UserProfile
 from Control.funcNav import get_nav_list
 from booking.models import ReservationGroup, Reservation, Payment, Booking
-from booking.fee_supplement import release_supplemented_designation
+from booking.coach_assignment import assign_coach, lock_assignments
 from booking.schedule_publication import visible_assignments
 from booking.order_testing import exclude_test_orders
 from Coach.models import Coach, CoachResort, CoachCourseLevel, CoachLeaveRequest
@@ -762,138 +762,68 @@ def all_course_permission(request, Client_Info=None):
             
             # 根據動作類型處理
             if action == 'save':
-                # 僅保存，不執行排課
-                for change in coach_changes:
-                    reservation = change['reservation']
-                    new_coach_id = change['new_coach_id']
-                    
-                    if new_coach_id:
-                        coach = Coach.objects.get(pk=new_coach_id)
-                        reservation.preferred_coach = coach
-                        # 變更為人工指定教練狀態
-                        if reservation.status in ['created', 'auto_assigned']:  # 待排課或已排課
-                            reservation.status = 'manually_assigned'  # 人工指定教練
-                    else:
-                        reservation.preferred_coach = None
-                        # 變更為待排課狀態
-                        if reservation.status in ['auto_assigned', 'manually_assigned']:
-                            reservation.status = 'created'  # 待排課
-                    
-                    reservation.save()
-                    if change['old_coach_id']:
-                        release_supplemented_designation(reservation)
-                
+                # 僅保存，不執行排課；任一筆失敗整批回滾
+                with transaction.atomic():
+                    lock_assignments([change['reservation'] for change in coach_changes])
+                    for change in coach_changes:
+                        reservation = change['reservation']
+                        new_coach_id = change['new_coach_id']
+                        next_status = reservation.status
+
+                        if new_coach_id:
+                            coach = Coach.objects.get(pk=new_coach_id)
+                            # 變更為人工指定教練狀態
+                            if reservation.status in ['created', 'auto_assigned']:  # 待排課或已排課
+                                next_status = 'manually_assigned'  # 人工指定教練
+                        else:
+                            coach = None
+                            # 變更為待排課狀態
+                            if reservation.status in ['auto_assigned', 'manually_assigned']:
+                                next_status = 'created'  # 待排課
+
+                        assign_coach(reservation, coach, status=next_status)
+
                 return JsonResponse({'code': 100, 'msg': '保存成功'})
-                
+
             elif action == 'schedule':
                 # 嘗試排課
                 if not coach_changes:
                     return JsonResponse({'code': 100, 'msg': '沒有教練變更，無需排課'})
-                
-                # 備份原始狀態
-                backup_data = []
-                for change in coach_changes:
-                    reservation = change['reservation']
-                    backup_data.append({
-                        'reservation_id': reservation.id,
-                        'old_coach_id': change['old_coach_id'],
-                        'old_status': reservation.status,
-                        'old_bookings_scheduled': [(b.id, b.is_scheduled) for b in reservation.bookings.live().all()]
-                    })
-                
+
                 try:
-                    # 先應用教練變更
-                    for change in coach_changes:
-                        reservation = change['reservation']
-                        new_coach_id = change['new_coach_id']
-                        
-                        if new_coach_id:
-                            coach = Coach.objects.get(pk=new_coach_id)
-                            reservation.preferred_coach = coach
-                            # 設為人工指定教練狀態
-                            reservation.status = 'manually_assigned'  # 人工指定教練
-                        else:
-                            reservation.preferred_coach = None
-                            # 設為待排課狀態
-                            reservation.status = 'created'  # 待排課
-                        
-                        reservation.save()
-                    
-                    # 導入排課模組並執行排課
-                    try:
-                        from booking.scheduler import assign_coachs
-                        
+                    from booking.scheduler import assign_coachs
+                except ImportError:
+                    print('無法導入排課模組')
+                    return JsonResponse({'code': 500, 'msg': '排課模組無法載入，請聯繫技術人員'})
+
+                try:
+                    # 指派、排課與費用在同一交易；失敗時整批回滾即恢復原始狀態
+                    with transaction.atomic():
+                        lock_assignments([change['reservation'] for change in coach_changes])
+                        for change in coach_changes:
+                            reservation = change['reservation']
+                            new_coach_id = change['new_coach_id']
+                            coach = Coach.objects.get(pk=new_coach_id) if new_coach_id else None
+                            # 有教練設為人工指定，否則回到待排課
+                            assign_coach(reservation, coach, status='manually_assigned' if coach else 'created')
+
                         schedule_success = assign_coachs()
-                        
-                        if schedule_success:
-                            for change in coach_changes:
-                                if change['old_coach_id']:
-                                    release_supplemented_designation(change['reservation'])
-                            return JsonResponse({
-                                'code': 100, 
-                                'msg': f'排課成功！已更新 {len(coach_changes)} 筆預約的教練指派。'
-                            })
-                        else:
-                            # 排課失敗，恢復原始狀態
-                            for backup in backup_data:
-                                reservation = Reservation.objects.live().get(pk=backup['reservation_id'])
-                                
-                                # 恢復教練
-                                if backup['old_coach_id']:
-                                    old_coach = Coach.objects.get(pk=backup['old_coach_id'])
-                                    reservation.preferred_coach = old_coach
-                                else:
-                                    reservation.preferred_coach = None
-                                
-                                # 恢復其他狀態
-                                reservation.status = backup['old_status']
-                                reservation.save()
-                                
-                                # 恢復booking的排課狀態
-                                for booking_id, old_scheduled in backup['old_bookings_scheduled']:
-                                    booking = Booking.objects.live().get(pk=booking_id)
-                                    booking.is_scheduled = old_scheduled
-                                    booking.save()
-                            
-                            return JsonResponse({
-                                'code': 400, 
-                                'msg': '排課失敗，教練指派或時間衝突，已恢復原始狀態。請檢查教練可用性或重新安排時間。'
-                            })
-                            
-                    except ImportError:
-                        print('無法導入排課模組')
-                        # 恢復原始狀態
-                        for backup in backup_data:
-                            reservation = Reservation.objects.live().get(pk=backup['reservation_id'])
-                            if backup['old_coach_id']:
-                                old_coach = Coach.objects.get(pk=backup['old_coach_id'])
-                                reservation.preferred_coach = old_coach
-                            else:
-                                reservation.preferred_coach = None
-                            reservation.status = backup['old_status']
-                            reservation.save()
-                        
-                        return JsonResponse({'code': 500, 'msg': '排課模組無法載入，請聯繫技術人員'})
-                    
+                        if not schedule_success:
+                            transaction.set_rollback(True)
+
+                    if schedule_success:
+                        return JsonResponse({
+                            'code': 100,
+                            'msg': f'排課成功！已更新 {len(coach_changes)} 筆預約的教練指派。'
+                        })
+                    return JsonResponse({
+                        'code': 400,
+                        'msg': '排課失敗，教練指派或時間衝突，已恢復原始狀態。請檢查教練可用性或重新安排時間。'
+                    })
                 except Exception as e:
                     print(f'排課過程發生錯誤: {e}')
-                    
-                    # 恢復原始狀態
-                    try:
-                        for backup in backup_data:
-                            reservation = Reservation.objects.live().get(pk=backup['reservation_id'])
-                            if backup['old_coach_id']:
-                                old_coach = Coach.objects.get(pk=backup['old_coach_id'])
-                                reservation.preferred_coach = old_coach
-                            else:
-                                reservation.preferred_coach = None
-                            reservation.status = backup['old_status']
-                            reservation.save()
-                    except Exception as restore_error:
-                        print(f'恢復狀態時發生錯誤: {restore_error}')
-                    
                     return JsonResponse({'code': 500, 'msg': f'排課過程發生錯誤: {str(e)}'})
-            
+
             else:
                 return JsonResponse({'code': 400, 'msg': f'未知的動作類型: {action}'})
             
@@ -2370,10 +2300,7 @@ def leave_review(request, Client_Info=None):
                             print(f"  -> 正在處理預約 ID: {reservation.id}")
                             coach_on_leave = leave_request.coach
                             reservation.rejected_coaches.add(coach_on_leave)
-                            release_supplemented_designation(reservation)
-                            reservation.status = 'created'  # 重置為待排課
-                            reservation.preferred_coach = None
-                            reservation.save()
+                            assign_coach(reservation, None, status='created')  # 重置為待排課
                             for booking in reservation.bookings.live().all():
                                 booking.is_scheduled = False
                                 booking.save()
@@ -2494,19 +2421,17 @@ def coach_confirm_course(request, Client_Info=None):
             print(f"教練 {coach.name} 拒絕預約 {reservation_id}")
             
             # 1. 將該教練添加到拒絕列表
-            reservation.rejected_coaches.add(coach)
-            release_supplemented_designation(reservation)
-            
-            # 2. 重置為待排課狀態
-            reservation.status = 'created'  # 創建預約（待排課）
-            reservation.preferred_coach = None  # 清除教練指派
-            reservation.save()
-            
-            # 3. 清除相關 booking 的排程狀態
-            for booking in reservation.bookings.live().all():
-                booking.is_scheduled = False
-                booking.save()
-            
+            with transaction.atomic():
+                reservation.rejected_coaches.add(coach)
+
+                # 2. 重置為待排課狀態並清除教練指派
+                assign_coach(reservation, None, status='created')
+
+                # 3. 清除相關 booking 的排程狀態
+                for booking in reservation.bookings.live().all():
+                    booking.is_scheduled = False
+                    booking.save()
+
             print(f"已將教練 {coach.name} 添加到預約 {reservation_id} 的拒絕列表")
             
             # 4. 重新執行排課系統

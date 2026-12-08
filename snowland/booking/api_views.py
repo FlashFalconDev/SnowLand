@@ -2,6 +2,7 @@ from .tenant_scope import require_open_booking_resorts, resort_for_course, selec
 from Client.tenant_settings import booking_discount_settings, gateway_settings, google_client_id, module_enabled
 from Control.tenant_memberships import staff_profile
 from Client.memberships import member_profile as school_member_profile
+from .coach_assignment import assign_coach
 """
 重構後的 API Views - RESTful 架構
 
@@ -2602,9 +2603,7 @@ class CreateReservationAPI(APIView):
                 representative = class_reservations[0]
                 if representative.preferred_coach_id:
                     for member in class_reservations[1:]:
-                        member.preferred_coach_id = representative.preferred_coach_id
-                        member.status = representative.status
-                        member.save(update_fields=['preferred_coach', 'status'])
+                        assign_coach(member, representative.preferred_coach_id, status=representative.status)
                         member.bookings.live().update(is_scheduled=True)
 
             record_checkout_discount_usage(tenant_client, reservation_discount_rules)

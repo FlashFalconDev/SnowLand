@@ -12,6 +12,7 @@ from Client.models import Client
 from Client.tenant_settings import order_refund_charge_enabled
 from Coach.models import Coach, CoachLeaveRequest
 from Coursekit.models import CourseTemplate
+from booking.coach_assignment import assign_coach
 from booking.models import Booking, MemberDetail, OrderAmendment, Reservation, ReservationGroup
 from booking.capacity import lock_booking_resources
 from booking.amendment_workflow import active_refunds, can_rehearse
@@ -286,8 +287,9 @@ def confirm_order_amendment(request,group_id,data,scope):
         participants[str(reservation.pk)]={'retained_ids':sorted(keep),'archived_ids':archived,'created_ids':created}
         reservation.number_of_people=item['number_of_people'];reservation.language=item['language'];reservation.equipment=item['equipment']
         reservation.need_equipment=item['equipment'] in {'assistDuringCourse','purchaseAssistanceTime'}
-        reservation.is_preferred_coach=item['is_preferred_coach'];reservation.preferred_coach=coach;reservation.status=next_status
-        reservation.assignment_unpublished_until = None
+        # The assignment is written first: the fees below are the quote's, computed after any release.
+        assign_coach(reservation, coach, designated=item['is_preferred_coach'], status=next_status,
+                     assignment_unpublished_until=None)
         if levels is not None:
             from booking.api_views import ABILITY_LEVEL_KEYS
             reservation.ability_level_counts=levels;reservation.max_ability_level=max(levels,key=ABILITY_LEVEL_KEYS.index)
@@ -301,8 +303,7 @@ def confirm_order_amendment(request,group_id,data,scope):
             booking_schedule_changed(course, old[course['booking_id']], reservation.course_template_id)
             for course in item['courses']
         ):
-            fields={'is_preferred_coach':reservation.is_preferred_coach,'preferred_coach':coach,'status':next_status,
-                    'assignment_unpublished_until':None}
+            fields={'status':next_status,'assignment_unpublished_until':None}
             if levels is not None:
                 fields.update(ability_level_counts=levels,max_ability_level=reservation.max_ability_level)
             if item['price_mode'] == 'addon_fees':

@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from django.contrib.auth.models import User
 from django.db import transaction
+from django.db.models import QuerySet
 from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -590,7 +591,8 @@ class OrderAmendmentBreakdownTests(TestCase):
         """Payroll of the coach teaching the lesson, computed on a completed copy that is rolled back."""
         coach = coach or self.coach
         with transaction.atomic():
-            Reservation.objects.filter(pk=self.reservation.pk).update(status='completed', preferred_coach=coach)
+            # A plain QuerySet skips the release on a coach change, so payroll sees the fees as they were left.
+            QuerySet(Reservation).filter(pk=self.reservation.pk).update(status='completed', preferred_coach=coach)
             statement = calculate_payroll_statement(
                 coach=coach, campus=self.campus_a, period_start=self.day, period_end=self.day)
             lines = sorted((line.line_type, int(line.total_amount)) for line in statement.lines.all())
@@ -847,11 +849,12 @@ class OrderAmendmentBreakdownTests(TestCase):
                 after = self.saved_outcome(self.next_day(self.draft(**changes)), supplement_first=True)
                 self.assertEqual(after['quote'], expected)
                 self.assertEqual((together['quote'], together['order']), (after['quote'], after['order']))
-        # At the agreed price: switching keeps the split, charging the difference compares the two fees.
-        for reprice in (False, True):
+        # At the agreed price the split goes back on record with the original coach. Charging the
+        # difference instead bills the new coach's designation fee against the recorded one.
+        for reprice, order in ((False, (10000, 0, 10000, 9500)), (True, (8600, 1400, 10000, 9500))):
             with self.subTest(reprice=reprice):
                 after = self.saved_outcome(self.draft(reprice_coach_fee=reprice, **switched), supplement_first=True)
-                self.assertEqual((after['quote'], after['order']), ((9500, 0), (8600, 1400, 10000, 9500)))
+                self.assertEqual((after['quote'], after['order']), ((9500, 0), order))
 
     def test_repriced_resort_move_after_a_supplement_does_not_add_the_split(self):
         self.imported_without_coach_fee()

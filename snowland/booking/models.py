@@ -8,6 +8,7 @@ from django.utils import timezone
 import uuid
 from Resorts.models import Resorts
 from Coursekit.models import CourseType
+from .coach_assignment import ReservationQuerySet, save_with_release
 from .media_files import PrivateCourseMediaStorage
 from snowland.soft_delete import SoftDeleteManager, SoftDeleteModel
 
@@ -202,7 +203,9 @@ class SharedCourseClass(SoftDeleteModel):
 
 
 class Reservation(SoftDeleteModel):
-    objects = SoftDeleteManager()
+    # Both managers (and so related managers) release supplemented fees on a coach change.
+    objects = SoftDeleteManager.from_queryset(ReservationQuerySet)()
+    all_objects = SoftDeleteManager.from_queryset(ReservationQuerySet)()
     soft_delete_parents = ('group', 'shared_course_class',)
 
     group = models.ForeignKey(
@@ -376,16 +379,18 @@ class Reservation(SoftDeleteModel):
     payment_amount = models.PositiveIntegerField(default=0, verbose_name='付款費用')
 
     def save(self, *args, recalculate_fees=True, **kwargs):
-        if recalculate_fees:
-            self.total_fee = (
-                self.equipment_rental_fee +
-                self.language_fee +
-                self.coach_fee +
-                self.course_fee +
-                (self.addon_fee or 0)
-            )
-            self.payment_amount = max(self.total_fee - int(self.discount_amount or 0), 0)
-        super().save(*args, **kwargs)
+        def write():
+            if recalculate_fees:
+                self.total_fee = (
+                    self.equipment_rental_fee +
+                    self.language_fee +
+                    self.coach_fee +
+                    self.course_fee +
+                    (self.addon_fee or 0)
+                )
+                self.payment_amount = max(self.total_fee - int(self.discount_amount or 0), 0)
+            super(Reservation, self).save(*args, **kwargs)
+        save_with_release(self, kwargs.get('update_fields'), write)
 
     def member_fee_split(self):
         """(course fee, designation fee) for members: a finance supplement never changes what they see."""

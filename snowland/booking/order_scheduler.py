@@ -13,6 +13,7 @@ from django.utils import timezone
 from Client.models import Client
 from Coach.models import Coach
 
+from .coach_assignment import write_assignment
 from . import scheduler
 from .assessment import UNSUBMITTED_COACH_DRAFT
 from .capacity import coach_occupancy_bookings, held_coach_slots
@@ -426,11 +427,12 @@ def _assign_new(reservation, segments, now, new_order):
                 fields.update(equipment_assistance_time_slot_id=None, equipment_assistance_time_label='')
                 row = Reservation(**original_fields)
         status = scheduler._assignment_status_for_coach(coach)
-        fields.update(preferred_coach_id=coach.pk, status=status, assignment_unpublished_until=(
+        fields.update(status=status, assignment_unpublished_until=(
             initial_publication_deadline(row, bookings, coach, now, status=status) if new_order else None
         ))
         if index:
-            for field, value in fields.items():
+            # A new split row: nothing was supplemented on it, so creation sets the coach directly.
+            for field, value in {**fields, 'preferred_coach_id': coach.pk}.items():
                 setattr(row, field, value)
             # MySQL does not populate the primary key on bulk-created rows.
             row.save(force_insert=True, recalculate_fees=False)
@@ -450,7 +452,7 @@ def _assign_new(reservation, segments, now, new_order):
             ])
             split_ids.append(row.pk)
         else:
-            Reservation.objects.filter(pk=row.pk).update(**fields)
+            write_assignment(row.pk, coach.pk, **fields)
             if not new_order:
                 drafts.exclude(coach=coach).update(coach=coach)
         Booking.objects.filter(pk__in=booking_ids).update(reservation_id=row.pk, is_scheduled=True)
@@ -467,10 +469,10 @@ def _apply_solution(parts, solution, new_order, check):
         if not part.existing:
             new[row.pk].append((row, coach, part.bookings))
         elif row.preferred_coach_id != coach.pk:
-            fields = {'preferred_coach_id': coach.pk}
+            fields = {}
             if coach.schedule_visibility == 'full':
                 fields['assignment_unpublished_until'] = None
-            Reservation.objects.filter(pk=row.pk).update(**fields)
+            write_assignment(row.pk, coach.pk, **fields)
             CourseEvaluation.objects.filter(
                 UNSUBMITTED_COACH_DRAFT, booking__reservation=row,
             ).update(coach=coach)

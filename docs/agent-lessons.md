@@ -8,5 +8,6 @@
 - 指定費與裝備協助改單。堂次、模板、人數及語言相同時，以原議定應收為底，只計費用及人工折抵的變動額。已購協助換時段沿用原費用。確認後核對實際儲存的應收，因為排課儲存會依費用欄位重算。原付款仍是實收依據。
 - CI 費用（小陌 2026-12-08）。CI 會花錢（SnowLand 目前是公開 repo，標準 runner 免費；若改成私有就會計費，其他私有 repo 也會計費）。push 前先在本機跑檢查（前端 `npm test`、`npm run build`，後端 Django 測試），修改合成一次再 push，避免每修一點就推。
 - 合併前確認落後（#189）。合併任何 PR 進 `bot` 之前，確認 PR 分支沒有落後 base（`behind_by=0`）。落後就先更新分支（update branch／同步 base），讓 CI 重跑通過再合。#189 拿掉 `bot` 合併後的 push CI，`bot` 上不會再重測合併結果，兩個各自通過的 PR 合在一起仍可能衝突（例如兩個 migration leaf）。查法：`gh api repos/FlashFalconDev/SnowLand/compare/<base>...<head> --jq .behind_by`。
+- 改教練／解除指定（#188）。一律走 `booking.coach_assignment.assign_coach`／`clear_designation`，直接寫 `preferred_coach`、`is_preferred_coach` 會被 `API.tests_coach_assignment.CoachAssignmentGuardTests` 擋下。原因：#188 補登指定費後，逐一補入口仍漏掉改派路徑，替代教練多付 NT$350。要同時改教練和費用時，先呼叫服務函式再寫費用。會在回滾後重用物件的排課器用 `write_assignment`。
 
 後端改動請檢查 CI 的 `backend-mysql` job，審查者須跑 MySQL 測試。

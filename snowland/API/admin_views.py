@@ -58,7 +58,7 @@ from Coach.course_summary import summarize_course_payroll
 from Coach.models import Coach, CoachLeaveRequest, CoachPayRule, PayrollLine, PayrollStatement, StaffIncentiveRule
 from Resorts.models import Resorts, Campus, PaymentAccount, OperatingPolicy
 from Coursekit.models import CourseCategory, CourseType, CourseTemplate, CourseSession, CoursePricing, SeasonSetting, DiscountCode
-from booking.fee_supplement import release_supplemented_designation
+from booking.coach_assignment import assign_coach, clear_designation
 from booking.insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, insurance_cutoff_date, insurance_intake_closed,
     preserve_insurance_intake, with_insurance_history,
@@ -3012,17 +3012,15 @@ class OrderAdminViewSet(ModelViewSet):
                 new_coach_id = c['new_coach_id']
                 if new_coach_id is not None:
                     coach = coaches_by_id[new_coach_id]
-                    r.preferred_coach = coach
-                    r.status = 'pending_coach_confirmation' if coach.availability_status == 'passive' else 'manually_assigned'
+                    next_status = 'pending_coach_confirmation' if coach.availability_status == 'passive' else 'manually_assigned'
                     r.bookings.live().update(is_scheduled=True)
+                    assign_coach(r, coach, status=next_status, assignment_unpublished_until=None)
                 else:
-                    r.preferred_coach = None
-                    r.is_preferred_coach = False
+                    next_status = r.status
                     if r.status in ['auto_assigned', 'manually_assigned', 'pending_coach_confirmation']:
-                        r.status = 'created'
+                        next_status = 'created'
                     r.bookings.live().update(is_scheduled=False)
-                r.assignment_unpublished_until = None
-                r.save(update_fields=['preferred_coach', 'is_preferred_coach', 'status', 'assignment_unpublished_until'])
+                    clear_designation(r, status=next_status, assignment_unpublished_until=None)
                 sync_pending_assessment_coach(r)
 
             save_payment_status()
@@ -3056,15 +3054,10 @@ class OrderAdminViewSet(ModelViewSet):
                     self._apply_booking_changes(booking_changes)
                     for change in coach_changes:
                         reservation = change['reservation']
-                        reservation.preferred_coach_id = change['new_coach_id']
-                        reservation.is_preferred_coach = bool(reservation.preferred_coach_id)
-                        reservation.status = 'created'
-                        reservation.assignment_unpublished_until = None
                         # A changed assignment is released before checking retry eligibility.
                         reservation.bookings.live().update(is_scheduled=False)
-                        reservation.save(update_fields=[
-                            'preferred_coach', 'is_preferred_coach', 'status', 'assignment_unpublished_until',
-                        ])
+                        assign_coach(reservation, change['new_coach_id'], designated=bool(change['new_coach_id']),
+                                     status='created', assignment_unpublished_until=None)
 
                     reservations_to_assign = list(
                         console_schedule_choices(instance, edited_ids=edited_ids)
@@ -3094,11 +3087,9 @@ class OrderAdminViewSet(ModelViewSet):
                     for change in coach_changes:
                         reservation = Reservation.objects.live().get(pk=change['reservation'].pk)
                         if reservation.is_preferred_coach:
-                            reservation.is_preferred_coach = False
-                            if reservation.status == 'auto_assigned':
-                                reservation.status = 'manually_assigned'
-                            reservation.assignment_unpublished_until = None
-                            reservation.save(update_fields=['is_preferred_coach', 'status', 'assignment_unpublished_until'])
+                            next_status = 'manually_assigned' if reservation.status == 'auto_assigned' else reservation.status
+                            assign_coach(reservation, reservation.preferred_coach_id, designated=False,
+                                         status=next_status, assignment_unpublished_until=None)
                     from booking.operations import record_order_revision, sync_group_payment_window
                     if reservations_to_assign:
                         sync_group_payment_window(instance)
@@ -3169,14 +3160,12 @@ class OrderAdminViewSet(ModelViewSet):
             booking.save(update_fields=['date', 'start_time', 'end_time', 'is_scheduled'])
             reset_rescheduled_assessment(booking, previous_slot)
             if reservation.status in BOOKING_EDIT_RESET_STATUSES:
-                reservation.status = 'created'
-                reservation.assignment_unpublished_until = None
-                update_fields = ['status', 'assignment_unpublished_until']
                 if not reservation.is_preferred_coach:
-                    reservation.preferred_coach = None
-                    reservation.is_preferred_coach = False
-                    update_fields += ['preferred_coach', 'is_preferred_coach']
-                reservation.save(update_fields=update_fields)
+                    clear_designation(reservation, status='created', assignment_unpublished_until=None)
+                else:
+                    reservation.status = 'created'
+                    reservation.assignment_unpublished_until = None
+                    reservation.save(update_fields=['status', 'assignment_unpublished_until'])
 
 class CancellationAdminViewSet(PayrollCsrfMixin, ReadOnlyModelViewSet):
     serializer_class = CancellationRequestAdminSerializer
@@ -5345,11 +5334,8 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
 
             next_status = 'pending_coach_confirmation' if coach.availability_status == 'passive' else 'manually_assigned'
             for reservation in reservations:
-                reservation.preferred_coach = coach
-                reservation.is_preferred_coach = False
-                if reservation.status != 'form_filled':
-                    reservation.status = next_status
-                reservation.save(update_fields=['preferred_coach', 'is_preferred_coach', 'status'])
+                assign_coach(reservation, coach, designated=False,
+                             status=reservation.status if reservation.status == 'form_filled' else next_status)
             Booking.objects.live().filter(pk__in=[booking.id for booking in bookings]).update(is_scheduled=True)
             from booking.operations import record_order_revision, sync_group_payment_window
             for group_id in {reservation.group_id for reservation in reservations}:
@@ -6163,9 +6149,8 @@ def coach_confirm_course(request, client_code, reservation_id):
             else:
                 for item in siblings:
                     item.rejected_coaches.add(coach)
-                Reservation.objects.live().filter(pk__in=[item.id for item in siblings]).update(
-                    preferred_coach=None, is_preferred_coach=False, status='created',
-                )
+                for item in siblings:
+                    clear_designation(item, status='created')
                 Booking.objects.live().filter(reservation_id__in=[item.id for item in siblings]).update(is_scheduled=False)
                 message = '已拒絕整班課程，需由總部重新指派教練'
             from booking.operations import record_order_revision, sync_group_payment_window
@@ -6204,11 +6189,7 @@ def _confirm_individual_course(request, coach, reservation_id, action):
             return Response({'code': 400, 'msg': '此課程目前狀態不可拒絕'}, status=400)
         # 加入 rejected_coaches、清除指派、重排
         r.rejected_coaches.add(coach)
-        release_supplemented_designation(r)
-        r.preferred_coach = None
-        r.is_preferred_coach = False
-        r.status = 'created'
-        r.save()
+        clear_designation(r, status='created')
         from booking.operations import sync_group_payment_window
         sync_group_payment_window(r.group)
         for b in r.bookings.live().all():

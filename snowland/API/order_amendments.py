@@ -708,14 +708,15 @@ def _quote_item(group,reservation,change, *, imported=False):
             moved[pk] += amount
         reprice_coach = coach_changed and change.get('reprice_coach_fee')
         # An unspecified order keeps its recorded fees: payroll reads a positive coach fee as a designation.
-        apply_split = bool(reprice_coach or (supplement and specified))
+        # A supplemented amount belongs to the originally designated coach, so it never follows a new one.
+        apply_split = bool(reprice_coach or (supplement and specified and not coach_changed))
         if apply_split:
             previous_course_fee -= sum(moved.values())
             previous_coach_fee += sum(moved.values())
             course_fee, coach_fee = previous_course_fee, previous_coach_fee
-        elif not specified:
-            # Removing the designation without repricing it: a supplemented split goes back on record,
-            # so payroll no longer reads it as a designation fee. The agreed amount stays.
+        elif not specified or coach_changed:
+            # Removing or replacing the designation without repricing it: a supplemented split goes back on
+            # record, so payroll no longer reads it as a designation fee. The agreed amount stays.
             restored = {pk: shift for pk, row in existing.items()
                         if (shift := restored_snapshot(row.fee_snapshot)[1])}
             previous_course_fee += sum(restored.values())
