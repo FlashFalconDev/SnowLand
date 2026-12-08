@@ -75,6 +75,7 @@ from .insurance_cutoff import (
     insurance_intake_closed, preserve_insurance_intake, with_insurance_history,
 )
 from .participant_forms import GUARDIAN_AGE_LIMIT, insurance_details_complete, participant_age, signer_details_complete
+from .insurance_order_sync import PENDING_KEY, selected_places, sync_order_insurance
 from .insurance_eligibility import (
     RESIDENCY_CHOICES, RESIDENCY_KEY, has_protected_insurance, insurance_operation_block, member_insurance_eligibility,
 )
@@ -3448,6 +3449,11 @@ class MemberCenterAPI(APIView):
             ).first()
             if not member:
                 return Response({'error': '找不到可填寫的學員資料'}, status=404)
+            # Reject an unusable selection before the form or a signature is written.
+            try:
+                apply_to = selected_places(member, request.user, request.data.get('apply_to_member_ids'))
+            except ValueError as exc:
+                return Response({'error': str(exc)}, status=400)
 
             age_range = str(request.data.get('age_range') or '')
             valid_age_ranges = {value for value, _ in MemberDetail.AGE_CHOICES}
@@ -3713,6 +3719,8 @@ class MemberCenterAPI(APIView):
             member.snowboard_skills = snowboard_skills
             member.ski_skills = ski_skills
             member.insurance_data = insurance_data
+            if PENDING_KEY in (member.pre_course_answers or {}):
+                answers_snapshot[PENDING_KEY] = member.pre_course_answers[PENDING_KEY]
             member.pre_course_answers = preserve_insurance_intake(member, answers_snapshot)
             member.waiver_signature = waiver_signature if waiver_agreed else ''
             member.waiver_document_version = waiver_document['version'] if waiver_agreed else ''
@@ -3737,8 +3745,13 @@ class MemberCenterAPI(APIView):
                     'insurance_processing_status', 'insurance_processing_updated_at', 'insurance_processing_updated_by',
                 ))
             member.save(update_fields=update_fields)
+            insurance_sync = sync_order_insurance(
+                member, request.user, apply_to, source_complete=insurance_complete,
+                guardian_id_required=uses_handwritten_form and snowland_insurance,
+            )
             return Response({
                 'message': '課前資料已儲存',
+                'insurance_sync': insurance_sync,
                 'insurance_completed': insurance_complete,
                 'waiver_completed': waiver_agreed,
                 **({'insurance_eligibility': eligibility, 'insurance_eligibility_reference_date': eligibility_date}

@@ -1,0 +1,442 @@
+"""Fill once across an order's course groups, and officer-added insurance days. Synthetic data only."""
+import csv
+from datetime import timedelta
+from decimal import Decimal
+from io import StringIO
+from unittest.mock import patch
+
+from django.contrib.auth.models import User
+from django.test import TestCase
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from API import tests_campus_scope as fixtures
+from API.staff_positions import apply_position_access
+from Control.models import TenantStaffMembership, TenantStaffPosition
+from booking import insurance_order_sync
+from booking.models import (
+    Booking, InsuranceExtraDay, InsuranceLedgerEntry, InsurancePrepaidAccount, LearnerProfile, MemberDetail,
+    Reservation, ReservationGroup,
+)
+
+
+MEMBER_URL = '/booking/snowland/api/member-center/'
+ADMIN_URL = '/api/admin/snowland/insurance-records/'
+FORM = {
+    'full_name': 'QA 同名學員', 'birth_date': '1990-01-01', 'phone': '0900000000',
+    'emergency_contact': 'QA 聯絡人', 'emergency_phone': '0900000001',
+    'id_type': 'national_id', 'id_number': 'I234567895',
+}
+
+
+class OrderInsuranceFixtures(TestCase):
+    def setUp(self):
+        fixtures.CampusScopeApiTests.setUp(self)
+        self.buyer = User.objects.create_user('qa-buyer', 'buyer@example.test', 'local-test-password')
+        self.member_api = APIClient()
+        self.member_api.force_authenticate(self.buyer)
+        self.api = APIClient()
+        self.api.force_authenticate(self.superuser)
+        self.start = timezone.localdate() + timedelta(days=30)
+        self.group = self.new_order()
+
+    def authenticated(self, user):
+        client = APIClient()
+        client.force_authenticate(user)
+        return client
+
+    def new_order(self):
+        return ReservationGroup.objects.create(client=self.tenant, campus=self.campus_a, user=self.buyer)
+
+    def day(self, offset):
+        return self.start + timedelta(days=offset)
+
+    def course(self, *offsets, group=None, **changes):
+        reservation = Reservation.objects.create(group=group or self.group, **changes)
+        for offset in offsets:
+            Booking.objects.create(reservation=reservation, date=self.day(offset), start_time='09:00', end_time='12:00')
+        return reservation
+
+    def learner(self, name='QA 同名學員', owner=None):
+        return LearnerProfile.objects.create(client=self.tenant, owner=owner or self.buyer, name=name)
+
+    def place(self, reservation, learner=None, **changes):
+        return MemberDetail.objects.create(
+            reservation=reservation, learner=learner, age_range='', **{'user': self.buyer, **changes},
+        )
+
+    def save_form(self, member, *, expected=200, apply_to=None, data=None):
+        member.refresh_from_db()
+        payload = {
+            'action': 'update_pre_course_form', 'member_id': member.pk, 'age_range': '25-35y',
+            'insurance_data': {**FORM, **(data or {})},
+        }
+        if apply_to is not None:
+            payload['apply_to_member_ids'] = apply_to
+        response = self.member_api.post(MEMBER_URL, payload, format='json')
+        self.assertEqual(response.status_code, expected, response.data)
+        return response.data
+
+    def assert_untouched(self, member):
+        member.refresh_from_db()
+        self.assertEqual(member.insurance_data, {})
+        self.assertIsNone(member.insurance_completed_at)
+
+    def assert_copied(self, member):
+        member.refresh_from_db()
+        for key, value in FORM.items():
+            self.assertEqual(member.insurance_data[key], value, key)
+        self.assertIsNotNone(member.insurance_completed_at)
+
+    def rows(self, **params):
+        response = self.api.get(ADMIN_URL, {'status': 'all', **params})
+        self.assertEqual(response.status_code, 200, response.data)
+        return response.json()['data']
+
+
+class FillOnceAcrossCourseGroupsTests(OrderInsuranceFixtures):
+    def test_two_people_on_two_days_in_one_course_group_each_fill_once(self):
+        course = self.course(0, 1)
+        first, second = self.place(course, self.learner()), self.place(course, self.learner('QA 第二人'))
+        result = self.save_form(first)['insurance_sync']
+        self.assertEqual((result['applied'], result['skipped']), ([], []))
+        self.assert_untouched(second)
+        self.save_form(second, data={'full_name': 'QA 第二人', 'id_number': 'A123456789'})
+        listed = {row['id']: row for row in self.rows()['list']}
+        for member in (first, second):
+            self.assertEqual(listed[member.pk]['course_dates'], [str(self.day(0)), str(self.day(1))])
+            self.assertIsNotNone(listed[member.pk]['insurance_completed_at'])
+
+    def test_same_learner_in_another_course_group_is_filled_and_resending_changes_nothing(self):
+        learner = self.learner()
+        source = self.place(self.course(0), learner)
+        target = self.place(self.course(2), learner)
+        waiver_before = (target.waiver_signature, target.waiver_completed_at, target.media_consent)
+        result = self.save_form(source)['insurance_sync']
+        self.assertEqual([row['member_id'] for row in result['applied']], [target.pk])
+        self.assert_copied(target)
+        self.assertEqual((target.waiver_signature, target.waiver_completed_at, target.media_consent), waiver_before)
+        self.assertEqual(target.insurance_processing_status, 'pending')
+        first = (target.insurance_data, target.insurance_completed_at, target.pre_course_answers)
+        again = self.save_form(source)['insurance_sync']
+        self.assertEqual((again['applied'], again['skipped']), ([], []))
+        self.assertEqual([row['member_id'] for row in again['unchanged']], [target.pk])
+        target.refresh_from_db()
+        self.assertEqual((target.insurance_data, target.insurance_completed_at, target.pre_course_answers), first)
+
+    def test_same_name_but_a_different_or_missing_identity_is_never_matched(self):
+        source = self.place(self.course(0), self.learner())
+        namesake = self.place(self.course(1), self.learner())
+        unbound = self.place(self.course(2))
+        result = self.save_form(source)['insurance_sync']
+        self.assertEqual((result['applied'], result['unchanged'], result['skipped']), ([], [], []))
+        self.assert_untouched(namesake)
+        self.assert_untouched(unbound)
+
+    def test_one_buyer_account_with_different_learners_is_never_matched(self):
+        source = self.place(self.course(0), self.learner('QA 大寶'))
+        sibling = self.place(self.course(1), self.learner('QA 二寶'))
+        self.save_form(source)
+        self.assert_untouched(sibling)
+        # Neither side bound: sharing the buyer account is still not an identity.
+        loose = self.place(self.course(2))
+        other = self.place(self.course(3))
+        self.save_form(loose)
+        self.assert_untouched(other)
+
+    def test_unbound_place_is_written_only_when_selected_and_stays_unbound(self):
+        source = self.place(self.course(0), self.learner())
+        chosen, skipped = self.place(self.course(1)), self.place(self.course(2))
+        result = self.save_form(source, apply_to=[chosen.pk])['insurance_sync']
+        self.assertEqual([row['member_id'] for row in result['applied']], [chosen.pk])
+        self.assert_copied(chosen)
+        self.assertIsNone(chosen.learner_id)
+        self.assert_untouched(skipped)
+
+    def test_unusable_selections_are_rejected_without_saving_anything(self):
+        learner = self.learner()
+        course = self.course(0)
+        source = self.place(course, learner)
+        classmate = self.place(course)
+        other_order = self.place(self.course(1, group=self.new_order()))
+        stranger = User.objects.create_user('qa-stranger', 'stranger@example.test', 'local-test-password')
+        invited = self.place(self.course(1), user=stranger)
+        cancelled = self.place(self.course(2, status='cancelled'))
+        twin_course = self.course(3)
+        twins = [self.place(twin_course).pk, self.place(twin_course).pk]
+        taken_course = self.course(4)
+        self.place(taken_course, learner)
+        beside_learner = self.place(taken_course)
+        for selection in (
+            [other_order.pk], [invited.pk], [classmate.pk], [source.pk], [cancelled.pk], twins,
+            [beside_learner.pk], [True], ['1'], 'all', [10 ** 30],
+        ):
+            with self.subTest(selection=selection):
+                self.save_form(source, expected=400, apply_to=selection)
+                source.refresh_from_db()
+                self.assertEqual(source.insurance_data, {})
+        for member in (classmate, other_order, invited, cancelled, beside_learner):
+            self.assert_untouched(member)
+
+    def test_selected_place_bound_to_someone_else_is_listed_for_staff(self):
+        source = self.place(self.course(0), self.learner())
+        other = self.place(self.course(1), self.learner('QA 另一人'))
+        result = self.save_form(source, apply_to=[other.pk])['insurance_sync']
+        self.assertEqual([(row['member_id'], row['reason']) for row in result['skipped']], [(other.pk, 'bound_other')])
+        self.assert_untouched(other)
+
+    def test_submitted_insured_and_charged_places_are_not_overwritten(self):
+        learner = self.learner()
+        source = self.place(self.course(0), learner)
+        old = {'full_name': 'QA 舊資料'}
+        locked = {
+            'checking': self.place(self.course(1), learner, insurance_processing_status='checking', insurance_data=old),
+            'processing': self.place(self.course(2), learner, insurance_processing_status='processing'),
+            'insured': self.place(self.course(3), learner, insurance_processing_status='insured', insurance_data=old),
+            'premium': self.place(self.course(4), learner, insurance_premium_amount=Decimal('100'),
+                                  insurance_premium_currency='TWD'),
+            'ledger': self.place(self.course(5), learner),
+        }
+        account = InsurancePrepaidAccount.objects.create(client=self.tenant, currency='TWD')
+        InsuranceLedgerEntry.objects.create(
+            account=account, kind=InsuranceLedgerEntry.Kind.DEDUCTION, amount=Decimal('100'),
+            balance_after=Decimal('0'), sequence=1, member_record_id=locked['ledger'].pk,
+            actor=self.superuser,
+        )
+        before = {key: dict(member.insurance_data) for key, member in locked.items()}
+        result = self.save_form(source)['insurance_sync']
+        self.assertEqual(result['applied'], [])
+        self.assertEqual({row['member_id'] for row in result['skipped']}, {member.pk for member in locked.values()})
+        self.assertEqual({row['reason'] for row in result['skipped']}, {'locked'})
+        for key, member in locked.items():
+            status = member.insurance_processing_status
+            member.refresh_from_db()
+            self.assertEqual(member.insurance_data, before[key], key)
+            self.assertEqual(member.insurance_processing_status, status)
+            self.assertIsNone(member.insurance_completed_at)
+        listed = {row['id']: row for row in self.rows()['list']}
+        self.assertEqual(listed[locked['insured'].pk]['insurance_sync_pending']['reason'], 'locked')
+        self.assertIsNone(listed[source.pk]['insurance_sync_pending'])
+
+    def test_differing_signed_or_closed_places_are_left_for_staff(self):
+        learner = self.learner()
+        source = self.place(self.course(0), learner)
+        differing = self.place(self.course(1), learner, insurance_data={'phone': '0911111111'})
+        signed = self.place(self.course(2), learner, waiver_signature='QA 簽名', waiver_completed_at=timezone.now())
+        closed = self.place(self.course(-30), learner)  # starts today: intake has closed
+        result = self.save_form(source)['insurance_sync']
+        self.assertEqual(
+            {row['member_id']: row['reason'] for row in result['skipped']},
+            {differing.pk: 'conflict', signed.pk: 'signed', closed.pk: 'cutoff'},
+        )
+        differing.refresh_from_db()
+        self.assertEqual(differing.insurance_data, {'phone': '0911111111'})
+        self.assert_untouched(signed)
+        self.assert_untouched(closed)
+
+    def test_pending_work_stays_on_the_to_do_list_until_resolved(self):
+        learner = self.learner()
+        source = self.place(self.course(0), learner)
+        target = self.place(self.course(1), learner, insurance_data={**FORM, 'phone': '0911111111'},
+                            insurance_completed_at=timezone.now(), waiver_signature='QA 簽名',
+                            waiver_completed_at=timezone.now(), waiver_document_version='QA')
+        self.save_form(source)
+        self.assertIn(target.pk, {row['id'] for row in self.rows(status='missing')['list']})
+        self.assertNotIn(target.pk, {row['id'] for row in self.rows(status='completed')['list']})
+        url = f'{ADMIN_URL}{target.pk}/sync-reviewed/'
+        self.profile.admin_permissions = ['insurance_records']
+        for role in ('assistant', 'campus_manager'):
+            self.profile.role = role
+            self.profile.save()
+            staff = self.authenticated(User.objects.get(pk=self.manager.pk))
+            self.assertEqual(staff.post(url, {}, format='json').status_code, 403)
+        self.assertEqual(self.api.post(url, {}, format='json').status_code, 200)
+        listed = {row['id']: row for row in self.rows()['list']}
+        self.assertIsNone(listed[target.pk]['insurance_sync_pending'])
+        target.refresh_from_db()
+        self.assertEqual(target.insurance_data['phone'], '0911111111')
+        # A marker raised again disappears once the family makes the two forms agree.
+        self.save_form(source)
+        self.save_form(target, data={'phone': FORM['phone']})
+        target.refresh_from_db()
+        self.assertNotIn(insurance_order_sync.PENDING_KEY, target.pre_course_answers)
+
+    def test_incomplete_draft_is_not_copied(self):
+        learner = self.learner()
+        source = self.place(self.course(0), learner)
+        target = self.place(self.course(1), learner)
+        result = self.save_form(source, data={'id_number': '', 'id_type': ''})['insurance_sync']
+        self.assertTrue(result['source_incomplete'])
+        self.assert_untouched(target)
+
+    def test_failure_part_way_leaves_no_half_applied_form(self):
+        learner = self.learner()
+        source = self.place(self.course(0), learner)
+        first, second = self.place(self.course(1), learner), self.place(self.course(2), learner)
+        real = insurance_order_sync._apply_to
+
+        def fail_second(origin, target, **options):
+            if target.pk == second.pk:
+                raise RuntimeError('QA 中途失敗')
+            return real(origin, target, **options)
+
+        with patch.object(insurance_order_sync, '_apply_to', side_effect=fail_second), self.assertRaises(RuntimeError):
+            self.save_form(source)
+        for member in (source, first, second):
+            self.assert_untouched(member)
+
+    def test_pending_count_counts_one_bound_learner_once_across_course_groups(self):
+        learner = self.learner()
+        self.place(self.course(0), learner)
+        second = self.place(self.course(1), learner)
+        self.assertEqual(self.rows()['order_summaries'][0]['order_pending_count'], 1)
+        self.place(self.course(2))
+        self.place(self.course(3))
+        self.assertEqual(self.rows()['order_summaries'][0]['order_pending_count'], 3)
+        # Still one person while only one of their two records is complete.
+        second.insurance_data, second.insurance_completed_at = FORM, timezone.now()
+        second.save(update_fields=['insurance_data', 'insurance_completed_at'])
+        self.assertEqual(self.rows()['order_summaries'][0]['order_pending_count'], 3)
+
+
+class ExtraInsuranceDayTests(OrderInsuranceFixtures):
+    url = ADMIN_URL + 'extra-days/'
+
+    def setUp(self):
+        super().setUp()
+        self.member = self.place(self.course(0), insurance_data=FORM, insurance_completed_at=timezone.now())
+        self.later = self.place(self.course(2))
+
+    def sign_in(self, role):
+        self.profile.role = role
+        self.profile.admin_permissions = ['insurance_records']
+        self.profile.save()
+        return self.authenticated(User.objects.get(pk=self.manager.pk))
+
+    def toggle(self, offset=1, selected=True, *, api=None, order=None, expected=200):
+        response = (api or self.api).post(self.url, {
+            'order_id': (order or self.group).pk, 'date': str(self.day(offset)), 'selected': selected,
+        }, format='json')
+        self.assertEqual(response.status_code, expected, response.data)
+        return response
+
+    def summary(self):
+        return next(row for row in self.rows()['order_summaries'] if row['order_id'] == self.group.pk)
+
+    def export(self, **params):
+        response = self.api.get(ADMIN_URL, {'status': 'all', 'export': 'csv', **params})
+        return list(csv.reader(StringIO(response.content.decode('utf-8-sig'))))
+
+    def test_officer_adds_the_gap_day_and_calendar_report_and_csv_mark_it(self):
+        gap = str(self.day(1))
+        self.assertEqual(self.summary()['order_addable_days'], [gap])
+        officer = self.sign_in('insurance')
+        self.toggle(api=officer)
+        self.toggle(api=officer)  # repeated request changes nothing
+        self.assertEqual(InsuranceExtraDay.objects.count(), 1)
+        self.assertEqual(InsuranceExtraDay.objects.get().created_by_id, self.manager.pk)
+        summary = self.summary()
+        self.assertEqual(summary['order_extra_days'], [{'date': gap, 'note': ''}])
+        self.assertEqual(summary['order_course_dates'], [str(self.day(0)), str(self.day(2))])
+        listed = self.rows()['list']
+        self.assertTrue(all(row['order_extra_days'] == [{'date': gap, 'note': ''}] for row in listed))
+        self.assertTrue(all(gap not in row['course_dates'] for row in listed))
+        table = self.export(course_date=gap)
+        self.assertEqual(table[0], ['學員', '訂單編號', '校區', '課程日期', '投保進度', '投保資格', '加保日'])
+        self.assertEqual(len(table), 3)
+        self.assertEqual({row[-1] for row in table[1:]}, {gap})
+        self.assertTrue(all(gap not in row[3] for row in table[1:]))
+        self.toggle(selected=False, api=officer)
+        self.toggle(selected=False, api=officer)
+        self.assertEqual(self.summary()['order_extra_days'], [])
+        self.assertEqual(len(self.export(course_date=gap)), 1)
+        removed = InsuranceExtraDay.objects.get()
+        self.assertEqual(removed.removed_by_id, self.manager.pk)
+        self.assertIsNotNone(removed.removed_at)
+
+    def test_only_insurance_officers_within_their_scope_may_change_days(self):
+        for role in ('assistant', 'campus_manager', 'marketing'):
+            with self.subTest(role=role):
+                api = self.sign_in(role)
+                self.toggle(api=api, expected=403)
+        self.assertIs(self.rows()['can_manage_extra_days'], True)
+        manager = self.sign_in('campus_manager')
+        self.assertIs(manager.get(ADMIN_URL).json()['data']['can_manage_extra_days'], False)
+        self.toggle(api=self.member_api, expected=403)
+        elsewhere = ReservationGroup.objects.create(client=self.tenant, campus=self.campus_b)
+        self.course(0, group=elsewhere)
+        self.course(2, group=elsewhere)
+        officer = self.sign_in('insurance')
+        scoped = officer.post(self.url, {'order_id': elsewhere.pk, 'date': str(self.day(1)), 'selected': True},
+                              format='json', HTTP_X_CAMPUS_ID=str(self.campus_a.pk))
+        self.assertEqual(scoped.status_code, 404, scoped.data)
+        outsider = ReservationGroup.objects.create(client=self.other_tenant)
+        self.course(0, group=outsider)
+        self.course(2, group=outsider)
+        self.toggle(api=officer, order=outsider, expected=404)
+        self.assertEqual(InsuranceExtraDay.objects.count(), 0)
+
+    def test_assistant_who_also_holds_the_insurance_position_is_an_officer(self):
+        self.sign_in('assistant')
+        membership = TenantStaffMembership.objects.create(client=self.tenant, user=self.manager)
+        positions = [
+            TenantStaffPosition.objects.create(client=self.tenant, name='QA 行政', role='assistant',
+                                               permissions=['order_view'], all_campuses=True),
+            TenantStaffPosition.objects.create(client=self.tenant, name='QA 保險', role='insurance',
+                                               permissions=['insurance_records']),
+        ]
+        positions[1].campuses.add(self.campus_a)
+        apply_position_access(membership, positions, False)
+        membership.positions.set(positions)
+        self.assertEqual(membership.role, 'assistant')
+        api = self.authenticated(User.objects.get(pk=self.manager.pk))
+        self.toggle(api=api)
+        # Other record edits stay read-only for an assistant role.
+        response = api.post(f'{ADMIN_URL}{self.member.pk}/complete/', {'field': 'insurance'}, format='json')
+        self.assertEqual(response.status_code, 403)
+        session = APIClient(enforce_csrf_checks=True)
+        session.force_login(self.manager)
+        self.toggle(api=session, selected=False, expected=403)
+
+    def test_a_withdrawn_but_insured_learner_row_still_locks_the_order(self):
+        MemberDetail.objects.filter(pk=self.later.pk).update(is_active=False, insurance_processing_status='insured')
+        self.toggle(expected=409)
+
+    def test_days_stay_strictly_between_class_days_and_after_the_cutoff(self):
+        for offset in (-1, 0, 2, 3):
+            with self.subTest(offset=offset):
+                self.toggle(offset, expected=400)
+        past = self.new_order()
+        self.course(-40, group=past)
+        self.course(-20, group=past)
+        self.toggle(-31, order=past, expected=400)
+        self.assertEqual(InsuranceExtraDay.objects.count(), 0)
+        bad = self.api.post(self.url, {'order_id': self.group.pk, 'date': str(self.day(1)), 'selected': 'yes'},
+                            format='json')
+        self.assertEqual(bad.status_code, 400)
+
+    def test_submitted_or_charged_orders_lock_added_days(self):
+        self.toggle()
+        for changes in (
+            {'insurance_processing_status': 'processing'}, {'insurance_processing_status': 'insured'},
+            {'insurance_premium_amount': Decimal('1')},
+        ):
+            with self.subTest(changes=changes):
+                MemberDetail.objects.filter(pk=self.later.pk).update(
+                    insurance_processing_status='pending', insurance_premium_amount=None)
+                MemberDetail.objects.filter(pk=self.later.pk).update(**changes)
+                self.toggle(selected=False, expected=409)
+                self.toggle()  # keeping an existing day is not a change
+                summary = self.summary()
+                self.assertTrue(summary['order_extra_days_locked'])
+                self.assertEqual([item['date'] for item in summary['order_extra_days']], [str(self.day(1))])
+        InsuranceExtraDay.objects.all().delete()
+        self.toggle(expected=409)
+
+    def test_rescheduling_keeps_the_record_and_flags_it(self):
+        self.course(4)
+        self.toggle(3)
+        Booking.objects.filter(reservation__group=self.group, date=self.day(4)).update(is_deleted=True)
+        self.assertEqual(self.summary()['order_extra_days'],
+                         [{'date': str(self.day(3)), 'note': '超出目前上課期間，請核對'}])
+        self.assertIn('超出目前上課期間', self.export()[1][-1])

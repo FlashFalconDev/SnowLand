@@ -1,0 +1,115 @@
+const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),Module=require('node:module'),vm=require('node:vm')
+const root=path.resolve(__dirname,'..'),req=Module.createRequire(path.join(root,'package.json'))
+const React=req('react'),ts=req('typescript'),{renderToStaticMarkup}=req('react-dom/server')
+const read=file=>fs.readFileSync(path.join(root,file),'utf8')
+const compile=code=>ts.transpileModule(code,{fileName:'source.tsx',compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText
+const find=(node,match,found=[])=>{
+  if(!node||typeof node!=='object')return found
+  if(Array.isArray(node)){node.forEach(item=>find(item,match,found));return found}
+  if(match(node))found.push(node)
+  find(node.props?.children,match,found)
+  return found
+}
+const checkboxes=node=>find(node,item=>item.type==='input'&&item.props.type==='checkbox')
+
+// 會員端：跨課程組套用的選擇。
+const member=read('src/pages/site/MembershipPage.jsx')
+const between=(start,end)=>member.slice(member.indexOf(start),member.indexOf(end,member.indexOf(start)))
+const memberContext=vm.createContext({React,exports:{},URLSearchParams,useLocation:()=>({search:''}),formatDate:value=>value,
+  useSiteLocale:()=>({t:(key,values={})=>key.replace(/\{(\w+)\}/g,(_,name)=>values[name])}),
+  ParticipantRoster:()=>null,MissingStudents:()=>null,ManageLearnerProfiles:()=>null,LinkCourseLearner:()=>null,
+  SiteLink:()=>null,EmptyState:()=>null,PreCourseForm:({form,orderPlaces})=>{captured[form.id]=orderPlaces;return null}})
+const captured={}
+vm.runInContext(compile(between('function ApplyInsuranceToOrder(','function PreCourseQuestions(')+between('function Forms(','function SatisfactionForm(')),memberContext)
+const place=(id,order_id,reservation_id,learner_id,extra={})=>({id,order_id,order_number:`QA-${order_id}`,reservation_id,learner_id,
+  can_link_learner:true,student_number:1,insurance_data:{full_name:'QA 同名'},...extra})
+const forms=[place(1,10,100,7),place(2,10,101,7),place(3,10,102,null),place(4,10,102,8),place(5,10,103,null,{can_link_learner:false}),
+  place(6,20,200,null),place(7,10,100,null),place(8,10,101,null)]
+const reservation=id=>({id,course_template:`QA 課程 ${id}`,bookings:[{date:'2026-12-01'}],status:'confirmed'})
+renderToStaticMarkup(React.createElement(memberContext.Forms,{forms,participantCourses:[],onSaved(){},
+  orders:[{id:10,order_number:'QA-10',reservations:[100,101,102,103].map(reservation)},{id:20,order_number:'QA-20',reservations:[reservation(200)]}]}))
+const places=captured[1]
+assert.deepEqual(Array.from(places,item=>item.id).sort(),[2,3,4,8],'只列同一張訂單、其他仍可填寫的課程')
+const ids=key=>Array.from(places.filter(item=>item[key]),item=>item.id)
+assert.deepEqual(ids('automatic'),[2],'只有同一學員檔案會自動帶入')
+assert.deepEqual(ids('selectable'),[3],'同名不算同一人；已有此學員的課程不可再勾')
+assert.deepEqual(Array.from(captured[3].filter(item=>item.automatic)),[],'未連結學員檔案者不會自動配對任何名額')
+assert.match(places.find(item=>item.id===3).label,/QA 課程 102｜2026-12-01｜學員 1｜QA 同名/)
+
+const choices=[{id:3,reservationId:102,selectable:true,label:'名額三'},{id:9,reservationId:102,selectable:true,label:'名額九'},
+  {id:2,reservationId:101,automatic:true,label:'名額二'}]
+let selected=[]
+const tree=()=>memberContext.ApplyInsuranceToOrder({places:choices,selected,onChange:value=>{selected=Array.from(value)}})
+assert.equal(checkboxes(tree()).length,2)
+assert.ok(checkboxes(tree()).every(box=>box.props.checked===false),'預設不勾選任何未連結名額')
+checkboxes(tree())[0].props.onChange({target:{checked:true}});assert.deepEqual(selected,[3])
+checkboxes(tree())[1].props.onChange({target:{checked:true}});assert.deepEqual(selected,[9],'同一課程只能選一個名額')
+checkboxes(tree())[1].props.onChange({target:{checked:false}});assert.deepEqual(selected,[])
+const applyHtml=renderToStaticMarkup(tree())
+assert.match(applyHtml,/名額二/);assert.match(applyHtml,/不會覆寫/)
+assert.equal(memberContext.ApplyInsuranceToOrder({places:[],selected:[],onChange(){}}),null)
+const result=renderToStaticMarkup(React.createElement(memberContext.InsuranceSyncResult,{places:choices,result:{
+  applied:[{member_id:3}],unchanged:[],skipped:[{member_id:2,reason:'locked',message:'這個名額已有投保進度或保費紀錄，未變更'}]}}))
+assert.match(result,/已套用到：名額三/);assert.match(result,/名額二：這個名額已有投保進度或保費紀錄/)
+assert.match(renderToStaticMarkup(React.createElement(memberContext.InsuranceSyncResult,{places:[],result:{source_incomplete:true,applied:[],unchanged:[],skipped:[]}})),/尚未填齊/)
+assert.match(between('const save = async','const studentNumber'),/apply_to_member_ids: applyTo/)
+for(const language of ['en','ja']){
+  const locale=require('./helpers/site-locale-harness.cjs')(React,language)
+  const owned=[...between('function ApplyInsuranceToOrder(','function PreCourseQuestions(').matchAll(/t\('([^']+)'/g)].map(match=>match[1])
+  const server=[...fs.readFileSync(path.join(root,'../snowland/booking/insurance_order_sync.py'),'utf8')
+    .matchAll(/^(?:    '\w+': |INVALID_SELECTION = |DUPLICATE_SELECTION = )'([^']+)'/gm)].map(match=>match[1])
+  assert.equal(server.length,8)
+  for(const message of [...owned,...server])assert.notEqual(locale.translateSiteText(language,message),message,`${language}: ${message}`)
+}
+
+// 後台：加保日勾選與顯示。
+const calls=[],notices=[]
+let invalidated=0
+const adminContext=vm.createContext({React,exports:{},require:name=>({
+  '@tanstack/react-query':{useQueryClient:()=>({invalidateQueries:()=>invalidated++}),
+    useMutation:options=>({isPending:false,mutate:value=>{options.mutationFn(value);options.onSettled()}})},
+  '../api/operations':{saveInsuranceExtraDay:value=>calls.push(value),resolveInsuranceSyncPending:id=>calls.push({resolved:id})},
+  '../context':{useNotification:()=>({success:text=>notices.push(text),error:text=>notices.push(text)})},
+}[name])})
+vm.runInContext(compile(read('src/admin/components/InsuranceExtraDays.tsx')),adminContext)
+const {default:ExtraDays,InsuranceSyncPending}=adminContext.exports
+const order={order_id:7,sn:'QA-0007',order_number:'QA-7',campus_name:'QA',order_course_dates:['2026-12-01','2026-12-03'],
+  order_pending_count:0,order_cutoff_missing_count:0,order_unbuilt_count:0,order_learner_count:2,
+  order_addable_days:['2026-12-02'],order_extra_days:[],order_extra_days_locked:false}
+assert.equal(ExtraDays({order,canManage:false}),null,'非保險承辦看不到勾選')
+let boxes=checkboxes(ExtraDays({order,canManage:true}))
+assert.equal(boxes.length,1);assert.equal(boxes[0].props.checked,false);assert.equal(boxes[0].props.disabled,false)
+boxes[0].props.onChange({target:{checked:true}})
+assert.deepEqual({...calls.pop()},{order_id:7,date:'2026-12-02',selected:true});assert.equal(invalidated,1)
+const added={...order,order_extra_days:[{date:'2026-12-02',note:''}]}
+boxes=checkboxes(ExtraDays({order:{...added,order_extra_days_locked:true},canManage:true}))
+assert.equal(boxes[0].props.checked,true);assert.equal(boxes[0].props.disabled,true)
+assert.match(renderToStaticMarkup(ExtraDays({order:{...added,order_extra_days_locked:true},canManage:true})),/不可新增或取消/)
+const pendingRow={id:5,insurance_sync_pending:{reason:'locked',label:'這個名額已有投保進度或保費紀錄，未變更'}}
+assert.equal(InsuranceSyncPending({row:{id:5},canResolve:true}),null)
+assert.doesNotMatch(renderToStaticMarkup(InsuranceSyncPending({row:pendingRow,canResolve:false})),/結束待處理/)
+const pending=InsuranceSyncPending({row:pendingRow,canResolve:true})
+assert.match(renderToStaticMarkup(pending),/待處理（同訂單跨課程套用）/)
+find(pending,item=>item.type==='button')[0].props.onClick()
+assert.deepEqual({...calls.pop()},{resolved:5})
+
+let month='2026-12'
+const calendarContext=vm.createContext({React,exports:{},Date,require:()=>({...React,useState:()=>[month,value=>{month=value}],useMemo:fn=>fn()})})
+vm.runInContext(compile(read('src/admin/components/InsuranceCalendar.tsx')),calendarContext)
+const {default:Calendar,insuranceDayOrders,InsuranceOrderHeader}=calendarContext.exports
+const rows=[{id:1,order_id:7,course_dates:['2026-12-01'],insurance_completed_at:null,insurance_processing_status:'pending',order_extra_days:added.order_extra_days}]
+const calendar=renderToStaticMarkup(Calendar({rows,orders:[added],selectedDate:'2026-12-02',onSelect(){}}))
+assert.match(calendar,/2026-12-02，0 位學員[^"]*，加保日訂單 1 張/)
+assert.match(calendar,/>加保日 1<\/span>/)
+assert.doesNotMatch(calendar,/2026-12-01，[^"]*加保日訂單/,'一般上課日不標加保日')
+assert.match(calendar,/0 位學員，1 張訂單/)
+assert.equal(insuranceDayOrders(rows,[added],'2026-12-02').length,1)
+assert.equal(insuranceDayOrders(rows,[order],'2026-12-02').length,0)
+for(const header of [InsuranceOrderHeader({order:added}),InsuranceOrderHeader({rows})]){
+  assert.match(renderToStaticMarkup(header),/加保日（沒有課程）：2026-12-02/)
+}
+assert.match(renderToStaticMarkup(InsuranceOrderHeader({order:{...order,order_extra_days:[{date:'2026-12-09',note:'超出目前上課期間，請核對'}]}})),/2026-12-09（超出目前上課期間，請核對）/)
+const hub=read('src/admin/pages/OperationsHubPage.tsx')
+assert.match(hub,/<InsuranceExtraDays order=\{order\} canManage=\{data\?\.canManageExtraDays\}/)
+assert.match(hub,/<InsuranceSyncPending row=\{row\} canResolve=\{data\?\.canManageExtraDays\}/)
+console.log('PASS insurance order once: cross-course selection and result, officer extra-day checkboxes, calendar and header marking')

@@ -135,7 +135,7 @@ const context=vm.createContext({React,exports:{},cardClass:'',inputClass:'',...c
   useState:initial=>{const slot=cursor++;if(!(slot in states))states[slot]=initial;return[states[slot],value=>states[slot]=value]},
   useMemo:callback=>callback(),useQuery:()=>({data:{rows:states.rows??rows,orders:orderData},isLoading:false,isError:false,refetch(){}}),
   useMutation:()=>({isPending:false,mutate(){}}),fetchAdminMe(){},useSiteLink:value=>value,hasAdminPermission:()=>false,
-  InsuranceDetail:()=>null,InsuranceReminderDialog:()=>null,Empty:()=>null,Loader2:()=>null})
+  InsuranceDetail:()=>null,InsuranceReminderDialog:()=>null,InsuranceExtraDays:()=>null,InsuranceSyncPending:()=>null,Empty:()=>null,Loader2:()=>null})
 vm.runInContext(compile(hub.slice(hub.indexOf('const insuranceStatuses ='),hub.indexOf('function InsuranceDetail('))),context)
 const panel=renderToStaticMarkup(context.InsurancePanel())
 assert.equal(panel.match(/訂單 QA-0007<\/h4>/g).length,1)

@@ -402,6 +402,7 @@ class InsuranceProcessingTests(TestCase):
                 self.assertEqual(set(bare), {
                     'order_id', 'sn', 'order_number', 'campus_name', 'order_course_dates', 'order_pending_count',
                     'order_cutoff_missing_count', 'order_unbuilt_count', 'order_learner_count',
+                    'order_extra_days', 'order_addable_days', 'order_extra_days_locked',
                 })
         self.assertEqual(MemberDetail.objects.count(), before)
 

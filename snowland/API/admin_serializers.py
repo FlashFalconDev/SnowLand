@@ -2293,6 +2293,17 @@ class InsuranceProcessingInputSerializer(serializers.Serializer):
         return attrs
 
 
+class InsuranceExtraDayInputSerializer(serializers.Serializer):
+    order_id = serializers.IntegerField(min_value=1, max_value=9223372036854775807)
+    date = serializers.DateField()
+    selected = serializers.BooleanField()
+
+    def to_internal_value(self, data):
+        if not isinstance(data, dict) or set(data) - set(self.fields) or type(data.get('selected')) is not bool:
+            raise serializers.ValidationError({'msg': '請選擇訂單、日期，以及是否加保'})
+        return super().to_internal_value(data)
+
+
 class InsuranceIdentityCorrectionInputSerializer(serializers.Serializer):
     id_type = serializers.CharField(max_length=32)
     id_number = serializers.CharField(max_length=10)
@@ -2341,12 +2352,13 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
     course_dates = serializers.SerializerMethodField()
     insurance_cutoff_error = serializers.SerializerMethodField()
     insurance_qualification = serializers.SerializerMethodField()
+    insurance_sync_pending = serializers.SerializerMethodField()
 
     class Meta:
         model = MemberDetail
         fields = ['id', 'member_name', 'order_id', 'order_number', 'sn', 'campus_name', 'age_range', 'guardian', 'insurance_completed_at', 'insurance_requires_update', 'insurance_id_needs_review', 'waiver_completed_at', 'waiver_requires_resign', 'course_dates', 'can_mark_complete', 'can_remind', 'can_process_insurance',
                   'insurance_processing_status', 'insurance_premium_amount', 'insurance_premium_currency', 'insurance_processing_updated_at',
-                  'insurance_cutoff_error', 'insurance_qualification']
+                  'insurance_cutoff_error', 'insurance_qualification', 'insurance_sync_pending']
         read_only_fields = [name for name in fields if name != 'age_range']
 
     def update(self, instance, validated_data):
@@ -2377,6 +2389,11 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
     def get_insurance_requires_update(self, obj):
         from booking.pre_course_questions import insurance_questions_need_update
         return bool(obj.insurance_completed_at and insurance_questions_need_update(obj, self._document(obj)))
+
+    def get_insurance_sync_pending(self, obj):
+        from booking.insurance_order_sync import pending_notice
+
+        return pending_notice(obj)
 
     def get_insurance_qualification(self, obj):
         from booking.insurance_eligibility import member_insurance_eligibility
