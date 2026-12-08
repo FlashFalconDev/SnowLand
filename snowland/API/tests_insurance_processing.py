@@ -272,6 +272,164 @@ class InsuranceProcessingTests(TestCase):
         self.assertEqual(response.data['course_dates'],[])
         self.assertFalse(response.data['can_remind'])
 
+    def test_list_adds_whole_order_dates_and_pending_count_regardless_of_filters(self):
+        listing = '/api/admin/snowland/insurance-records/'
+        first = self.member.reservation
+        # The signed member is complete; the second person of the same course group is not.
+        waiting = MemberDetail.objects.create(reservation=first)
+        Booking.objects.create(reservation=first, date='2026-10-21', start_time='09:00', end_time='12:00')
+        third_day = Reservation.objects.create(group=self.group)
+        MemberDetail.objects.create(reservation=third_day, insurance_processing_status='ineligible')
+        Booking.objects.create(reservation=third_day, date='2026-10-23', start_time='09:00', end_time='12:00')
+        cancelled = Reservation.objects.create(group=self.group, status='cancelled')
+        MemberDetail.objects.create(reservation=cancelled)
+        Booking.objects.create(reservation=cancelled, date='2026-10-25', start_time='09:00', end_time='12:00')
+        other = MemberDetail.objects.create(reservation=Reservation.objects.create(
+            group=ReservationGroup.objects.create(client=self.tenant, campus=self.campus_a)))
+
+        before_courses = datetime(2026, 10, 1, tzinfo=utc.utc)
+        for params in ({'status': 'all'}, {'status': 'missing'}, {'status': 'all', 'processing_status': 'pending'}):
+            with self.subTest(params=params), patch('django.utils.timezone.now', return_value=before_courses):
+                rows = {row['id']: row for row in self.api.get(listing, params).json()['data']['list']}
+                row = rows[waiting.pk]
+                self.assertEqual(row['order_id'], self.group.pk)
+                self.assertEqual(row['course_dates'], ['2026-10-21'])
+                self.assertEqual(row['order_course_dates'], ['2026-10-21', '2026-10-23'])
+                self.assertEqual(row['order_pending_count'], 1)
+                self.assertEqual(rows[other.pk]['order_course_dates'], [])
+                self.assertEqual(rows[other.pk]['order_pending_count'], 0)  # no live session
+        waiting.refresh_from_db()
+        self.assertIsNone(waiting.insurance_completed_at)
+        self.assertEqual(waiting.insurance_processing_status, 'pending')
+
+    def order_summary(self):
+        rows = self.api.get('/api/admin/snowland/insurance-records/', {'status': 'all'}).json()['data']['list']
+        return next(row for row in rows if row['id'] == self.member.pk)
+
+    def add_session(self, reservation, day, **changes):
+        return Booking.objects.create(reservation=reservation, date=day, start_time='09:00',
+                                      end_time='12:00', **changes)
+
+    def test_order_dates_come_from_live_sessions_even_without_learner_rows(self):
+        self.add_session(self.member.reservation, '2026-12-13')
+        no_learners = Reservation.objects.create(group=self.group)
+        self.add_session(no_learners, '2026-12-14')
+        self.add_session(no_learners, '2026-12-16', is_deleted=True)
+        self.add_session(Reservation.objects.create(group=self.group), '2026-12-15')
+        for changes in ({'status': 'cancelled'}, {'status': 'deleted'}, {'is_deleted': True}):
+            self.add_session(Reservation.objects.create(group=self.group, **changes), '2026-12-20')
+        row = self.order_summary()
+        self.assertEqual(row['course_dates'], ['2026-12-13'])
+        self.assertEqual(row['order_course_dates'], ['2026-12-13', '2026-12-14', '2026-12-15'])
+
+    def test_order_pending_count_adds_groups_and_separates_closed_intake(self):
+        self.add_session(self.member.reservation, '2026-12-13')
+        MemberDetail.objects.create(reservation=self.member.reservation)
+        second = Reservation.objects.create(group=self.group)
+        MemberDetail.objects.create(reservation=second)
+        self.add_session(second, '2026-12-15')
+        started = Reservation.objects.create(group=self.group)
+        late = MemberDetail.objects.create(reservation=started)
+        self.add_session(started, '2026-12-06')
+        # 2026-12-05 00:05 in Taipei; the default cutoff closes courses up to 12-06.
+        with patch('django.utils.timezone.now', return_value=datetime(2026, 12, 4, 16, 5, tzinfo=utc.utc)):
+            row = self.order_summary()
+            self.assertEqual((row['order_pending_count'], row['order_cutoff_missing_count']), (2, 1))
+            self.assertEqual(row['order_course_dates'], ['2026-12-06', '2026-12-13', '2026-12-15'])
+            self.configure_eligibility(insurance_cutoff_days=0)
+            row = self.order_summary()
+            self.assertEqual((row['order_pending_count'], row['order_cutoff_missing_count']), (3, 0))
+        late.refresh_from_db()
+        self.assertIsNone(late.insurance_completed_at)
+
+    def test_order_counts_skip_course_groups_without_a_live_session(self):
+        self.add_session(self.member.reservation, '2026-12-13')
+        archived = Reservation.objects.create(group=self.group, number_of_people=3)
+        MemberDetail.objects.create(reservation=archived)
+        self.add_session(archived, '2026-12-01', is_deleted=True)
+        MemberDetail.objects.create(reservation=Reservation.objects.create(group=self.group, number_of_people=2))
+        for changes in ({'status': 'cancelled'}, {'status': 'deleted'}, {'is_deleted': True}):
+            dropped = Reservation.objects.create(group=self.group, number_of_people=2, **changes)
+            self.add_session(dropped, '2026-12-01')
+        with patch('django.utils.timezone.now', return_value=datetime(2026, 12, 4, 16, 5, tzinfo=utc.utc)):
+            row = self.order_summary()
+        self.assertEqual(row['order_course_dates'], ['2026-12-13'])
+        self.assertEqual(
+            (row['order_pending_count'], row['order_cutoff_missing_count'], row['order_unbuilt_count']), (0, 0, 0),
+        )
+
+    def test_order_unbuilt_places_are_booked_people_minus_learner_rows(self):
+        self.add_session(self.member.reservation, '2026-12-13')  # 0 booked, 1 row: never negative
+        empty = Reservation.objects.create(group=self.group, number_of_people=2)
+        self.add_session(empty, '2026-12-14')
+        self.add_session(empty, '2026-12-15')  # two sessions must not double the places
+        partial = Reservation.objects.create(group=self.group, number_of_people=3)
+        self.add_session(partial, '2026-12-15')
+        MemberDetail.objects.create(reservation=partial)
+        MemberDetail.objects.create(reservation=partial, is_deleted=True)
+        before = MemberDetail.objects.count()
+        with patch('django.utils.timezone.now', return_value=datetime(2026, 12, 1, tzinfo=utc.utc)):
+            row = self.order_summary()
+        self.assertEqual((row['order_pending_count'], row['order_unbuilt_count']), (1, 4))
+        self.assertEqual(MemberDetail.objects.count(), before)
+
+    def order_summaries(self, params=None, **headers):
+        response = self.api.get('/api/admin/snowland/insurance-records/', {'status': 'all', **(params or {})}, **headers)
+        self.assertEqual(response.status_code, 200, response.data)
+        data = response.json()['data']
+        return data['list'], {summary['order_id']: summary for summary in data['order_summaries']}
+
+    def test_order_summaries_cover_unbuilt_only_dates_and_orders_without_learner_rows(self):
+        self.add_session(self.member.reservation, '2026-12-13')
+        self.add_session(Reservation.objects.create(group=self.group, number_of_people=2), '2026-12-14')
+        empty = ReservationGroup.objects.create(client=self.tenant, campus=self.campus_a)
+        self.add_session(Reservation.objects.create(group=empty, number_of_people=3), '2026-12-14')
+        before = MemberDetail.objects.count()
+        for params in ({'status': 'all'}, {'status': 'missing'}, {'status': 'all', 'processing_status': 'insured'}):
+            with self.subTest(params=params):
+                rows, summaries = self.order_summaries(params)
+                self.assertNotIn(empty.pk, {row['order_id'] for row in rows})
+                self.assertEqual(set(summaries), {self.group.pk, empty.pk})
+                mixed, bare = summaries[self.group.pk], summaries[empty.pk]
+                self.assertEqual(mixed['order_course_dates'], ['2026-12-13', '2026-12-14'])
+                self.assertEqual((mixed['order_unbuilt_count'], mixed['order_learner_count']), (2, 1))
+                self.assertEqual(bare['order_course_dates'], ['2026-12-14'])
+                self.assertEqual(
+                    (bare['order_pending_count'], bare['order_unbuilt_count'], bare['order_learner_count']), (0, 3, 0),
+                )
+                self.assertEqual(bare['order_number'], empty.order_number)
+                self.assertEqual(bare['sn'][-4:], f'{empty.pk:04d}')
+                self.assertEqual(set(bare), {
+                    'order_id', 'sn', 'order_number', 'campus_name', 'order_course_dates', 'order_pending_count',
+                    'order_cutoff_missing_count', 'order_unbuilt_count', 'order_learner_count',
+                })
+        self.assertEqual(MemberDetail.objects.count(), before)
+
+    def test_order_summaries_stay_inside_tenant_campus_and_live_order_scope(self):
+        def order(day='2026-12-14', reservation=None, **changes):
+            group = ReservationGroup.objects.create(**{'client': self.tenant, 'campus': self.campus_a, **changes})
+            self.add_session(Reservation.objects.create(group=group, number_of_people=2, **(reservation or {})), day)
+            return group.pk
+
+        visible = order()
+        other_campus = order(campus=self.campus_b)
+        hidden = {order(client=self.other_tenant, campus=None), order(is_test=True),
+                  order(reservation={'status': 'cancelled'}), order(reservation={'status': 'deleted'})}
+        archived = ReservationGroup.objects.create(client=self.tenant, campus=self.campus_a)
+        self.add_session(Reservation.objects.create(group=archived, number_of_people=2), '2026-12-14', is_deleted=True)
+        hidden.add(archived.pk)
+
+        _, summaries = self.order_summaries()
+        self.assertEqual(set(summaries), {visible, other_campus})
+        _, summaries = self.order_summaries(HTTP_X_CAMPUS_ID=str(self.campus_a.pk))
+        self.assertEqual(set(summaries), {visible})
+        # A campus-limited manager sees only the assigned campus.
+        self.sign_in_with_role('campus_manager', ['insurance_records'])
+        self.profile.campuses.set([self.campus_a])
+        _, summaries = self.order_summaries()
+        self.assertEqual(set(summaries), {visible})
+        self.assertFalse(hidden & set(summaries))
+
     def test_save_processing_and_amount_without_mutating_signed_or_member_data(self):
         response=self.api.post(self.report_url,self.payload(status='processing',premium_amount='350.50',currency='jpy'),format='json')
         self.assertEqual(response.status_code,200,response.data)

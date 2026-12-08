@@ -14,6 +14,7 @@
 import { useState, useEffect, useMemo, useRef } from 'react'
 import { useSiteLocale } from '../contexts/SiteLocale'
 import CheckoutPolicyConsent from '../components/booking/CheckoutPolicyConsent'
+import DateStatusLegend, { dateStatusExplanation } from '../components/booking/DateStatusLegend'
 import { CheckoutLearners, type LearnerChoices } from '../components/booking/LearnerSelection'
 import CurrencySelection, { type PaymentCurrencyQuote } from '../components/booking/CurrencySelection'
 import SettlementSummary, { settlementAmount, type OrderSettlement } from '../components/booking/SettlementSummary'
@@ -3614,6 +3615,7 @@ function Step2SkiConfiguration({
                 const sharedLabel = visibleSlot
                   ? (visibleSlot.status === 'ready' ? t('已成班') : t('{registered}/{minimum} 湊班',{registered:visibleSlot.registered_students,minimum:visibleSlot.minimum_students}))
                   : ''
+                const reasonText = reason ? dateStatusExplanation(reason, selectedTemplateInfo?.shared_class_enabled, t) : undefined
 
                 return (
                   <button
@@ -3621,8 +3623,8 @@ function Step2SkiConfiguration({
                     type="button"
                     disabled={disabled}
                     onClick={() => actions.toggleCourseDate(dateKey)}
-                    aria-label={[dateKey, reason?.message_zh || sharedLabel, disabled && !reason ? t('不可預約') : ''].filter(Boolean).join(' · ')}
-                    title={reason?.message_zh}
+                    aria-label={[dateKey, reasonText || sharedLabel, disabled && !reason ? t('不可預約') : ''].filter(Boolean).join(' · ')}
+                    title={reasonText}
                     aria-pressed={Boolean(selected)}
                     className={`flex ${selectedTemplateInfo?.shared_class_enabled ? 'min-h-14 flex-col' : 'h-11'} items-center justify-center rounded-sm border text-sm font-semibold transition-colors ${
                       selected
@@ -3640,6 +3642,7 @@ function Step2SkiConfiguration({
                 )
               })}
             </div>
+            <DateStatusLegend reasons={dateInfo?.unavailable_dates} t={t} />
             {!dateInfo && <p role="status" className="mt-3 text-xs text-slate-600">
               {dateInfoLoading ? t('正在查詢可預約日期') : t('目前無法載入可預約日期，請切換月份重試')}
             </p>}
