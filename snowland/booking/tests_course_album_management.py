@@ -138,6 +138,75 @@ class CourseAlbumManagementTests(TestCase):
         self.assertEqual(self.delete_asset(self.manager_url, uploaded['id']).status_code, 204)
         self.assertEqual(LogEntry.objects.get(object_id=str(uploaded['id']), action_flag=DELETION).user, self.manager)
 
+    def test_download_uses_lesson_date_order_tail_and_album_position(self):
+        ReservationGroup.objects.filter(pk=self.booking.reservation.group_id).update(order_number='20261130-0741')
+        self.upload_photo()
+        video = b'\x00\x00\x00\x10ftypqt  \x00\x00\x00\x00'
+        uploaded = self.post_file('movie.MOV', video, 'video/quicktime')
+        self.assertEqual(uploaded.status_code, 201, uploaded.data)
+        self.upload_photo()
+
+        self.api.force_authenticate(self.assistant)
+        assets = self.api.get(self.manager_url).data['data']['assets']
+        self.assertEqual(assets[1]['id'], uploaded.data['data']['id'])
+        url = assets[1]['url']
+        filename = f'{self.booking.date:%Y%m%d}_0741_02.mov'
+        expected = f'attachment; filename="{filename}"'
+
+        downloaded = self.api.get(url, {'download': '1'})
+        self.assertEqual(downloaded.status_code, 200)
+        self.assertEqual(downloaded['Content-Disposition'], expected)
+        self.assertEqual(downloaded['Content-Type'], 'video/quicktime')
+        self.assertEqual(b''.join(downloaded.streaming_content), video)
+
+        partial = self.api.get(url, {'download': '1'}, HTTP_RANGE='bytes=0-3')
+        self.assertEqual(partial.status_code, 206)
+        self.assertEqual(partial['Content-Disposition'], expected)
+        self.assertEqual(b''.join(partial.streaming_content), video[:4])
+
+    def test_download_names_legacy_orders_with_safe_tail_or_group_id(self):
+        uploaded = self.upload_photo()
+        group_id = self.booking.reservation.group_id
+        self.api.force_authenticate(self.manager)
+        for order_number, expected_tail in (
+            ('SL-20261201-000741', '000741'),
+            ('LEGACY-A/7', 'A7'),
+            ('整併-', str(group_id)),
+        ):
+            with self.subTest(order_number=order_number):
+                ReservationGroup.objects.filter(pk=group_id).update(order_number=order_number)
+                response = self.api.get(uploaded['url'], {'download': '1'})
+                name = f'{self.booking.date:%Y%m%d}_{expected_tail}_01.png'
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response['Content-Disposition'], f'attachment; filename="{name}"')
+                self.assertEqual(b''.join(response.streaming_content), self.png)
+
+    def test_download_preserves_file_permissions(self):
+        uploaded = self.upload_photo()
+        stranger = User.objects.create_user('unrelated-album-member')
+        for user in (None, stranger, self.replacement.user, self.campus_manager, self.foreign_manager):
+            with self.subTest(user=user):
+                self.api.force_authenticate(user)
+                preview = self.api.get(uploaded['url'])
+                self.assertIn(preview.status_code, (403, 404))
+                download = self.api.get(uploaded['url'], {'download': '1'})
+                self.assertEqual(download.status_code, preview.status_code)
+
+    def test_preview_keeps_inline_filename_and_range_playback(self):
+        uploaded = self.upload_photo()
+        self.api.force_authenticate(self.manager)
+
+        preview = self.api.get(uploaded['url'])
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(preview['Content-Disposition'], 'inline; filename="course-record.png"')
+        self.assertEqual(b''.join(preview.streaming_content), self.png)
+
+        partial = self.api.get(uploaded['url'], HTTP_RANGE='bytes=0-3')
+        self.assertEqual(partial.status_code, 206)
+        self.assertEqual(partial['Content-Range'], f'bytes 0-3/{len(self.png)}')
+        self.assertNotIn('Content-Disposition', partial)
+        self.assertEqual(b''.join(partial.streaming_content), self.png[:4])
+
     def test_delete_blocks_other_tenants_campuses_and_readonly_staff(self):
         asset_id = self.upload_photo()['id']
         self.api.force_authenticate(self.foreign_manager)
@@ -237,6 +306,12 @@ class CourseAlbumManagementTests(TestCase):
                     image.verify()
         root = Path(settings.PRIVATE_COURSE_MEDIA_ROOT)
         self.assertEqual(sorted(path.suffix for path in root.rglob('*') if path.is_file()), ['.jpg'] * 3)
+        self.api.force_authenticate(self.manager)
+        downloaded = self.api.get(saved['url'], {'download': '1'})
+        filename = f'{self.booking.date:%Y%m%d}_{self.booking.reservation.group_id:06d}_03.jpg'
+        self.assertEqual(downloaded.status_code, 200)
+        self.assertEqual(downloaded['Content-Disposition'], f'attachment; filename="{filename}"')
+        self.assertEqual(b''.join(downloaded.streaming_content), payload)
 
     def test_heic_orientation_is_applied_once_with_icc_and_without_exif_or_gps(self):
         profile = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()

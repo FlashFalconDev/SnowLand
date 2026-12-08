@@ -128,10 +128,13 @@ export function CoachCourseAlbum({ bookingId, coachView = true }: { bookingId: n
   const cache = useQueryClient()
   const query = useQuery({ queryKey, queryFn: () => get<Album>(path) })
   const [uploads, setUploads] = useState<AlbumUpload[]>([])
+  const [preparedDownload, setPreparedDownload] = useState<{ url: string; file?: File }>()
   const uploadController = useRef<AbortController>()
+  const downloadController = useRef<AbortController>()
   const selection = useRef<symbol>()
   useEffect(() => () => {
     uploadController.current?.abort()
+    downloadController.current?.abort()
     selection.current = undefined
   }, [client, path])
   const updateUpload = (index: number, item: AlbumUpload) => setUploads(items =>
@@ -185,6 +188,47 @@ export function CoachCourseAlbum({ bookingId, coachView = true }: { bookingId: n
       }))
     },
   })
+  async function downloadAsset(asset: Asset) {
+    const downloadUrl = asset.url + '?download=1'
+    const attachedDownload = () => window.location.assign(downloadUrl)
+    const file = preparedDownload?.url === asset.url ? preparedDownload.file : undefined
+    if (file) {
+      setPreparedDownload(undefined)
+      try {
+        // A new tap gives Safari an active gesture regardless of the fetch time.
+        await navigator.share({ files: [file] })
+      } catch (error) {
+        if (!(error instanceof DOMException && error.name === 'AbortError')) attachedDownload()
+      }
+      return
+    }
+
+    if (!window.matchMedia('(pointer: coarse)').matches || !navigator.share || !navigator.canShare) {
+      attachedDownload()
+      return
+    }
+    downloadController.current?.abort()
+    const controller = new AbortController()
+    downloadController.current = controller
+    setPreparedDownload({ url: asset.url })
+    try {
+      const response = await fetch(downloadUrl, { credentials: 'same-origin', signal: controller.signal })
+      const filename = response.headers.get('Content-Disposition')?.match(/;\s*filename="([^"]+)"/i)?.[1]
+      if (!response.ok || !filename) throw new Error('Missing album download')
+      const blob = await response.blob()
+      if (controller.signal.aborted) return
+      const file = new File([blob], filename, { type: blob.type })
+      if (navigator.canShare({ files: [file] })) {
+        setPreparedDownload({ url: asset.url, file })
+        return
+      }
+    } catch {
+      if (controller.signal.aborted) return
+    }
+    setPreparedDownload(undefined)
+    attachedDownload()
+  }
+
   const album = query.data
   const busy = upload.isPending || tag.isPending || remove.isPending
   return <section className="mb-4 rounded-lg border border-gray-200 p-4 dark:border-gray-700" aria-label="這堂課的共用相簿">
@@ -232,12 +276,17 @@ export function CoachCourseAlbum({ bookingId, coachView = true }: { bookingId: n
       {!album.assets.length && <p className="mt-3 text-sm text-gray-500 dark:text-gray-300">相簿目前沒有附件。</p>}
       <div className="mt-3 grid gap-3 sm:grid-cols-2">
         {album.assets.map(asset => <div key={asset.id} className="min-w-0 rounded border border-gray-200 p-2 dark:border-gray-700">
-          {asset.can_delete && <div className="mb-2 flex justify-end">
-            <button type="button" aria-label={asset.type === 'video' ? '刪除相簿影片' : '刪除相簿照片'} disabled={busy}
+          {(!coachView || asset.can_delete) && <div className="mb-2 flex flex-wrap justify-end gap-2">
+            {!coachView && <button type="button" className={'min-w-11 ' + actionClass}
+              disabled={preparedDownload?.url === asset.url && !preparedDownload.file}
+              onClick={() => downloadAsset(asset)}>
+              {preparedDownload?.url !== asset.url ? '下載' : preparedDownload.file ? '儲存或分享' : '準備下載中…'}
+            </button>}
+            {asset.can_delete && <button type="button" aria-label={asset.type === 'video' ? '刪除相簿影片' : '刪除相簿照片'} disabled={busy}
               className="min-h-11 rounded-lg border border-red-300 px-3 text-sm font-semibold text-red-700 disabled:opacity-50 dark:text-red-300"
               onClick={() => {
                 if (window.confirm(`確定刪除這${asset.type === 'video' ? '部影片' : '張照片'}？學員也會從共用相簿看不到此附件。`)) remove.mutate(asset.id)
-              }}>{remove.isPending && remove.variables === asset.id ? '刪除中…' : '刪除'}</button>
+              }}>{remove.isPending && remove.variables === asset.id ? '刪除中…' : '刪除'}</button>}
           </div>}
           {asset.type === 'video' ? <video src={asset.url} controls preload="metadata" className="aspect-video w-full object-contain" /> :
             <img src={asset.url} alt="共用課程照片" loading="lazy" className="aspect-video w-full object-contain" />}
