@@ -26,12 +26,13 @@ const item = {
   equipment: 'ownWithoutAssistance', equipment_assistance_time_slot_id: null, discount_amount: 0, addon_fee: null,
   is_preferred_coach: true, preferred_coach_id: 7, coach_fee_known: false, recorded_course_and_coach_fee: 10000,
   ability_level_counts: { no_exp: 1 }, members: [], courses: [course], equipment_slots: [], resort_options: [],
-  templates: [template, { ...template, id: 6, name: 'QA全天', duration_hours: 6 },
+  templates: [template, { ...template, id: 6, name: 'QA全天', duration_hours: 6, sessions: [{ start_time: '09:00', end_time: '15:00' }] },
     { ...template, id: 8, name: 'QA未定價' }],
   coaches: [{ id: 7, name: 'QA原教練', customer_selectable: true }, { id: 11, name: 'QA教練乙', customer_selectable: true }],
 }
 const optionPrices = {
-  currency: 'TWD', equipment: 350, coaches: { 11: 600 }, templates: { 9: { 6: 8000, 8: null } },
+  currency: 'TWD', equipment: 350, coaches: { 11: 600 }, coach_reprice: { 11: 1400 },
+  templates: { 9: { 6: { amount: 8000, start_time: '09:00:00', end_time: '15:00:00' }, 8: null } },
 }
 const refundQuote = {
   quote_token: 'signed', previous_total: 10000, new_total: 8600, difference_amount: -1400,
@@ -46,7 +47,7 @@ const refundQuote = {
   },
 }
 
-function dialog({ canRecord = false, saved, props = {}, items = [item], prices = optionPrices } = {}) {
+function dialog({ canRecord = false, saved, props = {}, items = [item], prices = optionPrices, pricesFailed = false } = {}) {
   const state = []
   const refs = []
   const calls = []
@@ -77,7 +78,7 @@ function dialog({ canRecord = false, saved, props = {}, items = [item], prices =
     if (name.includes('AmendmentPriceBreakdown')) return breakdownModule
     if (name === '@tanstack/react-query') return {
       useQuery: ({ queryKey }) => queryKey[1] === 'order-amendment-option-prices'
-        ? { data: state[0] ? prices : undefined }
+        ? { data: state[0] && !pricesFailed ? prices : undefined, isError: pricesFailed }
         : { data: { items, original_coach_fee_available: canRecord }, isLoading: false },
       useQueryClient: () => ({ invalidateQueries() {} }),
     }
@@ -137,6 +138,25 @@ async function main() {
   assert.match(html, /QA教練乙（依試算）/)
   assert.doesNotMatch(html, /\+NT\$/, 'Other edits make single-change amounts unreliable')
 
+  // The designation checkbox carries the reprice amount; the default choice does not.
+  const known = dialog({ items: [{ ...item, coach_fee_known: true }], prices: { ...optionPrices, coaches: { 11: 0 } } })
+  known.open()
+  assert.match(known.html(), /QA教練乙<\/option>/, 'The default draft costs nothing')
+  assert.doesNotMatch(known.html(), /1,400/)
+  known.control('客人是否指定教練', 'select').props.onChange({ target: { value: '11' } })
+  assert.match(known.html(), /另計指定教練費差額 （\+NT\$ 1,400）/)
+
+  // A different time selection than the priced one, or a failed load, waits for the preview.
+  const moved = dialog({ prices: { ...optionPrices,
+    templates: { 9: { 6: { amount: 8000, start_time: '08:00:00', end_time: '14:00:00' } } } } })
+  moved.open()
+  assert.match(moved.html(), /QA全天・6小時（依試算）/)
+  const failed = dialog({ pricesFailed: true })
+  failed.open()
+  assert.match(failed.html(), /QA全天・6小時（依試算）/)
+  assert.match(failed.html(), /加購裝備協助（依試算）/)
+  assert.match(failed.html(), /QA教練乙（依試算）/)
+
   // Without finance permission: only the unrecorded notice.
   const editor = dialog()
   editor.open()
@@ -166,9 +186,11 @@ async function main() {
   finance.control('客人是否指定教練', 'select').props.onChange({ target: { value: '11' } })
   assert.equal(finance.state[1].reprice_coach_fee, true)
   finance.control('客人是否指定教練', 'select').props.onChange({ target: { value: '7' } })
+  // Keeping the coach records the split only, never a separate difference.
   await finance.button('預覽差額').props.onClick()
-  assert.equal(finance.calls[0].original_coach_fee, undefined)
+  assert.equal(finance.calls[0].original_coach_fee.amount, 1400)
   assert.equal(finance.calls.shift().reprice_coach_fee, false)
+  assert.match(finance.html(), /只做補登：合計不變/)
   finance.removeDesignation()
   await finance.button('預覽差額').props.onClick()
   assert.equal(finance.calls[0].original_coach_fee.amount, 1400)
@@ -191,8 +213,22 @@ async function main() {
   }
   assert.match(result({ refundAccess: { enabled: false, request: false } }), /未啟用差額退款申請流程.*記錄已於系統外退款/)
   assert.match(result({ refundAccess: { enabled: true, request: false } }), /請由具「差額退款申請」權限的人員/)
-  assert.match(result({ refundAccess: { enabled: true, request: true }, paymentsHref: '/qa/payments' }),
-    /href="\/qa\/payments"[^>]*>前往申請差額退款/)
+  // The order edit page cannot reconcile: its link names the order and this balance.
+  const links = load('admin/refundRequestLink.ts', () => ({}), { URLSearchParams })
+  const direct = links.refundRequestHref('qa', { id: 42 }, 55)
+  assert.equal(direct, '/qa/console/orders/payments?order_id=42&refund_amendment=55')
+  assert.match(links.refundRequestHref('qa', { id: 42, is_test: true }, 55), /&include_test=1$/)
+  assert.match(result({ refundAccess: { enabled: true, request: true }, paymentsHref: '/qa/payments',
+    refundHref: id => links.refundRequestHref('qa', { id: 42 }, id) }),
+  /href="\/qa\/console\/orders\/payments\?order_id=42&amp;refund_amendment=55"[^>]*>前往申請差額退款/)
+  const query = new URL(direct, 'https://example.test').searchParams
+  assert.equal(links.readRefundRequest(query, 42), 55)
+  assert.equal(links.readRefundRequest(query, 43), null)
+  assert.equal(links.readRefundRequest(new URLSearchParams('order_id=42&refund_amendment=abc'), 42), null)
+  const page = fs.readFileSync(path.join(__dirname, '../src/admin/pages/OrdersPage.tsx'), 'utf8')
+  assert.match(page, /initialRefundRequest=\{readRefundRequest\(searchParams, viewing\.id\)\}/)
+  assert.match(page, /useState<number \| null>\(initialRefundRequest\)/)
+  assert.match(page, /refundHref=\{mayReconcile \? amendmentId => refundRequestHref\(currentClientCode\(\), order, amendmentId\)/)
   assert.doesNotMatch(result({ refundAccess: { enabled: true, request: true } }, 3000, 'topup_due'), /申請差額退款/)
 
   // The existing balance panel opens its own refund request for the saved record.

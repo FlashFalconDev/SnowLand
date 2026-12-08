@@ -431,6 +431,7 @@ export interface OrderAmendmentQuote {
     previous_amount: number; new_amount: number; price_basis_changed: boolean
     price_mode: 'standard' | 'preserve' | 'coach_fee' | 'addon_fees'
     keeps_agreed_price?: boolean
+    coach_fee_known?: boolean
     price_note?: string
     coach_fee_change: { previous_fee: number; new_fee: number; difference_amount: number } | null
     participant_review_required: boolean; discount_changed: boolean
@@ -469,6 +470,7 @@ export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmend
   addon_fee: number | null
   coach_fee_known: boolean
   recorded_course_and_coach_fee?: number
+  recorded_lesson_coach_fee?: number
   courses: (OrderAmendmentCourse & OrderAmendmentTemplateCategory & {
     booking_id: number; can_remove: boolean; template_name?: string; template_duration_hours?: number | null
   })[]
@@ -484,8 +486,11 @@ type OrderAmendmentOptions = {
 export interface OrderAmendmentOptionPrices {
   currency: PaymentCurrency
   equipment: number | null
+  /** The default draft, without the separate designation difference. */
   coaches: Record<string, number | null>
-  templates: Record<string, Record<string, number | null>>
+  coach_reprice: Record<string, number | null>
+  /** The amount applies only to the returned time selection. */
+  templates: Record<string, Record<string, { amount: number; start_time: string; end_time: string } | null>>
 }
 export async function fetchOrderAmendmentOptionPrices(orderId: number, reservationId: number): Promise<OrderAmendmentOptionPrices> {
   const result = await adminApi.get(`/orders/${orderId}/amendment-option-prices/`, {

@@ -23,6 +23,7 @@ import { ExpiredOrderRecoveryPanel } from '../components/ExpiredOrderRecoveryPan
 import { openDashboardRefreshChannel } from '../dashboardRefresh'
 import OrderAmendmentDialog from '../components/OrderAmendmentDialog'
 import AmendmentBalancesPanel, { amendmentBalanceLabel } from '../components/AmendmentBalancesPanel'
+import { readRefundRequest, refundRequestHref } from '../refundRequestLink'
 import OrderCurrencySummary from '../components/OrderCurrencySummary'
 import OrderMarketingSource from '../components/OrderMarketingSource'
 import OrderReferrerPanel from '../components/OrderReferrerPanel'
@@ -299,6 +300,7 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
     if (directOrderId) {
       const next = new URLSearchParams(searchParams)
       next.delete('order_id')
+      next.delete('refund_amendment')
       setSearchParams(next, { replace: true })
     }
   }
@@ -597,7 +599,7 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
           onClose={closeOrderDetail}
         />
       )}
-      {viewingId !== null && viewing && (viewingError as { response?: { status?: number } } | null)?.response?.status !== 404 && <div className={isViewingLoading || viewingError ? 'invisible' : undefined} aria-hidden={Boolean(isViewingLoading || viewingError)}><OrderDetailDrawer order={viewing} workflow={workflow} onClose={closeOrderDetail} /></div>}
+      {viewingId !== null && viewing && (viewingError as { response?: { status?: number } } | null)?.response?.status !== 404 && <div className={isViewingLoading || viewingError ? 'invisible' : undefined} aria-hidden={Boolean(isViewingLoading || viewingError)}><OrderDetailDrawer order={viewing} workflow={workflow} onClose={closeOrderDetail} initialRefundRequest={readRefundRequest(searchParams, viewing.id)} /></div>}
     </div>
   )
 }
@@ -705,7 +707,7 @@ function OrderTestOverrideDialog({ reasons, initialReason, busy, onClose, onConf
   )
 }
 
-export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }: { order: Order; onClose: () => void; readOnly?: boolean; workflow?: OrderWorkflow }) {
+export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, initialRefundRequest = null }: { order: Order; onClose: () => void; readOnly?: boolean; workflow?: OrderWorkflow; initialRefundRequest?: number | null }) {
   const notify = useNotification()
   const qc = useQueryClient()
   const orderPanel = useRef<HTMLDivElement>(null)
@@ -718,7 +720,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
   }, [])
   const [composingNotice, setComposingNotice] = useState(false)
   const [amending, setAmending] = useState(false)
-  const [refundRequest, setRefundRequest] = useState<number | null>(null)
+  const [refundRequest, setRefundRequest] = useState<number | null>(initialRefundRequest)
   const { data: noticeAdmin } = useQuery({ queryKey: ['admin', 'me'], queryFn: fetchAdminMe })
   const canEdit = !readOnly && (!workflow || workflow === 'edit') && hasAdminPermission(noticeAdmin?.user, 'order_edit')
   const schedulingLock = useMutation({
@@ -1600,7 +1602,8 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
       {amending && <OrderAmendmentDialog orderId={order.id} onClose={() => setAmending(false)} paymentsHref={paymentsHref}
         canNegotiate={canEdit && mayReconcile}
         refundAccess={{ enabled: balanceWorkflowAccess.enabled, request: mayReconcile && balanceWorkflowAccess.request }}
-        onRequestRefund={canReconcileBalance ? amendmentId => { setAmending(false); setRefundRequest(amendmentId) } : undefined} />}
+        onRequestRefund={canReconcileBalance ? amendmentId => { setAmending(false); setRefundRequest(amendmentId) } : undefined}
+        refundHref={mayReconcile ? amendmentId => refundRequestHref(currentClientCode(), order, amendmentId) : undefined} />}
       {/* Email Modal */}
       {cancelOpen && <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4 animate-fadeIn">
 <div ref={node=>{cancelDialog.current=node}} role="dialog" aria-modal="true" aria-label={cancellationLabel} aria-busy={cancelMutation.isPending} tabIndex={-1} className="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-2xl bg-white shadow-xl outline-none dark:bg-gray-800">
