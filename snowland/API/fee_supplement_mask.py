@@ -5,7 +5,7 @@ unchanged by it, so those stay visible.
 """
 from booking.models import OrderAmendment
 
-SPLIT_KEYS = ('course', 'coach')
+SPLIT_KEYS = ('course', 'coach', 'deferred_coach_fee', 'supplement_shift')
 
 
 def supplemented_scope(revisions):
@@ -57,6 +57,9 @@ def supplemented_reservation_ids(group):
 
 
 def _combine_split_rows(breakdown, keys):
+    # A photography note without amounts is not part of the split.
+    keys = {row['key'] for row in breakdown['rows']
+            if row['key'] in keys and not (row['key'] == 'photo' and row['previous'] is None)}
     rows = [row for row in breakdown['rows'] if row['key'] in keys]
     if not rows:
         return

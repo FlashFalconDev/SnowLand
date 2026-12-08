@@ -399,7 +399,7 @@ export interface OrderAmendmentItem {
 }
 export interface OrderAmendmentBreakdown {
   currency: PaymentCurrency
-  rows: { key: string; label: string; previous: number | null; new: number | null; difference: number | null }[]
+  rows: { key: string; label: string; previous: number | null; new: number | null; difference: number | null; note?: string }[]
   previous_total: number; new_total: number; difference: number
   paid: boolean
   coach_fee_unrecorded: boolean
@@ -468,7 +468,7 @@ interface OrderAmendmentResortSettings {
     id: number; name: string; is_active: boolean; duration_hours: number; course_type_id: number; course_type_name: string
     minimum_group_size: number; max_capacity: number; sessions: { start_time: string; end_time: string }[]
   })[]
-  coaches: { id: number; name: string; customer_selectable: boolean }[]
+  coaches: { id: number; name: string; customer_selectable: boolean; unavailable?: boolean }[]
   equipment_slots: { id: number; name: string }[]
 }
 export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmendmentResortSettings {

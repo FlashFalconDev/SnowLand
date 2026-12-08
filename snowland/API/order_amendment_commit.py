@@ -311,10 +311,9 @@ def confirm_order_amendment(request,group_id,data,scope):
                     equipment_assistance_time_label=item['equipment_assistance_time_label'],
                     equipment_rental_fee=item['equipment_fee'], discount_amount=item['discount_amount'])
             coach_fee_changed = item['coach_fee_change'] is not None
-            if coach_fee_changed:
-                fields['coach_fee'] = item['coach_fee']
             supplemented = 'original_coach_fee' in item
-            if supplemented:
+            if coach_fee_changed or supplemented:
+                # A designation reprice also settles a split that was only on record until now.
                 fields.update(course_fee=item['course_fee'], coach_fee=item['coach_fee'])
             if item['price_mode'] != 'preserve':
                 protected_prices[reservation.pk]={'payment_amount':item['new_amount'],

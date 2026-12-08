@@ -167,7 +167,7 @@ async function main() {
   assert.match(html, /QA全天・6小時（依試算）/)
   assert.match(html, /加購裝備協助（依試算）/)
   assert.match(html, /QA教練乙（依試算）/)
-  assert.doesNotMatch(html, /\+NT\$/, 'The server refuses a repricing together with a record-only supplement')
+  assert.doesNotMatch(html, /\+NT\$/, 'Single-change amounts do not describe a draft with a supplement')
   supplementing.control('原指定費（台幣整數）', 'input').props.onChange({ target: { value: '' } })
   supplementing.control('補登理由', 'textarea').props.onChange({ target: { value: '' } })
   assert.match(supplementing.html(), /QA全天・6小時（\+NT\$ 8,000）/)
@@ -296,6 +296,20 @@ async function main() {
   assert.equal(opened[1].action, 'request_refund')
   assert.equal(opened[1].row.id, 55)
   assert.equal(opened[2], 'done')
+
+  // A photography record without its own amount spans the amount columns instead of showing zero.
+  const unsplit = renderToStaticMarkup(React.createElement(breakdownModule.default, { quote: { ...refundQuote,
+    breakdown: { ...refundQuote.breakdown, rows: [
+      { key: 'photo', label: '攝影', previous: null, new: null, difference: null, note: '金額未拆分，含於加購' },
+      { key: 'addon', label: '加購（含攝影）', previous: 300, new: 300, difference: 0 },
+    ] } } }))
+  assert.match(unsplit, /攝影<\/th><td colSpan="3"[^>]*>金額未拆分，含於加購<\/td><\/tr>/)
+  assert.match(unsplit, /加購（含攝影）<\/th><td[^>]*>300<\/td>/)
+
+  // The saved designation of a coach who can no longer teach stays selected and is labelled.
+  const gone = dialog({ items: [{ ...item, coaches: [{ id: 7, name: 'QA原教練', customer_selectable: false, unavailable: true }] }] })
+  gone.open()
+  assert.match(gone.html(), /QA原教練（原指定，目前不可接課）<\/option>/)
 
   console.log('PASS amendment price breakdown, price tags, original fee entry and refund request entry')
 }

@@ -26,8 +26,9 @@ export default function AmendmentPriceBreakdown({ quote }: { quote: OrderAmendme
         <th scope="col" className={cell}>原</th><th scope="col" className={cell}>新</th><th scope="col" className={cell}>差額</th>
       </tr></thead>
       <tbody>{rows.map(row => <tr key={row.key} className="border-b border-violet-200 dark:border-violet-800">
-        <th scope="row" className="break-words px-1 py-1.5 text-left align-top font-normal">{row.label}</th>
-        <td className={cell}>{value(row.previous)}</td><td className={cell}>{value(row.new)}</td><td className={cell}>{change(row.difference)}</td>
+        <th scope="row" className="break-words px-1 py-1.5 text-left align-top font-normal">{row.label}{row.note&&row.previous!==null&&<span className="block text-xs">{row.note}</span>}</th>
+        {row.note&&row.previous===null ? <td colSpan={3} className={cell}>{row.note}</td>
+          : <><td className={cell}>{value(row.previous)}</td><td className={cell}>{value(row.new)}</td><td className={cell}>{change(row.difference)}</td></>}
       </tr>)}</tbody>
       <tfoot><tr className="font-semibold">
         <th scope="row" className="px-1 py-1.5 text-left">合計</th>
