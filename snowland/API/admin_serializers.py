@@ -2330,6 +2330,7 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
     can_mark_complete = serializers.SerializerMethodField()
     can_process_insurance = serializers.SerializerMethodField()
     member_name = serializers.SerializerMethodField()
+    order_id = serializers.IntegerField(source='reservation.group_id', read_only=True)
     order_number = serializers.CharField(source='reservation.group.order_number', read_only=True)
     sn = serializers.SerializerMethodField()
     campus_name = serializers.CharField(source='reservation.group.campus.name', read_only=True, default='')
@@ -2339,7 +2340,7 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = MemberDetail
-        fields = ['id', 'member_name', 'order_number', 'sn', 'campus_name', 'age_range', 'guardian', 'insurance_completed_at', 'insurance_requires_update', 'insurance_id_needs_review', 'waiver_completed_at', 'waiver_requires_resign', 'course_dates', 'can_mark_complete', 'can_remind', 'can_process_insurance',
+        fields = ['id', 'member_name', 'order_id', 'order_number', 'sn', 'campus_name', 'age_range', 'guardian', 'insurance_completed_at', 'insurance_requires_update', 'insurance_id_needs_review', 'waiver_completed_at', 'waiver_requires_resign', 'course_dates', 'can_mark_complete', 'can_remind', 'can_process_insurance',
                   'insurance_processing_status', 'insurance_premium_amount', 'insurance_premium_currency', 'insurance_processing_updated_at',
                   'insurance_cutoff_error', 'insurance_qualification']
         read_only_fields = [name for name in fields if name != 'age_range']

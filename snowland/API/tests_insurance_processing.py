@@ -272,6 +272,35 @@ class InsuranceProcessingTests(TestCase):
         self.assertEqual(response.data['course_dates'],[])
         self.assertFalse(response.data['can_remind'])
 
+    def test_list_adds_whole_order_dates_and_pending_count_regardless_of_filters(self):
+        listing = '/api/admin/snowland/insurance-records/'
+        first = self.member.reservation
+        # The signed member is complete; the second person of the same course group is not.
+        waiting = MemberDetail.objects.create(reservation=first)
+        Booking.objects.create(reservation=first, date='2026-10-21', start_time='09:00', end_time='12:00')
+        third_day = Reservation.objects.create(group=self.group)
+        MemberDetail.objects.create(reservation=third_day, insurance_processing_status='ineligible')
+        Booking.objects.create(reservation=third_day, date='2026-10-23', start_time='09:00', end_time='12:00')
+        cancelled = Reservation.objects.create(group=self.group, status='cancelled')
+        MemberDetail.objects.create(reservation=cancelled)
+        Booking.objects.create(reservation=cancelled, date='2026-10-25', start_time='09:00', end_time='12:00')
+        other = MemberDetail.objects.create(reservation=Reservation.objects.create(
+            group=ReservationGroup.objects.create(client=self.tenant, campus=self.campus_a)))
+
+        for params in ({'status': 'all'}, {'status': 'missing'}, {'status': 'all', 'processing_status': 'pending'}):
+            with self.subTest(params=params):
+                rows = {row['id']: row for row in self.api.get(listing, params).json()['data']['list']}
+                row = rows[waiting.pk]
+                self.assertEqual(row['order_id'], self.group.pk)
+                self.assertEqual(row['course_dates'], ['2026-10-21'])
+                self.assertEqual(row['order_course_dates'], ['2026-10-21', '2026-10-23'])
+                self.assertEqual(row['order_pending_count'], 1)
+                self.assertEqual(rows[other.pk]['order_course_dates'], [])
+                self.assertEqual(rows[other.pk]['order_pending_count'], 1)
+        waiting.refresh_from_db()
+        self.assertIsNone(waiting.insurance_completed_at)
+        self.assertEqual(waiting.insurance_processing_status, 'pending')
+
     def test_save_processing_and_amount_without_mutating_signed_or_member_data(self):
         response=self.api.post(self.report_url,self.payload(status='processing',premium_amount='350.50',currency='jpy'),format='json')
         self.assertEqual(response.status_code,200,response.data)

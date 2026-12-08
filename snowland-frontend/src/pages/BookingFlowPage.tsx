@@ -14,6 +14,7 @@
 import { useState, useEffect, useMemo, useRef } from 'react'
 import { useSiteLocale } from '../contexts/SiteLocale'
 import CheckoutPolicyConsent from '../components/booking/CheckoutPolicyConsent'
+import DateStatusLegend from '../components/booking/DateStatusLegend'
 import { CheckoutLearners, type LearnerChoices } from '../components/booking/LearnerSelection'
 import CurrencySelection, { type PaymentCurrencyQuote } from '../components/booking/CurrencySelection'
 import SettlementSummary, { settlementAmount, type OrderSettlement } from '../components/booking/SettlementSummary'
@@ -3640,6 +3641,7 @@ function Step2SkiConfiguration({
                 )
               })}
             </div>
+            <DateStatusLegend reasons={dateInfo?.unavailable_dates} t={t} />
             {!dateInfo && <p role="status" className="mt-3 text-xs text-slate-600">
               {dateInfoLoading ? t('正在查詢可預約日期') : t('目前無法載入可預約日期，請切換月份重試')}
             </p>}

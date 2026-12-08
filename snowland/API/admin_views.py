@@ -3873,7 +3873,38 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         response.data['data']['insurance_eligibility_enabled'] = enabled
         if request.query_params.get('export') == 'csv':
             return self._export_summary(response.data['data']['list'], request.query_params, snowland=snowland)
+        self._add_order_summaries(response.data['data']['list'])
         return response
+
+    def _add_order_summaries(self, rows):
+        """Add read-only whole-order dates and pending count, regardless of list filters."""
+        from booking.insurance_eligibility import insurance_operation_block
+
+        if not rows:
+            return
+        # Callers pass campus-authorized rows; every member of an order shares its campus.
+        members = list(with_insurance_history(exclude_test_orders(MemberDetail.objects.live(), 'reservation__group').filter(
+            reservation__group__client=self.request.tenant,
+            reservation__group_id__in={row['order_id'] for row in rows},
+        ).exclude(reservation__status__in=['cancelled', 'deleted'])).select_related(
+            'user', 'guardian', 'reservation__group__campus', 'reservation__group__client',
+        ).prefetch_related('reservation__bookings').order_by('id'))
+        listed = {row['id']: row for row in rows}
+        unlisted = self.get_serializer([member for member in members if member.pk not in listed], many=True).data
+        dates, pending = {}, {}
+        for row in [listed[member.pk] for member in members if member.pk in listed] + list(unlisted):
+            order_id = row['order_id']
+            dates.setdefault(order_id, set()).update(row['course_dates'])
+            qualification = row['insurance_qualification']
+            collectable = (not insurance_operation_block(qualification) if qualification
+                           else row['insurance_processing_status'] != 'ineligible')
+            pending[order_id] = pending.get(order_id, 0) + bool(collectable and (
+                not row['insurance_completed_at'] or row['insurance_id_needs_review']
+                or row['insurance_requires_update']
+            ))
+        for row in rows:
+            row['order_course_dates'] = sorted(dates.get(row['order_id'], ()))
+            row['order_pending_count'] = pending.get(row['order_id'], 0)
 
     @staticmethod
     def _export_summary(records, params, *, snowland):

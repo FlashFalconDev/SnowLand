@@ -866,6 +866,46 @@
           "expected": "輸入寄件地址即可操作測試寄送，表單會驗證必要的 SMTP 欄位。設定只在儲存時套用，只有測試成功可開啟，密碼清除後停用。"
         }
       ]
+    },
+    {
+      "id": "calendar-labels-insurance-order-groups",
+      "name": "訂課與排課日曆口徑說明、保險名單同單分組",
+      "routes": {
+        "booking": "/{client_code}/booking",
+        "scheduling": "/{client_code}/console/scheduling",
+        "insurance": "/{client_code}/console/insurance",
+        "adminApi": "/api/admin/{client_code}/insurance-records/"
+      },
+      "permission": "保險名單沿用 insurance_records、租戶與校區範圍。",
+      "checks": [
+        {
+          "id": "api-insurance-order-summary",
+          "command": "cd snowland; python manage.py test API.tests_insurance_processing --settings=snowland.test_settings",
+          "expected": "清單的唯讀 order_course_dates 與 order_pending_count 按整張訂單計算，不受狀態篩選影響，排除取消課程組與不收件學員，不寫入資料。"
+        },
+        {
+          "id": "frontend-calendar-labels",
+          "command": "cd snowland-frontend; cmd /c npm test",
+          "tests": [
+            "tests/test-line-1207-labels.cjs",
+            "tests/test-insurance-calendar.cjs"
+          ],
+          "expected": "已滿指所選方案當天名額，停售指不開放販售。排課月曆說明綠色為校區整日未排且未休教練數、紫色為符合篩選的事件數。保險名單同單相鄰，顯示整單上課日、跳天空檔與待填人數。"
+        },
+        {
+          "id": "browser-calendar-labels",
+          "viewports": [
+            "1440x1000",
+            "390x844"
+          ],
+          "steps": [
+            "以合成資料開啟訂課日期步驟，查看含已滿與停售日期的月份。",
+            "開啟排課月曆，切換雪場篩選，核對圖例、紫色數字變動及綠色數字不變。",
+            "開啟保險名單，查看同組兩人、第一與第三天上課的訂單。"
+          ],
+          "expected": "說明可閱讀、無水平溢出，訂單標題標出第二天沒課與待填人數。"
+        }
+      ]
     }
   ]
 }
