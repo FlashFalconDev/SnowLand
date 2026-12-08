@@ -14,8 +14,9 @@ from Client.models import Client
 from Coach.models import Coach
 
 from . import scheduler
+from .assessment import UNSUBMITTED_COACH_DRAFT
 from .capacity import coach_occupancy_bookings, held_coach_slots
-from .models import Booking, MemberDetail, OrderDiscountUsage, Reservation, ReservationGroup
+from .models import Booking, CourseEvaluation, MemberDetail, OrderDiscountUsage, Reservation, ReservationGroup
 from .operations import record_order_revision
 from .schedule_publication import (
     TAIPEI, initial_publication_deadline, movable_assignments, photo_lessons, with_course_history,
@@ -410,6 +411,8 @@ def _assign_new(reservation, segments, now, new_order):
         'rule_id', 'checkout_key',
     )) if original_fields else []
     for index, ((coach, bookings), price) in enumerate(zip(segments, prices)):
+        booking_ids = [booking.pk for booking in bookings]
+        drafts = CourseEvaluation.objects.filter(UNSUBMITTED_COACH_DRAFT, booking_id__in=booking_ids)
         row = reservation
         fields = dict(price)
         if original_fields:
@@ -431,9 +434,14 @@ def _assign_new(reservation, segments, now, new_order):
                 setattr(row, field, value)
             # MySQL does not populate the primary key on bulk-created rows.
             row.save(force_insert=True, recalculate_fees=False)
-            MemberDetail.objects.bulk_create([
-                MemberDetail(**{**_reservation_fields(member), 'reservation_id': row.pk}) for member in members
-            ])
+            copies = [MemberDetail(**{**_reservation_fields(member), 'reservation_id': row.pk}) for member in members]
+            if not new_order and drafts.exists():
+                # Keep drafts attached to the same lesson and the corresponding place in the new group.
+                for member, copy in zip(members, copies):
+                    copy.save(force_insert=True)
+                    drafts.filter(member=member).update(member=copy, coach=coach)
+            else:
+                MemberDetail.objects.bulk_create(copies)
             if rejected_ids:
                 row.rejected_coaches.set(rejected_ids)
             OrderDiscountUsage.objects.bulk_create([
@@ -443,7 +451,9 @@ def _assign_new(reservation, segments, now, new_order):
             split_ids.append(row.pk)
         else:
             Reservation.objects.filter(pk=row.pk).update(**fields)
-        Booking.objects.filter(pk__in=[b.pk for b in bookings]).update(reservation_id=row.pk, is_scheduled=True)
+            if not new_order:
+                drafts.exclude(coach=coach).update(coach=coach)
+        Booking.objects.filter(pk__in=booking_ids).update(reservation_id=row.pk, is_scheduled=True)
     return split_ids
 
 
@@ -461,6 +471,9 @@ def _apply_solution(parts, solution, new_order, check):
             if coach.schedule_visibility == 'full':
                 fields['assignment_unpublished_until'] = None
             Reservation.objects.filter(pk=row.pk).update(**fields)
+            CourseEvaluation.objects.filter(
+                UNSUBMITTED_COACH_DRAFT, booking__reservation=row,
+            ).update(coach=coach)
             moved[row.group_id].append(row.pk)
     split_ids = {}
     for row_id, assigned in new.items():

@@ -3,16 +3,17 @@ from collections import defaultdict
 from datetime import datetime
 from types import SimpleNamespace
 
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
 from Coach.vehicle_models import VehiclePolicy, VehicleTrip
 from Coach.vehicle_payroll import JAPAN_TIME
 from Coursekit.models import CourseTemplate
 from Resorts.models import Resorts
+from booking.assessment import UNSUBMITTED_COACH_DRAFT
 from booking.capacity import slot_unavailable_reasons
 from booking.closures import active_booking_closures
-from booking.models import Booking, Payment
+from booking.models import Booking, CourseEvaluation, Payment
 from booking.operations import outstanding_amendments, resolve_payment_account
 from .manual_notifications import NotificationConflict
 
@@ -35,9 +36,10 @@ def move_block_reason(group):
     if active.filter(shared_course_class__isnull=False).exists():
         return '跨訂單團體班請使用整班調整'
     now = timezone.localtime(timezone=JAPAN_TIME)
+    evaluations = CourseEvaluation.all_objects.filter(booking_id=OuterRef('pk')).exclude(UNSUBMITTED_COACH_DRAFT)
     if active.filter(status='completed').exists() or Booking.objects.live().filter(reservation__in=active).filter(
         Q(date__lt=now.date()) | Q(date=now.date(), start_time__lte=now.time())
-        | Q(evaluations__isnull=False) | Q(payroll_lines__isnull=False),
+        | Q(Exists(evaluations)) | Q(payroll_lines__isnull=False),
     ).exists():
         return '訂單已有開始、完課、評量或薪資紀錄，整組不可更換雪場'
     return ''
