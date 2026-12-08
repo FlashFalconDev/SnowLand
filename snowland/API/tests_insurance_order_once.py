@@ -10,6 +10,7 @@ from threading import Event
 from unittest import skipUnless
 from unittest.mock import patch
 
+from django.contrib import admin
 from django.contrib.auth.models import User
 from django.db import connection, connections
 from django.db.models import FileField
@@ -600,8 +601,12 @@ class BindingOrderRelocationTests(OrderInsuranceFixtures):
         evaluation, _ = CourseEvaluation.objects.get_or_create(
             booking=self.target_course.bookings.get(), member=self.target,
         )
-        return self.api.patch(f'/api/admin/snowland/evaluations/{evaluation.pk}/learner-profile/', {
-            'profile_id': self.profile_to_bind.pk, 'verified': True,
+        url = f'/api/admin/snowland/evaluations/{evaluation.pk}/learner-profile/'
+        # The page loads first, so any change made while saving happens after this version.
+        loaded = self.api.get(url, HTTP_X_CAMPUS_ID=str(self.campus_a.pk))
+        self.assertEqual(loaded.status_code, 200, loaded.data)
+        return self.api.patch(url, {
+            'profile_id': self.profile_to_bind.pk, 'verified': True, 'link_version': loaded.data['data']['link_version'],
         }, format='json', HTTP_X_CAMPUS_ID=str(self.campus_a.pk))
 
     def assert_rejected_without_writing(self, module, change, send):
@@ -660,6 +665,53 @@ class BindingOrderRelocationTests(OrderInsuranceFixtures):
         self.target.refresh_from_db()
         self.assertIsNone(self.target.learner_id)
 
+    def open_link_page(self):
+        evaluation = CourseEvaluation.objects.create(booking=self.target_course.bookings.get(), member=self.target)
+        url = f'/api/admin/snowland/evaluations/{evaluation.pk}/learner-profile/'
+        response = self.api.get(url)
+        self.assertEqual(response.status_code, 200, response.data)
+        return evaluation, url, response.data['data']['link_version']
+
+    def link(self, url, **payload):
+        return self.api.patch(url, {'profile_id': self.profile_to_bind.pk, 'verified': True, **payload}, format='json')
+
+    def test_admin_binding_rejects_a_version_loaded_before_a_repoint(self):
+        """The evaluation moves after the page loaded and before the manager saves."""
+        for label, other_course in (('same course group', self.target_course),
+                                    ('other course group', self.course(1, status='confirmed'))):
+            with self.subTest(label):
+                CourseEvaluation.objects.all().delete()
+                existing = self.learner('QA 原有綁定')
+                other = self.place(other_course, existing)
+                evaluation, url, version = self.open_link_page()
+                CourseEvaluation.objects.filter(pk=evaluation.pk).update(
+                    member=other, booking=other_course.bookings.get(),
+                )
+
+                response = self.link(url, link_version=version)
+
+                self.assertEqual(response.status_code, 409, response.data)
+                self.assertEqual(response.data['msg'], '評量資料已被更新，請重新載入後再核對')
+                other.refresh_from_db()
+                self.target.refresh_from_db()
+                self.assertEqual(other.learner_id, existing.pk)
+                self.assertIsNone(self.target.learner_id)
+                reloaded = self.api.get(url).data['data']['link_version']
+                self.assertNotEqual(reloaded, version)
+                self.assertEqual(self.link(url, link_version=reloaded).status_code, 200)
+
+    def test_admin_binding_requires_the_loaded_version(self):
+        _, url, version = self.open_link_page()
+        for payload in ({}, {'link_version': ''}, {'link_version': None}, {'link_version': 1}):
+            with self.subTest(payload=payload):
+                self.assertEqual(self.link(url, **payload).status_code, 409)
+                self.target.refresh_from_db()
+                self.assertIsNone(self.target.learner_id)
+        response = self.link(url, link_version=version)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.target.refresh_from_db()
+        self.assertEqual(self.target.learner_id, self.profile_to_bind.pk)
+
     def test_both_entries_still_bind_when_nothing_moved(self):
         for module, send in ((learning_views, self.member_bind), (admin_learning_views, self.admin_bind)):
             with self.subTest(entry=module.__name__):
@@ -670,8 +722,27 @@ class BindingOrderRelocationTests(OrderInsuranceFixtures):
                 self.assertEqual(self.target.learner_id, self.profile_to_bind.pk)
 
 
-class StaleDjangoAdminFormTests(OrderInsuranceFixtures):
-    """A Django Admin page opened before a server write must not undo it."""
+class DjangoAdminInsuranceReadOnlyTests(OrderInsuranceFixtures):
+    """Django Admin shows insurance records and never writes them, even from a page opened earlier."""
+
+    FIELDS = (
+        'insurance_data', 'pre_course_answers', 'insurance_completed_at', 'insurance_processing_status',
+        'insurance_processing_updated_at', 'insurance_processing_updated_by', 'insurance_premium_amount',
+        'insurance_premium_currency', 'insurance_premium_ledger_key',
+    )
+    FORGED = {
+        'insurance_data': json.dumps({'full_name': 'QA 偽造', 'id_number': 'A123456789', 'id_version': 99}),
+        'pre_course_answers': json.dumps({
+            'insurance': {'answers': {'qa': 'forged'}}, 'insurance_form_version': 99, 'insurance_sync_pending': {},
+            'insurance_intake_started': False, 'insurance_ever_submitted': False,
+        }),
+        'insurance_completed_at_0': '2000-01-01', 'insurance_completed_at_1': '00:00:00',
+        'insurance_processing_status': 'insured',
+        'insurance_processing_updated_at_0': '2000-01-01', 'insurance_processing_updated_at_1': '00:00:00',
+        'insurance_premium_amount': '99', 'insurance_premium_currency': 'TWD',
+        'insurance_premium_ledger_key': '00000000-0000-0000-0000-000000000001',
+        'loaded_insurance_revision': '0:0',
+    }
 
     def setUp(self):
         super().setUp()
@@ -690,8 +761,7 @@ class StaleDjangoAdminFormTests(OrderInsuranceFixtures):
         form = response.context['adminform'].form
         data = {}
         for name in form.fields:
-            bound = form[name]
-            value = bound.value()
+            value = form[name].value()
             if value is None or value is False or isinstance(form.fields[name], FileField):
                 continue
             if isinstance(value, datetime):
@@ -702,74 +772,74 @@ class StaleDjangoAdminFormTests(OrderInsuranceFixtures):
         return data
 
     def submit(self, draft):
-        response = self.client.post(self.url, draft)
+        """Save the page with one ordinary change, which must still be stored."""
+        response = self.client.post(self.url, {**draft, 'age_range': '36-45y'})
+        self.assertEqual(response.status_code, 302)
         self.target.refresh_from_db()
-        return response
+        self.assertEqual(self.target.age_range, '36-45y')
 
-    def test_form_opened_before_a_copy_is_rejected_and_nothing_is_overwritten(self):
-        draft = self.open_form()
-        self.save_form(self.source)
+    def stored(self):
         self.target.refresh_from_db()
-        copied = (self.target.insurance_data, self.target.pre_course_answers, self.target.insurance_completed_at)
+        return {name: getattr(self.target, name) for name in (*self.FIELDS[:5], 'insurance_processing_updated_by_id',
+                                                              *self.FIELDS[6:])}
+
+    def process_target(self):
+        """The cross-group copy followed by the operations report."""
+        self.save_form(self.source)
+        self.report_processing(self.target, 'processing')
+
+    def test_insurance_fields_are_read_only_and_other_fields_stay_editable(self):
+        self.process_target()
+        response = self.client.get(self.url)
+        admin_form = response.context['adminform']
+        for name in self.FIELDS:
+            self.assertIn(name, admin_form.readonly_fields)
+            self.assertNotIn(name, admin_form.form.fields)
+            self.assertNotContains(response, f'name="{name}')
+        for name in ('age_range', 'filled_by', 'learner', 'media_consent', 'waiver_signature', 'is_active'):
+            self.assertIn(name, admin_form.form.fields)
+
+    def test_forged_values_are_ignored(self):
+        self.process_target()
+        before = self.stored()
+        self.assertEqual(before['insurance_data']['id_version'], 1)
+
+        self.submit({**self.open_form(), **self.FORGED, 'insurance_processing_updated_by': self.buyer.pk})
+
+        self.assertEqual(self.stored(), before)
+
+    def test_page_opened_before_a_copy_and_a_processing_report_keeps_both(self):
+        draft = self.open_form()
+        self.process_target()
+        before = self.stored()
+        self.assertEqual(before['insurance_processing_status'], 'processing')
+        self.assertEqual(before['insurance_processing_updated_by_id'], self.superuser.pk)
+        self.assertIsNotNone(before['insurance_processing_updated_at'])
+        self.assertIs(before['pre_course_answers'][INSURANCE_EVER_SUBMITTED], True)
+        self.assertIs(before['pre_course_answers'][INSURANCE_INTAKE_STARTED], True)
         self.assertEqual(insurance_order_sync.form_version(self.target), 1)
 
-        response = self.submit(draft)
+        self.submit({**draft, **self.FORGED})
 
-        self.assertContains(response, '請重新載入後再修改')
-        self.assertEqual(
-            (self.target.insurance_data, self.target.pre_course_answers, self.target.insurance_completed_at), copied,
-        )
+        self.assertEqual(self.stored(), before)
 
-    def test_reloaded_form_saves_and_keeps_the_server_keys(self):
-        self.save_form(self.source)
+    def test_writes_made_while_the_save_is_running_are_kept(self):
+        """The row has been read for the form, then the copy and the report land before the save."""
+        admin_class = type(admin.site._registry[MemberDetail])
+        save_model = admin_class.save_model
+        written = {}
+
+        def write_then_save(model_admin, *args):
+            self.process_target()
+            written.update(self.stored())
+            save_model(model_admin, *args)
+
         draft = self.open_form()
-        # Hand-edited JSON that drops every server key.
-        draft['pre_course_answers'] = '{}'
-        data = json.loads(draft['insurance_data'])
-        data.pop('id_version')
-        draft['insurance_data'] = json.dumps({**data, 'nickname': 'QA 承辦修改'})
+        with patch.object(admin_class, 'save_model', write_then_save):
+            self.submit(draft)
 
-        response = self.submit(draft)
-
-        self.assertEqual(response.status_code, 302)
-        self.assertEqual(self.target.insurance_data['nickname'], 'QA 承辦修改')
-        self.assertEqual(self.target.insurance_data['id_version'], 1)
-        self.assertEqual(insurance_order_sync.form_version(self.target), 1)
-        self.assertIs(self.target.pre_course_answers[INSURANCE_INTAKE_STARTED], True)
-
-    def test_form_opened_before_a_pending_marker_keeps_the_marker(self):
-        self.target.insurance_data = {'full_name': 'QA 不同姓名'}
-        self.target.save(update_fields=['insurance_data'])
-        draft = self.open_form()
-        self.save_form(self.source)
-        self.target.refresh_from_db()
-        self.assertIsNotNone(insurance_order_sync.pending_notice(self.target))
-
-        response = self.submit(draft)
-
-        self.assertEqual(response.status_code, 302)
-        self.assertIsNotNone(insurance_order_sync.pending_notice(self.target))
-
-    def test_form_opened_before_processing_keeps_the_submission_history(self):
-        draft = self.open_form()
-        answers = {INSURANCE_EVER_SUBMITTED: True, INSURANCE_INTAKE_STARTED: True}
-        MemberDetail.objects.filter(pk=self.target.pk).update(pre_course_answers=answers)
-
-        response = self.submit(draft)
-
-        self.assertEqual(response.status_code, 302)
-        self.assertIs(self.target.pre_course_answers[INSURANCE_EVER_SUBMITTED], True)
-        self.assertIs(self.target.pre_course_answers[INSURANCE_INTAKE_STARTED], True)
-
-    def test_form_opened_before_an_identity_correction_is_rejected(self):
-        draft = self.open_form()
-        corrected = {'id_type': 'national_id', 'id_number': 'I234567895', 'id_version': 1}
-        MemberDetail.objects.filter(pk=self.target.pk).update(insurance_data=corrected)
-
-        response = self.submit(draft)
-
-        self.assertContains(response, '請重新載入後再修改')
-        self.assertEqual(self.target.insurance_data, corrected)
+        self.assertEqual(written['insurance_processing_status'], 'processing')
+        self.assertEqual(self.stored(), written)
 
 
 @skipUnless(connection.vendor == 'mysql', '需要 MySQL 的列鎖；SQLite 沒有 SELECT FOR UPDATE')

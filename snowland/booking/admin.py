@@ -3,16 +3,9 @@ from django.contrib import admin
 from django.db.models import FileField
 
 from .evaluation_display_names import set_evaluation_display_name
-from .insurance_cutoff import (
-    INSURANCE_CUTOFF_MESSAGE, INSURANCE_EVER_SUBMITTED, INSURANCE_INTAKE_STARTED, changes_insurance_fields,
-    insurance_course_dates, insurance_cutoff_date, insurance_intake_closed, preserve_insurance_intake,
-)
-from .insurance_identity import identity_version
-from .insurance_order_sync import FORM_VERSION_KEY, PENDING_KEY, form_version, lock_order
 from .media_files import PrivateCourseMediaStorage
 from .models import (
-    InsuranceLedgerEntry, InsurancePrepaidAccount, InsuranceReconciliation, MemberDetail, Reservation,
-    ReservationGroup,
+    InsuranceLedgerEntry, InsurancePrepaidAccount, InsuranceReconciliation, Reservation, ReservationGroup,
 )
 from .order_archive import SCOPES
 
@@ -121,95 +114,27 @@ class PaymentArchiveAdmin(ArchivedOrderAdmin):
     form = PaymentAdminForm
 
 
-SERVER_ANSWER_KEYS = (INSURANCE_INTAKE_STARTED, INSURANCE_EVER_SUBMITTED, FORM_VERSION_KEY, PENDING_KEY)
-STALE_ADMIN_FORM = '這筆保險資料在表單開啟後已更新，本次修改未儲存。請重新載入後再修改。'
-
-
-def insurance_revision(member):
-    """Changes whenever the server copies a form into the place or its identity document changes."""
-    data = member.insurance_data if isinstance(member.insurance_data, dict) else {}
-    return f'{form_version(member)}:{identity_version(data)}'
-
-
-class MemberDetailAdminForm(forms.ModelForm):
-    loaded_insurance_revision = forms.CharField(required=False, widget=forms.HiddenInput)
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.fields['loaded_insurance_revision'].initial = insurance_revision(self.instance)
-
-    def _locked_current(self):
-        """The stored row, locked until the admin transaction ends."""
-        if not self.instance.pk:
-            return self.instance
-        rows = MemberDetail.all_objects.filter(pk=self.instance.pk)
-        group_id = rows.values_list('reservation__group_id', flat=True).first()
-        if group_id:
-            lock_order(group_id)
-        return rows.select_for_update().get()
-
-    def _keep_server_keys(self, data, saved):
-        """Server-maintained keys always come from the stored row, never from the submitted JSON."""
-        if 'pre_course_answers' in data:
-            answers = data['pre_course_answers']
-            if isinstance(answers, dict):
-                answers = {key: value for key, value in answers.items() if key not in SERVER_ANSWER_KEYS}
-            answers = preserve_insurance_intake(saved, answers)
-            stored = saved.pre_course_answers if isinstance(saved.pre_course_answers, dict) else {}
-            kept = {key: stored[key] for key in (FORM_VERSION_KEY, PENDING_KEY) if key in stored}
-            if kept:
-                answers = {**(answers if isinstance(answers, dict) else {}), **kept}
-            data['pre_course_answers'] = answers
-        insurance = data.get('insurance_data')
-        stored = saved.insurance_data if isinstance(saved.insurance_data, dict) else {}
-        if 'id_version' in stored:
-            data['insurance_data'] = {**(insurance if isinstance(insurance, dict) else {}),
-                                      'id_version': stored['id_version']}
-
-    def clean(self):
-        data = super().clean()
-        saved = self._locked_current()
-        if saved.pk and (data.get('loaded_insurance_revision') or '0:0') != insurance_revision(saved):
-            raise forms.ValidationError(STALE_ADMIN_FORM)
-        reservation = data.get('reservation')
-        if not reservation or not reservation.group.client_id:
-            self._keep_server_keys(data, saved)
-            return data
-        answers = data.get('pre_course_answers')
-        old_answers = saved.pre_course_answers
-        new_answers = isinstance(answers, dict) and answers.get('insurance', {}) != (
-            old_answers.get('insurance', {}) if isinstance(old_answers, dict) else {}
-        )
-        new_request = (
-            (data.get('insurance_completed_at') and not saved.insurance_completed_at)
-            or changes_insurance_fields(data.get('insurance_data'), saved.insurance_data)
-            or new_answers
-        )
-        if new_request and insurance_intake_closed(
-            saved, insurance_cutoff_date(reservation.group.client),
-            dates=insurance_course_dates(reservation),
-        ):
-            raise forms.ValidationError(INSURANCE_CUTOFF_MESSAGE)
-        self._keep_server_keys(data, saved)
-        return data
-
-
 class MemberDetailAdmin(ArchivedOrderAdmin):
-    form = MemberDetailAdminForm
+    # Insurance records change only through the member form and the console, which validate and lock them.
+    # pre_course_answers is one JSON column, so its other sections are read-only here too.
     readonly_fields = [
         *ArchivedOrderAdmin.readonly_fields,
-        'insurance_premium_amount', 'insurance_premium_currency',
-        'insurance_processing_status', 'insurance_premium_ledger_key',
+        'insurance_data', 'pre_course_answers', 'insurance_completed_at',
+        'insurance_processing_status', 'insurance_processing_updated_at', 'insurance_processing_updated_by',
+        'insurance_premium_amount', 'insurance_premium_currency', 'insurance_premium_ledger_key',
     ]
 
     def save_model(self, request, obj, form, change):
-        if change:
-            saved = self.model.all_objects.select_for_update().only(
-                'user', 'guardian', 'learner', 'evaluation_display_name',
-            ).get(pk=obj.pk)
-            obj.evaluation_display_name = saved.evaluation_display_name
-        super().save_model(request, obj, form, change)
-        if change and (saved.user_id, saved.guardian_id, saved.learner_id) != (obj.user_id, obj.guardian_id, obj.learner_id):
+        if not change:
+            super().save_model(request, obj, form, change)
+            return
+        saved = self.model.all_objects.select_for_update().only(
+            'user', 'guardian', 'learner', 'evaluation_display_name',
+        ).get(pk=obj.pk)
+        obj.evaluation_display_name = saved.evaluation_display_name
+        # Write only what the form can edit, so an insurance write made during this request survives.
+        obj.save(update_fields=[field.name for field in obj._meta.concrete_fields if field.name in form.fields])
+        if (saved.user_id, saved.guardian_id, saved.learner_id) != (obj.user_id, obj.guardian_id, obj.learner_id):
             set_evaluation_display_name(obj, None, actor=request.user)
 
 

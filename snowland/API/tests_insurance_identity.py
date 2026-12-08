@@ -5,7 +5,6 @@ from uuid import uuid4
 
 from django.contrib.auth.models import User
 from django.db import connections
-from django.forms import modelform_factory
 from django.test import SimpleTestCase, TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
 
@@ -14,7 +13,6 @@ from API.tests_insurance_ledger import authenticated, premium_data
 from Client.models import Client, ModuleInfo, ModuleSetting
 from Control.models import TenantStaffMembership, TenantStaffPosition
 from Resorts.models import Campus
-from booking.admin import MemberDetailAdminForm
 from booking.insurance_cutoff import insurance_cutoff_date
 from booking.insurance_identity import insurance_id_valid
 from booking.insurance_ledger import append_entry
@@ -136,18 +134,6 @@ class InsuranceIdentityApiTests(InsuranceIdentityFixtures, TestCase):
         finished = self.site.post(MEMBER_URL, self.member_payload({'address': 'QA 地址'}, insurance_id_version=1), format='json')
         self.assertEqual(finished.status_code, 200, finished.data)
         self.assertTrue(finished.data['insurance_completed'])
-
-    def test_django_admin_blocks_new_documents_at_cutoff(self):
-        self.add_lesson_at_cutoff()
-        form_class = modelform_factory(MemberDetail, form=MemberDetailAdminForm,
-            fields=('reservation', 'insurance_data', 'pre_course_answers'))
-        form = form_class(instance=self.member, data={
-            'reservation': self.member.reservation_id,
-            'insurance_data': document_data(NATIONAL),
-            'pre_course_answers': {'insurance_intake_started': True},
-        })
-        self.assertFalse(form.is_valid())
-        self.assertIn('加保截止', str(form.non_field_errors()))
 
     def test_member_can_save_blank_then_normalized_documents(self):
         draft = self.site.post(MEMBER_URL, self.member_payload(), format='json')

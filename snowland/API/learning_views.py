@@ -9,6 +9,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
 from django.http import Http404
 from django.shortcuts import get_object_or_404
+from django.utils.crypto import salted_hmac
 from rest_framework.parsers import JSONParser, MultiPartParser
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
@@ -185,6 +186,16 @@ class ManagerCourseAlbumAPI(PayrollCsrfMixin, APIView):
         return delete_album_asset(request, manager_album_bookings(request), booking_id, manager=True)
 
 
+STALE_EVALUATION_LINK = '評量資料已被更新，請重新載入後再核對'
+
+
+def evaluation_link_version(evaluation, place):
+    """Opaque token for the seat, session and course groups that the manager reviews."""
+    parts = (evaluation.pk, evaluation.member_id, evaluation.booking_id,
+             evaluation.booking.reservation_id, place.reservation_id)
+    return salted_hmac('evaluation-learner-link', ':'.join(map(str, parts)), algorithm='sha256').hexdigest()
+
+
 class EvaluationLearnerLinkViewSet(CourseEvaluationAdminViewSet):
     """Use the existing evaluation and campus authorization for legacy links."""
     http_method_names = ['get', 'patch', 'head', 'options']
@@ -196,12 +207,15 @@ class EvaluationLearnerLinkViewSet(CourseEvaluationAdminViewSet):
             return Response({'code': 200, 'data': {
                 'profiles': profile_options(request.tenant, place_owner_id(place)),
                 'current_id': place.learner_id,
+                'link_version': evaluation_link_version(evaluation, place),
             }})
         if not isinstance(request.data, Mapping) or request.data.get('verified') is not True:
             return Response({'msg': '請先核對這兩筆資料屬於同一位學員'}, status=400)
-        # The seat the manager reviewed; a binding must never follow the evaluation to another one.
-        expected = (evaluation.member_id, evaluation.booking_id, evaluation.booking.reservation_id,
-                    place.reservation_id)
+        # A binding must never follow the evaluation to another seat: neither one repointed since
+        # the manager's page loaded (link_version) nor one repointed during this request (expected).
+        # A missing link_version is stale too, so it gets the same 409.
+        reviewed = request.data.get('link_version')
+        expected = evaluation_link_version(evaluation, place)
         with transaction.atomic():
             order_id = place.reservation.group_id
             lock_order(order_id)
@@ -215,9 +229,9 @@ class EvaluationLearnerLinkViewSet(CourseEvaluationAdminViewSet):
                 MemberDetail.objects.live().filter(reservation__group_id=order_id), pk=current.member_id,
             )
             get_object_or_404(Reservation.objects.live(), pk=place.reservation_id, group_id=order_id)
-            if expected != (current.member_id, current.booking_id, current.booking.reservation_id,
-                            place.reservation_id):
-                return Response({'msg': '評量對應的學員名額已變更，請重新載入後再核對'}, status=409)
+            version = evaluation_link_version(current, place)
+            if reviewed != version or expected != version:
+                return Response({'msg': STALE_EVALUATION_LINK}, status=409)
             try:
                 bind_profile(place, request.data.get('profile_id'), client=request.tenant, actor=request.user)
             except ValueError as exc:
