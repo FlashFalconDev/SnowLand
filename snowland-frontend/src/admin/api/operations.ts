@@ -26,6 +26,8 @@ export interface PayRule {
 export interface PayrollCoach {
   id: number; name: string; campus_ids: number[]; can_manage: boolean
   referral_campus_ids?: number[]
+  /** Campuses whose orders hold this coach's lessons after a cross-campus move. */
+  lesson_campus_ids?: number[]
 }
 
 export interface PayrollSettlement {

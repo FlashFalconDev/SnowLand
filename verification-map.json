@@ -2,6 +2,31 @@
   "version": 1,
   "features": [
     {
+      "id": "order-amendment-cross-campus",
+      "name": "改單切換到其他校區的雪場",
+      "routes": {
+        "edit": "/{client_code}/console/orders/edit",
+        "quote": "/api/admin/{client_code}/orders/{id}/amendment-quote/",
+        "confirm": "/api/admin/{client_code}/orders/{id}/amendment-confirm/"
+      },
+      "permission": "修改與排課，且校區授權範圍同時包含原校區與目標校區。",
+      "testEnvironment": "隔離 MySQL 8.4 或記憶體 SQLite，使用兩個營運校區、各自雪場定價與教練的合成訂單。",
+      "checks": [
+        {
+          "id": "order-amendment-cross-campus-api",
+          "command": "cd snowland; python manage.py test API.tests_order_amendment_cross_campus API.tests_order_amendment_resorts --settings=snowland.test_settings",
+          "expected": "缺雙邊授權時沒有選項且試算與確認被拒。缺價格或記帳選擇被拒。重算、沿用、手動三種應收與差額正確。記在新校區改變訂單校區；其他組仍在原校區時拒絕。無教練、名額不足整筆回滾。幣別或收款帳戶不符拒絕。簽署與保險重辦。稽核欄位完整。留在原校區的課程之後仍可用目標校區教練排課、改時與結算薪資。同校區換場行為不變。"
+        },
+        {
+          "id": "order-amendment-cross-campus-console",
+          "command": "cd snowland-frontend; cmd /c npm test",
+          "tests": ["tests/test-amendment-cross-campus.cjs"],
+          "viewports": ["1440x1000", "390x844"],
+          "expected": "選到其他校區雪場即跳出選擇視窗，預設重算與記在新校區，手動須填金額與理由。套用前不能預覽或保存。同校區不跳視窗。畫面提示保險與聲明書需重新辦理。手機寬度沒有水平捲動。"
+        }
+      ]
+    },
+    {
       "id": "coach-vehicle-lesson-resorts",
       "name": "教練十天排車雪場與教練名單",
       "routes": {
