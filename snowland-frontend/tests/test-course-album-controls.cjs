@@ -18,7 +18,7 @@ function walk(node, matches) {
   return [...(matches(node) ? [node] : []), ...React.Children.toArray(node.props?.children).flatMap(child => walk(child, matches))]
 }
 
-function harness() {
+function harness({coarse = false, canShare, share, fetch} = {}) {
   let album = {
     assets: [
       {id: 51, can_delete: true, type: 'photo', url: '/private/photo', tagged_member_ids: [9]},
@@ -35,6 +35,7 @@ function harness() {
   const removed = []
   const fetched = []
   const confirmed = []
+  const downloads = []
   let stateIndex, refIndex, mutationIndex, pendingRequest, queryOptions
   let failUpload = true
   let failDelete = true
@@ -116,8 +117,13 @@ function harness() {
   }
   const exports = {}
   vm.runInNewContext(outputText, {
-    require: name => modules[name], exports, FormData: UploadForm, AbortController,
-    window: {confirm: message => { confirmed.push(message); return acceptDelete }},
+    require: name => modules[name], exports, FormData: UploadForm, AbortController, DOMException, File, fetch,
+    navigator: {canShare, share},
+    window: {
+      confirm: message => { confirmed.push(message); return acceptDelete },
+      matchMedia: query => ({matches: query === '(pointer: coarse)' && coarse}),
+      location: {assign: url => downloads.push(url)},
+    },
   })
   return {
     render(coachView = true) {
@@ -129,7 +135,7 @@ function harness() {
     result: index => mutations[index].result,
     fetch: () => queryOptions.queryFn(),
     refetches: () => refetches,
-    posted, removed, fetched, confirmed,
+    posted, removed, fetched, confirmed, downloads,
   }
 }
 
@@ -238,7 +244,89 @@ async function testDeletion() {
   assert.match(renderToStaticMarkup(removed), /已刪除相簿附件/)
 }
 
-Promise.resolve().then(testUploads).then(testDeletion).catch(error => {
+const downloadButtons = tree => walk(tree, node => node.type === 'button' && node.props.children === '下載')
+const photoDownload = '/private/photo?download=1'
+const videoDownload = '/private/video?download=1'
+const photoName = '20261213_0741_01.jpg'
+const videoName = '20261213_0741_02.mov'
+const downloadResponse = (name, type) => new Response('media bytes', {headers: {
+  'Content-Disposition': 'attachment; filename="' + name + '"',
+  'Content-Type': type,
+}})
+
+async function testMobileShare() {
+  const shared = []
+  const shareable = []
+  let finishFetch
+  const demo = harness({
+    coarse: true,
+    canShare: ({files}) => { shareable.push(files[0]); return true },
+    share: async ({files}) => { shared.push(files[0]) },
+    fetch: (url, {credentials, signal}) => {
+      assert.equal(url, videoDownload)
+      assert.equal(credentials, 'same-origin')
+      assert.equal(signal.aborted, false)
+      return new Promise(resolve => { finishFetch = resolve })
+    },
+  })
+  assert.equal(downloadButtons(demo.render()).length, 0)
+  const managerDownloads = downloadButtons(demo.render(false))
+  assert.equal(managerDownloads.length, 2)
+  assert.ok(managerDownloads.every(({props}) => /min-w-11 min-h-11/.test(props.className)))
+
+  const preparation = managerDownloads[1].props.onClick()
+  assert.equal(button(demo.render(false), '準備下載中…').props.disabled, true)
+  finishFetch(downloadResponse(videoName, 'video/quicktime'))
+  await preparation
+  assert.deepEqual(shared, [])
+  const save = button(demo.render(false), '儲存或分享').props.onClick()
+  assert.equal(shared.length, 1)
+  assert.equal(shared[0], shareable[0])
+  assert.ok(shared[0] instanceof File)
+  assert.equal(shared[0].name, videoName)
+  assert.equal(shared[0].type, 'video/quicktime')
+  assert.equal(await shared[0].text(), 'media bytes')
+  await save
+  assert.deepEqual(demo.downloads, [])
+}
+
+async function testDownloadFallbacks() {
+  const desktop = harness({
+    canShare: () => true,
+    share: async () => assert.fail('The desktop button uses attachment download'),
+    fetch: async () => assert.fail('The desktop button does not fetch a blob'),
+  })
+  await downloadButtons(desktop.render(false))[0].props.onClick()
+  assert.deepEqual(desktop.downloads, [photoDownload])
+
+  const unsupported = harness({coarse: true})
+  await downloadButtons(unsupported.render(false))[1].props.onClick()
+  assert.deepEqual(unsupported.downloads, [videoDownload])
+
+  const rejectedType = harness({
+    coarse: true,
+    canShare: () => false,
+    share: async () => assert.fail('An unsupported file must not be shared'),
+    fetch: async () => downloadResponse(photoName, 'image/jpeg'),
+  })
+  await downloadButtons(rejectedType.render(false))[0].props.onClick()
+  assert.deepEqual(rejectedType.downloads, [photoDownload])
+
+  for (const errorName of ['NotAllowedError', 'AbortError']) {
+    const rejectedShare = harness({
+      coarse: true,
+      canShare: () => true,
+      share: async () => { throw new DOMException('Sharing ended', errorName) },
+      fetch: async () => downloadResponse(photoName, 'image/jpeg'),
+    })
+    await downloadButtons(rejectedShare.render(false))[0].props.onClick()
+    await button(rejectedShare.render(false), '儲存或分享').props.onClick()
+    assert.deepEqual(rejectedShare.downloads, errorName === 'AbortError' ? [] : [photoDownload])
+    assert.equal(walk(rejectedShare.render(false), node => node.props.role === 'alert').length, 0)
+  }
+}
+
+Promise.resolve().then(testUploads).then(testDeletion).then(testMobileShare).then(testDownloadFallbacks).catch(error => {
   console.error(error)
   process.exitCode = 1
 })
