@@ -12,17 +12,18 @@ export default function InsuranceExtraDays({ order, canManage }: { order?: Insur
     onSettled: () => qc.invalidateQueries({ queryKey: ['admin', 'insurance-records'] }),
   })
   if (!order || !canManage) return null
-  const chosen = new Set((order.order_extra_days ?? []).map(item => item.date))
+  const notes = new Map((order.order_extra_days ?? []).map(item => [item.date, item.note]))
+  const chosen = new Set(notes.keys())
   const days = Array.from(new Set([...(order.order_addable_days ?? []), ...chosen])).sort()
   if (!days.length) return null
   return <details className="rounded-lg border border-gray-200 px-3 text-xs text-gray-700 dark:border-gray-600 dark:text-gray-200">
     <summary className="min-h-11 cursor-pointer py-3 font-semibold">設定加保日（已勾 {chosen.size} 天）</summary>
-    <p className="leading-6">只列出首末上課日之間、沒有課且尚未超過加保截止的日期。勾選只記錄要加保，不會自動向保險公司投保。</p>
+    <p className="leading-6">可新增的日期須在首末上課日之間且沒有課；加保日期距今天須多於收件要求的提前天數（台北時間）。改課後仍保留已勾日期並標示請核對。勾選只記錄要加保，不會自動向保險公司投保。</p>
     {order.order_extra_days_locked && <p className="mt-1 text-amber-800 dark:text-amber-200">此訂單已有送件、投保或保費紀錄，加保日不可新增或取消。</p>}
     <div className="my-2 flex flex-wrap gap-x-4">{days.map(day => <label key={day} className="flex min-h-11 items-center gap-2">
       <input type="checkbox" checked={chosen.has(day)} disabled={save.isPending || order.order_extra_days_locked}
         onChange={event => save.mutate({ date: day, selected: event.target.checked })} />
-      {day}
+      {day}{notes.get(day) ? `（${notes.get(day)}）` : ''}
     </label>)}</div>
   </details>
 }

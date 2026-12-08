@@ -69,7 +69,7 @@ export function InsuranceOrderHeader({ rows, order }: { rows?: InsuranceRecord[]
     <h4 className="text-sm font-semibold text-gray-900 dark:text-white">訂單 {first.sn || first.order_number}</h4>
     <p>{orderDates ? '整單上課日' : '名單內上課日'}：{dates.join('、') || '尚無有效上課日'}</p>
     {!!gaps.length && <p className="font-medium text-amber-800 dark:text-amber-200">中間沒課：{gaps.join('、')}</p>}
-    {!!extras.length && <p className="font-medium text-cyan-800 dark:text-cyan-200">加保日（沒有課程）：{extras.map(item => item.note ? `${item.date}（${item.note}）` : item.date).join('、')}</p>}
+    {!!extras.length && <p className="font-medium text-cyan-800 dark:text-cyan-200">加保日：{extras.map(item => item.note ? `${item.date}（${item.note}）` : item.date).join('、')}</p>}
     {first.order_pending_count !== undefined && <p>已建學員資料的待填人數：{first.order_pending_count}</p>}
     {!!first.order_cutoff_missing_count && <p className="text-amber-800 dark:text-amber-200">已截止欠件人數：{first.order_cutoff_missing_count}</p>}
     {!!first.order_unbuilt_count && <p className="text-amber-800 dark:text-amber-200">尚未建立學員資料的名額：{first.order_unbuilt_count}</p>}
@@ -97,7 +97,7 @@ export default function InsuranceCalendar({ rows, orders = [], selectedDate, onS
       <h3 aria-live="polite" className="font-semibold text-gray-900 dark:text-white">{month.replace('-',' 年 ')} 月</h3>
       <div className="flex flex-wrap gap-2"><button aria-label="保險月曆上一個月" className={button} onClick={()=>move(-1)}>上月</button><button className={button} onClick={()=>{setMonth(thisMonth);onSelect('')}}>本月</button><button aria-label="保險月曆下一個月" className={button} onClick={()=>move(1)}>下月</button></div>
     </div>
-    <p className="my-3 text-xs leading-6 text-gray-600 dark:text-gray-300">依上課日期查看目前篩選的學員；點日期看下方名單。同一學員當日只計一次。數字只計保險資料與投保進度，聲明書版本請看下方名單。資料填齊不代表已投保。下方名單依訂單分組，同單同色邊框；整單上課日、中間沒課與待填人數不受篩選影響。待填人數只計有有效堂次的課程組中，已建學員資料、保險資料待填且尚可收件者，已超過加保截止的欠件另列；尚未建立學員資料的名額依已訂人數另計；同一位已連結學員檔案的人分在不同課程組只計一人待填，未連結學員檔案的名額各自計算。加保日是承辦另外勾選、沒有課程的投保日，不計入當天學員人數。選日期後，訂單依整單上課日與加保日列出，當天沒有學員資料列的訂單也會顯示摘要；學員人數只計當天的學員資料。</p>
+    <p className="my-3 text-xs leading-6 text-gray-600 dark:text-gray-300">依上課日期查看目前篩選的學員；點日期看下方名單。同一學員當日只計一次。數字只計保險資料與投保進度，聲明書版本請看下方名單。資料填齊不代表已投保。下方名單依訂單分組，同單同色邊框；整單上課日、中間沒課與待填人數不受篩選影響。待填人數只計有有效堂次的課程組中，已建學員資料、保險資料待填且尚可收件者，已超過加保截止的欠件另列；尚未建立學員資料的名額依已訂人數另計；同一位已連結學員檔案的人分在不同課程組只計一人待填，未連結學員檔案的名額各自計算。加保日是承辦另外勾選的投保日，新增時須沒有課程，不計入當天學員人數；改課後仍保留，並標示與上課日重疊、超出期間或已無有效課日。選日期後，訂單依整單上課日與加保日列出，當天沒有學員資料列的訂單也會顯示摘要；學員人數只計當天的學員資料。</p>
     <div className="mb-3 flex flex-wrap gap-2 text-xs"><span className="rounded bg-amber-100 px-2 py-1 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200">資料待補</span><span className="rounded bg-blue-100 px-2 py-1 text-blue-900 dark:bg-blue-900/40 dark:text-blue-200">資料已填</span><span className="rounded bg-violet-100 px-2 py-1 text-violet-900 dark:bg-violet-900/40 dark:text-violet-200">尚未投保／處理中</span><span className="rounded bg-green-100 px-2 py-1 text-green-900 dark:bg-green-900/40 dark:text-green-200">已投保</span>{showIneligible && <span className={`${ineligibleBadge} px-2 py-1`}>不符</span>}</div>
     <div className="grid grid-cols-7 text-center text-xs text-gray-500 dark:text-gray-400">{['日','一','二','三','四','五','六'].map(day=><span className="py-2" key={day}>{day}</span>)}</div>
     <div className="grid grid-cols-7 gap-1">{days.map((day,index)=>{

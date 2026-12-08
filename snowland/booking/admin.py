@@ -4,7 +4,7 @@ from django.db.models import FileField
 
 from .evaluation_display_names import set_evaluation_display_name
 from .insurance_cutoff import (
-    INSURANCE_CUTOFF_MESSAGE, INSURANCE_INTAKE_STARTED, changes_insurance_fields,
+    INSURANCE_CUTOFF_MESSAGE, INSURANCE_EVER_SUBMITTED, INSURANCE_INTAKE_STARTED, changes_insurance_fields,
     insurance_course_dates, insurance_cutoff_date, insurance_intake_closed, preserve_insurance_intake,
 )
 from .media_files import PrivateCourseMediaStorage
@@ -142,7 +142,8 @@ class MemberDetailAdminForm(forms.ModelForm):
             raise forms.ValidationError(INSURANCE_CUTOFF_MESSAGE)
         if 'pre_course_answers' in data:
             if isinstance(answers, dict):
-                answers = {key: value for key, value in answers.items() if key != INSURANCE_INTAKE_STARTED}
+                answers = {key: value for key, value in answers.items()
+                           if key not in (INSURANCE_INTAKE_STARTED, INSURANCE_EVER_SUBMITTED)}
             data['pre_course_answers'] = preserve_insurance_intake(saved, answers)
         return data
 

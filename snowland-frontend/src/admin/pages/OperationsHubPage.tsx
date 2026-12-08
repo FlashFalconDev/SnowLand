@@ -969,7 +969,7 @@ function InsurancePanel() {
       </section>)}{currentPage === 1 && dayOnlyOrders.map(order => <section key={order.order_id} className={`space-y-2 rounded-lg border border-l-4 border-gray-200 p-3 dark:border-gray-700 ${insuranceOrderColor(order.order_id)}`}>
         <InsuranceOrderHeader order={order} />
         <InsuranceExtraDays order={order} canManage={data?.canManageExtraDays} />
-        <p className="text-xs text-gray-500 dark:text-gray-400">{insuranceIsExtraDay(order, selectedDate) ? '這天是加保日（沒有課程），僅顯示整張訂單摘要；清除日期篩選可查看學員名單，匯出 CSV 會包含此單學員。' : '這天沒有符合目前篩選的學員資料，僅顯示整張訂單摘要。'}</p>
+        <p className="text-xs text-gray-500 dark:text-gray-400">{insuranceIsExtraDay(order, selectedDate) ? '這天是加保日，僅顯示整張訂單摘要；清除日期篩選可查看學員名單，匯出 CSV 會包含此單學員。' : '這天沒有符合目前篩選的學員資料，僅顯示整張訂單摘要。'}</p>
       </section>)}{!visibleRows.length && !dayOnlyOrders.length && <Empty text={rows.length ? '找不到符合條件的學員。' : status === 'missing' ? '目前沒有待補的學員；可切換全部資料查看。' : '目前沒有符合完成狀態的學員資料。'} />}</div>
       {datedRows.length > pageSize && <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-xs text-gray-500 dark:text-gray-400"><span>共 {datedRows.length} 位，顯示第 {(currentPage - 1) * pageSize + 1}–{Math.min(currentPage * pageSize, datedRows.length)} 位</span><div className="flex gap-2"><button disabled={currentPage === 1} onClick={() => { setPage(value => Math.max(value - 1, 1)); setExpandedId(null) }} className="min-h-11 rounded-lg border border-gray-200 px-3 py-2 disabled:opacity-40 dark:border-gray-600">上一頁</button><span className="px-2 py-2">{currentPage} / {pageCount}</span><button disabled={currentPage === pageCount} onClick={() => { setPage(value => Math.min(value + 1, pageCount)); setExpandedId(null) }} className="min-h-11 rounded-lg border border-gray-200 px-3 py-2 disabled:opacity-40 dark:border-gray-600">下一頁</button></div></div>}
     </>}
@@ -1166,6 +1166,7 @@ function InsuranceProcessingForm({ row }: { row: InsuranceRecordDetail }) {
   return <form onSubmit={event => { event.preventDefault(); if (changed && valid && !save.isPending) save.mutate() }} className="mt-5 rounded-lg border border-gray-200 p-4 dark:border-gray-600">
     <h3 className="font-semibold text-gray-900 dark:text-white">投保作業回報</h3>
     <p className="mt-2 break-words text-sm text-gray-700 dark:text-gray-200">適用上課日：{row.course_dates.join('、') || '無上課日'}</p>
+    {!!row.order_extra_days?.length && <p className="mt-1 break-words text-sm font-medium text-cyan-800 dark:text-cyan-200">加保日：{row.order_extra_days.map(item => item.note ? `${item.date}（${item.note}）` : item.date).join('、')}</p>}
     <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">同一筆學員紀錄的各個上課日共用這個進度，其他課程組各自回報。</p>
     <p className="mb-4 mt-1 text-xs text-gray-500 dark:text-gray-400">這是人工作業紀錄，不會向保險公司送件，也不會改動學員資料或聲明書。金額未知可留空，不會當作0元。</p>
     {row.insurance_id_needs_review && <p className="mb-3 text-sm text-amber-800 dark:text-amber-200">請先核對證件，才能標記已投保或登錄正保費。</p>}

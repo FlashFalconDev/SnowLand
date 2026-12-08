@@ -8,12 +8,13 @@ from django.db.models import Q
 from django.utils import timezone
 
 from .insurance_cutoff import (
-    INSURANCE_ONLY_FIELDS, insurance_cutoff_date, insurance_history_exists, insurance_intake_closed,
-    preserve_insurance_intake,
+    INSURANCE_ONLY_FIELDS, insurance_cutoff_date, insurance_intake_closed, preserve_insurance_intake,
 )
-from .insurance_eligibility import RESIDENCY_KEY, insurance_operation_block, member_insurance_eligibility
+from .insurance_eligibility import (
+    RESIDENCY_KEY, insurance_operation_block, insurance_submission_locked, member_insurance_eligibility,
+)
 from .insurance_identity import identity_version, normalize_id_number
-from .models import MemberDetail
+from .models import MemberDetail, Reservation
 from .participant_forms import GUARDIAN_AGE_LIMIT, insurance_details_complete, participant_age
 from .pre_course_questions import required_answers_complete
 
@@ -33,7 +34,7 @@ SKIP_MESSAGES = {
     'signed': '這個名額已簽署聲明書，未變更簽署相關資料',
     'cutoff': '這個名額已超過加保截止時間，未變更',
     'bound_other': '這個名額已連結其他學員，未變更',
-    'other_account': '這個名額由其他帳號填寫，未變更',
+    'other_account': '同一訂單另有名額由其他帳號填寫，需承辦處理',
 }
 INVALID_SELECTION = '勾選的名額無法套用，請重新載入後再選擇'
 DUPLICATE_SELECTION = '同一課程只能勾選一個名額給同一位學員'
@@ -57,8 +58,21 @@ def _order_places(source):
     ).exclude(reservation_id=source.reservation_id).exclude(reservation__status__in=INACTIVE_STATUSES)
 
 
+def _fillable_by(requester):
+    """Same condition as the form itself: the place's own account or its guardian."""
+    return Q(user=requester) | Q(guardian=requester)
+
+
+def _lock_order_courses(source):
+    """Lock course groups before places, as learner binding does, so bindings cannot change underneath."""
+    list(Reservation.objects.live().select_for_update().filter(
+        group_id=source.reservation.group_id,
+    ).exclude(pk=source.reservation_id).order_by('pk'))
+
+
 def selected_places(source, requester, raw_ids):
-    """Validate the places the person ticked. Raise before anything is written."""
+    """Lock the order, then validate the ticked places. Raise before anything is written."""
+    _lock_order_courses(source)
     if raw_ids in (None, []):
         return set()
     if (not isinstance(raw_ids, list) or len(raw_ids) > 100
@@ -66,19 +80,22 @@ def selected_places(source, requester, raw_ids):
             or len(set(raw_ids)) != len(raw_ids)):
         raise ValueError(INVALID_SELECTION)
     # Another order, another school or another account all look the same to the caller.
-    places = list(_order_places(source).filter(Q(user=requester) | Q(guardian=requester), pk__in=raw_ids))
+    # Locking reads see bindings committed while this request waited.
+    places = list(_order_places(source).filter(_fillable_by(requester), pk__in=raw_ids).select_for_update().order_by('pk'))
     if len(places) != len(raw_ids):
         raise ValueError(INVALID_SELECTION)
     reservations = [place.reservation_id for place in places]
     if len(set(reservations)) != len(reservations):
         raise ValueError(DUPLICATE_SELECTION)
     learner_id = bound_learner_id(source)
-    if learner_id and any(
-        place.learner_id != learner_id and _order_places(source).filter(
-            reservation_id=place.reservation_id, learner_id=learner_id,
-        ).exists() for place in places
-    ):
-        raise ValueError(DUPLICATE_SELECTION)
+    if learner_id:
+        # A ticked place must still be unbound; one linked meanwhile needs a fresh page.
+        if any(place.learner_id == learner_id for place in places):
+            raise ValueError(INVALID_SELECTION)
+        if list(_order_places(source).filter(
+            reservation_id__in=reservations, learner_id=learner_id,
+        ).select_for_update().values_list('pk', flat=True)):
+            raise ValueError(DUPLICATE_SELECTION)
     return set(raw_ids)
 
 
@@ -124,13 +141,14 @@ def _compare(source, target):
 
 
 def _locked(member):
-    return (member.insurance_processing_status != 'pending'
-            or (member.insurance_premium_amount or 0) > 0
-            or insurance_history_exists(member))
+    return member.insurance_processing_status != 'pending' or insurance_submission_locked(member)
 
 
 def _apply_to(source, target, *, cutoff, snowland, guardian_id_required):
     """Fill one place. Return 'applied', 'unchanged' or the reason it was left alone."""
+    # A protected record is never reported as applied, even when its values already match.
+    if _locked(target):
+        return 'locked'
     fills, missing_answers, conflict = _compare(source, target)
     data = {**(target.insurance_data or {}), **fills}
     if snowland and any(key in fills for key in DOCUMENT_FIELDS):
@@ -140,11 +158,12 @@ def _apply_to(source, target, *, cutoff, snowland, guardian_id_required):
     answers = dict(target.pre_course_answers or {})
     copy_answers = missing_answers and not exempt
     if copy_answers:
-        section = _insurance_answers(source)
-        answers['insurance'] = {
-            **section,
-            'answers': {**(_insurance_answers(target).get('answers') or {}), **(section.get('answers') or {})},
-        }
+        section, current = _insurance_answers(source), _insurance_answers(target)
+        merged = dict(current.get('answers') or {})
+        for key, value in (section.get('answers') or {}).items():
+            if value not in (None, '', []) and merged.get(key) in (None, '', []):
+                merged[key] = value
+        answers['insurance'] = {**current, **section, 'answers': merged}
     complete = False
     if not exempt:
         section = answers.get('insurance') or {}
@@ -159,11 +178,11 @@ def _apply_to(source, target, *, cutoff, snowland, guardian_id_required):
     completes = complete and not target.insurance_completed_at
     if not (fills or copy_answers or completes or conflict):
         return 'unchanged'
-    if _locked(target):
-        return 'locked'
     if conflict:
         return 'conflict'
-    if target.waiver_completed_at and any(key in fills for key in SIGNER_FIELDS):
+    # The signature covers the identity fields and the insurance questions and answers.
+    if ((target.waiver_completed_at or target.waiver_signature)
+            and (copy_answers or any(key in fills for key in SIGNER_FIELDS))):
         return 'signed'
     if ((not exempt or any(key in fills for key in INSURANCE_ONLY_FIELDS))
             and insurance_intake_closed(target, cutoff)):
@@ -208,7 +227,9 @@ def pending_notice(member):
 def _resolve_own_pending(member):
     """Drop this place's marker once its values no longer differ from the form that raised it."""
     marker = (member.pre_course_answers or {}).get(PENDING_KEY)
-    if not isinstance(marker, dict):
+    if not isinstance(marker, dict) or marker.get('reason') == 'other_account':
+        return
+    if marker.get('reason') == 'locked' and _locked(member):
         return
     origin = MemberDetail.objects.live().filter(
         pk=marker.get('source_member_id'), reservation__group_id=member.reservation.group_id,
@@ -219,27 +240,43 @@ def _resolve_own_pending(member):
             clear_pending(member)
 
 
+def _flag_for_staff(source, others):
+    """Record on the filler's own place that places they may not fill need staff. Nothing else is stored."""
+    marker = (source.pre_course_answers or {}).get(PENDING_KEY)
+    if others and marker is None:
+        _set_pending(source, {'reason': 'other_account', 'source_member_id': source.pk})
+    elif not others and isinstance(marker, dict) and marker.get('reason') == 'other_account':
+        clear_pending(source)
+
+
 def sync_order_insurance(source, requester, selected, *, source_complete, guardian_id_required):
-    """Copy a completed form across the order. The caller holds the tenant lock inside a transaction."""
-    result = {'source_incomplete': False, 'applied': [], 'unchanged': [], 'skipped': []}
+    """Copy a completed form across the order. The caller holds the tenant lock inside a transaction.
+
+    The caller has already run selected_places, which holds the course group locks.
+    """
+    result = {'source_incomplete': False, 'applied': [], 'unchanged': [], 'skipped': [], 'needs_staff_count': 0}
     _resolve_own_pending(source)
     learner_id = bound_learner_id(source)
     match = Q(pk__in=selected)
     if learner_id:
         match |= Q(learner_id=learner_id)
-    targets = list(_order_places(source).filter(match).select_for_update().order_by('pk'))
-    if not targets:
+    candidates = _order_places(source).filter(match)
+    # Authorization comes first: other places are only counted, never locked, written or identified.
+    targets = list(candidates.filter(_fillable_by(requester)).select_for_update().order_by('pk'))
+    others = candidates.exclude(pk__in=[target.pk for target in targets]).count() if learner_id else 0
+    if not targets and not others:
+        _flag_for_staff(source, 0)
         return result
     if not source_complete:
         result['source_incomplete'] = True
         return result
+    result['needs_staff_count'] = others
+    _flag_for_staff(source, others)
     client = source.reservation.group.client
     cutoff = insurance_cutoff_date(client)
     for target in targets:
         if target.learner_id and (target.learner_id != learner_id or bound_learner_id(target) != learner_id):
             outcome = 'bound_other'
-        elif requester.pk not in (target.user_id, target.guardian_id):
-            outcome = 'other_account'
         else:
             outcome = _apply_to(source, target, cutoff=cutoff, snowland=client.internal_code == 'snowland',
                                 guardian_id_required=guardian_id_required)

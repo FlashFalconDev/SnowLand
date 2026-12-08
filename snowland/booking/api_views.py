@@ -72,7 +72,7 @@ from .insurance_identity import (
 )
 from .insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, INSURANCE_ONLY_FIELDS, changes_insurance_fields, insurance_cutoff_date,
-    insurance_intake_closed, preserve_insurance_intake, with_insurance_history,
+    insurance_intake_closed, preserve_insurance_intake, record_insurance_processing, with_insurance_history,
 )
 from .participant_forms import GUARDIAN_AGE_LIMIT, insurance_details_complete, participant_age, signer_details_complete
 from .insurance_order_sync import PENDING_KEY, selected_places, sync_order_insurance
@@ -3737,6 +3737,7 @@ class MemberCenterAPI(APIView):
                 'waiver_document_version', 'waiver_document_snapshot', 'media_consent', 'waiver_resign_required',
             ]
             if document_changed:
+                member.pre_course_answers = record_insurance_processing(member, member.pre_course_answers, 'checking')
                 if member.insurance_processing_status == 'processing':
                     member.insurance_processing_status = 'checking'
                 member.insurance_processing_updated_at = timezone.now()

@@ -52,6 +52,9 @@ const result=renderToStaticMarkup(React.createElement(memberContext.InsuranceSyn
   applied:[{member_id:3}],unchanged:[],skipped:[{member_id:2,reason:'locked',message:'這個名額已有投保進度或保費紀錄，未變更'}]}}))
 assert.match(result,/已套用到：名額三/);assert.match(result,/名額二：這個名額已有投保進度或保費紀錄/)
 assert.match(renderToStaticMarkup(React.createElement(memberContext.InsuranceSyncResult,{places:[],result:{source_incomplete:true,applied:[],unchanged:[],skipped:[]}})),/尚未填齊/)
+const staffOnly=renderToStaticMarkup(React.createElement(memberContext.InsuranceSyncResult,{places:[],result:{
+  applied:[],unchanged:[],skipped:[],needs_staff_count:2}}))
+assert.match(staffOnly,/另有 2 個名額需承辦處理/)
 assert.match(between('const save = async','const studentNumber'),/apply_to_member_ids: applyTo/)
 for(const language of ['en','ja']){
   const locale=require('./helpers/site-locale-harness.cjs')(React,language)
@@ -85,6 +88,10 @@ const added={...order,order_extra_days:[{date:'2026-12-02',note:''}]}
 boxes=checkboxes(ExtraDays({order:{...added,order_extra_days_locked:true},canManage:true}))
 assert.equal(boxes[0].props.checked,true);assert.equal(boxes[0].props.disabled,true)
 assert.match(renderToStaticMarkup(ExtraDays({order:{...added,order_extra_days_locked:true},canManage:true})),/不可新增或取消/)
+const flagged=renderToStaticMarkup(ExtraDays({order:{...order,order_course_dates:[],order_addable_days:[],
+  order_extra_days:[{date:'2026-12-02',note:'已無有效課日，請核對'}]},canManage:true}))
+assert.match(flagged,/2026-12-02（已無有效課日，請核對）/)
+assert.match(flagged,/加保日期距今天須多於收件要求的提前天數（台北時間）/)
 const pendingRow={id:5,insurance_sync_pending:{reason:'locked',label:'這個名額已有投保進度或保費紀錄，未變更'}}
 assert.equal(InsuranceSyncPending({row:{id:5},canResolve:true}),null)
 assert.doesNotMatch(renderToStaticMarkup(InsuranceSyncPending({row:pendingRow,canResolve:false})),/結束待處理/)
@@ -106,7 +113,7 @@ assert.match(calendar,/0 位學員，1 張訂單/)
 assert.equal(insuranceDayOrders(rows,[added],'2026-12-02').length,1)
 assert.equal(insuranceDayOrders(rows,[order],'2026-12-02').length,0)
 for(const header of [InsuranceOrderHeader({order:added}),InsuranceOrderHeader({rows})]){
-  assert.match(renderToStaticMarkup(header),/加保日（沒有課程）：2026-12-02/)
+  assert.match(renderToStaticMarkup(header),/加保日：2026-12-02/)
 }
 assert.match(renderToStaticMarkup(InsuranceOrderHeader({order:{...order,order_extra_days:[{date:'2026-12-09',note:'超出目前上課期間，請核對'}]}})),/2026-12-09（超出目前上課期間，請核對）/)
 const hub=read('src/admin/pages/OperationsHubPage.tsx')

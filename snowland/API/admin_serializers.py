@@ -2441,6 +2441,18 @@ class InsuranceRecordDetailAdminSerializer(InsuranceRecordAdminSerializer):
     online_signatures = serializers.SerializerMethodField()
     premium_policy = serializers.SerializerMethodField()
     insurance_eligibility = serializers.SerializerMethodField()
+    order_extra_days = serializers.SerializerMethodField()
+
+    def get_order_extra_days(self, obj):
+        from booking.insurance_cutoff import insurance_course_dates
+        from booking.insurance_extra_days import extra_days_by_order, order_class_dates, record_extra_days
+
+        order_id = obj.reservation.group_id
+        class_dates = order_class_dates([order_id])
+        return record_extra_days(
+            extra_days_by_order([order_id], class_dates).get(order_id, []),
+            insurance_course_dates(obj.reservation), class_dates.get(order_id),
+        )
 
     def get_insurance_data(self, obj):
         if self.context['request'].tenant.internal_code == 'snowland':
@@ -2527,7 +2539,7 @@ class InsuranceRecordDetailAdminSerializer(InsuranceRecordAdminSerializer):
         fields = InsuranceRecordAdminSerializer.Meta.fields + [
             'premium_policy', 'member_email', 'insurance_data', 'waiver_signature', 'waiver_document_version',
             'waiver_document_snapshot', 'media_consent', 'document_history', 'online_signatures', 'pre_course_answers',
-            'insurance_eligibility', 'insurance_document',
+            'insurance_eligibility', 'insurance_document', 'order_extra_days',
         ]
         read_only_fields = fields
 

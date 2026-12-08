@@ -13,6 +13,8 @@ from .models import MemberCourseDocumentRevision
 INSURANCE_CUTOFF_MESSAGE = '已超過加保截止時間，無法新增保險。'
 INSURANCE_ONLY_FIELDS = ('id_type', 'id_number', 'address')
 INSURANCE_INTAKE_STARTED = 'insurance_intake_started'
+# True once a place was submitted or insured; False when tracked processing never reached that.
+INSURANCE_EVER_SUBMITTED = 'insurance_ever_submitted'
 STARTED_STATUSES = ('processing', 'insured')
 TAIPEI = ZoneInfo('Asia/Taipei')
 
@@ -41,8 +43,36 @@ def _has_current_intake_evidence(member):
 def preserve_insurance_intake(member, answers):
     """Carry forward proof before a form or processing change clears the original fields."""
     if _has_current_intake_evidence(member):
-        return {**(answers if isinstance(answers, dict) else {}), INSURANCE_INTAKE_STARTED: True}
+        answers = {**(answers if isinstance(answers, dict) else {}), INSURANCE_INTAKE_STARTED: True}
+    stored = _stored_submission(member)
+    if member.insurance_processing_status in STARTED_STATUSES:
+        stored = True
+    if stored is not None:
+        answers = {**(answers if isinstance(answers, dict) else {}), INSURANCE_EVER_SUBMITTED: stored}
     return answers
+
+
+def _stored_submission(member):
+    answers = member.pre_course_answers
+    value = answers.get(INSURANCE_EVER_SUBMITTED) if isinstance(answers, dict) else None
+    return value if isinstance(value, bool) else None
+
+
+def record_insurance_processing(member, answers, next_status):
+    """Call before a processing change overwrites the member's status and update time."""
+    answers = preserve_insurance_intake(member, answers)
+    answers = dict(answers) if isinstance(answers, dict) else {}
+    if next_status in STARTED_STATUSES:
+        answers[INSURANCE_EVER_SUBMITTED] = True
+    elif INSURANCE_EVER_SUBMITTED not in answers and member.insurance_processing_updated_at is None:
+        answers[INSURANCE_EVER_SUBMITTED] = False
+    return answers
+
+
+def insurance_was_submitted(member):
+    """Rows processed before submissions were tracked stay protected for staff to check."""
+    stored = _stored_submission(member)
+    return stored if stored is not None else member.insurance_processing_updated_at is not None
 
 
 def _course_insurance_history(member_id):

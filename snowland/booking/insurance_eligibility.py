@@ -1,7 +1,9 @@
 """SnowLand insurance eligibility for the current course, independent of intake cutoff."""
 from datetime import date
 
-from .insurance_cutoff import STARTED_STATUSES, insurance_course_dates, insurance_history_exists
+from .insurance_cutoff import (
+    STARTED_STATUSES, insurance_course_dates, insurance_history_exists, insurance_was_submitted,
+)
 from .insurance_identity import insurance_id_ready
 
 
@@ -58,6 +60,11 @@ def has_protected_insurance(member):
     return (member.insurance_processing_status in STARTED_STATUSES
             or (member.insurance_premium_amount or 0) > 0
             or insurance_history_exists(member))
+
+
+def insurance_submission_locked(member):
+    """Shared by cross-course copying and extra days: returning a status never unlocks a record."""
+    return insurance_was_submitted(member) or has_protected_insurance(member)
 
 
 def member_insurance_eligibility(member, *, data=None, dates=None):

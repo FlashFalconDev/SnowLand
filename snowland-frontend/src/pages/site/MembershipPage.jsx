@@ -538,11 +538,12 @@ function InsuranceSyncResult({ result, places }) {
   if (!result) return null;
   const label = id => places.find(place => place.id === id)?.label || t('同訂單的另一個名額');
   const filled = [...(result.applied || []), ...(result.unchanged || [])];
-  if (!result.source_incomplete && !filled.length && !result.skipped?.length) return null;
+  if (!result.source_incomplete && !filled.length && !result.skipped?.length && !result.needs_staff_count) return null;
   return <div role="status" className="mt-3 space-y-1 break-words text-sm">
     {result.source_incomplete && <p className="text-amber-800">{t('保險資料尚未填齊，這次沒有套用到其他課程。')}</p>}
     {filled.length > 0 && <p className="text-[#2b5f8f]">{t('已套用到：{places}', { places: filled.map(row => label(row.member_id)).join('；') })}</p>}
     {result.skipped?.map(row => <p key={row.member_id} className="text-amber-800">{label(row.member_id)}：{t(row.message)}</p>)}
+    {result.needs_staff_count > 0 && <p className="text-amber-800">{t('另有 {count} 個名額需承辦處理。', { count: result.needs_staff_count })}</p>}
   </div>;
 }
 

@@ -5,11 +5,14 @@ from datetime import timedelta
 from django.utils import timezone
 
 from .insurance_cutoff import insurance_cutoff_date, with_insurance_history
-from .insurance_eligibility import has_protected_insurance
+from .insurance_eligibility import insurance_submission_locked
 from .models import Booking, InsuranceExtraDay, MemberDetail
 
 
 OUTSIDE_NOTE = '超出目前上課期間，請核對'
+OVERLAP_NOTE = '與目前上課日重疊，請核對'
+NO_CLASS_NOTE = '已無有效課日，請核對'
+CUTOFF_MESSAGE = '加保日期距今天須多於收件要求的提前天數（台北時間）'
 LOCKED_MESSAGE = '此訂單已有送件、投保或保費紀錄，加保日不可新增或取消，請與保險及財務核對'
 
 
@@ -30,7 +33,7 @@ def order_class_dates(order_ids):
 
 
 def extra_days_by_order(order_ids, class_dates=None):
-    """Active extra days per order. A day that has since become a class day is reported as that class day."""
+    """Active extra days per order. Course changes never hide a recorded day; they add a note to it."""
     if class_dates is None:
         class_dates = order_class_dates(order_ids)
     result = defaultdict(list)
@@ -38,11 +41,19 @@ def extra_days_by_order(order_ids, class_dates=None):
         group_id__in=order_ids, removed_at__isnull=True,
     ).order_by('date', 'pk').values_list('group_id', 'date'):
         days = class_dates.get(order_id)
-        if not days or day in days:
-            continue
-        inside = min(days) < day < max(days)
-        result[order_id].append({'date': day.isoformat(), 'note': '' if inside else OUTSIDE_NOTE})
+        if not days:
+            note = NO_CLASS_NOTE
+        elif day in days:
+            note = OVERLAP_NOTE
+        else:
+            note = '' if min(days) < day < max(days) else OUTSIDE_NOTE
+        result[order_id].append({'date': day.isoformat(), 'note': note})
     return result
+
+
+def record_extra_days(extras, own_dates, order_dates):
+    """A cancelled course group shows no extra days unless the whole order has no class day left."""
+    return extras if own_dates or not order_dates else []
 
 
 def addable_days(days, cutoff):
@@ -59,7 +70,7 @@ def locked_order_ids(order_ids):
     members = with_insurance_history(MemberDetail.all_objects.filter(
         reservation__group_id__in=order_ids,
     )).select_related('reservation__group')
-    return {member.reservation.group_id for member in members if has_protected_insurance(member)}
+    return {member.reservation.group_id for member in members if insurance_submission_locked(member)}
 
 
 def set_extra_day(group, day, selected, actor):
@@ -78,6 +89,6 @@ def set_extra_day(group, day, selected, actor):
     if day in days:
         raise ExtraDayError('這天已是上課日，不需另外加保')
     if day <= insurance_cutoff_date(group.client):
-        raise ExtraDayError('這天已超過加保截止時間，無法新增加保日')
+        raise ExtraDayError(CUTOFF_MESSAGE)
     InsuranceExtraDay.objects.create(group=group, date=day, created_by=actor)
     return True
