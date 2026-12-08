@@ -208,7 +208,7 @@ test("acknowledges signed raw bytes while the relay is pending and signs the exa
     const headers = new Headers(request.headers);
     assert.equal(headers.get("Content-Type"), "application/json");
     assert.deepEqual(JSON.parse(request.body), {
-      summary: "觸發前最新 0 則見 recent；較舊 0 則在 context；歷史最多取 50 則\n★11:04 #test 文字 工程進度更新 已完成 ⛷️",
+      summary: "觸發前最新 0 則見 recent；較舊 0 則在 context；歷史最多取 50 則\n★11:04 #test 工程進度更新 已完成 ⛷️",
       source: "line",
       groupId: event.source.groupId,
       userId: event.source.userId,
@@ -1492,19 +1492,19 @@ test("indexes every read message oldest first, including entries evicted from co
   const lines = indexLines(payload);
   assert.equal(lines.length, 31);
   assert.deepEqual(lines.slice(0, 6), [
-    "09:00 #cdef [圖片]",
-    "09:01 #cdef [影片]",
-    "09:02 #cdef [檔案]",
-    "09:03 #cdef [檔案]",
-    "09:04 未知 文字 合成訊息 🧪合成訊息 🧪合成訊息 🧪合成…",
-    "09:05 #cdef 文字 合成訊息 🧪合成訊息 🧪合成訊息 🧪合成…",
+    "09:00 #cdef [圖]",
+    "09:01 #cdef [影]",
+    "09:02 #cdef [檔]",
+    "09:03 #cdef [檔]",
+    "09:04 未知 合成訊息 🧪合成訊息 🧪合成訊息 🧪合成…",
+    "09:05 #cdef 合成訊息 🧪合成訊息 🧪合成訊息 🧪合成…",
   ]);
-  assert.equal(lines.at(-1), "★10:00 #test 文字 工程 請看 上面 的 需求");
+  assert.equal(lines.at(-1), "★10:00 #test 工程 請看 上面 的 需求");
   assert.equal(lines.filter((line) => line.startsWith("★")).length, 1);
   assert.ok(!lines.join("").includes("U0123456789abcdef"));
   assert.ok(!payload.summary.includes("需求.pdf"));
   // Quotes and backslashes would each take two characters in the serialized body.
-  assert.equal(lines[6], "09:06 #cdef 文字 ”甲” C:＼temp");
+  assert.equal(lines[6], "09:06 #cdef ”甲” C:＼temp");
 });
 
 test("looks up names for older senders and falls back to the last four characters", async (t) => {
@@ -1521,7 +1521,7 @@ test("looks up names for older senders and falls back to the last four character
     { ...env, CHAT_HISTORY: kv, LINE_CHANNEL_ACCESS_TOKEN: "test-only" }, ctx);
 
   const payload = relayPayload(fetch);
-  assert.deepEqual(indexLines(payload).slice(0, 2), ["09:00 合成 甲 文字 合成資料", "09:01 #9876 文字 合成資料"]);
+  assert.deepEqual(indexLines(payload).slice(0, 2), ["09:00 合成 甲 合成資料", "09:01 #9876 合成資料"]);
   assert.ok(payload.context.slice(1).every((item) => !Object.hasOwn(item, "senderName")));
 });
 
@@ -1546,8 +1546,8 @@ test("limits profile lookups to 4 at a time within the subrequest budget, newest
     kv.list.mock.callCount();
   assert.ok(operations <= 50, String(operations));
   const lines = indexLines(relayPayload(fetch));
-  assert.equal(lines[0], "09:00 #1000 文字 合成資料");
-  assert.equal(lines[19], "09:19 合成名 文字 合成資料");
+  assert.equal(lines[0], "09:00 #1000 合成資料");
+  assert.equal(lines[19], "09:19 合成名 合成資料");
 });
 
 test("stops starting profile lookups at the shared 2 second deadline", { timeout: 2000 }, async (t) => {
@@ -1575,43 +1575,52 @@ test("stops starting profile lookups at the shared 2 second deadline", { timeout
 
 const chars = (text) => [...text].length;
 
-test("shortens index text in stages before omitting the oldest lines", async (t) => {
+// Content code points of an index line, without the ellipsis.
+const contentLength = (line) => chars(line.replace(/^★?\d\d:\d\d \S+ ?/, "").replace(/…$/, ""));
+
+test("shortens one line at a time from the oldest: 20, then 10, then no text, then omission", async (t) => {
   const { fetch, ctx } = mockRelay(t);
-  const text = "中文資料👩‍💻".repeat(8);
-  const batch = [...indexedNotes(12, text), indexTrigger(`工程${text}`)];
+  const batch = [...indexedNotes(4, "甲".repeat(30)), indexTrigger(`工程${"乙".repeat(30)}`)];
   async function summaryWith(maxChars) {
     fetch.mock.resetCalls();
     await receive(batch, { ...env, RELAY_SUMMARY_MAX_CHARS: String(maxChars), RELAY_SUMMARY_MAX_BYTES: "8192" }, ctx);
     return relayPayload(fetch).summary;
   }
+  const lengths = (summary) => indexLines({ summary }).map(contentLength);
   // The index is sized against the longest headline, which adds the payload_limit reason.
   const reserved = chars("；原因：payload_limit");
+  // Pad past the 200 character minimum so every step is reachable by a setting.
+  batch.splice(0, 0, ...indexedNotes(4, "甲".repeat(30)).map((note, i) => ({
+    ...note, message: { ...note.message, id: `pad-${i}` }, timestamp: note.timestamp - 3_600_000,
+  })));
 
-  // The ZWJ emoji counts as three code points; every stage cuts before it rather than inside it.
-  let previous = await summaryWith(8192);
-  assert.equal(indexLines({ summary: previous })[0], "09:00 #cdef 文字 中文資料👩‍💻中文資料👩‍💻中文資料…");
-  assert.equal(await summaryWith(chars(previous) + reserved), previous);
+  let summary = await summaryWith(8192);
+  const expected = Array(9).fill(20);
+  assert.deepEqual(lengths(summary), expected);
+  assert.equal(await summaryWith(chars(summary) + reserved), summary);
 
-  for (const first of [
-    "09:00 #cdef 文字 中文資料👩‍💻中文資料…",
-    "09:00 #cdef 文字 中文資料…",
-    "09:00 #cdef 文字",
-  ]) {
-    const limit = chars(previous) + reserved - 1;
-    const summary = await summaryWith(limit);
-    assert.ok(chars(summary) <= limit);
-    assert.equal(indexLines({ summary }).length, 13);
-    assert.equal(indexLines({ summary })[0], first);
-    previous = summary;
+  for (const [limit, count] of [[10, 9], [0, 6]]) {
+    for (let i = 0; i < count; i++) {
+      const max = chars(summary) + reserved - 1;
+      summary = await summaryWith(max);
+      expected[i] = limit;
+      assert.ok(chars(summary) <= max);
+      assert.deepEqual(lengths(summary), expected);
+    }
   }
+});
 
-  const limit = chars(previous) + reserved - 1;
-  const trimmed = await summaryWith(limit);
-  const lines = indexLines({ summary: trimmed });
-  const omitted = 13 - (lines.length - 1);
-  assert.ok(omitted > 0 && chars(trimmed) <= limit);
-  assert.equal(lines[0], `（另有 ${omitted} 則更早，見 context）`);
-  assert.deepEqual(lines.slice(1), indexLines({ summary: previous }).slice(omitted));
+test("keeps emoji graphemes whole at both index text limits", async (t) => {
+  const { fetch, ctx } = mockRelay(t);
+  const text = "中文資料中文資料👩‍💻".repeat(4);
+  const batch = [...indexedNotes(12, text), indexTrigger()];
+  await receive(batch, { ...env, RELAY_SUMMARY_MAX_CHARS: "8192", RELAY_SUMMARY_MAX_BYTES: "8192" }, ctx);
+  assert.equal(indexLines(relayPayload(fetch))[0], "09:00 #cdef 中文資料中文資料👩‍💻中文資料中文資料…");
+
+  fetch.mock.resetCalls();
+  await receive(batch, { ...env, RELAY_SUMMARY_MAX_CHARS: "400", RELAY_SUMMARY_MAX_BYTES: "8192" }, ctx);
+  // The ZWJ emoji counts as three code points; the cut falls before it rather than inside it.
+  assert.equal(indexLines(relayPayload(fetch))[0], "09:00 #cdef 中文資料中文資料…");
 });
 
 function bulkNotes(count, text) {
@@ -1626,9 +1635,9 @@ test("bounds the whole summary by both code points and UTF-8 bytes, with default
   const { fetch, ctx } = mockRelay(t);
   async function summaryWith(text, settings) {
     fetch.mock.resetCalls();
-    await receive([...bulkNotes(600, text), indexTrigger()], { ...env, RELAY_HISTORY_LIMIT: "600", ...settings }, ctx);
+    await receive([...bulkNotes(800, text), indexTrigger()], { ...env, RELAY_HISTORY_LIMIT: "800", ...settings }, ctx);
     const { summary } = relayPayload(fetch);
-    assert.ok(headline({ summary }).includes("歷史最多取 600 則"));
+    assert.ok(headline({ summary }).includes("歷史最多取 800 則"));
     assert.ok(indexLines({ summary })[0].startsWith("（另有 "));
     assert.ok(indexLines({ summary }).at(-1).startsWith("★"));
     return { chars: chars(summary), bytes: Buffer.byteLength(summary) };
@@ -1650,7 +1659,7 @@ test("bounds the whole summary by both code points and UTF-8 bytes, with default
 
 test("raises settings below the minimum to 200 characters and 400 bytes", async (t) => {
   const kv = memoryKV(t);
-  // The widest trigger line: a 12 code point name made of 4-byte characters.
+  // The widest trigger line: a 6 code point name made of 4-byte characters.
   kv.values.set("profile:group-test:user-test", "🧪".repeat(30));
   const { fetch, ctx } = mockRelay(t);
   const batch = [...bulkNotes(30, "中文合成資料🧪".repeat(10)), indexTrigger(`工程${"🧪".repeat(40)}`)];
@@ -1668,46 +1677,112 @@ test("raises settings below the minimum to 200 characters and 400 bytes", async 
     assert.ok(chars(summary) <= Number(minimum[0]), String(chars(summary)));
     assert.ok(Buffer.byteLength(summary) <= Number(minimum[1]), String(Buffer.byteLength(summary)));
     const lines = indexLines({ summary });
-    assert.match(lines[0], /^（另有 \d+ 則更早，見 context）$/);
+    assert.match(lines[0], /^（另有 \d+ 則更早）$/);
     assert.ok(lines.at(-1).startsWith("★10:00 🧪"));
   }
 });
 
-// 12/8 shape: 28 earlier messages plus the trigger, 5 images among the older 18.
-for (const [label, nameOf] of [
-  ["12 character ASCII names", (i) => `SampleUser0${i}`],
-  ["3 character Chinese names", (i) => `樣本${"甲乙丙丁"[i]}`],
-]) {
-  test(`keeps the serialized summary prefix within 950 characters: ${label}`, async (t) => {
-    const kv = memoryKV(t);
-    for (let i = 0; i < 4; i++) kv.values.set(`profile:group-test:U-sample-${i}`, nameOf(i));
-    const { fetch, ctx } = mockRelay(t);
-    const notes = indexedNotes(28, "請幫忙看一下這個問題");
-    notes.forEach((note, i) => {
-      note.source.userId = `U-sample-${i % 4}`;
-      if (i % 3 === 0 && i < 15) Object.assign(note.message, { type: "image", text: undefined });
-    });
-    const trigger = indexTrigger("工程請看上面的需求");
-    trigger.source.userId = "U-sample-0";
-    // Earlier webhooks stored the history; only the trigger arrives in this one.
-    await receive(notes, { ...env, CHAT_HISTORY: kv }, ctx);
-    await receive([trigger], { ...env, CHAT_HISTORY: kv, LINE_CHANNEL_ACCESS_TOKEN: "test-only" }, ctx);
+// Synthetic Chinese text of exactly `length` code points.
+const sentence = (length) => "請幫忙確認課程時段與教練安排是否正確並回覆處理結果謝謝".slice(0, length);
+const NAME_SETS = [
+  ["3 character Chinese names", ["樣本甲", "樣本乙", "樣本丙", "樣本丁"]],
+  ["12 character ASCII names", ["AlphaUser001", "BravoUser002", "DeltaUser003", "GammaUser004"]],
+];
 
-    const { body } = relayRequest(fetch);
-    const { summary } = JSON.parse(body);
-    const prefix = `{"summary":${JSON.stringify(summary)}`;
-    assert.ok(body.startsWith(prefix));
-    t.diagnostic(`summary ${chars(summary)} chars / ${Buffer.byteLength(summary)} bytes; ` +
-      `prefix ${chars(prefix)} chars / ${Buffer.byteLength(prefix)} bytes; ${indexLines({ summary }).length} lines`);
-    assert.ok(chars(summary) <= 900 && Buffer.byteLength(summary) <= 1350);
-    assert.ok(chars(prefix) <= 950, String(chars(prefix)));
-    const lines = indexLines({ summary });
-    assert.equal(lines.length, 29);
-    assert.equal(lines.filter((line) => line.endsWith("[圖片]")).length, 5);
-    assert.ok(lines.at(-1).startsWith(`★10:00 ${nameOf(0)} 文字`));
-    assert.equal(headline({ summary }), "觸發前最新 10 則見 recent；較舊 18 則在 context；歷史最多取 50 則");
+// Earlier webhooks store `count - 1` messages; only the trigger arrives with the name lookups.
+async function relayScenario(t, { count, names, images, textLength, settings = {} }) {
+  const kv = memoryKV(t);
+  names.forEach((name, i) => kv.values.set(`profile:group-test:U-sample-${i}`, name));
+  const { fetch, ctx } = mockRelay(t);
+  const notes = indexedNotes(count - 1, sentence(textLength));
+  notes.forEach((note, i) => {
+    note.source.userId = `U-sample-${i % 4}`;
+    if (images.includes(i)) Object.assign(note.message, { type: "image", text: undefined });
+  });
+  const trigger = indexTrigger(`工程${sentence(textLength - 2)}`);
+  trigger.source.userId = "U-sample-0";
+  await receive(notes, { ...env, CHAT_HISTORY: kv }, ctx);
+  await receive([trigger], { ...env, CHAT_HISTORY: kv, LINE_CHANNEL_ACCESS_TOKEN: "test-only", ...settings }, ctx);
+
+  const { body } = relayRequest(fetch);
+  const { summary } = JSON.parse(body);
+  const prefix = `{"summary":${JSON.stringify(summary)}`;
+  assert.ok(body.startsWith(prefix));
+  t.diagnostic(`summary ${chars(summary)} chars / ${Buffer.byteLength(summary)} bytes; ` +
+    `prefix ${chars(prefix)} chars / ${Buffer.byteLength(prefix)} bytes`);
+  return { summary, prefix, lines: indexLines({ summary }) };
+}
+
+// 12/8 shape: 29 lines, 5 images among the older ones, 24 Chinese text lines.
+const DECEMBER_8 = { count: 29, images: [0, 3, 6, 9, 12] };
+
+function assertDefaultBudget({ summary, prefix }) {
+  assert.ok(chars(summary) <= 900, String(chars(summary)));
+  assert.ok(Buffer.byteLength(summary) <= 1350, String(Buffer.byteLength(summary)));
+  assert.ok(chars(prefix) <= 950, String(chars(prefix)));
+}
+
+for (const [label, names] of NAME_SETS) {
+  test(`keeps every 12/8 short sentence whole within the default budget: ${label}`, async (t) => {
+    const result = await relayScenario(t, { ...DECEMBER_8, names, textLength: 10 });
+    assertDefaultBudget(result);
+    assert.equal(result.lines.length, 29);
+    assert.equal(result.lines.filter((line) => line.endsWith(" [圖]")).length, 5);
+    assert.deepEqual(result.lines.map(contentLength).filter((length) => length !== 3),
+      Array(24).fill(10));
+    assert.equal(result.lines.at(-1), `★10:00 ${names[0].slice(0, 6)} 工程請幫忙確認課程時`);
+  });
+
+  // 11 lines of 20 plus 13 of 10 Chinese characters is 1,050 bytes of text alone, so 1,350 cannot hold it.
+  test(`shortens only the oldest lines of long 12/8 sentences at 1800 bytes: ${label}`, async (t) => {
+    const result = await relayScenario(t,
+      { ...DECEMBER_8, names, textLength: 24, settings: { RELAY_SUMMARY_MAX_BYTES: "1800" } });
+    assert.ok(chars(result.summary) <= 900 && Buffer.byteLength(result.summary) <= 1800);
+    assert.equal(result.lines.length, 29);
+    const texts = result.lines.filter((line) => !line.endsWith(" [圖]")).map(contentLength);
+    assert.equal(texts.length, 24);
+    assert.ok(texts.every((length) => length >= 10));
+    assert.deepEqual(texts.slice(-11), Array(11).fill(20));
+  });
+
+  test(`drops the oldest long 12/8 sentences first at the default budget: ${label}`, async (t) => {
+    const result = await relayScenario(t, { ...DECEMBER_8, names, textLength: 24 });
+    assertDefaultBudget(result);
+    assert.equal(result.lines.length, 29);
+    const texts = result.lines.filter((line) => !line.endsWith(" [圖]")).map(contentLength);
+    const emptied = texts.filter((length) => length === 0).length;
+    t.diagnostic(`${emptied} oldest text lines have no text`);
+    assert.ok(emptied <= 3, String(emptied));
+    assert.deepEqual(texts.slice(0, emptied), Array(emptied).fill(0));
+    assert.ok(texts.slice(emptied).every((length) => length >= 10));
+    assert.equal(contentLength(result.lines.at(-1)), 10);
   });
 }
+
+test("degrades 50 messages line by line without omitting any at the default budget", async (t) => {
+  const result = await relayScenario(t, { count: 50, names: NAME_SETS[0][1], images: [], textLength: 24 });
+  assertDefaultBudget(result);
+  assert.equal(result.lines.length, 50);
+  const texts = result.lines.map(contentLength);
+  const emptied = texts.filter((length) => length === 0).length;
+  t.diagnostic(`${emptied} oldest of 50 lines have no text`);
+  assert.ok(emptied > 0 && emptied < 50);
+  assert.deepEqual(texts.slice(0, emptied), Array(emptied).fill(0));
+  assert.ok(texts.slice(emptied).every((length) => length >= 10));
+});
+
+test("omits the oldest of 50 messages with a note only after every line lost its text", async (t) => {
+  const result = await relayScenario(t, {
+    count: 50, names: NAME_SETS[0][1], images: [], textLength: 24,
+    settings: { RELAY_SUMMARY_MAX_BYTES: "700" },
+  });
+  assert.ok(Buffer.byteLength(result.summary) <= 700);
+  const [note, ...kept] = result.lines;
+  assert.equal(note, `（另有 ${50 - kept.length} 則更早）`);
+  assert.ok(kept.length > 0 && kept.length < 50);
+  assert.ok(kept.every((line) => contentLength(line) === 0));
+  assert.ok(kept.at(-1).startsWith("★10:00 樣本甲"));
+});
 
 // Counts every LINE, KV, R2 and relay call of one webhook and fails them past the platform limit.
 function meter(t, limit, { kv, bucket, respond }) {

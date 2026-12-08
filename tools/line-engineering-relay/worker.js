@@ -20,9 +20,11 @@ const DEFAULT_SUMMARY_BYTES = 1350;
 const MIN_SUMMARY_CHARS = 200;
 const MIN_SUMMARY_BYTES = 400;
 const HARD_MAX_SUMMARY = 8 * 1024;
-const INDEX_TEXT_LIMITS = [20, 12, 6, 0];
-const INDEX_NAME_LIMIT = 12;
-const INDEX_TYPES = { text: "文字", image: "[圖片]", video: "[影片]", file: "[檔案]" };
+const INDEX_TEXT_LIMIT = 20;
+// Over budget, lines shrink one at a time, oldest first, in these passes.
+const INDEX_SHORTER_LIMITS = [10, 0];
+const INDEX_NAME_LIMIT = 6;
+const INDEX_ATTACHMENTS = { image: "[圖]", video: "[影]", file: "[檔]" };
 const MEDIA_TTL_SECONDS = 3600;
 const HISTORY_TTL_SECONDS = 172800;
 const HISTORY_LIMIT = 50;
@@ -347,28 +349,38 @@ function messageIndex(records, triggerId, names, maxChars, maxBytes) {
   const entries = records.map((record) => {
     const { userId } = record;
     const shortId = typeof userId === "string" && userId.length > 4 ? `#${userId.slice(-4)}` : "未知";
-    const sender = preview(oneLine(names.get(userId)), INDEX_NAME_LIMIT) || shortId;
+    const sender = limitText({ text: oneLine(names.get(userId)) }, INDEX_NAME_LIMIT).text.trim() || shortId;
     const time = new Date(record.timestampMs + TAIPEI_OFFSET_MS).toISOString().slice(11, 16);
     const mark = record.messageId === triggerId ? "★" : "";
     return {
-      head: `${mark}${time} ${sender} ${INDEX_TYPES[record.type]}`,
       // Attachments show the type marker only; file names may carry customer data.
+      head: [`${mark}${time}`, sender, INDEX_ATTACHMENTS[record.type]].filter(Boolean).join(" "),
       content: record.type === "text" ? oneLine(record.text) : "",
     };
   });
   const size = (text) => ({ chars: [...text].length, bytes: Buffer.byteLength(text) });
   const fits = ({ chars, bytes }) => chars <= maxChars && bytes <= maxBytes;
 
-  let lines;
-  for (const limit of INDEX_TEXT_LIMITS) {
-    lines = entries.map(({ head, content }) =>
-      limit && content ? `${head} ${preview(content, limit)}` : head);
-    const index = lines.join("\n");
-    if (fits(size(index))) return index;
+  const render = ({ head, content }, limit) =>
+    limit && content ? `${head} ${preview(content, limit)}` : head;
+  const lines = entries.map((entry) => render(entry, INDEX_TEXT_LIMIT));
+  const total = size(lines.join("\n"));
+  // Every older line drops to 10 before any line loses its text, so the most messages stay readable.
+  for (const limit of INDEX_SHORTER_LIMITS) {
+    for (let i = 0; i < lines.length && !fits(total); i++) {
+      const shorter = render(entries[i], limit);
+      const before = size(lines[i]);
+      const after = size(shorter);
+      // The ellipsis can make a barely-over-limit text no shorter; keep the original then.
+      if (after.bytes >= before.bytes) continue;
+      total.chars += after.chars - before.chars;
+      total.bytes += after.bytes - before.bytes;
+      lines[i] = shorter;
+    }
   }
-  if (lines.length === 1) return lines[0];
+  if (fits(total) || lines.length === 1) return lines.join("\n");
 
-  const note = (count) => `（另有 ${count} 則更早，見 context）`;
+  const note = (count) => `（另有 ${count} 則更早）`;
   const sizes = lines.map((line) => size(`${line}\n`));
   const remaining = sizes.reduce((total, { chars, bytes }) =>
     ({ chars: total.chars + chars, bytes: total.bytes + bytes }), { chars: 0, bytes: 0 });
