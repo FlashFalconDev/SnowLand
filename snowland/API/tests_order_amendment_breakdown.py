@@ -13,7 +13,7 @@ from rest_framework.test import APIClient
 from API import tests_order_amendments as fixtures
 from API.order_amendment_breakdown import price_breakdown
 from Client.models import ModuleInfo, ModuleSetting
-from Coach.models import Coach, CoachCourseLevel, CoachPayRule, CoachResort
+from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, CoachPayRule, CoachResort
 from Coach.payroll import calculate_payroll_statement
 from Control.models import TenantStaffMembership
 from Coursekit.models import CourseCategory, CoursePricing, CourseTemplate
@@ -586,12 +586,13 @@ class OrderAmendmentBreakdownTests(TestCase):
 
     # -- unspecified orders keep their recorded fees ----------------------
 
-    def completed_pay(self):
+    def completed_pay(self, coach=None):
         """Payroll of the coach teaching the lesson, computed on a completed copy that is rolled back."""
+        coach = coach or self.coach
         with transaction.atomic():
-            Reservation.objects.filter(pk=self.reservation.pk).update(status='completed', preferred_coach=self.coach)
+            Reservation.objects.filter(pk=self.reservation.pk).update(status='completed', preferred_coach=coach)
             statement = calculate_payroll_statement(
-                coach=self.coach, campus=self.campus_a, period_start=self.day, period_end=self.day)
+                coach=coach, campus=self.campus_a, period_start=self.day, period_end=self.day)
             lines = sorted((line.line_type, int(line.total_amount)) for line in statement.lines.all())
             transaction.set_rollback(True)
         return lines
@@ -725,7 +726,8 @@ class OrderAmendmentBreakdownTests(TestCase):
                 self.assert_adds_up(quote)
                 self.assertEqual(quote['difference_amount'], difference)
                 self.assertEqual(self.rows(quote)['coach'], (0, 0, 0))
-                self.assertIn('移回紀錄', quote['items'][0]['price_note'])
+                self.assertIn('移回紀錄，' + ('不另計指定費' if difference else '應收不變'),
+                              quote['items'][0]['price_note'])
                 saved = self.confirm(removal, quote)['data']
                 self.assertEqual((saved['difference_amount'], saved['balance_amount']),
                                  control['saved'][:2])
@@ -866,6 +868,178 @@ class OrderAmendmentBreakdownTests(TestCase):
         after = self.saved_outcome(draft, supplement_first=True, resort_operations_reviewed=True)
         self.assertEqual((after['quote'], after['saved'], after['order']),
                          ((9500, 0), (0, 0, 'no_difference'), (10000, 0, 10000, 9500)))
+
+    # -- the designated coach is replaced outside the amendment dialog -------
+
+    def substitute(self, *, automatic=True):
+        coach = Coach.objects.create(client=self.tenant, name='QA替代教練', languages=['zh'],
+                                     customer_selectable=True, auto_assignment_enabled=automatic)
+        coach.campuses.add(self.campus_a)
+        CoachResort.objects.create(coach=coach, resort=self.resort_a)
+        CoachCourseLevel.objects.create(coach=coach, course_type=self.reservation.course_type,
+                                        price_level='Lv1', ability_levels=['no_exp'])
+        for discipline in ('ski', 'snowboard'):
+            CoachPayRule.objects.create(coach=coach, discipline=discipline, hourly_rate=1000, specified_fee=350)
+        return coach
+
+    def coach_login(self, coach=None):
+        coach = coach or self.coach
+        user = User.objects.create_superuser(f'qa-coach-{coach.pk}', f'qa-coach-{coach.pk}@example.test', 'QA-only')
+        profile = user.userprofile
+        profile.is_coach = profile.is_manager = True
+        profile.save()
+        Coach.objects.filter(pk=coach.pk).update(user=user)
+        api = APIClient()
+        api.force_authenticate(user)
+        api.force_login(user)
+        return api
+
+    def awaiting_confirmation(self):
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='pending_coach_confirmation')
+
+    def reject_by_coach(self):
+        self.awaiting_confirmation()
+        response = self.coach_login().post(f'/api/admin/snowland/coach/confirm/{self.reservation.pk}/',
+                                           {'action': 'reject'}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+
+    def fees(self):
+        self.reservation.refresh_from_db()
+        return (self.reservation.course_fee, self.reservation.coach_fee, self.reservation.total_fee,
+                self.reservation.payment_amount)
+
+    def assert_designation_released(self, coach, members):
+        self.assertEqual(self.fees(), (10000, 0, 10000, 9500))
+        self.booking.refresh_from_db()
+        self.assertEqual((self.booking.fee_snapshot['course'], self.booking.fee_snapshot['coach'],
+                          self.booking.fee_snapshot['deferred_coach_fee']), (10000, 0, 1400))
+        self.assertNotIn('supplement_shift', self.booking.fee_snapshot)
+        self.assertEqual(self.member_amounts(), members)
+        self.assertEqual((self.reservation.is_preferred_coach and self.reservation.preferred_coach_id == self.coach.pk,
+                          self.completed_pay(coach)), (False, [('course', 3000)]))
+
+    def assert_recorded_fee_still_refunds(self, coach):
+        again = self.draft(is_preferred_coach=True, preferred_coach_id=coach.pk)
+        self.confirm(again, self.preview(again))
+        refund = self.draft(is_preferred_coach=False, preferred_coach_id=None, reprice_coach_fee=True)
+        quote = self.preview(refund)
+        self.assertEqual((quote['difference_amount'], self.rows(quote)['coach']), (-1400, (1400, 0, -1400)))
+
+    def test_rejection_after_a_supplement_pays_the_automatic_substitute_like_the_control(self):
+        self.pay_rule()
+        self.imported_without_coach_fee()
+        substitute = self.substitute()
+        members = self.member_amounts()
+        for supplement in (False, True):
+            with self.subTest(supplement=supplement), transaction.atomic():
+                if supplement:
+                    self.record_supplement()
+                self.reject_by_coach()
+                self.reservation.refresh_from_db()
+                self.assertEqual((self.reservation.preferred_coach_id, self.reservation.is_preferred_coach),
+                                 (substitute.pk, False))
+                self.assertEqual(self.completed_pay(substitute), [('course', 3000)])
+                self.assertEqual(self.fees(), (10000, 0, 10000, 9500))
+                if supplement:
+                    self.assert_designation_released(substitute, members)
+                    self.assert_recorded_fee_still_refunds(substitute)
+                transaction.set_rollback(True)
+            self.reservation.refresh_from_db()
+            self.booking.refresh_from_db()
+
+    def test_manual_assignment_after_a_rejected_supplement_pays_like_the_control(self):
+        self.pay_rule()
+        self.imported_without_coach_fee()
+        substitute = self.substitute(automatic=False)
+        members = self.member_amounts()
+        self.record_supplement()
+        order_url = f'/api/admin/snowland/orders/{self.group.pk}/'
+        change = {'action': 'save',
+                  'reservation_updates': [{'reservation_id': self.reservation.pk, 'coach_id': substitute.pk}]}
+        # The console never replaces a customer's designated coach directly.
+        self.assertEqual(self.api.put(order_url, change, format='json').status_code, 400)
+        self.assertEqual(self.fees(), (8600, 1400, 10000, 9500))
+        self.reject_by_coach()
+        self.reservation.refresh_from_db()
+        self.assertIsNone(self.reservation.preferred_coach_id)
+        response = self.api.put(order_url, change, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assert_designation_released(substitute, members)
+        self.assert_recorded_fee_still_refunds(substitute)
+
+    def test_rejection_keeps_a_designation_fee_recorded_before_the_supplement(self):
+        second = self.two_lessons()
+        record = self.two_lesson_draft(second, 2800, is_preferred_coach=True, preferred_coach_id=self.coach.pk,
+                                       reprice_coach_fee=False)
+        self.confirm(record, self.preview(record))
+        before = self.fees()
+        moved = sum((row.fee_snapshot or {}).get('supplement_shift', 0)
+                    for row in Booking.objects.filter(reservation=self.reservation))
+        self.assertGreater(moved, 0)
+        self.reject_by_coach()
+        self.assertEqual(self.fees(), (before[0] + moved, before[1] - moved, *before[2:]))
+        self.assertGreater(self.reservation.coach_fee, 0)
+
+    def legacy_post(self, api, path, body):
+        response = api.post(f'/control/{path}', body, format='json')
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.json()
+
+    def test_legacy_rejection_releases_a_supplemented_designation(self):
+        self.pay_rule()
+        self.imported_without_coach_fee()
+        substitute = self.substitute()
+        members = self.member_amounts()
+        self.record_supplement()
+        self.awaiting_confirmation()
+        result = self.legacy_post(self.coach_login(), 'api/manager/coach_confirm_course/',
+                                  {'reservation_id': self.reservation.pk, 'action': 'reject'})
+        self.assertTrue(result['success'], result)
+        self.assert_designation_released(substitute, members)
+
+    def test_legacy_leave_approval_releases_a_supplemented_designation(self):
+        self.pay_rule()
+        self.imported_without_coach_fee()
+        substitute = self.substitute()
+        members = self.member_amounts()
+        self.record_supplement()
+        leave = CoachLeaveRequest.objects.create(coach=self.coach, start_date=self.day, end_date=self.day,
+                                                 reason='QA')
+        leave.affected_reservations.set([self.reservation])
+        reviewer = self.coach_login(substitute)
+        result = self.legacy_post(reviewer, 'coach/leave_review/',
+                                  {'request_id': leave.pk, 'action': 'approve', 'review_comment': 'QA'})
+        self.assertTrue(result['success'], result)
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.preferred_coach_id, substitute.pk)
+        # This legacy path leaves the designation flag on; the fee still goes back on record.
+        self.assertEqual(self.fees(), (10000, 0, 10000, 9500))
+        self.assertEqual((self.member_amounts(), self.completed_pay(substitute)), (members, [('course', 3000)]))
+
+    def test_legacy_coach_change_releases_a_supplemented_designation(self):
+        self.pay_rule()
+        self.imported_without_coach_fee()
+        substitute = self.substitute()
+        members = self.member_amounts()
+        self.record_supplement()
+        api = self.coach_login(substitute)
+        for action in ('save', 'schedule'):
+            for new_coach in (substitute.pk, None):
+                with self.subTest(action=action, new_coach=new_coach), transaction.atomic():
+                    result = self.legacy_post(api, 'api/manager/all_course_permission/', {
+                        'id': self.group.pk, 'action': action,
+                        'reservation_updates': [{'reservation_id': self.reservation.pk, 'coach_id': new_coach}]})
+                    self.assertEqual(result['code'], 100, result)
+                    self.assertEqual(self.fees(), (10000, 0, 10000, 9500))
+                    self.assertEqual((self.member_amounts(), self.completed_pay(substitute)),
+                                     (members, [('course', 3000)]))
+                    transaction.set_rollback(True)
+                self.reservation.refresh_from_db()
+        # Saving the same coach again changes nothing.
+        self.legacy_post(api, 'api/manager/all_course_permission/', {
+            'id': self.group.pk, 'action': 'save',
+            'reservation_updates': [{'reservation_id': self.reservation.pk, 'coach_id': self.coach.pk}]})
+        self.assertEqual(self.fees(), (8600, 1400, 10000, 9500))
 
     # -- members keep seeing their original amounts ------------------------
 

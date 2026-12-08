@@ -12,6 +12,7 @@ from django.views.decorators.csrf import csrf_exempt
 from .models import UserProfile
 from Control.funcNav import get_nav_list
 from booking.models import ReservationGroup, Reservation, Payment, Booking
+from booking.fee_supplement import release_supplemented_designation
 from booking.schedule_publication import visible_assignments
 from booking.order_testing import exclude_test_orders
 from Coach.models import Coach, CoachResort, CoachCourseLevel, CoachLeaveRequest
@@ -779,6 +780,8 @@ def all_course_permission(request, Client_Info=None):
                             reservation.status = 'created'  # 待排課
                     
                     reservation.save()
+                    if change['old_coach_id']:
+                        release_supplemented_designation(reservation)
                 
                 return JsonResponse({'code': 100, 'msg': '保存成功'})
                 
@@ -823,6 +826,9 @@ def all_course_permission(request, Client_Info=None):
                         schedule_success = assign_coachs()
                         
                         if schedule_success:
+                            for change in coach_changes:
+                                if change['old_coach_id']:
+                                    release_supplemented_designation(change['reservation'])
                             return JsonResponse({
                                 'code': 100, 
                                 'msg': f'排課成功！已更新 {len(coach_changes)} 筆預約的教練指派。'
@@ -2364,6 +2370,7 @@ def leave_review(request, Client_Info=None):
                             print(f"  -> 正在處理預約 ID: {reservation.id}")
                             coach_on_leave = leave_request.coach
                             reservation.rejected_coaches.add(coach_on_leave)
+                            release_supplemented_designation(reservation)
                             reservation.status = 'created'  # 重置為待排課
                             reservation.preferred_coach = None
                             reservation.save()
@@ -2488,6 +2495,7 @@ def coach_confirm_course(request, Client_Info=None):
             
             # 1. 將該教練添加到拒絕列表
             reservation.rejected_coaches.add(coach)
+            release_supplemented_designation(reservation)
             
             # 2. 重置為待排課狀態
             reservation.status = 'created'  # 創建預約（待排課）

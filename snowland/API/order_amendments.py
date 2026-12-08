@@ -19,6 +19,7 @@ from Resorts.models import EquipmentPricingTier, ResortFee
 from booking.assessment import UNSUBMITTED_COACH_DRAFT
 from booking.capacity import Slot, booking_slot, reschedule_capacity_conflicts
 from booking.closures import active_booking_closures, closed_slot_message, matching_booking_closure
+from booking.fee_supplement import APPLIED_COACH_FEE, DEFERRED_COACH_FEE, restored_snapshot
 from booking.models import Booking, EQUIPMENT_CHOICES, MemberDetail, OrderAmendment, Payment
 from booking.course_documents import INSURANCE_RECHECK_STATUSES
 from booking.operations import order_snapshot, outstanding_amendments
@@ -308,13 +309,6 @@ def _supplement_split(reservation, bookings, amount, *, imported):
         lessons.append({'booking_id': pk, 'course_fee': lesson_course, 'coach_fee': share})
         moved[pk] = share - historical[pk]['coach']
     return lessons, moved
-
-
-# Lesson fee_snapshot keys describing a supplemented split. At most one is set on a lesson.
-# DEFERRED: the original fee is on record, but course/coach fees (and so payroll) are unchanged.
-# APPLIED: course/coach fees carry the split; members keep seeing the amounts from before it.
-DEFERRED_COACH_FEE = 'deferred_coach_fee'
-APPLIED_COACH_FEE = 'supplement_shift'
 
 
 def _recorded_group_coach_fee(reservation, bookings, removed_ids):
@@ -723,7 +717,7 @@ def _quote_item(group,reservation,change, *, imported=False):
             # Removing the designation without repricing it: a supplemented split goes back on record,
             # so payroll no longer reads it as a designation fee. The agreed amount stays.
             restored = {pk: shift for pk, row in existing.items()
-                        if (shift := (row.fee_snapshot or {}).get(APPLIED_COACH_FEE))}
+                        if (shift := restored_snapshot(row.fee_snapshot)[1])}
             previous_course_fee += sum(restored.values())
             previous_coach_fee -= sum(restored.values())
             course_fee, coach_fee = previous_course_fee, previous_coach_fee
@@ -755,10 +749,7 @@ def _quote_item(group,reservation,change, *, imported=False):
             elif pk in supplemented_moves:
                 snapshot[DEFERRED_COACH_FEE] = moved[pk]
             if pk in restored:
-                shift = restored[pk]
-                snapshot={**snapshot, 'course': snapshot['course'] + shift, 'coach': snapshot['coach'] - shift,
-                          DEFERRED_COACH_FEE: shift}
-                snapshot.pop(APPLIED_COACH_FEE)
+                snapshot = restored_snapshot(snapshot)[0]
             if coach_fee_change and snapshot is not None:
                 snapshot={**snapshot,'coach':per_lesson + (index < remainder)}
                 snapshot.pop(APPLIED_COACH_FEE, None)
@@ -845,7 +836,8 @@ def _quote_item(group,reservation,change, *, imported=False):
     elif supplement and coach_fee_change is None:
         note += '；原指定費僅補登拆分，不計指定費收退'
     if restored:
-        note += '；先前補登的原指定費移回紀錄，應收不變'
+        unchanged = new_amount == reservation.payment_amount
+        note += '；先前補登的原指定費移回紀錄，' + ('應收不變' if unchanged else '不另計指定費')
     elif (price_mode == 'standard' and (moving or coach_changed or not same_price_basis)
           and any((row.fee_snapshot or {}).get(APPLIED_COACH_FEE) for row in existing.values())):
         note += '；先前補登的原指定費不計入新價格'

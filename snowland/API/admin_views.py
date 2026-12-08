@@ -58,6 +58,7 @@ from Coach.course_summary import summarize_course_payroll
 from Coach.models import Coach, CoachLeaveRequest, CoachPayRule, PayrollLine, PayrollStatement, StaffIncentiveRule
 from Resorts.models import Resorts, Campus, PaymentAccount, OperatingPolicy
 from Coursekit.models import CourseCategory, CourseType, CourseTemplate, CourseSession, CoursePricing, SeasonSetting, DiscountCode
+from booking.fee_supplement import release_supplemented_designation
 from booking.insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, insurance_cutoff_date, insurance_intake_closed,
     preserve_insurance_intake, with_insurance_history,
@@ -6203,6 +6204,7 @@ def _confirm_individual_course(request, coach, reservation_id, action):
             return Response({'code': 400, 'msg': '此課程目前狀態不可拒絕'}, status=400)
         # 加入 rejected_coaches、清除指派、重排
         r.rejected_coaches.add(coach)
+        release_supplemented_designation(r)
         r.preferred_coach = None
         r.is_preferred_coach = False
         r.status = 'created'
