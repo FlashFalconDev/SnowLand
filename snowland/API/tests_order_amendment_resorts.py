@@ -437,8 +437,10 @@ class OrderAmendmentResortTests(TestCase):
         self.assertTrue(self.booking.is_scheduled)
         self.assertTrue(row.before_snapshot['resort_changes'][0]['reprice'])
 
-    def test_rejects_cross_campus_cancelled_started_and_shared_orders(self):
-        self.assertEqual(self.api.post(self.url, self.draft(resort_id=self.resort_b.pk), format='json').status_code, 400)
+    def test_rejects_unchosen_cross_campus_cancelled_started_and_shared_orders(self):
+        unchosen = self.api.post(self.url, self.draft(resort_id=self.resort_b.pk), format='json')
+        self.assertEqual(unchosen.status_code, 400)
+        self.assertIn('價格方式及記帳方式', str(unchosen.data))
         self.assertEqual(self.api.post(self.url, self.draft(resort_id=self.other_resort.pk), format='json').status_code, 400)
         Reservation.objects.filter(pk=self.reservation.pk).update(status='cancelled')
         self.assertEqual(self.api.post(self.url, self.draft(), format='json').status_code, 409)

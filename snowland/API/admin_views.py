@@ -58,6 +58,7 @@ from Coach.course_summary import summarize_course_payroll
 from Coach.models import Coach, CoachLeaveRequest, CoachPayRule, PayrollLine, PayrollStatement, StaffIncentiveRule
 from Resorts.models import Resorts, Campus, PaymentAccount, OperatingPolicy
 from Coursekit.models import CourseCategory, CourseType, CourseTemplate, CourseSession, CoursePricing, SeasonSetting, DiscountCode
+from booking.lesson_campus import cross_campus_lessons, lesson_campus_id
 from booking.insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, insurance_cutoff_date, insurance_intake_closed,
     preserve_insurance_intake, with_insurance_history,
@@ -2042,7 +2043,7 @@ class OrderAdminViewSet(ModelViewSet):
         )
 
         group = self.get_object()
-        options = amendment_editor_options(group)
+        options = amendment_editor_options(group, request.user)
         if not user_has_admin_permission(request.user, 'order_payments', request.tenant):
             for item in options['items']:
                 del item['recorded_course_and_coach_fee'], item['recorded_lesson_coach_fee']
@@ -2854,7 +2855,7 @@ class OrderAdminViewSet(ModelViewSet):
                         availability_status='unavailable'
                     )
                     if instance.campus_id:
-                        coaches = coaches.filter(campuses__id=instance.campus_id)
+                        coaches = coaches.filter(campuses__id=lesson_campus_id(instance, r.resort_id))
                     if r.resort_id:
                         coaches = coaches.filter(coachresort__resort_id=r.resort_id)
                     if not coaches.exists():
@@ -4167,6 +4168,11 @@ class CoachPayRuleAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
         qs = Coach.objects.filter(client=request.tenant)
         allowed = set(_campus_ids(request))
+        lesson_campuses = defaultdict(set)
+        for coach_id, campus_id in cross_campus_lessons(request.tenant.pk).filter(
+            reservation__group__campus_id__in=allowed, reservation__preferred_coach_id__isnull=False,
+        ).values_list('reservation__preferred_coach_id', 'reservation__group__campus_id').order_by().distinct():
+            lesson_campuses[coach_id].add(campus_id)
         referral_campuses = defaultdict(set)
         if request.query_params.get('include_referrals') == '1':
             eligible = eligible_referral_coaches(request.tenant).values('user_id')
@@ -4178,7 +4184,8 @@ class CoachPayRuleAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         if allowed and (
             not request.can_view_all_campuses or request.selected_campus_id is not None
         ):
-            qs = qs.filter(Q(campuses__id__in=allowed) | Q(user_id__in=referral_campuses)).distinct()
+            qs = qs.filter(Q(campuses__id__in=allowed) | Q(user_id__in=referral_campuses)
+                           | Q(pk__in=lesson_campuses)).distinct()
         rows = []
         for coach in qs.prefetch_related('campuses').order_by('name', 'id'):
             assigned = {campus.id for campus in coach.campuses.all()}
@@ -4187,6 +4194,7 @@ class CoachPayRuleAdminViewSet(PayrollCsrfMixin, ModelViewSet):
                 'name': coach.name,
                 'campus_ids': sorted(assigned),
                 'referral_campus_ids': sorted(referral_campuses[coach.user_id]),
+                **({'lesson_campus_ids': sorted(lesson_campuses[coach.id])} if coach.id in lesson_campuses else {}),
                 'can_manage': bool(getattr(request, 'can_view_all_campuses', False) or (assigned and assigned.issubset(allowed))),
             })
         return Response({'code': 200, 'msg': '教練清單取得成功', 'data': {'list': rows, 'total': len(rows)}})
@@ -4435,7 +4443,10 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
             period_end = datetime.strptime(request.data.get('period_end', ''), '%Y-%m-%d').date()
             if period_end < period_start:
                 raise ValueError('結束日不能早於開始日')
-            if not coach.campuses.filter(pk=campus.id).exists() and not (
+            if not coach.campuses.filter(pk=campus.id).exists() and not cross_campus_lessons(request.tenant.pk).filter(
+                reservation__preferred_coach=coach, reservation__group__campus=campus,
+                date__range=(period_start, period_end),
+            ).exists() and not (
                 eligible_referral_coaches(request.tenant).filter(pk=coach.pk).exists()
                 and coach_referral_orders(coach, campus, period_start, period_end).exists()
             ):

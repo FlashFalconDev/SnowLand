@@ -15,16 +15,21 @@ from rest_framework.exceptions import PermissionDenied
 from Coach.models import Coach
 from Control.tenant_memberships import staff_profile
 from Coursekit.models import CourseCategory, CoursePricing, CourseTemplate, SeasonSetting
-from Resorts.models import EquipmentPricingTier, ResortFee
+from Resorts.models import Campus, EquipmentPricingTier, ResortFee, Resorts
 from booking.assessment import UNSUBMITTED_COACH_DRAFT
 from booking.capacity import Slot, booking_slot, reschedule_capacity_conflicts
 from booking.closures import active_booking_closures, closed_slot_message, matching_booking_closure
 from booking.models import Booking, EQUIPMENT_CHOICES, MemberDetail, OrderAmendment, Payment
 from booking.course_documents import INSURANCE_RECHECK_STATUSES
+from booking.lesson_campus import lesson_campus_id
 from booking.operations import order_snapshot, outstanding_amendments
 from .admin_permissions import can_negotiate_resort_difference
 from .manual_notifications import NotificationConflict
 from .order_amendment_breakdown import price_breakdown
+from .order_amendment_campus import (
+    BOOKING_CAMPUSES, PRICE_MODES, booking_campus_target, check_remaining_groups, check_target_collection,
+    cross_campus_targets, ledger_group, resolve_cross_target,
+)
 from .order_amendment_resorts import (
     check_destination_slots, choose_move_coach, has_location_addons, move_block_reason,
     move_resorts, move_templates, payment_resort_review, vehicle_review,
@@ -97,10 +102,42 @@ class OriginalCoachFeeInput(StrictInput):
         return super().to_internal_value(data)
 
 
+class CrossCampusInput(StrictInput):
+    campus_id = WholeNumber(min_value=1, error_messages={'required': '請選擇目標校區'})
+    price_mode = serializers.ChoiceField(choices=PRICE_MODES, error_messages={'required': '請選擇價格方式'})
+    booking_campus = serializers.ChoiceField(choices=BOOKING_CAMPUSES, error_messages={'required': '請選擇記帳方式'})
+    manual_amount = serializers.IntegerField(
+        min_value=0, max_value=2147483647, required=False,
+        error_messages={'min_value': '手動金額不可為負數', 'max_value': '手動金額超出可記錄範圍'},
+    )
+    manual_reason = serializers.CharField(
+        max_length=1000, required=False,
+        error_messages={'blank': '請填寫手動金額理由', 'null': '請填寫手動金額理由',
+                        'max_length': '手動金額理由須為 1000 字以內'},
+    )
+
+    def to_internal_value(self, data):
+        if isinstance(data, dict):
+            if 'manual_amount' in data and type(data['manual_amount']) is not int:
+                raise serializers.ValidationError({'manual_amount': '手動金額須為台幣整數'})
+            if 'manual_reason' in data and not isinstance(data['manual_reason'], str):
+                raise serializers.ValidationError({'manual_reason': '請填寫手動金額理由'})
+        return super().to_internal_value(data)
+
+    def validate(self, attrs):
+        manual = attrs['price_mode'] == 'manual'
+        if manual and ('manual_amount' not in attrs or 'manual_reason' not in attrs):
+            raise serializers.ValidationError('手動輸入價格須填寫金額與理由')
+        if not manual and ('manual_amount' in attrs or 'manual_reason' in attrs):
+            raise serializers.ValidationError('只有手動輸入價格可以填寫金額與理由')
+        return attrs
+
+
 class AmendmentItemInput(StrictInput):
     reservation_id=WholeNumber(min_value=1)
     resort_id=WholeNumber(min_value=1,required=False)
     reprice_resort=serializers.BooleanField(required=False)
+    cross_campus = CrossCampusInput(required=False, error_messages={'null': '請選擇價格方式與記帳方式'})
     negotiated_difference = NegotiatedDifferenceInput(required=False, error_messages={'null': '請填寫協商金額與原因'})
     number_of_people=WholeNumber(min_value=1,required=False)
     language=serializers.ChoiceField(choices=['zh','en','yue'],required=False)
@@ -327,7 +364,12 @@ def _designation_fee(resort, coach, representative, people, language, lessons):
 
 
 def _price_note(*, moving, preserve_agreed_price, price_mode, schedule_changed, coach_changed, coach_fee_known,
-                keeps_history):
+                keeps_history, cross_campus=False):
+    if cross_campus:
+        return {
+            'preserve': (True, '跨校區沿用原價'),
+            'manual': (False, '跨校區手動輸入新的課程應收'),
+        }.get(price_mode, (False, '跨校區依新雪場價格重算'))
     if moving:
         if price_mode == 'preserve':
             return True, '換雪場未勾選另計差額'
@@ -432,7 +474,7 @@ def _same_participants(reservation, change):
                  == {key: value for key, value in original.items() if value}))
 
 
-def _quote_item(group,reservation,change, *, imported=False):
+def _quote_item(group,reservation,change, *, actor, imported=False):
     from booking.api_views import compute_addon_fees_authoritative, representative_course_template, resolve_equipment_assistance_time_slot
     from booking.scheduler import coach_matches_course_template
     if reservation.status in {'completed','cancelled','deleted'} or reservation.shared_course_class_id:
@@ -442,14 +484,28 @@ def _quote_item(group,reservation,change, *, imported=False):
     resort = reservation.resort
     moving = change.get('resort_id', resort.pk) != resort.pk
     reprice = change.get('reprice_resort', False)
-    preserve_resort_price = moving and not reprice
     negotiated = 'negotiated_difference' in change
+    cross = change.get('cross_campus')
+    target_campus = None
     if reprice and not moving:
         _fail('另計雪場差額須先選擇不同的目標雪場')
+    if cross and not moving:
+        _fail('跨校區選項須先選擇其他校區的雪場')
     if moving:
         resort = move_resorts(group, reservation).filter(pk=change['resort_id']).first()
+        if resort is not None and cross:
+            _fail('原校區已開放這個雪場，不需要跨校區選項')
         if resort is None:
-            _fail('目標雪場必須屬於同一公司且由原校區開放')
+            if not Resorts.objects.filter(pk=change['resort_id'], client_id=group.client_id).exists():
+                _fail('目標雪場必須屬於同一公司')
+            target_campus, resort = resolve_cross_target(group, change, actor)
+            if negotiated or 'reprice_resort' in change:
+                _fail('跨校區換場請只用價格方式選擇重算、沿用原價或手動輸入')
+            reprice = cross['price_mode'] == 'recalculate'
+    manual_price = bool(target_campus and cross['price_mode'] == 'manual')
+    preserve_resort_price = moving and not reprice and not manual_price
+    teaching_campus_id = (target_campus.pk if target_campus
+                          else group.campus_id if moving else lesson_campus_id(group, resort.pk))
     people=change.get('number_of_people',reservation.number_of_people)
     language=change.get('language',reservation.language)
     equipment=change.get('equipment',reservation.equipment)
@@ -469,7 +525,7 @@ def _quote_item(group,reservation,change, *, imported=False):
         candidates=Coach.objects.filter(pk=coach_id,client=group.client).exclude(availability_status='unavailable')
         if not (reservation.is_preferred_coach and reservation.preferred_coach_id==coach_id):
             candidates=candidates.filter(customer_selectable=True)
-        if group.campus_id:candidates=candidates.filter(campuses__id=group.campus_id)
+        if teaching_campus_id:candidates=candidates.filter(campuses__id=teaching_campus_id)
         coach=candidates.filter(coachresort__resort=resort).distinct().first()
         if not coach or language not in coach.languages:
             _fail('這位教練不符合校區、雪場、語言或開放指定條件')
@@ -501,7 +557,8 @@ def _quote_item(group,reservation,change, *, imported=False):
     equipment_changed = (equipment, slot_id) != (reservation.equipment, reservation.equipment_assistance_time_slot_id)
     same_price_basis = same_course_basis and not equipment_changed and discount == old_discount
     if preserve_resort_price and (
-        not same_price_basis or coach_changed or removed_ids
+        # A designated coach who cannot follow to another campus must not force a recalculation.
+        not same_price_basis or (coach_changed and not target_campus) or removed_ids
         or any(course.get('booking_id') is None for course in change['courses'])
         or (slot_id is not None and equipment != 'purchaseAssistanceTime')
     ):
@@ -635,6 +692,7 @@ def _quote_item(group,reservation,change, *, imported=False):
         ])
         assigned_coach = choose_move_coach(
             group, reservation, resort, templates, courses, specified_coach=coach, language=language, required_level=level,
+            campus_id=teaching_campus_id,
         )
         _configured_addons(resort, coach, representative, people, equipment)
         standard_coach, standard_language, standard_equipment = compute_addon_fees_authoritative(
@@ -648,9 +706,41 @@ def _quote_item(group,reservation,change, *, imported=False):
             'new_id': resort.pk, 'new_name': resort.display_name, 'reprice': reprice,
             'standard_amount': target_standard, 'standard_difference': target_standard - discount - reservation.payment_amount,
             'coach_id': assigned_coach.pk if assigned_coach else None, 'coach_name': assigned_coach.name if assigned_coach else '',
-            'vehicle': vehicle_review(group, reservation, resort, existing.values(), courses, will_be_scheduled=bool(assigned_coach)),
+            'vehicle': vehicle_review(
+                group, reservation, resort, existing.values(), courses, will_be_scheduled=bool(assigned_coach),
+                target_campus_id=target_campus.pk if target_campus else None,
+            ),
         }
-        if reprice:
+        if target_campus:
+            designated = reservation.preferred_coach if reservation.is_preferred_coach else None
+            resort_change.update({
+                'previous_campus_name': group.campus.name, 'new_campus_name': target_campus.name,
+                'dropped_designated_coach': designated.name if designated and not designated.campuses.filter(
+                    pk=target_campus.pk).exists() else '',
+                'cross_campus': {
+                    'source_campus_id': group.campus_id, 'source_campus_name': group.campus.name,
+                    'target_campus_id': target_campus.pk, 'target_campus_name': target_campus.name,
+                    'price_mode': cross['price_mode'], 'booking_campus': cross['booking_campus'],
+                    'manual_amount': cross.get('manual_amount'),
+                },
+            })
+        if manual_price:
+            price_mode = 'manual'
+            # The agreed amount replaces the total. Fee fields stay consistent so a later save keeps it.
+            coach_fee = standard_coach if coach_changed else reservation.coach_fee
+            language_fee = standard_language if language != reservation.language else reservation.language_fee
+            equipment_fee = (standard_equipment if equipment != reservation.equipment
+                             else reservation.equipment_rental_fee)
+            other_fees = coach_fee + language_fee + equipment_fee + (addon_fee or 0)
+            course_fee = cross['manual_amount'] + discount - other_fees
+            if course_fee < 0:
+                _fail(f'手動金額不可低於 {other_fees - discount} 元（指定費、語言、裝備與加購合計扣除原折抵）')
+            for index, course in enumerate(courses):
+                course['fee_snapshot'] = {
+                    key: total // len(courses) + (index < total % len(courses))
+                    for key, total in (('course', course_fee), ('coach', coach_fee))
+                }
+        elif reprice:
             course_fee, coach_fee, language_fee, equipment_fee = sum(lesson_fees), standard_coach, standard_language, standard_equipment
             if imported and not coach_changed:
                 historical = _historical_lesson_fees(reservation, existing)
@@ -725,7 +815,7 @@ def _quote_item(group,reservation,change, *, imported=False):
             course['fee_snapshot'] = {'course': _lesson_fee(reservation.resort, template, people, course['date']),
                                       'coach': per_lesson + (index < remainder)}
         course_fee = sum(course['fee_snapshot']['course'] for course in courses)
-    if price_mode == 'standard' and (imported or addon_fee is not None):
+    if price_mode in ('standard', 'manual') and (imported or addon_fee is not None):
         snapshots = []
         for course in courses:
             if course['fee_snapshot'] is None:
@@ -755,7 +845,7 @@ def _quote_item(group,reservation,change, *, imported=False):
     kept, note = _price_note(
         moving=moving, preserve_agreed_price=preserve_agreed_price, price_mode=price_mode,
         schedule_changed=schedule_changed, coach_changed=coach_changed, coach_fee_known=coach_fee_known,
-        keeps_history=same_price_basis and not coach_changed,
+        keeps_history=same_price_basis and not coach_changed, cross_campus=bool(target_campus),
     )
     if supplement and preserve_agreed_price and coach_fee_change is None:
         note += '；原指定費僅補登拆分，不計指定費收退'
@@ -801,11 +891,12 @@ def amendment_digest(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True,default=str,separators=(',',':')).encode()).hexdigest()
 
 
-def _editor_resort_settings(group, reservation, resort, templates):
+def _editor_resort_settings(group, reservation, resort, templates, *, campus_id=None):
     from Resorts.models import EquipmentAssistanceTimeSlot
     coaches = Coach.objects.filter(client=group.client, coachresort__resort=resort).exclude(availability_status='unavailable')
-    if group.campus_id:
-        coaches = coaches.filter(campuses=group.campus)
+    campus_id = campus_id or lesson_campus_id(group, resort.pk if resort else None)
+    if campus_id:
+        coaches = coaches.filter(campuses=campus_id)
     coaches = coaches.filter(Q(customer_selectable=True) | Q(pk=reservation.preferred_coach_id)).distinct()
     return {
         'templates': [
@@ -826,7 +917,7 @@ def _editor_resort_settings(group, reservation, resort, templates):
     }
 
 
-def amendment_editor_options(group):
+def amendment_editor_options(group, actor):
     result=[]
     imported = _was_imported(group)
     now=timezone.localtime()
@@ -839,12 +930,21 @@ def amendment_editor_options(group):
         templates = _same_resort_templates(reservation, current_templates).select_related('course_type__category').prefetch_related('sessions')
         blocked='此課程已結束或取消，不能直接修改' if reservation.status in {'completed','cancelled','deleted'} else '跨訂單團體班請使用整班調整' if reservation.shared_course_class_id else ''
         targets = []
+        cross_targets = []
         if not (blocked or blocked_move) and reservation.resort_id and reservation.resort.client_id == group.client_id:
-            for resort in move_resorts(group, reservation).order_by('display_name', 'pk'):
+            for campus, resort in [
+                *((None, resort) for resort in move_resorts(group, reservation).order_by('display_name', 'pk')),
+                *cross_campus_targets(group, reservation, actor),
+            ]:
                 candidates = list(move_templates(reservation, resort).select_related('course_type__category').prefetch_related('sessions'))
-                if candidates:
-                    targets.append({'id':resort.pk,'name':resort.display_name,
-                                    **_editor_resort_settings(group, reservation, resort, candidates)})
+                if not candidates:
+                    continue
+                option = {'id':resort.pk,'name':resort.display_name, **_editor_resort_settings(
+                    group, reservation, resort, candidates, campus_id=campus.pk if campus else group.campus_id)}
+                if campus:
+                    cross_targets.append({**option, 'campus_id': campus.pk, 'campus_name': campus.name})
+                else:
+                    targets.append(option)
         courses = []
         for booking in bookings:
             template = booking.course_template or reservation.course_template
@@ -859,7 +959,8 @@ def amendment_editor_options(group):
                 'date': str(booking.date), 'start_time': _editor_time(booking.start_time), 'end_time': _editor_time(booking.end_time),
             })
         result.append({'reservation_id':reservation.pk,'resort':reservation.resort.display_name if reservation.resort else '',
-            'resort_id':reservation.resort_id,'resort_options':targets,'resort_blocked_reason':blocked_move,
+            'resort_id':reservation.resort_id,'resort_options':targets,'cross_campus_options':cross_targets,
+            'campus_name':group.campus.name if group.campus_id else '','resort_blocked_reason':blocked_move,
             'course_type_id':reservation.course_type_id,
             'course_type':reservation.course_type.name if reservation.course_type else '', 'blocked_reason':blocked,
             'number_of_people':reservation.number_of_people,'language':reservation.language,'equipment':reservation.equipment,
@@ -1003,7 +1104,8 @@ def quote_order_amendment(group,data,actor, *, signed=True):
         if not _same_participants(reservations[ids[0]], change):
             _fail(_RESORT_NEGOTIATED_CONFLICT)
     imported = _was_imported(group)
-    items=[_quote_item(group,reservations[change['reservation_id']],change,imported=imported) for change in data['changes']]
+    items=[_quote_item(group,reservations[change['reservation_id']],change,actor=actor,imported=imported)
+           for change in data['changes']]
     from booking.models import OrderLoyalty
     locked_discount = OrderLoyalty.objects.filter(group=group).values_list('discount_floor', flat=True).first() or 0
     revised_discounts = {item['reservation_id']: item['discount_amount'] for item in items}
@@ -1019,7 +1121,15 @@ def quote_order_amendment(group,data,actor, *, signed=True):
         locations = {item['reservation_id']: item['resort_id'] for item in items}
         resort_ids = [locations.get(pk, row.resort_id) for pk, row in reservations.items()
                       if row.status not in {'cancelled','deleted'}]
-        result['payment_review_required'] = payment_resort_review(group, resort_ids)
+        ledger_campus = booking_campus_target(items)
+        if ledger_campus:
+            check_remaining_groups(ledger_campus, reservations, locations)
+        for item in items:
+            if cross := item['resort_change'] and item['resort_change'].get('cross_campus'):
+                check_target_collection(group, Campus.objects.get(pk=cross['target_campus_id']),
+                                        Resorts.objects.get(pk=item['resort_id']))
+        result['payment_review_required'] = payment_resort_review(
+            group, resort_ids, destination=ledger_group(group, ledger_campus) if ledger_campus else None)
     from booking.currency import amendment_settlement, foreign_currency
     if negotiated is not None:
         result['negotiated_difference'] = {'system_amount': difference, 'amount': negotiated['amount']}

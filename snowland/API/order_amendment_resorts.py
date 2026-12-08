@@ -67,7 +67,8 @@ def check_destination_slots(group, slots):
             raise NotificationConflict(reasons[0].message_zh)
 
 
-def choose_move_coach(group, reservation, resort, templates, courses, *, specified_coach, language, required_level):
+def choose_move_coach(group, reservation, resort, templates, courses, *, specified_coach, language, required_level,
+                      campus_id):
     from booking.scheduler import can_assign_all_bookings, get_feasible_coaches, manual_assignment_occupancy
 
     booked = (
@@ -83,7 +84,7 @@ def choose_move_coach(group, reservation, resort, templates, courses, *, specifi
         eligible.append({
             coach.pk: coach for coach in get_feasible_coaches(
                 language, resort, reservation.course_type_id, required_level, course_template=template,
-            ) if coach.campuses.filter(pk=group.campus_id).exists()
+            ) if coach.campuses.filter(pk=campus_id).exists()
         })
     candidates = [coach for coach in eligible[0].values() if all(coach.pk in roster for roster in eligible)]
     if specified_coach:
@@ -97,7 +98,8 @@ def choose_move_coach(group, reservation, resort, templates, courses, *, specifi
         released_reservations=[reservation.pk], hold_client_id=group.client_id,
     )
     busy = defaultdict(list, {coach_id: [slot for _, slot in rows] for coach_id, rows in occupancy.items()})
-    destination = SimpleNamespace(group=group, resort=resort, resort_id=resort.pk)
+    teaching = SimpleNamespace(client_id=group.client_id, campus_id=campus_id)
+    destination = SimpleNamespace(group=teaching, resort=resort, resort_id=resort.pk)
     proposed = [
         SimpleNamespace(reservation=destination, date=row['date'], start_time=row['start_time'], end_time=row['end_time'])
         for row in courses
@@ -108,7 +110,7 @@ def choose_move_coach(group, reservation, resort, templates, courses, *, specifi
     raise NotificationConflict('目標雪場沒有符合全部堂次的可排教練，請核對教練資格、休假與時段占用')
 
 
-def vehicle_review(group, reservation, resort, bookings, courses, *, will_be_scheduled):
+def vehicle_review(group, reservation, resort, bookings, courses, *, will_be_scheduled, target_campus_id=None):
     """List possible trips by time and place. A trip has no order association."""
     periods = []
     for location_id, rows in (
@@ -123,14 +125,15 @@ def vehicle_review(group, reservation, resort, bookings, courses, *, will_be_sch
         campus__client_id=group.client_id, status__in=['pending', 'approved', 'driving'],
         starts_at__lt=max(end for _, _, end in periods), ends_at__gt=min(start for _, start, _ in periods),
     )
+    campus_ids = [group.campus_id, *([target_campus_id] if target_campus_id else [])]
     nearby = [
-        trip for trip in candidates.filter(campus_id=group.campus_id).order_by('starts_at', 'pk')
+        trip for trip in candidates.filter(campus_id__in=campus_ids).order_by('starts_at', 'pk')
         if any(trip.starts_at < end and trip.ends_at > start for _, start, end in periods)
     ]
     shared_occupancy = sum(
         any(trip.starts_at < end and trip.ends_at > start for _, start, end in periods)
-        for trip in candidates.exclude(campus_id=group.campus_id).filter(status__in=['approved', 'driving']).filter(
-            Q(vehicle__campus_id=group.campus_id) | Q(vehicle__shared_campuses__pk=group.campus_id),
+        for trip in candidates.exclude(campus_id__in=campus_ids).filter(status__in=['approved', 'driving']).filter(
+            Q(vehicle__campus_id__in=campus_ids) | Q(vehicle__shared_campuses__pk__in=campus_ids),
         ).distinct()
     )
     trips = [
@@ -153,16 +156,18 @@ def vehicle_review(group, reservation, resort, bookings, courses, *, will_be_sch
     )
     return {
         'trips': trips, 'target_needs_vehicle': target_needs_vehicle, 'shared_occupancy': shared_occupancy,
-        'review_required': bool(trips or shared_occupancy or will_be_scheduled or group.line_group_url),
+        # Another campus always means a new meeting point to confirm.
+        'review_required': bool(
+            target_campus_id or trips or shared_occupancy or will_be_scheduled or group.line_group_url),
     }
 
 
-def payment_resort_review(group, resort_ids):
+def payment_resort_review(group, resort_ids, *, destination=None):
     payment = group.payments.live().order_by('-created_at', '-pk').first()
     if not payment or payment.status != 'unpaid':
         return False
     old = resolve_payment_account(group)
-    new = resolve_payment_account(group, resort_ids=resort_ids)
+    new = resolve_payment_account(destination or group, resort_ids=resort_ids)
     frozen = (group.currency_snapshot or {}).get('bank_info') or {}
     if (old != new or (payment.payment_account_id and payment.payment_account_id != getattr(new, 'pk', None))
             or (frozen.get('bank_account_number') and new and frozen['bank_account_number'] != new.account_number)):

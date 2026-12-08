@@ -16,11 +16,13 @@ from booking.models import Booking, MemberDetail, OrderAmendment, Reservation, R
 from booking.capacity import lock_booking_resources
 from booking.amendment_workflow import active_refunds, can_rehearse
 from booking.course_documents import capture_course_documents, save_course_documents
+from booking.lesson_campus import CROSS_CAMPUS_KEY, lesson_campus_id
 from booking.operations import (
     order_snapshot, outstanding_amendments, record_order_revision, reset_rescheduled_assessment,
     resolve_payment_account, sync_group_payment_window, sync_pending_assessment_coach,
 )
 from .manual_notifications import NotificationConflict
+from .order_amendment_campus import accessible_campus_ids, audit_records, booking_campus_target, ledger_group
 from .order_amendments import (
     AmendmentQuoteInput, amendment_digest, amendment_state, booking_schedule_changed,
     check_amendment_capacity, quote_order_amendment,
@@ -124,7 +126,7 @@ def _assignment(reservation,item,busy,levels):
                     else None if removes_specification else reservation.preferred_coach_id)
     if not coach_id:return None,'created',False
     coach=Coach.objects.get(pk=coach_id)
-    campus_id = reservation.group.campus_id
+    campus_id = lesson_campus_id(reservation.group, reservation.resort_id)
     if (coach.client_id != reservation.group.client_id or coach.availability_status == 'unavailable'
             or (campus_id and not coach.campuses.filter(pk=campus_id).exists())):
         raise NotificationConflict('原教練目前不能接此校區，請先選擇可接課的教練或重新排課')
@@ -162,11 +164,26 @@ def _move_assignment(item, busy):
     return coach, status, True
 
 
+def _moved_campus_retry(request, group_id, data):
+    """A retry after the order moved campus may no longer match the console's campus filter."""
+    row = OrderAmendment.all_objects.filter(
+        request_key=data['request_key'], group_id=group_id, group__client=request.tenant,
+        created_by=request.user, before_snapshot__has_key=CROSS_CAMPUS_KEY,
+    ).first()
+    if not row:
+        return False
+    campuses = {record[key] for record in row.before_snapshot[CROSS_CAMPUS_KEY]
+                for key in ('source_campus_id', 'target_campus_id')}
+    return campuses <= accessible_campus_ids(request.user, request.tenant)
+
+
 @transaction.atomic
 def confirm_order_amendment(request,group_id,data,scope):
     Client.objects.select_for_update().get(pk=request.tenant.pk)
-    group=get_object_or_404(ReservationGroup.objects.live().select_for_update().select_related('client','user','campus'),
-        pk=group_id,client=request.tenant,pk__in=scope.values('pk'))
+    groups=ReservationGroup.objects.live().select_for_update().select_related('client','user','campus')
+    if not _moved_campus_retry(request,group_id,data):
+        groups=groups.filter(pk__in=scope.values('pk'))
+    group=get_object_or_404(groups,pk=group_id,client=request.tenant)
     review = data['resort_operations_reviewed']
     fingerprint=amendment_digest({'actor':request.user.pk,'changes':data['changes'],'reason':data['reason'],'reschedule':data['reschedule'],
                                   **({'resort_operations_reviewed': True} if review else {})})
@@ -221,7 +238,9 @@ def confirm_order_amendment(request,group_id,data,scope):
     destinations = {item['reservation_id']: item['resort_id'] for item in quote['items']}
     resort_ids = [destinations.get(pk, row.resort_id) for pk,row in reservations.items()
                   if row.resort_id and row.status not in {'cancelled','deleted'}] if moves else None
-    bank=resolve_payment_account(group, resort_ids=resort_ids) if balance>0 and not settlement else None
+    ledger_campus=booking_campus_target(quote['items'])
+    bank=(resolve_payment_account(ledger_group(group,ledger_campus) if ledger_campus else group, resort_ids=resort_ids)
+          if balance>0 and not settlement else None)
     bank_snapshot={key:getattr(bank,key) for key in ['name','bank_name','bank_branch','account_number','account_holder','overseas_details']} if bank else {}
     if settlement and settlement['balance_amount']>0:
         original=group.currency_snapshot.get('bank_info',{})
@@ -249,6 +268,9 @@ def confirm_order_amendment(request,group_id,data,scope):
         before['resort_changes'] = [dict(move, reservation_id=item['reservation_id'])
                                    for item in quote['items'] if (move := item['resort_change'])]
         before['resort_operations_reviewed'] = review
+    cross_campus = audit_records(quote['items'], data['changes'], request.user, timezone.now().isoformat())
+    if cross_campus:
+        before[CROSS_CAMPUS_KEY] = cross_campus
     for item in quote['items']:
         reservation=reservations[item['reservation_id']]
         bookings=list(reservation.bookings.live().order_by('pk'))
@@ -266,6 +288,9 @@ def confirm_order_amendment(request,group_id,data,scope):
         assignment=_move_assignment(item,busy) if item['resort_change'] else _assignment(reservation,item,busy,levels)
         plans.append((reservation,item,old,active,keep,levels,assignment))
     if not group.revisions.exists():record_order_revision(group,user=request.user,change_type='create',reason='首次修改前原單留底')
+    if ledger_campus:
+        # After the original order is on record, before the new version is written.
+        ReservationGroup.objects.filter(pk=group.pk).update(campus=ledger_campus)
     participants={};to_schedule=[];protected_prices={}
     for reservation,item,old,active,keep,levels,(coach,next_status,scheduled) in plans:
         if item['supplement_only']:
@@ -396,7 +421,8 @@ def confirm_order_amendment(request,group_id,data,scope):
                         for item in quote['items'] if 'original_coach_fee' in item],
         }
     revision=record_order_revision(group,user=request.user,change_type='modify',reason=data['reason'],
-                                   previous_total=quote['previous_total'],adjustment_details=adjustment_details)
+                                   previous_total=quote['previous_total'],adjustment_details=adjustment_details,
+                                   cross_campus=cross_campus)
     group.amendments.filter(pk__in=[row.pk for row in pending]).update(status='superseded',updated_at=timezone.now())
     try:
         with transaction.atomic():
