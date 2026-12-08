@@ -10,11 +10,16 @@ const RECENT_TEXT_LIMIT = 2000;
 const OLDER_TEXT_LIMIT = 200;
 const PROFILE_TTL_SECONDS = 86400;
 const PROFILE_TIMEOUT_MS = 2000;
-const PROFILE_CONCURRENCY = 11;
-// Every uncached name costs a subrequest; leave room for media downloads and the relay POST.
-const PROFILE_LOOKUP_LIMIT = 30;
-const DEFAULT_INDEX_BYTES = 1500;
-const HARD_MAX_INDEX_BYTES = 8 * 1024;
+const PROFILE_CONCURRENCY = 4;
+// One budget per webhook for LINE, KV, R2 and relay calls. Only name lookups give way to it.
+const SUBREQUEST_BUDGET = 50;
+// The receiver keeps roughly the first 1,000 characters of the body. These bound the whole summary.
+const DEFAULT_SUMMARY_CHARS = 900;
+const DEFAULT_SUMMARY_BYTES = 1350;
+// Smallest budgets that always hold the headline, the omission note and the trigger line.
+const MIN_SUMMARY_CHARS = 200;
+const MIN_SUMMARY_BYTES = 400;
+const HARD_MAX_SUMMARY = 8 * 1024;
 const INDEX_TEXT_LIMITS = [20, 12, 6, 0];
 const INDEX_NAME_LIMIT = 12;
 const INDEX_TYPES = { text: "文字", image: "[圖片]", video: "[影片]", file: "[檔案]" };
@@ -187,15 +192,17 @@ async function storeMedia(message, groupId, taipeiDate, env) {
   }
 }
 
-async function readHistoryPrefix(kv, prefix, triggerIds, limit = Infinity) {
+async function readHistoryPrefix(kv, prefix, triggerIds, budget, limit = Infinity) {
   const records = new Map();
   if (!kv) return { records, interrupted: false };
 
   try {
     let cursor;
     for (let page = 0; page < MAX_HISTORY_PAGES; page++) {
+      budget.used++;
       const result = await kv.list({ prefix, cursor, limit: Math.min(HISTORY_PAGE_SIZE, limit - records.size) });
       if (result.keys.length > 0) {
+        budget.used++;
         const values = await kv.get(result.keys.map(({ name }) => name), "json");
         for (const { name } of result.keys) {
           const record = values.get(name);
@@ -214,10 +221,10 @@ async function readHistoryPrefix(kv, prefix, triggerIds, limit = Infinity) {
   return { records, interrupted: true };
 }
 
-async function readHistory(kv, keyScope, triggerIds, limit) {
-  const newest = await readHistoryPrefix(kv, `msgr:${keyScope}`, triggerIds, limit);
+async function readHistory(kv, keyScope, triggerIds, budget, limit) {
+  const newest = await readHistoryPrefix(kv, `msgr:${keyScope}`, triggerIds, budget, limit);
   // Remove the legacy scan once every old writer has stopped for at least the 48-hour TTL.
-  const legacy = await readHistoryPrefix(kv, `msg:${keyScope}`, triggerIds);
+  const legacy = await readHistoryPrefix(kv, `msg:${keyScope}`, triggerIds, budget);
   for (const [id, record] of legacy.records) {
     if (!newest.records.has(id)) newest.records.set(id, record);
   }
@@ -254,30 +261,30 @@ function limitText(item, limit) {
   return item;
 }
 
-async function readSenderName(userId, groupId, env) {
-  if (typeof userId !== "string" || !userId || !env.LINE_CHANNEL_ACCESS_TOKEN || !env.CHAT_HISTORY) return;
+function claimSubrequests(budget, count) {
+  if (budget.used + count > SUBREQUEST_BUDGET) return false;
+  budget.used += count;
+  return true;
+}
 
-  const controller = new AbortController();
-  let timer;
-  const deadline = new Promise((resolve) => {
-    timer = setTimeout(() => {
-      resolve(undefined);
-      controller.abort();
-    }, PROFILE_TIMEOUT_MS);
-  });
-  const lookup = async () => {
+// The signal belongs to the whole batch: once it aborts, no further LINE request starts.
+async function readSenderName(userId, groupId, env, budget, signal) {
+  try {
+    if (!claimSubrequests(budget, 1)) return;
     const key = `profile:${sanitizeId(groupId)}:${sanitizeId(userId)}`;
     const cached = await env.CHAT_HISTORY.get(key, "text");
-    if (controller.signal.aborted) return;
+    if (signal.aborted) return;
     if (typeof cached === "string" && cached.trim()) return cached;
 
+    // A miss needs the LINE request and the cache write.
+    if (!claimSubrequests(budget, 2)) return;
     const response = await fetch(
       `https://api.line.me/v2/bot/group/${encodeURIComponent(groupId)}/member/${encodeURIComponent(userId)}`,
       {
         method: "GET",
         redirect: "manual",
         headers: { Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
-        signal: controller.signal,
+        signal,
       },
     );
     if (!response.ok) {
@@ -285,51 +292,49 @@ async function readSenderName(userId, groupId, env) {
       return;
     }
     const profile = await response.json();
-    if (controller.signal.aborted) return;
+    if (signal.aborted) return;
     const displayName = profile?.displayName;
     if (typeof displayName !== "string" || !displayName.trim()) return;
     await env.CHAT_HISTORY.put(key, displayName, { expirationTtl: PROFILE_TTL_SECONDS });
     return displayName;
-  };
-
-  try {
-    // Bound the optional enrichment even if KV or the response body stalls.
-    return await Promise.race([lookup(), deadline]);
   } catch {
     return undefined;
-  } finally {
-    clearTimeout(timer);
   }
 }
 
-// Earlier userIds are looked up first. One shared deadline bounds the whole batch.
-async function readSenderNames(userIds, groupId, env) {
-  const queue = [...new Set(userIds)].filter((userId) => typeof userId === "string" && userId)
-    .slice(0, PROFILE_LOOKUP_LIMIT);
+// Earlier userIds are looked up first. One deadline bounds the batch, even if KV or a body stalls.
+async function readSenderNames(userIds, groupId, env, budget) {
   const names = new Map();
-  let expired = false;
+  if (!env.LINE_CHANNEL_ACCESS_TOKEN || !env.CHAT_HISTORY) return names;
+
+  const queue = [...new Set(userIds)].filter((userId) => typeof userId === "string" && userId);
+  const controller = new AbortController();
   let timer;
   const deadline = new Promise((resolve) => {
     timer = setTimeout(() => {
-      expired = true;
+      controller.abort();
       resolve();
     }, PROFILE_TIMEOUT_MS);
   });
   const drain = async () => {
-    while (!expired && queue.length > 0) {
+    while (!controller.signal.aborted && queue.length > 0) {
       const userId = queue.shift();
-      const name = await readSenderName(userId, groupId, env);
+      const name = await readSenderName(userId, groupId, env, budget, controller.signal);
       if (name) names.set(userId, name);
     }
   };
 
   await Promise.race([Promise.all(Array.from({ length: PROFILE_CONCURRENCY }, drain)), deadline]);
   clearTimeout(timer);
-  return names;
+  // A snapshot, so a late cache write cannot change names between triggers.
+  return new Map(names);
 }
 
+// Quotes and backslashes become look-alikes so JSON escaping cannot inflate the body prefix.
 function oneLine(value) {
-  return typeof value === "string" ? value.replace(/[\p{Cc}\s]+/gu, " ").trim() : "";
+  return typeof value === "string"
+    ? value.replace(/[\p{Cc}\s]+/gu, " ").replaceAll('"', "”").replaceAll("\\", "＼").trim()
+    : "";
 }
 
 function preview(text, limit) {
@@ -338,7 +343,7 @@ function preview(text, limit) {
 }
 
 // One line per message, oldest first. The last record is the trigger and is never omitted.
-function messageIndex(records, triggerId, names, maxBytes) {
+function messageIndex(records, triggerId, names, maxChars, maxBytes) {
   const entries = records.map((record) => {
     const { userId } = record;
     const shortId = typeof userId === "string" && userId.length > 4 ? `#${userId.slice(-4)}` : "未知";
@@ -347,30 +352,40 @@ function messageIndex(records, triggerId, names, maxBytes) {
     const mark = record.messageId === triggerId ? "★" : "";
     return {
       head: `${mark}${time} ${sender} ${INDEX_TYPES[record.type]}`,
-      content: oneLine(record.type === "file" ? record.fileName : record.text),
+      // Attachments show the type marker only; file names may carry customer data.
+      content: record.type === "text" ? oneLine(record.text) : "",
     };
   });
+  const size = (text) => ({ chars: [...text].length, bytes: Buffer.byteLength(text) });
+  const fits = ({ chars, bytes }) => chars <= maxChars && bytes <= maxBytes;
 
   let lines;
   for (const limit of INDEX_TEXT_LIMITS) {
     lines = entries.map(({ head, content }) =>
       limit && content ? `${head} ${preview(content, limit)}` : head);
     const index = lines.join("\n");
-    if (Buffer.byteLength(index) <= maxBytes) return index;
+    if (fits(size(index))) return index;
   }
   if (lines.length === 1) return lines[0];
 
   const note = (count) => `（另有 ${count} 則更早，見 context）`;
-  const sizes = lines.map((line) => Buffer.byteLength(line) + 1);
-  let remaining = sizes.reduce((total, size) => total + size, 0);
+  const sizes = lines.map((line) => size(`${line}\n`));
+  const remaining = sizes.reduce((total, { chars, bytes }) =>
+    ({ chars: total.chars + chars, bytes: total.bytes + bytes }), { chars: 0, bytes: 0 });
   let omitted = 0;
+  const trimmed = () => {
+    const head = size(note(omitted));
+    return { chars: head.chars + remaining.chars, bytes: head.bytes + remaining.bytes };
+  };
   do {
-    remaining -= sizes[omitted++];
-  } while (omitted < lines.length - 1 && Buffer.byteLength(note(omitted)) + remaining > maxBytes);
+    remaining.chars -= sizes[omitted].chars;
+    remaining.bytes -= sizes[omitted++].bytes;
+  } while (omitted < lines.length - 1 && !fits(trimmed()));
   return [note(omitted), ...lines.slice(omitted)].join("\n");
 }
 
-function relayBody(index, fields, recent, context, groupFields, truncatedReasons, maxBytes) {
+function relayBody(buildIndex, limits, fields, recent, context, groupFields, truncatedReasons) {
+  const { maxBytes, historyLimit, summaryChars, summaryBytes } = limits;
   const priority = { recent, recentCount: recent.length };
   const [trigger, ...older] = context;
   // Merging the fixed fields and metadata replaces two adjacent braces with one comma.
@@ -382,10 +397,14 @@ function relayBody(index, fields, recent, context, groupFields, truncatedReasons
   })) - 1;
   const sizes = older.map((item) => Buffer.byteLength(JSON.stringify(item)) + 1);
   let olderBytes = sizes.reduce((total, size) => total + size, 0);
+  const headline = (reasons) =>
+    `觸發前最新 ${recent.length} 則見 recent；較舊 ${older.length} 則在 context；歷史最多取 ${historyLimit} 則` +
+    (reasons.length ? `；原因：${reasons.join("、")}` : "");
+  // Size the index against the longest headline, so payload eviction never changes it.
+  const longest = `${headline([...truncatedReasons, "payload_limit"])}\n`;
+  const index = buildIndex(summaryChars - [...longest].length, summaryBytes - Buffer.byteLength(longest));
   const metadata = () => ({
-    summary: `觸發前最新 ${recent.length} 則見 recent；較舊 ${older.length} 則在 context` +
-      (truncatedReasons.length ? `；原因：${truncatedReasons.join("、")}` : "") +
-      `\n${index}`,
+    summary: `${headline(truncatedReasons)}\n${index}`,
     truncated: truncatedReasons.length > 0,
     ...(truncatedReasons.length > 0 ? { truncatedReasons } : {}),
     contextCount: 1 + recent.length + older.length,
@@ -406,15 +425,23 @@ function relayBody(index, fields, recent, context, groupFields, truncatedReasons
   return JSON.stringify({ summary, ...fields, ...priority, ...details, ...groupFields, context: [trigger, ...older] });
 }
 
-async function forwardEvent(trigger, group, history, origin, env) {
+function selectHistory(trigger, history) {
+  const candidates = history.records.filter(({ messageId }) => messageId !== trigger.messageId);
+  const selected = candidates.filter(({ timestampMs }) => timestampMs < trigger.timestampMs)
+    .slice(0, history.limit)
+    .sort((a, b) => b.timestampMs - a.timestampMs ||
+      (a.messageId === b.messageId ? 0 : a.messageId < b.messageId ? -1 : 1));
+  return { candidates, selected };
+}
+
+function summaryBudget(setting, fallback, min) {
+  return Math.max(min, byteBudget(setting, fallback, HARD_MAX_SUMMARY));
+}
+
+async function forwardEvent(trigger, group, history, names, origin, env) {
   try {
-    const candidates = history.records.filter(({ messageId }) => messageId !== trigger.messageId);
-    const selected = candidates.filter(({ timestampMs }) => timestampMs < trigger.timestampMs)
-      .slice(0, history.limit)
-      .sort((a, b) => b.timestampMs - a.timestampMs ||
-        (a.messageId === b.messageId ? 0 : a.messageId < b.messageId ? -1 : 1));
+    const { candidates, selected } = selectHistory(trigger, history);
     const recentRecords = selected.slice(0, RECENT_LIMIT);
-    const names = await readSenderNames([trigger, ...selected].map(({ userId }) => userId), group.groupId, env);
 
     const t = unixSeconds();
     const exp = t + positiveInteger(env.MEDIA_URL_TTL_SECONDS, MEDIA_TTL_SECONDS);
@@ -435,10 +462,15 @@ async function forwardEvent(trigger, group, history, origin, env) {
     const truncatedReasons = [];
     if (history.interrupted) truncatedReasons.push("read_interrupted");
     if (candidates.length >= history.limit) truncatedReasons.push("history_limit");
-    const maxBytes = byteBudget(env.RELAY_MAX_PAYLOAD_BYTES, DEFAULT_RELAY_BYTES, HARD_MAX_RELAY_BYTES);
-    const index = messageIndex([...selected].reverse().concat(trigger), trigger.messageId, names,
-      byteBudget(env.RELAY_INDEX_MAX_BYTES, DEFAULT_INDEX_BYTES, HARD_MAX_INDEX_BYTES));
-    const body = relayBody(index, {
+    const records = [...selected].reverse().concat(trigger);
+    const buildIndex = (maxChars, maxBytes) =>
+      messageIndex(records, trigger.messageId, names, maxChars, maxBytes);
+    const body = relayBody(buildIndex, {
+      maxBytes: byteBudget(env.RELAY_MAX_PAYLOAD_BYTES, DEFAULT_RELAY_BYTES, HARD_MAX_RELAY_BYTES),
+      historyLimit: history.limit,
+      summaryChars: summaryBudget(env.RELAY_SUMMARY_MAX_CHARS, DEFAULT_SUMMARY_CHARS, MIN_SUMMARY_CHARS),
+      summaryBytes: summaryBudget(env.RELAY_SUMMARY_MAX_BYTES, DEFAULT_SUMMARY_BYTES, MIN_SUMMARY_BYTES),
+    }, {
       source: "line",
       text: trigger.text,
       timestamp: trigger.timestamp,
@@ -451,7 +483,7 @@ async function forwardEvent(trigger, group, history, origin, env) {
       groupId: group.groupId,
       taipeiDate: group.taipeiDate,
       contextStart: `${group.taipeiDate}T00:00:00+08:00`,
-    }, truncatedReasons, maxBytes);
+    }, truncatedReasons);
 
     if (body === null) {
       console.warn("Relay payload exceeds hard size limit");
@@ -489,6 +521,7 @@ async function relayEvents(rawBody, origin, env) {
   if (!Array.isArray(payload?.events)) return;
 
   const groups = new Map();
+  const budget = { used: 0 };
   for (const event of payload.events) {
     if (event?.type !== "message" || event.source?.type !== "group") continue;
     const { groupId, userId } = event.source;
@@ -516,6 +549,7 @@ async function relayEvents(rawBody, origin, env) {
     } else if (MEDIA_TYPES.has(message.type)) {
       record.fileName = message.fileName ?? null;
       // A single webhook can contain several large media events.
+      if (env.LINE_CHANNEL_ACCESS_TOKEN && env.MEDIA_BUCKET) budget.used += 2;
       record.media = await storeMedia(message, groupId, taipeiDate, env);
     } else {
       continue;
@@ -525,6 +559,7 @@ async function relayEvents(rawBody, origin, env) {
     const timeKey = String(HISTORY_TIME_MAX - Math.max(0, Math.floor(timestampMs)))
       .padStart(HISTORY_TIME_WIDTH, "0");
     try {
+      if (env.CHAT_HISTORY) budget.used++;
       await env.CHAT_HISTORY?.put(`msgr:${keyScope}${timeKey}:${sanitizeId(message.id)}`, JSON.stringify(record), {
         expirationTtl: HISTORY_TTL_SECONDS,
       });
@@ -542,6 +577,8 @@ async function relayEvents(rawBody, origin, env) {
   const limit = typeof configuredLimit === "string" || typeof configuredLimit === "number"
     ? positiveInteger(configuredLimit, HISTORY_LIMIT)
     : HISTORY_LIMIT;
+  // Read every history and set aside every relay POST before spending anything on optional names.
+  const pending = [];
   for (const [keyScope, group] of groups) {
     if (group.triggers.length === 0) continue;
     if (!env.RELAY_SIGNING_SECRET || !env.RELAY_WEBHOOK_URL) {
@@ -550,15 +587,25 @@ async function relayEvents(rawBody, origin, env) {
     }
 
     const triggerIds = new Set(group.triggers.map(({ messageId }) => messageId));
-    const { records, interrupted } = await readHistory(env.CHAT_HISTORY, keyScope, triggerIds, limit);
+    const { records, interrupted } = await readHistory(env.CHAT_HISTORY, keyScope, triggerIds, budget, limit);
     for (const [id, record] of group.records) records.set(id, record);
     const history = {
       records: [...records.values()].sort((a, b) => b.timestampMs - a.timestampMs),
       interrupted,
       limit,
     };
+    budget.used += group.triggers.length;
+    pending.push({ group, history });
+  }
+
+  for (const { group, history } of pending) {
+    // One batch per group: trigger senders first, then the newest messages.
+    const senders = group.triggers.concat(group.triggers
+      .flatMap((trigger) => selectHistory(trigger, history).selected)
+      .sort((a, b) => b.timestampMs - a.timestampMs));
+    const names = await readSenderNames(senders.map(({ userId }) => userId), group.groupId, env, budget);
     for (const trigger of group.triggers) {
-      await forwardEvent(trigger, group, history, origin, env);
+      await forwardEvent(trigger, group, history, names, origin, env);
     }
   }
 }
