@@ -1893,6 +1893,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
     def get_revisions(self, obj):
         is_detail = getattr(self.context.get('view'), 'action', '') == 'retrieve'
         include_negotiation = can_view_resort_negotiation(self.context)
+        include_supplement = can_view_fee_supplement(self.context)
         revisions = obj.revisions.all()
         if not is_detail:
             revisions = revisions[:20]
@@ -1907,8 +1908,10 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                 **({'created_by_name': revision.snapshot.get('test_actor_name', '')}
                    if revision.change_type in ('mark_test', 'unmark_test') else {}),
                 **({'adjustment_details': details}
-                   if (details := console_adjustment_details(revision, include_negotiation)) is not None else {}),
-                **({'snapshot': console_revision_snapshot(revision, include_negotiation)} if is_detail else {}),
+                   if (details := console_adjustment_details(revision, include_negotiation, include_supplement))
+                   is not None else {}),
+                **({'snapshot': console_revision_snapshot(revision, include_negotiation, include_supplement)}
+                   if is_detail else {}),
             }
             for revision in revisions
         ]
@@ -2099,8 +2102,26 @@ def can_view_resort_negotiation(context):
     return bool(request and can_negotiate_resort_difference(request.user, getattr(request, 'tenant', None)))
 
 
-def console_adjustment_details(revision, include_negotiation):
+def can_view_fee_supplement(context):
+    from .admin_permissions import user_has_admin_permission
+
+    request = context.get('request')
+    tenant = getattr(request, 'tenant', None)
+    return bool(request and tenant and user_has_admin_permission(request.user, 'order_payments', tenant))
+
+
+def is_hidden_fee_supplement(revision, include_supplement):
     from booking.models import OrderAmendment
+
+    details = revision.snapshot.get('adjustment_details')
+    return bool(details and details.get('kind') == OrderAmendment.ORIGINAL_COACH_FEE and not include_supplement)
+
+
+def console_adjustment_details(revision, include_negotiation, include_supplement=False):
+    from booking.models import OrderAmendment
+
+    if is_hidden_fee_supplement(revision, include_supplement):
+        return None
 
     details = revision.snapshot.get('adjustment_details')
     if (details and details.get('kind') == OrderAmendment.NEGOTIATED_RESORT_DIFFERENCE
@@ -2109,9 +2130,9 @@ def console_adjustment_details(revision, include_negotiation):
     return details
 
 
-def console_revision_snapshot(revision, include_negotiation=False):
+def console_revision_snapshot(revision, include_negotiation=False, include_supplement=False):
     snapshot = {key: value for key, value in revision.snapshot.items() if key not in IMPORT_AUDIT_FIELDS}
-    if console_adjustment_details(revision, include_negotiation) is None:
+    if console_adjustment_details(revision, include_negotiation, include_supplement) is None:
         snapshot.pop('adjustment_details', None)
     return snapshot
 
@@ -2120,9 +2141,17 @@ class OrderRevisionAdminSerializer(serializers.ModelSerializer):
     snapshot = serializers.SerializerMethodField()
 
     def get_snapshot(self, obj):
-        return console_revision_snapshot(obj, can_view_resort_negotiation(self.context))
+        return console_revision_snapshot(
+            obj, can_view_resort_negotiation(self.context), can_view_fee_supplement(self.context),
+        )
 
-    created_by_name = serializers.CharField(source='created_by.username', read_only=True, default='')
+    created_by_name = serializers.SerializerMethodField()
+
+    def get_created_by_name(self, obj):
+        # Who recorded an original fee is part of the finance record.
+        if is_hidden_fee_supplement(obj, can_view_fee_supplement(self.context)) or not obj.created_by:
+            return ''
+        return obj.created_by.username
 
     class Meta:
         model = OrderRevision

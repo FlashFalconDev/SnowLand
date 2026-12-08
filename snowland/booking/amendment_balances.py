@@ -38,7 +38,7 @@ class BalanceActionInput(StrictInput):
     expected_amount=WholeNumber(min_value=0,max_value=9007199254740991,required=False)
 
 
-def balance_data(row, *, staff=False, include_negotiation=False):
+def balance_data(row, *, staff=False, include_negotiation=False, include_supplement=False):
     from .amendment_notifications import notice_receipt
     latest_event=row.events.exclude(action__in=ACTION_PERMISSIONS).order_by('-created_at','-pk').first()
     result={**({'settlement':row.currency_snapshot} if row.currency_snapshot else {}),'id':row.pk,'version':row.revision.version,'previous_total':row.previous_total,'new_total':row.new_total,
@@ -57,7 +57,7 @@ def balance_data(row, *, staff=False, include_negotiation=False):
             if row.is_resort_negotiated:
                 if include_negotiation:
                     result['adjustment_details'] = details
-            else:
+            elif include_supplement or details.get('kind') != OrderAmendment.ORIGINAL_COACH_FEE:
                 result['adjustment_details'] = {**details, 'reason': row.reason}
         events = list(row.events.select_related('actor'))
         result['events'] = [
@@ -73,8 +73,8 @@ def balance_data(row, *, staff=False, include_negotiation=False):
     return result
 
 
-def group_balances(group, *, staff=False, include_negotiation=False):
-    return [balance_data(row,staff=staff,include_negotiation=include_negotiation)
+def group_balances(group, *, staff=False, include_negotiation=False, include_supplement=False):
+    return [balance_data(row,staff=staff,include_negotiation=include_negotiation,include_supplement=include_supplement)
             for row in group.amendments.select_related('revision').order_by('-created_at','-pk')]
 
 
@@ -143,10 +143,12 @@ def process_balance(group, actor, data, *, staff=False, scope=None, workflow=Fal
                     and not user_has_admin_permission(actor, 'order_refunds', group.client)):
                 raise PermissionDenied('部分取消的差額退款須同時具備取消與退款權限。')
             if not data.get('confirmed'):raise serializers.ValidationError({'confirmed':'請確認已於系統外完成實際退款，這裡只記錄核對結果'})
-            if row.is_resort_negotiated and -row.balance_amount > available_refund(
-                group, payment, 'TWD', require_receipt=True,
+            currency, amount = cash_amount(row)
+            if row.requires_confirmed_receipt and -amount > available_refund(
+                group, payment, currency, require_receipt=True,
             ):
-                raise NotificationConflict('協商退款超過可確認的實收餘額，請先核對原收款及已結清差額。')
+                label = '協商退款' if row.is_resort_negotiated else '退款金額'
+                raise NotificationConflict(f'{label}超過可確認的實收餘額，請先核對原收款及已結清差額。')
             row.status='settled'
         else:raise NotificationConflict('目前差額狀態不能執行這項核對，請重新載入')
     else:

@@ -1,4 +1,5 @@
 from datetime import time, timedelta
+from unittest.mock import patch
 from uuid import uuid4
 
 from django.contrib.auth.models import User
@@ -7,10 +8,13 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from API import tests_order_amendments as fixtures
+from API.order_amendment_breakdown import price_breakdown
+from Client.models import ModuleInfo, ModuleSetting
 from Coach.models import Coach, CoachCourseLevel, CoachResort
 from Control.models import TenantStaffMembership
 from Coursekit.models import CourseCategory, CoursePricing, CourseTemplate
 from Resorts.models import EquipmentAssistanceTimeSlot, EquipmentPricingTier, ResortFee
+from booking.amendment_balances import balance_data
 from booking.currency import settlement_summary
 from booking.models import Booking, OrderAmendment, OrderRevision, Payment
 
@@ -222,9 +226,6 @@ class OrderAmendmentBreakdownTests(TestCase):
                          {'amount': 10001, 'reason': 'QA'}):
             with self.subTest(override=override):
                 self.preview(self.removal(amount=None, original_coach_fee=override), status=400)
-        unchanged = self.draft(is_preferred_coach=True, preferred_coach_id=self.coach.pk,
-                               original_coach_fee={'amount': 1400, 'reason': 'QA'})
-        self.assertIn('更換或取消指定教練', str(self.preview(unchanged, status=400)))
         self.booking.fee_snapshot = {'course': 10000, 'coach': 0, 'coach_fee_known': True}
         self.booking.save()
         self.assertIn('不能再補登', str(self.preview(self.removal(), status=400)))
@@ -308,8 +309,14 @@ class OrderAmendmentBreakdownTests(TestCase):
         prices = self.prices()
         self.assertEqual(prices['currency'], 'TWD')
         self.assertEqual(prices['equipment'], 350)
-        self.assertEqual(prices['coaches'][str(self.coach.pk)], 1400)
-        self.assertEqual(prices['templates'][str(self.booking.pk)], {str(full.pk): 8000, str(unpriced.pk): None})
+        # The editor's default draft does not tick the designation difference, so choosing a coach is free.
+        self.assertEqual(prices['coaches'][str(self.coach.pk)], 0)
+        self.assertEqual(prices['coach_reprice'][str(self.coach.pk)], 1400)
+        self.assertEqual(self.preview(self.draft(
+            is_preferred_coach=True, preferred_coach_id=self.coach.pk))['difference_amount'], 0)
+        self.assertEqual(prices['templates'][str(self.booking.pk)], {
+            str(full.pk): {'amount': 8000, 'start_time': '09:00:00', 'end_time': '15:00:00'}, str(unpriced.pk): None,
+        })
         self.assertEqual(self.preview(self.draft(
             equipment='purchaseAssistanceTime', equipment_assistance_time_slot_id=slot.pk))['difference_amount'], 350)
         self.assertEqual(self.preview(self.draft(
@@ -324,7 +331,8 @@ class OrderAmendmentBreakdownTests(TestCase):
         self.group.currency_snapshot = {'currency': 'JPY', 'base_currency': 'TWD', 'rate': '4.50000000'}
         self.group.save()
         prices = self.prices()
-        self.assertEqual((prices['currency'], prices['coaches'][str(self.coach.pk)]), ('JPY', 6300))
+        self.assertEqual((prices['currency'], prices['coaches'][str(self.coach.pk)],
+                          prices['coach_reprice'][str(self.coach.pk)]), ('JPY', 0, 6300))
 
     def test_option_prices_do_not_guess_unrecorded_or_unconfigured_fees(self):
         self.imported_without_coach_fee()
@@ -332,7 +340,8 @@ class OrderAmendmentBreakdownTests(TestCase):
         other.campuses.add(self.campus_a)
         CoachResort.objects.create(coach=other, resort=self.resort_a)
         prices = self.prices()
-        self.assertIsNone(prices['coaches'][str(other.pk)])
+        self.assertEqual(prices['coaches'][str(other.pk)], 0)
+        self.assertIsNone(prices['coach_reprice'][str(other.pk)])
         self.assertIsNone(prices['equipment'])
 
     def test_option_prices_follow_order_edit_scope(self):
@@ -341,3 +350,263 @@ class OrderAmendmentBreakdownTests(TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertEqual(self.api.get(self.url_prices, {'reservation_id': 999999}).status_code, 404)
         self.assertEqual(self.api.get(self.url_prices).status_code, 400)
+
+    # -- refund limit across merged balances ------------------------------
+
+    def supplemented_refund(self, *, received=1700):
+        """Received 1,700; a supplemented fee leaves 1,400 to refund."""
+        payment = self.imported_without_coach_fee(received=received)
+        draft = self.removal()
+        self.confirm(draft, self.preview(draft))
+        self.reservation.refresh_from_db()
+        self.booking.refresh_from_db()
+        # A discount change reprices at the list price; keep the list equal to the agreed course fee.
+        self.pricing.base_price_off_peak = self.pricing.base_price_peak = 8600
+        self.pricing.save()
+        return payment, OrderAmendment.objects.get()
+
+    def reduction(self, amount):
+        return self.draft(is_preferred_coach=False, preferred_coach_id=None,
+                          discount_amount=int(self.reservation.discount_amount) + amount)
+
+    def test_merged_supplement_refund_cannot_exceed_the_confirmed_receipt(self):
+        _, first = self.supplemented_refund()
+        draft = self.reduction(500)
+        self.assertIn('超過可確認的實收餘額', str(self.preview(draft, status=400)))
+        # Saving rechecks under the locks even if a preview was issued without the limit.
+        with patch('API.order_amendments._check_supplement_refund'):
+            quote = self.preview(draft)
+        self.assertIn('超過可確認的實收餘額', str(self.confirm(draft, quote, status=400)))
+        first.refresh_from_db()
+        self.assertEqual((OrderAmendment.objects.count(), first.status), (1, 'refund_account_due'))
+        within = self.reduction(300)
+        saved = self.confirm(within, self.preview(within))['data']
+        self.assertEqual(saved['balance_amount'], -1700)
+        merged = OrderAmendment.objects.get(pk=saved['id'])
+        self.assertTrue(merged.requires_confirmed_receipt, 'The merged balance keeps its supplement source')
+
+    def test_both_refund_registrations_recheck_the_confirmed_receipt(self):
+        self.supplemented_refund()
+        draft = self.reduction(500)
+        # A balance saved above the limit must still be refused when it is registered.
+        with patch('API.order_amendments._check_supplement_refund'):
+            saved = self.confirm(draft, self.preview(draft))['data']
+        self.assertEqual(saved['balance_amount'], -1900)
+        OrderAmendment.objects.filter(pk=saved['id']).update(status='refund_due')
+        row = OrderAmendment.objects.get(pk=saved['id'])
+
+        def register(url, action, **values):
+            return self.api.post(self.url.replace('amendment-quote/', url), {
+                'amendment_id': row.pk, 'request_key': str(uuid4()), 'expected_updated_at': row.updated_at.isoformat(),
+                'action': action, 'note': 'QA核對', **values,
+            }, format='json')
+
+        response = register('amendment-balances/', 'confirm_refund', confirmed=True)
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertIn('超過可確認的實收餘額', str(response.data))
+        module = ModuleInfo.objects.get_or_create(module_sid='booking', defaults={'module_name': '預約'})[0]
+        ModuleSetting.objects.update_or_create(
+            client=self.tenant, module=module, defaults={'settings': {'order_refund_charge_enabled': True}})
+        requester = self.staff('qa-refund-request', ['order_payments', 'order_amendment_refund_request'])
+        response = requester.post(self.url.replace('amendment-quote/', 'amendment-workflow/'), {
+            'amendment_id': row.pk, 'request_key': str(uuid4()), 'expected_updated_at': row.updated_at.isoformat(),
+            'action': 'request_refund', 'note': 'QA申請', 'currency': 'TWD', 'expected_amount': 1900,
+        }, format='json')
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertIn('超過可確認的實收餘額', str(response.data))
+        row.refresh_from_db()
+        self.assertEqual((row.status, row.events.count()), ('refund_due', 0))
+
+    def test_later_refunds_after_a_record_only_supplement_stay_limited(self):
+        self.imported_without_coach_fee(received=1000)
+        record = self.draft(is_preferred_coach=True, preferred_coach_id=self.coach.pk,
+                            original_coach_fee={'amount': 1400, 'reason': 'QA'})
+        self.confirm(record, self.preview(record))
+        removal = self.draft(is_preferred_coach=False, preferred_coach_id=None, reprice_coach_fee=True)
+        self.assertIn('超過可確認的實收餘額', str(self.preview(removal, status=400)))
+
+    # -- who may record and read the supplement ---------------------------
+
+    def test_coaching_staff_cannot_supplement_even_with_both_permissions(self):
+        self.imported_without_coach_fee()
+        finance = self.staff('qa-fee-finance-2', ['order_edit', 'order_payments'])
+        coaching = self.staff('qa-fee-coaching', ['order_edit', 'order_payments'])
+        TenantStaffMembership.objects.filter(user__username='qa-fee-coaching').update(is_coach=True)
+        draft = self.removal()
+        quote = self.preview(draft, api=finance)
+        self.preview(draft, api=coaching, status=403)
+        self.confirm(draft, quote, api=coaching, status=403)
+        self.assertNotIn('original_coach_fee_available', coaching.get(self.url_options).data['data'])
+        self.assert_order_untouched()
+
+    def test_supplement_record_is_hidden_without_payment_permission(self):
+        self.imported_without_coach_fee()
+        finance = self.staff('qa-fee-writer', ['order_view', 'order_edit', 'order_payments'])
+        draft = self.removal(reason='QA機密收據內容')
+        self.confirm(draft, self.preview(draft, api=finance), api=finance)
+        viewer = self.staff('qa-fee-viewer', ['order_view'])
+        order_url = self.url.replace('amendment-quote/', '')
+        for url in (order_url, order_url + 'revisions/'):
+            with self.subTest(url=url):
+                hidden = viewer.get(url)
+                self.assertEqual(hidden.status_code, 200, hidden.data)
+                text = str(hidden.data)
+                for secret in ('QA機密收據內容', 'original_coach_fee', 'recorded_coach_fee'):
+                    self.assertNotIn(secret, text)
+                visible = str(finance.get(url).data)
+                self.assertIn('QA機密收據內容', visible)
+        def recorder(api):
+            return next(entry['created_by_name'] for entry in api.get(order_url + 'revisions/').data['data']['list']
+                        if entry['change_type'] == 'modify')
+
+        self.assertEqual((recorder(viewer), recorder(finance)), ('', 'qa-fee-writer'))
+        row = OrderAmendment.objects.get()
+        self.assertNotIn('adjustment_details', balance_data(row, staff=True))
+        self.assertEqual(balance_data(row, staff=True, include_supplement=True)['adjustment_details']['kind'],
+                         'original_coach_fee')
+        self.assertIn('QA機密收據內容', str(finance.get(order_url + 'amendment-balances/').data))
+
+    # -- recorded lessons and record-only supplements ---------------------
+
+    def two_lessons(self):
+        self.imported_without_coach_fee()
+        self.reservation.course_fee, self.reservation.coach_fee = 9100, 900
+        self.reservation.save(recalculate_fees=False)
+        self.booking.fee_snapshot = {'course': 4100, 'coach': 900, 'coach_fee_known': True, 'addon': None}
+        self.booking.save()
+        return Booking.objects.create(
+            reservation=self.reservation, date=self.day + timedelta(days=1), start_time=time(9), end_time=time(12),
+            course_template=self.template,
+            fee_snapshot={'course': 5000, 'coach': 0, 'coach_fee_known': False, 'addon': None})
+
+    def two_lesson_draft(self, second, amount, **changes):
+        draft = self.removal(amount=amount, **changes)
+        draft['changes'][0]['courses'].append({
+            'booking_id': second.pk, 'template_id': self.template.pk, 'date': str(second.date),
+            'start_time': '09:00', 'end_time': '12:00'})
+        return draft
+
+    def test_supplement_fills_only_unrecorded_lessons(self):
+        second = self.two_lessons()
+        self.assertIn('不可低於', str(self.preview(
+            self.two_lesson_draft(second, 800, reprice_coach_fee=False), status=400)))
+        draft = self.two_lesson_draft(second, 1400, reprice_coach_fee=False)
+        quote = self.preview(draft)
+        self.assertEqual(quote['difference_amount'], 0)
+        self.confirm(draft, quote)
+        self.booking.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual((self.booking.fee_snapshot['course'], self.booking.fee_snapshot['coach']), (4100, 900))
+        self.assertEqual((second.fee_snapshot['course'], second.fee_snapshot['coach']), (4500, 500))
+        self.assertIs(second.fee_snapshot['coach_fee_known'], True)
+        item = self.api.get(self.url_options).data['data']['items'][0]
+        self.assertEqual(item['recorded_lesson_coach_fee'], 1400)
+
+    def test_pure_supplement_without_a_coach_change_only_resplits(self):
+        self.imported_without_coach_fee()
+        for reprice in (False, True):
+            draft = self.draft(is_preferred_coach=True, preferred_coach_id=self.coach.pk, reprice_coach_fee=reprice,
+                               original_coach_fee={'amount': 1400, 'reason': 'QA'})
+            quote = self.preview(draft)
+            self.assertEqual((quote['difference_amount'], quote['items'][0]['price_mode']), (0, 'preserve'))
+        self.assertIn('僅補登拆分', quote['items'][0]['price_note'])
+        saved = self.confirm(draft, quote)['data']
+        self.assertEqual((saved['balance_amount'], saved['status']), (0, 'no_difference'))
+        self.reservation.refresh_from_db()
+        self.assertEqual((self.reservation.course_fee, self.reservation.coach_fee, self.reservation.payment_amount),
+                         (8600, 1400, 9500))
+
+    def test_record_only_supplement_cannot_join_a_recalculation(self):
+        self.imported_without_coach_fee()
+        # Lower list price: a recalculation would otherwise turn the supplemented fee into a refund.
+        self.pricing.base_price_off_peak = self.pricing.base_price_peak = 8600
+        self.pricing.save()
+        for changes in ({'reprice_coach_fee': False},
+                        {'is_preferred_coach': True, 'preferred_coach_id': self.coach.pk}):
+            draft = self.removal(**changes)
+            draft['changes'][0]['courses'][0]['date'] = str(self.day + timedelta(days=1))
+            with self.subTest(changes=changes):
+                self.assertIn('不能同時做會重新計價的修改', str(self.preview(draft, status=400)))
+        self.assert_order_untouched()
+        # Cancelling the separate difference on an unchanged schedule never refunds.
+        self.assertEqual(self.preview(self.removal(reprice_coach_fee=False))['difference_amount'], 0)
+
+    def test_resending_a_supplement_is_idempotent(self):
+        self.imported_without_coach_fee()
+        draft = self.removal()
+        body = {**draft, 'quote_token': self.preview(draft)['quote_token'], 'request_key': str(uuid4()),
+                'reason': 'QA改單', 'confirmed': True}
+        first = self.api.post(self.url_confirm, body, format='json')
+        again = self.api.post(self.url_confirm, body, format='json')
+        self.assertEqual((first.status_code, again.status_code), (201, 200), again.data)
+        self.assertEqual(first.data['data']['id'], again.data['data']['id'])
+        self.assertEqual(OrderAmendment.objects.count(), 1)
+        self.assertEqual(OrderRevision.objects.filter(
+            snapshot__adjustment_details__kind='original_coach_fee').count(), 1)
+        body['changes'][0]['original_coach_fee']['amount'] = 1000
+        self.assertEqual(self.api.post(self.url_confirm, body, format='json').status_code, 409)
+
+    def test_failed_save_rolls_back_the_whole_supplement(self):
+        self.imported_without_coach_fee()
+        draft = self.removal()
+        quote = self.preview(draft)
+        with patch('booking.amendment_notifications.prepare_amendment_notice', side_effect=RuntimeError('QA')):
+            with self.assertRaises(RuntimeError):
+                self.confirm(draft, quote)
+        self.assert_order_untouched()
+
+    # -- fee categories ---------------------------------------------------
+
+    def test_known_designation_change_stays_on_its_row_beside_an_unrecorded_group(self):
+        known = {'reservation_id': 2, 'previous_fees': {'course': 5000, 'coach': 0, 'addon': None, 'equipment': 0,
+                 'language': 0, 'discount': 0}, 'previous_amount': 5000, 'course_fee': 5000, 'coach_fee': 1400,
+                 'addon_fee': None, 'equipment_fee': 0, 'language_fee': 0, 'discount_amount': 0, 'new_amount': 6400,
+                 'photography': False, 'coach_fee_known': True}
+        unknown = {**known, 'reservation_id': 1, 'previous_fees': {**known['previous_fees'], 'coach': 900},
+                   'previous_amount': 5900, 'coach_fee': 900, 'new_amount': 5900, 'coach_fee_known': False}
+        breakdown = price_breakdown([unknown, known], previous_total=10900, new_total=12300, settlement={}, paid=True)
+        rows = {row['key']: row for row in breakdown['rows']}
+        self.assertEqual([rows['coach'][key] for key in ('previous', 'new', 'difference')], [0, 1400, 1400])
+        self.assertEqual(rows['coach']['label'], '指定費（部分未記錄）')
+        self.assertEqual(rows['course']['difference'], 0)
+
+    def test_addon_without_photography_evidence_is_listed_as_other_addon(self):
+        self.reservation.addon_fee = 800
+        self.reservation.save()
+        rows = self.rows(self.preview(self.draft(number_of_people=2)))
+        self.assertEqual((rows['addon'], rows['photo']), ((800, 800, 0), (0, 0, 0)))
+        Payment.objects.create(reservation_group=self.group, user=self.manager, status='unpaid', DataJSON={
+            'import_photo_addons': [{'booking_id': self.booking.pk, 'identity': 'qa', 'addon_id': ''}]})
+        rows = self.rows(self.preview(self.draft(number_of_people=2)))
+        self.assertEqual(rows['photo'], (800, 800, 0))
+        self.assertNotIn('addon', rows)
+
+    # -- option tags follow the quote -------------------------------------
+
+    def test_option_tags_leave_restricted_coaches_to_the_preview(self):
+        self.booking.course_template = self.template
+        self.booking.save()
+        other = Coach.objects.create(client=self.tenant, name='QA名單教練', languages=['zh'], customer_selectable=True)
+        other.campuses.add(self.campus_a)
+        CoachResort.objects.create(coach=other, resort=self.resort_a)
+        self.template.allowed_coaches.add(other)
+        prices = self.prices()
+        key = str(self.coach.pk)
+        self.assertEqual((prices['coaches'][key], prices['coach_reprice'][key]), (None, None))
+        self.preview(self.draft(is_preferred_coach=True, preferred_coach_id=self.coach.pk), status=400)
+
+    def test_template_tag_uses_the_editor_session_rule(self):
+        self.booking.course_template = self.template
+        self.booking.save()
+        full = CourseTemplate.objects.create(course_type=self.template.course_type, name='QA全天時段',
+                                             duration_hours=6, max_capacity=4)
+        full.resorts.add(self.resort_a)
+        full.sessions.create(start_time=time(8), end_time=time(14))
+        CoursePricing.objects.create(resort=self.resort_a, base_price_off_peak=18000, peak_season_surcharge=0,
+                                     additional_person_fee=0, max_capacity=4).templates.add(full)
+        tag = self.prices()['templates'][str(self.booking.pk)][str(full.pk)]
+        # The dialog picks the session containing the saved start time.
+        self.assertEqual((tag['start_time'], tag['end_time']), ('08:00:00', '14:00:00'))
+        draft = self.draft()
+        draft['changes'][0]['courses'][0].update(template_id=full.pk, start_time='08:00', end_time='14:00')
+        self.assertEqual(self.preview(draft)['difference_amount'], tag['amount'])

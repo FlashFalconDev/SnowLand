@@ -1989,10 +1989,11 @@ class OrderAdminViewSet(ModelViewSet):
         from rest_framework.authentication import SessionAuthentication
         group=self.get_object()
         include_negotiation = can_negotiate_resort_difference(request.user, request.tenant)
+        include_supplement = user_has_admin_permission(request.user, 'order_payments', request.tenant)
         if request.method=='GET':
             from django.middleware.csrf import get_token
             get_token(request._request)
-            return Response({'code':200,'data':{'items':group_balances(group,staff=True,include_negotiation=include_negotiation)}})
+            return Response({'code':200,'data':{'items':group_balances(group,staff=True,include_negotiation=include_negotiation,include_supplement=include_supplement)}})
         SessionAuthentication().enforce_csrf(request)
         serializer=BalanceActionInput(data=request.data);serializer.is_valid(raise_exception=True)
         row,duplicate,event=process_balance(group,request.user,serializer.validated_data,staff=True,scope=self.get_queryset())
@@ -2000,7 +2001,7 @@ class OrderAdminViewSet(ModelViewSet):
         deliver_amendment_notice(row,event)
         message = ('已確認折讓／免補，原付款保留。' if event.action == 'waive_topup'
                    else '差額核對已留底；系統沒有執行轉帳。')
-        return Response({'code':200,'data':balance_data(row,staff=True,include_negotiation=include_negotiation),'duplicate':duplicate,'msg':message})
+        return Response({'code':200,'data':balance_data(row,staff=True,include_negotiation=include_negotiation,include_supplement=include_supplement),'duplicate':duplicate,'msg':message})
 
     @action(detail=True, methods=['get', 'post'], url_path='amendment-workflow')
     def amendment_workflow(self, request, *args, **kwargs):
@@ -2027,6 +2028,7 @@ class OrderAdminViewSet(ModelViewSet):
         )
         return Response({'code': 200, 'data': balance_data(
             row, staff=True, include_negotiation=can_negotiate_resort_difference(request.user, request.tenant),
+            include_supplement=user_has_admin_permission(request.user, 'order_payments', request.tenant),
         ), 'duplicate': duplicate})
 
     @action(detail=True,methods=['get'],url_path='amendment-options')
@@ -2056,7 +2058,7 @@ class OrderAdminViewSet(ModelViewSet):
         reservation = get_object_or_404(group.reservations.live().select_related(
             'group', 'resort', 'course_type__category', 'course_template__course_type__category',
         ), pk=reservation_id)
-        return Response({'code': 200, 'data': amendment_option_prices(group, reservation)})
+        return Response({'code': 200, 'data': amendment_option_prices(group, reservation, request.user)})
 
     @action(detail=True,methods=['post'],url_path='amendment-confirm')
     def amendment_confirm(self,request,*args,**kwargs):
