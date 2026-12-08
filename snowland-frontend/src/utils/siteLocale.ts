@@ -1357,7 +1357,7 @@ const messages: Record<string, { en: string; ja: string }> = {
   '有時段的團體班已完課，這天無法預約此方案。': { en: 'A group class time slot has already been completed. This plan cannot be booked on that day.', ja: '終了したグループレッスンの時間帯があります。この日は当プランをご予約いただけません。' },
   '所選方案這天的名額不足這次預約人數': { en: 'Not enough places for this booking on your selected plan that day', ja: '選択中のプランは、この日の残席が今回の予約人数に足りません' },
   '此時段已開始上課，請改選其他日期或時段。': { en: 'This lesson time has already started. Please choose another date or time.', ja: 'この時間帯のレッスンは開始済みです。別の日付か時間帯を選んでください。' },
-  '所選教練在此時段已被占用，請改選教練或時段。': { en: 'The selected coach is already booked at this time. Please choose another coach or time.', ja: '選択した講師はこの時間帯に予約があります。講師か時間帯を変更してください。' },
+  '所選教練在此時段無法安排': { en: 'The selected coach is unavailable for this time slot', ja: '選択したコーチはこの時間帯は対応できません' },
   '這天不開放預約此方案。': { en: 'This plan cannot be booked on that day.', ja: 'この日は当プランのご予約を受け付けていません。' },
   '正在查詢可預約日期': { en: 'Checking available dates', ja: '予約可能な日程を確認中' },
   '目前無法載入可預約日期，請切換月份重試': { en: 'Unable to load available dates. Switch months to try again.', ja: '予約可能な日程を読み込めません。月を切り替えて再試行してください。' },

@@ -20,7 +20,7 @@ assert.equal(legend(undefined),'')
 assert.doesNotMatch(legend({...full,...closed}),/名額賣完|當天名額已滿/,'首個阻擋原因不代表整日')
 assert.match(read('src/pages/BookingFlowPage.tsx'),/<DateStatusLegend reasons=\{dateInfo\?\.unavailable_dates\} t=\{t\} \/>/)
 const locale=read('src/utils/siteLocale.ts')
-for(const key of ['日期標示說明','所選方案這天的可預約名額已滿','{full}，或團體班剩餘位數不足這次預約人數；與停售不同（部分時段可能是其他原因不開放）。','這天不開放預約此方案。','有時段已暫停接單，這天無法預約此方案。','有時段的團體班已取消，這天無法預約此方案。','有時段的團體班已完課，這天無法預約此方案。','所選方案這天的名額不足這次預約人數','此時段已開始上課，請改選其他日期或時段。','所選教練在此時段已被占用，請改選教練或時段。'])
+for(const key of ['日期標示說明','所選方案這天的可預約名額已滿','{full}，或團體班剩餘位數不足這次預約人數；與停售不同（部分時段可能是其他原因不開放）。','這天不開放預約此方案。','有時段已暫停接單，這天無法預約此方案。','有時段的團體班已取消，這天無法預約此方案。','有時段的團體班已完課，這天無法預約此方案。','所選方案這天的名額不足這次預約人數','此時段已開始上課，請改選其他日期或時段。','所選教練在此時段無法安排'])
   assert.ok(locale.includes(`'${key}': { en:`),`缺少翻譯：${key}`)
 
 // 實際日期格：title 與 aria-label 依原因碼和方案類型產生，三語都不沿用後端中文訊息。
@@ -54,7 +54,8 @@ const cases=[
   [{code:'closed',message:''},{'zh-Hant':'這天不開放預約此方案。'}],
   [{code:'closed'},{'zh-Hant':'這天不開放預約此方案。',en:'This plan cannot be booked on that day.'}],
   [{code:'started'},{'zh-Hant':'此時段已開始上課，請改選其他日期或時段。'}],
-  [{code:'coach_occupied'},{'zh-Hant':'所選教練在此時段已被占用，請改選教練或時段。'}],
+  // 休假與已有預約的教練共用此原因碼，三語都只說無法安排。
+  [{code:'coach_occupied',message:'後端原始訊息：所選教練已被占用'},{'zh-Hant':'所選教練在此時段無法安排',en:'The selected coach is unavailable for this time slot',ja:'選択したコーチはこの時間帯は対応できません'}],
   [{code:'unknown'},{'zh-Hant':'不可預約'}],
 ]
 for(const [options,expected] of cases)for(const [language,text] of Object.entries(expected)){
@@ -62,6 +63,7 @@ for(const [options,expected] of cases)for(const [language,text] of Object.entrie
   assert.equal(cell.title,text,`${language} ${JSON.stringify(options)}`)
   assert.equal(cell.label,`${day} · ${text}`)
   assert.doesNotMatch(cell.html,/後端原始訊息/)
+  if(options.code==='coach_occupied')assert.doesNotMatch(cell.title+cell.label,/預約|占用|booked|予約/i)
   if(options.shared&&!options.code)assert.doesNotMatch(cell.title+cell.label.replace(day,''),/[0-9０-９]/)
 }
 // 圖例與一般方案日期格共用同一句。
