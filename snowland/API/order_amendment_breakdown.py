@@ -3,6 +3,8 @@ from decimal import Decimal
 
 from booking.currency import convert_twd_amount
 
+_UNSPLIT_PHOTO = '金額未拆分，含於加購'
+
 # (key, label, shown even when both sides are zero)
 ROWS = (
     ('course', '課程費', True),
@@ -60,6 +62,10 @@ def price_breakdown(items, *, previous_total, new_total, settlement, paid):
     new['other_courses'] = new_total - sum(item['new_amount'] for item in items)
 
     unrecorded = any(not item['coach_fee_known'] for item in items)
+    # A recorded photography item on an ordinary course has no amount of its own: never report it as zero.
+    unsplit = [item for item in items if item.get('photo_recorded') and not item['photography']]
+    in_addon = any(item['previous_fees']['addon'] or item['addon_fee'] for item in unsplit)
+    photo_note = (_UNSPLIT_PHOTO if in_addon else '金額未拆分') if unsplit else ''
     currency = settlement.get('currency', 'TWD') if settlement else 'TWD'
     if settlement:
         rate = Decimal(settlement['rate'])
@@ -77,9 +83,16 @@ def price_breakdown(items, *, previous_total, new_total, settlement, paid):
                 rows.append({'key': key, 'label': label, 'previous': None, 'new': None, 'difference': None})
                 continue
             label = '指定費（部分未記錄）'
+        if key == 'photo' and photo_note and not (previous[key] or new[key]):
+            rows.append({'key': key, 'label': '攝影', 'previous': None, 'new': None, 'difference': None,
+                         'note': photo_note})
+            continue
+        if key == 'addon' and in_addon:
+            label = '加購（含攝影）'
         if always or previous[key] or new[key]:
             rows.append({'key': key, 'label': label, 'previous': previous[key], 'new': new[key],
-                         'difference': new[key] - previous[key]})
+                         'difference': new[key] - previous[key],
+                         **({'note': f'另有攝影加購{photo_note}'} if key == 'photo' and photo_note else {})})
     rounding_previous = total_previous - sum(previous.values())
     rounding_new = total_new - sum(new.values())
     if rounding_previous or rounding_new:

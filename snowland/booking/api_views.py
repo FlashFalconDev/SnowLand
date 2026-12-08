@@ -4720,11 +4720,12 @@ class PaymentInfoAPI(APIView):
                     resv.resort.display_name if resv.resort else '',
                     resv.course_template.name if resv.course_template else resv.get_course_type_display(),
                 ) if part)
+                course_fee, coach_fee = resv.member_fee_split()
                 detail = {
                     'pk': resv.pk,
                     'course_label': course_label or f'課程 #{resv.pk}',
-                    'course_fee': resv.course_fee,
-                    'coach_fee': resv.coach_fee,
+                    'course_fee': course_fee,
+                    'coach_fee': coach_fee,
                     'equipment_rental_fee': resv.equipment_rental_fee,
                     'equipment_assistance_time_label': resv.get_equipment_assistance_time_display(),
                     'language_fee': resv.language_fee,
@@ -4893,6 +4894,7 @@ class ReservationHistoryAPI(APIView):
                         'deleted': 'deleted',
                     }
 
+                    course_fee, coach_fee = resv.member_fee_split()
                     reservation_details.append({
                         'id': resv.id,
                         'resort': resv.resort.display_name if resv.resort else '未指定',
@@ -4900,8 +4902,8 @@ class ReservationHistoryAPI(APIView):
                         'language': resv.get_language_display() if resv.language else '中文',
                         'status': status_map.get(resv.status, resv.status),
                         'number_of_people': resv.number_of_people,
-                        'course_fee': resv.course_fee,
-                        'coach_fee': resv.coach_fee,
+                        'course_fee': course_fee,
+                        'coach_fee': coach_fee,
                         'equipment_rental_fee': resv.equipment_rental_fee,
                         'equipment_assistance_time_label': resv.get_equipment_assistance_time_display(),
                         'language_fee': resv.language_fee,
