@@ -83,7 +83,7 @@ assert.equal(ExtraDays({order,canManage:false}),null,'非保險承辦看不到�
 let boxes=checkboxes(ExtraDays({order,canManage:true}))
 assert.equal(boxes.length,1);assert.equal(boxes[0].props.checked,false);assert.equal(boxes[0].props.disabled,false)
 boxes[0].props.onChange({target:{checked:true}})
-assert.deepEqual({...calls.pop()},{order_id:7,date:'2026-12-02',selected:true});assert.equal(invalidated,1)
+assert.deepEqual({...calls.pop()},{order_id:7,date:'2026-12-02',selected:true});assert.equal(invalidated,2)
 const added={...order,order_extra_days:[{date:'2026-12-02',note:''}]}
 boxes=checkboxes(ExtraDays({order:{...added,order_extra_days_locked:true},canManage:true}))
 assert.equal(boxes[0].props.checked,true);assert.equal(boxes[0].props.disabled,true)
@@ -119,4 +119,34 @@ assert.match(renderToStaticMarkup(InsuranceOrderHeader({order:{...order,order_ex
 const hub=read('src/admin/pages/OperationsHubPage.tsx')
 assert.match(hub,/<InsuranceExtraDays order=\{order\} canManage=\{data\?\.canManageExtraDays\}/)
 assert.match(hub,/<InsuranceSyncPending row=\{row\} canResolve=\{data\?\.canManageExtraDays\}/)
+// 已展開的投保作業回報：用真正的 react-query 快取，新增與取消後明細要立即換新。
+async function openReportFollowsExtraDays(){
+  const {QueryClient,QueryObserver}=req('@tanstack/react-query')
+  const client=new QueryClient({defaultOptions:{queries:{retry:false}}})
+  let serverDays=[],settled
+  const context=vm.createContext({React,exports:{},require:name=>({
+    '@tanstack/react-query':{useQueryClient:()=>client,useMutation:options=>({isPending:false,
+      mutate:value=>{settled=Promise.resolve(options.mutationFn(value)).then(()=>options.onSettled())}})},
+    '../api/operations':{saveInsuranceExtraDay:async({date,selected})=>{serverDays=selected?[{date,note:''}]:[]}},
+    '../context':{useNotification:()=>({success(){},error(){}})},
+  }[name])})
+  vm.runInContext(compile(read('src/admin/components/InsuranceExtraDays.tsx')),context)
+  assert.match(hub,/queryKey: \['admin', 'insurance-detail', id\]/,'回報明細仍使用這組查詢鍵')
+  const report=new QueryObserver(client,{queryKey:['admin','insurance-detail',5],queryFn:async()=>({order_extra_days:serverDays})})
+  const close=report.subscribe(()=>{})
+  await report.refetch()
+  const shown=()=>Array.from(report.getCurrentResult().data.order_extra_days,item=>item.date)
+  assert.deepEqual(shown(),[])
+  const toggle=async(current,selected)=>{
+    checkboxes(context.exports.default({order:current,canManage:true}))[0].props.onChange({target:{checked:selected}})
+    await settled
+  }
+  await toggle(order,true)
+  assert.deepEqual(shown(),['2026-12-02'],'新增後已展開的回報顯示加保日')
+  await toggle(added,false)
+  assert.deepEqual(shown(),[],'取消後已展開的回報移除加保日')
+  close();client.clear()
+}
+openReportFollowsExtraDays().then(()=>console.log('PASS open insurance report refreshes after adding and cancelling an extra day'))
+  .catch(error=>{console.error(error);process.exit(1)})
 console.log('PASS insurance order once: cross-course selection and result, officer extra-day checkboxes, calendar and header marking')

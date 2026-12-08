@@ -9,7 +9,10 @@ export default function InsuranceExtraDays({ order, canManage }: { order?: Insur
     mutationFn: (change: { date: string; selected: boolean }) => saveInsuranceExtraDay({ order_id: order!.order_id, ...change }),
     onSuccess: () => notify.success('加保日已儲存（不會自動投保）'),
     onError: (error: any) => notify.error(error?.response?.data?.msg || '加保日儲存失敗，請重新載入後核對'),
-    onSettled: () => qc.invalidateQueries({ queryKey: ['admin', 'insurance-records'] }),
+    // 已展開的投保作業回報是另一組明細查詢，也要一起更新。
+    onSettled: () => Promise.all(['insurance-records', 'insurance-detail'].map(
+      key => qc.invalidateQueries({ queryKey: ['admin', key] }),
+    )),
   })
   if (!order || !canManage) return null
   const notes = new Map((order.order_extra_days ?? []).map(item => [item.date, item.note]))

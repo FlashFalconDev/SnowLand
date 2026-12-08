@@ -14,6 +14,7 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from booking.insurance_order_sync import lock_order
 from booking.learning_portal import (
     CONFIRMED_COURSE_STATES, album_asset_payload, bind_profile, coach_history,
     ended_sessions, place_owner_id, profile_id, profile_options,
@@ -199,8 +200,9 @@ class EvaluationLearnerLinkViewSet(CourseEvaluationAdminViewSet):
         if not isinstance(request.data, Mapping) or request.data.get('verified') is not True:
             return Response({'msg': '請先核對這兩筆資料屬於同一位學員'}, status=400)
         with transaction.atomic():
-            get_object_or_404(Reservation.objects.live().select_for_update(), pk=place.reservation_id)
-            place = get_object_or_404(MemberDetail.objects.live().select_for_update(), pk=place.pk)
+            lock_order(place.reservation.group_id)
+            get_object_or_404(Reservation.objects.live(), pk=place.reservation_id)
+            place = get_object_or_404(MemberDetail.objects.live(), pk=place.pk)
             try:
                 bind_profile(place, request.data.get('profile_id'), client=request.tenant, actor=request.user)
             except ValueError as exc:

@@ -924,7 +924,7 @@
         {
           "id": "api-fill-once-and-extra-days",
           "command": "cd snowland; python manage.py test API.tests_insurance_order_once API.tests_insurance_processing API.tests_insurance_qualification booking.tests_participants --settings=snowland.test_settings",
-          "expected": "只以學員檔案認同一人；未連結名額需勾選且限同單；已送件、已投保、已收費、資料不同的列不覆寫並列為待處理；失敗整筆回滾、重送不變更；同一連結學員跨組只算一人待填。加保日限首末上課日之間，非承辦被拒，送件或收費後鎖定，清單與 CSV 另標加保日。"
+          "expected": "只以學員檔案認同一人；未連結名額需勾選且限同單；已送件、已投保、已收費、資料不同的列不覆寫並列為待處理；失敗整筆回滾、重送不變更；同一連結學員跨組只算一人待填。加保日限首末上課日之間，非承辦被拒，送件或收費後鎖定，清單與 CSV 另標加保日。題目定義不同不合併；待處理按來源保存；沒有學員列的訂單 CSV 仍列加保日。填表與綁定的兩連線併發測試只在 test_settings_mysql 執行。"
         },
         {
           "id": "frontend-fill-once-and-extra-days",

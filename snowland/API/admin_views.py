@@ -82,7 +82,7 @@ from booking.course_documents import INSURANCE_RECHECK_STATUSES
 from booking.insurance_extra_days import (
     ExtraDayError, addable_days, extra_days_by_order, locked_order_ids, order_class_dates, record_extra_days, set_extra_day,
 )
-from booking.insurance_order_sync import PENDING_KEY, bound_learner_id, clear_pending
+from booking.insurance_order_sync import PENDING_KEY, bound_learner_id, clear_pending, lock_order
 from booking.evaluation_display_names import set_evaluation_display_name
 from booking.insurance_identity import (
     ID_CONFLICT, ID_LOCKED, ID_REQUIRED, ID_TYPES, identity_changes_locked, identity_deductions, identity_version,
@@ -3920,20 +3920,8 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             dates[order_id].add(day)
             booked[reservation_id] = (order_id, people)
         # An order that lost every class day keeps its extra days visible for staff to check.
-        recorded = exclude_test_orders(InsuranceExtraDay.objects.filter(
-            removed_at__isnull=True, group__client=self.request.tenant, group__is_deleted=False,
-        ), 'group')
-        if _campus_ids(self.request) and (
-            not self.request.can_view_all_campuses or self.request.selected_campus_id is not None
-        ):
-            recorded = recorded.filter(group__campus_id__in=_campus_ids(self.request))
-        for order_id, created_at, order_number, campus_name in recorded.values_list(
-            'group_id', 'group__created_at', 'group__order_number', 'group__campus__name',
-        ):
-            orders.setdefault(order_id, {
-                'order_id': order_id, 'sn': insurance_order_sn(order_id, created_at),
-                'order_number': order_number, 'campus_name': campus_name or '',
-            })
+        for order_id, summary in self._recorded_extra_day_orders().items():
+            orders.setdefault(order_id, summary)
         members = list(with_insurance_history(exclude_test_orders(MemberDetail.objects.live(), 'reservation__group').filter(
             reservation__group__client=self.request.tenant,
             reservation_id__in=sessions.values('reservation_id'),
@@ -3991,8 +3979,24 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                 row[key] = summary.get(key, 0)
         return list(orders.values())
 
-    @staticmethod
-    def _export_summary(records, params, *, snowland):
+    def _recorded_extra_day_orders(self):
+        """Orders in the viewer's school and campuses that have an active extra day, with or without learners."""
+        recorded = exclude_test_orders(InsuranceExtraDay.objects.filter(
+            removed_at__isnull=True, group__client=self.request.tenant, group__is_deleted=False,
+        ), 'group')
+        if _campus_ids(self.request) and (
+            not self.request.can_view_all_campuses or self.request.selected_campus_id is not None
+        ):
+            recorded = recorded.filter(group__campus_id__in=_campus_ids(self.request))
+        return {
+            order_id: {'order_id': order_id, 'sn': insurance_order_sn(order_id, created_at),
+                       'order_number': order_number, 'campus_name': campus_name or ''}
+            for order_id, created_at, order_number, campus_name in recorded.order_by('group_id').values_list(
+                'group_id', 'group__created_at', 'group__order_number', 'group__campus__name',
+            )
+        }
+
+    def _export_summary(self, records, params, *, snowland):
         from .dashboard_reports import csv_report
 
         date = params.get('course_date')
@@ -4002,9 +4006,15 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         if snowland:
             rows[0].append('投保資格')
         rows[0].append('加保日')
-        order_ids = list({record['order_id'] for record in records})
+        recorded = self._recorded_extra_day_orders()
+        order_ids = list({record['order_id'] for record in records} | set(recorded))
         class_dates = order_class_dates(order_ids)
         extra_days = extra_days_by_order(order_ids, class_dates)
+
+        def extras_text(extras):
+            return '、'.join(f"{item['date']}（{item['note']}）" if item['note'] else item['date'] for item in extras)
+
+        shown = set()  # Orders whose extra days a learner row already carries.
         for record in records:
             course_dates = [str(course_date) for course_date in record['course_dates']]
             extras = record_extra_days(
@@ -4021,9 +4031,28 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             ])
             if snowland:
                 rows[-1].append(record['insurance_qualification']['label'])
-            rows[-1].append('、'.join(
-                f"{item['date']}（{item['note']}）" if item['note'] else item['date'] for item in extras
-            ))
+            rows[-1].append(extras_text(extras))
+            if extras:
+                shown.add(record['order_id'])
+        with_learners = set(MemberDetail.objects.live().filter(
+            reservation__group_id__in=list(recorded),
+        ).values_list('reservation__group_id', flat=True))
+        for order_id, summary in recorded.items():
+            if order_id in shown:
+                continue
+            course_dates = [day.isoformat() for day in sorted(class_dates.get(order_id, set()))]
+            extras = extra_days.get(order_id, [])
+            if date and date not in course_dates and date not in [item['date'] for item in extras]:
+                continue
+            if search and search not in f"{summary['sn']} {summary['order_number']} {summary['campus_name']}".lower():
+                continue
+            label = '尚無學員資料（目前篩選下無符合學員）' if order_id in with_learners else '尚無學員資料'
+            rows.append([
+                label, summary['sn'] or summary['order_number'], summary['campus_name'], '、'.join(course_dates), '',
+            ])
+            if snowland:
+                rows[-1].append('')
+            rows[-1].append(extras_text(extras))
         return csv_report(rows, 'insurance-records.csv')
 
     @action(detail=False, methods=['post'], url_path='extra-days')
@@ -4056,8 +4085,9 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         Client.objects.select_for_update().get(pk=request.tenant.pk)
         if not self._is_insurance_officer():
             raise PermissionDenied('只有保險承辦或總部管理員能結束待處理')
-        member = get_object_or_404(MemberDetail.objects.live().select_for_update(), pk=self.get_object().pk)
-        clear_pending(member)
+        scoped = self.get_object()
+        lock_order(scoped.reservation.group_id)
+        clear_pending(get_object_or_404(MemberDetail.objects.live(), pk=scoped.pk))
         return Response({'code': 200, 'msg': '已記錄核對完成，學員資料未變更'})
 
     @action(detail=True, methods=['get'], url_path='document-number')

@@ -12,6 +12,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from .insurance_order_sync import lock_order
 from .learning_portal import (
     CONFIRMED_COURSE_STATES, album_asset_payload, bind_profile, ended_sessions,
     owned_places, profile_id, profile_options, profile_rename_permission, scoped_profiles,
@@ -78,9 +79,10 @@ class LearnerProfileAPI(PrivateLearningAPI):
         try:
             member_id = profile_id(request.data.get('member_id'))
             place_query = MemberDetail.objects.live().filter(owned_places(request.user), pk=member_id, reservation__group__client=tenant)
-            candidate = get_object_or_404(place_query)
-            reservation = get_object_or_404(Reservation.objects.live().select_for_update(), pk=candidate.reservation_id)
-            place = get_object_or_404(place_query.select_for_update())
+            candidate = get_object_or_404(place_query.select_related('reservation'))
+            lock_order(candidate.reservation.group_id)
+            place = get_object_or_404(place_query)
+            reservation = get_object_or_404(Reservation.objects.live(), pk=place.reservation_id)
             if reservation.status in {'completed', 'cancelled', 'deleted'} or place.evaluations.filter(completed_at__isnull=False).exists():
                 return Response({'error': '已結束的課程須請學校核對學員紀錄'}, status=409)
             if place.learner_id:

@@ -14,9 +14,9 @@ from .insurance_eligibility import (
     RESIDENCY_KEY, insurance_operation_block, insurance_submission_locked, member_insurance_eligibility,
 )
 from .insurance_identity import identity_version, normalize_id_number
-from .models import MemberDetail, Reservation
+from .models import MemberDetail, Reservation, ReservationGroup
 from .participant_forms import GUARDIAN_AGE_LIMIT, insurance_details_complete, participant_age
-from .pre_course_questions import required_answers_complete
+from .pre_course_questions import required_answers_complete, validate_answers
 
 
 PENDING_KEY = 'insurance_sync_pending'
@@ -63,16 +63,20 @@ def _fillable_by(requester):
     return Q(user=requester) | Q(guardian=requester)
 
 
-def _lock_order_courses(source):
-    """Lock course groups before places, as learner binding does, so bindings cannot change underneath."""
-    list(Reservation.objects.live().select_for_update().filter(
-        group_id=source.reservation.group_id,
-    ).exclude(pk=source.reservation_id).order_by('pk'))
+def lock_order(group_id):
+    """The one lock order for form saving and learner binding: order, course groups, places, each by id.
+
+    Rows are locked by primary key without joins, because a joined locking read also locks the parent
+    rows in whatever order MySQL visits them. Callers re-read and revalidate after this returns.
+    """
+    list(ReservationGroup.all_objects.select_for_update().filter(pk=group_id).values_list('pk', flat=True))
+    for model, scope in ((Reservation, {'group_id': group_id}), (MemberDetail, {'reservation__group_id': group_id})):
+        ids = list(model.all_objects.filter(**scope).values_list('pk', flat=True))
+        list(model.all_objects.select_for_update().filter(pk__in=ids).order_by('pk').values_list('pk', flat=True))
 
 
 def selected_places(source, requester, raw_ids):
-    """Lock the order, then validate the ticked places. Raise before anything is written."""
-    _lock_order_courses(source)
+    """Validate the ticked places. The caller holds lock_order. Raise before anything is written."""
     if raw_ids in (None, []):
         return set()
     if (not isinstance(raw_ids, list) or len(raw_ids) > 100
@@ -80,8 +84,7 @@ def selected_places(source, requester, raw_ids):
             or len(set(raw_ids)) != len(raw_ids)):
         raise ValueError(INVALID_SELECTION)
     # Another order, another school or another account all look the same to the caller.
-    # Locking reads see bindings committed while this request waited.
-    places = list(_order_places(source).filter(_fillable_by(requester), pk__in=raw_ids).select_for_update().order_by('pk'))
+    places = list(_order_places(source).filter(_fillable_by(requester), pk__in=raw_ids).order_by('pk'))
     if len(places) != len(raw_ids):
         raise ValueError(INVALID_SELECTION)
     reservations = [place.reservation_id for place in places]
@@ -92,9 +95,7 @@ def selected_places(source, requester, raw_ids):
         # A ticked place must still be unbound; one linked meanwhile needs a fresh page.
         if any(place.learner_id == learner_id for place in places):
             raise ValueError(INVALID_SELECTION)
-        if list(_order_places(source).filter(
-            reservation_id__in=reservations, learner_id=learner_id,
-        ).select_for_update().values_list('pk', flat=True)):
+        if _order_places(source).filter(reservation_id__in=reservations, learner_id=learner_id).exists():
             raise ValueError(DUPLICATE_SELECTION)
     return set(raw_ids)
 
@@ -110,6 +111,19 @@ def _insurance_answers(member):
     answers = member.pre_course_answers if isinstance(member.pre_course_answers, dict) else {}
     section = answers.get('insurance')
     return section if isinstance(section, dict) else {}
+
+
+def _definitions_differ(source, target):
+    """Whether a stored answer was given to a question the source form defines differently."""
+    section, current = _insurance_answers(source), _insurance_answers(target)
+    if not any(value not in (None, '', []) for value in (section.get('answers') or {}).values()):
+        return False  # Nothing would be merged.
+    new = {question.get('key'): question for question in section.get('questions') or []}
+    old = {question.get('key'): question for question in current.get('questions') or []}
+    return any(
+        value not in (None, '', []) and (old.get(key) is None or old.get(key) != new.get(key))
+        for key, value in (current.get('answers') or {}).items()
+    )
 
 
 def _compare(source, target):
@@ -130,6 +144,7 @@ def _compare(source, target):
     source_answers = _insurance_answers(source).get('answers') or {}
     target_answers = _insurance_answers(target).get('answers') or {}
     missing_answers = False
+    conflict = conflict or _definitions_differ(source, target)
     for key, value in source_answers.items():
         if value in (None, '', []):
             continue
@@ -164,6 +179,11 @@ def _apply_to(source, target, *, cutoff, snowland, guardian_id_required):
             if value not in (None, '', []) and merged.get(key) in (None, '', []):
                 merged[key] = value
         answers['insurance'] = {**current, **section, 'answers': merged}
+        # The merged result must still be a valid answer sheet for the questions it is stored with.
+        try:
+            validate_answers(section.get('questions') or [], merged)
+        except ValueError:
+            conflict = True
     complete = False
     if not exempt:
         section = answers.get('insurance') or {}
@@ -187,7 +207,6 @@ def _apply_to(source, target, *, cutoff, snowland, guardian_id_required):
     if ((not exempt or any(key in fills for key in INSURANCE_ONLY_FIELDS))
             and insurance_intake_closed(target, cutoff)):
         return 'cutoff'
-    answers.pop(PENDING_KEY, None)
     target.insurance_data = data
     if completes:
         target.insurance_completed_at = timezone.now()
@@ -196,63 +215,84 @@ def _apply_to(source, target, *, cutoff, snowland, guardian_id_required):
     return 'applied'
 
 
-def _set_pending(member, marker):
+def _pending(member):
+    """Unresolved markers on this place, one per source place: {source id: {reason, at}}."""
+    answers = member.pre_course_answers if isinstance(member.pre_course_answers, dict) else {}
+    markers = answers.get(PENDING_KEY)
+    return dict(markers) if isinstance(markers, dict) else {}
+
+
+def _save_pending(member, markers):
+    if markers == _pending(member):
+        return
     answers = dict(member.pre_course_answers or {})
-    current = answers.get(PENDING_KEY)
-    if marker is None:
-        if current is None:
-            return
-        del answers[PENDING_KEY]
+    if markers:
+        answers[PENDING_KEY] = markers
     else:
-        if current and all(current.get(key) == marker[key] for key in ('reason', 'source_member_id')):
-            return
-        answers[PENDING_KEY] = {**marker, 'at': timezone.now().isoformat()}
+        answers.pop(PENDING_KEY, None)
     member.pre_course_answers = answers
     member.save(update_fields=['pre_course_answers'])
 
 
+def _set_pending(member, source_id, reason):
+    markers = _pending(member)
+    if (markers.get(str(source_id)) or {}).get('reason') != reason:
+        markers[str(source_id)] = {'reason': reason, 'at': timezone.now().isoformat()}
+        _save_pending(member, markers)
+
+
+def _drop_pending(member, source_id):
+    markers = _pending(member)
+    markers.pop(str(source_id), None)
+    _save_pending(member, markers)
+
+
 def clear_pending(member):
-    _set_pending(member, None)
+    """Staff reviewed the place, so every source's marker ends."""
+    _save_pending(member, {})
 
 
 def pending_notice(member):
-    answers = member.pre_course_answers if isinstance(member.pre_course_answers, dict) else {}
-    marker = answers.get(PENDING_KEY)
-    if not isinstance(marker, dict):
+    markers = _pending(member)
+    if not markers:
         return None
-    reason = marker.get('reason')
-    return {'reason': reason, 'label': SKIP_MESSAGES.get(reason, '請核對跨課程的保險資料')}
+    reasons = list(dict.fromkeys(
+        markers[key].get('reason') for key in sorted(markers, key=lambda key: markers[key].get('at') or '')
+    ))
+    return {'reason': reasons[0],
+            'label': '；'.join(SKIP_MESSAGES.get(reason, '請核對跨課程的保險資料') for reason in reasons)}
 
 
 def _resolve_own_pending(member):
-    """Drop this place's marker once its values no longer differ from the form that raised it."""
-    marker = (member.pre_course_answers or {}).get(PENDING_KEY)
-    if not isinstance(marker, dict) or marker.get('reason') == 'other_account':
-        return
-    if marker.get('reason') == 'locked' and _locked(member):
-        return
-    origin = MemberDetail.objects.live().filter(
-        pk=marker.get('source_member_id'), reservation__group_id=member.reservation.group_id,
-    ).first()
-    if origin:
+    """Revalidate each source's marker and drop only those whose own conflict is gone."""
+    markers = _pending(member)
+    for source_id, marker in list(markers.items()):
+        reason = marker.get('reason')
+        if reason == 'other_account' or (reason == 'locked' and _locked(member)):
+            continue
+        origin = MemberDetail.objects.live().filter(
+            pk=source_id, reservation__group_id=member.reservation.group_id,
+        ).first()
+        if not origin or (reason == 'bound_other' and member.learner_id != origin.learner_id):
+            continue
         fills, missing_answers, conflict = _compare(origin, member)
         if not (fills or missing_answers or conflict):
-            clear_pending(member)
+            del markers[source_id]
+    _save_pending(member, markers)
 
 
 def _flag_for_staff(source, others):
     """Record on the filler's own place that places they may not fill need staff. Nothing else is stored."""
-    marker = (source.pre_course_answers or {}).get(PENDING_KEY)
-    if others and marker is None:
-        _set_pending(source, {'reason': 'other_account', 'source_member_id': source.pk})
-    elif not others and isinstance(marker, dict) and marker.get('reason') == 'other_account':
-        clear_pending(source)
+    if others:
+        _set_pending(source, source.pk, 'other_account')
+    elif (_pending(source).get(str(source.pk)) or {}).get('reason') == 'other_account':
+        _drop_pending(source, source.pk)
 
 
 def sync_order_insurance(source, requester, selected, *, source_complete, guardian_id_required):
     """Copy a completed form across the order. The caller holds the tenant lock inside a transaction.
 
-    The caller has already run selected_places, which holds the course group locks.
+    The caller holds lock_order and has already run selected_places.
     """
     result = {'source_incomplete': False, 'applied': [], 'unchanged': [], 'skipped': [], 'needs_staff_count': 0}
     _resolve_own_pending(source)
@@ -261,8 +301,8 @@ def sync_order_insurance(source, requester, selected, *, source_complete, guardi
     if learner_id:
         match |= Q(learner_id=learner_id)
     candidates = _order_places(source).filter(match)
-    # Authorization comes first: other places are only counted, never locked, written or identified.
-    targets = list(candidates.filter(_fillable_by(requester)).select_for_update().order_by('pk'))
+    # Authorization comes first: other places are only counted, never written or identified.
+    targets = list(candidates.filter(_fillable_by(requester)).order_by('pk'))
     others = candidates.exclude(pk__in=[target.pk for target in targets]).count() if learner_id else 0
     if not targets and not others:
         _flag_for_staff(source, 0)
@@ -282,9 +322,11 @@ def sync_order_insurance(source, requester, selected, *, source_complete, guardi
                                 guardian_id_required=guardian_id_required)
         row = {'member_id': target.pk, 'reservation_id': target.reservation_id}
         if outcome in ('applied', 'unchanged'):
-            clear_pending(target)
+            # Only this source is settled; other sources' markers are rechecked against their own forms.
+            _drop_pending(target, source.pk)
+            _resolve_own_pending(target)
             result[outcome].append(row)
         else:
-            _set_pending(target, {'reason': outcome, 'source_member_id': source.pk})
+            _set_pending(target, source.pk, outcome)
             result['skipped'].append({**row, 'reason': outcome, 'message': SKIP_MESSAGES[outcome]})
     return result

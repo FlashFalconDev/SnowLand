@@ -75,7 +75,7 @@ from .insurance_cutoff import (
     insurance_intake_closed, preserve_insurance_intake, record_insurance_processing, with_insurance_history,
 )
 from .participant_forms import GUARDIAN_AGE_LIMIT, insurance_details_complete, participant_age, signer_details_complete
-from .insurance_order_sync import PENDING_KEY, selected_places, sync_order_insurance
+from .insurance_order_sync import PENDING_KEY, lock_order, selected_places, sync_order_insurance
 from .insurance_eligibility import (
     RESIDENCY_CHOICES, RESIDENCY_KEY, has_protected_insurance, insurance_operation_block, member_insurance_eligibility,
 )
@@ -3442,11 +3442,16 @@ class MemberCenterAPI(APIView):
 
         if action == 'update_pre_course_form':
             Client.objects.select_for_update().get(pk=tenant.pk)
-            member = MemberDetail.objects.live().select_for_update().filter(
+            places = MemberDetail.objects.live().filter(
                 Q(user=request.user) | Q(guardian=request.user),
                 id=request.data.get('member_id'),
                 reservation__group__client=tenant,
-            ).first()
+            )
+            group_id = places.values_list('reservation__group_id', flat=True).first()
+            if group_id:
+                lock_order(group_id)
+            # Read again under the locks: the place may have changed while this request waited.
+            member = places.filter(reservation__group_id=group_id).first() if group_id else None
             if not member:
                 return Response({'error': '找不到可填寫的學員資料'}, status=404)
             # Reject an unusable selection before the form or a signature is written.

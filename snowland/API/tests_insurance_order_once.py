@@ -1,12 +1,17 @@
 """Fill once across an order's course groups, and officer-added insurance days. Synthetic data only."""
 import csv
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone as datetime_timezone
 from decimal import Decimal
 from io import StringIO
+from threading import Event
+from unittest import skipUnless
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
-from django.test import TestCase
+from django.db import connection, connections
+from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -31,7 +36,7 @@ FORM = {
 }
 
 
-class OrderInsuranceFixtures(TestCase):
+class OrderInsuranceSetup:
     def setUp(self):
         fixtures.CampusScopeApiTests.setUp(self)
         self.buyer = User.objects.create_user('qa-buyer', 'buyer@example.test', 'local-test-password')
@@ -105,6 +110,10 @@ class OrderInsuranceFixtures(TestCase):
         response = self.api.get(ADMIN_URL, {'status': 'all', **params})
         self.assertEqual(response.status_code, 200, response.data)
         return response.json()['data']
+
+
+class OrderInsuranceFixtures(OrderInsuranceSetup, TestCase):
+    pass
 
 
 class FillOnceAcrossCourseGroupsTests(OrderInsuranceFixtures):
@@ -384,21 +393,21 @@ class FillOnceAcrossCourseGroupsTests(OrderInsuranceFixtures):
             self.assertEqual([row['reason'] for row in result['skipped']], ['locked'])
         self.save_form(target)  # saving the protected place itself keeps it on the staff list
         target.refresh_from_db()
-        self.assertEqual(target.pre_course_answers[insurance_order_sync.PENDING_KEY]['reason'], 'locked')
+        self.assertEqual(target.pre_course_answers[insurance_order_sync.PENDING_KEY][str(source.pk)]['reason'], 'locked')
 
     def test_a_binding_made_while_waiting_for_the_lock_is_revalidated(self):
         learner = self.learner()
         source = self.place(self.course(0), learner)
         course = self.course(1)
         ticked, other = self.place(course), self.place(course)
-        real = insurance_order_sync._lock_order_courses
+        real = insurance_order_sync.lock_order
         for bound in (ticked, other):
             with self.subTest(bound=bound.pk):
-                def bind_then_lock(origin):
+                def bind_then_lock(group_id):
                     MemberDetail.objects.filter(pk=bound.pk).update(learner=learner)
-                    real(origin)
+                    real(group_id)
 
-                with patch.object(insurance_order_sync, '_lock_order_courses', side_effect=bind_then_lock):
+                with patch('booking.api_views.lock_order', side_effect=bind_then_lock):
                     self.save_form(source, expected=400, apply_to=[ticked.pk])
                 for member in (source, ticked, other):
                     self.assert_untouched(member)
@@ -429,6 +438,153 @@ class FillOnceAcrossCourseGroupsTests(OrderInsuranceFixtures):
         self.assertEqual(signed.pre_course_answers['insurance'], signed_answers['insurance'])
         self.assertNotIn('phone', signed.insurance_data)
         self.assertEqual(unsigned.pre_course_answers['insurance']['answers'], {'allergy': 'QA 花生'})
+
+
+    def publish_questions(self, version, questions):
+        SiteContent.objects.update_or_create(
+            client=self.tenant, content_type='page', location_key='membership.waiver',
+            defaults={'title': 'QA 聲明', 'body': 'QA 聲明', 'status': 'active',
+                      'metadata': {'version': version, 'questions': questions}},
+        )
+
+    @staticmethod
+    def question(key, options):
+        return {'key': key, 'section': 'insurance', 'title': f'QA {key}', 'kind': 'single',
+                'required': False, 'options': options}
+
+    def save_answers(self, member, version, answers):
+        response = self.member_api.post(MEMBER_URL, {
+            'action': 'update_pre_course_form', 'member_id': member.pk, 'age_range': '25-35y',
+            'insurance_data': FORM, 'question_answers': answers, 'waiver_document_version': version,
+        }, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        return response.data['insurance_sync']
+
+    def test_answers_given_to_a_differently_defined_question_are_never_merged(self):
+        old = self.question('level', ['QA 舊甲', 'QA 舊乙'])
+        new, extra = self.question('level', ['QA 新甲', 'QA 新乙']), self.question('extra', ['是', '否'])
+        self.publish_questions('V2', [new, extra])
+        learner = self.learner()
+        source = self.place(self.course(0), learner)
+        stored = {'insurance': {'questions': [old], 'answers': {'level': 'QA 舊甲'}}}
+        target = self.place(self.course(1), learner, pre_course_answers=stored)
+        # The source leaves the changed question blank, or answers it with a new option.
+        for answers in ({'extra': '是'}, {'level': 'QA 新甲', 'extra': '是'}):
+            with self.subTest(answers=answers):
+                result = self.save_answers(source, 'V2', answers)
+                self.assertEqual([(row['member_id'], row['reason']) for row in result['skipped']],
+                                 [(target.pk, 'conflict')])
+                self.assert_untouched(target)
+                self.assertEqual(target.pre_course_answers['insurance'], stored['insurance'])
+                self.assertIn(str(source.pk), target.pre_course_answers[insurance_order_sync.PENDING_KEY])
+
+    def test_a_merged_answer_sheet_that_is_not_valid_is_left_for_staff(self):
+        level, extra = self.question('level', ['QA 甲']), self.question('extra', ['是', '否'])
+        self.publish_questions('V1', [level, extra])
+        learner = self.learner()
+        source = self.place(self.course(0), learner)
+        stored = {'insurance': {'questions': [level, extra], 'answers': {'level': 'QA 不在選項'}}}
+        target = self.place(self.course(1), learner, pre_course_answers=stored)
+        result = self.save_answers(source, 'V1', {'extra': '是'})
+        self.assertEqual([row['reason'] for row in result['skipped']], ['conflict'])
+        self.assert_untouched(target)
+        self.assertEqual(target.pre_course_answers['insurance'], stored['insurance'])
+
+    def test_another_source_sending_matching_values_keeps_the_first_sources_marker(self):
+        first = self.place(self.course(0), self.learner())
+        second = self.place(self.course(1), self.learner('QA 另一人'))
+        target = self.place(self.course(2), insurance_data={**FORM, 'phone': '0911111111'},
+                            insurance_completed_at=timezone.now())
+        self.save_form(first, apply_to=[target.pk])
+        result = self.save_form(second, apply_to=[target.pk], data={'phone': '0911111111'})['insurance_sync']
+        self.assertEqual([row['member_id'] for row in result['unchanged']], [target.pk])
+        target.refresh_from_db()
+        self.assertEqual(list(target.pre_course_answers[insurance_order_sync.PENDING_KEY]), [str(first.pk)])
+        listed = {row['id']: row for row in self.rows()['list']}
+        self.assertEqual(listed[target.pk]['insurance_sync_pending']['reason'], 'conflict')
+        # Each source keeps its own marker, and only its own conflict going away ends it.
+        self.save_form(second, apply_to=[target.pk], data={'phone': '0922222222'})
+        target.refresh_from_db()
+        self.assertEqual(set(target.pre_course_answers[insurance_order_sync.PENDING_KEY]),
+                         {str(first.pk), str(second.pk)})
+        self.save_form(first, apply_to=[target.pk], data={'phone': '0911111111'})
+        target.refresh_from_db()
+        self.assertEqual(list(target.pre_course_answers[insurance_order_sync.PENDING_KEY]), [str(second.pk)])
+
+
+@skipUnless(connection.vendor == 'mysql', '需要 MySQL 的列鎖；SQLite 沒有 SELECT FOR UPDATE')
+class FormAndBindingConcurrencyTests(OrderInsuranceSetup, TransactionTestCase):
+    """Two real connections: whichever locks the order first, the other waits and neither deadlocks."""
+
+    def run_in_connection(self, user, url, payload, locks, held=None, release=None):
+        def record(execute, sql, params, many, context):
+            result = execute(sql, params, many, context)
+            if 'FOR UPDATE' in sql and 'FROM `booking_' in sql:
+                locks.append(sql)
+                if held is not None and not held.is_set():
+                    held.set()  # Holding the first booking lock while the other request starts.
+                    release.wait(20)
+            return result
+
+        try:
+            with connection.execute_wrapper(record):
+                client = self.authenticated(user)
+                return client.post(url, payload, format='json').status_code
+        finally:
+            connections.close_all()
+
+    def race(self, first):
+        group = self.new_order()
+        learner = self.learner()
+        source = self.place(self.course(0, group=group), learner)
+        target = self.place(self.course(1, group=group))
+        calls = {
+            'form': (self.buyer, MEMBER_URL, {
+                'action': 'update_pre_course_form', 'member_id': source.pk, 'age_range': '25-35y',
+                'insurance_data': FORM, 'apply_to_member_ids': [target.pk],
+            }),
+            'bind': (self.buyer, '/booking/snowland/api/learner-profiles/', {
+                'action': 'bind', 'member_id': target.pk, 'profile_id': learner.pk,
+            }),
+        }
+        second = 'bind' if first == 'form' else 'form'
+        locks = {'form': [], 'bind': []}
+        held, release = Event(), Event()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                leader = pool.submit(self.run_in_connection, *calls[first], locks[first], held, release)
+                self.assertTrue(held.wait(10))
+                follower = pool.submit(self.run_in_connection, *calls[second], locks[second])
+                with self.assertRaises(TimeoutError):
+                    follower.result(timeout=1)  # Blocked on the order row.
+            finally:
+                release.set()
+            statuses = {first: leader.result(timeout=30), second: follower.result(timeout=30)}
+        for name, statements in locks.items():
+            self.assertIn('FROM `booking_reservationgroup`', statements[0], name)
+            ordered = statements[:3]
+            self.assertIn('FROM `booking_reservation` ', ordered[1], name)
+            self.assertIn('FROM `booking_memberdetail` ', ordered[2], name)
+            self.assertTrue(all(' JOIN ' not in sql for sql in ordered), name)
+        source.refresh_from_db()
+        target.refresh_from_db()
+        return statuses, source, target, learner
+
+    def test_binding_first_makes_the_waiting_form_revalidate_its_selection(self):
+        statuses, source, target, learner = self.race('bind')
+        self.assertEqual(statuses, {'bind': 200, 'form': 400})
+        self.assertEqual(target.learner_id, learner.pk)
+        self.assert_untouched(source)
+        self.assert_untouched(target)
+        sys.stderr.write('\n[mysql-concurrency] binding-first: bind 200, waiting form 400, no deadlock\n')
+
+    def test_form_first_makes_binding_wait_and_both_succeed(self):
+        statuses, source, target, learner = self.race('form')
+        self.assertEqual(statuses, {'form': 200, 'bind': 200})
+        self.assertEqual(target.learner_id, learner.pk)
+        self.assert_copied(source)
+        self.assert_copied(target)
+        sys.stderr.write('\n[mysql-concurrency] form-first: form 200, waiting bind 200, no deadlock\n')
 
 
 class ExtraInsuranceDayTests(OrderInsuranceFixtures):
@@ -583,6 +739,42 @@ class ExtraInsuranceDayTests(OrderInsuranceFixtures):
         self.assertEqual(self.detail_days(), [])
         self.toggle()
         self.assert_shown_everywhere(1, '')
+
+    def test_csv_keeps_extra_days_of_orders_without_learner_rows(self):
+        order = self.new_order()
+        self.course(0, group=order)
+        self.course(2, group=order)
+        self.toggle(order=order)
+        gap = str(self.day(1))
+        sn = next(row['sn'] for row in self.rows()['order_summaries'] if row['order_id'] == order.pk)
+        for params in ({'course_date': gap}, {}, {'course_date': gap, 'search': sn}):
+            with self.subTest(params=params):
+                extra = [row for row in self.export(**params)[1:] if row[0] == '尚無學員資料']
+                self.assertEqual(extra, [[
+                    '尚無學員資料', sn, self.campus_a.name, f'{self.day(0)}、{self.day(2)}', '', '', gap,
+                ]])
+        self.assertEqual(len(self.export(course_date=str(self.day(5)))), 1)
+        self.assertEqual(len(self.export(course_date=gap, search='QA 找不到')), 1)
+        # Another campus does not receive this order.
+        officer = self.sign_in('insurance')
+        elsewhere = ReservationGroup.objects.create(client=self.tenant, campus=self.campus_b)
+        self.course(0, group=elsewhere)
+        self.course(2, group=elsewhere)
+        self.toggle(order=elsewhere)
+        response = officer.get(ADMIN_URL, {'status': 'all', 'export': 'csv', 'course_date': gap},
+                               HTTP_X_CAMPUS_ID=str(self.campus_a.pk))
+        table = list(csv.reader(StringIO(response.content.decode('utf-8-sig'))))
+        self.assertEqual([row[1] for row in table[1:]], [sn])
+
+    def test_csv_keeps_extra_days_when_every_learner_row_is_archived_or_filtered_out(self):
+        self.toggle()
+        gap = str(self.day(1))
+        filtered = self.export(course_date=gap, status='completed')
+        self.assertEqual([(row[0], row[-1]) for row in filtered[1:]],
+                         [('尚無學員資料（目前篩選下無符合學員）', gap)])
+        MemberDetail.objects.filter(reservation__group=self.group).update(is_active=False)
+        archived = self.export(course_date=gap)
+        self.assertEqual([(row[0], row[-1]) for row in archived[1:]], [('尚無學員資料', gap)])
 
     def test_course_changes_keep_a_submitted_extra_day_and_flag_it(self):
         self.toggle()
