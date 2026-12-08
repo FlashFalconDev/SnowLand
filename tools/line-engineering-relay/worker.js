@@ -10,6 +10,14 @@ const RECENT_TEXT_LIMIT = 2000;
 const OLDER_TEXT_LIMIT = 200;
 const PROFILE_TTL_SECONDS = 86400;
 const PROFILE_TIMEOUT_MS = 2000;
+const PROFILE_CONCURRENCY = 11;
+// Every uncached name costs a subrequest; leave room for media downloads and the relay POST.
+const PROFILE_LOOKUP_LIMIT = 30;
+const DEFAULT_INDEX_BYTES = 1500;
+const HARD_MAX_INDEX_BYTES = 8 * 1024;
+const INDEX_TEXT_LIMITS = [20, 12, 6, 0];
+const INDEX_NAME_LIMIT = 12;
+const INDEX_TYPES = { text: "文字", image: "[圖片]", video: "[影片]", file: "[檔案]" };
 const MEDIA_TTL_SECONDS = 3600;
 const HISTORY_TTL_SECONDS = 172800;
 const HISTORY_LIMIT = 50;
@@ -61,6 +69,12 @@ function hasValidLineSignature(signature, body, secret) {
 function positiveInteger(value, fallback) {
   const number = Number(value);
   return Number.isSafeInteger(number) && number > 0 ? number : fallback;
+}
+
+function byteBudget(setting, fallback, max) {
+  return typeof setting === "string" || typeof setting === "number"
+    ? Math.min(positiveInteger(setting, fallback), max)
+    : fallback;
 }
 
 function unixSeconds() {
@@ -288,7 +302,75 @@ async function readSenderName(userId, groupId, env) {
   }
 }
 
-function relayBody(fields, recent, context, groupFields, truncatedReasons, maxBytes) {
+// Earlier userIds are looked up first. One shared deadline bounds the whole batch.
+async function readSenderNames(userIds, groupId, env) {
+  const queue = [...new Set(userIds)].filter((userId) => typeof userId === "string" && userId)
+    .slice(0, PROFILE_LOOKUP_LIMIT);
+  const names = new Map();
+  let expired = false;
+  let timer;
+  const deadline = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      expired = true;
+      resolve();
+    }, PROFILE_TIMEOUT_MS);
+  });
+  const drain = async () => {
+    while (!expired && queue.length > 0) {
+      const userId = queue.shift();
+      const name = await readSenderName(userId, groupId, env);
+      if (name) names.set(userId, name);
+    }
+  };
+
+  await Promise.race([Promise.all(Array.from({ length: PROFILE_CONCURRENCY }, drain)), deadline]);
+  clearTimeout(timer);
+  return names;
+}
+
+function oneLine(value) {
+  return typeof value === "string" ? value.replace(/[\p{Cc}\s]+/gu, " ").trim() : "";
+}
+
+function preview(text, limit) {
+  const short = limitText({ text }, limit);
+  return short.textTruncated ? `${short.text}…` : short.text;
+}
+
+// One line per message, oldest first. The last record is the trigger and is never omitted.
+function messageIndex(records, triggerId, names, maxBytes) {
+  const entries = records.map((record) => {
+    const { userId } = record;
+    const shortId = typeof userId === "string" && userId.length > 4 ? `#${userId.slice(-4)}` : "未知";
+    const sender = preview(oneLine(names.get(userId)), INDEX_NAME_LIMIT) || shortId;
+    const time = new Date(record.timestampMs + TAIPEI_OFFSET_MS).toISOString().slice(11, 16);
+    const mark = record.messageId === triggerId ? "★" : "";
+    return {
+      head: `${mark}${time} ${sender} ${INDEX_TYPES[record.type]}`,
+      content: oneLine(record.type === "file" ? record.fileName : record.text),
+    };
+  });
+
+  let lines;
+  for (const limit of INDEX_TEXT_LIMITS) {
+    lines = entries.map(({ head, content }) =>
+      limit && content ? `${head} ${preview(content, limit)}` : head);
+    const index = lines.join("\n");
+    if (Buffer.byteLength(index) <= maxBytes) return index;
+  }
+  if (lines.length === 1) return lines[0];
+
+  const note = (count) => `（另有 ${count} 則更早，見 context）`;
+  const sizes = lines.map((line) => Buffer.byteLength(line) + 1);
+  let remaining = sizes.reduce((total, size) => total + size, 0);
+  let omitted = 0;
+  do {
+    remaining -= sizes[omitted++];
+  } while (omitted < lines.length - 1 && Buffer.byteLength(note(omitted)) + remaining > maxBytes);
+  return [note(omitted), ...lines.slice(omitted)].join("\n");
+}
+
+function relayBody(index, fields, recent, context, groupFields, truncatedReasons, maxBytes) {
   const priority = { recent, recentCount: recent.length };
   const [trigger, ...older] = context;
   // Merging the fixed fields and metadata replaces two adjacent braces with one comma.
@@ -302,7 +384,8 @@ function relayBody(fields, recent, context, groupFields, truncatedReasons, maxBy
   let olderBytes = sizes.reduce((total, size) => total + size, 0);
   const metadata = () => ({
     summary: `觸發前最新 ${recent.length} 則見 recent；較舊 ${older.length} 則在 context` +
-      (truncatedReasons.length ? `；原因：${truncatedReasons.join("、")}` : ""),
+      (truncatedReasons.length ? `；原因：${truncatedReasons.join("、")}` : "") +
+      `\n${index}`,
     truncated: truncatedReasons.length > 0,
     ...(truncatedReasons.length > 0 ? { truncatedReasons } : {}),
     contextCount: 1 + recent.length + older.length,
@@ -331,9 +414,7 @@ async function forwardEvent(trigger, group, history, origin, env) {
       .sort((a, b) => b.timestampMs - a.timestampMs ||
         (a.messageId === b.messageId ? 0 : a.messageId < b.messageId ? -1 : 1));
     const recentRecords = selected.slice(0, RECENT_LIMIT);
-    const userIds = new Set([trigger, ...recentRecords].map(({ userId }) => userId));
-    const names = new Map(await Promise.all([...userIds].map(async (userId) =>
-      [userId, await readSenderName(userId, group.groupId, env)])));
+    const names = await readSenderNames([trigger, ...selected].map(({ userId }) => userId), group.groupId, env);
 
     const t = unixSeconds();
     const exp = t + positiveInteger(env.MEDIA_URL_TTL_SECONDS, MEDIA_TTL_SECONDS);
@@ -354,11 +435,10 @@ async function forwardEvent(trigger, group, history, origin, env) {
     const truncatedReasons = [];
     if (history.interrupted) truncatedReasons.push("read_interrupted");
     if (candidates.length >= history.limit) truncatedReasons.push("history_limit");
-    const setting = env.RELAY_MAX_PAYLOAD_BYTES;
-    const maxBytes = typeof setting === "string" || typeof setting === "number"
-      ? Math.min(positiveInteger(setting, DEFAULT_RELAY_BYTES), HARD_MAX_RELAY_BYTES)
-      : DEFAULT_RELAY_BYTES;
-    const body = relayBody({
+    const maxBytes = byteBudget(env.RELAY_MAX_PAYLOAD_BYTES, DEFAULT_RELAY_BYTES, HARD_MAX_RELAY_BYTES);
+    const index = messageIndex([...selected].reverse().concat(trigger), trigger.messageId, names,
+      byteBudget(env.RELAY_INDEX_MAX_BYTES, DEFAULT_INDEX_BYTES, HARD_MAX_INDEX_BYTES));
+    const body = relayBody(index, {
       source: "line",
       text: trigger.text,
       timestamp: trigger.timestamp,
