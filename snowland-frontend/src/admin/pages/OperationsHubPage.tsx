@@ -25,7 +25,7 @@ import { payrollMonthRange } from '@/utils/payrollDates'
 import { getStaffBookingDraftStore, useBookingStore } from '@/store/bookingStore'
 import { useSiteLink } from '@/hooks/useSiteBasePath'
 import ManualNotificationComposer from '../components/ManualNotificationComposer'
-import InsuranceCalendar, { insuranceDayRecords } from '../components/InsuranceCalendar'
+import InsuranceCalendar, { groupInsuranceRows, insuranceDayOrders, insuranceDayRecords, insuranceOrderColor, insuranceVisibleOrders, InsuranceOrderHeader } from '../components/InsuranceCalendar'
 import InsuranceReminderDialog from '../components/InsuranceReminderDialog'
 import InsuranceLedgerPanel from '../components/InsuranceLedgerPanel'
 import { useInsuranceRequestKey } from '../components/useInsuranceRequestKey'
@@ -899,11 +899,14 @@ function InsurancePanel() {
       : row.insurance_processing_status === processingStatus))
       && (!keyword || `${row.member_name} ${row.sn} ${row.order_number} ${row.campus_name}`.toLowerCase().includes(keyword)))
   }, [rows, search, processingStatus])
+  const visibleOrders = insuranceVisibleOrders(data?.orders ?? [], filteredRows, { status, processingStatus, search })
+  const dayOnlyOrders = selectedDate ? insuranceDayOrders(filteredRows, visibleOrders, selectedDate) : []
   const pageSize = 20
   const datedRows = selectedDate ? insuranceDayRecords(filteredRows,selectedDate) : filteredRows
   const pageCount = Math.max(Math.ceil(datedRows.length / pageSize), 1)
   const currentPage = Math.min(page, pageCount)
-  const visibleRows = datedRows.slice((currentPage - 1) * pageSize, currentPage * pageSize)
+  // 分頁前先讓同一張訂單相鄰。
+  const visibleRows = groupInsuranceRows(datedRows).flatMap(group => group.rows).slice((currentPage - 1) * pageSize, currentPage * pageSize)
   const exportList = useMutation({
     mutationFn: () => exportInsuranceRecords(status, showIneligible, processingStatus, selectedDate, search),
     onSuccess: (blob) => {
@@ -941,8 +944,10 @@ function InsurancePanel() {
       </div>
     </div>
     {isLoading ? <Loader2 aria-label="載入資料中" className="mt-4 animate-spin" /> : isError ? <div role="alert" className="mt-4 text-sm text-red-600 dark:text-red-400">資料載入失敗，請稍後重試。<button className="ml-3 min-h-11 underline" onClick={() => refetch()}>重新載入</button></div> : <>
-      <InsuranceCalendar rows={filteredRows} showIneligible={showIneligible} selectedDate={selectedDate} onSelect={date=>{setSelectedDate(date);setPage(1);setExpandedId(null)}} />
-      <div className="mt-4 space-y-3">{visibleRows.map(row => <div key={row.id} className="rounded-lg border border-gray-200 p-4 dark:border-gray-700">
+      <InsuranceCalendar rows={filteredRows} orders={visibleOrders} showIneligible={showIneligible} selectedDate={selectedDate} onSelect={date=>{setSelectedDate(date);setPage(1);setExpandedId(null)}} />
+      <div className="mt-4 space-y-4">{groupInsuranceRows(visibleRows).map(group => <section key={group.key} className={`space-y-3 rounded-lg border border-l-4 border-gray-200 p-3 dark:border-gray-700 ${insuranceOrderColor(group.key)}`}>
+        <InsuranceOrderHeader rows={group.rows} />
+        {group.rows.map(row => <div key={row.id} className="rounded-lg border border-gray-200 p-4 dark:border-gray-700">
         <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
           <div className="min-w-0"><b className="text-gray-900 dark:text-white">{row.member_name}</b><p className="break-words text-xs text-gray-500 dark:text-gray-400">{[row.sn || row.order_number, row.campus_name, row.course_dates.join('、')].filter(Boolean).join(' · ')}</p><p className="mt-2 text-xs text-gray-600 dark:text-gray-300">保險資料：{insuranceBlocked(row) ? '暫停收件' : row.insurance_id_needs_review ? '證件待核對' : row.insurance_requires_update ? '題目已更新，待補' : row.insurance_completed_at ? '已填寫／已確認' : '待補'}　聲明書：{row.waiver_requires_resign ? '需重新簽署（課程或文件已更新）' : row.waiver_completed_at ? '已完成／已確認' : '待補'}</p><p className="mt-2 flex flex-wrap items-center gap-2 text-xs text-gray-600 dark:text-gray-300"><span className={`rounded px-2 py-1 ${insuranceStatusColors[row.insurance_processing_status] ?? ''}`}><span className="sr-only">投保進度：</span>{insuranceStatusLabel(row.insurance_processing_status)}</span><InsuranceQualification row={row} /><span>投保金額：{row.insurance_premium_amount === null ? '尚未填寫' : `${row.insurance_premium_currency} ${row.insurance_premium_amount}`}</span></p></div>
           <div className="flex flex-wrap gap-2">
@@ -957,7 +962,11 @@ function InsurancePanel() {
         {row.insurance_cutoff_error && <p className="mt-2 text-xs text-amber-800 dark:text-amber-200">{row.insurance_cutoff_error}</p>}
         {!row.can_mark_complete && <p className="mt-3 text-xs text-gray-500 dark:text-gray-400">學員填寫資料與聲明書僅供查看，不能修改或標記完成。{canProcessInsurance(row) && '可在「查看資料」維護投保作業回報。'}</p>}
         {expandedId === row.id && <InsuranceDetail id={row.id} />}
-      </div>)}{!visibleRows.length && <Empty text={rows.length ? '找不到符合條件的學員。' : status === 'missing' ? '目前沒有待補的學員；可切換全部資料查看。' : '目前沒有符合完成狀態的學員資料。'} />}</div>
+      </div>)}
+      </section>)}{currentPage === 1 && dayOnlyOrders.map(order => <section key={order.order_id} className={`space-y-2 rounded-lg border border-l-4 border-gray-200 p-3 dark:border-gray-700 ${insuranceOrderColor(order.order_id)}`}>
+        <InsuranceOrderHeader order={order} />
+        <p className="text-xs text-gray-500 dark:text-gray-400">這天沒有符合目前篩選的學員資料，僅顯示整張訂單摘要。</p>
+      </section>)}{!visibleRows.length && !dayOnlyOrders.length && <Empty text={rows.length ? '找不到符合條件的學員。' : status === 'missing' ? '目前沒有待補的學員；可切換全部資料查看。' : '目前沒有符合完成狀態的學員資料。'} />}</div>
       {datedRows.length > pageSize && <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-xs text-gray-500 dark:text-gray-400"><span>共 {datedRows.length} 位，顯示第 {(currentPage - 1) * pageSize + 1}–{Math.min(currentPage * pageSize, datedRows.length)} 位</span><div className="flex gap-2"><button disabled={currentPage === 1} onClick={() => { setPage(value => Math.max(value - 1, 1)); setExpandedId(null) }} className="min-h-11 rounded-lg border border-gray-200 px-3 py-2 disabled:opacity-40 dark:border-gray-600">上一頁</button><span className="px-2 py-2">{currentPage} / {pageCount}</span><button disabled={currentPage === pageCount} onClick={() => { setPage(value => Math.min(value + 1, pageCount)); setExpandedId(null) }} className="min-h-11 rounded-lg border border-gray-200 px-3 py-2 disabled:opacity-40 dark:border-gray-600">下一頁</button></div></div>}
     </>}
     {reminder && <InsuranceReminderDialog {...reminder} onClose={()=>{setReminder(null);qc.invalidateQueries({queryKey:['admin','insurance-records']})}} />}
