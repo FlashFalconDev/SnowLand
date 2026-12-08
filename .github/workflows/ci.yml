@@ -3,15 +3,20 @@ name: CI
 on:
   pull_request:
     branches: [main, bot]
-  push:
-    branches: [bot]
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   frontend-test:
+    timeout-minutes: 15
     name: frontend-test
+    if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -29,7 +34,9 @@ jobs:
       - run: npm test
 
   frontend-build:
+    timeout-minutes: 15
     name: frontend-build
+    if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -47,7 +54,9 @@ jobs:
       - run: npm run build
 
   backend-tests:
+    timeout-minutes: 20
     name: backend-tests
+    if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -69,6 +78,7 @@ jobs:
   backend-mysql:
     timeout-minutes: 30
     name: backend-mysql (MySQL 8.4)
+    if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     defaults:
       run:
