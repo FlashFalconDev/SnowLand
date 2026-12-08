@@ -311,8 +311,9 @@ def confirm_order_amendment(request,group_id,data,scope):
                     equipment_assistance_time_label=item['equipment_assistance_time_label'],
                     equipment_rental_fee=item['equipment_fee'], discount_amount=item['discount_amount'])
             coach_fee_changed = item['coach_fee_change'] is not None
-            supplemented = 'original_coach_fee' in item
-            if coach_fee_changed or supplemented:
+            # A new supplement, or an earlier one moving back on record when the designation is removed.
+            resplit = 'original_coach_fee' in item or item.get('supplement_restored', False)
+            if coach_fee_changed or resplit:
                 # A designation reprice also settles a split that was only on record until now.
                 fields.update(course_fee=item['course_fee'], coach_fee=item['coach_fee'])
             if item['price_mode'] != 'preserve':
@@ -325,7 +326,7 @@ def confirm_order_amendment(request,group_id,data,scope):
                 booking=old[course['booking_id']]
                 booking.is_scheduled=scheduled
                 booking.fee_snapshot=course['fee_snapshot']
-                booking.save(update_fields=['is_scheduled','fee_snapshot'] if coach_fee_changed or supplemented
+                booking.save(update_fields=['is_scheduled','fee_snapshot'] if coach_fee_changed or resplit
                              else ['is_scheduled'])
             continue
         from booking.api_views import resolve_equipment_assistance_time_slot

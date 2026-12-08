@@ -317,6 +317,20 @@ DEFERRED_COACH_FEE = 'deferred_coach_fee'
 APPLIED_COACH_FEE = 'supplement_shift'
 
 
+def _recorded_group_coach_fee(reservation, bookings, removed_ids):
+    """The imported designation fee a recalculation carries forward.
+
+    Only the fee recorded before any supplement counts: the part a supplement moved out of the course
+    fee must not be added on top of the new list price.
+    """
+    historical = _historical_lesson_fees(reservation, bookings)
+    if any(pk not in historical for pk in removed_ids):
+        _fail('這筆舊訂單缺少要移除堂次的原始指定費，請先人工核對。')
+    shifted = sum((row.fee_snapshot or {}).get(APPLIED_COACH_FEE) or 0
+                  for pk, row in bookings.items() if pk not in removed_ids)
+    return reservation.coach_fee - sum(historical[pk]['coach'] for pk in removed_ids) - shifted
+
+
 def _pure_supplement(reservation, existing, change):
     """Whether the draft changes nothing the customer booked, so only fees get recorded."""
     specified = change.get('is_preferred_coach', reservation.is_preferred_coach)
@@ -648,6 +662,7 @@ def _quote_item(group,reservation,change, *, imported=False):
             equipment_slot_id = equipment_slot.pk if equipment_slot else None
         except ValueError:_fail('請選擇適用於新課程、雪場與時段的裝備協助時間')
     resort_change = None
+    restored = {}
     if moving:
         from booking.api_views import ABILITY_LEVEL_KEYS, normalize_student_level_counts
         levels = change.get('ability_level_counts')
@@ -681,8 +696,7 @@ def _quote_item(group,reservation,change, *, imported=False):
         if reprice:
             course_fee, coach_fee, language_fee, equipment_fee = sum(lesson_fees), standard_coach, standard_language, standard_equipment
             if imported and not coach_changed:
-                historical = _historical_lesson_fees(reservation, existing)
-                coach_fee = reservation.coach_fee - sum(historical[pk]['coach'] for pk in removed_ids)
+                coach_fee = _recorded_group_coach_fee(reservation, existing, removed_ids)
             per_lesson, remainder = divmod(coach_fee, len(courses))
             for index, (course, fee) in enumerate(zip(courses, lesson_fees)):
                 course['fee_snapshot'] = {'course': fee, 'coach': per_lesson + (index < remainder)}
@@ -704,6 +718,14 @@ def _quote_item(group,reservation,change, *, imported=False):
         if apply_split:
             previous_course_fee -= sum(moved.values())
             previous_coach_fee += sum(moved.values())
+            course_fee, coach_fee = previous_course_fee, previous_coach_fee
+        elif not specified:
+            # Removing the designation without repricing it: a supplemented split goes back on record,
+            # so payroll no longer reads it as a designation fee. The agreed amount stays.
+            restored = {pk: shift for pk, row in existing.items()
+                        if (shift := (row.fee_snapshot or {}).get(APPLIED_COACH_FEE))}
+            previous_course_fee += sum(restored.values())
+            previous_coach_fee -= sum(restored.values())
             course_fee, coach_fee = previous_course_fee, previous_coach_fee
         if reprice_coach:
             if price_mode == 'preserve':
@@ -732,6 +754,11 @@ def _quote_item(group,reservation,change, *, imported=False):
                     snapshot[APPLIED_COACH_FEE] = moved[pk]
             elif pk in supplemented_moves:
                 snapshot[DEFERRED_COACH_FEE] = moved[pk]
+            if pk in restored:
+                shift = restored[pk]
+                snapshot={**snapshot, 'course': snapshot['course'] + shift, 'coach': snapshot['coach'] - shift,
+                          DEFERRED_COACH_FEE: shift}
+                snapshot.pop(APPLIED_COACH_FEE)
             if coach_fee_change and snapshot is not None:
                 snapshot={**snapshot,'coach':per_lesson + (index < remainder)}
                 snapshot.pop(APPLIED_COACH_FEE, None)
@@ -773,10 +800,7 @@ def _quote_item(group,reservation,change, *, imported=False):
         coach_fee,language_fee,equipment_fee=compute_addon_fees_authoritative(resort=reservation.resort,coach=coach,course_type=course_type,
             language=language,equipment_value=equipment,people_count=people,bookings_count=len(courses),course_template=representative)
         if preserve_imported_coach_fee:
-            historical = _historical_lesson_fees(reservation, existing)
-            if any(pk not in historical for pk in removed_ids):
-                _fail('這筆舊訂單缺少要移除堂次的原始指定費，請先人工核對。')
-            coach_fee = reservation.coach_fee - sum(historical[pk]['coach'] for pk in removed_ids)
+            coach_fee = _recorded_group_coach_fee(reservation, existing, removed_ids)
         per_lesson, remainder = divmod(coach_fee, len(courses))
         for index, (course, template) in enumerate(zip(courses, templates)):
             course['fee_snapshot'] = {'course': _lesson_fee(reservation.resort, template, people, course['date']),
@@ -795,9 +819,6 @@ def _quote_item(group,reservation,change, *, imported=False):
             snapshot['addon'] = old_snapshot.get('addon')
             if supplement:
                 snapshot['coach_fee_known'] = True
-            # An imported designation fee carried into the new price still shows to members as before.
-            if not coach_changed and old_snapshot.get(APPLIED_COACH_FEE):
-                snapshot[APPLIED_COACH_FEE] = old_snapshot[APPLIED_COACH_FEE]
             course['fee_snapshot'] = snapshot
             snapshots.append(snapshot)
         if addon_fee is not None and snapshots:
@@ -823,6 +844,11 @@ def _quote_item(group,reservation,change, *, imported=False):
         note += '；補登的原指定費只留紀錄，不計入新價格'
     elif supplement and coach_fee_change is None:
         note += '；原指定費僅補登拆分，不計指定費收退'
+    if restored:
+        note += '；先前補登的原指定費移回紀錄，應收不變'
+    elif (price_mode == 'standard' and (moving or coach_changed or not same_price_basis)
+          and any((row.fee_snapshot or {}).get(APPLIED_COACH_FEE) for row in existing.values())):
+        note += '；先前補登的原指定費不計入新價格'
     # Lesson by lesson: recorded designation fees stay designation fees even while others are unknown.
     previous_known = _recorded_coach_fee(existing.values(), imported)
     known = (_recorded_coach_fee([existing[row['booking_id']] for row in courses if row['booking_id']], imported)
@@ -848,6 +874,7 @@ def _quote_item(group,reservation,change, *, imported=False):
         **({'original_coach_fee': {'amount': supplement['amount'], 'recorded_course_fee': reservation.course_fee,
                                    'recorded_coach_fee': reservation.coach_fee, 'lessons': supplemented_lessons}}
            if supplement else {}),
+        **({'supplement_restored': True} if restored else {}),
         **({'equipment_assistance_time_label': equipment_slot_label} if price_mode == 'addon_fees' else {}),
         'participant_review_required':people!=reservation.number_of_people,
         'discount_changed':discount!=old_discount,'ability_level_counts':change.get('ability_level_counts'),
