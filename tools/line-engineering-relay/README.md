@@ -14,7 +14,7 @@ Cloudflare Worker 接收 LINE 群組訊息。含「工程」的文字會觸發�
 
 序列化 JSON 依序放 `summary`、觸發欄位、`recent` 與 `recentCount`、截斷與群組資訊，最後才放 `context`。
 
-- `summary` 第一行是筆數摘要與歷史筆數上限，第二行起是當日訊息索引：由舊到新，每則一行 `HH:MM 發送者 類型 前 20 字`，附件只寫類型標記，觸發那行標 `★`。整個 `summary` 預設最多 900 Unicode 字元且 1350 UTF-8 bytes，可用 `RELAY_SUMMARY_MAX_CHARS`（最小 200）與 `RELAY_SUMMARY_MAX_BYTES`（最小 400）覆寫，最大各 8192。超過時先縮短每行文字，最後才省略最舊的行。索引不受 `payload_limit` 淘汰。[格式與降級規則](../../docs/line-engineering-relay.md#當日訊息索引)
+- `summary` 第一行是筆數摘要與歷史筆數上限，第二行起是當日訊息索引：由舊到新，每則一行 `HH:MM 發送者 文字`（發送者最多 6 字、文字最多 20 字），附件只寫 `[圖]`／`[影]`／`[檔]`，觸發那行標 `★`。整個 `summary` 預設最多 900 Unicode 字元且 1350 UTF-8 bytes，可用 `RELAY_SUMMARY_MAX_CHARS`（最小 200）與 `RELAY_SUMMARY_MAX_BYTES`（最小 400）覆寫，最大各 8192。超過時從最舊的行逐行縮短（20→10→0 字），最後才省略最舊的行。索引不受 `payload_limit` 淘汰。[格式與降級規則](../../docs/line-engineering-relay.md#當日訊息索引)
 
 - `recent` 是觸發前最近 10 則，從最新開始。文字最多 2000 Unicode code points。`context` 第一則是完整觸發，後面才放較舊的訊息，文字最多 200 code points。實際縮短時標記 `textTruncated`，保留完整 emoji 和 ZWJ 序列。項目新增 `taipeiTime`。
 - `contextCount` 是觸發、`recent` 和較舊 `context` 的總筆數。`truncated` 和 `truncatedReasons` 說明歷史讀取、歷史筆數或 payload 預算造成的截斷。
