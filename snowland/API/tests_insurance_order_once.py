@@ -1,5 +1,6 @@
 """Fill once across an order's course groups, and officer-added insurance days. Synthetic data only."""
 import csv
+import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone as datetime_timezone
@@ -11,8 +12,10 @@ from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.db import connection, connections
+from django.db.models import FileField
 from django.db.models.query import QuerySet
 from django.test import TestCase, TransactionTestCase
+from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -21,7 +24,7 @@ from API.staff_positions import apply_position_access
 from Client.models import ModuleInfo, ModuleSetting, SiteContent
 from Control.models import TenantStaffMembership, TenantStaffPosition
 from booking import insurance_order_sync, learning_views
-from booking.insurance_cutoff import INSURANCE_EVER_SUBMITTED
+from booking.insurance_cutoff import INSURANCE_EVER_SUBMITTED, INSURANCE_INTAKE_STARTED
 from booking.models import (
     Booking, CourseEvaluation, InsuranceExtraDay, InsuranceLedgerEntry, InsurancePrepaidAccount, LearnerProfile,
     MemberDetail, Reservation, ReservationGroup,
@@ -625,6 +628,38 @@ class BindingOrderRelocationTests(OrderInsuranceFixtures):
 
         self.assert_rejected_without_writing(admin_learning_views, move_campus, self.admin_bind)
 
+    def test_admin_binding_rejects_an_evaluation_repointed_within_the_order(self):
+        """Both seats belong to the same account, so only the expected seat tells them apart."""
+        for label, other_course in (('same course group', self.target_course),
+                                    ('other course group', self.course(1, status='confirmed'))):
+            with self.subTest(label):
+                CourseEvaluation.objects.all().delete()
+                existing = self.learner('QA 原有綁定')
+                other = self.place(other_course, existing)
+
+                def repoint():
+                    CourseEvaluation.objects.filter(member=self.target).update(
+                        member=other, booking=other_course.bookings.get(),
+                    )
+
+                response = self.bind_after(admin_learning_views, repoint, self.admin_bind)
+                self.assertEqual(response.status_code, 409, response.data)
+                other.refresh_from_db()
+                self.target.refresh_from_db()
+                self.assertEqual(other.learner_id, existing.pk)
+                self.assertIsNone(self.target.learner_id)
+
+    def test_admin_binding_rejects_a_seat_moved_to_another_course_group_of_the_order(self):
+        other_course = self.course(1, status='confirmed')
+
+        def move():
+            MemberDetail.objects.filter(pk=self.target.pk).update(reservation=other_course)
+
+        response = self.bind_after(admin_learning_views, move, self.admin_bind)
+        self.assertEqual(response.status_code, 409, response.data)
+        self.target.refresh_from_db()
+        self.assertIsNone(self.target.learner_id)
+
     def test_both_entries_still_bind_when_nothing_moved(self):
         for module, send in ((learning_views, self.member_bind), (admin_learning_views, self.admin_bind)):
             with self.subTest(entry=module.__name__):
@@ -633,6 +668,108 @@ class BindingOrderRelocationTests(OrderInsuranceFixtures):
                 self.assertEqual(response.status_code, 200, response.data)
                 self.target.refresh_from_db()
                 self.assertEqual(self.target.learner_id, self.profile_to_bind.pk)
+
+
+class StaleDjangoAdminFormTests(OrderInsuranceFixtures):
+    """A Django Admin page opened before a server write must not undo it."""
+
+    def setUp(self):
+        super().setUp()
+        learner = self.learner()
+        self.source = self.place(self.course(0), learner)
+        self.target = self.place(self.course(2), learner)
+        # Django Admin requires an age range.
+        MemberDetail.objects.filter(pk=self.target.pk).update(age_range='25-35y')
+        self.client.force_login(self.superuser)
+        self.url = reverse('admin:booking_memberdetail_change', args=[self.target.pk])
+
+    def open_form(self):
+        """The values a browser would post back from the rendered change page."""
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        form = response.context['adminform'].form
+        data = {}
+        for name in form.fields:
+            bound = form[name]
+            value = bound.value()
+            if value is None or value is False or isinstance(form.fields[name], FileField):
+                continue
+            if isinstance(value, datetime):
+                local = timezone.localtime(value)
+                data[f'{name}_0'], data[f'{name}_1'] = local.date().isoformat(), local.time().isoformat()
+            else:
+                data[name] = 'on' if value is True else value
+        return data
+
+    def submit(self, draft):
+        response = self.client.post(self.url, draft)
+        self.target.refresh_from_db()
+        return response
+
+    def test_form_opened_before_a_copy_is_rejected_and_nothing_is_overwritten(self):
+        draft = self.open_form()
+        self.save_form(self.source)
+        self.target.refresh_from_db()
+        copied = (self.target.insurance_data, self.target.pre_course_answers, self.target.insurance_completed_at)
+        self.assertEqual(insurance_order_sync.form_version(self.target), 1)
+
+        response = self.submit(draft)
+
+        self.assertContains(response, '請重新載入後再修改')
+        self.assertEqual(
+            (self.target.insurance_data, self.target.pre_course_answers, self.target.insurance_completed_at), copied,
+        )
+
+    def test_reloaded_form_saves_and_keeps_the_server_keys(self):
+        self.save_form(self.source)
+        draft = self.open_form()
+        # Hand-edited JSON that drops every server key.
+        draft['pre_course_answers'] = '{}'
+        data = json.loads(draft['insurance_data'])
+        data.pop('id_version')
+        draft['insurance_data'] = json.dumps({**data, 'nickname': 'QA 承辦修改'})
+
+        response = self.submit(draft)
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.target.insurance_data['nickname'], 'QA 承辦修改')
+        self.assertEqual(self.target.insurance_data['id_version'], 1)
+        self.assertEqual(insurance_order_sync.form_version(self.target), 1)
+        self.assertIs(self.target.pre_course_answers[INSURANCE_INTAKE_STARTED], True)
+
+    def test_form_opened_before_a_pending_marker_keeps_the_marker(self):
+        self.target.insurance_data = {'full_name': 'QA 不同姓名'}
+        self.target.save(update_fields=['insurance_data'])
+        draft = self.open_form()
+        self.save_form(self.source)
+        self.target.refresh_from_db()
+        self.assertIsNotNone(insurance_order_sync.pending_notice(self.target))
+
+        response = self.submit(draft)
+
+        self.assertEqual(response.status_code, 302)
+        self.assertIsNotNone(insurance_order_sync.pending_notice(self.target))
+
+    def test_form_opened_before_processing_keeps_the_submission_history(self):
+        draft = self.open_form()
+        answers = {INSURANCE_EVER_SUBMITTED: True, INSURANCE_INTAKE_STARTED: True}
+        MemberDetail.objects.filter(pk=self.target.pk).update(pre_course_answers=answers)
+
+        response = self.submit(draft)
+
+        self.assertEqual(response.status_code, 302)
+        self.assertIs(self.target.pre_course_answers[INSURANCE_EVER_SUBMITTED], True)
+        self.assertIs(self.target.pre_course_answers[INSURANCE_INTAKE_STARTED], True)
+
+    def test_form_opened_before_an_identity_correction_is_rejected(self):
+        draft = self.open_form()
+        corrected = {'id_type': 'national_id', 'id_number': 'I234567895', 'id_version': 1}
+        MemberDetail.objects.filter(pk=self.target.pk).update(insurance_data=corrected)
+
+        response = self.submit(draft)
+
+        self.assertContains(response, '請重新載入後再修改')
+        self.assertEqual(self.target.insurance_data, corrected)
 
 
 @skipUnless(connection.vendor == 'mysql', '需要 MySQL 的列鎖；SQLite 沒有 SELECT FOR UPDATE')

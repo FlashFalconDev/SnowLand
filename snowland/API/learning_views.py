@@ -20,7 +20,7 @@ from booking.learning_portal import (
     ended_sessions, place_owner_id, profile_id, profile_options,
 )
 from booking.media_files import save_album_upload
-from booking.models import Booking, CourseAlbumAsset, MemberDetail, Reservation
+from booking.models import Booking, CourseAlbumAsset, CourseEvaluation, MemberDetail, Reservation
 from booking.schedule_publication import visible_assignments
 from Client.tenant_settings import course_album_coach_delete_enabled
 from .admin_views import (
@@ -199,9 +199,14 @@ class EvaluationLearnerLinkViewSet(CourseEvaluationAdminViewSet):
             }})
         if not isinstance(request.data, Mapping) or request.data.get('verified') is not True:
             return Response({'msg': '請先核對這兩筆資料屬於同一位學員'}, status=400)
+        # The seat the manager reviewed; a binding must never follow the evaluation to another one.
+        expected = (evaluation.member_id, evaluation.booking_id, evaluation.booking.reservation_id,
+                    place.reservation_id)
         with transaction.atomic():
             order_id = place.reservation.group_id
             lock_order(order_id)
+            # Hold the evaluation too, so it cannot be repointed between this check and the write.
+            list(CourseEvaluation._base_manager.select_for_update().filter(pk=evaluation.pk).values_list('pk'))
             # Django Admin may have moved records or the campus; repeat the scoped lookup for the locked order.
             current = get_object_or_404(
                 self.get_queryset().filter(booking__reservation__group_id=order_id), pk=evaluation.pk,
@@ -210,6 +215,9 @@ class EvaluationLearnerLinkViewSet(CourseEvaluationAdminViewSet):
                 MemberDetail.objects.live().filter(reservation__group_id=order_id), pk=current.member_id,
             )
             get_object_or_404(Reservation.objects.live(), pk=place.reservation_id, group_id=order_id)
+            if expected != (current.member_id, current.booking_id, current.booking.reservation_id,
+                            place.reservation_id):
+                return Response({'msg': '評量對應的學員名額已變更，請重新載入後再核對'}, status=409)
             try:
                 bind_profile(place, request.data.get('profile_id'), client=request.tenant, actor=request.user)
             except ValueError as exc:
