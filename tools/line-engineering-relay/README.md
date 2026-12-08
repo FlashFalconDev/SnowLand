@@ -14,10 +14,12 @@ Cloudflare Worker 接收 LINE 群組訊息。含「工程」的文字會觸發�
 
 序列化 JSON 依序放 `summary`、觸發欄位、`recent` 與 `recentCount`、截斷與群組資訊，最後才放 `context`。
 
+- `summary` 第一行是筆數摘要，第二行起是當日訊息索引：由舊到新，每則一行 `HH:MM 發送者 類型 前 20 字`，觸發那行標 `★`。預設上限 1500 bytes，`RELAY_INDEX_MAX_BYTES` 可覆寫（最大 8 KiB）。超過時先縮短每行文字，最後才省略最舊的行。索引不受 `payload_limit` 淘汰。[格式與降級規則](../../docs/line-engineering-relay.md#當日訊息索引)
+
 - `recent` 是觸發前最近 10 則，從最新開始。文字最多 2000 Unicode code points。`context` 第一則是完整觸發，後面才放較舊的訊息，文字最多 200 code points。實際縮短時標記 `textTruncated`，保留完整 emoji 和 ZWJ 序列。項目新增 `taipeiTime`。
 - `contextCount` 是觸發、`recent` 和較舊 `context` 的總筆數。`truncated` 和 `truncatedReasons` 說明歷史讀取、歷史筆數或 payload 預算造成的截斷。
 - UTF-8 預算預設 24 KiB。`RELAY_MAX_PAYLOAD_BYTES` 可覆寫，非法值回預設，最大 512 KiB。超預算時從 `context` 尾端整則移除最舊訊息。觸發加上 `recent` 仍超預算時會照送並記一則固定警告，超過 512 KiB 硬上限才跳過轉發。
-- 觸發和 `recent` 的選填 `senderName` 來自 LINE 群組成員個人檔案唯讀 GET。依群組與使用者在 `CHAT_HISTORY` 快取 24 小時，只存顯示名稱。同一筆轉發的查詢去重並行，各自以約 2 秒為限。失敗時省略名稱。
+- 觸發和 `recent` 的選填 `senderName` 與索引的發送者來自 LINE 群組成員個人檔案唯讀 GET。依群組與使用者在 `CHAT_HISTORY` 快取 24 小時，只存顯示名稱。同一筆轉發的查詢去重，最多 30 人、同時 11 人，整批以約 2 秒為限。失敗時省略 `senderName`，索引改用 userId 末 4 碼。
 
 舊版把由舊到新排列的全部訊息放在 `context`。新版把最新訊息移到 body 前段，讓接收端截取 JSON 前綴時優先保留觸發和最近對話。 [完整欄位與接收端契約](../../docs/line-engineering-relay.md)
 
