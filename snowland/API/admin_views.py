@@ -2278,6 +2278,7 @@ class OrderAdminViewSet(ModelViewSet):
         )
         detail = serializer.data
         if not is_campus_viewer:
+            detail['campus_code'] = instance.campus.code if instance.campus_id else ''
             detail['manual_payment_posting_date_mode'] = manual_payment_posting_date_mode(request.tenant)
             expiry = pending_expiry_source(instance, instance.latest_live_payment())
             if expiry:

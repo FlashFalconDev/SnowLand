@@ -129,6 +129,15 @@
           "expected": "授權人員可鎖定、人工改課及解鎖並留下歷程。已鎖、已公布或缺乏未公布證據的指派受保護。會員與教練用車名單依公布規則顯示教練。"
         },
         {
+          "id": "specified-coach-amendment-guidance",
+          "command": "cd snowland-frontend; node tests/test-order-save-feedback.cjs",
+          "steps": [
+            "以有修改與排課權限的測試帳號開啟可修改的客人指定訂單，檢查訂單抽屜與排課編輯的徽章旁提示。",
+            "依提示打開修改課程／人數與差額，確認可選不指定或直接改選客人指定的新教練。"
+          ],
+          "expected": "排課編輯仍鎖定指定教練。提示說明填原因、預覽儲存，以及解除後再到修改排課選人。"
+        },
+        {
           "id": "order-autoscheduling-schema-0057",
           "steps": [
             "離線核對 snowland/booking/migrations/0057_schedule_lock_and_publication.py 的欄位、索引與 migration 相依性，並比對 snowland/booking/models.py。",
@@ -423,7 +432,7 @@
           "id": "frontend-insurance-eligibility",
           "commands": ["cd snowland-frontend; cmd /c npm test", "cd snowland-frontend; cmd /c npm run build"],
           "tests": ["tests/test-insurance-processing-controls.cjs", "tests/test-insurance-calendar.cjs", "tests/test-waiver-version-controls.cjs", "tests/test-pre-course-insurance-notice.cjs"],
-          "expected": "授權者依狀態看到標記或復原選項。舊標記仍在全部、篩選與獨立月曆計數中。會員只看到待行政確認。"
+          "expected": "授權者依狀態看到標記或復原選項。舊標記仍在全部、篩選與獨立月曆計數中。會員只看到待行政確認。投保作業回報列出此筆紀錄的上課日，並說明同筆共用進度、其他課程組各自回報。"
         },
         {
           "id": "browser-insurance-eligibility",
@@ -679,6 +688,23 @@
       ]
     },
     {
+      "id": "member-evaluation-display-name",
+      "name": "會員滑雪旅程學員顯示名",
+      "routes": {
+        "member": "/{client_code}/membership/my-skiing-journey",
+        "memberApi": "/booking/{client_code}/api/member-center/"
+      },
+      "permission": "會員依同租戶課程名額的本人或監護人關聯查看評量。",
+      "testEnvironment": "Django snowland.test_settings 的記憶體 SQLite 與合成學員。",
+      "checks": [
+        {
+          "id": "member-evaluation-name-and-scope",
+          "command": "cd snowland; python manage.py test API.tests_customer_journey.CustomerJourneyTests.test_learning_record_uses_seat_display_name_only_for_authorized_members --settings=snowland.test_settings",
+          "expected": "已授權的學習紀錄優先顯示名額的評量顯示名，空字串、空白和 null 沿用原名。同行其他帳號只看到自己的資料，會員課前表單沿用原名。"
+        }
+      ]
+    },
+    {
       "id": "admin-evaluation-date-filters",
       "name": "後台學習評量依下單日期篩選與分組",
       "routes": {
@@ -717,7 +743,8 @@
       "id": "order-import-receipt-validation",
       "name": "已購訂單匯入金額核對與待確認",
       "routes": {
-        "console": "/{client_code}/console/orders/import"
+        "console": "/{client_code}/console/orders/import",
+        "orders": "/{client_code}/console/orders"
       },
       "permission": "沿用匯入已購訂單的後台權限及校區範圍。",
       "testEnvironment": "合成 Excel 範本與隔離 MySQL 8.4 或記憶體 SQLite。",
@@ -729,6 +756,14 @@
             "cd snowland-frontend; cmd /c npm test"
           ],
           "expected": "多堂首列 AB 等於各堂 Q 加總。攝影同單時 Y、AE 記錄應收，已收部分計入主課 Q，加購備註列金額留空。預覽顯示整單、各堂金額及每張單的堂數。同 B 單號建一單，同教練、課程與學員配置的跨日堂次共用預約。"
+        },
+        {
+          "id": "photo-attachment-order-number-and-campus",
+          "commands": [
+            "cd snowland; python manage.py test booking.tests_order_import.OrderImportTests.test_photo_system_lookup_uses_order_detail_and_explains_failures --settings=snowland.test_settings",
+            "cd snowland-frontend; node tests/test-order-import.cjs"
+          ],
+          "expected": "訂單詳情可複製系統單號並核對校區。攝影掛回依每列校區比對，正確系統單號可定位主堂，列表序號、校區不可用、查無、多筆與付款不符分別提示。"
         },
         {
           "id": "order-import-review-queue",
@@ -778,6 +813,11 @@
             "cd snowland-frontend; cmd /c npm test"
           ],
           "expected": "課程條件相同時，以原議定應收加減指定費、裝備協助費與人工折抵差額。已購協助換時段保留原費用，確認與排課後的應收一致，原付款及必填修改原因保留。"
+        },
+        {
+          "id": "order-amendment-time-only-price",
+          "command": "cd snowland; python manage.py test API.tests_order_amendments API.tests_order_amendment_confirm API.tests_order_amendment_resorts API.tests_amendment_full_day booking.tests_discount_scope --settings=snowland.test_settings",
+          "expected": "同日同時長改時間且符合保價條件時，沿用原應收與堂次費用快照。若同時更換模板，價格中性須新舊課程牌價及教練費（含指定教練費）皆相同。匯入攝影單確認後寫入新時段與模板且沒有補差額。只改時間時，原有未結差額（待補款或已回報待核對）保留在原紀錄，不合併也不阻擋修改。改日期、時長、人數、模板牌價或增減堂次走原計價流程，缺少新模板定價保留原錯誤。"
         },
         {
           "id": "resort-negotiated-difference",

@@ -1152,6 +1152,8 @@ function InsuranceProcessingForm({ row }: { row: InsuranceRecordDetail }) {
   })
   return <form onSubmit={event => { event.preventDefault(); if (changed && valid && !save.isPending) save.mutate() }} className="mt-5 rounded-lg border border-gray-200 p-4 dark:border-gray-600">
     <h3 className="font-semibold text-gray-900 dark:text-white">投保作業回報</h3>
+    <p className="mt-2 break-words text-sm text-gray-700 dark:text-gray-200">適用上課日：{row.course_dates.join('、') || '無上課日'}</p>
+    <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">同一筆學員紀錄的各個上課日共用這個進度，其他課程組各自回報。</p>
     <p className="mb-4 mt-1 text-xs text-gray-500 dark:text-gray-400">這是人工作業紀錄，不會向保險公司送件，也不會改動學員資料或聲明書。金額未知可留空，不會當作0元。</p>
     {row.insurance_id_needs_review && <p className="mb-3 text-sm text-amber-800 dark:text-amber-200">請先核對證件，才能標記已投保或登錄正保費。</p>}
     <fieldset disabled={save.isPending} className="grid gap-3 sm:grid-cols-3">

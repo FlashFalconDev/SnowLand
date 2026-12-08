@@ -377,6 +377,42 @@ class OrderImportTests(ImportFixtures, TestCase):
         self.assertEqual(self.preview_photo(same_target_by_system)['row_results'][0]['code'], 'photo_addon_already_recorded')
         self.assertEqual(self.preview_photo({**row, NOTE: '不同備註'})['row_results'][0]['code'], 'photo_addon_conflict')
 
+    def test_photo_system_lookup_uses_order_detail_and_explains_failures(self):
+        self.commit(self.preview(self.row()))
+        group = ReservationGroup.objects.get()
+        detail = self.hq.get(f'/api/admin/snowland/orders/{group.pk}/')
+        self.assertEqual(detail.status_code, 200, detail.data)
+        order = detail.data['data']
+        self.assertEqual((order['order_number'], order['campus_code']), (group.order_number, self.campus.code))
+        row = self.attachment_row(**{NUMBER_TYPE: SYSTEM_NUMBER, MAIN_NUMBER: order['order_number'], CAMPUS: order['campus_code']})
+
+        accepted = self.preview_photo(row)
+        self.assertEqual(accepted['summary']['committable'], 1, accepted)
+        self.assertEqual(accepted['order_results'][0]['booking_id'], Booking.objects.get().pk)
+
+        other_campus = Campus.objects.create(client=self.tenant, name='其他校區', code='other')
+        inactive = Campus.objects.create(client=self.tenant, name='停用校區', code='inactive', is_active=False)
+        for changes, message in (
+            ({MAIN_NUMBER: order['sn']}, '請從主課訂單詳情複製系統訂單編號'),
+            ({CAMPUS: other_campus.code}, '在這一列的校區找不到符合的系統訂單編號'),
+            ({CAMPUS: inactive.code}, '找不到唯一的啟用校區'),
+            ({CAMPUS: None}, '選「全部校區」也須逐列填寫'),
+        ):
+            with self.subTest(changes=changes):
+                rejected = self.preview_photo({**row, **changes})
+                self.assertEqual(rejected['summary']['committable'], 0, rejected)
+                self.assertIn(message, rejected['row_results'][0]['message_zh'])
+
+        group.payments.update(status='unpaid')
+        rejected = self.preview_photo(row)
+        self.assertEqual(rejected['summary']['committable'], 0, rejected)
+        self.assertIn('最新有效付款須為已付款', rejected['row_results'][0]['message_zh'])
+
+        ReservationGroup.objects.create(client=self.tenant, campus=self.campus, order_number=group.order_number)
+        rejected = self.preview_photo(row)
+        self.assertEqual(rejected['summary']['committable'], 0, rejected)
+        self.assertIn('找到多筆符合此系統訂單編號的主課訂單', rejected['row_results'][0]['message_zh'])
+
     def test_attachment_rechecks_target_and_campus_at_commit_and_rejects_archived_orders(self):
         self.commit(self.preview(self.row()))
         group = ReservationGroup.objects.get()

@@ -158,6 +158,7 @@ export interface Order {
   created_at: string
   order_number?: string
   campus?: number | null
+  campus_code?: string
   campus_name?: string
   marketing_source?: string
   marketing_source_detail?: string

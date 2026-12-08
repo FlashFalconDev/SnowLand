@@ -5,7 +5,7 @@ import { currentClientCode, campusScopeKey } from '@/utils/tenant'
  */
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query'
-import { Search, X, Eye, Edit2, Calendar, User, CreditCard, MapPin, Loader2, AlertCircle, Save, Zap, Mail, Link2, ChevronLeft, ChevronRight } from 'lucide-react'
+import { Search, X, Eye, Edit2, Calendar, User, CreditCard, MapPin, Loader2, AlertCircle, Save, Zap, Mail, Link2, ChevronLeft, ChevronRight, Copy } from 'lucide-react'
 import { fetchOrder, fetchOrdersPaged, fetchCampusManagerOrdersPaged, fetchGuestPaymentLink, updateOrder, rejectOrderTransferReport, setOrderSchedulingLock, completeOrderCourse, saveClassGroupLink, previewOrderRefund, requestOrderCancellation, changeOrderTestStatus, type Order, type OrderTestStatusBlockReason, type PaymentStatus } from '../api/orders'
 import { fetchAdminMe } from '../api/auth'
 import { useSearchParams } from 'react-router-dom'
@@ -952,6 +952,15 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
       notify.error('無法自動複製；請點連結欄位後按 Ctrl+C')
     }
   }
+  const copySystemOrderNumber = async () => {
+    if (!order.order_number) return
+    try {
+      await navigator.clipboard.writeText(order.order_number)
+      notify.success('系統訂單編號已複製')
+    } catch {
+      notify.error('請選取系統訂單編號後手動複製')
+    }
+  }
   const cancelMutation = useMutation({
     mutationFn: () => {
       const reason = { reason: cancelForm.reason, reason_note: cancelForm.reason_note }
@@ -1211,7 +1220,18 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
           <section>
             <h3 className="mb-3 text-sm font-semibold text-gray-900 dark:text-white">訂單歸屬與歷程</h3>
             <div className="rounded-lg bg-gray-50 p-4 text-sm dark:bg-gray-700">
-              <div className="flex justify-between"><span className="text-gray-500 dark:text-gray-400">校區</span><b>{order.campus_name || '未設定'}</b></div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-gray-500 dark:text-gray-400">系統訂單編號</span>
+                {order.order_number ? <div className="flex w-full items-center gap-2 sm:w-auto">
+                  <input aria-label="系統訂單編號" readOnly value={order.order_number} onFocus={event => event.currentTarget.select()}
+                    className="min-h-10 min-w-0 flex-1 rounded border border-gray-200 bg-white px-2 font-mono dark:border-gray-600 dark:bg-gray-800" />
+                  <button type="button" aria-label="複製系統訂單編號" onClick={copySystemOrderNumber}
+                    className="inline-flex min-h-10 shrink-0 items-center gap-1 rounded border border-gray-200 px-2 hover:bg-gray-100 dark:border-gray-600 dark:hover:bg-gray-600">
+                    <Copy size={14} aria-hidden="true" />複製
+                  </button>
+                </div> : <span>未設定</span>}
+              </div>
+              <div className="mt-2 flex justify-between gap-3"><span className="text-gray-500 dark:text-gray-400">校區</span><b className="text-right">{[order.campus_name, order.campus_code].filter(Boolean).join(' · ') || '未設定'}</b></div>
               <div className="mt-2 flex justify-between gap-3"><span className="shrink-0 text-gray-500 dark:text-gray-400">原始來源</span><span className="min-w-0 break-words text-right">{order.marketing_source || '未填寫'}{order.marketing_source_detail ? ` · ${order.marketing_source_detail}` : ''}</span></div>
               <OrderMarketingSource key={order.id}
                 orderId={order.id} source={order.marketing_source_override ?? null}
@@ -1264,7 +1284,8 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
             const isStudentSpecifiedCoach = r.is_preferred_coach
             const importDesignation = r.import_designation
             const originalCoachId = importDesignation?.coach_id
-            const canEditCourse = canEdit && editing && !['completed', 'cancelled', 'deleted'].includes(r.status) && !r.shared_course_class_id
+            const canChangeCourse = canEdit && !['completed', 'cancelled', 'deleted'].includes(r.status) && !r.shared_course_class_id
+            const canEditCourse = canChangeCourse && editing
             const canComplete = canEdit && !editing && order.payment_status === 'paid' &&
               ['auto_assigned', 'manually_assigned', 'form_filled'].includes(r.status) &&
               Boolean(r.preferred_coach_id) && r.bookings.length > 0 &&
@@ -1306,7 +1327,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                           客人指定
                         </span>
                       </div>
-                      <p className="mt-1 text-[11px] text-gray-500 dark:text-gray-400">不可由後台更換</p>
+                      <p className="mt-1 text-[11px] text-gray-500 dark:text-gray-400">此處無法更換客人指定的教練</p>
                     </div>
                   ) : canEditCourse ? (
                     <select
@@ -1343,6 +1364,9 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                     </div>
                   )}
                 </div>
+                {canChangeCourse && isStudentSpecifiedCoach && <p className="rounded bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+                  {editing && '先結束排課編輯。'}到「修改課程／人數與差額」，將「客人是否指定教練？」改成「不指定」，填寫原因，預覽後儲存。要改派已談妥的教練，儲存後到「修改排課」選人。客人若要指定新教練，可直接在改課視窗改選。
+                </p>}
                 {canEditCourse && !isStudentSpecifiedCoach && <OrderCoachAvailability reservation={r} />}
                 <div className="flex justify-between"><span className="text-gray-500">語言</span><span className="text-gray-900 dark:text-white">{LANGUAGE_LABEL[r.language] || r.language || '未填寫'}</span></div>
                 {r.equipment_assistance_time_label && (

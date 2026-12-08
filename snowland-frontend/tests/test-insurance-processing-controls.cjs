@@ -10,7 +10,8 @@ const { renderToStaticMarkup } = localRequire('react-dom/server')
 const source = fs.readFileSync(path.join(root, 'src/admin/pages/OperationsHubPage.tsx'), 'utf8')
 const compile = code => ts.transpileModule(code, { fileName:'insurance.tsx', compilerOptions:{ jsx:ts.JsxEmit.React, module:ts.ModuleKind.CommonJS, target:ts.ScriptTarget.ES2020 } }).outputText
 const row = { id:95, can_mark_complete:true, insurance_processing_status:'pending', insurance_premium_amount:null,
-  insurance_premium_currency:'', insurance_processing_updated_at:null, insurance_data:{full_name:'QA原學員'}, member_email:'', waiver_signature:'QA原簽名', waiver_requires_resign:true }
+  insurance_premium_currency:'', insurance_processing_updated_at:null, insurance_data:{full_name:'QA原學員'}, member_email:'', waiver_signature:'QA原簽名', waiver_requires_resign:true,
+  course_dates:['2027-01-05','2027-01-08'] }
 function render(states, editable=true, processing, overrides={}) {
   let index=0, mutation
   const calls=[]
@@ -38,6 +39,9 @@ async function main(){
   assert.match(readonly.html,/舊簽名不代表已同意新版課程/)
   const assistant=render(null,false,true)
   assert.match(assistant.html,/投保作業回報|儲存投保進度/)
+  assert.match(assistant.html,/適用上課日：2027-01-05、2027-01-08/)
+  assert.match(assistant.html,/同一筆學員紀錄的各個上課日共用這個進度，其他課程組各自回報/)
+  assert.match(render(null,false,true,{course_dates:[]}).html,/適用上課日：無上課日/)
   assert.match(assistant.html,/QA原學員/)
   assert.doesNotMatch(assistant.html,/<option value="ineligible"/)
   assert.doesNotMatch(render(null,true,false).html,/投保作業回報|儲存投保進度/)

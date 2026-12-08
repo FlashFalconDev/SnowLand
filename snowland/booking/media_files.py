@@ -11,6 +11,7 @@ from django.core.files.storage import FileSystemStorage
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.http import FileResponse, HttpResponse, StreamingHttpResponse
 from django.urls import reverse
+from django.utils.http import content_disposition_header
 from PIL import ExifTags, Image, ImageOps, UnidentifiedImageError
 from storages.backends.s3 import S3Storage
 
@@ -268,7 +269,7 @@ def save_album_upload(booking, user, upload):
     return asset
 
 
-def private_file_response(media, range_header=None):
+def private_file_response(media, range_header=None, *, download_filename=None):
     content_types = {'.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.mp4': 'video/mp4',
                      '.mov': 'video/quicktime', '.webm': 'video/webm'}
     extension = os.path.splitext(media.file.name)[1].lower()
@@ -313,7 +314,12 @@ def private_file_response(media, range_header=None):
             response['Content-Range'] = f'bytes {start}-{end}/{size}'
             response['Content-Length'] = str(end - start + 1)
     else:
-        response = FileResponse(stream, content_type=content_type, filename=f'course-record{extension}')
+        response = FileResponse(
+            stream, content_type=content_type, as_attachment=download_filename is not None,
+            filename=download_filename or f'course-record{extension}',
+        )
+    if download_filename and response.status_code == 206:
+        response['Content-Disposition'] = content_disposition_header(True, download_filename)
     response['Accept-Ranges'] = 'bytes'
     response['Cache-Control'] = 'private, no-store'
     response['X-Content-Type-Options'] = 'nosniff'

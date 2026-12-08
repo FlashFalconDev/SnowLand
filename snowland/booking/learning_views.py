@@ -1,4 +1,6 @@
+import re
 from collections.abc import Mapping
+from os.path import splitext
 
 from django.contrib.auth.models import User
 from django.db import transaction
@@ -168,7 +170,15 @@ class CourseAlbumFileAPI(PrivateLearningAPI):
             allowed = manager_album_bookings(request).filter(pk=booking.pk).exists()
         if not allowed:
             raise Http404
+        download_filename = None
+        if request.query_params.get('download') == '1':
+            group = booking.reservation.group
+            order_tail = re.sub(r'[^A-Za-z0-9]', '', group.order_number.rsplit('-', 1)[-1]) or str(group.pk)
+            # Both console album views list assets in primary-key order.
+            position = booking.album_assets.filter(pk__lt=asset.pk).count() + 1
+            extension = splitext(asset.file.name)[1]
+            download_filename = f'{booking.date:%Y%m%d}_{order_tail}_{position:02d}{extension}'
         try:
-            return private_file_response(asset, request.headers.get('Range'))
+            return private_file_response(asset, request.headers.get('Range'), download_filename=download_filename)
         except OSError as exc:
             raise Http404 from exc

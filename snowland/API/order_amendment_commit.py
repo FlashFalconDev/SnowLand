@@ -21,7 +21,10 @@ from booking.operations import (
     resolve_payment_account, sync_group_payment_window, sync_pending_assessment_coach,
 )
 from .manual_notifications import NotificationConflict
-from .order_amendments import AmendmentQuoteInput, amendment_digest, amendment_state, check_amendment_capacity, quote_order_amendment
+from .order_amendments import (
+    AmendmentQuoteInput, amendment_digest, amendment_state, booking_schedule_changed,
+    check_amendment_capacity, quote_order_amendment,
+)
 
 
 class AmendmentConfirmInput(AmendmentQuoteInput):
@@ -271,7 +274,14 @@ def confirm_order_amendment(request,group_id,data,scope):
             reservation.ability_level_counts=levels;reservation.max_ability_level=max(levels,key=ABILITY_LEVEL_KEYS.index)
         needs_reschedule=data['reschedule'] and reservation.status=='created' and not reservation.scheduling_locked
         if needs_reschedule:to_schedule.append(reservation)
-        if item['price_mode']!='standard' and not item['resort_change']:
+        preserve_same_resort_price = item['price_mode'] == 'preserve' and not item['resort_change']
+        if needs_reschedule and preserve_same_resort_price:
+            protected_prices[reservation.pk]={'payment_amount':reservation.payment_amount,'total_fee':reservation.total_fee}
+        # Price preservation also applies to edits that need to save a new lesson schedule.
+        if item['price_mode']!='standard' and not item['resort_change'] and not any(
+            booking_schedule_changed(course, old[course['booking_id']], reservation.course_template_id)
+            for course in item['courses']
+        ):
             fields={'is_preferred_coach':reservation.is_preferred_coach,'preferred_coach':coach,'status':next_status,
                     'assignment_unpublished_until':None}
             if levels is not None:
@@ -287,8 +297,6 @@ def confirm_order_amendment(request,group_id,data,scope):
             if item['price_mode'] != 'preserve':
                 protected_prices[reservation.pk]={'payment_amount':item['new_amount'],
                     'total_fee':item['course_fee']+item['coach_fee']+item['language_fee']+item['equipment_fee']+(item['addon_fee'] or 0)}
-            elif needs_reschedule:
-                protected_prices[reservation.pk]={'payment_amount':reservation.payment_amount,'total_fee':reservation.total_fee}
             Reservation.objects.filter(pk=reservation.pk).update(**fields)
             if needs_reschedule:
                 reservation.refresh_from_db()
@@ -314,7 +322,8 @@ def confirm_order_amendment(request,group_id,data,scope):
             raise NotificationConflict('裝備協助時段已變更，請重新預覽；原訂單未變更')
         reservation.equipment_assistance_time_slot=slot;reservation.equipment_assistance_time_label=label
         reservation.course_fee=item['course_fee'];reservation.coach_fee=item['coach_fee'];reservation.language_fee=item['language_fee']
-        reservation.equipment_rental_fee=item['equipment_fee'];reservation.discount_amount=item['discount_amount'];reservation.save()
+        reservation.equipment_rental_fee=item['equipment_fee'];reservation.discount_amount=item['discount_amount']
+        reservation.save(recalculate_fees=not preserve_same_resort_price)
         if item['removed_booking_ids']:
             reservation.bookings.live().filter(pk__in=item['removed_booking_ids']).delete()
         for course in item['courses']:
