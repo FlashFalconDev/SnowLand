@@ -815,6 +815,12 @@
           "expected": "課程條件相同時，以原議定應收加減指定費、裝備協助費與人工折抵差額。已購協助換時段保留原費用，確認與排課後的應收一致，原付款及必填修改原因保留。"
         },
         {
+          "id": "coach-reassignment-agreed-price",
+          "command": "cd snowland; python manage.py test API.tests_coach_rejection_reassignment --settings=snowland.test_settings",
+          "tests": ["snowland/API/tests_coach_rejection_reassignment.py"],
+          "expected": "含指定費的議價單在拒接後自動或人工改派、舊版請假核准改派、舊排課頁及 Django 管理站直接換教練時，保留原應收。合成未付款與已付款訂單的議定應收為 NT$9,000、牌價合計為 NT$9,500，原付款與待補差額維持原值。一般訂單沿用原計價，管理站修改費用仍重新計算。"
+        },
+        {
           "id": "order-amendment-time-only-price",
           "command": "cd snowland; python manage.py test API.tests_order_amendments API.tests_order_amendment_confirm API.tests_order_amendment_resorts API.tests_amendment_full_day booking.tests_discount_scope --settings=snowland.test_settings",
           "expected": "同日同時長改時間且符合保價條件時，沿用原應收與堂次費用快照。若同時更換模板，價格中性須新舊課程牌價及教練費（含指定教練費）皆相同。匯入攝影單確認後寫入新時段與模板且沒有補差額。只改時間時，原有未結差額（待補款或已回報待核對）保留在原紀錄，不合併也不阻擋修改。改日期、時長、人數、模板牌價或增減堂次走原計價流程，缺少新模板定價保留原錯誤。"

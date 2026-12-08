@@ -6160,7 +6160,7 @@ def _confirm_individual_course(request, coach, reservation_id, action):
         if r.status != 'pending_coach_confirmation':
             return Response({'code': 400, 'msg': '此課程目前狀態不可接受'}, status=400)
         r.status = 'manually_assigned'
-        r.save()
+        r.save(update_fields=['status'])
         from booking.operations import sync_group_payment_window
         sync_group_payment_window(r.group)
         return Response({'code': 200, 'msg': '已接受'})
@@ -6173,7 +6173,7 @@ def _confirm_individual_course(request, coach, reservation_id, action):
         r.preferred_coach = None
         r.is_preferred_coach = False
         r.status = 'created'
-        r.save()
+        r.save(update_fields=['preferred_coach', 'is_preferred_coach', 'status'])
         from booking.operations import sync_group_payment_window
         sync_group_payment_window(r.group)
         for b in r.bookings.live().all():

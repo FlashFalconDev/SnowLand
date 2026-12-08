@@ -425,7 +425,7 @@ def _bookings_signature(bookings_list):
 
 def _capacity_failure_report(resv, feasible_coaches, coach_busy_map, reason, *, check):
     resv.status = 'auto_assignment_failed'
-    resv.save()
+    resv.save(update_fields=['status'])
     bookings_list = list(resv.bookings.live().all())
     conflict_dates = list(set(b.date for b in bookings_list))
     suggestions = _generate_suggestion_report(conflict_dates, feasible_coaches, coach_busy_map, check=check)
@@ -1235,7 +1235,7 @@ def reassign_single_reservation(reservation_id):
         print(f"預約 {reservation_id} 沒有可行的教練，設為需要人工處理")
         reservation.status = 'auto_assignment_failed'  # 需人工排定教練
         reservation.preferred_coach = None
-        reservation.save()
+        reservation.save(update_fields=['preferred_coach', 'status'])
         
         # 清除 booking 的排程狀態
         for booking in reservation.bookings.live().all():
@@ -1252,7 +1252,7 @@ def reassign_single_reservation(reservation_id):
     
     # 4. 清除當前預約的教練和排程狀態
     reservation.preferred_coach = None
-    reservation.save()
+    reservation.save(update_fields=['preferred_coach'])
     for booking in reservation.bookings.live().all():
         booking.is_scheduled = False
         booking.save()
@@ -1298,7 +1298,7 @@ def reassign_single_reservation(reservation_id):
                 reservation.status = 'auto_assigned' # 已自動排定教練
                 print(f"教練 {coach.name} 為 active 狀態，直接確認")
             
-            reservation.save()
+            reservation.save(update_fields=['preferred_coach', 'status'])
             
             # 設置 booking 為已排程
             for booking in bookings_list:
@@ -1315,7 +1315,7 @@ def reassign_single_reservation(reservation_id):
     
     reservation.preferred_coach_id = original_coach_id
     reservation.status = 'manual_assignment_needed' # 需人工排定教練
-    reservation.save()
+    reservation.save(update_fields=['preferred_coach', 'status'])
     
     # 恢復 booking 狀態
     for booking_id, was_scheduled in original_bookings_scheduled:
