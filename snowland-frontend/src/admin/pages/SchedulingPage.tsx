@@ -6,7 +6,7 @@ import { useState, useMemo, useRef } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
 import { ChevronLeft, ChevronRight, Filter, Calendar as CalendarIcon, Loader2, AlertCircle } from 'lucide-react'
-import { assignSharedClassCoach, fetchGroupCandidates, fetchScheduleCalendar, fetchSharedClassCoaches, fetchSharedClassOpeningOptions, fetchSharedClassSchedule, openSharedClass, rescheduleSharedClass, type GroupCandidate, type ScheduleBooking } from '../api/schedule'
+import { assignSharedClassCoach, fetchGroupCandidates, fetchScheduleCalendar, fetchSharedClassCoaches, fetchSharedClassOpeningOptions, fetchSharedClassSchedule, openSharedClass, rescheduleSharedClass, type GroupCandidate, type ScheduleBooking, type ScheduleHold } from '../api/schedule'
 import { fetchAdminMe } from '../api/auth'
 import { fetchOrder, type Order } from '../api/orders'
 import { OrderDetailDrawer, OrderDetailStatusDrawer } from './OrdersPage'
@@ -149,6 +149,15 @@ export function matchesScheduleStartTime(start: string, from: string, to: string
   if ((!from && !to) || scheduleTimeRangeError(from, to)) return true
   const time = start?.slice(0, 5)
   return Boolean(time && /^([01]\d|2[0-3]):[0-5]\d$/.test(time) && (!from || time >= from) && (!to || time <= to))
+}
+
+// 保留到期時間：用瀏覽器本地時間顯示，並標出時區縮寫，避免看成雪場當地時間。
+function formatHoldExpiry(iso: string): string {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return iso
+  return new Intl.DateTimeFormat('zh-TW', {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false, timeZoneName: 'short',
+  }).format(date)
 }
 
 export default function SchedulingPage() {
@@ -340,6 +349,15 @@ export default function SchedulingPage() {
     return matchesScheduleStartTime(b.start_time, timeFrom, timeTo)
   })
   const getBookingsForDate = (dateStr: string) => filteredBookings.filter((b) => b.date === dateStr)
+  // 保留名額獨立於 bookings：不進日統計、教練矩陣或編輯／完課按鈕。
+  const holdsByDate = useMemo(() => {
+    const map = new Map<string, ScheduleHold[]>()
+    for (const hold of scheduleData?.holds || []) {
+      if (resortFilter && hold.resort.name !== resortFilter) continue
+      map.set(hold.date, [...(map.get(hold.date) || []), hold])
+    }
+    return map
+  }, [scheduleData?.holds, resortFilter])
 
   const selectedBookings = selectedDate ? getBookingsForDate(selectedDate) : []
   const selectedSummary = selectedDate ? summaryByDate.get(selectedDate) : null
@@ -720,6 +738,7 @@ export default function SchedulingPage() {
                             )}
                           </div>
                         )}
+                        {(holdsByDate.get(cell.dateStr)?.length || 0) > 0 && <div data-testid="hold-badge" className="mt-1 rounded bg-sky-100 px-1 py-0.5 text-[10px] font-medium text-sky-800 dark:bg-sky-900/30 dark:text-sky-200 sm:px-1.5 sm:text-[11px]">保留中（待建立）{holdsByDate.get(cell.dateStr)?.length}</div>}
                         {dayCandidateCount > 0 && <div className="mt-1 rounded bg-amber-100 px-1 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-900/30 dark:text-amber-200 sm:px-1.5 sm:text-[11px]">班級／候選 {dayCandidateCount} 組</div>}
                         <div className="mt-1 hidden space-y-0.5 sm:block">
                           {dayBookings.slice(0, 2).map((b) => renderEventButton(b, true))}
@@ -780,6 +799,7 @@ export default function SchedulingPage() {
                             </div>
                           )}
                         </div>
+                        {(holdsByDate.get(cell.dateStr)?.length || 0) > 0 && <div data-testid="hold-badge" className="mb-2 rounded bg-sky-100 px-2 py-1 text-xs font-medium text-sky-800 dark:bg-sky-900/30 dark:text-sky-200">保留中（待建立）{holdsByDate.get(cell.dateStr)?.length} 堂</div>}
                         {dayCandidateCount > 0 && <div className="mb-2 rounded bg-amber-100 px-2 py-1 text-xs font-medium text-amber-800 dark:bg-amber-900/30 dark:text-amber-200">團體班與候選 {dayCandidateCount} 組，點日期查看</div>}
                         {dayBookings.length === 0 ? (
                           <div className="rounded-lg border border-dashed border-gray-200 px-3 py-6 text-center text-xs text-gray-500 dark:border-gray-600 dark:text-gray-400">
@@ -823,6 +843,16 @@ export default function SchedulingPage() {
                   <div className="mt-2 flex flex-wrap gap-1">
                     {candidate.orders.map((order) => <button key={order.group_id} type="button" onClick={() => navigate(`${ordersUrl}?search=${encodeURIComponent(order.order_number || String(order.group_id))}`)} className="rounded border border-amber-300 px-2 py-1 text-violet-700 hover:bg-white dark:border-amber-700 dark:text-violet-300 dark:hover:bg-gray-800">查看 {order.order_number || `#${order.group_id}`}</button>)}
                   </div>
+                </div>)}
+              </div>
+            </div>}
+            {selectedDate && (holdsByDate.get(selectedDate)?.length || 0) > 0 && <div className="border-b border-gray-200 p-3 dark:border-gray-700" data-testid="hold-list">
+              <h4 className="mb-2 text-xs font-semibold text-sky-800 dark:text-sky-200">保留中（待建立）· 尚未成為訂單</h4>
+              <div className="space-y-2">
+                {holdsByDate.get(selectedDate)?.map((hold) => <div key={hold.id} className="rounded-lg border border-sky-200 bg-sky-50 p-2 text-xs text-sky-900 dark:border-sky-800 dark:bg-sky-900/20 dark:text-sky-100">
+                  <p className="font-medium">{hold.start_time}–{hold.end_time} · {hold.resort.name} · {hold.course_name}</p>
+                  <p className="mt-1">連結：{hold.link_title || `#${hold.staff_link_id}`} · 建立者：{hold.created_by || '—'}{hold.coaches.length > 0 && ` · 教練：${hold.coaches.map(coach => coach.name).join('、')}`}</p>
+                  <p className="mt-1">保留至 {formatHoldExpiry(hold.expires_at)}</p>
                 </div>)}
               </div>
             </div>}

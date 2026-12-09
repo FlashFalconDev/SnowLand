@@ -85,8 +85,8 @@ from booking.insurance_identity import (
     insurance_id_ready, mask_id_number, masked_correction_reason,
 )
 from booking.capacity import (
-    Slot, active_staff_link_holds, booking_slot, lock_booking_resources, reschedule_capacity_conflicts,
-    slot_conflict_response,
+    Slot, active_staff_link_holds, booking_slot, snapshot_slot_coaches, lock_booking_resources,
+    reschedule_capacity_conflicts, slot_conflict_response,
 )
 from booking.staff_link_holds import create_holds, hold_conflicts, hold_slots_match, private_hold_slots, release_holds
 from booking.staff_link_snapshot import public_staff_cart_snapshot
@@ -4862,6 +4862,51 @@ def _add_schedule_order_days(items, tenant, serializer):
             )
 
 
+def _calendar_holds(request, start_date, end_date):
+    """Live 代客連結 holds for the scheduling calendar. Display only: never part of `list` or the day stats."""
+    holds = active_staff_link_holds(client_id=request.tenant.pk)
+    if start_date:
+        holds = holds.filter(date__gte=start_date)
+    if end_date:
+        holds = holds.filter(date__lte=end_date)
+    if _campus_ids(request) and (not request.can_view_all_campuses or request.selected_campus_id is not None):
+        holds = holds.filter(staff_link__campus_id__in=_campus_ids(request))
+    holds = list(holds.select_related(
+        'staff_link', 'resort', 'course_template', 'created_by',
+    ).order_by('date', 'start_time', 'pk'))
+    snapshots = {}
+    slot_coaches = {}
+    coach_ids = set()
+    for hold in holds:
+        if hold.staff_link_id not in snapshots:
+            snapshots[hold.staff_link_id] = snapshot_slot_coaches(hold.staff_link.cart_snapshot)
+        ids = snapshots[hold.staff_link_id].get(
+            (hold.course_template_id, hold.date, hold.start_time, hold.end_time, hold.resort.name), set(),
+        )
+        slot_coaches[hold.pk] = sorted(ids)
+        coach_ids |= ids
+    names = dict(Coach.objects.filter(client=request.tenant, pk__in=coach_ids).values_list('pk', 'name'))
+    rows = []
+    for hold in holds:
+        creator = hold.created_by
+        rows.append({
+            'id': hold.pk,
+            'staff_link_id': hold.staff_link_id,
+            'link_title': hold.staff_link.title,
+            'campus_id': hold.staff_link.campus_id,
+            'date': hold.date.isoformat(),
+            'start_time': hold.start_time.strftime('%H:%M'),
+            'end_time': hold.end_time.strftime('%H:%M'),
+            'resort': {'id': hold.resort_id, 'name': hold.resort.display_name},
+            'course_template_id': hold.course_template_id,
+            'course_name': hold.course_template.name,
+            'expires_at': timezone.localtime(hold.expires_at).isoformat(),
+            'created_by': (creator.get_full_name() or creator.get_username()) if creator else '',
+            'coaches': [{'id': pk, 'name': names[pk]} for pk in slot_coaches[hold.pk] if pk in names],
+        })
+    return rows
+
+
 class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
     permission_key = 'scheduling'
     serializer_class = BookingScheduleAdminSerializer
@@ -4962,7 +5007,8 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
         return Response({
             'code': 200, 'msg': 'OK',
             'data': {'list': items, 'total': len(items), 'daily_summary': daily_summary,
-                     'coaches': coaches, 'leaves': leaves},
+                     'coaches': coaches, 'leaves': leaves,
+                     'holds': _calendar_holds(request, start_date, end_date)},
         })
 
     @action(detail=False, methods=['get'], url_path='coach-workload')
