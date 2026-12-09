@@ -157,16 +157,22 @@ def coachless_service(template):
 def private_coach_pool(template, resort_id):
     """Coaches who may teach this template at the resort.
 
-    None: coaches do not bound bookings (no resort, or a photography service).
+    None: coaches do not bound bookings (no resort, a photography service, or a manually
+    scheduled resort/template that never had coaches configured).
     []: coach service without any usable coach, which blocks bookings (free <= 0).
     """
     from .scheduler import coach_matches_course_template
 
     client_id = template.course_type.category.client_id
-    if resort_id is None or not Resorts.objects.filter(pk=resort_id, client_id=client_id).exists():
+    resort = Resorts.objects.filter(pk=resort_id, client_id=client_id).first() if resort_id is not None else None
+    if resort is None or coachless_service(template):
         return None
-    if coachless_service(template):
-        return None
+    if not resort.auto_scheduling_enabled:
+        # A manual-scheduling resort with no coach links at all keeps the
+        # "wait for manual coach assignment" flow instead of being blocked.
+        linked = CoachResort.objects.filter(resort_id=resort_id, coach__client_id=client_id).values('coach_id')
+        if not CoachCourseLevel.objects.filter(coach_id__in=linked, course_type=template.course_type).exists():
+            return None
     coaches = list(Coach.objects.filter(
         client_id=client_id, pk__in=CoachResort.objects.filter(resort_id=resort_id).values('coach_id'),
     ).exclude(availability_status='unavailable'))
@@ -208,10 +214,13 @@ class PrivateCoachAvailability:
         # Lessons the scheduler may still move keep their coach busy: the move
         # has to stay inside the same pool, so they cannot be treated as free.
         occupying = settled(coach_occupancy_bookings())
-        for coach_id, day, start, end in occupying.filter(reservation__preferred_coach_id__in=self.pool).values_list(
-            'reservation__preferred_coach_id', 'date', 'start_time', 'end_time',
+        occupying_pks = []
+        for pk, coach_id, day, start, end in occupying.values_list(
+            'pk', 'reservation__preferred_coach_id', 'date', 'start_time', 'end_time',
         ):
-            self.busy[coach_id].append((day, start, end))
+            occupying_pks.append(pk)
+            if coach_id in self.pool:
+                self.busy[coach_id].append((day, start, end))
         for coach_id, interval in held_coach_slots(
             client_id=client_id, dates=dates, exclude_staff_link_id=exclude_staff_link_id,
         ):
@@ -230,11 +239,9 @@ class PrivateCoachAvailability:
         self.unassigned_bookings = []
         unassigned = settled(exclude_released_payments(
             private_template_bookings(template, resort_id, course_type_wide=True),
-        )).exclude(
-            pk__in=hard_coach_bookings(occupying).values('pk'),
-        ).exclude(
-            pk__in=occupying.filter(reservation__preferred_coach_id__in=self.pool).values('pk'),
-        ).order_by().values_list('reservation_id', 'date', 'start_time', 'end_time').distinct()
+        )).exclude(pk__in=occupying_pks).order_by().values_list(
+            'reservation_id', 'date', 'start_time', 'end_time',
+        ).distinct()
         self.unassigned_bookings.extend(unassigned)
         self.unassigned_holds = []
         rows, link_snapshots = Counter(), {}
@@ -245,12 +252,16 @@ class PrivateCoachAvailability:
         ):
             link_snapshots.setdefault(link_id, snapshot)
             rows[link_id, (key_template, day, start, end, resort_name)] += 1
-        pool = set(self.pool)
         coaches_by_link = {link_id: snapshot_slot_coaches(snapshot) for link_id, snapshot in link_snapshots.items()}
+        named_ids = {coach for slots in coaches_by_link.values() for coaches in slots.values() for coach in coaches}
+        # A hold naming a working coach outside this pool (another template's
+        # coach) is carried by that coach; only coachless holds, or holds naming
+        # a coach who became unavailable, need a coach from this pool.
+        carried = set(self.pool) | set(Coach.objects.filter(pk__in=named_ids).exclude(
+            availability_status='unavailable',
+        ).values_list('pk', flat=True))
         for (link_id, key), count in rows.items():
-            # Snapshot coaches inside the pool are already busy; every other hold
-            # row (coachless, or a coach who left the pool) needs a pool coach.
-            named = len(coaches_by_link[link_id].get(key, set()) & pool)
+            named = len(coaches_by_link[link_id].get(key, set()) & carried)
             self.unassigned_holds.extend([key[1:4]] * max(0, count - named))
 
     def free(self, day, start, end):

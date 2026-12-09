@@ -905,3 +905,168 @@ class PrivateCapacityReviewTests(TestCase):
         self.assertEqual(parse_people_count({}), 1)
         self.assertEqual(parse_people_count({'peopleCount': '3'}), 3)
         self.assertFalse(Reservation.objects.exists())
+
+
+class PrivateCapacityRound2Tests(TestCase):
+    """第 2 輪審查修正：限定模板不被別模板的教練誤扣、人工排課雪場空池、匯入與補單的同時需求。"""
+    no_default_coach = True
+    setUp = CapacityRecheckTests.setUp
+    set_limit = CapacityRecheckTests.set_limit
+    create_booking = CapacityRecheckTests.create_booking
+    add_lesson = CapacityRecheckTests.add_lesson
+    sessions = CapacityRecheckTests.sessions
+    coach = CapacityRecheckTests.coach
+    legacy_checkout = CapacityRecheckTests.legacy_checkout
+    hold = PrivateCapacityReviewTests.hold
+    item = PrivateCapacityReviewTests.item
+    free = PrivateCapacityReviewTests.free
+
+    def pool(self):
+        from .capacity import private_coach_pool
+
+        return private_coach_pool(self.private_template, self.resort.pk)
+
+    def manual(self):
+        self.resort.auto_scheduling_enabled = False
+        self.resort.save(update_fields=['auto_scheduling_enabled'])
+
+    # 必修 1
+    def restricted_pool(self):
+        """private_template may only use `senior`; the sibling template uses both coaches."""
+        junior, senior = self.coach('QA 初級'), self.coach('QA 高階')
+        self.private_template.allowed_coaches.add(senior)
+        self.assertEqual(self.pool(), [senior.pk])
+        return junior, senior
+
+    def test_movable_assignment_of_a_coach_outside_the_pool_does_not_take_a_pool_coach(self):
+        junior, _ = self.restricted_pool()
+        booking = self.create_booking(template=self.per_person_template, is_scheduled=True)
+        Reservation.objects.filter(pk=booking.reservation_id).update(preferred_coach=junior)
+        with patch('booking.schedule_publication.movable_assignments', return_value=Reservation.objects.all()):
+            self.assertEqual(self.free(), 1)
+            self.assertEqual(self.free(self.per_person_template), 1)
+        self.assertEqual(self.free(), 1)
+
+    def test_hold_naming_a_working_coach_outside_the_pool_does_not_take_a_pool_coach(self):
+        junior, senior = self.restricted_pool()
+        self.hold(self.per_person_template, [self.item(self.per_person_template, junior)])
+        self.assertEqual(self.free(), 1)
+        self.assertEqual(self.free(self.per_person_template), 1)
+        Coach.objects.filter(pk=junior.pk).update(availability_status='unavailable')
+        self.assertEqual(self.free(), 0)
+
+    def test_coachless_booking_still_takes_a_pool_coach(self):
+        self.restricted_pool()
+        self.create_booking(template=self.per_person_template)
+        self.assertEqual(self.free(), 0)
+
+    # 必修 2：每種組合
+    def test_manual_resort_without_any_coach_links_is_not_blocked(self):
+        self.manual()
+        self.assertIsNone(self.pool())
+        self.assertEqual(self.free(), float('inf'))
+        self.assertFalse(self.sessions().data[0]['is_full'])
+        self.assertEqual(self.legacy_checkout().status_code, 200)
+
+    def test_manual_resort_with_coaches_only_for_another_course_type_is_not_blocked(self):
+        self.manual()
+        other = self.coach('QA 他課')
+        CoachCourseLevel.objects.filter(coach=other).update(course_type=self.per_person_template.course_type)
+        if self.per_person_template.course_type_id != self.private_template.course_type_id:
+            self.assertIsNone(self.pool())
+
+    def test_manual_resort_with_all_coaches_unavailable_is_blocked(self):
+        self.manual()
+        self.coach('QA 離線', status='unavailable')
+        self.assertEqual(self.pool(), [])
+        self.assertEqual(self.free(), 0)
+
+    def test_manual_resort_with_configured_coaches_is_bounded_by_them(self):
+        self.manual()
+        self.coach('QA 一號')
+        self.assertEqual(self.free(), 1)
+        self.create_booking()
+        self.assertEqual(self.free(), 0)
+
+    def auto(self):
+        self.resort.auto_scheduling_enabled = True
+        self.resort.save(update_fields=['auto_scheduling_enabled'])
+
+    def test_auto_resort_without_coaches_is_blocked(self):
+        self.auto()
+        self.assertEqual(self.pool(), [])
+        self.assertEqual(self.free(), 0)
+        self.assertTrue(self.sessions().data[0]['is_full'])
+
+    def test_auto_resort_with_coaches_moved_out_is_blocked(self):
+        self.auto()
+        coach = self.coach('QA 移出')
+        CoachResort.objects.filter(coach=coach).delete()
+        self.assertEqual(self.pool(), [])
+
+    def test_manual_resort_photography_stays_exempt(self):
+        self.manual()
+        category = self.private_template.course_type.category
+        category.service_type = 'photo'
+        category.save(update_fields=['service_type'])
+        self.assertIsNone(self.pool())
+
+    def test_hold_still_counts_when_manual_resort_has_coaches(self):
+        self.manual()
+        self.coach('QA 一號')
+        self.hold(self.private_template, [self.item(self.private_template)])
+        self.assertEqual(self.free(), 0)
+
+    # 必修 3
+    def import_lesson(self, template, start, end, row=1):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            slot=Slot(template, self.day, start, end), resort=self.resort, coach=None, row_number=row,
+        )
+
+    def placement(self, lessons, **kwargs):
+        from types import SimpleNamespace
+
+        from .order_import.service import placement_issues
+        from .order_import.validation import CAMPUS
+
+        order = SimpleNamespace(lessons=lessons, fields={CAMPUS: self.campus}, key='k', first_row=1)
+        return [item['code'] for item in placement_issues(self.client_record, order, check_coach=False, **kwargs)]
+
+    def test_import_placement_counts_overlapping_lessons_of_one_order(self):
+        self.set_limit(1)
+        long, short = (self.import_lesson(self.private_template, time(9), time(13)),
+                       self.import_lesson(self.per_person_template, time(10), time(12), row=2))
+        self.assertEqual(self.placement([long]), [])
+        self.assertEqual(self.placement([long, short]), ['full', 'full'])
+        self.coach('QA 第二位')
+        self.assertEqual(self.placement([long, short]), [])
+
+    def test_import_preview_counts_overlapping_lessons_of_preceding_orders(self):
+        from collections import Counter
+
+        from .order_import.service import resort_slot
+
+        self.set_limit(1)
+        earlier = Counter([resort_slot(self.import_lesson(self.per_person_template, time(10), time(12)))])
+        later = self.import_lesson(self.private_template, time(9), time(13))
+        self.assertEqual(self.placement([later]), [])
+        self.assertEqual(self.placement([later], prior_slots=earlier), ['full'])
+
+    def test_recovery_plan_counts_overlapping_lessons_across_templates(self):
+        from .order_recovery import RecoveryConflict, _capacity_plan
+
+        self.set_limit(1)
+        group = ReservationGroup.objects.create(client=self.client_record, campus=self.campus, user=self.user)
+        # Recovery plans lessons of cancelled orders, which hold no coach yet.
+        first = self.create_booking(group=group, status='cancelled')
+        second = self.create_booking(
+            group=group, template=self.per_person_template, status='cancelled', start_time=time(10), end_time=time(12),
+        )
+        reservations = [first.reservation, second.reservation]
+        lessons = {first.reservation_id: [first], second.reservation_id: [second]}
+        with self.assertRaises(RecoveryConflict):
+            _capacity_plan(group, reservations, lessons, {})
+        self.coach('QA 第二位')
+        self.assertEqual(len(_capacity_plan(group, reservations, lessons, {})), 2)
