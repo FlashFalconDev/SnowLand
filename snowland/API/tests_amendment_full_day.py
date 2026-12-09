@@ -12,6 +12,9 @@ from Coursekit.models import CourseCategory, CoursePricing, CourseSession, Cours
 from booking.models import Booking, OrderAmendment, Payment, Reservation, ReservationGroup
 
 
+from booking.tests_pricing_modes import add_pool_coaches
+
+
 class AmendmentFullDayTests(TestCase):
     def setUp(self):
         fixtures.OrderAmendmentConfirmTests.setUp(self)
@@ -25,6 +28,7 @@ class AmendmentFullDayTests(TestCase):
         price = CoursePricing.objects.create(resort=self.resort_a, base_price_off_peak=18000,
             peak_season_surcharge=0, additional_person_fee=1000, max_capacity=4)
         price.templates.add(self.full)
+        add_pool_coaches(self.tenant, self.resort_a, self.kind)
 
     def coach(self, suffix, *, assign=False, full=True):
         user = User.objects.create_user(f'qa-amendment-{suffix}')

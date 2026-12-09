@@ -1,8 +1,8 @@
 from .tenant_scope import require_open_booking_resorts, resort_for_course, selected_coach_for_school
 from Client.models import Client
 from Client.tenant_settings import module_enabled
-from .api_views import get_booked_slots as public_coach_booked_slots
-from .capacity import Slot, checkout_booking_conflicts, slot_conflict_response
+from .api_views import get_booked_slots as public_coach_booked_slots, parse_people_count
+from .capacity import Slot, checkout_booking_conflicts, party_limit_message, slot_conflict_response
 from django.shortcuts import render, get_object_or_404
 from django.http import Http404, HttpResponse, JsonResponse
 from django.views.decorators.http import require_GET
@@ -166,7 +166,7 @@ def calculate_price_api(request, Client_Info=None):
     """計算課程價格的 API"""
     try:
         template_id = request.GET.get('template_id')
-        people_count = int(request.GET.get('people_count', 1))
+        people_count = parse_people_count({'peopleCount': request.GET.get('people_count', 1)})
         date_str = request.GET.get('date')
         resort_name = request.GET.get('resort')
         
@@ -180,6 +180,8 @@ def calculate_price_api(request, Client_Info=None):
                 {'error': f'此課程每筆預約至少 {template.minimum_group_size} 人'},
                 status=400,
             )
+        if party_limit_message(template, people_count):
+            return JsonResponse({'error': party_limit_message(template, people_count)}, status=400)
         
         # 獲取雪場
         resort = resort_for_course(resort_name,client=getattr(request,'tenant',None))
@@ -209,6 +211,8 @@ def calculate_price_api(request, Client_Info=None):
         
         return JsonResponse({'price': price})
         
+    except ValueError as e:
+        return JsonResponse({'error': str(e)}, status=400)
     except Exception as e:
         return JsonResponse({'error': str(e)}, status=500)
 
@@ -458,7 +462,9 @@ def API(request, tunnel, Client_Info=None, client_code=None):
                         course_type_str = course_data.get("courseType")
                         course_type = get_object_or_404(CourseType, id=course_type_str, category__client=tenant)
                         
-                        number_of_people = course_data.get("peopleCount")
+                        number_of_people = parse_people_count(course_data) if 'peopleCount' in course_data else None
+                        if number_of_people is None:
+                            raise ValueError('請提供預約人數')
                         ability_level = course_data.get("abilityLevel")
                         booking_list = course_data.get("booking", [])
                         # season = "off"  <- This is now dynamically determined
@@ -496,9 +502,11 @@ def API(request, tunnel, Client_Info=None, client_code=None):
                                 raise ValueError('課程模板不屬於此課程類型')
 
                             if number_of_people < course_slot.template.minimum_group_size:
-                                raise Exception(
+                                raise ValueError(
                                     f'此課程每筆預約至少 {course_slot.template.minimum_group_size} 人'
                                 )
+                            if party_limit_message(course_slot.template, number_of_people):
+                                raise ValueError(party_limit_message(course_slot.template, number_of_people))
                             main_time_str = course_slot.main_time
                             main_segments = parse_time_ranges(main_time_str)
                             

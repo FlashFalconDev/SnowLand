@@ -180,6 +180,7 @@ class ManualAssignmentConflictTests(TestCase):
 
     def test_conflict_uses_proposed_times_and_rolls_back_the_entire_save(self):
         coach = self.coach()
+        self.coach()  # a second qualified coach keeps the new time bookable, so the coach conflict is reported
         occupied = Reservation.objects.create(group=self.group, resort=self.resort,
                                                preferred_coach=coach, status='manually_assigned')
         Booking.objects.create(reservation=occupied, date=self.booking.date,

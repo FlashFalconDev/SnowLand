@@ -42,6 +42,7 @@ import AssessmentSettings from '../components/AssessmentSettings'
 import { SkillReviewFields, SkillSnapshotSummary } from '../components/SkillReviewFields'
 import { CoachCourseAlbum, EvaluationLearnerLink } from '../components/LearnerCourseTools'
 import type { SlotFullResponse } from '@/api/booking'
+import { datetimeLocalAfterHours } from '@/utils/localDateTime'
 
 const PRIMARY = '#8b5cf6'
 type Tab = 'notifications' | 'payroll' | 'payroll-rules' | 'staff-incentives' | 'payroll-documents' | 'evaluations' | 'insurance' | 'insurance-ledger' | 'links'
@@ -683,7 +684,7 @@ function BookingLinksPanel() {
   const [holdCapacity, setHoldCapacity] = useState(true)
   const [conflicts, setConflicts] = useState<SlotFullResponse['conflicts']>([])
   const editing = rows.find(row => `${row.id}:${row.snapshot_version}` === editKey && row.can_edit)
-  const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 16)
+  const tomorrow = datetimeLocalAfterHours(24)
   const [form, setForm] = useState({ campus: selectedCampus, title: '', expires_at: tomorrow })
   const selectedCartCampus = cart[0]?.campusId
   const cartCampusMatches = cart.length > 0 && cart.every(group => group.campusId === selectedCartCampus && group.courses.length > 0)
@@ -713,10 +714,14 @@ function BookingLinksPanel() {
     )}</ul>
   </div>
   const create = useMutation({
-    mutationFn: () => createStaffBookingLink({
-      campus: Number(form.campus), title: form.title, expires_at: new Date(form.expires_at).toISOString(),
+    mutationFn: () => {
+      const expires = new Date(form.expires_at)
+      if (Number.isNaN(expires.getTime())) throw new Error('請選擇連結到期時間')
+      return createStaffBookingLink({
+      campus: Number(form.campus), title: form.title, expires_at: expires.toISOString(),
       cart_snapshot: cart, hold_capacity: holdChoice,
-    }),
+      })
+    },
     onMutate: () => setConflicts([]),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: linksKey })

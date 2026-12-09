@@ -70,7 +70,7 @@ export function ExpiredOrderRecoveryPanel({ order }: { order: Order }) {
         </ul>
         <ul aria-label="名額核對" className="list-disc space-y-1 pl-5">
           {detail.capacity.map((row, index) => <li key={index}>
-            {row.date} {row.start_time.slice(0, 5)} {row.label} · {row.kind === 'shared' ? '團體班人數' : '私人課程組數'} {row.occupied} ＋ {row.added}／{row.limit}
+            {row.date} {row.start_time.slice(0, 5)} {row.label} · {row.kind === 'shared' ? '團體班人數' : '私人課教練占用'} {row.occupied} ＋ {row.added}／{row.limit}
             {row.after_status === 'collecting' && ' · 復原後仍在湊班'}
           </li>)}
         </ul>

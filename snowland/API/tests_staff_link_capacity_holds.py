@@ -12,7 +12,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from Client.models import ModuleInfo, ModuleSetting
-from Coach.models import Coach
+from Coach.models import Coach, CoachCourseLevel, CoachResort
 from Control.models import TenantStaffMembership
 from Coursekit.models import CourseSession
 from booking.models import BookingClosure, ReservationGroup, StaffBookingLink, StaffLinkCapacityHold
@@ -26,9 +26,17 @@ class StaffHoldFixture(StaffLinkFixture):
 
     def setUp(self):
         super().setUp()
+        Coach.objects.filter(pk__in=[coach.pk for coach in self.default_pool]).delete()  # these tests use a one-coach pool
         self.day = date.fromisoformat(self.cart[0]['courses'][0]['date'])
-        self.template.max_capacity = 1
-        self.template.save(update_fields=['max_capacity'])
+        # One qualified coach bounds the slot: a held or booked lesson consumes them.
+        self.resort.auto_scheduling_enabled = True
+        self.resort.save(update_fields=['auto_scheduling_enabled'])
+        self.pool_coach = Coach.objects.create(
+            client=self.tenant, name='唯一合格教練', languages=['zh'], availability_status='active',
+        )
+        self.pool_coach.campuses.add(self.campus)
+        CoachResort.objects.create(coach=self.pool_coach, resort=self.resort)
+        CoachCourseLevel.objects.create(coach=self.pool_coach, course_type=self.kind, ability_levels=['no_exp'])
         CourseSession.objects.create(template=self.template, start_time=time(9), end_time=time(13))
         self.hq = self.headquarters('hold-hq')
 
@@ -72,10 +80,13 @@ class StaffHoldFixture(StaffLinkFixture):
 
 class StaffLinkCapacityHoldTests(StaffHoldFixture, TestCase):
     def test_specified_hold_blocks_only_its_coach_converts_and_expires(self):
-        self.template.max_capacity = 6
-        self.template.save(update_fields=['max_capacity'])
+        self.resort.auto_scheduling_enabled = False
+        self.resort.save(update_fields=['auto_scheduling_enabled'])
         first = Coach.objects.create(client=self.tenant, name='指定保留教練')
         other = Coach.objects.create(client=self.tenant, name='另一位教練')
+        for coach in (first, other):  # both qualify, so the slot has three coaches
+            CoachResort.objects.create(coach=coach, resort=self.resort)
+            CoachCourseLevel.objects.create(coach=coach, course_type=self.kind, ability_levels=['no_exp'])
         cart = self.cart_for(self.day)
         cart[0]['coach'] = first.pk
         cart[0].pop('totalPrice')
@@ -156,7 +167,7 @@ class StaffLinkCapacityHoldTests(StaffHoldFixture, TestCase):
         held = self.take_hold(cart=cart)
         self.assertEqual(held.capacity_holds.count(), 1)
         response = self.create_link(hold_capacity=True, cart=[cart[0], {**cart[0], 'id': 'another'}])
-        self.assertEqual(response.data['conflicts'][0]['occupied'], 1)
+        self.assertEqual(response.data['conflicts'][0]['code'], 'full')
 
     def test_legacy_link_can_acquire_hold_and_edit_moves_existing_hold_atomically(self):
         admin = self.api_for(self.hq)
@@ -212,7 +223,7 @@ class StaffLinkCapacityHoldTests(StaffHoldFixture, TestCase):
         self.assertEqual(ReservationGroup.objects.count(), 1)
         self.assertTrue(self.slots()['is_full'])
         response = self.create_link(hold_capacity=True)
-        self.assertEqual(response.data['conflicts'][0]['occupied'], 1)
+        self.assertEqual(response.data['conflicts'][0]['code'], 'full')
 
     def test_checkout_late_failure_rolls_back_conversion(self):
         link = self.take_hold()

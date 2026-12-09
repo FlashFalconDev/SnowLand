@@ -12,6 +12,8 @@ from Client.models import Client
 
 
 class SchedulerScopeLeaveTests(TestCase):
+    no_default_coach = True
+
     def setUp(self):
         fixtures.AdvancedBookingScopeTests.setUp(self)
         self.group=ReservationGroup.objects.create(client=self.client_record,campus=self.campus)
@@ -268,6 +270,7 @@ class SchedulerScopeLeaveTests(TestCase):
         from copy import deepcopy
         from booking.models import Payment
         coach=self.coach();coach.languages=['en'];coach.save()
+        self.coach()  # another qualified coach keeps the slot bookable while this one is ineligible
         self.resort.auto_scheduling_enabled=True;self.resort.save()
         body=deepcopy(self.payload);body['cart'][0]['coach']=coach.pk
         result=self.api.post('/booking/snowland/api/create-reservation/',body,format='json')

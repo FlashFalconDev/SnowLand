@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 from collections import Counter, defaultdict
+from dataclasses import replace
 from uuid import uuid4
 
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
@@ -22,7 +23,7 @@ from Client.models import Client
 from Client.tenant_settings import order_import_enabled, order_refund_charge_enabled
 from Coach.models import Coach
 from Coursekit.models import CourseCategory
-from booking.capacity import slot_unavailable_reasons
+from booking.capacity import concurrent_requests, slot_unavailable_reasons
 from booking.closures import active_booking_closures
 from booking.currency import initialize_order_currency, settlement_summary
 from booking.models import Booking, OrderAmendment, OrderImportBatch, Payment, Reservation, ReservationGroup
@@ -179,8 +180,15 @@ def import_balance_setup(tenant, order, *, lock=False):
     return snapshot, []
 
 
+def resort_slot(lesson):
+    """The lesson's slot tagged with its resort, so overlapping requests share one coach pool key."""
+    return replace(lesson.slot, resort_id=lesson.resort.pk)
+
+
 def placement_issues(tenant, order, *, prior_slots=None, prior_coaches=None, lock_coaches=False, check_coach=True):
-    requested = Counter(lesson.slot for lesson in order.lessons)
+    requested = Counter(resort_slot(lesson) for lesson in order.lessons)
+    # Overlapping or cross-template lessons (this order plus preceding ones) need coaches at the same time.
+    needed = concurrent_requests(requested + Counter(prior_slots or {}))
     dates = [slot.date for slot in requested]
     closures = active_booking_closures(tenant, min(dates), max(dates))
     assigned = [lesson for lesson in order.lessons if check_coach and lesson.coach]
@@ -198,7 +206,7 @@ def placement_issues(tenant, order, *, prior_slots=None, prior_coaches=None, loc
         # The shared service counts reservations and staff-link holds.
         # Preview adds preceding orders to the requested count.
         for reason in slot_unavailable_reasons(
-            slot, requested=requested[slot] + (prior_slots or {}).get(slot, 0),
+            resort_slot(lesson), requested=needed[resort_slot(lesson)],
             closures=closures, resort_id=lesson.resort.pk,
         ):
             message = (
@@ -314,7 +322,7 @@ def preview_batch(tenant, actor, filename, content, *, import_type=GENERAL, camp
                                             f'實收 {order.amount:,} 元，攝影人員待行政安排。'))
                     staged.append([key, raw_rows])
                 if status == 'ready':
-                    previous_slots.update(lesson.slot for lesson in order.lessons)
+                    previous_slots.update(resort_slot(lesson) for lesson in order.lessons)
                     for lesson in order.lessons:
                         if lesson.coach:
                             slot = lesson.slot

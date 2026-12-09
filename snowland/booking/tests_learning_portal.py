@@ -15,7 +15,7 @@ from PIL import Image
 from rest_framework.test import APIClient
 
 from Client.models import Client, SiteContent
-from Coach.models import Coach
+from Coach.models import Coach, CoachCourseLevel, CoachResort
 from Control.models import TenantStaffMembership
 from booking import tests_participants as fixtures
 from booking.coach_pre_course_summary import COACH_SUMMARY_LOCATION
@@ -99,6 +99,15 @@ class LearnerHistoryTests(TestCase):
         return evaluations
 
     def test_two_children_and_two_orders_accumulate_only_the_matching_child(self):
+        # The second order for the same slot needs a second qualified coach.
+        spare = Coach.objects.create(
+            client=self.school, name='備用教練', languages=['zh'], availability_status='active',
+            auto_assignment_enabled=False,
+        )
+        CoachResort.objects.create(coach=spare, resort=self.resort)
+        CoachCourseLevel.objects.create(
+            coach=spare, course_type=self.template.course_type, ability_levels=['no_exp'], price_level='Lv1',
+        )
         reservations = []
         for _ in range(2):
             response = self.book_with_profiles(self.child_a, self.child_b)

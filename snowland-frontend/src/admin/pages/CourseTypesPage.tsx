@@ -1009,6 +1009,7 @@ function TemplateEditDrawer({ template, allResorts, allCoaches, companyWideScope
                   <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">最大人數</label>
                   <input type="number" value={capacity} onChange={(e) => setCapacity(e.target.value)}
                     className="w-full px-3 py-2 bg-gray-50 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 rounded-lg text-sm dark:text-white focus:outline-none focus:ring-2 focus:ring-[#8b5cf6]/30" />
+                  <p className="mt-1 text-xs text-gray-500">每堂課最多人數</p>
                 </div>
               </div>
               <label className="block rounded-lg border border-gray-200 bg-gray-50 p-3 text-sm font-medium text-gray-800 dark:border-gray-600 dark:bg-gray-700/30 dark:text-gray-100">每堂計薪時數（小時）

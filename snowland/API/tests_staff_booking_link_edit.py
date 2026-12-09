@@ -17,6 +17,9 @@ from booking.models import ReservationGroup, StaffBookingLink
 from booking.tests_policy_support import checkout_policy_acknowledgement
 
 
+from booking.tests_pricing_modes import add_pool_coaches
+
+
 class StaffLinkFixture:
     def setUp(self):
         self.tenant = Client.objects.create(internal_code='snowland', name='測試學校')
@@ -36,6 +39,7 @@ class StaffLinkFixture:
             additional_person_fee=0, max_capacity=6,
         )
         self.pricing.templates.add(self.template)
+        self.default_pool = add_pool_coaches(self.tenant, self.resort, self.kind)
         self.author = self.coach('link-author', self.campus)
         self.member = get_user_model().objects.create_user('link-member')
         self.cart = [{
