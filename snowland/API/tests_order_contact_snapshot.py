@@ -101,3 +101,44 @@ class OrderDisplayNameTests(TestCase):
         data = api.get('/api/admin/snowland/orders/').data['data']
         self.assertEqual(data['list'][0]['display_name'], '列表聯絡人')
         self.assertEqual(data['list'][0]['user_name'], 'student')
+
+    def test_real_world_member_name_vs_contact_name(self):
+        self.user.first_name = 'Google使用者'
+        self.user.save(update_fields=['first_name'])
+        row = self.row({'name': '王小明'}, '')
+        self.assertEqual((row['display_name'], row['user_name']), ('王小明', 'Google使用者'))
+
+    def test_display_name_is_read_only(self):
+        self.assertTrue(OrderAdminSerializer().fields['display_name'].read_only)
+
+    def test_legacy_payment_contact_matches_detail_without_extra_queries(self):
+        from booking.models import Payment, ReservationGroup
+        self.group.booking_contact = {}
+        self.group.name = ''
+        self.group.save(update_fields=['booking_contact', 'name'])
+        Payment.objects.create(reservation_group=self.group, DataJSON={'contact': {'name': '舊單聯絡人'}})
+        api = APIClient()
+        api.force_authenticate(User.objects.create_superuser('dn-legacy', 'dnl@example.test', 'test-password'))
+        listed = api.get('/api/admin/snowland/orders/').data['data']['list'][0]
+        detail = api.get(f'/api/admin/snowland/orders/{self.group.pk}/').data['data']
+        self.assertEqual(listed['display_name'], '舊單聯絡人')
+        self.assertEqual(listed['display_name'], detail['booking_contact']['name'])
+        self.assertEqual(listed['user_name'], 'student')
+        # 不預載時不讀 payment（不增加查詢），退回會員名
+        fresh = ReservationGroup.objects.select_related('user').get(pk=self.group.pk)
+        with self.assertNumQueries(0):
+            data = OrderAdminSerializer().get_display_name(fresh)
+        self.assertEqual(data, 'student')
+
+    def test_prefetched_payment_contact_costs_zero_queries(self):
+        from django.db.models import Prefetch
+        from booking.models import Payment, ReservationGroup
+        self.group.booking_contact = {}
+        self.group.name = ''
+        self.group.save(update_fields=['booking_contact', 'name'])
+        Payment.objects.create(reservation_group=self.group, DataJSON={'contact': {'name': '預載聯絡人'}})
+        group = ReservationGroup.objects.select_related('user').prefetch_related(
+            Prefetch('payments', queryset=Payment.objects.live().order_by('-created_at', '-pk'), to_attr='payments_by_recency')
+        ).get(pk=self.group.pk)
+        with self.assertNumQueries(0):
+            self.assertEqual(OrderAdminSerializer().get_display_name(group), '預載聯絡人')

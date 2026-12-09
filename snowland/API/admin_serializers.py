@@ -1941,8 +1941,14 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         return (obj.user.get_full_name() or obj.user.username) if obj.user else (obj.name or '訪客')
 
     def get_display_name(self, obj):
-        # 列表用：只讀訂單自身欄位，不額外查 DB
+        # 列表用：順序與詳情「聯絡人姓名」一致。舊單 booking_contact 為空時才讀已預載的付款聯絡人；
+        # 沒有預載（payments_by_recency）就不讀，避免多查 DB。
         contact = obj.booking_contact if isinstance(obj.booking_contact, dict) else {}
+        if not contact and hasattr(obj, 'payments_by_recency'):
+            payment = obj.latest_live_payment()
+            payload = payment.DataJSON if payment and isinstance(payment.DataJSON, dict) else {}
+            legacy = payload.get('contact', {})
+            contact = legacy if isinstance(legacy, dict) else {}
         for value in (contact.get('name'), obj.name):
             if isinstance(value, str) and value.strip():
                 return value.strip()
