@@ -13,7 +13,10 @@ from rest_framework.exceptions import APIException
 
 from Client.tenant_settings import booking_capacity_recheck_enabled
 from Coach.models import Coach
-from .capacity import PrivateCoachAvailability, Slot, booking_slot, coach_occupancy_bookings, held_coach_slots, lock_booking_resources
+from .capacity import (
+    PrivateCoachAvailability, Slot, booking_slot, coach_occupancy_bookings, concurrent_requests, held_coach_slots,
+    lock_booking_resources,
+)
 from .closures import active_booking_closures, matching_booking_closure
 from .course_cache import clear_course_data_cache
 from .currency import settlement_summary
@@ -190,22 +193,27 @@ def _capacity_plan(group, reservations, lessons, classes):
         raise RecoveryConflict('租戶未啟用私人課程名額重驗，請先由總部確認名額設定。')
 
     rows = []
+    additions = {}
     for (template, day, start, end), partitions in private.items():
         for resort_id, ids in partitions.items():
             additional = ids | partitions.get(None, set())
             if resort_id is None:
                 additional = set().union(*partitions.values())
-            slot = Slot(template, day, start, end, resort_id)
-            availability = PrivateCoachAvailability(template, [day], resort_id)
-            free = availability.free(day, start, end)
-            # The slot is bounded by free qualified coaches, not by max_capacity.
-            capacity = len(availability.pool) if availability.pool is not None else len(additional)
-            occupied = capacity - free if availability.pool is not None else 0
-            if free < len(additional):
-                raise RecoveryConflict(f'{day} {start:%H:%M}–{end:%H:%M} 私人課程沒有足夠可用教練（含有效暫留）。')
-            rows.append({'kind': 'private', 'label': template.name, 'date': day.isoformat(),
-                         'start_time': start.isoformat(), 'end_time': end.isoformat(), 'resort_id': resort_id,
-                         'occupied': occupied, 'added': len(additional), 'limit': capacity})
+            additions[Slot(template, day, start, end, resort_id)] = len(additional)
+    # Overlapping or cross-template lessons of this order need coaches at the same time.
+    needed = concurrent_requests(additions)
+    for slot, added in additions.items():
+        template, day, start, end, resort_id = slot.template, slot.date, slot.start_time, slot.end_time, slot.resort_id
+        availability = PrivateCoachAvailability(template, [day], resort_id)
+        free = availability.free(day, start, end)
+        # The slot is bounded by free qualified coaches, not by max_capacity.
+        capacity = len(availability.pool) if availability.pool is not None else added
+        occupied = capacity - free if availability.pool is not None else 0
+        if free < needed[slot]:
+            raise RecoveryConflict(f'{day} {start:%H:%M}–{end:%H:%M} 私人課程沒有足夠可用教練（含有效暫留）。')
+        rows.append({'kind': 'private', 'label': template.name, 'date': day.isoformat(),
+                     'start_time': start.isoformat(), 'end_time': end.isoformat(), 'resort_id': resort_id,
+                     'occupied': occupied, 'added': added, 'limit': capacity})
 
     for pk, students in shared_count.items():
         shared = classes[pk]

@@ -24,7 +24,7 @@ from booking.scheduler import check_manual_assignment, coaches_covering_bookings
 from .parser import GENERAL, HEADERS, MAX_CELL, InputRow, blank, parse_file
 from .service import (
     COACH_MESSAGES, MEMBER_MESSAGES, PREVIEW_TTL, SOURCE, CommitError, already_imported, batch_cipher, create_order, has_error,
-    import_balance_setup, json_bytes, lesson_units, lock_batch, order_fingerprint, order_result, placement_issues, purge_expired_previews,
+    import_balance_setup, json_bytes, lesson_units, lock_batch, order_fingerprint, order_result, placement_issues, purge_expired_previews, resort_slot,
     serialize,
 )
 from .validation import (
@@ -345,7 +345,7 @@ def proposed_assignments(tenant, candidates):
         if automatic and not has_error(candidate.issues):
             assign_automatic(tenant, candidate, automatic, planned)
         if not has_error(candidate.issues) and not candidate.full:
-            requested_slots.update(lesson.slot for lesson in order.lessons)
+            requested_slots.update(resort_slot(lesson) for lesson in order.lessons)
 
 
 def assign_automatic(tenant, candidate, automatic, planned):
