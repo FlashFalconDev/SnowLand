@@ -66,3 +66,38 @@ class OrderContactSnapshotTests(TestCase):
                 self.assertNotIn('booking_contact', str(response.data))
                 self.assertNotIn('contact@example.test', str(response.data))
                 self.assertNotIn('0900000000', str(response.data))
+
+
+class OrderDisplayNameTests(TestCase):
+    setUp = tests_operations.OperationsTests.setUp
+
+    def row(self, contact, name):
+        self.group.booking_contact = contact
+        self.group.name = name
+        return OrderAdminSerializer(self.group).data
+
+    def test_fallback_order_and_user_name_unchanged(self):
+        member = self.user.get_full_name() or self.user.username
+        row = self.row({'name': ' 聯絡人甲 '}, '訂單名乙')
+        self.assertEqual((row['display_name'], row['user_name']), ('聯絡人甲', member))
+        for contact in ({}, {'name': '   '}, {'name': 5}, None):
+            row = self.row(contact, ' 訂單名乙 ')
+            self.assertEqual((row['display_name'], row['user_name']), ('訂單名乙', member))
+        row = self.row({}, '  ')
+        self.assertEqual((row['display_name'], row['user_name']), (member, member))
+
+    def test_guest_without_any_name_is_guest(self):
+        self.group.user = None
+        row = self.row({'name': ' '}, '  ')
+        self.assertEqual(row['display_name'], '訪客')
+        row = self.row({}, '')
+        self.assertEqual((row['display_name'], row['user_name']), ('訪客', '訪客'))
+
+    def test_list_api_has_display_name(self):
+        self.group.booking_contact = {'name': '列表聯絡人'}
+        self.group.save(update_fields=['booking_contact'])
+        api = APIClient()
+        api.force_authenticate(User.objects.create_superuser('dn-hq', 'dn@example.test', 'test-password'))
+        data = api.get('/api/admin/snowland/orders/').data['data']
+        self.assertEqual(data['list'][0]['display_name'], '列表聯絡人')
+        self.assertEqual(data['list'][0]['user_name'], 'student')

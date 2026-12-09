@@ -1,0 +1,7 @@
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const source = fs.readFileSync(path.resolve(__dirname, '../src/admin/pages/OrdersPage.tsx'), 'utf8')
+assert.equal(source.split('{order.display_name || order.user_name}').length - 1, 2, '桌機與手機學員欄都要優先用 display_name')
+assert.ok(source.includes('{order.user_name || \'訪客\'}'), '詳情「訂購會員」維持 user_name')
+console.log('PASS order list student column prefers display_name, detail member keeps user_name')
