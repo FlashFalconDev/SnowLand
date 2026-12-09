@@ -1879,6 +1879,11 @@ class ChatBookingOrderIntegrationTests(TestCase):
             is_active=True,
         )
         pricing.templates.add(self.template)
+        # A private lesson needs at least one qualified coach at the resort.
+        self.pool_coach = pool_coach = Coach.objects.create(client=self.tenant, name='Pool coach', languages=['zh'])
+        pool_coach.campuses.add(self.campus)
+        CoachResort.objects.create(coach=pool_coach, resort=self.resort)
+        CoachCourseLevel.objects.create(coach=pool_coach, course_type=self.course_type, ability_levels=['no_exp'])
         self.course_date = (today + timedelta(days=30)).isoformat()
         self.base = "/booking/snowland-test/api/chat/sessions/"
         self.complete_values = {
@@ -2022,7 +2027,38 @@ class ChatBookingOrderIntegrationTests(TestCase):
         self.assertEqual(second.json(), first.json())
         self.assertEqual(ReservationGroup.objects.count(), 1)
 
+    def test_availability_lookups_carry_resort_and_party_size(self):
+        from .services import _session_payload, available_dates_for_values
+
+        self.assertIn(self.course_date, available_dates_for_values(self.tenant, self.complete_values)["available_dates"])
+        group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        reservation = Reservation.objects.create(
+            group=group, resort=self.resort, course_template=self.template, preferred_coach=self.pool_coach,
+        )
+        Booking.objects.create(
+            reservation=reservation, date=self.course_date, is_scheduled=True,
+            start_time=self.course_session.start_time, end_time=self.course_session.end_time,
+        )
+        self.assertNotIn(self.course_date, available_dates_for_values(self.tenant, self.complete_values)["available_dates"])
+        full = _session_payload(self.tenant, self.template.id, self.course_date, self.complete_values)
+        self.assertTrue(full[0]["is_full"])
+
+    def test_session_lookup_closes_sessions_for_a_party_over_the_limit(self):
+        from .services import _session_payload
+
+        self.template.max_capacity = 3
+        self.template.save(update_fields=["max_capacity"])
+        values = {**self.complete_values, "people_count": 4}
+        sessions = _session_payload(self.tenant, self.template.id, self.course_date, values)
+        self.assertTrue(sessions[0]["is_closed"])
+        self.assertFalse(_session_payload(self.tenant, self.template.id, self.course_date, self.complete_values)[0]["is_closed"])
+
     def test_two_cart_items_quote_and_confirm_create_two_orders_once(self):
+        # Two lessons at the same time need two qualified coaches.
+        second = Coach.objects.create(client=self.tenant, name='Second pool coach', languages=['zh'])
+        second.campuses.add(self.campus)
+        CoachResort.objects.create(coach=second, resort=self.resort)
+        CoachCourseLevel.objects.create(coach=second, course_type=self.course_type, ability_levels=['no_exp'])
         session = self.create_complete_chat_session()
 
         session, first_draft = add_current_booking_to_cart(session)
@@ -2165,6 +2201,7 @@ class ChatBookingOrderIntegrationTests(TestCase):
         self.assertIn("訂單已建立", reply.content)
 
     def test_auto_scheduling_success_allows_payment_and_bank_transfer(self):
+        self.pool_coach.delete()
         self.resort.auto_scheduling_enabled = True
         self.resort.save(update_fields=["auto_scheduling_enabled"])
         coach = Coach.objects.create(
@@ -2203,6 +2240,8 @@ class ChatBookingOrderIntegrationTests(TestCase):
         self.assertEqual(stored_payment.bank_account, "12345")
 
     def test_auto_scheduling_failure_keeps_order_but_blocks_payment(self):
+        # The pool coach qualifies for the lesson but cannot teach in the chosen language.
+        Coach.objects.filter(pk=self.pool_coach.pk).update(languages=["ja"])
         self.resort.auto_scheduling_enabled = True
         self.resort.save(update_fields=["auto_scheduling_enabled"])
         session = self.create_complete_chat_session()
@@ -2224,6 +2263,7 @@ class ChatBookingOrderIntegrationTests(TestCase):
             submit_bank_transfer(session, "12345")
 
     def test_cart_that_fills_after_quote_returns_a_replayable_slot_conflict(self):
+        self.pool_coach.delete()
         coach = Coach.objects.create(client=self.tenant, name="唯一合格教練", languages=["zh"], availability_status="active")
         CoachResort.objects.create(coach=coach, resort=self.resort)
         CoachCourseLevel.objects.create(
@@ -2255,6 +2295,7 @@ class ChatBookingOrderIntegrationTests(TestCase):
         self.assertFalse(Payment.objects.exists())
 
     def test_chat_payment_snapshot_and_transfer_hold_a_full_slot(self):
+        self.pool_coach.delete()
         coach = Coach.objects.create(client=self.tenant, name="唯一合格教練", languages=["zh"], availability_status="active")
         CoachResort.objects.create(coach=coach, resort=self.resort)
         CoachCourseLevel.objects.create(

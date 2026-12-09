@@ -202,6 +202,16 @@ class ExpiredOrderRecoveryTests(RecoveryFixtures, TestCase):
         )
         self.assertTrue(ReminderJob._event_is_applicable(self.group, 'pre_course'))
 
+    def test_private_preview_reports_coach_pool_not_the_template_party_limit(self):
+        self.expire()
+        self.mark_paid()
+        self.template.max_capacity = 1
+        self.template.save(update_fields=['max_capacity'])
+        row = self.preview()['capacity'][0]
+        self.assertEqual(row['kind'], 'private')
+        self.assertEqual(row['limit'], 1)  # qualified coaches at the resort, not max_capacity
+        self.assertEqual((row['occupied'], row['added']), (0, 1))
+
     def test_live_staff_hold_prevents_overbooking_at_confirmation(self):
         self.expire()
         self.mark_paid()

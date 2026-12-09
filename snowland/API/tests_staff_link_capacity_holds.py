@@ -26,6 +26,7 @@ class StaffHoldFixture(StaffLinkFixture):
 
     def setUp(self):
         super().setUp()
+        Coach.objects.filter(pk__in=[coach.pk for coach in self.default_pool]).delete()  # these tests use a one-coach pool
         self.day = date.fromisoformat(self.cart[0]['courses'][0]['date'])
         # One qualified coach bounds the slot: a held or booked lesson consumes them.
         self.resort.auto_scheduling_enabled = True
@@ -83,6 +84,9 @@ class StaffLinkCapacityHoldTests(StaffHoldFixture, TestCase):
         self.resort.save(update_fields=['auto_scheduling_enabled'])
         first = Coach.objects.create(client=self.tenant, name='指定保留教練')
         other = Coach.objects.create(client=self.tenant, name='另一位教練')
+        for coach in (first, other):  # both qualify, so the slot has three coaches
+            CoachResort.objects.create(coach=coach, resort=self.resort)
+            CoachCourseLevel.objects.create(coach=coach, course_type=self.kind, ability_levels=['no_exp'])
         cart = self.cart_for(self.day)
         cart[0]['coach'] = first.pk
         cart[0].pop('totalPrice')

@@ -8,6 +8,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from API import tests_order_amendments as fixtures
+from booking.tests_pricing_modes import add_pool_coaches
 from API.tests_insurance_ledger import premium_data
 from Client.models import ModuleInfo, ModuleSetting
 from Coach.models import Coach, CoachCourseLevel, CoachResort
@@ -39,6 +40,7 @@ class OrderAmendmentResortTests(TestCase):
             additional_person_fee=2000, max_capacity=4,
         )
         self.target_pricing.templates.add(self.template)
+        add_pool_coaches(self.tenant, self.target, self.template.course_type)
         self.url_options = self.url.replace('amendment-quote/', 'amendment-options/')
         self.url_confirm = self.url.replace('amendment-quote/', 'amendment-confirm/')
 
@@ -485,6 +487,7 @@ class OrderAmendmentResortTests(TestCase):
         self.assert_unchanged()
 
     def test_destination_capacity_rechecked_after_quote_without_cross_resort_counts(self):
+        Coach.objects.filter(name__startswith=f'QA 基本教練 {self.target.pk}-').delete()  # this test builds a one-coach pool
         pool_coach = Coach.objects.create(client=self.tenant, name='唯一合格教練', languages=['zh'], availability_status='active')
         CoachResort.objects.create(coach=pool_coach, resort=self.target)
         CoachCourseLevel.objects.create(coach=pool_coach, course_type=self.template.course_type, ability_levels=['no_exp'], price_level='Lv1')
@@ -505,6 +508,7 @@ class OrderAmendmentResortTests(TestCase):
         self.assertFalse(group_capacity_conflicts(self.group))
 
     def test_target_hold_rechecks_even_when_ordinary_capacity_rechecks_are_disabled(self):
+        Coach.objects.filter(name__startswith=f'QA 基本教練 {self.target.pk}-').delete()  # this test builds a one-coach pool
         module, _ = ModuleInfo.objects.get_or_create(module_sid='booking', defaults={'module_name':'QA'})
         ModuleSetting.objects.create(client=self.tenant, module=module, settings={'booking_capacity_recheck_enabled':False})
         pool_coach = Coach.objects.create(client=self.tenant, name='唯一合格教練', languages=['zh'], availability_status='active')

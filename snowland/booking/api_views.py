@@ -169,6 +169,22 @@ def infer_legacy_category_service_type(category_name):
     return 'ski'
 
 
+def parse_people_count(item):
+    """A missing peopleCount means one person; 0, null, empty or non-numeric values are rejected."""
+    if 'peopleCount' not in item:
+        return 1
+    value = item['peopleCount']
+    if isinstance(value, bool) or (isinstance(value, str) and not value.strip().isdecimal()):
+        raise ValueError('人數必須是 1 以上的整數')
+    try:
+        people = int(value)
+    except (TypeError, ValueError):
+        raise ValueError('人數必須是 1 以上的整數')
+    if people < 1 or (isinstance(value, float) and value != people):
+        raise ValueError('人數必須是 1 以上的整數')
+    return people
+
+
 PHOTO_SERVICE_KEYWORDS = ('攝影', '旅拍', 'photography', 'photo')
 
 
@@ -454,7 +470,7 @@ def compute_cart_item_pricing_authoritative(item):
 
     coach_instance = selected_coach_for_school(item.get('coach'), course_type.category.client_id)
 
-    people_count = int(item.get('peopleCount', 1) or 1)
+    people_count = parse_people_count(item)
     ability_level_counts = normalize_student_level_counts(item, people_count)
     course_fees = []
     template_names = []
@@ -2112,7 +2128,7 @@ class CourseSessionListAPI(APIView):
                         continue
                     reasons = availability.reasons(Slot(tmpl, *key), shared_class=shared_class,
                                                    coach_id=coach_id, coach_busy=busy)
-                closed_reason = next((r.message_zh for r in reasons if r.code in ('closed', 'started')), '')
+                closed_reason = next((r.message_zh for r in reasons if r.code in ('closed', 'started', 'party_too_large')), '')
                 is_full = any(r.code == 'full' for r in reasons)
                 shared_count = shared_class.registered_students if shared_class else 0
                 data.append({
@@ -2891,7 +2907,7 @@ class CreateReservationAPI(APIView):
         )
 
         # 後端權威算價:逐堂重算課程費,並從 ResortFee 算附加費,完全不採用前端 price / totalPrice
-        people_count = int(item.get('peopleCount', 1) or 1)
+        people_count = parse_people_count(item)
         ability_level_counts = normalize_student_level_counts(item, people_count)
         if course_template and people_count < course_template.minimum_group_size and not course_template.shared_class_enabled:
             raise ValueError(
@@ -4484,7 +4500,7 @@ class SuperScheduleAPI(APIView):
             equipment_value = equipment_mapping.get(item['equipmentOption'])
 
         # 後端權威算價:單天課 → bookings_count=1。進階排課強制無指定教練,coach_fee 必為 0
-        people_count = int(item.get('peopleCount', 1) or 1)
+        people_count = parse_people_count(item)
         ability_level_counts = normalize_student_level_counts(item, people_count)
         course_template = CourseTemplate.objects.select_related('course_type').prefetch_related(
             'resorts',

@@ -21,6 +21,8 @@ from .models import Booking, MemberDetail, OrderRevision, Payment, Reservation, 
 
 
 class CapacityRecheckTests(TestCase):
+    no_default_coach = True
+
     def setUp(self):
         tests_advanced_booking_scope.AdvancedBookingScopeTests.setUp(self)
         self.submit_url = '/booking/snowland/api/create-reservation/'
@@ -127,7 +129,8 @@ class CapacityRecheckTests(TestCase):
         }, format='json')
 
     def test_display_matches_original_count_and_response(self):
-        self.set_limit(6)
+        # The sibling per-person template shares the pool, so one more coach than the old count of 6.
+        self.set_limit(7)
         live = self.create_booking(course_template=self.per_person_template)
         self.add_lesson(live.reservation)
         for _ in range(4):
@@ -225,6 +228,7 @@ class CapacityRecheckTests(TestCase):
         self.assertEqual(self.book_coach(coach).data['code'], 'coach_occupied')
 
     def test_started_slot_is_rejected_at_start_and_available_one_minute_before(self):
+        self.set_limit(1)
         start = timezone.make_aware(datetime.combine(self.day, time(9)))
         with patch('django.utils.timezone.now', return_value=start):
             self.assertTrue(self.sessions().data[0]['is_closed'])
@@ -345,6 +349,7 @@ class CapacityRecheckTests(TestCase):
         self.assertEqual(self.counts(), before)
 
     def test_legacy_checkout_preserves_order_data_and_creates_each_time_segment(self):
+        self.set_limit(2)
         resolve_slot = views.legacy_course_slot
 
         def split_slot(slot_id):
@@ -626,6 +631,7 @@ class PrivateCheckoutConcurrencyTests(TransactionTestCase):
 
 
 class PrivateCapacityPerLessonTests(TestCase):
+    no_default_coach = True
     setUp = CapacityRecheckTests.setUp
     set_limit = CapacityRecheckTests.set_limit
     create_booking = CapacityRecheckTests.create_booking
@@ -675,8 +681,8 @@ class PrivateCapacityPerLessonTests(TestCase):
         self.assertIn('最多 3 人', reasons['unavailable_reason_zh'])
         self.assertNotIn('unavailable_reason_zh', self.sessions(people_count=3).data[0])
         legacy = self.legacy_checkout(peopleCount=4)
-        self.assertEqual(legacy.status_code, 500, legacy.content)
-        self.assertIn('最多 3 人', legacy.json()['error'])
+        self.assertEqual(legacy.status_code, 400, legacy.content)
+        self.assertIn('最多 3 人', legacy.json()['message'])
 
     def test_all_coaches_busy_reports_no_coach_not_a_count_limit(self):
         self.resort.auto_scheduling_enabled = True
@@ -743,3 +749,159 @@ class PrivateCapacityPerLessonTests(TestCase):
         self.assertEqual([reason.code for reason in reasons], ['full'])
         self.assertEqual((reasons[0].occupied, reasons[0].capacity), (0, 4))
         self.assertEqual(slot_unavailable_reasons(shared_slot, requested_students=4), [])
+
+
+class PrivateCapacityReviewTests(TestCase):
+    """第 1 輪審查修正：教練池共用、空池擋單、逾期釋放、去重、保留名額、同車重疊。"""
+    no_default_coach = True
+    setUp = CapacityRecheckTests.setUp
+    set_limit = CapacityRecheckTests.set_limit
+    create_booking = CapacityRecheckTests.create_booking
+    add_lesson = CapacityRecheckTests.add_lesson
+    sessions = CapacityRecheckTests.sessions
+    coach = CapacityRecheckTests.coach
+    legacy_checkout = CapacityRecheckTests.legacy_checkout
+
+    def free(self, template=None, **kwargs):
+        from .capacity import PrivateCoachAvailability
+
+        return PrivateCoachAvailability(
+            template or self.private_template, [self.day], self.resort.pk, **kwargs,
+        ).free(self.day, time(9), time(13))
+
+    def hold(self, template, snapshot, rows=1):
+        from .models import StaffLinkCapacityHold
+
+        expires = timezone.now() + timedelta(hours=1)
+        link = StaffBookingLink.objects.create(
+            client=self.client_record, campus=self.campus, created_by=self.user, title='保留',
+            expires_at=expires, cart_snapshot=snapshot,
+        )
+        for _ in range(rows):
+            StaffLinkCapacityHold.objects.create(
+                client=self.client_record, staff_link=link, course_template=template, resort=self.resort,
+                date=self.day, start_time=time(9), end_time=time(13), expires_at=expires,
+            )
+        return link
+
+    def item(self, template, coach=None):
+        item = {'resort': self.resort.name, 'courses': [{
+            'courseTemplateId': template.pk, 'date': self.day.isoformat(),
+            'timeSlotStart': '09:00', 'timeSlotEnd': '13:00',
+        }]}
+        return {**item, 'coach': coach.pk} if coach else item
+
+    # 1 跨模板與可移動排課
+    def test_movable_assignment_of_another_template_still_occupies_its_coach(self):
+        self.set_limit(1)
+        coach = Coach.objects.get()
+        booking = self.create_booking(template=self.per_person_template, is_scheduled=True)
+        Reservation.objects.filter(pk=booking.reservation_id).update(preferred_coach=coach)
+        self.assertEqual(self.free(), 0)
+        with patch('booking.schedule_publication.movable_assignments', return_value=Reservation.objects.all()):
+            self.assertEqual(self.free(), 0)
+
+    def test_coachless_bookings_and_holds_of_a_sibling_template_use_the_shared_pool(self):
+        self.set_limit(3)
+        self.create_booking(template=self.per_person_template)
+        self.assertEqual(self.free(), 2)
+        self.hold(self.per_person_template, [self.item(self.per_person_template)])
+        self.assertEqual(self.free(), 1)
+
+    # 2 空池
+    def test_empty_pool_blocks_private_lessons_but_not_photography(self):
+        from .capacity import PrivateCoachAvailability
+
+        only = self.coach('QA 唯一')
+        self.hold(self.private_template, [self.item(self.private_template, only)])
+        self.assertEqual(self.free(), 0)
+        Coach.objects.filter(pk=only.pk).update(availability_status='unavailable')
+        self.assertLessEqual(self.free(), 0)
+        response = self.legacy_checkout()
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertEqual(response.json()['code'], 'slot_full')
+        category = self.private_template.course_type.category
+        category.service_type = 'photo'
+        category.save(update_fields=['service_type'])
+        availability = PrivateCoachAvailability(self.private_template, [self.day], self.resort.pk)
+        self.assertIsNone(availability.pool)
+
+    # 3 逾期未付款
+    def test_expired_unpaid_coachless_booking_no_longer_takes_a_coach(self):
+        self.set_limit(1)
+        booking = self.create_booking(status='auto_assigned')
+        payment = Payment.objects.create(
+            reservation_group=booking.reservation.group, status='unpaid',
+            expires_at=timezone.now() + timedelta(hours=1),
+        )
+        self.assertEqual(self.free(), 0)
+        Payment.objects.filter(pk=payment.pk).update(expires_at=timezone.now() - timedelta(minutes=1))
+        self.assertEqual(self.free(), 1)
+
+    # 4 同一預約拆多段
+    def test_one_reservation_split_into_overlapping_lessons_needs_one_coach(self):
+        self.set_limit(2)
+        booking = self.create_booking(start_time=time(9), end_time=time(11))
+        self.add_lesson(booking.reservation, start_time=time(10), end_time=time(12))
+        self.assertEqual(self.free(), 1)
+
+    # 5 保留名額
+    def test_hold_with_named_and_unnamed_rows_takes_both_coaches(self):
+        self.set_limit(3)
+        named = Coach.objects.order_by('pk').first()
+        self.hold(self.private_template, [self.item(self.private_template, named), self.item(self.private_template)], rows=2)
+        self.assertEqual(self.free(), 1)
+
+    def test_hold_whose_snapshot_coach_left_the_pool_still_takes_a_coach(self):
+        self.set_limit(2)
+        left = Coach.objects.order_by('pk').first()
+        self.hold(self.private_template, [self.item(self.private_template, left)])
+        self.assertEqual(self.free(), 1)
+        Coach.objects.filter(pk=left.pk).update(availability_status='unavailable')
+        self.assertEqual(self.free(), 0)
+
+    # 6 同車重疊
+    def test_overlapping_requests_in_one_cart_share_the_pool(self):
+        from .capacity import checkout_conflicts, concurrent_requests
+
+        self.set_limit(1)
+        long_slot = Slot(self.private_template, self.day, time(9), time(15), self.resort.pk)
+        short_slot = Slot(self.per_person_template, self.day, time(9), time(12), self.resort.pk)
+        later = Slot(self.per_person_template, self.day, time(13), time(15), self.resort.pk)
+        needed = concurrent_requests({long_slot: 1, short_slot: 1, later: 1})
+        self.assertEqual((needed[long_slot], needed[short_slot], needed[later]), (2, 2, 2))
+        self.assertEqual(concurrent_requests({short_slot: 1, later: 1}), {short_slot: 1, later: 1})
+        self.assertTrue(checkout_conflicts([long_slot, short_slot]))
+        self.assertEqual(checkout_conflicts([short_slot, later]), [])
+        self.coach('QA 第二位')
+        self.assertEqual(checkout_conflicts([long_slot, short_slot]), [])
+
+    # 8 人數超上限的場次不可選
+    def test_session_list_marks_party_too_large_as_closed(self):
+        self.set_limit(2)
+        self.private_template.max_capacity = 3
+        self.private_template.save(update_fields=['max_capacity'])
+        data = self.sessions(people_count=4).data[0]
+        self.assertTrue(data['is_closed'])
+        self.assertIn('最多 3 人', data['closed_reason_zh'])
+        self.assertFalse(self.sessions(people_count=3).data[0]['is_closed'])
+
+    # 9、10 人數驗證
+    def test_checkout_rejects_zero_empty_null_and_bad_people_counts(self):
+        from .api_views import parse_people_count
+
+        self.set_limit(2)
+        body = deepcopy(self.payload)
+        body['cart'][0]['courses'] = [self.lesson]
+        for bad in (0, None, '', 'abc', -1, True):
+            with self.subTest(people=bad):
+                response = self.api.post(
+                    '/booking/snowland/api/create-reservation/',
+                    {**body, 'cart': [{**body['cart'][0], 'peopleCount': bad}]}, format='json',
+                )
+                self.assertEqual(response.status_code, 400, response.data)
+                response = self.legacy_checkout(peopleCount=bad)
+                self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(parse_people_count({}), 1)
+        self.assertEqual(parse_people_count({'peopleCount': '3'}), 3)
+        self.assertFalse(Reservation.objects.exists())

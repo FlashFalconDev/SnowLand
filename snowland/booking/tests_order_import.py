@@ -72,6 +72,9 @@ def xlsx(rows, *, header=HEADERS):
     return binary.getvalue()
 
 
+from booking.tests_pricing_modes import add_pool_coaches
+
+
 class ImportFixtures:
     url = '/api/admin/snowland/order-import/'
 
@@ -90,6 +93,7 @@ class ImportFixtures:
             max_capacity=3,
         )
         price.templates.add(self.template)
+        self.default_pool = add_pool_coaches(self.tenant, self.resort, self.kind)
         self.day = date.today() + timedelta(days=15)
         self.actor, self.hq = self.client_for('import-hq', 'hq_admin')
 
@@ -198,6 +202,7 @@ class ImportFixtures:
 
     def pool_coach(self, name='唯一教練'):
         # Qualified for the template, so one slot holds one order; automatic scheduling stays as configured.
+        Coach.objects.filter(pk__in=[default.pk for default in self.default_pool]).delete()
         coach = Coach.objects.create(client=self.tenant, name=name, languages=['zh'], availability_status='active')
         coach.campuses.add(self.campus)
         CoachResort.objects.create(coach=coach, resort=self.resort, assignment_score=1)

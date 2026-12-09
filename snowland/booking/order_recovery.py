@@ -13,7 +13,7 @@ from rest_framework.exceptions import APIException
 
 from Client.tenant_settings import booking_capacity_recheck_enabled
 from Coach.models import Coach
-from .capacity import PrivateCoachAvailability, Slot, booking_slot, coach_occupancy_bookings, held_coach_slots, lock_booking_resources, occupied_count
+from .capacity import PrivateCoachAvailability, Slot, booking_slot, coach_occupancy_bookings, held_coach_slots, lock_booking_resources
 from .closures import active_booking_closures, matching_booking_closure
 from .course_cache import clear_course_data_cache
 from .currency import settlement_summary
@@ -196,9 +196,11 @@ def _capacity_plan(group, reservations, lessons, classes):
             if resort_id is None:
                 additional = set().union(*partitions.values())
             slot = Slot(template, day, start, end, resort_id)
-            occupied = occupied_count(slot)
-            capacity = template.max_capacity or 6
-            free = PrivateCoachAvailability(template, [day], resort_id).free(day, start, end)
+            availability = PrivateCoachAvailability(template, [day], resort_id)
+            free = availability.free(day, start, end)
+            # The slot is bounded by free qualified coaches, not by max_capacity.
+            capacity = len(availability.pool) if availability.pool is not None else len(additional)
+            occupied = capacity - free if availability.pool is not None else 0
             if free < len(additional):
                 raise RecoveryConflict(f'{day} {start:%H:%M}–{end:%H:%M} 私人課程沒有足夠可用教練（含有效暫留）。')
             rows.append({'kind': 'private', 'label': template.name, 'date': day.isoformat(),

@@ -12,6 +12,8 @@ from Client.models import Client
 
 
 class SchedulerScopeLeaveTests(TestCase):
+    no_default_coach = True
+
     def setUp(self):
         fixtures.AdvancedBookingScopeTests.setUp(self)
         self.group=ReservationGroup.objects.create(client=self.client_record,campus=self.campus)
