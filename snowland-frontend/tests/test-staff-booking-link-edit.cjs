@@ -49,7 +49,7 @@ async function checkConsole() {
     let mutationIndex = 0
     let stateIndex = 0
     const context = run(panel.getText(panelFile), {
-      useQueryClient: () => ({ invalidateQueries() {} }),
+      datetimeLocalAfterHours: () => '2026-12-11T10:10', useQueryClient: () => ({ invalidateQueries() {} }),
       useNotification: () => ({ success() {}, error() {} }),
       currentClientCode: () => 'snowland',
       useSearchParams: () => [new URLSearchParams(editKey ? { staff_edit: editKey } : {}), () => {}],

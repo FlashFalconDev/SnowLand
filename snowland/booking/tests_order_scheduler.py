@@ -11,7 +11,7 @@ from django.utils import timezone
 from API import tests_order_assignment_scope as fixtures
 from chatbooking.models import ChatBookingDraft, ChatBookingSession
 from chatbooking.services import commit_draft
-from Coach.models import CoachLeaveRequest, CoachResort
+from Coach.models import Coach, CoachLeaveRequest, CoachResort
 from Coursekit.models import CoursePricing, CourseTemplate
 
 from . import order_scheduler
@@ -663,6 +663,9 @@ class MixedOrderCheckoutTests(TestCase):
         self.assertFalse(group.payments.exists())
 
     def test_failed_mixed_checkout_preserves_all_lessons_for_manual_assignment(self):
+        # A free qualified coach who is not auto-assignable keeps the slot bookable while the scheduler fails.
+        manual = self.create_coach()
+        Coach.objects.filter(pk=manual.pk).update(auto_assignment_enabled=False)
         self.leave(self.first, self.day)
         self.leave(self.second, self.day)
         response = self.api.post(self.checkout_url, self.payload, format='json')
