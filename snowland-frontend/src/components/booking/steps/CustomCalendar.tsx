@@ -149,7 +149,7 @@ export default function CustomCalendar({
         >
           {day}
           {reason && <span className="block text-xs text-gray-500">
-            {reason.code === 'full' ? '已滿' : reason.code === 'coach_occupied' ? '教練忙碌' : '不可預約'}
+            {reason.code === 'full' ? '已滿' : reason.code === 'coach_occupied' ? '教練忙碌' : reason.code === 'party_too_large' ? '人數超過上限' : '不可預約'}
           </span>}
           {isToday && (
             <div className="mt-1 flex justify-center">
