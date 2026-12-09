@@ -14,6 +14,7 @@ import CoachScheduleTable, { getUnassignedCoachLabel } from './CoachScheduleTabl
 import { getOrderDayBadge, getOrderDaysSummary, ORDER_DAY_BADGE_CLASS } from './scheduleOrderDays'
 import { hasAdminPermission } from '../permissions'
 import { unassignedOrdersUrl } from '../orderListFilters'
+import { groupHoldsByDate, holdAriaSuffix, HoldBadge, HoldList } from './scheduleHolds'
 import ScheduleCountLegend, { EVENT_COUNT_HINT, FREE_COACH_HINT, FREE_COACH_LABEL } from '../components/ScheduleCountLegend'
 
 const PRIMARY = '#8b5cf6'
@@ -322,7 +323,8 @@ export default function SchedulingPage() {
   const allResorts = useMemo(() => Array.from(new Set([
     ...bookings.map((b) => b.resort),
     ...groupCandidates.map((candidate) => candidate.resort_name),
-  ].filter(Boolean))), [bookings, groupCandidates])
+    ...(scheduleData?.holds || []).map((hold) => hold.resort.name),
+  ].filter(Boolean))), [bookings, groupCandidates, scheduleData?.holds])
   const allCoaches = useMemo(() => Array.from(new Set([...bookings.map((b) => b.coach_name), ...(scheduleData?.coaches || []).map(coach => coach.name)].filter(Boolean))), [bookings, scheduleData?.coaches])
   const summaryByDate = useMemo(
     () => new Map(dailySummary.map((summary) => [summary.date, summary])),
@@ -340,6 +342,11 @@ export default function SchedulingPage() {
     return matchesScheduleStartTime(b.start_time, timeFrom, timeTo)
   })
   const getBookingsForDate = (dateStr: string) => filteredBookings.filter((b) => b.date === dateStr)
+  // 保留名額獨立於 bookings：不進日統計、教練矩陣或編輯／完課按鈕。
+  const holdsByDate = useMemo(
+    () => groupHoldsByDate(scheduleData?.holds || [], { resort: resortFilter, coach: coachFilter, timeFrom, timeTo }, matchesScheduleStartTime),
+    [scheduleData?.holds, resortFilter, coachFilter, timeFrom, timeTo],
+  )
 
   const selectedBookings = selectedDate ? getBookingsForDate(selectedDate) : []
   const selectedSummary = selectedDate ? summaryByDate.get(selectedDate) : null
@@ -692,7 +699,7 @@ export default function SchedulingPage() {
                         key={i}
                         onClick={() => selectDate(cell.dateStr)}
                         role="button"
-                        aria-label={`${cell.dateStr}，${EVENT_COUNT_HINT} ${dayBookings.length}，團體班與候選 ${dayCandidateCount} 組，${FREE_COACH_LABEL} ${daySummary?.free_coaches ?? 0}`}
+                        aria-label={`${cell.dateStr}，${EVENT_COUNT_HINT} ${dayBookings.length}，團體班與候選 ${dayCandidateCount} 組，${FREE_COACH_LABEL} ${daySummary?.free_coaches ?? 0}${holdAriaSuffix(holdsByDate.get(cell.dateStr)?.length || 0)}`}
                         tabIndex={0}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' || e.key === ' ') {
@@ -720,6 +727,7 @@ export default function SchedulingPage() {
                             )}
                           </div>
                         )}
+                        <HoldBadge count={holdsByDate.get(cell.dateStr)?.length || 0} layout="month" />
                         {dayCandidateCount > 0 && <div className="mt-1 rounded bg-amber-100 px-1 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-900/30 dark:text-amber-200 sm:px-1.5 sm:text-[11px]">班級／候選 {dayCandidateCount} 組</div>}
                         <div className="mt-1 hidden space-y-0.5 sm:block">
                           {dayBookings.slice(0, 2).map((b) => renderEventButton(b, true))}
@@ -780,6 +788,7 @@ export default function SchedulingPage() {
                             </div>
                           )}
                         </div>
+                        <HoldBadge count={holdsByDate.get(cell.dateStr)?.length || 0} layout="day" />
                         {dayCandidateCount > 0 && <div className="mb-2 rounded bg-amber-100 px-2 py-1 text-xs font-medium text-amber-800 dark:bg-amber-900/30 dark:text-amber-200">團體班與候選 {dayCandidateCount} 組，點日期查看</div>}
                         {dayBookings.length === 0 ? (
                           <div className="rounded-lg border border-dashed border-gray-200 px-3 py-6 text-center text-xs text-gray-500 dark:border-gray-600 dark:text-gray-400">
@@ -826,6 +835,7 @@ export default function SchedulingPage() {
                 </div>)}
               </div>
             </div>}
+            {selectedDate && <HoldList holds={holdsByDate.get(selectedDate) || []} />}
             {!selectedDate ? (
               <div className="p-8 text-center text-sm text-gray-500 dark:text-gray-400">點選左側日期查看當天排課</div>
             ) : isLoading ? (

@@ -49,8 +49,26 @@ export interface DailyCoachSummary {
   free_coaches: number
 }
 
+// 代客連結「先保留名額」：只是佔位，還不是訂單，不計入日統計與空檔教練。
+export interface ScheduleHold {
+  id: number
+  staff_link_id: number
+  link_title: string
+  campus_id: number
+  date: string
+  start_time: string
+  end_time: string
+  resort: { id: number; name: string }
+  course_template_id: number
+  course_name: string
+  expires_at: string
+  created_by: string
+  coaches: Array<{ id: number; name: string }>
+}
+
 export interface ScheduleCalendarData {
   bookings: ScheduleBooking[]
+  holds: ScheduleHold[]
   dailySummary: DailyCoachSummary[]
   coaches: Array<{ id: number; name: string }>
   leaves: ScheduleLeave[]
@@ -123,6 +141,7 @@ interface ListResp {
     daily_summary?: DailyCoachSummary[]
     coaches?: ScheduleCalendarData['coaches']
     leaves?: ScheduleLeave[]
+    holds?: ScheduleHold[]
   }
 }
 
@@ -130,6 +149,7 @@ export async function fetchScheduleCalendar(params?: { start?: string; end?: str
   const res = (await adminApi.get('/bookings/', { params })) as unknown as ListResp
   return {
     bookings: res.data?.list || [],
+    holds: res.data?.holds || [],
     dailySummary: res.data?.daily_summary || [],
     coaches: res.data?.coaches || [],
     leaves: res.data?.leaves || [],
