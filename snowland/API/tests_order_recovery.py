@@ -169,6 +169,10 @@ class ExpiredOrderRecoveryTests(RecoveryFixtures, TestCase):
         self.assertEqual(self.reservation.status, 'cancelled')
 
     def test_coach_conflict_after_preview_requires_new_preview_and_keeps_other_order(self):
+        # A second qualified coach keeps the slot bookable, so the stale coach choice is what conflicts.
+        spare = Coach.objects.create(client=self.tenant, name='備用教練', languages=['zh'])
+        CoachResort.objects.create(coach=spare, resort=self.resort)
+        CoachCourseLevel.objects.create(coach=spare, course_type=self.kind, ability_levels=['level6'], price_level='Lv1')
         second = Booking.objects.create(
             reservation=self.reservation, date=self.day + timedelta(days=1), start_time=time(9), end_time=time(11),
             course_template=self.template, is_scheduled=True,
@@ -198,9 +202,17 @@ class ExpiredOrderRecoveryTests(RecoveryFixtures, TestCase):
         )
         self.assertTrue(ReminderJob._event_is_applicable(self.group, 'pre_course'))
 
-    def test_live_staff_hold_prevents_overbooking_at_confirmation(self):
+    def test_private_preview_reports_coach_pool_not_the_template_party_limit(self):
+        self.expire()
+        self.mark_paid()
         self.template.max_capacity = 1
         self.template.save(update_fields=['max_capacity'])
+        row = self.preview()['capacity'][0]
+        self.assertEqual(row['kind'], 'private')
+        self.assertEqual(row['limit'], 1)  # qualified coaches at the resort, not max_capacity
+        self.assertEqual((row['occupied'], row['added']), (0, 1))
+
+    def test_live_staff_hold_prevents_overbooking_at_confirmation(self):
         self.expire()
         self.mark_paid()
         plan = self.preview()
@@ -214,7 +226,7 @@ class ExpiredOrderRecoveryTests(RecoveryFixtures, TestCase):
         )
         denied = self.restore(plan)
         self.assertEqual(denied.status_code, 409, denied.data)
-        self.assertIn('名額不足', str(denied.data))
+        self.assertIn('沒有足夠可用教練', str(denied.data))
         self.reservation.refresh_from_db()
         self.assertEqual(self.reservation.status, 'cancelled')
         self.assertFalse(self.audit_entries().exists())

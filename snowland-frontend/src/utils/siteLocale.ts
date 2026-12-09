@@ -1348,6 +1348,7 @@ const messages: Record<string, { en: string; ja: string }> = {
   "已暫停接單": { en: "Bookings paused", ja: "予約受付停止中" },
   '已開始': { en: 'Started', ja: '開始済み' },
   '教練忙碌': { en: 'Coach busy', ja: '講師予約済み' },
+  '人數超過上限': { en: 'Over the group size limit', ja: '人数の上限を超えています' },
   '停售': { en: 'Closed', ja: '受付終了' },
   '日期標示說明': { en: 'Date label guide', ja: '日付表示の説明' },
   '所選方案這天的可預約名額已滿': { en: 'No bookable places are left for your selected plan on this day', ja: '選択中のプランは、この日の予約枠が満席です' },

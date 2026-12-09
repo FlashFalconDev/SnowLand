@@ -3605,6 +3605,7 @@ function Step2SkiConfiguration({
                   : reason?.code === 'started' ? t('已開始')
                   : reason?.code === 'coach_occupied' ? t('教練忙碌')
                   : reason?.code === 'closed' ? t('停售')
+                  : reason?.code === 'party_too_large' ? t('人數超過上限')
                   : reason ? t('不可預約') : ''
                 const today = dateKey === toDateKey(new Date())
                 const dayNumber = Number(dateKey.split('-')[2])

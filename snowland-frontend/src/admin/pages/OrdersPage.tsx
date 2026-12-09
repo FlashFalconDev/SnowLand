@@ -89,7 +89,7 @@ function CapacityConflictBanner({ conflict }: { conflict: Order['capacity_confli
         {conflict.conflicts.map((slot, index) => (
           <li key={`${slot.date}-${slot.start_time}-${slot.end_time}-${index}`}>
             {slot.date} {slot.start_time}–{slot.end_time} · {slot.template_name}
-            {'occupied' in slot && <>（其他訂單佔 {slot.occupied} 筆預約，上限 {slot.capacity} 筆）</>}
+            {'occupied' in slot && slot.occupied != null && <>（其他訂單佔 {slot.occupied} 筆預約，上限 {slot.capacity} 筆）</>}
           </li>
         ))}
       </ul>

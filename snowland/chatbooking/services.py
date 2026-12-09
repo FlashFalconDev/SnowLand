@@ -75,9 +75,16 @@ def highest_ability_level(counts):
     return selected[-1] if selected else "no_exp"
 
 
-def _available_date_payload(client, template_id, month):
+def _capacity_query(values):
+    """Resort and party size decide coach availability, so every lookup must carry them."""
+    values = values or {}
+    people = values.get("people_count") if values.get("service_type") != "photo" else None
+    return {"resort": values.get("resort"), "people_count": people}
+
+
+def _available_date_payload(client, template_id, month, values=None):
     response = CourseAvailableDatesAPI().get(
-        RequestProxy(query={"month": month}),
+        RequestProxy(query={"month": month, **_capacity_query(values)}),
         template_id=template_id,
         client_code=client.internal_code,
     )
@@ -86,9 +93,9 @@ def _available_date_payload(client, template_id, month):
     return response.data
 
 
-def _session_payload(client, template_id, selected_date):
+def _session_payload(client, template_id, selected_date, values=None):
     response = CourseSessionListAPI().get(
-        RequestProxy(query={"template_id": template_id, "date": selected_date}),
+        RequestProxy(query={"template_id": template_id, "date": selected_date, **_capacity_query(values)}),
         client_code=client.internal_code,
     )
     if response.status_code >= 400:
@@ -109,7 +116,7 @@ def available_dates_for_values(client, values, month=None):
     if not month:
         first_date = (values.get("course_dates") or [None])[0]
         month = str(first_date)[:7] if first_date else timezone.localdate().strftime("%Y-%m")
-    return _available_date_payload(client, template_id, month)
+    return _available_date_payload(client, template_id, month, values)
 
 
 def course_catalog_payload(
@@ -325,10 +332,10 @@ def option_payload(client, values, field, month=None):
             is_active=True,
         ).exists():
             raise ValueError("找不到此客戶的課程方案")
-        sessions_by_date = {selected_date: _session_payload(client, values["template_id"], selected_date) for selected_date in dates}
+        sessions_by_date = {selected_date: _session_payload(client, values["template_id"], selected_date, values) for selected_date in dates}
         common_ids = None
         for sessions in sessions_by_date.values():
-            usable = {item["id"] for item in sessions if not item.get("is_full")}
+            usable = {item["id"] for item in sessions if not item.get("is_full") and not item.get("is_closed")}
             common_ids = usable if common_ids is None else common_ids & usable
         first_sessions = next(iter(sessions_by_date.values()), [])
         return [
@@ -447,12 +454,12 @@ def _validate_relations(client, values):
         raise ValueError("課程時段與課程方案不符")
 
     for selected_date in values["course_dates"]:
-        payload = _available_date_payload(client, template.id, selected_date[:7])
+        payload = _available_date_payload(client, template.id, selected_date[:7], values)
         if selected_date not in payload["available_dates"]:
             raise ValueError(f"{selected_date} 不在可預約日期內")
-        available_sessions = _session_payload(client, template.id, selected_date)
+        available_sessions = _session_payload(client, template.id, selected_date, values)
         match = next((item for item in available_sessions if item["id"] == session.id), None)
-        if not match or match.get("is_full"):
+        if not match or match.get("is_full") or match.get("is_closed"):
             raise ValueError(f"{selected_date} 的所選時段已不可預約")
 
     coach = None

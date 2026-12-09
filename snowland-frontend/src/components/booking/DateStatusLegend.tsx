@@ -20,6 +20,7 @@ export function dateStatusExplanation(
   if (code === 'closed') return t(CLOSED_REASONS.find(([source]) => message_zh?.endsWith(source))?.[1] || CLOSED)
   if (code === 'started') return t('此時段已開始上課，請改選其他日期或時段。')
   if (code === 'coach_occupied') return t('所選教練在此時段無法安排')
+  if (code === 'party_too_large' && message_zh) return message_zh
   if (code !== 'full') return t('不可預約')
   // 團體班不顯示剩位數字：API 的剩位只涵蓋已開班時段，不代表整天。
   return t(shared ? '所選方案這天的名額不足這次預約人數' : FULL)

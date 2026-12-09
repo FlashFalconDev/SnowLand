@@ -5,6 +5,7 @@ from django.test import TestCase
 from django.utils import timezone
 
 from Client.models import Client, ModuleInfo, ModuleSetting
+from Coach.models import Coach, CoachCourseLevel, CoachResort
 from Coursekit.models import CourseCategory, CoursePricing, CourseTemplate, CourseType, DiscountCode
 from Resorts.models import EquipmentAssistanceTimeSlot, EquipmentPricingTier, PaymentAccount, PaymentCurrencySettings, ResortFee
 from booking import tests_pricing_modes
@@ -12,6 +13,9 @@ from booking.models import ReservationGroup
 
 
 class CheckoutDiscountScopeTests(TestCase):
+    def ski_course_type(self):
+        return CourseTemplate.objects.get(pk=self.ski['courses'][0]['courseTemplateId']).course_type
+
     def setUp(self):
         tests_pricing_modes.PricingModeApiTests.setUp(self)
         self.coach, self.payload = tests_pricing_modes.PricingModeApiTests.selectable_coach_fixture(self)
@@ -22,6 +26,15 @@ class CheckoutDiscountScopeTests(TestCase):
         self.ski['language'] = 'en'
         self.coach.languages = ['zh', 'en']
         self.coach.save(update_fields=['languages'])
+        # Several orders share one slot, so keep a spare qualified coach that is never auto-assigned.
+        spare = Coach.objects.create(
+            client=self.client_record, name='備用教練', languages=['zh'], availability_status='active',
+            auto_assignment_enabled=False,
+        )
+        CoachResort.objects.create(coach=spare, resort=self.resort)
+        CoachCourseLevel.objects.create(
+            coach=spare, course_type=self.ski_course_type(), ability_levels=['no_exp'], price_level='Lv1',
+        )
         ResortFee.objects.create(resort=self.resort, fee_type='coach_general', price=1000)
         ResortFee.objects.create(resort=self.resort, fee_type='language_en', price=500)
         EquipmentPricingTier.objects.create(resort=self.resort, min_people=1, max_people=3, price=1200)
