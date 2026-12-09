@@ -606,7 +606,10 @@ class CapacityRecheckTests(TestCase):
 
 
 class PrivateCheckoutConcurrencyTests(TransactionTestCase):
+    no_default_coach = True
     setUp = CapacityRecheckTests.setUp
+    set_limit = CapacityRecheckTests.set_limit
+    coach = CapacityRecheckTests.coach
 
     @skipUnlessDBFeature('has_select_for_update')
     def test_two_members_compete_for_the_last_private_group(self):
