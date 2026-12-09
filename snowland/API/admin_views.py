@@ -4869,7 +4869,7 @@ def _calendar_holds(request, start_date, end_date):
         holds = holds.filter(date__gte=start_date)
     if end_date:
         holds = holds.filter(date__lte=end_date)
-    if _campus_ids(request) and (not request.can_view_all_campuses or request.selected_campus_id is not None):
+    if not request.can_view_all_campuses or request.selected_campus_id is not None:
         holds = holds.filter(staff_link__campus_id__in=_campus_ids(request))
     holds = list(holds.select_related(
         'staff_link', 'resort', 'course_template', 'created_by',
@@ -4902,7 +4902,7 @@ def _calendar_holds(request, start_date, end_date):
             'course_name': hold.course_template.name,
             'expires_at': timezone.localtime(hold.expires_at).isoformat(),
             'created_by': (creator.get_full_name() or creator.get_username()) if creator else '',
-            'coaches': [{'id': pk, 'name': names[pk]} for pk in slot_coaches[hold.pk] if pk in names],
+            'coaches': [{'id': pk, 'name': names[pk] or f'教練 #{pk}'} for pk in slot_coaches[hold.pk] if pk in names],
         })
     return rows
 

@@ -24,6 +24,7 @@ import { insuranceIdError, insuranceIdLocked, insuranceIdTypes, isValidInsurance
 import { payrollMonthRange } from '@/utils/payrollDates'
 import { getStaffBookingDraftStore, useBookingStore } from '@/store/bookingStore'
 import { useSiteLink } from '@/hooks/useSiteBasePath'
+import { invalidateAfterHoldChange } from './scheduleHolds'
 import ManualNotificationComposer from '../components/ManualNotificationComposer'
 import InsuranceCalendar, { groupInsuranceRows, insuranceDayOrders, insuranceDayRecords, insuranceOrderColor, insuranceVisibleOrders, InsuranceOrderHeader } from '../components/InsuranceCalendar'
 import InsuranceReminderDialog from '../components/InsuranceReminderDialog'
@@ -719,7 +720,7 @@ function BookingLinksPanel() {
     }),
     onMutate: () => setConflicts([]),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: linksKey })
+      invalidateAfterHoldChange(qc, linksKey)
       clearCart()
       setHoldCapacity(true)
       setForm(current => ({ ...current, title: '' }))
@@ -742,7 +743,7 @@ function BookingLinksPanel() {
     onMutate: () => setConflicts([]),
     onSuccess: () => {
       clearCart()
-      qc.invalidateQueries({ queryKey: linksKey })
+      invalidateAfterHoldChange(qc, linksKey)
       setHoldCapacity(true)
       setSearchParams({}, { replace: true })
       notify.success('已更新代客訂課連結，客人可使用原連結')
@@ -755,7 +756,7 @@ function BookingLinksPanel() {
   const release = useMutation({
     mutationFn: releaseStaffBookingLinkHold,
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: linksKey })
+      invalidateAfterHoldChange(qc, linksKey)
       notify.success('已釋放名額保留')
     },
     onError: error => showLinkError(error, '釋放名額保留失敗'),

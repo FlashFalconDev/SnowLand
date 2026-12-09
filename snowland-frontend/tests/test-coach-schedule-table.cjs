@@ -12,6 +12,7 @@ function loadPageModule(name, imports = {}) {
 }
 const orderDays = loadPageModule('scheduleOrderDays.ts')
 const coachTable = loadPageModule('CoachScheduleTable.tsx', { './scheduleOrderDays': orderDays })
+const scheduleHolds = loadPageModule('scheduleHolds.tsx')
 const coaches = [{ id: 1, name: '同名' }, { id: 2, name: '同名' }, { id: 3, name: '無課教練' }]
 const booking = { id: 20, coach_id: 1, coach_name: '同名', date: '2026-10-21', start_time: '09:00', end_time: '11:00', course_name: '單板四小時', resort: 'QA雪場', number_of_people: 2, is_preferred_coach: true, ability_level: 'level3', group_id: 8 }
 let opened = null, selected = null
@@ -65,7 +66,7 @@ const schedulePage = loadPageModule('SchedulingPage.tsx', {
   '../permissions': { hasAdminPermission: () => false },
   '../orderListFilters': {},
   './CoachScheduleTable': coachTable,
-  './scheduleOrderDays': orderDays,
+  './scheduleOrderDays': orderDays, './scheduleHolds': scheduleHolds,
   '../components/ScheduleCountLegend': loadPageModule('../components/ScheduleCountLegend.tsx'),
 })
 
