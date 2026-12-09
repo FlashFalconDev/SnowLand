@@ -15,6 +15,9 @@ from .closures import active_booking_closures, matching_booking_closure
 from .models import Booking, BookingClosure, Payment, Reservation, ReservationGroup, SharedCourseClass
 
 
+from booking.tests_pricing_modes import add_pool_coaches
+
+
 class BookingClosureTests(TestCase):
     def setUp(self):
         tests_capacity_recheck.CapacityRecheckTests.setUp(self)
@@ -25,6 +28,7 @@ class BookingClosureTests(TestCase):
         self.admin.force_authenticate(self.hq)
         self.other = Client.objects.create(name='Other', internal_code='closure-other')
         self.other_resort = Resorts.objects.create(client=self.client_record, name='elsewhere', display_name='另一雪場')
+        add_pool_coaches(self.client_record, self.other_resort, self.private_template.course_type)
         self.foreign_resort = Resorts.objects.create(client=self.other, name=self.resort.name, display_name='其他租戶雪場')
         category = CourseCategory.objects.create(client=self.other, name='其他租戶')
         kind = CourseType.objects.create(category=category, name='私人課')

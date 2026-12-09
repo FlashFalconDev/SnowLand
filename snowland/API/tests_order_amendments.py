@@ -12,6 +12,9 @@ from Resorts.models import EquipmentAssistanceTimeSlot, EquipmentPricingTier, Re
 from booking.models import Booking, CancellationRequest, MemberDetail, NotificationDelivery, OrderRevision, Payment, Reservation, ReservationGroup, SharedCourseClass
 
 
+from booking.tests_pricing_modes import add_pool_coaches
+
+
 class OrderAmendmentQuoteTests(TestCase):
     def setUp(self):
         fixtures.CampusScopeApiTests.setUp(self)
@@ -20,6 +23,7 @@ class OrderAmendmentQuoteTests(TestCase):
         self.template.resorts.add(self.resort_a)
         self.pricing=CoursePricing.objects.create(resort=self.resort_a,base_price_off_peak=10000,peak_season_surcharge=3000,additional_person_fee=2000,max_capacity=4)
         self.pricing.templates.add(self.template)
+        add_pool_coaches(self.tenant, self.resort_a, kind)
         self.group=ReservationGroup.objects.create(client=self.tenant,campus=self.campus_a,user=self.manager)
         self.reservation=Reservation.objects.create(group=self.group,resort=self.resort_a,course_type=kind,course_template=self.template,number_of_people=1,course_fee=10000,discount_amount=500)
         self.day=timezone.localdate()+timedelta(days=20)

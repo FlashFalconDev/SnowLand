@@ -22,6 +22,17 @@ from Resorts.models import Campus, Resorts
 from booking.models import Booking, Payment, Reservation, ReservationGroup, StaffBookingLink
 
 
+def add_pool_coaches(client, resort, course_type, count=8):
+    """A private lesson needs qualified coaches at its resort; tests that ignore coaches get a roomy pool."""
+    coaches = []
+    for index in range(count):
+        coach = Coach.objects.create(client=client, name=f'QA 基本教練 {resort.pk}-{index}', languages=['zh'])
+        CoachResort.objects.create(coach=coach, resort=resort)
+        CoachCourseLevel.objects.create(coach=coach, course_type=course_type, ability_levels=['no_exp'])
+        coaches.append(coach)
+    return coaches
+
+
 class PricingModeApiTests(TestCase):
     def setUp(self):
         self.upcoming_date = timezone.localdate() + timedelta(days=20)
@@ -61,6 +72,10 @@ class PricingModeApiTests(TestCase):
             is_active=True,
         )
         pricing.templates.set([self.private_template, self.per_person_template])
+        # A private lesson needs at least one qualified coach at the resort.
+        # Capacity tests build their own coach pool and set no_default_coach.
+        if not getattr(self, 'no_default_coach', False):
+            add_pool_coaches(self.client_record, self.resort, course_type)
         self.api = APIClient()
         self.api.force_authenticate(get_user_model().objects.create_user('pricing-member', 'pricing@example.test'))
 
@@ -859,6 +874,7 @@ class PricingModeApiTests(TestCase):
         return coach, payload
 
     def test_customer_coach_visibility_is_independent_from_auto_assignment(self):
+        Coach.objects.filter(name__startswith='QA 基本教練').delete()  # the pool is exactly the fixture coach
         coach, payload = self.selectable_coach_fixture()
         admin = APIClient()
         admin.force_authenticate(get_user_model().objects.create_superuser('visibility-admin', password='pw'))

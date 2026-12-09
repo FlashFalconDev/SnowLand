@@ -388,6 +388,7 @@ class OrderAmendmentConfirmTests(TestCase):
         self.assertTrue(self.api.get(endpoint, query).data[0]['is_coach_occupied'])
 
     def test_reschedule_rechecks_capacity_after_quote_and_keeps_original_slot(self):
+        Coach.objects.filter(name__startswith='QA 基本教練').delete()  # this test builds a one-coach pool
         pool_coach = Coach.objects.create(client=self.tenant, name='唯一合格教練', languages=['zh'], availability_status='active')
         CoachResort.objects.create(coach=pool_coach, resort=self.resort_a)
         CoachCourseLevel.objects.create(coach=pool_coach, course_type=self.template.course_type, ability_levels=['no_exp'], price_level='Lv1')

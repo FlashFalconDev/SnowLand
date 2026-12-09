@@ -715,10 +715,14 @@ function BookingLinksPanel() {
     )}</ul>
   </div>
   const create = useMutation({
-    mutationFn: () => createStaffBookingLink({
-      campus: Number(form.campus), title: form.title, expires_at: new Date(form.expires_at).toISOString(),
+    mutationFn: () => {
+      const expires = new Date(form.expires_at)
+      if (Number.isNaN(expires.getTime())) throw new Error('請選擇連結到期時間')
+      return createStaffBookingLink({
+      campus: Number(form.campus), title: form.title, expires_at: expires.toISOString(),
       cart_snapshot: cart, hold_capacity: holdChoice,
-    }),
+      })
+    },
     onMutate: () => setConflicts([]),
     onSuccess: () => {
       invalidateAfterHoldChange(qc, linksKey)
