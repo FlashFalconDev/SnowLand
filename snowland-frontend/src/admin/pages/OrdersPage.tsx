@@ -19,6 +19,7 @@ import CancellationStatusPanel from '../components/CancellationStatusPanel'
 import OrderExportForm from '../components/OrderExportForm'
 import OrderDateFilters from '../components/OrderDateFilters'
 import { readOrderListFilters, updateOrderListFilters } from '../orderListFilters'
+import { orderListStudentName } from '../orderListStudentName'
 import { ExpiredOrderRecoveryPanel } from '../components/ExpiredOrderRecoveryPanel'
 import { openDashboardRefreshChannel } from '../dashboardRefresh'
 import OrderAmendmentDialog from '../components/OrderAmendmentDialog'
@@ -445,7 +446,7 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
                   <span className={`shrink-0 rounded-full px-2 py-1 text-xs font-medium ${statusPill.cls}`}>{statusPill.label}</span>
                 </div>
                 <div className="mt-3 grid grid-cols-2 gap-3 text-sm">
-                  <div className="min-w-0"><div className="text-xs text-gray-500 dark:text-gray-400">學員</div><div className="truncate font-medium text-gray-900 dark:text-white">{order.user_name}</div></div>
+                  <div className="min-w-0"><div className="text-xs text-gray-500 dark:text-gray-400">學員</div><div className="truncate font-medium text-gray-900 dark:text-white">{orderListStudentName(order)}</div></div>
                     <div><div className="text-xs text-gray-500 dark:text-gray-400">金額</div><div className="font-medium text-gray-900 dark:text-white">{settlementAmount(order.settlement,order.total_fee || 0)}</div>{order.settlement&&order.settlement.currency!=='TWD'&&<div className="text-xs text-gray-500 dark:text-gray-400">台幣計價基準 NT$ {(order.total_fee || 0).toLocaleString()}</div>}</div>
                   {workflow === 'payments' && <div><div className="text-xs text-gray-500 dark:text-gray-400">入帳日期</div>{order.bank_posted_date}</div>}
                 </div>
@@ -494,7 +495,7 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
                         ) : '—'}
                       </td>
                       <td className="px-5 py-3 text-gray-900 dark:text-white whitespace-nowrap">
-                        <div className="font-medium">{order.user_name}</div>
+                        <div className="font-medium">{orderListStudentName(order)}</div>
                         {firstR && <div className="text-xs text-gray-500">{firstR.number_of_people} 人</div>}
                       </td>
                       <td className="px-5 py-3 text-gray-600 dark:text-gray-300 hidden lg:table-cell whitespace-nowrap">

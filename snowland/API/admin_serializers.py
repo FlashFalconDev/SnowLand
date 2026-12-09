@@ -1846,6 +1846,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         from booking.currency import settlement_summary
         return settlement_summary(obj)
     user_name = serializers.SerializerMethodField()
+    display_name = serializers.SerializerMethodField()
     user_email = serializers.SerializerMethodField()
     booking_contact = serializers.SerializerMethodField()
     marketing_source = serializers.SerializerMethodField()
@@ -1872,7 +1873,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
     class Meta:
         model = ReservationGroup
         fields = [
-            'id', 'sn', 'order_number', 'name', 'user', 'user_name', 'user_email', 'booking_contact',
+            'id', 'sn', 'order_number', 'name', 'user', 'user_name', 'display_name', 'user_email', 'booking_contact',
             'campus', 'campus_name', 'marketing_source', 'marketing_source_detail', 'line_group_url', 'line_group_qr_url',
             'reservations', 'total_fee', 'payment_status', 'payment_method', 'capacity_conflict',
             'has_unrejected_transfer_report', 'latest_payment_has_unrejected_transfer_report',
@@ -1938,6 +1939,20 @@ class OrderAdminSerializer(serializers.ModelSerializer):
 
     def get_user_name(self, obj):
         return (obj.user.get_full_name() or obj.user.username) if obj.user else (obj.name or '訪客')
+
+    def get_display_name(self, obj):
+        # 列表用：順序與詳情「聯絡人姓名」一致。舊單 booking_contact 為空時才讀已預載的付款聯絡人；
+        # 沒有預載（payments_by_recency）就不讀，避免多查 DB。
+        contact = obj.booking_contact if isinstance(obj.booking_contact, dict) else {}
+        if not contact and hasattr(obj, 'payments_by_recency'):
+            payment = obj.latest_live_payment()
+            payload = payment.DataJSON if payment and isinstance(payment.DataJSON, dict) else {}
+            legacy = payload.get('contact', {})
+            contact = legacy if isinstance(legacy, dict) else {}
+        for value in (contact.get('name'), obj.name):
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return self.get_user_name(obj).strip() or '訪客'
 
     def get_user_email(self, obj):
         if obj.user:
