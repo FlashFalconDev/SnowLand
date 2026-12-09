@@ -485,8 +485,9 @@ class OrderAmendmentResortTests(TestCase):
         self.assert_unchanged()
 
     def test_destination_capacity_rechecked_after_quote_without_cross_resort_counts(self):
-        self.template.max_capacity = 1
-        self.template.save(update_fields=['max_capacity'])
+        pool_coach = Coach.objects.create(client=self.tenant, name='唯一合格教練', languages=['zh'], availability_status='active')
+        CoachResort.objects.create(coach=pool_coach, resort=self.target)
+        CoachCourseLevel.objects.create(coach=pool_coach, course_type=self.template.course_type, ability_levels=['no_exp'], price_level='Lv1')
         draft = self.draft()
         previous_slot = Slot(self.template, self.day, time(9), time(12), self.resort_a.pk)
         target_slot = Slot(self.template, self.day, time(9), time(12), self.target.pk)
@@ -506,8 +507,9 @@ class OrderAmendmentResortTests(TestCase):
     def test_target_hold_rechecks_even_when_ordinary_capacity_rechecks_are_disabled(self):
         module, _ = ModuleInfo.objects.get_or_create(module_sid='booking', defaults={'module_name':'QA'})
         ModuleSetting.objects.create(client=self.tenant, module=module, settings={'booking_capacity_recheck_enabled':False})
-        self.template.max_capacity = 1
-        self.template.save(update_fields=['max_capacity'])
+        pool_coach = Coach.objects.create(client=self.tenant, name='唯一合格教練', languages=['zh'], availability_status='active')
+        CoachResort.objects.create(coach=pool_coach, resort=self.target)
+        CoachCourseLevel.objects.create(coach=pool_coach, course_type=self.template.course_type, ability_levels=['no_exp'], price_level='Lv1')
         expires = timezone.now() + timedelta(days=1)
         link = StaffBookingLink.objects.create(
             client=self.tenant, campus=self.campus_a, created_by=self.superuser, expires_at=expires,

@@ -58,7 +58,7 @@ from .assessment import RUBRIC_LOCATION, has_coach_draft, learning_reports, publ
 from .coach_pre_course_summary import COACH_SUMMARY_LOCATION, experience_assessment_enabled
 from .capacity import (
     PAYMENT_CAPACITY_CODE, Slot, capacity_payment_hold, cart_booking_slots, checkout_booking_conflicts,
-    coach_leave_dates, customer_coach_occupancy, occupied_by_interval, parse_booking_time, shared_class_unavailable,
+    coach_leave_dates, customer_coach_occupancy, PrivateCoachAvailability, party_limit_message, parse_booking_time, shared_class_unavailable,
     slot_conflict_response, slot_unavailable_reasons, template_open_on,
 )
 from .closures import active_booking_closures
@@ -242,6 +242,8 @@ def compute_course_price_authoritative(*, template_id, resort_name, people_count
         raise PriceCalculationError('團體湊班尚未開放，請選其他課程')
     if people_count < template.minimum_group_size and not template.shared_class_enabled:
         raise PriceCalculationError(f'此課程每筆預約至少 {template.minimum_group_size} 人')
+    if party_limit_message(template, people_count):
+        raise PriceCalculationError(party_limit_message(template, people_count))
 
     pricing = CoursePricing.objects.filter(
         templates=template,
@@ -1108,12 +1110,12 @@ class PublicSlotAvailability:
                 busy.setdefault(coach_id, []).append((day, dt_time.min, dt_time.max))
         return busy
 
-    def reasons(self, slot, *, shared_class=None, coach_id=None, coach_busy=(), occupied=None):
+    def reasons(self, slot, *, shared_class=None, coach_id=None, coach_busy=(), free_coaches=None):
         return slot_unavailable_reasons(
             slot, closures=self.closures, resort_id=self.resort.pk if self.resort else None,
             exclude_staff_link_id=self.staff_link_id, now=self.now,
             shared_class=shared_class, requested_students=self.people_count,
-            coach_id=coach_id, coach_busy=coach_busy, occupied=occupied,
+            coach_id=coach_id, coach_busy=coach_busy, free_coaches=free_coaches,
         )
 
 
@@ -2192,8 +2194,8 @@ class CourseAvailableDatesAPI(APIView):
             return Response({'error': str(exc)}, status=400)
 
         sessions = list(tmpl.sessions.filter(is_active=True).values_list('start_time', 'end_time'))
-        occupancy = {} if tmpl.shared_class_enabled else occupied_by_interval(
-            tmpl, dates, resort_id=availability.resort.pk if availability.resort else None,
+        coach_pool = None if tmpl.shared_class_enabled else PrivateCoachAvailability(
+            tmpl, dates, availability.resort.pk if availability.resort else None,
             exclude_staff_link_id=availability.staff_link_id,
         )
         available_dates = []
@@ -2211,7 +2213,7 @@ class CourseAvailableDatesAPI(APIView):
                     continue
                 slot_reasons = availability.reasons(
                     Slot(tmpl, day, start, end), shared_class=shared_class, coach_id=coach_id, coach_busy=busy,
-                    occupied=occupancy.get((day, start, end), 0),
+                    free_coaches=coach_pool.free(day, start, end) if coach_pool else None,
                 )
                 has_available_slot |= not slot_reasons
                 reasons.extend(slot_reasons)
@@ -2895,6 +2897,8 @@ class CreateReservationAPI(APIView):
             raise ValueError(
                 f'「{course_template.name}」每筆預約至少 {course_template.minimum_group_size} 人'
             )
+        if course_template and party_limit_message(course_template, people_count):
+            raise ValueError(party_limit_message(course_template, people_count))
         if course_template and course_template.minimum_student_level:
             required_rank = ABILITY_LEVEL_KEYS.index(course_template.minimum_student_level) if course_template.minimum_student_level in ABILITY_LEVEL_KEYS else 0
             if any(ABILITY_LEVEL_KEYS.index(level) < required_rank for level in ability_level_counts):

@@ -388,8 +388,9 @@ class OrderAmendmentConfirmTests(TestCase):
         self.assertTrue(self.api.get(endpoint, query).data[0]['is_coach_occupied'])
 
     def test_reschedule_rechecks_capacity_after_quote_and_keeps_original_slot(self):
-        self.template.max_capacity = 1
-        self.template.save(update_fields=['max_capacity'])
+        pool_coach = Coach.objects.create(client=self.tenant, name='唯一合格教練', languages=['zh'], availability_status='active')
+        CoachResort.objects.create(coach=pool_coach, resort=self.resort_a)
+        CoachCourseLevel.objects.create(coach=pool_coach, course_type=self.template.course_type, ability_levels=['no_exp'], price_level='Lv1')
         moved_date = self.day + timedelta(days=2)
         draft = fixtures.OrderAmendmentQuoteTests.draft(self, number_of_people=1)
         draft['changes'][0]['courses'][0]['date'] = str(moved_date)
@@ -401,7 +402,7 @@ class OrderAmendmentConfirmTests(TestCase):
                                start_time=self.booking.start_time, end_time=self.booking.end_time)
         response = self.api.post(self.url_confirm, self.confirm_body(draft, preview.data['data']), format='json')
         self.assertEqual(response.status_code, 409, response.data)
-        self.assertIn('滿額', str(response.data))
+        self.assertIn('沒有可用教練', str(response.data))
         self.booking.refresh_from_db()
         self.assertEqual(self.booking.date, self.day)
         self.assertFalse(self.group.amendments.exists())

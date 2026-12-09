@@ -660,6 +660,15 @@ class PricingModeApiTests(TestCase):
             coach=coach, course_type=course_type,
             ability_levels=['no_exp', 'level1'], price_level='Lv1',
         )
+        # Spare qualified coach (never auto-assigned) so earlier rows in this test do not exhaust the pool.
+        spare = Coach.objects.create(
+            client=self.client_record, name='備用教練', languages=['zh'],
+            availability_status='active', auto_assignment_enabled=False,
+        )
+        CoachResort.objects.create(coach=spare, resort=self.resort)
+        CoachCourseLevel.objects.create(
+            coach=spare, course_type=course_type, ability_levels=['no_exp'], price_level='Lv1',
+        )
         scheduled = self.api.post('/booking/snowland/api/create-reservation/', request_body, format='json')
         self.assertEqual(scheduled.status_code, 200, scheduled.data)
         self.assertFalse(scheduled.data['scheduling_failed'])
@@ -766,6 +775,15 @@ class PricingModeApiTests(TestCase):
         CoachCourseLevel.objects.create(
             coach=coach, course_type=course_type,
             ability_levels=['no_exp'], price_level='Lv1',
+        )
+        # Spare qualified coach (never auto-assigned) so earlier rows in this test do not exhaust the pool.
+        spare = Coach.objects.create(
+            client=self.client_record, name='備用教練', languages=['zh'],
+            availability_status='active', auto_assignment_enabled=False,
+        )
+        CoachResort.objects.create(coach=spare, resort=self.resort)
+        CoachCourseLevel.objects.create(
+            coach=spare, course_type=course_type, ability_levels=['no_exp'], price_level='Lv1',
         )
         price = self.api.get('/booking/snowland/api/calculate-price/', {
             'template_id': self.private_template.id,

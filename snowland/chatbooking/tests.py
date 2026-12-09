@@ -2224,8 +2224,11 @@ class ChatBookingOrderIntegrationTests(TestCase):
             submit_bank_transfer(session, "12345")
 
     def test_cart_that_fills_after_quote_returns_a_replayable_slot_conflict(self):
-        self.template.max_capacity = 1
-        self.template.save(update_fields=["max_capacity"])
+        coach = Coach.objects.create(client=self.tenant, name="唯一合格教練", languages=["zh"], availability_status="active")
+        CoachResort.objects.create(coach=coach, resort=self.resort)
+        CoachCourseLevel.objects.create(
+            coach=coach, course_type=self.template.course_type, ability_levels=["no_exp"], price_level="Lv1",
+        )
         session = self.create_complete_chat_session()
         draft = make_quote(session)
         group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
@@ -2252,8 +2255,11 @@ class ChatBookingOrderIntegrationTests(TestCase):
         self.assertFalse(Payment.objects.exists())
 
     def test_chat_payment_snapshot_and_transfer_hold_a_full_slot(self):
-        self.template.max_capacity = 1
-        self.template.save(update_fields=["max_capacity"])
+        coach = Coach.objects.create(client=self.tenant, name="唯一合格教練", languages=["zh"], availability_status="active")
+        CoachResort.objects.create(coach=coach, resort=self.resort)
+        CoachCourseLevel.objects.create(
+            coach=coach, course_type=self.template.course_type, ability_levels=["no_exp"], price_level="Lv1",
+        )
         session = self.create_complete_chat_session()
         result = self.quote_and_confirm(session, "checkout-before-full")
         self.assertTrue(result.ok, result.error)

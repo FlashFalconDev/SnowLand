@@ -2,7 +2,7 @@ from .tenant_scope import require_open_booking_resorts, resort_for_course, selec
 from Client.models import Client
 from Client.tenant_settings import module_enabled
 from .api_views import get_booked_slots as public_coach_booked_slots
-from .capacity import Slot, checkout_booking_conflicts, slot_conflict_response
+from .capacity import Slot, checkout_booking_conflicts, party_limit_message, slot_conflict_response
 from django.shortcuts import render, get_object_or_404
 from django.http import Http404, HttpResponse, JsonResponse
 from django.views.decorators.http import require_GET
@@ -180,6 +180,8 @@ def calculate_price_api(request, Client_Info=None):
                 {'error': f'此課程每筆預約至少 {template.minimum_group_size} 人'},
                 status=400,
             )
+        if party_limit_message(template, people_count):
+            return JsonResponse({'error': party_limit_message(template, people_count)}, status=400)
         
         # 獲取雪場
         resort = resort_for_course(resort_name,client=getattr(request,'tenant',None))
@@ -499,6 +501,8 @@ def API(request, tunnel, Client_Info=None, client_code=None):
                                 raise Exception(
                                     f'此課程每筆預約至少 {course_slot.template.minimum_group_size} 人'
                                 )
+                            if party_limit_message(course_slot.template, number_of_people):
+                                raise Exception(party_limit_message(course_slot.template, number_of_people))
                             main_time_str = course_slot.main_time
                             main_segments = parse_time_ranges(main_time_str)
                             

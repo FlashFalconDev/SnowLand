@@ -82,7 +82,7 @@ class ImportFixtures:
         self.campus.resorts.add(self.resort)
         category = CourseCategory.objects.create(client=self.tenant, name='單板')
         self.kind = CourseType.objects.create(category=category, name='私人課')
-        self.template = CourseTemplate.objects.create(course_type=self.kind, name='上午', duration_hours=3, max_capacity=1)
+        self.template = CourseTemplate.objects.create(course_type=self.kind, name='上午', duration_hours=3, max_capacity=6)
         self.template.resorts.add(self.resort)
         self.session = CourseSession.objects.create(template=self.template, start_time=time(9), end_time=time(12))
         price = CoursePricing.objects.create(
@@ -190,6 +190,14 @@ class ImportFixtures:
     def coach(self, name='行政已排教練'):
         self.resort.auto_scheduling_enabled = True
         self.resort.save(update_fields=['auto_scheduling_enabled'])
+        coach = Coach.objects.create(client=self.tenant, name=name, languages=['zh'], availability_status='active')
+        coach.campuses.add(self.campus)
+        CoachResort.objects.create(coach=coach, resort=self.resort, assignment_score=1)
+        CoachCourseLevel.objects.create(coach=coach, course_type=self.kind, ability_levels=['level1'], price_level='Lv1')
+        return coach
+
+    def pool_coach(self, name='唯一教練'):
+        # Qualified for the template, so one slot holds one order; automatic scheduling stays as configured.
         coach = Coach.objects.create(client=self.tenant, name=name, languages=['zh'], availability_status='active')
         coach.campuses.add(self.campus)
         CoachResort.objects.create(coach=coach, resort=self.resort, assignment_score=1)
@@ -1749,6 +1757,7 @@ class OrderImportTests(ImportFixtures, TestCase):
         self.assertEqual(result['commit_results'][0]['scheduling'], [{'row_number': 3, 'status': 'assigned'}])
 
     def test_capacity_includes_prior_groups_and_frontend_sees_import(self):
+        self.pool_coach()
         first = self.row()
         second = self.row(**{KEY: '0002'})
         preview = self.preview(first, second)
@@ -1774,6 +1783,7 @@ class OrderImportTests(ImportFixtures, TestCase):
         self.assertEqual(OrderImportBatch.objects.get(pk=result['batch_id']).overbook_reason, '紙本已收款')
 
     def test_capacity_includes_staff_link_holds_at_preview_and_commit(self):
+        self.pool_coach()
         before_hold = self.preview(self.row())
         self.assertEqual(before_hold['summary']['full'], 0)
         link = StaffBookingLink.objects.create(
@@ -2353,8 +2363,9 @@ class ImportStagingTests(ImportFixtures, TestCase):
     def test_conflicting_designation_or_unavailable_coach_can_be_deferred_explicitly(self):
         coach = self.coach()
         busy = self.occupy_coach(coach, self.day)
-        self.template.max_capacity = 5
-        self.template.save(update_fields=['max_capacity'])
+        # Counts as free qualified capacity, but cannot be scheduled automatically (language).
+        for name in ('英文教練 A', '英文教練 B'):
+            Coach.objects.filter(pk=self.coach(name).pk).update(languages=['en'])
         preview = self.preview(self.row(**{CUSTOMER_COACH: coach.pk}), self.row(**{KEY: 'unavailable'}))
         self.assertEqual([order['code'] for order in preview['order_results']], ['coach_conflict', 'no_available_coach'])
         self.assertTrue(all(order['can_defer_assignment'] for order in preview['order_results']))
@@ -2393,6 +2404,7 @@ class ImportStagingTests(ImportFixtures, TestCase):
         self.assertIn('manual_schedule', [item['code'] for item in refreshed['order_results'][0]['issues']])
 
     def test_edit_values_are_prefilled_and_audited_and_overbook_reason_survives(self):
+        self.pool_coach()
         preview = self.preview(self.row(), self.row(**{KEY: 'second'}), self.row(**{KEY: 'third', DAY: self.day + timedelta(days=1)}))
         first = next(order for order in preview['order_results'] if order['row_number'] == 3)
         self.assertEqual(first['field_values'][3][START], '09:00')

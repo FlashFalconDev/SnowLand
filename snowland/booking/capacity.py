@@ -1,5 +1,6 @@
 """Private slot capacity shared by availability, checkout and payment."""
 
+import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass, asdict, replace
 from datetime import date, datetime, time
@@ -9,7 +10,7 @@ from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from Client.tenant_settings import booking_capacity_recheck_enabled
-from Coach.models import Coach, CoachLeaveRequest
+from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, CoachResort
 from Coursekit.models import CourseSession, CourseTemplate
 from Resorts.models import Resorts
 from .closures import active_booking_closures, closed_slot_message, matching_booking_closure
@@ -130,6 +131,107 @@ def occupied_by_interval(template, dates, *, resort_id=None, exclude_staff_link_
     return occupancy
 
 
+def party_limit_message(template, people):
+    """Private lessons: max_capacity is the most people in one booking."""
+    limit = template.max_capacity or 6
+    if people is not None and not template.shared_class_enabled and people > limit:
+        return f'此課程每堂最多 {limit} 人，您選了 {people} 人。'
+    return None
+
+
+def private_coach_pool(template, resort_id):
+    """Coaches who may teach this template at the resort; None when coaches cannot bound bookings."""
+    from .scheduler import coach_matches_course_template
+
+    client_id = template.course_type.category.client_id
+    if resort_id is None or not Resorts.objects.filter(pk=resort_id, client_id=client_id).exists():
+        return None
+    coaches = list(Coach.objects.filter(
+        client_id=client_id, pk__in=CoachResort.objects.filter(resort_id=resort_id).values('coach_id'),
+    ).exclude(availability_status='unavailable'))
+    levels = {}
+    for level in CoachCourseLevel.objects.filter(
+        coach__in=coaches, course_type=template.course_type,
+    ).order_by('pk'):
+        levels.setdefault(level.coach_id, level)
+    allowed = set(template.allowed_coaches.values_list('id', flat=True))
+    pool = [
+        coach.pk for coach in coaches if coach.pk in levels and coach_matches_course_template(
+            coach, template, coach_course_level=levels[coach.pk], allowed_coach_ids=allowed,
+        )
+    ]
+    # No qualified coach is configured: the scheduler decides, and a failure goes to manual assignment.
+    return pool or None
+
+
+class PrivateCoachAvailability:
+    """Free qualified coaches per interval: pool minus busy coaches and coachless bookings or holds."""
+
+    def __init__(self, template, dates, resort_id, *, exclude_group_id=None, paid_only=False,
+                 exclude_staff_link_id=None, exclude_reservation_ids=()):
+        self.pool = private_coach_pool(template, resort_id)
+        if self.pool is None:
+            return
+        client_id = template.course_type.category.client_id
+        dates = list(dates)
+
+        def settled(bookings):
+            bookings = bookings.filter(date__in=dates).exclude(reservation_id__in=exclude_reservation_ids)
+            if exclude_group_id is None:
+                return bookings
+            bookings = bookings.exclude(reservation__group_id=exclude_group_id)
+            paid = Exists(Payment.objects.live().filter(reservation_group_id=OuterRef('reservation__group_id'), status='paid'))
+            if paid_only:
+                return bookings.filter(paid)
+            return bookings.filter(Q(paid) | Q(reservation__group_id__lt=exclude_group_id))
+
+        self.busy = defaultdict(list)
+        hard = settled(hard_coach_bookings(coach_occupancy_bookings()))
+        for coach_id, day, start, end in hard.filter(reservation__preferred_coach_id__in=self.pool).values_list(
+            'reservation__preferred_coach_id', 'date', 'start_time', 'end_time',
+        ):
+            self.busy[coach_id].append((day, start, end))
+        for coach_id, interval in held_coach_slots(
+            client_id=client_id, dates=dates, exclude_staff_link_id=exclude_staff_link_id,
+        ):
+            if coach_id in self.pool:
+                self.busy[coach_id].append(interval)
+        self.leave = defaultdict(set)
+        if dates:
+            for coach_id, start, end in CoachLeaveRequest.objects.filter(
+                coach_id__in=self.pool, status='approved', start_date__lte=max(dates), end_date__gte=min(dates),
+            ).values_list('coach_id', 'start_date', 'end_date'):
+                self.leave[coach_id].update(day for day in dates if start <= day <= end)
+        # Lessons of this template that hold no fixed coach (coachless or still
+        # movable by the scheduler) each still need one coach from the pool.
+        self.unassigned = []
+        unassigned = settled(private_template_bookings(template, resort_id)).exclude(
+            pk__in=hard.values('pk'),
+        ).order_by().values_list('reservation_id', 'date', 'start_time', 'end_time').distinct()
+        self.unassigned.extend(interval for _, *interval in unassigned)
+        hold_coaches = {}
+        for link_id, snapshot, key_template, day, start, end, resort_name in private_template_holds(
+            template, resort_id, exclude_staff_link_id,
+        ).filter(date__in=dates).values_list(
+            'staff_link_id', 'staff_link__cart_snapshot', 'course_template_id', 'date', 'start_time', 'end_time', 'resort__name',
+        ):
+            if link_id not in hold_coaches:
+                hold_coaches[link_id] = snapshot_slot_coaches(snapshot)
+            if not hold_coaches[link_id].get((key_template, day, start, end, resort_name)):
+                self.unassigned.append((day, start, end))
+
+    def free(self, day, start, end):
+        if self.pool is None:
+            return math.inf
+        taken = sum(
+            1 for coach_id in self.pool
+            if day in self.leave[coach_id]
+            or any(d == day and s < end and e > start for d, s, e in self.busy[coach_id])
+        )
+        taken += sum(1 for d, s, e in self.unassigned if d == day and s < end and e > start)
+        return len(self.pool) - taken
+
+
 def slot_reason(slot, code, message, *, occupied=None, capacity=None):
     return SlotUnavailable(
         code=code, message_zh=message, date=slot.date.isoformat(),
@@ -150,7 +252,7 @@ def template_open_on(template, day, today):
 def slot_unavailable_reasons(
     slot, *, requested=1, exclude_group_id=None, paid_only=False, exclude_staff_link_id=None,
     exclude_reservation_ids=(), closures=(), resort_id=None, check_capacity=True,
-    now=None, coach_id=None, coach_busy=(), shared_class=None, requested_students=None, occupied=None,
+    now=None, coach_id=None, coach_busy=(), shared_class=None, requested_students=None, free_coaches=None,
 ):
     if resort_id is not None and slot.resort_id is None:
         slot = replace(slot, resort_id=resort_id)
@@ -172,18 +274,22 @@ def slot_unavailable_reasons(
             reason = shared_class_unavailable(slot, shared_class, requested_students)
             if reason:
                 reasons.append(reason)
-    elif check_capacity:
-        if occupied is None:
-            occupied = occupied_count(
-                slot, exclude_group_id=exclude_group_id, paid_only=paid_only,
-                exclude_staff_link_id=exclude_staff_link_id, exclude_reservation_ids=exclude_reservation_ids,
-            )
-        capacity = slot.template.max_capacity or 6
-        if occupied + requested > capacity:
-            reasons.append(slot_reason(
-                slot, 'full', f'所選的 {slot.date} {slot.start_time:%H:%M}–{slot.end_time:%H:%M} 已經滿額，請改選其他日期或時段。',
-                occupied=occupied, capacity=capacity,
-            ))
+    else:
+        # max_capacity limits people in one booking, not how many bookings share a slot.
+        message = party_limit_message(slot.template, requested_students)
+        if message:
+            reasons.append(slot_reason(slot, 'party_too_large', message, capacity=slot.template.max_capacity or 6))
+        if check_capacity:
+            if free_coaches is None:
+                free_coaches = PrivateCoachAvailability(
+                    slot.template, [slot.date], slot.resort_id, exclude_group_id=exclude_group_id, paid_only=paid_only,
+                    exclude_staff_link_id=exclude_staff_link_id, exclude_reservation_ids=exclude_reservation_ids,
+                ).free(slot.date, slot.start_time, slot.end_time)
+            if free_coaches < requested:
+                reasons.append(slot_reason(
+                    slot, 'full',
+                    f'所選的 {slot.date} {slot.start_time:%H:%M}–{slot.end_time:%H:%M} 目前沒有可用教練，請改選其他日期或時段。',
+                ))
     return reasons
 
 
@@ -451,7 +557,8 @@ def checkout_closure_conflicts(tenant, slots):
 def slot_conflict_response(conflicts):
     return {
         'code': {'closed': 'slot_closed', 'started': 'slot_started',
-                 'coach_occupied': 'coach_occupied', 'full': 'slot_full'}[conflicts[0].code],
+                 'coach_occupied': 'coach_occupied', 'full': 'slot_full',
+                 'party_too_large': 'party_too_large'}[conflicts[0].code],
         'message': conflicts[0].message_zh,
         'conflicts': [asdict(reason) for reason in conflicts],
     }
