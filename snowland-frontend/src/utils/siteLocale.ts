@@ -1348,6 +1348,7 @@ const messages: Record<string, { en: string; ja: string }> = {
   "已暫停接單": { en: "Bookings paused", ja: "予約受付停止中" },
   '已開始': { en: 'Started', ja: '開始済み' },
   '教練忙碌': { en: 'Coach busy', ja: '講師予約済み' },
+  '人數超過上限': { en: 'Over the group size limit', ja: '人数の上限を超えています' },
   '停售': { en: 'Closed', ja: '受付終了' },
   '正在查詢可預約日期': { en: 'Checking available dates', ja: '予約可能な日程を確認中' },
   '目前無法載入可預約日期，請切換月份重試': { en: 'Unable to load available dates. Switch months to try again.', ja: '予約可能な日程を読み込めません。月を切り替えて再試行してください。' },
