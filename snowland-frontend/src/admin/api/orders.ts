@@ -141,6 +141,7 @@ export interface Order {
   name: string
   user: number | null
   user_name: string
+  display_name?: string
   user_email: string
   booking_contact?: { name: string; email: string; phone: string; messenger_type: string; messenger_id: string }
   reservations: OrderReservation[]
