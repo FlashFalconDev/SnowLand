@@ -903,6 +903,7 @@ function InsurancePanel() {
     queryKey: ['admin', 'insurance-records', query],
     queryFn: () => fetchInsuranceRecords(query),
     placeholderData: keepPreviousData,
+    retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false, refetchInterval: false,
   })
   const visibleRows = data?.rows ?? []
   const total = data?.total ?? 0

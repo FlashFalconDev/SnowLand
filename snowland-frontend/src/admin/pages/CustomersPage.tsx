@@ -30,6 +30,7 @@ export default function CustomersPage({ loyalty = false }: { loyalty?: boolean }
     queryKey: ['admin', 'customers', { loyalty, search: appliedSearch, page }],
     queryFn: () => fetchCustomers({ loyalty, search: appliedSearch, page }),
     placeholderData: keepPreviousData,
+    retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false, refetchInterval: false,
   })
   const filtered = data?.list ?? []
   const total = data?.total ?? 0
@@ -45,6 +46,7 @@ export default function CustomersPage({ loyalty = false }: { loyalty?: boolean }
     queryKey: ['admin', 'customers', { loyalty, id: viewingId }],
     queryFn: () => fetchCustomers({ loyalty, id: viewingId ?? undefined }),
     enabled: !!viewingId && !listed,
+    retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false, refetchInterval: false,
   })
   const viewing = listed ?? (viewingId ? single?.list.find((c) => c.id === viewingId) : null)
   const canManageStaff = !!adminMe?.user && hasAdminPermission(adminMe.user, 'staff')
@@ -55,6 +57,7 @@ export default function CustomersPage({ loyalty = false }: { loyalty?: boolean }
     queryKey: ['admin', 'customers', 'merge-targets'],
     queryFn: fetchCustomerMergeTargets,
     enabled: canMerge && !!viewing,
+    retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false, refetchInterval: false,
   })
 
   return (

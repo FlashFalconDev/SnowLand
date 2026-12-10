@@ -39,5 +39,10 @@ function load(file){
   const members=fs.readFileSync(path.join(root,'src/admin/pages/CustomersPage.tsx'),'utf8')
   assert.match(members,/fetchCustomers\(\{ loyalty, search: appliedSearch, page \}\)/)
   assert.match(members,/fetchCustomerMergeTargets/)
-  console.log('PASS admin list paging: insurance/member requests carry page, page_size and server filters; pages render server pages')
+  // These list queries must not add load on their own: no retry, refocus/reconnect refetch or polling.
+  const noAuto=/retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false, refetchInterval: false,/g
+  assert.equal((panel.match(noAuto)||[]).length,1)
+  assert.equal((members.match(noAuto)||[]).length,3)
+  assert.doesNotMatch(panel+members,/setInterval/)
+  console.log('PASS admin list paging: insurance/member requests carry page, page_size and server filters; pages render server pages without auto retry or refetch')
 })().catch(error=>{console.error(error);process.exit(1)})
