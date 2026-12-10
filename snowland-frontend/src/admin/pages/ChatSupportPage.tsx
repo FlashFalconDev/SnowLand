@@ -153,7 +153,6 @@ export default function ChatSupportPage() {
   const sessionsQuery = useQuery({
     queryKey: ['admin', 'chat-support', 'list', queue, search],
     queryFn: () => fetchChatSessions(queue, search),
-    refetchInterval: 8000,
   })
   const sessions = sessionsQuery.data?.items || []
 
@@ -171,7 +170,6 @@ export default function ChatSupportPage() {
     queryKey: ['admin', 'chat-support', 'detail', selectedId],
     queryFn: () => fetchChatSession(selectedId as string),
     enabled: Boolean(selectedId),
-    refetchInterval: 5000,
   })
   const selected = detailQuery.data
   const messages = useMemo(() => selected?.messages || [], [selected?.messages])

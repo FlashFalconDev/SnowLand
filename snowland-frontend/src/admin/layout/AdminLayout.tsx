@@ -358,16 +358,12 @@ function AdminLayoutContent() {
       const current = ++revision
       void fetchAdminMe().then(result => { if (active && current === revision) setAdminCheck(result) })
     }
-    const refreshWhenVisible = () => { if (document.visibilityState === 'visible') refreshAdminScope() }
+    // 只在換頁或使用者儲存校區／權限後重新確認；不在切回分頁時自動重抓。
     refreshAdminScope()
     window.addEventListener('snowland:campuses-updated', refreshAdminScope)
-    window.addEventListener('focus', refreshAdminScope)
-    document.addEventListener('visibilitychange', refreshWhenVisible)
     return () => {
       active = false
       window.removeEventListener('snowland:campuses-updated', refreshAdminScope)
-      window.removeEventListener('focus', refreshAdminScope)
-      document.removeEventListener('visibilitychange', refreshWhenVisible)
     }
   }, [user, location.pathname])
 

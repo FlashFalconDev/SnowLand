@@ -21,16 +21,12 @@ export default function RoleGuard({ page }: { page: ConsolePage }) {
       const current = ++revision
       void fetchAdminMe().then(result => { if (active && current === revision) setUser(result.user) })
     }
-    const refreshWhenVisible = () => { if (document.visibilityState === 'visible') refreshAccess() }
+    // 只在換頁或使用者儲存校區／權限後重新確認；不在切回分頁時自動重抓。
     refreshAccess()
-    window.addEventListener('focus', refreshAccess)
     window.addEventListener('snowland:campuses-updated', refreshAccess)
-    document.addEventListener('visibilitychange', refreshWhenVisible)
     return () => {
       active = false
-      window.removeEventListener('focus', refreshAccess)
       window.removeEventListener('snowland:campuses-updated', refreshAccess)
-      document.removeEventListener('visibilitychange', refreshWhenVisible)
     }
   }, [location.pathname])
 
