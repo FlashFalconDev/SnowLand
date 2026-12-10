@@ -5,6 +5,7 @@ const states=[],requests=[];let cursor=0,effect,previousDeps,cleanup
 const ctx=vm.createContext({exports:{},require:name=>{
   if(name==='react')return{useState:v=>{const i=cursor++;if(!(i in states))states[i]=v;return[states[i],next=>states[i]=typeof next==='function'?next(states[i]):next]},useEffect:(fn,deps)=>{if(!previousDeps||deps.some((d,i)=>d!==previousDeps[i])){cleanup?.();effect=fn;previousDeps=deps}}}
   if(name==='@/api/booking')return{fetchCourseCategories:service=>new Promise((resolve,reject)=>requests.push({service,resolve,reject}))}
+  if(name==='@/utils/requestRetry')return{withRetry:load=>load()} // retry timing is covered by test-booking-resort-retry.cjs
   throw Error(name)
 }})
 vm.runInContext(compile(fs.readFileSync(path.join(root,'src/hooks/useCourseCategories.ts'),'utf8')),ctx)

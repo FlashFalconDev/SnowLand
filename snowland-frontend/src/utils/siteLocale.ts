@@ -1293,6 +1293,8 @@ const messages: Record<string, { en: string; ja: string }> = {
   "載入課程大類中...": { en: "Loading lesson categories…", ja: "レッスンカテゴリーを読み込み中…" },
   "課程資料暫時無法載入，請稍後再試。": { en: "Lesson data could not be loaded. Please try again.", ja: "レッスン情報を読み込めませんでした。再度お試しください。" },
   "重新載入課程": { en: "Reload lessons", ja: "レッスンを再読み込み" },
+  "載入雪場中...": { en: "Loading resorts…", ja: "スキー場を読み込み中…" },
+  "重新載入雪場": { en: "Reload resorts", ja: "スキー場を再読み込み" },
   "目前尚未開放此服務的可預約課程，請改選其他服務或聯絡我們。": { en: "No lessons are open for this service. Choose another service or contact us.", ja: "このサービスには予約可能なレッスンがありません。別のサービスを選ぶかお問い合わせください。" },
   "請選擇服務類型": { en: "Choose a service", ja: "サービスを選択" },
   "可預約滑雪課程與攝影服務": { en: "Book lessons or photography services", ja: "レッスン・撮影サービスをご予約いただけます" },

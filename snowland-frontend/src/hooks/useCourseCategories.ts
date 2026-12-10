@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { fetchCourseCategories } from '@/api/booking'
+import { withRetry } from '@/utils/requestRetry'
 
 export default function useCourseCategories(service: 'ski' | 'photo' | '') {
   const [attempt, setAttempt] = useState(0)
@@ -10,7 +11,7 @@ export default function useCourseCategories(service: 'ski' | 'photo' | '') {
     if (!service) return
     let active = true
     setResult({service, status: 'loading', data: []})
-    fetchCourseCategories(service).then(data => {
+    withRetry(() => fetchCourseCategories(service)).then(data => {
       if (active) setResult({service, status: 'ready', data: Array.isArray(data) ? data : []})
     }).catch(() => {
       if (active) setResult({service, status: 'error', data: []})
