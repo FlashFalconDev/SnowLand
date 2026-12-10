@@ -48,8 +48,6 @@ import LoginPage from '@/pages/LoginPage'
 import CartModal from '@/components/booking/CartModal'
 import CourseCategoryOptions from '@/components/booking/CourseCategoryOptions'
 import useCourseCategories from '@/hooks/useCourseCategories'
-import useResorts from '@/hooks/useResorts'
-import ResortLoadState from '@/components/booking/ResortLoadState'
 import { hasUnconfirmedCartPrice, isPhotoCartGroup } from '@/utils/cartService'
 import SchedulingFailedModal from '@/components/booking/SchedulingFailedModal'
 import ConfirmModal from '@/components/ui/ConfirmModal'
@@ -63,6 +61,7 @@ import { canPrepareStaffBooking } from '@/admin/permissions'
 import type { CartItem, Course, CourseSession, Resort } from '@/types/booking'
 import {
   fetchCourseTypes,
+  fetchResorts,
   fetchCoaches,
   fetchCourseTemplates,
   fetchCourseSessions,
@@ -832,7 +831,7 @@ export default function BookingFlowPage() {
   // ===== API 資料 =====
   const { categories: courseCategories, status: categoryStatus, retry: retryCategories } = useCourseCategories(serviceType)
   const [courseTypes, setCourseTypes] = useState<any[]>([])
-  const { resorts, status: resortStatus, retry: retryResorts } = useResorts(!!serviceType)
+  const [resorts, setResorts] = useState<any[]>([])
   const [coaches, setCoaches] = useState<any[]>([])
   const [templates, setTemplates] = useState<any[]>([])
   const [sessions, setSessions] = useState<any[]>([])
@@ -993,6 +992,12 @@ export default function BookingFlowPage() {
       .catch(() => { if (!cancelled) setStaffLinkStatus('invalid') })
     return () => { cancelled = true }
   }, [staffLinkToken, replaceCart, staffLinkReloadKey])
+
+  useEffect(() => {
+    if (serviceType && resorts.length === 0) {
+      fetchResorts().then(setResorts).catch(console.error)
+    }
+  }, [serviceType, resorts.length])
 
   // 載入課程類型（當大類+雪場選好）
   useEffect(() => {
@@ -2623,7 +2628,7 @@ export default function BookingFlowPage() {
                   coachLevelOptions={coachLevelOptions}
                   state={{
                     serviceType,
-                    categoryStatus, resortStatus,
+                    categoryStatus,
                     selectedCourseCategory, selectedCourseCategoryName, selectedCourseType,
                     selectedResort, selectedResortName, selectedCampusId, selectedCampusName,
                     peopleCount, hasUnder6, under7CanSelfSki, abilityLevelCounts, selectedAbilityLevel,
@@ -2634,7 +2639,7 @@ export default function BookingFlowPage() {
                     equipmentAssistanceTimeSlotId, equipmentAssistanceTimeLabel,
                   }}
                   actions={{
-                    retryCategories, retryResorts,
+                    retryCategories,
                     setSelectedCourseCategory: handleSelectCourseCategory,
                     setSelectedResort: handleSelectResort,
                     setSelectedCourseType: handleSelectCourseType,
@@ -3064,11 +3069,7 @@ function Step2SkiConfiguration({
           onSelect={actions.setSelectedCourseCategory} onRetry={actions.retryCategories} />
       )}
 
-      {field === 'resort' && state.resortStatus !== 'ready' && (
-        <ResortLoadState status={state.resortStatus === 'error' ? 'error' : 'loading'} onRetry={actions.retryResorts} />
-      )}
-
-      {field === 'resort' && state.resortStatus === 'ready' && (
+      {field === 'resort' && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-w-3xl mx-auto">
           {resorts.flatMap((resort: Resort) => (resort.campuses ?? []).map((campus) => {
             const selected = state.selectedResort === resort.name && state.selectedCampusId === campus.id
