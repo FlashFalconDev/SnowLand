@@ -11,7 +11,7 @@ import { hasAdminPermission } from '../permissions'
 import {
   calculatePayroll, createStaffBookingLink, fetchEvaluations, fetchNotificationDeliveries,
   fetchNotificationTemplates, fetchNotificationCourseOptions, fetchPayrollStatements, fetchPayrollCoaches, fetchStaffBookingLinks, fetchPayRules, saveNotificationTemplate, addPayrollAdjustment, editPayrollAdjustment, removePayrollAdjustment, deletePayrollDraft,
-  fetchInsuranceRecords, exportInsuranceRecords, fetchInsuranceRecord, completeInsuranceRecord, fetchCoachEvaluations, saveInsuranceProcessing, type InsuranceProcessingStatus, type InsuranceRecord, type InsuranceRecordDetail, type PreCourseFormSnapshot,
+  fetchInsuranceRecords, INSURANCE_PAGE_SIZE, exportInsuranceRecords, fetchInsuranceRecord, completeInsuranceRecord, fetchCoachEvaluations, saveInsuranceProcessing, type InsuranceProcessingStatus, type InsuranceRecord, type InsuranceRecordDetail, type PreCourseFormSnapshot,
   correctInsuranceDocument, fetchInsuranceDocumentNumber,
   fetchCourseUploadLimits, uploadCourseFile,
   previewStaffBookingLink, updateStaffBookingLink, releaseStaffBookingLinkHold, type StaffBookingLink,
@@ -25,7 +25,7 @@ import { payrollMonthRange } from '@/utils/payrollDates'
 import { getStaffBookingDraftStore, useBookingStore } from '@/store/bookingStore'
 import { useSiteLink } from '@/hooks/useSiteBasePath'
 import ManualNotificationComposer from '../components/ManualNotificationComposer'
-import InsuranceCalendar, { insuranceDayRecords } from '../components/InsuranceCalendar'
+import InsuranceCalendar from '../components/InsuranceCalendar'
 import InsuranceReminderDialog from '../components/InsuranceReminderDialog'
 import InsuranceLedgerPanel from '../components/InsuranceLedgerPanel'
 import { useInsuranceRequestKey } from '../components/useInsuranceRequestKey'
@@ -890,25 +890,30 @@ function InsurancePanel() {
   const [reminder, setReminder] = useState<{id:number;field:'insurance'|'waiver'}|null>(null)
   const [expandedId, setExpandedId] = useState<number | null>(null)
   const [showIneligible, setShowIneligible] = useState(false)
-  const { data, isLoading, isError, refetch } = useQuery({
-    queryKey: ['admin', 'insurance-records', status, showIneligible],
-    queryFn: () => fetchInsuranceRecords(status, showIneligible),
-  })
-  const rows = data?.rows ?? []
   const [search, setSearch] = useState('')
+  const [appliedSearch, setAppliedSearch] = useState('')
   const [page, setPage] = useState(1)
-  const filteredRows = useMemo(() => {
-    const keyword = search.trim().toLowerCase()
-    return rows.filter(row => (processingStatus === 'all' || (processingStatus === 'ineligible'
-      ? (row.insurance_qualification?.status ?? row.insurance_processing_status) === 'ineligible'
-      : row.insurance_processing_status === processingStatus))
-      && (!keyword || `${row.member_name} ${row.sn} ${row.order_number} ${row.campus_name}`.toLowerCase().includes(keyword)))
-  }, [rows, search, processingStatus])
-  const pageSize = 20
-  const datedRows = selectedDate ? insuranceDayRecords(filteredRows,selectedDate) : filteredRows
-  const pageCount = Math.max(Math.ceil(datedRows.length / pageSize), 1)
-  const currentPage = Math.min(page, pageCount)
-  const visibleRows = datedRows.slice((currentPage - 1) * pageSize, currentPage * pageSize)
+  // Debounce only: apply the typed search and reset paging in one render so a
+  // search started on page 2+ sends a single request. Never repeats on its own.
+  useEffect(() => {
+    const next = search.trim()
+    if (next === appliedSearch) return
+    const timer = window.setTimeout(() => { setAppliedSearch(next); setPage(1); setExpandedId(null) }, 300)
+    return () => window.clearTimeout(timer)
+  }, [search, appliedSearch])
+  // Filters, search and paging run on the server; the console never loads the whole list.
+  const query = { status, includeIneligible: showIneligible, processingStatus, courseDate: selectedDate, search: appliedSearch, page }
+  const { data, isLoading, isError, refetch } = useQuery({
+    queryKey: ['admin', 'insurance-records', query],
+    queryFn: () => fetchInsuranceRecords(query),
+    placeholderData: keepPreviousData,
+    retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false, refetchInterval: false,
+  })
+  const visibleRows = data?.rows ?? []
+  const total = data?.total ?? 0
+  const pageSize = INSURANCE_PAGE_SIZE
+  const pageCount = Math.max(data?.totalPages ?? 1, 1)
+  const currentPage = Math.min(data?.page ?? page, pageCount)
   const exportList = useMutation({
     mutationFn: () => exportInsuranceRecords(status, showIneligible, processingStatus, selectedDate, search),
     onSuccess: (blob) => {
@@ -942,11 +947,11 @@ function InsurancePanel() {
         <button type="button" className={`${inputClass} sm:w-auto`} disabled={isLoading || isError || exportList.isPending} onClick={() => exportList.mutate()}>
           {exportList.isPending ? '匯出中…' : '匯出名單 CSV'}
         </button>
-        <input aria-label="搜尋學員、訂單或校區" className={`${inputClass} sm:max-w-xs`} placeholder="搜尋學員、訂單或校區" value={search} onChange={event => { setSearch(event.target.value); setPage(1); setExpandedId(null) }} />
+        <input aria-label="搜尋學員、訂單或校區" className={`${inputClass} sm:max-w-xs`} placeholder="搜尋學員、訂單或校區" value={search} onChange={event => setSearch(event.target.value)} />
       </div>
     </div>
     {isLoading ? <Loader2 aria-label="載入資料中" className="mt-4 animate-spin" /> : isError ? <div role="alert" className="mt-4 text-sm text-red-600 dark:text-red-400">資料載入失敗，請稍後重試。<button className="ml-3 min-h-11 underline" onClick={() => refetch()}>重新載入</button></div> : <>
-      <InsuranceCalendar rows={filteredRows} showIneligible={showIneligible} selectedDate={selectedDate} onSelect={date=>{setSelectedDate(date);setPage(1);setExpandedId(null)}} />
+      <InsuranceCalendar counts={data?.calendar ?? {}} showIneligible={showIneligible} selectedDate={selectedDate} onSelect={date=>{setSelectedDate(date);setPage(1);setExpandedId(null)}} />
       <div className="mt-4 space-y-3">{visibleRows.map(row => <div key={row.id} className="rounded-lg border border-gray-200 p-4 dark:border-gray-700">
         <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
           <div className="min-w-0"><b className="text-gray-900 dark:text-white">{row.member_name}</b><p className="break-words text-xs text-gray-500 dark:text-gray-400">{[row.sn || row.order_number, row.campus_name, row.course_dates.join('、')].filter(Boolean).join(' · ')}</p><p className="mt-2 text-xs text-gray-600 dark:text-gray-300">保險資料：{insuranceBlocked(row) ? '暫停收件' : row.insurance_id_needs_review ? '證件待核對' : row.insurance_requires_update ? '題目已更新，待補' : row.insurance_completed_at ? '已填寫／已確認' : '待補'}　聲明書：{row.waiver_requires_resign ? '需重新簽署（課程或文件已更新）' : row.waiver_completed_at ? '已完成／已確認' : '待補'}</p><p className="mt-2 flex flex-wrap items-center gap-2 text-xs text-gray-600 dark:text-gray-300"><span className={`rounded px-2 py-1 ${insuranceStatusColors[row.insurance_processing_status] ?? ''}`}><span className="sr-only">投保進度：</span>{insuranceStatusLabel(row.insurance_processing_status)}</span><InsuranceQualification row={row} /><span>投保金額：{row.insurance_premium_amount === null ? '尚未填寫' : `${row.insurance_premium_currency} ${row.insurance_premium_amount}`}</span></p></div>
@@ -962,8 +967,8 @@ function InsurancePanel() {
         {row.insurance_cutoff_error && <p className="mt-2 text-xs text-amber-800 dark:text-amber-200">{row.insurance_cutoff_error}</p>}
         {!row.can_mark_complete && <p className="mt-3 text-xs text-gray-500 dark:text-gray-400">學員填寫資料與聲明書僅供查看，不能修改或標記完成。{canProcessInsurance(row) && '可在「查看資料」維護投保作業回報。'}</p>}
         {expandedId === row.id && <InsuranceDetail id={row.id} />}
-      </div>)}{!visibleRows.length && <Empty text={rows.length ? '找不到符合條件的學員。' : status === 'missing' ? '目前沒有待補的學員；可切換全部資料查看。' : '目前沒有符合完成狀態的學員資料。'} />}</div>
-      {datedRows.length > pageSize && <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-xs text-gray-500 dark:text-gray-400"><span>共 {datedRows.length} 位，顯示第 {(currentPage - 1) * pageSize + 1}–{Math.min(currentPage * pageSize, datedRows.length)} 位</span><div className="flex gap-2"><button disabled={currentPage === 1} onClick={() => { setPage(value => Math.max(value - 1, 1)); setExpandedId(null) }} className="min-h-11 rounded-lg border border-gray-200 px-3 py-2 disabled:opacity-40 dark:border-gray-600">上一頁</button><span className="px-2 py-2">{currentPage} / {pageCount}</span><button disabled={currentPage === pageCount} onClick={() => { setPage(value => Math.min(value + 1, pageCount)); setExpandedId(null) }} className="min-h-11 rounded-lg border border-gray-200 px-3 py-2 disabled:opacity-40 dark:border-gray-600">下一頁</button></div></div>}
+      </div>)}{!visibleRows.length && <Empty text={data?.baseTotal ? '找不到符合條件的學員。' : status === 'missing' ? '目前沒有待補的學員；可切換全部資料查看。' : '目前沒有符合完成狀態的學員資料。'} />}</div>
+      {total > pageSize && <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-xs text-gray-500 dark:text-gray-400"><span>共 {total} 位，顯示第 {(currentPage - 1) * pageSize + 1}–{Math.min(currentPage * pageSize, total)} 位</span><div className="flex gap-2"><button disabled={currentPage === 1} onClick={() => { setPage(Math.max(currentPage - 1, 1)); setExpandedId(null) }} className="min-h-11 rounded-lg border border-gray-200 px-3 py-2 disabled:opacity-40 dark:border-gray-600">上一頁</button><span className="px-2 py-2">{currentPage} / {pageCount}</span><button disabled={currentPage === pageCount} onClick={() => { setPage(Math.min(currentPage + 1, pageCount)); setExpandedId(null) }} className="min-h-11 rounded-lg border border-gray-200 px-3 py-2 disabled:opacity-40 dark:border-gray-600">下一頁</button></div></div>}
     </>}
     {reminder && <InsuranceReminderDialog {...reminder} onClose={()=>{setReminder(null);qc.invalidateQueries({queryKey:['admin','insurance-records']})}} />}
   </section>

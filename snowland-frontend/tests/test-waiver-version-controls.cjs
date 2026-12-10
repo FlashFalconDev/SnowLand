@@ -13,13 +13,17 @@ function harness(patch={}, eligibilityEnabled=false, additionalRows=[]){
  const context=vm.createContext({React,exports:{},cardClass:'',inputClass:'',
   useQueryClient:()=>({invalidateQueries(){}}),useNotification:()=>({success(){},error(){}}),
   useState:initial=>{const slot=cursor++;if(!(slot in states))states[slot]=initial;return[states[slot],value=>states[slot]=typeof value==='function'?value(states[slot]):value]},
-  useMemo:callback=>callback(),useQuery:({queryKey})=>{
-   const rows=[row,...additionalRows].filter(record=>queryKey.at(-1)===true||record.insurance_processing_status!=='ineligible')
-   return {data:{rows,eligibilityEnabled},isLoading:false,isError:false,refetch(){}}
+  useMemo:callback=>callback(),useEffect(){},keepPreviousData:undefined,window:{setTimeout(){},clearTimeout(){}},
+  INSURANCE_PAGE_SIZE:20,useQuery:({queryKey})=>{
+   // Mirror the server: include_ineligible and processing_status are applied by the API.
+   const query=queryKey.at(-1)
+   const rows=[row,...additionalRows].filter(record=>(query.includeIneligible||record.insurance_processing_status!=='ineligible')
+     &&(query.processingStatus==='all'||record.insurance_processing_status===query.processingStatus))
+   return {data:{rows,eligibilityEnabled,total:rows.length,page:1,totalPages:1,baseTotal:rows.length,calendar:{}},isLoading:false,isError:false,refetch(){}}
   },
   fetchAdminMe:()=>{}, useSiteLink:path=>path, hasAdminPermission:()=>false,
   useMutation:()=>({isPending:false,mutate(){}}),InsuranceCalendar:()=>null,InsuranceDetail:()=>null,
-  InsuranceReminderDialog:Dialog,insuranceDayRecords:rows=>rows,Empty:()=>null,Loader2:()=>null,
+  InsuranceReminderDialog:Dialog,Empty:()=>null,Loader2:()=>null,
  })
  vm.runInContext(compile(source.slice(source.indexOf('const insuranceStatuses ='),source.indexOf('function InsuranceDetail('))),context)
  const render=()=>{cursor=0;return context.InsurancePanel()}

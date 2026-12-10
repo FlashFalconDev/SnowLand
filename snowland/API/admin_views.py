@@ -20,7 +20,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.conf import settings
 from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
-from django.db.models import Case, Count, Exists, Max, OuterRef, Prefetch, Q, Subquery, Sum, Value, When
+from django.db.models import Case, Count, Exists, F, Max, OuterRef, Prefetch, Q, Subquery, Sum, Value, When
 from django.db.models import CharField as ModelCharField
 from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Cast, Coalesce, Concat, Lower, Replace
@@ -133,6 +133,7 @@ from .admin_serializers import (
     OrderRevisionAdminSerializer,
     StaffBookingLinkAdminSerializer,
     InsuranceRecordAdminSerializer,
+    insurance_record_access,
     InsuranceRecordDetailAdminSerializer,
     InsuranceProcessingInputSerializer,
     InsuranceIdentityCorrectionInputSerializer,
@@ -3808,7 +3809,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         qs = exclude_test_orders(MemberDetail.objects.live(), 'reservation__group').filter(
             reservation__group__client=self.request.tenant,
         ).select_related(
-            'user', 'guardian', 'reservation__group__campus', 'reservation__group__client'
+            'user', 'guardian', 'learner', 'reservation__group__campus', 'reservation__group__client'
         ).prefetch_related('reservation__bookings')
         if self.action in ('list', 'retrieve'):
             qs = with_insurance_history(qs)
@@ -3837,29 +3838,59 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         if self.action == 'list' and self.request.tenant.internal_code != 'snowland':
             if self.request.query_params.get('include_ineligible') != '1':
                 qs = qs.exclude(insurance_processing_status='ineligible')
-            processing_status = self.request.query_params.get('processing_status')
-            if processing_status in dict(MemberDetail.INSURANCE_PROCESSING_CHOICES):
-                qs = qs.filter(insurance_processing_status=processing_status)
-        # Ordering by a related booking date makes SQL include that date in the
-        # DISTINCT result, so one member appears once per course day.  The
-        # serializer already returns all course dates; keep one row per member.
-        return qs.order_by('id').distinct()
+        # The list applies processing_status, search and course_date after the
+        # status summary so it can report the unfiltered total and calendar.
+        if self.action == 'list':
+            # The list reads every in-scope row; the signed waiver text is only
+            # shown by retrieve, so keep that TEXT column out of the bulk query.
+            qs = qs.defer('waiver_document_snapshot')
+        # Every join above is a forward FK and history checks are EXISTS
+        # subqueries, so each member is one row without DISTINCT.  Do not order
+        # by a related booking date: that would repeat a member per course day.
+        return qs.order_by('id')
 
-    def list(self, request, *args, **kwargs):
+    INSURANCE_PAGE_SIZE = 20
+
+    @staticmethod
+    def _insurance_summary(evaluator, member):
+        """Fields needed to filter, count and export one row, without the page payload."""
+        return {
+            'member': member,
+            'member_name': evaluator.get_member_name(member),
+            'sn': evaluator.get_sn(member),
+            'order_number': member.reservation.group.order_number,
+            'campus_name': member.reservation.group.campus.name if member.reservation.group.campus_id else '',
+            'course_dates': [str(day) for day in evaluator.get_course_dates(member)],
+            'insurance_qualification': evaluator.get_insurance_qualification(member),
+            'insurance_processing_status': member.insurance_processing_status,
+            'insurance_completed_at': member.insurance_completed_at,
+            'insurance_id_needs_review': evaluator.get_insurance_id_needs_review(member),
+            'insurance_requires_update': evaluator.get_insurance_requires_update(member),
+            'waiver_completed_at': member.waiver_completed_at,
+            'waiver_requires_resign': evaluator.get_waiver_requires_resign(member),
+        }
+
+    @staticmethod
+    def _summary_ineligible(row):
+        qualification = row['insurance_qualification']
+        return (qualification['status'] if qualification else row['insurance_processing_status']) == 'ineligible'
+
+    def _filtered_summaries(self, request, context):
+        """Apply every list filter once on lightweight summaries.
+
+        Returns (status_rows, filtered_rows, dated_rows): status_rows follow the
+        status/include_ineligible scope, filtered_rows add processing_status and
+        search, dated_rows add course_date.
+        """
         from booking.insurance_eligibility import insurance_exempt
 
-        response = wrap_list(self.get_queryset(), self.get_serializer_class(), request)
-        status_filter = request.query_params.get('status')
-        snowland = request.tenant.internal_code == 'snowland'
-        if snowland:
-            rows = response.data['data']['list']
-            if request.query_params.get('include_ineligible') != '1':
+        params = request.query_params
+        evaluator = self.get_serializer_class()(context=context)
+        rows = [self._insurance_summary(evaluator, member) for member in self.get_queryset()]
+        status_filter = params.get('status')
+        if request.tenant.internal_code == 'snowland':
+            if params.get('include_ineligible') != '1':
                 rows = [row for row in rows if not insurance_exempt(row['insurance_qualification'])]
-            processing_status = request.query_params.get('processing_status')
-            if processing_status == 'ineligible':
-                rows = [row for row in rows if insurance_exempt(row['insurance_qualification'])]
-            elif processing_status in dict(MemberDetail.INSURANCE_PROCESSING_CHOICES):
-                rows = [row for row in rows if row['insurance_processing_status'] == processing_status]
             if status_filter in {'missing', 'completed'}:
                 rows = [row for row in rows if (status_filter == 'completed') == bool(
                     row['waiver_completed_at'] and not row['waiver_requires_resign']
@@ -3868,33 +3899,95 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                         and not row['insurance_requires_update']
                     ))
                 )]
-            response.data['data'].update(list=rows, total=len(rows))
+        status_rows = rows
+        processing_status = params.get('processing_status')
+        if processing_status == 'ineligible':
+            rows = [row for row in rows if self._summary_ineligible(row)]
+        elif processing_status in dict(MemberDetail.INSURANCE_PROCESSING_CHOICES):
+            rows = [row for row in rows if row['insurance_processing_status'] == processing_status]
+        search = (params.get('search') or '').strip().lower()
+        if search:
+            rows = [row for row in rows if search in ' '.join(
+                row[key] or '' for key in ('member_name', 'sn', 'order_number', 'campus_name')
+            ).lower()]
+        filtered_rows = rows
+        course_date = (params.get('course_date') or '').strip()
+        if course_date:
+            rows = [row for row in rows if course_date in row['course_dates']]
+        return status_rows, filtered_rows, rows
+
+    @classmethod
+    def _insurance_calendar(cls, rows):
+        """Per-day counts matching the console calendar legend."""
+        calendar = {}
+        for row in rows:
+            qualification = row['insurance_qualification'] or {}
+            needs_insurance = (qualification.get('status') != 'ineligible'
+                               and qualification.get('reason') != 'needs_manual_review')
+            missing = needs_insurance and (not row['insurance_completed_at'] or row['insurance_id_needs_review'])
+            insured = row['insurance_processing_status'] == 'insured'
+            ineligible = cls._summary_ineligible(row)
+            for day in set(row['course_dates']):
+                counts = calendar.setdefault(day, {
+                    'total': 0, 'missing': 0, 'filled': 0, 'outstanding': 0, 'insured': 0, 'ineligible': 0,
+                })
+                counts['total'] += 1
+                counts['missing'] += int(missing)
+                counts['filled'] += int(needs_insurance and not missing)
+                counts['insured'] += int(insured)
+                counts['ineligible'] += int(ineligible)
+                counts['outstanding'] = counts['total'] - counts['insured'] - counts['ineligible']
+        return dict(sorted(calendar.items()))
+
+    def list(self, request, *args, **kwargs):
+        params = request.query_params
+        context = {**self.get_serializer_context(), 'insurance_access': insurance_record_access(request), 'waiver_documents': {}}
+        status_rows, filtered_rows, rows = self._filtered_summaries(request, context)
+        snowland = request.tenant.internal_code == 'snowland'
+        if params.get('export') == 'csv':
+            return self._export_summary(rows, snowland=snowland)
+
+        try:
+            page = max(int(params.get('page', 1)), 1)
+        except (TypeError, ValueError):
+            page = 1
+        try:
+            page_size = min(max(int(params.get('page_size', self.INSURANCE_PAGE_SIZE)), 1), 100)
+        except (TypeError, ValueError):
+            page_size = self.INSURANCE_PAGE_SIZE
+        total = len(rows)
+        total_pages = (total + page_size - 1) // page_size if total else 0
+        if total_pages and page > total_pages:
+            page = total_pages
+        if not total_pages:
+            page = 1
+        start = (page - 1) * page_size
+        page_members = [row['member'] for row in rows[start:start + page_size]]
+        serializer = self.get_serializer_class()(page_members, many=True, context=context)
         enabled, _ = insurance_eligibility_settings(request.tenant)
-        response.data['data']['insurance_eligibility_enabled'] = enabled
-        if request.query_params.get('export') == 'csv':
-            return self._export_summary(response.data['data']['list'], request.query_params, snowland=snowland)
-        return response
+        return Response({'code': 200, 'msg': 'OK', 'data': {
+            'list': serializer.data,
+            'total': total,
+            'page': page,
+            'page_size': page_size,
+            'total_pages': total_pages,
+            'base_total': len(status_rows),
+            'calendar': self._insurance_calendar(filtered_rows),
+            'insurance_eligibility_enabled': enabled,
+        }})
 
     @staticmethod
-    def _export_summary(records, params, *, snowland):
+    def _export_summary(records, *, snowland):
         from .dashboard_reports import csv_report
 
-        date = params.get('course_date')
-        search = (params.get('search') or '').strip().lower()
         labels = dict(MemberDetail.INSURANCE_PROCESSING_CHOICES)
         rows = [['學員', '訂單編號', '校區', '課程日期', '投保進度']]
         if snowland:
             rows[0].append('投保資格')
         for record in records:
-            course_dates = [str(course_date) for course_date in record['course_dates']]
-            if date and date not in course_dates:
-                continue
-            searchable = ' '.join(record[key] or '' for key in ('member_name', 'sn', 'order_number', 'campus_name'))
-            if search and search not in searchable.lower():
-                continue
             rows.append([
                 record['member_name'], record['sn'] or record['order_number'], record['campus_name'],
-                '、'.join(course_dates), labels.get(record['insurance_processing_status'], '待行政確認'),
+                '、'.join(record['course_dates']), labels.get(record['insurance_processing_status'], '待行政確認'),
             ])
             if snowland:
                 rows[-1].append(record['insurance_qualification']['label'])
@@ -4680,51 +4773,94 @@ def customers_list(request, client_code):
         scoped_groups = scoped_groups.filter(campus_id__in=_campus_ids(request))
     from .member_loyalty import visible_customer_ids
     from booking.models import MemberLoyaltyAccount
-    user_ids = visible_customer_ids(request, hide_archived_only=True)
-    users = User.objects.filter(id__in=[uid for uid in user_ids if uid])
-    loyalty_accounts = {account.user_id: account for account in MemberLoyaltyAccount.objects.filter(client=tenant, user_id__in=user_ids)}
     from Client.models import ClientMemberProfile
-    member_names = dict(ClientMemberProfile.objects.filter(client=tenant,user_id__in=user_ids).values_list('user_id','display_name'))
+    params = request.query_params
+    user_ids = {uid for uid in visible_customer_ids(request, hide_archived_only=True) if uid}
+    users = User.objects.filter(id__in=user_ids).order_by('pk')
+    member_names = ClientMemberProfile.objects.filter(client=tenant).exclude(display_name='')
+
+    if params.get('view') == 'merge_targets':
+        # The merge picker needs every visible account but none of the order totals.
+        denied = _require_admin_permission(request, 'member_merge')
+        if denied:
+            return denied
+        rows = list(users.only('id', 'username', 'email', 'is_active'))
+        names = dict(member_names.filter(user_id__in=user_ids).values_list('user_id', 'display_name'))
+        flags = _customer_staff_flags([u.pk for u in rows], tenant)
+        data = [{'id': u.pk, 'name': names.get(u.pk) or u.username or u.email, 'email': u.email,
+                 'is_active': u.is_active, 'is_manager': flags[u.pk][0], 'is_coach': flags[u.pk][1]} for u in rows]
+        return Response({'code': 200, 'msg': 'OK', 'data': {'list': data, 'total': len(data)}})
+
+    single = params.get('id')
+    if single:
+        try:
+            parsed = int(single)
+        except (TypeError, ValueError):
+            parsed = 0
+        # Out-of-range ids would overflow the database integer; treat them as no match.
+        users = users.filter(pk=parsed) if 1 <= parsed <= 2**63 - 1 else users.none()
+    search = (params.get('search') or '').strip()
+    if search:
+        named = member_names.filter(user_id__in=user_ids)
+        users = users.filter(
+            Q(email__icontains=search)
+            | Q(pk__in=named.filter(display_name__icontains=search).values('user_id'))
+            | (~Q(pk__in=named.values('user_id')) & Q(username__icontains=search))
+        )
+
+    try:
+        page = max(int(params.get('page', 1)), 1)
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        page_size = min(max(int(params.get('page_size', 20)), 1), 100)
+    except (TypeError, ValueError):
+        page_size = 20
+    total = users.count()
+    total_pages = (total + page_size - 1) // page_size if total else 0
+    if total_pages and page > total_pages:
+        page = total_pages
+    if not total_pages:
+        page = 1
+    start = (page - 1) * page_size
+    page_users = list(users[start:start + page_size])
+    page_ids = [u.pk for u in page_users]
+
+    # Aggregate per page instead of querying orders, payments and learners per user.
+    order_stats = {row['user_id']: row for row in scoped_groups.filter(user_id__in=page_ids).order_by().values(
+        'user_id').annotate(count=Count('id'), last_visit=Max('created_at'))}
+    spent = dict(Reservation.objects.live().filter(group__in=scoped_groups, group__user_id__in=page_ids).order_by().values(
+        'group__user_id').annotate(total=Sum('payment_amount')).values_list('group__user_id', 'total'))
+    latest_details = {}
+    details = MemberDetail.objects.live().filter(
+        user_id__in=page_ids, reservation__group__in=scoped_groups, reservation__group__user_id=F('user_id'),
+    ).order_by('user_id', '-created_at', '-pk').values('user_id', 'age_range', 'snowboard_skills', 'ski_skills')
+    for detail in details:
+        latest_details.setdefault(detail['user_id'], detail)
+    loyalty_accounts = {account.user_id: account for account in MemberLoyaltyAccount.objects.filter(client=tenant, user_id__in=page_ids)}
+    names = dict(member_names.filter(user_id__in=page_ids).values_list('user_id', 'display_name'))
+    flags = _customer_staff_flags(page_ids, tenant)
 
     data = []
-    for u in users:
-        groups = scoped_groups.filter(user=u)
-        total_spent = 0
-        last_visit = None
-        for g in groups:
-            for r in g.reservations.live().all():
-                total_spent += (r.payment_amount or 0)
-            if not last_visit or g.created_at > last_visit:
-                last_visit = g.created_at
-
-        # 從 MemberDetail 取最近的滑雪程度
-        latest_md = MemberDetail.objects.live().filter(
-            reservation__group__in=groups,
-            user=u,
-        ).order_by('-created_at').first()
-
-        # 取 UserProfile（is_manager / is_coach）
-        try:
-            from Control.models import UserProfile
-            profile = staff_profile(u, tenant)
-        except Exception:
-            profile = None
-
+    for u in page_users:
+        stats = order_stats.get(u.pk) or {}
+        last_visit = stats.get('last_visit')
+        latest_md = latest_details.get(u.pk)
         data.append({
             'id': u.id,
-            'name': member_names.get(u.pk) or u.username or u.email,
+            'name': names.get(u.pk) or u.username or u.email,
             'email': u.email,
             'phone': '',
-            'total_reservations': groups.count(),
-            'total_spent': total_spent,
+            'total_reservations': stats.get('count', 0),
+            'total_spent': spent.get(u.pk) or 0,
             'last_visit': last_visit.strftime('%Y-%m-%d') if last_visit else '',
-            'age_range': latest_md.age_range if latest_md else '',
-            'snowboard_skills': list(latest_md.snowboard_skills) if latest_md and latest_md.snowboard_skills else [],
-            'ski_skills': list(latest_md.ski_skills) if latest_md and latest_md.ski_skills else [],
+            'age_range': latest_md['age_range'] if latest_md else '',
+            'snowboard_skills': list(latest_md['snowboard_skills']) if latest_md and latest_md['snowboard_skills'] else [],
+            'ski_skills': list(latest_md['ski_skills']) if latest_md and latest_md['ski_skills'] else [],
             'notes': '',
             'is_active': u.is_active,
-            'is_manager': bool(profile and profile.is_manager),
-            'is_coach': bool(profile and profile.is_coach),
+            'is_manager': flags[u.pk][0],
+            'is_coach': flags[u.pk][1],
             'loyalty': ({'alumni_verified': loyalty_accounts[u.id].alumni_verified,
                          'points': loyalty_accounts[u.id].points,
                          'previous_points': loyalty_accounts[u.id].previous_points}
@@ -4733,8 +4869,30 @@ def customers_list(request, client_code):
 
     return Response({
         'code': 200, 'msg': 'OK',
-        'data': {'list': data, 'total': len(data)},
+        'data': {'list': data, 'total': total, 'page': page, 'page_size': page_size, 'total_pages': total_pages},
     })
+
+
+def _customer_staff_flags(user_ids, tenant):
+    """Bulk version of staff_profile(user, tenant) -> (is_manager, is_coach)."""
+    from Control.models import TenantStaffMembership, UserProfile
+
+    memberships = {row.user_id: row for row in TenantStaffMembership.objects.filter(client=tenant, user_id__in=user_ids)}
+    legacy = {row.user_id: row for row in UserProfile.objects.filter(user_id__in=user_ids)}
+    coaches = set(Coach.objects.filter(client=tenant, user_id__in=user_ids).values_list('user_id', flat=True))
+    flags = {}
+    for user_id in user_ids:
+        current = memberships.get(user_id)
+        profile = legacy.get(user_id)
+        if current is not None:
+            flags[user_id] = (bool(current.is_manager), bool(current.is_coach))
+        elif profile and profile.is_manager and profile.manager_client_id == tenant.pk:
+            flags[user_id] = (True, bool(profile.is_coach))
+        elif profile and profile.is_coach and user_id in coaches:
+            flags[user_id] = (False, True)
+        else:
+            flags[user_id] = (False, False)
+    return flags
 
 
 # ==================== Scheduling (Booking 列表) ====================
