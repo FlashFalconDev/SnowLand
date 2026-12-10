@@ -666,7 +666,7 @@ class OrderImportTests(ImportFixtures, TestCase):
         preview = self.preview(content=content.getvalue())
         self.assertEqual(preview['summary']['committable'], 1)
         self.assertEqual(preview['order_results'][0]['amount'], 1000)
-        self.assertNotIn('3123456789', preview['order_results'][0]['group_key'])
+        self.assertEqual(preview['order_results'][0]['group_key'], '3123456789')
         self.assertEqual(self.commit(preview)['summary']['created'], 1)
         payment = Payment.objects.get()
         self.assertEqual(payment.bank_posted_date, date.today())

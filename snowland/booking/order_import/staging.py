@@ -24,8 +24,8 @@ from booking.scheduler import check_manual_assignment, coaches_covering_bookings
 from .parser import GENERAL, HEADERS, MAX_CELL, InputRow, blank, parse_file
 from .service import (
     COACH_MESSAGES, MEMBER_MESSAGES, PREVIEW_TTL, SOURCE, CommitError, already_imported, batch_cipher, create_order, has_error,
-    import_balance_setup, json_bytes, lesson_units, lock_batch, order_fingerprint, order_result, placement_issues, purge_expired_previews, resort_slot,
-    serialize,
+    import_balance_setup, json_bytes, lesson_units, lock_batch, mask_contact_key, order_fingerprint, order_result, placement_issues,
+    purge_expired_previews, resort_slot, serialize, split_reason_issues,
 )
 from .validation import (
     ABILITY, ADDON_FEE, CAMPUS, COACH, COACH_FEE, CUSTOMER_COACH, DAY, DISCOUNT, EMAIL, END, EQUIPMENT, FEE,
@@ -70,7 +70,7 @@ class Candidate:
     def result(self, status=None, **extra):
         if status is None:
             status = 'error' if has_error(self.issues) else 'full' if self.full else 'ready'
-        return order_result(
+        return mask_contact_key(order_result(
             self.first, self.key, status, self.issues,
             source_rows=len(self.rows), source_row_numbers=[row.number for row in self.rows],
             lessons=len(self.order.lessons) if self.order else len(self.totals.get('lesson_amounts', [])),
@@ -93,7 +93,7 @@ class Candidate:
                 item['code'] in MANUAL_ASSIGNMENT_CODES for item in self.issues if item['level'] == 'error'
             ),
             **self.totals, **extra,
-        )
+        ), self.rows)
 
     @property
     def full(self):
@@ -404,6 +404,11 @@ def prepare_candidates(tenant, entries, *, lock=False):
         if key_counts[candidate.key] > 1:
             candidate.add_issue('source_order_conflict', '同一批次的不同待確認單使用相同匯入單號。', KEY)
     proposed_assignments(tenant, candidates)
+    for candidate in candidates:
+        if candidate.order is not None and not any(
+            item['level'] == 'error' and item['code'] not in MANUAL_ASSIGNMENT_CODES for item in candidate.issues
+        ):
+            candidate.issues.extend(split_reason_issues(candidate.key, candidate.order.lessons, candidate.assignments))
     return candidates
 
 
@@ -414,7 +419,7 @@ def draft_rows(results, candidates):
         for result in results if result['row_number'] in by_order
         for row in by_order[result['row_number']].rows
         for finding in ([item for item in result['issues'] if item['row_number'] == row.number] or [
-            issue(row.number, by_order[result['row_number']].key, 'ok', 'ok', '欄位驗證通過'),
+            {**issue(row.number, by_order[result['row_number']].key, 'ok', 'ok', '欄位驗證通過'), 'group_key': result['group_key']},
         ])
     ]
 
@@ -548,7 +553,9 @@ def edited_rows(rows, edits):
 
 
 def issue_keys(findings):
-    return {(item['level'], item['code'], item['row_number'], item['message_zh'], tuple(item['columns'])) for item in findings}
+    # Split explanations are informational and follow the current coach proposal; they never block a confirmation.
+    return {(item['level'], item['code'], item['row_number'], item['message_zh'], tuple(item['columns']))
+            for item in findings if item['code'] != 'split_reason'}
 
 
 def review_result_token(result):

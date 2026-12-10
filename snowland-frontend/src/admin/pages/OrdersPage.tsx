@@ -375,7 +375,7 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
         <div className="flex flex-col sm:flex-row gap-3">
           <div className="relative flex-1">
             <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
-            <input type="text" aria-label="搜尋訂單" value={searchInput} onChange={(e) => setSearchInput(e.target.value)} placeholder="單號、聯絡人／訂課人／學員、Email、電話、匯款後五碼"
+            <input type="text" aria-label="搜尋訂單" value={searchInput} onChange={(e) => setSearchInput(e.target.value)} placeholder="單號、原匯入單號、聯絡人／訂課人／學員、Email、電話、匯款後五碼"
               className="w-full pl-9 pr-4 py-2 bg-gray-50 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 rounded-lg text-sm dark:text-white focus:outline-none focus:ring-2 focus:ring-[#8b5cf6]/30" />
           </div>
           <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}
@@ -1232,6 +1232,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                   </button>
                 </div> : <span>未設定</span>}
               </div>
+              {order.source_order_number && <div className="mt-2 flex justify-between gap-3"><span className="shrink-0 text-gray-500 dark:text-gray-400">原匯入訂單編號</span><span className="min-w-0 break-words text-right font-mono">{order.source_order_number}</span></div>}
               <div className="mt-2 flex justify-between gap-3"><span className="text-gray-500 dark:text-gray-400">校區</span><b className="text-right">{[order.campus_name, order.campus_code].filter(Boolean).join(' · ') || '未設定'}</b></div>
               <div className="mt-2 flex justify-between gap-3"><span className="shrink-0 text-gray-500 dark:text-gray-400">原始來源</span><span className="min-w-0 break-words text-right">{order.marketing_source || '未填寫'}{order.marketing_source_detail ? ` · ${order.marketing_source_detail}` : ''}</span></div>
               <OrderMarketingSource key={order.id}

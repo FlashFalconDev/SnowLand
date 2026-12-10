@@ -2200,6 +2200,11 @@ class OrderAdminViewSet(ModelViewSet):
                     search_q |= Q(id=int(order_id_match.group(1)))
                 except ValueError:
                     pass
+            if len(search) >= 3:
+                # 原匯入訂單編號（匯入檔 B 欄）存在付款 DataJSON，精確比對以免短字串誤撈。
+                search_q |= Exists(Payment.objects.live().filter(
+                    reservation_group_id=OuterRef('pk'), DataJSON__source_order_number=search,
+                ))
             qs = qs.filter(search_q)
 
         status_filter = (params.get('status') or '').strip()

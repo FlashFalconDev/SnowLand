@@ -194,6 +194,7 @@ async function verify() {
   assert.match(finalHtml, /第 3 列 · 已排課/)
   assert.match(finalHtml, /第 4 列 · 待教練確認/)
   assert.match(finalHtml, /第 5 列 · 需人工安排 · 此雪場未開啟自動排課/)
+  assert.match(finalHtml, /第 3 列 · 指定教練 · 教練已佔用/)
 
   states = []
   cursor = 0
@@ -231,8 +232,10 @@ async function verify() {
   assert.match(renderToStaticMarkup(tree), /可全部通過 0 張/)
 
   const reviews = []
+  const paymentChoice = issue('invalid_value', 'error', '「付款狀態」（R 欄）請填選項中的值：已付款', 6, 6, ['付款狀態', '付款方式'])
   const pending = {
     ...preview.order_results[1], can_defer_assignment: true,
+    issues: [...preview.order_results[1].issues, paymentChoice],
     member_choices: [{ ref: 'masked-ref', label: 'q＊＊＊@e＊＊＊' }],
     lesson_details: [{ row_number: 6, date: '2026-12-20', start: '09:00', end: '12:00',
       course: '私人課', resort: '測試雪場', coach: null }],
@@ -244,6 +247,9 @@ async function verify() {
       review: operation => { reviews.push(JSON.parse(JSON.stringify(operation))); return Promise.resolve(true) } })
   }
   assert.match(renderToStaticMarkup(pendingCard()), /2026-12-20 09:00–12:00 · 私人課 · 測試雪場/)
+  // Review cards name the columns of each issue, like the preview table and the result list.
+  assert.match(renderToStaticMarkup(pendingCard()), /第 6 列 · 欄位：指定教練 · 教練已佔用/)
+  assert.match(renderToStaticMarkup(pendingCard()), /第 6 列 · 欄位：付款狀態、付款方式 · 「付款狀態」（R 欄）請填選項中的值：已付款/)
   assert.equal(button(pendingCard(), '先建單，待人工排課').props.disabled, true)
   nodes(pendingCard(), node => node.type === 'select')[0].props.onChange({ target: { value: 'masked-ref' } })
   button(pendingCard(), '先建單，待人工排課').props.onClick()
