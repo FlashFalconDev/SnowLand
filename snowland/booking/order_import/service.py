@@ -487,6 +487,12 @@ def row_span(rows):
     return f'第 {"、".join(map(str, numbers))} 列'
 
 
+def coach_label(coach):
+    if coach is None:
+        return '待人工安排'
+    return getattr(coach, 'name', '') or f'教練 #{coach.pk}'
+
+
 def split_reason_issues(key, lessons, assignments):
     """Explain why dated lessons of one order were not combined; read-only, never changes the grouping.
 
@@ -503,9 +509,9 @@ def split_reason_issues(key, lessons, assignments):
     issues, seen = [], set()
     for left, right in zip(ordered, ordered[1:]):
         pair = (unit_of[left.row_number], unit_of[right.row_number])
-        if left.slot.date == right.slot.date or pair[0] == pair[1] or pair in seen:
+        if left.slot.date == right.slot.date or pair[0] == pair[1] or tuple(sorted(pair)) in seen:
             continue
-        seen.add(pair)
+        seen.add(tuple(sorted(pair)))
         left_rows = row_span(lesson.row_number for lesson in units[pair[0]])
         right_rows = row_span(lesson.row_number for lesson in units[pair[1]])
         differences = [
@@ -518,7 +524,7 @@ def split_reason_issues(key, lessons, assignments):
         for index in differences:
             label, column = SPLIT_REASONS[index]
             if index == SPLIT_COACH_INDEX:
-                names = [getattr(assignments.get(lesson.row_number), 'name', None) or '待人工安排' for lesson in (left, right)]
+                names = [coach_label(assignments.get(lesson.row_number)) for lesson in (left, right)]
                 label += f'（{left_rows}：{names[0]}；{right_rows}：{names[1]}）'
             reasons.append(label)
             columns.append(column)

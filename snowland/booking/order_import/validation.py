@@ -76,31 +76,48 @@ def phone_digits(value):
     return digits.lstrip('0')
 
 
+# Separators people type inside phone numbers: spaces, any dash, brackets (checked after NFKC).
+PHONE_SEPARATOR = r'[\s\-‐‑‒–—−()]'
+MOBILE_IN_KEY = re.compile(
+    rf'(?<![0-9])(?:\+{PHONE_SEPARATOR}*)?(?:\(?886{PHONE_SEPARATOR}*(?:0{PHONE_SEPARATOR}*)?|\(?0{PHONE_SEPARATOR}*)'
+    rf'9(?:{PHONE_SEPARATOR}*[0-9]){{8}}(?![0-9])'
+)
+ID_IN_KEY = re.compile(r'(?<![A-Z0-9])[A-Z][12ABCD89][0-9]{8}(?![0-9])', re.IGNORECASE)
+
+
 def order_key_display(key, contact_phones=()):
     """Show an import order number as typed unless it looks like personal data.
 
     redact() masks any 7-15 digit run, which also hides ordinary order numbers such as 260704066,
     2627-001, 20261210-0814 and SL-20261210-000814, so staff cannot tell which order a row is.
-    Order keys therefore use narrower rules. Still masked:
-      * e-mail addresses and Taiwan mobile numbers (09xx-xxx-xxx, +886 9xx…) anywhere in the key;
-      * a whole key shaped like a phone: starting with +, or 0 + 8-9 digits (landline 02-2345-6789);
-      * a whole key shaped like a national ID / resident certificate number (A123456789, AB12345678);
+    Order keys therefore use narrower rules, checked after NFKC (full-width digits, dashes and
+    letters count as their ASCII forms). Still masked:
+      * e-mail addresses anywhere in the key;
+      * Taiwan mobile numbers anywhere in the key: 09 + 8 digits, or 886 / +886 with an optional 0
+        before the 9, with spaces, any dash or brackets between digits ((0912) 345-678, 09123-45678,
+        886 0912-345-678, ０９１２３４５６７８);
+      * a whole key shaped like a phone once separators are removed: starting with +, a mobile number
+        as above, or a landline 0[2-8] + 7-8 digits (02-2345-6789);
+      * national ID / resident certificate numbers (A123456789, AB12345678, ab12345678);
       * a key whose digits equal the order's contact phone (catches 912345678 after Excel dropped the 0).
-    Trade-off: a long digit key that is really a bank account or a foreign phone that is not the
-    contact phone cannot be told apart from an order number and is shown. Messages and other
-    fields keep using redact().
+    Trade-offs: a 10-digit order number starting with 09 cannot be told apart from a mobile number
+    and is masked; keys starting with an 8-digit date (20261210-0814) are not affected because the
+    mobile must not follow another digit. A long digit key that is really a bank account or a foreign
+    phone that is not the contact phone is shown. A key that is not masked is shown exactly as typed;
+    a masked key is shown in its NFKC form. Messages and other fields keep using redact().
     """
     if not key:
         return key
-    value = re.sub(r'[\w.+-]+@[\w.-]+', EMAIL_MASK, key)
-    value = re.sub(r'(?<![0-9])(?:\+?886[ -]?|0)9[0-9]{2}[ -]?[0-9]{3}[ -]?[0-9]{3}(?![0-9])', PHONE_MASK, value)
-    value = re.sub(r'(?<![A-Za-z0-9])[A-Za-z][12ABCD89][0-9]{8}(?![0-9])', ID_MASK, value)
-    compact = re.sub(r'[\s\-‐‑‒–—−()]', '', normalize('NFKC', value))
+    normalized = normalize('NFKC', key)
+    value = re.sub(r'[\w.+-]+@[\w.-]+', EMAIL_MASK, normalized)
+    value = MOBILE_IN_KEY.sub(PHONE_MASK, value)
+    value = ID_IN_KEY.sub(ID_MASK, value)
+    compact = re.sub(PHONE_SEPARATOR, '', value)
     digits = phone_digits(compact) if re.fullmatch(r'\+?[0-9]+', compact) else ''
-    if (re.fullmatch(r'\+[0-9]{7,15}', compact) or re.fullmatch(r'0[2-8][0-9]{7,8}', compact)
+    if (re.fullmatch(r'\+[0-9]{7,15}', compact) or re.fullmatch(r'0[2-8][0-9]{7,8}|\+?(?:09|8860?9)[0-9]{8}', compact)
             or (len(digits) >= 7 and digits in {phone_digits(phone) for phone in contact_phones})):
         return PHONE_MASK
-    return value
+    return key if value == normalized else value
 
 
 def issue(row, key, level, code, message, *columns):
@@ -361,19 +378,32 @@ class ImportOrder:
         return {'name': self.fields[NAME], 'phone': self.fields[PHONE], 'email': self.fields[EMAIL]}
 
 
+# Wording receipts print after 不指定 that still only means "no coach requested" (compared after NFKC,
+# collapsed spaces and casefold). Anything else may name a coach or a customer's condition.
+NO_COACH_PREFERENCE_WORDS = frozenset({
+    'no instructor preference', 'no coach preference', 'no preference', 'any', 'any coach', 'any instructor',
+    'none', 'n/a', '任何教練', '任意教練', '任選', '隨意', '皆可', '都可以',
+})
+NO_COACH_PREFERENCE_PADDING = r'[\s\-–—/|｜:：,，()（）]+'
+
+
 def no_coach_preference(token):
     """Whether a coach cell means 不指定 (no coach requested).
 
-    Besides the exact word, accept 不指定教練 and 不指定 followed by a separator or a Latin letter,
-    e.g. receipts that print 不指定 No Instructor Preference, 不指定-, 不指定（任何教練）.
-    A Chinese character right after 不指定 (不指定教練 A, 不指定王) is not accepted: it may name a
-    coach, so it still goes through the normal coach lookup and errors when no coach matches.
+    The cell must start with 不指定, optionally followed directly by 教練. After trimming spaces and
+    punctuation around the remainder, it must be empty or exactly one of NO_COACH_PREFERENCE_WORDS:
+    不指定, 不指定教練, 不指定-, 不指定 No Instructor Preference, 不指定（任何教練）.
+    Anything else (不指定 Amy, 不指定-Jack, 不指定 王教練, 不指定（不要王教練）, 不指定教練 A,
+    不指定 希望女教練) may name a coach or a condition, so it goes through the normal coach lookup
+    and errors when no coach matches.
     """
     token = ' '.join(normalize('NFKC', token).split())
-    if token in (NO_COACH_PREFERENCE, NO_COACH_PREFERENCE + '教練'):
-        return True
     rest = token.removeprefix(NO_COACH_PREFERENCE)
-    return rest != token and re.match(r'[\s\-/(]|[A-Za-z]', rest) is not None
+    if rest == token:
+        return False
+    rest = rest.removeprefix('教練')
+    rest = re.sub(rf'^{NO_COACH_PREFERENCE_PADDING}|{NO_COACH_PREFERENCE_PADDING}$', '', rest)
+    return not rest or rest.casefold() in NO_COACH_PREFERENCE_WORDS
 
 
 class AmbiguousCoachError(ValueError):

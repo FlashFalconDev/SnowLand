@@ -15,6 +15,7 @@ from booking.order_import.validation import (
     no_coach_preference, order_key_display, redact,
 )
 from booking.tests_order_import import ImportFixtures
+from Client.models import Client
 
 
 def reference_lesson_units(lessons, assignments):
@@ -58,7 +59,8 @@ def lesson(row, day, **changes):
 
 class OrderKeyDisplayTests(SimpleTestCase):
     def test_order_numbers_are_shown_as_typed(self):
-        for key in ('260704066', '20261210-0814', '2627-001', 'SL-20261210-000814', '3123456789', 'EXT-0001'):
+        for key in ('260704066', '20261210-0814', '2627-001', 'SL-20261210-000814', '3123456789', 'EXT-0001',
+                    '20260912-3456', '202609123456789', 'SL12345678', '２６２７－００１'):
             with self.subTest(key=key):
                 self.assertEqual(order_key_display(key), key)
                 self.assertEqual(order_key_display(key, ['0912-345-678']), key)
@@ -71,12 +73,31 @@ class OrderKeyDisplayTests(SimpleTestCase):
                 self.assertIn('遮罩', order_key_display(key))
         self.assertEqual(order_key_display('訂單0912-345-678'), '訂單［電話已遮罩］')
 
+    def test_mobile_numbers_with_any_separator_or_width_are_masked(self):
+        for key in ('(0912) 345-678', '0912–345–678', '0912—345—678', '0912−345−678', '09123-45678',
+                    '0912 345 678', '886 0912-345-678', '886912345678', '8860912345678', '+886 (0)912-345-678',
+                    '＋８８６９１２３４５６７８', '０９１２３４５６７８', '０９１２－３４５－６７８'):
+            with self.subTest(key=key):
+                self.assertEqual(order_key_display(key), '［電話已遮罩］')
+        self.assertEqual(order_key_display('訂單 (0912) 345-678'), '訂單 ［電話已遮罩］')
+        # Accepted trade-off: a 10-digit key starting with 09 looks exactly like a mobile number.
+        self.assertEqual(order_key_display('0987654321'), '［電話已遮罩］')
+
+    def test_id_numbers_are_masked_in_any_case_and_width(self):
+        for key in ('A123456789', 'a123456789', 'AB12345678', 'ab12345678', 'Ａ１２３４５６７８９', 'ａｂ１２３４５６７８',
+                    'A812345678'):
+            with self.subTest(key=key):
+                self.assertEqual(order_key_display(key), '［證號已遮罩］')
+        self.assertEqual(order_key_display('單號 ab12345678'), '單號 ［證號已遮罩］')
+
     def test_key_equal_to_contact_phone_is_masked(self):
         # Excel drops the leading 0 of a mobile number typed as a number.
         self.assertEqual(order_key_display('912345678'), '912345678')
         self.assertEqual(order_key_display('912345678', ['0912-345-678']), '［電話已遮罩］')
         self.assertEqual(order_key_display('912345678', [912345678.0]), '［電話已遮罩］')
         self.assertEqual(order_key_display('260704066', ['0912-345-678']), '260704066')
+        self.assertEqual(order_key_display('912-345-678', ['０９１２３４５６７８']), '［電話已遮罩］')
+        self.assertEqual(order_key_display('２２３４５６７８', ['02-2345-678']), '［電話已遮罩］')
 
     def test_redact_for_messages_and_other_fields_is_unchanged(self):
         self.assertEqual(redact('260704066'), '［電話已遮罩］')
@@ -95,10 +116,14 @@ class ImportTextTests(SimpleTestCase):
 
     def test_no_coach_preference_accepts_only_harmless_suffixes(self):
         for value in ('不指定', '不指定 No Instructor Preference', '不指定　No Instructor Preference', '不指定-',
-                      '不指定（任何教練）', '不指定(any)', '不指定／隨意', '不指定/any', '不指定教練', '不指定No preference'):
+                      '不指定（任何教練）', '不指定(any)', '不指定／隨意', '不指定/any', '不指定教練', '不指定No preference',
+                      '不指定 NO  COACH  PREFERENCE', '不指定 - Any Instructor', '不指定：皆可', '不指定 N/A', '不指定（none）',
+                      '不指定教練（任選）', '不指定｜都可以', '不指定 , 任意教練', '不指定 – no preference'):
             with self.subTest(value=value):
                 self.assertTrue(no_coach_preference(value))
-        for value in ('指定', '不指定教練 A', '不指定王教練', '王不指定', 'Coach 不指定', '', '不 指定'):
+        for value in ('指定', '不指定教練 A', '不指定王教練', '王不指定', 'Coach 不指定', '', '不 指定',
+                      '不指定 Amy', '不指定-Jack', '不指定/Leo', '不指定 王教練', '不指定（不要王教練）', '不指定 希望女教練',
+                      '不指定 any coach but Amy', '不指定 Cash'):
             with self.subTest(value=value):
                 self.assertFalse(no_coach_preference(value))
 
@@ -140,6 +165,25 @@ class SplitReasonTests(SimpleTestCase):
                 self.assertEqual(issues[0]['columns'], [column])
                 self.assertNotIn('測試', issues[0]['message_zh'])
 
+    def test_interleaved_dates_give_one_warning(self):
+        days = [date(2027, 1, 26) + timedelta(days=offset) for offset in range(3)]
+        lessons = [lesson(3, days[0]), lesson(4, days[1]), lesson(5, days[2])]
+        assignments = {3: COACH_A, 4: COACH_B, 5: COACH_A}
+        self.assert_grouping_unchanged(lessons, assignments)
+        self.assertEqual([[item.row_number for item in unit] for unit in lesson_units(lessons, assignments)], [[3, 5], [4]])
+        issues = split_reason_issues('K', lessons, assignments)
+        self.assertEqual([item['message_zh'] for item in issues], [
+            '第 3、5 列與第 4 列未合併為同一組：教練不同（第 3、5 列：Coach A；第 4 列：Coach B）。',
+        ])
+
+    def test_assigned_coach_without_name_is_shown_by_id(self):
+        days = [date(2027, 1, 26) + timedelta(days=offset) for offset in range(2)]
+        lessons = [lesson(3, days[0]), lesson(4, days[1])]
+        issues = split_reason_issues('K', lessons, {4: SimpleNamespace(pk=13, name='')})
+        self.assertEqual([item['message_zh'] for item in issues], [
+            '第 3 列與第 4 列未合併為同一組：教練不同（第 3 列：待人工安排；第 4 列：教練 #13）。',
+        ])
+
     def test_no_reason_when_lessons_are_combined_or_on_one_day(self):
         days = [date(2027, 1, 26) + timedelta(days=offset) for offset in range(3)]
         together = [lesson(3, days[0]), lesson(4, days[1]), lesson(5, days[2])]
@@ -177,9 +221,10 @@ class ImportClarityPreviewTests(ImportFixtures, TestCase):
             with self.subTest(column=column):
                 preview = self.preview(self.row(**{column: '不指定 No Instructor Preference'}))
                 self.assertFalse([item for item in preview['row_results'] if item['level'] == 'error'], preview['row_results'])
-                bad = self.preview(self.row(**{column: '不指定教練 A'}))
-                errors = [item for item in bad['row_results'] if item['level'] == 'error']
-                self.assertEqual([(item['code'], item['columns']) for item in errors], [('invalid_value', [column])])
+                for value in ('不指定教練 A', '不指定 Amy', '不指定（不要王教練）'):
+                    bad = self.preview(self.row(**{column: value}))
+                    errors = [item for item in bad['row_results'] if item['level'] == 'error']
+                    self.assertEqual([(item['code'], item['columns']) for item in errors], [('invalid_value', [column])])
 
     def test_split_reason_is_a_warning_and_keeps_grouping(self):
         def rows(note):
@@ -233,8 +278,8 @@ class SourceOrderNumberTests(ImportFixtures, TestCase):
                                DataJSON={'source_order_number': source, **data} if source else data)
         return group
 
-    def search(self, term):
-        response = self.hq.get(self.list_url, {'search': term})
+    def search(self, term, api=None):
+        response = (api or self.hq).get(self.list_url, {'search': term})
         self.assertEqual(response.status_code, 200, response.data)
         return [item['id'] for item in response.data['data']['list']]
 
@@ -255,3 +300,25 @@ class SourceOrderNumberTests(ImportFixtures, TestCase):
     def test_short_search_does_not_match_source_numbers(self):
         self.order('AB')
         self.assertEqual(self.search('AB'), [])
+
+    def test_campus_staff_cannot_search_source_numbers(self):
+        # Campus managers only see orders with lessons in the next 10 days, so import a real order.
+        preview = self.preview(self.row(**{KEY: '0912345678', DAY: date.today() + timedelta(days=3)}))
+        self.assertEqual(self.commit(preview)['commit_results'][0]['status'], 'created')
+        imported = ReservationGroup.objects.get(payments__DataJSON__source_order_number='0912345678')
+        for role in ('campus_manager', 'campus_principal'):
+            with self.subTest(role=role):
+                _, api = self.client_for(f'source-{role}', role, grants=['orders'])
+                self.assertEqual(self.search(imported.order_number, api), [imported.pk])  # the order is visible
+                self.assertEqual(self.search('0912345678', api), [])
+        self.assertEqual(self.search('0912345678'), [imported.pk])
+
+    def test_deleted_payments_and_other_tenants_are_not_searched(self):
+        archived = self.order('260704066')
+        Payment.objects.filter(reservation_group=archived).update(is_deleted=True)
+        self.assertEqual(self.search('260704066'), [])
+        other = Client.objects.create(name='其他學校', internal_code='other-school')
+        group = ReservationGroup.objects.create(client=other, name='其他訂購人')
+        Payment.objects.create(reservation_group=group, status='paid', expires_at=None,
+                               DataJSON={'source_order_number': '2627-001'})
+        self.assertEqual(self.search('2627-001'), [])
