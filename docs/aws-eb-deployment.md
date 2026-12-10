@@ -4,6 +4,8 @@
 
 EB application bundle 的根目錄為 `snowland/`，其中包含 `manage.py`、`requirements.txt`、`Procfile` 與 `.ebextensions/`。不要直接把整個 Git repository 當成 EB application bundle；前端另行建置與部署。
 
+`Procfile` 會覆蓋 EB 的 `NumProcesses`／`NumThreads`。正式機為 t4g.medium（2 vCPU、4 GiB），使用 3 個 gthread worker、每個 4 執行緒、逾時 60 秒；一支慢的後台請求不會卡住前台訂課 API 和健康檢查。調整數量時，每個 Django worker 約以 150–250 MB 估算，並保留記憶體餘裕。
+
 本次只修改程式及部署設定，未建立 AWS 資源、上傳既有附件或執行正式資料庫 migration。
 
 ## 本次部署所需的環境變數名稱
