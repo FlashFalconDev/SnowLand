@@ -400,34 +400,11 @@ function CoachCourseCompletionPanel({ client, booking, date, rubric }: {
   const qc = useQueryClient()
   const notify = useNotification()
   const queryKey = ['coach', 'course-completion', client, booking]
+  // 不自動重抓：課程開始或結束後，由使用者按「重新整理」取得最新完課狀態。
   const courses = useQuery({
     queryKey,
     queryFn: () => fetchCoachCourseCompletion(booking),
-    refetchOnMount: 'always',
-    refetchOnWindowFocus: 'always',
   })
-  const { data: courseRows, dataUpdatedAt, refetch } = courses
-  useEffect(() => {
-    const now = Date.now()
-    let next = Infinity
-    for (const course of courseRows ?? []) {
-      if (course.completed || !course.blocked_reason) continue
-      const starts = course.sessions.filter(session => !session.can_save_draft)
-        .map(session => Date.parse(`${session.date}T${session.start_time}+08:00`))
-      const lastEnd = Math.max(...course.sessions.map(session => Date.parse(`${session.date}T${session.end_time}+08:00`)))
-      for (const boundary of [...starts, lastEnd]) {
-        if (boundary > now) next = Math.min(next, boundary)
-      }
-    }
-    if (!Number.isFinite(next)) return
-    let timer: number
-    const schedule = () => {
-      const remaining = next - Date.now()
-      timer = window.setTimeout(() => Date.now() < next ? schedule() : void refetch(), Math.min(remaining, 2_147_483_647))
-    }
-    schedule()
-    return () => window.clearTimeout(timer)
-  }, [courseRows, dataUpdatedAt, refetch])
   const confirm = useMutation({
     mutationFn: confirmCoachCourseCompletion,
     onSuccess: async response => {
@@ -447,7 +424,13 @@ function CoachCourseCompletionPanel({ client, booking, date, rubric }: {
   })
   const visibleCourses = courses.data?.filter(course => booking || !date || course.sessions.some(session => session.date === date)) || []
   return <section aria-label="課程完課確認" className="mb-5 space-y-3">
-    <h3 className="font-semibold">課程完課確認</h3>
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h3 className="font-semibold">課程完課確認</h3>
+      <button type="button" disabled={courses.isFetching} onClick={() => void courses.refetch()}
+        className="min-h-11 rounded-lg border border-gray-300 px-3 py-1.5 text-sm text-gray-700 disabled:opacity-40 dark:border-gray-600 dark:text-gray-200">
+        {courses.isFetching && !courses.isLoading ? '更新中…' : '重新整理'}
+      </button>
+    </div>
     {courses.isLoading && <Loader2 aria-label="載入完課確認" className="animate-spin" />}
     {courses.isError && <p role="alert" className="text-sm text-red-700 dark:text-red-300">無法載入完課狀態。<button type="button" onClick={() => void courses.refetch()} className="ml-2 min-h-11 underline">重試</button></p>}
     {!courses.isLoading && !courses.isError && !visibleCourses.length && <p className="text-sm text-gray-500 dark:text-gray-400">目前沒有待確認完課的課程。</p>}
