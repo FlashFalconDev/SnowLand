@@ -68,13 +68,18 @@ function callText(text, start) {
 
 for (const { file, text } of files) {
   for (const m of text.matchAll(/\brefetchInterval\s*:(?!\s*false\b)/g)) flag(file, text, m.index, 'refetchInterval polling is forbidden')
+  // 物件簡寫 `{ refetchInterval }` / `refetchInterval,` 也算設定輪詢。
+  for (const m of text.matchAll(/[{,]\s*refetchInterval\s*[,}]/g)) flag(file, text, m.index, 'refetchInterval shorthand polling is forbidden')
   for (const m of text.matchAll(/\b(refetchOnWindowFocus|refetchOnReconnect|refetchOnMount)\s*:(?!\s*false\b)/g)) {
     flag(file, text, m.index, `${m[1]} must be false or omitted`)
   }
   for (const m of text.matchAll(/\bretryDelay\s*:/g)) flag(file, text, m.index, 'retryDelay implies automatic retry')
-  // retry: true / 正整數 / 函式（failureCount => ...）都代表自動重試；destructuring 改名（retry: retryX）不算。
-  for (const m of text.matchAll(/\bretry\s*:\s*(true\b|[1-9]\d*|\(|function\b|async\b|[A-Za-z_$][\w$]*\s*=>)/g)) {
-    if (!manualRetryCallbacks.has(file)) flag(file, text, m.index, 'retry must be false (no automatic retry)')
+  // retry: 只能是 false 或 0；true、正整數、函式、變數（retry: somePolicy）都可能是自動重試。
+  // 例外：明列檔案中「使用者按重試」的 callback，以及 destructuring 改名（const { retry: retryX } = ...）。
+  for (const m of text.matchAll(/\bretry\s*:\s*(?!(?:false|0)\b)(?=\S)/g)) {
+    if (manualRetryCallbacks.has(file)) continue
+    const destructuring = /\b(?:const|let|var)\s*\{[^{}=;]*$/.test(text.slice(Math.max(0, m.index - 300), m.index))
+    if (!destructuring) flag(file, text, m.index, 'retry must be false or 0 (no automatic retry)')
   }
   for (const m of text.matchAll(/\b(axios-retry|retry-axios|fetch-retry)\b/g)) flag(file, text, m.index, `${m[1]} is forbidden`)
   for (const m of text.matchAll(/addEventListener\(\s*['"](focus|visibilitychange|online|pageshow)['"]/g)) {

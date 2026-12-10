@@ -294,7 +294,16 @@ export default function ChatSupportPage() {
             ) : sessionsQuery.error ? (
               <div className="p-6 text-center text-sm text-red-600">
                 <AlertCircle size={24} className="mx-auto mb-2" />
-                {getErrorMessage(sessionsQuery.error)}
+                <p role="alert">{getErrorMessage(sessionsQuery.error)}</p>
+                <button
+                  type="button"
+                  onClick={() => void sessionsQuery.refetch()}
+                  disabled={sessionsQuery.isFetching}
+                  className="mt-3 inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-gray-600 hover:bg-gray-50 disabled:opacity-50 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300"
+                >
+                  <RefreshCw size={15} className={sessionsQuery.isFetching ? 'animate-spin' : ''} />
+                  重試
+                </button>
               </div>
             ) : sessions.length === 0 ? (
               <div className="p-8 text-center text-sm text-gray-400">
@@ -344,6 +353,20 @@ export default function ChatSupportPage() {
             <div className="flex flex-1 flex-col items-center justify-center text-gray-400">
               <MessageCircle size={48} className="mb-3 opacity-40" />
               <p>請選擇一個對話</p>
+            </div>
+          ) : detailQuery.isError ? (
+            <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-sm text-red-600">
+              <AlertCircle size={24} className="mx-auto mb-2" />
+              <p role="alert">{getErrorMessage(detailQuery.error)}</p>
+              <button
+                type="button"
+                onClick={() => void detailQuery.refetch()}
+                disabled={detailQuery.isFetching}
+                className="mt-3 inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-gray-600 hover:bg-gray-50 disabled:opacity-50 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300"
+              >
+                <RefreshCw size={15} className={detailQuery.isFetching ? 'animate-spin' : ''} />
+                重試
+              </button>
             </div>
           ) : detailQuery.isLoading || !selected ? (
             <div className="flex flex-1 items-center justify-center">
