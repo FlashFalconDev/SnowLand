@@ -44,5 +44,12 @@ function load(file){
   assert.equal((panel.match(noAuto)||[]).length,1)
   assert.equal((members.match(noAuto)||[]).length,3)
   assert.doesNotMatch(panel+members,/setInterval/)
+  // Typing a search on page 2+ sends one request: page resets inside the debounce, not on every keystroke.
+  assert.match(panel,/setTimeout\(\(\) => \{ setAppliedSearch\(next\); setPage\(1\); setExpandedId\(null\) \}, 300\)/)
+  assert.match(panel,/onChange=\{event => setSearch\(event\.target\.value\)\}/)
+  assert.match(members,/setTimeout\(\(\) => \{ setAppliedSearch\(next\); setPage\(1\) \}, 300\)/)
+  assert.match(members,/onChange=\{\(e\) => setSearch\(e\.target\.value\)\}/)
+  // Merge targets load only when the drawer can offer the merge action.
+  assert.match(members,/enabled: canMerge && !!viewing && viewing\.is_active === true && !viewing\.is_manager && !viewing\.is_coach,/)
   console.log('PASS admin list paging: insurance/member requests carry page, page_size and server filters; pages render server pages without auto retry or refetch')
 })().catch(error=>{console.error(error);process.exit(1)})

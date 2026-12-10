@@ -892,11 +892,15 @@ function InsurancePanel() {
   const [showIneligible, setShowIneligible] = useState(false)
   const [search, setSearch] = useState('')
   const [appliedSearch, setAppliedSearch] = useState('')
-  useEffect(() => {
-    const timer = window.setTimeout(() => setAppliedSearch(search.trim()), 300)
-    return () => window.clearTimeout(timer)
-  }, [search])
   const [page, setPage] = useState(1)
+  // Debounce only: apply the typed search and reset paging in one render so a
+  // search started on page 2+ sends a single request. Never repeats on its own.
+  useEffect(() => {
+    const next = search.trim()
+    if (next === appliedSearch) return
+    const timer = window.setTimeout(() => { setAppliedSearch(next); setPage(1); setExpandedId(null) }, 300)
+    return () => window.clearTimeout(timer)
+  }, [search, appliedSearch])
   // Filters, search and paging run on the server; the console never loads the whole list.
   const query = { status, includeIneligible: showIneligible, processingStatus, courseDate: selectedDate, search: appliedSearch, page }
   const { data, isLoading, isError, refetch } = useQuery({
@@ -943,7 +947,7 @@ function InsurancePanel() {
         <button type="button" className={`${inputClass} sm:w-auto`} disabled={isLoading || isError || exportList.isPending} onClick={() => exportList.mutate()}>
           {exportList.isPending ? '匯出中…' : '匯出名單 CSV'}
         </button>
-        <input aria-label="搜尋學員、訂單或校區" className={`${inputClass} sm:max-w-xs`} placeholder="搜尋學員、訂單或校區" value={search} onChange={event => { setSearch(event.target.value); setPage(1); setExpandedId(null) }} />
+        <input aria-label="搜尋學員、訂單或校區" className={`${inputClass} sm:max-w-xs`} placeholder="搜尋學員、訂單或校區" value={search} onChange={event => setSearch(event.target.value)} />
       </div>
     </div>
     {isLoading ? <Loader2 aria-label="載入資料中" className="mt-4 animate-spin" /> : isError ? <div role="alert" className="mt-4 text-sm text-red-600 dark:text-red-400">資料載入失敗，請稍後重試。<button className="ml-3 min-h-11 underline" onClick={() => refetch()}>重新載入</button></div> : <>

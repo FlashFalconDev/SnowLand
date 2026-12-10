@@ -3840,10 +3840,14 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                 qs = qs.exclude(insurance_processing_status='ineligible')
         # The list applies processing_status, search and course_date after the
         # status summary so it can report the unfiltered total and calendar.
-        # Ordering by a related booking date makes SQL include that date in the
-        # DISTINCT result, so one member appears once per course day.  The
-        # serializer already returns all course dates; keep one row per member.
-        return qs.order_by('id').distinct()
+        if self.action == 'list':
+            # The list reads every in-scope row; the signed waiver text is only
+            # shown by retrieve, so keep that TEXT column out of the bulk query.
+            qs = qs.defer('waiver_document_snapshot')
+        # Every join above is a forward FK and history checks are EXISTS
+        # subqueries, so each member is one row without DISTINCT.  Do not order
+        # by a related booking date: that would repeat a member per course day.
+        return qs.order_by('id')
 
     INSURANCE_PAGE_SIZE = 20
 
@@ -4790,9 +4794,11 @@ def customers_list(request, client_code):
     single = params.get('id')
     if single:
         try:
-            users = users.filter(pk=int(single))
+            parsed = int(single)
         except (TypeError, ValueError):
-            users = users.none()
+            parsed = 0
+        # Out-of-range ids would overflow the database integer; treat them as no match.
+        users = users.filter(pk=parsed) if 1 <= parsed <= 2**63 - 1 else users.none()
     search = (params.get('search') or '').strip()
     if search:
         named = member_names.filter(user_id__in=user_ids)

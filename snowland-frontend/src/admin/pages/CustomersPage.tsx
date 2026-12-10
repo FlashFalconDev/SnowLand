@@ -6,7 +6,7 @@ import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-quer
 import { Link } from 'react-router-dom'
 import { campusScopeKey, currentClientCode } from '@/utils/tenant'
 import { Search, Eye, Mail, Phone, X, Loader2, AlertCircle, Shield } from 'lucide-react'
-import { CUSTOMER_PAGE_SIZE, fetchCustomerMergeTargets, fetchCustomers, type Customer } from '../api/customers'
+import { fetchCustomerMergeTargets, fetchCustomers, type Customer } from '../api/customers'
 import { fetchAdminMe } from '../api/auth'
 import { hasAdminPermission } from '../permissions'
 import ManualNotificationComposer from '../components/ManualNotificationComposer'
@@ -22,10 +22,14 @@ export default function CustomersPage({ loyalty = false }: { loyalty?: boolean }
   const [search, setSearch] = useState('')
   const [appliedSearch, setAppliedSearch] = useState('')
   const [page, setPage] = useState(1)
+  // Debounce only: apply the typed search and reset paging in one render so a
+  // search started on page 2+ sends a single request. Never repeats on its own.
   useEffect(() => {
-    const timer = window.setTimeout(() => setAppliedSearch(search.trim()), 300)
+    const next = search.trim()
+    if (next === appliedSearch) return
+    const timer = window.setTimeout(() => { setAppliedSearch(next); setPage(1) }, 300)
     return () => window.clearTimeout(timer)
-  }, [search])
+  }, [search, appliedSearch])
   const { data, isLoading, error } = useQuery({
     queryKey: ['admin', 'customers', { loyalty, search: appliedSearch, page }],
     queryFn: () => fetchCustomers({ loyalty, search: appliedSearch, page }),
@@ -56,7 +60,8 @@ export default function CustomersPage({ loyalty = false }: { loyalty?: boolean }
   const { data: mergeCandidates = [] } = useQuery({
     queryKey: ['admin', 'customers', 'merge-targets'],
     queryFn: fetchCustomerMergeTargets,
-    enabled: canMerge && !!viewing,
+    // Only when the drawer can actually offer 合併帳號 for this member.
+    enabled: canMerge && !!viewing && viewing.is_active === true && !viewing.is_manager && !viewing.is_coach,
     retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false, refetchInterval: false,
   })
 
@@ -71,7 +76,7 @@ export default function CustomersPage({ loyalty = false }: { loyalty?: boolean }
       <div className="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-4">
         <div className="relative">
           <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
-          <input type="text" value={search} onChange={(e) => { setSearch(e.target.value); setPage(1) }} placeholder="搜尋姓名 / Email..."
+          <input type="text" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="搜尋姓名 / Email..."
             className="w-full pl-9 pr-4 py-2 bg-gray-50 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 rounded-lg text-sm dark:text-white focus:outline-none focus:ring-2 focus:ring-[#8b5cf6]/30" />
         </div>
       </div>

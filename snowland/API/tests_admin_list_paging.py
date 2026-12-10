@@ -14,7 +14,7 @@ from rest_framework.test import APIClient
 from API import tests_campus_scope as fixtures
 from Client.models import ClientMemberProfile
 from Control.models import TenantStaffMembership
-from booking.models import Booking, MemberDetail, Reservation, ReservationGroup
+from booking.models import Booking, LearnerProfile, MemberDetail, Reservation, ReservationGroup
 
 
 INSURANCE_URL = '/api/admin/snowland/insurance-records/'
@@ -111,6 +111,29 @@ class InsuranceListPagingTests(TestCase):
         self.assertIn('QA 學員 00', csv)
         self.assertIn('QA 學員 24', csv)
 
+    def test_member_with_several_course_days_appears_once_without_distinct(self):
+        learner = LearnerProfile.objects.create(client=self.tenant, owner=self.superuser, name='QA 多堂學員')
+        reservation = Reservation.objects.create(group=self.group)
+        for day in (date(2026, 12, 20), date(2026, 12, 21), date(2026, 12, 22)):
+            Booking.objects.create(reservation=reservation, date=day, start_time='09:00', end_time='13:00')
+        member = MemberDetail.objects.create(
+            reservation=reservation, learner=learner, insurance_data={'full_name': 'QA 多堂學員'},
+            waiver_document_snapshot='聲明書全文' * 50,
+        )
+        self.add_members(2)
+
+        with CaptureQueriesContext(connection) as queries:
+            data = self.get(page_size=100)
+        self.assertEqual(data['total'], 3)
+        self.assertEqual([row['id'] for row in data['list']].count(member.pk), 1)
+        self.assertEqual(data['calendar']['2026-12-22']['total'], 1)
+        plain = [q['sql'].lower().replace('"', '').replace('`', '') for q in queries.captured_queries]
+        member_selects = [sql for sql in plain if sql.startswith('select') and 'from booking_memberdetail ' in sql]
+        self.assertTrue(member_selects)
+        for sql in member_selects:
+            self.assertNotIn('distinct', sql)
+            self.assertNotIn('waiver_document_snapshot', sql)
+
     def query_count(self, **params):
         with CaptureQueriesContext(connection) as queries:
             data = self.get(**params)
@@ -196,6 +219,8 @@ class CustomerListPagingTests(TestCase):
         single = self.get(id=users[2].pk)
         self.assertEqual([row['id'] for row in single['list']], [users[2].pk])
         self.assertEqual(self.get(id='not-a-number')['total'], 0)
+        self.assertEqual(self.get(id=str(2**70))['total'], 0)
+        self.assertEqual(self.get(id='-1')['total'], 0)
 
     def test_merge_targets_list_every_visible_account_without_totals(self):
         self.add_customers(25)
