@@ -95,7 +95,7 @@ function PendingOrder({ batchId, order, busy, review }: {
       </li>)}</ul>
     </details>}
     {order.issues.length > 0 && <ul className="space-y-1">{order.issues.map((issue, index) => <li key={index}>
-      第 {issue.row_number} 列 · {issue.message_zh}
+      第 {issue.row_number} 列{issue.columns.length > 0 && ` · 欄位：${issue.columns.join('、')}`} · {issue.message_zh}
     </li>)}</ul>}
     {editing ? <div className="space-y-2">
       <div className="flex flex-wrap items-end gap-2">

@@ -34,14 +34,15 @@ from booking.scheduler import (
     _assignment_status_for_coach, assign_coachs, check_manual_assignment, consecutive_reservation_groups, manual_assignment_occupancy,
 )
 
-from .parser import ATTACH, GENERAL, PHOTO, InputRow, parse_file
+from .parser import ATTACH, GENERAL, HEADERS, PHOTO, PHOTO_HEADERS, InputRow, blank, parse_file
 from .photography import (
     addon_recorded, attachment_duplicate, attachment_preview_message, group_photo_rows, photo_identity, photo_mode, record_attachment,
     standalone_order, validate_attachment,
 )
 from .validation import (
-    ADDON_MARKER, BANK_LAST_FIVE, CAMPUS, COACH, DAY, EMAIL, END, IMPORT_CURRENCY, KEY, MARKETING, METHOD, NAME, NOTE, POSTED, START, TEMPLATE,
-    TAIPEI, Validator, group_rows, issue, redact,
+    ABILITY, ADDON_MARKER, BANK_LAST_FIVE, CAMPUS, COACH, CUSTOMER_COACH, DAY, DISCOUNT_NOTE, EMAIL, END, EQUIPMENT,
+    IMPORT_CURRENCY, KEY, LANGUAGE, MARKETING, METHOD, NAME, NAMES, NOTE, PEOPLE, PHONE, POSTED, RESORT, START, TEMPLATE,
+    TAIPEI, Validator, group_rows, issue, order_key_display, redact,
 )
 
 logger = logging.getLogger(__name__)
@@ -242,8 +243,19 @@ def order_result(row, key, status, issues, **details):
         messages = {'ready': '訂單驗證通過', 'created': '匯入成功', 'skipped': '已跳過'}
         summary = issues[0] if issues else issue(row, key, 'ok', status, messages[status])
     return {
-        **summary, 'row_number': row, 'group_key': redact(key), 'status': status, 'issues': issues, **details,
+        **summary, 'row_number': row, 'group_key': order_key_display(key), 'status': status, 'issues': issues, **details,
     }
+
+
+def mask_contact_key(result, rows, headers=HEADERS):
+    """Mask the shown order key when it repeats the order's contact phone (see order_key_display)."""
+    index = headers.index(PHONE)
+    phones = [row.values[index] for row in rows if index < len(row.values) and not blank(row.values[index])]
+    shown = order_key_display(result['group_key'], phones)
+    if shown != result['group_key']:
+        for item in [result, *result.get('issues', ()), *([result['member']] if result.get('member') else [])]:
+            item['group_key'] = shown
+    return result
 
 
 def purge_expired_previews(*, tenant=None, now=None):
@@ -328,13 +340,15 @@ def preview_batch(tenant, actor, filename, content, *, import_type=GENERAL, camp
                             slot = lesson.slot
                             previous_coaches[lesson.coach.pk].append((slot.date, slot.start_time, slot.end_time))
 
-        results.append(order_result(first, key, status, issues, **details))
+        result = mask_contact_key(order_result(first, key, status, issues, **details), rows,
+                                  PHOTO_HEADERS if photo else HEADERS)
+        results.append(result)
         issues_by_row = defaultdict(list)
         for item in issues:
             issues_by_row[item['row_number']].append(item)
         for row in rows:
             items = issues_by_row[row.number] or [
-                issue(row.number, key, 'ok', 'ok', '欄位驗證通過'),
+                {**issue(row.number, key, 'ok', 'ok', '欄位驗證通過'), 'group_key': result['group_key']},
             ]
             row_issues.extend({**item, 'order_row_number': first} for item in items)
 
@@ -431,19 +445,32 @@ def schedule_imported_lessons(batch, group, lessons):
     return sorted(results, key=lambda row: row['row_number']), split_coaches
 
 
+def unit_identity(lesson, assignments):
+    template = lesson.slot.template
+    coach = assignments.get(lesson.row_number)
+    return (
+        lesson.resort.pk, template.pk, lesson.people, tuple(sorted(lesson.abilities.items())),
+        lesson.learner_names, lesson.language, coach.pk if coach else None,
+        lesson.designated, getattr(lesson.coach, 'pk', None),
+        lesson.equipment, lesson.discount_note,
+    )
+
+
+# Labels for each unit_identity() position. Learner names are only reported as different.
+SPLIT_REASONS = (
+    ('雪場不同', RESORT), ('課程不同', TEMPLATE), ('人數不同', PEOPLE), ('學員程度不同', ABILITY), ('學員姓名不同', NAMES),
+    ('語言不同', LANGUAGE), ('教練不同', COACH), ('客人指定狀態不同', CUSTOMER_COACH), ('指定教練欄不同', COACH),
+    ('協助狀況不同', EQUIPMENT), ('扣內容不同', DISCOUNT_NOTE),
+)
+SPLIT_COACH_INDEX = 6
+
+
 def lesson_units(lessons, assignments):
     if assignments is None:
         return [[lesson] for lesson in lessons]
     grouped = defaultdict(list)
     for lesson in lessons:
-        template = lesson.slot.template
-        coach = assignments.get(lesson.row_number)
-        identity = (
-            lesson.resort.pk, template.pk, lesson.people, tuple(sorted(lesson.abilities.items())),
-            lesson.learner_names, lesson.language, coach.pk if coach else None,
-            lesson.designated, getattr(lesson.coach, 'pk', None),
-            lesson.equipment, lesson.discount_note,
-        )
+        identity = unit_identity(lesson, assignments)
         units = grouped[identity]
         unit = next((unit for unit in units if all(other.slot.date != lesson.slot.date for other in unit)), None)
         if unit is None:
@@ -451,6 +478,61 @@ def lesson_units(lessons, assignments):
         else:
             unit.append(lesson)
     return sorted((unit for units in grouped.values() for unit in units), key=lambda unit: unit[0].row_number)
+
+
+def row_span(rows):
+    numbers = sorted(rows)
+    if numbers == list(range(numbers[0], numbers[-1] + 1)) and len(numbers) > 1:
+        return f'第 {numbers[0]}–{numbers[-1]} 列'
+    return f'第 {"、".join(map(str, numbers))} 列'
+
+
+def coach_label(coach):
+    if coach is None:
+        return '待人工安排'
+    return getattr(coach, 'name', '') or f'教練 #{coach.pk}'
+
+
+def split_reason_issues(key, lessons, assignments):
+    """Explain why dated lessons of one order were not combined; read-only, never changes the grouping.
+
+    Compares neighbouring dates that ended up in different units of lesson_units() and names the
+    identity parts that differ. Returns warnings only, so ok/review status and confirmation are unchanged.
+    """
+    if assignments is None:
+        return []
+    units = lesson_units(lessons, assignments)
+    if len(units) < 2 or len({lesson.slot.date for lesson in lessons}) < 2:
+        return []
+    unit_of = {lesson.row_number: index for index, unit in enumerate(units) for lesson in unit}
+    ordered = sorted(lessons, key=lambda lesson: (lesson.slot.date, lesson.slot.start_time, lesson.row_number))
+    issues, seen = [], set()
+    for left, right in zip(ordered, ordered[1:]):
+        pair = (unit_of[left.row_number], unit_of[right.row_number])
+        if left.slot.date == right.slot.date or pair[0] == pair[1] or tuple(sorted(pair)) in seen:
+            continue
+        seen.add(tuple(sorted(pair)))
+        left_rows = row_span(lesson.row_number for lesson in units[pair[0]])
+        right_rows = row_span(lesson.row_number for lesson in units[pair[1]])
+        differences = [
+            index for index, (a, b) in enumerate(zip(unit_identity(left, assignments), unit_identity(right, assignments)))
+            if a != b
+        ]
+        if not differences:
+            continue
+        reasons, columns = [], []
+        for index in differences:
+            label, column = SPLIT_REASONS[index]
+            if index == SPLIT_COACH_INDEX:
+                names = [coach_label(assignments.get(lesson.row_number)) for lesson in (left, right)]
+                label += f'（{left_rows}：{names[0]}；{right_rows}：{names[1]}）'
+            reasons.append(label)
+            columns.append(column)
+        issues.append(issue(
+            right.row_number, key, 'warning', 'split_reason',
+            f'{left_rows}與{right_rows}未合併為同一組：{"、".join(reasons)}。', *dict.fromkeys(columns),
+        ))
+    return issues
 
 
 def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_snapshot,
@@ -728,7 +810,9 @@ def commit_batch(tenant, actor, batch_id, allow_overbook, reason, *, campus_ids=
                 result = order_result(rows[0].number, key, 'failed', [
                     issue(rows[0].number, key, 'error', 'write_failed', '此單無法建立，請重新預覽並核對資料'),
                 ])
-            batch.commit_results[index] = result
+            batch.commit_results[index] = mask_contact_key(
+                result, rows, PHOTO_HEADERS if batch.summary.get('import_type') == PHOTO else HEADERS,
+            )
             batch.save(update_fields=['commit_results'])
 
     with transaction.atomic():

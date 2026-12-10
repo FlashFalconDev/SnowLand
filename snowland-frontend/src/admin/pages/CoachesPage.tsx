@@ -1009,7 +1009,7 @@ function CoachEditDrawer({
                   }}
                   className="w-full px-3 py-2 bg-gray-50 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 rounded-lg text-sm dark:text-white focus:outline-none focus:ring-2 focus:ring-[#8b5cf6]/30"
                 />
-                <p className="mt-1 text-xs text-gray-500">沒有另外設定雪場分數時使用，分數越低越優先。</p>
+                <p className="mt-1 text-xs text-gray-500">沒有另外設定雪場分數時使用，分數越低越優先。排課先比該堂那一週已排的時數，時數相同才比分數；系統不會自動調整分數。</p>
               </div>
               <div className="col-span-2 rounded-lg border border-gray-200 dark:border-gray-600 bg-gray-50 dark:bg-gray-700/50 p-4">
                 <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">綁定會員帳號</label>
@@ -1347,7 +1347,7 @@ function CoachEditDrawer({
                               此雪場分派分數
                             </label>
                             <p className="text-[11px] text-gray-500 dark:text-gray-400">
-                              分數越低越優先；不確定就沿用預設。
+                              分數越低越優先，只在該週已排時數相同時才比較；不確定就沿用預設。
                             </p>
                           </div>
                           <input

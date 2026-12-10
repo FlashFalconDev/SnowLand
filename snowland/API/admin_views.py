@@ -2195,6 +2195,12 @@ class OrderAdminViewSet(ModelViewSet):
                     ).values('bank_account')[:1]
                     qs = qs.alias(order_bank_account=Subquery(latest_bank_account))
                     search_q |= Q(order_bank_account=search)
+                if len(search) >= 3:
+                    # 原匯入訂單編號（匯入檔 B 欄）存在付款 DataJSON，精確比對以免短字串誤撈。
+                    # 原值可能是客人電話或信箱，與其他付款／聯絡資料一樣不開放校區人員搜尋。
+                    search_q |= Exists(Payment.objects.live().filter(
+                        reservation_group_id=OuterRef('pk'), DataJSON__source_order_number=search,
+                    ))
             if order_id_match:
                 try:
                     search_q |= Q(id=int(order_id_match.group(1)))

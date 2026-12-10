@@ -9,19 +9,18 @@ from booking.models import Booking, Payment, ReservationGroup
 from booking.operations import record_order_revision
 
 from .parser import (
-    ACTUAL, ADDON_ID, ATTACH, EXPECTED, HEADERS, MAIN_BOOKING, MAIN_NUMBER, NUMBER_TYPE, PHOTO_DAY, PHOTO_HEADERS,
-    PHOTO_MODE, PHOTO_PEOPLE, PHOTO_TEMPLATE, SOURCE_NUMBER, STANDALONE, SYSTEM_NUMBER, InputRow, blank,
+    ADDON_ID, ATTACH, HEADERS, MAIN_BOOKING, MAIN_NUMBER, NUMBER_TYPE, PHOTO_HEADERS, PHOTO_MODE, PHOTO_TEMPLATE,
+    SOURCE_NUMBER, STANDALONE, SYSTEM_NUMBER, InputRow, blank,
 )
 from .validation import (
-    CAMPUS, DAY, END, FEE, FLAG, KEY, NOTE, ORIGINAL, PEOPLE, RECEIVED, RESORT, START, TEMPLATE,
-    course_identifier, identifier, integer, issue, redact, text,
+    CAMPUS, FLAG, KEY, NOTE, PHOTO_FIELD_NAMES, RESORT, course_identifier, identifier, integer, issue, order_key_display,
+    text,
 )
 
 PHOTO_NOTES = 'import_photo_addons'
 ATTACH_ONLY = (NUMBER_TYPE, MAIN_NUMBER, MAIN_BOOKING, ADDON_ID)
 STANDALONE_COLUMNS = PHOTO_HEADERS[PHOTO_HEADERS.index(KEY):PHOTO_HEADERS.index(NOTE)]
-PHOTO_FIELDS = {TEMPLATE: PHOTO_TEMPLATE, DAY: PHOTO_DAY, PEOPLE: PHOTO_PEOPLE, FEE: ACTUAL, ORIGINAL: EXPECTED,
-                RECEIVED: ACTUAL}
+PHOTO_FIELDS = PHOTO_FIELD_NAMES
 
 
 @dataclass(frozen=True)
@@ -148,6 +147,13 @@ def target_order(validator, campus, number_type, number, *, lock):
     return group, original[0] if original else latest
 
 
+def attach_details_message(row_number, columns):
+    # Only the wording names the filled cells; which cells are rejected is unchanged.
+    return (f'「{ATTACH}」只是在已付費的主課上補記攝影，不需要填{"、".join(columns)}（第 {row_number} 列）。'
+            f'請把這些欄位清空；如果這張單要另外排攝影並另外收款，請把「{PHOTO_MODE}」改成「{STANDALONE}」。'
+            f'要指定是哪一堂主課，請填「{MAIN_BOOKING}」或「雪場」。')
+
+
 def validate_attachment(validator, key, row, *, lock=False):
     values = dict(zip(PHOTO_HEADERS, row.values))
 
@@ -161,9 +167,7 @@ def validate_attachment(validator, key, row, *, lock=False):
         return None, [row_issue('error', 'invalid_flag', '正式資料請將「是否範例」留空。', FLAG)]
     unexpected = [column for column in STANDALONE_COLUMNS if not blank(values[column])]
     if unexpected:
-        return None, [row_issue('error', 'attach_has_details',
-                                '掛回只補記既有主課，隨單金額填在一般課程範本的主課列。請清空獨立預約與收款欄；'
-                                '需另排攝影及收款時請改用「獨立」。', *unexpected)]
+        return None, [row_issue('error', 'attach_has_details', attach_details_message(row.number, unexpected), *unexpected)]
     try:
         number_type = '' if blank(values[NUMBER_TYPE]) else text(values[NUMBER_TYPE], 40)
         if number_type not in (SYSTEM_NUMBER, SOURCE_NUMBER):
@@ -253,5 +257,5 @@ def record_attachment(attachment, actor, batch):
 
 def attachment_preview_message(attachment):
     booking = attachment.booking
-    return (f'將補記至主課 {redact(attachment.group.order_number)} 的堂次 #{booking.pk}'
+    return (f'將補記至主課 {order_key_display(attachment.group.order_number)} 的堂次 #{booking.pk}'
             f'（{booking.date:%Y-%m-%d} {booking.start_time:%H:%M}–{booking.end_time:%H:%M}），待行政安排。')

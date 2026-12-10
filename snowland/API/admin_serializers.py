@@ -1865,10 +1865,25 @@ class OrderAdminSerializer(serializers.ModelSerializer):
     cancellation = serializers.SerializerMethodField()
     amendment_balance = serializers.SerializerMethodField()
     line_group_qr_url = serializers.SerializerMethodField()
+    source_order_number = serializers.SerializerMethodField()
 
     def get_line_group_qr_url(self, obj):
         from booking.class_group_qr import group_qr_url
         return group_qr_url(obj)
+
+    def get_source_order_number(self, obj):
+        # 原匯入訂單編號存在付款 DataJSON。列表讀已預載的付款，不另查 DB；沒有預載時只在詳情查。
+        if hasattr(obj, 'payments_by_recency'):
+            payments = obj.payments_by_recency
+        elif getattr(self.context.get('view'), 'action', '') == 'retrieve':
+            payments = obj.payments.live().order_by('-created_at', '-pk')
+        else:
+            return ''
+        for payment in payments:
+            value = payment.DataJSON.get('source_order_number') if isinstance(payment.DataJSON, dict) else None
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return ''
 
     class Meta:
         model = ReservationGroup
@@ -1878,6 +1893,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
             'reservations', 'total_fee', 'payment_status', 'payment_method', 'capacity_conflict',
             'has_unrejected_transfer_report', 'latest_payment_has_unrejected_transfer_report',
             'bank_account', 'bank_posted_date', 'settlement', 'received_settlement', 'revisions', 'cancellation', 'amendment_balance', 'created_at', 'is_test',
+            'source_order_number',
         ]
         read_only_fields = fields
 
