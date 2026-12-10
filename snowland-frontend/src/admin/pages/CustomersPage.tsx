@@ -1,12 +1,12 @@
 /**
  * 會員管理（接 API）
  */
-import { useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useEffect, useState } from 'react'
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 import { campusScopeKey, currentClientCode } from '@/utils/tenant'
 import { Search, Eye, Mail, Phone, X, Loader2, AlertCircle, Shield } from 'lucide-react'
-import { fetchCustomers, type Customer } from '../api/customers'
+import { CUSTOMER_PAGE_SIZE, fetchCustomerMergeTargets, fetchCustomers, type Customer } from '../api/customers'
 import { fetchAdminMe } from '../api/auth'
 import { hasAdminPermission } from '../permissions'
 import ManualNotificationComposer from '../components/ManualNotificationComposer'
@@ -19,24 +19,43 @@ const PRIMARY = '#8b5cf6'
 export default function CustomersPage({ loyalty = false }: { loyalty?: boolean }) {
   const queryClient = useQueryClient()
   const { data: adminMe } = useQuery({ queryKey: ['admin', 'me'], queryFn: fetchAdminMe })
-  const { data: customers = [], isLoading, error } = useQuery({
-    queryKey: ['admin', 'customers', { loyalty }],
-    queryFn: () => fetchCustomers(loyalty),
-  })
-
   const [search, setSearch] = useState('')
+  const [appliedSearch, setAppliedSearch] = useState('')
+  const [page, setPage] = useState(1)
+  useEffect(() => {
+    const timer = window.setTimeout(() => setAppliedSearch(search.trim()), 300)
+    return () => window.clearTimeout(timer)
+  }, [search])
+  const { data, isLoading, error } = useQuery({
+    queryKey: ['admin', 'customers', { loyalty, search: appliedSearch, page }],
+    queryFn: () => fetchCustomers({ loyalty, search: appliedSearch, page }),
+    placeholderData: keepPreviousData,
+  })
+  const filtered = data?.list ?? []
+  const total = data?.total ?? 0
+  const pageCount = Math.max(data?.totalPages ?? 1, 1)
+  const currentPage = Math.min(data?.page ?? page, pageCount)
+
   const [viewingId, setViewingId] = useState<number | null>(null)
   const [mergeComplete, setMergeComplete] = useState(false)
 
-  const filtered = customers.filter((c) =>
-    !search || c.name.includes(search) || c.email.includes(search) || c.phone.includes(search)
-  )
-
-  const viewing = viewingId ? customers.find((c) => c.id === viewingId) : null
+  const listed = viewingId ? filtered.find((c) => c.id === viewingId) : undefined
+  // A merged target may sit on another page; load that one member directly.
+  const { data: single } = useQuery({
+    queryKey: ['admin', 'customers', { loyalty, id: viewingId }],
+    queryFn: () => fetchCustomers({ loyalty, id: viewingId ?? undefined }),
+    enabled: !!viewingId && !listed,
+  })
+  const viewing = listed ?? (viewingId ? single?.list.find((c) => c.id === viewingId) : null)
   const canManageStaff = !!adminMe?.user && hasAdminPermission(adminMe.user, 'staff')
     && (adminMe.user.is_superuser || adminMe.user.role === 'hq_admin')
   const canMerge = !loyalty && hasAdminPermission(adminMe?.user, 'member_merge')
     && (localStorage.getItem(campusScopeKey(currentClientCode())) || 'all') === 'all'
+  const { data: mergeCandidates = [] } = useQuery({
+    queryKey: ['admin', 'customers', 'merge-targets'],
+    queryFn: fetchCustomerMergeTargets,
+    enabled: canMerge && !!viewing,
+  })
 
   return (
     <div className="space-y-6">
@@ -49,7 +68,7 @@ export default function CustomersPage({ loyalty = false }: { loyalty?: boolean }
       <div className="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-4">
         <div className="relative">
           <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
-          <input type="text" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="搜尋姓名 / Email / 電話..."
+          <input type="text" value={search} onChange={(e) => { setSearch(e.target.value); setPage(1) }} placeholder="搜尋姓名 / Email..."
             className="w-full pl-9 pr-4 py-2 bg-gray-50 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 rounded-lg text-sm dark:text-white focus:outline-none focus:ring-2 focus:ring-[#8b5cf6]/30" />
         </div>
       </div>
@@ -99,27 +118,34 @@ export default function CustomersPage({ loyalty = false }: { loyalty?: boolean }
                   </tr>
                 ))}
                 {filtered.length === 0 && (
-                  <tr><td colSpan={7} className="px-5 py-16 text-center text-sm text-gray-500 dark:text-gray-400">{customers.length === 0 ? '尚未有會員資料' : '沒有符合條件的會員'}</td></tr>
+                  <tr><td colSpan={7} className="px-5 py-16 text-center text-sm text-gray-500 dark:text-gray-400">{appliedSearch ? '沒有符合條件的會員' : '尚未有會員資料'}</td></tr>
                 )}
               </tbody>
             </table>
           </div>
         )}
         <div className="flex items-center justify-between px-5 py-4 border-t border-gray-200 dark:border-gray-700">
-          <div className="text-sm text-gray-600 dark:text-gray-400">共 <span className="font-medium">{filtered.length}</span> 位會員</div>
+          <div className="text-sm text-gray-600 dark:text-gray-400">共 <span className="font-medium">{total}</span> 位會員</div>
+          {pageCount > 1 && <div className="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400">
+            <button type="button" disabled={currentPage === 1} onClick={() => setPage(Math.max(currentPage - 1, 1))} className="min-h-11 rounded-lg border border-gray-200 px-3 py-2 disabled:opacity-40 dark:border-gray-600">上一頁</button>
+            <span className="px-2">{currentPage} / {pageCount}</span>
+            <button type="button" disabled={currentPage === pageCount} onClick={() => setPage(Math.min(currentPage + 1, pageCount))} className="min-h-11 rounded-lg border border-gray-200 px-3 py-2 disabled:opacity-40 dark:border-gray-600">下一頁</button>
+          </div>}
         </div>
       </div>
 
       {viewing && <CustomerDetailDrawer key={viewing.id} customer={viewing}
         canManageStaff={canManageStaff && !loyalty} loyalty={loyalty} mergeComplete={mergeComplete}
         onClose={() => { setViewingId(null); setMergeComplete(false) }}
-        mergeTargets={canMerge && viewing.is_active ? customers.filter((c) => c.id !== viewing.id
+        mergeTargets={canMerge && viewing.is_active ? mergeCandidates.filter((c) => c.id !== viewing.id
           && c.is_active === true && !c.is_manager && !c.is_coach) : []}
         onRefreshCustomers={() => void queryClient.invalidateQueries({ queryKey: ['admin', 'customers'] })}
         onMerged={(targetId) => {
           setViewingId(targetId)
           setMergeComplete(true)
           setSearch('')
+          setAppliedSearch('')
+          setPage(1)
           void queryClient.invalidateQueries({ queryKey: ['admin'] })
         }} />}
     </div>
@@ -132,7 +158,7 @@ function CustomerDetailDrawer({ customer, canManageStaff, loyalty, mergeComplete
   loyalty: boolean
   mergeComplete: boolean
   onClose: () => void
-  mergeTargets: Customer[]
+  mergeTargets: Pick<Customer, 'id' | 'name' | 'email'>[]
   onMerged: (targetId: number) => void
   onRefreshCustomers: () => void
 }) {

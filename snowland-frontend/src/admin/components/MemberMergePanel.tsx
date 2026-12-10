@@ -22,7 +22,7 @@ function mergeError(error: unknown) {
 
 export default function MemberMergePanel({ customer, targets, onBusy, onCancel, onMerged, onRefreshCustomers }: {
   customer: Customer
-  targets: Customer[]
+  targets: Pick<Customer, 'id' | 'name' | 'email'>[]
   onBusy: (busy: boolean) => void
   onCancel: () => void
   onMerged: (targetId: number) => void
