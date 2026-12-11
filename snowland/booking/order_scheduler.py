@@ -18,6 +18,7 @@ from .assessment import UNSUBMITTED_COACH_DRAFT
 from .capacity import coach_occupancy_bookings, held_coach_slots
 from .models import Booking, CourseEvaluation, MemberDetail, OrderDiscountUsage, Reservation, ReservationGroup
 from .operations import record_order_revision
+from .season_fairness import load_season_fairness
 from .schedule_publication import (
     TAIPEI, initial_publication_deadline, movable_assignments, photo_lessons, with_course_history,
 )
@@ -222,6 +223,16 @@ def _solve(parts, tenant_id, new_days, check):
         exclude_ids={part.reservation.pk for part in parts},
     )
     check()
+    new_parts = [part for part in parts if not part.existing]
+    run = defaultdict(list)
+    for part in new_parts:
+        run[part.reservation.pk].extend(part.bookings)
+    fairness = load_season_fairness(
+        tenant_id, {coach.pk for candidates in choices for coach in candidates}, run,
+        designated_ids={part.reservation.pk for part in new_parts if part.reservation.is_preferred_coach},
+    )
+    ranks = [fairness.rank(candidates, part.bookings) for part, candidates in zip(parts, choices)]
+    check()
     pairs = _continuity_pairs(parts)
     order = sorted(range(len(parts)), key=lambda index: (len(choices[index]), parts[index].existing))
     assignments = {}
@@ -232,18 +243,28 @@ def _solve(parts, tenant_id, new_days, check):
         check()
         return scheduler._weekly_assignment_cost(coach.pk, parts[index].minutes, load)
 
-    def search(depth, moves, switches, resort_switches, pending, workload):
+    def over_band(index, coach_id):
+        return ranks[index].get(coach_id, (1,))[0] > 0
+
+    def counted_switches(index, coach):
+        # A switch is excused only when keeping one coach on both parts would use a
+        # coach above the season band (or one that cannot take the other part).
+        return [same_resort for other, same_resort in pairs[index]
+                if other in assignments and assignments[other].pk != coach.pk
+                and not (over_band(index, assignments[other].pk) and over_band(other, coach.pk))]
+
+    def search(depth, moves, switches, resort_switches, pending, season, share, workload):
         nonlocal best, best_score
         check()
-        score = (moves, switches, resort_switches, pending, workload)
+        score = (moves, switches, resort_switches, pending, season, share, workload)
         if best_score is not None:
             if score >= best_score:
                 return
-            if score[:4] == best_score[:4]:
+            if score[:6] == best_score[:6]:
                 remaining_cost = sum(min(
                     assignment_cost(index, coach) for coach in choices[index]
                 ) for index in order[depth:])
-                if workload + remaining_cost >= best_score[4]:
+                if workload + remaining_cost >= best_score[6]:
                     return
         if depth == len(order):
             best, best_score = assignments.copy(), score
@@ -253,8 +274,9 @@ def _solve(parts, tenant_id, new_days, check):
         move_days = part.days & new_days
         ranked = sorted(choices[index], key=lambda coach: (
             part.existing and part.reservation.preferred_coach_id != coach.pk,
-            sum(assignments[other].pk != coach.pk for other, _ in pairs[index] if other in assignments),
+            len(counted_switches(index, coach)),
             coach.availability_status == 'passive',
+            *ranks[index][coach.pk],
             assignment_cost(index, coach),
         ))
         for coach in ranked:
@@ -266,8 +288,7 @@ def _solve(parts, tenant_id, new_days, check):
                 continue
             if _has_conflict(part, coach.pk, busy):
                 continue
-            switches_here = [same_resort for other, same_resort in pairs[index]
-                             if other in assignments and assignments[other].pk != coach.pk]
+            switches_here = counted_switches(index, coach)
             cost = scheduler._weekly_assignment_cost(coach.pk, part.minutes, load)
             for week, minutes in part.minutes.items():
                 load[coach.pk, week] += minutes
@@ -275,9 +296,10 @@ def _solve(parts, tenant_id, new_days, check):
                 moved_by_day[day] += moved
             busy[coach.pk].extend(part.slots)
             assignments[index] = coach
+            band, share_penalty = ranks[index][coach.pk]
             search(depth + 1, moves + moved, switches + len(switches_here),
                    resort_switches + sum(switches_here), pending + (coach.availability_status == 'passive'),
-                   workload + cost)
+                   season + band, share + share_penalty, workload + cost)
             del assignments[index]
             del busy[coach.pk][-len(part.slots):]
             for day in move_days:
@@ -286,7 +308,7 @@ def _solve(parts, tenant_id, new_days, check):
                 load[coach.pk, week] -= minutes
 
     try:
-        search(0, 0, 0, 0, 0, 0)
+        search(0, 0, 0, 0, 0, 0, 0, 0)
     except ReoptimizationTimedOut:
         if best is None:
             raise
