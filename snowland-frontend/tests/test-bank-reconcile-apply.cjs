@@ -23,7 +23,7 @@ const match = (overrides = {}) => ({
   tier: 'T1', tier_label: '對上', suggest_only: false, order_id: 11, order_number: 'SL-20261201-000011',
   campus: '測試校區', contact_name: '測試客人', payment_id: 21, payment_status: 'pending', payment_status_label: '待確認付款',
   system_account: '45678', system_posted_date: null, expected_amount: 12000, order_created_date: '2026-12-01',
-  first_lesson_date: '2026-12-20', flags: [], flag_labels: [], applied: false,
+  first_lesson_date: '2026-12-20', flags: [], flag_labels: [], applied: false, applied_other_rows: [],
   changes: [{ field: 'status', old: 'pending', new: 'paid' }, { field: 'bank_posted_date', old: null, new: '2026-12-10' }],
   ...overrides,
 })
@@ -213,3 +213,31 @@ assert.equal(apply.rowTakenByOther(row({ row_number: 6, matches: [match({ paymen
 assert.equal(apply.rowTakenByOther(rows[0], rows[0].matches[0], { '3:22': { overwrite: false, confirmed: false } }), false,
   'other bank rows do not lock this one')
 console.log('bank reconcile same-row single-select tests passed')
+
+// Review r2: re-upload of the same file. P and Q are two 12,000 orders without tails; bank rows 2 and 3 are both
+// 12/10, 12,000, cash. Row 2 was applied to P. The server now reports P on row 3 as applied_other_rows [2], not
+// applied, so Q on row 3 stays tickable and only a hint is shown.
+const cashMatch = (payment_id, overrides = {}) => match({ tier: 'T4', suggest_only: true, payment_id, system_account: '',
+  flags: ['multi_order', 'multi_bank'], flag_labels: ['這筆銀行入帳對到多張訂單', '同一張訂單對到多筆銀行入帳'], ...overrides })
+const cashRow = (row_number, matches) => row({ row_number, tier: 'T4', tails: [], memo: '現金存入', match_total: 2,
+  flags: ['multi_order', 'multi_bank'], flag_labels: [], matches })
+const reuploaded = [
+  cashRow(2, [cashMatch(41, { applied: true, payment_status: 'paid', changes: [] }), cashMatch(42, { order_number: 'SL-Q' })]),
+  cashRow(3, [cashMatch(41, { applied_other_rows: [2], payment_status: 'paid', changes: [] }), cashMatch(42, { order_number: 'SL-Q' })]),
+]
+const [rowTwo, rowThree] = reuploaded
+assert.equal(apply.rowTakenByOther(rowThree, rowThree.matches[1], {}), false, 'row 3 / Q is not locked by P applied on row 2')
+assert.equal(apply.rowTakenByOther(rowTwo, rowTwo.matches[1], {}), true, 'row 2 / Q is locked: row 2 itself is applied to P')
+assert.equal(apply.appliedElsewhereHint(rowThree.matches[0]), '第 2 列已套用到此單（同日同額已套用，請確認不是同一筆入帳）')
+assert.equal(apply.appliedElsewhereHint(rowThree.matches[1]), '')
+const tailedElsewhere = { ...rows[0], matches: [match({ applied_other_rows: [5] })] }
+assert.deepEqual([...apply.bulkSafeKeys([tailedElsewhere])], [], 'same date + amount applied from another row: never 全選')
+const reuploadPreview = { ...preview, rows: reuploaded, summary: { ...preview.summary, bank_rows: 2 } }
+const reuploadPage = renderPage([file, '3', { date: '', amount: '', memo: '' }, reuploadPreview, false, '', 'all', []])
+assert.ok(reuploadPage.html.includes('第 2 列已套用到此單'), 'same-day same-amount hint is kept')
+const qOnRowThree = reuploadPage.html.match(/<input[^>]*aria-label="勾選套用 SL-Q"[^>]*>/g) || []
+assert.equal(qOnRowThree.length, 2, 'Q has a checkbox on rows 2 and 3')
+assert.equal(qOnRowThree[0].includes('disabled'), true, 'row 2: Q locked, P is applied to this very row')
+assert.equal(qOnRowThree[1].includes('disabled'), false, 'row 3: Q can be ticked')
+assert.equal((reuploadPage.html.match(/一筆入帳只能銷一張單/g) || []).length, 1, 'only row 2 shows the lock note')
+console.log('bank reconcile re-upload tests passed')

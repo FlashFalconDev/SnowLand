@@ -571,8 +571,15 @@ def match_payload(row, tier, flags, candidate):
         'first_lesson_date': candidate.first_lesson.isoformat() if candidate.first_lesson else None,
         'changes': proposed_changes(row, candidate, tier, flags),
         'flags': all_flags, 'flag_labels': [FLAG_LABELS[flag] for flag in all_flags],
-        'applied': any(entry.get('bank_date') == row.bank_date.isoformat() and entry.get('amount') == row.amount
-                       and not entry.get('reverted_at') for entry in reconcile_entries(payment)),
+        # Same key as the server's apply check (date + amount + bank row number).
+        'applied': _active_entry_for_row(payment, row),
+        # Hint only: the same date + amount is already applied to this payment from another bank row (a re-upload of
+        # the same file, or an overlapping file whose row numbers shifted). Never locks the row.
+        'applied_other_rows': sorted({
+            entry['bank_row'] for entry in reconcile_entries(payment)
+            if not entry.get('reverted_at') and type(entry.get('bank_row')) is int and entry['bank_row'] != row.row_number
+            and entry.get('bank_date') == row.bank_date.isoformat() and entry.get('amount') == row.amount
+        }),
     }
 
 

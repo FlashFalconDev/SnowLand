@@ -271,6 +271,28 @@ class BankReconcileApplyTests(TestCase):
         self.assertTrue(again['rows'][0]['matches'][0]['applied'])
         self.assertEqual(self.values(payment), before)
 
+    def test_reupload_keys_applied_by_bank_row_so_a_same_day_same_amount_row_stays_open(self):
+        """Review r2: re-uploading the same file must not lock row 3 just because row 2 (same date + amount) is applied."""
+        _, p = self.order(12000)
+        _, q = self.order(12000)
+        cash = [self.row(memo='現金存入'), self.row(memo='現金存入')]
+        second, third = self.preview(cash)['rows']
+        pick = lambda row, payment: next(m for m in row['matches'] if m['payment_id'] == payment.pk)
+        self.assertEqual(self.apply(apply_item(second, pick(second, p), confirm=True))['results'][0]['status'], 'applied')
+
+        second, third = self.preview(cash)['rows']
+        self.assertEqual((second['row_number'], third['row_number']), (2, 3))
+        self.assertTrue(pick(second, p)['applied'])
+        self.assertFalse(pick(third, p)['applied'], 'P is applied to row 2, not row 3')
+        self.assertFalse(pick(third, q)['applied'])
+        self.assertEqual(pick(second, p)['applied_other_rows'], [])
+        self.assertEqual(pick(third, p)['applied_other_rows'], [2])
+        self.assertEqual(pick(third, q)['applied_other_rows'], [])
+
+        result = self.apply(apply_item(third, pick(third, q), confirm=True))['results'][0]
+        self.assertEqual(result['status'], 'applied', result)
+        self.assertEqual(self.values(q)[0], 'paid')
+
     # ------------------------------------------------------------ one bank row, one order
 
     def strip_flags(self, item):

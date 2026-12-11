@@ -9,7 +9,7 @@ import {
   bankFilterCounts, bankTierLabels, buildBankReconcileCsv, describeChange, filterBankRows, type BankTierFilter,
 } from '../utils/bankReconcileCsv'
 import {
-  bulkSafeKeys, buildApplyItem, needsConfirmation, overwriteChanges, plannedChanges, rowTakenByOther, selectedPairs,
+  appliedElsewhereHint, bulkSafeKeys, buildApplyItem, needsConfirmation, overwriteChanges, plannedChanges, rowTakenByOther, selectedPairs,
   selectionKey, type BankSelection,
 } from '../utils/bankReconcileApply'
 import BankReconcileRecentPanel from '../components/BankReconcileRecentPanel'
@@ -48,8 +48,10 @@ function MatchSelect({ row, match, controls }: { row: BankRow; match: BankMatch;
   const planned = plannedChanges(row, match, !!controls.overwrite[key])
   const confirmFirst = needsConfirmation(row, match)
   const taken = !applied && rowTakenByOther(row, match, controls.selected, controls.applied)
+  const elsewhere = applied ? '' : appliedElsewhereHint(match)
   return <div className="mt-2 space-y-1 border-t border-gray-100 pt-2 dark:border-gray-700">
     {applied && <p className="font-semibold text-emerald-700 dark:text-emerald-300">✓ 已套用</p>}
+    {elsewhere && <p className="text-amber-700 dark:text-amber-300">{elsewhere}</p>}
     {overwriteOptions.length > 0 && !applied && <label className="flex items-start gap-2">
       <input type="checkbox" className="mt-1" checked={!!controls.overwrite[key]} disabled={controls.disabled}
         onChange={event => controls.onOverwrite(row, match, event.target.checked)} />

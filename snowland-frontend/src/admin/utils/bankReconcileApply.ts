@@ -29,10 +29,20 @@ export function needsConfirmation(row: BankRow, match: BankMatch) {
   return match.suggest_only || match.tier === 'T3' || match.tier === 'T4' || match.flags.length > 0 || row.flags.length > 0
 }
 
-/** 「全選可安全套用的列」: unflagged T1/T2 with something to write and not applied yet. */
+/**
+ * 「全選可安全套用的列」: unflagged T1/T2 with something to write and not applied yet. A pair whose payment already
+ * carries the same date + amount from another bank row stays tickable one by one, but is never bulk-selected.
+ */
 export function isBulkSafe(row: BankRow, match: BankMatch, applied: ReadonlySet<string> = new Set()) {
   return (match.tier === 'T1' || match.tier === 'T2') && !needsConfirmation(row, match)
     && match.changes.length > 0 && !match.applied && !applied.has(selectionKey(row, match))
+    && !(match.applied_other_rows?.length)
+}
+
+/** 「第 N 列已套用到此單」: same date + amount applied to this order from another bank row; a hint, never a lock. */
+export function appliedElsewhereHint(match: Pick<BankMatch, 'applied_other_rows'>) {
+  const others = match.applied_other_rows ?? []
+  return others.length ? `第 ${others.join('、')} 列已套用到此單（同日同額已套用，請確認不是同一筆入帳）` : ''
 }
 
 export function bulkSafeKeys(rows: BankRow[], applied: ReadonlySet<string> = new Set()) {
@@ -75,7 +85,8 @@ export function selectedPairs(rows: BankRow[], selected: Record<string, BankSele
 
 /**
  * One bank deposit pays one order: once another order on the same bank row is ticked or applied, this pair is
- * locked (the server also rejects a second order for the same bank row).
+ * locked (the server also rejects a second order for the same bank row). `applied` uses the server's key (date +
+ * amount + row number); a same-date same-amount apply on another row (`applied_other_rows`) never locks.
  */
 export function rowTakenByOther(row: BankRow, match: Pick<BankMatch, 'payment_id'>,
   selected: Record<string, BankSelection>, applied: ReadonlySet<string> = new Set()) {

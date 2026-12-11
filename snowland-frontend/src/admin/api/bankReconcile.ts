@@ -31,8 +31,13 @@ export interface BankMatch {
   changes: BankChange[]
   flags: BankFlag[]
   flag_labels: string[]
-  /** A non-reverted apply for this bank date + amount already exists on the payment. */
+  /** A non-reverted apply of this exact bank row (date + amount + row number) already exists on the payment. */
   applied: boolean
+  /**
+   * Other bank rows (same date + amount) already applied to this payment and not reverted. A hint only: the row may be
+   * a second deposit (re-uploaded file) or the same deposit in an overlapping file whose row numbers shifted.
+   */
+  applied_other_rows: number[]
 }
 
 export interface BankRow {
