@@ -16,6 +16,7 @@ import { hasAdminPermission } from '../permissions'
 import { unassignedOrdersUrl } from '../orderListFilters'
 import { groupHoldsByDate, holdAriaSuffix, HoldBadge, HoldList } from './scheduleHolds'
 import ScheduleCountLegend, { EVENT_COUNT_HINT, FREE_COACH_HINT, FREE_COACH_LABEL } from '../components/ScheduleCountLegend'
+import { DisciplineBadge, toDiscipline } from '../components/DisciplineBadge'
 
 const PRIMARY = '#8b5cf6'
 const EQUIPMENT_COLOR = '#d97706'
@@ -427,6 +428,7 @@ export default function SchedulingPage() {
               <span aria-hidden="true" className={`shrink-0 whitespace-nowrap ${ORDER_DAY_BADGE_CLASS}`}>{orderDay.compactLabel}</span>
               <span className="sr-only">{orderDay.label}</span>
             </>}
+            {booking.discipline && booking.event_type === 'course' && <DisciplineBadge compact discipline={toDiscipline(booking.discipline)} />}
             <span className="min-w-0 flex-1 basis-10 truncate">{booking.start_time?.substring(0, 5)} {getCalendarEventTitle(booking)}</span>
             {booking.is_unpaid && <span className="shrink-0 font-semibold">未付款</span>}
           </span>
@@ -438,7 +440,10 @@ export default function SchedulingPage() {
                 {STATUS_LABEL[booking.status] || booking.status}
               </span>
             </div>
-            <div className="mt-1 truncate text-sm font-semibold">{getCalendarEventTitle(booking)}</div>
+            <div className="mt-1 flex items-center gap-1 text-sm font-semibold">
+              {booking.discipline && booking.event_type === 'course' && <DisciplineBadge discipline={toDiscipline(booking.discipline)} />}
+              <span className="min-w-0 truncate">{getCalendarEventTitle(booking)}</span>
+            </div>
             {booking.is_unpaid && <div className="font-semibold">未付款</div>}
             <div className="mt-0.5 truncate text-gray-600 dark:text-gray-300">{booking.course_name}</div>
             <div className="mt-0.5 truncate text-gray-500 dark:text-gray-400">

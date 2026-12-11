@@ -34,6 +34,8 @@ export interface ScheduleBooking {
   status: 'scheduled' | 'pending' | string
   event_type?: 'course' | 'equipment_assistance' | 'photo' | string
   service_type?: 'ski' | 'photo' | string
+  /** 課程才有：單板 snowboard／雙板 ski／未分類 unknown（後端 report_discipline） */
+  discipline?: 'snowboard' | 'ski' | 'unknown'
   equipment?: string | null
   equipment_assistance_time_label?: string
   equipment_assistance_day_type?: 'same_day' | 'previous_day'
