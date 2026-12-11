@@ -1,4 +1,5 @@
-from datetime import time, timedelta
+from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
@@ -9,13 +10,15 @@ from rest_framework.test import APIClient
 
 from API import tests_operations as fixtures
 from Client.models import Client
+from API.admin_views import SCHEDULED_RESERVATION_STATUSES
+from API.coach_workload import report_discipline, workload_lessons
 from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, CoachResort
-from Coursekit.models import CourseTemplate
+from Coursekit.models import CourseCategory, CourseTemplate, CourseType
 from Resorts.models import Campus, Resorts
 from booking.models import Booking, Payment, Reservation, ReservationGroup, SchedulingRun, SharedCourseClass
 
 
-class CoachWorkloadTests(TestCase):
+class CoachWorkloadFixture(TestCase):
     url = '/api/admin/snowland/bookings/coach-workload/'
 
     def setUp(self):
@@ -45,10 +48,13 @@ class CoachWorkloadTests(TestCase):
 
     def add_lesson(self, *, coach=None, campus=None, resort=None, day=None, starts=12, ends=13,
                    status='auto_assigned', specified=False, payment=None, shared=None,
-                   name='QA 滑雪課程', is_scheduled=True):
-        group = ReservationGroup.objects.create(client=self.client_tenant, campus=campus or self.campus)
+                   name='QA 滑雪課程', is_scheduled=True, course_type=None, kind=''):
+        group = ReservationGroup.objects.create(
+            client=self.client_tenant, campus=campus or self.campus,
+            booking_contact={'name': 'QA 假聯絡人', 'phone': '0900-000-001', 'email': 'qa-contact@example.test'},
+        )
         reservation = Reservation.objects.create(
-            group=group, resort=resort or self.resort, course_type=self.course_type,
+            group=group, resort=resort or self.resort, course_type=course_type or self.course_type,
             preferred_coach=coach or self.coach, status=status, is_preferred_coach=specified,
             shared_course_class=shared, number_of_people=1,
         )
@@ -56,7 +62,7 @@ class CoachWorkloadTests(TestCase):
             Payment.objects.create(reservation_group=group, status=payment)
         return Booking.objects.create(
             reservation=reservation, date=day or self.day, start_time=time(starts), end_time=time(ends),
-            course_name=name, is_scheduled=is_scheduled,
+            course_name=name, course_type=kind, is_scheduled=is_scheduled,
         )
 
     def make_staff(self, role, permissions):
@@ -78,6 +84,8 @@ class CoachWorkloadTests(TestCase):
         self.assertEqual(response.status_code, 200, response.data)
         return response.data['data']
 
+
+class CoachWorkloadTests(CoachWorkloadFixture):
     def test_status_totals_zero_roster_and_current_settings(self):
         self.add_lesson(starts=12, ends=14, specified=True)
         self.add_lesson(starts=14, ends=15, status='pending_coach_confirmation', payment='unpaid')
@@ -212,3 +220,178 @@ class CoachWorkloadTests(TestCase):
                        {'start': self.day, 'end': self.day, 'resort_id': '9' * 25}):
             with self.subTest(params=params):
                 self.assertEqual(self.api.get(self.url, params).status_code, 400)
+
+
+def previous_totals(*, tenant, campus_ids, start, end, resort):
+    """Copy of the pre-drill-down aggregation loop, used to prove totals did not change."""
+    from collections import defaultdict
+    slots_by_coach = defaultdict(dict)
+    lessons = workload_lessons(tenant=tenant, campus_ids=campus_ids, start=start, end=end, resort=resort,
+                               schedule_statuses=SCHEDULED_RESERVATION_STATUSES)
+    for pk, coach_id, shared_id, day, starts, ends, status, specified in lessons.values_list(
+        'pk', 'reservation__preferred_coach_id', 'reservation__shared_course_class_id',
+        'date', 'start_time', 'end_time', 'reservation__status', 'reservation__is_preferred_coach',
+    ):
+        duration = (datetime.combine(day, ends) - datetime.combine(day, starts)).total_seconds()
+        if duration <= 0:
+            continue
+        key = (shared_id, day, starts, ends) if shared_id else (pk,)
+        slots = slots_by_coach[coach_id]
+        rank = 2 if status == 'completed' else 0 if status == 'pending_coach_confirmation' else 1
+        old_rank, _, old_specified = slots.get(key, (rank, duration, False))
+        slots[key] = (max(rank, old_rank), int(duration), bool(specified or old_specified))
+    return {coach_id: (
+        len(slots), sum(s for _, s, _ in slots.values()), sum(s for r, s, _ in slots.values() if r == 2),
+        sum(s for r, s, _ in slots.values() if r == 0), sum(s for _, s, sp in slots.values() if sp),
+    ) for coach_id, slots in slots_by_coach.items()}
+
+
+class CoachWorkloadDetailTests(CoachWorkloadFixture):
+    """Drill-down, until-today and discipline split for the coach workload report."""
+
+    def setUp(self):
+        super().setUp()
+        self.ski_type = CourseType.objects.create(
+            category=CourseCategory.objects.create(client=self.client_tenant, name='雙板 Ski'), name='初階')
+        self.school_type = CourseType.objects.create(
+            category=CourseCategory.objects.create(client=self.client_tenant, name='Ski School'), name='Kids')
+        self.plain_type = CourseType.objects.create(
+            category=CourseCategory.objects.create(client=self.client_tenant, name='滑雪'), name='兒童課程')
+
+    def lessons_url(self, coach):
+        return f'{self.url}{coach.pk}/lessons/'
+
+    def get_lessons(self, coach=None, campus='all', **params):
+        params = {'start': self.day.isoformat(), 'end': self.day.isoformat(), **params}
+        response = self.api.get(self.lessons_url(coach or self.coach), params, HTTP_X_CAMPUS_ID=str(campus))
+        self.assertEqual(response.status_code, 200, response.data)
+        return response.data['data']
+
+    def add_mixed_lessons(self):
+        template = CourseTemplate.objects.create(course_type=self.course_type, name='QA 共用班', duration_hours=1,
+                                                 max_capacity=6)
+        shared = SharedCourseClass.objects.create(
+            client=self.client_tenant, campus=self.campus, resort=self.resort, template=template,
+            date=self.day, start_time=time(16), end_time=time(17), status='ready', ability_level='no_exp',
+        )
+        for status in ('pending_coach_confirmation', 'auto_assigned', 'completed'):
+            self.add_lesson(shared=shared, status=status, starts=16, ends=17)
+        self.add_lesson(starts=12, ends=14, specified=True, course_type=self.ski_type)
+        self.add_lesson(starts=14, ends=15, status='pending_coach_confirmation', payment='unpaid',
+                        course_type=self.plain_type, name='QA 兒童團')
+        self.add_lesson(starts=8, ends=9, payment='expired')
+        self.add_lesson(starts=8, ends=9, status='completed', payment='refunded', course_type=self.school_type)
+        self.add_lesson(coach=self.outside_coach, campus=self.second_campus, resort=self.second_resort,
+                        course_type=self.ski_type)
+        self.add_lesson(coach=self.outside_coach)
+
+    def test_totals_match_previous_aggregation_and_keep_existing_fields(self):
+        self.add_mixed_lessons()
+        for campus, campus_ids in (('all', None), (self.campus.pk, [self.campus.pk])):
+            with self.subTest(campus=campus):
+                report = self.get_report(campus=campus)
+                expected = previous_totals(tenant=self.client_tenant, campus_ids=campus_ids, start=self.day,
+                                           end=self.day, resort=None)
+                self.assertTrue(expected)
+                for row in report['coaches']:
+                    self.assertEqual(
+                        (row['lesson_count'], row['assigned_seconds'], row['completed_seconds'],
+                         row['pending_seconds'], row['specified_seconds']),
+                        expected.get(row['id'], (0, 0, 0, 0, 0)))
+                    self.assertTrue({'leave_days', 'settings', 'discipline_seconds', 'discipline_lessons'} <= row.keys())
+                    self.assertEqual(sum(row['discipline_seconds'].values()), row['assigned_seconds'])
+                    self.assertEqual(sum(row['discipline_lessons'].values()), row['lesson_count'])
+
+    def test_discipline_split_keeps_unknown_separate(self):
+        self.add_mixed_lessons()
+        row = next(item for item in self.get_report()['coaches'] if item['id'] == self.coach.pk)
+        # fixture 09-11 completed (單板) + shared 16-17 (單板) | 12-14 雙板 + 08-09 Ski School | 14-15 滑雪/兒童
+        self.assertEqual(row['discipline_seconds'], {'snowboard': 10800, 'ski': 10800, 'unknown': 3600})
+        self.assertEqual(row['discipline_lessons'], {'snowboard': 2, 'ski': 2, 'unknown': 1})
+
+    def test_report_discipline_names(self):
+        for texts, expected in (
+            (('Ski School', 'Kids'), 'ski'), (('單板 Snowboard',), 'snowboard'), (('雙板 Ski', '初階'), 'ski'),
+            (('滑雪', '兒童課程', '', 'QA 兒童團'), 'unknown'), (('SNOWBOARD',), 'snowboard'),
+            (('滑雪', '單板課程'), 'snowboard'), (('滑雪', '雙板課程'), 'ski'), (('family-ski-lesson',), 'ski'),
+            (('Skiing',), 'unknown'), (('Skidoo',), 'unknown'), (('雙板', 'Snowboard'), 'snowboard'),
+            (('',), 'unknown'), ((None,), 'unknown'),
+        ):
+            with self.subTest(texts=texts):
+                self.assertEqual(report_discipline(*texts), expected)
+
+    def test_until_today_clips_end_to_taipei_today(self):
+        today = timezone.localdate(timezone=ZoneInfo('Asia/Taipei'))
+        self.add_lesson(day=today - timedelta(days=1))
+        self.add_lesson(day=today, starts=8, ends=10)
+        self.add_lesson(day=today + timedelta(days=1), starts=8, ends=11)
+        params = {'start': (today - timedelta(days=1)).isoformat(), 'end': (today + timedelta(days=1)).isoformat()}
+        full = self.api.get(self.url, params).data['data']
+        clipped = self.api.get(self.url, {**params, 'until_today': '1'}).data['data']
+        row = lambda report: next(item for item in report['coaches'] if item['id'] == self.coach.pk)
+        self.assertEqual((full['end'], full['until_today'], row(full)['assigned_seconds']),
+                         (params['end'], False, 6 * 3600))
+        self.assertEqual((clipped['end'], clipped['until_today'], row(clipped)['assigned_seconds']),
+                         (today.isoformat(), True, 3 * 3600))
+        lessons = self.api.get(self.lessons_url(self.coach), {**params, 'until_today': 'true'}).data['data']
+        self.assertEqual(lessons['total_seconds'], 3 * 3600)
+        future = self.api.get(self.url, {'start': (today + timedelta(days=1)).isoformat(),
+                                         'end': params['end'], 'until_today': '1'}).data['data']
+        self.assertFalse(future['has_visible_dates'])
+        self.assertEqual(future['coaches'], [])
+
+    def test_lesson_rows_add_up_to_report_and_hide_personal_data(self):
+        self.add_mixed_lessons()
+        for campus in ('all', self.campus.pk):
+            report = {row['id']: row for row in self.get_report(campus=campus)['coaches']}
+            for coach in (self.coach, self.outside_coach, self.empty_coach):
+                with self.subTest(campus=campus, coach=coach.name):
+                    detail = self.get_lessons(coach, campus=campus)
+                    self.assertEqual(detail['total_seconds'], report[coach.pk]['assigned_seconds'])
+                    self.assertEqual(sum(row['seconds'] for row in detail['lessons']), report[coach.pk]['assigned_seconds'])
+                    self.assertEqual(len(detail['lessons']), report[coach.pk]['lesson_count'])
+        detail = self.get_lessons()
+        shared = [row for row in detail['lessons'] if row['shared_class']]
+        self.assertEqual(len(shared), 1)
+        self.assertEqual((shared[0]['merged_rows'], shared[0]['status'], shared[0]['seconds']), (3, 'completed', 3600))
+        ski = next(row for row in detail['lessons'] if row['start_time'] == '12:00')
+        group = Booking.objects.get(pk=ski['booking_id']).reservation.group
+        self.assertEqual(ski['order_sn'], f'{group.created_at:%Y%m%d}-{group.pk:04d}')
+        self.assertEqual((ski['end_time'], ski['seconds'], ski['discipline'], ski['specified'], ski['campus'],
+                          ski['resort'], ski['payment_status']),
+                         ('14:00', 7200, 'ski', True, self.campus.name, 'Tomamu', 'unpaid'))
+        unknown = next(row for row in detail['lessons'] if row['start_time'] == '14:00')
+        self.assertEqual((unknown['discipline'], unknown['status'], unknown['status_label'], unknown['payment_status_label']),
+                         ('unknown', 'pending_coach_confirmation', '等待教練確認', '未付款'))
+        self.assertEqual([row['date'] + row['start_time'] for row in detail['lessons']],
+                         sorted(row['date'] + row['start_time'] for row in detail['lessons']))
+        text = str(detail)
+        for private in ('QA 假聯絡人', '0900-000-001', 'example.test', 'student', '測試訂單'):
+            self.assertNotIn(private, text)
+
+    def test_lessons_require_superuser_and_same_tenant_coach(self):
+        params = {'start': self.day, 'end': self.day}
+        for role in ('hq_admin', 'campus_principal', 'campus_manager', 'staff'):
+            with self.subTest(role=role):
+                self.api.force_authenticate(self.make_staff(role, ['scheduling', 'coach_directory']))
+                response = self.api.get(self.lessons_url(self.coach), params)
+                self.assertEqual(response.status_code, 403)
+                self.assertEqual(response.data['detail'], '只有最大管理員可以查看教練排課統計')
+        for user in (self.coach_user, None):
+            self.api.force_authenticate(user)
+            self.assertEqual(self.api.get(self.lessons_url(self.coach), params).status_code, 403)
+        self.api.force_authenticate(self.hq)
+        foreign = Client.objects.create(name='QA Foreign', internal_code='qa-foreign')
+        foreign_coach = Coach.objects.create(client=foreign, name='QA 外租戶教練')
+        self.assertEqual(self.api.get(self.lessons_url(foreign_coach), params).status_code, 404)
+        self.assertEqual(self.api.get(f'{self.url}999999999/lessons/', params).status_code, 404)
+        for bad in ({}, {'start': self.day, 'end': self.day + timedelta(days=366)}, {**params, 'resort_id': 'x'}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.api.get(self.lessons_url(self.coach), bad).status_code, 400)
+
+    def test_lessons_follow_campus_and_resort_scope(self):
+        self.add_mixed_lessons()
+        self.assertEqual(len(self.get_lessons(self.outside_coach)['lessons']), 2)
+        self.assertEqual(len(self.get_lessons(self.outside_coach, campus=self.campus.pk)['lessons']), 1)
+        west = self.get_lessons(self.outside_coach, resort_id=self.second_resort.pk)['lessons']
+        self.assertEqual([(row['resort'], row['campus']) for row in west], [('QA 西雪場', 'QA 西校區')])

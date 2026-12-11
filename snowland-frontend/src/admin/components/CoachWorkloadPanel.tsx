@@ -2,12 +2,109 @@ import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { payrollMonthRange } from '@/utils/payrollDates'
 import { formatAbilityLevel } from '@/utils/learningProgress'
-import { fetchCoachWorkload, type CoachWorkloadRow } from '../api/schedule'
+import {
+  fetchCoachWorkload, fetchCoachWorkloadLessons,
+  type CoachWorkloadDiscipline, type CoachWorkloadLesson, type CoachWorkloadQuery, type CoachWorkloadRow,
+} from '../api/schedule'
 
 const formatHours = (seconds: number) => `${(seconds / 3600).toLocaleString('zh-TW', { maximumFractionDigits: 2 })} 小時`
 const formatShare = (seconds: number, total: number) => (total ? seconds / total : 0).toLocaleString('zh-TW', { style: 'percent', maximumFractionDigits: 1 })
 const inputClass = 'mt-1 min-h-11 w-full rounded-lg border border-gray-300 bg-white px-3 dark:border-gray-600 dark:bg-gray-900'
 const schedulingSourceLabel = { checkout: '新單排課', console: '後台 AI 排課', rejection: '拒接後重派' }
+const disciplineLabel: Record<CoachWorkloadDiscipline, string> = { snowboard: '單板', ski: '雙板', unknown: '未分類' }
+
+export function DisciplineLine({ seconds }: { seconds: CoachWorkloadRow['discipline_seconds'] }) {
+  return (
+    <p className="mt-1 text-sm text-gray-600 dark:text-gray-300">
+      單板 {formatHours(seconds.snowboard)} · 雙板 {formatHours(seconds.ski)}{seconds.unknown > 0 && ` · 未分類 ${formatHours(seconds.unknown)}`}
+    </p>
+  )
+}
+
+const csvCell = (value: string | number) => {
+  const text = String(value)
+  const safe = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text
+  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe
+}
+
+export function lessonsCsv(lessons: CoachWorkloadLesson[]) {
+  const header = ['日期', '開始', '結束', '時數', '訂單編號', '校區', '雪場', '課程', '單雙板', '預約狀態', '客人指定', '付款狀態', '共用班']
+  const rows = lessons.map(lesson => [
+    lesson.date, lesson.start_time, lesson.end_time, lesson.seconds / 3600, lesson.order_sn, lesson.campus,
+    lesson.resort, lesson.course_name, disciplineLabel[lesson.discipline], lesson.status_label,
+    lesson.specified ? '是' : '否', lesson.payment_status_label,
+    lesson.shared_class ? `是（${lesson.merged_rows} 筆預約合計 1 堂）` : '否',
+  ])
+  return `\uFEFF${[header, ...rows].map(row => row.map(csvCell).join(',')).join('\r\n')}\r\n`
+}
+
+function downloadLessons(name: string, query: CoachWorkloadQuery, lessons: CoachWorkloadLesson[]) {
+  const url = URL.createObjectURL(new Blob([lessonsCsv(lessons)], { type: 'text/csv;charset=utf-8' }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `coach-lessons-${name}-${query.start}-${query.end}.csv`
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+export function CoachLessonTable({ lessons }: { lessons: CoachWorkloadLesson[] }) {
+  if (!lessons.length) return <p className="mt-2">這段期間沒有計入統計的堂次。</p>
+  return (
+    <div className="mt-2 overflow-x-auto">
+      <table className="min-w-full text-left text-sm">
+        <thead><tr className="border-b border-gray-200 dark:border-gray-700">
+          {['日期', '時間', '時數', '訂單編號', '校區／雪場', '課程', '單雙板', '預約狀態', '客人指定', '付款', '共用班'].map(label => <th key={label} scope="col" className="whitespace-nowrap px-2 py-1 font-semibold">{label}</th>)}
+        </tr></thead>
+        <tbody>
+          {lessons.map(lesson => <tr key={lesson.booking_id} className="border-b border-gray-100 dark:border-gray-700">
+            <td className="whitespace-nowrap px-2 py-1">{lesson.date}</td>
+            <td className="whitespace-nowrap px-2 py-1 tabular-nums">{lesson.start_time}–{lesson.end_time}</td>
+            <td className="whitespace-nowrap px-2 py-1 tabular-nums">{formatHours(lesson.seconds)}</td>
+            <td className="whitespace-nowrap px-2 py-1 tabular-nums">{lesson.order_sn}</td>
+            <td className="px-2 py-1">{lesson.campus || '—'}／{lesson.resort || '—'}</td>
+            <td className="px-2 py-1">{lesson.course_name || '—'}</td>
+            <td className="whitespace-nowrap px-2 py-1">{disciplineLabel[lesson.discipline]}</td>
+            <td className="whitespace-nowrap px-2 py-1">{lesson.status_label}</td>
+            <td className="whitespace-nowrap px-2 py-1">{lesson.specified ? '是' : '否'}</td>
+            <td className="whitespace-nowrap px-2 py-1">{lesson.payment_status_label}</td>
+            <td className="whitespace-nowrap px-2 py-1">{lesson.shared_class ? `是（${lesson.merged_rows} 筆預約合計 1 堂）` : '否'}</td>
+          </tr>)}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+function CoachLessons({ coach, query }: { coach: CoachWorkloadRow; query: CoachWorkloadQuery }) {
+  const [open, setOpen] = useState(false)
+  const name = coach.name || `教練 #${coach.id}`
+  const lessons = useQuery({
+    queryKey: ['admin', 'coach-workload-lessons', coach.id, query],
+    queryFn: () => fetchCoachWorkloadLessons(coach.id, query),
+    enabled: open,
+    retry: false,
+    refetchOnWindowFocus: false,
+  })
+  return (
+    <details className="mt-2 text-sm" onToggle={event => { if (event.currentTarget.open) setOpen(true) }}>
+      <summary className="min-h-8 cursor-pointer font-medium text-violet-700 dark:text-violet-300">查看 {name} 的堂次明細</summary>
+      <div className="mt-2 text-gray-700 dark:text-gray-300">
+        {lessons.isFetching && <p role="status">正在載入堂次明細…</p>}
+        {lessons.isError && !lessons.isFetching && <div role="alert" className="flex flex-wrap items-center gap-2 text-red-700 dark:text-red-300">
+          <span>無法載入堂次明細。</span>
+          <button type="button" className="min-h-9 rounded-lg border border-red-300 px-3 font-semibold" onClick={() => void lessons.refetch()}>重試</button>
+        </div>}
+        {lessons.data && !lessons.isError && <>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p>{lessons.data.start} 至 {lessons.data.end} · 共 {lessons.data.lessons.length} 堂 · 合計 {formatHours(lessons.data.total_seconds)}</p>
+            <button type="button" disabled={!lessons.data.lessons.length} className="min-h-9 rounded-lg border border-violet-300 px-3 font-semibold text-violet-700 disabled:opacity-50 dark:text-violet-300" onClick={() => lessons.data && downloadLessons(name, query, lessons.data.lessons)}>下載 CSV</button>
+          </div>
+          <CoachLessonTable lessons={lessons.data.lessons} />
+        </>}
+      </div>
+    </details>
+  )
+}
 
 function CoachSettings({ settings }: { settings: NonNullable<CoachWorkloadRow['settings']> }) {
   return (
@@ -39,7 +136,7 @@ function CoachSettings({ settings }: { settings: NonNullable<CoachWorkloadRow['s
 
 export default function CoachWorkloadPanel() {
   const [month] = useState(payrollMonthRange)
-  const [filters, setFilters] = useState({ start: month.first, end: month.last, resort_id: '' })
+  const [filters, setFilters] = useState({ start: month.first, end: month.last, resort_id: '', until_today: false })
   const [applied, setApplied] = useState(filters)
   const [lastResorts, setLastResorts] = useState<NonNullable<Awaited<ReturnType<typeof fetchCoachWorkload>>>['resorts']>([])
   const [formError, setFormError] = useState('')
@@ -47,6 +144,7 @@ export default function CoachWorkloadPanel() {
   const report = useQuery({
     queryKey: ['admin', 'coach-workload', applied],
     queryFn: () => fetchCoachWorkload(applied),
+    retry: false,
   })
   const data = report.data
   const coaches = data?.coaches ?? []
@@ -61,8 +159,9 @@ export default function CoachWorkloadPanel() {
       <div>
         <h2 id="coach-workload-title" className="text-lg font-semibold">教練排課統計</h2>
         <p className="mt-1 text-sm text-gray-600 dark:text-gray-300">依上課日期和目前選取的校區統計，起訖日都算入。</p>
+        <p className="mt-1 text-sm text-gray-600 dark:text-gray-300">總時數＝已排課（含未來、含未付款）；已完課＝已按完課；勾「只算到今天」就只算到今天。</p>
       </div>
-      <form className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5" onSubmit={event => {
+      <form className="grid gap-3 sm:grid-cols-2 xl:grid-cols-6" onSubmit={event => {
         event.preventDefault()
         if (!filters.start || !filters.end || filters.end < filters.start) {
           setFormError('請填寫有效起訖日期，結束日須在開始日之後或同一天。')
@@ -74,7 +173,8 @@ export default function CoachWorkloadPanel() {
         }
         setFormError('')
         if (data) setLastResorts(data.resorts)
-        if (filters.start === applied.start && filters.end === applied.end && filters.resort_id === applied.resort_id) {
+        if (filters.start === applied.start && filters.end === applied.end && filters.resort_id === applied.resort_id
+          && filters.until_today === applied.until_today) {
           void report.refetch()
         } else {
           setApplied(filters)
@@ -90,6 +190,14 @@ export default function CoachWorkloadPanel() {
           <option value="most">由多到少</option>
           <option value="least">由少到多</option>
         </select></label>
+        <label className="flex min-h-11 items-center gap-2 self-end text-sm">
+          <input type="checkbox" className="h-5 w-5" checked={filters.until_today} onChange={event => {
+            const untilToday = event.target.checked
+            setFilters({ ...filters, until_today: untilToday })
+            setApplied({ ...applied, until_today: untilToday })
+          }} />
+          只算到今天
+        </label>
         <button type="submit" className="min-h-11 self-end rounded-lg bg-violet-700 px-4 text-sm font-semibold text-white hover:bg-violet-800">查詢統計</button>
       </form>
       {formError && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{formError}</p>}
@@ -115,7 +223,7 @@ export default function CoachWorkloadPanel() {
         </ul>
       </details>
       {data && !report.isError && (data.has_visible_dates ? <>
-        <p className="text-sm text-gray-600 dark:text-gray-300">統計區間 {data.start} 至 {data.end}</p>
+        <p className="text-sm text-gray-600 dark:text-gray-300">統計區間 {data.start} 至 {data.end}{data.until_today && '（只算到今天）'}</p>
         <dl className="grid grid-cols-2 gap-2 rounded-lg bg-gray-50 p-3 text-sm dark:bg-gray-900 sm:grid-cols-4">
           <div><dt>教練人數</dt><dd className="font-semibold">{coaches.length} 位</dd></div>
           <div><dt>總排課時數</dt><dd className="font-semibold">{formatHours(total)}</dd></div>
@@ -131,11 +239,13 @@ export default function CoachWorkloadPanel() {
             <div aria-hidden="true" className="mt-2 h-2 overflow-hidden rounded-full bg-gray-100 dark:bg-gray-700">
               <div className="h-full rounded-full bg-violet-600 dark:bg-violet-400" style={{ width: `${highest ? coach.assigned_seconds / highest * 100 : 0}%` }} />
             </div>
-            <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">已完課 {formatHours(coach.completed_seconds)} · 待確認 {formatHours(coach.pending_seconds)} · 客人指定 {formatHours(coach.specified_seconds)}{coach.leave_days !== null && ` · 核准休假 ${coach.leave_days} 天`}</p>
+            <DisciplineLine seconds={coach.discipline_seconds} />
+            <p className="mt-1 text-sm text-gray-600 dark:text-gray-300">已完課 {formatHours(coach.completed_seconds)} · 待確認 {formatHours(coach.pending_seconds)} · 客人指定 {formatHours(coach.specified_seconds)}{coach.leave_days !== null && ` · 核准休假 ${coach.leave_days} 天`}</p>
             {coach.settings && <details className="mt-2 text-sm">
               <summary className="min-h-8 cursor-pointer font-medium text-violet-700 dark:text-violet-300">查看 {coach.name || `教練 #${coach.id}`} 的排課設定</summary>
               <CoachSettings settings={coach.settings} />
             </details>}
+            <CoachLessons coach={coach} query={applied} />
           </article>)}
         </div> : <p className="text-sm text-gray-600 dark:text-gray-300">這個篩選範圍沒有可比較的教練。</p>}
       </> : <p className="text-sm text-gray-600 dark:text-gray-300">選取的區間沒有您可查看的排課日期。</p>)}
