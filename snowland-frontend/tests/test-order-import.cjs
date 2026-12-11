@@ -307,6 +307,14 @@ async function verify() {
   const photoDetail = renderToStaticMarkup(context.exports.PreviewDetails({ batch: photoPreview }))
   assert.match(photoDetail, /掛回主課 · SL-9 · 2027-01-27 09:00–12:00 測試雪場（主堂 ID 10） · 主堂加購 \$200/)
   assert.match(photoDetail, /獨立攝影訂單 · 應收 \$1,800 · 實收 \$1,500/)
+  const legacyAttach = { ...photoPreview.order_results[0] }
+  delete legacyAttach.booking_date
+  delete legacyAttach.booking_start_time
+  delete legacyAttach.booking_end_time
+  delete legacyAttach.booking_resort
+  const legacyDetail = renderToStaticMarkup(context.exports.PreviewDetails({ batch: { ...photoPreview, order_results: [legacyAttach] } }))
+  assert.match(legacyDetail, /掛回主課 · SL-9 · 堂次 #10 · 主堂加購 \$200/)
+  assert.doesNotMatch(legacyDetail, /主堂 ID/)
   assert.doesNotMatch(photoDetail, /PHOTO-1[^<]*加購/)
   assert.equal(button(page(), '確認匯入已購訂單').props.disabled, true)
 

@@ -103,8 +103,10 @@ function PreviewDetails({ batch }: { batch: ImportBatch }) {
         {batch.order_results.map(order => <li key={order.row_number} className="break-words">
           第 {order.row_number} 列 · {order.group_key} · {previewLabels[order.status]}
           {order.photo_mode === 'attach' ? <> · 掛回主課{order.order_number &&
-            ` · ${order.order_number} · ${order.booking_date ?? ''} ${order.booking_start_time ?? ''}–${order.booking_end_time ?? ''}`
-            + `${order.booking_resort ? ` ${order.booking_resort}` : ''}（主堂 ID ${order.booking_id}）`
+            ` · ${order.order_number} · ${order.booking_date
+              ? `${order.booking_date} ${order.booking_start_time ?? ''}–${order.booking_end_time ?? ''}`
+                + `${order.booking_resort ? ` ${order.booking_resort}` : ''}（主堂 ID ${order.booking_id}）`
+              : `堂次 #${order.booking_id}`}`
             + ` · 主堂加購 ${formatAmount(order.main_addon_fee, '未知')}`}</> :
             order.photo_mode === 'standalone' ? <> · 獨立攝影訂單{order.expected_amount != null && order.amount != null &&
               ` · 應收 ${money.format(order.expected_amount)} · 實收 ${money.format(order.amount)}`}</> :
