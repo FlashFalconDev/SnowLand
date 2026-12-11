@@ -1,3 +1,4 @@
+import copy
 from Control.tenant_memberships import staff_profile, writable_staff_profile
 """
 後台管理 API
@@ -49,7 +50,9 @@ from Client.tenant_settings import (
 )
 from .payroll_security import PayrollCsrfMixin
 from . import referral_fees
-from .coach_workload import coach_workload, coach_workload_lessons, photography_booking_filter, workload_resorts
+from .coach_workload import (
+    coach_workload, coach_workload_lessons, photography_booking_filter, resort_daily, workload_resorts,
+)
 from .order_scheduling import (
     PaymentReopenConflict, console_schedule_choices, deferred_import_designation, import_manual_assignments,
     is_unassigned_designation, photography_reservations, save_reopened_payment,
@@ -259,6 +262,20 @@ class IsTenantManager(IsAuthenticated):
         if allowed and not set(allowed).intersection(get_user_admin_permissions(request.user, tenant)):
             return False
         return _resolve_campus_scope(request, tenant)
+
+
+class IsTenantAnalyticsManager(IsTenantManager):
+    """IsTenantManager for an action that needs `analytics` instead of the view's own key."""
+
+    def has_permission(self, request, view):
+        proxy = copy.copy(view)
+        proxy.permission_key = 'analytics'
+        proxy.permission_keys = ()
+        proxy.read_permission_keys = ()
+        # Same rule as dashboard_stats (_require_admin_permission), incl. module switch.
+        return super().has_permission(request, proxy) and user_has_admin_permission(
+            request.user, 'analytics', getattr(request, 'tenant', None),
+        )
 
 
 class IsTenantCoach(IsAuthenticated):
@@ -5027,6 +5044,10 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
     def _coach_workload_scope(self, request):
         if not request.user.is_superuser:
             raise PermissionDenied('只有最大管理員可以查看教練排課統計')
+        return self._report_scope(request)
+
+    def _report_scope(self, request):
+        """Date range (<= 366 days), campus scope and optional resort for lesson reports."""
         start, end = _query_date_bounds(request)
         if not start or not end or (end - start).days >= 366:
             raise ValidationError('請選擇 366 天內的起訖日期')
@@ -5055,6 +5076,34 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
         report['until_today'] = until_today
         report['scheduling_metrics'] = scheduling_metrics(request.tenant, scope['start'], scope['end'])
         return Response({'code': 200, 'msg': 'OK', 'data': report})
+
+    @action(detail=False, methods=['get'], url_path='resort-daily', permission_classes=[IsTenantAnalyticsManager])
+    def resort_daily_report(self, request, *args, **kwargs):
+        """Lessons and students per lesson date and resort; JSON or one CSV/XLSX download.
+
+        Dates are lesson dates (Booking.date), read in Asia/Taipei like the
+        coach workload report. The result is an aggregate capped at 366 days.
+        """
+        export_format = request.query_params.get('export', '')
+        if export_format not in ('', 'csv', 'xlsx'):
+            raise ValidationError({'export': '請選擇 CSV 或 Excel 匯出格式'})
+        include_unpaid = request.query_params.get('include_unpaid', '').lower() in ('1', 'true')
+        scope, _ = self._report_scope(request)
+        rows = resort_daily(
+            tenant=request.tenant, **scope,
+            schedule_statuses=SCHEDULED_RESERVATION_STATUSES,
+            include_unpaid=include_unpaid,
+        )
+        if export_format:
+            from .dashboard_reports import resort_daily_export
+            return resort_daily_export(
+                rows, file_format=export_format, start=scope['start'].isoformat(), end=scope['end'].isoformat(),
+                include_unpaid=include_unpaid,
+            )
+        return Response({'code': 200, 'msg': 'OK', 'data': {
+            'start': scope['start'].isoformat(), 'end': scope['end'].isoformat(),
+            'include_unpaid': include_unpaid, 'rows': rows,
+        }})
 
     @action(detail=False, methods=['get'], url_path=r'coach-workload/(?P<coach_id>\d{1,19})/lessons')
     def coach_workload_lessons_report(self, request, coach_id=None, *args, **kwargs):
