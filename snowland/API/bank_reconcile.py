@@ -15,6 +15,7 @@ import csv
 import io
 import re
 import unicodedata
+import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -24,24 +25,28 @@ from zipfile import BadZipFile, ZipFile
 from xml.etree.ElementTree import ParseError
 from zlib import error as ZipError
 
+from django.db import transaction
 from django.db.models import Min, OuterRef, Q, Subquery, Sum
 from django.utils import timezone
 from openpyxl import load_workbook
 from openpyxl.utils.datetime import from_excel
 from openpyxl.utils.exceptions import InvalidFileException
 from rest_framework.authentication import SessionAuthentication
-from rest_framework.exceptions import PermissionDenied
-from rest_framework.parsers import MultiPartParser
+from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.parsers import JSONParser, MultiPartParser
+from rest_framework.permissions import SAFE_METHODS
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from booking.currency import order_settlement
-from booking.models import Booking, Payment, Reservation
+from booking.models import Booking, Payment, Reservation, ReservationGroup
+from booking.operations import record_order_revision
+from Client.models import Client
 from booking.order_import.parser import MAX_BYTES, MAX_EXPANDED_BYTES, FileError
 from Control.tenant_memberships import staff_profile
 
 from .admin_permissions import user_has_admin_permission
-from .admin_views import IsTenantManager
+from .admin_views import IsTenantManager, ManualPaymentStatusChange
 
 MAX_ROWS = 5000
 HEADER_SCAN_ROWS = 30
@@ -388,55 +393,60 @@ class Candidate:
     contact_name: str
 
 
-def load_candidates(tenant, bank_rows, tolerance):
-    if not bank_rows:
-        return []
-    low = min(row.bank_date for row in bank_rows)
-    high = max(row.bank_date for row in bank_rows)
+def candidate_queryset(tenant):
+    """Latest-payment candidates of this tenant, annotated with the live base amount and first lesson."""
     latest = Payment.objects.live().filter(reservation_group=OuterRef('reservation_group')).order_by('-created_at', '-pk')
     base = (Reservation.objects.live().filter(group=OuterRef('reservation_group'))
             .exclude(status__in=['deleted', 'cancelled']).order_by().values('group')
             .annotate(total=Sum('payment_amount')).values('total'))
-    lessons = Booking.objects.live().filter(reservation__group=OuterRef('reservation_group')).exclude(
-        reservation__status__in=['deleted', 'cancelled'])
-    first_lesson = lessons.order_by().values('reservation__group').annotate(first=Min('date')).values('first')
-    lesson_in_window = lessons.filter(date__range=(low - timedelta(days=tolerance),
-                                                   high + timedelta(days=LESSON_LOOKAHEAD_DAYS)))
-    tz = timezone.get_current_timezone()
-    created_from = timezone.make_aware(datetime.combine(low - timedelta(days=CREATED_LOOKBACK_DAYS), datetime.min.time()), tz)
-    created_to = timezone.make_aware(datetime.combine(high + timedelta(days=tolerance + 1), datetime.min.time()), tz)
-    payments = (
+    first_lesson = (Booking.objects.live().filter(reservation__group=OuterRef('reservation_group'))
+                    .exclude(reservation__status__in=['deleted', 'cancelled'])
+                    .order_by().values('reservation__group').annotate(first=Min('date')).values('first'))
+    return (
         Payment.objects.live()
         .filter(reservation_group__client=tenant, reservation_group__is_test=False,
                 payment_method='TT', status__in=CANDIDATE_STATUSES)
         .annotate(latest_id=Subquery(latest.values('pk')[:1]), base_amount=Subquery(base),
                   first_lesson=Subquery(first_lesson))
-        .filter(
-            Q(bank_posted_date__range=(low - timedelta(days=tolerance), high + timedelta(days=tolerance)))
-            | Q(reservation_group__created_at__gte=created_from, reservation_group__created_at__lt=created_to)
-            | Q(reservation_group__in=lesson_in_window.values('reservation__group'))
-        )
         .select_related('reservation_group', 'reservation_group__campus')
-        .order_by('pk')
     )
-    candidates = []
-    for payment in payments:
-        if payment.latest_id != payment.pk:
-            continue
-        group = payment.reservation_group
-        settlement = order_settlement(group, base_amount=int(payment.base_amount or 0))
-        if settlement['currency'] != 'TWD':
-            continue
-        contact = group.booking_contact if isinstance(group.booking_contact, dict) else {}
-        payload = payment.DataJSON if isinstance(payment.DataJSON, dict) else {}
-        payload_contact = payload.get('contact') if isinstance(payload.get('contact'), dict) else {}
-        name = contact.get('name') or payload_contact.get('name') or ''
-        candidates.append(Candidate(
-            payment=payment, expected=settlement['amount'], first_lesson=payment.first_lesson,
-            created=timezone.localtime(group.created_at).date(),
-            tail=re.sub(r'\D', '', payment.bank_account or '')[-5:], contact_name=str(name or '').strip()[:60],
-        ))
-    return candidates
+
+
+def to_candidate(payment):
+    """Return a Candidate for an annotated latest TWD payment, else None."""
+    if payment.latest_id != payment.pk:
+        return None
+    group = payment.reservation_group
+    settlement = order_settlement(group, base_amount=int(payment.base_amount or 0))
+    if settlement['currency'] != 'TWD':
+        return None
+    contact = group.booking_contact if isinstance(group.booking_contact, dict) else {}
+    payload = payment.DataJSON if isinstance(payment.DataJSON, dict) else {}
+    payload_contact = payload.get('contact') if isinstance(payload.get('contact'), dict) else {}
+    name = contact.get('name') or payload_contact.get('name') or ''
+    return Candidate(
+        payment=payment, expected=settlement['amount'], first_lesson=payment.first_lesson,
+        created=timezone.localtime(group.created_at).date(),
+        tail=re.sub(r'\D', '', payment.bank_account or '')[-5:], contact_name=str(name or '').strip()[:60],
+    )
+
+
+def load_candidates(tenant, bank_rows, tolerance):
+    if not bank_rows:
+        return []
+    low = min(row.bank_date for row in bank_rows)
+    high = max(row.bank_date for row in bank_rows)
+    lesson_in_window = Booking.objects.live().exclude(reservation__status__in=['deleted', 'cancelled']).filter(
+        date__range=(low - timedelta(days=tolerance), high + timedelta(days=LESSON_LOOKAHEAD_DAYS)))
+    tz = timezone.get_current_timezone()
+    created_from = timezone.make_aware(datetime.combine(low - timedelta(days=CREATED_LOOKBACK_DAYS), datetime.min.time()), tz)
+    created_to = timezone.make_aware(datetime.combine(high + timedelta(days=tolerance + 1), datetime.min.time()), tz)
+    payments = candidate_queryset(tenant).filter(
+        Q(bank_posted_date__range=(low - timedelta(days=tolerance), high + timedelta(days=tolerance)))
+        | Q(reservation_group__created_at__gte=created_from, reservation_group__created_at__lt=created_to)
+        | Q(reservation_group__in=lesson_in_window.values('reservation__group'))
+    ).order_by('pk')
+    return [candidate for candidate in map(to_candidate, payments) if candidate is not None]
 
 
 def _in_window(candidate, bank_date, tolerance):
@@ -561,6 +571,15 @@ def match_payload(row, tier, flags, candidate):
         'first_lesson_date': candidate.first_lesson.isoformat() if candidate.first_lesson else None,
         'changes': proposed_changes(row, candidate, tier, flags),
         'flags': all_flags, 'flag_labels': [FLAG_LABELS[flag] for flag in all_flags],
+        # Same key as the server's apply check (date + amount + bank row number).
+        'applied': _active_entry_for_row(payment, row),
+        # Hint only: the same date + amount is already applied to this payment from another bank row (a re-upload of
+        # the same file, or an overlapping file whose row numbers shifted). Never locks the row.
+        'applied_other_rows': sorted({
+            entry['bank_row'] for entry in reconcile_entries(payment)
+            if not entry.get('reverted_at') and type(entry.get('bank_row')) is int and entry['bank_row'] != row.row_number
+            and entry.get('bank_date') == row.bank_date.isoformat() and entry.get('amount') == row.amount
+        }),
     }
 
 
@@ -633,6 +652,354 @@ def build_preview(tenant, statement, tolerance):
     }
 
 
+# ---------------------------------------------------------------- apply / revert
+
+APPLY_FIELDS = ('status', 'bank_account', 'bank_posted_date')
+MAX_APPLY_ROWS = 200
+RECENT_LIMIT = 50
+MAX_RECENT_LIMIT = 200
+REVERT_STATUS_NOTE = ('已送出的付款確認通知不會收回，已排程但還沒送出的也不會取消（之後仍可能寄出）；'
+                      '已建立的名額衝突紀錄保留。')
+
+
+class ApplyRejected(Exception):
+    def __init__(self, code, detail):
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+
+
+def reconcile_entries(payment):
+    payload = payment.DataJSON if isinstance(payment.DataJSON, dict) else {}
+    entries = payload.get('bank_reconcile')
+    return [entry for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
+
+
+def payment_values(payment):
+    return {
+        'status': payment.status,
+        'bank_account': payment.bank_account or '',
+        'bank_posted_date': payment.bank_posted_date.isoformat() if payment.bank_posted_date else None,
+    }
+
+
+def _value_text(field, value):
+    if field == 'status':
+        return dict(Payment.STATUS_CHOICES).get(value, value or '（空白）')
+    return value or '（空白）'
+
+
+def _differences(current, expected):
+    return [f'{label}：{_value_text(field, expected[field])} → 現在 {_value_text(field, current[field])}'
+            for field, label in (('status', '付款狀態'), ('bank_account', '後五碼'), ('bank_posted_date', '入帳日'))
+            if current[field] != expected[field]]
+
+
+def _iso_date(value):
+    if not isinstance(value, str):
+        raise ValueError
+    parsed = date.fromisoformat(value)
+    if parsed.isoformat() != value:
+        raise ValueError
+    return parsed
+
+
+def parse_apply_item(item):
+    """Validate one requested row; raise ApplyRejected('invalid_row') on bad shape."""
+    invalid = ApplyRejected('invalid_row', '資料格式錯誤，請重新預覽後再套用')
+    if not isinstance(item, dict):
+        raise invalid
+    payment_id, bank, expected, changes = (item.get('payment_id'), item.get('bank'), item.get('expected'),
+                                           item.get('changes'))
+    if type(payment_id) is not int or not isinstance(bank, dict) or not isinstance(expected, dict):
+        raise invalid
+    if not isinstance(changes, list) or not 1 <= len(changes) <= len(APPLY_FIELDS):
+        raise invalid
+    try:
+        bank_date = _iso_date(bank.get('date'))
+        expected_date = expected.get('bank_posted_date')
+        if expected_date is not None:
+            _iso_date(expected_date)
+    except ValueError:
+        raise invalid from None
+    amount, tails, row_number = bank.get('amount'), bank.get('tails'), bank.get('row_number')
+    flags = bank.get('flags', [])
+    if (type(amount) is not int or amount <= 0 or type(row_number) is not int
+            or not isinstance(tails, list) or len(tails) > 20
+            or not all(isinstance(tail, str) and re.fullmatch(r'\d{5}', tail) for tail in tails)
+            or not isinstance(flags, list) or not all(isinstance(flag, str) for flag in flags)):
+        raise invalid
+    if expected.get('status') not in dict(Payment.STATUS_CHOICES) or not isinstance(expected.get('bank_account'), str):
+        raise invalid
+    requested = {}
+    for change in changes:
+        if (not isinstance(change, dict) or change.get('field') not in APPLY_FIELDS
+                or change['field'] in requested or not isinstance(change.get('new'), str)):
+            raise invalid
+        requested[change['field']] = change['new']
+    for key in ('confirm_suggestion', 'confirm_overwrite'):
+        if not isinstance(item.get(key, False), bool):
+            raise invalid
+    return {
+        'payment_id': payment_id,
+        'row': BankRow(row_number=row_number, bank_date=bank_date, amount=amount, memo='', tails=list(dict.fromkeys(tails))),
+        'claimed_flags': {flag for flag in flags if flag in FLAG_LABELS},
+        'expected': {'status': expected['status'], 'bank_account': expected['bank_account'],
+                     'bank_posted_date': expected_date},
+        'requested': requested,
+        'confirm_suggestion': item.get('confirm_suggestion', False),
+        'confirm_overwrite': item.get('confirm_overwrite', False),
+    }
+
+
+def allowed_changes(row, candidate, tier, flags, confirm_overwrite):
+    """What the preview proposes, plus explicitly confirmed overwrites of an already-paid payment."""
+    changes = {change['field']: change['new'] for change in proposed_changes(row, candidate, tier, flags)}
+    payment = candidate.payment
+    if confirm_overwrite and payment.status == 'paid' and not flags & {'refunded', 'amount_mismatch'}:
+        if payment.bank_posted_date and payment.bank_posted_date != row.bank_date:
+            changes['bank_posted_date'] = row.bank_date.isoformat()
+        if candidate.tail and len(row.tails) == 1 and candidate.tail != row.tails[0]:
+            changes['bank_account'] = row.tails[0]
+    return changes
+
+
+def _locked_payment(tenant, payment_id):
+    """Lock the order then its payment (same order as the console order editor). None when not reconcilable."""
+    payment = (Payment.objects.live().filter(pk=payment_id, reservation_group__client=tenant, payment_method='TT')
+               .values_list('reservation_group_id', flat=True).first())
+    if payment is None:
+        return None, None
+    group = ReservationGroup.objects.live().select_for_update().filter(pk=payment, client=tenant).first()
+    if group is None:
+        return None, None
+    return group, Payment.objects.live().select_for_update().get(pk=payment_id)
+
+
+def _run_status_path(group, request, payment_status, data):
+    """後台手動改付款狀態的同一條程式路徑（OrderAdminViewSet.update 的付款分支）。"""
+    change = ManualPaymentStatusChange(group, user=request.user, tenant=request.tenant,
+                                       payment_status=payment_status, data=data)
+    try:
+        error = change.validate()
+    except ValidationError as exc:
+        detail = exc.detail[0] if isinstance(exc.detail, list) and exc.detail else exc.detail
+        raise ApplyRejected('status_path_rejected', str(detail)) from None
+    if error is not None:
+        raise ApplyRejected('status_path_rejected', str(error.data.get('msg') or '付款狀態無法變更'))
+    change.save()
+    return change
+
+
+def _bank_key(row):
+    return row.bank_date, row.amount, row.row_number
+
+
+def _active_entry_for_row(payment, row):
+    """True when this payment already carries a non-reverted apply of the same bank row."""
+    return any(not entry.get('reverted_at') and entry.get('bank_row') == row.row_number
+               and entry.get('bank_date') == row.bank_date.isoformat() and entry.get('amount') == row.amount
+               for entry in reconcile_entries(payment))
+
+
+def server_flags(row, payment_id):
+    """Flags the server recomputed for (bank row, payment) with the preview's best-tier rules.
+
+    ``row.matches``/``row.flags`` are filled by ``match_rows`` over every bank row in the request before any
+    write. Returns None when the payment is not among the row's best-tier candidates.
+    """
+    for _, flags, candidate in row.matches:
+        if candidate.payment.pk == payment_id:
+            return flags | row.flags
+    return None
+
+
+def apply_one(request, parsed, tolerance):
+    tenant = request.tenant
+    group, payment = _locked_payment(tenant, parsed['payment_id'])
+    if payment is None:
+        raise ApplyRejected('not_found', '找不到這筆匯款付款紀錄（可能已刪除或不屬於本租戶）')
+    if group.is_test:
+        raise ApplyRejected('test_order', '測試訂單不能變更正式付款紀錄')
+    latest = group.payments.live().order_by('-created_at', '-pk').values_list('pk', flat=True).first()
+    if latest != payment.pk:
+        raise ApplyRejected('not_latest', '這張訂單已有較新的付款紀錄，請重新預覽')
+    before = payment_values(payment)
+    differences = _differences(before, parsed['expected'])
+    if differences:
+        raise ApplyRejected('changed_since_preview', '預覽後付款資料已被修改：' + '；'.join(differences))
+    annotated = candidate_queryset(tenant).filter(pk=payment.pk).first()
+    candidate = to_candidate(annotated) if annotated is not None else None
+    if candidate is None:
+        raise ApplyRejected('not_candidate', '此付款不在銀行對帳範圍（非台幣、已過期或狀態不符），不能套用')
+    row = parsed['row']
+    result = classify(row, candidate, tolerance)
+    if result is None:
+        raise ApplyRejected('no_longer_matches', '此訂單已不符合這筆銀行入帳（金額或日期已變），請重新預覽')
+    tier, flags = result
+    recomputed = server_flags(row, payment.pk)
+    if recomputed is None:
+        raise ApplyRejected('not_best_match', '此訂單不是這筆銀行入帳的最佳配對（可能有更符合的訂單），請重新預覽')
+    others = [candidate.payment for _, _, candidate in row.matches if candidate.payment.pk != payment.pk]
+    if any(_active_entry_for_row(other, row) for other in others):
+        raise ApplyRejected('bank_row_already_applied', '這筆銀行入帳已套用到另一張訂單；一筆入帳只能銷一張訂單，請先還原那一筆')
+    # Server-side flags only ever add to what the client claims; the client cannot remove any.
+    all_flags = (flags | recomputed | parsed['claimed_flags']
+                 | ({'multi_tail'} if len(row.tails) > 1 else set()))
+    if (tier in ('T3', 'T4') or all_flags) and not parsed['confirm_suggestion']:
+        raise ApplyRejected('needs_confirmation', '此列只是建議（T3／T4 或有旗標），必須逐筆勾選並確認')
+    allowed = allowed_changes(row, candidate, tier, flags, parsed['confirm_overwrite'])
+    if not allowed:
+        raise ApplyRejected('nothing_to_apply', '此列沒有可套用的變更（已退款、金額不符或資料已一致）')
+    if parsed['requested'] != allowed:
+        raise ApplyRejected('changes_differ', '要套用的內容和系統重新計算的不同，請重新預覽')
+
+    restore_hint = False
+    if 'bank_account' in allowed:
+        payment.bank_account = allowed['bank_account']
+        payment.save(update_fields=['bank_account', 'updated_at'])
+    if 'status' in allowed or 'bank_posted_date' in allowed:
+        data = {'bank_posted_date': allowed['bank_posted_date']} if 'bank_posted_date' in allowed else {}
+        restore_hint = _run_status_path(group, request, 'paid', data).recovery_hint
+    payment = Payment.objects.get(pk=payment.pk)
+    after = payment_values(payment)
+    entry = {
+        'id': uuid.uuid4().hex[:16],
+        'applied_at': timezone.now().isoformat(),
+        'applied_by_id': request.user.pk,
+        'applied_by': request.user.get_username(),
+        'bank_row': row.row_number, 'bank_date': row.bank_date.isoformat(), 'amount': row.amount,
+        'tier': tier, 'flags': sorted(all_flags),
+        'before': before, 'after': after,
+        'reverted_at': None, 'reverted_by_id': None, 'reverted_by': None,
+    }
+    payload = payment.DataJSON if isinstance(payment.DataJSON, dict) else {}
+    payment.DataJSON = {**payload, 'bank_reconcile': [*reconcile_entries(payment), entry]}
+    payment.save(update_fields=['DataJSON', 'updated_at'])
+    record_order_revision(group, user=request.user, change_type='modify',
+                          reason=f'銀行對帳套用（銀行檔第 {row.row_number} 列，{tier}）')
+    return {
+        'status': 'applied', 'entry_id': entry['id'], 'tier': tier, 'before': before, 'after': after,
+        'order_id': group.pk, 'order_number': group.order_number or str(group.pk),
+        'restore_expired_courses': restore_hint,
+    }
+
+
+def apply_rows(request, items, tolerance):
+    results = []
+    with transaction.atomic():
+        # Same lock order as the console order editor: tenant, then order, then payment.
+        Client.objects.select_for_update().get(pk=request.tenant.pk)
+        jobs = []
+        seen_payments, seen_rows = set(), set()
+        for item in items:
+            base = {'payment_id': item.get('payment_id') if isinstance(item, dict) else None,
+                    'bank_row': (item.get('bank') or {}).get('row_number') if isinstance(item, dict)
+                    and isinstance(item.get('bank'), dict) else None}
+            try:
+                parsed = parse_apply_item(item)
+                if parsed['payment_id'] in seen_payments:
+                    raise ApplyRejected('duplicate', '同一筆付款在這次套用中出現多次，只處理第一筆')
+                if _bank_key(parsed['row']) in seen_rows:
+                    raise ApplyRejected('duplicate_bank_row',
+                                        '同一筆銀行入帳在這次套用中對到多張訂單，只處理第一筆（一筆入帳只能銷一張訂單）')
+                seen_payments.add(parsed['payment_id'])
+                seen_rows.add(_bank_key(parsed['row']))
+                jobs.append((base, parsed))
+            except ApplyRejected as exc:
+                jobs.append((base, exc))
+        # Recompute candidates and flags (multi_order / multi_bank / multi_tail) for the requested bank rows with
+        # the preview's rules, before any write, instead of trusting the flags the client sent.
+        rows = [job['row'] for _, job in jobs if isinstance(job, dict)]
+        match_rows(rows, load_candidates(request.tenant, rows, tolerance), tolerance)
+        for base, job in jobs:
+            try:
+                if isinstance(job, ApplyRejected):
+                    raise job
+                with transaction.atomic():
+                    results.append({**base, **apply_one(request, job, tolerance)})
+            except ApplyRejected as exc:
+                results.append({**base, 'status': 'rejected', 'code': exc.code, 'detail': exc.detail})
+    return results
+
+
+def revert_entry(request, payment_id, entry_id):
+    """Restore one applied entry. Returns (status_code, body)."""
+    group, payment = _locked_payment(request.tenant, payment_id)
+    if payment is None:
+        return 404, {'detail': '找不到這筆付款紀錄', 'code': 'not_found'}
+    entries = reconcile_entries(payment)
+    entry = next((item for item in entries if item.get('id') == entry_id), None)
+    if entry is None:
+        return 404, {'detail': '找不到這筆套用紀錄', 'code': 'entry_not_found'}
+    if entry.get('reverted_at'):
+        return 409, {'detail': '這筆套用已經還原過', 'code': 'already_reverted'}
+    latest = group.payments.live().order_by('-created_at', '-pk').values_list('pk', flat=True).first()
+    if latest != payment.pk:
+        return 409, {'detail': '這張訂單已有較新的付款紀錄，不能還原', 'code': 'not_latest'}
+    current = payment_values(payment)
+    differences = _differences(current, entry['after'])
+    if differences:
+        return 409, {'detail': '套用後此付款已被修改，不能還原：' + '；'.join(differences), 'code': 'changed_after_apply'}
+    before = entry['before']
+    notes = []
+    try:
+        with transaction.atomic():
+            if before['status'] != current['status']:
+                _run_status_path(group, request, before['status'], {})
+                notes.append(REVERT_STATUS_NOTE)
+            payment = Payment.objects.select_for_update().get(pk=payment.pk)
+            payment.bank_account = before['bank_account'] or None
+            payment.bank_posted_date = date.fromisoformat(before['bank_posted_date']) if before['bank_posted_date'] else None
+            stamp = {'reverted_at': timezone.now().isoformat(), 'reverted_by_id': request.user.pk,
+                     'reverted_by': request.user.get_username()}
+            payload = payment.DataJSON if isinstance(payment.DataJSON, dict) else {}
+            payment.DataJSON = {**payload, 'bank_reconcile': [
+                {**item, **stamp} if item.get('id') == entry_id else item for item in reconcile_entries(payment)
+            ]}
+            payment.save(update_fields=['bank_account', 'bank_posted_date', 'DataJSON', 'updated_at'])
+            record_order_revision(group, user=request.user, change_type='modify',
+                                  reason=f'銀行對帳還原（銀行檔第 {entry.get("bank_row")} 列）')
+    except ApplyRejected as exc:
+        return 409, {'detail': f'付款狀態無法還原：{exc.detail}', 'code': exc.code}
+    return 200, {'status': 'reverted', 'entry_id': entry_id, 'restored': payment_values(payment), 'notes': notes}
+
+
+def recent_entries(tenant, limit):
+    latest = Payment.objects.live().filter(reservation_group=OuterRef('reservation_group')).order_by('-created_at', '-pk')
+    payments = (Payment.objects.live()
+                .filter(reservation_group__client=tenant, DataJSON__has_key='bank_reconcile')
+                .annotate(latest_id=Subquery(latest.values('pk')[:1]))
+                .select_related('reservation_group', 'reservation_group__campus')
+                .order_by('-updated_at', '-pk')[:MAX_RECENT_LIMIT])
+    rows = []
+    for payment in payments:
+        group = payment.reservation_group
+        current = payment_values(payment)
+        for entry in reconcile_entries(payment):
+            if not isinstance(entry.get('before'), dict) or not isinstance(entry.get('after'), dict):
+                continue
+            blocked = ''
+            if entry.get('reverted_at'):
+                blocked = '已還原'
+            elif payment.latest_id != payment.pk:
+                blocked = '已有較新的付款紀錄'
+            elif _differences(current, entry['after']):
+                blocked = '套用後已被修改'
+            rows.append({
+                'entry_id': entry.get('id'), 'payment_id': payment.pk,
+                'order_id': group.pk, 'order_number': group.order_number or str(group.pk),
+                'campus': group.campus.name if group.campus else '',
+                'applied_at': entry.get('applied_at'), 'applied_by': entry.get('applied_by') or '',
+                'bank_row': entry.get('bank_row'), 'bank_date': entry.get('bank_date'), 'amount': entry.get('amount'),
+                'tier': entry.get('tier'), 'before': entry['before'], 'after': entry['after'], 'current': current,
+                'reverted_at': entry.get('reverted_at'), 'reverted_by': entry.get('reverted_by') or '',
+                'can_revert': not blocked, 'blocked_reason': blocked,
+            })
+    rows.sort(key=lambda item: item['applied_at'] or '', reverse=True)
+    return rows[:limit]
+
+
 # ---------------------------------------------------------------- view
 
 def can_reconcile(request):
@@ -658,18 +1025,28 @@ def _picks(data):
     return picks
 
 
-class BankReconcilePreview(APIView):
-    """POST /api/admin/<client>/payments/bank-reconcile/preview/ (read-only)."""
+class BankReconcileView(APIView):
+    """Shared gate: order_payments + HQ staff who manage every campus; CSRF on writes."""
 
     permission_classes = [IsTenantManager]
     permission_key = 'order_payments'
-    parser_classes = [MultiPartParser]
 
     def initial(self, request, *args, **kwargs):
         super().initial(request, *args, **kwargs)
         if not can_reconcile(request):
             raise PermissionDenied('只有具「對帳與差額」權限、可管理全校區的總部人員可以使用銀行對帳')
-        SessionAuthentication().enforce_csrf(request)
+        if request.method not in SAFE_METHODS:
+            SessionAuthentication().enforce_csrf(request)
+
+
+def _no_store(body, status=200):
+    return Response(body, status=status, headers={'Cache-Control': 'private, no-store'})
+
+
+class BankReconcilePreview(BankReconcileView):
+    """POST /api/admin/<client>/payments/bank-reconcile/preview/ (read-only)."""
+
+    parser_classes = [MultiPartParser]
 
     def post(self, request, client_code):
         files = request.FILES.getlist('file')
@@ -691,3 +1068,58 @@ class BankReconcilePreview(APIView):
                             headers={'Cache-Control': 'private, no-store'})
         data = build_preview(request.tenant, statement, int(raw_tolerance))
         return Response({'code': 200, 'data': data}, headers={'Cache-Control': 'private, no-store'})
+
+
+class BankReconcileApply(BankReconcileView):
+    """POST /api/admin/<client>/payments/bank-reconcile/apply/
+
+    Body: {"tolerance_days": 3, "rows": [{"payment_id", "bank": {"row_number", "date", "amount", "tails", "flags"},
+           "expected": {"status", "bank_account", "bank_posted_date"}, "changes": [{"field", "new"}],
+           "confirm_suggestion": bool, "confirm_overwrite": bool}]}
+    One transaction; each row is re-checked and rejected on its own (savepoint). Never retried automatically.
+    """
+
+    parser_classes = [JSONParser]
+
+    def post(self, request, client_code):
+        items = request.data.get('rows') if isinstance(request.data, dict) else None
+        if not isinstance(items, list) or not items:
+            return _no_store({'detail': '請先勾選要套用的列', 'code': 'no_rows'}, 400)
+        if len(items) > MAX_APPLY_ROWS:
+            return _no_store({'detail': f'一次最多套用 {MAX_APPLY_ROWS} 列', 'code': 'too_many_rows'}, 400)
+        tolerance = request.data.get('tolerance_days', 3)
+        if type(tolerance) is not int or not 0 <= tolerance <= MAX_TOLERANCE_DAYS:
+            return _no_store({'detail': f'日期容許天數須為 0 至 {MAX_TOLERANCE_DAYS} 的整數', 'code': 'invalid_tolerance'}, 400)
+        results = apply_rows(request, items, tolerance)
+        applied = sum(result['status'] == 'applied' for result in results)
+        return _no_store({'code': 200, 'data': {
+            'applied': applied, 'rejected': len(results) - applied, 'results': results,
+        }})
+
+
+class BankReconcileRevert(BankReconcileView):
+    """POST /api/admin/<client>/payments/bank-reconcile/revert/ {"payment_id", "entry_id"}"""
+
+    parser_classes = [JSONParser]
+
+    def post(self, request, client_code):
+        payment_id = request.data.get('payment_id') if isinstance(request.data, dict) else None
+        entry_id = request.data.get('entry_id') if isinstance(request.data, dict) else None
+        if type(payment_id) is not int or not isinstance(entry_id, str) or not entry_id:
+            return _no_store({'detail': '還原資料格式錯誤', 'code': 'invalid_request'}, 400)
+        with transaction.atomic():
+            Client.objects.select_for_update().get(pk=request.tenant.pk)
+            status, body = revert_entry(request, payment_id, entry_id)
+        if status == 200:
+            return _no_store({'code': 200, 'data': body})
+        return _no_store(body, status)
+
+
+class BankReconcileRecent(BankReconcileView):
+    """GET /api/admin/<client>/payments/bank-reconcile/applied/?limit=50 (this tenant's recent applies)."""
+
+    def get(self, request, client_code):
+        raw = str(request.query_params.get('limit', RECENT_LIMIT)).strip()
+        limit = int(raw) if raw.isascii() and raw.isdecimal() else RECENT_LIMIT
+        limit = max(1, min(limit, MAX_RECENT_LIMIT))
+        return _no_store({'code': 200, 'data': {'entries': recent_entries(request.tenant, limit)}})

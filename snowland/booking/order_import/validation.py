@@ -690,9 +690,8 @@ class Validator:
                         if not same:
                             contact_differences.append(field)
                     continue
-                required = not index and (field in REQUIRED_ORDER_FIELDS or (
-                    field == POSTED and self.posting_mode == 'required'
-                ))
+                # 入帳日「必填」只限後台手動改已付款；匯入只提醒，不擋。
+                required = not index and field in REQUIRED_ORDER_FIELDS
                 normalizer = order_normalizers[field]
                 if field == MARKETING and not blank(values[field]):
                     value = read(field, normalizer, default='', warning=(
@@ -706,6 +705,9 @@ class Validator:
                     aliases, labels = order_aliases[field]
                     if choice_token(values[field]) in aliases:
                         issues.append(row_issue('warning', 'choice_normalized', f'已整理為「{labels[value]}」，請核對。', field))
+                if (field == POSTED and not index and field not in invalid and blank(values[field])
+                        and self.posting_mode == 'required'):
+                    issues.append(row_issue('warning', 'posting_date_pending', '入帳日未填，之後請補', POSTED))
                 if field == POSTED and value is not None:
                     if self.posting_mode == 'disabled':
                         issues.append(row_issue('error', 'posting_date_disabled', '此學校已停用手動入帳日，請將此欄留空', POSTED))

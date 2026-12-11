@@ -1911,6 +1911,128 @@ class SeasonSettingAdminViewSet(ModelViewSet):
 
 # ==================== Orders ====================
 
+class ManualPaymentStatusChange:
+    """後台手動改付款狀態的驗證與儲存（訂單編輯與銀行對帳套用共用）。
+
+    呼叫端須已在 transaction 內鎖定租戶與訂單（同 OrderAdminViewSet.update 的鎖順序）。
+    validate() 回傳錯誤 Response 或 None；通過後再呼叫 save()。
+    """
+
+    def __init__(self, instance, *, user, tenant, payment_status, data, reject_transfer=False):
+        self.instance = instance
+        self.user = user
+        self.tenant = tenant
+        self.payment_status = payment_status
+        self.data = data
+        self.reject_transfer = reject_transfer
+        self.posting_date_supplied = 'bank_posted_date' in data
+        self.payment = None
+        self.reopening_payment = False
+        self.was_paid = False
+        self.expiry = None
+        self.recovery_hint = False
+        self.bank_posted_date = None
+        self.foreign_receipt = None
+
+    def validate(self):
+        instance, payment_status, data = self.instance, self.payment_status, self.data
+        payment = None
+        if payment_status:
+            # A group may retain historical attempts. Lock and validate the same record we update.
+            payment = instance.payments.live().select_for_update().order_by('-created_at', '-pk').first()
+        self.payment = payment
+        if self.reject_transfer:
+            if (payment_status != 'unpaid' or not payment
+                    or not instance.payments.live().filter(UNREJECTED_TRANSFER_REPORT, pk=payment.pk).exists()):
+                return Response({'code': 409, 'msg': '目前沒有可駁回的匯款回報，請重新載入核對'}, status=409)
+        self.reopening_payment = (payment is not None and payment.status == 'expired'
+                                  and payment_status in ('unpaid', 'pending'))
+        was_paid = self.was_paid = bool(payment and payment.status == 'paid')
+        expiry = self.expiry = pending_expiry_source(instance, payment) if payment_status == 'paid' else None
+        self.recovery_hint = bool(expiry and not was_paid)
+        if was_paid and payment_status != 'paid':
+            from booking.amendment_workflow import active_refunds
+            if active_refunds(instance).exists():
+                raise ValidationError('請先完成或駁回差額退款，再變更原訂單付款狀態')
+        bank_posted_date = payment.bank_posted_date if payment else None
+        if payment_status == 'paid':
+            mode = manual_payment_posting_date_mode(self.tenant)
+            if self.posting_date_supplied:
+                if mode == 'disabled':
+                    return Response({'code': 400, 'msg': '此租戶已停用入帳日期輸入'}, status=400)
+                value = data['bank_posted_date']
+                try:
+                    bank_posted_date = None if value is None or value == '' else date.fromisoformat(value)
+                    if bank_posted_date and bank_posted_date.isoformat() != value:
+                        raise ValueError
+                except (TypeError, ValueError):
+                    return Response({'code': 400, 'msg': '請輸入有效的入帳日期（YYYY-MM-DD）'}, status=400)
+                if bank_posted_date and bank_posted_date > timezone.localdate(timezone=ZoneInfo('Asia/Taipei')):
+                    return Response({'code': 400, 'msg': '入帳日期不可晚於今天（台北時間）'}, status=400)
+            if mode == 'required' and bank_posted_date is None:
+                return Response({'code': 400, 'msg': '核對為已付款時，請填寫入帳日期'}, status=400)
+        self.bank_posted_date = bank_posted_date
+
+        if payment_status:
+            from booking.models import OrderLoyalty
+            loyalty = OrderLoyalty.objects.filter(group=instance).first()
+            if loyalty and (
+                (loyalty.paid_base is not None and payment_status != 'paid')
+                or (payment_status == 'paid' and not expiry
+                    and not instance.reservations.live().exclude(status__in=('cancelled', 'deleted')).exists())
+            ):
+                return Response({'code':400,'msg':'此訂單已結算會員紅利或已取消，請使用正式退款流程核對'}, status=400)
+        from booking.currency import foreign_currency
+        if payment_status == 'paid' and foreign_currency((instance.currency_snapshot or {}).get('currency')):
+            if not was_paid:
+                from booking.currency import order_settlement
+                expected=order_settlement(instance, base_amount=recovery_base_amount(instance, expiry) if expiry else None)
+                if data.get('payment_currency') != expected['currency'] or type(data.get('payment_received_amount')) is not int or data['payment_received_amount'] != expected['amount']:
+                    return Response({'code':400,'msg':'請核對銀行實收原幣金額，確認幣別及金額與本單相同後再標記已付款'},status=400)
+                self.foreign_receipt={**expected,'confirmed_at':timezone.now().isoformat(),'confirmed_by_id':self.user.pk}
+        collecting = instance.reservations.live().filter(shared_course_class__status='collecting')
+        if payment_status and (collecting.exclude(pk__in=expiry['previous_statuses']) if expiry else collecting).exists():
+            return Response({'code': 400, 'msg': '團體班仍在湊班中，成班後才能修改付款狀態'}, status=400)
+        return None
+
+    def save(self):
+        instance, payment_status = self.instance, self.payment_status
+        payment, was_paid, expiry = self.payment, self.was_paid, self.expiry
+        if not payment_status:
+            return
+        current = payment if payment is not None else Payment(reservation_group=instance, user=instance.user)
+        current.status = payment_status
+        if self.reject_transfer:
+            current.DataJSON = transfer_report_rejection_data(current, self.user)
+        if self.posting_date_supplied:
+            current.bank_posted_date = self.bank_posted_date
+        receipt = self.foreign_receipt
+        if payment_status == 'paid' and not was_paid and receipt is None:
+            from booking.currency import settlement_summary
+            receipt = {**settlement_summary(instance, base_amount=recovery_base_amount(instance, expiry) if expiry else None),
+                       'confirmed_at': timezone.now().isoformat(),
+                       'confirmed_by_id': self.user.pk}
+        if receipt is not None:
+            payload=current.DataJSON if isinstance(current.DataJSON,dict) else {}
+            confirmations=list(payload.get('settlement_confirmations',[]))
+            confirmations.append(receipt)
+            current.DataJSON={**payload,'settlement':receipt,'settlement_confirmations':confirmations}
+        if self.reopening_payment:
+            save_reopened_payment(instance, current)
+        else:
+            current.save()
+        if payment_status == 'paid' and not was_paid and not expiry:
+            from booking.capacity import record_paid_capacity_conflict
+            record_paid_capacity_conflict(instance, current, user=self.user)
+        if payment_status == 'paid' and not expiry and not (was_paid and self.posting_date_supplied):
+            from booking.currency import settlement_summary
+            from booking.loyalty import sync_order_loyalty
+            sync_order_loyalty(instance, confirmed_base=settlement_summary(instance)['base_amount'])
+            from booking.operations import schedule_group_notifications
+            schedule_group_notifications(instance, 'payment_confirmed')
+        return current
+
+
 class OrderAdminViewSet(ModelViewSet):
 
     """訂單管理：列表 / 詳情 / 編輯（指派教練、改付款、觸發排課）"""
@@ -2696,62 +2818,14 @@ class OrderAdminViewSet(ModelViewSet):
         if posting_date_supplied and payment_status != 'paid':
             return Response({'code': 400, 'msg': '請將付款狀態設為已付款，才能儲存入帳日期'}, status=400)
 
-        payment = None
-        if payment_status:
-            # A group may retain historical attempts. Lock and validate the same record we update.
-            payment = instance.payments.live().select_for_update().order_by('-created_at', '-pk').first()
-        if reject_transfer:
-            if (payment_status != 'unpaid' or not payment
-                    or not instance.payments.live().filter(UNREJECTED_TRANSFER_REPORT, pk=payment.pk).exists()):
-                return Response({'code': 409, 'msg': '目前沒有可駁回的匯款回報，請重新載入核對'}, status=409)
-        reopening_payment = (payment is not None and payment.status == 'expired'
-                             and payment_status in ('unpaid', 'pending'))
-        was_paid = bool(payment and payment.status == 'paid')
-        expiry = pending_expiry_source(instance, payment) if payment_status == 'paid' else None
-        recovery_hint = bool(expiry and not was_paid)
-        if was_paid and payment_status != 'paid':
-            from booking.amendment_workflow import active_refunds
-            if active_refunds(instance).exists():
-                raise ValidationError('請先完成或駁回差額退款，再變更原訂單付款狀態')
-        bank_posted_date = payment.bank_posted_date if payment else None
-        if payment_status == 'paid':
-            mode = manual_payment_posting_date_mode(request.tenant)
-            if posting_date_supplied:
-                if mode == 'disabled':
-                    return Response({'code': 400, 'msg': '此租戶已停用入帳日期輸入'}, status=400)
-                value = data['bank_posted_date']
-                try:
-                    bank_posted_date = None if value is None or value == '' else date.fromisoformat(value)
-                    if bank_posted_date and bank_posted_date.isoformat() != value:
-                        raise ValueError
-                except (TypeError, ValueError):
-                    return Response({'code': 400, 'msg': '請輸入有效的入帳日期（YYYY-MM-DD）'}, status=400)
-                if bank_posted_date and bank_posted_date > timezone.localdate(timezone=ZoneInfo('Asia/Taipei')):
-                    return Response({'code': 400, 'msg': '入帳日期不可晚於今天（台北時間）'}, status=400)
-            if mode == 'required' and bank_posted_date is None:
-                return Response({'code': 400, 'msg': '核對為已付款時，請填寫入帳日期'}, status=400)
-
-        if payment_status:
-            from booking.models import OrderLoyalty
-            loyalty = OrderLoyalty.objects.filter(group=instance).first()
-            if loyalty and (
-                (loyalty.paid_base is not None and payment_status != 'paid')
-                or (payment_status == 'paid' and not expiry
-                    and not instance.reservations.live().exclude(status__in=('cancelled', 'deleted')).exists())
-            ):
-                return Response({'code':400,'msg':'此訂單已結算會員紅利或已取消，請使用正式退款流程核對'}, status=400)
-        foreign_receipt = None
-        from booking.currency import foreign_currency
-        if payment_status == 'paid' and foreign_currency((instance.currency_snapshot or {}).get('currency')):
-            if not was_paid:
-                from booking.currency import order_settlement
-                expected=order_settlement(instance, base_amount=recovery_base_amount(instance, expiry) if expiry else None)
-                if data.get('payment_currency') != expected['currency'] or type(data.get('payment_received_amount')) is not int or data['payment_received_amount'] != expected['amount']:
-                    return Response({'code':400,'msg':'請核對銀行實收原幣金額，確認幣別及金額與本單相同後再標記已付款'},status=400)
-                foreign_receipt={**expected,'confirmed_at':timezone.now().isoformat(),'confirmed_by_id':request.user.pk}
-        collecting = instance.reservations.live().filter(shared_course_class__status='collecting')
-        if payment_status and (collecting.exclude(pk__in=expiry['previous_statuses']) if expiry else collecting).exists():
-            return Response({'code': 400, 'msg': '團體班仍在湊班中，成班後才能修改付款狀態'}, status=400)
+        payment_change = ManualPaymentStatusChange(
+            instance, user=request.user, tenant=request.tenant, payment_status=payment_status, data=data,
+            reject_transfer=reject_transfer,
+        )
+        error = payment_change.validate()
+        if error is not None:
+            return error
+        recovery_hint = payment_change.recovery_hint
         if not isinstance(reservation_updates, list) or not isinstance(booking_updates, list):
             return Response({'code': 400, 'msg': '訂單變更格式錯誤'}, status=400)
 
@@ -2875,38 +2949,7 @@ class OrderAdminViewSet(ModelViewSet):
                     changing_coach.add(reservation.pk)
 
         def save_payment_status():
-            if not payment_status:
-                return
-            current = payment if payment is not None else Payment(reservation_group=instance, user=instance.user)
-            current.status = payment_status
-            if reject_transfer:
-                current.DataJSON = transfer_report_rejection_data(current, request.user)
-            if posting_date_supplied:
-                current.bank_posted_date = bank_posted_date
-            receipt = foreign_receipt
-            if payment_status == 'paid' and not was_paid and receipt is None:
-                from booking.currency import settlement_summary
-                receipt = {**settlement_summary(instance, base_amount=recovery_base_amount(instance, expiry) if expiry else None),
-                           'confirmed_at': timezone.now().isoformat(),
-                           'confirmed_by_id': request.user.pk}
-            if receipt is not None:
-                payload=current.DataJSON if isinstance(current.DataJSON,dict) else {}
-                confirmations=list(payload.get('settlement_confirmations',[]))
-                confirmations.append(receipt)
-                current.DataJSON={**payload,'settlement':receipt,'settlement_confirmations':confirmations}
-            if reopening_payment:
-                save_reopened_payment(instance, current)
-            else:
-                current.save()
-            if payment_status == 'paid' and not was_paid and not expiry:
-                from booking.capacity import record_paid_capacity_conflict
-                record_paid_capacity_conflict(instance, current, user=request.user)
-            if payment_status == 'paid' and not expiry and not (was_paid and posting_date_supplied):
-                from booking.currency import settlement_summary
-                from booking.loyalty import sync_order_loyalty
-                sync_order_loyalty(instance, confirmed_base=settlement_summary(instance)['base_amount'])
-                from booking.operations import schedule_group_notifications
-                schedule_group_notifications(instance, 'payment_confirmed')
+            payment_change.save()
 
         def save_response(message):
             if recovery_hint:

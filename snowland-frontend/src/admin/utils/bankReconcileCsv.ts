@@ -61,16 +61,19 @@ export function accountText(label: '末五碼' | '後五碼', value: string | nu
 export const BANK_CSV_HEADER = [
   '區塊', '銀行列號', '銀行日期', '銀行存入金額', '銀行末五碼候選', '銀行摘要／備註', '分級', '需人工判斷',
   '訂單編號', '訂單 ID', '付款 ID', '校區', '聯絡人', '系統付款狀態', '系統後五碼', '系統入帳日', '應收金額',
-  '建議變更', '旗標說明',
+  '建議變更', '旗標說明', '已套用',
 ]
 
-/** Full reconciliation sheet: every bank row (unmatched ones marked) plus the unposted-order list. */
-export function buildBankReconcileCsv(preview: BankReconcilePreview) {
+/**
+ * Full reconciliation sheet: every bank row (unmatched ones marked) plus the unposted-order list.
+ * 「已套用」 is 是 when the preview saw an earlier apply or this session applied the pair (`row:payment` keys).
+ */
+export function buildBankReconcileCsv(preview: BankReconcilePreview, appliedKeys: ReadonlySet<string> = new Set()) {
   const lines: (string | number | null)[][] = [BANK_CSV_HEADER]
   for (const row of preview.rows) {
     const bank = [row.row_number, row.bank_date, row.amount, accountText('末五碼', row.tails.join(' ')), row.memo]
     if (!row.matches.length) {
-      lines.push(['銀行入帳', ...bank, '金額待確認（系統對不到）', '是', '', '', '', '', '', '', '', '', '', '', ''])
+      lines.push(['銀行入帳', ...bank, '金額待確認（系統對不到）', '是', '', '', '', '', '', '', '', '', '', '', '', ''])
       continue
     }
     for (const match of row.matches) {
@@ -80,11 +83,12 @@ export function buildBankReconcileCsv(preview: BankReconcilePreview) {
         match.payment_status_label, accountText('後五碼', match.system_account), match.system_posted_date,
         match.expected_amount,
         match.changes.map(describeChange).join('；'), match.flag_labels.join('；'),
+        match.applied || appliedKeys.has(`${row.row_number}:${match.payment_id}`) ? '是' : '否',
       ])
     }
     if (row.match_total > row.matches.length) {
       lines.push(['銀行入帳', ...bank, `另有 ${row.match_total - row.matches.length} 張候選訂單未列出`, '是',
-        '', '', '', '', '', '', '', '', '', '', ''])
+        '', '', '', '', '', '', '', '', '', '', '', ''])
     }
   }
   for (const item of preview.unposted) {
@@ -92,7 +96,7 @@ export function buildBankReconcileCsv(preview: BankReconcilePreview) {
       '系統未入帳', '', '', '', '', '', item.reason, '是', item.order_number, item.order_id, item.payment_id,
       item.campus, item.contact_name, item.payment_status_label, accountText('後五碼', item.system_account),
       item.system_posted_date,
-      item.expected_amount, '', '',
+      item.expected_amount, '', '', '',
     ])
   }
   return '﻿' + lines.map(line => line.map(cell).join(',')).join('\r\n') + '\r\n'

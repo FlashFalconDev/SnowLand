@@ -35,7 +35,7 @@ export const consoleNavigation = [
     { path: 'booking-links', label: '代客訂課連結', access: 'booking_links' },
     { path: 'orders/edit', label: '修改與排課', access: 'order_edit' },
     { path: 'orders/payments', label: '對帳與差額', access: 'order_payments' },
-    { path: 'orders/bank-reconcile', label: '銀行對帳（預覽）', access: '@bank-reconcile' },
+    { path: 'orders/bank-reconcile', label: '銀行對帳', access: '@bank-reconcile' },
     { path: 'orders/refunds', label: '取消與退款', access: 'order_refunds' },
     { path: 'orders/import', label: '匯入已購訂單', access: '@order-import' },
     { path: 'orders/export', label: '匯出訂單', access: 'order_export' },

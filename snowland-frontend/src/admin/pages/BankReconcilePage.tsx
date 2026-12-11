@@ -1,9 +1,18 @@
 import { useState } from 'react'
-import { Download, RotateCcw, Upload } from 'lucide-react'
-import { bankErrorHeaders, previewBankReconcile, type BankColumnPicks, type BankReconcilePreview, type BankRow } from '../api/bankReconcile'
+import { CheckSquare, Download, RotateCcw, Undo2, Upload } from 'lucide-react'
+import {
+  applyBankReconcile, bankErrorHeaders, previewBankReconcile, revertBankReconcile,
+  type BankApplyItem, type BankApplyResponse, type BankAppliedEntry, type BankColumnPicks, type BankMatch,
+  type BankReconcilePreview, type BankRow,
+} from '../api/bankReconcile'
 import {
   bankFilterCounts, bankTierLabels, buildBankReconcileCsv, describeChange, filterBankRows, type BankTierFilter,
 } from '../utils/bankReconcileCsv'
+import {
+  appliedElsewhereHint, bulkSafeKeys, buildApplyItem, needsConfirmation, overwriteChanges, plannedChanges, rowTakenByOther, selectedPairs,
+  selectionKey, type BankSelection,
+} from '../utils/bankReconcileApply'
+import BankReconcileRecentPanel from '../components/BankReconcileRecentPanel'
 
 const card = 'rounded-xl border border-gray-200 bg-white p-5 dark:border-gray-700 dark:bg-gray-800'
 const primary = 'inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-violet-700 px-4 py-2 text-sm font-semibold text-white hover:bg-violet-800 disabled:cursor-not-allowed disabled:opacity-50'
@@ -16,14 +25,49 @@ const skippedLabels = {
   withdrawal: '提款／支出', fee: '手續費', non_positive: '金額為 0', invalid_date: '日期無法辨識', invalid_amount: '金額無法辨識',
 } as const
 
-function errorMessage(error: unknown) {
+function errorMessage(error: unknown, fallback = '預覽失敗，請確認網路後按「重試」，或重新選擇檔案。') {
   const response = error as { response?: { data?: { detail?: unknown }, status?: number } }
   if (response?.response?.status === 403) return '目前沒有銀行對帳權限（需「對帳與差額」且可管理全校區的總部人員）。'
   const detail = response?.response?.data?.detail
-  return typeof detail === 'string' ? detail : '預覽失敗，請確認網路後按「重試」，或重新選擇檔案。'
+  return typeof detail === 'string' ? detail : fallback
 }
 
-function BankRowCard({ row }: { row: BankRow }) {
+interface MatchControls {
+  selected: Record<string, BankSelection>
+  overwrite: Record<string, boolean>
+  applied: ReadonlySet<string>
+  disabled: boolean
+  onToggle: (row: BankRow, match: BankMatch, checked: boolean) => void
+  onOverwrite: (row: BankRow, match: BankMatch, checked: boolean) => void
+}
+
+function MatchSelect({ row, match, controls }: { row: BankRow; match: BankMatch; controls: MatchControls }) {
+  const key = selectionKey(row, match)
+  const applied = match.applied || controls.applied.has(key)
+  const overwriteOptions = overwriteChanges(row, match)
+  const planned = plannedChanges(row, match, !!controls.overwrite[key])
+  const confirmFirst = needsConfirmation(row, match)
+  const taken = !applied && rowTakenByOther(row, match, controls.selected, controls.applied)
+  const elsewhere = applied ? '' : appliedElsewhereHint(match)
+  return <div className="mt-2 space-y-1 border-t border-gray-100 pt-2 dark:border-gray-700">
+    {applied && <p className="font-semibold text-emerald-700 dark:text-emerald-300">✓ 已套用</p>}
+    {elsewhere && <p className="text-amber-700 dark:text-amber-300">{elsewhere}</p>}
+    {overwriteOptions.length > 0 && !applied && <label className="flex items-start gap-2">
+      <input type="checkbox" className="mt-1" checked={!!controls.overwrite[key]} disabled={controls.disabled}
+        onChange={event => controls.onOverwrite(row, match, event.target.checked)} />
+      <span>確認覆蓋已付款訂單的值：{overwriteOptions.map(describeChange).join('；')}</span>
+    </label>}
+    {!applied && planned.length > 0 && <label className="flex items-start gap-2 font-medium">
+      <input type="checkbox" className="mt-1" checked={!!controls.selected[key]} disabled={controls.disabled || taken}
+        aria-label={`勾選套用 ${match.order_number}`}
+        onChange={event => controls.onToggle(row, match, event.target.checked)} />
+      <span>勾選套用{confirmFirst && '（建議列，需逐筆確認）'}
+        {taken && <span className="ml-1 text-gray-600 dark:text-gray-300">（這筆銀行入帳已勾選或已套用另一張訂單，一筆入帳只能銷一張單）</span>}</span>
+    </label>}
+  </div>
+}
+
+function BankRowCard({ row, controls }: { row: BankRow; controls?: MatchControls }) {
   const conflict = row.flags.length > 0
   return <li className={'rounded-lg border p-3 text-sm ' + (conflict
     ? 'border-red-300 bg-red-50 dark:border-red-700 dark:bg-red-950'
@@ -47,6 +91,7 @@ function BankRowCard({ row }: { row: BankRow }) {
       {match.changes.length > 0 && <p>建議：{match.changes.map(describeChange).join('；')}</p>}
       {match.suggest_only && <p className="text-amber-800 dark:text-amber-300">只是建議，需人工判斷</p>}
       {match.flag_labels.map(label => <p key={label} className="font-semibold text-red-700 dark:text-red-300">⚠ {label}</p>)}
+      {controls && <MatchSelect row={row} match={match} controls={controls} />}
     </div>)}
     {row.match_total > row.matches.length && <p className="mt-1 text-red-700 dark:text-red-300">另有 {row.match_total - row.matches.length} 張候選訂單未列出</p>}
   </li>
@@ -61,6 +106,18 @@ export default function BankReconcilePage() {
   const [error, setError] = useState('')
   const [filter, setFilter] = useState<BankTierFilter>('all')
   const [fileHeaders, setFileHeaders] = useState<string[]>([])
+  const [selected, setSelected] = useState<Record<string, BankSelection>>({})
+  const [overwrite, setOverwrite] = useState<Record<string, boolean>>({})
+  const [confirming, setConfirming] = useState<{ row: BankRow; match: BankMatch } | null>(null)
+  const [applying, setApplying] = useState(false)
+  const [applyError, setApplyError] = useState('')
+  const [applyResult, setApplyResult] = useState<BankApplyResponse | null>(null)
+  const [appliedKeys, setAppliedKeys] = useState<string[]>([])
+  const [lastApply, setLastApply] = useState<BankApplyItem[] | null>(null)
+  const [reverting, setReverting] = useState<string | null>(null)
+  const [revertMessage, setRevertMessage] = useState('')
+  const [revertedIds, setRevertedIds] = useState<string[]>([])
+  const [refreshToken, setRefreshToken] = useState(0)
   const headerChoices = preview ? preview.headers : fileHeaders
   const toleranceDays = Number(tolerance)
   const validTolerance = /^\d{1,2}$/.test(tolerance) && toleranceDays <= 31
@@ -90,6 +147,7 @@ export default function BankReconcilePage() {
       setPreview(await previewBankReconcile(file, toleranceDays, columns))
       setFilter('all')
       setFileHeaders([])
+      resetApply()
     } catch (err) {
       setPreview(null)
       setError(errorMessage(err))
@@ -99,9 +157,100 @@ export default function BankReconcilePage() {
     }
   }
 
+  function resetApply() {
+    setSelected({})
+    setOverwrite({})
+    setConfirming(null)
+    setApplyError('')
+    setApplyResult(null)
+    setAppliedKeys([])
+    setLastApply(null)
+  }
+
+  function toggle(row: BankRow, match: BankMatch, checked: boolean) {
+    const key = selectionKey(row, match)
+    if (checked && rowTakenByOther(row, match, selected, new Set(appliedKeys))) return
+    if (!checked) {
+      const next = { ...selected }
+      delete next[key]
+      setSelected(next)
+    } else if (needsConfirmation(row, match)) {
+      setConfirming({ row, match })
+    } else {
+      setSelected({ ...selected, [key]: { overwrite: !!overwrite[key], confirmed: false } })
+    }
+  }
+
+  function toggleOverwrite(row: BankRow, match: BankMatch, checked: boolean) {
+    const key = selectionKey(row, match)
+    setOverwrite({ ...overwrite, [key]: checked })
+    // A different set of changes must be confirmed again.
+    const next = { ...selected }
+    delete next[key]
+    setSelected(next)
+  }
+
+  function confirmSelection() {
+    if (!confirming) return
+    const key = selectionKey(confirming.row, confirming.match)
+    setSelected({ ...selected, [key]: { overwrite: !!overwrite[key], confirmed: true } })
+    setConfirming(null)
+  }
+
+  function selectSafe() {
+    if (!preview) return
+    const next = { ...selected }
+    const applied = new Set(appliedKeys)
+    for (const row of preview.rows) {
+      for (const match of row.matches) {
+        const key = selectionKey(row, match)
+        if (bulkSafeKeys([row], applied).includes(key) && !rowTakenByOther(row, match, next, applied)) {
+          next[key] = { overwrite: false, confirmed: false }
+        }
+      }
+    }
+    setSelected(next)
+  }
+
+  async function sendApply(items: BankApplyItem[]) {
+    if (!preview || applying || !items.length) return
+    setApplying(true)
+    setApplyError('')
+    setLastApply(items)
+    try {
+      const result = await applyBankReconcile(items, preview.tolerance_days)
+      setApplyResult(result)
+      setAppliedKeys([...appliedKeys, ...result.results.flatMap(item =>
+        item.status === 'applied' ? [`${item.bank_row}:${item.payment_id}`] : [])])
+      setSelected({})
+      setLastApply(null)
+      setRefreshToken(refreshToken + 1)
+    } catch (err) {
+      setApplyError(errorMessage(err, '套用失敗，沒有寫入任何資料。請確認網路後按「重試」。'))
+    } finally {
+      setApplying(false)
+    }
+  }
+
+  async function revert(paymentId: number, entryId: string, label: string) {
+    if (reverting) return
+    setReverting(entryId)
+    setRevertMessage('')
+    try {
+      const result = await revertBankReconcile(paymentId, entryId)
+      setRevertedIds([...revertedIds, entryId])
+      setRevertMessage([`已還原 ${label}。`, ...result.notes].join(' '))
+    } catch (err) {
+      setRevertMessage(errorMessage(err, '還原失敗，請確認網路後再按一次「還原」。'))
+    } finally {
+      setReverting(null)
+      setRefreshToken(refreshToken + 1)
+    }
+  }
+
   function download() {
     if (!preview) return
-    const url = URL.createObjectURL(new Blob([buildBankReconcileCsv(preview)], { type: 'text/csv;charset=utf-8' }))
+    const url = URL.createObjectURL(new Blob([buildBankReconcileCsv(preview, new Set(appliedKeys))], { type: 'text/csv;charset=utf-8' }))
     const link = document.createElement('a')
     link.href = url
     link.download = `bank-reconcile-${preview.date_range.start || 'empty'}_${preview.date_range.end || 'empty'}.csv`
@@ -111,11 +260,22 @@ export default function BankReconcilePage() {
 
   const counts = preview ? bankFilterCounts(preview.rows) : null
   const visible = preview ? filterBankRows(preview.rows, filter) : []
+  const appliedSet = new Set(appliedKeys)
+  const pairs = preview ? selectedPairs(preview.rows, selected) : []
+  const safeCount = preview ? bulkSafeKeys(preview.rows, appliedSet).length : 0
+  const controls: MatchControls = {
+    selected, overwrite, applied: appliedSet, disabled: applying || busy,
+    onToggle: toggle, onOverwrite: toggleOverwrite,
+  }
+  const confirmingChanges = confirming
+    ? plannedChanges(confirming.row, confirming.match, !!overwrite[selectionKey(confirming.row, confirming.match)]) : []
+  const onRecentRevert = (entry: BankAppliedEntry) => void revert(entry.payment_id, entry.entry_id, entry.order_number)
 
   return <div className="space-y-5 text-gray-900 dark:text-gray-100" aria-busy={busy}>
-    <h1 className="text-2xl font-bold">銀行對帳（預覽）</h1>
+    <h1 className="text-2xl font-bold">銀行對帳</h1>
     <p role="note" className="rounded-lg bg-sky-50 p-4 text-sm text-sky-900 dark:bg-sky-950 dark:text-sky-100">
-      這一步只預覽，不會改任何訂單。銀行檔只在這次比對使用，不會存進系統。
+      上傳與預覽不會改任何訂單。只有你勾選的列、按下「套用」後才會寫入，每一筆都可以在「最近套用紀錄」還原。
+      銀行檔只在這次比對使用，不會存進系統。
     </p>
     <section className={card}>
       <h2 className="text-lg font-semibold">上傳銀行明細</h2>
@@ -185,8 +345,62 @@ export default function BankReconcilePage() {
 
       <section className={card}>
         <h2 className="text-lg font-semibold">銀行入帳（{visible.length}）</h2>
-        {visible.length ? <ul className="mt-3 space-y-2">{visible.map(row => <BankRowCard key={row.row_number} row={row} />)}</ul>
+        {visible.length ? <ul className="mt-3 space-y-2">{visible.map(row => <BankRowCard key={row.row_number} row={row} controls={controls} />)}</ul>
           : <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">這個分級沒有資料。</p>}
+      </section>
+
+      <section className={card} aria-busy={applying}>
+        <h2 className="text-lg font-semibold">勾選套用</h2>
+        <p className="mt-1 text-sm text-gray-600 dark:text-gray-300">
+          「全選」只會選沒有旗標的 T1／T2。T3、T4 與有旗標的列只是建議，要逐筆勾選並確認。已付款但入帳日不同的訂單，
+          要先勾「確認覆蓋」才會改。一筆銀行入帳只能套用到一張訂單。
+        </p>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button type="button" className={secondary} disabled={applying || !safeCount} onClick={selectSafe}>
+            <CheckSquare size={16} />全選可安全套用的列（{safeCount}）
+          </button>
+          {pairs.length > 0 && <button type="button" className={secondary} disabled={applying} onClick={() => setSelected({})}>清除勾選</button>}
+        </div>
+        {pairs.length > 0 && <div className="mt-3 text-sm">
+          <p className="font-semibold">將寫入 {pairs.length} 筆：</p>
+          <ol className="mt-1 list-decimal space-y-1 pl-6">{pairs.map(({ key, row, match, selection }) => <li key={key}>
+            {match.order_number} · 銀行第 {row.row_number} 列 {row.bank_date} {money.format(row.amount)} · {match.tier}
+            {selection.confirmed && '（已逐筆確認）'}：{plannedChanges(row, match, selection.overwrite).map(describeChange).join('；')}
+          </li>)}</ol>
+        </div>}
+        <button type="button" className={primary + ' mt-3'} disabled={applying || !pairs.length}
+          onClick={() => void sendApply(pairs.map(({ row, match, selection }) => buildApplyItem(row, match, selection)))}>
+          {applying ? '套用中…' : `套用 ${pairs.length} 筆`}
+        </button>
+        {applyError && <div role="alert" className="mt-3 flex flex-wrap items-center gap-3 rounded-lg bg-red-50 p-3 text-sm text-red-800 dark:bg-red-950 dark:text-red-200">
+          <span>{applyError}</span>
+          {lastApply && <button type="button" className={secondary} disabled={applying} onClick={() => void sendApply(lastApply)}>
+            <RotateCcw size={16} />重試
+          </button>}
+        </div>}
+        {applyResult && <div className="mt-3 text-sm" role="status">
+          <p className="font-semibold">套用結果：成功 {applyResult.applied} 筆，被拒 {applyResult.rejected} 筆</p>
+          <ul className="mt-1 space-y-1">{applyResult.results.map((item, index) => <li key={index}
+            className={item.status === 'applied' ? 'text-emerald-800 dark:text-emerald-300' : 'text-red-700 dark:text-red-300'}>
+            {item.status === 'applied' ? <>
+              成功：{item.order_number}（銀行第 {item.bank_row} 列）
+              {(['status', 'bank_account', 'bank_posted_date'] as const).filter(field => item.before[field] !== item.after[field])
+                .map(field => describeChange({ field, old: item.before[field] || null, new: item.after[field] || '' })).join('；')}
+              {item.restore_expired_courses && '。逾期取消的課程須另行預覽並確認復原。'}
+              {revertedIds.includes(item.entry_id)
+                ? <span className="ml-2 text-gray-600 dark:text-gray-300">已還原</span>
+                : item.payment_id !== null && <button type="button" className={secondary + ' ml-2'} disabled={reverting !== null}
+                  onClick={() => void revert(item.payment_id as number, item.entry_id, item.order_number)}>
+                  <Undo2 size={16} />{reverting === item.entry_id ? '還原中…' : '還原'}
+                </button>}
+            </> : <>被拒：付款 #{item.payment_id ?? '?'}（銀行第 {item.bank_row ?? '?'} 列）— {item.detail}</>}
+          </li>)}</ul>
+        </div>}
+        {applyResult && applyResult.applied > 0 && <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">
+          還原說明：還原被拒時會顯示原因（例如有開會員紅利的租戶，網站訂單改已付款後會記錄紅利基準，系統會拒絕還原付款狀態）。
+          已送出的付款確認通知不會收回，已排程還沒送出的也不會取消。
+        </p>}
+        {revertMessage && <p className="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-100" role="status">{revertMessage}</p>}
       </section>
 
       <section className={card}>
@@ -200,5 +414,27 @@ export default function BankReconcilePage() {
           </li>)}</ul>}
       </section>
     </>}
+
+    {confirming && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+      <div role="dialog" aria-modal="true" aria-labelledby="bank-confirm-title"
+        className="w-full max-w-lg rounded-xl bg-white p-5 text-sm shadow-xl dark:bg-gray-800">
+        <h2 id="bank-confirm-title" className="text-lg font-semibold">確認勾選這筆建議</h2>
+        <p className="mt-2">
+          {confirming.match.order_number} · {confirming.match.contact_name || '未填聯絡人'} · {confirming.match.tier} {confirming.match.tier_label}
+        </p>
+        <p className="mt-1">銀行第 {confirming.row.row_number} 列 · {confirming.row.bank_date} · {money.format(confirming.row.amount)}</p>
+        <p className="mt-2 font-semibold">套用後會改：</p>
+        <ul className="list-disc pl-6">{confirmingChanges.map(change => <li key={change.field}>{describeChange(change)}</li>)}</ul>
+        {[...confirming.match.flag_labels, ...confirming.row.flag_labels.filter(label => !confirming.match.flag_labels.includes(label))]
+          .map(label => <p key={label} className="mt-1 font-semibold text-red-700 dark:text-red-300">⚠ {label}</p>)}
+        <p className="mt-2 text-amber-800 dark:text-amber-300">這列只是建議，請先確認這筆銀行入帳確實屬於這張訂單。</p>
+        <div className="mt-4 flex flex-wrap justify-end gap-2">
+          <button type="button" className={secondary} onClick={() => setConfirming(null)}>取消</button>
+          <button type="button" className={primary} onClick={confirmSelection}>確認勾選這一列</button>
+        </div>
+      </div>
+    </div>}
+
+    <BankReconcileRecentPanel refreshToken={refreshToken} reverting={reverting} onRevert={onRecentRevert} />
   </div>
 }
