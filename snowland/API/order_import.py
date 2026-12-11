@@ -1,5 +1,6 @@
 """Headquarters-only template, preview and commit endpoints."""
 
+import json
 from pathlib import PurePosixPath
 
 from django.http import FileResponse
@@ -13,6 +14,7 @@ from rest_framework.viewsets import ViewSet
 
 from booking.models import Booking, OrderImportBatch, ReservationGroup
 from booking.order_import.parser import FileError, GENERAL, MAX_BYTES, PHOTO
+from booking.order_import.reconcile import ROLES, reconcile
 from booking.order_import.service import PREVIEW_TTL, CommitError, commit_batch, preview_batch, purge_expired_previews
 from booking.order_import.staging import STAGING_VERSION, preview_general, review_batch, review_field_values, review_result_token
 from booking.order_import.template import PHOTO_TEMPLATE_FILENAME, TEMPLATE_PATH, workbook_for_tenant
@@ -87,6 +89,24 @@ def overbook_settings(data):
     if allow and (not reason or len(reason) > 1000 or '\\x00' in reason):
         raise ValidationError({'detail': '允許超賣時，請填寫 1 至 1000 字的原因'})
     return allow, reason if allow else ''
+
+
+def reconcile_options(data):
+    columns = data.get('columns')
+    if isinstance(columns, str):
+        try:
+            columns = json.loads(columns) if columns.strip() else None
+        except ValueError:
+            columns = False
+    if columns is not None and (not isinstance(columns, dict) or set(columns) - set(ROLES) or any(
+            value is not None and type(value) is not int for value in columns.values())):
+        raise ValidationError({'detail': '欄位選擇格式錯誤'})
+    year = data.get('year')
+    if isinstance(year, str):
+        year = int(year) if year.strip().isascii() and year.strip().isdecimal() else (None if not year.strip() else False)
+    if year is not None and (type(year) is not int or not 2000 <= year <= 2100):
+        raise ValidationError({'detail': '年份請填 2000 到 2100 之間的西元年'})
+    return columns, year
 
 
 class OrderImportAdminViewSet(ViewSet):
@@ -217,3 +237,26 @@ class OrderImportAdminViewSet(ViewSet):
         except CommitError as exc:
             return Response({'detail': str(exc)}, status=409)
         return batch_response(batch, committed=True)
+
+    @action(detail=False, methods=['post'], parser_classes=[MultiPartParser, JSONParser])
+    def reconcile(self, request, client_code=None):
+        """Read-only: which orders in an outside list are not in the system yet. Writes nothing."""
+        data = request.data
+        columns, year = reconcile_options(data)
+        files = request.FILES.getlist('file') if hasattr(request, 'FILES') else []
+        text = data.get('text')
+        if len(files) > 1 or (files and text) or (not files and not isinstance(text, str)):
+            raise ValidationError({'detail': '請上傳一份 .xlsx／.csv 檔案，或貼上訂單資料（二選一）'})
+        try:
+            if files:
+                uploaded = files[0]
+                if uploaded.size > MAX_BYTES:
+                    return Response({'detail': '檔案不可超過 5 MB', 'code': 'file_too_large'}, status=413)
+                filename = PurePosixPath(uploaded.name.replace('\\', '/')).name
+                result = reconcile(request.tenant, filename=filename, content=uploaded.read(MAX_BYTES + 1),
+                                   columns=columns, year=year)
+            else:
+                result = reconcile(request.tenant, text=text, columns=columns, year=year)
+        except FileError as exc:
+            return Response({'detail': str(exc), 'code': exc.code, 'columns': exc.columns}, status=400)
+        return Response({'code': 200, 'data': result}, headers={'Cache-Control': 'private, no-store'})
