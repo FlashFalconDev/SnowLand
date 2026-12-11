@@ -36,6 +36,13 @@ function load(file){
   const panel=hub.slice(hub.indexOf('function InsurancePanel('),hub.indexOf('function PreCourseAnswerSummary('))
   assert.match(panel,/queryKey: \['admin', 'insurance-records', query\]/)
   assert.doesNotMatch(panel,/\.slice\(\(currentPage - 1\) \* pageSize/)
+  // A server error message (e.g. paging_required for stale tabs) replaces the generic text.
+  assert.match(panel,/role="alert"[^>]*>\{insuranceListError\(error\)\}<button[^>]*onClick=\{\(\) => refetch\(\)\}>重新載入<\/button>/)
+  const helper=hub.slice(hub.indexOf('function insuranceListError('),hub.indexOf('function PreCourseAnswerSummary('))
+  const describe=vm.runInNewContext(`(${compile(helper).replace(/^\s*function insuranceListError/m,'function')})`)
+  assert.equal(describe({response:{status:400,data:{code:400,msg:'系統已更新，請重新整理頁面',error:'paging_required'}}}),'系統已更新，請重新整理頁面')
+  assert.equal(describe({message:'timeout of 15000ms exceeded'}),'資料載入失敗，請稍後重試。')
+  assert.equal(describe({response:{status:500,data:'<html>'}}),'資料載入失敗，請稍後重試。')
   const members=fs.readFileSync(path.join(root,'src/admin/pages/CustomersPage.tsx'),'utf8')
   assert.match(members,/fetchCustomers\(\{ loyalty, search: appliedSearch, page \}\)/)
   assert.match(members,/fetchCustomerMergeTargets/)

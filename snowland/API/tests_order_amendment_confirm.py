@@ -823,7 +823,9 @@ class OrderAmendmentConfirmTests(TestCase):
         self.booking.refresh_from_db();self.assertEqual(self.booking.date,self.day+timedelta(days=1))
         self.assertEqual(self.api.post(self.url_confirm,body,format='json').status_code,200)
         self.assertEqual(self.member.course_document_revisions.count(),1)
-        self.assertNotIn('document_history',str(self.api.get('/api/admin/snowland/insurance-records/?status=all').data))
+        listed=self.api.get('/api/admin/snowland/insurance-records/?status=all&page_size=100')
+        self.assertEqual(listed.status_code,200,listed.data)
+        self.assertNotIn('document_history',str(listed.data))
         from booking.legal_documents import get_current_waiver
         self.member.user=self.manager;self.member.save(update_fields=['user'])
         member_api=APIClient();member_api.force_authenticate(self.manager)

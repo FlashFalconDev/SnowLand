@@ -169,7 +169,7 @@ class InsuranceQualificationApiTests(InsuranceIdentityFixtures, TestCase):
         excluded = {'QA underage': '不投保：未滿 15 歲', 'QA nonresident': '不投保：非台灣居民', 'QA manual': '不投保：人工標記'}
         self.assertEqual(rows('0'), visible)
         self.assertEqual(rows('1'), {**visible, **excluded})
-        filters = {'include_ineligible': '1', 'processing_status': 'ineligible'}
+        filters = {'include_ineligible': '1', 'processing_status': 'ineligible', 'page_size': 100}
         records = self.admin.get(ADMIN_URL, filters).data['data']['list']
         self.assertEqual({row['member_name']: row['insurance_qualification']['label'] for row in records}, excluded)
 

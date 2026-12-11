@@ -2033,7 +2033,7 @@ class OperationsTests(TestCase):
         admin = User.objects.create_superuser('insurance-admin', 'insurance-admin@example.com', 'pw')
         api = APIClient(); api.force_authenticate(admin)
 
-        response = api.get('/api/admin/snowland/insurance-records/?status=missing')
+        response = api.get('/api/admin/snowland/insurance-records/?status=missing&page_size=100')
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data['data']['total'], 1)
@@ -2079,7 +2079,7 @@ class OperationsTests(TestCase):
         api = APIClient()
         api.force_authenticate(User.objects.create_superuser('insurance-detail', password='pw'))
         url = '/api/admin/snowland/insurance-records/'
-        row = api.get(url).data['data']['list'][0]
+        row = api.get(url, {'page_size': 100}).data['data']['list'][0]
         self.assertNotIn('insurance_data', row)
         self.assertNotIn('waiver_document_snapshot', row)
         detail = api.get(f'{url}{member.id}/')
@@ -2090,10 +2090,10 @@ class OperationsTests(TestCase):
         self.assertEqual(detail.data['waiver_document_version'], version)
         self.assertFalse(detail.data['waiver_requires_resign'])
         self.assertEqual(detail.data['media_consent'], 'decline')
-        self.assertEqual(api.get(url+'?status=missing').data['data']['total'], 0)
-        self.assertEqual(api.get(url+'?status=completed').data['data']['total'], 1)
+        self.assertEqual(api.get(url+'?status=missing&page_size=100').data['data']['total'], 0)
+        self.assertEqual(api.get(url+'?status=completed&page_size=100').data['data']['total'], 1)
         MemberDetail.objects.create(reservation=self.reservation, user=self.user)
-        self.assertEqual(api.get(url+'?status=completed').data['data']['total'], 1)
+        self.assertEqual(api.get(url+'?status=completed&page_size=100').data['data']['total'], 1)
 
     def test_insurance_detail_fields_cannot_overwrite_member_signature_or_personal_data(self):
         member = MemberDetail.objects.create(
