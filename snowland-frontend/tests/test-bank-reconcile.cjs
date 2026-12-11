@@ -80,6 +80,18 @@ assert.ok(lines[5].includes('金額待確認（系統對不到）') && lines[5].
 assert.ok(lines[6].startsWith('系統未入帳,') && lines[6].includes('SL-20261209-000031') && lines[6].includes('5000'))
 for (const line of lines) assert.equal(line.split(',').length >= csv.BANK_CSV_HEADER.length, true)
 
+// Tail columns keep leading zeros in Excel via a visible text prefix, never a ="..." formula.
+assert.equal(csv.accountText('後五碼', '00123'), '後五碼 00123')
+assert.equal(csv.accountText('末五碼', ''), '')
+assert.equal(csv.accountText('後五碼', null), '')
+const zeroText = csv.buildBankReconcileCsv({ ...preview, rows: [row({ tails: ['00123'],
+  matches: [match({ system_account: '00456' })] })], unposted: [{ ...preview.unposted[0], system_account: '00789' }] })
+const zeroLines = zeroText.slice(1).trim().split(String.fromCharCode(13, 10))
+assert.equal(zeroLines[1].split(',')[4], '末五碼 00123')
+assert.equal(zeroLines[1].split(',')[14], '後五碼 00456')
+assert.equal(zeroLines[2].split(',')[14], '後五碼 00789')
+assert.equal(/(^|,)"?[=+\-@]/m.test(zeroText.slice(1)), false, 'no cell starts with a formula character')
+
 // Permission helper mirrors the backend rule.
 const { canPreviewBankReconcile } = load('permissions.ts')
 const hq = { is_manager: true, role: 'hq_admin', can_view_all_campuses: true, permissions: ['order_payments'] }
@@ -104,7 +116,10 @@ function renderPage(states) {
   const { default: Page } = load('pages/BankReconcilePage.tsx', {
     react: { useState: initial => [states.length ? states.shift() : initial, () => {}] },
     'lucide-react': { Download: () => null, RotateCcw: () => null, Upload: () => null },
-    '../api/bankReconcile': { previewBankReconcile: (...args) => { calls.push(args); return Promise.resolve(preview) } },
+    '../api/bankReconcile': {
+      previewBankReconcile: (...args) => { calls.push(args); return Promise.resolve(preview) },
+      bankErrorHeaders: () => [],
+    },
     '../utils/bankReconcileCsv': csv,
   })
   return { html: renderToStaticMarkup(React.createElement(Page)), calls }
@@ -118,6 +133,15 @@ const file = { name: 'bank.csv', size: 10 }
 const failed = renderPage([file, '3', { date: '', amount: '', memo: '' }, null, false, '預覽失敗'])
 assert.ok(failed.html.includes('role="alert"') && failed.html.includes('重試'))
 assert.equal(failed.calls.length, 0)
+
+// Column detection failure: the headers the server read fill the picker's datalist.
+const { bankErrorHeaders } = load('api/bankReconcile.ts', { './axios': { default: {} } })
+assert.deepEqual([...bankErrorHeaders({ response: { data: { headers: ['記帳', 3, '入金'] } } })], ['記帳', '入金'])
+assert.deepEqual([...bankErrorHeaders(new Error('x'))], [])
+const picker = renderPage([file, '3', { date: '', amount: '', memo: '' }, null, false, '找不到日期或存入金額欄位', 'all',
+  ['記帳', '入金']])
+assert.ok(picker.html.includes('<datalist id="bank-headers"><option value="記帳"></option><option value="入金"></option></datalist>'))
+assert.ok(picker.html.includes('檔案裡讀到的欄位：記帳、入金') && picker.html.includes('<details class="md:col-span-2 text-sm" open'))
 
 const shown = renderPage([file, '3', { date: '', amount: '', memo: '' }, preview, false, '', 'all'])
 assert.ok(shown.html.includes('下載完整對帳表（CSV）'))

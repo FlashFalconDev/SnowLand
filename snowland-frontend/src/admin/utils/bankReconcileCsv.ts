@@ -49,6 +49,15 @@ function cell(value: string | number | null | undefined) {
   return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
 }
 
+/**
+ * Excel turns a bare 00123 into the number 123. A visible word in front keeps the cell as text
+ * (and leading zeros intact) without a ="00123" formula or invisible characters that break copy/search.
+ */
+export function accountText(label: '末五碼' | '後五碼', value: string | null | undefined) {
+  const text = (value || '').trim()
+  return text ? `${label} ${text}` : ''
+}
+
 export const BANK_CSV_HEADER = [
   '區塊', '銀行列號', '銀行日期', '銀行存入金額', '銀行末五碼候選', '銀行摘要／備註', '分級', '需人工判斷',
   '訂單編號', '訂單 ID', '付款 ID', '校區', '聯絡人', '系統付款狀態', '系統後五碼', '系統入帳日', '應收金額',
@@ -59,7 +68,7 @@ export const BANK_CSV_HEADER = [
 export function buildBankReconcileCsv(preview: BankReconcilePreview) {
   const lines: (string | number | null)[][] = [BANK_CSV_HEADER]
   for (const row of preview.rows) {
-    const bank = [row.row_number, row.bank_date, row.amount, row.tails.join(' '), row.memo]
+    const bank = [row.row_number, row.bank_date, row.amount, accountText('末五碼', row.tails.join(' ')), row.memo]
     if (!row.matches.length) {
       lines.push(['銀行入帳', ...bank, '金額待確認（系統對不到）', '是', '', '', '', '', '', '', '', '', '', '', ''])
       continue
@@ -68,7 +77,8 @@ export function buildBankReconcileCsv(preview: BankReconcilePreview) {
       lines.push([
         '銀行入帳', ...bank, `${match.tier} ${match.tier_label}`, match.suggest_only ? '是' : '否',
         match.order_number, match.order_id, match.payment_id, match.campus, match.contact_name,
-        match.payment_status_label, match.system_account, match.system_posted_date, match.expected_amount,
+        match.payment_status_label, accountText('後五碼', match.system_account), match.system_posted_date,
+        match.expected_amount,
         match.changes.map(describeChange).join('；'), match.flag_labels.join('；'),
       ])
     }
@@ -80,7 +90,8 @@ export function buildBankReconcileCsv(preview: BankReconcilePreview) {
   for (const item of preview.unposted) {
     lines.push([
       '系統未入帳', '', '', '', '', '', item.reason, '是', item.order_number, item.order_id, item.payment_id,
-      item.campus, item.contact_name, item.payment_status_label, item.system_account, item.system_posted_date,
+      item.campus, item.contact_name, item.payment_status_label, accountText('後五碼', item.system_account),
+      item.system_posted_date,
       item.expected_amount, '', '',
     ])
   }

@@ -47,6 +47,9 @@ class BankValueParsingTests(TestCase):
             ('２０２６／１２／１０', BANK_DAY), (46366, BANK_DAY), ('46366', BANK_DAY),
             (datetime(2026, 12, 10, 9, 30), BANK_DAY), (BANK_DAY, BANK_DAY),
             ('2026/02/30', None), ('', None), ('abc', None), (12, None),
+            # Numeric xlsx cells: YYYYMMDD / ROC YYYMMDD, without clashing with 5-digit Excel serials.
+            (20261210, BANK_DAY), (1151210, BANK_DAY), (20261210.0, BANK_DAY), (46366.0, BANK_DAY),
+            (12345678, None), (46366.5, BANK_DAY), (123456, None),
         ]
         for value, expected in cases:
             with self.subTest(value=value):
@@ -65,6 +68,12 @@ class BankValueParsingTests(TestCase):
         self.assertEqual(extract_tails(['帳號 82200 0123 王小明', '1234']), ['82200', '00123'])
         self.assertEqual(extract_tails(['＊＊＊９８７６５']), ['98765'])
         self.assertEqual(extract_tails(['abc 1234']), [])
+
+    def test_tails_skip_dates_in_memo(self):
+        self.assertEqual(extract_tails(['現金存入 20261210']), [])
+        self.assertEqual(extract_tails(['1151210 轉入 0001234567890']), ['67890'])
+        self.assertEqual(extract_tails(['存入日 2026-12-10']), [])
+        self.assertEqual(extract_tails(['帳號 12345678']), ['45678'], 'not a valid date, still an account run')
 
 
 class BankReconcileApiTests(TestCase):
@@ -167,7 +176,7 @@ class BankReconcileApiTests(TestCase):
         match = self.preview([self.row()])['rows'][0]['matches'][0]
         self.assertEqual(match['tier'], 'T3')
         self.assertIn({'field': 'bank_account', 'old': '11111', 'new': '45678'}, match['changes'])
-        self.assertFalse(match['suggest_only'])
+        self.assertTrue(match['suggest_only'], 'T3 has only amount + date evidence')
 
     def test_t4_amount_only_is_suggestion(self):
         self.order(12000, created=BANK_DAY - timedelta(days=2))
@@ -235,6 +244,14 @@ class BankReconcileApiTests(TestCase):
         self.assertEqual(response.status_code, 200, response.data)
         rows = response.data['data']['rows']
         self.assertEqual([(row['bank_date'], row['tier']) for row in rows], [('2026-12-10', 'T1')] * 2)
+
+    def test_xlsx_numeric_yyyymmdd_and_roc_dates(self):
+        self.order(8800, tail='13579', posted=BANK_DAY)
+        response = self.post(xlsx_file([(20261210, 8800, '0099913579'), (1151210, 8800, '0099913579')]))
+        self.assertEqual(response.status_code, 200, response.data)
+        data = response.data['data']
+        self.assertEqual(data['summary']['skipped']['invalid_date'], 0)
+        self.assertEqual([row['bank_date'] for row in data['rows']], ['2026-12-10'] * 2)
         self.assertEqual(response.data['data']['columns']['memo'], ['對方帳號'])
 
     def test_one_bank_row_matching_several_orders_is_flagged(self):
@@ -243,6 +260,30 @@ class BankReconcileApiTests(TestCase):
         row = self.preview([self.row(amount='9,000', memo='現金存入')])['rows'][0]
         self.assertEqual((row['tier'], row['match_total'], len(row['matches'])), ('T4', 2, 2))
         self.assertIn('multi_order', row['flags'])
+
+    def test_t3_with_other_same_amount_orders_keeps_all_and_flags_conflict(self):
+        _, paid = self.order(9000, status='paid', posted=BANK_DAY)
+        _, pending = self.order(9000, created=BANK_DAY - timedelta(days=1))
+        row = self.preview([self.row(amount='9,000', memo='跨行轉入 00000065432')])['rows'][0]
+        self.assertEqual(row['tier'], 'T3')
+        self.assertEqual([(m['tier'], m['payment_id']) for m in row['matches']], [('T3', paid.pk), ('T4', pending.pk)])
+        self.assertEqual(row['match_total'], 2)
+        self.assertIn('multi_order', row['flags'])
+        self.assertTrue(all(m['suggest_only'] for m in row['matches']))
+
+    def test_date_in_memo_is_not_a_tail_match(self):
+        self.order(12000, tail='61210')
+        row = self.preview([self.row(memo='現金存入 20261210')])['rows'][0]
+        self.assertEqual(row['tails'], [])
+        self.assertEqual(row['tier'], 'T4')
+        self.assertTrue(row['matches'][0]['suggest_only'])
+
+    def test_several_tail_candidates_make_t1_a_suggestion(self):
+        self.order(12000, tail='45678')
+        row = self.preview([self.row(memo='轉入 00012345678 代 0000099999')])['rows'][0]
+        self.assertEqual((row['tier'], row['tails']), ('T1', ['45678', '99999']))
+        self.assertIn('multi_tail', row['flags'])
+        self.assertTrue(row['matches'][0]['suggest_only'])
 
     def test_several_bank_rows_matching_one_order_are_flagged(self):
         self.order(12000, tail='45678')
@@ -283,13 +324,20 @@ class BankReconcileApiTests(TestCase):
     def test_column_picker(self):
         self.order(4321, tail='24680', posted=BANK_DAY)
         upload = csv_file([('2026-12-10', '4321', 'X 0000024680')], header=('記帳', '入金', '對象'))
-        self.assertEqual(self.post(upload).status_code, 400)
+        failed = self.post(upload)
+        self.assertEqual((failed.status_code, failed.data['code']), (400, 'missing_column'))
+        self.assertEqual(failed.data['headers'], ['記帳', '入金', '對象'], 'headers feed the column picker')
         upload = csv_file([('2026-12-10', '4321', 'X 0000024680')], header=('記帳', '入金', '對象'))
         response = self.post(upload, date_column='記帳', amount_column='入金', memo_columns='對象')
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(response.data['data']['rows'][0]['tier'], 'T1')
         missing = self.post(csv_file([('2026-12-10', '1')], header=('記帳', '入金')), date_column='不存在')
         self.assertEqual((missing.status_code, missing.data['code']), (400, 'missing_column'))
+        self.assertEqual(missing.data['headers'], ['記帳', '入金'])
+        titled = csv_file([('2026-12-10', '4321', 'X 0000024680')], header=('記帳', '入金', '對象'),
+                          prefix=(('某某銀行 存款明細',),))
+        response = self.post(titled, date_column='記帳', amount_column='入金', memo_columns='對象')
+        self.assertEqual(response.status_code, 200, response.data)
 
     def test_rejects_bad_files_and_tolerance(self):
         bad = SimpleUploadedFile('bank.xls', b'abc')

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Download, RotateCcw, Upload } from 'lucide-react'
-import { previewBankReconcile, type BankColumnPicks, type BankReconcilePreview, type BankRow } from '../api/bankReconcile'
+import { bankErrorHeaders, previewBankReconcile, type BankColumnPicks, type BankReconcilePreview, type BankRow } from '../api/bankReconcile'
 import {
   bankFilterCounts, bankTierLabels, buildBankReconcileCsv, describeChange, filterBankRows, type BankTierFilter,
 } from '../utils/bankReconcileCsv'
@@ -60,6 +60,8 @@ export default function BankReconcilePage() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [filter, setFilter] = useState<BankTierFilter>('all')
+  const [fileHeaders, setFileHeaders] = useState<string[]>([])
+  const headerChoices = preview ? preview.headers : fileHeaders
   const toleranceDays = Number(tolerance)
   const validTolerance = /^\d{1,2}$/.test(tolerance) && toleranceDays <= 31
 
@@ -87,9 +89,11 @@ export default function BankReconcilePage() {
     try {
       setPreview(await previewBankReconcile(file, toleranceDays, columns))
       setFilter('all')
+      setFileHeaders([])
     } catch (err) {
       setPreview(null)
       setError(errorMessage(err))
+      setFileHeaders(bankErrorHeaders(err))
     } finally {
       setBusy(false)
     }
@@ -122,13 +126,13 @@ export default function BankReconcilePage() {
       <form className="mt-4 grid gap-3 md:grid-cols-2" onSubmit={event => { event.preventDefault(); void run() }}>
         <label className="text-sm font-medium">銀行檔
           <input type="file" accept=".xlsx,.csv" className="mt-1 block max-w-full text-sm" disabled={busy}
-            onChange={event => { setFile(event.target.files?.[0] ?? null); setPreview(null); setError('') }} />
+            onChange={event => { setFile(event.target.files?.[0] ?? null); setPreview(null); setError(''); setFileHeaders([]) }} />
         </label>
         <label className="text-sm font-medium">日期容許天數（±）
           <input className={input} inputMode="numeric" value={tolerance} disabled={busy}
             onChange={event => setTolerance(event.target.value)} />
         </label>
-        <details className="md:col-span-2 text-sm">
+        <details className="md:col-span-2 text-sm" open={fileHeaders.length > 0 || undefined}>
           <summary className="cursor-pointer font-medium">欄位指定（選填）</summary>
           <div className="mt-2 grid gap-3 md:grid-cols-3">
             <label>日期欄名稱<input className={input} list="bank-headers" value={picks.date} disabled={busy}
@@ -138,7 +142,8 @@ export default function BankReconcilePage() {
             <label>備註欄名稱（可多個，用逗號分開）<input className={input} value={picks.memo} disabled={busy}
               onChange={event => setPicks({ ...picks, memo: event.target.value })} /></label>
           </div>
-          {preview && <datalist id="bank-headers">{preview.headers.map(name => <option key={name} value={name} />)}</datalist>}
+          {fileHeaders.length > 0 && <p className="mt-2 text-gray-600 dark:text-gray-300">檔案裡讀到的欄位：{fileHeaders.join('、')}</p>}
+          {headerChoices.length > 0 && <datalist id="bank-headers">{headerChoices.map(name => <option key={name} value={name} />)}</datalist>}
         </details>
         <div className="flex flex-wrap gap-2 md:col-span-2">
           <button type="submit" className={primary} disabled={!file || busy}>

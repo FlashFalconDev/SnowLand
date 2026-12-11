@@ -2,7 +2,7 @@ import adminApi from './axios'
 
 export type BankTier = 'T1' | 'T2' | 'T3' | 'T4'
 export type BankRowTier = BankTier | 'unmatched'
-export type BankFlag = 'multi_order' | 'multi_bank' | 'amount_mismatch' | 'paid_date_differs' | 'paid_account_differs' | 'refunded'
+export type BankFlag = 'multi_order' | 'multi_bank' | 'amount_mismatch' | 'paid_date_differs' | 'paid_account_differs' | 'refunded' | 'multi_tail'
 export type PaymentStatus = 'unpaid' | 'pending' | 'paid' | 'expired' | 'refunded'
 
 /** One proposed field change; PR 4b applies these after explicit confirmation. */
@@ -86,6 +86,12 @@ export interface BankColumnPicks {
   date?: string
   amount?: string
   memo?: string[]
+}
+
+/** Header names the server read from the file when column detection failed (feeds the column picker). */
+export function bankErrorHeaders(error: unknown): string[] {
+  const headers = (error as { response?: { data?: { headers?: unknown } } })?.response?.data?.headers
+  return Array.isArray(headers) ? headers.filter((name): name is string => typeof name === 'string') : []
 }
 
 /** Read-only preview. Called only from a user click; never retried automatically. */

@@ -73,7 +73,9 @@ FLAG_LABELS = {
     'paid_date_differs': '系統已付款但入帳日不同，不會覆蓋',
     'paid_account_differs': '系統已付款但後五碼不同，不會覆蓋',
     'refunded': '此訂單已退款',
+    'multi_tail': '銀行摘要有多組末五碼，請人工確認是哪一組',
 }
+MAX_ERROR_HEADERS = 50
 
 
 def normalize_header(value):
@@ -171,11 +173,25 @@ def _find_column(headers, aliases, *, exclude=(), avoid_words=()):
     return None
 
 
-def _picked(headers, name, label):
+def _picked(headers, name):
     target = normalize_header(name)
-    if target not in headers:
-        raise FileError('missing_column', f'找不到指定的{label}欄位「{name}」', [name])
-    return headers.index(target)
+    return headers.index(target) if target in headers else None
+
+
+def _header_guess(rows):
+    """Cells of the fullest row near the top, offered as column choices after a detection failure."""
+    best = []
+    for raw in rows[:HEADER_SCAN_ROWS]:
+        names = [normalize_text(value)[:100] for value in raw if normalize_text(value)]
+        if len(names) > len(best):
+            best = names
+    return list(dict.fromkeys(best))[:MAX_ERROR_HEADERS]
+
+
+def _missing_column(rows, message, columns):
+    error = FileError('missing_column', message, columns)
+    error.headers = _header_guess(rows)
+    return error
 
 
 def detect_columns(rows, picks):
@@ -184,13 +200,13 @@ def detect_columns(rows, picks):
         headers = [normalize_header(value) for value in raw]
         if not any(headers):
             continue
-        date_col = (_picked(headers, picks['date'], '日期') if picks.get('date')
+        date_col = (_picked(headers, picks['date']) if picks.get('date')
                     else _find_column(headers, DATE_ALIASES))
         if date_col is None:
             continue
         withdraw_col = _find_column(headers, WITHDRAW_ALIASES, exclude={date_col})
         if picks.get('amount'):
-            amount_col = _picked(headers, picks['amount'], '存入金額')
+            amount_col = _picked(headers, picks['amount'])
         else:
             amount_col = _find_column(headers, AMOUNT_ALIASES, exclude={date_col, withdraw_col},
                                       avoid_words=WITHDRAW_ALIASES + ('餘額',))
@@ -199,7 +215,9 @@ def detect_columns(rows, picks):
         direction_col = _find_column(headers, DIRECTION_ALIASES, exclude={date_col, amount_col, withdraw_col})
         used = {date_col, amount_col, withdraw_col, direction_col}
         if picks.get('memo'):
-            memo_cols = [_picked(headers, name, '備註') for name in picks['memo']]
+            memo_cols = [_picked(headers, name) for name in picks['memo']]
+            if None in memo_cols:
+                continue
         else:
             memo_cols = [index for index, header in enumerate(headers)
                          if index not in used and header and any(alias in header for alias in MEMO_ALIASES)]
@@ -207,8 +225,11 @@ def detect_columns(rows, picks):
             'date': date_col, 'amount': amount_col, 'withdraw': withdraw_col, 'direction': direction_col,
             'memo': memo_cols,
         }
-    raise FileError('missing_column', '找不到日期或存入金額欄位，請在「欄位指定」選擇對應欄位',
-                    ['日期', '存入金額'])
+    named = [picks[key] for key in ('date', 'amount') if picks.get(key)] + picks.get('memo', [])
+    if named:
+        raise _missing_column(rows, f'找不到指定的欄位「{"、".join(named)}」（需在同一列表頭），請從下拉選單選擇',
+                              named)
+    raise _missing_column(rows, '找不到日期或存入金額欄位，請在「欄位指定」選擇對應欄位', ['日期', '存入金額'])
 
 
 def parse_bank_date(value, epoch=None):
@@ -221,7 +242,10 @@ def parse_bank_date(value, epoch=None):
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        return _excel_serial(value, epoch)
+        # 20261210 / 1151210 typed as numbers are YYYYMMDD / ROC YYYMMDD; Excel serials stay 5 digits.
+        if not (float(value).is_integer() and 1_000_000 <= value <= 99_999_999):
+            return _excel_serial(value, epoch)
+        value = str(int(value))
     text = normalize_text(value)
     if not text:
         return None
@@ -276,6 +300,14 @@ def parse_amount(value):
     return -amount if negative else amount
 
 
+def _is_date_run(run):
+    """8-digit YYYYMMDD or 7-digit ROC YYYMMDD digits in a memo are dates, not account numbers."""
+    if len(run) not in (7, 8):
+        return False
+    parsed = parse_bank_date(run)
+    return bool(parsed and 1990 <= parsed.year <= 2100)
+
+
 def extract_tails(texts):
     tails = []
     for text in texts:
@@ -283,7 +315,7 @@ def extract_tails(texts):
         runs = re.findall(r'\d+', normalized)
         runs += [re.sub(r'[-\s]', '', run) for run in re.findall(r'\d+(?:[-\s]\d+)+', normalized)]
         for run in runs:
-            if len(run) >= 5 and run[-5:] not in tails:
+            if len(run) >= 5 and not _is_date_run(run) and run[-5:] not in tails:
                 tails.append(run[-5:])
     return tails
 
@@ -488,10 +520,16 @@ def match_rows(rows, candidates, tolerance):
         if not found:
             continue
         best = min(TIER_ORDER[tier] for tier, _, _ in found)
-        kept = sorted((item for item in found if TIER_ORDER[item[0]] == best),
-                      key=lambda item: (item[2].created, item[2].payment.pk))
+        if best >= TIER_ORDER['T3']:
+            # Without tail evidence every amount match is a real alternative: keep them all, by tier.
+            kept = sorted(found, key=lambda item: (TIER_ORDER[item[0]], item[2].created, item[2].payment.pk))
+        else:
+            kept = sorted((item for item in found if TIER_ORDER[item[0]] == best),
+                          key=lambda item: (item[2].created, item[2].payment.pk))
         if len(kept) > 1:
             row.flags.add('multi_order')
+        if len(row.tails) > 1:
+            row.flags.add('multi_tail')
         row.matches = kept[:MAX_MATCHES_PER_ROW]
         row.match_total = len(kept)
         for _, _, candidate in row.matches:
@@ -509,7 +547,8 @@ def match_payload(row, tier, flags, candidate):
     all_flags = sorted(flags | row.flags)
     return {
         'tier': tier, 'tier_label': TIER_LABELS[tier],
-        'suggest_only': tier == 'T4' or bool(all_flags),
+        # Only tail-backed tiers (T1/T2) without any flag can be applied without a human decision.
+        'suggest_only': tier in ('T3', 'T4') or bool(all_flags),
         'order_id': group.pk, 'order_number': group.order_number or str(group.pk),
         'campus': group.campus.name if group.campus else '',
         'contact_name': candidate.contact_name,
@@ -647,6 +686,7 @@ class BankReconcilePreview(APIView):
         try:
             statement = parse_statement(filename, uploaded.read(MAX_BYTES + 1), _picks(request.data))
         except FileError as exc:
-            return Response({'detail': str(exc), 'code': exc.code, 'columns': exc.columns}, status=400)
+            return Response({'detail': str(exc), 'code': exc.code, 'columns': exc.columns,
+                             'headers': getattr(exc, 'headers', [])}, status=400)
         data = build_preview(request.tenant, statement, int(raw_tolerance))
         return Response({'code': 200, 'data': data}, headers={'Cache-Control': 'private, no-store'})
