@@ -115,17 +115,21 @@ function renderPage(states) {
   const calls = []
   const { default: Page } = load('pages/BankReconcilePage.tsx', {
     react: { useState: initial => [states.length ? states.shift() : initial, () => {}] },
-    'lucide-react': { Download: () => null, RotateCcw: () => null, Upload: () => null },
+    'lucide-react': { CheckSquare: () => null, Download: () => null, RotateCcw: () => null, Undo2: () => null, Upload: () => null },
     '../api/bankReconcile': {
       previewBankReconcile: (...args) => { calls.push(args); return Promise.resolve(preview) },
+      applyBankReconcile: (...args) => { calls.push(args); return Promise.resolve(null) },
+      revertBankReconcile: (...args) => { calls.push(args); return Promise.resolve(null) },
       bankErrorHeaders: () => [],
     },
     '../utils/bankReconcileCsv': csv,
+    '../utils/bankReconcileApply': load('utils/bankReconcileApply.ts'),
+    '../components/BankReconcileRecentPanel': { default: () => null },
   })
   return { html: renderToStaticMarkup(React.createElement(Page)), calls }
 }
 const empty = renderPage([])
-assert.ok(empty.html.includes('這一步只預覽，不會改任何訂單'))
+assert.ok(empty.html.includes('上傳與預覽不會改任何訂單'))
 assert.equal(empty.html.includes('重試'), false)
 assert.equal(empty.calls.length, 0, 'nothing is fetched on render')
 
@@ -156,7 +160,7 @@ assert.ok(filtered.html.includes('銀行入帳（1）') && filtered.html.include
 
 // Navigation and route registration.
 const nav = fs.readFileSync(path.join(__dirname, '../src/admin/consoleNavigation.ts'), 'utf8')
-assert.ok(nav.includes("{ path: 'orders/bank-reconcile', label: '銀行對帳（預覽）', access: '@bank-reconcile' }"))
+assert.ok(nav.includes("{ path: 'orders/bank-reconcile', label: '銀行對帳', access: '@bank-reconcile' }"))
 const routes = fs.readFileSync(path.join(__dirname, '../src/admin/AdminRoutes.tsx'), 'utf8')
 assert.ok(routes.includes("'orders/bank-reconcile': <BankReconcilePage />"))
 console.log('bank reconcile tests passed')

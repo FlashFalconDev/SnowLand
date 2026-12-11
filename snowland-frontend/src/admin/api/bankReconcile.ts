@@ -5,7 +5,7 @@ export type BankRowTier = BankTier | 'unmatched'
 export type BankFlag = 'multi_order' | 'multi_bank' | 'amount_mismatch' | 'paid_date_differs' | 'paid_account_differs' | 'refunded' | 'multi_tail'
 export type PaymentStatus = 'unpaid' | 'pending' | 'paid' | 'expired' | 'refunded'
 
-/** One proposed field change; PR 4b applies these after explicit confirmation. */
+/** One proposed field change; applied only after the user ticks the row and presses 套用. */
 export interface BankChange {
   field: 'status' | 'bank_posted_date' | 'bank_account'
   old: string | null
@@ -31,6 +31,8 @@ export interface BankMatch {
   changes: BankChange[]
   flags: BankFlag[]
   flag_labels: string[]
+  /** A non-reverted apply for this bank date + amount already exists on the payment. */
+  applied: boolean
 }
 
 export interface BankRow {
@@ -107,4 +109,85 @@ export async function previewBankReconcile(file: File, toleranceDays: number, pi
     timeout: 60000,
   }) as unknown as { data: BankReconcilePreview }
   return data
+}
+
+export interface PaymentValues {
+  status: PaymentStatus
+  bank_account: string
+  bank_posted_date: string | null
+}
+
+/** One explicit row to apply: the values seen in the preview and the exact changes to write. */
+export interface BankApplyItem {
+  payment_id: number
+  bank: { row_number: number; date: string; amount: number; tails: string[]; flags: BankFlag[] }
+  expected: PaymentValues
+  changes: { field: BankChange['field']; new: string }[]
+  confirm_suggestion: boolean
+  confirm_overwrite: boolean
+}
+
+export type BankApplyRejectCode =
+  | 'invalid_row' | 'duplicate' | 'not_found' | 'test_order' | 'not_latest' | 'changed_since_preview'
+  | 'not_candidate' | 'no_longer_matches' | 'needs_confirmation' | 'nothing_to_apply' | 'changes_differ'
+  | 'status_path_rejected'
+
+export type BankApplyResult = { payment_id: number | null; bank_row: number | null } & (
+  | { status: 'applied'; entry_id: string; tier: BankTier; before: PaymentValues; after: PaymentValues;
+      order_id: number; order_number: string; restore_expired_courses: boolean }
+  | { status: 'rejected'; code: BankApplyRejectCode; detail: string }
+)
+
+export interface BankApplyResponse {
+  applied: number
+  rejected: number
+  results: BankApplyResult[]
+}
+
+export interface BankRevertResponse {
+  status: 'reverted'
+  entry_id: string
+  restored: PaymentValues
+  notes: string[]
+}
+
+export interface BankAppliedEntry {
+  entry_id: string
+  payment_id: number
+  order_id: number
+  order_number: string
+  campus: string
+  applied_at: string
+  applied_by: string
+  bank_row: number
+  bank_date: string
+  amount: number
+  tier: BankTier
+  before: PaymentValues
+  after: PaymentValues
+  current: PaymentValues
+  reverted_at: string | null
+  reverted_by: string
+  can_revert: boolean
+  blocked_reason: string
+}
+
+/** Writes only the listed rows in one transaction. Called only from a user click; never retried automatically. */
+export async function applyBankReconcile(rows: BankApplyItem[], toleranceDays: number) {
+  const { data } = await adminApi.post('/payments/bank-reconcile/apply/', { rows, tolerance_days: toleranceDays },
+    { timeout: 60000 }) as unknown as { data: BankApplyResponse }
+  return data
+}
+
+/** Restores one applied row; the server refuses when the payment changed after the apply. */
+export async function revertBankReconcile(paymentId: number, entryId: string) {
+  const { data } = await adminApi.post('/payments/bank-reconcile/revert/', { payment_id: paymentId, entry_id: entryId }) as
+    unknown as { data: BankRevertResponse }
+  return data
+}
+
+export async function fetchRecentBankApplies(limit = 50) {
+  const { data } = await adminApi.get('/payments/bank-reconcile/applied/', { params: { limit } }) as
+    unknown as { data: { entries: BankAppliedEntry[] } }
+  return data.entries
 }
