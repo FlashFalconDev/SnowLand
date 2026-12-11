@@ -11,7 +11,7 @@ import { hasAdminPermission } from '../permissions'
 import {
   calculatePayroll, createStaffBookingLink, fetchEvaluations, fetchNotificationDeliveries,
   fetchNotificationTemplates, fetchNotificationCourseOptions, fetchPayrollStatements, fetchPayrollCoaches, fetchStaffBookingLinks, fetchPayRules, saveNotificationTemplate, addPayrollAdjustment, editPayrollAdjustment, removePayrollAdjustment, deletePayrollDraft,
-  fetchInsuranceRecords, exportInsuranceRecords, fetchInsuranceRecord, completeInsuranceRecord, fetchCoachEvaluations, saveInsuranceProcessing, type InsuranceProcessingStatus, type InsuranceRecord, type InsuranceRecordDetail, type PreCourseFormSnapshot,
+  fetchInsuranceRecords, INSURANCE_PAGE_SIZE, exportInsuranceRecords, fetchInsuranceRecord, completeInsuranceRecord, fetchCoachEvaluations, saveInsuranceProcessing, type InsuranceProcessingStatus, type InsuranceRecord, type InsuranceRecordDetail, type PreCourseFormSnapshot,
   correctInsuranceDocument, fetchInsuranceDocumentNumber,
   fetchCourseUploadLimits, uploadCourseFile,
   previewStaffBookingLink, updateStaffBookingLink, releaseStaffBookingLinkHold, type StaffBookingLink,
@@ -26,7 +26,7 @@ import { getStaffBookingDraftStore, useBookingStore } from '@/store/bookingStore
 import { useSiteLink } from '@/hooks/useSiteBasePath'
 import { invalidateAfterHoldChange } from './scheduleHolds'
 import ManualNotificationComposer from '../components/ManualNotificationComposer'
-import InsuranceCalendar, { groupInsuranceRows, insuranceDayOrders, insuranceDayRecords, insuranceOrderColor, insuranceVisibleOrders, InsuranceOrderHeader } from '../components/InsuranceCalendar'
+import InsuranceCalendar, { groupInsuranceRows, insuranceDayOrders, insuranceOrderColor, insuranceVisibleOrders, InsuranceOrderHeader } from '../components/InsuranceCalendar'
 import InsuranceReminderDialog from '../components/InsuranceReminderDialog'
 import InsuranceLedgerPanel from '../components/InsuranceLedgerPanel'
 import { useInsuranceRequestKey } from '../components/useInsuranceRequestKey'
@@ -403,34 +403,11 @@ function CoachCourseCompletionPanel({ client, booking, date, rubric }: {
   const qc = useQueryClient()
   const notify = useNotification()
   const queryKey = ['coach', 'course-completion', client, booking]
+  // 不自動重抓：課程開始或結束後，由使用者按「重新整理」取得最新完課狀態。
   const courses = useQuery({
     queryKey,
     queryFn: () => fetchCoachCourseCompletion(booking),
-    refetchOnMount: 'always',
-    refetchOnWindowFocus: 'always',
   })
-  const { data: courseRows, dataUpdatedAt, refetch } = courses
-  useEffect(() => {
-    const now = Date.now()
-    let next = Infinity
-    for (const course of courseRows ?? []) {
-      if (course.completed || !course.blocked_reason) continue
-      const starts = course.sessions.filter(session => !session.can_save_draft)
-        .map(session => Date.parse(`${session.date}T${session.start_time}+08:00`))
-      const lastEnd = Math.max(...course.sessions.map(session => Date.parse(`${session.date}T${session.end_time}+08:00`)))
-      for (const boundary of [...starts, lastEnd]) {
-        if (boundary > now) next = Math.min(next, boundary)
-      }
-    }
-    if (!Number.isFinite(next)) return
-    let timer: number
-    const schedule = () => {
-      const remaining = next - Date.now()
-      timer = window.setTimeout(() => Date.now() < next ? schedule() : void refetch(), Math.min(remaining, 2_147_483_647))
-    }
-    schedule()
-    return () => window.clearTimeout(timer)
-  }, [courseRows, dataUpdatedAt, refetch])
   const confirm = useMutation({
     mutationFn: confirmCoachCourseCompletion,
     onSuccess: async response => {
@@ -450,7 +427,13 @@ function CoachCourseCompletionPanel({ client, booking, date, rubric }: {
   })
   const visibleCourses = courses.data?.filter(course => booking || !date || course.sessions.some(session => session.date === date)) || []
   return <section aria-label="課程完課確認" className="mb-5 space-y-3">
-    <h3 className="font-semibold">課程完課確認</h3>
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h3 className="font-semibold">課程完課確認</h3>
+      <button type="button" disabled={courses.isFetching} onClick={() => void courses.refetch()}
+        className="min-h-11 rounded-lg border border-gray-300 px-3 py-1.5 text-sm text-gray-700 disabled:opacity-40 dark:border-gray-600 dark:text-gray-200">
+        {courses.isFetching && !courses.isLoading ? '更新中…' : '重新整理'}
+      </button>
+    </div>
     {courses.isLoading && <Loader2 aria-label="載入完課確認" className="animate-spin" />}
     {courses.isError && <p role="alert" className="text-sm text-red-700 dark:text-red-300">無法載入完課狀態。<button type="button" onClick={() => void courses.refetch()} className="ml-2 min-h-11 underline">重試</button></p>}
     {!courses.isLoading && !courses.isError && !visibleCourses.length && <p className="text-sm text-gray-500 dark:text-gray-400">目前沒有待確認完課的課程。</p>}
@@ -899,28 +882,34 @@ function InsurancePanel() {
   const [reminder, setReminder] = useState<{id:number;field:'insurance'|'waiver'}|null>(null)
   const [expandedId, setExpandedId] = useState<number | null>(null)
   const [showIneligible, setShowIneligible] = useState(false)
-  const { data, isLoading, isError, refetch } = useQuery({
-    queryKey: ['admin', 'insurance-records', status, showIneligible],
-    queryFn: () => fetchInsuranceRecords(status, showIneligible),
-  })
-  const rows = data?.rows ?? []
   const [search, setSearch] = useState('')
+  const [appliedSearch, setAppliedSearch] = useState('')
   const [page, setPage] = useState(1)
-  const filteredRows = useMemo(() => {
-    const keyword = search.trim().toLowerCase()
-    return rows.filter(row => (processingStatus === 'all' || (processingStatus === 'ineligible'
-      ? (row.insurance_qualification?.status ?? row.insurance_processing_status) === 'ineligible'
-      : row.insurance_processing_status === processingStatus))
-      && (!keyword || `${row.member_name} ${row.sn} ${row.order_number} ${row.campus_name}`.toLowerCase().includes(keyword)))
-  }, [rows, search, processingStatus])
-  const visibleOrders = insuranceVisibleOrders(data?.orders ?? [], filteredRows, { status, processingStatus, search })
-  const dayOnlyOrders = selectedDate ? insuranceDayOrders(filteredRows, visibleOrders, selectedDate) : []
-  const pageSize = 20
-  const datedRows = selectedDate ? insuranceDayRecords(filteredRows,selectedDate) : filteredRows
-  const pageCount = Math.max(Math.ceil(datedRows.length / pageSize), 1)
-  const currentPage = Math.min(page, pageCount)
-  // 分頁前先讓同一張訂單相鄰。
-  const visibleRows = groupInsuranceRows(datedRows).flatMap(group => group.rows).slice((currentPage - 1) * pageSize, currentPage * pageSize)
+  // Debounce only: apply the typed search and reset paging in one render so a
+  // search started on page 2+ sends a single request. Never repeats on its own.
+  useEffect(() => {
+    const next = search.trim()
+    if (next === appliedSearch) return
+    const timer = window.setTimeout(() => { setAppliedSearch(next); setPage(1); setExpandedId(null) }, 300)
+    return () => window.clearTimeout(timer)
+  }, [search, appliedSearch])
+  // Filters, search and paging run on the server; the console never loads the whole list.
+  const query = { status, includeIneligible: showIneligible, processingStatus, courseDate: selectedDate, search: appliedSearch, page }
+  const { data, isLoading, isError, error, refetch } = useQuery({
+    queryKey: ['admin', 'insurance-records', query],
+    queryFn: () => fetchInsuranceRecords(query),
+    placeholderData: keepPreviousData,
+    retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false, refetchInterval: false,
+  })
+  const visibleRows = data?.rows ?? []
+  const total = data?.total ?? 0
+  const pageSize = INSURANCE_PAGE_SIZE
+  const pageCount = Math.max(data?.totalPages ?? 1, 1)
+  const currentPage = Math.min(data?.page ?? page, pageCount)
+  // 訂單摘要與「哪些訂單有學員列」都由伺服器依全部頁計算，本頁只負責依訂單分組顯示。
+  const visibleOrders = insuranceVisibleOrders(data?.orders ?? [], data?.listedOrderIds ?? [], { status, processingStatus, search: appliedSearch })
+  const dayOrderIds = data?.dayOrderIds ?? []
+  const dayOnlyOrders = selectedDate ? insuranceDayOrders(dayOrderIds, visibleOrders, selectedDate) : []
   const exportList = useMutation({
     mutationFn: () => exportInsuranceRecords(status, showIneligible, processingStatus, selectedDate, search),
     onSuccess: (blob) => {
@@ -954,11 +943,11 @@ function InsurancePanel() {
         <button type="button" className={`${inputClass} sm:w-auto`} disabled={isLoading || isError || exportList.isPending} onClick={() => exportList.mutate()}>
           {exportList.isPending ? '匯出中…' : '匯出名單 CSV'}
         </button>
-        <input aria-label="搜尋學員、訂單或校區" className={`${inputClass} sm:max-w-xs`} placeholder="搜尋學員、訂單或校區" value={search} onChange={event => { setSearch(event.target.value); setPage(1); setExpandedId(null) }} />
+        <input aria-label="搜尋學員、訂單或校區" className={`${inputClass} sm:max-w-xs`} placeholder="搜尋學員、訂單或校區" value={search} onChange={event => setSearch(event.target.value)} />
       </div>
     </div>
-    {isLoading ? <Loader2 aria-label="載入資料中" className="mt-4 animate-spin" /> : isError ? <div role="alert" className="mt-4 text-sm text-red-600 dark:text-red-400">資料載入失敗，請稍後重試。<button className="ml-3 min-h-11 underline" onClick={() => refetch()}>重新載入</button></div> : <>
-      <InsuranceCalendar rows={filteredRows} orders={visibleOrders} showIneligible={showIneligible} selectedDate={selectedDate} onSelect={date=>{setSelectedDate(date);setPage(1);setExpandedId(null)}} />
+    {isLoading ? <Loader2 aria-label="載入資料中" className="mt-4 animate-spin" /> : isError ? <div role="alert" className="mt-4 text-sm text-red-600 dark:text-red-400">{insuranceListError(error)}<button className="ml-3 min-h-11 underline" onClick={() => refetch()}>重新載入</button></div> : <>
+      <InsuranceCalendar counts={data?.calendar ?? {}} orderCount={selectedDate ? dayOrderIds.length + dayOnlyOrders.length : undefined} showIneligible={showIneligible} selectedDate={selectedDate} onSelect={date=>{setSelectedDate(date);setPage(1);setExpandedId(null)}} />
       <div className="mt-4 space-y-4">{groupInsuranceRows(visibleRows).map(group => <section key={group.key} className={`space-y-3 rounded-lg border border-l-4 border-gray-200 p-3 dark:border-gray-700 ${insuranceOrderColor(group.key)}`}>
         <InsuranceOrderHeader rows={group.rows} />
         {group.rows.map(row => <div key={row.id} className="rounded-lg border border-gray-200 p-4 dark:border-gray-700">
@@ -980,11 +969,18 @@ function InsurancePanel() {
       </section>)}{currentPage === 1 && dayOnlyOrders.map(order => <section key={order.order_id} className={`space-y-2 rounded-lg border border-l-4 border-gray-200 p-3 dark:border-gray-700 ${insuranceOrderColor(order.order_id)}`}>
         <InsuranceOrderHeader order={order} />
         <p className="text-xs text-gray-500 dark:text-gray-400">這天沒有符合目前篩選的學員資料，僅顯示整張訂單摘要。</p>
-      </section>)}{!visibleRows.length && !dayOnlyOrders.length && <Empty text={rows.length ? '找不到符合條件的學員。' : status === 'missing' ? '目前沒有待補的學員；可切換全部資料查看。' : '目前沒有符合完成狀態的學員資料。'} />}</div>
-      {datedRows.length > pageSize && <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-xs text-gray-500 dark:text-gray-400"><span>共 {datedRows.length} 位，顯示第 {(currentPage - 1) * pageSize + 1}–{Math.min(currentPage * pageSize, datedRows.length)} 位</span><div className="flex gap-2"><button disabled={currentPage === 1} onClick={() => { setPage(value => Math.max(value - 1, 1)); setExpandedId(null) }} className="min-h-11 rounded-lg border border-gray-200 px-3 py-2 disabled:opacity-40 dark:border-gray-600">上一頁</button><span className="px-2 py-2">{currentPage} / {pageCount}</span><button disabled={currentPage === pageCount} onClick={() => { setPage(value => Math.min(value + 1, pageCount)); setExpandedId(null) }} className="min-h-11 rounded-lg border border-gray-200 px-3 py-2 disabled:opacity-40 dark:border-gray-600">下一頁</button></div></div>}
+      </section>)}{!visibleRows.length && !dayOnlyOrders.length && <Empty text={data?.baseTotal ? '找不到符合條件的學員。' : status === 'missing' ? '目前沒有待補的學員；可切換全部資料查看。' : '目前沒有符合完成狀態的學員資料。'} />}</div>
+      {total > pageSize && <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-xs text-gray-500 dark:text-gray-400"><span>共 {total} 位，顯示第 {(currentPage - 1) * pageSize + 1}–{Math.min(currentPage * pageSize, total)} 位</span><div className="flex gap-2"><button disabled={currentPage === 1} onClick={() => { setPage(Math.max(currentPage - 1, 1)); setExpandedId(null) }} className="min-h-11 rounded-lg border border-gray-200 px-3 py-2 disabled:opacity-40 dark:border-gray-600">上一頁</button><span className="px-2 py-2">{currentPage} / {pageCount}</span><button disabled={currentPage === pageCount} onClick={() => { setPage(Math.min(currentPage + 1, pageCount)); setExpandedId(null) }} className="min-h-11 rounded-lg border border-gray-200 px-3 py-2 disabled:opacity-40 dark:border-gray-600">下一頁</button></div></div>}
     </>}
     {reminder && <InsuranceReminderDialog {...reminder} onClose={()=>{setReminder(null);qc.invalidateQueries({queryKey:['admin','insurance-records']})}} />}
   </section>
+}
+
+// The server explains errors it can name (e.g. 「系統已更新，請重新整理頁面」 for a request
+// without paging); timeouts and network errors keep the generic text.
+function insuranceListError(error: unknown) {
+  const msg = (error as { response?: { data?: { msg?: unknown } } } | null)?.response?.data?.msg
+  return typeof msg === 'string' && msg.trim() ? msg : '資料載入失敗，請稍後重試。'
 }
 
 function PreCourseAnswerSummary({ snapshot }: {snapshot?: PreCourseFormSnapshot}) {

@@ -40,6 +40,10 @@ const TAIPEI_OFFSET_MS = 8 * 60 * 60 * 1000;
 const LINE_SIGNATURE_LENGTH = 44;
 const MEDIA_PATH = "/media/";
 const MEDIA_TYPES = new Set(["image", "video", "file"]);
+const QUOTE_PREVIEW_LIMIT = 30;
+const QUOTE_PLACEHOLDERS = { image: "[圖片]", video: "[影片]", file: "[檔案]" };
+const QUOTE_MISSING = "回覆（原訊息未存）";
+const UNKNOWN_SENDER = "未知成員";
 const graphemes = new Intl.Segmenter("und", { granularity: "grapheme" });
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -239,8 +243,48 @@ async function readHistory(kv, keyScope, triggerIds, budget, limit) {
   return { records: newest.records, interrupted: newest.interrupted || legacy.interrupted };
 }
 
+function quotePreview(record) {
+  if (typeof record.text !== "string") return QUOTE_PLACEHOLDERS[record.type] ?? `[${record.type}]`;
+  const text = record.text.replace(/\s+/g, " ").trim();
+  const parts = [...graphemes.segment(text)];
+  if (parts.length <= QUOTE_PREVIEW_LIMIT) return text;
+  return `${parts.slice(0, QUOTE_PREVIEW_LIMIT).map(({ segment }) => segment).join("")}…`;
+}
+
+// Returns the 「X 回覆 Y：…」 line for a reply record, or undefined for a non-reply.
+// Older context items are not looked up, so unresolved names are omitted instead of
+// repeating 「未知成員」.
+function replyLine(record, recordsById, names, { omitUnknown = false } = {}) {
+  const quotedId = record.quotedMessageId;
+  if (typeof quotedId !== "string" || !quotedId) return;
+  const quoted = recordsById.get(quotedId);
+  if (!quoted) return QUOTE_MISSING;
+  const preview = quotePreview(quoted);
+  if (omitUnknown) {
+    const sender = names.get(record.userId);
+    const quotedName = names.get(quoted.userId);
+    return `${sender ? `${sender} ` : ""}回覆${quotedName ? ` ${quotedName}` : ""}：${preview}`;
+  }
+  const nameOf = (userId) => names.get(userId) || UNKNOWN_SENDER;
+  return `${nameOf(record.userId)} 回覆 ${nameOf(quoted.userId)}：${preview}`;
+}
+
+// The receiver reads only a prefix of each item, so replyLine goes right before text
+// (or before taipeiTime when the record has no text).
+function withReplyLine(item, line) {
+  if (!line) return item;
+  const anchor = Object.hasOwn(item, "text") ? "text" : "taipeiTime";
+  const ordered = {};
+  for (const [key, value] of Object.entries(item)) {
+    if (key === anchor) ordered.replyLine = line;
+    ordered[key] = value;
+  }
+  return ordered;
+}
+
 function contextItem(record, triggerId, origin, exp, env) {
-  const { media, fileName, ...fields } = record;
+  // quoteToken is kept in KV for later LINE replies; the relay only needs quotedMessageId.
+  const { media, fileName, quoteToken, ...fields } = record;
   const taipeiTime = new Date(record.timestampMs + TAIPEI_OFFSET_MS).toISOString().slice(0, 19).replace("T", " ");
   const item = { ...fields, taipeiTime, isTrigger: record.messageId === triggerId };
   if (media) {
@@ -484,10 +528,15 @@ async function forwardEvent(trigger, group, history, names, origin, env) {
   try {
     const { candidates, selected } = selectHistory(trigger, history);
     const recentRecords = selected.slice(0, RECENT_LIMIT);
+    const recordsById = new Map(history.records.map((record) => [record.messageId, record]));
 
     const t = unixSeconds();
     const exp = t + positiveInteger(env.MEDIA_URL_TTL_SECONDS, MEDIA_TTL_SECONDS);
-    const makeItem = (record) => contextItem(record, trigger.messageId, origin, exp, env);
+    const makeItem = (record, lineOptions) => withReplyLine(
+      contextItem(record, trigger.messageId, origin, exp, env),
+      replyLine(record, recordsById, names, lineOptions),
+    );
+    const triggerReplyLine = replyLine(trigger, recordsById, names);
     const recent = recentRecords.map((record) => {
       const item = makeItem(record);
       item.text ??= null;
@@ -499,7 +548,7 @@ async function forwardEvent(trigger, group, history, names, origin, env) {
     const triggerItem = makeItem(trigger);
     if (senderName) triggerItem.senderName = senderName;
     const context = [triggerItem, ...selected.slice(RECENT_LIMIT).map((record) =>
-      limitText(makeItem(record), OLDER_TEXT_LIMIT))];
+      limitText(makeItem(record, { omitUnknown: true }), OLDER_TEXT_LIMIT))];
 
     const truncatedReasons = [];
     if (history.interrupted) truncatedReasons.push("read_interrupted");
@@ -514,6 +563,7 @@ async function forwardEvent(trigger, group, history, names, origin, env) {
       summaryBytes: summaryBudget(env.RELAY_SUMMARY_MAX_BYTES, DEFAULT_SUMMARY_BYTES, MIN_SUMMARY_BYTES),
     }, {
       source: "line",
+      ...(triggerReplyLine ? { replyLine: triggerReplyLine } : {}),
       text: trigger.text,
       timestamp: trigger.timestamp,
       timestampMs: trigger.timestampMs,
@@ -586,6 +636,12 @@ async function relayEvents(rawBody, origin, env) {
       timestampMs,
       type: message.type,
     };
+    // These keys are added only when LINE sends them, so any new record (reply or not) may
+    // carry quoteToken; older records without them are still read the same way.
+    if (typeof message.quotedMessageId === "string" && message.quotedMessageId) {
+      record.quotedMessageId = message.quotedMessageId;
+    }
+    if (typeof message.quoteToken === "string" && message.quoteToken) record.quoteToken = message.quoteToken;
     if (message.type === "text" && typeof message.text === "string") {
       record.text = message.text;
     } else if (MEDIA_TYPES.has(message.type)) {
@@ -641,8 +697,10 @@ async function relayEvents(rawBody, origin, env) {
       interrupted,
       limit,
     };
-    // Trigger senders first, then the newest messages.
-    const senders = group.triggers.concat(group.triggers
+    // Trigger senders first, then the senders they reply to, then the newest messages.
+    const recordsById = new Map(history.records.map((record) => [record.messageId, record]));
+    const quoted = group.triggers.map(({ quotedMessageId }) => recordsById.get(quotedMessageId)).filter(Boolean);
+    const senders = group.triggers.concat(quoted, group.triggers
       .flatMap((trigger) => selectHistory(trigger, history).selected)
       .sort((a, b) => b.timestampMs - a.timestampMs));
     const names = await lookup.read(senders.map(({ userId }) => userId), group.groupId);

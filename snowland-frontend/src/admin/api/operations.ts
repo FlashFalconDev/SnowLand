@@ -278,13 +278,33 @@ export async function fetchStaffBookingLinks() {
   }>
   return data
 }
-export async function fetchInsuranceRecords(status = 'missing', includeIneligible = false) {
-  const { data } = await adminApi.get('/insurance-records/', {
-    params: { status, include_ineligible: includeIneligible ? '1' : undefined },
-  }) as unknown as DetailResponse<{
-    list: InsuranceRecord[]; order_summaries?: InsuranceOrderSummary[]; insurance_eligibility_enabled?: boolean
+export interface InsuranceDayCounts { total: number; missing: number; filled: number; outstanding: number; insured: number; ineligible: number }
+export interface InsuranceRecordQuery {
+  status: string; includeIneligible: boolean; processingStatus: string; courseDate: string; search: string; page: number
+}
+export const INSURANCE_PAGE_SIZE = 20
+export const insuranceRecordParams = (query: InsuranceRecordQuery) => ({
+  status: query.status,
+  include_ineligible: query.includeIneligible ? '1' : undefined,
+  processing_status: query.processingStatus === 'all' ? undefined : query.processingStatus,
+  course_date: query.courseDate || undefined,
+  search: query.search.trim() || undefined,
+  page: query.page,
+  page_size: INSURANCE_PAGE_SIZE,
+})
+export async function fetchInsuranceRecords(query: InsuranceRecordQuery) {
+  const { data } = await adminApi.get('/insurance-records/', { params: insuranceRecordParams(query) }) as unknown as DetailResponse<{
+    list: InsuranceRecord[]; insurance_eligibility_enabled?: boolean; total?: number; page?: number; total_pages?: number
+    base_total?: number; calendar?: Record<string, InsuranceDayCounts>
+    order_summaries?: InsuranceOrderSummary[]; listed_order_ids?: number[]; day_order_ids?: number[]
   }>
-  return { rows: data?.list ?? [], orders: data?.order_summaries ?? [], eligibilityEnabled: data?.insurance_eligibility_enabled === true }
+  const rows = data?.list ?? []
+  return {
+    rows, eligibilityEnabled: data?.insurance_eligibility_enabled === true,
+    total: data?.total ?? rows.length, page: data?.page ?? query.page, totalPages: data?.total_pages ?? 1,
+    baseTotal: data?.base_total ?? rows.length, calendar: data?.calendar ?? {},
+    orders: data?.order_summaries ?? [], listedOrderIds: data?.listed_order_ids ?? [], dayOrderIds: data?.day_order_ids ?? [],
+  }
 }
 
 export async function exportInsuranceRecords(status: string, includeIneligible: boolean, processingStatus: string, date: string, search: string) {

@@ -403,6 +403,7 @@ export default function VehiclePage({ mode }: { mode: Mode }) {
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const [revision, setRevision] = useState(0)
+  const [reloadKey, setReloadKey] = useState(0)
   const [range, setRange] = useState({ from: '', to: '' })
   const [seed, setSeed] = useState<Demand>()
   const calendar = isCoach ? data?.vehicle_calendar : null
@@ -424,24 +425,10 @@ export default function VehiclePage({ mode }: { mode: Mode }) {
       })
     }
 
+    // 不在切回分頁時自動重抓；使用者按「重新整理」才重新載入。
     load()
-    if (!isCoach) return () => activeController?.abort()
-
-    function refresh() {
-      setError(current => current?.source === 'load' ? null : current)
-      load()
-    }
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') refresh()
-    }
-    document.addEventListener('visibilitychange', onVisibilityChange)
-    window.addEventListener('focus', refresh)
-    return () => {
-      activeController?.abort()
-      document.removeEventListener('visibilitychange', onVisibilityChange)
-      window.removeEventListener('focus', refresh)
-    }
-  }, [isCoach, path, range, revision])
+    return () => activeController?.abort()
+  }, [isCoach, path, range, revision, reloadKey])
 
   async function submit(payload: object | FormData, onError?: (message: string) => void) {
     setError(null)
@@ -474,6 +461,10 @@ export default function VehiclePage({ mode }: { mode: Mode }) {
       >
         <BookOpen aria-hidden="true" size={16} /> 使用說明
       </Link>
+      <button type="button" className="inline-flex min-h-11 items-center rounded-lg border border-gray-300 px-3 text-sm font-medium text-gray-700 dark:border-gray-600 dark:text-gray-200" onClick={() => {
+        setError(current => current?.source === 'load' ? null : current)
+        setReloadKey(value => value + 1)
+      }}>重新整理</button>
     </header>
     {error && <p role="alert" className="rounded border border-red-300 p-3 text-red-700 dark:text-red-300">{error.text}</p>}
     {isCoach && !data && error?.source === 'load' && <button type="button" className={button} onClick={() => {

@@ -13,10 +13,16 @@ function TenantApplication() {
   const tenant = clientCodeFromPath(pathname) || 'public'
   const queryClient = useMemo(() => new QueryClient({
   defaultOptions: {
+    // 小陌規則：請求失敗不自動重送、不自動重抓或輪詢；由使用者按「重試」／「重新整理」。
     queries: {
-      retry: 1,
+      retry: false,
       refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
+      refetchInterval: false,
       staleTime: 30 * 1000, // 30 秒
+    },
+    mutations: {
+      retry: false,
     },
   },
 }), [tenant])

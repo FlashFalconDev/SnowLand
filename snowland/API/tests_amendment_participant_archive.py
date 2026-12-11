@@ -54,5 +54,5 @@ class AmendmentParticipantArchiveTests(TestCase):
     def test_insurance_list_and_detail_do_not_expose_archived_current_course_documents(self):
         self.api.force_authenticate(self.superuser)
         self.assertEqual(self.api.get(f'/api/admin/snowland/insurance-records/{self.archived.pk}/').status_code,404)
-        rows=self.api.get('/api/admin/snowland/insurance-records/?status=all').data['data']['list']
+        rows=self.api.get('/api/admin/snowland/insurance-records/?status=all&page_size=100').data['data']['list']
         self.assertEqual([row['id'] for row in rows],[self.active.pk])

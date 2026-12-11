@@ -82,7 +82,7 @@ assert.doesNotMatch(scheduling,/可排 |可排教練/)
 
 // 保險：同組兩人，第 1、3 天上課。
 const calendar=load('src/admin/components/InsuranceCalendar.tsx')
-const {groupInsuranceRows,insuranceGapRanges,InsuranceOrderHeader,insuranceDayRecords}=calendar
+const {groupInsuranceRows,insuranceGapRanges,InsuranceOrderHeader}=calendar
 const row=(id,extra={})=>({id,member_name:`QA 學員 ${id}`,order_id:7,sn:'QA-0007',order_number:'QA-ORDER-7',campus_name:'QA 校區',
   course_dates:['2026-12-13','2026-12-15'],order_course_dates:['2026-12-13','2026-12-15'],order_pending_count:1,
   insurance_completed_at:id===1?'2026-12-01':null,insurance_processing_status:'pending',insurance_premium_amount:null,insurance_premium_currency:'',
@@ -91,7 +91,6 @@ const other=row(2,{order_id:8,sn:'QA-0008',course_dates:['2026-12-13'],order_cou
 const rows=[row(1),other,row(3)]
 const plain=value=>JSON.parse(JSON.stringify(value))
 assert.deepEqual(plain(groupInsuranceRows(rows).map(group=>group.rows.map(item=>item.id))),[[1,3],[2]])
-assert.equal(insuranceDayRecords(rows,'2026-12-14').length,0)
 assert.deepEqual(plain(insuranceGapRanges(['2026-12-15','2026-12-13','2026-12-13'])),['2026-12-14'])
 assert.deepEqual(plain(insuranceGapRanges(['2026-12-30','2027-01-03'])),['2026-12-31 至 2027-01-02'])
 assert.deepEqual(plain(insuranceGapRanges(['2026-12-13','2026-12-14'])),[])
@@ -112,6 +111,7 @@ const legacy=header([row(1,{order_course_dates:undefined,order_pending_count:und
 assert.match(legacy,/名單內上課日/);assert.doesNotMatch(legacy,/中間沒課|待填人數/)
 
 // 選到只有未建名額的上課日、或整單零學員列：依整單日期列出訂單。
+// 名單逐頁向伺服器取，哪些訂單有學員列（全部頁）由伺服器以 listed_order_ids／day_order_ids 提供。
 const {insuranceDayOrders,insuranceVisibleOrders,default:Calendar}=calendar
 const summary=(id,extra={})=>({order_id:id,sn:`QA-000${id}`,order_number:`QA-ORDER-${id}`,campus_name:'QA 校區',
   order_course_dates:['2026-12-13','2026-12-14'],order_pending_count:0,order_cutoff_missing_count:0,order_unbuilt_count:2,order_learner_count:1,...extra})
@@ -120,18 +120,19 @@ const orders=[summary(7),summary(9,{order_course_dates:['2026-12-14'],order_lear
 const dayRows=[row(1,{course_dates:['2026-12-13']}),other]
 const all={status:'all',processingStatus:'all',search:''}
 const ids=items=>plain(items.map(item=>item.order_id))
-assert.deepEqual(ids(insuranceVisibleOrders(orders,dayRows,all)),[7,9,8])
-assert.deepEqual(ids(insuranceDayOrders(dayRows,orders,'2026-12-14')),[7,9])
-assert.deepEqual(ids(insuranceDayOrders(dayRows,orders,'2026-12-13')),[],'當日已有學員列的訂單不重複列')
+assert.deepEqual(ids(insuranceVisibleOrders(orders,[7,8],all)),[7,9,8])
+assert.deepEqual(ids(insuranceDayOrders([],orders,'2026-12-14')),[7,9])
+assert.deepEqual(ids(insuranceDayOrders([7,8],orders,'2026-12-13')),[],'當日已有學員列的訂單不重複列')
 assert.deepEqual(ids(insuranceVisibleOrders(orders,[],{...all,status:'missing'})),[7,9])
 assert.deepEqual(ids(insuranceVisibleOrders(orders,[],{...all,search:'qa-0009'})),[9])
 assert.deepEqual(ids(insuranceVisibleOrders(orders,[],{...all,status:'completed'})),[])
 assert.deepEqual(ids(insuranceVisibleOrders(orders,[],{...all,processingStatus:'insured'})),[])
-assert.deepEqual(ids(insuranceVisibleOrders(orders,dayRows,{...all,status:'completed'})),[7,8])
+assert.deepEqual(ids(insuranceVisibleOrders(orders,[7,8],{...all,status:'completed'})),[7,8])
 assert.deepEqual(ids(insuranceVisibleOrders([summary(5,{order_unbuilt_count:0,order_learner_count:0})],[],all)),[5])
 const calendarContext=vm.createContext({React,exports:{},require:()=>({...React,useState:()=>['2026-12',()=>{}],useMemo:run=>run()}),Date})
 vm.runInContext(compile(read('src/admin/components/InsuranceCalendar.tsx')),calendarContext)
-const status=date=>renderToStaticMarkup(calendarContext.exports.default({rows:dayRows,orders,selectedDate:date,onSelect(){}}))
+const dayCounts={'2026-12-13':{total:2,missing:1,filled:1,outstanding:2,insured:0,ineligible:0}}
+const status=date=>renderToStaticMarkup(calendarContext.exports.default({counts:dayCounts,orderCount:2,selectedDate:date,onSelect(){}}))
 assert.match(status('2026-12-14'),/2026-12-14：0 位學員，2 張訂單/)
 assert.match(status('2026-12-13'),/2026-12-13：2 位學員，2 張訂單/)
 
@@ -141,7 +142,7 @@ let cursor=0,orderData=[];const states=[]
 const context=vm.createContext({React,exports:{},cardClass:'',inputClass:'',...calendar,InsuranceCalendar:()=>null,
   useQueryClient:()=>({invalidateQueries(){}}),useNotification:()=>({success(){},error(){}}),
   useState:initial=>{const slot=cursor++;if(!(slot in states))states[slot]=initial;return[states[slot],value=>states[slot]=value]},
-  useMemo:callback=>callback(),useQuery:()=>({data:{rows:states.rows??rows,orders:orderData},isLoading:false,isError:false,refetch(){}}),
+  useMemo:callback=>callback(),useEffect(){},keepPreviousData:undefined,INSURANCE_PAGE_SIZE:20,fetchInsuranceRecords(){},useQuery:()=>({data:{rows:states.rows??rows,orders:orderData,listedOrderIds:states.listed??[],dayOrderIds:states.day??[]},isLoading:false,isError:false,refetch(){}}),
   useMutation:()=>({isPending:false,mutate(){}}),fetchAdminMe(){},useSiteLink:value=>value,hasAdminPermission:()=>false,
   InsuranceDetail:()=>null,InsuranceReminderDialog:()=>null,Empty:()=>null,Loader2:()=>null})
 vm.runInContext(compile(hub.slice(hub.indexOf('const insuranceStatuses ='),hub.indexOf('function InsuranceDetail('))),context)
@@ -153,12 +154,13 @@ assert.ok(position('QA 學員 1')<position('QA 學員 3')&&position('QA 學員 3
 // 實際畫面：選 12/14 只有未建名額與零學員列的訂單，仍列出摘要，不顯示空白提示。
 const stateful=date=>{cursor=0;states[2]=date;return renderToStaticMarkup(context.InsurancePanel())}
 context.Empty=({text})=>React.createElement('p',null,text)
-states.rows=dayRows;orderData=orders
+// 伺服器已依日期篩選：12/14 本頁沒有學員列，全部頁有學員列的訂單為 7、8，當天沒有。
+states.rows=[];states.listed=[7,8];states.day=[];orderData=orders
 const unbuiltDay=stateful('2026-12-14')
 assert.match(unbuiltDay,/訂單 QA-0007<\/h4>.*尚未建立學員資料的名額：2/)
 assert.match(unbuiltDay,/訂單 QA-0009<\/h4>/)
 assert.doesNotMatch(unbuiltDay,/QA 學員|訂單 QA-0008|找不到符合條件/)
-states.rows=[]
+states.listed=[]
 orderData=[orders[1]]
 assert.match(stateful('2026-12-14'),/訂單 QA-0009<\/h4>/)
 assert.doesNotMatch(stateful(''),/訂單 QA-0009/,'未選日期時維持學員名單')

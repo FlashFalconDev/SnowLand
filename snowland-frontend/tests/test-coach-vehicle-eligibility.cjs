@@ -152,10 +152,18 @@ const loadError = /role="alert"[^>]*>用車操作失敗，請重試。/
   await flush()
   assert.match(refresh.markup(), missingPayRule)
   refresh.visibility('hidden')
-  assert.equal(refresh.requests.length, 1)
   refresh.visibility('visible')
-  assert.equal(refresh.requests.length, 2)
   refresh.focus()
+  assert.equal(refresh.requests.length, 1, 'Returning to the tab must not refetch automatically')
+  const pressRefresh = app => {
+    const control = findButton(app.render(), '重新整理')
+    assert.ok(control, 'Vehicle desk needs a manual refresh button')
+    control.props.onClick()
+    app.render()
+  }
+  pressRefresh(refresh)
+  assert.equal(refresh.requests.length, 2)
+  pressRefresh(refresh)
   assert.equal(refresh.requests.length, 3)
   assert.equal(refresh.requests[1].signal.aborted, true)
   refresh.requests[2].reply(desk(true, [campus]))
@@ -166,14 +174,14 @@ const loadError = /role="alert"[^>]*>用車操作失敗，請重試。/
   assert.match(refresh.markup(), requestForm, 'An older response cannot replace the current eligibility')
   assert.doesNotMatch(refresh.markup(), missingCampus)
 
-  refresh.focus()
+  pressRefresh(refresh)
   const pendingRequest = refresh.requests[3]
   refresh.unmount()
   assert.equal(pendingRequest.signal.aborted, true)
   const updates = refresh.updates()
   refresh.focus()
   refresh.visibility('visible')
-  assert.equal(refresh.requests.length, 4, 'Unmount should remove both listeners')
+  assert.equal(refresh.requests.length, 4)
   pendingRequest.reply(desk(false, []))
   await flush()
   assert.equal(refresh.updates(), updates, 'Unmounted page must ignore a pending response')
@@ -350,7 +358,7 @@ const loadError = /role="alert"[^>]*>用車操作失敗，請重試。/
   assert.match(coach.markup(), /2026-12-01 ～ 2026-12-01.*所屬校區目前沒有車輛/)
   assert.doesNotMatch(coach.markup(), /QA 本校車|QA 富良野/)
 
-  coach.focus()
+  pressRefresh(coach)
   coach.requests[2].reply({
     ...calendarDesk, vehicle_calendar: null,
     trips: [{ ...pending, status: 'rejected', owner: true, note: 'QA 本人紀錄' }],

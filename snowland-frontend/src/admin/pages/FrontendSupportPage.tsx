@@ -1,7 +1,7 @@
 import { useRef, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { isAxiosError } from 'axios'
-import { Download, History, LifeBuoy, Upload } from 'lucide-react'
+import { Download, History, LifeBuoy, RefreshCw, Upload } from 'lucide-react'
 import ConfirmModal from '@/components/ui/ConfirmModal'
 import { currentClientCode } from '@/utils/tenant'
 import adminApi from '../api/axios'
@@ -42,8 +42,8 @@ export default function FrontendSupportPage() {
   const [error, setError] = useState('')
   const [uploadPercent, setUploadPercent] = useState(0)
   const library = useQuery<ReleaseLibrary>({
+    // 不輪詢發布進度：由使用者按「重新整理」查看最新狀態。
     queryKey, queryFn: () => adminApi.get(endpoint) as unknown as Promise<ReleaseLibrary>, retry: false,
-    refetchInterval: query => activeStatuses.has(query.state.data?.deployment?.status || '') ? 1500 : false,
   })
   const upload = useMutation({
     mutationFn: () => {
@@ -81,7 +81,12 @@ export default function FrontendSupportPage() {
   return (
     <div className="space-y-5 text-gray-900 dark:text-gray-100">
       <header>
-        <h1 className="flex items-center gap-2 text-2xl font-bold"><LifeBuoy size={24} className="text-violet-500" />支援</h1>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h1 className="flex items-center gap-2 text-2xl font-bold"><LifeBuoy size={24} className="text-violet-500" />支援</h1>
+          <button type="button" className={button} disabled={library.isFetching} onClick={() => void library.refetch()}>
+            <RefreshCw size={16} className={library.isFetching ? 'animate-spin' : ''} />重新整理
+          </button>
+        </div>
         <p className="mt-1 text-sm text-gray-600 dark:text-gray-300">直接選擇 SnowLand 建置完成的 dist 資料夾。發布前會備份目前網站，更新檔案並清除快取後才顯示完成。</p>
         {library.data?.target_label && <p className="mt-2 break-words text-sm">發布目標：{library.data.target_label}</p>}
       </header>
@@ -113,6 +118,7 @@ export default function FrontendSupportPage() {
       {job && <section className={panel} aria-labelledby="deployment-title">
         <h2 id="deployment-title" className="font-semibold">最近發布工作</h2>
         <p role={job.status === 'failed' ? 'alert' : 'status'} className={`mt-2 text-sm ${job.status === 'failed' ? 'text-red-700 dark:text-red-300' : ''}`}>{job.message || '等待開始發布'}</p>
+        {activeStatuses.has(job.status) && <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">發布進行中，請按上方「重新整理」查看最新進度。</p>}
         {stale && <p role="alert" className="mt-2 text-sm text-amber-700 dark:text-amber-300">工作已長時間沒有更新，請管理員確認伺服器狀態；這不代表發布完成，請勿重複送出。</p>}
       </section>}
       <section className={panel} aria-labelledby="release-history-title">
