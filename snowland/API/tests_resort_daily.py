@@ -1,9 +1,12 @@
 import io
+import zipfile
 from datetime import time, timedelta
 
+from django.contrib.auth.models import User
 from openpyxl import load_workbook
 
 from API.tests_coach_workload import CoachWorkloadFixture
+from Client.models import Client, ModuleInfo, ModuleSetting
 from Coursekit.models import CourseCategory, CourseTemplate, CourseType
 from booking.models import Booking, Payment, Reservation, ReservationGroup, SharedCourseClass
 
@@ -136,6 +139,67 @@ class ResortDailyReportTests(CoachWorkloadFixture):
         sheet = load_workbook(io.BytesIO(response.content)).active
         self.assertEqual(sheet['A1'].value, '日期')
         self.assertEqual([cell.value for cell in sheet[2]][:5], [self.day.isoformat(), 'Tomamu', 1, 2, 2])
+
+    def test_xlsx_formula_guard_stores_text_not_formula(self):
+        self.resort.display_name = '=HYPERLINK("http://x","y")'
+        self.resort.save(update_fields=['display_name'])
+        self.lesson(people=1, payment='paid')
+        response = self.daily(export='xlsx')
+        self.assertEqual(response.status_code, 200)
+        sheet_xml = zipfile.ZipFile(io.BytesIO(response.content)).read('xl/worksheets/sheet1.xml').decode()
+        self.assertNotIn('<f>', sheet_xml)
+        cell = load_workbook(io.BytesIO(response.content)).active['B2']
+        self.assertEqual(cell.data_type, 's')
+        self.assertEqual(cell.value, '=HYPERLINK("http://x","y")')
+
+    def add_two_campus_lessons(self):
+        self.lesson(people=1, payment='paid')
+        self.lesson(people=1, payment='paid', coach=self.outside_coach, campus=self.second_campus,
+                    resort=self.second_resort)
+
+    def test_campus_manager_with_all_header_sees_only_own_campus(self):
+        self.add_two_campus_lessons()
+        self.api.force_authenticate(self.make_staff('campus_manager', ['analytics']))
+        response = self.daily(campus='all')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual([row['resort'] for row in response.data['data']['rows']], ['Tomamu'])
+        csv_body = self.daily(campus='all', export='csv').content.decode('utf-8-sig')
+        self.assertIn('Tomamu', csv_body)
+        self.assertNotIn('QA 西雪場', csv_body)
+
+    def test_campus_manager_out_of_scope_campus_forbidden(self):
+        self.add_two_campus_lessons()
+        self.api.force_authenticate(self.make_staff('campus_manager', ['analytics']))
+        self.assertEqual(self.daily(campus=self.second_campus.pk).status_code, 403)
+        self.assertEqual(self.daily(campus=self.second_campus.pk, export='xlsx').status_code, 403)
+
+    def test_other_tenant_manager_forbidden(self):
+        self.add_two_campus_lessons()
+        other = Client.objects.create(internal_code='otherqa', name='QA other tenant')
+        user = User.objects.create_user('qa-other-tenant')
+        profile = user.userprofile
+        profile.is_manager = True
+        profile.manager_client = other
+        profile.role = 'hq_admin'
+        profile.admin_permissions = ['analytics']
+        profile.save()
+        self.api.force_authenticate(user)
+        self.assertEqual(self.daily().status_code, 403)
+        self.assertEqual(self.daily(export='csv').status_code, 403)
+
+    def test_analytics_module_switched_off_forbidden(self):
+        module = ModuleInfo.objects.create(module_sid='analytics', module_name='analytics')
+        ModuleSetting.objects.create(client=self.client_tenant, module=module, is_active=False)
+        self.api.force_authenticate(self.make_staff('hq_admin', ['analytics']))
+        self.assertEqual(self.daily().status_code, 403)
+
+    def test_coach_workload_stays_superuser_only_for_analytics_staff(self):
+        self.api.force_authenticate(self.make_staff('hq_admin', ['analytics', 'scheduling', 'coach_directory']))
+        query = {'start': self.day.isoformat(), 'end': self.day.isoformat()}
+        for url in ('/api/admin/snowland/bookings/coach-workload/',
+                    f'/api/admin/snowland/bookings/coach-workload/{self.coach.pk}/lessons/'):
+            with self.subTest(url=url):
+                self.assertEqual(self.api.get(url, query, HTTP_X_CAMPUS_ID='all').status_code, 403)
 
     def test_parameter_validation(self):
         for params in (
