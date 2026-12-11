@@ -103,7 +103,9 @@ function PreviewDetails({ batch }: { batch: ImportBatch }) {
         {batch.order_results.map(order => <li key={order.row_number} className="break-words">
           第 {order.row_number} 列 · {order.group_key} · {previewLabels[order.status]}
           {order.photo_mode === 'attach' ? <> · 掛回主課{order.order_number &&
-            ` · ${order.order_number} · 堂次 #${order.booking_id} · 主堂加購 ${formatAmount(order.main_addon_fee, '未知')}`}</> :
+            ` · ${order.order_number} · ${order.booking_date ?? ''} ${order.booking_start_time ?? ''}–${order.booking_end_time ?? ''}`
+            + `${order.booking_resort ? ` ${order.booking_resort}` : ''}（主堂 ID ${order.booking_id}）`
+            + ` · 主堂加購 ${formatAmount(order.main_addon_fee, '未知')}`}</> :
             order.photo_mode === 'standalone' ? <> · 獨立攝影訂單{order.expected_amount != null && order.amount != null &&
               ` · 應收 ${money.format(order.expected_amount)} · 實收 ${money.format(order.amount)}`}</> :
             <>{order.lessons != null && ` · ${order.lessons} 堂`} · 各堂 Q 實收加總 {formatAmount(order.amount)}
@@ -295,7 +297,8 @@ export default function OrderImportPage() {
           <li>系統訂單編號：從主課訂單詳情複製「系統訂單編號」。請勿填訂單列表上的 YYYYMMDD-NNNN。</li>
           <li>原匯入訂單編號：填當初匯入主課的檔案 B 欄「匯入訂單編號」。</li>
         </ul>
-        <p>依預覽確認主堂及已記錄的加購。攝影費填在一般課程範本的主課列，掛回只補記項目。</p>
+        <p>主課有多堂時，填拍攝日期（同一天多堂再填開始時間）就能指定是哪一堂，也可以填雪場或主堂 ID。結束時間不使用。</p>
+        <p>依預覽確認掛到哪一堂（日期、時間、雪場、主堂 ID）及已記錄的加購。攝影費填在一般課程範本的主課列，掛回只補記項目，聯絡、人數與金額欄留空。</p>
         <p><strong>獨立攝影</strong>　依範本填攝影項目、雪場、拍攝日期與時段、聯絡、應收和實收。每列建立自己的攝影訂單、預約與收款，攝影人員待行政安排。</p>
       </div> : <>
       <p className="mt-3 text-sm text-gray-600 dark:text-gray-300">從最後一列範例的下一列開始填。一堂填一列，同一團連續天要合成一張單時，各堂 B 欄複製相同的匯入訂單編號。聯絡和付款資料只填首列。行政安排填 P 欄，客人指定填 AF 欄，兩欄填姓名或 ID。客人指定優先，兩欄留空時系統會安排符合條件的教練。</p>

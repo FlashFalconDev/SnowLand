@@ -36,8 +36,8 @@ from booking.scheduler import (
 
 from .parser import ATTACH, GENERAL, HEADERS, PHOTO, PHOTO_HEADERS, InputRow, blank, parse_file
 from .photography import (
-    addon_recorded, attachment_duplicate, attachment_preview_message, group_photo_rows, photo_identity, photo_mode, record_attachment,
-    standalone_order, validate_attachment,
+    addon_recorded, attachment_committed_message, attachment_duplicate, attachment_preview_message, group_photo_rows,
+    photo_identity, photo_mode, record_attachment, standalone_order, validate_attachment,
 )
 from .validation import (
     ABILITY, ADDON_MARKER, BANK_LAST_FIVE, CAMPUS, COACH, CUSTOMER_COACH, DAY, DISCOUNT_NOTE, EMAIL, END, EQUIPMENT,
@@ -303,7 +303,8 @@ def preview_batch(tenant, actor, filename, content, *, import_type=GENERAL, camp
                     issues.append(duplicate)
                     status = 'error' if has_error(issues) else 'skipped'
                 else:
-                    issues.append(issue(first, key, 'ok', 'photo_attach_ready', attachment_preview_message(attachment)))
+                    # The ready line names the chosen lesson, so it leads the order summary ahead of any warning.
+                    issues.insert(0, issue(first, key, 'ok', 'photo_attach_ready', attachment_preview_message(attachment)))
                     staged.append([key, raw_rows, attachment.target])
                     status = 'ready'
         else:
@@ -754,7 +755,7 @@ def commit_one(tenant, actor, batch, key, rows, *, campus_ids=None, expected_tar
             return order_result(first, key, 'failed' if has_error([duplicate]) else 'skipped', [duplicate], **details)
         record_attachment(attachment, actor, batch)
         return order_result(first, key, 'created', [
-            issue(first, key, 'ok', 'photo_attached', f'攝影已補記至堂次 #{attachment.booking.pk}，待行政安排。'),
+            issue(first, key, 'ok', 'photo_attached', attachment_committed_message(attachment)),
         ], **details)
 
     order, issues, _ = standalone_order(validator, key, rows) if photo else validator.validate(key, rows)

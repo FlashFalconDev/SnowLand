@@ -55,6 +55,10 @@ export interface ImportOrderResult {
   order_number?: string
   photo_mode?: 'attach' | 'standalone'
   booking_id?: number
+  booking_date?: string
+  booking_start_time?: string
+  booking_end_time?: string
+  booking_resort?: string
   main_addon_fee?: number | null
   expected_amount?: number | null
   overbooked?: boolean
