@@ -651,7 +651,8 @@ APPLY_FIELDS = ('status', 'bank_account', 'bank_posted_date')
 MAX_APPLY_ROWS = 200
 RECENT_LIMIT = 50
 MAX_RECENT_LIMIT = 200
-REVERT_STATUS_NOTE = '已送出的付款確認通知不會收回；已建立的名額衝突紀錄保留。若已結算會員紅利，系統會拒絕還原。'
+REVERT_STATUS_NOTE = ('已送出的付款確認通知不會收回，已排程但還沒送出的也不會取消（之後仍可能寄出）；'
+                      '已建立的名額衝突紀錄保留。')
 
 
 class ApplyRejected(Exception):
@@ -783,6 +784,29 @@ def _run_status_path(group, request, payment_status, data):
     return change
 
 
+def _bank_key(row):
+    return row.bank_date, row.amount, row.row_number
+
+
+def _active_entry_for_row(payment, row):
+    """True when this payment already carries a non-reverted apply of the same bank row."""
+    return any(not entry.get('reverted_at') and entry.get('bank_row') == row.row_number
+               and entry.get('bank_date') == row.bank_date.isoformat() and entry.get('amount') == row.amount
+               for entry in reconcile_entries(payment))
+
+
+def server_flags(row, payment_id):
+    """Flags the server recomputed for (bank row, payment) with the preview's best-tier rules.
+
+    ``row.matches``/``row.flags`` are filled by ``match_rows`` over every bank row in the request before any
+    write. Returns None when the payment is not among the row's best-tier candidates.
+    """
+    for _, flags, candidate in row.matches:
+        if candidate.payment.pk == payment_id:
+            return flags | row.flags
+    return None
+
+
 def apply_one(request, parsed, tolerance):
     tenant = request.tenant
     group, payment = _locked_payment(tenant, parsed['payment_id'])
@@ -806,7 +830,15 @@ def apply_one(request, parsed, tolerance):
     if result is None:
         raise ApplyRejected('no_longer_matches', '此訂單已不符合這筆銀行入帳（金額或日期已變），請重新預覽')
     tier, flags = result
-    all_flags = flags | parsed['claimed_flags'] | ({'multi_tail'} if len(row.tails) > 1 else set())
+    recomputed = server_flags(row, payment.pk)
+    if recomputed is None:
+        raise ApplyRejected('not_best_match', '此訂單不是這筆銀行入帳的最佳配對（可能有更符合的訂單），請重新預覽')
+    others = [candidate.payment for _, _, candidate in row.matches if candidate.payment.pk != payment.pk]
+    if any(_active_entry_for_row(other, row) for other in others):
+        raise ApplyRejected('bank_row_already_applied', '這筆銀行入帳已套用到另一張訂單；一筆入帳只能銷一張訂單，請先還原那一筆')
+    # Server-side flags only ever add to what the client claims; the client cannot remove any.
+    all_flags = (flags | recomputed | parsed['claimed_flags']
+                 | ({'multi_tail'} if len(row.tails) > 1 else set()))
     if (tier in ('T3', 'T4') or all_flags) and not parsed['confirm_suggestion']:
         raise ApplyRejected('needs_confirmation', '此列只是建議（T3／T4 或有旗標），必須逐筆勾選並確認')
     allowed = allowed_changes(row, candidate, tier, flags, parsed['confirm_overwrite'])
@@ -848,21 +880,37 @@ def apply_one(request, parsed, tolerance):
 
 def apply_rows(request, items, tolerance):
     results = []
-    seen = set()
     with transaction.atomic():
         # Same lock order as the console order editor: tenant, then order, then payment.
         Client.objects.select_for_update().get(pk=request.tenant.pk)
+        jobs = []
+        seen_payments, seen_rows = set(), set()
         for item in items:
             base = {'payment_id': item.get('payment_id') if isinstance(item, dict) else None,
                     'bank_row': (item.get('bank') or {}).get('row_number') if isinstance(item, dict)
                     and isinstance(item.get('bank'), dict) else None}
             try:
                 parsed = parse_apply_item(item)
-                if parsed['payment_id'] in seen:
+                if parsed['payment_id'] in seen_payments:
                     raise ApplyRejected('duplicate', '同一筆付款在這次套用中出現多次，只處理第一筆')
-                seen.add(parsed['payment_id'])
+                if _bank_key(parsed['row']) in seen_rows:
+                    raise ApplyRejected('duplicate_bank_row',
+                                        '同一筆銀行入帳在這次套用中對到多張訂單，只處理第一筆（一筆入帳只能銷一張訂單）')
+                seen_payments.add(parsed['payment_id'])
+                seen_rows.add(_bank_key(parsed['row']))
+                jobs.append((base, parsed))
+            except ApplyRejected as exc:
+                jobs.append((base, exc))
+        # Recompute candidates and flags (multi_order / multi_bank / multi_tail) for the requested bank rows with
+        # the preview's rules, before any write, instead of trusting the flags the client sent.
+        rows = [job['row'] for _, job in jobs if isinstance(job, dict)]
+        match_rows(rows, load_candidates(request.tenant, rows, tolerance), tolerance)
+        for base, job in jobs:
+            try:
+                if isinstance(job, ApplyRejected):
+                    raise job
                 with transaction.atomic():
-                    results.append({**base, **apply_one(request, parsed, tolerance)})
+                    results.append({**base, **apply_one(request, job, tolerance)})
             except ApplyRejected as exc:
                 results.append({**base, 'status': 'rejected', 'code': exc.code, 'detail': exc.detail})
     return results

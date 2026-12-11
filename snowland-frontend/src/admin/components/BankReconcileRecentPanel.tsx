@@ -39,6 +39,8 @@ export default function BankReconcileRecentPanel({ refreshToken, reverting, onRe
     </div>
     <p className="mt-1 text-sm text-gray-600 dark:text-gray-300">
       本租戶最近 50 筆銀行對帳套用。還原會把付款狀態、後五碼、入帳日改回套用前；套用後已被別人改過的不能還原。
+      還原被拒時會顯示原因：有開會員紅利的租戶，網站訂單改已付款後會記錄紅利基準，系統會拒絕還原付款狀態（整筆不會改）。
+      已送出的付款確認通知不會收回，已排程還沒送出的也不會取消。
     </p>
     {isLoading && <p className="mt-2 text-sm">讀取中…</p>}
     {error && <div role="alert" className="mt-2 flex flex-wrap items-center gap-3 rounded-lg bg-red-50 p-3 text-sm text-red-800 dark:bg-red-950 dark:text-red-200">

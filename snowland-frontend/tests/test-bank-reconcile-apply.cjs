@@ -199,3 +199,17 @@ assert.ok(panel.includes('lily-test 於') && panel.includes('套用'))
 assert.ok(panel.includes('不能還原：套用後已被修改'))
 assert.equal((panel.match(/>還原</g) || []).length, 1)
 console.log('bank reconcile apply tests passed')
+
+// One bank deposit pays one order: ticking one pair on a bank row locks the row's other pairs.
+const multiRow = rows[4]
+const [firstPair, secondPair] = multiRow.matches
+assert.equal(apply.rowTakenByOther(multiRow, firstPair, {}), false)
+assert.equal(apply.rowTakenByOther(multiRow, secondPair, { '6:25': { overwrite: false, confirmed: true } }), true)
+assert.equal(apply.rowTakenByOther(multiRow, firstPair, { '6:25': { overwrite: false, confirmed: true } }), false,
+  'the ticked pair itself stays editable')
+assert.equal(apply.rowTakenByOther(multiRow, secondPair, {}, new Set(['6:25'])), true, 'applied in this session')
+assert.equal(apply.rowTakenByOther(row({ row_number: 6, matches: [match({ payment_id: 25, applied: true }), match({ payment_id: 26 })] }),
+  { payment_id: 26 }, {}), true, 'applied before (from the preview)')
+assert.equal(apply.rowTakenByOther(rows[0], rows[0].matches[0], { '3:22': { overwrite: false, confirmed: false } }), false,
+  'other bank rows do not lock this one')
+console.log('bank reconcile same-row single-select tests passed')

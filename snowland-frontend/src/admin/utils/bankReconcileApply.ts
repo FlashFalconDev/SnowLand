@@ -72,3 +72,13 @@ export function selectedPairs(rows: BankRow[], selected: Record<string, BankSele
     return selected[key] ? [{ key, row, match, selection: selected[key] }] : []
   }))
 }
+
+/**
+ * One bank deposit pays one order: once another order on the same bank row is ticked or applied, this pair is
+ * locked (the server also rejects a second order for the same bank row).
+ */
+export function rowTakenByOther(row: BankRow, match: Pick<BankMatch, 'payment_id'>,
+  selected: Record<string, BankSelection>, applied: ReadonlySet<string> = new Set()) {
+  return row.matches.some(other => other.payment_id !== match.payment_id
+    && (!!selected[selectionKey(row, other)] || other.applied || applied.has(selectionKey(row, other))))
+}

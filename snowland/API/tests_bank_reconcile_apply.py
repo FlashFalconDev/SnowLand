@@ -271,6 +271,78 @@ class BankReconcileApplyTests(TestCase):
         self.assertTrue(again['rows'][0]['matches'][0]['applied'])
         self.assertEqual(self.values(payment), before)
 
+    # ------------------------------------------------------------ one bank row, one order
+
+    def strip_flags(self, item):
+        item['bank'] = {**item['bank'], 'flags': []}
+        return item
+
+    def test_one_bank_row_matching_two_orders_needs_confirmation_even_without_client_flags(self):
+        """Review r1: the server recomputes multi_order itself; dropping flags must not skip the confirmation."""
+        _, first = self.order(12000, tail='45678')
+        _, second = self.order(12000, tail='45678')
+        row, = self.preview([self.row()])['rows']
+        self.assertEqual([m['tier'] for m in row['matches']], ['T1', 'T1'])
+        self.assertIn('multi_order', row['flags'])
+        result = self.apply(*(self.strip_flags(apply_item(row, match)) for match in row['matches']))
+        self.assertEqual([item['code'] for item in result['results']], ['needs_confirmation', 'duplicate_bank_row'])
+        self.assertEqual(self.values(first), ('pending', '45678', None))
+        self.assertEqual(self.values(second), ('pending', '45678', None))
+
+    def test_same_bank_row_twice_in_one_request_only_applies_the_first(self):
+        _, first = self.order(12000, tail='45678')
+        _, second = self.order(12000, tail='45678')
+        row, = self.preview([self.row()])['rows']
+        result = self.apply(*(apply_item(row, match, confirm=True) for match in row['matches']))
+        self.assertEqual([item.get('code', item['status']) for item in result['results']],
+                         ['applied', 'duplicate_bank_row'])
+        self.assertEqual(self.values(first)[0], 'paid')
+        self.assertEqual(self.values(second), ('pending', '45678', None))
+        self.assertNotIn('bank_reconcile', second.DataJSON)
+
+    def test_confirmed_bank_row_cannot_be_applied_to_a_second_order_later(self):
+        _, first = self.order(12000, tail='45678')
+        _, second = self.order(12000, tail='45678')
+        row, = self.preview([self.row()])['rows']
+        one, two = row['matches']
+        applied = self.apply(apply_item(row, one, confirm=True))['results'][0]
+        self.assertEqual(applied['status'], 'applied')
+        result = self.apply(apply_item(row, two, confirm=True))['results'][0]
+        self.assertEqual(result['code'], 'bank_row_already_applied')
+        self.assertEqual(self.values(second), ('pending', '45678', None))
+        # After reverting the first apply, the bank row is free for the other order.
+        self.assertEqual(self.revert(first.pk, applied['entry_id']).status_code, 200)
+        self.assertEqual(self.apply(apply_item(row, two, confirm=True))['results'][0]['status'], 'applied')
+        self.assertEqual(self.values(first), ('pending', '45678', None))
+        self.assertEqual(self.values(second)[0], 'paid')
+
+    def test_server_recomputes_multi_bank_within_the_request(self):
+        _, tailed = self.order(12000, tail='45678')
+        _, untailed = self.order(12000)
+        data = self.preview([self.row(), self.row(day='2026/12/11', memo='現金存入')])
+        first, second = data['rows']
+        self.assertEqual([m['payment_id'] for m in first['matches']], [tailed.pk])
+        self.assertIn('multi_bank', first['matches'][0]['flags'])
+        other = next(m for m in second['matches'] if m['payment_id'] == untailed.pk)
+        alone = self.strip_flags(apply_item(first, first['matches'][0]))
+        result = self.apply(alone, apply_item(second, other, confirm=True))
+        self.assertEqual([item.get('code', item['status']) for item in result['results']],
+                         ['needs_confirmation', 'applied'])
+        self.assertEqual(self.values(tailed), ('pending', '45678', None))
+
+    def test_payment_that_is_not_a_best_tier_candidate_is_rejected(self):
+        _, t1 = self.order(12000, tail='45678')
+        _, t4 = self.order(12000)
+        row, = self.preview([self.row()])['rows']
+        self.assertEqual([m['payment_id'] for m in row['matches']], [t1.pk])
+        forged = apply_item(row, row['matches'][0], confirm=True)
+        forged['payment_id'] = t4.pk
+        forged['expected'] = {'status': 'pending', 'bank_account': '', 'bank_posted_date': None}
+        forged['changes'] = [{'field': 'status', 'new': 'paid'}, {'field': 'bank_posted_date', 'new': '2026-12-10'},
+                             {'field': 'bank_account', 'new': '45678'}]
+        self.assertEqual(self.apply(forged)['results'][0]['code'], 'not_best_match')
+        self.assertEqual(self.values(t4)[0], 'pending')
+
     # ------------------------------------------------------------ revert
 
     def applied(self, payment_tail='45678', **order):

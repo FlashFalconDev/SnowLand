@@ -9,8 +9,8 @@ import {
   bankFilterCounts, bankTierLabels, buildBankReconcileCsv, describeChange, filterBankRows, type BankTierFilter,
 } from '../utils/bankReconcileCsv'
 import {
-  bulkSafeKeys, buildApplyItem, needsConfirmation, overwriteChanges, plannedChanges, selectedPairs, selectionKey,
-  type BankSelection,
+  bulkSafeKeys, buildApplyItem, needsConfirmation, overwriteChanges, plannedChanges, rowTakenByOther, selectedPairs,
+  selectionKey, type BankSelection,
 } from '../utils/bankReconcileApply'
 import BankReconcileRecentPanel from '../components/BankReconcileRecentPanel'
 
@@ -47,6 +47,7 @@ function MatchSelect({ row, match, controls }: { row: BankRow; match: BankMatch;
   const overwriteOptions = overwriteChanges(row, match)
   const planned = plannedChanges(row, match, !!controls.overwrite[key])
   const confirmFirst = needsConfirmation(row, match)
+  const taken = !applied && rowTakenByOther(row, match, controls.selected, controls.applied)
   return <div className="mt-2 space-y-1 border-t border-gray-100 pt-2 dark:border-gray-700">
     {applied && <p className="font-semibold text-emerald-700 dark:text-emerald-300">✓ 已套用</p>}
     {overwriteOptions.length > 0 && !applied && <label className="flex items-start gap-2">
@@ -55,10 +56,11 @@ function MatchSelect({ row, match, controls }: { row: BankRow; match: BankMatch;
       <span>確認覆蓋已付款訂單的值：{overwriteOptions.map(describeChange).join('；')}</span>
     </label>}
     {!applied && planned.length > 0 && <label className="flex items-start gap-2 font-medium">
-      <input type="checkbox" className="mt-1" checked={!!controls.selected[key]} disabled={controls.disabled}
+      <input type="checkbox" className="mt-1" checked={!!controls.selected[key]} disabled={controls.disabled || taken}
         aria-label={`勾選套用 ${match.order_number}`}
         onChange={event => controls.onToggle(row, match, event.target.checked)} />
-      <span>勾選套用{confirmFirst && '（建議列，需逐筆確認）'}</span>
+      <span>勾選套用{confirmFirst && '（建議列，需逐筆確認）'}
+        {taken && <span className="ml-1 text-gray-600 dark:text-gray-300">（這筆銀行入帳已勾選或已套用另一張訂單，一筆入帳只能銷一張單）</span>}</span>
     </label>}
   </div>
 }
@@ -165,6 +167,7 @@ export default function BankReconcilePage() {
 
   function toggle(row: BankRow, match: BankMatch, checked: boolean) {
     const key = selectionKey(row, match)
+    if (checked && rowTakenByOther(row, match, selected, new Set(appliedKeys))) return
     if (!checked) {
       const next = { ...selected }
       delete next[key]
@@ -195,7 +198,15 @@ export default function BankReconcilePage() {
   function selectSafe() {
     if (!preview) return
     const next = { ...selected }
-    for (const key of bulkSafeKeys(preview.rows, new Set(appliedKeys))) next[key] = { overwrite: false, confirmed: false }
+    const applied = new Set(appliedKeys)
+    for (const row of preview.rows) {
+      for (const match of row.matches) {
+        const key = selectionKey(row, match)
+        if (bulkSafeKeys([row], applied).includes(key) && !rowTakenByOther(row, match, next, applied)) {
+          next[key] = { overwrite: false, confirmed: false }
+        }
+      }
+    }
     setSelected(next)
   }
 
@@ -340,7 +351,7 @@ export default function BankReconcilePage() {
         <h2 className="text-lg font-semibold">勾選套用</h2>
         <p className="mt-1 text-sm text-gray-600 dark:text-gray-300">
           「全選」只會選沒有旗標的 T1／T2。T3、T4 與有旗標的列只是建議，要逐筆勾選並確認。已付款但入帳日不同的訂單，
-          要先勾「確認覆蓋」才會改。
+          要先勾「確認覆蓋」才會改。一筆銀行入帳只能套用到一張訂單。
         </p>
         <div className="mt-3 flex flex-wrap gap-2">
           <button type="button" className={secondary} disabled={applying || !safeCount} onClick={selectSafe}>
@@ -383,6 +394,10 @@ export default function BankReconcilePage() {
             </> : <>被拒：付款 #{item.payment_id ?? '?'}（銀行第 {item.bank_row ?? '?'} 列）— {item.detail}</>}
           </li>)}</ul>
         </div>}
+        {applyResult && applyResult.applied > 0 && <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">
+          還原說明：還原被拒時會顯示原因（例如有開會員紅利的租戶，網站訂單改已付款後會記錄紅利基準，系統會拒絕還原付款狀態）。
+          已送出的付款確認通知不會收回，已排程還沒送出的也不會取消。
+        </p>}
         {revertMessage && <p className="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-100" role="status">{revertMessage}</p>}
       </section>
 
