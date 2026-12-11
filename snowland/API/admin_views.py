@@ -4595,13 +4595,19 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         if _campus_ids(request) and campus.id not in _campus_ids(request):
             raise PermissionDenied('不能為其他校區建立訂課連結')
         choice = self._hold_choice(serializer)
+        # Price on the server, same as edits, so the stored 原小計 and the
+        # quoted total match what checkout will charge from the start.
+        snapshot, preview = self._price_cart(StaffBookingLink(client=request.tenant), serializer)
         slots = []
         if choice and staff_booking_link_hold_enabled(request.tenant) and serializer.validated_data.get('is_active', True):
             slots = self._hold_slots(serializer.validated_data['cart_snapshot'])
             conflicts = hold_conflicts(request.tenant, slots)
             if conflicts:
                 return Response(slot_conflict_response(conflicts), status=409)
-        link = serializer.save(client=request.tenant, created_by=request.user)
+        link = serializer.save(
+            client=request.tenant, created_by=request.user,
+            cart_snapshot=snapshot, quoted_total=preview['total'],
+        )
         if slots:
             create_holds(link, [(slot, resort) for slot, resort, _ in slots], request.user)
         return Response(serializer.data, status=201, headers=self.get_success_headers(serializer.data))
