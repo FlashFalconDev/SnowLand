@@ -83,8 +83,8 @@ def _set_place_learner(place, profile, *, actor):
 
 
 def bind_profile(place, value, *, client, actor):
-    # Caller locks the reservation first, then the seat. Both member and
-    # administrative edits take the same locks to prevent duplicate seats.
+    # Caller holds lock_order and has re-read the seat within that order, so
+    # member and administrative edits cannot create duplicate seats.
     owner_id = place_owner_id(place)
     if not owner_id:
         raise ValueError('此學員尚未綁定會員或家長帳號')

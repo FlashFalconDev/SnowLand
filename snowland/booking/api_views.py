@@ -72,9 +72,12 @@ from .insurance_identity import (
 )
 from .insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, INSURANCE_ONLY_FIELDS, changes_insurance_fields, insurance_cutoff_date,
-    insurance_intake_closed, preserve_insurance_intake, with_insurance_history,
+    insurance_intake_closed, preserve_insurance_intake, record_insurance_processing, with_insurance_history,
 )
 from .participant_forms import GUARDIAN_AGE_LIMIT, insurance_details_complete, participant_age, signer_details_complete
+from .insurance_order_sync import (
+    FORM_VERSION_KEY, PENDING_KEY, STALE_FORM, form_version, lock_order, selected_places, sync_order_insurance,
+)
 from .insurance_eligibility import (
     RESIDENCY_CHOICES, RESIDENCY_KEY, has_protected_insurance, insurance_operation_block, member_insurance_eligibility,
 )
@@ -3271,6 +3274,7 @@ class MemberCenterAPI(APIView):
                 'insurance_eligibility': eligibility_by_member[member.pk][0],
                 'insurance_eligibility_reference_date': eligibility_by_member[member.pk][1],
             } if snowland_insurance else {}),
+            'insurance_form_version': form_version(member),
             'insurance_processing_status': (
                 'pending_review' if member.insurance_processing_status == 'ineligible' else member.insurance_processing_status
             ),
@@ -3461,13 +3465,26 @@ class MemberCenterAPI(APIView):
 
         if action == 'update_pre_course_form':
             Client.objects.select_for_update().get(pk=tenant.pk)
-            member = MemberDetail.objects.live().select_for_update().filter(
+            places = MemberDetail.objects.live().filter(
                 Q(user=request.user) | Q(guardian=request.user),
                 id=request.data.get('member_id'),
                 reservation__group__client=tenant,
-            ).first()
+            )
+            group_id = places.values_list('reservation__group_id', flat=True).first()
+            if group_id:
+                lock_order(group_id)
+            # Read again under the locks: the place may have changed while this request waited.
+            member = places.filter(reservation__group_id=group_id).first() if group_id else None
             if not member:
                 return Response({'error': '找不到可填寫的學員資料'}, status=404)
+            submitted_form_version = request.data.get('insurance_form_version', 0)
+            if type(submitted_form_version) is not int or submitted_form_version != form_version(member):
+                return Response({'error': STALE_FORM}, status=409)
+            # Reject an unusable selection before the form or a signature is written.
+            try:
+                apply_to = selected_places(member, request.user, request.data.get('apply_to_member_ids'))
+            except ValueError as exc:
+                return Response({'error': str(exc)}, status=400)
 
             age_range = str(request.data.get('age_range') or '')
             valid_age_ranges = {value for value, _ in MemberDetail.AGE_CHOICES}
@@ -3733,6 +3750,9 @@ class MemberCenterAPI(APIView):
             member.snowboard_skills = snowboard_skills
             member.ski_skills = ski_skills
             member.insurance_data = insurance_data
+            for key in (PENDING_KEY, FORM_VERSION_KEY):
+                if key in (member.pre_course_answers or {}):
+                    answers_snapshot[key] = member.pre_course_answers[key]
             member.pre_course_answers = preserve_insurance_intake(member, answers_snapshot)
             member.waiver_signature = waiver_signature if waiver_agreed else ''
             member.waiver_document_version = waiver_document['version'] if waiver_agreed else ''
@@ -3749,6 +3769,7 @@ class MemberCenterAPI(APIView):
                 'waiver_document_version', 'waiver_document_snapshot', 'media_consent', 'waiver_resign_required',
             ]
             if document_changed:
+                member.pre_course_answers = record_insurance_processing(member, member.pre_course_answers, 'checking')
                 if member.insurance_processing_status == 'processing':
                     member.insurance_processing_status = 'checking'
                 member.insurance_processing_updated_at = timezone.now()
@@ -3757,8 +3778,13 @@ class MemberCenterAPI(APIView):
                     'insurance_processing_status', 'insurance_processing_updated_at', 'insurance_processing_updated_by',
                 ))
             member.save(update_fields=update_fields)
+            insurance_sync = sync_order_insurance(
+                member, request.user, apply_to, source_complete=insurance_complete,
+                guardian_id_required=uses_handwritten_form and snowland_insurance,
+            )
             return Response({
                 'message': '課前資料已儲存',
+                'insurance_sync': insurance_sync,
                 'insurance_completed': insurance_complete,
                 'waiver_completed': waiver_agreed,
                 **({'insurance_eligibility': eligibility, 'insurance_eligibility_reference_date': eligibility_date}

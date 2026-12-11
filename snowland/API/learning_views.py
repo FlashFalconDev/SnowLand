@@ -9,17 +9,19 @@ from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
 from django.http import Http404
 from django.shortcuts import get_object_or_404
+from django.utils.crypto import salted_hmac
 from rest_framework.parsers import JSONParser, MultiPartParser
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from booking.insurance_order_sync import lock_order
 from booking.learning_portal import (
     CONFIRMED_COURSE_STATES, album_asset_payload, bind_profile, coach_history,
     ended_sessions, place_owner_id, profile_id, profile_options,
 )
 from booking.media_files import save_album_upload
-from booking.models import Booking, CourseAlbumAsset, MemberDetail, Reservation
+from booking.models import Booking, CourseAlbumAsset, CourseEvaluation, MemberDetail, Reservation
 from booking.schedule_publication import visible_assignments
 from Client.tenant_settings import course_album_coach_delete_enabled
 from .admin_views import (
@@ -184,6 +186,16 @@ class ManagerCourseAlbumAPI(PayrollCsrfMixin, APIView):
         return delete_album_asset(request, manager_album_bookings(request), booking_id, manager=True)
 
 
+STALE_EVALUATION_LINK = '評量資料已被更新，請重新載入後再核對'
+
+
+def evaluation_link_version(evaluation, place):
+    """Opaque token for the seat, session and course groups that the manager reviews."""
+    parts = (evaluation.pk, evaluation.member_id, evaluation.booking_id,
+             evaluation.booking.reservation_id, place.reservation_id)
+    return salted_hmac('evaluation-learner-link', ':'.join(map(str, parts)), algorithm='sha256').hexdigest()
+
+
 class EvaluationLearnerLinkViewSet(CourseEvaluationAdminViewSet):
     """Use the existing evaluation and campus authorization for legacy links."""
     http_method_names = ['get', 'patch', 'head', 'options']
@@ -195,12 +207,31 @@ class EvaluationLearnerLinkViewSet(CourseEvaluationAdminViewSet):
             return Response({'code': 200, 'data': {
                 'profiles': profile_options(request.tenant, place_owner_id(place)),
                 'current_id': place.learner_id,
+                'link_version': evaluation_link_version(evaluation, place),
             }})
         if not isinstance(request.data, Mapping) or request.data.get('verified') is not True:
             return Response({'msg': '請先核對這兩筆資料屬於同一位學員'}, status=400)
+        # A binding must never follow the evaluation to another seat: neither one repointed since
+        # the manager's page loaded (link_version) nor one repointed during this request (expected).
+        # A missing link_version is stale too, so it gets the same 409.
+        reviewed = request.data.get('link_version')
+        expected = evaluation_link_version(evaluation, place)
         with transaction.atomic():
-            get_object_or_404(Reservation.objects.live().select_for_update(), pk=place.reservation_id)
-            place = get_object_or_404(MemberDetail.objects.live().select_for_update(), pk=place.pk)
+            order_id = place.reservation.group_id
+            lock_order(order_id)
+            # Hold the evaluation too, so it cannot be repointed between this check and the write.
+            list(CourseEvaluation._base_manager.select_for_update().filter(pk=evaluation.pk).values_list('pk'))
+            # Django Admin may have moved records or the campus; repeat the scoped lookup for the locked order.
+            current = get_object_or_404(
+                self.get_queryset().filter(booking__reservation__group_id=order_id), pk=evaluation.pk,
+            )
+            place = get_object_or_404(
+                MemberDetail.objects.live().filter(reservation__group_id=order_id), pk=current.member_id,
+            )
+            get_object_or_404(Reservation.objects.live(), pk=place.reservation_id, group_id=order_id)
+            version = evaluation_link_version(current, place)
+            if reviewed != version or expected != version:
+                return Response({'msg': STALE_EVALUATION_LINK}, status=409)
             try:
                 bind_profile(place, request.data.get('profile_id'), client=request.tenant, actor=request.user)
             except ValueError as exc:

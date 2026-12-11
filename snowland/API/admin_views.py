@@ -60,12 +60,12 @@ from Resorts.models import Resorts, Campus, PaymentAccount, OperatingPolicy
 from Coursekit.models import CourseCategory, CourseType, CourseTemplate, CourseSession, CoursePricing, SeasonSetting, DiscountCode
 from booking.insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, insurance_cutoff_date, insurance_intake_closed,
-    preserve_insurance_intake, with_insurance_history,
+    preserve_insurance_intake, record_insurance_processing, with_insurance_history,
 )
 from booking.models import (
     ReservationGroup, Reservation, Booking, MemberDetail, Payment, SharedCourseClass,
     CancellationRequest, CourseEvaluation, NotificationTemplate, NotificationDelivery,
-    StaffBookingLink, BookingClosure,
+    StaffBookingLink, BookingClosure, InsuranceExtraDay,
 )
 from booking.payment_access import PAYMENT_LINK_MAX_AGE, payment_url_for_group
 from booking.operations import (
@@ -79,6 +79,10 @@ from booking.order_testing import (
     set_order_test_status,
 )
 from booking.course_documents import INSURANCE_RECHECK_STATUSES
+from booking.insurance_extra_days import (
+    ExtraDayError, addable_days, extra_days_by_order, locked_order_ids, order_class_dates, record_extra_days, set_extra_day,
+)
+from booking.insurance_order_sync import PENDING_KEY, bound_learner_id, clear_pending, lock_order
 from booking.evaluation_display_names import set_evaluation_display_name
 from booking.insurance_identity import (
     ID_CONFLICT, ID_LOCKED, ID_REQUIRED, ID_TYPES, identity_changes_locked, identity_deductions, identity_version,
@@ -135,12 +139,14 @@ from .admin_serializers import (
     InsuranceRecordAdminSerializer,
     InsuranceRecordDetailAdminSerializer,
     insurance_order_sn,
+    InsuranceExtraDayInputSerializer,
     InsuranceProcessingInputSerializer,
     InsuranceIdentityCorrectionInputSerializer,
     reservation_course_category,
 )
 from .admin_permissions import (
     ADMIN_PERMISSION_DEFINITIONS,
+    can_change_insurance_eligibility,
     can_correct_insurance_id,
     get_user_admin_permissions,
     normalize_admin_permissions,
@@ -3801,7 +3807,9 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
     def initial(self, request, *args, **kwargs):
         super().initial(request, *args, **kwargs)
         profile = staff_profile(request.user, getattr(request, 'tenant', None))
-        if request.method not in SAFE_METHODS and self.action not in ('reminder', 'processing') and not request.user.is_superuser and profile and profile.role == 'assistant':
+        # The last two check for an insurance officer themselves, including a combined assistant position.
+        own_check = ('reminder', 'processing', 'extra_days', 'sync_reviewed')
+        if request.method not in SAFE_METHODS and self.action not in own_check and not request.user.is_superuser and profile and profile.role == 'assistant':
             raise PermissionDenied('行政小幫手僅能查看保險與聲明書，不能修改或標記完成')
 
     def get_serializer_class(self):
@@ -3811,11 +3819,11 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             return InsuranceRecordDetailAdminSerializer
         return self.serializer_class
 
-    def _campus_scoped(self, queryset):
+    def _campus_scoped(self, queryset, field='reservation__group__campus_id'):
         if _campus_ids(self.request) and (
             not self.request.can_view_all_campuses or self.request.selected_campus_id is not None
         ):
-            return queryset.filter(reservation__group__campus_id__in=_campus_ids(self.request))
+            return queryset.filter(**{f'{field}__in': _campus_ids(self.request)})
         return queryset
 
     def get_queryset(self):
@@ -3834,6 +3842,8 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         current_version = document['version']
         stale_signature = Q(waiver_resign_required=True) | (Q(waiver_signature__isnull=False) & ~Q(waiver_signature='') & ~Q(waiver_document_version=current_version))
         insurance_questions = section_questions(document, 'insurance')
+        # A cross-course copy left for staff keeps the record in the to-do list.
+        sync_pending = Q(pre_course_answers__has_key=PENDING_KEY)
         stale_insurance = Q(pk__in=[])
         if any(question['required'] for question in insurance_questions):
             same_schema = Q(pre_course_answers__insurance__questions=insurance_questions)
@@ -3842,9 +3852,9 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             # The SnowLand list filters after reading the JSON checksum.
             status_filter = None
         if status_filter == 'missing':
-            qs = qs.filter(Q(insurance_completed_at__isnull=True) | Q(waiver_completed_at__isnull=True) | stale_signature | stale_insurance)
+            qs = qs.filter(Q(insurance_completed_at__isnull=True) | Q(waiver_completed_at__isnull=True) | stale_signature | stale_insurance | sync_pending)
         elif status_filter == 'completed':
-            qs = qs.filter(insurance_completed_at__isnull=False, waiver_completed_at__isnull=False).exclude(stale_signature | stale_insurance)
+            qs = qs.filter(insurance_completed_at__isnull=False, waiver_completed_at__isnull=False).exclude(stale_signature | stale_insurance).exclude(sync_pending)
         if self.action == 'list' and self.request.tenant.internal_code != 'snowland':
             if self.request.query_params.get('include_ineligible') != '1':
                 qs = qs.exclude(insurance_processing_status='ineligible')
@@ -3874,6 +3884,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             if status_filter in {'missing', 'completed'}:
                 rows = [row for row in rows if (status_filter == 'completed') == bool(
                     row['waiver_completed_at'] and not row['waiver_requires_resign']
+                    and not row['insurance_sync_pending']
                     and (insurance_exempt(row['insurance_qualification']) or (
                         row['insurance_completed_at'] and not row['insurance_id_needs_review']
                         and not row['insurance_requires_update']
@@ -3885,7 +3896,12 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         if request.query_params.get('export') == 'csv':
             return self._export_summary(response.data['data']['list'], request.query_params, snowland=snowland)
         response.data['data']['order_summaries'] = self._add_order_summaries(response.data['data']['list'])
+        response.data['data']['can_manage_extra_days'] = self._is_insurance_officer()
         return response
+
+    def _is_insurance_officer(self):
+        # Insurance staff and headquarters only; the tenant opt-in for administrators does not apply here.
+        return can_change_insurance_eligibility(self.request.user, self.request.tenant, False)
 
     def _add_order_summaries(self, rows):
         """Read-only whole-order summaries for every authorized order with a live session.
@@ -3909,15 +3925,23 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             }
             dates[order_id].add(day)
             booked[reservation_id] = (order_id, people)
+        # An order that lost every class day keeps its extra days visible for staff to check.
+        for order_id, summary in self._recorded_extra_day_orders().items():
+            orders.setdefault(order_id, summary)
         members = list(with_insurance_history(exclude_test_orders(MemberDetail.objects.live(), 'reservation__group').filter(
             reservation__group__client=self.request.tenant,
             reservation_id__in=sessions.values('reservation_id'),
         )).select_related(
-            'user', 'guardian', 'reservation__group__campus', 'reservation__group__client',
+            'user', 'guardian', 'learner', 'reservation__group__campus', 'reservation__group__client',
         ).prefetch_related('reservation__bookings').order_by('id'))
         listed = {row['id']: row for row in rows}
         unlisted = self.get_serializer([member for member in members if member.pk not in listed], many=True).data
-        pending, closed = Counter(), Counter()
+        # One bound learner counts once per order however many course groups they are in.
+        person = {
+            member.pk: ('learner', bound_learner_id(member)) if bound_learner_id(member) else ('member', member.pk)
+            for member in members
+        }
+        pending, closed = defaultdict(set), defaultdict(set)
         for row in [listed[member.pk] for member in members if member.pk in listed] + list(unlisted):
             qualification = row['insurance_qualification']
             collectable = (not insurance_operation_block(qualification) if qualification
@@ -3928,27 +3952,57 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             ):
                 # Same intake cutoff that disables the reminder and completion buttons.
                 counts = closed if row['insurance_cutoff_error'] else pending
-                counts[row['order_id']] += 1
+                counts[row['order_id']].add(person[row['id']])
         built = Counter(member.reservation_id for member in members)
         learners, unbuilt = Counter(), Counter()
         for reservation_id, (order_id, people) in booked.items():
             learners[order_id] += built[reservation_id]
             unbuilt[order_id] += max(people - built[reservation_id], 0)
+        # Extra days belong to the whole order, so its dates ignore the viewer's list filters.
+        class_dates = order_class_dates(list(orders))
+        extra_days = extra_days_by_order(list(orders), class_dates)
+        cutoff = insurance_cutoff_date(self.request.tenant)
+        addable = {order_id: addable_days(class_dates.get(order_id, set()), cutoff) for order_id in orders}
+        locked = locked_order_ids([order_id for order_id in orders if addable[order_id] or extra_days.get(order_id)])
         for order_id, summary in orders.items():
             summary.update(
                 order_course_dates=[day.isoformat() for day in sorted(dates[order_id])],
-                order_pending_count=pending[order_id], order_cutoff_missing_count=closed[order_id],
+                order_pending_count=len(pending[order_id]),
+                # Still collectable in any course group means pending, not closed.
+                order_cutoff_missing_count=len(closed[order_id] - pending[order_id]),
                 order_unbuilt_count=unbuilt[order_id], order_learner_count=learners[order_id],
+                order_extra_days=extra_days.get(order_id, []),
+                order_addable_days=[day.isoformat() for day in addable[order_id]],
+                order_extra_days_locked=order_id in locked,
             )
         for row in rows:
             summary = orders.get(row['order_id'], {})
             row['order_course_dates'] = summary.get('order_course_dates', [])
+            row['order_extra_days'] = record_extra_days(
+                summary.get('order_extra_days', []), row['course_dates'], summary.get('order_course_dates'),
+            )
             for key in ('order_pending_count', 'order_cutoff_missing_count', 'order_unbuilt_count'):
                 row[key] = summary.get(key, 0)
         return list(orders.values())
 
-    @staticmethod
-    def _export_summary(records, params, *, snowland):
+    def _recorded_extra_day_orders(self):
+        """Orders in the viewer's school and campuses that have an active extra day, with or without learners."""
+        recorded = exclude_test_orders(InsuranceExtraDay.objects.filter(
+            removed_at__isnull=True, group__client=self.request.tenant, group__is_deleted=False,
+        ), 'group')
+        if _campus_ids(self.request) and (
+            not self.request.can_view_all_campuses or self.request.selected_campus_id is not None
+        ):
+            recorded = recorded.filter(group__campus_id__in=_campus_ids(self.request))
+        return {
+            order_id: {'order_id': order_id, 'sn': insurance_order_sn(order_id, created_at),
+                       'order_number': order_number, 'campus_name': campus_name or ''}
+            for order_id, created_at, order_number, campus_name in recorded.order_by('group_id').values_list(
+                'group_id', 'group__created_at', 'group__order_number', 'group__campus__name',
+            )
+        }
+
+    def _export_summary(self, records, params, *, snowland):
         from .dashboard_reports import csv_report
 
         date = params.get('course_date')
@@ -3957,9 +4011,22 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         rows = [['學員', '訂單編號', '校區', '課程日期', '投保進度']]
         if snowland:
             rows[0].append('投保資格')
+        rows[0].append('加保日')
+        recorded = self._recorded_extra_day_orders()
+        order_ids = list({record['order_id'] for record in records} | set(recorded))
+        class_dates = order_class_dates(order_ids)
+        extra_days = extra_days_by_order(order_ids, class_dates)
+
+        def extras_text(extras):
+            return '、'.join(f"{item['date']}（{item['note']}）" if item['note'] else item['date'] for item in extras)
+
+        shown = set()  # Orders whose extra days a learner row already carries.
         for record in records:
             course_dates = [str(course_date) for course_date in record['course_dates']]
-            if date and date not in course_dates:
+            extras = record_extra_days(
+                extra_days.get(record['order_id'], []), course_dates, class_dates.get(record['order_id']),
+            )
+            if date and date not in course_dates and date not in [item['date'] for item in extras]:
                 continue
             searchable = ' '.join(record[key] or '' for key in ('member_name', 'sn', 'order_number', 'campus_name'))
             if search and search not in searchable.lower():
@@ -3970,7 +4037,67 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             ])
             if snowland:
                 rows[-1].append(record['insurance_qualification']['label'])
+            rows[-1].append(extras_text(extras))
+            if extras:
+                shown.add(record['order_id'])
+        with_learners = set(MemberDetail.objects.live().filter(
+            reservation__group_id__in=list(recorded),
+        ).values_list('reservation__group_id', flat=True))
+        for order_id, summary in recorded.items():
+            if order_id in shown:
+                continue
+            course_dates = [day.isoformat() for day in sorted(class_dates.get(order_id, set()))]
+            extras = extra_days.get(order_id, [])
+            if date and date not in course_dates and date not in [item['date'] for item in extras]:
+                continue
+            if search and search not in f"{summary['sn']} {summary['order_number']} {summary['campus_name']}".lower():
+                continue
+            label = '尚無學員資料（目前篩選下無符合學員）' if order_id in with_learners else '尚無學員資料'
+            rows.append([
+                label, summary['sn'] or summary['order_number'], summary['campus_name'], '、'.join(course_dates), '',
+            ])
+            if snowland:
+                rows[-1].append('')
+            rows[-1].append(extras_text(extras))
         return csv_report(rows, 'insurance-records.csv')
+
+    @action(detail=False, methods=['post'], url_path='extra-days')
+    @transaction.atomic
+    def extra_days(self, request, *args, **kwargs):
+        serializer = InsuranceExtraDayInputSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        client = Client.objects.select_for_update().get(pk=request.tenant.pk)
+        if not self._is_insurance_officer():
+            raise PermissionDenied('只有保險承辦或總部管理員能設定加保日')
+        # The locking read applies the list's tenant, campus and test-order scope to the order's current row.
+        group = self._campus_scoped(
+            exclude_test_orders(ReservationGroup.objects.live().select_for_update()), 'campus_id',
+        ).filter(pk=data['order_id'], client=client).first()
+        # Adding needs a live session. Cancelling needs only the recorded day, so archived sessions never strand it.
+        evidence = (Booking.objects.live().filter(reservation__group=group) if data['selected']
+                    else InsuranceExtraDay.objects.filter(group=group, date=data['date']))
+        if not group or not evidence.exists():
+            raise NotFound('找不到可設定加保日的訂單')
+        try:
+            set_extra_day(group, data['date'], data['selected'], request.user)
+        except ExtraDayError as exc:
+            return Response({'code': exc.status, 'msg': str(exc)}, status=exc.status)
+        return Response({'code': 200, 'msg': '加保日已儲存（不會自動投保）',
+                         'data': {'order_extra_days': extra_days_by_order([group.pk]).get(group.pk, [])}})
+
+    @action(detail=True, methods=['post'], url_path='sync-reviewed')
+    @transaction.atomic
+    def sync_reviewed(self, request, *args, **kwargs):
+        Client.objects.select_for_update().get(pk=request.tenant.pk)
+        if not self._is_insurance_officer():
+            raise PermissionDenied('只有保險承辦或總部管理員能結束待處理')
+        scoped = self.get_object()
+        order_id = scoped.reservation.group_id
+        lock_order(order_id)
+        # Read again under the lock: school, campus and the place's order must still match.
+        clear_pending(get_object_or_404(self.get_queryset(), pk=scoped.pk, reservation__group_id=order_id))
+        return Response({'code': 200, 'msg': '已記錄核對完成，學員資料未變更'})
 
     @action(detail=True, methods=['get'], url_path='document-number')
     @sensitive_variables()
@@ -4028,7 +4155,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                 changes[key] = {'before': before, 'after': after}
         if not changes:
             return Response({'msg': '證件資料相同，請核對要更正的內容'}, status=400)
-        member.pre_course_answers = preserve_insurance_intake(member, member.pre_course_answers)
+        member.pre_course_answers = record_insurance_processing(member, member.pre_course_answers, 'checking')
         member.insurance_data = {**existing, 'id_type': corrected['id_type'], 'id_number': corrected['id_number'], 'id_version': version + 1}
         member.insurance_completed_at = None
         if member.insurance_processing_status != 'ineligible':
@@ -4140,7 +4267,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             if eligibility and eligibility['status'] == 'review' and next_status == 'insured' and previous_status != 'insured':
                 return Response({'code': 400, 'msg': '投保資格待核對，請先補齊出生日期、課程日期及居民證件資料'}, status=400)
             fields = ['insurance_processing_status', 'insurance_processing_updated_at', 'insurance_processing_updated_by']
-            answers = preserve_insurance_intake(member, member.pre_course_answers)
+            answers = record_insurance_processing(member, member.pre_course_answers, next_status)
             if answers != member.pre_course_answers:
                 member.pre_course_answers = answers
                 fields.append('pre_course_answers')

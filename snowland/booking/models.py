@@ -642,6 +642,21 @@ class InsuranceIdentityCorrection(models.Model):
     changes = models.JSONField()
 
 
+class InsuranceExtraDay(models.Model):
+    """A day without a class that an insurance officer also insures. Removed rows stay as history."""
+
+    # No database constraints: a rollback to the previous release can still delete orders and users.
+    group = models.ForeignKey(ReservationGroup, on_delete=models.CASCADE, db_constraint=False,
+                              related_name='insurance_extra_days')
+    date = models.DateField()
+    created_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL,
+                                   db_constraint=False, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+    removed_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL,
+                                   db_constraint=False, related_name='+')
+    removed_at = models.DateTimeField(null=True, blank=True)
+
+
 class MemberCourseDocumentRevision(SoftDeleteModel):
     objects = SoftDeleteManager()
     soft_delete_parents = (

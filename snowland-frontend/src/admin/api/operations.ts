@@ -121,7 +121,11 @@ type StaffBookingLinkEdit = { cart_snapshot: CartItem[]; snapshot_version: numbe
 
 export type InsuranceProcessingStatus = 'pending' | 'checking' | 'processing' | 'insured' | 'ineligible'
 
+export interface InsuranceExtraDay { date: string; note: string }
+
 export interface InsuranceRecord {
+  insurance_sync_pending?: { reason: string; label: string } | null
+  order_extra_days?: InsuranceExtraDay[]
   can_remind: boolean
   can_mark_complete: boolean
   can_process_insurance?: boolean
@@ -141,6 +145,7 @@ export interface InsuranceOrderSummary {
   order_id: number; sn: string; order_number: string; campus_name: string
   order_course_dates: string[]; order_pending_count: number; order_cutoff_missing_count: number
   order_unbuilt_count: number; order_learner_count: number
+  order_extra_days?: InsuranceExtraDay[]; order_addable_days?: string[]; order_extra_days_locked?: boolean
 }
 
 export interface InsuranceRecordDetail extends InsuranceRecord {
@@ -264,8 +269,20 @@ export async function fetchInsuranceRecords(status = 'missing', includeIneligibl
     params: { status, include_ineligible: includeIneligible ? '1' : undefined },
   }) as unknown as DetailResponse<{
     list: InsuranceRecord[]; order_summaries?: InsuranceOrderSummary[]; insurance_eligibility_enabled?: boolean
+    can_manage_extra_days?: boolean
   }>
-  return { rows: data?.list ?? [], orders: data?.order_summaries ?? [], eligibilityEnabled: data?.insurance_eligibility_enabled === true }
+  return {
+    rows: data?.list ?? [], orders: data?.order_summaries ?? [], eligibilityEnabled: data?.insurance_eligibility_enabled === true,
+    canManageExtraDays: data?.can_manage_extra_days === true,
+  }
+}
+
+export async function saveInsuranceExtraDay(data: { order_id: number; date: string; selected: boolean }) {
+  await adminApi.post('/insurance-records/extra-days/', data)
+}
+
+export async function resolveInsuranceSyncPending(id: number) {
+  await adminApi.post(`/insurance-records/${id}/sync-reviewed/`, {})
 }
 
 export async function exportInsuranceRecords(status: string, includeIneligible: boolean, processingStatus: string, date: string, search: string) {
