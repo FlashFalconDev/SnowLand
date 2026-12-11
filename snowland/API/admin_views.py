@@ -2212,6 +2212,13 @@ class OrderAdminViewSet(ModelViewSet):
         if status_filter and not self._is_campus_order_viewer():
             qs = qs.filter(pk__in=Reservation.objects.live().filter(status=status_filter).values('group_id'))
 
+        manual_filter = params.get('manual_non_designated')
+        if manual_filter not in (None, '', '0', '1'):
+            raise ValidationError({'msg': '人工排定篩選須為 0 或 1'})
+        if manual_filter == '1' and not self._is_campus_order_viewer():
+            from .order_bulk_reschedule import manual_non_designated_orders
+            qs = qs.filter(manual_non_designated_orders())
+
         payment_filter = (params.get('payment_status') or '').strip()
         if payment_filter and not self._is_campus_order_viewer():
             qs = qs.filter(payments__is_deleted=False, payments__status=payment_filter).distinct()
@@ -3022,60 +3029,18 @@ class OrderAdminViewSet(ModelViewSet):
                 return Response({'code': 400, 'msg': '攝影課請使用「只儲存」由行政安排'}, status=400)
 
             try:
-                from booking.scheduler import assign_coachs
-                from .order_scheduling import console_schedule_failure
-                with transaction.atomic():
-                    self._apply_booking_changes(booking_changes)
-                    for change in coach_changes:
-                        reservation = change['reservation']
-                        reservation.preferred_coach_id = change['new_coach_id']
-                        reservation.is_preferred_coach = bool(reservation.preferred_coach_id)
-                        reservation.status = 'created'
-                        reservation.assignment_unpublished_until = None
-                        # A changed assignment is released before checking retry eligibility.
-                        reservation.bookings.live().update(is_scheduled=False)
-                        reservation.save(update_fields=[
-                            'preferred_coach', 'is_preferred_coach', 'status', 'assignment_unpublished_until',
-                        ])
-
-                    reservations_to_assign = list(
-                        console_schedule_choices(instance, edited_ids=edited_ids)
-                        .select_related('preferred_coach', 'resort', 'course_type', 'course_template')
-                    )
-                    selected_ids = [reservation.pk for reservation in reservations_to_assign]
-                    if instance.reservations.live().filter(pk__in=edited_ids, status='created').exclude(pk__in=selected_ids).exists():
-                        transaction.set_rollback(True)
-                        return Response({'code': 400, 'msg': '所修改的堂次目前無法自動排課，請核對日期與雪場設定'}, status=400)
-                    retry_ids = [reservation.pk for reservation in reservations_to_assign if reservation.status != 'created']
-                    if retry_ids:
-                        Reservation.objects.live().filter(pk__in=retry_ids).update(status='created')
-                        for reservation in reservations_to_assign:
-                            reservation.status = 'created'
-                    if reservations_to_assign:
-                        ok, schedule_report = measure_scheduling(
-                            request.tenant.pk, SchedulingSource.CONSOLE, assign_coachs,
-                            reservations_to_assign=reservations_to_assign,
-                        )
-                        if not ok:
-                            failure = console_schedule_failure(reservations_to_assign, schedule_report)
-                            transaction.set_rollback(True)
-                            return Response(failure, status=400)
-                    for reservation in instance.reservations.live().filter(pk__in=selected_ids):
-                        sync_pending_assessment_coach(reservation)
-                    save_payment_status()
-                    for change in coach_changes:
-                        reservation = Reservation.objects.live().get(pk=change['reservation'].pk)
-                        if reservation.is_preferred_coach:
-                            reservation.is_preferred_coach = False
-                            if reservation.status == 'auto_assigned':
-                                reservation.status = 'manually_assigned'
-                            reservation.assignment_unpublished_until = None
-                            reservation.save(update_fields=['is_preferred_coach', 'status', 'assignment_unpublished_until'])
-                    from booking.operations import record_order_revision, sync_group_payment_window
-                    if reservations_to_assign:
-                        sync_group_payment_window(instance)
-                    record_order_revision(instance, user=request.user, change_type='modify', reason=data.get('reason', '後台修改並重新排課'))
-                return save_response(f'排課成功！已處理 {len(reservations_to_assign)} 組待排課程')
+                from .order_console_schedule import run_console_schedule
+                result = run_console_schedule(
+                    instance, coach_changes, tenant_id=request.tenant.pk, user=request.user,
+                    reason=data.get('reason', '後台修改並重新排課'), edited_ids=edited_ids,
+                    apply_changes=lambda: self._apply_booking_changes(booking_changes),
+                    before_revision=save_payment_status,
+                )
+                if result.outcome == 'not_eligible':
+                    return Response({'code': 400, 'msg': '所修改的堂次目前無法自動排課，請核對日期與雪場設定'}, status=400)
+                if result.outcome == 'failed':
+                    return Response(result.failure, status=400)
+                return save_response(f'排課成功！已處理 {len(result.reservations)} 組待排課程')
             except PaymentReopenConflict:
                 raise
             except Exception as exc:
@@ -3108,6 +3073,29 @@ class OrderAdminViewSet(ModelViewSet):
                 action_flag=CHANGE, change_message='鎖定自動重排' if locked else '解除自動重排鎖定',
             )
         return Response({'code': 200, 'msg': '已鎖定自動重排' if locked else '已解除自動重排鎖定'})
+
+    @action(detail=False, methods=['post'], url_path='bulk-reschedule')
+    @collect_scheduling_metrics
+    def bulk_reschedule(self, request, *args, **kwargs):
+        """批次改回自動排課。Body: {"order_ids": [1, 2, ...]}（最多 50 張）。權限同訂單修改（order_edit）。"""
+        from rest_framework.authentication import SessionAuthentication
+        from .order_bulk_reschedule import MAX_ORDERS, bulk_reschedule_orders
+
+        SessionAuthentication().enforce_csrf(request)
+        raw = request.data.get('order_ids') if isinstance(request.data, dict) else None
+        if not isinstance(raw, list) or not raw or any(type(value) is not int or value < 1 for value in raw):
+            return Response({'code': 400, 'msg': '請勾選要改回自動排課的訂單'}, status=400)
+        order_ids = list(dict.fromkeys(raw))
+        if len(order_ids) > MAX_ORDERS:
+            return Response({'code': 400, 'msg': f'一次最多處理 {MAX_ORDERS} 張訂單'}, status=400)
+        scope = self._order_scope()
+        tenant_orders = set(ReservationGroup.objects.live().filter(
+            client=request.tenant, pk__in=order_ids,
+        ).values_list('pk', flat=True))
+        if tenant_orders - set(scope.filter(pk__in=tenant_orders).values_list('pk', flat=True)):
+            raise PermissionDenied('包含非所屬校區的訂單，整批未處理')
+        data = bulk_reschedule_orders(order_ids, tenant=request.tenant, user=request.user, scope=scope)
+        return Response({'code': 200, 'msg': 'OK', 'data': data})
 
     def _parse_booking_date(self, value, fallback):
         if value in (None, ''):
