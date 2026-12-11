@@ -31,7 +31,7 @@ export function trackingButton(to) {
 
 export function createTrackingRuntime(win) {
   let config = null, basePath = '', choice = null, started = false, halted = false, lastPage = '', cleanup = () => {};
-  let ownGtag = null, ownFbq = null, notice = () => {};
+  let ownGtag = null, ownFbq = null, notice = () => {}, refreshHint = () => {}, refreshNeeded = false;
   const key = () => `snowland:tracking:${basePath}`;
   const privacySignal = () => win.navigator.globalPrivacyControl === true || win.navigator.doNotTrack === '1';
   const local = () => /^(localhost|127\.0\.0\.1|\[::1\])$|\.localhost$/.test(win.location.hostname) || win.location.protocol !== 'https:';
@@ -49,6 +49,12 @@ export function createTrackingRuntime(win) {
     try { if (ownGtag) ownGtag('consent', 'update', {analytics_storage: 'denied', ad_storage: 'denied', ad_user_data: 'denied', ad_personalization: 'denied'}); } catch { /* Vendor failures must not block navigation. */ }
     try { if (ownFbq) ownFbq('consent', 'revoke'); } catch { /* Full navigation removes the failed SDK. */ }
   }
+  // 小陌規則（team-rules §9）：不自動整頁重新載入。已載入的追蹤程式無法卸載，
+  // 先停止並撤回同意，再提示使用者按「重新整理」完全移除。
+  function needRefresh() {
+    refreshNeeded = true;
+    refreshHint();
+  }
   function guardNavigation() {
     const originals = {};
     for (const method of ['pushState', 'replaceState']) {
@@ -65,7 +71,7 @@ export function createTrackingRuntime(win) {
       win.history[method] = guarded;
       originals[`${method}Guard`] = guarded;
     }
-    const pop = () => { if (!page()) { stop(); cleanup(); win.location.reload(); } };
+    const pop = () => { if (!page()) { stop(); cleanup(); needRefresh(); } };
     win.addEventListener('popstate', pop);
     cleanup = () => {
       for (const method of ['pushState', 'replaceState']) {
@@ -125,9 +131,10 @@ export function createTrackingRuntime(win) {
     catch { stop(); notice('追蹤服務無法執行，已停止追蹤；不影響網站使用。'); }
   }
   return {
-    configure(next, base, onNotice = () => {}) {
-      notice = onNotice;
-      if (started && (next?.fingerprint !== config?.fingerprint || base !== basePath)) { stop(); win.location.reload(); return null; }
+    configure(next, base, onNotice = () => {}, onRefreshNeeded = () => {}) {
+      notice = onNotice; refreshHint = onRefreshNeeded;
+      if (refreshNeeded) refreshHint();
+      if (started && (next?.fingerprint !== config?.fingerprint || base !== basePath)) { stop(); needRefresh(); }
       config = next; basePath = base; choice = null;
       if (!config) return null;
       try {
@@ -143,7 +150,7 @@ export function createTrackingRuntime(win) {
       try { win.localStorage.setItem(key(), JSON.stringify({...selected, fingerprint: config.fingerprint, expires: Date.now() + MAX_AGE})); }
       catch { notice('無法儲存隱私偏好，追蹤保持關閉。'); return false; }
       choice = selected;
-      if (started) { stop(); win.location.reload(); } else safely(start);
+      if (started) { stop(); needRefresh(); } else safely(start);
       return true;
     },
     page: () => safely(sendPage),
@@ -154,6 +161,7 @@ export function createTrackingRuntime(win) {
         if (ownFbq && choice.marketing) ownFbq('trackSingleCustom', config.meta, 'NavigationClick', {button_name: name});
       });
     },
+    refreshNeeded: () => refreshNeeded,
     isLocal: local,
     privacySignal,
   };

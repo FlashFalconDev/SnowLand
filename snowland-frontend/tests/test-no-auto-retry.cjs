@@ -1,4 +1,4 @@
-// 小陌規則（team-rules §9）：前端請求失敗不可自動重送，也不可自動重抓或輪詢。
+// 小陌規則（team-rules §9）：前端請求失敗不可自動重送，也不可自動重抓、輪詢或自動整頁重新載入。
 // 失敗時顯示錯誤，由使用者按「重試」／「重新整理」。此測試擋住任何回頭的自動重送寫法。
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
@@ -55,6 +55,26 @@ const allowedDelayedRequests = [
   ['src/pages/BookingFlowPage.tsx', 'previewDiscounts('], // 使用者輸入後 350ms 試算折扣
 ]
 
+// 整頁重新載入只允許「使用者按的按鈕」：onClick={() => window.location.reload()}，逐檔列數量。
+const manualReloadButtons = {
+  'src/admin/pages/OrdersPage.tsx': 1, // 訂單載入失敗「重新載入」
+  'src/components/booking/SchoolBookingGate.tsx': 1, // 學校資訊載入失敗「重新載入」
+  'src/components/site/PhotographyContentGate.jsx': 1, // 攝影內容載入失敗「重新載入」
+  'src/components/site/SiteTracking.jsx': 1, // 追蹤設定變更後「重新整理」
+}
+
+// 換到「其他網址」的整頁導向（不是重新整理目前頁面），逐檔列數量與原因；新增者須審查後加入。
+const allowedNavigations = {
+  'src/admin/components/InstagramPostSettings.tsx': 1, // 使用者按「連結」後前往 Instagram OAuth
+  'src/admin/components/MetaChannelSettings.tsx': 1, // 使用者按「授權」後前往 Meta OAuth
+  'src/admin/components/LearnerCourseTools.tsx': 1, // 使用者按下載，改走附件下載網址
+  'src/admin/layout/AdminLayout.tsx': 1, // 無權限頁「回首頁」按鈕
+  'src/components/auth/GoogleLoginButton.tsx': 1, // 登入成功後前往原頁
+  'src/hooks/useAuth.ts': 1, // 確認登出後前往首頁
+  'src/pages/AuthCallbackPage.tsx': 2, // 登入回呼完成後前往原頁／無租戶回根目錄
+  'src/utils/siteTracking.js': 1, // 追蹤已載入時，使用者點往非公開頁改整頁前往該頁以卸載追蹤程式
+}
+
 const networkCall = /\b(refetch\w*|invalidateQueries|resetQueries|fetch\w*|preview\w*|load\w*|adminApi\.\w+|api\.\w+|axios(\.\w+)?|reload)\s*\(/
 
 function callText(text, start) {
@@ -101,13 +121,37 @@ for (const { file, text } of files) {
     flag(file, text, m.index, 'setTimeout must not trigger a request (auto refetch/retry)')
   }
 
+  // 自動整頁重新載入：reload 只能是 onClick 箭頭函式的整個內容，且檔案在允許清單內。
+  const reloads = [...text.matchAll(/\blocation\.reload\s*\(/g)]
+  for (const m of reloads) {
+    const inClick = /onClick=\{\s*\(\)\s*=>\s*(?:window|win)\.$/.test(text.slice(Math.max(0, m.index - 60), m.index))
+    if (!inClick) flag(file, text, m.index, 'location.reload() outside a button onClick is an automatic reload; show a 重新整理 button instead')
+  }
+  if (reloads.length > (manualReloadButtons[file] || 0)) {
+    flag(file, text, reloads[0].index, `location.reload() not allow-listed (${reloads.length} found); add a reviewed manual button entry`)
+  }
+  for (const m of text.matchAll(/\bhistory\.go\s*\(|\bnavigate\s*\(\s*0\s*\)/g)) flag(file, text, m.index, 'history.go()/navigate(0) reloads the page')
+  // 導向目前網址等同重新整理。
+  for (const m of text.matchAll(/\blocation\.(?:assign|replace)\s*\(\s*(?:window\.|win\.|document\.)?location\b|\blocation(?:\.href)?\s*=\s*(?:window\.|win\.|document\.)?location\b/g)) {
+    flag(file, text, m.index, 'navigating to the current location is a reload')
+  }
+  // 任何 location / location.href / .search / .pathname 的指定都會整頁導向（含裸 location、globalThis.location）。
+  // 已知限制（regex 抓不到，靠審查）：別名後呼叫（const l = window.location; l.reload()）、
+  // 解構後 reload.call(...)、window.open(url, '_self')、允許清單檔案內透過變數導向目前網址
+  // （const here = location.href; location.href = here）。
+  // 排除非導向寫法：宣告（const location = useLocation()）、箭頭參數（location =>）、JSX 屬性（location={...}）。
+  const navigations = [...text.matchAll(/\blocation\.(?:assign|replace)\s*\(|\blocation\s*\[|(?<!\b(?:const|let|var)\s+)\blocation(?:\.(?:href|search|pathname))?(?:\s+=|=(?!\{))(?![=>])/g)]
+  if (navigations.length > (allowedNavigations[file] || 0)) {
+    flag(file, text, navigations[0].index, `full-page navigation not allow-listed (${navigations.length} found); it must not be used to refresh`)
+  }
+
   // axios 攔截器不得在錯誤時重送原請求。
   if (/interceptors\.response\.use/.test(text)) {
     for (const m of text.matchAll(/\b\w+(\.request)?\(\s*(error|err|e)\.config\b/g)) flag(file, text, m.index, 'axios interceptor must not resend error.config')
   }
 }
 
-assert.deepEqual(problems, [], `Automatic retry/refetch/polling found:\n${problems.join('\n')}`)
+assert.deepEqual(problems, [], `Automatic retry/refetch/polling/reload found:\n${problems.join('\n')}`)
 
 // 3. 曾經輪詢或自動重抓的頁面必須提供手動按鈕。
 const read = file => files.find(entry => entry.file === file).text
@@ -117,6 +161,7 @@ for (const [file, label] of [
   ['src/admin/pages/OperationsHubPage.tsx', '重新整理'],
   ['src/admin/pages/VehiclePage.tsx', '重新整理'],
   ['src/pages/GuestAmendmentTopupPage.tsx', '重新整理'],
+  ['src/components/site/SiteTracking.jsx', '{t("重新整理")}'],
 ]) assert.ok(read(file).includes(label), `${file} needs a manual ${label} button`)
 
-console.log(`PASS no automatic retry/refetch/polling across ${files.length} source files`)
+console.log(`PASS no automatic retry/refetch/polling/page reload across ${files.length} source files`)

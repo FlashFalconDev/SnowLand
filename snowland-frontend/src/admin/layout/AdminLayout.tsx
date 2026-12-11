@@ -9,8 +9,9 @@ import { currentClientCode, campusScopeKey } from '@/utils/tenant'
  *   - NAV 寫死成 SnowLand 業務（教練/雪場/CMS/評論）
  *   - 用 SnowLand 自己的 useAuth + SiteBasePathContext
  */
-import { useState, useEffect, useContext } from 'react'
+import { useState, useEffect, useContext, useRef } from 'react'
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
+import { useQueryClient, type Query } from '@tanstack/react-query'
 import {
   ChevronDown, Menu, X, Bell, LogOut, Sun, Moon, Globe, type LucideIcon,
 } from 'lucide-react'
@@ -20,7 +21,7 @@ import { SiteBasePathContext } from '@/components/site/SiteLink'
 import { ThemeProvider, useTheme, NotificationProvider } from '../context'
 import { GlobalNotification } from '../components/GlobalNotification'
 import LoginPage from '@/pages/LoginPage'
-import { fetchAdminMe, type AdminMeResult } from '../api/auth'
+import { fetchAdminMe, type AdminMeResult, type AdminUser } from '../api/auth'
 import { hasAdminPermission } from '../permissions'
 import { getSidebarRoleLabel } from '../staffRoles'
 import { canOpenConsolePage, consoleNavigation } from '../consoleNavigation'
@@ -330,12 +331,35 @@ function ThemeToggleButton() {
   )
 }
 
+// ============== 校區範圍 ==============
+// 版面本身（登入、管理員身分、租戶）的資料不放在 React Query 快取；若日後放入，鍵的開頭須列在這裡，
+// 換校區時才不會被移除而讓版面自己重抓。
+const LAYOUT_QUERY_ROOTS = new Set(['auth', 'me', 'tenant'])
+// 換校區時要移除的快取：版面以外的資料都可能依 X-Campus-ID 而不同（多數查詢鍵不含校區）。
+// 只移除、不重抓：重新掛載的頁面自己抓一次新範圍的資料。
+export function isCampusScopedQuery(query: Pick<Query, 'queryKey'>): boolean {
+  const root = query.queryKey[0]
+  return !(typeof root === 'string' && LAYOUT_QUERY_ROOTS.has(root))
+}
+
+// 回傳應改用的校區範圍；目前範圍仍可用時回傳 null。換了登入者時回傳該使用者的預設範圍。
+export function correctedCampusScope(adminUser: AdminUser, scope: string, owner: string | null): string | null {
+  if (owner !== String(adminUser.id)) return adminUser.can_view_all_campuses ? 'all' : String(adminUser.campuses?.[0]?.id || 'all')
+  const allowed = new Set((adminUser.campuses || []).map((campus) => String(campus.id)))
+  if (!adminUser.can_view_all_campuses && !allowed.size) return null
+  if ((scope !== 'all' && !allowed.has(scope)) || (scope === 'all' && !adminUser.can_view_all_campuses && allowed.size)) {
+    return adminUser.can_view_all_campuses ? 'all' : String(adminUser.campuses?.[0]?.id)
+  }
+  return null
+}
+
 // ============== 主 Layout ==============
 function AdminLayoutContent() {
   const { clientName, clientInfo } = useClientInfo()
   const navigate = useNavigate()
   const location = useLocation()
   const { user, loading: authLoading, logout, logoutError, loggingOut } = useAuth()
+  const queryClient = useQueryClient()
   const basePath = useContext(SiteBasePathContext) // e.g. "/snowland"
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
@@ -346,6 +370,7 @@ function AdminLayoutContent() {
   // 檢查當前登入的使用者是否有 manager 權限
   const [adminCheck, setAdminCheck] = useState<AdminMeResult | null>(null)
   const [campusScope, setCampusScope] = useState(() => localStorage.getItem(campusScopeKey(currentClientCode())) || 'all')
+  const pageShown = useRef(false)
   useEffect(() => {
     if (!user) {
       setAdminCheck(null)
@@ -369,31 +394,33 @@ function AdminLayoutContent() {
 
   useEffect(() => {
     const adminUser = adminCheck?.user
-    if (!adminUser) return
-    const ownerKey = `${campusScopeKey(currentClientCode())}:owner`
-    if (localStorage.getItem(ownerKey) !== String(adminUser.id)) {
-      const defaultScope = adminUser.can_view_all_campuses ? 'all' : String(adminUser.campuses?.[0]?.id || 'all')
-      localStorage.setItem(ownerKey, String(adminUser.id))
-      localStorage.setItem(campusScopeKey(currentClientCode()), defaultScope)
-      setCampusScope(defaultScope)
-      if (campusScope !== defaultScope) window.location.reload()
+    if (!adminUser) {
+      // 重新確認權限期間頁面會卸載，下次顯示前再檢查一次範圍。
+      pageShown.current = false
       return
     }
-    const allowed = new Set((adminUser.campuses || []).map((campus) => String(campus.id)))
-    if (!adminUser.can_view_all_campuses && !allowed.size) return
-    if ((campusScope !== 'all' && !allowed.has(campusScope)) ||
-        (campusScope === 'all' && !adminUser.can_view_all_campuses && allowed.size)) {
-      const fallbackScope = adminUser.can_view_all_campuses ? 'all' : String(adminUser.campuses?.[0]?.id)
-      localStorage.setItem(campusScopeKey(currentClientCode()), fallbackScope)
-      setCampusScope(fallbackScope)
-      window.location.reload()
+    const scopeKey = campusScopeKey(currentClientCode())
+    const next = correctedCampusScope(adminUser, campusScope, localStorage.getItem(`${scopeKey}:owner`))
+    if (next !== null) {
+      localStorage.setItem(`${scopeKey}:owner`, String(adminUser.id))
+      localStorage.setItem(scopeKey, next)
+      if (next !== campusScope) {
+        // 已顯示的頁面會因 <Outlet key={campusScope}> 以新範圍重新掛載；先丟掉舊範圍的快取（不重抓）。
+        queryClient.removeQueries({ predicate: isCampusScopedQuery })
+        setCampusScope(next)
+        return
+      }
     }
-  }, [adminCheck, campusScope])
+    pageShown.current = true
+  }, [adminCheck, campusScope, queryClient])
 
   const changeCampusScope = (value: string) => {
+    // 先寫入 localStorage（X-Campus-ID 來源），再更新 state；頁面依新 key 重新掛載，
+    // 畫面資料與請求標頭一定是同一個範圍。這是使用者自己選擇的結果，不是自動重新載入。
     localStorage.setItem(campusScopeKey(currentClientCode()), value)
+    // 舊範圍的快取不可留給新頁面（staleTime 內會被當成新資料顯示）；只移除，不重抓。
+    queryClient.removeQueries({ predicate: isCampusScopedQuery })
     setCampusScope(value)
-    window.location.reload()
   }
 
   // 一進 console 頁面就把 pre_login_url 設好（不論有沒有登入）
@@ -455,7 +482,12 @@ function AdminLayoutContent() {
 
   // ============== 認證檢查 ==============
   // 載入中：spinner
-  if (authLoading || (user && adminCheck === null)) {
+  // 首次顯示前先更正失效的校區範圍，頁面一掛載就用正確範圍取資料。
+  const campusScopeStale = !!adminCheck?.user && !pageShown.current && (() => {
+    const next = correctedCampusScope(adminCheck.user, campusScope, localStorage.getItem(`${campusScopeKey(currentClientCode())}:owner`))
+    return next !== null && next !== campusScope
+  })()
+  if (authLoading || (user && adminCheck === null) || campusScopeStale) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-gray-50 dark:bg-gray-900">
         <div className="text-center">
@@ -672,7 +704,7 @@ function AdminLayoutContent() {
             <p>{logoutError}</p>
             <button type="button" disabled={loggingOut} onClick={() => logout(`${basePath}/console`)} className="mt-2 min-h-11 rounded-lg border border-current px-4 py-2 disabled:opacity-50">{loggingOut ? '登出中…' : '重試登出'}</button>
           </div>}
-          <Outlet />
+          <Outlet key={campusScope} />
         </main>
       </div>
     </div>
