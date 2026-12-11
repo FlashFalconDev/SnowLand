@@ -170,7 +170,7 @@ export function ResortDailyExport({ resorts, initial }: {
       const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url
-      link.download = `SnowLand-resort-daily-${form.start}-${form.end}${form.include_unpaid ? '-with-unpaid' : ''}.${format}`
+      link.download = `SnowLand-resort-daily-${form.start}-${form.end}${form.include_unpaid ? '-with-unpaid' : '-paid'}.${format}`
       link.click()
       setTimeout(() => URL.revokeObjectURL(url), 1000)
     } catch (exportError) {
@@ -182,7 +182,7 @@ export function ResortDailyExport({ resorts, initial }: {
   return (
     <section aria-labelledby="resort-daily-title" className="rounded-lg border border-gray-200 p-3 text-sm dark:border-gray-700">
       <h3 id="resort-daily-title" className="font-semibold">匯出每日雪場堂數／人數</h3>
-      <p className="mt-1 text-gray-600 dark:text-gray-300">依上課日期、雪場分列堂數、學員人次（每堂）、不重複學員與單板／雙板／未分類；團體班同時段只算一堂。預設只算已付款，不含取消、逾期與退款未付款、測試訂單。</p>
+      <p className="mt-1 text-gray-600 dark:text-gray-300">依上課日期、雪場分列堂數、學員人次（每堂）、不重複學員與單板／雙板／未分類；團體班同時段只算一堂。預設只算已付款，不含取消、逾期與退款未付款、測試訂單。只計已排教練的課；待確認付款算未付款。</p>
       <div className="mt-2 grid gap-3 sm:grid-cols-2 xl:grid-cols-6">
         <label>開始日期<input className={inputClass} type="date" value={form.start} onChange={event => setForm({ ...form, start: event.target.value })} /></label>
         <label>結束日期<input className={inputClass} type="date" value={form.end} onChange={event => setForm({ ...form, end: event.target.value })} /></label>

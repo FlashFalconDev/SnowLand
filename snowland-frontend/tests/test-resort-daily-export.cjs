@@ -57,7 +57,13 @@ const button = (tree, label) => find(tree, node => node.type === 'button' && nod
 
 async function main() {
   const html = renderToStaticMarkup(render())
-  for (const text of ['匯出每日雪場堂數／人數', '含未付款已排課', '匯出 CSV', '匯出 Excel', 'QA 雪場']) assert.ok(html.includes(text), text)
+  for (const text of ['只計已排教練的課；待確認付款算未付款', '匯出每日雪場堂數／人數', '含未付款已排課', '匯出 CSV', '匯出 Excel', 'QA 雪場']) assert.ok(html.includes(text), text)
+
+  // Default (paid only) file name matches the server's -paid suffix.
+  button(render(), '匯出 CSV').props.onClick()
+  await flush()
+  assert.deepEqual(downloads.splice(0), ['SnowLand-resort-daily-2026-12-01-2026-12-31-paid.csv'])
+  calls.splice(0)
 
   // Toggle include_unpaid and resort, then one click = one request.
   let tree = render()

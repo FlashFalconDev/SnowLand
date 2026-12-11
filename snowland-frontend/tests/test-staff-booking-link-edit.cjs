@@ -141,7 +141,8 @@ async function checkConsole() {
   const after = render('1:3')
   const html = renderToStaticMarkup(after)
   assert.match(html, /原試算金額 NT\$ 9,000/)
-  // 試算顯示每組新舊費用：堂數、課程費、教練費、裝備／其他、小計。
+  // 試算顯示每組新舊費用：堂數、課程費、教練費、裝備／語言、小計。
+  assert.match(html, />裝備／語言<\/th>/)
   assert.match(html, /第 1 組.*單板.*測試雪場/)
   assert.match(html, />原<\/th><td[^>]*>1 堂<\/td><td[^>]*>NT\$ 8,000<\/td><td[^>]*>NT\$ 2,000<\/td><td[^>]*>—<\/td><td[^>]*>NT\$ 10,000</)
   assert.match(html, />新<\/th><td[^>]*>1 堂<\/td><td[^>]*>NT\$ 9,000<\/td><td[^>]*>NT\$ 2,000<\/td><td[^>]*>NT\$ 1,000<\/td><td[^>]*>NT\$ 12,000</)

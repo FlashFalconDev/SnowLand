@@ -3,7 +3,7 @@ import { DisciplineBadge, disciplineFromText } from './DisciplineBadge'
 
 const money = (value: number | null | undefined) => value === null || value === undefined ? '—' : `NT$ ${value.toLocaleString()}`
 
-// 裝備與語言等其他費用合併成一欄；兩者都沒有資料時顯示 —。
+// 裝備費與語言費合併成一欄；兩者都沒有資料時顯示 —。
 const otherFees = (price: StaffBookingGroupPrice) =>
   price.equipment_fee === null && price.language_fee === null ? null : (price.equipment_fee || 0) + (price.language_fee || 0)
 
@@ -29,7 +29,7 @@ export function StaffPriceGroups({ groups }: { groups: StaffBookingPriceGroup[] 
       </p>
       <table className="mt-1 min-w-full text-xs">
         <thead><tr className="border-b border-gray-200 dark:border-gray-700">
-          {['', '堂數', '課程費', '教練費', '裝備／其他', '小計'].map(head => <th key={head} scope="col" className="whitespace-nowrap px-2 py-1 text-left font-semibold">{head}</th>)}
+          {['', '堂數', '課程費', '教練費', '裝備／語言', '小計'].map(head => <th key={head} scope="col" className="whitespace-nowrap px-2 py-1 text-left font-semibold">{head}</th>)}
         </tr></thead>
         <tbody>
           <PriceCells label="原" price={group.old} />
