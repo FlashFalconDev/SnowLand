@@ -60,6 +60,12 @@ export interface OrderReservation {
   candidate_status?: 'ok' | 'error'
   available_coaches?: OrderAvailableCoach[] | null
   unavailable_coaches?: OrderUnavailableCoach[] | null
+  designated_coach_check?: {
+    status: 'ok' | 'error'
+    coach_name?: string
+    reason_codes?: string[]
+    reason_details?: { code: string; message: string }[]
+  }
   bookings: OrderBooking[]
 }
 

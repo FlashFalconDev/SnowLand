@@ -4838,11 +4838,32 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         from booking.tenant_scope import require_open_booking_resorts
 
         snapshot = serializer.validated_data['cart_snapshot']
+        campus = serializer.validated_data.get('campus') or (link.campus if link.campus_id else None)
+        self._check_cart_coaches(link.client, campus, snapshot)
         try:
             require_open_booking_resorts((item['resort'] for item in snapshot), client=link.client)
             return staff_cart_price_preview(link, snapshot)
         except (PriceCalculationError, ValueError, KeyError, TypeError) as exc:
             raise ValidationError({'cart_snapshot': f'無法試算所選課程：{exc}'}) from exc
+
+    def _check_cart_coaches(self, client, campus, snapshot):
+        from booking.scheduler import CoachEligibilityError, require_coach_profile
+        from booking.tenant_scope import selected_coach_for_school
+
+        for item in snapshot:
+            try:
+                coach = selected_coach_for_school(item.get('coach'), client.pk)
+            except (ValueError, AttributeError):
+                continue  # Pricing reports unknown or closed coaches with its usual message.
+            if not coach:
+                continue
+            try:
+                require_coach_profile(
+                    coach, client_id=client.pk, campus_id=campus.pk if campus else None,
+                    language=item.get('language', 'zh') or 'zh',
+                )
+            except CoachEligibilityError as exc:
+                raise ValidationError({'cart_snapshot': str(exc), 'reason_codes': exc.reason_codes}) from exc
 
     @action(detail=True, methods=['post'], url_path='preview')
     @transaction.atomic

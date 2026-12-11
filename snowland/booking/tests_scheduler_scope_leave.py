@@ -277,21 +277,20 @@ class SchedulerScopeLeaveTests(TestCase):
         self.assert_preferred_rejected(coach)
 
     def test_public_booking_with_ineligible_preference_never_opens_payment(self):
+        # Checkout now applies the scheduler's language rule, so no order or payment is created.
         from copy import deepcopy
         from booking.models import Payment
         coach=self.coach();coach.languages=['en'];coach.save()
         self.coach()  # another qualified coach keeps the slot bookable while this one is ineligible
         self.resort.auto_scheduling_enabled=True;self.resort.save()
         body=deepcopy(self.payload);body['cart'][0]['coach']=coach.pk
+        groups=ReservationGroup.objects.count()
         result=self.api.post('/booking/snowland/api/create-reservation/',body,format='json')
-        self.assertEqual(result.status_code,200,result.data)
-        self.assertTrue(result.data['scheduling_failed'])
-        self.assertFalse(result.data['requires_payment'])
-        self.assertIn('語言或學員程度',result.data['conflict_details']['reason'])
-        group=ReservationGroup.objects.get(pk=result.data['reservation_group_ids'][0])
-        self.assertEqual(group.reservations.get().status,'auto_assignment_failed')
-        self.assertFalse(Booking.objects.filter(reservation__group=group,is_scheduled=True).exists())
-        self.assertFalse(Payment.objects.filter(reservation_group=group).exists())
+        self.assertEqual(result.status_code,400,result.data)
+        self.assertIn('語言不含中文',result.data['msg'])
+        self.assertEqual(result.data['reason_codes'],['missing_language'])
+        self.assertEqual(ReservationGroup.objects.count(),groups)
+        self.assertFalse(Payment.objects.exists())
 
     def test_template_named_coaches_are_a_restriction_not_only_priority(self):
         from booking.scheduler import get_feasible_coaches,coach_matches_course_template

@@ -85,6 +85,7 @@ class StaffLinkCapacityHoldTests(StaffHoldFixture, TestCase):
         first = Coach.objects.create(client=self.tenant, name='指定保留教練')
         other = Coach.objects.create(client=self.tenant, name='另一位教練')
         for coach in (first, other):  # both qualify, so the slot has three coaches
+            coach.campuses.add(self.campus)
             CoachResort.objects.create(coach=coach, resort=self.resort)
             CoachCourseLevel.objects.create(coach=coach, course_type=self.kind, ability_levels=['no_exp'])
         cart = self.cart_for(self.day)

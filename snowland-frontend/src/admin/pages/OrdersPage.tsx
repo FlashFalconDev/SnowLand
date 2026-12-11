@@ -28,6 +28,7 @@ import OrderCurrencySummary from '../components/OrderCurrencySummary'
 import OrderMarketingSource from '../components/OrderMarketingSource'
 import OrderReferrerPanel from '../components/OrderReferrerPanel'
 import OrderCoachAvailability from '../components/OrderCoachAvailability'
+import DesignatedCoachCheck from '../components/DesignatedCoachCheck'
 import { OrderCardPaymentPanel } from '../components/NewebpaySettingsPanel'
 import { settlementAmount } from '../../components/booking/SettlementSummary'
 import { formatPaymentValue, quoteJpyPreview } from '../../utils/settlementPreview'
@@ -1481,6 +1482,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                   {order.payment_status === 'paid'
                     ? '這筆訂單已付款，但課程尚未排課成功。請由行政重新指派可用教練，原付款紀錄保留，不需重複付款。'
                     : '這筆課程尚未排課成功。請先由行政確認可用教練與訂單付款狀態，再安排排課或調整日期。'}
+                  {r.designated_coach_check && <DesignatedCoachCheck check={r.designated_coach_check} />}
                 </div>
               )}
               {r.status === 'manually_assigned' && <p className="mt-3 rounded-lg bg-violet-50 p-3 text-sm leading-6 text-violet-800 dark:bg-violet-900/20 dark:text-violet-200">人工排定會保留現有教練。其他訂單自動排課時也會保留這個安排。要重新安排，請用這張訂單的「修改排課」。</p>}

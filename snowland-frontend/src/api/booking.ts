@@ -79,6 +79,8 @@ export const fetchCoaches = async (params: {
   courseDates?: string
   timeSlot?: number | string
   staff_link?: string
+  campus_id?: number | string
+  language?: string
 }): Promise<{ coach_list: any[]; courses?: any[]; unavailable_reason_zh?: string }> => {
   return api.get('/coaches/', { params })
 }
