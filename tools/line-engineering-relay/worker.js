@@ -21,6 +21,10 @@ const TAIPEI_OFFSET_MS = 8 * 60 * 60 * 1000;
 const LINE_SIGNATURE_LENGTH = 44;
 const MEDIA_PATH = "/media/";
 const MEDIA_TYPES = new Set(["image", "video", "file"]);
+const QUOTE_PREVIEW_LIMIT = 30;
+const QUOTE_PLACEHOLDERS = { image: "[圖片]", video: "[影片]", file: "[檔案]" };
+const QUOTE_MISSING = "回覆（原訊息未存）";
+const UNKNOWN_SENDER = "未知成員";
 const graphemes = new Intl.Segmenter("und", { granularity: "grapheme" });
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -210,8 +214,27 @@ async function readHistory(kv, keyScope, triggerIds, limit) {
   return { records: newest.records, interrupted: newest.interrupted || legacy.interrupted };
 }
 
+function quotePreview(record) {
+  if (typeof record.text !== "string") return QUOTE_PLACEHOLDERS[record.type] ?? `[${record.type}]`;
+  const text = record.text.replace(/\s+/g, " ").trim();
+  const parts = [...graphemes.segment(text)];
+  if (parts.length <= QUOTE_PREVIEW_LIMIT) return text;
+  return `${parts.slice(0, QUOTE_PREVIEW_LIMIT).map(({ segment }) => segment).join("")}…`;
+}
+
+// Returns the 「X 回覆 Y：…」 line for a reply record, or undefined for a non-reply.
+function replyLine(record, recordsById, names) {
+  const quotedId = record.quotedMessageId;
+  if (typeof quotedId !== "string" || !quotedId) return;
+  const quoted = recordsById.get(quotedId);
+  if (!quoted) return QUOTE_MISSING;
+  const nameOf = (userId) => names.get(userId) || UNKNOWN_SENDER;
+  return `${nameOf(record.userId)} 回覆 ${nameOf(quoted.userId)}：${quotePreview(quoted)}`;
+}
+
 function contextItem(record, triggerId, origin, exp, env) {
-  const { media, fileName, ...fields } = record;
+  // quoteToken is kept in KV for later LINE replies; the relay only needs quotedMessageId.
+  const { media, fileName, quoteToken, ...fields } = record;
   const taipeiTime = new Date(record.timestampMs + TAIPEI_OFFSET_MS).toISOString().slice(0, 19).replace("T", " ");
   const item = { ...fields, taipeiTime, isTrigger: record.messageId === triggerId };
   if (media) {
@@ -331,13 +354,23 @@ async function forwardEvent(trigger, group, history, origin, env) {
       .sort((a, b) => b.timestampMs - a.timestampMs ||
         (a.messageId === b.messageId ? 0 : a.messageId < b.messageId ? -1 : 1));
     const recentRecords = selected.slice(0, RECENT_LIMIT);
-    const userIds = new Set([trigger, ...recentRecords].map(({ userId }) => userId));
+    const recordsById = new Map(history.records.map((record) => [record.messageId, record]));
+    const quotedRecords = [trigger, ...recentRecords]
+      .map(({ quotedMessageId }) => recordsById.get(quotedMessageId))
+      .filter(Boolean);
+    const userIds = new Set([trigger, ...recentRecords, ...quotedRecords].map(({ userId }) => userId));
     const names = new Map(await Promise.all([...userIds].map(async (userId) =>
       [userId, await readSenderName(userId, group.groupId, env)])));
 
     const t = unixSeconds();
     const exp = t + positiveInteger(env.MEDIA_URL_TTL_SECONDS, MEDIA_TTL_SECONDS);
-    const makeItem = (record) => contextItem(record, trigger.messageId, origin, exp, env);
+    const makeItem = (record) => {
+      const item = contextItem(record, trigger.messageId, origin, exp, env);
+      const line = replyLine(record, recordsById, names);
+      if (line) item.replyLine = line;
+      return item;
+    };
+    const triggerReplyLine = replyLine(trigger, recordsById, names);
     const recent = recentRecords.map((record) => {
       const item = makeItem(record);
       item.text ??= null;
@@ -360,6 +393,7 @@ async function forwardEvent(trigger, group, history, origin, env) {
       : DEFAULT_RELAY_BYTES;
     const body = relayBody({
       source: "line",
+      ...(triggerReplyLine ? { replyLine: triggerReplyLine } : {}),
       text: trigger.text,
       timestamp: trigger.timestamp,
       timestampMs: trigger.timestampMs,
@@ -431,6 +465,11 @@ async function relayEvents(rawBody, origin, env) {
       timestampMs,
       type: message.type,
     };
+    // Only reply/quotable messages get these keys, so older-format records stay identical.
+    if (typeof message.quotedMessageId === "string" && message.quotedMessageId) {
+      record.quotedMessageId = message.quotedMessageId;
+    }
+    if (typeof message.quoteToken === "string" && message.quoteToken) record.quoteToken = message.quoteToken;
     if (message.type === "text" && typeof message.text === "string") {
       record.text = message.text;
     } else if (MEDIA_TYPES.has(message.type)) {
