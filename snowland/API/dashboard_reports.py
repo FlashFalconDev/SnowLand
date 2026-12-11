@@ -24,6 +24,50 @@ def csv_report(rows, filename):
     return response
 
 
+def xlsx_report(rows, filename, *, sheet_title):
+    """One-sheet workbook; every string is stored as text, never as a formula."""
+    from openpyxl import Workbook
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = sheet_title
+    for row in rows:
+        sheet.append([_ILLEGAL_SPREADSHEET_CHARACTERS.sub('', value) if isinstance(value, str) else value
+                      for value in row])
+        for cell in sheet[sheet.max_row]:
+            if isinstance(cell.value, str):
+                cell.data_type = 's'
+    stream = io.BytesIO()
+    book.save(stream)
+    response = HttpResponse(
+        stream.getvalue(), content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    )
+    response['Content-Disposition'] = f'attachment; filename="{filename}"'
+    response['Cache-Control'] = 'private, no-store'
+    return response
+
+
+DISCIPLINE_LABELS = (('snowboard', '單板'), ('ski', '雙板'), ('unknown', '未分類'))
+
+
+def resort_daily_export(data, *, file_format, start, end, include_unpaid):
+    header = ['日期', '雪場', '堂數', '學員人次（每堂）', '不重複學員（同預約同日算一次）']
+    header += [f'{label}堂數' for _, label in DISCIPLINE_LABELS]
+    header += [f'{label}人次' for _, label in DISCIPLINE_LABELS]
+    rows = [header]
+    for item in data:
+        rows.append([
+            item['date'], item['resort'], item['lessons'], item['student_visits'], item['distinct_students'],
+            *(item['lessons_by_discipline'][key] for key, _ in DISCIPLINE_LABELS),
+            *(item['student_visits_by_discipline'][key] for key, _ in DISCIPLINE_LABELS),
+        ])
+    scope = 'with-unpaid' if include_unpaid else 'paid'
+    filename = f'SnowLand-resort-daily-{start}-{end}-{scope}.{file_format}'
+    if file_format == 'csv':
+        return csv_report(rows, filename)
+    return xlsx_report(rows, filename, sheet_title='每日雪場堂數')
+
+
 def dashboard_report(data, *, file_format, start, end, date_basis, resort_name):
     rows = [
         ['SnowLand 營運統計'],

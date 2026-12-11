@@ -254,3 +254,84 @@ def coach_workload_lessons(*, tenant, coach, campus_ids, start, end, resort, sch
         'lessons': rows,
         'total_seconds': sum(item['seconds'] for item in rows),
     }
+
+
+NO_RESORT_LABEL = '未填雪場'
+
+
+def resort_daily(*, tenant, campus_ids, start, end, resort, schedule_statuses, include_unpaid=False):
+    """Lessons and students per (lesson date, resort).
+
+    Booking.date is the lesson's calendar date; the request's start/end are
+    read as those dates (Asia/Taipei, same as the coach workload report).
+    Uses the coach workload lesson rules. Default counts only orders whose
+    latest payment is paid; include_unpaid also counts unpaid scheduled
+    lessons that workload_lessons keeps (it still drops cancelled, expired or
+    refunded unpaid, test, photo and soft-deleted rows).
+
+    - lessons: a shared class counts once per (class, date, time); a private
+      lesson once per booking (same key as workload_slots).
+    - student_visits: sum of reservation.number_of_people over every lesson row.
+    - distinct_students: number_of_people counted once per reservation per day,
+      so a group taking a morning and an afternoon lesson counts once.
+    """
+    if start > end:
+        return []
+    lessons = workload_lessons(
+        tenant=tenant, campus_ids=campus_ids, start=start, end=end, resort=resort,
+        schedule_statuses=schedule_statuses,
+    )
+    if not include_unpaid:
+        lessons = lessons.filter(payment_status='paid')
+    fields = (
+        'pk', 'reservation_id', 'reservation__shared_course_class_id', 'date', 'start_time', 'end_time',
+        'reservation__resort_id', 'reservation__resort__display_name', 'reservation__resort__display_order',
+        'reservation__number_of_people',
+        'course_template_id', 'course_template__course_type__name', 'course_template__course_type__category__name',
+        'reservation__course_type__name', 'reservation__course_type__category__name', 'course_type', 'course_name',
+    )
+    rows = {}
+    for values in lessons.order_by('pk').values_list(*fields).iterator():
+        row = dict(zip(fields, values))
+        day = row['date']
+        key = (day, row['reservation__resort_id'])
+        entry = rows.get(key)
+        if entry is None:
+            entry = rows[key] = {
+                'date': day,
+                'resort_id': row['reservation__resort_id'],
+                'resort': row['reservation__resort__display_name'] or NO_RESORT_LABEL,
+                'order': row['reservation__resort__display_order'],
+                'lesson_keys': {}, 'student_visits': 0, 'reservations': {},
+                'visits_by_discipline': dict.fromkeys(DISCIPLINES, 0),
+            }
+        if row['course_template_id']:
+            names = (row['course_template__course_type__category__name'], row['course_template__course_type__name'])
+        else:
+            names = (row['reservation__course_type__category__name'], row['reservation__course_type__name'])
+        discipline = report_discipline(*names, row['course_type'], row['course_name'])
+        shared_id = row['reservation__shared_course_class_id']
+        lesson_key = (shared_id, row['start_time'], row['end_time']) if shared_id else (row['pk'],)
+        entry['lesson_keys'].setdefault(lesson_key, discipline)
+        people = row['reservation__number_of_people'] or 0
+        entry['student_visits'] += people
+        entry['visits_by_discipline'][discipline] += people
+        entry['reservations'][row['reservation_id']] = people
+    result = []
+    for entry in sorted(rows.values(), key=lambda item: (
+        item['date'], item['resort_id'] is None, item['order'] if item['order'] is not None else 0, item['resort'],
+    )):
+        by_discipline = dict.fromkeys(DISCIPLINES, 0)
+        for discipline in entry['lesson_keys'].values():
+            by_discipline[discipline] += 1
+        result.append({
+            'date': entry['date'].isoformat(),
+            'resort_id': entry['resort_id'],
+            'resort': entry['resort'],
+            'lessons': len(entry['lesson_keys']),
+            'student_visits': entry['student_visits'],
+            'distinct_students': sum(entry['reservations'].values()),
+            'lessons_by_discipline': by_discipline,
+            'student_visits_by_discipline': entry['visits_by_discipline'],
+        })
+    return result
