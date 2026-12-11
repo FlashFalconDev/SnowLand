@@ -64,8 +64,8 @@ WEEKDAY = re.compile(r'[(（][^)）]{0,6}[)）]|星期.|週.|周.')
 NAME_NOISE = re.compile(r'[\s.．・·･•]+')
 CONTROL = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
 # Numbers the system gives itself (ReservationGroup.save); anything else in order_number came from import_snowland_orders.
-SYSTEM_NUMBER = re.compile(r'SL-\d{8}-\d{6}')
-SYSTEM_NUMBER_SQL = r'^SL-[0-9]{8}-[0-9]{6}$'
+SYSTEM_NUMBER = re.compile(r'SL-\d{8}-\d{6,}')
+SYSTEM_NUMBER_SQL = r'^SL-[0-9]{8}-[0-9]{6,}$'
 
 
 class DateProblem(ValueError):

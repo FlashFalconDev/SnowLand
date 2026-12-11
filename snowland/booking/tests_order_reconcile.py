@@ -17,7 +17,7 @@ from Control.models import TenantStaffMembership
 from Coursekit.models import CourseCategory, CourseTemplate, CourseType
 from Resorts.models import Campus, Resorts
 from booking.models import Booking, Payment, Reservation, ReservationGroup
-from booking.order_import.reconcile import name_key, order_key, parse_dates, DateProblem
+from booking.order_import.reconcile import name_key, order_key, parse_dates, is_legacy_number, DateProblem
 
 D1, D2, D3 = date(2027, 1, 10), date(2027, 1, 11), date(2027, 1, 12)
 
@@ -288,6 +288,17 @@ class ReconcileGradeTests(ReconcileFixtures, TestCase):
         data = self.result(text='單號,日期\n2627-071,2027/01/10\nX-1,2027/01/12')
         self.assertEqual([order['id'] for order in data['system_only']], [legacy.pk])
         self.assertNotIn(listed_legacy.pk, [order['id'] for order in data['system_only']])
+
+    def test_system_number_with_seven_digit_id_is_not_legacy(self):
+        # 審查第 2 輪建議 1：id 超過 999999 時系統單號是 7 位數，不能被當成 legacy 舊單號。
+        self.assertFalse(is_legacy_number('SL-20270110-1234567'))
+        self.assertFalse(is_legacy_number('SL-20270110-000123'))
+        self.assertTrue(is_legacy_number('SL-20270110-12345'))
+        big = self.order('大編號系統單', [D2])
+        ReservationGroup.objects.filter(pk=big.pk).update(order_number='SL-20270111-1234567')
+        legacy = self.order('舊指令單', [D2], legacy_number='2627-080')
+        data = self.result(text='單號,日期\nX-1,2027/01/10\nX-2,2027/01/12')
+        self.assertEqual([order['id'] for order in data['system_only']], [legacy.pk])
 
     def test_cross_tenant_orders_are_invisible(self):
         other = Client.objects.create(name='其他學校', internal_code='other')
