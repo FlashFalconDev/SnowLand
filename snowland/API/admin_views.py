@@ -33,6 +33,7 @@ from collections import defaultdict
 from zoneinfo import ZoneInfo
 import json
 import logging
+import re
 
 from Client.models import Client, SiteContent
 from Client.tenant_settings import (
@@ -3846,10 +3847,57 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             qs = qs.defer('waiver_document_snapshot')
         # Every join above is a forward FK and history checks are EXISTS
         # subqueries, so each member is one row without DISTINCT.  Do not order
-        # by a related booking date: that would repeat a member per course day.
+        # by a related booking date join: that would repeat a member per course
+        # day.  Course dates are read through scalar subqueries instead.
+        if self.action == 'list':
+            qs = self._with_course_date_order(qs)
+            course_date = self._course_date_param(self.request)
+            if isinstance(course_date, date):
+                qs = qs.annotate(on_course_date=Exists(
+                    self._live_course_bookings().filter(date=course_date)
+                ))
+            return qs.order_by(
+                F('next_course_date').asc(nulls_last=True),
+                F('last_course_date').desc(nulls_last=True),
+                'id',
+            )
         return qs.order_by('id')
 
     INSURANCE_PAGE_SIZE = 20
+    PAGING_REQUIRED_MSG = '系統已更新，請重新整理頁面'
+    _ISO_DAY = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+
+    @staticmethod
+    def _live_course_bookings():
+        """Bookings that count as course days, matching insurance_course_dates()."""
+        return Booking.objects.filter(
+            reservation_id=OuterRef('reservation_id'), is_deleted=False,
+        ).exclude(reservation__status__in=('cancelled', 'deleted'))
+
+    @classmethod
+    def _with_course_date_order(cls, qs):
+        # Nearest course first: the earliest course day from today on; rows
+        # whose days are all past follow, most recent first; rows without any
+        # live course day go last.  Ties break on id.
+        today = timezone.localdate()
+        days = cls._live_course_bookings()
+        return qs.annotate(
+            next_course_date=Subquery(days.filter(date__gte=today).order_by('date').values('date')[:1]),
+            last_course_date=Subquery(days.filter(date__lt=today).order_by('-date').values('date')[:1]),
+        )
+
+    @classmethod
+    def _course_date_param(cls, request):
+        """Parsed course_date, None when absent, or 'invalid' when no course day can match it."""
+        raw = (request.query_params.get('course_date') or '').strip()
+        if not raw:
+            return None
+        if cls._ISO_DAY.match(raw):
+            try:
+                return date.fromisoformat(raw)
+            except ValueError:
+                pass
+        return 'invalid'
 
     @staticmethod
     def _insurance_summary(evaluator, member):
@@ -3911,9 +3959,12 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                 row[key] or '' for key in ('member_name', 'sn', 'order_number', 'campus_name')
             ).lower()]
         filtered_rows = rows
-        course_date = (params.get('course_date') or '').strip()
-        if course_date:
-            rows = [row for row in rows if course_date in row['course_dates']]
+        course_date = self._course_date_param(request)
+        if course_date == 'invalid':
+            rows = []
+        elif course_date:
+            # get_queryset() marked the day's members in SQL (on_course_date).
+            rows = [row for row in rows if row['member'].on_course_date]
         return status_rows, filtered_rows, rows
 
     @classmethod
@@ -3941,6 +3992,12 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
 
     def list(self, request, *args, **kwargs):
         params = request.query_params
+        if params.get('export') != 'csv' and not params.get('page_size'):
+            # Release 62 and older tabs ask for the whole list without paging.
+            # Answer before reading any row: a silent first page would hide
+            # most course days from that tab's calendar.
+            return Response({'code': 400, 'msg': self.PAGING_REQUIRED_MSG, 'error': 'paging_required'},
+                            status=status.HTTP_400_BAD_REQUEST)
         context = {**self.get_serializer_context(), 'insurance_access': insurance_record_access(request), 'waiver_documents': {}}
         status_rows, filtered_rows, rows = self._filtered_summaries(request, context)
         snowland = request.tenant.internal_code == 'snowland'

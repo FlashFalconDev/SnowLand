@@ -26,7 +26,7 @@ class AssistantDocumentTests(TestCase):
         self.url = '/api/admin/snowland/insurance-records/'
 
     def test_assistant_can_view_but_not_complete_or_patch_documents(self):
-        listed = self.api.get(self.url)
+        listed = self.api.get(self.url, {'page_size': 100})
         self.assertEqual(listed.status_code, 200)
         detail = self.api.get(f'{self.url}{self.member.pk}/')
         self.assertEqual(detail.status_code, 200)
@@ -45,7 +45,7 @@ class AssistantDocumentTests(TestCase):
     def test_headquarters_can_mark_status_without_fabricating_signed_waiver(self):
         api = APIClient()
         api.force_authenticate(self.superuser)
-        self.assertTrue(api.get(self.url).data['data']['list'][0]['can_mark_complete'])
+        self.assertTrue(api.get(self.url, {'page_size': 100}).data['data']['list'][0]['can_mark_complete'])
         for field in ('insurance', 'waiver'):
             result = api.post(f'{self.url}{self.member.pk}/complete/', {'field':field}, format='json')
             self.assertEqual(result.status_code, 200, result.data)
@@ -61,7 +61,7 @@ class AssistantDocumentTests(TestCase):
         url = f'{self.url}{self.member.pk}/complete/'
         denied = api.post(url, {'field':'insurance'}, format='json')
         self.assertEqual(denied.status_code, 403, denied.data)
-        api.get(self.url)
+        api.get(self.url, {'page_size': 100})
         allowed = api.post(url, {'field':'insurance'}, format='json', HTTP_X_CSRFTOKEN=api.cookies['csrftoken'].value)
         self.assertEqual(allowed.status_code, 200, allowed.data)
 
@@ -75,4 +75,4 @@ class AssistantDocumentTests(TestCase):
         self.member.user = user
         self.member.save(update_fields=['user'])
         self.assertEqual(self.api.get(detail_url).data['member_email'], user.email)
-        self.assertNotIn('member_email', self.api.get(self.url).data['data']['list'][0])
+        self.assertNotIn('member_email', self.api.get(self.url, {'page_size': 100}).data['data']['list'][0])

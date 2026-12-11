@@ -190,8 +190,8 @@ class InsuranceIdentityApiTests(InsuranceIdentityFixtures, TestCase):
         copy = self.admin.get(self.detail_url + 'document-number/')
         self.assertEqual(copy.data['id_number'], LEGACY)
         self.assertEqual(copy['Cache-Control'], 'no-store')
-        self.assertEqual(self.admin.get(ADMIN_URL + '?status=missing').data['data']['total'], 1)
-        self.assertEqual(self.admin.get(ADMIN_URL + '?status=completed').data['data']['total'], 0)
+        self.assertEqual(self.admin.get(ADMIN_URL + '?status=missing&page_size=100').data['data']['total'], 1)
+        self.assertEqual(self.admin.get(ADMIN_URL + '?status=completed&page_size=100').data['data']['total'], 0)
         self.assertEqual(self.admin.post(self.detail_url + 'complete/', {'field': 'insurance'}, format='json').status_code, 409)
         result = self.admin.post(self.detail_url + 'processing/',
             premium_data(None, status='insured', confirm_insured=True), format='json')

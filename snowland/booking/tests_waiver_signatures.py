@@ -164,7 +164,7 @@ class HandwrittenWaiverTests(TestCase):
         editor = APIClient()
         editor.force_authenticate(User.objects.create_superuser('qa-insurance-update'))
         records = '/api/admin/snowland/insurance-records/'
-        missing = editor.get(records, {'status': 'missing'})
+        missing = editor.get(records, {'status': 'missing', 'page_size': 100})
         self.assertEqual(missing.status_code, 200, missing.data)
         row, = missing.data['data']['list']
         self.assertEqual(row['id'], self.member.pk)

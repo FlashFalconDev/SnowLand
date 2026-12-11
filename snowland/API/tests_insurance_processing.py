@@ -50,7 +50,7 @@ class InsuranceProcessingTests(TestCase):
     def test_eligibility_requires_an_explicit_boolean_on_an_active_tenant_row(self):
         listing = '/api/admin/snowland/insurance-records/'
         self.assertEqual(self.report('ineligible').status_code, 400)
-        self.assertIs(self.api.get(listing).data['data']['insurance_eligibility_enabled'], False)
+        self.assertIs(self.api.get(listing, {'page_size': 100}).data['data']['insurance_eligibility_enabled'], False)
         row = self.configure_eligibility(another_setting='keep')
         ModuleSetting.objects.create(client=self.other_tenant, module=row.module,
                                      settings={'insurance_eligibility_enabled': True})
@@ -70,7 +70,7 @@ class InsuranceProcessingTests(TestCase):
         self.assertEqual(self.report('ineligible').status_code, 400)
         row.module.is_active = True
         row.module.save(update_fields=['is_active'])
-        self.assertIs(self.api.get(listing).data['data']['insurance_eligibility_enabled'], True)
+        self.assertIs(self.api.get(listing, {'page_size': 100}).data['data']['insurance_eligibility_enabled'], True)
         self.assertEqual(self.report('ineligible').status_code, 200)
         row.refresh_from_db()
         self.assertEqual(row.settings['another_setting'], 'keep')
@@ -185,14 +185,14 @@ class InsuranceProcessingTests(TestCase):
         self.member.save(update_fields=['insurance_processing_status'])
         other = MemberDetail.objects.create(reservation=self.member.reservation)
         url = '/api/admin/snowland/insurance-records/'
-        default = self.api.get(url, {'status': 'all'}).data['data']
+        default = self.api.get(url, {'status': 'all', 'page_size': 100}).data['data']
         self.assertEqual([row['id'] for row in default['list']], [other.pk])
-        self.assertEqual(self.api.get(url, {'processing_status': 'ineligible'}).data['data']['list'], [])
-        all_rows = self.api.get(url, {'status': 'all', 'include_ineligible': '1'}).data['data']
+        self.assertEqual(self.api.get(url, {'processing_status': 'ineligible', 'page_size': 100}).data['data']['list'], [])
+        all_rows = self.api.get(url, {'status': 'all', 'include_ineligible': '1', 'page_size': 100}).data['data']
         self.assertIs(all_rows['insurance_eligibility_enabled'], False)
         self.assertEqual({row['id']: row['insurance_processing_status'] for row in all_rows['list']},
                          {self.member.pk: 'ineligible', other.pk: 'pending'})
-        filters = {'processing_status': 'ineligible', 'include_ineligible': '1'}
+        filters = {'processing_status': 'ineligible', 'include_ineligible': '1', 'page_size': 100}
         filtered = self.api.get(url, filters).data['data']
         self.assertEqual([row['id'] for row in filtered['list']], [self.member.pk])
         self.assertEqual(self.api.get(self.url).data['insurance_eligibility'], {'can_mark': False, 'can_restore': True})

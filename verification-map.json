@@ -425,8 +425,8 @@
       "checks": [
         {
           "id": "api-eligibility-and-recheck",
-          "command": "cd snowland; python manage.py test API.tests_insurance_processing API.tests_insurance_reminders API.tests_order_amendment_confirm API.tests_staff_positions API.tests_console_permissions booking.tests_shared_course_booking --settings=snowland.test_settings",
-          "expected": "租戶開關、職位與校區範圍控制標記及復原，舊版本回 409。標記時保留已填保費並拒絕新正保費。保險提醒預覽與寄送皆被拒，聲明書提醒可用。需重核的改期或換課留底並回對資料中，會員 API 回傳待行政確認的通用狀態。"
+          "command": "cd snowland; python manage.py test API.tests_insurance_processing API.tests_insurance_reminders API.tests_admin_list_paging API.tests_order_amendment_confirm API.tests_staff_positions API.tests_console_permissions booking.tests_shared_course_booking --settings=snowland.test_settings",
+          "expected": "名單依最近上課日再依 id 排序，選日期以 SQL 篩選且結果與既有上課日規則一致，查詢數不隨筆數增加；缺 page_size 的列表回 400「系統已更新，請重新整理頁面」，CSV 匯出不受影響。租戶開關、職位與校區範圍控制標記及復原，舊版本回 409。標記時保留已填保費並拒絕新正保費。保險提醒預覽與寄送皆被拒，聲明書提醒可用。需重核的改期或換課留底並回對資料中，會員 API 回傳待行政確認的通用狀態。"
         },
         {
           "id": "frontend-insurance-eligibility",

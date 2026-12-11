@@ -3,12 +3,13 @@
 Regression for the 2026-12-10 incident: the insurance list loaded every record
 and looked permissions up per row, blocking the single gunicorn worker.
 """
-from datetime import date
+from datetime import date, timedelta
 
 from django.contrib.auth.models import User
 from django.db import connection
 from django.test import TestCase
 from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from API import tests_campus_scope as fixtures
@@ -46,9 +47,17 @@ class InsuranceListPagingTests(TestCase):
         self.api.force_authenticate(User.objects.get(pk=self.manager.pk))
 
     def get(self, **params):
-        response = self.api.get(INSURANCE_URL, {'status': 'all', **params})
+        response = self.api.get(INSURANCE_URL, {'status': 'all', 'page_size': 20, **params})
         self.assertEqual(response.status_code, 200, getattr(response, 'data', None))
         return response.data['data']
+
+    def add_member(self, name, days, *, deleted_days=(), reservation_status='created', **fields):
+        reservation = Reservation.objects.create(group=self.group, status=reservation_status)
+        for day in days:
+            Booking.objects.create(reservation=reservation, date=day, start_time='09:00', end_time='13:00')
+        for day in deleted_days:
+            Booking.objects.create(reservation=reservation, date=day, start_time='09:00', end_time='13:00', is_deleted=True)
+        return MemberDetail.objects.create(reservation=reservation, insurance_data={'full_name': name}, **fields)
 
     def test_list_returns_one_page_with_meta(self):
         members = self.add_members(25)
@@ -82,6 +91,115 @@ class InsuranceListPagingTests(TestCase):
         dated = self.get(course_date='2026-12-21')
         self.assertEqual({row['id'] for row in dated['list']}, {member.pk for member in insured})
         self.assertEqual(self.get(course_date='2026-12-22')['total'], 0)
+
+    def test_list_orders_by_nearest_course_date_then_id(self):
+        today = timezone.localdate()
+        day = lambda offset: today + timedelta(days=offset)
+        old_past = self.add_member('QA 上週', [day(-5)])
+        far = self.add_member('QA 下月', [day(10)])
+        soon = self.add_member('QA 後天', [day(2)])
+        today_member = self.add_member('QA 今天', [day(0)])
+        # Multi-day: a past day does not hide the upcoming one.
+        mixed = self.add_member('QA 跨期', [day(-3), day(20)])
+        no_days = self.add_member('QA 已刪堂次', [], deleted_days=[day(1)])
+        cancelled = self.add_member('QA 已取消', [day(1)], reservation_status='cancelled')
+        soon_later_id = self.add_member('QA 後天二', [day(2)])
+        recent_past = self.add_member('QA 昨天', [day(-1)])
+        # A deleted booking nearer than the live one is ignored.
+        shifted = self.add_member('QA 改期', [day(5)], deleted_days=[day(1)])
+
+        expected = [today_member, soon, soon_later_id, shifted, far, mixed, recent_past, old_past, no_days, cancelled]
+        data = self.get(page_size=100)
+        self.assertEqual([row['id'] for row in data['list']], [member.pk for member in expected])
+        # Paging follows the same order, so page 1 shows the nearest course days.
+        first = self.get(page_size=4)
+        second = self.get(page_size=4, page=2)
+        self.assertEqual([row['id'] for row in first['list'] + second['list']], [member.pk for member in expected[:8]])
+        # The same order reaches the CSV export.
+        csv = self.api.get(INSURANCE_URL, {'status': 'all', 'export': 'csv'}).content.decode('utf-8-sig')
+        positions = [csv.index(member.insurance_data['full_name'] + ',') for member in expected]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_sql_course_date_filter_matches_the_python_course_dates(self):
+        from booking.insurance_cutoff import insurance_course_dates
+
+        today = timezone.localdate()
+        day = lambda offset: today + timedelta(days=offset)
+        self.add_member('QA 單日', [day(1)])
+        self.add_member('QA 多日', [day(1), day(2), day(3)])
+        self.add_member('QA 同日兩堂', [day(2), day(2)])
+        self.add_member('QA 刪一堂', [day(3)], deleted_days=[day(1)])
+        self.add_member('QA 全刪', [], deleted_days=[day(2)])
+        self.add_member('QA 取消', [day(1), day(2)], reservation_status='cancelled')
+        self.add_member('QA 刪除預約', [day(2)], reservation_status='deleted')
+        self.add_member('QA 完成', [day(-1), day(1)], reservation_status='completed')
+        self.add_member('QA 不符', [day(1)], insurance_processing_status='ineligible')
+        self.add_member('QA 已保', [day(2)], insurance_processing_status='insured')
+        self.add_member('QA 過去', [day(-2)])
+
+        candidates = [str(day(offset)) for offset in range(-3, 5)]
+        invalid = ['2026-12-1', '20261212', 'not-a-day', '2026-02-30', ' ']
+        scopes = [{}, {'include_ineligible': '1'}, {'status': 'missing'}, {'processing_status': 'insured'}, {'search': 'QA 多'}]
+        for scope in scopes:
+            base = self.get(page_size=100, **scope)
+            self.assertEqual(base['total'], len(base['list']))
+            members = MemberDetail.objects.select_related('reservation').in_bulk([row['id'] for row in base['list']])
+            for value in candidates + invalid:
+                # The previous Python filter: a blank value is no filter, otherwise
+                # str(day) must be one of the row's course dates.
+                expected = [row['id'] for row in base['list']
+                            if not value.strip() or value.strip() in [str(d) for d in insurance_course_dates(members[row['id']].reservation)]]
+                dated = self.get(page_size=100, course_date=value, **scope)
+                with self.subTest(scope=scope, course_date=value):
+                    self.assertEqual([row['id'] for row in dated['list']], expected)
+                    self.assertEqual(dated['total'], len(expected))
+                    # The calendar still counts every day in scope, not only the selected one.
+                    self.assertEqual(dated['calendar'], base['calendar'])
+                    if value in base['calendar']:
+                        self.assertEqual(dated['total'], base['calendar'][value]['total'])
+
+    def test_course_date_query_count_does_not_grow_with_rows(self):
+        self.sign_in_insurance_staff()
+        target = date(2026, 12, 21)
+        self.add_members(3, day=target)
+        self.add_members(3)
+        self.get(course_date=str(target))  # warm process-level caches
+        small, small_data = self.query_count(page_size=100, course_date=str(target))
+        self.assertEqual(small_data['total'], 3)
+        self.add_members(20, day=target)
+        self.add_members(20)
+        large, large_data = self.query_count(page_size=100, course_date=str(target))
+        self.assertEqual(large_data['total'], 23)
+        self.assertEqual(large_data['calendar']['2026-12-20']['total'], 23)
+        self.assertEqual(small, large)
+
+    def test_list_without_page_size_asks_to_reload(self):
+        self.add_members(25)
+        # Release 62 tabs call ?status=all with no paging parameters at all.
+        for params in ({'status': 'all'}, {}, {'status': 'missing', 'include_ineligible': '1'},
+                       {'status': 'all', 'page': 1}, {'status': 'all', 'page_size': ''}):
+            with self.subTest(params=params), CaptureQueriesContext(connection) as queries:
+                response = self.api.get(INSURANCE_URL, params)
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.data['msg'], '系統已更新，請重新整理頁面')
+            self.assertEqual(response.data['error'], 'paging_required')
+            self.assertNotIn('data', response.data)
+            # Rejected before the member rows are read.
+            self.assertFalse(any('booking_memberdetail' in q['sql'].lower() for q in queries.captured_queries))
+
+    def test_list_without_page_size_still_requires_permission(self):
+        self.api.force_authenticate(None)
+        self.assertIn(self.api.get(INSURANCE_URL, {'status': 'all'}).status_code, (401, 403))
+
+    def test_csv_export_without_page_size_still_returns_every_row(self):
+        self.add_members(25)
+        response = self.api.get(INSURANCE_URL, {'status': 'all', 'export': 'csv'})
+        self.assertEqual(response.status_code, 200)
+        csv = response.content.decode('utf-8-sig')
+        self.assertEqual(sum(f'QA 學員 {index:02d},' in csv for index in range(25)), 25)
+        dated = self.api.get(INSURANCE_URL, {'status': 'all', 'export': 'csv', 'course_date': '2026-12-21'})
+        self.assertEqual(dated.status_code, 200)
+        self.assertNotIn('QA 學員', dated.content.decode('utf-8-sig'))
 
     def test_calendar_counts_cover_every_filtered_row_not_just_the_page(self):
         self.add_members(25)

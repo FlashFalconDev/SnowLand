@@ -886,7 +886,7 @@ function InsurancePanel() {
   }, [search, appliedSearch])
   // Filters, search and paging run on the server; the console never loads the whole list.
   const query = { status, includeIneligible: showIneligible, processingStatus, courseDate: selectedDate, search: appliedSearch, page }
-  const { data, isLoading, isError, refetch } = useQuery({
+  const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['admin', 'insurance-records', query],
     queryFn: () => fetchInsuranceRecords(query),
     placeholderData: keepPreviousData,
@@ -933,7 +933,7 @@ function InsurancePanel() {
         <input aria-label="搜尋學員、訂單或校區" className={`${inputClass} sm:max-w-xs`} placeholder="搜尋學員、訂單或校區" value={search} onChange={event => setSearch(event.target.value)} />
       </div>
     </div>
-    {isLoading ? <Loader2 aria-label="載入資料中" className="mt-4 animate-spin" /> : isError ? <div role="alert" className="mt-4 text-sm text-red-600 dark:text-red-400">資料載入失敗，請稍後重試。<button className="ml-3 min-h-11 underline" onClick={() => refetch()}>重新載入</button></div> : <>
+    {isLoading ? <Loader2 aria-label="載入資料中" className="mt-4 animate-spin" /> : isError ? <div role="alert" className="mt-4 text-sm text-red-600 dark:text-red-400">{insuranceListError(error)}<button className="ml-3 min-h-11 underline" onClick={() => refetch()}>重新載入</button></div> : <>
       <InsuranceCalendar counts={data?.calendar ?? {}} showIneligible={showIneligible} selectedDate={selectedDate} onSelect={date=>{setSelectedDate(date);setPage(1);setExpandedId(null)}} />
       <div className="mt-4 space-y-3">{visibleRows.map(row => <div key={row.id} className="rounded-lg border border-gray-200 p-4 dark:border-gray-700">
         <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
@@ -955,6 +955,13 @@ function InsurancePanel() {
     </>}
     {reminder && <InsuranceReminderDialog {...reminder} onClose={()=>{setReminder(null);qc.invalidateQueries({queryKey:['admin','insurance-records']})}} />}
   </section>
+}
+
+// The server explains errors it can name (e.g. 「系統已更新，請重新整理頁面」 for a request
+// without paging); timeouts and network errors keep the generic text.
+function insuranceListError(error: unknown) {
+  const msg = (error as { response?: { data?: { msg?: unknown } } } | null)?.response?.data?.msg
+  return typeof msg === 'string' && msg.trim() ? msg : '資料載入失敗，請稍後重試。'
 }
 
 function PreCourseAnswerSummary({ snapshot }: {snapshot?: PreCourseFormSnapshot}) {

@@ -214,12 +214,12 @@ class InsuranceReminderTests(TestCase):
 
     def test_old_signature_requires_resign_and_is_not_filtered_as_complete(self):
         self.old_signed_waiver()
-        listed = self.api.get('/api/admin/snowland/insurance-records/', {'status':'missing'})
+        listed = self.api.get('/api/admin/snowland/insurance-records/', {'status':'missing', 'page_size':100})
         rows = listed.data['data']['list']
         self.assertIn(self.member.pk, [row['id'] for row in rows])
         row = next(row for row in rows if row['id'] == self.member.pk)
         self.assertTrue(row['waiver_requires_resign'])
-        completed = self.api.get('/api/admin/snowland/insurance-records/', {'status':'completed'})
+        completed = self.api.get('/api/admin/snowland/insurance-records/', {'status':'completed', 'page_size':100})
         self.assertNotIn(self.member.pk, [row['id'] for row in completed.data['data']['list']])
         self.assertEqual(self.api.get(self.url, {'field':'waiver'}).status_code, 200)
 
