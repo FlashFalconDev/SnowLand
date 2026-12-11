@@ -120,8 +120,10 @@ class Coach(models.Model):
         verbose_name='時數比例',
         help_text='自動排課比較整季時數時，以時數除以此比例。1.10 表示可比別人多接 10%。',
     )
-    snowboard_share_pct = models.PositiveSmallIntegerField(
-        null=True, blank=True, validators=[MaxValueValidator(100)],
+    # Signed on purpose: a positive integer field adds a CHECK constraint, which makes
+    # MySQL copy the coach table instead of adding the column instantly.
+    snowboard_share_pct = models.SmallIntegerField(
+        null=True, blank=True, validators=[MinValueValidator(0), MaxValueValidator(100)],
         verbose_name='單板占比目標（%）',
         help_text='整季單板時數占比目標，只在時數相近時作為次要考量；留空表示不套用。',
     )
