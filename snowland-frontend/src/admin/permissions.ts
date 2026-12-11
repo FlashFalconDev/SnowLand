@@ -56,6 +56,13 @@ export function canApplyForVehiclePettyCash(user: AdminUser | null | undefined):
   return user?.is_coach === true && user.vehicle_petty_cash_apply === true
 }
 
+/** Mirrors API/bank_reconcile.py can_reconcile: all-campus HQ/assistant staff with order_payments. */
+export function canPreviewBankReconcile(user: AdminUser | null | undefined): boolean {
+  if (!hasAdminPermission(user, 'order_payments')) return false
+  if (user?.is_superuser) return true
+  return !!user?.is_manager && ['', 'hq_admin', 'assistant'].includes(user.role || '') && user.can_view_all_campuses === true
+}
+
 export function canPrepareStaffBooking(user: AdminUser | null | undefined): boolean {
   return user?.is_coach === true || hasAdminPermission(user, 'booking_links')
 }

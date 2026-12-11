@@ -69,6 +69,7 @@ from .vehicle_views import VehicleDesk, VehicleFile, coach_lesson_resorts
 from .petty_cash import PettyCashDecision, PettyCashDesk, PettyCashExport, PettyCashLedger, PettyCashReceipt
 from .insurance_ledger import InsuranceLedgerAdminViewSet
 from .order_import import OrderImportAdminViewSet
+from .bank_reconcile import BankReconcilePreview
 
 
 # 後台 ViewSet router
@@ -155,6 +156,8 @@ urlpatterns = [
          {'action': 'reverse'}, name='admin-petty-cash-reverse'),
     path('admin/<str:client_code>/vehicle-petty-cash/entries/<int:entry_id>/ledger-ref/', PettyCashLedger.as_view(), name='admin-petty-cash-ledger-ref'),
     path('admin/<str:client_code>/vehicle-petty-cash/export/', PettyCashExport.as_view(), name='admin-petty-cash-export'),
+    path('admin/<str:client_code>/payments/bank-reconcile/preview/', BankReconcilePreview.as_view(),
+         name='admin-bank-reconcile-preview'),
     path('admin/<str:client_code>/orders/<int:order_id>/send-email/', send_order_email, name='admin-order-send-email'),
     path('admin/<str:client_code>/resorts/<int:resort_id>/bulk-fees/', bulk_update_resort_fees, name='admin-resort-bulk-fees'),
     path('admin/<str:client_code>/coach/pending/', coach_pending_confirmations, name='admin-coach-pending'),

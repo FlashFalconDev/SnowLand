@@ -7,11 +7,11 @@ from types import SimpleNamespace
 from django.test import SimpleTestCase, TestCase
 
 from booking.models import Booking, Payment, Reservation, ReservationGroup
-from booking.order_import.parser import ACTUAL, CUSTOMER_COACH, PHOTO_DAY
+from booking.order_import.parser import ACTUAL, CUSTOMER_COACH, PHOTO_DAY, PHOTO_PEOPLE
 from booking.order_import.photography import STANDALONE_COLUMNS
 from booking.order_import.service import lesson_units, split_reason_issues
 from booking.order_import.validation import (
-    COACH, DAY, DISCOUNT_NOTE, EMAIL, END, KEY, LANGUAGE, METHOD, ORIGINAL, PAID, PHONE, RECEIVED, START, field_label,
+    COACH, DAY, DISCOUNT_NOTE, EMAIL, END, KEY, LANGUAGE, METHOD, NAME, ORIGINAL, PAID, PHONE, RECEIVED, START, field_label,
     no_coach_preference, order_key_display, redact,
 )
 from booking.tests_order_import import ImportFixtures
@@ -250,13 +250,13 @@ class ImportClarityPreviewTests(ImportFixtures, TestCase):
 
 class PhotoAttachMessageTests(ImportFixtures, TestCase):
     def test_message_lists_filled_columns_and_rule_is_unchanged(self):
-        preview = self.preview_photo(self.attachment_row(**{PHOTO_DAY: self.day, START: time(9), END: time(12)}))
+        preview = self.preview_photo(self.attachment_row(**{NAME: '假聯絡人', PHONE: '0900-000-001', PHOTO_PEOPLE: 2}))
         error, = [item for item in preview['row_results'] if item['code'] == 'attach_has_details']
-        self.assertEqual(error['columns'], [PHOTO_DAY, '開始時間', '結束時間'])
+        self.assertEqual(error['columns'], [PHOTO_PEOPLE, NAME, PHONE])
         self.assertEqual(error['message_zh'], (
-            '「掛回」只是在已付費的主課上補記攝影，不需要填拍攝日期、開始時間、結束時間（第 3 列）。'
+            '「掛回」只是在已付費的主課上補記攝影，不需要填拍攝人數、聯絡人姓名、聯絡電話（第 3 列）。'
             '請把這些欄位清空；如果這張單要另外排攝影並另外收款，請把「攝影模式」改成「獨立」。'
-            '要指定是哪一堂主課，請填「主堂 ID」或「雪場」。'
+            '要指定是哪一天那堂主課，可以填「拍攝日期」（和「開始時間」）或「主堂 ID」，也可以填「雪場」。'
         ))
         for value in (0, '-'):
             with self.subTest(value=value):
