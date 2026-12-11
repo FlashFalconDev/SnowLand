@@ -342,16 +342,6 @@ export function correctedCampusScope(adminUser: AdminUser, scope: string, owner:
   return null
 }
 
-// 小陌規則（team-rules §9）：不自動整頁重新載入。範圍變更後，已顯示的資料由使用者按「重新整理」更新。
-export function CampusChangedBanner() {
-  return (
-    <div role="status" className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
-      <p>營業據點已變更，請按「重新整理」更新畫面</p>
-      <button type="button" onClick={() => window.location.reload()} className="min-h-11 rounded-lg border border-current px-4 py-2 font-medium">重新整理</button>
-    </div>
-  )
-}
-
 // ============== 主 Layout ==============
 function AdminLayoutContent() {
   const { clientName, clientInfo } = useClientInfo()
@@ -368,8 +358,6 @@ function AdminLayoutContent() {
   // 檢查當前登入的使用者是否有 manager 權限
   const [adminCheck, setAdminCheck] = useState<AdminMeResult | null>(null)
   const [campusScope, setCampusScope] = useState(() => localStorage.getItem(campusScopeKey(currentClientCode())) || 'all')
-  // 頁面內容已用舊範圍載入資料時，範圍變更只提示，不自動重新載入。
-  const [campusChanged, setCampusChanged] = useState(false)
   const pageShown = useRef(false)
   useEffect(() => {
     if (!user) {
@@ -395,9 +383,8 @@ function AdminLayoutContent() {
   useEffect(() => {
     const adminUser = adminCheck?.user
     if (!adminUser) {
-      // 換頁時內容會依目前範圍重新掛載，舊提示不再需要。
+      // 重新確認權限期間頁面會卸載，下次顯示前再檢查一次範圍。
       pageShown.current = false
-      setCampusChanged(false)
       return
     }
     const scopeKey = campusScopeKey(currentClientCode())
@@ -406,8 +393,8 @@ function AdminLayoutContent() {
       localStorage.setItem(`${scopeKey}:owner`, String(adminUser.id))
       localStorage.setItem(scopeKey, next)
       if (next !== campusScope) {
+        // 已顯示的頁面會因 <Outlet key={campusScope}> 以新範圍重新掛載。
         setCampusScope(next)
-        if (pageShown.current) setCampusChanged(true)
         return
       }
     }
@@ -415,9 +402,10 @@ function AdminLayoutContent() {
   }, [adminCheck, campusScope])
 
   const changeCampusScope = (value: string) => {
+    // 先寫入 localStorage（X-Campus-ID 來源），再更新 state；頁面依新 key 重新掛載，
+    // 畫面資料與請求標頭一定是同一個範圍。這是使用者自己選擇的結果，不是自動重新載入。
     localStorage.setItem(campusScopeKey(currentClientCode()), value)
     setCampusScope(value)
-    setCampusChanged(true)
   }
 
   // 一進 console 頁面就把 pre_login_url 設好（不論有沒有登入）
@@ -701,8 +689,7 @@ function AdminLayoutContent() {
             <p>{logoutError}</p>
             <button type="button" disabled={loggingOut} onClick={() => logout(`${basePath}/console`)} className="mt-2 min-h-11 rounded-lg border border-current px-4 py-2 disabled:opacity-50">{loggingOut ? '登出中…' : '重試登出'}</button>
           </div>}
-          {campusChanged && <CampusChangedBanner />}
-          <Outlet />
+          <Outlet key={campusScope} />
         </main>
       </div>
     </div>

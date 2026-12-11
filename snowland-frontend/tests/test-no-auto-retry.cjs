@@ -60,7 +60,6 @@ const manualReloadButtons = {
   'src/admin/pages/OrdersPage.tsx': 1, // 訂單載入失敗「重新載入」
   'src/components/booking/SchoolBookingGate.tsx': 1, // 學校資訊載入失敗「重新載入」
   'src/components/site/PhotographyContentGate.jsx': 1, // 攝影內容載入失敗「重新載入」
-  'src/admin/layout/AdminLayout.tsx': 1, // CampusChangedBanner「重新整理」
   'src/components/site/SiteTracking.jsx': 1, // 追蹤設定變更後「重新整理」
 }
 
@@ -136,7 +135,12 @@ for (const { file, text } of files) {
   for (const m of text.matchAll(/\blocation\.(?:assign|replace)\s*\(\s*(?:window\.|win\.|document\.)?location\b|\blocation(?:\.href)?\s*=\s*(?:window\.|win\.|document\.)?location\b/g)) {
     flag(file, text, m.index, 'navigating to the current location is a reload')
   }
-  const navigations = [...text.matchAll(/\blocation\.(?:assign|replace)\s*\(|\blocation\s*\[|\b(?:window|win|document|self|top)\.location(?:\.href)?\s*=(?!=)/g)]
+  // 任何 location / location.href / .search / .pathname 的指定都會整頁導向（含裸 location、globalThis.location）。
+  // 已知限制（regex 抓不到，靠審查）：別名後呼叫（const l = window.location; l.reload()）、
+  // 解構後 reload.call(...)、window.open(url, '_self')、允許清單檔案內透過變數導向目前網址
+  // （const here = location.href; location.href = here）。
+  // 排除非導向寫法：宣告（const location = useLocation()）、箭頭參數（location =>）、JSX 屬性（location={...}）。
+  const navigations = [...text.matchAll(/\blocation\.(?:assign|replace)\s*\(|\blocation\s*\[|(?<!\b(?:const|let|var)\s+)\blocation(?:\.(?:href|search|pathname))?(?:\s+=|=(?!\{))(?![=>])/g)]
   if (navigations.length > (allowedNavigations[file] || 0)) {
     flag(file, text, navigations[0].index, `full-page navigation not allow-listed (${navigations.length} found); it must not be used to refresh`)
   }
@@ -157,7 +161,6 @@ for (const [file, label] of [
   ['src/admin/pages/OperationsHubPage.tsx', '重新整理'],
   ['src/admin/pages/VehiclePage.tsx', '重新整理'],
   ['src/pages/GuestAmendmentTopupPage.tsx', '重新整理'],
-  ['src/admin/layout/AdminLayout.tsx', '營業據點已變更，請按「重新整理」更新畫面'],
   ['src/components/site/SiteTracking.jsx', '{t("重新整理")}'],
 ]) assert.ok(read(file).includes(label), `${file} needs a manual ${label} button`)
 
