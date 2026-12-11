@@ -15,7 +15,7 @@ LINE 群組中含「工程」的文字會觸發一筆 Cursor Automation POST。W
 JSON 頂層依以下順序序列化。接收端若只能取得 body 前綴，會先讀到觸發文字及最新對話。可取得的完整項目仍取決於接收端保留的位元組數。
 
 1. `summary` 是一行摘要，列出 `recent` 和 `context` 中較舊訊息的實際筆數。有截斷原因時一併列出。
-2. 觸發欄位 `source`（固定為 `line`）、`text`（完整原文）、`timestamp`（UTC ISO 8601）、`timestampMs`（LINE 原始毫秒時間）、`messageId`、`webhookEventId`、`userId` 及選填 `senderName`。LINE 未提供 `userId` 時，該欄位為 `null`。
+2. 觸發欄位 `source`（固定為 `line`）、選填 `replyLine`（觸發是回覆訊息時才有）、`text`（完整原文）、`timestamp`（UTC ISO 8601）、`timestampMs`（LINE 原始毫秒時間）、`messageId`、`webhookEventId`、`userId` 及選填 `senderName`。LINE 未提供 `userId` 時，該欄位為 `null`。
 3. `recent` 依時間由新到舊，最多 10 則。只選 `timestampMs` 早於觸發的同群組同日訊息。同毫秒的觸發與歷史訊息無法從時間判定先後，因此不納入。`recentCount` 緊接其後，為實際筆數。
 4. `truncated`、選填 `truncatedReasons`、`contextCount`、`groupId`、`taipeiDate`、`contextStart`。後兩個日期欄位由觸發訊息決定，例如 `2026-11-25` 和 `2026-11-25T00:00:00+08:00`。
 5. `context` 是最後一個欄位。第一則是觸發訊息（`isTrigger: true`，原文完整），之後只有未列入 `recent` 的較舊訊息，依時間由新到舊。其他項目的 `isTrigger` 都是 `false`。
@@ -27,6 +27,7 @@ JSON 頂層依以下順序序列化。接收端若只能取得 body 前綴，會
 | 共用 | `messageId`、`webhookEventId`、`userId`、`timestamp`、`timestampMs`、新增的 `taipeiTime`（Asia/Taipei，`YYYY-MM-DD HH:mm:ss`）、`type`、`isTrigger` |
 | 文字 | `text` 保留原文前綴。`recent` 單則安全上限 2000 Unicode code points，較舊 `context` 單則上限 200。切點往前移到完整字素叢集邊界，保留完整的 emoji 和 ZWJ 序列。實際縮短時加 `textTruncated: true`。`recent` 的附件項目以 `text: null` 表示無文字。 |
 | 顯示名稱 | `senderName` 為選填，僅用於 `recent`、觸發頂層及 `context[0]`。 |
+| 回覆 | LINE 回覆（引用）訊息才有。`quotedMessageId` 是被引用訊息的 ID（`quoteToken` 只存在 KV，不轉發）。`replyLine` 是「發話者 回覆 被引用者：被引用文字」，被引用文字壓成一行並取前 30 個字素叢集，超過時加「…」。圖片、影片、檔案分別顯示 `[圖片]`、`[影片]`、`[檔案]`。名稱查不到時顯示「未知成員」。被引用訊息不在本次讀到的同群組同日歷史中時為「回覆（原訊息未存）」。觸發的 `replyLine` 也放在頂層 `text` 之前。 |
 | 附件 | 若有檔名則提供 `fileName`。`media` 提供 `type`、`contentType`、`size`（位元組）、`duration`（沿用 LINE 毫秒值）及 `status`。成功儲存且 `MEDIA_BUCKET` 仍綁定時，保留完整 `downloadUrl`。取不到 bucket 時省略連結，附件為 `skipped_no_bucket`（另依現有流程標示缺少 LINE 存取憑證的情形）。 |
 
 同批、同群組同日的訊息與 KV 讀取結果依 `messageId` 去重。Worker 使用既有 `readHistory()`，預設最多保留 50 則非觸發項目。可設定正安全整數 `RELAY_HISTORY_LIMIT`，無效時採預設。兩種 key 各最多掃 20 頁、每頁最多 100 個 key。新 key 讀滿上限即停止列舉。舊 key 依舊到新掃描，保留已成功取得的資料。
@@ -41,7 +42,7 @@ JSON 頂層依以下順序序列化。接收端若只能取得 body 前綴，會
 
 ### 顯示名稱快取
 
-每筆轉發針對 `recent` 和觸發訊息的使用者去重，最多 11 人並行查詢。先讀同群組、同使用者在 `CHAT_HISTORY` 的 `profile:<清理後群組 ID>:<清理後使用者 ID>`。快取未命中時，使用 Worker 已配置的 LINE 存取憑證呼叫唯讀的群組成員個人檔案 GET。只取 `displayName`，成功時以文字寫回快取，TTL 為 86400 秒（24 小時）。[LINE 群組成員個人檔案 API](https://developers.line.biz/en/reference/messaging-api/#get-group-member-profile)
+每筆轉發針對 `recent`、觸發訊息及它們引用的訊息作者去重，最多 22 人並行查詢。先讀同群組、同使用者在 `CHAT_HISTORY` 的 `profile:<清理後群組 ID>:<清理後使用者 ID>`。快取未命中時，使用 Worker 已配置的 LINE 存取憑證呼叫唯讀的群組成員個人檔案 GET。只取 `displayName`，成功時以文字寫回快取，TTL 為 86400 秒（24 小時）。[LINE 群組成員個人檔案 API](https://developers.line.biz/en/reference/messaging-api/#get-group-member-profile)
 
 單筆查詢連同快取讀寫共用約 2 秒的期限。LINE 或 KV 失敗、逾時、缺少憑證或查無名稱時，省略對應的 `senderName` 並繼續轉發。
 

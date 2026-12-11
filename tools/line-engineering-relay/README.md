@@ -18,6 +18,7 @@ Cloudflare Worker 接收 LINE 群組訊息。含「工程」的文字會觸發�
 - `contextCount` 是觸發、`recent` 和較舊 `context` 的總筆數。`truncated` 和 `truncatedReasons` 說明歷史讀取、歷史筆數或 payload 預算造成的截斷。
 - UTF-8 預算預設 24 KiB。`RELAY_MAX_PAYLOAD_BYTES` 可覆寫，非法值回預設，最大 512 KiB。超預算時從 `context` 尾端整則移除最舊訊息。觸發加上 `recent` 仍超預算時會照送並記一則固定警告，超過 512 KiB 硬上限才跳過轉發。
 - 觸發和 `recent` 的選填 `senderName` 來自 LINE 群組成員個人檔案唯讀 GET。依群組與使用者在 `CHAT_HISTORY` 快取 24 小時，只存顯示名稱。同一筆轉發的查詢去重並行，各自以約 2 秒為限。失敗時省略名稱。
+- LINE 回覆（引用）訊息在 KV 另存 `quotedMessageId` 和 `quoteToken`。轉發時觸發、`recent` 和 `context` 項目附 `replyLine`，格式為「發話者 回覆 被引用者：原文前 30 字…」。原訊息不在本次讀到的歷史時為「回覆（原訊息未存）」。非回覆訊息不加此欄位。
 
 舊版把由舊到新排列的全部訊息放在 `context`。新版把最新訊息移到 body 前段，讓接收端截取 JSON 前綴時優先保留觸發和最近對話。 [完整欄位與接收端契約](../../docs/line-engineering-relay.md)
 

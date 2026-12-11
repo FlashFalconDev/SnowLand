@@ -1447,3 +1447,161 @@ test("runs profile lookups in parallel and forwards after 2 seconds even if fetc
   assert.ok(![...kv.values.keys()].some((key) => key.startsWith("profile:group-test:slow-")));
   assert.equal(warn.mock.callCount(), 0);
 });
+
+test("stores quotedMessageId and quoteToken from a reply webhook without changing non-reply records", async (t) => {
+  const kv = memoryKV(t);
+  const { ctx } = mockRelay(t);
+  const original = groupMessage("quote-original", `${DAY}T01:00:00Z`, { text: "合成原文", quoteToken: "token-original" });
+  const reply = groupMessage("quote-reply", `${DAY}T01:01:00Z`,
+    { text: "合成回覆", quotedMessageId: "quote-original", quoteToken: "token-reply" });
+  const plain = groupMessage("quote-plain", `${DAY}T01:02:00Z`, { text: "合成一般" });
+  await receive([original, reply, plain], { ...env, CHAT_HISTORY: kv }, ctx);
+
+  const saved = new Map(savedMessages(kv).map((record) => [record.messageId, record]));
+  assert.equal(saved.get("quote-reply").quotedMessageId, "quote-original");
+  assert.equal(saved.get("quote-reply").quoteToken, "token-reply");
+  assert.equal(saved.get("quote-original").quoteToken, "token-original");
+  assert.equal(Object.hasOwn(saved.get("quote-original"), "quotedMessageId"), false);
+  assert.deepEqual(Object.keys(saved.get("quote-plain")).sort(),
+    ["messageId", "text", "timestamp", "timestampMs", "type", "userId", "webhookEventId"]);
+  for (const key of kv.values.keys()) assert.match(key, /^msgr:group-test:2026-11-25:\d{15}:quote-(original|reply|plain)$/);
+});
+
+function replyFixture(t, names) {
+  const kv = memoryKV(t);
+  const bindings = { ...env, CHAT_HISTORY: kv, LINE_CHANNEL_ACCESS_TOKEN: randomBytes(32).toString("hex") };
+  const { fetch, ctx } = mockFetch(t, async (url) => {
+    if (url === env.RELAY_WEBHOOK_URL) return new Response(null, { status: 204 });
+    const userId = decodeURIComponent(url.split("/member/")[1]);
+    return Response.json({ displayName: names[userId] });
+  });
+  return { kv, bindings, fetch, ctx };
+}
+
+function authored(message, userId) {
+  message.source.userId = userId;
+  return message;
+}
+
+test("renders a reply line with the quoted sender and text truncated to 30 graphemes", async (t) => {
+  const { bindings, fetch, ctx } = replyFixture(t, { "user-a": "合成甲", "user-b": "合成乙" });
+  const longText = "這是一則很長的合成原文用來測試截斷功能是否正確運作而且不會切壞表情👨‍👩‍👧結尾";
+  const original = authored(groupMessage("long-original", `${DAY}T01:00:00Z`, { text: longText }), "user-a");
+  const image = authored(groupMessage("image-original", `${DAY}T01:00:30Z`, { type: "image" }), "user-a");
+  const imageReply = authored(groupMessage("image-reply", `${DAY}T01:00:40Z`,
+    { text: "合成看圖", quotedMessageId: "image-original" }), "user-b");
+  const trigger = authored(groupMessage("reply-trigger", `${DAY}T01:01:00Z`,
+    { text: "工程合成回覆", quotedMessageId: "long-original", quoteToken: "token-secretless" }), "user-b");
+  await receive([original, image, imageReply, trigger], bindings, ctx);
+
+  const expectedPreview = [...new Intl.Segmenter("und", { granularity: "grapheme" }).segment(longText)]
+    .slice(0, 30).map(({ segment }) => segment).join("");
+  const expectedLine = `合成乙 回覆 合成甲：${expectedPreview}…`;
+  const payload = relayPayload(fetch);
+  assert.equal(payload.replyLine, expectedLine);
+  assert.equal(payload.text, "工程合成回覆");
+  assert.deepEqual(Object.keys(payload).slice(0, 4), ["summary", "source", "replyLine", "text"]);
+  assert.equal(payload.context[0].replyLine, expectedLine);
+  assert.equal(payload.context[0].quotedMessageId, "long-original");
+  assert.equal(Object.hasOwn(payload.context[0], "quoteToken"), false);
+  const byId = new Map(payload.recent.map((item) => [item.messageId, item]));
+  assert.equal(byId.get("image-reply").replyLine, "合成乙 回覆 合成甲：[圖片]");
+  assert.equal(Object.hasOwn(byId.get("long-original"), "replyLine"), false);
+  assert.equal(byId.get("long-original").text, longText);
+});
+
+test("renders a missing quoted message as 回覆（原訊息未存）", async (t) => {
+  const { bindings, fetch, ctx } = replyFixture(t, { "user-a": "合成甲" });
+  const trigger = authored(groupMessage("orphan-trigger", `${DAY}T01:01:00Z`,
+    { text: "工程合成回覆", quotedMessageId: "not-in-history" }), "user-a");
+  await receive([trigger], bindings, ctx);
+
+  const payload = relayPayload(fetch);
+  assert.equal(payload.replyLine, "回覆（原訊息未存）");
+  assert.equal(payload.context[0].replyLine, "回覆（原訊息未存）");
+  assert.equal(payload.text, "工程合成回覆");
+});
+
+test("old history records without quote fields render exactly as before", async (t) => {
+  const kv = memoryKV(t);
+  const { fetch, ctx } = mockRelay(t);
+  const bindings = { ...env, CHAT_HISTORY: kv };
+  await receive([groupMessage("old-note", `${DAY}T01:00:00Z`, { text: "合成舊訊息" })], bindings, ctx);
+  const [oldRecord] = savedMessages(kv);
+  assert.deepEqual(Object.keys(oldRecord).sort(),
+    ["messageId", "text", "timestamp", "timestampMs", "type", "userId", "webhookEventId"]);
+
+  await receive([groupMessage("old-trigger", `${DAY}T01:01:00Z`, { text: "工程合成" })], bindings, ctx);
+  const payload = relayPayload(fetch);
+  assert.equal(Object.hasOwn(payload, "replyLine"), false);
+  assert.deepEqual(payload.recent, [{ ...oldRecord, taipeiTime: "2026-11-25 09:00:00", isTrigger: false }]);
+  assert.deepEqual(payload.context, [{
+    messageId: "old-trigger",
+    webhookEventId: "event-old-trigger",
+    userId: "user-test",
+    timestamp: "2026-11-25T01:01:00.000Z",
+    timestampMs: Date.parse(`${DAY}T01:01:00Z`),
+    type: "text",
+    text: "工程合成",
+    taipeiTime: "2026-11-25 09:01:00",
+    isTrigger: true,
+  }]);
+});
+
+test("older context reply lines use only already-resolved names and never repeat 未知成員", async (t) => {
+  const { bindings, fetch, ctx } = replyFixture(t, { "user-a": "合成甲" });
+  const originalA = authored(groupMessage("older-a", `${DAY}T00:59:00Z`, { text: "合成原文甲" }), "user-a");
+  const originalX = authored(groupMessage("older-x", `${DAY}T01:00:00Z`, { text: "合成原文乙" }), "older-x");
+  const bothUnknown = authored(groupMessage("older-both-unknown", `${DAY}T01:01:00Z`,
+    { text: "合成回覆一", quotedMessageId: "older-x" }), "older-y");
+  const quotedKnown = authored(groupMessage("older-quoted-known", `${DAY}T01:02:00Z`,
+    { text: "合成回覆二", quotedMessageId: "older-a" }), "older-y");
+  const recentNotes = Array.from({ length: 10 }, (_, i) => authored(groupMessage(`recent-${i}`,
+    `${DAY}T02:${String(i).padStart(2, "0")}:00Z`,
+    i === 9 ? { text: "合成近期回覆", quotedMessageId: "older-a" } : { text: "合成近期" }), "user-a"));
+  const trigger = authored(groupMessage("older-trigger", `${DAY}T03:00:00Z`, { text: "工程合成" }), "user-a");
+  await receive([originalA, originalX, bothUnknown, quotedKnown, ...recentNotes, trigger], bindings, ctx);
+
+  const profileCalls = fetch.mock.calls.filter(({ arguments: [url] }) => url.startsWith(LINE_PROFILE_ROOT));
+  assert.deepEqual(profileCalls.map(({ arguments: [url] }) => url), [`${LINE_PROFILE_ROOT}group-test/member/user-a`]);
+  const payload = relayPayload(fetch);
+  const older = new Map(payload.context.slice(1).map((item) => [item.messageId, item]));
+  assert.equal(older.get("older-both-unknown").replyLine, "回覆：合成原文乙");
+  assert.equal(older.get("older-both-unknown").quotedMessageId, "older-x");
+  assert.equal(older.get("older-quoted-known").replyLine, "回覆 合成甲：合成原文甲");
+  assert.equal(older.get("older-quoted-known").quotedMessageId, "older-a");
+  assert.equal(JSON.stringify(payload).includes("未知成員"), false);
+
+  const recentReply = payload.recent.find(({ messageId }) => messageId === "recent-9");
+  assert.equal(recentReply.replyLine, "合成甲 回覆 合成甲：合成原文甲");
+  for (const item of [recentReply, older.get("older-both-unknown"), older.get("older-quoted-known")]) {
+    const keys = Object.keys(item);
+    assert.equal(keys.indexOf("replyLine"), keys.indexOf("text") - 1, item.messageId);
+  }
+});
+
+test("shares profile lookups across triggers in one webhook and still relays when a lookup fails", async (t) => {
+  const kv = memoryKV(t, { eventual: true });
+  const bindings = { ...env, CHAT_HISTORY: kv, LINE_CHANNEL_ACCESS_TOKEN: randomBytes(32).toString("hex") };
+  const { fetch, ctx } = mockFetch(t, async (url) => {
+    if (url === env.RELAY_WEBHOOK_URL) return new Response(null, { status: 204 });
+    if (url.endsWith("/member/user-broken")) throw new Error("synthetic profile failure");
+    return Response.json({ displayName: "合成甲" });
+  });
+  const original = authored(groupMessage("shared-original", `${DAY}T01:00:00Z`, { text: "合成原文" }), "user-broken");
+  const first = authored(groupMessage("shared-first", `${DAY}T01:01:00Z`,
+    { text: "工程一", quotedMessageId: "shared-original" }), "user-a");
+  const second = authored(groupMessage("shared-second", `${DAY}T01:02:00Z`, { text: "工程二" }), "user-a");
+  await receive([original, first, second], bindings, ctx);
+
+  const profileUrls = fetch.mock.calls.map(({ arguments: [url] }) => url)
+    .filter((url) => url.startsWith(LINE_PROFILE_ROOT)).sort();
+  assert.deepEqual(profileUrls, [
+    `${LINE_PROFILE_ROOT}group-test/member/user-a`,
+    `${LINE_PROFILE_ROOT}group-test/member/user-broken`,
+  ]);
+  const relays = callsTo(fetch, env.RELAY_WEBHOOK_URL).map(({ arguments: [, { body }] }) => JSON.parse(body));
+  assert.deepEqual(relays.map(({ messageId }) => messageId), ["shared-first", "shared-second"]);
+  assert.equal(relays[0].replyLine, "合成甲 回覆 未知成員：合成原文");
+  for (const payload of relays) assert.equal(payload.senderName, "合成甲");
+});
