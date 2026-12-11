@@ -6,7 +6,7 @@ import { currentClientCode, campusScopeKey } from '@/utils/tenant'
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query'
 import { Search, X, Eye, Edit2, Calendar, User, CreditCard, MapPin, Loader2, AlertCircle, Save, Zap, Mail, Link2, ChevronLeft, ChevronRight, Copy } from 'lucide-react'
-import { fetchOrder, fetchOrdersPaged, fetchCampusManagerOrdersPaged, fetchGuestPaymentLink, updateOrder, rejectOrderTransferReport, setOrderSchedulingLock, completeOrderCourse, saveClassGroupLink, previewOrderRefund, requestOrderCancellation, changeOrderTestStatus, type Order, type OrderTestStatusBlockReason, type PaymentStatus } from '../api/orders'
+import { bulkRescheduleOrders, type BulkRescheduleResponse, fetchOrder, fetchOrdersPaged, fetchCampusManagerOrdersPaged, fetchGuestPaymentLink, updateOrder, rejectOrderTransferReport, setOrderSchedulingLock, completeOrderCourse, saveClassGroupLink, previewOrderRefund, requestOrderCancellation, changeOrderTestStatus, type Order, type OrderTestStatusBlockReason, type PaymentStatus } from '../api/orders'
 import { fetchAdminMe } from '../api/auth'
 import { useSearchParams } from 'react-router-dom'
 import { fetchOrderEmailMode, sendOrderEmail } from '../api/extras'
@@ -32,6 +32,8 @@ import { OrderCardPaymentPanel } from '../components/NewebpaySettingsPanel'
 import { settlementAmount } from '../../components/booking/SettlementSummary'
 import { formatPaymentValue, quoteJpyPreview } from '../../utils/settlementPreview'
 import { useAdminDialog } from '../hooks/useAdminDialog'
+import BulkRescheduleDialog from '../components/BulkRescheduleDialog'
+import { BULK_RESCHEDULE_LIMIT, hasManualNonDesignated, selectOrderPage, toggleOrderSelection } from '../bulkReschedule'
 
 const PRIMARY = '#8b5cf6'
 const taipeiDate = new Intl.DateTimeFormat('sv-SE', {
@@ -276,6 +278,35 @@ function CampusManagerOrdersPage({ isPrincipal, workflow }: { isPrincipal: boole
   </div>
 }
 
+/** 改回自動排課（批次與抽屜單筆共用）：使用者按一次送一次，不自動重試。 */
+function useBulkReschedule(onDone?: () => void) {
+  const qc = useQueryClient()
+  const [orderIds, setOrderIds] = useState<number[] | null>(null)
+  const [result, setResult] = useState<BulkRescheduleResponse | null>(null)
+  const mutation = useMutation({
+    mutationFn: (ids: number[]) => bulkRescheduleOrders(ids),
+    retry: false,
+    onSuccess: async (data) => {
+      setResult(data)
+      onDone?.()
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['admin', 'orders'] }),
+        qc.invalidateQueries({ queryKey: ['admin', 'bookings'] }),
+      ])
+    },
+  })
+  const error = mutation.isError ? (getOrderResponseMessage(mutation.error) || '改回自動排課沒有完成，請確認網路後再試一次。') : null
+  return {
+    open: (ids: number[]) => { mutation.reset(); setResult(null); setOrderIds(ids) },
+    dialog: orderIds && <BulkRescheduleDialog
+      count={orderIds.length} busy={mutation.isPending} error={error} result={result}
+      onConfirm={() => mutation.mutate(orderIds)}
+      onRetry={ids => { mutation.reset(); setOrderIds(ids); mutation.mutate(ids) }}
+      onClose={() => { if (!mutation.isPending) { setOrderIds(null); setResult(null); mutation.reset() } }}
+    />,
+  }
+}
+
 function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
   const { data: adminMe } = useQuery({ queryKey: ['admin', 'me'], queryFn: fetchAdminMe })
   const [searchParams, setSearchParams] = useSearchParams()
@@ -289,6 +320,11 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
   const [statusFilter, setStatusFilter] = useState('')
   const [paymentFilter, setPaymentFilter] = useState('')
   const [includeTest, setIncludeTest] = useState(() => searchParams.get('include_test') === '1')
+  const [manualOnly, setManualOnly] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<number[]>([])
+  const [selectionLimited, setSelectionLimited] = useState(false)
+  const canBulkReschedule = !workflow && hasAdminPermission(adminMe?.user, 'order_edit')
+  const bulkReschedule = useBulkReschedule(() => setSelectedIds([]))
   const [page, setPage] = useState(1)
   const [selectedOrderId, setViewingId] = useState<number | null>(null)
   const orderIdParam = Number(searchParams.get('order_id'))
@@ -313,10 +349,10 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
   }, [searchInput])
 
   // 搜尋 / 過濾條件變動 → 強制回到第一頁(避免在第 5 頁但條件過濾後只剩 2 頁的空畫面)
-  useEffect(() => { setPage(1) }, [search, statusFilter, paymentFilter, balanceFilter, includeTest, date_basis, start, end, unassigned_coach])
+  useEffect(() => { setPage(1) }, [search, statusFilter, paymentFilter, balanceFilter, includeTest, manualOnly, date_basis, start, end, unassigned_coach])
 
   const { data: pageData, isLoading, error, isFetching, isPlaceholderData } = useQuery({
-    queryKey: ['admin', 'orders', { page, page_size: PAGE_SIZE, search, status: statusFilter, payment_status: paymentFilter, balanceFilter, workflow, includeTest, ...dateFilters }],
+    queryKey: ['admin', 'orders', { page, page_size: PAGE_SIZE, search, status: statusFilter, payment_status: paymentFilter, balanceFilter, workflow, includeTest, manualOnly, ...dateFilters }],
     queryFn: () => fetchOrdersPaged({
       page,
       page_size: PAGE_SIZE,
@@ -325,11 +361,14 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
       payment_status: paymentFilter || undefined,
       balance_status: balanceFilter || undefined,
       include_test: includeTest,
+      manual_non_designated: manualOnly || undefined,
       workflow,
       ...dateFilters,
     }),
     enabled: !incompleteDates,
     placeholderData: keepPreviousData,  // 翻頁時保留舊資料避免畫面閃白
+    retry: false,
+    refetchOnWindowFocus: false,
   })
 
   const orders = pageData?.items || []
@@ -340,7 +379,7 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
   const pageItems = getVisiblePageItems(currentPage, totalPages)
   const firstItemNumber = total ? ((currentPage - 1) * currentPageSize) + 1 : 0
   const lastItemNumber = total ? Math.min(currentPage * currentPageSize, total) : 0
-  const emptyMessage = search || statusFilter || paymentFilter || balanceFilter || start || end || unassigned_coach === '1'
+  const emptyMessage = search || statusFilter || paymentFilter || balanceFilter || manualOnly || start || end || unassigned_coach === '1'
     ? '沒有符合條件的訂單' : '尚未有訂單'
   const orderLoadError = incompleteDates
     ? { title: '日期區間未填完整', message: '請同時填寫開始與結束日期。' }
@@ -405,7 +444,18 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
           <label className="flex min-h-11 items-center gap-2 text-sm dark:text-gray-100">
             <input type="checkbox" checked={includeTest} onChange={event => setIncludeTest(event.target.checked)} />顯示測試訂單
           </label>
+          {!workflow && <label className="flex min-h-11 items-center gap-2 text-sm dark:text-gray-100">
+            <input type="checkbox" checked={manualOnly} onChange={event => setManualOnly(event.target.checked)} />人工排定（非客人指定）
+          </label>}
         </div>
+        {canBulkReschedule && <div className="mt-3 flex flex-wrap items-center gap-2 text-sm dark:text-gray-100">
+          <span>已勾選 {selectedIds.length} / {BULK_RESCHEDULE_LIMIT} 張</span>
+          {selectionLimited && <span role="status" className="text-amber-700 dark:text-amber-300">一次最多勾選 {BULK_RESCHEDULE_LIMIT} 張訂單</span>}
+          <button type="button" disabled={selectedIds.length === 0} onClick={() => bulkReschedule.open(selectedIds)}
+            className="min-h-11 rounded-lg px-3 font-medium text-white disabled:opacity-50" style={{ backgroundColor: PRIMARY }}>改回自動排課</button>
+          {selectedIds.length > 0 && <button type="button" onClick={() => { setSelectedIds([]); setSelectionLimited(false) }}
+            className="min-h-11 rounded-lg border border-gray-300 px-3 dark:border-gray-600">清除勾選</button>}
+        </div>}
         <OrderDateFilters filters={dateFilters} onChange={updates => {
           setPage(1)
           setSearchParams(updateOrderListFilters(searchParams, updates), { replace: true })
@@ -438,6 +488,12 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
               return <div key={order.id} className="rounded-lg border border-gray-200 p-4 dark:border-gray-700">
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
+                    {canBulkReschedule && <label className="mb-1 flex min-h-9 items-center gap-2 text-xs text-gray-600 dark:text-gray-300">
+                      <input type="checkbox" checked={selectedIds.includes(order.id)} onChange={event => {
+                        const { next, limited } = toggleOrderSelection(selectedIds, order.id, event.target.checked)
+                        setSelectedIds(next); setSelectionLimited(limited)
+                      }} />勾選此訂單
+                    </label>}
                     <div className="text-xs text-gray-500 dark:text-gray-400">訂單編號</div>
                     <div className="break-all font-mono text-sm" style={{ color: PRIMARY }}>{order.sn}</div>
                     {order.is_test && <TestOrderBadge />}
@@ -464,6 +520,18 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
             <table className="w-full text-sm">
               <thead className="bg-gray-50 dark:bg-gray-700">
                 <tr>
+                  {canBulkReschedule && <th className="w-10 px-3 py-3 text-left">
+                    <input type="checkbox" aria-label="勾選本頁訂單"
+                      checked={orders.length > 0 && orders.every(order => selectedIds.includes(order.id))}
+                      onChange={event => {
+                        if (event.target.checked) {
+                          const { next, limited } = selectOrderPage(selectedIds, orders.map(order => order.id))
+                          setSelectedIds(next); setSelectionLimited(limited)
+                        } else {
+                          setSelectedIds(selectedIds.filter(id => !orders.some(order => order.id === id))); setSelectionLimited(false)
+                        }
+                      }} />
+                  </th>}
                   <th className="px-5 py-3 text-left font-medium text-gray-600 dark:text-gray-300">訂單編號</th>
                   <th className="px-5 py-3 text-left font-medium text-gray-600 dark:text-gray-300 hidden md:table-cell">下單時間</th>
                   <th className="px-5 py-3 text-left font-medium text-gray-600 dark:text-gray-300">學員</th>
@@ -480,6 +548,12 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
                   const statusPill = firstR ? getStatusPill(firstR.status) : { label: '無', cls: '' }
                   return (
                     <tr key={order.id} className="hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors">
+                      {canBulkReschedule && <td className="px-3 py-3">
+                        <input type="checkbox" aria-label={`勾選訂單 ${order.sn}`} checked={selectedIds.includes(order.id)} onChange={event => {
+                          const { next, limited } = toggleOrderSelection(selectedIds, order.id, event.target.checked)
+                          setSelectedIds(next); setSelectionLimited(limited)
+                        }} />
+                      </td>}
                       <td className="px-5 py-3 font-mono whitespace-nowrap" style={{ color: PRIMARY }}>
                         {order.sn}
                         {order.is_test && <div className="mt-1"><TestOrderBadge /></div>}
@@ -523,7 +597,7 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
                   )
                 })}
                 {orders.length === 0 && (
-                  <tr><td colSpan={8} className="px-5 py-16 text-center text-sm text-gray-500 dark:text-gray-400">{emptyMessage}</td></tr>
+                  <tr><td colSpan={canBulkReschedule ? 9 : 8} className="px-5 py-16 text-center text-sm text-gray-500 dark:text-gray-400">{emptyMessage}</td></tr>
                 )}
               </tbody>
             </table>
@@ -589,6 +663,7 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
         </div>
       </div>
 
+      {bulkReschedule.dialog}
       {viewingId !== null && (isViewingLoading || viewingError) && (
         <OrderDetailStatusDrawer
           title={viewingError ? '明細載入失敗' : '載入訂單明細中'}
@@ -1034,6 +1109,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
     },
   })
 
+  const singleReschedule = useBulkReschedule()
   const saveMutation = useMutation({
     mutationFn: (action: 'save' | 'schedule') => {
       const studentSpecifiedIds = new Set(
@@ -1127,6 +1203,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                   <Edit2 size={12} />{canEdit && canReconcile ? '付款／排課' : canEdit ? '修改排課' : '核對付款'}
                 </button>}
                 {canEdit && <button onClick={() => setAmending(true)} className="min-h-10 rounded-md bg-white/20 px-3 py-2 text-xs font-medium hover:bg-white/30">修改課程／人數與差額</button>}
+                {canEdit && hasManualNonDesignated(order) && <button onClick={() => singleReschedule.open([order.id])} className="min-h-10 rounded-md bg-white/20 px-3 py-2 text-xs font-medium hover:bg-white/30">改回自動排課</button>}
                 {canEdit && !order.is_test && <button
                   onClick={openOrderEmail}
                   className="flex min-h-10 items-center gap-1 rounded-md bg-white/20 px-3 py-2 text-xs font-medium hover:bg-white/30"
@@ -1593,6 +1670,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
           onClose={() => setTestOverrideOpen(false)}
           onConfirm={(reason, acknowledgedReasons) => testStatusMutation.mutate({ reason, acknowledgedReasons })} />
       )}
+      {singleReschedule.dialog}
       {amending && <OrderAmendmentDialog orderId={order.id} onClose={() => setAmending(false)} paymentsHref={paymentsHref}
         canNegotiate={canEdit && mayReconcile} />}
       {/* Email Modal */}
