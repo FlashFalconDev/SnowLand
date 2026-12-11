@@ -1806,6 +1806,14 @@ class OrderImportTests(ImportFixtures, TestCase):
         self.assertEqual([issue['code'] for issue in committed['issues']], ['full'])
         self.assertFalse(ReservationGroup.objects.exists())
 
+    def test_required_posting_mode_imports_paid_order_without_posting_date(self):
+        self.flags(manual_payment_posting_date_mode='required')
+        result = self.commit(self.preview(self.row()))
+        self.assertEqual(result['commit_results'][0]['status'], 'created')
+        self.assertIn('posting_date_pending', [issue['code'] for issue in result['commit_results'][0]['issues']])
+        payment = Payment.objects.get(reservation_group=ReservationGroup.objects.get())
+        self.assertEqual((payment.status, payment.bank_posted_date), ('paid', None))
+
     def test_commit_rechecks_closure_and_availability(self):
         preview = self.preview(self.row())
         BookingClosure.objects.create(client=self.tenant, resort=self.resort, date_from=self.day, date_to=self.day)
@@ -1870,7 +1878,15 @@ class OrderImportTests(ImportFixtures, TestCase):
 
     def test_posting_modes_template_periods_people_limits_and_shared_classes(self):
         self.flags(manual_payment_posting_date_mode='required')
-        self.assertEqual(self.preview(self.row())['row_results'][0]['columns'], [POSTED])
+        # 入帳日必填只限後台手動改已付款：匯入只提醒，不擋。
+        issues = self.preview(self.row())['row_results']
+        self.assertEqual([(item['level'], item['code'], item['columns']) for item in issues],
+                         [('warning', 'posting_date_pending', [POSTED])])
+        self.assertEqual(issues[0]['message_zh'], '入帳日未填，之後請補')
+        dated = self.preview(self.row(**{POSTED: date.today()}))['row_results']
+        self.assertEqual([item['code'] for item in dated], ['ok'])
+        self.flags(manual_payment_posting_date_mode='optional')
+        self.assertEqual([item['code'] for item in self.preview(self.row())['row_results']], ['ok'])
         self.flags(manual_payment_posting_date_mode='disabled')
         issues = self.preview(self.row(**{POSTED: date.today()}))['row_results']
         self.assertIn('posting_date_disabled', [item['code'] for item in issues])
