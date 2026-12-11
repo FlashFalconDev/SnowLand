@@ -367,7 +367,7 @@ class OrderImportTests(ImportFixtures, TestCase):
         preview = self.preview_photo(row)
         self.assertEqual(preview['order_results'][0]['booking_id'], second.pk)
         self.assertEqual(preview['order_results'][0]['main_addon_fee'], 250)
-        self.assertIn(f'堂次 #{second.pk}', preview['row_results'][0]['message_zh'])
+        self.assertIn(f'（主堂 ID {second.pk}）', preview['row_results'][0]['message_zh'])
         second_row = self.attachment_row(**{NUMBER_TYPE: SYSTEM_NUMBER, MAIN_NUMBER: group.order_number,
                                             MAIN_BOOKING: first.pk, ADDON_ID: 'SECOND-ADDON'})
         system_preview = self.preview_photo(second_row)

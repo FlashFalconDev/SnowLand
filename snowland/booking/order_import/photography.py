@@ -9,17 +9,21 @@ from booking.models import Booking, Payment, ReservationGroup
 from booking.operations import record_order_revision
 
 from .parser import (
-    ADDON_ID, ATTACH, HEADERS, MAIN_BOOKING, MAIN_NUMBER, NUMBER_TYPE, PHOTO_HEADERS, PHOTO_MODE, PHOTO_TEMPLATE,
+    ADDON_ID, ATTACH, HEADERS, MAIN_BOOKING, MAIN_NUMBER, NUMBER_TYPE, PHOTO_DAY, PHOTO_HEADERS, PHOTO_MODE, PHOTO_TEMPLATE,
     SOURCE_NUMBER, STANDALONE, SYSTEM_NUMBER, InputRow, blank,
 )
 from .validation import (
-    CAMPUS, FLAG, KEY, NOTE, PHOTO_FIELD_NAMES, RESORT, course_identifier, identifier, integer, issue, order_key_display,
-    text,
+    CAMPUS, END, FLAG, KEY, NOTE, PHOTO_FIELD_NAMES, RESORT, START, course_identifier, day, identifier, integer, issue,
+    minute, order_key_display, text,
 )
 
 PHOTO_NOTES = 'import_photo_addons'
 ATTACH_ONLY = (NUMBER_TYPE, MAIN_NUMBER, MAIN_BOOKING, ADDON_ID)
 STANDALONE_COLUMNS = PHOTO_HEADERS[PHOTO_HEADERS.index(KEY):PHOTO_HEADERS.index(NOTE)]
+# 掛回 may name the main lesson by its date and start time; the end time is accepted but not used.
+ATTACH_SELECTORS = (PHOTO_DAY, START, END)
+ATTACH_FORBIDDEN = tuple(column for column in STANDALONE_COLUMNS if column not in ATTACH_SELECTORS)
+MAX_LISTED_LESSONS = 8
 PHOTO_FIELDS = PHOTO_FIELD_NAMES
 
 
@@ -49,8 +53,11 @@ class PhotoAttachment:
         return hashlib.sha256(repr((self.booking.pk, course_identifier(self.item), self.note)).encode()).hexdigest()
 
     def details(self):
+        booking = self.booking
         return {'photo_mode': 'attach', 'order_id': self.group.pk, 'order_number': self.group.order_number,
-                'booking_id': self.booking.pk, 'main_addon_fee': self.main_addon_fee}
+                'booking_id': booking.pk, 'main_addon_fee': self.main_addon_fee,
+                'booking_date': booking.date.isoformat(), 'booking_start_time': f'{booking.start_time:%H:%M}',
+                'booking_end_time': f'{booking.end_time:%H:%M}', 'booking_resort': resort_name(booking)}
 
 
 def photo_mode(row):
@@ -151,7 +158,69 @@ def attach_details_message(row_number, columns):
     # Only the wording names the filled cells; which cells are rejected is unchanged.
     return (f'「{ATTACH}」只是在已付費的主課上補記攝影，不需要填{"、".join(columns)}（第 {row_number} 列）。'
             f'請把這些欄位清空；如果這張單要另外排攝影並另外收款，請把「{PHOTO_MODE}」改成「{STANDALONE}」。'
-            f'要指定是哪一堂主課，請填「{MAIN_BOOKING}」或「雪場」。')
+            f'要指定是哪一天那堂主課，可以填「{PHOTO_DAY}」（和「{START}」）或「{MAIN_BOOKING}」，也可以填「雪場」。')
+
+
+def resort_name(booking):
+    resort = booking.reservation.resort
+    return (resort.display_name or resort.name) if resort else ''
+
+
+def lesson_label(booking):
+    resort = resort_name(booking)
+    return (f'{booking.date:%Y-%m-%d} {booking.start_time:%H:%M}–{booking.end_time:%H:%M}'
+            f'{" " + resort if resort else ""}（主堂 ID {booking.pk}）')
+
+
+def lesson_list(bookings):
+    labels = [lesson_label(booking) for booking in bookings[:MAX_LISTED_LESSONS]]
+    if len(bookings) > MAX_LISTED_LESSONS:
+        labels.append(f'等共 {len(bookings)} 堂')
+    return '；'.join(labels)
+
+
+def starts_within(booking, start):
+    # The shooting time picks the lesson whose time range contains it (start inclusive, end exclusive).
+    return booking.start_time == start or booking.start_time <= start < booking.end_time
+
+
+def choose_lesson(key, lessons, *, resort, booking_id, shoot_day, start):
+    """Pick exactly one main lesson; all filled selectors must hold together."""
+    order = order_key_display(key)
+    matches = [
+        booking for booking in lessons
+        if (resort is None or booking.reservation.resort_id == resort.pk)
+        and (booking_id is None or booking.pk == booking_id)
+        and (shoot_day is None or booking.date == shoot_day)
+        and (start is None or starts_within(booking, start))
+    ]
+    if len(matches) == 1:
+        return matches[0], None
+    selectors = (RESORT, MAIN_BOOKING, PHOTO_DAY, START)
+    if not matches:
+        if not lessons:
+            return None, ('missing_main_lesson', '找不到有效的滑雪堂次。請核對主課訂單是否已取消。', (MAIN_NUMBER,))
+        if shoot_day is not None:
+            on_day = [booking for booking in lessons if booking.date == shoot_day]
+            if not on_day:
+                days = '、'.join(dict.fromkeys(f'{booking.date:%Y-%m-%d}' for booking in lessons))
+                return None, ('attach_no_lesson_on_date',
+                              f'主課訂單 {order} 在 {shoot_day:%Y-%m-%d} 沒有課程，請確認拍攝日期或改填主堂 ID。'
+                              f'這張單有課的日期：{days}。', (PHOTO_DAY,))
+            return None, ('attach_lesson_conflict',
+                          f'主課訂單 {order} 在 {shoot_day:%Y-%m-%d} 有課，但和這一列填的開始時間、雪場或主堂 ID 對不上。'
+                          f'當天的課：{lesson_list(on_day)}。請改成其中一堂的開始時間或主堂 ID，或清空不確定的欄位。',
+                          selectors)
+        return None, ('missing_main_lesson',
+                      f'主課訂單 {order} 找不到符合雪場或主堂 ID 的滑雪堂次。這張單的課：{lesson_list(lessons)}。',
+                      (RESORT, MAIN_BOOKING))
+    if shoot_day is not None:
+        hint = '請補填開始時間或主堂 ID' if start is None else '請改填主堂 ID'
+        message = f'主課訂單 {order} 在 {shoot_day:%Y-%m-%d} 有 {len(matches)} 堂課，{hint}：{lesson_list(matches)}。'
+    else:
+        message = (f'主課訂單 {order} 有 {len(matches)} 堂滑雪課，請填拍攝日期（和開始時間）、雪場或主堂 ID 指定是哪一堂：'
+                   f'{lesson_list(matches)}。')
+    return None, ('ambiguous_main_lesson', message, selectors)
 
 
 def validate_attachment(validator, key, row, *, lock=False):
@@ -165,7 +234,7 @@ def validate_attachment(validator, key, row, *, lock=False):
                                 *(PHOTO_HEADERS[index] for index in row.invalid_cells))]
     if not blank(values[FLAG]):
         return None, [row_issue('error', 'invalid_flag', '正式資料請將「是否範例」留空。', FLAG)]
-    unexpected = [column for column in STANDALONE_COLUMNS if not blank(values[column])]
+    unexpected = [column for column in ATTACH_FORBIDDEN if not blank(values[column])]
     if unexpected:
         return None, [row_issue('error', 'attach_has_details', attach_details_message(row.number, unexpected), *unexpected)]
     try:
@@ -182,28 +251,39 @@ def validate_attachment(validator, key, row, *, lock=False):
         addon_id = '' if blank(values[ADDON_ID]) else identifier(values[ADDON_ID])
         resort = None if blank(values[RESORT]) else validator.resort(values[RESORT], campus)
         booking_id = None if blank(values[MAIN_BOOKING]) else integer(values[MAIN_BOOKING], 1)
+    except ValueError as exc:
+        return None, [row_issue('error', 'invalid_photo_attachment', str(exc))]
+    selectors = {}
+    for column, parse in ((PHOTO_DAY, day), (START, minute), (END, minute)):
+        try:
+            selectors[column] = None if blank(values[column]) else parse(values[column])
+        except ValueError as exc:
+            return None, [row_issue('error', 'invalid_value', f'{column}：{exc}。', column)]
+    shoot_day, start, end = selectors[PHOTO_DAY], selectors[START], selectors[END]
+    if start is not None and shoot_day is None:
+        return None, [row_issue('error', 'attach_start_without_date',
+                                '填了開始時間就要一起填拍攝日期，系統才知道是哪一天的課。', PHOTO_DAY, START)]
+    if end is not None and start is not None and end < start:
+        return None, [row_issue('error', 'invalid_value', '結束時間不可早於開始時間。', START, END)]
+    try:
         group, payment = target_order(validator, campus, number_type, key, lock=lock)
     except ValueError as exc:
         return None, [row_issue('error', 'invalid_photo_attachment', str(exc))]
 
-    bookings = Booking.objects.live().filter(
+    lessons = list(Booking.objects.live().filter(
         reservation__group=group, reservation__course_type__category__client=validator.tenant,
         reservation__course_type__category__service_type=CourseCategory.SERVICE_TYPE_SKI,
     ).exclude(reservation__status__in=['cancelled', 'deleted'])
-    if resort:
-        bookings = bookings.filter(reservation__resort=resort)
-    if booking_id:
-        bookings = bookings.filter(pk=booking_id)
-    matches = list(bookings.order_by('pk')[:2])
-    if not matches:
-        return None, [row_issue('error', 'missing_main_lesson', '找不到有效的滑雪堂次。請核對訂單是否已取消、雪場與主堂 ID。',
-                                MAIN_NUMBER, RESORT, MAIN_BOOKING)]
-    if len(matches) > 1:
-        candidates = ', '.join(str(pk) for pk in bookings.order_by('pk').values_list('pk', flat=True)[:8])
-        return None, [row_issue('error', 'ambiguous_main_lesson',
-                                f'找到多堂滑雪課，請核對雪場或填寫主堂 ID。符合的 ID 包含 {candidates}。', RESORT, MAIN_BOOKING)]
-    booking = matches[0]
-    return PhotoAttachment(group, payment, booking, label, note, photo_identity(validator, label), addon_id, row.number), []
+        .select_related('reservation__resort').order_by('date', 'start_time', 'pk'))
+    booking, problem = choose_lesson(key, lessons, resort=resort, booking_id=booking_id, shoot_day=shoot_day, start=start)
+    if problem:
+        code, message, columns = problem
+        return None, [row_issue('error', code, message, *columns)]
+    issues = []
+    if end is not None:
+        issues.append(row_issue('warning', 'attach_end_time_unused',
+                                '「掛回」只用拍攝日期和開始時間挑主課，結束時間不使用，可以留空。', END))
+    return PhotoAttachment(group, payment, booking, label, note, photo_identity(validator, label), addon_id, row.number), issues
 
 
 def attachment_duplicate(validator, attachment, key):
@@ -256,6 +336,9 @@ def record_attachment(attachment, actor, batch):
 
 
 def attachment_preview_message(attachment):
-    booking = attachment.booking
-    return (f'將補記至主課 {order_key_display(attachment.group.order_number)} 的堂次 #{booking.pk}'
-            f'（{booking.date:%Y-%m-%d} {booking.start_time:%H:%M}–{booking.end_time:%H:%M}），待行政安排。')
+    return (f'將補記至主課 {order_key_display(attachment.group.order_number)} 的 {lesson_label(attachment.booking)}，'
+            f'待行政安排。')
+
+
+def attachment_committed_message(attachment):
+    return f'攝影已補記至 {lesson_label(attachment.booking)}，待行政安排。'

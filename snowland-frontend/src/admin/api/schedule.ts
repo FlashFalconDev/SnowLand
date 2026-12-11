@@ -34,6 +34,8 @@ export interface ScheduleBooking {
   status: 'scheduled' | 'pending' | string
   event_type?: 'course' | 'equipment_assistance' | 'photo' | string
   service_type?: 'ski' | 'photo' | string
+  /** 課程才有：單板 snowboard／雙板 ski／未分類 unknown（後端 report_discipline） */
+  discipline?: 'snowboard' | 'ski' | 'unknown'
   equipment?: string | null
   equipment_assistance_time_label?: string
   equipment_assistance_day_type?: 'same_day' | 'previous_day'
@@ -181,6 +183,11 @@ export interface CoachWorkloadRow {
     schedule_visibility: string
     languages: string[]
     assignment_score: number
+    hour_ratio: string
+    snowboard_share_pct: number | null
+    /** 整季累計（排課用），與自動排課相同的計算；季外或無季設定時為 null */
+    season_seconds: number | null
+    season_adjusted_seconds: number | null
     campuses: string[]
     resorts: { id: number; name: string; priority: number; weight: number; auto_assignment_enabled: boolean }[]
     courses: { id: number; name: string; order: number; ability_levels: string[]; price_level: string }[]
@@ -194,6 +201,8 @@ export interface CoachWorkloadReport {
   resorts: { id: number; display_name: string }[]
   coaches: CoachWorkloadRow[]
   until_today?: boolean
+  /** 排課用的季（今天所在的季，季外時為下一季）與時數差距帶 */
+  scheduling_season?: { start: string; end: string; band_hours: number }
   scheduling_metrics?: { source: 'checkout' | 'console' | 'rejection'; run_count: number; average_ms: number | null }[]
 }
 
@@ -244,6 +253,16 @@ export async function fetchCoachWorkloadLessons(coachId: number, params: CoachWo
     params: coachWorkloadParams(params),
   })) as unknown as { data: CoachWorkloadLessons }
   return response.data
+}
+
+export interface ResortDailyQuery { start: string; end: string; resort_id?: string; include_unpaid?: boolean }
+
+// 每日雪場堂數／人數：一次點擊下載一個檔案，不自動重試。
+export async function exportResortDaily({ include_unpaid, ...params }: ResortDailyQuery, format: 'csv' | 'xlsx'): Promise<Blob> {
+  return await adminApi.get('/bookings/resort-daily/', {
+    params: { ...params, ...(include_unpaid ? { include_unpaid: '1' } : {}), export: format },
+    responseType: 'blob',
+  }) as unknown as Blob
 }
 
 export async function fetchGroupCandidates(params: { start: string; end: string }): Promise<GroupCandidate[]> {

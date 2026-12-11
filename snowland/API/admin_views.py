@@ -4,6 +4,8 @@ from Control.tenant_memberships import staff_profile, writable_staff_profile
 所有後台用 ViewSet 都在這裡
 URL 格式：/api/admin/<client_code>/<resource>/
 """
+import copy
+
 from rest_framework.viewsets import GenericViewSet, ModelViewSet, ReadOnlyModelViewSet
 from rest_framework.mixins import DestroyModelMixin, RetrieveModelMixin, UpdateModelMixin
 from rest_framework.permissions import IsAuthenticated, AllowAny, SAFE_METHODS
@@ -49,7 +51,9 @@ from Client.tenant_settings import (
 )
 from .payroll_security import PayrollCsrfMixin
 from . import referral_fees
-from .coach_workload import coach_workload, coach_workload_lessons, photography_booking_filter, workload_resorts
+from .coach_workload import (
+    coach_workload, coach_workload_lessons, photography_booking_filter, resort_daily, workload_resorts,
+)
 from .order_scheduling import (
     PaymentReopenConflict, console_schedule_choices, deferred_import_designation, import_manual_assignments,
     is_unassigned_designation, photography_reservations, save_reopened_payment,
@@ -259,6 +263,20 @@ class IsTenantManager(IsAuthenticated):
         if allowed and not set(allowed).intersection(get_user_admin_permissions(request.user, tenant)):
             return False
         return _resolve_campus_scope(request, tenant)
+
+
+class IsTenantAnalyticsManager(IsTenantManager):
+    """IsTenantManager for an action that needs `analytics` instead of the view's own key."""
+
+    def has_permission(self, request, view):
+        proxy = copy.copy(view)
+        proxy.permission_key = 'analytics'
+        proxy.permission_keys = ()
+        proxy.read_permission_keys = ()
+        # Same rule as dashboard_stats (_require_admin_permission), incl. module switch.
+        return super().has_permission(request, proxy) and user_has_admin_permission(
+            request.user, 'analytics', getattr(request, 'tenant', None),
+        )
 
 
 class IsTenantCoach(IsAuthenticated):
@@ -2334,6 +2352,13 @@ class OrderAdminViewSet(ModelViewSet):
         if status_filter and not self._is_campus_order_viewer():
             qs = qs.filter(pk__in=Reservation.objects.live().filter(status=status_filter).values('group_id'))
 
+        manual_filter = params.get('manual_non_designated')
+        if manual_filter not in (None, '', '0', '1'):
+            raise ValidationError({'msg': '人工排定篩選須為 0 或 1'})
+        if manual_filter == '1' and not self._is_campus_order_viewer():
+            from .order_bulk_reschedule import manual_non_designated_orders
+            qs = qs.filter(manual_non_designated_orders())
+
         payment_filter = (params.get('payment_status') or '').strip()
         if payment_filter and not self._is_campus_order_viewer():
             qs = qs.filter(payments__is_deleted=False, payments__status=payment_filter).distinct()
@@ -3065,60 +3090,18 @@ class OrderAdminViewSet(ModelViewSet):
                 return Response({'code': 400, 'msg': '攝影課請使用「只儲存」由行政安排'}, status=400)
 
             try:
-                from booking.scheduler import assign_coachs
-                from .order_scheduling import console_schedule_failure
-                with transaction.atomic():
-                    self._apply_booking_changes(booking_changes)
-                    for change in coach_changes:
-                        reservation = change['reservation']
-                        reservation.preferred_coach_id = change['new_coach_id']
-                        reservation.is_preferred_coach = bool(reservation.preferred_coach_id)
-                        reservation.status = 'created'
-                        reservation.assignment_unpublished_until = None
-                        # A changed assignment is released before checking retry eligibility.
-                        reservation.bookings.live().update(is_scheduled=False)
-                        reservation.save(update_fields=[
-                            'preferred_coach', 'is_preferred_coach', 'status', 'assignment_unpublished_until',
-                        ])
-
-                    reservations_to_assign = list(
-                        console_schedule_choices(instance, edited_ids=edited_ids)
-                        .select_related('preferred_coach', 'resort', 'course_type', 'course_template')
-                    )
-                    selected_ids = [reservation.pk for reservation in reservations_to_assign]
-                    if instance.reservations.live().filter(pk__in=edited_ids, status='created').exclude(pk__in=selected_ids).exists():
-                        transaction.set_rollback(True)
-                        return Response({'code': 400, 'msg': '所修改的堂次目前無法自動排課，請核對日期與雪場設定'}, status=400)
-                    retry_ids = [reservation.pk for reservation in reservations_to_assign if reservation.status != 'created']
-                    if retry_ids:
-                        Reservation.objects.live().filter(pk__in=retry_ids).update(status='created')
-                        for reservation in reservations_to_assign:
-                            reservation.status = 'created'
-                    if reservations_to_assign:
-                        ok, schedule_report = measure_scheduling(
-                            request.tenant.pk, SchedulingSource.CONSOLE, assign_coachs,
-                            reservations_to_assign=reservations_to_assign,
-                        )
-                        if not ok:
-                            failure = console_schedule_failure(reservations_to_assign, schedule_report)
-                            transaction.set_rollback(True)
-                            return Response(failure, status=400)
-                    for reservation in instance.reservations.live().filter(pk__in=selected_ids):
-                        sync_pending_assessment_coach(reservation)
-                    save_payment_status()
-                    for change in coach_changes:
-                        reservation = Reservation.objects.live().get(pk=change['reservation'].pk)
-                        if reservation.is_preferred_coach:
-                            reservation.is_preferred_coach = False
-                            if reservation.status == 'auto_assigned':
-                                reservation.status = 'manually_assigned'
-                            reservation.assignment_unpublished_until = None
-                            reservation.save(update_fields=['is_preferred_coach', 'status', 'assignment_unpublished_until'])
-                    from booking.operations import record_order_revision, sync_group_payment_window
-                    if reservations_to_assign:
-                        sync_group_payment_window(instance)
-                    record_order_revision(instance, user=request.user, change_type='modify', reason=data.get('reason', '後台修改並重新排課'))
-                return save_response(f'排課成功！已處理 {len(reservations_to_assign)} 組待排課程')
+                from .order_console_schedule import run_console_schedule
+                result = run_console_schedule(
+                    instance, coach_changes, tenant_id=request.tenant.pk, user=request.user,
+                    reason=data.get('reason', '後台修改並重新排課'), edited_ids=edited_ids,
+                    apply_changes=lambda: self._apply_booking_changes(booking_changes),
+                    before_revision=save_payment_status,
+                )
+                if result.outcome == 'not_eligible':
+                    return Response({'code': 400, 'msg': '所修改的堂次目前無法自動排課，請核對日期與雪場設定'}, status=400)
+                if result.outcome == 'failed':
+                    return Response(result.failure, status=400)
+                return save_response(f'排課成功！已處理 {len(result.reservations)} 組待排課程')
             except PaymentReopenConflict:
                 raise
             except Exception as exc:
@@ -3151,6 +3134,29 @@ class OrderAdminViewSet(ModelViewSet):
                 action_flag=CHANGE, change_message='鎖定自動重排' if locked else '解除自動重排鎖定',
             )
         return Response({'code': 200, 'msg': '已鎖定自動重排' if locked else '已解除自動重排鎖定'})
+
+    @action(detail=False, methods=['post'], url_path='bulk-reschedule')
+    @collect_scheduling_metrics
+    def bulk_reschedule(self, request, *args, **kwargs):
+        """批次改回自動排課。Body: {"order_ids": [1, 2, ...]}（最多 50 張）。權限同訂單修改（order_edit）。"""
+        from rest_framework.authentication import SessionAuthentication
+        from .order_bulk_reschedule import MAX_ORDERS, bulk_reschedule_orders
+
+        SessionAuthentication().enforce_csrf(request)
+        raw = request.data.get('order_ids') if isinstance(request.data, dict) else None
+        if not isinstance(raw, list) or not raw or any(type(value) is not int or value < 1 for value in raw):
+            return Response({'code': 400, 'msg': '請勾選要改回自動排課的訂單'}, status=400)
+        order_ids = list(dict.fromkeys(raw))
+        if len(order_ids) > MAX_ORDERS:
+            return Response({'code': 400, 'msg': f'一次最多處理 {MAX_ORDERS} 張訂單'}, status=400)
+        scope = self._order_scope()
+        tenant_orders = set(ReservationGroup.objects.live().filter(
+            client=request.tenant, pk__in=order_ids,
+        ).values_list('pk', flat=True))
+        if tenant_orders - set(scope.filter(pk__in=tenant_orders).values_list('pk', flat=True)):
+            raise PermissionDenied('包含非所屬校區的訂單，整批未處理')
+        data = bulk_reschedule_orders(order_ids, tenant=request.tenant, user=request.user, scope=scope)
+        return Response({'code': 200, 'msg': 'OK', 'data': data})
 
     def _parse_booking_date(self, value, fallback):
         if value in (None, ''):
@@ -4638,13 +4644,19 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         if _campus_ids(request) and campus.id not in _campus_ids(request):
             raise PermissionDenied('不能為其他校區建立訂課連結')
         choice = self._hold_choice(serializer)
+        # Price on the server, same as edits, so the stored 原小計 and the
+        # quoted total match what checkout will charge from the start.
+        snapshot, preview = self._price_cart(StaffBookingLink(client=request.tenant), serializer)
         slots = []
         if choice and staff_booking_link_hold_enabled(request.tenant) and serializer.validated_data.get('is_active', True):
             slots = self._hold_slots(serializer.validated_data['cart_snapshot'])
             conflicts = hold_conflicts(request.tenant, slots)
             if conflicts:
                 return Response(slot_conflict_response(conflicts), status=409)
-        link = serializer.save(client=request.tenant, created_by=request.user)
+        link = serializer.save(
+            client=request.tenant, created_by=request.user,
+            cart_snapshot=snapshot, quoted_total=preview['total'],
+        )
         if slots:
             create_holds(link, [(slot, resort) for slot, resort, _ in slots], request.user)
         return Response(serializer.data, status=201, headers=self.get_success_headers(serializer.data))
@@ -5000,6 +5012,7 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
             'reservation__course_type',
             'reservation__course_type__category',
             'reservation__course_template',
+            'course_template__course_type__category',
         ).annotate(
             preferred_coach_unassigned=needs_assignment & ~has_no_coach & ~photo,
         ).distinct().order_by('date', 'start_time')
@@ -5063,6 +5076,10 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
     def _coach_workload_scope(self, request):
         if not request.user.is_superuser:
             raise PermissionDenied('只有最大管理員可以查看教練排課統計')
+        return self._report_scope(request)
+
+    def _report_scope(self, request):
+        """Date range (<= 366 days), campus scope and optional resort for lesson reports."""
         start, end = _query_date_bounds(request)
         if not start or not end or (end - start).days >= 366:
             raise ValidationError('請選擇 366 天內的起訖日期')
@@ -5091,6 +5108,34 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
         report['until_today'] = until_today
         report['scheduling_metrics'] = scheduling_metrics(request.tenant, scope['start'], scope['end'])
         return Response({'code': 200, 'msg': 'OK', 'data': report})
+
+    @action(detail=False, methods=['get'], url_path='resort-daily', permission_classes=[IsTenantAnalyticsManager])
+    def resort_daily_report(self, request, *args, **kwargs):
+        """Lessons and students per lesson date and resort; JSON or one CSV/XLSX download.
+
+        Dates are lesson dates (Booking.date), read in Asia/Taipei like the
+        coach workload report. The result is an aggregate capped at 366 days.
+        """
+        export_format = request.query_params.get('export', '')
+        if export_format not in ('', 'csv', 'xlsx'):
+            raise ValidationError({'export': '請選擇 CSV 或 Excel 匯出格式'})
+        include_unpaid = request.query_params.get('include_unpaid', '').lower() in ('1', 'true')
+        scope, _ = self._report_scope(request)
+        rows = resort_daily(
+            tenant=request.tenant, **scope,
+            schedule_statuses=SCHEDULED_RESERVATION_STATUSES,
+            include_unpaid=include_unpaid,
+        )
+        if export_format:
+            from .dashboard_reports import resort_daily_export
+            return resort_daily_export(
+                rows, file_format=export_format, start=scope['start'].isoformat(), end=scope['end'].isoformat(),
+                include_unpaid=include_unpaid,
+            )
+        return Response({'code': 200, 'msg': 'OK', 'data': {
+            'start': scope['start'].isoformat(), 'end': scope['end'].isoformat(),
+            'include_unpaid': include_unpaid, 'rows': rows,
+        }})
 
     @action(detail=False, methods=['get'], url_path=r'coach-workload/(?P<coach_id>\d{1,19})/lessons')
     def coach_workload_lessons_report(self, request, coach_id=None, *args, **kwargs):

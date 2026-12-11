@@ -53,6 +53,10 @@ export interface Coach {
   customer_selectable: boolean
   schedule_visibility: ScheduleVisibility
   assignment_score: number
+  /** 時數比例（字串小數，例如 "1.10"）；排課以整季時數 ÷ 比例比較 */
+  hour_ratio: string
+  /** 整季單板時數占比目標 0–100；null＝不套用 */
+  snowboard_share_pct: number | null
   img: string
   website_enabled: boolean
   website_slug: string
@@ -74,6 +78,8 @@ export interface CoachWriteData {
   customer_selectable: boolean
   schedule_visibility: ScheduleVisibility
   assignment_score: number
+  hour_ratio: string
+  snowboard_share_pct: number | null
   img: string
   website_enabled: boolean
   website_slug: string
@@ -102,6 +108,23 @@ interface DetailResponse {
 }
 
 // ============== API Calls ==============
+
+/** 時數比例 0.10–5.00、最多兩位小數；不合格回傳 null。 */
+export function parseHourRatio(value: string): string | null {
+  const text = value.trim()
+  if (!/^\d(\.\d{1,2})?$/.test(text)) return null
+  const ratio = Number(text)
+  return ratio >= 0.1 && ratio <= 5 ? ratio.toFixed(2) : null
+}
+
+/** 單板占比目標：空白＝不套用（null），否則 0–100 的整數；不合格回傳 undefined。 */
+export function parseSnowboardSharePct(value: string): number | null | undefined {
+  const text = value.trim()
+  if (!text) return null
+  if (!/^\d{1,3}$/.test(text)) return undefined
+  const pct = Number(text)
+  return pct <= 100 ? pct : undefined
+}
 
 export async function fetchCoaches(): Promise<Coach[]> {
   const res = (await adminApi.get('/coaches/')) as unknown as ListResponse

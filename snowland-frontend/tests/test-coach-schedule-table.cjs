@@ -68,6 +68,7 @@ const schedulePage = loadPageModule('SchedulingPage.tsx', {
   './CoachScheduleTable': coachTable,
   './scheduleOrderDays': orderDays, './scheduleHolds': scheduleHolds,
   '../components/ScheduleCountLegend': loadPageModule('../components/ScheduleCountLegend.tsx'),
+  '../components/DisciplineBadge': loadPageModule('../components/DisciplineBadge.tsx'),
 })
 
 function renderSchedule(viewMode, layout, ...bookings) {
@@ -133,3 +134,17 @@ for (const [mode, layout] of [['week', 'calendar'], ['month', 'calendar'], ['wee
   }
 }
 console.log('PASS actual day, week, two-week, month, coach and sidebar views: order-day badges, summary, stable color and single-day exclusions')
+
+// 單板／雙板標籤：月曆格用一字（單/雙/?），週、日視圖用完整文字；照相等非課程不顯示。
+for (const [discipline, short, label] of [['snowboard', '單', '單板'], ['ski', '雙', '雙板'], ['unknown', '?', '未分類']]) {
+  const course = { ...oneDay, discipline }
+  const month = renderSchedule('month', 'calendar', course)
+  assert.ok(month.includes(`title="${label}" aria-label="${label}"`), `month badge ${label}`)
+  assert.ok(month.includes(`>${short}</span>`), `month short ${short}`)
+  for (const mode of ['week', 'day']) {
+    assert.ok(renderSchedule(mode, 'calendar', course).includes(`>${label}</span>`), `${mode} badge ${label}`)
+  }
+}
+assert.doesNotMatch(renderSchedule('week', 'calendar', oneDay), /title="(單板|雙板|未分類)"/)
+assert.doesNotMatch(renderSchedule('week', 'calendar', { ...oneDay, event_type: 'photo', discipline: 'unknown' }), /title="未分類"/)
+console.log('PASS calendar discipline badge: compact in month, full label in week/day, hidden without data or for photo')

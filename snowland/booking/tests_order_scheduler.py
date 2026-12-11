@@ -236,7 +236,9 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
         last.resort = self.other_resort
         middle.save(update_fields=['group'])
         last.save(update_fields=['group', 'resort'])
-        self.reservation_for([(DAYS[0] - timedelta(days=1), 7, 20)], coach=self.first, status='auto_assigned')
+        # Two hours make the weekly load favor coach 2 for the middle day while staying
+        # inside the default 2-hour season band, so continuity still decides.
+        self.reservation_for([(DAYS[0] - timedelta(days=1), 7, 9)], coach=self.first, status='auto_assigned')
         self.assertTrue(assign_coachs([first, middle, last])[0])
         self.assertEqual(self.assignments(first), [(self.first.pk, True)] * 2 + [(self.second.pk, True)])
 
