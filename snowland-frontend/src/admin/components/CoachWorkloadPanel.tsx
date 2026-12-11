@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { payrollMonthRange } from '@/utils/payrollDates'
 import { formatAbilityLevel } from '@/utils/learningProgress'
 import {
-  fetchCoachWorkload, fetchCoachWorkloadLessons,
+  exportResortDaily, fetchCoachWorkload, fetchCoachWorkloadLessons,
   type CoachWorkloadDiscipline, type CoachWorkloadLesson, type CoachWorkloadQuery, type CoachWorkloadRow,
 } from '../api/schedule'
 
@@ -145,6 +145,75 @@ function CoachSettings({ settings }: { settings: NonNullable<CoachWorkloadRow['s
   )
 }
 
+async function exportErrorText(error: unknown) {
+  const data = (error as { response?: { data?: unknown } })?.response?.data
+  try {
+    const body = data instanceof Blob ? JSON.parse(await data.text()) : data
+    const detail = body && typeof body === 'object' ? Object.values(body as Record<string, unknown>).flat()[0] : null
+    if (typeof detail === 'string' && detail) return `匯出失敗：${detail}`
+  } catch {
+    // Fall through to the generic text.
+  }
+  return '匯出失敗，請確認日期範圍與權限後再按一次。'
+}
+
+export function ResortDailyExport({ resorts, initial }: {
+  resorts: { id: number; display_name: string }[]
+  initial: { start: string; end: string }
+}) {
+  const [form, setForm] = useState({ start: initial.start, end: initial.end, resort_id: '', include_unpaid: false })
+  const [exporting, setExporting] = useState(false)
+  const [error, setError] = useState('')
+  const download = async (format: 'csv' | 'xlsx') => {
+    if (exporting) return
+    if (!form.start || !form.end || form.end < form.start) {
+      setError('請填寫有效起訖日期，結束日須在開始日之後或同一天。')
+      return
+    }
+    if (Date.parse(form.end) - Date.parse(form.start) >= 366 * 86400000) {
+      setError('請選擇 366 天內的起訖日期。')
+      return
+    }
+    setError('')
+    setExporting(true)
+    try {
+      const blob = await exportResortDaily(form, format)
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `SnowLand-resort-daily-${form.start}-${form.end}${form.include_unpaid ? '-with-unpaid' : '-paid'}.${format}`
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (exportError) {
+      setError(await exportErrorText(exportError))
+    } finally {
+      setExporting(false)
+    }
+  }
+  return (
+    <section aria-labelledby="resort-daily-title" className="rounded-lg border border-gray-200 p-3 text-sm dark:border-gray-700">
+      <h3 id="resort-daily-title" className="font-semibold">匯出每日雪場堂數／人數</h3>
+      <p className="mt-1 text-gray-600 dark:text-gray-300">依上課日期、雪場分列堂數、學員人次（每堂）、不重複學員與單板／雙板／未分類；團體班同時段只算一堂。預設只算已付款，不含取消、逾期與退款未付款、測試訂單。只計已排教練的課；待確認付款算未付款。</p>
+      <div className="mt-2 grid gap-3 sm:grid-cols-2 xl:grid-cols-6">
+        <label>開始日期<input className={inputClass} type="date" value={form.start} onChange={event => setForm({ ...form, start: event.target.value })} /></label>
+        <label>結束日期<input className={inputClass} type="date" value={form.end} onChange={event => setForm({ ...form, end: event.target.value })} /></label>
+        <label>雪場<select className={inputClass} value={form.resort_id} onChange={event => setForm({ ...form, resort_id: event.target.value })}>
+          <option value="">全部雪場</option>
+          {resorts.map(resort => <option key={resort.id} value={resort.id}>{resort.display_name}</option>)}
+        </select></label>
+        <label className="flex min-h-11 items-center gap-2 self-end">
+          <input type="checkbox" className="h-5 w-5" checked={form.include_unpaid} onChange={event => setForm({ ...form, include_unpaid: event.target.checked })} />
+          含未付款已排課
+        </label>
+        <button type="button" disabled={exporting} onClick={() => void download('csv')} className="min-h-11 self-end rounded-lg border border-violet-300 px-4 font-semibold text-violet-700 disabled:opacity-50 dark:text-violet-300">匯出 CSV</button>
+        <button type="button" disabled={exporting} onClick={() => void download('xlsx')} className="min-h-11 self-end rounded-lg bg-violet-700 px-4 font-semibold text-white disabled:opacity-50">匯出 Excel</button>
+      </div>
+      {exporting && <p role="status" className="mt-2 text-gray-600 dark:text-gray-300">正在產生檔案…</p>}
+      {error && <p role="alert" className="mt-2 text-red-700 dark:text-red-300">{error}</p>}
+    </section>
+  )
+}
+
 export default function CoachWorkloadPanel() {
   const [month] = useState(payrollMonthRange)
   const [filters, setFilters] = useState({ start: month.first, end: month.last, resort_id: '', until_today: false })
@@ -213,6 +282,7 @@ export default function CoachWorkloadPanel() {
         <button type="submit" className="min-h-11 self-end rounded-lg bg-violet-700 px-4 text-sm font-semibold text-white hover:bg-violet-800">查詢統計</button>
       </form>
       {formError && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{formError}</p>}
+      <ResortDailyExport resorts={resorts} initial={{ start: month.first, end: month.last }} />
       {report.isFetching && <p role="status" className="text-sm text-gray-600 dark:text-gray-300">正在查詢排課統計…</p>}
       {report.isError && <p role="alert" className="text-sm text-red-700 dark:text-red-300">無法載入排課統計，請確認校區權限或重試。</p>}
       {data?.scheduling_metrics && !report.isError && <section aria-labelledby="scheduling-metrics-title" className="rounded-lg bg-gray-50 p-3 text-sm dark:bg-gray-900">

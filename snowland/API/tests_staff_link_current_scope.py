@@ -14,11 +14,16 @@ class StaffLinkCurrentScopeTests(TestCase):
         kind=CourseType.objects.create(category=CourseCategory.objects.create(client=self.tenant,name='QA共用雪場'),name='單板')
         self.template=CourseTemplate.objects.create(course_type=kind,name='QA預選課程',duration_hours=3,max_capacity=4)
         self.template.resorts.add(self.resort_a)
+        # Link creation prices the cart on the server, so the course needs a price while creating.
+        self.setup_price=CoursePricing.objects.create(resort=self.resort_a,base_price_off_peak=10000,peak_season_surcharge=0,additional_person_fee=0,max_capacity=4,is_active=True)
+        self.setup_price.templates.add(self.template)
         self.api=APIClient();self.api.force_authenticate(self.superuser)
-        self.snapshot=[{'campusId':self.campus_a.pk,'resort':self.resort_a.name,'peopleCount':1,'courses':[{'courseTemplateId':self.template.pk,'date':str(timezone.localdate()+timedelta(days=30))}]}]
+        self.snapshot=[{'campusId':self.campus_a.pk,'resort':self.resort_a.name,'peopleCount':1,'courses':[{'courseTypeId':kind.pk,'courseTemplateId':self.template.pk,'date':str(timezone.localdate()+timedelta(days=30))}]}]
         created=self.api.post('/api/admin/snowland/staff-booking-links/',{'campus':self.campus_a.pk,'title':'QA原選課連結','expires_at':(timezone.now()+timedelta(days=1)).isoformat(),'cart_snapshot':self.snapshot},format='json')
         self.assertEqual(created.status_code,201,created.data)
         self.link=StaffBookingLink.objects.get(pk=created.data['id'])
+        # The scope checks below cover links whose template has no price binding.
+        self.setup_price.delete()
         self.url=f'/booking/snowland/api/staff-booking-link/{self.link.token}/'
         self.old=ReservationGroup.objects.create(client=self.tenant,campus=self.campus_a,name='原有訂單')
         Reservation.objects.create(group=self.old,resort=self.resort_a)
