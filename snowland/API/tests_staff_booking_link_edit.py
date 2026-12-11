@@ -20,6 +20,10 @@ from booking.tests_policy_support import checkout_policy_acknowledgement
 from booking.tests_pricing_modes import add_pool_coaches
 
 
+def without_groups(preview):
+    return {key: value for key, value in preview.items() if key != 'groups'}
+
+
 class StaffLinkFixture:
     def setUp(self):
         self.tenant = Client.objects.create(internal_code='snowland', name='測試學校')
@@ -195,7 +199,14 @@ class StaffBookingLinkEditTests(StaffLinkFixture, TestCase):
         api = self.api_for(self.author)
         preview = api.post(self.admin_url + 'preview/', {'cart_snapshot': cart}, format='json')
         self.assertEqual(preview.status_code, 200, preview.data)
-        self.assertEqual(preview.data, {
+        self.assertEqual(preview.data['groups'], [{
+            'id': 'first-group', 'resort_name': self.resort.display_name, 'course_category': '滑雪',
+            'old': {'lessons': 1, 'course_fee': None, 'coach_fee': None, 'language_fee': None,
+                    'equipment_fee': None, 'subtotal': 10000},
+            'new': {'lessons': 1, 'course_fee': 10000, 'coach_fee': 0, 'language_fee': 0,
+                    'equipment_fee': 1200, 'subtotal': 11200},
+        }])
+        self.assertEqual(without_groups(preview.data), {
             'previous_subtotal': 10000, 'subtotal': 11200, 'subtotal_difference': 1200,
             'discount_total': 1000, 'total': 10200, 'previous_total': None, 'total_difference': None,
         })
@@ -213,7 +224,7 @@ class StaffBookingLinkEditTests(StaffLinkFixture, TestCase):
         }).status_code, 409)
         current = self.edit(cart=cart, version=1)
         self.assertEqual(current.status_code, 200, current.data)
-        self.assertEqual(current.data['price_preview'], {
+        self.assertEqual(without_groups(current.data['price_preview']), {
             'previous_subtotal': 11200, 'subtotal': 13200, 'subtotal_difference': 2000,
             'discount_total': 0, 'total': 13200, 'previous_total': 10200, 'total_difference': 3000,
         })

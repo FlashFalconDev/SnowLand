@@ -20,7 +20,7 @@ from Resorts.models import Campus, Resorts
 from booking.capacity import Slot
 from booking.models import ABILITY_LEVEL_CHOICES, EQUIPMENT_CHOICES, Booking, Payment, Reservation, ReservationGroup
 
-from .parser import HEADERS, blank
+from .parser import ACTUAL, EXPECTED, HEADERS, LEGACY_HEADERS, PHOTO_DAY, PHOTO_HEADERS, PHOTO_PEOPLE, PHOTO_TEMPLATE, blank
 
 (
     FLAG, KEY, NAME, PHONE, EMAIL, CAMPUS, RESORT, TEMPLATE, DAY, START, END, PEOPLE, ABILITY, NAMES, LANGUAGE,
@@ -54,18 +54,93 @@ ADDON_RECEIPT_HINT = (
     '攝影已收的部分也要計入同一主課列的 Q 實收，首列 AB 須等於各主課 Q 加總。攝影備註列的金額留空。'
 )
 TAIPEI = ZoneInfo('Asia/Taipei')
+NO_COACH_PREFERENCE = '不指定'
+EMAIL_MASK, PHONE_MASK, ID_MASK = '［信箱已遮罩］', '［電話已遮罩］', '［證號已遮罩］'
+# The photo template renames some general columns; issues report the photo names.
+PHOTO_FIELD_NAMES = {TEMPLATE: PHOTO_TEMPLATE, DAY: PHOTO_DAY, PEOPLE: PHOTO_PEOPLE, FEE: ACTUAL, ORIGINAL: EXPECTED,
+                     RECEIVED: ACTUAL}
 
 
 def redact(value):
-    value = re.sub(r'[\w.+-]+@[\w.-]+', '［信箱已遮罩］', value)
-    return re.sub(r'(?<!\w)\+?\d(?:[ -]?\d){6,14}(?!\w)', '［電話已遮罩］', value)
+    value = re.sub(r'[\w.+-]+@[\w.-]+', EMAIL_MASK, value)
+    return re.sub(r'(?<!\w)\+?\d(?:[ -]?\d){6,14}(?!\w)', PHONE_MASK, value)
+
+
+def phone_digits(value):
+    """Comparable phone digits: drop +886 / leading 0 so 0912…, 912… (Excel lost the 0) and +886912… match."""
+    if type(value) in (int, float):
+        value = str(int(value)) if value == value and abs(value) < 10**16 else ''
+    digits = re.sub(r'[^0-9]', '', normalize('NFKC', str(value or '')))
+    if digits.startswith('886') and len(digits) >= 11:
+        digits = digits[3:]
+    return digits.lstrip('0')
+
+
+# Separators people type inside phone numbers: spaces, any dash, brackets (checked after NFKC).
+PHONE_SEPARATOR = r'[\s\-‐‑‒–—−()]'
+MOBILE_IN_KEY = re.compile(
+    rf'(?<![0-9])(?:\+{PHONE_SEPARATOR}*)?(?:\(?886{PHONE_SEPARATOR}*(?:0{PHONE_SEPARATOR}*)?|\(?0{PHONE_SEPARATOR}*)'
+    rf'9(?:{PHONE_SEPARATOR}*[0-9]){{8}}(?![0-9])'
+)
+ID_IN_KEY = re.compile(r'(?<![A-Z0-9])[A-Z][12ABCD89][0-9]{8}(?![0-9])', re.IGNORECASE)
+
+
+def order_key_display(key, contact_phones=()):
+    """Show an import order number as typed unless it looks like personal data.
+
+    redact() masks any 7-15 digit run, which also hides ordinary order numbers such as 260704066,
+    2627-001, 20261210-0814 and SL-20261210-000814, so staff cannot tell which order a row is.
+    Order keys therefore use narrower rules, checked after NFKC (full-width digits, dashes and
+    letters count as their ASCII forms). Still masked:
+      * e-mail addresses anywhere in the key;
+      * Taiwan mobile numbers anywhere in the key: 09 + 8 digits, or 886 / +886 with an optional 0
+        before the 9, with spaces, any dash or brackets between digits ((0912) 345-678, 09123-45678,
+        886 0912-345-678, ０９１２３４５６７８);
+      * a whole key shaped like a phone once separators are removed: starting with +, a mobile number
+        as above, or a landline 0[2-8] + 7-8 digits (02-2345-6789);
+      * national ID / resident certificate numbers (A123456789, AB12345678, ab12345678);
+      * a key whose digits equal the order's contact phone (catches 912345678 after Excel dropped the 0).
+    Trade-offs: a 10-digit order number starting with 09 cannot be told apart from a mobile number
+    and is masked; keys starting with an 8-digit date (20261210-0814) are not affected because the
+    mobile must not follow another digit. A long digit key that is really a bank account or a foreign
+    phone that is not the contact phone is shown. A key that is not masked is shown exactly as typed;
+    a masked key is shown in its NFKC form. Messages and other fields keep using redact().
+    """
+    if not key:
+        return key
+    normalized = normalize('NFKC', key)
+    value = re.sub(r'[\w.+-]+@[\w.-]+', EMAIL_MASK, normalized)
+    value = MOBILE_IN_KEY.sub(PHONE_MASK, value)
+    value = ID_IN_KEY.sub(ID_MASK, value)
+    compact = re.sub(PHONE_SEPARATOR, '', value)
+    digits = phone_digits(compact) if re.fullmatch(r'\+?[0-9]+', compact) else ''
+    if (re.fullmatch(r'\+[0-9]{7,15}', compact) or re.fullmatch(r'0[2-8][0-9]{7,8}|\+?(?:09|8860?9)[0-9]{8}', compact)
+            or (len(digits) >= 7 and digits in {phone_digits(phone) for phone in contact_phones})):
+        return PHONE_MASK
+    return key if value == normalized else value
 
 
 def issue(row, key, level, code, message, *columns):
     return {
-        'row_number': row, 'group_key': redact(key), 'level': level, 'code': code,
+        'row_number': row, 'group_key': order_key_display(key), 'level': level, 'code': code,
         'message_zh': message, 'columns': list(columns),
     }
+
+
+def field_label(field, *, photo=False):
+    """Header name for messages, plus its template column letter when the position is fixed.
+
+    Photo headers and the general template's first 21 headers (A-U) are checked to be in fixed
+    positions. Optional general columns may be omitted from older files, so their letter is unknown.
+    """
+    if photo:
+        field = PHOTO_FIELD_NAMES.get(field, field)
+        headers = PHOTO_HEADERS
+    else:
+        headers = LEGACY_HEADERS
+    if field not in headers:
+        return f'「{field}」'
+    return f'「{field}」（{chr(ord("A") + headers.index(field))} 欄）'
 
 
 def text(value, limit):
@@ -150,13 +225,17 @@ def choice_token(value):
     return ' '.join(normalize('NFKC', value).split()).casefold()
 
 
-def choice(value, choices, aliases=None):
+def choice(value, choices, aliases=None, *, label=None, listed=False):
     token = choice_token(text(value, 40))
     if aliases and token in aliases:
         return aliases[token]
-    for key, label in choices:
-        if token in (choice_token(key), choice_token(label)):
+    for key, name in choices:
+        if token in (choice_token(key), choice_token(name)):
             return key
+    if label and listed:
+        raise ValueError(f'{label}請填選項中的值：{"、".join(name for _, name in choices)}')
+    if label:
+        raise ValueError(f'{label}請填有效的代碼或名稱，請對照範本「選項」分頁')
     raise ValueError('請填寫範本「選項」中的有效代碼或名稱')
 
 
@@ -170,10 +249,10 @@ def bank_last_five(value):
     return token
 
 
-def equipment(value):
+def equipment(value, label=None):
     if isinstance(value, str) and choice_token(value) in ('purchaseassistancetime', '加購協助時間'):
         raise ValueError('加購協助時間請建單後由行政另排')
-    return choice(value, IMPORT_EQUIPMENT_CHOICES)
+    return choice(value, IMPORT_EQUIPMENT_CHOICES, label=label)
 
 
 def marketing_source(value):
@@ -195,17 +274,17 @@ def base_course_fee(original, coach_fee, addon_fee):
     return original - (coach_fee or 0) - (addon_fee or 0)
 
 
-def ability(value, people):
+def ability(value, people, label=None):
     choices = ABILITY_LEVEL_CHOICES
     token = normalize('NFKC', text(identifier(value), 120))
     if not re.search(r'[:,、;\n]', token):
-        return {choice(token, choices, ABILITY_ALIASES): people}
+        return {choice(token, choices, ABILITY_ALIASES, label=label): people}
     counts = {}
     for item in re.split(r'[,、;\n]', token):
         name, separator, count = item.partition(':')
         if not separator:
             raise ValueError('多個程度請填「等級 0:1、等級 1:1」格式')
-        level = choice(name, choices, ABILITY_ALIASES)
+        level = choice(name, choices, ABILITY_ALIASES, label=label)
         if level in counts:
             raise ValueError('學員程度不得重複')
         counts[level] = integer(count, 1)
@@ -297,6 +376,34 @@ class ImportOrder:
     @property
     def contact(self):
         return {'name': self.fields[NAME], 'phone': self.fields[PHONE], 'email': self.fields[EMAIL]}
+
+
+# Wording receipts print after 不指定 that still only means "no coach requested" (compared after NFKC,
+# collapsed spaces and casefold). Anything else may name a coach or a customer's condition.
+NO_COACH_PREFERENCE_WORDS = frozenset({
+    'no instructor preference', 'no coach preference', 'no preference', 'any', 'any coach', 'any instructor',
+    'none', 'n/a', '任何教練', '任意教練', '任選', '隨意', '皆可', '都可以',
+})
+NO_COACH_PREFERENCE_PADDING = r'[\s\-–—/|｜:：,，()（）]+'
+
+
+def no_coach_preference(token):
+    """Whether a coach cell means 不指定 (no coach requested).
+
+    The cell must start with 不指定, optionally followed directly by 教練. After trimming spaces and
+    punctuation around the remainder, it must be empty or exactly one of NO_COACH_PREFERENCE_WORDS:
+    不指定, 不指定教練, 不指定-, 不指定 No Instructor Preference, 不指定（任何教練）.
+    Anything else (不指定 Amy, 不指定-Jack, 不指定 王教練, 不指定（不要王教練）, 不指定教練 A,
+    不指定 希望女教練) may name a coach or a condition, so it goes through the normal coach lookup
+    and errors when no coach matches.
+    """
+    token = ' '.join(normalize('NFKC', token).split())
+    rest = token.removeprefix(NO_COACH_PREFERENCE)
+    if rest == token:
+        return False
+    rest = rest.removeprefix('教練')
+    rest = re.sub(rf'^{NO_COACH_PREFERENCE_PADDING}|{NO_COACH_PREFERENCE_PADDING}$', '', rest)
+    return not rest or rest.casefold() in NO_COACH_PREFERENCE_WORDS
 
 
 class AmbiguousCoachError(ValueError):
@@ -396,6 +503,9 @@ class Validator:
         self.campus_ids = campus_ids
         self.today = timezone.localdate(timezone=TAIPEI)
 
+    def label(self, field):
+        return field_label(field, photo=self.photo)
+
     @cached_property
     def posting_mode(self):
         return manual_payment_posting_date_mode(self.tenant)
@@ -490,7 +600,7 @@ class Validator:
 
     def coach(self, value, *, allow_missing=False):
         token = identifier(value, 150)
-        if token == '不指定':
+        if no_coach_preference(token):
             return None
         matches = Coach.objects.filter(client=self.tenant)
         matches = matches.filter(pk=integer(token, 1)) if re.fullmatch(r'[0-9]+', token) else matches.filter(name=token)
@@ -529,8 +639,8 @@ class Validator:
         seen_lessons = {}
         order_normalizers = {
             NAME: lambda v: text(v, 100), PHONE: phone, EMAIL: email, CAMPUS: self.campus,
-            PAID: lambda v: choice(v, PAID_CHOICES, PAID_ALIASES),
-            METHOD: lambda v: choice(v, Payment.PAYMENT_METHOD_CHOICES, METHOD_ALIASES),
+            PAID: lambda v: choice(v, PAID_CHOICES, PAID_ALIASES, label=self.label(PAID), listed=True),
+            METHOD: lambda v: choice(v, Payment.PAYMENT_METHOD_CHOICES, METHOD_ALIASES, label=self.label(METHOD), listed=True),
             POSTED: day, BANK_LAST_FIVE: bank_last_five, RECEIVED: lambda v: integer(v, 0),
             MARKETING: marketing_source,
         }
@@ -554,7 +664,7 @@ class Validator:
                     return default
                 if blank(values[field]):
                     if required:
-                        issues.append(row_issue('error', 'required', '請填寫此欄', field))
+                        issues.append(row_issue('error', 'required', f'{self.label(field)}必填', field))
                     return default
                 try:
                     return normalizer(values[field])
@@ -580,9 +690,8 @@ class Validator:
                         if not same:
                             contact_differences.append(field)
                     continue
-                required = not index and (field in REQUIRED_ORDER_FIELDS or (
-                    field == POSTED and self.posting_mode == 'required'
-                ))
+                # 入帳日「必填」只限後台手動改已付款；匯入只提醒，不擋。
+                required = not index and field in REQUIRED_ORDER_FIELDS
                 normalizer = order_normalizers[field]
                 if field == MARKETING and not blank(values[field]):
                     value = read(field, normalizer, default='', warning=(
@@ -596,6 +705,9 @@ class Validator:
                     aliases, labels = order_aliases[field]
                     if choice_token(values[field]) in aliases:
                         issues.append(row_issue('warning', 'choice_normalized', f'已整理為「{labels[value]}」，請核對。', field))
+                if (field == POSTED and not index and field not in invalid and blank(values[field])
+                        and self.posting_mode == 'required'):
+                    issues.append(row_issue('warning', 'posting_date_pending', '入帳日未填，之後請補', POSTED))
                 if field == POSTED and value is not None:
                     if self.posting_mode == 'disabled':
                         issues.append(row_issue('error', 'posting_date_disabled', '此學校已停用手動入帳日，請將此欄留空', POSTED))
@@ -666,9 +778,10 @@ class Validator:
                 if value is not None and isinstance(values[field], str) and values[field].strip() != value.strftime(canonical):
                     issues.append(row_issue('warning', 'time_format_normalized', f'已整理為 {value.strftime(canonical)}，請核對。', field))
             people = read(PEOPLE, lambda v: integer(v, 1))
-            abilities = {} if self.photo else read(ABILITY, lambda v: ability(v, people), columns=(ABILITY, PEOPLE))
+            abilities = {} if self.photo else read(ABILITY, lambda v: ability(v, people, self.label(ABILITY)), columns=(ABILITY, PEOPLE))
             names = read(NAMES, lambda v: learner_names(v, people), default=())
-            language = read(LANGUAGE, lambda v: choice(v, Reservation.SINGLE_LANGUAGE_CHOICES, LANGUAGE_ALIASES), default='zh')
+            language = read(LANGUAGE, lambda v: choice(v, Reservation.SINGLE_LANGUAGE_CHOICES, LANGUAGE_ALIASES,
+                                                       label=self.label(LANGUAGE), listed=True), default='zh')
             if LANGUAGE not in invalid and isinstance(values[LANGUAGE], str) and choice_token(values[LANGUAGE]) in LANGUAGE_ALIASES:
                 issues.append(row_issue('warning', 'choice_normalized',
                                         f'已整理為「{dict(Reservation.SINGLE_LANGUAGE_CHOICES)[language]}」，請核對。', LANGUAGE))
@@ -698,7 +811,7 @@ class Validator:
                                   for field, parsed in ((COACH_FEE, coach_fee), (ADDON_FEE, addon_fee)))
             discount = 0 if blank(values[DISCOUNT]) and DISCOUNT not in invalid else read(DISCOUNT, discount_amount)
             discount_note = read(DISCOUNT_NOTE, lambda v: text(v, 255), default='')
-            equipment_option = read(EQUIPMENT, equipment, warning=('equipment_pending', None))
+            equipment_option = read(EQUIPMENT, lambda v: equipment(v, self.label(EQUIPMENT)), warning=('equipment_pending', None))
             if not self.photo and isinstance(values[EQUIPMENT], str) and choice_token(values[EQUIPMENT]) in (
                 'purchaseassistancetime', '加購協助時間',
             ):
@@ -758,7 +871,7 @@ class Validator:
                     issues.append(row_issue('warning', 'session_time_completed',
                                             f'依唯一啟用時段補上 {time:%H:%M}，請核對開始與結束時間。', field))
                 else:
-                    issues.append(row_issue('error', 'required', '請填寫此欄並對照「選項」的啟用時段。', field))
+                    issues.append(row_issue('error', 'required', f'{self.label(field)}必填，請對照範本「選項」的啟用時段。', field))
             required_lesson_fields = (DAY, PEOPLE) if self.photo else (DAY, PEOPLE, ABILITY)
             missing = [field for field in required_lesson_fields if field not in invalid and blank(values[field])]
             if missing and not unmatched_addon:

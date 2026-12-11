@@ -223,3 +223,52 @@ def gateway_settings(client):
 
 def google_client_id(client):
     return client.google_oauth_client_id.strip() or settings.GOOGLE_OAUTH_CLIENT_ID
+
+
+SCHEDULER_SEASON_DEFAULT = ('11-01', '04-30')
+SCHEDULER_FAIRNESS_BAND_HOURS_DEFAULT = 2
+SCHEDULER_FAIRNESS_BAND_HOURS_MAX = 24
+_MONTH_DAY = re.compile(r'(\d{2})-(\d{2})')
+_DAYS_IN_MONTH = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+
+
+class SchedulerFairnessSettings(NamedTuple):
+    season_start: tuple[int, int]
+    season_end: tuple[int, int]
+    band_minutes: int
+
+
+def parse_season_month_day(value):
+    """Return (month, day) for an 'MM-DD' string, or None. 02-29 is rejected so every year has the date."""
+    match = _MONTH_DAY.fullmatch(value) if isinstance(value, str) else None
+    if not match:
+        return None
+    month, day = int(match[1]), int(match[2])
+    if not 1 <= month <= 12 or not 1 <= day <= _DAYS_IN_MONTH[month - 1]:
+        return None
+    return month, day
+
+
+def parse_fairness_band_hours(value):
+    """Return the band in minutes for 0–24 hours in steps of 0.5, or None."""
+    if type(value) not in (int, float) or value != value:
+        return None
+    if not 0 <= value <= SCHEDULER_FAIRNESS_BAND_HOURS_MAX or (value * 2) != int(value * 2):
+        return None
+    return int(value * 60)
+
+
+def scheduler_fairness_settings(client):
+    """Season window and fairness band from the tenant's booking JSON; invalid values use the defaults."""
+    config = ModuleSetting.objects.filter(
+        client=client, module__module_sid='booking', module__is_active=True, is_active=True,
+    ).values_list('settings', flat=True).first()
+    config = config if isinstance(config, dict) else {}
+    start = parse_season_month_day(config.get('scheduler_season_start'))
+    end = parse_season_month_day(config.get('scheduler_season_end'))
+    band = parse_fairness_band_hours(config.get('scheduler_fairness_band_hours'))
+    return SchedulerFairnessSettings(
+        start or parse_season_month_day(SCHEDULER_SEASON_DEFAULT[0]),
+        end or parse_season_month_day(SCHEDULER_SEASON_DEFAULT[1]),
+        SCHEDULER_FAIRNESS_BAND_HOURS_DEFAULT * 60 if band is None else band,
+    )

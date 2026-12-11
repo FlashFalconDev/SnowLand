@@ -1,6 +1,6 @@
 import { LayoutDashboard, ShoppingCart, MessageCircle, MessagesSquare, Users, ClipboardCheck, BookOpen, Wallet, Megaphone, Globe, Settings, Shield } from 'lucide-react'
 import type { AdminUser } from './api/auth'
-import { canApplyForVehiclePettyCash, canPrepareStaffBooking, canUseFrontendSupport, hasAdminPermission } from './permissions'
+import { canApplyForVehiclePettyCash, canPrepareStaffBooking, canPreviewBankReconcile, canUseFrontendSupport, hasAdminPermission } from './permissions'
 
 export const consoleNavigation = [
   { id: 'overview', label: '營運總覽', icon: LayoutDashboard, pages: [
@@ -35,6 +35,7 @@ export const consoleNavigation = [
     { path: 'booking-links', label: '代客訂課連結', access: 'booking_links' },
     { path: 'orders/edit', label: '修改與排課', access: 'order_edit' },
     { path: 'orders/payments', label: '對帳與差額', access: 'order_payments' },
+    { path: 'orders/bank-reconcile', label: '銀行對帳', access: '@bank-reconcile' },
     { path: 'orders/refunds', label: '取消與退款', access: 'order_refunds' },
     { path: 'orders/import', label: '匯入已購訂單', access: '@order-import' },
     { path: 'orders/export', label: '匯出訂單', access: 'order_export' },
@@ -114,6 +115,7 @@ export function canOpenConsolePage(page: ConsolePage, user: AdminUser | null | u
     return user?.order_import_enabled === true && (user.is_superuser === true
       || (user.role === 'hq_admin' && user.can_view_all_campuses === true && hasAdminPermission(user, 'order_edit')))
   }
+  if (page.access === '@bank-reconcile') return canPreviewBankReconcile(user)
   if (page.access === '@coach') return user?.is_coach === true
   if (page.access === '@vehicle-petty-cash-apply') return canApplyForVehiclePettyCash(user)
   if (page.access === '@vehicle-guide') {

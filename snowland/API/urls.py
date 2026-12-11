@@ -4,6 +4,7 @@ from rest_framework.routers import DefaultRouter
 from .views import LoginView, CustomTokenRefreshView, client_ip
 from .viewsManagerSet import ViewsManagerSet
 from .email_settings import EmailSettingsView, EmailSettingsTestView
+from .scheduler_fairness_settings import SchedulerFairnessSettingsView
 from .admin_views import (
     SiteContentAdminViewSet,
     CoachAdminViewSet,
@@ -69,6 +70,7 @@ from .vehicle_views import VehicleDesk, VehicleFile, coach_lesson_resorts
 from .petty_cash import PettyCashDecision, PettyCashDesk, PettyCashExport, PettyCashLedger, PettyCashReceipt
 from .insurance_ledger import InsuranceLedgerAdminViewSet
 from .order_import import OrderImportAdminViewSet
+from .bank_reconcile import BankReconcileApply, BankReconcilePreview, BankReconcileRecent, BankReconcileRevert
 
 
 # 後台 ViewSet router
@@ -155,6 +157,14 @@ urlpatterns = [
          {'action': 'reverse'}, name='admin-petty-cash-reverse'),
     path('admin/<str:client_code>/vehicle-petty-cash/entries/<int:entry_id>/ledger-ref/', PettyCashLedger.as_view(), name='admin-petty-cash-ledger-ref'),
     path('admin/<str:client_code>/vehicle-petty-cash/export/', PettyCashExport.as_view(), name='admin-petty-cash-export'),
+    path('admin/<str:client_code>/payments/bank-reconcile/preview/', BankReconcilePreview.as_view(),
+         name='admin-bank-reconcile-preview'),
+    path('admin/<str:client_code>/payments/bank-reconcile/apply/', BankReconcileApply.as_view(),
+         name='admin-bank-reconcile-apply'),
+    path('admin/<str:client_code>/payments/bank-reconcile/revert/', BankReconcileRevert.as_view(),
+         name='admin-bank-reconcile-revert'),
+    path('admin/<str:client_code>/payments/bank-reconcile/applied/', BankReconcileRecent.as_view(),
+         name='admin-bank-reconcile-applied'),
     path('admin/<str:client_code>/orders/<int:order_id>/send-email/', send_order_email, name='admin-order-send-email'),
     path('admin/<str:client_code>/resorts/<int:resort_id>/bulk-fees/', bulk_update_resort_fees, name='admin-resort-bulk-fees'),
     path('admin/<str:client_code>/coach/pending/', coach_pending_confirmations, name='admin-coach-pending'),
@@ -171,6 +181,8 @@ urlpatterns = [
     path('admin/<str:client_code>/coach/apply-leave/', coach_apply_leave, name='admin-coach-apply-leave'),
     path('admin/<str:client_code>/payment-settings/', payment_settings_view, name='admin-payment-settings'),
     path('admin/<str:client_code>/email-settings/', EmailSettingsView.as_view(), name='admin-email-settings'),
+    path('admin/<str:client_code>/scheduler-fairness-settings/', SchedulerFairnessSettingsView.as_view(),
+         name='admin-scheduler-fairness-settings'),
     path('admin/<str:client_code>/email-settings/test/', EmailSettingsTestView.as_view(), name='admin-email-settings-test'),
     path('admin/<str:client_code>/newebpay-settings/', newebpay_settings_view, name='admin-newebpay-settings'),
     path('social/meta/callback/', meta_callback, name='meta-social-callback'),

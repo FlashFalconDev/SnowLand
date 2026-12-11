@@ -169,6 +169,7 @@ export interface Order {
   import_lesson_notes?: Record<string, string>
   line_group_url?: string
   line_group_qr_url?: string
+  source_order_number?: string
   revisions?: { id: number; version: number; change_type: string; difference_amount: number; reason: string; created_at: string; created_by_name?: string; snapshot?: OrderRevisionSnapshot; adjustment_details?: OrderAdjustmentDetails }[]
   cancellation?: { id: number; status: string; reason: string; refund_amount: number | null; refund_percent: string; handling_fee_percent: string; calculation_mode: 'auto' | 'rule' | 'manual'; selected_rule_days_before: number | null; requires_cash_review:boolean;actual_received_amount:number|null;cash_review_note:string;currency_snapshot?:CancellationSettlement;refund_bank_name?:string;refund_account_number?:string;refund_account_holder?:string;refund_overseas_details?:string } | null
 }
@@ -217,6 +218,8 @@ export interface OrdersQuery extends Partial<OrderListFilters> {
   status?: string
   payment_status?: string
   balance_status?: string
+  /** 只列出有「人工排定（非客人指定）」堂次的訂單（伺服器端篩選）。 */
+  manual_non_designated?: boolean
 }
 
 export interface OrdersPage {
@@ -242,6 +245,7 @@ function orderListParams(query: OrdersQuery) {
   if (query.start) params.start = query.start
   if (query.end) params.end = query.end
   if (query.unassigned_coach) params.unassigned_coach = query.unassigned_coach
+  if (query.manual_non_designated) params.manual_non_designated = '1'
   return params
 }
 
@@ -349,6 +353,43 @@ export async function confirmExpiredOrderRecovery(id: number, token: string, leg
   const response = await adminApi.post(`/orders/${id}/restore-expired/`, {
     quote_token: token, legacy_verified: legacyVerified,
   }) as unknown as { data: ExpiredOrderRecovery }
+  return response.data
+}
+
+export type BulkRescheduleOutcome = 'rescheduled' | 'kept' | 'skipped'
+export type BulkRescheduleReason =
+  | 'not_found' | 'no_manual_lessons' | 'customer_designated' | 'locked' | 'started' | 'shared_class'
+  | 'photography' | 'resort_auto_off' | 'import_unpaid' | 'not_eligible' | 'no_coach' | 'error'
+
+export interface BulkRescheduleCoach { id: number; name: string }
+
+export interface BulkRescheduleReservationResult {
+  reservation_id: number
+  outcome: BulkRescheduleOutcome
+  reason_code: BulkRescheduleReason | null
+  message: string
+  previous_coach: BulkRescheduleCoach | null
+  coach: BulkRescheduleCoach | null
+}
+
+export interface BulkRescheduleOrderResult {
+  order_id: number
+  order_number: string | null
+  outcome: BulkRescheduleOutcome
+  reason_code: BulkRescheduleReason | null
+  message: string
+  reservations: BulkRescheduleReservationResult[]
+}
+
+export interface BulkRescheduleResponse {
+  summary: Record<BulkRescheduleOutcome, number>
+  results: BulkRescheduleOrderResult[]
+}
+
+/** 批次改回自動排課：清掉人工排定（非客人指定）的教練並重新排課；排不出來會保留原教練。單次最多 50 張。 */
+export async function bulkRescheduleOrders(orderIds: number[]): Promise<BulkRescheduleResponse> {
+  // 每張訂單各跑一次排課，50 張可能超過預設 15 秒；只放寬這個請求的等待時間，不重送。
+  const response = await adminApi.post('/orders/bulk-reschedule/', { order_ids: orderIds }, { timeout: 180000 }) as unknown as { data: BulkRescheduleResponse }
   return response.data
 }
 

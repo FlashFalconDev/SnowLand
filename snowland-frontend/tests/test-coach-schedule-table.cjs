@@ -12,6 +12,7 @@ function loadPageModule(name, imports = {}) {
 }
 const orderDays = loadPageModule('scheduleOrderDays.ts')
 const coachTable = loadPageModule('CoachScheduleTable.tsx', { './scheduleOrderDays': orderDays })
+const scheduleHolds = loadPageModule('scheduleHolds.tsx')
 const coaches = [{ id: 1, name: '同名' }, { id: 2, name: '同名' }, { id: 3, name: '無課教練' }]
 const booking = { id: 20, coach_id: 1, coach_name: '同名', date: '2026-10-21', start_time: '09:00', end_time: '11:00', course_name: '單板四小時', resort: 'QA雪場', number_of_people: 2, is_preferred_coach: true, ability_level: 'level3', group_id: 8 }
 let opened = null, selected = null
@@ -65,7 +66,9 @@ const schedulePage = loadPageModule('SchedulingPage.tsx', {
   '../permissions': { hasAdminPermission: () => false },
   '../orderListFilters': {},
   './CoachScheduleTable': coachTable,
-  './scheduleOrderDays': orderDays,
+  './scheduleOrderDays': orderDays, './scheduleHolds': scheduleHolds,
+  '../components/ScheduleCountLegend': loadPageModule('../components/ScheduleCountLegend.tsx'),
+  '../components/DisciplineBadge': loadPageModule('../components/DisciplineBadge.tsx'),
 })
 
 function renderSchedule(viewMode, layout, ...bookings) {
@@ -131,3 +134,17 @@ for (const [mode, layout] of [['week', 'calendar'], ['month', 'calendar'], ['wee
   }
 }
 console.log('PASS actual day, week, two-week, month, coach and sidebar views: order-day badges, summary, stable color and single-day exclusions')
+
+// 單板／雙板標籤：月曆格用一字（單/雙/?），週、日視圖用完整文字；照相等非課程不顯示。
+for (const [discipline, short, label] of [['snowboard', '單', '單板'], ['ski', '雙', '雙板'], ['unknown', '?', '未分類']]) {
+  const course = { ...oneDay, discipline }
+  const month = renderSchedule('month', 'calendar', course)
+  assert.ok(month.includes(`title="${label}" aria-label="${label}"`), `month badge ${label}`)
+  assert.ok(month.includes(`>${short}</span>`), `month short ${short}`)
+  for (const mode of ['week', 'day']) {
+    assert.ok(renderSchedule(mode, 'calendar', course).includes(`>${label}</span>`), `${mode} badge ${label}`)
+  }
+}
+assert.doesNotMatch(renderSchedule('week', 'calendar', oneDay), /title="(單板|雙板|未分類)"/)
+assert.doesNotMatch(renderSchedule('week', 'calendar', { ...oneDay, event_type: 'photo', discipline: 'unknown' }), /title="未分類"/)
+console.log('PASS calendar discipline badge: compact in month, full label in week/day, hidden without data or for photo')

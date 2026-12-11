@@ -1,3 +1,6 @@
+from decimal import Decimal
+
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.contrib.auth.models import User
 from multiselectfield import MultiSelectField
@@ -109,7 +112,20 @@ class Coach(models.Model):
     assignment_score = models.IntegerField(
         default=0,
         verbose_name='教練分派權重分數',
-        help_text='分數越低，越優先被系統指派。成功指派後會自動增加。'
+        help_text='分數越低越優先。只在整季時數、單／雙板占比與接課順序都相同時才比較；系統不會自動調整。'
+    )
+    hour_ratio = models.DecimalField(
+        max_digits=4, decimal_places=2, default=Decimal('1.00'), db_default=Decimal('1.00'),
+        validators=[MinValueValidator(Decimal('0.10')), MaxValueValidator(Decimal('5.00'))],
+        verbose_name='時數比例',
+        help_text='自動排課比較整季時數時，以時數除以此比例。1.10 表示可比別人多接 10%。',
+    )
+    # Signed on purpose: a positive integer field adds a CHECK constraint, which makes
+    # MySQL copy the coach table instead of adding the column instantly.
+    snowboard_share_pct = models.SmallIntegerField(
+        null=True, blank=True, validators=[MinValueValidator(0), MaxValueValidator(100)],
+        verbose_name='單板占比目標（%）',
+        help_text='整季單板時數占比目標，只在時數相近時作為次要考量；留空表示不套用。',
     )
 
     # 新增圖片URL字段

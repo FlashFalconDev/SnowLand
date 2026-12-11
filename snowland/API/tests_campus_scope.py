@@ -85,20 +85,27 @@ class CampusScopeApiTests(TestCase):
         self.assertEqual(manager.get(url).status_code, 404)
 
     def test_staff_booking_link_shares_selected_course_with_guest(self):
+        course_type = CourseType.objects.create(
+            category=CourseCategory.objects.create(client=self.tenant, name='滑雪'),
+            name='私人課',
+        )
         template = CourseTemplate.objects.create(
-            course_type=CourseType.objects.create(
-                category=CourseCategory.objects.create(client=self.tenant, name='滑雪'),
-                name='私人課',
-            ),
-            name='全天課程', duration_hours=6,
+            course_type=course_type, name='全天課程', duration_hours=6,
         )
         template.resorts.add(self.resort_a)
+        # Link creation prices the cart on the server.
+        pricing = CoursePricing.objects.create(
+            resort=self.resort_a, base_price_off_peak=10000, peak_season_surcharge=0,
+            additional_person_fee=0, max_capacity=6,
+        )
+        pricing.templates.add(template)
         selected_course = [{
             'serviceType': 'ski',
             'campusId': self.campus_a.id,
             'resort': self.resort_a.name,
             'peopleCount': 2,
             'courses': [{
+                'courseTypeId': course_type.id,
                 'courseTemplateId': template.id,
                 'date': (timezone.localdate() + timedelta(days=30)).isoformat(),
             }],
@@ -116,7 +123,18 @@ class CampusScopeApiTests(TestCase):
             f"/booking/snowland/api/staff-booking-link/{created.data['token']}/"
         )
         self.assertEqual(guest.status_code, 200, guest.data)
-        self.assertEqual(guest.data['cart_snapshot'], selected_course)
+        shared = guest.data['cart_snapshot']
+        # The guest sees the selected course plus the server-computed prices.
+        self.assertEqual(len(shared), 1)
+        self.assertEqual(
+            {key: shared[0][key] for key in selected_course[0] if key != 'courses'},
+            {key: value for key, value in selected_course[0].items() if key != 'courses'},
+        )
+        self.assertEqual(
+            [{key: course[key] for key in selected_course[0]['courses'][0]} for course in shared[0]['courses']],
+            selected_course[0]['courses'],
+        )
+        self.assertEqual(shared[0]['totalPrice'], created.data['quoted_total'])
 
     def test_staff_booking_link_cannot_be_created_without_selected_course(self):
         created = self.authenticated(self.superuser).post(

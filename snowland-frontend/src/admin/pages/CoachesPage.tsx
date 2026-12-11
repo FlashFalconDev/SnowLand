@@ -9,7 +9,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { Search, Plus, Edit, Trash2, X, Loader2, AlertCircle, Globe2 } from 'lucide-react'
 import { useNotification } from '../context'
 import {
-  fetchCoaches, createCoach, updateCoach, deleteCoach,
+  fetchCoaches, createCoach, updateCoach, deleteCoach, parseHourRatio, parseSnowboardSharePct,
   type Coach, type CoachWriteData,
   type AvailabilityStatus, type AbilityLevel, type Language, type PriceLevel,
   type CoachCertification, type CertificationCategory,
@@ -19,6 +19,7 @@ import { fetchCourseCategories, fetchCourseTypes, type CourseCategory, type Cour
 import { fetchStaff, type StaffMember } from '../api/extras'
 import { fetchAdminMe } from '../api/auth'
 import { hasAdminPermission } from '../permissions'
+import SchedulerFairnessSettingsCard from '../components/SchedulerFairnessSettingsCard'
 
 const PRIMARY = '#8b5cf6'
 
@@ -229,6 +230,11 @@ export default function CoachesPage() {
   const [editingId, setEditingId] = useState<number | null>(null)
   const [creating, setCreating] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<Coach | null>(null)
+  const { data: pageAdminMe } = useQuery({
+    queryKey: ['admin', 'me'], queryFn: fetchAdminMe, retry: false, refetchOnWindowFocus: false,
+  })
+  const isHeadquarters = Boolean(pageAdminMe?.user?.is_superuser
+    || (pageAdminMe?.user?.role === 'hq_admin' && pageAdminMe.user.can_view_all_campuses))
 
   // 列表查詢
   const { data: coaches = [], isLoading, error } = useQuery({
@@ -306,6 +312,8 @@ export default function CoachesPage() {
           新增教練
         </button>
       </div>
+
+      {isHeadquarters && <SchedulerFairnessSettingsCard />}
 
       {/* 篩選列 */}
       <div className="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-4">
@@ -591,7 +599,7 @@ export default function CoachesPage() {
 function makeEmptyCoach(): Coach {
   return {
     id: 0, name: '', campus_ids: [], campus_assignments: [], can_manage: true, user_id: null, user_email: '', user_name: '', user_username: '', languages: ['zh'],
-    availability_status: 'active', auto_assignment_enabled: true, customer_selectable: true, schedule_visibility: 'fourteen_days', assignment_score: 0, img: '',
+    availability_status: 'active', auto_assignment_enabled: true, customer_selectable: true, schedule_visibility: 'fourteen_days', assignment_score: 0, hour_ratio: '1.00', snowboard_share_pct: null, img: '',
     website_enabled: false, website_slug: '', website_sort_order: 0, website_card_bio: '',
     certifications: [],
     resorts: [], course_levels: [], created_at: '',
@@ -625,6 +633,8 @@ function CoachEditDrawer({
     certifications: Array.isArray(coach.certifications) ? coach.certifications : [],
   }))
   const [memberSearch, setMemberSearch] = useState('')
+  const [hourRatioText, setHourRatioText] = useState(coach.hour_ratio || '1.00')
+  const [shareText, setShareText] = useState(coach.snowboard_share_pct == null ? '' : String(coach.snowboard_share_pct))
   const [campusIds, setCampusIds] = useState<number[]>(coach.campus_ids || [])
   const { data: adminMe } = useQuery({ queryKey: ['admin', 'me'], queryFn: fetchAdminMe })
   const canBindMember = hasAdminPermission(adminMe?.user, 'staff')
@@ -898,6 +908,16 @@ function CoachEditDrawer({
       alert('顯示於官網時請填寫官網代號')
       return
     }
+    const hourRatio = parseHourRatio(hourRatioText)
+    if (hourRatio === null) {
+      alert('時數比例請填 0.10 到 5.00，最多兩位小數')
+      return
+    }
+    const snowboardSharePct = parseSnowboardSharePct(shareText)
+    if (snowboardSharePct === undefined) {
+      alert('單板占比目標請填 0 到 100 的整數，或留空')
+      return
+    }
     if (!effectiveCampusIds.length) {
       alert('請先選擇教練所屬校區')
       return
@@ -912,6 +932,8 @@ function CoachEditDrawer({
       customer_selectable: form.customer_selectable,
       schedule_visibility: form.schedule_visibility,
       assignment_score: form.assignment_score,
+      hour_ratio: hourRatio,
+      snowboard_share_pct: snowboardSharePct,
       img: form.img || '',
       website_enabled: form.website_enabled,
       website_slug: form.website_slug.trim(),
@@ -1009,7 +1031,38 @@ function CoachEditDrawer({
                   }}
                   className="w-full px-3 py-2 bg-gray-50 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 rounded-lg text-sm dark:text-white focus:outline-none focus:ring-2 focus:ring-[#8b5cf6]/30"
                 />
-                <p className="mt-1 text-xs text-gray-500">沒有另外設定雪場分數時使用，分數越低越優先。</p>
+                <p className="mt-1 text-xs text-gray-500">沒有另外設定雪場分數時使用，分數越低越優先。排課先比整季時數（除以時數比例）和單板占比，再比接課順序，最後才比分數；系統不會自動調整分數。</p>
+              </div>
+              <div>
+                <label htmlFor="coach-hour-ratio" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">時數比例</label>
+                <input
+                  id="coach-hour-ratio"
+                  type="number"
+                  inputMode="decimal"
+                  min={0.1}
+                  max={5}
+                  step={0.01}
+                  value={hourRatioText}
+                  onChange={(e) => setHourRatioText(e.target.value)}
+                  className="w-full px-3 py-2 bg-gray-50 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 rounded-lg text-sm dark:text-white focus:outline-none focus:ring-2 focus:ring-[#8b5cf6]/30"
+                />
+                <p className="mt-1 text-xs text-gray-500">預設 1.00。1.10 表示整季可比別人多接 10%：排課時以整季時數 ÷ 比例比較。</p>
+              </div>
+              <div>
+                <label htmlFor="coach-snowboard-share" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">單板占比目標（%）</label>
+                <input
+                  id="coach-snowboard-share"
+                  type="number"
+                  inputMode="numeric"
+                  min={0}
+                  max={100}
+                  step={1}
+                  placeholder="不套用"
+                  value={shareText}
+                  onChange={(e) => setShareText(e.target.value)}
+                  className="w-full px-3 py-2 bg-gray-50 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 rounded-lg text-sm dark:text-white focus:outline-none focus:ring-2 focus:ring-[#8b5cf6]/30"
+                />
+                <p className="mt-1 text-xs text-gray-500">整季單板時數占比的目標，留空不套用。只在整季時數相近時作為次要考量，不會擋掉任何課。</p>
               </div>
               <div className="col-span-2 rounded-lg border border-gray-200 dark:border-gray-600 bg-gray-50 dark:bg-gray-700/50 p-4">
                 <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">綁定會員帳號</label>
@@ -1347,7 +1400,7 @@ function CoachEditDrawer({
                               此雪場分派分數
                             </label>
                             <p className="text-[11px] text-gray-500 dark:text-gray-400">
-                              分數越低越優先；不確定就沿用預設。
+                              分數越低越優先，只在整季時數、單板占比、該週時數和接課順序都相同時才比較；不確定就沿用預設。
                             </p>
                           </div>
                           <input

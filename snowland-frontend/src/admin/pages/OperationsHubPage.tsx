@@ -24,12 +24,15 @@ import { insuranceIdError, insuranceIdLocked, insuranceIdTypes, isValidInsurance
 import { payrollMonthRange } from '@/utils/payrollDates'
 import { getStaffBookingDraftStore, useBookingStore } from '@/store/bookingStore'
 import { useSiteLink } from '@/hooks/useSiteBasePath'
+import { invalidateAfterHoldChange } from './scheduleHolds'
 import ManualNotificationComposer from '../components/ManualNotificationComposer'
-import InsuranceCalendar from '../components/InsuranceCalendar'
+import InsuranceCalendar, { groupInsuranceRows, insuranceDayOrders, insuranceOrderColor, insuranceVisibleOrders, InsuranceOrderHeader } from '../components/InsuranceCalendar'
 import InsuranceReminderDialog from '../components/InsuranceReminderDialog'
 import InsuranceLedgerPanel from '../components/InsuranceLedgerPanel'
 import { useInsuranceRequestKey } from '../components/useInsuranceRequestKey'
 import PayRuleEditor from '../components/PayRuleEditor'
+import { DisciplineBadge, disciplineFromText } from '../components/DisciplineBadge'
+import { StaffPriceGroups } from '../components/StaffPriceGroups'
 import StaffIncentiveRulesPanel from '../components/StaffIncentiveRulesPanel'
 import StaffIncentiveStatementsPanel from '../components/StaffIncentiveStatementsPanel'
 import PayrollReviewActions from '../components/PayrollReviewActions'
@@ -707,7 +710,7 @@ function BookingLinksPanel() {
     },
     onMutate: () => setConflicts([]),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: linksKey })
+      invalidateAfterHoldChange(qc, linksKey)
       clearCart()
       setHoldCapacity(true)
       setForm(current => ({ ...current, title: '' }))
@@ -730,7 +733,7 @@ function BookingLinksPanel() {
     onMutate: () => setConflicts([]),
     onSuccess: () => {
       clearCart()
-      qc.invalidateQueries({ queryKey: linksKey })
+      invalidateAfterHoldChange(qc, linksKey)
       setHoldCapacity(true)
       setSearchParams({}, { replace: true })
       notify.success('已更新代客訂課連結，客人可使用原連結')
@@ -743,7 +746,7 @@ function BookingLinksPanel() {
   const release = useMutation({
     mutationFn: releaseStaffBookingLinkHold,
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: linksKey })
+      invalidateAfterHoldChange(qc, linksKey)
       notify.success('已釋放名額保留')
     },
     onError: error => showLinkError(error, '釋放名額保留失敗'),
@@ -758,6 +761,10 @@ function BookingLinksPanel() {
       })),
     })
   }
+  const cartGroupLine = (group: StaffBookingLink['cart_snapshot'][number], index: number) => <li key={group.id || index} className="flex flex-wrap items-center gap-1">
+    <DisciplineBadge discipline={disciplineFromText(group.courseCategory)} />
+    <span>{group.resortName} · {(group.courses || []).map(course => `${course.courseTemplateName} ${course.date}`).join('、')} · {group.peopleCount} 人</span>
+  </li>
   const amount = (value: number) => `NT$ ${value.toLocaleString()}`
   const difference = (value: number) => `${value > 0 ? '+' : ''}${value.toLocaleString()}`
   const copy = async (url: string) => {
@@ -782,7 +789,7 @@ function BookingLinksPanel() {
         <h2 className="font-semibold text-gray-900 dark:text-white">修改代客訂課連結</h2>
         <p className="mt-2 text-sm">{editing.title} · 已選 {cart.length} 組課程</p>
         <ul className="mt-2 space-y-1 text-sm">
-          {cart.map(group => <li key={group.id}>{group.resortName} · {group.courses.map(course => `${course.courseTemplateName} ${course.date}`).join('、')} · {group.peopleCount} 人</li>)}
+          {cart.map(cartGroupLine)}
         </ul>
         {cart.length > 0 && !validEditCart && <p role="alert" className="mt-2 text-sm text-red-600">請選擇原校區且有課程的組別。</p>}
         {holdOption}
@@ -790,6 +797,7 @@ function BookingLinksPanel() {
         {quote && <div role="status" className="mt-4 rounded-lg bg-gray-50 p-4 text-sm dark:bg-gray-900">
           {quote.previous_subtotal !== null && <p>原小計 {amount(quote.previous_subtotal)}</p>}
           <p>新小計 {amount(quote.subtotal)}{quote.subtotal_difference !== null && `（差額 ${difference(quote.subtotal_difference)}）`}</p>
+          {!!quote.groups?.length && <StaffPriceGroups groups={quote.groups} />}
           <p>自動折扣 {amount(quote.discount_total)}</p>
           {quote.previous_total !== null && <p>原試算金額 {amount(quote.previous_total)}</p>}
           <p className="font-semibold">新試算金額 {amount(quote.total)}{quote.total_difference !== null && `（差額 ${difference(quote.total_difference)}）`}</p>
@@ -809,7 +817,7 @@ function BookingLinksPanel() {
       <p className="mb-4 mt-1 text-xs text-gray-500 dark:text-gray-400">先幫客人選好課程，再建立連結。客人登入後會直接看到訂單明細，填完資料即可送出及付款。</p>
       <a href={prepareUrl} className="mb-4 inline-flex items-center gap-2 rounded-lg border border-violet-300 px-4 py-2 text-sm font-semibold text-violet-700 dark:text-violet-300"><Plus size={16} />先幫客人選課</a>
       <div className="mb-4 rounded-lg border border-gray-200 bg-gray-50 p-3 text-sm text-gray-700 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-200">
-        {cart.length ? <><b>已選 {cart.length} 組課程</b><ul className="mt-2 space-y-1">{cart.map(group => <li key={group.id}>{group.resortName} · {group.courses.map(course => `${course.courseTemplateName} ${course.date}`).join('、')} · {group.peopleCount} 人</li>)}</ul></> : '尚未選課。按「先幫客人選課」，完成後回到此頁建立連結。'}
+        {cart.length ? <><b>已選 {cart.length} 組課程</b><ul className="mt-2 space-y-1">{cart.map(cartGroupLine)}</ul></> : '尚未選課。按「先幫客人選課」，完成後回到此頁建立連結。'}
       </div>
       {cart.length > 0 && !cartCampusMatches && <p role="alert" className="mb-3 text-sm text-red-600">同一連結只能包含同一校區且有課程的組別，請回選課畫面調整。</p>}
       <div className="grid items-end gap-3 md:grid-cols-4">
@@ -826,6 +834,7 @@ function BookingLinksPanel() {
         {rows.map(row => <div key={row.id} className="flex flex-col gap-3 rounded-lg border border-gray-100 p-4 dark:border-gray-700 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <b>{row.title}</b><p className="text-xs text-gray-500 dark:text-gray-400">{row.is_available ? '可使用' : '已失效'} · 到期 {new Date(row.expires_at).toLocaleString()}</p>
+            {!!row.cart_snapshot?.length && <ul className="mt-1 space-y-0.5 text-sm text-gray-700 dark:text-gray-200">{row.cart_snapshot.map(cartGroupLine)}</ul>}
             {!!row.capacity_holds?.length && <details className="mt-2 text-sm">
               <summary className="cursor-pointer font-semibold text-violet-700 dark:text-violet-300">
                 已保留名額 · {row.capacity_holds.length} 堂 · 保留至 {new Date(row.capacity_holds[0].expires_at).toLocaleString()}
@@ -897,6 +906,10 @@ function InsurancePanel() {
   const pageSize = INSURANCE_PAGE_SIZE
   const pageCount = Math.max(data?.totalPages ?? 1, 1)
   const currentPage = Math.min(data?.page ?? page, pageCount)
+  // 訂單摘要與「哪些訂單有學員列」都由伺服器依全部頁計算，本頁只負責依訂單分組顯示。
+  const visibleOrders = insuranceVisibleOrders(data?.orders ?? [], data?.listedOrderIds ?? [], { status, processingStatus, search: appliedSearch })
+  const dayOrderIds = data?.dayOrderIds ?? []
+  const dayOnlyOrders = selectedDate ? insuranceDayOrders(dayOrderIds, visibleOrders, selectedDate) : []
   const exportList = useMutation({
     mutationFn: () => exportInsuranceRecords(status, showIneligible, processingStatus, selectedDate, search),
     onSuccess: (blob) => {
@@ -934,8 +947,10 @@ function InsurancePanel() {
       </div>
     </div>
     {isLoading ? <Loader2 aria-label="載入資料中" className="mt-4 animate-spin" /> : isError ? <div role="alert" className="mt-4 text-sm text-red-600 dark:text-red-400">{insuranceListError(error)}<button className="ml-3 min-h-11 underline" onClick={() => refetch()}>重新載入</button></div> : <>
-      <InsuranceCalendar counts={data?.calendar ?? {}} showIneligible={showIneligible} selectedDate={selectedDate} onSelect={date=>{setSelectedDate(date);setPage(1);setExpandedId(null)}} />
-      <div className="mt-4 space-y-3">{visibleRows.map(row => <div key={row.id} className="rounded-lg border border-gray-200 p-4 dark:border-gray-700">
+      <InsuranceCalendar counts={data?.calendar ?? {}} orderCount={selectedDate ? dayOrderIds.length + dayOnlyOrders.length : undefined} showIneligible={showIneligible} selectedDate={selectedDate} onSelect={date=>{setSelectedDate(date);setPage(1);setExpandedId(null)}} />
+      <div className="mt-4 space-y-4">{groupInsuranceRows(visibleRows).map(group => <section key={group.key} className={`space-y-3 rounded-lg border border-l-4 border-gray-200 p-3 dark:border-gray-700 ${insuranceOrderColor(group.key)}`}>
+        <InsuranceOrderHeader rows={group.rows} />
+        {group.rows.map(row => <div key={row.id} className="rounded-lg border border-gray-200 p-4 dark:border-gray-700">
         <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
           <div className="min-w-0"><b className="text-gray-900 dark:text-white">{row.member_name}</b><p className="break-words text-xs text-gray-500 dark:text-gray-400">{[row.sn || row.order_number, row.campus_name, row.course_dates.join('、')].filter(Boolean).join(' · ')}</p><p className="mt-2 text-xs text-gray-600 dark:text-gray-300">保險資料：{insuranceBlocked(row) ? '暫停收件' : row.insurance_id_needs_review ? '證件待核對' : row.insurance_requires_update ? '題目已更新，待補' : row.insurance_completed_at ? '已填寫／已確認' : '待補'}　聲明書：{row.waiver_requires_resign ? '需重新簽署（課程或文件已更新）' : row.waiver_completed_at ? '已完成／已確認' : '待補'}</p><p className="mt-2 flex flex-wrap items-center gap-2 text-xs text-gray-600 dark:text-gray-300"><span className={`rounded px-2 py-1 ${insuranceStatusColors[row.insurance_processing_status] ?? ''}`}><span className="sr-only">投保進度：</span>{insuranceStatusLabel(row.insurance_processing_status)}</span><InsuranceQualification row={row} /><span>投保金額：{row.insurance_premium_amount === null ? '尚未填寫' : `${row.insurance_premium_currency} ${row.insurance_premium_amount}`}</span></p></div>
           <div className="flex flex-wrap gap-2">
@@ -950,7 +965,11 @@ function InsurancePanel() {
         {row.insurance_cutoff_error && <p className="mt-2 text-xs text-amber-800 dark:text-amber-200">{row.insurance_cutoff_error}</p>}
         {!row.can_mark_complete && <p className="mt-3 text-xs text-gray-500 dark:text-gray-400">學員填寫資料與聲明書僅供查看，不能修改或標記完成。{canProcessInsurance(row) && '可在「查看資料」維護投保作業回報。'}</p>}
         {expandedId === row.id && <InsuranceDetail id={row.id} />}
-      </div>)}{!visibleRows.length && <Empty text={data?.baseTotal ? '找不到符合條件的學員。' : status === 'missing' ? '目前沒有待補的學員；可切換全部資料查看。' : '目前沒有符合完成狀態的學員資料。'} />}</div>
+      </div>)}
+      </section>)}{currentPage === 1 && dayOnlyOrders.map(order => <section key={order.order_id} className={`space-y-2 rounded-lg border border-l-4 border-gray-200 p-3 dark:border-gray-700 ${insuranceOrderColor(order.order_id)}`}>
+        <InsuranceOrderHeader order={order} />
+        <p className="text-xs text-gray-500 dark:text-gray-400">這天沒有符合目前篩選的學員資料，僅顯示整張訂單摘要。</p>
+      </section>)}{!visibleRows.length && !dayOnlyOrders.length && <Empty text={data?.baseTotal ? '找不到符合條件的學員。' : status === 'missing' ? '目前沒有待補的學員；可切換全部資料查看。' : '目前沒有符合完成狀態的學員資料。'} />}</div>
       {total > pageSize && <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-xs text-gray-500 dark:text-gray-400"><span>共 {total} 位，顯示第 {(currentPage - 1) * pageSize + 1}–{Math.min(currentPage * pageSize, total)} 位</span><div className="flex gap-2"><button disabled={currentPage === 1} onClick={() => { setPage(Math.max(currentPage - 1, 1)); setExpandedId(null) }} className="min-h-11 rounded-lg border border-gray-200 px-3 py-2 disabled:opacity-40 dark:border-gray-600">上一頁</button><span className="px-2 py-2">{currentPage} / {pageCount}</span><button disabled={currentPage === pageCount} onClick={() => { setPage(Math.min(currentPage + 1, pageCount)); setExpandedId(null) }} className="min-h-11 rounded-lg border border-gray-200 px-3 py-2 disabled:opacity-40 dark:border-gray-600">下一頁</button></div></div>}
     </>}
     {reminder && <InsuranceReminderDialog {...reminder} onClose={()=>{setReminder(null);qc.invalidateQueries({queryKey:['admin','insurance-records']})}} />}

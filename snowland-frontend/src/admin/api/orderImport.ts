@@ -55,6 +55,10 @@ export interface ImportOrderResult {
   order_number?: string
   photo_mode?: 'attach' | 'standalone'
   booking_id?: number
+  booking_date?: string
+  booking_start_time?: string
+  booking_end_time?: string
+  booking_resort?: string
   main_addon_fee?: number | null
   expected_amount?: number | null
   overbooked?: boolean
@@ -155,5 +159,65 @@ export async function fetchOrderImportFields(batchId: number, rowNumber: number)
   const { data } = await adminApi.get('/order-import/' + batchId + '/fields/', {
     params: { row_number: rowNumber },
   }) as unknown as { data: Record<number, Record<string, string>> }
+  return data
+}
+
+export type ReconcileGrade =
+  'confirmed' | 'key_mismatch' | 'likely_created' | 'needs_review' | 'name_only' | 'missing' | 'archived_only' | 'invalid'
+export type ReconcileRole = 'key' | 'name' | 'date'
+export type ReconcileColumns = Record<ReconcileRole, number | null>
+
+export interface ReconcileOrder {
+  id: number
+  display_number: string
+  order_number: string
+  campus: string
+  contact_name: string
+  source_numbers: string[]
+  dates: string[]
+  cancelled_dates: string[]
+  status: 'active' | 'partly_cancelled' | 'cancelled' | 'archived' | 'no_lessons'
+  status_label: string
+  archived: boolean
+}
+
+export interface ReconcileItem {
+  grade: ReconcileGrade
+  grade_label: string
+  row_number: number
+  row_numbers: number[]
+  source_number: string
+  name: string
+  dates: string[]
+  flags: 'cancelled'[]
+  note: string
+  orders: ReconcileOrder[]
+}
+
+export interface ReconcileResult {
+  summary: { rows: number; orders: number; grades: Record<ReconcileGrade, number>; system_only: number }
+  grade_labels: Record<ReconcileGrade, string>
+  results: ReconcileItem[]
+  system_only: ReconcileOrder[]
+  system_only_truncated: boolean
+  date_range: [string, string] | null
+  columns: string[]
+  used_columns: ReconcileColumns
+  header_row: number | null
+}
+
+export type ReconcileInput = { file: File } | { text: string }
+
+/** 唯讀：比對檔案或貼上的清單，不寫入任何資料。 */
+export async function reconcileOrders(input: ReconcileInput, options: { columns?: ReconcileColumns | null; year?: number | null } = {}) {
+  const body = new FormData()
+  if ('file' in input) body.append('file', input.file)
+  else body.append('text', input.text)
+  if (options.columns) body.append('columns', JSON.stringify(options.columns))
+  if (options.year) body.append('year', String(options.year))
+  const { data } = await adminApi.post('/order-import/reconcile/', body, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 120000,
+  }) as unknown as { data: ReconcileResult }
   return data
 }

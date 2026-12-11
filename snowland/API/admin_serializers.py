@@ -598,7 +598,8 @@ class CoachAdminSerializer(serializers.ModelSerializer):
         model = Coach
         fields = [
             'id', 'name', 'user_id', 'user_email', 'user_name', 'user_username',
-            'languages', 'availability_status', 'auto_assignment_enabled', 'customer_selectable', 'schedule_visibility', 'assignment_score', 'img',
+            'languages', 'availability_status', 'auto_assignment_enabled', 'customer_selectable', 'schedule_visibility', 'assignment_score',
+            'hour_ratio', 'snowboard_share_pct', 'img',
             'website_enabled', 'website_slug', 'website_sort_order', 'website_card_bio',
             'certifications',
             'campus_ids', 'campus_assignments', 'can_manage', 'campus_ids_input',
@@ -1877,10 +1878,25 @@ class OrderAdminSerializer(serializers.ModelSerializer):
     cancellation = serializers.SerializerMethodField()
     amendment_balance = serializers.SerializerMethodField()
     line_group_qr_url = serializers.SerializerMethodField()
+    source_order_number = serializers.SerializerMethodField()
 
     def get_line_group_qr_url(self, obj):
         from booking.class_group_qr import group_qr_url
         return group_qr_url(obj)
+
+    def get_source_order_number(self, obj):
+        # 原匯入訂單編號存在付款 DataJSON。列表讀已預載的付款，不另查 DB；沒有預載時只在詳情查。
+        if hasattr(obj, 'payments_by_recency'):
+            payments = obj.payments_by_recency
+        elif getattr(self.context.get('view'), 'action', '') == 'retrieve':
+            payments = obj.payments.live().order_by('-created_at', '-pk')
+        else:
+            return ''
+        for payment in payments:
+            value = payment.DataJSON.get('source_order_number') if isinstance(payment.DataJSON, dict) else None
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return ''
 
     class Meta:
         model = ReservationGroup
@@ -1890,6 +1906,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
             'reservations', 'total_fee', 'payment_status', 'payment_method', 'capacity_conflict',
             'has_unrejected_transfer_report', 'latest_payment_has_unrejected_transfer_report',
             'bank_account', 'bank_posted_date', 'settlement', 'received_settlement', 'revisions', 'cancellation', 'amendment_balance', 'created_at', 'is_test',
+            'source_order_number',
         ]
         read_only_fields = fields
 
@@ -2349,6 +2366,10 @@ def masked_insurance_data(data):
     return result
 
 
+def insurance_order_sn(group_id, created_at):
+    return f'{created_at:%Y%m%d}-{group_id:04d}' if created_at else f'00000000-{group_id:04d}'
+
+
 def insurance_record_access(request):
     """Row-independent insurance list permissions for the requesting user."""
     if not request:
@@ -2370,6 +2391,7 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
     can_mark_complete = serializers.SerializerMethodField()
     can_process_insurance = serializers.SerializerMethodField()
     member_name = serializers.SerializerMethodField()
+    order_id = serializers.IntegerField(source='reservation.group_id', read_only=True)
     order_number = serializers.CharField(source='reservation.group.order_number', read_only=True)
     sn = serializers.SerializerMethodField()
     campus_name = serializers.CharField(source='reservation.group.campus.name', read_only=True, default='')
@@ -2379,7 +2401,7 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = MemberDetail
-        fields = ['id', 'member_name', 'order_number', 'sn', 'campus_name', 'age_range', 'guardian', 'insurance_completed_at', 'insurance_requires_update', 'insurance_id_needs_review', 'waiver_completed_at', 'waiver_requires_resign', 'course_dates', 'can_mark_complete', 'can_remind', 'can_process_insurance',
+        fields = ['id', 'member_name', 'order_id', 'order_number', 'sn', 'campus_name', 'age_range', 'guardian', 'insurance_completed_at', 'insurance_requires_update', 'insurance_id_needs_review', 'waiver_completed_at', 'waiver_requires_resign', 'course_dates', 'can_mark_complete', 'can_remind', 'can_process_insurance',
                   'insurance_processing_status', 'insurance_premium_amount', 'insurance_premium_currency', 'insurance_processing_updated_at',
                   'insurance_cutoff_error', 'insurance_qualification']
         read_only_fields = [name for name in fields if name != 'age_range']
@@ -2394,7 +2416,7 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
 
     def get_sn(self, obj):
         group = obj.reservation.group
-        return f'{group.created_at:%Y%m%d}-{group.id:04d}' if group.created_at else f'00000000-{group.id:04d}'
+        return insurance_order_sn(group.id, group.created_at)
 
     def _document(self, obj):
         from booking.legal_documents import get_current_waiver
@@ -3075,6 +3097,7 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
     status = serializers.SerializerMethodField()
     event_type = serializers.SerializerMethodField()
     service_type = serializers.SerializerMethodField()
+    discipline = serializers.SerializerMethodField()
 
     class Meta:
         model = Booking
@@ -3082,7 +3105,7 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
             'id', 'reservation_id', 'group_id', 'order_number', 'sn', 'date', 'start_time', 'end_time',
             'course_name', 'coach_name', 'coach_id', 'ability_level', 'is_preferred_coach', 'user_name', 'resort', 'campus_name', 'campus_is_active',
             'number_of_people', 'is_scheduled', 'preferred_coach_unassigned', 'is_unpaid', 'status', 'event_type',
-            'service_type', 'equipment',
+            'service_type', 'equipment', 'discipline',
         ]
         read_only_fields = fields
 
@@ -3140,3 +3163,21 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
 
     def get_service_type(self, obj):
         return 'photo' if self._is_photo_booking(obj) else 'ski'
+
+    def get_discipline(self, obj):
+        """snowboard / ski / unknown, same rule as the coach workload report.
+
+        Uses report_discipline (unknown stays unknown); payroll's discipline_for
+        would fold unknown into ski, which is wrong for a label.
+        """
+        from API.coach_workload import report_discipline
+
+        if obj.course_template_id:
+            course_type = obj.course_template.course_type
+        else:
+            reservation = getattr(obj, 'reservation', None)
+            course_type = getattr(reservation, 'course_type', None)
+        category = getattr(course_type, 'category', None)
+        return report_discipline(
+            getattr(category, 'name', ''), getattr(course_type, 'name', ''), obj.course_type, obj.course_name,
+        )

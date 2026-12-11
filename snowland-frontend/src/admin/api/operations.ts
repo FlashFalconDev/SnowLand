@@ -107,7 +107,26 @@ export interface StaffBookingLink {
   }[]
 }
 
+export interface StaffBookingGroupPrice {
+  lessons: number
+  course_fee: number | null
+  coach_fee: number | null
+  language_fee: number | null
+  equipment_fee: number | null
+  subtotal: number | null
+}
+
+// 每組新舊費用：old 來自連結原本儲存的內容，new 是伺服器目前的價格；新增的組沒有 old，移除的組沒有 new。
+export interface StaffBookingPriceGroup {
+  id: string | null
+  resort_name: string
+  course_category: string
+  old: StaffBookingGroupPrice | null
+  new: StaffBookingGroupPrice | null
+}
+
 export interface StaffBookingPricePreview {
+  groups?: StaffBookingPriceGroup[]
   previous_subtotal: number | null
   subtotal: number
   subtotal_difference: number | null
@@ -129,10 +148,18 @@ export interface InsuranceRecord {
   insurance_cutoff_error?: string
   insurance_qualification?: { status: 'eligible' | 'ineligible' | 'review'; reason: string; label: string } | null
   id: number; member_name: string; order_number: string; sn: string; campus_name: string; age_range: string
+  order_id?: number; order_course_dates?: string[]; order_pending_count?: number; order_cutoff_missing_count?: number; order_unbuilt_count?: number
   insurance_completed_at: string | null; insurance_requires_update?: boolean; waiver_completed_at: string | null; waiver_requires_resign: boolean; course_dates: string[]
   insurance_processing_status: InsuranceProcessingStatus
   insurance_premium_amount: string | null; insurance_premium_currency: string
   insurance_processing_updated_at: string | null
+}
+
+// 授權範圍內有有效堂次的訂單；含尚未建立任何學員資料的訂單。
+export interface InsuranceOrderSummary {
+  order_id: number; sn: string; order_number: string; campus_name: string
+  order_course_dates: string[]; order_pending_count: number; order_cutoff_missing_count: number
+  order_unbuilt_count: number; order_learner_count: number
 }
 
 export interface InsuranceRecordDetail extends InsuranceRecord {
@@ -269,12 +296,14 @@ export async function fetchInsuranceRecords(query: InsuranceRecordQuery) {
   const { data } = await adminApi.get('/insurance-records/', { params: insuranceRecordParams(query) }) as unknown as DetailResponse<{
     list: InsuranceRecord[]; insurance_eligibility_enabled?: boolean; total?: number; page?: number; total_pages?: number
     base_total?: number; calendar?: Record<string, InsuranceDayCounts>
+    order_summaries?: InsuranceOrderSummary[]; listed_order_ids?: number[]; day_order_ids?: number[]
   }>
   const rows = data?.list ?? []
   return {
     rows, eligibilityEnabled: data?.insurance_eligibility_enabled === true,
     total: data?.total ?? rows.length, page: data?.page ?? query.page, totalPages: data?.total_pages ?? 1,
     baseTotal: data?.base_total ?? rows.length, calendar: data?.calendar ?? {},
+    orders: data?.order_summaries ?? [], listedOrderIds: data?.listed_order_ids ?? [], dayOrderIds: data?.day_order_ids ?? [],
   }
 }
 

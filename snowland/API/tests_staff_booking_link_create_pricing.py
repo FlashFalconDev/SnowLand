@@ -1,0 +1,72 @@
+from datetime import timedelta
+
+from django.utils import timezone
+from django.test import TestCase
+
+from booking.models import StaffBookingLink
+from Coursekit.models import CourseTemplate
+
+from API.tests_staff_booking_link_edit import StaffLinkFixture
+
+
+class StaffBookingLinkCreatePricingTests(StaffLinkFixture, TestCase):
+    list_url = '/api/admin/snowland/staff-booking-links/'
+
+    def create(self, cart, **extra):
+        return self.api_for(self.author).post(self.list_url, {
+            'campus': self.campus.pk, 'title': 'QA 建立試算',
+            'expires_at': (timezone.now() + timedelta(days=2)).isoformat(),
+            'cart_snapshot': cart, **extra,
+        }, format='json')
+
+    def test_create_stores_server_price_even_when_browser_total_is_wrong(self):
+        wrong = [{**self.cart[0], 'totalPrice': 1, 'courseFee': 1, 'coachFee': 0,
+                  'courses': [{**self.cart[0]['courses'][0], 'price': 1}]}]
+        created = self.create(wrong)
+        self.assertEqual(created.status_code, 201, created.data)
+        link = StaffBookingLink.objects.get(pk=created.data['id'])
+        group = link.cart_snapshot[0]
+        self.assertEqual((group['totalPrice'], group['courseFee'], group['courses'][0]['price']),
+                         (10000, 10000, 10000))
+        self.assertEqual(link.quoted_total, 10000)
+        self.assertEqual(created.data['quoted_total'], 10000)
+        self.assertEqual(created.data['cart_snapshot'][0]['totalPrice'], 10000)
+
+    def test_preview_and_edit_right_after_create_show_no_difference(self):
+        created = self.create([{**self.cart[0], 'totalPrice': 1}])
+        self.assertEqual(created.status_code, 201, created.data)
+        url = f"{self.list_url}{created.data['id']}/"
+        cart = created.data['cart_snapshot']
+        api = self.api_for(self.author)
+        preview = api.post(url + 'preview/', {'cart_snapshot': cart, 'snapshot_version': 0}, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        self.assertEqual(preview.data['previous_subtotal'], preview.data['subtotal'])
+        self.assertEqual(preview.data['subtotal_difference'], 0)
+        self.assertEqual(preview.data['previous_total'], preview.data['total'])
+        self.assertEqual(preview.data['total_difference'], 0)
+        [breakdown] = preview.data['groups']
+        self.assertEqual(breakdown['old'], breakdown['new'])
+        saved = api.patch(url, {'cart_snapshot': cart, 'snapshot_version': 0}, format='json')
+        self.assertEqual(saved.status_code, 200, saved.data)
+        self.assertEqual(saved.data['snapshot_version'], 0)
+        self.assertEqual(saved.data['price_preview']['subtotal_difference'], 0)
+
+    def test_create_rejects_cart_the_server_cannot_price(self):
+        unpriced = CourseTemplate.objects.create(course_type=self.kind, name='未定價課程', duration_hours=4)
+        unpriced.resorts.add(self.resort)
+        cart = [{**self.cart[0], 'courses': [{**self.cart[0]['courses'][0], 'courseTemplateId': unpriced.pk}]}]
+        created = self.create(cart, title='不應建立')
+        self.assertEqual(created.status_code, 400, created.data)
+        self.assertIn('cart_snapshot', created.data)
+        self.assertFalse(StaffBookingLink.objects.filter(title='不應建立').exists())
+
+    def test_preview_groups_list_added_and_removed_groups(self):
+        second = {**self.cart[0], 'id': 'second-group', 'peopleCount': 1}
+        api = self.api_for(self.author)
+        preview = api.post(self.admin_url + 'preview/', {'cart_snapshot': [second]}, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        groups = preview.data['groups']
+        self.assertEqual([(g['id'], g['old'] is None, g['new'] is None) for g in groups],
+                         [('second-group', True, False), ('first-group', False, True)])
+        self.assertEqual(groups[0]['new']['lessons'], 1)
+        self.assertEqual(groups[1]['old']['subtotal'], 10000)
