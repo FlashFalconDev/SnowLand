@@ -58,6 +58,7 @@ def staff_cart_price_preview(link, snapshot):
     previous_subtotal = sum(old_prices) if old_prices and all(type(price) is int for price in old_prices) else None
     subtotal = summary['subtotal']
     return priced_snapshot, {
+        'groups': _price_groups(old_snapshot, snapshot, summary['item_pricing']),
         'previous_subtotal': previous_subtotal,
         'subtotal': subtotal,
         'subtotal_difference': subtotal - previous_subtotal if previous_subtotal is not None else None,
@@ -66,6 +67,66 @@ def staff_cart_price_preview(link, snapshot):
         'previous_total': link.quoted_total,
         'total_difference': summary['total'] - link.quoted_total if link.quoted_total is not None else None,
     }
+
+
+def _int_or_none(value):
+    return value if type(value) is int else None
+
+
+def _stored_group_price(item):
+    """Prices staff saw for a group, as stored in the link snapshot."""
+    courses = item.get('courses') if isinstance(item.get('courses'), list) else []
+    return {
+        'lessons': len(courses),
+        'course_fee': _int_or_none(item.get('courseFee')),
+        'coach_fee': _int_or_none(item.get('coachFee')),
+        'language_fee': _int_or_none(item.get('languageFee')),
+        'equipment_fee': _int_or_none(item.get('equipmentRentalFee')),
+        'subtotal': _int_or_none(item.get('totalPrice')),
+    }
+
+
+def _group_label(item):
+    return {
+        'id': item.get('id') if isinstance(item.get('id'), str) else None,
+        'resort_name': item.get('resortName') or item.get('resort') or '',
+        'course_category': item.get('courseCategory') or '',
+    }
+
+
+def _price_groups(old_snapshot, new_snapshot, item_pricing):
+    """Per-group breakdown so staff can see which fee changed.
+
+    Groups are matched by cart item id, falling back to position when an id
+    is missing. Old values come from the stored snapshot; new values come from
+    the server pricing used for checkout.
+    """
+    old_by_id = {item['id']: item for item in old_snapshot if isinstance(item.get('id'), str)}
+    used = set()
+    groups = []
+    for index, (item, pricing) in enumerate(zip(new_snapshot, item_pricing)):
+        item_id = item.get('id') if isinstance(item.get('id'), str) else None
+        old = old_by_id.get(item_id) if item_id else None
+        if old is None and not item_id and index < len(old_snapshot) and not isinstance(old_snapshot[index].get('id'), str):
+            old = old_snapshot[index]
+        if old is not None:
+            used.add(id(old))
+        groups.append({
+            **_group_label(item),
+            'old': _stored_group_price(old) if old is not None else None,
+            'new': {
+                'lessons': pricing['course_count'],
+                'course_fee': pricing['course_fee'],
+                'coach_fee': pricing['coach_fee'],
+                'language_fee': pricing['language_fee'],
+                'equipment_fee': pricing['equipment_fee'],
+                'subtotal': pricing['subtotal'],
+            },
+        })
+    for old in old_snapshot:
+        if id(old) not in used:
+            groups.append({**_group_label(old), 'old': _stored_group_price(old), 'new': None})
+    return groups
 
 
 def staff_cart_is_current(link):

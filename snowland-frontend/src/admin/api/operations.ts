@@ -107,7 +107,26 @@ export interface StaffBookingLink {
   }[]
 }
 
+export interface StaffBookingGroupPrice {
+  lessons: number
+  course_fee: number | null
+  coach_fee: number | null
+  language_fee: number | null
+  equipment_fee: number | null
+  subtotal: number | null
+}
+
+// 每組新舊費用：old 來自連結原本儲存的內容，new 是伺服器目前的價格；新增的組沒有 old，移除的組沒有 new。
+export interface StaffBookingPriceGroup {
+  id: string | null
+  resort_name: string
+  course_category: string
+  old: StaffBookingGroupPrice | null
+  new: StaffBookingGroupPrice | null
+}
+
 export interface StaffBookingPricePreview {
+  groups?: StaffBookingPriceGroup[]
   previous_subtotal: number | null
   subtotal: number
   subtotal_difference: number | null

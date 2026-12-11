@@ -31,6 +31,8 @@ import InsuranceReminderDialog from '../components/InsuranceReminderDialog'
 import InsuranceLedgerPanel from '../components/InsuranceLedgerPanel'
 import { useInsuranceRequestKey } from '../components/useInsuranceRequestKey'
 import PayRuleEditor from '../components/PayRuleEditor'
+import { DisciplineBadge, disciplineFromText } from '../components/DisciplineBadge'
+import { StaffPriceGroups } from '../components/StaffPriceGroups'
 import StaffIncentiveRulesPanel from '../components/StaffIncentiveRulesPanel'
 import StaffIncentiveStatementsPanel from '../components/StaffIncentiveStatementsPanel'
 import PayrollReviewActions from '../components/PayrollReviewActions'
@@ -776,6 +778,10 @@ function BookingLinksPanel() {
       })),
     })
   }
+  const cartGroupLine = (group: StaffBookingLink['cart_snapshot'][number], index: number) => <li key={group.id || index} className="flex flex-wrap items-center gap-1">
+    <DisciplineBadge discipline={disciplineFromText(group.courseCategory)} />
+    <span>{group.resortName} · {(group.courses || []).map(course => `${course.courseTemplateName} ${course.date}`).join('、')} · {group.peopleCount} 人</span>
+  </li>
   const amount = (value: number) => `NT$ ${value.toLocaleString()}`
   const difference = (value: number) => `${value > 0 ? '+' : ''}${value.toLocaleString()}`
   const copy = async (url: string) => {
@@ -800,7 +806,7 @@ function BookingLinksPanel() {
         <h2 className="font-semibold text-gray-900 dark:text-white">修改代客訂課連結</h2>
         <p className="mt-2 text-sm">{editing.title} · 已選 {cart.length} 組課程</p>
         <ul className="mt-2 space-y-1 text-sm">
-          {cart.map(group => <li key={group.id}>{group.resortName} · {group.courses.map(course => `${course.courseTemplateName} ${course.date}`).join('、')} · {group.peopleCount} 人</li>)}
+          {cart.map(cartGroupLine)}
         </ul>
         {cart.length > 0 && !validEditCart && <p role="alert" className="mt-2 text-sm text-red-600">請選擇原校區且有課程的組別。</p>}
         {holdOption}
@@ -808,6 +814,7 @@ function BookingLinksPanel() {
         {quote && <div role="status" className="mt-4 rounded-lg bg-gray-50 p-4 text-sm dark:bg-gray-900">
           {quote.previous_subtotal !== null && <p>原小計 {amount(quote.previous_subtotal)}</p>}
           <p>新小計 {amount(quote.subtotal)}{quote.subtotal_difference !== null && `（差額 ${difference(quote.subtotal_difference)}）`}</p>
+          {!!quote.groups?.length && <StaffPriceGroups groups={quote.groups} />}
           <p>自動折扣 {amount(quote.discount_total)}</p>
           {quote.previous_total !== null && <p>原試算金額 {amount(quote.previous_total)}</p>}
           <p className="font-semibold">新試算金額 {amount(quote.total)}{quote.total_difference !== null && `（差額 ${difference(quote.total_difference)}）`}</p>
@@ -827,7 +834,7 @@ function BookingLinksPanel() {
       <p className="mb-4 mt-1 text-xs text-gray-500 dark:text-gray-400">先幫客人選好課程，再建立連結。客人登入後會直接看到訂單明細，填完資料即可送出及付款。</p>
       <a href={prepareUrl} className="mb-4 inline-flex items-center gap-2 rounded-lg border border-violet-300 px-4 py-2 text-sm font-semibold text-violet-700 dark:text-violet-300"><Plus size={16} />先幫客人選課</a>
       <div className="mb-4 rounded-lg border border-gray-200 bg-gray-50 p-3 text-sm text-gray-700 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-200">
-        {cart.length ? <><b>已選 {cart.length} 組課程</b><ul className="mt-2 space-y-1">{cart.map(group => <li key={group.id}>{group.resortName} · {group.courses.map(course => `${course.courseTemplateName} ${course.date}`).join('、')} · {group.peopleCount} 人</li>)}</ul></> : '尚未選課。按「先幫客人選課」，完成後回到此頁建立連結。'}
+        {cart.length ? <><b>已選 {cart.length} 組課程</b><ul className="mt-2 space-y-1">{cart.map(cartGroupLine)}</ul></> : '尚未選課。按「先幫客人選課」，完成後回到此頁建立連結。'}
       </div>
       {cart.length > 0 && !cartCampusMatches && <p role="alert" className="mb-3 text-sm text-red-600">同一連結只能包含同一校區且有課程的組別，請回選課畫面調整。</p>}
       <div className="grid items-end gap-3 md:grid-cols-4">
@@ -844,6 +851,7 @@ function BookingLinksPanel() {
         {rows.map(row => <div key={row.id} className="flex flex-col gap-3 rounded-lg border border-gray-100 p-4 dark:border-gray-700 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <b>{row.title}</b><p className="text-xs text-gray-500 dark:text-gray-400">{row.is_available ? '可使用' : '已失效'} · 到期 {new Date(row.expires_at).toLocaleString()}</p>
+            {!!row.cart_snapshot?.length && <ul className="mt-1 space-y-0.5 text-sm text-gray-700 dark:text-gray-200">{row.cart_snapshot.map(cartGroupLine)}</ul>}
             {!!row.capacity_holds?.length && <details className="mt-2 text-sm">
               <summary className="cursor-pointer font-semibold text-violet-700 dark:text-violet-300">
                 已保留名額 · {row.capacity_holds.length} 堂 · 保留至 {new Date(row.capacity_holds[0].expires_at).toLocaleString()}

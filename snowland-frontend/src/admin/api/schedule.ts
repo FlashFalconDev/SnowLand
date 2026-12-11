@@ -34,6 +34,8 @@ export interface ScheduleBooking {
   status: 'scheduled' | 'pending' | string
   event_type?: 'course' | 'equipment_assistance' | 'photo' | string
   service_type?: 'ski' | 'photo' | string
+  /** 課程才有：單板 snowboard／雙板 ski／未分類 unknown（後端 report_discipline） */
+  discipline?: 'snowboard' | 'ski' | 'unknown'
   equipment?: string | null
   equipment_assistance_time_label?: string
   equipment_assistance_day_type?: 'same_day' | 'previous_day'
@@ -244,6 +246,16 @@ export async function fetchCoachWorkloadLessons(coachId: number, params: CoachWo
     params: coachWorkloadParams(params),
   })) as unknown as { data: CoachWorkloadLessons }
   return response.data
+}
+
+export interface ResortDailyQuery { start: string; end: string; resort_id?: string; include_unpaid?: boolean }
+
+// 每日雪場堂數／人數：一次點擊下載一個檔案，不自動重試。
+export async function exportResortDaily({ include_unpaid, ...params }: ResortDailyQuery, format: 'csv' | 'xlsx'): Promise<Blob> {
+  return await adminApi.get('/bookings/resort-daily/', {
+    params: { ...params, ...(include_unpaid ? { include_unpaid: '1' } : {}), export: format },
+    responseType: 'blob',
+  }) as unknown as Blob
 }
 
 export async function fetchGroupCandidates(params: { start: string; end: string }): Promise<GroupCandidate[]> {

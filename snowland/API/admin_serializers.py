@@ -3064,6 +3064,7 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
     status = serializers.SerializerMethodField()
     event_type = serializers.SerializerMethodField()
     service_type = serializers.SerializerMethodField()
+    discipline = serializers.SerializerMethodField()
 
     class Meta:
         model = Booking
@@ -3071,7 +3072,7 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
             'id', 'reservation_id', 'group_id', 'order_number', 'sn', 'date', 'start_time', 'end_time',
             'course_name', 'coach_name', 'coach_id', 'ability_level', 'is_preferred_coach', 'user_name', 'resort', 'campus_name', 'campus_is_active',
             'number_of_people', 'is_scheduled', 'preferred_coach_unassigned', 'is_unpaid', 'status', 'event_type',
-            'service_type', 'equipment',
+            'service_type', 'equipment', 'discipline',
         ]
         read_only_fields = fields
 
@@ -3129,3 +3130,21 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
 
     def get_service_type(self, obj):
         return 'photo' if self._is_photo_booking(obj) else 'ski'
+
+    def get_discipline(self, obj):
+        """snowboard / ski / unknown, same rule as the coach workload report.
+
+        Uses report_discipline (unknown stays unknown); payroll's discipline_for
+        would fold unknown into ski, which is wrong for a label.
+        """
+        from API.coach_workload import report_discipline
+
+        if obj.course_template_id:
+            course_type = obj.course_template.course_type
+        else:
+            reservation = getattr(obj, 'reservation', None)
+            course_type = getattr(reservation, 'course_type', None)
+        category = getattr(course_type, 'category', None)
+        return report_discipline(
+            getattr(category, 'name', ''), getattr(course_type, 'name', ''), obj.course_type, obj.course_name,
+        )

@@ -29,13 +29,27 @@ function findElement(tree, predicate) {
   }
 }
 
+const loadModule = (name, imports = {}) => {
+  const context = vm.createContext({ React, exports: {}, require: id => imports[id] ?? require(id) })
+  const source = readFileSync(path.join(__dirname, '..', 'src', name), 'utf8')
+  vm.runInContext(ts.transpileModule(source, { compilerOptions }).outputText, context)
+  return context.exports
+}
+const disciplineModule = loadModule('admin/components/DisciplineBadge.tsx')
+const priceGroupsModule = loadModule('admin/components/StaffPriceGroups.tsx', { './DisciplineBadge': disciplineModule })
 const panelFile = readTsx('admin/pages/OperationsHubPage.tsx')
 const panel = panelFile.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'BookingLinksPanel')
-const cart = [{ id: 'g1', campusId: 1, peopleCount: 2, resortName: '測試雪場', courses: [{ courseTemplateName: '半天課', date: '2026-12-01' }] }]
+const cart = [{ id: 'g1', campusId: 1, peopleCount: 2, resortName: '測試雪場', courseCategory: '單板 Snowboard', courses: [{ courseTemplateName: '半天課', date: '2026-12-01' }] }]
 const hold = { id: 1, template_name: '半天課', resort_name: '測試雪場', date: '2026-12-01', start_time: '09:00', end_time: '13:00', expires_at: '2026-11-30T10:00:00Z' }
 const row = { id: 1, token: 'draft-token', title: '半天課連結', can_edit: true, is_available: true, campus: 1, snapshot_version: 3, cart_snapshot: cart, capacity_holds: [hold], expires_at: hold.expires_at }
 const unavailable = { ...row, id: 2, title: '已使用連結', can_edit: false, is_available: false, capacity_holds: [] }
-const price = { previous_subtotal: 10000, subtotal: 12000, subtotal_difference: 2000, discount_total: 1000, total: 11000, previous_total: 9000, total_difference: 2000 }
+const price = { groups: [
+  { id: 'g1', resort_name: '測試雪場', course_category: '單板 Snowboard',
+    old: { lessons: 1, course_fee: 8000, coach_fee: 2000, language_fee: null, equipment_fee: null, subtotal: 10000 },
+    new: { lessons: 1, course_fee: 9000, coach_fee: 2000, language_fee: 0, equipment_fee: 1000, subtotal: 12000 } },
+  { id: 'g2', resort_name: '新增雪場', course_category: '雙板', old: null,
+    new: { lessons: 2, course_fee: 0, coach_fee: 0, language_fee: 0, equipment_fee: 0, subtotal: 0 } },
+], previous_subtotal: 10000, subtotal: 12000, subtotal_difference: 2000, discount_total: 1000, total: 11000, previous_total: 9000, total_difference: 2000 }
 
 async function checkConsole() {
   let preload
@@ -86,6 +100,9 @@ async function checkConsole() {
       Link: ({ children }) => React.createElement('a', {}, children),
       Field: ({ children }) => React.createElement('label', {}, children),
       Plus: () => null,
+      DisciplineBadge: disciplineModule.DisciplineBadge,
+      disciplineFromText: disciplineModule.disciplineFromText,
+      StaffPriceGroups: priceGroupsModule.StaffPriceGroups,
       cardClass: 'card',
       inputClass: 'input',
       PRIMARY: '#123456',
@@ -97,6 +114,8 @@ async function checkConsole() {
   assert.match(renderToStaticMarkup(list), /已保留名額/)
   assert.match(renderToStaticMarkup(list), /2026-12-01 09:00–13:00/)
   assert.match(renderToStaticMarkup(list), /保留至/)
+  // 連結清單每列顯示課程摘要與單板／雙板標籤。
+  assert.match(renderToStaticMarkup(list), /title="單板"[^>]*>單板<\/span><span>測試雪場 · 半天課 2026-12-01 · 2 人/)
   assert.equal(findElement(list, element => element.props.type === 'checkbox').props.checked, true)
   const release = label(list, '釋放保留')
   await release.props.onClick()
@@ -122,6 +141,13 @@ async function checkConsole() {
   const after = render('1:3')
   const html = renderToStaticMarkup(after)
   assert.match(html, /原試算金額 NT\$ 9,000/)
+  // 試算顯示每組新舊費用：堂數、課程費、教練費、裝備／語言、小計。
+  assert.match(html, />裝備／語言<\/th>/)
+  assert.match(html, /第 1 組.*單板.*測試雪場/)
+  assert.match(html, />原<\/th><td[^>]*>1 堂<\/td><td[^>]*>NT\$ 8,000<\/td><td[^>]*>NT\$ 2,000<\/td><td[^>]*>—<\/td><td[^>]*>NT\$ 10,000</)
+  assert.match(html, />新<\/th><td[^>]*>1 堂<\/td><td[^>]*>NT\$ 9,000<\/td><td[^>]*>NT\$ 2,000<\/td><td[^>]*>NT\$ 1,000<\/td><td[^>]*>NT\$ 12,000</)
+  assert.match(html, /第 2 組.*雙板.*新增雪場.*新增的組/)
+  assert.match(html, /修改代客訂課連結.*title="單板"/)
   assert.match(html, /新試算金額 NT\$ 11,000.*差額 \+2,000/)
   await label(after, '儲存修改').props.onClick()
   assert.equal(saved.id, row.id)
