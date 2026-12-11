@@ -104,7 +104,21 @@ type NegotiatedResortDetails = {
   currency: 'TWD'
 }
 
-type OrderAdjustmentDetails = WaiverDetails | NegotiatedResortDetails | (PartialCancellationDetails & {
+type OriginalCoachFeeDetails = {
+  kind: 'original_coach_fee'
+  currency: 'TWD'
+  actor_id: number
+  approved_by: string
+  approved_at: string
+  recorded_at: string
+  record_only?: boolean
+  entries: {
+    reservation_id: number; amount: number; reason: string; recorded_course_fee: number; recorded_coach_fee: number
+    lessons?: { booking_id: number; course_fee: number; coach_fee: number }[]
+  }[]
+}
+
+type OrderAdjustmentDetails = WaiverDetails | NegotiatedResortDetails | OriginalCoachFeeDetails | (PartialCancellationDetails & {
   approved_by: string
   approved_at: string
   retained_cancellation_amount: number
@@ -383,6 +397,14 @@ export interface OrderAmendmentItem {
   ability_level_counts?: Record<string, number>
   courses: OrderAmendmentCourse[]
   removed_booking_ids?: number[]
+  original_coach_fee?: { amount: number; reason: string }
+}
+export interface OrderAmendmentBreakdown {
+  currency: PaymentCurrency
+  rows: { key: string; label: string; previous: number | null; new: number | null; difference: number | null; note?: string }[]
+  previous_total: number; new_total: number; difference: number
+  paid: boolean
+  coach_fee_unrecorded: boolean
 }
 export interface OrderAmendmentResortChange {
   previous_id: number; previous_name: string; new_id: number; new_name: string; reprice: boolean
@@ -400,6 +422,7 @@ export interface OrderAmendmentQuote {
   closure_warnings?: string[]
   payment_review_required?: boolean
   negotiated_difference?: Pick<NegotiatedResortDetails, 'system_amount' | 'amount'>
+  breakdown?: OrderAmendmentBreakdown
   balance_amount?: number
   previous_total: number; new_total: number; difference_amount: number
   status: 'preview_only'; notice: string; quote_token: string
@@ -407,12 +430,16 @@ export interface OrderAmendmentQuote {
     reservation_id: number; number_of_people: number; language: string; equipment: string | null
     is_preferred_coach: boolean; preferred_coach_id: number | null
     courses: (OrderAmendmentCourse & { template_name: string })[]
-    course_fee: number; coach_fee: number; language_fee: number; equipment_fee: number; discount_amount: number
+    /** null: split from a supplemented fee, hidden without the payment permission. */
+    course_fee: number | null; coach_fee: number | null; language_fee: number; equipment_fee: number; discount_amount: number
     addon_fee: number | null
     resort_change: OrderAmendmentResortChange | null
     coach_availability?: { message: string; blocked: boolean; candidates: { id: number; name: string }[]; selected_coach_id?: number } | null
     previous_amount: number; new_amount: number; price_basis_changed: boolean
     price_mode: 'standard' | 'preserve' | 'coach_fee' | 'addon_fees'
+    keeps_agreed_price?: boolean
+    coach_fee_known?: boolean
+    price_note?: string
     coach_fee_change: { previous_fee: number; new_fee: number; difference_amount: number } | null
     participant_review_required: boolean; discount_changed: boolean
     waiver_resign_count: number; insurance_recheck_count: number
@@ -443,12 +470,14 @@ interface OrderAmendmentResortSettings {
     id: number; name: string; is_active: boolean; duration_hours: number; course_type_id: number; course_type_name: string
     minimum_group_size: number; max_capacity: number; sessions: { start_time: string; end_time: string }[]
   })[]
-  coaches: { id: number; name: string; customer_selectable: boolean }[]
+  coaches: { id: number; name: string; customer_selectable: boolean; unavailable?: boolean }[]
   equipment_slots: { id: number; name: string }[]
 }
 export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmendmentResortSettings {
   addon_fee: number | null
   coach_fee_known: boolean
+  recorded_course_and_coach_fee?: number
+  recorded_lesson_coach_fee?: number
   courses: (OrderAmendmentCourse & OrderAmendmentTemplateCategory & {
     booking_id: number; can_remove: boolean; template_name?: string; template_duration_hours?: number | null
   })[]
@@ -457,7 +486,25 @@ export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmend
   resort_blocked_reason: string
   members: { id: number; name: string }[]
 }
-type OrderAmendmentOptions = { items: OrderAmendmentEditorItem[]; negotiated_difference_available?: boolean }
+type OrderAmendmentOptions = {
+  items: OrderAmendmentEditorItem[]; negotiated_difference_available?: boolean; original_coach_fee_available?: boolean
+}
+/** Server-priced increase for one change at a time. null means only a preview can tell. */
+export interface OrderAmendmentOptionPrices {
+  currency: PaymentCurrency
+  equipment: number | null
+  /** The default draft, without the separate designation difference. */
+  coaches: Record<string, number | null>
+  coach_reprice: Record<string, number | null>
+  /** The amount applies only to the returned time selection. */
+  templates: Record<string, Record<string, { amount: number; start_time: string; end_time: string } | null>>
+}
+export async function fetchOrderAmendmentOptionPrices(orderId: number, reservationId: number): Promise<OrderAmendmentOptionPrices> {
+  const result = await adminApi.get(`/orders/${orderId}/amendment-option-prices/`, {
+    params: { reservation_id: reservationId },
+  }) as unknown as { data: OrderAmendmentOptionPrices }
+  return result.data
+}
 export async function fetchOrderAmendmentOptions(orderId: number): Promise<OrderAmendmentOptions> {
   const result = await adminApi.get(`/orders/${orderId}/amendment-options/`) as unknown as { data: OrderAmendmentOptions }
   return result.data

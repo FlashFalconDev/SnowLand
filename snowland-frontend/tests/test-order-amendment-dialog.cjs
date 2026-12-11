@@ -2,6 +2,9 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('n
 const root=path.resolve(__dirname,'..'),localRequire=Module.createRequire(path.join(root,'package.json'))
 const React=localRequire('react'),ts=localRequire('typescript')
 const compiled=ts.transpileModule(fs.readFileSync(path.join(root,'src/admin/components/OrderAmendmentDialog.tsx'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.React,target:ts.ScriptTarget.ES2020}}).outputText
+const compiledBreakdown=ts.transpileModule(fs.readFileSync(path.join(root,'src/admin/components/AmendmentPriceBreakdown.tsx'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.React,target:ts.ScriptTarget.ES2020}}).outputText
+const breakdownModule={React,exports:{},require:()=>require('./helpers/settlement-harness.cjs')}
+vm.runInContext(compiledBreakdown,vm.createContext(breakdownModule))
 const item={reservation_id:1,resort:'QA',course_type:'QA課程',number_of_people:1,members:[{id:4,name:'原學員'}],templates:[],coaches:[],equipment_slots:[]}
 const quote={quote_token:'signed',previous_total:9500,new_total:11500,difference_amount:2000,items:[{waiver_resign_count:2,insurance_recheck_count:1}]}
 const draft={reservation_id:1,number_of_people:2,ability_level_counts:{no_exp:2},retained_member_ids:[4],courses:[]}
@@ -24,6 +27,7 @@ function harness(initial,items=[item],paymentsHref,{canNegotiate=false,eligible=
     if (name.includes('settlementPreview')) return require('./helpers/settlement-harness.cjs')
     if (name.includes('AmendmentNoticeStatus')) return {default:()=>null}
     if (name==='react') return hooks
+    if (name.includes('AmendmentPriceBreakdown')) return breakdownModule.exports
     if (name==='@tanstack/react-query') return {useQuery:()=>({data:{items,negotiated_difference_available:eligible},isLoading:false}),useQueryClient:()=>({invalidateQueries(){}})}
     return api
   }})

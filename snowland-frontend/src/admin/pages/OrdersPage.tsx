@@ -24,6 +24,7 @@ import { ExpiredOrderRecoveryPanel } from '../components/ExpiredOrderRecoveryPan
 import { openDashboardRefreshChannel } from '../dashboardRefresh'
 import OrderAmendmentDialog from '../components/OrderAmendmentDialog'
 import AmendmentBalancesPanel, { amendmentBalanceLabel } from '../components/AmendmentBalancesPanel'
+import { readRefundRequest, refundRequestHref } from '../refundRequestLink'
 import OrderCurrencySummary from '../components/OrderCurrencySummary'
 import OrderMarketingSource from '../components/OrderMarketingSource'
 import OrderReferrerPanel from '../components/OrderReferrerPanel'
@@ -300,6 +301,7 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
     if (directOrderId) {
       const next = new URLSearchParams(searchParams)
       next.delete('order_id')
+      next.delete('refund_amendment')
       setSearchParams(next, { replace: true })
     }
   }
@@ -598,7 +600,7 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
           onClose={closeOrderDetail}
         />
       )}
-      {viewingId !== null && viewing && (viewingError as { response?: { status?: number } } | null)?.response?.status !== 404 && <div className={isViewingLoading || viewingError ? 'invisible' : undefined} aria-hidden={Boolean(isViewingLoading || viewingError)}><OrderDetailDrawer order={viewing} workflow={workflow} onClose={closeOrderDetail} /></div>}
+      {viewingId !== null && viewing && (viewingError as { response?: { status?: number } } | null)?.response?.status !== 404 && <div className={isViewingLoading || viewingError ? 'invisible' : undefined} aria-hidden={Boolean(isViewingLoading || viewingError)}><OrderDetailDrawer order={viewing} workflow={workflow} onClose={closeOrderDetail} initialRefundRequest={readRefundRequest(searchParams, viewing.id)} /></div>}
     </div>
   )
 }
@@ -706,7 +708,7 @@ function OrderTestOverrideDialog({ reasons, initialReason, busy, onClose, onConf
   )
 }
 
-export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }: { order: Order; onClose: () => void; readOnly?: boolean; workflow?: OrderWorkflow }) {
+export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, initialRefundRequest = null }: { order: Order; onClose: () => void; readOnly?: boolean; workflow?: OrderWorkflow; initialRefundRequest?: number | null }) {
   const notify = useNotification()
   const qc = useQueryClient()
   const orderPanel = useRef<HTMLDivElement>(null)
@@ -719,6 +721,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
   }, [])
   const [composingNotice, setComposingNotice] = useState(false)
   const [amending, setAmending] = useState(false)
+  const [refundRequest, setRefundRequest] = useState<number | null>(initialRefundRequest)
   const { data: noticeAdmin } = useQuery({ queryKey: ['admin', 'me'], queryFn: fetchAdminMe })
   const canEdit = !readOnly && (!workflow || workflow === 'edit') && hasAdminPermission(noticeAdmin?.user, 'order_edit')
   const schedulingLock = useMutation({
@@ -1192,6 +1195,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
           )}
           {(order.amendment_balance || canReconcileBalance) && <AmendmentBalancesPanel key={order.id} order={order}
             canReconcile={canReconcileBalance} canRefund={canRefund} workflowAccess={balanceWorkflowAccess}
+            requestRefundFor={refundRequest} onRefundRequestOpened={() => setRefundRequest(null)}
             paymentsHref={!canReconcileBalance && (!order.is_test || balanceWorkflowAccess.enabled) ? paymentsHref : undefined}
             refundsHref={!order.is_test && mayRefund && !canRefund ? `/${currentClientCode()}/console/orders/refunds?search=${encodeURIComponent(order.sn)}` : undefined}
           />}
@@ -1243,7 +1247,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
             </div>
             <div className="mt-3 space-y-2">{order.revisions?.map(revision => <details key={revision.id} className="rounded-lg border border-gray-100 text-xs dark:border-gray-700">
               <summary className="min-h-11 cursor-pointer px-3 py-3 text-gray-900 dark:text-gray-100">
-                <span className="ml-1 break-words">第 {revision.version} 版 · {revision.adjustment_details?.kind === 'waive_topup' ? '確認折讓／免補' : revision.adjustment_details?.kind === 'partial_cancel' ? '部分取消' : revision.snapshot?.test_override_reasons?.length ? '覆寫標記測試訂單' : (REVISION_LABEL[revision.change_type] || revision.change_type)}{revision.reason ? ` · ${revision.change_type === 'cancel' ? (CANCELLATION_REASON_LABEL[revision.reason] || revision.reason) : revision.reason}` : ''}</span>
+                <span className="ml-1 break-words">第 {revision.version} 版 · {revision.adjustment_details?.kind === 'waive_topup' ? '確認折讓／免補' : revision.adjustment_details?.kind === 'partial_cancel' ? '部分取消' : revision.adjustment_details?.kind === 'original_coach_fee' ? '修改（補登原指定費）' : revision.snapshot?.test_override_reasons?.length ? '覆寫標記測試訂單' : (REVISION_LABEL[revision.change_type] || revision.change_type)}{revision.reason ? ` · ${revision.change_type === 'cancel' ? (CANCELLATION_REASON_LABEL[revision.reason] || revision.reason) : revision.reason}` : ''}</span>
                 <b className={`ml-2 inline-block ${revision.difference_amount > 0 ? 'text-red-600 dark:text-red-400' : revision.difference_amount < 0 ? 'text-emerald-600 dark:text-emerald-400' : ''}`}>{revision.difference_amount ? `${revision.difference_amount > 0 ? '+' : ''}NT$ ${revision.difference_amount.toLocaleString()}` : '無差額'}</b>
                 {revision.created_by_name && <span className="mt-1 block text-gray-500 dark:text-gray-400">{revision.created_by_name} · {new Date(revision.created_at).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' })}</span>}
                 {revision.adjustment_details && revision.adjustment_details.kind !== 'resort_negotiated_difference' && <span className="mt-1 block">{revision.adjustment_details.approved_by} · {new Date(revision.adjustment_details.approved_at).toLocaleString('zh-TW', {timeZone: 'Asia/Taipei'})}</span>}
@@ -1257,6 +1261,10 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                 {revision.adjustment_details?.kind === 'partial_cancel' && <p>
                   取消組原應收 {formatPaymentValue(revision.adjustment_details.target_amount)} · 待退 {formatPaymentValue(revision.adjustment_details.native_refund_amount, revision.adjustment_details.currency)} · 保留課程應收 {formatPaymentValue(revision.adjustment_details.new_total)}{revision.adjustment_details.retained_cancellation_amount > 0 && ` · 取消組未退金額 ${formatPaymentValue(revision.adjustment_details.retained_cancellation_amount)}`}
                 </p>}
+                {revision.adjustment_details?.kind === 'original_coach_fee' && revision.adjustment_details.entries.map(entry => <p key={entry.reservation_id} className="whitespace-pre-wrap break-words">
+                  補登原指定費 {formatPaymentValue(entry.amount)} · 原紀錄指定費 {formatPaymentValue(entry.recorded_coach_fee)}
+                  <br />補登理由：{entry.reason}
+                </p>)}
                 {revision.adjustment_details?.kind === 'resort_negotiated_difference' && <p className="whitespace-pre-wrap break-words">
                   系統預設差額 {formatPaymentValue(revision.adjustment_details.system_amount)} · 協商差額 {formatPaymentValue(revision.adjustment_details.amount)}
                   <br />協商原因：{revision.adjustment_details.reason}
@@ -1594,7 +1602,10 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
           onConfirm={(reason, acknowledgedReasons) => testStatusMutation.mutate({ reason, acknowledgedReasons })} />
       )}
       {amending && <OrderAmendmentDialog orderId={order.id} onClose={() => setAmending(false)} paymentsHref={paymentsHref}
-        canNegotiate={canEdit && mayReconcile} />}
+        canNegotiate={canEdit && mayReconcile}
+        refundAccess={{ enabled: balanceWorkflowAccess.enabled, request: mayReconcile && balanceWorkflowAccess.request }}
+        onRequestRefund={canReconcileBalance ? amendmentId => { setAmending(false); setRefundRequest(amendmentId) } : undefined}
+        refundHref={mayReconcile ? amendmentId => refundRequestHref(currentClientCode(), order, amendmentId) : undefined} />}
       {/* Email Modal */}
       {cancelOpen && <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4 animate-fadeIn">
 <div ref={node=>{cancelDialog.current=node}} role="dialog" aria-modal="true" aria-label={cancellationLabel} aria-busy={cancelMutation.isPending} tabIndex={-1} className="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-2xl bg-white shadow-xl outline-none dark:bg-gray-800">

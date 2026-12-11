@@ -901,10 +901,11 @@ def payment_snapshot_for_groups(client, group_ids, *, recheck_capacity=True):
         details = []
         group_total = 0
         for reservation in group.payment_reservations:
+            course_fee, coach_fee = reservation.member_fee_split()
             details.append({
                 "reservation_id": reservation.id,
-                "course_fee": reservation.course_fee,
-                "coach_fee": reservation.coach_fee,
+                "course_fee": course_fee,
+                "coach_fee": coach_fee,
                 "language_fee": reservation.language_fee,
                 "equipment_fee": reservation.equipment_rental_fee,
                 "discount_amount": reservation.discount_amount,

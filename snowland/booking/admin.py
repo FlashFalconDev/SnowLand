@@ -80,14 +80,25 @@ class ArchivedOrderAdmin(admin.ModelAdmin):
         return super().get_fields(request, obj)
 
 
+# Coach and designation are read-only here: an Admin form resubmits every fee field it rendered, which can
+# write a released supplement back. Reassign from the console (booking.coach_assignment).
+ASSIGNMENT_ADMIN_FIELDS = ('preferred_coach', 'is_preferred_coach')
+
+
 class ReservationInline(admin.TabularInline):
     model = Reservation
     extra = 0
     fields = ['group', 'course_type', 'status', 'preferred_coach']
+    readonly_fields = ['preferred_coach']
     can_delete = False
 
     def get_queryset(self, request):
         return super().get_queryset(request).live()
+
+
+class ReservationAdmin(ArchivedOrderAdmin):
+    def get_readonly_fields(self, request, obj=None):
+        return [*super().get_readonly_fields(request, obj), *ASSIGNMENT_ADMIN_FIELDS]
 
 
 class PlatformArchiveAdmin(ArchivedOrderAdmin):
@@ -188,6 +199,8 @@ for scope in SCOPES:
             admin_class = PaymentArchiveAdmin
         elif scope.model._meta.model_name == 'memberdetail':
             admin_class = MemberDetailAdmin
+        elif scope.model is Reservation:
+            admin_class = ReservationAdmin
         admin.site.register(scope.model, admin_class)
 
 

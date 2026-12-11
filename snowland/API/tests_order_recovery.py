@@ -108,6 +108,25 @@ class ExpiredOrderRecoveryTests(RecoveryFixtures, TestCase):
     def setUpTestData(cls):
         cls.create_fixtures()
 
+    def test_restore_without_the_designated_coach_releases_a_supplemented_designation(self):
+        Reservation.objects.filter(pk=self.reservation.pk).update(
+            is_preferred_coach=True, course_fee=600, coach_fee=400, total_fee=1000, payment_amount=1000)
+        Booking.objects.filter(pk=self.booking.pk).update(
+            fee_snapshot={'course': 600, 'coach': 400, 'coach_fee_known': True, 'supplement_shift': 400})
+        self.expire()
+        self.mark_paid()
+        Coach.objects.filter(pk=self.coach.pk).update(availability_status='unavailable')
+        plan = self.preview()
+        self.assertFalse(plan['courses'][0]['coach_retained'])
+        response = self.restore(plan, legacy_verified=True)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.reservation.refresh_from_db()
+        self.booking.refresh_from_db()
+        self.assertEqual((self.reservation.is_preferred_coach, self.reservation.course_fee,
+                          self.reservation.coach_fee, self.reservation.payment_amount), (False, 1000, 0, 1000))
+        self.assertEqual(self.booking.fee_snapshot,
+                         {'course': 1000, 'coach': 0, 'coach_fee_known': True, 'deferred_coach_fee': 400})
+
     def test_restore_preserves_payment_and_reinstates_private_capacity_and_original_coach(self):
         self.expire()
         self.assertEqual(occupied_count(booking_slot(self.booking)), 0)

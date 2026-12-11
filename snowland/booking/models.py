@@ -8,6 +8,7 @@ from django.utils import timezone
 import uuid
 from Resorts.models import Resorts
 from Coursekit.models import CourseType
+from .coach_assignment import ReservationQuerySet, save_with_release
 from .media_files import PrivateCourseMediaStorage
 from snowland.soft_delete import SoftDeleteManager, SoftDeleteModel
 
@@ -202,7 +203,9 @@ class SharedCourseClass(SoftDeleteModel):
 
 
 class Reservation(SoftDeleteModel):
-    objects = SoftDeleteManager()
+    # Both managers (and so related managers) release supplemented fees on a coach change.
+    objects = SoftDeleteManager.from_queryset(ReservationQuerySet)()
+    all_objects = SoftDeleteManager.from_queryset(ReservationQuerySet)()
     soft_delete_parents = ('group', 'shared_course_class',)
 
     group = models.ForeignKey(
@@ -376,16 +379,24 @@ class Reservation(SoftDeleteModel):
     payment_amount = models.PositiveIntegerField(default=0, verbose_name='付款費用')
 
     def save(self, *args, recalculate_fees=True, **kwargs):
-        if recalculate_fees:
-            self.total_fee = (
-                self.equipment_rental_fee +
-                self.language_fee +
-                self.coach_fee +
-                self.course_fee +
-                (self.addon_fee or 0)
-            )
-            self.payment_amount = max(self.total_fee - int(self.discount_amount or 0), 0)
-        super().save(*args, **kwargs)
+        def write():
+            if recalculate_fees:
+                self.total_fee = (
+                    self.equipment_rental_fee +
+                    self.language_fee +
+                    self.coach_fee +
+                    self.course_fee +
+                    (self.addon_fee or 0)
+                )
+                self.payment_amount = max(self.total_fee - int(self.discount_amount or 0), 0)
+            super(Reservation, self).save(*args, **kwargs)
+        save_with_release(self, kwargs.get('update_fields'), write)
+
+    def member_fee_split(self):
+        """(course fee, designation fee) for members: a finance supplement never changes what they see."""
+        shift = sum((row.fee_snapshot or {}).get('supplement_shift') or 0 for row in self.bookings.live())
+        shift = min(shift, self.coach_fee)
+        return self.course_fee + shift, self.coach_fee - shift
 
     def __str__(self):
         user_name = f"{self.group.user}" if self.group.user else "未知使用者"
@@ -942,6 +953,20 @@ class OrderAmendment(SoftDeleteModel):
     updated_at=models.DateTimeField(default=timezone.now)
     settled_at=models.DateTimeField(null=True,blank=True)
     settled_by=models.ForeignKey(User,on_delete=models.SET_NULL,null=True,blank=True,related_name='order_amendments_settled')
+
+    ORIGINAL_COACH_FEE = 'original_coach_fee'
+
+    @staticmethod
+    def has_fee_supplement(group):
+        return group.revisions.filter(snapshot__adjustment_details__kind=OrderAmendment.ORIGINAL_COACH_FEE).exists()
+
+    @property
+    def requires_confirmed_receipt(self):
+        """Refunds of a negotiated amount, or after a supplemented fee, need a confirmable receipt.
+
+        Judged on the order as it is at settlement: a supplement recorded after this balance also counts.
+        """
+        return self.is_resort_negotiated or self.has_fee_supplement(self.group)
 
     @property
     def is_resort_negotiated(self):

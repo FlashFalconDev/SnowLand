@@ -20,6 +20,7 @@ from .capacity import (
 from .closures import active_booking_closures, matching_booking_closure
 from .course_cache import clear_course_data_cache
 from .currency import settlement_summary
+from .coach_assignment import clear_designation
 from .loyalty import add_entry, sync_order_loyalty
 from .models import Booking, MemberLoyaltyAccount, OrderLoyalty, Reservation, ReservationGroup, SharedCourseClass
 from .operations import PAYMENT_WINDOW_STATUSES
@@ -402,12 +403,14 @@ def restore_order(group, actor, quote_token, *, legacy_verified=False):
 
     for row in plan['courses']:
         changes = {'status': row['after_status'], 'assignment_unpublished_until': None}
-        if not row['coach_retained']:
-            changes.update(preferred_coach=None, is_preferred_coach=False, scheduling_locked=False)
         Booking.objects.live().filter(pk__in=[lesson['id'] for lesson in row['lessons']]).update(
             is_scheduled=row['coach_retained'],
         )
-        group.reservations.live().filter(pk=row['reservation_id']).update(**changes)
+        if row['coach_retained']:
+            group.reservations.live().filter(pk=row['reservation_id']).update(**changes)
+        else:
+            clear_designation(group.reservations.live().get(pk=row['reservation_id']),
+                              scheduling_locked=False, **changes)
     for shared in classes.values():
         shared.refresh_readiness()
 
