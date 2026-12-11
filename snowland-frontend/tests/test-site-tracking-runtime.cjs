@@ -15,7 +15,8 @@ function browser(url='https://qa.example/snowland/'){
     addEventListener:(type,fn)=>{events[type]=fn},removeEventListener:type=>{delete events[type]}}
   for(const method of ['assign','replace','reload'])win.location[method]=target=>actions.push([method,target])
   const runtime=createTrackingRuntime(win)
-  return {win,stored,scripts,events,actions,messages,runtime,setup:()=>runtime.configure(config,'/snowland',message=>messages.push(message))}
+  const hints=[]
+  return {win,stored,scripts,events,actions,messages,hints,runtime,setup:()=>runtime.configure(config,'/snowland',message=>messages.push(message),()=>hints.push('refresh'))}
 }
 const queued=fn=>Array.from(fn?.queue||[],args=>Array.from(args))
 const gaEvents=win=>Array.from(win.dataLayer||[],args=>Array.from(args))
@@ -69,9 +70,13 @@ test('public navigation keeps router and records category, not slug',()=>{
   assert.equal(b.actions.length,0);const pages=gaEvents(b.win).filter(c=>c[1]==='page_view')
   assert.equal(pages.length,3);assert.equal(pages[2][2].page_location,'https://qa.example/snowland/course')
 })
-test('withdraw persists before revoke and full reload',()=>{
-  const b=browser();b.setup();b.runtime.save({analytics:true,marketing:true});b.runtime.save({analytics:false,marketing:false})
-  assert.equal(JSON.parse(b.stored.values().next().value).analytics,false);assert.equal(b.actions[0][0],'reload')
+test('withdraw persists, revokes immediately and only asks for a manual refresh',()=>{
+  const b=browser();b.setup();b.runtime.save({analytics:true,marketing:true});assert.equal(b.runtime.refreshNeeded(),false)
+  b.runtime.save({analytics:false,marketing:false})
+  assert.equal(JSON.parse(b.stored.values().next().value).analytics,false);assert.deepEqual(b.actions,[],'No automatic reload')
+  assert.equal(b.win['ga-disable-'+config.ga4],true);assert.ok(queued(b.win.fbq).some(c=>c[0]==='consent'&&c[1]==='revoke'))
+  assert.equal(b.runtime.refreshNeeded(),true);assert.deepEqual(b.hints,['refresh'])
+  const before=gaEvents(b.win).length;b.runtime.page();b.runtime.button('booking_start');assert.equal(gaEvents(b.win).length,before)
 })
 test('storage failure, corrupt or expired preferences are fail closed',()=>{
   const b=browser();b.setup();b.win.localStorage.setItem=()=>{throw Error('blocked')}
@@ -104,14 +109,18 @@ test('fixed navigation button names only',()=>{
 })
 test('config changes require fresh consent and revoke an already loaded SDK',()=>{
   const b=browser();b.setup();b.runtime.save({analytics:true,marketing:true})
-  b.runtime.configure({...config,ga4:'G-NEW1234567',fingerprint:'new'},'/snowland')
-  assert.equal(b.actions[0][0],'reload');assert.equal(b.win['ga-disable-'+config.ga4],true)
+  const hints=[];assert.equal(b.runtime.configure({...config,ga4:'G-NEW1234567',fingerprint:'new'},'/snowland',()=>{},()=>hints.push('refresh')),null)
+  assert.deepEqual(b.actions,[],'No automatic reload');assert.equal(b.win['ga-disable-'+config.ga4],true)
+  assert.deepEqual(hints,['refresh']);assert.equal(b.runtime.refreshNeeded(),true);assert.equal(b.scripts.length,2,'New config never loads a second SDK before the manual refresh')
+  b.runtime.save({analytics:true,marketing:true});assert.equal(b.scripts.length,2);assert.deepEqual(b.actions,[])
   const c=browser();c.stored.set('snowland:tracking:/snowland',JSON.stringify({fingerprint:'other-account',expires:Date.now()+1000,analytics:true,marketing:true}));assert.equal(c.setup(),null);assert.equal(c.scripts.length,0)
 })
-test('back navigation into a sensitive page revokes and reloads',()=>{
+test('back navigation into a sensitive page revokes and asks for a manual refresh',()=>{
   const b=browser();b.setup();b.runtime.save({analytics:true,marketing:true})
-  b.win.location.pathname='/snowland/membership';b.events.popstate()
-  assert.equal(b.actions[0][0],'reload');assert.equal(b.win['ga-disable-'+config.ga4],true)
+  const pop=b.events.popstate;b.win.location.pathname='/snowland/membership';pop()
+  assert.deepEqual(b.actions,[],'No automatic reload');assert.equal(b.win['ga-disable-'+config.ga4],true)
+  assert.equal(b.events.popstate,undefined);assert.equal(b.runtime.refreshNeeded(),true);assert.deepEqual(b.hints,['refresh'])
+  const again=[];b.runtime.configure(config,'/snowland',()=>{},()=>again.push('refresh'));assert.deepEqual(again,['refresh'],'A remounted component still shows the hint')
 })
 test('SDK initialization exceptions cannot break website controls',()=>{
   const b=browser();b.win.document.head.appendChild=()=>{throw Error('CSP blocks script')};b.setup()

@@ -9,7 +9,7 @@ import { currentClientCode, campusScopeKey } from '@/utils/tenant'
  *   - NAV 寫死成 SnowLand 業務（教練/雪場/CMS/評論）
  *   - 用 SnowLand 自己的 useAuth + SiteBasePathContext
  */
-import { useState, useEffect, useContext } from 'react'
+import { useState, useEffect, useContext, useRef } from 'react'
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import {
   ChevronDown, Menu, X, Bell, LogOut, Sun, Moon, Globe, type LucideIcon,
@@ -20,7 +20,7 @@ import { SiteBasePathContext } from '@/components/site/SiteLink'
 import { ThemeProvider, useTheme, NotificationProvider } from '../context'
 import { GlobalNotification } from '../components/GlobalNotification'
 import LoginPage from '@/pages/LoginPage'
-import { fetchAdminMe, type AdminMeResult } from '../api/auth'
+import { fetchAdminMe, type AdminMeResult, type AdminUser } from '../api/auth'
 import { hasAdminPermission } from '../permissions'
 import { getSidebarRoleLabel } from '../staffRoles'
 import { canOpenConsolePage, consoleNavigation } from '../consoleNavigation'
@@ -330,6 +330,28 @@ function ThemeToggleButton() {
   )
 }
 
+// ============== 校區範圍 ==============
+// 回傳應改用的校區範圍；目前範圍仍可用時回傳 null。換了登入者時回傳該使用者的預設範圍。
+export function correctedCampusScope(adminUser: AdminUser, scope: string, owner: string | null): string | null {
+  if (owner !== String(adminUser.id)) return adminUser.can_view_all_campuses ? 'all' : String(adminUser.campuses?.[0]?.id || 'all')
+  const allowed = new Set((adminUser.campuses || []).map((campus) => String(campus.id)))
+  if (!adminUser.can_view_all_campuses && !allowed.size) return null
+  if ((scope !== 'all' && !allowed.has(scope)) || (scope === 'all' && !adminUser.can_view_all_campuses && allowed.size)) {
+    return adminUser.can_view_all_campuses ? 'all' : String(adminUser.campuses?.[0]?.id)
+  }
+  return null
+}
+
+// 小陌規則（team-rules §9）：不自動整頁重新載入。範圍變更後，已顯示的資料由使用者按「重新整理」更新。
+export function CampusChangedBanner() {
+  return (
+    <div role="status" className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
+      <p>營業據點已變更，請按「重新整理」更新畫面</p>
+      <button type="button" onClick={() => window.location.reload()} className="min-h-11 rounded-lg border border-current px-4 py-2 font-medium">重新整理</button>
+    </div>
+  )
+}
+
 // ============== 主 Layout ==============
 function AdminLayoutContent() {
   const { clientName, clientInfo } = useClientInfo()
@@ -346,6 +368,9 @@ function AdminLayoutContent() {
   // 檢查當前登入的使用者是否有 manager 權限
   const [adminCheck, setAdminCheck] = useState<AdminMeResult | null>(null)
   const [campusScope, setCampusScope] = useState(() => localStorage.getItem(campusScopeKey(currentClientCode())) || 'all')
+  // 頁面內容已用舊範圍載入資料時，範圍變更只提示，不自動重新載入。
+  const [campusChanged, setCampusChanged] = useState(false)
+  const pageShown = useRef(false)
   useEffect(() => {
     if (!user) {
       setAdminCheck(null)
@@ -369,31 +394,30 @@ function AdminLayoutContent() {
 
   useEffect(() => {
     const adminUser = adminCheck?.user
-    if (!adminUser) return
-    const ownerKey = `${campusScopeKey(currentClientCode())}:owner`
-    if (localStorage.getItem(ownerKey) !== String(adminUser.id)) {
-      const defaultScope = adminUser.can_view_all_campuses ? 'all' : String(adminUser.campuses?.[0]?.id || 'all')
-      localStorage.setItem(ownerKey, String(adminUser.id))
-      localStorage.setItem(campusScopeKey(currentClientCode()), defaultScope)
-      setCampusScope(defaultScope)
-      if (campusScope !== defaultScope) window.location.reload()
+    if (!adminUser) {
+      // 換頁時內容會依目前範圍重新掛載，舊提示不再需要。
+      pageShown.current = false
+      setCampusChanged(false)
       return
     }
-    const allowed = new Set((adminUser.campuses || []).map((campus) => String(campus.id)))
-    if (!adminUser.can_view_all_campuses && !allowed.size) return
-    if ((campusScope !== 'all' && !allowed.has(campusScope)) ||
-        (campusScope === 'all' && !adminUser.can_view_all_campuses && allowed.size)) {
-      const fallbackScope = adminUser.can_view_all_campuses ? 'all' : String(adminUser.campuses?.[0]?.id)
-      localStorage.setItem(campusScopeKey(currentClientCode()), fallbackScope)
-      setCampusScope(fallbackScope)
-      window.location.reload()
+    const scopeKey = campusScopeKey(currentClientCode())
+    const next = correctedCampusScope(adminUser, campusScope, localStorage.getItem(`${scopeKey}:owner`))
+    if (next !== null) {
+      localStorage.setItem(`${scopeKey}:owner`, String(adminUser.id))
+      localStorage.setItem(scopeKey, next)
+      if (next !== campusScope) {
+        setCampusScope(next)
+        if (pageShown.current) setCampusChanged(true)
+        return
+      }
     }
+    pageShown.current = true
   }, [adminCheck, campusScope])
 
   const changeCampusScope = (value: string) => {
     localStorage.setItem(campusScopeKey(currentClientCode()), value)
     setCampusScope(value)
-    window.location.reload()
+    setCampusChanged(true)
   }
 
   // 一進 console 頁面就把 pre_login_url 設好（不論有沒有登入）
@@ -455,7 +479,12 @@ function AdminLayoutContent() {
 
   // ============== 認證檢查 ==============
   // 載入中：spinner
-  if (authLoading || (user && adminCheck === null)) {
+  // 首次顯示前先更正失效的校區範圍，頁面一掛載就用正確範圍取資料。
+  const campusScopeStale = !!adminCheck?.user && !pageShown.current && (() => {
+    const next = correctedCampusScope(adminCheck.user, campusScope, localStorage.getItem(`${campusScopeKey(currentClientCode())}:owner`))
+    return next !== null && next !== campusScope
+  })()
+  if (authLoading || (user && adminCheck === null) || campusScopeStale) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-gray-50 dark:bg-gray-900">
         <div className="text-center">
@@ -672,6 +701,7 @@ function AdminLayoutContent() {
             <p>{logoutError}</p>
             <button type="button" disabled={loggingOut} onClick={() => logout(`${basePath}/console`)} className="mt-2 min-h-11 rounded-lg border border-current px-4 py-2 disabled:opacity-50">{loggingOut ? '登出中…' : '重試登出'}</button>
           </div>}
+          {campusChanged && <CampusChangedBanner />}
           <Outlet />
         </main>
       </div>
