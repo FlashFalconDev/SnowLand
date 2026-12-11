@@ -1,10 +1,11 @@
-import copy
 from Control.tenant_memberships import staff_profile, writable_staff_profile
 """
 後台管理 API
 所有後台用 ViewSet 都在這裡
 URL 格式：/api/admin/<client_code>/<resource>/
 """
+import copy
+
 from rest_framework.viewsets import GenericViewSet, ModelViewSet, ReadOnlyModelViewSet
 from rest_framework.mixins import DestroyModelMixin, RetrieveModelMixin, UpdateModelMixin
 from rest_framework.permissions import IsAuthenticated, AllowAny, SAFE_METHODS
