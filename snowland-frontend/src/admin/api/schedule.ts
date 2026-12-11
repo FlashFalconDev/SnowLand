@@ -248,6 +248,16 @@ export async function fetchCoachWorkloadLessons(coachId: number, params: CoachWo
   return response.data
 }
 
+export interface ResortDailyQuery { start: string; end: string; resort_id?: string; include_unpaid?: boolean }
+
+// 每日雪場堂數／人數：一次點擊下載一個檔案，不自動重試。
+export async function exportResortDaily({ include_unpaid, ...params }: ResortDailyQuery, format: 'csv' | 'xlsx'): Promise<Blob> {
+  return await adminApi.get('/bookings/resort-daily/', {
+    params: { ...params, ...(include_unpaid ? { include_unpaid: '1' } : {}), export: format },
+    responseType: 'blob',
+  }) as unknown as Blob
+}
+
 export async function fetchGroupCandidates(params: { start: string; end: string }): Promise<GroupCandidate[]> {
   const res = (await adminApi.get('/bookings/group-candidates/', { params })) as unknown as {
     data: { list: GroupCandidate[] }
