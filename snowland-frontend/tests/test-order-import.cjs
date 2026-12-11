@@ -129,6 +129,7 @@ const context = vm.createContext({
     if (name === '../api/orderImport') return fakeApi
     if (name === '@tanstack/react-query') return { useQuery: () => ({ data: [], refetch() {} }) }
     if (name === '../components/OrderImportReview') return { default: ReviewPanel }
+    if (name === '../components/OrderReconcileCard') return { default: () => null }
     throw new Error(name)
   },
 })

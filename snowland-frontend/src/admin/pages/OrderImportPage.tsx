@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import OrderImportReview from '../components/OrderImportReview'
+import OrderReconcileCard from '../components/OrderReconcileCard'
 import { Link } from 'react-router-dom'
 import { CheckCircle2, Download, Upload } from 'lucide-react'
 import { currentClientCode } from '@/utils/tenant'
@@ -373,5 +374,6 @@ export default function OrderImportPage() {
       </section>}
     </>}
     {batch && (batch.status !== 'previewed' || Boolean(batch.commit_results?.length)) && <CommitResults batch={batch} clientCode={clientCode} />}
+    <OrderReconcileCard clientCode={clientCode} />
   </div>
 }
