@@ -144,6 +144,7 @@ export default function CoachWorkloadPanel() {
   const report = useQuery({
     queryKey: ['admin', 'coach-workload', applied],
     queryFn: () => fetchCoachWorkload(applied),
+    retry: false,
   })
   const data = report.data
   const coaches = data?.coaches ?? []
