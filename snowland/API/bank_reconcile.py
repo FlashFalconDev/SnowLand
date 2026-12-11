@@ -797,9 +797,10 @@ def apply_one(request, parsed, tolerance):
     differences = _differences(before, parsed['expected'])
     if differences:
         raise ApplyRejected('changed_since_preview', '預覽後付款資料已被修改：' + '；'.join(differences))
-    candidate = to_candidate(candidate_queryset(tenant).get(pk=payment.pk))
+    annotated = candidate_queryset(tenant).filter(pk=payment.pk).first()
+    candidate = to_candidate(annotated) if annotated is not None else None
     if candidate is None:
-        raise ApplyRejected('not_candidate', '此訂單不是台幣匯款訂單，不能用銀行對帳套用')
+        raise ApplyRejected('not_candidate', '此付款不在銀行對帳範圍（非台幣、已過期或狀態不符），不能套用')
     row = parsed['row']
     result = classify(row, candidate, tolerance)
     if result is None:

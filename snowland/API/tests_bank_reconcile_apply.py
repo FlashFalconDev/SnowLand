@@ -235,6 +235,18 @@ class BankReconcileApplyTests(TestCase):
         self.assertEqual(self.values(payment), ('pending', '45678', None))
         self.assertFalse(OrderRevision.objects.exists())
 
+    def test_payment_outside_the_candidate_statuses_is_rejected_without_aborting_other_rows(self):
+        _, expired = self.order(12000, tail='45678')
+        _, other = self.order(8000, tail='22222')
+        data = self.preview([self.row(), self.row(amount='8,000', memo='轉入 0000022222')])
+        Payment.objects.filter(pk=expired.pk).update(status='expired')
+        first = apply_item(data['rows'][0], data['rows'][0]['matches'][0])
+        first['expected']['status'] = 'expired'
+        result = self.apply(first, apply_item(data['rows'][1], data['rows'][1]['matches'][0]))
+        self.assertEqual([item.get('code', item['status']) for item in result['results']], ['not_candidate', 'applied'])
+        self.assertEqual(self.values(expired)[0], 'expired')
+        self.assertEqual(self.values(other)[0], 'paid')
+
     def test_cross_tenant_payment_is_not_found(self):
         _, foreign = self.order(12000, tenant=self.other_tenant, tail='45678')
         _, payment = self.order(12000, tail='45678')
