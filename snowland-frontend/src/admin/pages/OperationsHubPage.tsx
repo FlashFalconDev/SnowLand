@@ -202,7 +202,7 @@ function PayrollPanel() {
   const { first, last } = payrollMonthRange()
   const [form, setForm] = useState({ coach: '', campus: selectedCampus, period_start: first, period_end: last })
   const campusCoaches = form.campus ? coaches.filter(coach =>
-    coach.campus_ids.includes(Number(form.campus)) || coach.referral_campus_ids?.includes(Number(form.campus))) : []
+    coach.campus_ids.includes(Number(form.campus)) || coach.referral_campus_ids?.includes(Number(form.campus)) || coach.lesson_campus_ids?.includes(Number(form.campus))) : []
   const [detailId, setDetailId] = useState<number | null>(null)
   const detailRef = useRef<HTMLElement | null>(null)
   const [manual, setManual] = useState({ description: '', amount: '', lineId: null as number | null })

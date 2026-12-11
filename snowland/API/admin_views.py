@@ -58,6 +58,7 @@ from Coach.course_summary import summarize_course_payroll
 from Coach.models import Coach, CoachLeaveRequest, CoachPayRule, PayrollLine, PayrollStatement, StaffIncentiveRule
 from Resorts.models import Resorts, Campus, PaymentAccount, OperatingPolicy
 from Coursekit.models import CourseCategory, CourseType, CourseTemplate, CourseSession, CoursePricing, SeasonSetting, DiscountCode
+from booking.lesson_campus import cross_campus_lessons, lesson_campus_id
 from booking.insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, insurance_cutoff_date, insurance_intake_closed,
     preserve_insurance_intake, with_insurance_history,
@@ -1971,14 +1972,19 @@ class OrderAdminViewSet(ModelViewSet):
         from rest_framework.authentication import SessionAuthentication
         from .order_amendments import (
             AmendmentQuoteInput, amendment_closure_warnings, quote_order_amendment, require_negotiated_difference_permission,
+            require_original_coach_fee_permission,
         )
+        from .fee_supplement_mask import mask_quote, supplemented_reservation_ids
         SessionAuthentication().enforce_csrf(request)
         require_negotiated_difference_permission(request, request.data)
+        require_original_coach_fee_permission(request, request.data)
         group=self.get_object()
         serializer=AmendmentQuoteInput(data=request.data)
         serializer.is_valid(raise_exception=True)
         result=quote_order_amendment(group,serializer.validated_data,request.user)
         result['closure_warnings'] = amendment_closure_warnings(group, result['items'])
+        if not user_has_admin_permission(request.user, 'order_payments', request.tenant):
+            mask_quote(result, supplemented_reservation_ids(group))
         return Response({'code':200,'msg':'價格預覽完成，尚未修改訂單','data':result})
 
     @action(detail=True,methods=['get','post'],url_path='amendment-balances')
@@ -1988,10 +1994,11 @@ class OrderAdminViewSet(ModelViewSet):
         from rest_framework.authentication import SessionAuthentication
         group=self.get_object()
         include_negotiation = can_negotiate_resort_difference(request.user, request.tenant)
+        include_supplement = user_has_admin_permission(request.user, 'order_payments', request.tenant)
         if request.method=='GET':
             from django.middleware.csrf import get_token
             get_token(request._request)
-            return Response({'code':200,'data':{'items':group_balances(group,staff=True,include_negotiation=include_negotiation)}})
+            return Response({'code':200,'data':{'items':group_balances(group,staff=True,include_negotiation=include_negotiation,include_supplement=include_supplement)}})
         SessionAuthentication().enforce_csrf(request)
         serializer=BalanceActionInput(data=request.data);serializer.is_valid(raise_exception=True)
         row,duplicate,event=process_balance(group,request.user,serializer.validated_data,staff=True,scope=self.get_queryset())
@@ -1999,7 +2006,7 @@ class OrderAdminViewSet(ModelViewSet):
         deliver_amendment_notice(row,event)
         message = ('已確認折讓／免補，原付款保留。' if event.action == 'waive_topup'
                    else '差額核對已留底；系統沒有執行轉帳。')
-        return Response({'code':200,'data':balance_data(row,staff=True,include_negotiation=include_negotiation),'duplicate':duplicate,'msg':message})
+        return Response({'code':200,'data':balance_data(row,staff=True,include_negotiation=include_negotiation,include_supplement=include_supplement),'duplicate':duplicate,'msg':message})
 
     @action(detail=True, methods=['get', 'post'], url_path='amendment-workflow')
     def amendment_workflow(self, request, *args, **kwargs):
@@ -2026,28 +2033,55 @@ class OrderAdminViewSet(ModelViewSet):
         )
         return Response({'code': 200, 'data': balance_data(
             row, staff=True, include_negotiation=can_negotiate_resort_difference(request.user, request.tenant),
+            include_supplement=user_has_admin_permission(request.user, 'order_payments', request.tenant),
         ), 'duplicate': duplicate})
 
     @action(detail=True,methods=['get'],url_path='amendment-options')
     def amendment_options(self,request,*args,**kwargs):
         from .admin_permissions import can_negotiate_resort_difference
-        from .order_amendments import amendment_editor_options, negotiated_difference_block_reason
+        from .order_amendments import (
+            amendment_editor_options, can_record_original_coach_fee, negotiated_difference_block_reason,
+        )
 
         group = self.get_object()
-        options = amendment_editor_options(group)
+        options = amendment_editor_options(group, request.user)
+        if not user_has_admin_permission(request.user, 'order_payments', request.tenant):
+            for item in options['items']:
+                del item['recorded_course_and_coach_fee'], item['recorded_lesson_coach_fee']
+        if can_record_original_coach_fee(request.user, request.tenant):
+            options['original_coach_fee_available'] = True
         if can_negotiate_resort_difference(request.user, request.tenant):
             options['negotiated_difference_available'] = not negotiated_difference_block_reason(
                 group, group.latest_live_payment(),
             )
         return Response({'code':200,'data':options})
 
+    @action(detail=True, methods=['get'], url_path='amendment-option-prices')
+    def amendment_option_prices(self, request, *args, **kwargs):
+        from .fee_supplement_mask import supplemented_reservation_ids
+        from .order_amendment_option_prices import amendment_option_prices
+        from .order_amendments import WholeNumber
+
+        group = self.get_object()
+        reservation_id = WholeNumber(min_value=1).run_validation(request.query_params.get('reservation_id'))
+        reservation = get_object_or_404(group.reservations.live().select_related(
+            'group', 'resort', 'course_type__category', 'course_template__course_type__category',
+        ), pk=reservation_id)
+        data = amendment_option_prices(group, reservation, request.user)
+        if (not user_has_admin_permission(request.user, 'order_payments', request.tenant)
+                and reservation.pk in supplemented_reservation_ids(group)):
+            # A repriced difference would reveal the supplemented fee.
+            data['coach_reprice'] = dict.fromkeys(data['coach_reprice'])
+        return Response({'code': 200, 'data': data})
+
     @action(detail=True,methods=['post'],url_path='amendment-confirm')
     def amendment_confirm(self,request,*args,**kwargs):
         from rest_framework.authentication import SessionAuthentication
         from .order_amendment_commit import AmendmentConfirmInput, amendment_summary, confirm_order_amendment
-        from .order_amendments import require_negotiated_difference_permission
+        from .order_amendments import require_negotiated_difference_permission, require_original_coach_fee_permission
         SessionAuthentication().enforce_csrf(request)
         require_negotiated_difference_permission(request, request.data)
+        require_original_coach_fee_permission(request, request.data)
         serializer=AmendmentConfirmInput(data=request.data);serializer.is_valid(raise_exception=True)
         row,duplicate=confirm_order_amendment(request,kwargs['pk'],serializer.validated_data,self.get_queryset())
         from booking.amendment_notifications import deliver_amendment_notice
@@ -2828,7 +2862,7 @@ class OrderAdminViewSet(ModelViewSet):
                         availability_status='unavailable'
                     )
                     if instance.campus_id:
-                        coaches = coaches.filter(campuses__id=instance.campus_id)
+                        coaches = coaches.filter(campuses__id=lesson_campus_id(instance, r.resort_id))
                     if r.resort_id:
                         coaches = coaches.filter(coachresort__resort_id=r.resort_id)
                     if not coaches.exists():
@@ -4206,6 +4240,11 @@ class CoachPayRuleAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
         qs = Coach.objects.filter(client=request.tenant)
         allowed = set(_campus_ids(request))
+        lesson_campuses = defaultdict(set)
+        for coach_id, campus_id in cross_campus_lessons(request.tenant.pk).filter(
+            reservation__group__campus_id__in=allowed, reservation__preferred_coach_id__isnull=False,
+        ).values_list('reservation__preferred_coach_id', 'reservation__group__campus_id').order_by().distinct():
+            lesson_campuses[coach_id].add(campus_id)
         referral_campuses = defaultdict(set)
         if request.query_params.get('include_referrals') == '1':
             eligible = eligible_referral_coaches(request.tenant).values('user_id')
@@ -4217,7 +4256,8 @@ class CoachPayRuleAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         if allowed and (
             not request.can_view_all_campuses or request.selected_campus_id is not None
         ):
-            qs = qs.filter(Q(campuses__id__in=allowed) | Q(user_id__in=referral_campuses)).distinct()
+            qs = qs.filter(Q(campuses__id__in=allowed) | Q(user_id__in=referral_campuses)
+                           | Q(pk__in=lesson_campuses)).distinct()
         rows = []
         for coach in qs.prefetch_related('campuses').order_by('name', 'id'):
             assigned = {campus.id for campus in coach.campuses.all()}
@@ -4226,6 +4266,7 @@ class CoachPayRuleAdminViewSet(PayrollCsrfMixin, ModelViewSet):
                 'name': coach.name,
                 'campus_ids': sorted(assigned),
                 'referral_campus_ids': sorted(referral_campuses[coach.user_id]),
+                **({'lesson_campus_ids': sorted(lesson_campuses[coach.id])} if coach.id in lesson_campuses else {}),
                 'can_manage': bool(getattr(request, 'can_view_all_campuses', False) or (assigned and assigned.issubset(allowed))),
             })
         return Response({'code': 200, 'msg': '教練清單取得成功', 'data': {'list': rows, 'total': len(rows)}})
@@ -4474,7 +4515,10 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
             period_end = datetime.strptime(request.data.get('period_end', ''), '%Y-%m-%d').date()
             if period_end < period_start:
                 raise ValueError('結束日不能早於開始日')
-            if not coach.campuses.filter(pk=campus.id).exists() and not (
+            if not coach.campuses.filter(pk=campus.id).exists() and not cross_campus_lessons(request.tenant.pk).filter(
+                reservation__preferred_coach=coach, reservation__group__campus=campus,
+                date__range=(period_start, period_end),
+            ).exists() and not (
                 eligible_referral_coaches(request.tenant).filter(pk=coach.pk).exists()
                 and coach_referral_orders(coach, campus, period_start, period_end).exists()
             ):

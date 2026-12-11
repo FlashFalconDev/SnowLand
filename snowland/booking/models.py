@@ -387,6 +387,12 @@ class Reservation(SoftDeleteModel):
             self.payment_amount = max(self.total_fee - int(self.discount_amount or 0), 0)
         super().save(*args, **kwargs)
 
+    def member_fee_split(self):
+        """(course fee, designation fee) for members: a finance supplement never changes what they see."""
+        shift = sum((row.fee_snapshot or {}).get('supplement_shift') or 0 for row in self.bookings.live())
+        shift = min(shift, self.coach_fee)
+        return self.course_fee + shift, self.coach_fee - shift
+
     def __str__(self):
         user_name = f"{self.group.user}" if self.group.user else "未知使用者"
         coach_name = self.preferred_coach.name if self.preferred_coach else "無"
@@ -942,6 +948,20 @@ class OrderAmendment(SoftDeleteModel):
     updated_at=models.DateTimeField(default=timezone.now)
     settled_at=models.DateTimeField(null=True,blank=True)
     settled_by=models.ForeignKey(User,on_delete=models.SET_NULL,null=True,blank=True,related_name='order_amendments_settled')
+
+    ORIGINAL_COACH_FEE = 'original_coach_fee'
+
+    @staticmethod
+    def has_fee_supplement(group):
+        return group.revisions.filter(snapshot__adjustment_details__kind=OrderAmendment.ORIGINAL_COACH_FEE).exists()
+
+    @property
+    def requires_confirmed_receipt(self):
+        """Refunds of a negotiated amount, or after a supplemented fee, need a confirmable receipt.
+
+        Judged on the order as it is at settlement: a supplement recorded after this balance also counts.
+        """
+        return self.is_resort_negotiated or self.has_fee_supplement(self.group)
 
     @property
     def is_resort_negotiated(self):

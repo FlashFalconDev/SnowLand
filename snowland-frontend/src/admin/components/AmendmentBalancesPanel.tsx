@@ -124,13 +124,21 @@ function TopupLink({ orderId, amendmentId }: { orderId: number; amendmentId: num
   </div>
 }
 
-export default function AmendmentBalancesPanel({ order, canReconcile, canRefund, paymentsHref, refundsHref, workflowAccess }: {
+// Arriving from a saved amendment: mounts once the new record has loaded.
+function OnArrival({ run }: { run: () => void }) {
+  useEffect(() => { run() }, [])
+  return null
+}
+
+export default function AmendmentBalancesPanel({ order, canReconcile, canRefund, paymentsHref, refundsHref, workflowAccess, requestRefundFor, onRefundRequestOpened }: {
   order: Pick<Order, 'id' | 'amendment_balance' | 'cancellation' | 'is_test' | 'user' | 'payment_status'>
   canReconcile: boolean
   canRefund: boolean
   paymentsHref?: string
   refundsHref?: string
   workflowAccess?: WorkflowAccess
+  requestRefundFor?: number | null
+  onRefundRequestOpened?: () => void
 }) {
   const orderId = order.id
   const balance = order.amendment_balance
@@ -145,6 +153,16 @@ export default function AmendmentBalancesPanel({ order, canReconcile, canRefund,
   })
   const [review,setReview]=useState<{row:AmendmentBalance;action:ReviewAction}|null>(null)
   const rows = data?.items.filter(row => row.status !== 'superseded') ?? []
+  const requestedRow = requestRefundFor ? rows.find(row => row.id === requestRefundFor) : undefined
+  function openRefundRequest(row: AmendmentBalance) {
+    focusPanel()
+    if (canReconcile && !cancellationPaused && workflowAccess?.enabled && workflowAccess.request
+      && ['refund_account_due', 'refund_due'].includes(row.status)
+      && (!row.refund_action || row.refund_action === 'reject_refund')) {
+      setReview({ row, action: 'request_refund' })
+    }
+    onRefundRequestOpened?.()
+  }
   const showRecords = canReconcile && (cancellationPaused || isLoading || error || rows.length > 0)
   if (!balance && !showRecords) return null
 
@@ -242,6 +260,7 @@ export default function AmendmentBalancesPanel({ order, canReconcile, canRefund,
       </div>
       {order.is_test && workflowAccess?.enabled && <p role="status" className="text-sm">測試訂單僅供後台演練。請使用合成交易資料。</p>}
       {content}
+      {requestedRow && !isFetching && <OnArrival run={() => openRefundRequest(requestedRow)} />}
       {canReconcile && !cancellationPaused && review && <BalanceReviewDialog orderId={orderId} row={review.row} action={review.action} onClose={() => setReview(null)} />}
     </section>
   </>

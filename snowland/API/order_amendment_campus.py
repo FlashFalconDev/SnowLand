@@ -1,0 +1,120 @@
+"""Moving a course group to a resort of another campus in the same tenant."""
+from types import SimpleNamespace
+
+from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied
+
+from Resorts.models import Campus, Resorts
+from booking.operations import resolve_payment_account
+from .admin_permissions import user_has_admin_permission
+from .manual_notifications import NotificationConflict
+
+PRICE_MODES = ('recalculate', 'original', 'manual')
+BOOKING_CAMPUSES = ('target', 'source')
+OTHER_GROUPS_REMAIN = '其他課程組仍在原校區，請改選留在原校區或一起移'
+
+
+def accessible_campus_ids(actor, tenant):
+    """Campuses inside the actor's `order_edit` authority. The console's campus filter does not narrow it."""
+    from .admin_views import _campus_scope_for_user
+
+    if not user_has_admin_permission(actor, 'order_edit', tenant):
+        return set()
+    return set(_campus_scope_for_user(actor, tenant)[0].values_list('pk', flat=True))
+
+
+def cross_campus_targets(group, reservation, actor):
+    """(campus, resort) pairs outside the order's campus that the actor may move this group to."""
+    accessible = accessible_campus_ids(actor, group.client)
+    if group.campus_id not in accessible:
+        return []
+    own = Resorts.objects.filter(campuses=group.campus_id).values('pk')
+    return [
+        (campus, resort)
+        for campus in Campus.objects.filter(client_id=group.client_id, is_active=True, pk__in=accessible)
+        .exclude(pk=group.campus_id).order_by('name', 'pk')
+        for resort in campus.resorts.filter(client_id=group.client_id).exclude(pk__in=own)
+        .exclude(pk=reservation.resort_id).order_by('display_name', 'pk')
+    ]
+
+
+def resolve_cross_target(group, change, actor):
+    choice = change.get('cross_campus')
+    if not choice:
+        raise serializers.ValidationError({
+            'changes': '目標雪場不屬於原校區。跨校區換場須選擇目標校區、價格方式及記帳方式。',
+        })
+    if not {group.campus_id, choice['campus_id']} <= accessible_campus_ids(actor, group.client):
+        raise PermissionDenied('跨校區換場需要原校區與目標校區都有「修改與排課」授權')
+    campus = Campus.objects.filter(
+        pk=choice['campus_id'], client_id=group.client_id, is_active=True,
+    ).exclude(pk=group.campus_id).first()
+    resort = campus and campus.resorts.filter(pk=change['resort_id'], client_id=group.client_id).exclude(
+        pk__in=Resorts.objects.filter(campuses=group.campus_id).values('pk'),
+    ).first()
+    if not resort:
+        raise serializers.ValidationError({'changes': '目標雪場須由所選的其他校區開放'})
+    return campus, resort
+
+
+def ledger_group(group, campus):
+    """The order as payment-account lookup should see it once it belongs to `campus`."""
+    return SimpleNamespace(client=group.client, client_id=group.client_id, campus=campus, campus_id=campus.pk,
+                           currency_snapshot=group.currency_snapshot, reservations=group.reservations)
+
+
+def check_target_collection(group, campus, resort):
+    """The first version never converts currency or switches a frozen foreign account."""
+    snapshot = group.currency_snapshot or {}
+    currency = snapshot.get('currency', 'TWD')
+    account = resolve_payment_account(ledger_group(group, campus), currency=currency, resort_ids=[resort.pk])
+    if account is None:
+        raise NotificationConflict(
+            f'目標校區「{campus.name}」沒有可用的 {currency} 收款帳戶，與原單幣別的收款設定不同。'
+            '系統不會自動換幣，請先設定收款帳戶或由行政另行處理。')
+    frozen = (snapshot.get('bank_info') or {}).get('bank_account_number')
+    if frozen and frozen != account.account_number:
+        raise NotificationConflict(
+            f'原單 {currency} 收款帳戶與目標校區「{campus.name}」的收款設定不同。'
+            '系統不會自動換幣或換帳戶，請由行政另行處理。')
+
+
+def booking_campus_target(items):
+    """The campus the order moves to, or None when it stays. Cross-campus choices must agree."""
+    choices = [item['resort_change']['cross_campus'] for item in items
+               if item['resort_change'] and item['resort_change'].get('cross_campus')]
+    targets = {row['target_campus_id'] for row in choices if row['booking_campus'] == 'target'}
+    if not targets:
+        return None
+    if len(targets) > 1 or any(row['booking_campus'] != 'target' for row in choices):
+        raise serializers.ValidationError({'changes': '同一次修改的記帳方式與目標校區必須一致'})
+    return Campus.objects.get(pk=targets.pop())
+
+
+def check_remaining_groups(campus, reservations, destinations):
+    """Booking the order to `campus` requires every active course group to be taught there."""
+    resort_ids = {
+        destinations.get(pk, row.resort_id)
+        for pk, row in reservations.items() if row.status not in {'cancelled', 'deleted'}
+    }
+    if not resort_ids <= set(campus.resorts.values_list('pk', flat=True)):
+        raise serializers.ValidationError({'changes': OTHER_GROUPS_REMAIN})
+
+
+def audit_records(items, changes, actor, recorded_at):
+    reasons = {change['reservation_id']: (change.get('cross_campus') or {}).get('manual_reason', '')
+               for change in changes}
+    records = []
+    for item in items:
+        move = item['resort_change']
+        if not move or not move.get('cross_campus'):
+            continue
+        records.append({
+            **move['cross_campus'], 'reservation_id': item['reservation_id'],
+            'source_resort_id': move['previous_id'], 'source_resort_name': move['previous_name'],
+            'target_resort_id': move['new_id'], 'target_resort_name': move['new_name'],
+            'manual_reason': reasons.get(item['reservation_id'], ''),
+            'previous_amount': item['previous_amount'], 'new_amount': item['new_amount'],
+            'actor_id': actor.pk, 'recorded_at': recorded_at,
+        })
+    return records

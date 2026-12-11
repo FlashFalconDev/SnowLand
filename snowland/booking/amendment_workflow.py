@@ -238,7 +238,7 @@ def apply_workflow(row, payment, data):
     if action != 'reject_refund':
         if active_refunds(row.group).exclude(pk=row.pk).exists():
             raise NotificationConflict('此訂單已有其他差額退款處理中')
-        if abs(amount) > available_refund(row.group, payment, currency, require_receipt=row.is_resort_negotiated):
+        if abs(amount) > available_refund(row.group, payment, currency, require_receipt=row.requires_confirmed_receipt):
             raise NotificationConflict('退款金額超過可確認的實收餘額，請先核對原收款及已結清差額')
     if action == 'record_refund':
         row.status = 'settled'
