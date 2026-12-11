@@ -161,6 +161,8 @@ export async function fetchBookings(params?: { start?: string; end?: string }): 
   return data.bookings
 }
 
+export type CoachWorkloadDiscipline = 'snowboard' | 'ski' | 'unknown'
+
 export interface CoachWorkloadRow {
   id: number
   name: string | null
@@ -169,6 +171,8 @@ export interface CoachWorkloadRow {
   completed_seconds: number
   pending_seconds: number
   specified_seconds: number
+  discipline_seconds: Record<CoachWorkloadDiscipline, number>
+  discipline_lessons: Record<CoachWorkloadDiscipline, number>
   leave_days: number | null
   settings: {
     availability: string
@@ -189,13 +193,56 @@ export interface CoachWorkloadReport {
   has_visible_dates: boolean
   resorts: { id: number; display_name: string }[]
   coaches: CoachWorkloadRow[]
+  until_today?: boolean
   scheduling_metrics?: { source: 'checkout' | 'console' | 'rejection'; run_count: number; average_ms: number | null }[]
 }
 
-export async function fetchCoachWorkload(params: { start: string; end: string; resort_id?: string }): Promise<CoachWorkloadReport> {
-  const response = (await adminApi.get('/bookings/coach-workload/', { params })) as unknown as {
+export interface CoachWorkloadQuery { start: string; end: string; resort_id?: string; until_today?: boolean }
+
+const coachWorkloadParams = ({ until_today, ...params }: CoachWorkloadQuery) => (
+  until_today ? { ...params, until_today: '1' } : params
+)
+
+export async function fetchCoachWorkload(params: CoachWorkloadQuery): Promise<CoachWorkloadReport> {
+  const response = (await adminApi.get('/bookings/coach-workload/', { params: coachWorkloadParams(params) })) as unknown as {
     data: CoachWorkloadReport
   }
+  return response.data
+}
+
+export interface CoachWorkloadLesson {
+  booking_id: number
+  date: string
+  start_time: string
+  end_time: string
+  seconds: number
+  order_sn: string
+  campus: string
+  resort: string
+  course_name: string
+  discipline: CoachWorkloadDiscipline
+  status: string
+  status_label: string
+  specified: boolean
+  payment_status: string
+  payment_status_label: string
+  shared_class: boolean
+  merged_rows: number
+}
+
+export interface CoachWorkloadLessons {
+  coach: { id: number; name: string | null }
+  start: string
+  end: string
+  until_today: boolean
+  lessons: CoachWorkloadLesson[]
+  total_seconds: number
+}
+
+export async function fetchCoachWorkloadLessons(coachId: number, params: CoachWorkloadQuery): Promise<CoachWorkloadLessons> {
+  const response = (await adminApi.get(`/bookings/coach-workload/${coachId}/lessons/`, {
+    params: coachWorkloadParams(params),
+  })) as unknown as { data: CoachWorkloadLessons }
   return response.data
 }
 

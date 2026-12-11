@@ -49,7 +49,7 @@ from Client.tenant_settings import (
 )
 from .payroll_security import PayrollCsrfMixin
 from . import referral_fees
-from .coach_workload import coach_workload, photography_booking_filter, workload_resorts
+from .coach_workload import coach_workload, coach_workload_lessons, photography_booking_filter, workload_resorts
 from .order_scheduling import (
     PaymentReopenConflict, console_schedule_choices, deferred_import_designation, import_manual_assignments,
     is_unassigned_designation, photography_reservations, save_reopened_payment,
@@ -5017,13 +5017,15 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
                      'holds': _calendar_holds(request, start_date, end_date)},
         })
 
-    @action(detail=False, methods=['get'], url_path='coach-workload')
-    def coach_workload_report(self, request, *args, **kwargs):
+    def _coach_workload_scope(self, request):
         if not request.user.is_superuser:
             raise PermissionDenied('只有最大管理員可以查看教練排課統計')
         start, end = _query_date_bounds(request)
         if not start or not end or (end - start).days >= 366:
             raise ValidationError('請選擇 366 天內的起訖日期')
+        until_today = request.query_params.get('until_today', '').lower() in ('1', 'true')
+        if until_today:
+            end = min(end, timezone.localdate(timezone=ZoneInfo('Asia/Taipei')))
         campus_ids = (None if request.can_view_all_campuses and request.selected_campus_id is None
                       else _campus_ids(request))
         resort = None
@@ -5033,12 +5035,31 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
                 resort = workload_resorts(request.tenant, campus_ids).filter(pk=int(resort_id)).first()
             if resort is None:
                 raise ValidationError({'resort_id': '請選擇目前校區可查看的雪場'})
+        return {'campus_ids': campus_ids, 'start': start, 'end': end, 'resort': resort}, until_today
+
+    @action(detail=False, methods=['get'], url_path='coach-workload')
+    def coach_workload_report(self, request, *args, **kwargs):
+        scope, until_today = self._coach_workload_scope(request)
         report = coach_workload(
-            tenant=request.tenant, campus_ids=campus_ids, start=start, end=end, resort=resort,
+            tenant=request.tenant, **scope,
             schedule_statuses=SCHEDULED_RESERVATION_STATUSES,
             can_view_settings=True,
         )
-        report['scheduling_metrics'] = scheduling_metrics(request.tenant, start, end)
+        report['until_today'] = until_today
+        report['scheduling_metrics'] = scheduling_metrics(request.tenant, scope['start'], scope['end'])
+        return Response({'code': 200, 'msg': 'OK', 'data': report})
+
+    @action(detail=False, methods=['get'], url_path=r'coach-workload/(?P<coach_id>\d{1,19})/lessons')
+    def coach_workload_lessons_report(self, request, coach_id=None, *args, **kwargs):
+        scope, until_today = self._coach_workload_scope(request)
+        coach = Coach.objects.filter(client=request.tenant, pk=int(coach_id)).first()
+        if coach is None:
+            raise NotFound('找不到這位教練')
+        report = coach_workload_lessons(
+            tenant=request.tenant, coach=coach, **scope,
+            schedule_statuses=SCHEDULED_RESERVATION_STATUSES,
+        )
+        report['until_today'] = until_today
         return Response({'code': 200, 'msg': 'OK', 'data': report})
 
     @action(detail=False, methods=['get'], url_path='group-candidates')
