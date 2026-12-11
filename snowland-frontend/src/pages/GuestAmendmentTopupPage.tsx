@@ -17,6 +17,7 @@ export default function GuestAmendmentTopupPage() {
   const access = new URLSearchParams(hash.slice(1)).get('access')
   const [instructions, setInstructions] = useState<Instructions | null>(null)
   const [error, setError] = useState('')
+  const [reloadKey, setReloadKey] = useState(0)
 
   useEffect(() => {
     let controller: AbortController | undefined
@@ -43,18 +44,10 @@ export default function GuestAmendmentTopupPage() {
         if (!signal.aborted) setError(unavailable)
       }
     }
-    function revalidate() {
-      if (document.visibilityState === 'visible') void load()
-    }
+    // 不在切回分頁時自動重抓；由使用者按「重新整理」確認最新補款資訊。
     void load()
-    document.addEventListener('visibilitychange', revalidate)
-    window.addEventListener('pageshow', revalidate)
-    return () => {
-      controller?.abort()
-      document.removeEventListener('visibilitychange', revalidate)
-      window.removeEventListener('pageshow', revalidate)
-    }
-  }, [clientCode, groupId, amendmentId, access])
+    return () => controller?.abort()
+  }, [clientCode, groupId, amendmentId, access, reloadKey])
 
   return <main className="mx-auto max-w-lg space-y-5 px-4 py-10 text-slate-900">
     <h1 className="text-2xl font-semibold">訂單修改差額補款</h1>
@@ -71,5 +64,7 @@ export default function GuestAmendmentTopupPage() {
           {instructions.bank.overseas_details && <p className="whitespace-pre-wrap break-words">{instructions.bank.overseas_details}</p>}
           <p className="text-sm leading-6 text-slate-600">請在銀行完成匯款，再透過原聯絡管道提供匯款資訊，由客服核對實際入帳。</p>
         </section>}
+    {(error || instructions) && <button type="button" onClick={() => setReloadKey(value => value + 1)}
+      className="min-h-11 rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700">重新整理</button>}
   </main>
 }

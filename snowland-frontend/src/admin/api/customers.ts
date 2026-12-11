@@ -82,9 +82,26 @@ export async function saveCustomerLoyalty(id: number, values: { alumni_verified:
   return result.data
 }
 
-interface ListResp { code: number; msg: string; data: { list: Customer[]; total: number } }
+interface ListResp<T = Customer> { code: number; msg: string; data: { list: T[]; total: number; page?: number; total_pages?: number } }
 
-export async function fetchCustomers(loyalty = false): Promise<Customer[]> {
-  const res = (await adminApi.get('/customers/', { params: loyalty ? { workflow: 'loyalty' } : undefined })) as unknown as ListResp
+export const CUSTOMER_PAGE_SIZE = 20
+export interface CustomerQuery { loyalty?: boolean; search?: string; page?: number; id?: number }
+export interface CustomerPage { list: Customer[]; total: number; page: number; totalPages: number }
+
+// The server pages and searches members; the console never loads every member with order totals.
+export async function fetchCustomers({ loyalty = false, search = '', page = 1, id }: CustomerQuery = {}): Promise<CustomerPage> {
+  const params = {
+    workflow: loyalty ? 'loyalty' : undefined, search: search.trim() || undefined,
+    page, page_size: CUSTOMER_PAGE_SIZE, id,
+  }
+  const res = (await adminApi.get('/customers/', { params })) as unknown as ListResp
+  const list = res.data?.list || []
+  return { list, total: res.data?.total ?? list.length, page: res.data?.page ?? page, totalPages: res.data?.total_pages ?? 1 }
+}
+
+export type MergeTarget = Pick<Customer, 'id' | 'name' | 'email' | 'is_active' | 'is_manager' | 'is_coach'>
+
+export async function fetchCustomerMergeTargets(): Promise<MergeTarget[]> {
+  const res = (await adminApi.get('/customers/', { params: { view: 'merge_targets' } })) as unknown as ListResp<MergeTarget>
   return res.data?.list || []
 }

@@ -8,5 +8,7 @@
 - 指定費與裝備協助改單。堂次、模板、人數及語言相同時，以原議定應收為底，只計費用及人工折抵的變動額。已購協助換時段沿用原費用。確認後核對實際儲存的應收，因為排課儲存會依費用欄位重算。原付款仍是實收依據。
 - CI 費用（小陌 2026-12-08）。CI 會花錢（SnowLand 目前是公開 repo，標準 runner 免費；若改成私有就會計費，其他私有 repo 也會計費）。push 前先在本機跑檢查（前端 `npm test`、`npm run build`，後端 Django 測試），修改合成一次再 push，避免每修一點就推。
 - 合併前確認落後（#189）。合併任何 PR 進 `bot` 之前，確認 PR 分支沒有落後 base（`behind_by=0`）。落後就先更新分支（update branch／同步 base），讓 CI 重跑通過再合。#189 拿掉 `bot` 合併後的 push CI，`bot` 上不會再重測合併結果，兩個各自通過的 PR 合在一起仍可能衝突（例如兩個 migration leaf）。查法：`gh api repos/FlashFalconDev/SnowLand/compare/<base>...<head> --jq .behind_by`。
+- 前端不自動重送（小陌 2026-12-10／11）。前端一律不可自動重試、自動重抓（含切回分頁、聚焦、重連）、自動輪詢或自動整頁重新載入（含 reload、導向目前網址）。請求失敗或資料過期時顯示提示，加上使用者手動按的「重試」或「重新整理」按鈕。`snowland-frontend/tests/test-no-auto-retry.cjs` 會擋下違規寫法。
+- 列表端點的逐筆查詢（保險名單 2026-12-10／11 正式機逾時）。保險與聲明書名單在序列化器內逐筆查權限（`get_can_remind` → `user_has_admin_permission`）與相關資料，每筆 4–6 個 SQL。正式機兩天內 107 次請求全部逾時（499、gunicorn WORKER TIMEOUT），也卡住其他後台請求。列表端點的權限每個請求只算一次，再傳進序列化器。關聯資料用 `select_related`、`prefetch_related` 或子查詢。新增或修改列表端點時，測試要用 `CaptureQueriesContext` 比較少量與大量資料的查詢數，確認查詢數不隨筆數增加，例如 `API/tests_admin_list_paging.py`。分頁列表缺少 `page_size` 時回明確錯誤，避免舊分頁靜默只拿到第一頁。
 
 後端改動請檢查 CI 的 `backend-mysql` job，審查者須跑 MySQL 測試。

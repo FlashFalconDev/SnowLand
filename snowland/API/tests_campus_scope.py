@@ -401,16 +401,16 @@ class CampusScopeApiTests(TestCase):
         for path, object_id in paths_and_ids:
             with self.subTest(path=path):
                 url = f'/api/admin/snowland/{path}/'
-                all_rows = headquarters.get(url, HTTP_X_CAMPUS_ID='all')
+                all_rows = headquarters.get(url, {'page_size': 100}, HTTP_X_CAMPUS_ID='all')
                 self.assertEqual(all_rows.status_code, 200, all_rows.data)
                 self.assertIn(object_id, [row['id'] for row in all_rows.data['data']['list']])
                 self.assertEqual(headquarters.get(f'{url}{object_id}/').status_code, 200)
-                selected = headquarters.get(url, HTTP_X_CAMPUS_ID=str(self.campus_a.id))
+                selected = headquarters.get(url, {'page_size': 100}, HTTP_X_CAMPUS_ID=str(self.campus_a.id))
                 self.assertNotIn(object_id, [row['id'] for row in selected.data['data']['list']])
                 self.assertEqual(headquarters.get(
                     f'{url}{object_id}/', HTTP_X_CAMPUS_ID=str(self.campus_a.id),
                 ).status_code, 404)
-                manager_rows = manager.get(url)
+                manager_rows = manager.get(url, {'page_size': 100})
                 self.assertEqual(manager_rows.status_code, 200, manager_rows.data)
                 self.assertNotIn(object_id, [row['id'] for row in manager_rows.data['data']['list']])
                 self.assertEqual(manager.get(f'{url}{object_id}/').status_code, 404)
@@ -501,7 +501,7 @@ class CampusScopeApiTests(TestCase):
         client = self.authenticated(self.manager)
         url = '/api/admin/snowland/insurance-records/'
 
-        listed = client.get(url)
+        listed = client.get(url, {'page_size': 100})
         self.assertEqual(listed.status_code, 200)
         self.assertEqual([row['id'] for row in listed.data['data']['list']], [own.id])
         self.assertNotIn('insurance_data', listed.data['data']['list'][0])

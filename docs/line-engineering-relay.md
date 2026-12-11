@@ -15,7 +15,7 @@ LINE 群組中含「工程」的文字會觸發一筆 Cursor Automation POST。W
 JSON 頂層依以下順序序列化。接收端若只能取得 body 前綴，會先讀到觸發文字及最新對話。可取得的完整項目仍取決於接收端保留的位元組數。
 
 1. `summary` 第一行是摘要，列出 `recent` 和 `context` 中較舊訊息的實際筆數。有截斷原因時一併列出。第二行起是[當日訊息索引](#當日訊息索引)。
-2. 觸發欄位 `source`（固定為 `line`）、`text`（完整原文）、`timestamp`（UTC ISO 8601）、`timestampMs`（LINE 原始毫秒時間）、`messageId`、`webhookEventId`、`userId` 及選填 `senderName`。LINE 未提供 `userId` 時，該欄位為 `null`。
+2. 觸發欄位 `source`（固定為 `line`）、選填 `replyLine`（觸發是回覆訊息時才有）、`text`（完整原文）、`timestamp`（UTC ISO 8601）、`timestampMs`（LINE 原始毫秒時間）、`messageId`、`webhookEventId`、`userId` 及選填 `senderName`。LINE 未提供 `userId` 時，該欄位為 `null`。
 3. `recent` 依時間由新到舊，最多 10 則。只選 `timestampMs` 早於觸發的同群組同日訊息。同毫秒的觸發與歷史訊息無法從時間判定先後，因此不納入。`recentCount` 緊接其後，為實際筆數。
 4. `truncated`、選填 `truncatedReasons`、`contextCount`、`groupId`、`taipeiDate`、`contextStart`。後兩個日期欄位由觸發訊息決定，例如 `2026-11-25` 和 `2026-11-25T00:00:00+08:00`。
 5. `context` 是最後一個欄位。第一則是觸發訊息（`isTrigger: true`，原文完整），之後只有未列入 `recent` 的較舊訊息，依時間由新到舊。其他項目的 `isTrigger` 都是 `false`。
@@ -27,6 +27,7 @@ JSON 頂層依以下順序序列化。接收端若只能取得 body 前綴，會
 | 共用 | `messageId`、`webhookEventId`、`userId`、`timestamp`、`timestampMs`、新增的 `taipeiTime`（Asia/Taipei，`YYYY-MM-DD HH:mm:ss`）、`type`、`isTrigger` |
 | 文字 | `text` 保留原文前綴。`recent` 單則安全上限 2000 Unicode code points，較舊 `context` 單則上限 200。切點往前移到完整字素叢集邊界，保留完整的 emoji 和 ZWJ 序列。實際縮短時加 `textTruncated: true`。`recent` 的附件項目以 `text: null` 表示無文字。 |
 | 顯示名稱 | `senderName` 為選填，僅用於 `recent`、觸發頂層及 `context[0]`。較舊訊息的名稱只出現在 `summary` 的索引。 |
+| 回覆 | LINE 回覆（引用）訊息才有。`quotedMessageId` 是被引用訊息的 ID（`quoteToken` 只存在 KV，不轉發）。`replyLine` 是「發話者 回覆 被引用者：被引用文字」，被引用文字壓成一行並取前 30 個字素叢集，超過時加「…」。圖片、影片、檔案分別顯示 `[圖片]`、`[影片]`、`[檔案]`。觸發與 `recent` 的名稱查不到時顯示「未知成員」，較舊 `context` 則省略查不到的名稱。被引用訊息不在本次讀到的同群組同日歷史中時為「回覆（原訊息未存）」。觸發的 `replyLine` 也放在頂層 `text` 之前，並計入轉發大小上限。 |
 | 附件 | 若有檔名則提供 `fileName`。`media` 提供 `type`、`contentType`、`size`（位元組）、`duration`（沿用 LINE 毫秒值）及 `status`。成功儲存且 `MEDIA_BUCKET` 仍綁定時，保留完整 `downloadUrl`。取不到 bucket 時省略連結，附件為 `skipped_no_bucket`（另依現有流程標示缺少 LINE 存取憑證的情形）。 |
 
 同批、同群組同日的訊息與 KV 讀取結果依 `messageId` 去重。Worker 使用既有 `readHistory()`，預設最多保留 50 則非觸發項目。可設定正安全整數 `RELAY_HISTORY_LIMIT`，無效時採預設。兩種 key 各最多掃 20 頁、每頁最多 100 個 key。新 key 讀滿上限即停止列舉。舊 key 依舊到新掃描，保留已成功取得的資料。
@@ -81,7 +82,7 @@ JSON 頂層依以下順序序列化。接收端若只能取得 body 前綴，會
 
 ### 顯示名稱快取
 
-同一個 webhook 依「群組＋使用者」去重，同一人跨台北日期只查一次，同群組同日的全部觸發共用結果。對話歷史仍按群組與台北日期分開。每個分區的查詢順序是觸發者、再由新到舊，整個 webhook 同時最多 4 人。先讀同群組、同使用者在 `CHAT_HISTORY` 的 `profile:<清理後群組 ID>:<清理後使用者 ID>`。快取未命中時，使用 Worker 已配置的 LINE 存取憑證呼叫唯讀的群組成員個人檔案 GET。只取 `displayName`，成功時以文字寫回快取，TTL 為 86400 秒（24 小時）。[LINE 群組成員個人檔案 API](https://developers.line.biz/en/reference/messaging-api/#get-group-member-profile)
+同一個 webhook 依「群組＋使用者」去重，同一人跨台北日期只查一次，同群組同日的全部觸發共用結果。對話歷史仍按群組與台北日期分開。每個分區的查詢順序是觸發者、觸發引用的訊息作者、再由新到舊，整個 webhook 同時最多 4 人。先讀同群組、同使用者在 `CHAT_HISTORY` 的 `profile:<清理後群組 ID>:<清理後使用者 ID>`。快取未命中時，使用 Worker 已配置的 LINE 存取憑證呼叫唯讀的群組成員個人檔案 GET。只取 `displayName`，成功時以文字寫回快取，TTL 為 86400 秒（24 小時）。[LINE 群組成員個人檔案 API](https://developers.line.biz/en/reference/messaging-api/#get-group-member-profile)
 
 名稱查詢與媒體下載、R2 寫入、KV 讀寫、轉發 POST 共用每個 webhook 50 次的額度。這 50 次是 Worker 為選用讀取（名稱查詢、超出預留的歷史分頁）採用的保守預算，並非 Cloudflare 的平台上限。高量或多分區的批次可能因固定預留而提早降級，略過歷史讀取並標示 `read_interrupted`；必要呼叫仍會執行。查名之前，Worker 先為每個分區預留 6 次歷史讀取（新 key 兩頁、舊 key 一頁，各含列舉與批次讀取）與每筆轉發 POST，剩下的才給名稱查詢：快取命中用 1 次，未命中用 3 次（讀、LINE GET、寫）。額度用完的人以短代號顯示，之後的 webhook 會逐步補進快取。超出預留的歷史分頁在額度足夠時才讀，不占用轉發 POST 與後面分區的預留；放棄時保留已讀到的資料，並標示 `read_interrupted`。媒體下載、R2 寫入、歷史寫入與轉發 POST 照常執行，不受額度限制。
 

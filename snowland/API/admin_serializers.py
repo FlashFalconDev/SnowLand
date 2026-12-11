@@ -874,13 +874,25 @@ class CoachLeaveRequestAdminSerializer(serializers.ModelSerializer):
             qs = qs.filter(group__campus_id__in=getattr(request, 'campus_ids', []))
         return qs.count()
 
+    def _reviewer_block_reason(self):
+        # Row-independent: resolve once per serializer instead of twice per leave.
+        if not hasattr(self, '_cached_reviewer_block'):
+            request = self.context.get('request')
+            reason = ''
+            if not request or not user_has_admin_permission(request.user, 'coach_leaves', getattr(request, 'tenant', None)):
+                reason = '沒有請假審核權限'
+            else:
+                profile = staff_profile(request.user, getattr(request, 'tenant', None))
+                if not request.user.is_superuser and profile and profile.role == 'assistant':
+                    reason = '行政小幫手僅能查看請假紀錄'
+            self._cached_reviewer_block = reason
+        return self._cached_reviewer_block
+
     def get_review_block_reason(self, obj):
         request = self.context.get('request')
-        if not request or not user_has_admin_permission(request.user, 'coach_leaves', getattr(request, 'tenant', None)):
-            return '沒有請假審核權限'
-        profile = staff_profile(request.user, getattr(request, 'tenant', None))
-        if not request.user.is_superuser and profile and profile.role == 'assistant':
-            return '行政小幫手僅能查看請假紀錄'
+        reviewer_block = self._reviewer_block_reason()
+        if reviewer_block:
+            return reviewer_block
         if obj.status != 'pending':
             return '此申請已處理，不能重複審核'
         if getattr(request, 'can_view_all_campuses', False) and request.selected_campus_id is None:
@@ -2358,6 +2370,19 @@ def insurance_order_sn(group_id, created_at):
     return f'{created_at:%Y%m%d}-{group_id:04d}' if created_at else f'00000000-{group_id:04d}'
 
 
+def insurance_record_access(request):
+    """Row-independent insurance list permissions for the requesting user."""
+    if not request:
+        return {'can_process': False, 'can_mark_complete': False}
+    tenant = getattr(request, 'tenant', None)
+    can_process = bool(user_has_admin_permission(request.user, 'insurance_records', tenant))
+    can_mark_complete = False
+    if can_process:
+        profile = staff_profile(request.user, tenant)
+        can_mark_complete = request.user.is_superuser or not (profile and profile.role == 'assistant')
+    return {'can_process': can_process, 'can_mark_complete': can_mark_complete}
+
+
 class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
     waiver_requires_resign = serializers.SerializerMethodField()
     insurance_requires_update = serializers.SerializerMethodField()
@@ -2395,11 +2420,14 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
 
     def _document(self, obj):
         from booking.legal_documents import get_current_waiver
-        documents = getattr(self, '_waiver_documents', {})
+        # List views share one cache across their filter pass and page serializer.
+        documents = self.context.get('waiver_documents')
+        if documents is None:
+            documents = getattr(self, '_waiver_documents', {})
+            self._waiver_documents = documents
         tenant = obj.reservation.group.client
         if tenant.pk not in documents:
             documents[tenant.pk] = get_current_waiver(tenant)
-        self._waiver_documents = documents
         return documents[tenant.pk]
 
     def get_waiver_requires_resign(self, obj):
@@ -2421,16 +2449,22 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
     def get_member_name(self, obj):
         return obj.display_name
 
+    def _insurance_access(self):
+        # The same user and tenant apply to every row; look permissions up once
+        # per request (list views pass them in context) instead of per row.
+        access = self.context.get('insurance_access')
+        if access is None:
+            access = getattr(self, '_cached_insurance_access', None)
+        if access is None:
+            access = insurance_record_access(self.context.get('request'))
+            self._cached_insurance_access = access
+        return access
+
     def get_can_mark_complete(self, obj):
-        request = self.context.get('request')
-        if not request or not user_has_admin_permission(request.user, 'insurance_records', getattr(request, 'tenant', None)):
-            return False
-        profile = staff_profile(request.user, getattr(request, 'tenant', None))
-        return request.user.is_superuser or not (profile and profile.role == 'assistant')
+        return self._insurance_access()['can_mark_complete']
 
     def get_can_process_insurance(self, obj):
-        request = self.context.get('request')
-        return bool(request and user_has_admin_permission(request.user, 'insurance_records', getattr(request, 'tenant', None)))
+        return self._insurance_access()['can_process']
 
     def get_course_dates(self, obj):
         return insurance_course_dates(obj.reservation)
@@ -2443,9 +2477,7 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
         return ''
 
     def get_can_remind(self, obj):
-        request = self.context.get('request')
-        return bool(request and user_has_admin_permission(request.user, 'insurance_records', getattr(request, 'tenant', None))
-            and obj.reservation.status not in {'cancelled','deleted'})
+        return bool(self._insurance_access()['can_process'] and obj.reservation.status not in {'cancelled','deleted'})
 
 
 class InsuranceRecordDetailAdminSerializer(InsuranceRecordAdminSerializer):

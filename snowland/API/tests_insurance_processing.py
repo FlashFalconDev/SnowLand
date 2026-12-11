@@ -50,7 +50,7 @@ class InsuranceProcessingTests(TestCase):
     def test_eligibility_requires_an_explicit_boolean_on_an_active_tenant_row(self):
         listing = '/api/admin/snowland/insurance-records/'
         self.assertEqual(self.report('ineligible').status_code, 400)
-        self.assertIs(self.api.get(listing).data['data']['insurance_eligibility_enabled'], False)
+        self.assertIs(self.api.get(listing, {'page_size': 100}).data['data']['insurance_eligibility_enabled'], False)
         row = self.configure_eligibility(another_setting='keep')
         ModuleSetting.objects.create(client=self.other_tenant, module=row.module,
                                      settings={'insurance_eligibility_enabled': True})
@@ -70,7 +70,7 @@ class InsuranceProcessingTests(TestCase):
         self.assertEqual(self.report('ineligible').status_code, 400)
         row.module.is_active = True
         row.module.save(update_fields=['is_active'])
-        self.assertIs(self.api.get(listing).data['data']['insurance_eligibility_enabled'], True)
+        self.assertIs(self.api.get(listing, {'page_size': 100}).data['data']['insurance_eligibility_enabled'], True)
         self.assertEqual(self.report('ineligible').status_code, 200)
         row.refresh_from_db()
         self.assertEqual(row.settings['another_setting'], 'keep')
@@ -185,14 +185,14 @@ class InsuranceProcessingTests(TestCase):
         self.member.save(update_fields=['insurance_processing_status'])
         other = MemberDetail.objects.create(reservation=self.member.reservation)
         url = '/api/admin/snowland/insurance-records/'
-        default = self.api.get(url, {'status': 'all'}).data['data']
+        default = self.api.get(url, {'status': 'all', 'page_size': 100}).data['data']
         self.assertEqual([row['id'] for row in default['list']], [other.pk])
-        self.assertEqual(self.api.get(url, {'processing_status': 'ineligible'}).data['data']['list'], [])
-        all_rows = self.api.get(url, {'status': 'all', 'include_ineligible': '1'}).data['data']
+        self.assertEqual(self.api.get(url, {'processing_status': 'ineligible', 'page_size': 100}).data['data']['list'], [])
+        all_rows = self.api.get(url, {'status': 'all', 'include_ineligible': '1', 'page_size': 100}).data['data']
         self.assertIs(all_rows['insurance_eligibility_enabled'], False)
         self.assertEqual({row['id']: row['insurance_processing_status'] for row in all_rows['list']},
                          {self.member.pk: 'ineligible', other.pk: 'pending'})
-        filters = {'processing_status': 'ineligible', 'include_ineligible': '1'}
+        filters = {'processing_status': 'ineligible', 'include_ineligible': '1', 'page_size': 100}
         filtered = self.api.get(url, filters).data['data']
         self.assertEqual([row['id'] for row in filtered['list']], [self.member.pk])
         self.assertEqual(self.api.get(self.url).data['insurance_eligibility'], {'can_mark': False, 'can_restore': True})
@@ -290,7 +290,7 @@ class InsuranceProcessingTests(TestCase):
         before_courses = datetime(2026, 10, 1, tzinfo=utc.utc)
         for params in ({'status': 'all'}, {'status': 'missing'}, {'status': 'all', 'processing_status': 'pending'}):
             with self.subTest(params=params), patch('django.utils.timezone.now', return_value=before_courses):
-                rows = {row['id']: row for row in self.api.get(listing, params).json()['data']['list']}
+                rows = {row['id']: row for row in self.api.get(listing, {**params, 'page_size': 100}).json()['data']['list']}
                 row = rows[waiting.pk]
                 self.assertEqual(row['order_id'], self.group.pk)
                 self.assertEqual(row['course_dates'], ['2026-10-21'])
@@ -303,7 +303,7 @@ class InsuranceProcessingTests(TestCase):
         self.assertEqual(waiting.insurance_processing_status, 'pending')
 
     def order_summary(self):
-        rows = self.api.get('/api/admin/snowland/insurance-records/', {'status': 'all'}).json()['data']['list']
+        rows = self.api.get('/api/admin/snowland/insurance-records/', {'status': 'all', 'page_size': 100}).json()['data']['list']
         return next(row for row in rows if row['id'] == self.member.pk)
 
     def add_session(self, reservation, day, **changes):
@@ -374,9 +374,12 @@ class InsuranceProcessingTests(TestCase):
         self.assertEqual(MemberDetail.objects.count(), before)
 
     def order_summaries(self, params=None, **headers):
-        response = self.api.get('/api/admin/snowland/insurance-records/', {'status': 'all', **(params or {})}, **headers)
+        response = self.api.get(
+            '/api/admin/snowland/insurance-records/', {'status': 'all', 'page_size': 100, **(params or {})}, **headers,
+        )
         self.assertEqual(response.status_code, 200, response.data)
         data = response.json()['data']
+        self.last_list_data = data
         return data['list'], {summary['order_id']: summary for summary in data['order_summaries']}
 
     def test_order_summaries_cover_unbuilt_only_dates_and_orders_without_learner_rows(self):
@@ -404,6 +407,14 @@ class InsuranceProcessingTests(TestCase):
                     'order_cutoff_missing_count', 'order_unbuilt_count', 'order_learner_count',
                 })
         self.assertEqual(MemberDetail.objects.count(), before)
+        # Which orders have learner rows across every page, for summary-only cards.
+        self.order_summaries()
+        self.assertEqual(self.last_list_data['listed_order_ids'], [self.group.pk])
+        self.assertEqual(self.last_list_data['day_order_ids'], [])
+        self.order_summaries({'course_date': '2026-12-14'})
+        self.assertEqual(self.last_list_data['day_order_ids'], [])
+        self.order_summaries({'course_date': '2026-12-13'})
+        self.assertEqual(self.last_list_data['day_order_ids'], [self.group.pk])
 
     def test_order_summaries_stay_inside_tenant_campus_and_live_order_scope(self):
         def order(day='2026-12-14', reservation=None, **changes):
