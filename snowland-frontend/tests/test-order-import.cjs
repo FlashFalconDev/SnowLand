@@ -64,11 +64,15 @@ const photoPreview = {
   ...preview, batch_id: 23,
   summary: { ...preview.summary, import_type: 'photo', committable: 2, amount: 1500, skipped_full: 0, closed: 0 },
   row_results: [
-    issue('photo_attach_ready', 'ok', '將補記至主課的堂次 #10，待行政安排。'),
+    issue('photo_attach_ready', 'ok', '將補記至主課 SL-9 的 2027-01-27 09:00–12:00 測試雪場（主堂 ID 10），待行政安排。'),
     issue('photo_standalone_ready', 'ok', '確認後將建立獨立攝影訂單。', 4),
   ],
   order_results: [
-    { row_number: 3, group_key: 'SL-9', status: 'ready', photo_mode: 'attach', order_number: 'SL-9', booking_id: 10, main_addon_fee: 200 },
+    {
+      row_number: 3, group_key: 'SL-9', status: 'ready', photo_mode: 'attach', order_number: 'SL-9', booking_id: 10,
+      booking_date: '2027-01-27', booking_start_time: '09:00', booking_end_time: '12:00', booking_resort: '測試雪場',
+      main_addon_fee: 200,
+    },
     { row_number: 4, group_key: 'PHOTO-1', status: 'ready', photo_mode: 'standalone', expected_amount: 1800, amount: 1500 },
   ],
 }
@@ -77,7 +81,7 @@ const photoResult = {
   commit_results: [
     {
       ...photoPreview.order_results[0], status: 'created', order_id: 9,
-      issues: [issue('photo_attached', 'ok', '攝影已補記至堂次 #10，待行政安排。')],
+      issues: [issue('photo_attached', 'ok', '攝影已補記至 2027-01-27 09:00–12:00 測試雪場（主堂 ID 10），待行政安排。')],
     },
     {
       ...photoPreview.order_results[1], status: 'created', order_id: 11, order_number: 'SL-11',
@@ -284,6 +288,7 @@ async function verify() {
   assert.match(markup(), /從主課訂單詳情複製「系統訂單編號」。請勿填訂單列表上的 YYYYMMDD-NNNN/)
   assert.match(markup(), /原匯入訂單編號：填當初匯入主課的檔案 B 欄/)
   assert.match(markup(), /獨立攝影.*自己的攝影訂單、預約與收款/)
+  assert.match(markup(), /填拍攝日期（同一天多堂再填開始時間）就能指定是哪一堂，也可以填雪場或主堂 ID。結束時間不使用/)
   await button(page(), '下載雪地攝影 Excel 範本').props.onClick()
   assert.deepEqual(downloadCalls, ['general', 'photo'])
   assert.deepEqual(downloads, ['snowland-order-import-template.xlsx', 'snowland-photo-import-template.xlsx'])
@@ -301,8 +306,16 @@ async function verify() {
   assert.match(markup(), /預計處理 2 筆，實收 \$1,500/)
   cursor = 0
   const photoDetail = renderToStaticMarkup(context.exports.PreviewDetails({ batch: photoPreview }))
-  assert.match(photoDetail, /掛回主課 · SL-9 · 堂次 #10 · 主堂加購 \$200/)
+  assert.match(photoDetail, /掛回主課 · SL-9 · 2027-01-27 09:00–12:00 測試雪場（主堂 ID 10） · 主堂加購 \$200/)
   assert.match(photoDetail, /獨立攝影訂單 · 應收 \$1,800 · 實收 \$1,500/)
+  const legacyAttach = { ...photoPreview.order_results[0] }
+  delete legacyAttach.booking_date
+  delete legacyAttach.booking_start_time
+  delete legacyAttach.booking_end_time
+  delete legacyAttach.booking_resort
+  const legacyDetail = renderToStaticMarkup(context.exports.PreviewDetails({ batch: { ...photoPreview, order_results: [legacyAttach] } }))
+  assert.match(legacyDetail, /掛回主課 · SL-9 · 堂次 #10 · 主堂加購 \$200/)
+  assert.doesNotMatch(legacyDetail, /主堂 ID/)
   assert.doesNotMatch(photoDetail, /PHOTO-1[^<]*加購/)
   assert.equal(button(page(), '確認匯入已購訂單').props.disabled, true)
 
@@ -317,7 +330,7 @@ async function verify() {
   check()
   await button(page(), '確認匯入已購訂單').props.onClick()
   assert.deepEqual(commitCalls.at(-1), [23, false, ''])
-  assert.match(markup(), /攝影已補記至堂次 #10，待行政安排/)
+  assert.match(markup(), /攝影已補記至 2027-01-27 09:00–12:00 測試雪場（主堂 ID 10），待行政安排/)
   assert.match(markup(), /已建立獨立攝影訂單。應收 1,800 元，實收 1,500 元/)
   assert.match(markup(), /order_id=11.*SL-11/)
   button(page(), '一般課程').props.onClick()
