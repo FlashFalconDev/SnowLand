@@ -598,7 +598,8 @@ class CoachAdminSerializer(serializers.ModelSerializer):
         model = Coach
         fields = [
             'id', 'name', 'user_id', 'user_email', 'user_name', 'user_username',
-            'languages', 'availability_status', 'auto_assignment_enabled', 'customer_selectable', 'schedule_visibility', 'assignment_score', 'img',
+            'languages', 'availability_status', 'auto_assignment_enabled', 'customer_selectable', 'schedule_visibility', 'assignment_score',
+            'hour_ratio', 'snowboard_share_pct', 'img',
             'website_enabled', 'website_slug', 'website_sort_order', 'website_card_bio',
             'certifications',
             'campus_ids', 'campus_assignments', 'can_manage', 'campus_ids_input',

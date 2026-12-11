@@ -1,9 +1,11 @@
 import re
 from collections import defaultdict
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from django.db.models import F, OuterRef, Prefetch, Q, Subquery, Value
 from django.db.models.functions import Coalesce
+from django.utils import timezone
 
 from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, CoachResort, normalize_ability_levels
 from Resorts.models import Campus, Resorts
@@ -34,24 +36,42 @@ def report_discipline(*texts):
     return 'unknown'
 
 
-def workload_lessons(*, tenant, campus_ids, start, end, resort, schedule_statuses):
-    """Bookings counted by the coach workload report and its lesson drill-down."""
+def latest_payment_status():
+    """The order's latest live payment status; orders without a payment count as unpaid."""
     latest_payment = Payment.objects.live().filter(
         reservation_group_id=OuterRef('reservation__group_id'),
     ).order_by('-created_at', '-pk').values('status')[:1]
-    lessons = exclude_test_orders(Booking.objects.live(), 'reservation__group').filter(
-        Q(is_scheduled=True) | Q(reservation__status='completed'),
+    return Coalesce(Subquery(latest_payment), Value('unpaid'))
+
+
+def counted_lessons_q(schedule_statuses):
+    """Booking rows counted as coach hours, shared by this report and season scheduling fairness.
+
+    Callers alias ``payment_status=latest_payment_status()`` and exclude test orders.
+    """
+    return (
+        (Q(is_scheduled=True) | Q(reservation__status='completed'))
+        & Q(reservation__status__in=schedule_statuses)
+        & ~(
+            (Q(payment_status__in=('expired', 'refunded')) & ~Q(reservation__status='completed'))
+            | Q(reservation__shared_course_class__status='cancelled')
+            | photography_booking_filter()
+            | Q(course_name__icontains='旅拍') | Q(course_type__icontains='旅拍')
+            | Q(reservation__course_template__course_type__category__service_type='photo')
+            | Q(course_template__course_type__category__service_type='photo')
+        )
+    )
+
+
+def workload_lessons(*, tenant, campus_ids, start, end, resort, schedule_statuses):
+    """Bookings counted by the coach workload report and its lesson drill-down."""
+    lessons = exclude_test_orders(Booking.objects.live(), 'reservation__group').alias(
+        payment_status=latest_payment_status(),
+    ).filter(
+        counted_lessons_q(schedule_statuses),
         date__range=(start, end),
         reservation__group__client=tenant,
         reservation__preferred_coach__client=tenant,
-        reservation__status__in=schedule_statuses,
-    ).alias(payment_status=Coalesce(Subquery(latest_payment), Value('unpaid'))).exclude(
-        (Q(payment_status__in=('expired', 'refunded')) & ~Q(reservation__status='completed'))
-        | Q(reservation__shared_course_class__status='cancelled')
-        | photography_booking_filter()
-        | Q(course_name__icontains='旅拍') | Q(course_type__icontains='旅拍')
-        | Q(reservation__course_template__course_type__category__service_type='photo')
-        | Q(course_template__course_type__category__service_type='photo')
     )
     if campus_ids is not None:
         lessons = lessons.filter(reservation__group__campus_id__in=campus_ids)
@@ -79,35 +99,49 @@ def workload_slots(lessons, extra_fields=()):
     fields = _SLOT_FIELDS + tuple(extra_fields)
     for values in lessons.order_by('pk').values_list(*fields).iterator():
         row = dict(zip(fields, values))
-        day, starts, ends = row['date'], row['start_time'], row['end_time']
-        duration = int((datetime.combine(day, ends) - datetime.combine(day, starts)).total_seconds())
-        if duration <= 0:
-            continue
-        shared_id = row['reservation__shared_course_class_id']
-        key = (shared_id, day, starts, ends) if shared_id else (row['pk'],)
-        status = row['reservation__status']
-        rank = (RANK_COMPLETED if status == 'completed'
-                else RANK_PENDING if status == 'pending_coach_confirmation' else RANK_SCHEDULED)
-        if row['course_template_id']:
-            course_type_name = row['course_template__course_type__name']
-            category_name = row['course_template__course_type__category__name']
-        else:
-            course_type_name = row['reservation__course_type__name']
-            category_name = row['reservation__course_type__category__name']
-        slots = slots_by_coach[row['reservation__preferred_coach_id']]
-        old = slots.get(key)
-        if old is None:
-            slots[key] = {
-                'rank': rank, 'seconds': duration, 'specified': bool(row['reservation__is_preferred_coach']),
-                'discipline': report_discipline(category_name, course_type_name, row['course_type'], row['course_name']),
-                'rows': 1, 'row': row,
-            }
-            continue
-        old['specified'] = old['specified'] or bool(row['reservation__is_preferred_coach'])
-        old['rows'] += 1
-        if rank > old['rank']:
-            old['rank'], old['row'] = rank, row
+        if slot_seconds(row) > 0:
+            add_workload_slot(slots_by_coach[row['reservation__preferred_coach_id']], row)
     return slots_by_coach
+
+
+def slot_seconds(row):
+    day = row['date']
+    return int((datetime.combine(day, row['end_time']) - datetime.combine(day, row['start_time'])).total_seconds())
+
+
+def slot_discipline(row):
+    if row['course_template_id']:
+        course_type_name = row['course_template__course_type__name']
+        category_name = row['course_template__course_type__category__name']
+    else:
+        course_type_name = row['reservation__course_type__name']
+        category_name = row['reservation__course_type__category__name']
+    return report_discipline(category_name, course_type_name, row['course_type'], row['course_name'])
+
+
+def add_workload_slot(slots, row):
+    """Count one row (``_SLOT_FIELDS`` values) into one coach's slots."""
+    duration = slot_seconds(row)
+    if duration <= 0:
+        return
+    day, starts, ends = row['date'], row['start_time'], row['end_time']
+    shared_id = row['reservation__shared_course_class_id']
+    key = (shared_id, day, starts, ends) if shared_id else (row['pk'],)
+    status = row['reservation__status']
+    rank = (RANK_COMPLETED if status == 'completed'
+            else RANK_PENDING if status == 'pending_coach_confirmation' else RANK_SCHEDULED)
+    old = slots.get(key)
+    if old is None:
+        slots[key] = {
+            'rank': rank, 'seconds': duration, 'specified': bool(row['reservation__is_preferred_coach']),
+            'discipline': slot_discipline(row),
+            'rows': 1, 'row': row,
+        }
+        return
+    old['specified'] = old['specified'] or bool(row['reservation__is_preferred_coach'])
+    old['rows'] += 1
+    if rank > old['rank']:
+        old['rank'], old['row'] = rank, row
 
 
 def workload_resorts(tenant, campus_ids):
@@ -162,6 +196,13 @@ def coach_workload(*, tenant, campus_ids, start, end, resort, schedule_statuses,
         first, last = max(first, start), min(last, end)
         leave_days[coach_id].update(first + timedelta(days=offset) for offset in range((last - first).days + 1))
 
+    season = _scheduling_season(tenant, roster_ids) if can_view_settings else None
+    if season:
+        report['scheduling_season'] = {
+            'start': season['start'].isoformat(), 'end': season['end'].isoformat(),
+            'band_hours': season['fairness'].band / 60,
+        }
+
     for coach in coaches.order_by('name', 'pk'):
         slots = list(slots_by_coach.get(coach.pk, {}).values())
         on_roster = coach.pk in roster_ids
@@ -187,6 +228,11 @@ def coach_workload(*, tenant, campus_ids, start, end, resort, schedule_statuses,
                 'schedule_visibility': coach.get_schedule_visibility_display(),
                 'languages': [dict(Coach.LANGUAGE_CHOICES).get(code, code) for code in coach.languages],
                 'assignment_score': coach.assignment_score,
+                'hour_ratio': str(coach.hour_ratio),
+                'snowboard_share_pct': coach.snowboard_share_pct,
+                'season_seconds': season['fairness'].minutes[coach.pk, season['start']] * 60 if season else None,
+                'season_adjusted_seconds': int(season['fairness'].adjusted_minutes(coach, season['start']) * 60)
+                if season else None,
                 'campuses': [campus.name for campus in coach.report_campuses],
                 'resorts': [{
                     'id': link.resort_id, 'name': link.resort.display_name,
@@ -202,6 +248,18 @@ def coach_workload(*, tenant, campus_ids, start, end, resort, schedule_statuses,
         })
     report['coaches'].sort(key=lambda row: -row['assigned_seconds'])
     return report
+
+
+def _scheduling_season(tenant, coach_ids):
+    """Tenant-wide season totals exactly as automatic scheduling sees them."""
+    from Client.tenant_settings import scheduler_fairness_settings
+    from booking.season_fairness import display_season, load_season_fairness
+
+    bounds = display_season(timezone.localdate(timezone=ZoneInfo('Asia/Taipei')), scheduler_fairness_settings(tenant))
+    if bounds is None:
+        return None
+    fairness = load_season_fairness(tenant.pk, coach_ids, {}, seasons={bounds[0]: bounds[1]})
+    return {'start': bounds[0], 'end': bounds[1], 'fairness': fairness}
 
 
 _RESERVATION_STATUS_LABELS = dict(Reservation.STATUS_CHOICES)

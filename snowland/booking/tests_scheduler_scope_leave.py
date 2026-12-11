@@ -8,7 +8,7 @@ from booking.scheduler import _weekly_coach_load, assign_coachs, reassign_single
 from Coach.models import Coach,CoachResort,CoachCourseLevel,CoachLeaveRequest
 from Coursekit.models import CourseTemplate
 from Resorts.models import Campus, Resorts
-from Client.models import Client
+from Client.models import Client, ModuleInfo, ModuleSetting
 
 
 class SchedulerScopeLeaveTests(TestCase):
@@ -28,6 +28,14 @@ class SchedulerScopeLeaveTests(TestCase):
         CoachResort.objects.create(coach=coach,resort=self.resort)
         CoachCourseLevel.objects.create(coach=coach,course_type=self.private_template.course_type,ability_levels=['no_exp'],price_level='Lv1')
         return coach
+
+    def outside_season(self):
+        # These tests pin the weekly window. Season fairness (default 11-01..04-30) would
+        # count the other weeks first, so January is placed outside a summer-only season.
+        module, _ = ModuleInfo.objects.get_or_create(module_sid='booking', defaults={'module_name': '預約'})
+        ModuleSetting.objects.update_or_create(client=self.client_record, module=module, defaults={
+            'settings': {'scheduler_season_start': '05-01', 'scheduler_season_end': '10-31'},
+        })
 
     def assert_unassigned(self):
         success,_=assign_coachs(reservations_to_assign=[self.row])
@@ -75,6 +83,7 @@ class SchedulerScopeLeaveTests(TestCase):
 
     def test_monday_to_sunday_window_and_stable_tie_order(self):
         first, second = self.coach(), self.coach()
+        self.outside_season()
         monday = date(2027, 1, 4)
         Booking.objects.filter(pk=self.booking.pk).update(date=monday)
         self.lesson(monday - timedelta(days=1), 8, 20, coach=first)
@@ -171,6 +180,7 @@ class SchedulerScopeLeaveTests(TestCase):
 
     def test_refusal_reassignment_uses_the_lesson_week_before_resort_priority(self):
         rejected, first, second = self.coach(), self.coach(), self.coach()
+        self.outside_season()
         first.coachresort_set.update(resort_priority=1)
         second.coachresort_set.update(resort_priority=5)
         sunday = date(2027, 1, 10)

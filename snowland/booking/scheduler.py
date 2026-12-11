@@ -9,6 +9,7 @@ from django.db.models import F, Max, Min, Q
 from .models import Reservation, Booking
 from .capacity import coach_occupancy_bookings, held_coach_slots
 from .order_testing import exclude_test_orders
+from .season_fairness import TIED, load_season_fairness
 from Coach.models import (
     Coach, CoachResort, CoachCourseLevel, CoachLeaveRequest,
     ABILITY_LEVEL_CHOICES, normalize_ability_level,
@@ -128,6 +129,24 @@ def _weekly_coach_load(coach_ids, weeks, *, exclude_ids=()):
 def _weekly_assignment_cost(coach_id, minutes_by_week, weekly_load):
     # Expanded form of (old + added)**2 - old**2 for each affected week.
     return sum(added * (2 * weekly_load[coach_id, week] + added) for week, added in minutes_by_week.items())
+
+
+def _load_fairness(resv_list, bookings_by_id, designated=()):
+    """Season fairness per tenant: one aggregate query for a normal single-tenant run."""
+    runs, coaches, designated_ids = defaultdict(dict), defaultdict(set), defaultdict(set)
+    for resv, candidates in resv_list:
+        tenant_id = resv.group.client_id
+        runs[tenant_id][resv.pk] = bookings_by_id[resv.pk]
+        coaches[tenant_id].update(coach.pk for coach in candidates)
+    for resv, bookings in designated:
+        tenant_id = resv.group.client_id
+        runs[tenant_id][resv.pk] = bookings
+        coaches[tenant_id].add(resv.preferred_coach_id)
+        designated_ids[tenant_id].add(resv.pk)
+    return {
+        tenant_id: load_season_fairness(tenant_id, coaches[tenant_id], run, designated_ids=designated_ids[tenant_id])
+        for tenant_id, run in runs.items() if tenant_id is not None
+    }
 
 
 def consecutive_reservation_groups(reservations):
@@ -259,6 +278,7 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
     
     # 處理指定教練的預約 (在傳入的列表中)
     order_coaches = {} if keep_group_coach else None
+    designated_runs = []
     if reservations_to_assign is not None:
         preferred_in_request = [r for r in reservations_to_assign if r.is_preferred_coach]
         for resv in preferred_in_request:
@@ -330,6 +350,7 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
             resv.status = _assignment_status_for_coach(coach, resv.status)
             resv.save(update_fields=['preferred_coach', 'status'])
             Booking.objects.live().filter(id__in=booking_ids).update(is_scheduled=True)
+            designated_runs.append((resv, specified_bookings))
             # print(f"成功鎖定指定教練預約 {resv.id} 給 {coach.name}")
 
     resv_list = []
@@ -394,9 +415,12 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
         {coach.pk for _, candidates in resv_list for coach in candidates},
         {week for minutes in lesson_minutes.values() for week in minutes},
     )
+    fairness = _load_fairness(resv_list, bookings_by_id, designated_runs)
+    check()
     continuity = _keep_same_coach(resv_list, bookings_by_id, coach_busy_map, check) if prefer_continuity else None
     success, report = backtrack_assign(
         resv_list, 0, coach_busy_map, weekly_load, lesson_minutes, order_coaches, continuity=continuity, check=check,
+        fairness=fairness,
     )
     if success:
         affected_ids = set()
@@ -810,7 +834,7 @@ def ability_level_index(level):
         return -1
 
 def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes, order_coaches=None, *,
-                     continuity=None, check=_no_deadline):
+                     continuity=None, check=_no_deadline, fairness=None):
     check()
     if idx == len(resv_list):
         return True, {}
@@ -827,16 +851,26 @@ def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes
     if continuity and resv.pk in continuity:
         anchor, covering_ids = continuity[resv.pk]
         preferred_ids = covering_ids if anchor == resv else (anchor.preferred_coach_id,)
-    # Stable sort keeps the template/course/resort/ID order for equal load.
+    ranks = {}
+    season = (fairness or {}).get(resv.group.client_id)
+    if season is not None:
+        open_coaches = [coach for coach in feasible_coaches
+                        if can_assign_all_bookings(bookings_list, coach.pk, coach_busy_map, check=check)]
+        ranks = season.rank(open_coaches, bookings_list)
+    # Continuity (lost above the season band), active before passive, season band,
+    # snowboard share, weekly load. The stable sort keeps the template/course/resort/ID
+    # order (接課順序, 權重, pk) for the rest.
     ranked_coaches = sorted(feasible_coaches, key=lambda coach: (
-        coach.pk not in preferred_ids, _coach_assignment_status_rank(coach),
-        _weekly_assignment_cost(coach.pk, minutes, weekly_load),
+        coach.pk not in preferred_ids or ranks.get(coach.pk, TIED)[0] > 0, _coach_assignment_status_rank(coach),
+        *ranks.get(coach.pk, TIED), _weekly_assignment_cost(coach.pk, minutes, weekly_load),
     ))
     counted_minutes = {} if resv.group.is_test else minutes
     group_coach = order_coaches.get(resv.group_id) if order_coaches is not None else None
+    # The order's coach may be replaced only when its season hours are above the band.
+    forced_coach = group_coach if ranks.get(group_coach, TIED)[0] == 0 else None
     for inst in ranked_coaches:
         check()
-        if group_coach is not None and group_coach != inst.pk:
+        if forced_coach is not None and forced_coach != inst.pk:
             continue
         if can_assign_all_bookings(bookings_list, inst.id, coach_busy_map, check=check):
             added_group_coach = order_coaches is not None and group_coach is None
@@ -862,7 +896,7 @@ def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes
                 
             success, report = backtrack_assign(
                 resv_list, idx + 1, coach_busy_map, weekly_load, lesson_minutes, order_coaches,
-                continuity=continuity, check=check,
+                continuity=continuity, check=check, fairness=fairness,
             )
             if success:
                 return True, {}
@@ -1263,17 +1297,23 @@ def reassign_single_reservation(reservation_id):
     minutes = _weekly_lesson_minutes(bookings_list)
     coach_ids = {coach.pk for coach in feasible_coaches}
     weekly_load = _weekly_coach_load(coach_ids, minutes.keys(), exclude_ids=(reservation_id,))
-    resort_ranks = {
-        row.coach_id: (row.resort_priority, row.assignment_score)
-        for row in CoachResort.objects.filter(coach_id__in=coach_ids, resort_id=reservation.resort_id)
-    }
+    fairness = load_season_fairness(
+        reservation.group.client_id, coach_ids, {reservation.pk: bookings_list},
+    )
+    open_coaches = [
+        coach for coach in feasible_coaches
+        if coach_matches_booking_templates(coach, reservation, bookings_list, qualified_template=reservation.course_template)
+        and can_assign_all_bookings(bookings_list, coach.id, coach_busy_map)
+    ]
+    ranks = fairness.rank(open_coaches, bookings_list)
 
     def coach_sort_key(coach):
+        # Same order as the order scheduler. The stable sort keeps get_feasible_coaches'
+        # 接課順序, 分派權重 (resort weight, else coach weight) and pk for equal keys.
         return (
             _coach_assignment_status_rank(coach),
+            *ranks.get(coach.pk, TIED),
             _weekly_assignment_cost(coach.pk, minutes, weekly_load),
-            *resort_ranks.get(coach.pk, (0, coach.assignment_score)),
-            coach.pk,
         )
     
     feasible_coaches.sort(key=coach_sort_key)

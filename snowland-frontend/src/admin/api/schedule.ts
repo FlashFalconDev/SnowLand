@@ -183,6 +183,11 @@ export interface CoachWorkloadRow {
     schedule_visibility: string
     languages: string[]
     assignment_score: number
+    hour_ratio: string
+    snowboard_share_pct: number | null
+    /** 整季累計（排課用），與自動排課相同的計算；季外或無季設定時為 null */
+    season_seconds: number | null
+    season_adjusted_seconds: number | null
     campuses: string[]
     resorts: { id: number; name: string; priority: number; weight: number; auto_assignment_enabled: boolean }[]
     courses: { id: number; name: string; order: number; ability_levels: string[]; price_level: string }[]
@@ -196,6 +201,8 @@ export interface CoachWorkloadReport {
   resorts: { id: number; display_name: string }[]
   coaches: CoachWorkloadRow[]
   until_today?: boolean
+  /** 排課用的季（今天所在的季，季外時為下一季）與時數差距帶 */
+  scheduling_season?: { start: string; end: string; band_hours: number }
   scheduling_metrics?: { source: 'checkout' | 'console' | 'rejection'; run_count: number; average_ms: number | null }[]
 }
 
