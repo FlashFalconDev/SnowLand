@@ -1547,3 +1547,61 @@ test("old history records without quote fields render exactly as before", async 
     isTrigger: true,
   }]);
 });
+
+test("older context reply lines use only already-resolved names and never repeat 未知成員", async (t) => {
+  const { bindings, fetch, ctx } = replyFixture(t, { "user-a": "合成甲" });
+  const originalA = authored(groupMessage("older-a", `${DAY}T00:59:00Z`, { text: "合成原文甲" }), "user-a");
+  const originalX = authored(groupMessage("older-x", `${DAY}T01:00:00Z`, { text: "合成原文乙" }), "older-x");
+  const bothUnknown = authored(groupMessage("older-both-unknown", `${DAY}T01:01:00Z`,
+    { text: "合成回覆一", quotedMessageId: "older-x" }), "older-y");
+  const quotedKnown = authored(groupMessage("older-quoted-known", `${DAY}T01:02:00Z`,
+    { text: "合成回覆二", quotedMessageId: "older-a" }), "older-y");
+  const recentNotes = Array.from({ length: 10 }, (_, i) => authored(groupMessage(`recent-${i}`,
+    `${DAY}T02:${String(i).padStart(2, "0")}:00Z`,
+    i === 9 ? { text: "合成近期回覆", quotedMessageId: "older-a" } : { text: "合成近期" }), "user-a"));
+  const trigger = authored(groupMessage("older-trigger", `${DAY}T03:00:00Z`, { text: "工程合成" }), "user-a");
+  await receive([originalA, originalX, bothUnknown, quotedKnown, ...recentNotes, trigger], bindings, ctx);
+
+  const profileCalls = fetch.mock.calls.filter(({ arguments: [url] }) => url.startsWith(LINE_PROFILE_ROOT));
+  assert.deepEqual(profileCalls.map(({ arguments: [url] }) => url), [`${LINE_PROFILE_ROOT}group-test/member/user-a`]);
+  const payload = relayPayload(fetch);
+  const older = new Map(payload.context.slice(1).map((item) => [item.messageId, item]));
+  assert.equal(older.get("older-both-unknown").replyLine, "回覆：合成原文乙");
+  assert.equal(older.get("older-both-unknown").quotedMessageId, "older-x");
+  assert.equal(older.get("older-quoted-known").replyLine, "回覆 合成甲：合成原文甲");
+  assert.equal(older.get("older-quoted-known").quotedMessageId, "older-a");
+  assert.equal(JSON.stringify(payload).includes("未知成員"), false);
+
+  const recentReply = payload.recent.find(({ messageId }) => messageId === "recent-9");
+  assert.equal(recentReply.replyLine, "合成甲 回覆 合成甲：合成原文甲");
+  for (const item of [recentReply, older.get("older-both-unknown"), older.get("older-quoted-known")]) {
+    const keys = Object.keys(item);
+    assert.equal(keys.indexOf("replyLine"), keys.indexOf("text") - 1, item.messageId);
+  }
+});
+
+test("shares profile lookups across triggers in one webhook and still relays when a lookup fails", async (t) => {
+  const kv = memoryKV(t, { eventual: true });
+  const bindings = { ...env, CHAT_HISTORY: kv, LINE_CHANNEL_ACCESS_TOKEN: randomBytes(32).toString("hex") };
+  const { fetch, ctx } = mockFetch(t, async (url) => {
+    if (url === env.RELAY_WEBHOOK_URL) return new Response(null, { status: 204 });
+    if (url.endsWith("/member/user-broken")) throw new Error("synthetic profile failure");
+    return Response.json({ displayName: "合成甲" });
+  });
+  const original = authored(groupMessage("shared-original", `${DAY}T01:00:00Z`, { text: "合成原文" }), "user-broken");
+  const first = authored(groupMessage("shared-first", `${DAY}T01:01:00Z`,
+    { text: "工程一", quotedMessageId: "shared-original" }), "user-a");
+  const second = authored(groupMessage("shared-second", `${DAY}T01:02:00Z`, { text: "工程二" }), "user-a");
+  await receive([original, first, second], bindings, ctx);
+
+  const profileUrls = fetch.mock.calls.map(({ arguments: [url] }) => url)
+    .filter((url) => url.startsWith(LINE_PROFILE_ROOT)).sort();
+  assert.deepEqual(profileUrls, [
+    `${LINE_PROFILE_ROOT}group-test/member/user-a`,
+    `${LINE_PROFILE_ROOT}group-test/member/user-broken`,
+  ]);
+  const relays = callsTo(fetch, env.RELAY_WEBHOOK_URL).map(({ arguments: [, { body }] }) => JSON.parse(body));
+  assert.deepEqual(relays.map(({ messageId }) => messageId), ["shared-first", "shared-second"]);
+  assert.equal(relays[0].replyLine, "合成甲 回覆 未知成員：合成原文");
+  for (const payload of relays) assert.equal(payload.senderName, "合成甲");
+});

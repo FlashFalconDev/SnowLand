@@ -223,13 +223,34 @@ function quotePreview(record) {
 }
 
 // Returns the 「X 回覆 Y：…」 line for a reply record, or undefined for a non-reply.
-function replyLine(record, recordsById, names) {
+// Older context items are not looked up, so unresolved names are omitted instead of
+// repeating 「未知成員」.
+function replyLine(record, recordsById, names, { omitUnknown = false } = {}) {
   const quotedId = record.quotedMessageId;
   if (typeof quotedId !== "string" || !quotedId) return;
   const quoted = recordsById.get(quotedId);
   if (!quoted) return QUOTE_MISSING;
+  const preview = quotePreview(quoted);
+  if (omitUnknown) {
+    const sender = names.get(record.userId);
+    const quotedName = names.get(quoted.userId);
+    return `${sender ? `${sender} ` : ""}回覆${quotedName ? ` ${quotedName}` : ""}：${preview}`;
+  }
   const nameOf = (userId) => names.get(userId) || UNKNOWN_SENDER;
-  return `${nameOf(record.userId)} 回覆 ${nameOf(quoted.userId)}：${quotePreview(quoted)}`;
+  return `${nameOf(record.userId)} 回覆 ${nameOf(quoted.userId)}：${preview}`;
+}
+
+// The receiver reads only a prefix of each item, so replyLine goes right before text
+// (or before taipeiTime when the record has no text).
+function withReplyLine(item, line) {
+  if (!line) return item;
+  const anchor = Object.hasOwn(item, "text") ? "text" : "taipeiTime";
+  const ordered = {};
+  for (const [key, value] of Object.entries(item)) {
+    if (key === anchor) ordered.replyLine = line;
+    ordered[key] = value;
+  }
+  return ordered;
 }
 
 function contextItem(record, triggerId, origin, exp, env) {
@@ -346,7 +367,7 @@ function relayBody(fields, recent, context, groupFields, truncatedReasons, maxBy
   return JSON.stringify({ summary, ...fields, ...priority, ...details, ...groupFields, context: [trigger, ...older] });
 }
 
-async function forwardEvent(trigger, group, history, origin, env) {
+async function forwardEvent(trigger, group, history, origin, env, nameLookups) {
   try {
     const candidates = history.records.filter(({ messageId }) => messageId !== trigger.messageId);
     const selected = candidates.filter(({ timestampMs }) => timestampMs < trigger.timestampMs)
@@ -359,17 +380,21 @@ async function forwardEvent(trigger, group, history, origin, env) {
       .map(({ quotedMessageId }) => recordsById.get(quotedMessageId))
       .filter(Boolean);
     const userIds = new Set([trigger, ...recentRecords, ...quotedRecords].map(({ userId }) => userId));
+    // One lookup per group member per webhook, shared by every trigger in the batch.
+    const lookupName = (userId) => {
+      const key = JSON.stringify([group.groupId, userId]);
+      if (!nameLookups.has(key)) nameLookups.set(key, readSenderName(userId, group.groupId, env));
+      return nameLookups.get(key);
+    };
     const names = new Map(await Promise.all([...userIds].map(async (userId) =>
-      [userId, await readSenderName(userId, group.groupId, env)])));
+      [userId, await lookupName(userId)])));
 
     const t = unixSeconds();
     const exp = t + positiveInteger(env.MEDIA_URL_TTL_SECONDS, MEDIA_TTL_SECONDS);
-    const makeItem = (record) => {
-      const item = contextItem(record, trigger.messageId, origin, exp, env);
-      const line = replyLine(record, recordsById, names);
-      if (line) item.replyLine = line;
-      return item;
-    };
+    const makeItem = (record, lineOptions) => withReplyLine(
+      contextItem(record, trigger.messageId, origin, exp, env),
+      replyLine(record, recordsById, names, lineOptions),
+    );
     const triggerReplyLine = replyLine(trigger, recordsById, names);
     const recent = recentRecords.map((record) => {
       const item = makeItem(record);
@@ -382,7 +407,7 @@ async function forwardEvent(trigger, group, history, origin, env) {
     const triggerItem = makeItem(trigger);
     if (senderName) triggerItem.senderName = senderName;
     const context = [triggerItem, ...selected.slice(RECENT_LIMIT).map((record) =>
-      limitText(makeItem(record), OLDER_TEXT_LIMIT))];
+      limitText(makeItem(record, { omitUnknown: true }), OLDER_TEXT_LIMIT))];
 
     const truncatedReasons = [];
     if (history.interrupted) truncatedReasons.push("read_interrupted");
@@ -465,7 +490,8 @@ async function relayEvents(rawBody, origin, env) {
       timestampMs,
       type: message.type,
     };
-    // Only reply/quotable messages get these keys, so older-format records stay identical.
+    // These keys are added only when LINE sends them, so any new record (reply or not) may
+    // carry quoteToken; older records without them are still read the same way.
     if (typeof message.quotedMessageId === "string" && message.quotedMessageId) {
       record.quotedMessageId = message.quotedMessageId;
     }
@@ -497,6 +523,7 @@ async function relayEvents(rawBody, origin, env) {
     if (record.text?.includes("工程")) group.triggers.push(record);
   }
 
+  const nameLookups = new Map();
   const configuredLimit = env.RELAY_HISTORY_LIMIT;
   const limit = typeof configuredLimit === "string" || typeof configuredLimit === "number"
     ? positiveInteger(configuredLimit, HISTORY_LIMIT)
@@ -517,7 +544,7 @@ async function relayEvents(rawBody, origin, env) {
       limit,
     };
     for (const trigger of group.triggers) {
-      await forwardEvent(trigger, group, history, origin, env);
+      await forwardEvent(trigger, group, history, origin, env, nameLookups);
     }
   }
 }
