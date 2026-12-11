@@ -4963,6 +4963,7 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
             'reservation__course_type',
             'reservation__course_type__category',
             'reservation__course_template',
+            'course_template__course_type__category',
         ).annotate(
             preferred_coach_unassigned=needs_assignment & ~has_no_coach & ~photo,
         ).distinct().order_by('date', 'start_time')
