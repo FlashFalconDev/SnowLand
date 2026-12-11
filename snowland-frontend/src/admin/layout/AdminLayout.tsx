@@ -11,6 +11,7 @@ import { currentClientCode, campusScopeKey } from '@/utils/tenant'
  */
 import { useState, useEffect, useContext, useRef } from 'react'
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
+import { useQueryClient, type Query } from '@tanstack/react-query'
 import {
   ChevronDown, Menu, X, Bell, LogOut, Sun, Moon, Globe, type LucideIcon,
 } from 'lucide-react'
@@ -331,6 +332,16 @@ function ThemeToggleButton() {
 }
 
 // ============== 校區範圍 ==============
+// 版面本身（登入、管理員身分、租戶）的資料不放在 React Query 快取；若日後放入，鍵的開頭須列在這裡，
+// 換校區時才不會被移除而讓版面自己重抓。
+const LAYOUT_QUERY_ROOTS = new Set(['auth', 'me', 'tenant'])
+// 換校區時要移除的快取：版面以外的資料都可能依 X-Campus-ID 而不同（多數查詢鍵不含校區）。
+// 只移除、不重抓：重新掛載的頁面自己抓一次新範圍的資料。
+export function isCampusScopedQuery(query: Pick<Query, 'queryKey'>): boolean {
+  const root = query.queryKey[0]
+  return !(typeof root === 'string' && LAYOUT_QUERY_ROOTS.has(root))
+}
+
 // 回傳應改用的校區範圍；目前範圍仍可用時回傳 null。換了登入者時回傳該使用者的預設範圍。
 export function correctedCampusScope(adminUser: AdminUser, scope: string, owner: string | null): string | null {
   if (owner !== String(adminUser.id)) return adminUser.can_view_all_campuses ? 'all' : String(adminUser.campuses?.[0]?.id || 'all')
@@ -348,6 +359,7 @@ function AdminLayoutContent() {
   const navigate = useNavigate()
   const location = useLocation()
   const { user, loading: authLoading, logout, logoutError, loggingOut } = useAuth()
+  const queryClient = useQueryClient()
   const basePath = useContext(SiteBasePathContext) // e.g. "/snowland"
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
@@ -393,18 +405,21 @@ function AdminLayoutContent() {
       localStorage.setItem(`${scopeKey}:owner`, String(adminUser.id))
       localStorage.setItem(scopeKey, next)
       if (next !== campusScope) {
-        // 已顯示的頁面會因 <Outlet key={campusScope}> 以新範圍重新掛載。
+        // 已顯示的頁面會因 <Outlet key={campusScope}> 以新範圍重新掛載；先丟掉舊範圍的快取（不重抓）。
+        queryClient.removeQueries({ predicate: isCampusScopedQuery })
         setCampusScope(next)
         return
       }
     }
     pageShown.current = true
-  }, [adminCheck, campusScope])
+  }, [adminCheck, campusScope, queryClient])
 
   const changeCampusScope = (value: string) => {
     // 先寫入 localStorage（X-Campus-ID 來源），再更新 state；頁面依新 key 重新掛載，
     // 畫面資料與請求標頭一定是同一個範圍。這是使用者自己選擇的結果，不是自動重新載入。
     localStorage.setItem(campusScopeKey(currentClientCode()), value)
+    // 舊範圍的快取不可留給新頁面（staleTime 內會被當成新資料顯示）；只移除，不重抓。
+    queryClient.removeQueries({ predicate: isCampusScopedQuery })
     setCampusScope(value)
   }
 
