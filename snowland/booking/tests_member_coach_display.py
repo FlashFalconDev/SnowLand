@@ -84,9 +84,13 @@ class MemberCoachDisplayTests(TestCase):
         )
         Booking.objects.create(reservation=selected, date=self.booking.date,
                                start_time=self.booking.start_time, end_time=self.booking.end_time)
+        # 規則 2A：指定單不會把別張單已排好的課擠掉；改成行政人工改派（代表同一個畫面規則）。
         success, report = assign_coachs([selected])
-        self.assertTrue(success, report)
-        self.assertEqual(report['displaced_reservation_ids'], [self.reservation.pk])
+        self.assertFalse(success)
+        self.assertIn('衝突', report['error'])
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.preferred_coach_id, self.coach.pk)
+        Reservation.objects.filter(pk=self.reservation.pk).update(preferred_coach=replacement)
         self.reservation.refresh_from_db()
         self.assertEqual(self.reservation.preferred_coach_id, replacement.pk)
         self.assertEqual(self.row()['coach'], '安排中')

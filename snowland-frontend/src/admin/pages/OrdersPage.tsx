@@ -6,7 +6,7 @@ import { currentClientCode, campusScopeKey } from '@/utils/tenant'
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query'
 import { Search, X, Eye, Edit2, Calendar, User, CreditCard, MapPin, Loader2, AlertCircle, Save, Zap, Mail, Link2, ChevronLeft, ChevronRight, Copy } from 'lucide-react'
-import { bulkRescheduleOrders, type BulkRescheduleResponse, fetchOrder, fetchOrdersPaged, fetchCampusManagerOrdersPaged, fetchGuestPaymentLink, updateOrder, rejectOrderTransferReport, setOrderSchedulingLock, completeOrderCourse, saveClassGroupLink, previewOrderRefund, requestOrderCancellation, changeOrderTestStatus, type Order, type OrderTestStatusBlockReason, type PaymentStatus } from '../api/orders'
+import { bulkRescheduleOrders, previewBulkReschedule, type BulkReschedulePreview, type BulkRescheduleResponse, type BulkRescheduleSelection, fetchOrder, fetchOrdersPaged, fetchCampusManagerOrdersPaged, fetchGuestPaymentLink, updateOrder, rejectOrderTransferReport, setOrderSchedulingLock, completeOrderCourse, saveClassGroupLink, previewOrderRefund, requestOrderCancellation, changeOrderTestStatus, type Order, type OrderTestStatusBlockReason, type PaymentStatus } from '../api/orders'
 import { fetchAdminMe } from '../api/auth'
 import { useSearchParams } from 'react-router-dom'
 import { fetchOrderEmailMode, sendOrderEmail } from '../api/extras'
@@ -34,7 +34,7 @@ import { settlementAmount } from '../../components/booking/SettlementSummary'
 import { formatPaymentValue, quoteJpyPreview } from '../../utils/settlementPreview'
 import { useAdminDialog } from '../hooks/useAdminDialog'
 import BulkRescheduleDialog from '../components/BulkRescheduleDialog'
-import { BULK_RESCHEDULE_LIMIT, hasManualNonDesignated, selectOrderPage, toggleOrderSelection } from '../bulkReschedule'
+import { BULK_RESCHEDULE_LIMIT, filtersFromList, hasBulkReschedulable, selectOrderPage, toggleOrderSelection } from '../bulkReschedule'
 
 const PRIMARY = '#8b5cf6'
 const taipeiDate = new Intl.DateTimeFormat('sv-SE', {
@@ -280,12 +280,26 @@ function CampusManagerOrdersPage({ isPrincipal, workflow }: { isPrincipal: boole
 }
 
 /** 改回自動排課（批次與抽屜單筆共用）：使用者按一次送一次，不自動重試。 */
+function selectionLabel(selection: BulkRescheduleSelection, preview: BulkReschedulePreview | null) {
+  if (selection.kind === 'ids') return `${selection.ids.length} 張訂單`
+  return preview ? `依目前篩選全選，共 ${preview.total_matching} 張` : '依目前篩選全選'
+}
+
+/** 預覽 → 員工確認 → 執行這一批 → 結果。每一步都是使用者按的；沒有自動重試、輪詢或自動接下一批。 */
 function useBulkReschedule(onDone?: () => void) {
   const qc = useQueryClient()
-  const [orderIds, setOrderIds] = useState<number[] | null>(null)
+  const [selection, setSelection] = useState<BulkRescheduleSelection | null>(null)
+  const [release, setRelease] = useState(false)
+  const [preview, setPreview] = useState<BulkReschedulePreview | null>(null)
   const [result, setResult] = useState<BulkRescheduleResponse | null>(null)
+  const previewMutation = useMutation({
+    mutationFn: (args: { selection: BulkRescheduleSelection; release: boolean }) => previewBulkReschedule(args.selection, args.release),
+    retry: false,
+    onSuccess: data => setPreview(data),
+  })
   const mutation = useMutation({
-    mutationFn: (ids: number[]) => bulkRescheduleOrders(ids),
+    mutationFn: (args: { selection: BulkRescheduleSelection; release: boolean; expected?: number[] }) =>
+      bulkRescheduleOrders(args.selection, args.release, args.expected),
     retry: false,
     onSuccess: async (data) => {
       setResult(data)
@@ -296,14 +310,24 @@ function useBulkReschedule(onDone?: () => void) {
       ])
     },
   })
+  const startPreview = (next: BulkRescheduleSelection, nextRelease: boolean) => {
+    mutation.reset(); previewMutation.reset(); setResult(null); setPreview(null)
+    setSelection(next); setRelease(nextRelease)
+    previewMutation.mutate({ selection: next, release: nextRelease })
+  }
+  const previewError = previewMutation.isError ? (getOrderResponseMessage(previewMutation.error) || '預覽沒有完成，請確認網路後再按「重新預覽」。') : null
   const error = mutation.isError ? (getOrderResponseMessage(mutation.error) || '改回自動排課沒有完成，請確認網路後再試一次。') : null
   return {
-    open: (ids: number[]) => { mutation.reset(); setResult(null); setOrderIds(ids) },
-    dialog: orderIds && <BulkRescheduleDialog
-      count={orderIds.length} busy={mutation.isPending} error={error} result={result}
-      onConfirm={() => mutation.mutate(orderIds)}
-      onRetry={ids => { mutation.reset(); setOrderIds(ids); mutation.mutate(ids) }}
-      onClose={() => { if (!mutation.isPending) { setOrderIds(null); setResult(null); mutation.reset() } }}
+    open: (next: BulkRescheduleSelection) => startPreview(next, false),
+    dialog: selection && <BulkRescheduleDialog
+      selectionLabel={selectionLabel(selection, preview)} preview={preview} previewBusy={previewMutation.isPending}
+      previewError={previewError} releaseImportManual={release} busy={mutation.isPending} error={error} result={result}
+      onReleaseChange={value => startPreview(selection, value)}
+      onRefreshPreview={() => startPreview(selection, release)}
+      onConfirm={() => { if (preview) mutation.mutate({ selection, release, expected: selection.kind === 'filters' ? preview.order_ids : undefined }) }}
+      onRetry={ids => { mutation.reset(); mutation.mutate({ selection: { kind: 'ids', ids }, release }) }}
+      onNextBatch={() => { if (selection.kind === 'filters' && result?.next_after) startPreview({ ...selection, after: result.next_after }, release) }}
+      onClose={() => { if (!mutation.isPending && !previewMutation.isPending) { setSelection(null); setPreview(null); setResult(null); mutation.reset(); previewMutation.reset() } }}
     />,
   }
 }
@@ -452,8 +476,15 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
         {canBulkReschedule && <div className="mt-3 flex flex-wrap items-center gap-2 text-sm dark:text-gray-100">
           <span>已勾選 {selectedIds.length} / {BULK_RESCHEDULE_LIMIT} 張</span>
           {selectionLimited && <span role="status" className="text-amber-700 dark:text-amber-300">一次最多勾選 {BULK_RESCHEDULE_LIMIT} 張訂單</span>}
-          <button type="button" disabled={selectedIds.length === 0} onClick={() => bulkReschedule.open(selectedIds)}
+          <button type="button" disabled={selectedIds.length === 0} onClick={() => bulkReschedule.open({ kind: 'ids', ids: selectedIds })}
             className="min-h-11 rounded-lg px-3 font-medium text-white disabled:opacity-50" style={{ backgroundColor: PRIMARY }}>改回自動排課</button>
+          <button type="button" disabled={total === 0 || incompleteDates || isFetching}
+            onClick={() => bulkReschedule.open({ kind: 'filters', after: null, filters: filtersFromList({
+              search, status: statusFilter, paymentStatus: paymentFilter, includeTest, manualOnly,
+              dateBasis: date_basis, start, end, unassignedCoach: unassigned_coach,
+            }) })}
+            className="min-h-11 rounded-lg border border-purple-600 px-3 font-medium text-purple-700 disabled:opacity-50 dark:text-purple-300">
+            依目前篩選全選並預覽（列表共 {total} 張）</button>
           {selectedIds.length > 0 && <button type="button" onClick={() => { setSelectedIds([]); setSelectionLimited(false) }}
             className="min-h-11 rounded-lg border border-gray-300 px-3 dark:border-gray-600">清除勾選</button>}
         </div>}
@@ -1204,7 +1235,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                   <Edit2 size={12} />{canEdit && canReconcile ? '付款／排課' : canEdit ? '修改排課' : '核對付款'}
                 </button>}
                 {canEdit && <button onClick={() => setAmending(true)} className="min-h-10 rounded-md bg-white/20 px-3 py-2 text-xs font-medium hover:bg-white/30">修改課程／人數與差額</button>}
-                {canEdit && hasManualNonDesignated(order) && <button onClick={() => singleReschedule.open([order.id])} className="min-h-10 rounded-md bg-white/20 px-3 py-2 text-xs font-medium hover:bg-white/30">改回自動排課</button>}
+                {canEdit && hasBulkReschedulable(order) && <button onClick={() => singleReschedule.open({ kind: 'ids', ids: [order.id] })} className="min-h-10 rounded-md bg-white/20 px-3 py-2 text-xs font-medium hover:bg-white/30">改回自動排課</button>}
                 {canEdit && !order.is_test && <button
                   onClick={openOrderEmail}
                   className="flex min-h-10 items-center gap-1 rounded-md bg-white/20 px-3 py-2 text-xs font-medium hover:bg-white/30"

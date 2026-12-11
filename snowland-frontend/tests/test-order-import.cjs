@@ -252,6 +252,12 @@ async function verify() {
       review: operation => { reviews.push(JSON.parse(JSON.stringify(operation))); return Promise.resolve(true) } })
   }
   assert.match(renderToStaticMarkup(pendingCard()), /2026-12-20 09:00–12:00 · 私人課 · 測試雪場/)
+  assert.doesNotMatch(renderToStaticMarkup(pendingCard()), /客人指定/, '沒有客人指定時不顯示標籤')
+  // 客人指定的列在預覽上要標出誰被指定，審查的人才分得出它和一般人工排定。
+  const designatedOrder = { ...pending, lesson_details: [{ ...pending.lesson_details[0], designated: true, requested_coach: 'Elma' }] }
+  cursor = 0
+  assert.match(renderToStaticMarkup(reviewContext.exports.PendingOrder({ batchId: 17, order: designatedOrder, busy: false,
+    review: () => Promise.resolve(true) })), /客人指定：Elma/)
   // Review cards name the columns of each issue, like the preview table and the result list.
   assert.match(renderToStaticMarkup(pendingCard()), /第 6 列 · 欄位：指定教練 · 教練已佔用/)
   assert.match(renderToStaticMarkup(pendingCard()), /第 6 列 · 欄位：付款狀態、付款方式 · 「付款狀態」（R 欄）請填選項中的值：已付款/)

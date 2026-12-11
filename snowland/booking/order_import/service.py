@@ -404,25 +404,37 @@ def member_for_order(tenant, order):
     return user
 
 
+def _schedule_reservations(batch, group, reservations):
+    """排一批預約；失敗時整批回復並回傳中文原因，成功回傳 None。"""
+    try:
+        with transaction.atomic():
+            success, report = assign_coachs(reservations_to_assign=reservations, new_order=True)
+            if not success:
+                transaction.set_rollback(True)
+                return redact(report.get('conflict_details', {}).get('reason') or report['error'])
+    except Exception as exc:
+        logger.warning('Could not schedule imported order %s in batch %s (%s)', group.pk, batch.pk, type(exc).__name__)
+        return '排課服務發生錯誤，請在後台重試或由行政安排。'
+    return None
+
+
 def schedule_imported_lessons(batch, group, lessons):
     candidates = [reservation for _, reservation, _ in lessons if reservation.status == 'created']
-    candidate_ids = {reservation.pk for reservation in candidates}
     same_coach_groups = consecutive_reservation_groups(candidates)
-    failed_reason = None
-    failed_id = None
+    failures = {}
     if candidates:
-        try:
-            with transaction.atomic():
-                success, report = assign_coachs(reservations_to_assign=candidates, new_order=True)
-                if not success:
-                    transaction.set_rollback(True)
-                    failed_id = report.get('reservation_id')
-                    failed_reason = redact(report.get('conflict_details', {}).get('reason') or report['error'])
-        except Exception as exc:
-            logger.warning('Could not schedule imported order %s in batch %s (%s)', group.pk, batch.pk, type(exc).__name__)
-            failed_reason = '排課服務發生錯誤，請在後台重試或由行政安排。'
-        if failed_reason:
-            group.reservations.live().filter(pk__in=candidate_ids).update(status='auto_assignment_failed')
+        reason = _schedule_reservations(batch, group, candidates)
+        if reason and len(candidates) > 1:
+            # 一組排不進去不可拖垮整張單：整批已回復，改成逐組各排一次，只有真的排不進的那一組標成需人工。
+            fresh = {row.pk: row for row in group.reservations.live().filter(pk__in=[row.pk for row in candidates])}
+            for reservation in candidates:
+                one_reason = _schedule_reservations(batch, group, [fresh[reservation.pk]])
+                if one_reason:
+                    failures[reservation.pk] = one_reason
+        elif reason:
+            failures[candidates[0].pk] = reason
+        if failures:
+            group.reservations.live().filter(pk__in=failures).update(status='auto_assignment_failed')
 
     assignments = {pk: (status, coach_id) for pk, status, coach_id in
                    group.reservations.live().values_list('pk', 'status', 'preferred_coach_id')}
@@ -437,8 +449,7 @@ def schedule_imported_lessons(batch, group, lessons):
         else:
             outcome = 'manual'
             if not reason:
-                reason = ('同單有堂次未能排課，請在後台整單重試或由行政安排。'
-                          if failed_id and failed_id != reservation.pk else failed_reason)
+                reason = failures.get(reservation.pk) or '這一組沒有排到教練，請在後台重試或由行政安排。'
         item = {'row_number': row, 'status': outcome}
         if reason:
             item['reason'] = reason
