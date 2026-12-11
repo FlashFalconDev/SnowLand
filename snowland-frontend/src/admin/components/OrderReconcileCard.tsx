@@ -222,7 +222,7 @@ export default function OrderReconcileCard({ clientCode }: { clientCode: string 
         <p className="mt-1 text-sm text-gray-600 dark:text-gray-300">Excel 或 CSV，最多 5 MB、5,000 列。表頭可用「訂單編號」「訂購人」「上課日期」等名稱。</p>
       </div> : <label className="block text-sm font-medium">貼上清單（每行一筆，可用 Tab 或逗號分隔；第一行可放欄名）
         <textarea className={field} rows={6} value={text} disabled={busy} placeholder={'訂單編號\t訂購人\t上課日期\nA-001\t王小明\t2027/01/10'}
-          onChange={event => { setText(event.target.value); setResult(null) }} />
+          onChange={event => { setText(event.target.value); reset() }} />
       </label>}
       <label className="block max-w-xs text-sm font-medium">年份（日期只有月／日時才填）
         <input className={field} inputMode="numeric" maxLength={4} value={year} disabled={busy} placeholder="例如 2027"

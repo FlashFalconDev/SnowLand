@@ -201,7 +201,58 @@ class ReconcileGradeTests(ReconcileFixtures, TestCase):
         rows = self.by_row(self.result(text='舊單號,訂購人名,課程日期\n2627-066,舊系統客,2027/01/10\n,舊系統客,2027/01/10'))
         self.assertEqual(rows[2]['grade'], 'confirmed')
         self.assertEqual(rows[2]['orders'][0]['id'], legacy.pk)
-        self.assertEqual(rows[3]['grade'], 'likely_created')
+        # 同一張單已被第 2 列用單號確定，第 3 列只靠姓名對到同一張 → 需人工確認。
+        self.assertEqual(rows[3]['grade'], 'needs_review')
+        self.assertIn('同時被檔案第 2、3 列對到', rows[3]['note'])
+
+    def test_same_name_order_with_other_old_number_is_not_likely(self):
+        # 審查必修 1-1：家長用同一個名字分開下兩張單，只匯入了 A-001。
+        self.order('王小明', [D1], source='A-001')
+        self.order('李大同', [D1], source='B-001')
+        self.order('陳舊單', [D1], legacy_number='2627-100')
+        text = '單號,姓名,日期\nA-001,王小明,2027/01/10\nA-002,王小明,2027/01/10\nB-002,李大同,2027/01/10\n2627-101,陳舊單,2027/01/10'
+        rows = self.by_row(self.result(text=text))
+        self.assertEqual(rows[2]['grade'], 'confirmed')
+        self.assertEqual(rows[3]['grade'], 'needs_review')
+        # 只有這一筆指到 B-001 的單（沒有被別列確定），仍不可算「可能已建立」。
+        self.assertEqual(rows[4]['grade'], 'needs_review')
+        self.assertIn('已有別的舊單號（B-001）', rows[4]['note'])
+        self.assertEqual(rows[5]['grade'], 'needs_review')
+        self.assertIn('已有別的舊單號（2627-100）', rows[5]['note'])
+
+    def test_one_system_order_cannot_cover_two_file_orders_by_name(self):
+        # 審查必修 1-2：系統只有一張王小明 1/10，檔案有兩張單。
+        only = self.order('王小明', [D1])
+        data = self.result(text='單號,姓名,日期\nX-1,王小明,2027/01/10\nX-2,王小明,2027/01/10')
+        rows = self.by_row(data)
+        for row in (2, 3):
+            self.assertEqual(rows[row]['grade'], 'needs_review')
+            self.assertEqual(rows[row]['orders'][0]['id'], only.pk)
+            self.assertIn('同時被檔案第 2、3 列對到', rows[row]['note'])
+        self.assertEqual(data['summary']['grades']['likely_created'], 0)
+        self.assertEqual(data['summary']['grades']['needs_review'], 2)
+
+    def test_same_name_same_day_twice_without_old_number(self):
+        # 審查必修 1-3：沒有單號欄時，同名同日兩列可能是兩張單，不可併成一筆就判定已建立。
+        self.order('王小明', [D1])
+        self.order('每日客', [D1, D2])
+        text = '姓名,日期\n王小明,2027/01/10\n王小明,2027/01/10\n每日客,2027/01/10\n每日客,2027/01/11'
+        rows = self.by_row(self.result(text=text))
+        self.assertEqual(rows[2]['grade'], 'needs_review')
+        self.assertEqual(rows[2]['row_numbers'], [2, 3])
+        self.assertIn('2027-01-10 出現不只一次', rows[2]['note'])
+        self.assertEqual(rows[4]['grade'], 'likely_created')  # 每天一列（不同日）仍照常合併判定
+
+    def test_full_width_numbers_saved_in_system(self):
+        # 建議 1：匯入時存的是全形單號，對單檔寫半形也要對得到（大小寫仍區分）。
+        full = self.order('全形客', [D1], source='Ａ－００１')
+        legacy = self.order('全形舊', [D1], legacy_number='ＬＧ－７')
+        rows = self.by_row(self.result(text='單號,姓名,日期\nA-001,全形客,2027/01/10\nLG-7,全形舊,2027/01/10\na-001,全形客,2027/01/10'))
+        self.assertEqual(rows[2]['grade'], 'confirmed')
+        self.assertEqual(rows[2]['orders'][0]['id'], full.pk)
+        self.assertEqual(rows[3]['grade'], 'confirmed')
+        self.assertEqual(rows[3]['orders'][0]['id'], legacy.pk)
+        self.assertNotEqual(rows[4]['grade'], 'confirmed')
 
     def test_case_sensitive_key_like_import(self):
         self.order('大小寫', [D1], source='ab-1')
@@ -225,6 +276,18 @@ class ReconcileGradeTests(ReconcileFixtures, TestCase):
         self.assertEqual([order['id'] for order in data['system_only']], [unlisted.pk])
         self.assertEqual(data['date_range'], ['2027-01-10', '2027-01-12'])
         self.assertNotIn(listed.pk, [order['id'] for order in data['system_only']])
+
+    def test_system_only_includes_legacy_order_numbers(self):
+        # 建議 2：import_snowland_orders 建的單只有 legacy order_number，也要列入「系統有、檔案沒有」。
+        legacy = self.order('舊指令單', [D2], legacy_number='2627-070')
+        listed_legacy = self.order('舊指令列出', [D1], legacy_number='2627-071')
+        self.order('舊範圍外', [date(2027, 3, 1)], legacy_number='2627-072')
+        self.order('舊封存', [D2], legacy_number='2627-073', archived=True)
+        system = self.order('系統單', [D2])
+        self.assertRegex(system.order_number, r'^SL-\d{8}-\d{6}$')
+        data = self.result(text='單號,日期\n2627-071,2027/01/10\nX-1,2027/01/12')
+        self.assertEqual([order['id'] for order in data['system_only']], [legacy.pk])
+        self.assertNotIn(listed_legacy.pk, [order['id'] for order in data['system_only']])
 
     def test_cross_tenant_orders_are_invisible(self):
         other = Client.objects.create(name='其他學校', internal_code='other')

@@ -63,6 +63,9 @@ CLOCK = re.compile(r'(?<!\d)\d{1,2}:\d{2}(?::\d{2})?(?!\d)')
 WEEKDAY = re.compile(r'[(（][^)）]{0,6}[)）]|星期.|週.|周.')
 NAME_NOISE = re.compile(r'[\s.．・·･•]+')
 CONTROL = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+# Numbers the system gives itself (ReservationGroup.save); anything else in order_number came from import_snowland_orders.
+SYSTEM_NUMBER = re.compile(r'SL-\d{8}-\d{6}')
+SYSTEM_NUMBER_SQL = r'^SL-[0-9]{8}-[0-9]{6}$'
 
 
 class DateProblem(ValueError):
@@ -72,11 +75,11 @@ class DateProblem(ValueError):
 @dataclass
 class Entry:
     key: str = ''
-    raw_keys: set = field(default_factory=set)
     rows: list = field(default_factory=list)
     names: list = field(default_factory=list)
     name_keys: set = field(default_factory=set)
     dates: set = field(default_factory=set)
+    repeated_dates: set = field(default_factory=set)
     problems: list = field(default_factory=list)
 
 
@@ -98,6 +101,11 @@ class Order:
         if isinstance(value, str) and name_key(value):
             self.name_keys.add(name_key(value))
             self.display_name = self.display_name or value.strip()
+
+    @property
+    def old_numbers(self):
+        legacy = order_key(self.order_number) if is_legacy_number(self.order_number) else ''
+        return self.source_numbers + ([legacy] if legacy and legacy not in self.source_numbers else [])
 
     @property
     def all_dates(self):
@@ -130,6 +138,10 @@ def order_key(value):
     if isinstance(value, (dt.datetime, dt.date)):
         return value.isoformat()
     return normalize('NFKC', str(value)).strip()
+
+
+def is_legacy_number(value):
+    return bool(value) and not SYSTEM_NUMBER.fullmatch(value)
 
 
 def name_key(value):
@@ -333,7 +345,6 @@ def build_entries(rows, columns, header_index, *, year=None, epoch=None):
         if seen > MAX_ROWS:
             raise FileError('too_many_rows', f'一次最多檢查 {MAX_ROWS} 列，請分批檢查')
         key = '' if 'key' in problems else order_key(cell['key'])
-        raw_key = cell['key'].strip() if isinstance(cell['key'], str) and 'key' not in problems else ''
         name = '' if 'name' in problems or blank(cell['name']) else normalize('NFKC', str(cell['name'])).strip()
         messages = [f'第 {number} 列有公式或無法讀取的儲存格，請貼上數值。'] if problems else []
         dates = set()
@@ -352,9 +363,10 @@ def build_entries(rows, columns, header_index, *, year=None, epoch=None):
             continue
         group = ('key', key) if key else ('name', name_key(name))
         entry = entries.setdefault(group, Entry(key=key))
+        if not key:
+            # Without an old number, the same name twice on one day may be two separate orders.
+            entry.repeated_dates |= dates & entry.dates
         entry.rows.append(number)
-        if raw_key:
-            entry.raw_keys.add(raw_key)
         if name and name not in entry.names:
             entry.names.append(name)
         if name_key(name):
@@ -376,26 +388,28 @@ def chunks(values):
 
 
 def find_key_matches(tenant, entries):
-    """Map normalised old number -> group ids (payments and legacy order_number), archived groups included."""
+    """Map normalised old number -> group ids (payments and legacy order_number), archived groups included.
+
+    Reads every stored old number of the tenant once and compares in Python after NFKC + strip, so a full-width
+    number saved by the importer still matches a half-width one in the file. Case stays significant (exact
+    compare in Python also avoids case-insensitive MySQL collations).
+    """
     keys = {entry.key for entry in entries if entry.key}
     matches = defaultdict(set)
     if not keys:
         return matches
-    lookup = keys | set().union(*(entry.raw_keys for entry in entries))
-    for part in chunks(lookup):
-        payments = Payment.all_objects.filter(
-            reservation_group__client=tenant, DataJSON__source_order_number__in=part,
-        ).annotate(source=KT('DataJSON__source_order_number')).values_list(
-            'reservation_group_id', 'source', 'is_deleted', 'reservation_group__is_deleted',
-        )
-        for group_id, source, payment_deleted, group_deleted in payments:
-            # Exact compare in Python keeps case-sensitivity on case-insensitive MySQL collations.
-            if order_key(source) in keys and (not payment_deleted or group_deleted):
-                matches[order_key(source)].add(group_id)
-        legacy = ReservationGroup.all_objects.filter(client=tenant, order_number__in=part).values_list('id', 'order_number')
-        for group_id, number in legacy:
-            if order_key(number) in keys:
-                matches[order_key(number)].add(group_id)
+    payments = Payment.all_objects.filter(
+        reservation_group__client=tenant, DataJSON__has_key='source_order_number',
+    ).annotate(source=KT('DataJSON__source_order_number')).values_list(
+        'reservation_group_id', 'source', 'is_deleted', 'reservation_group__is_deleted',
+    )
+    for group_id, source, payment_deleted, group_deleted in payments:
+        if order_key(source) in keys and (not payment_deleted or group_deleted):
+            matches[order_key(source)].add(group_id)
+    legacy = ReservationGroup.all_objects.filter(client=tenant).exclude(order_number='').values_list('id', 'order_number')
+    for group_id, number in legacy:
+        if order_key(number) in keys:
+            matches[order_key(number)].add(group_id)
     return matches
 
 
@@ -417,17 +431,26 @@ def find_name_matches(tenant, name_keys):
 
 
 def system_only_ids(tenant, date_range):
+    """Live orders carrying an old number (importer payment or legacy order_number), within the file's dates."""
     payments = Payment.all_objects.filter(
         reservation_group__client=tenant, reservation_group__is_deleted=False, is_deleted=False,
         DataJSON__has_key='source_order_number',
+    )
+    legacy = ReservationGroup.all_objects.filter(client=tenant, is_deleted=False).exclude(order_number='').exclude(
+        order_number__regex=SYSTEM_NUMBER_SQL,
     )
     if date_range:
         payments = payments.filter(Exists(Booking.all_objects.filter(
             reservation__group_id=OuterRef('reservation_group_id'), is_deleted=False, reservation__is_deleted=False,
             date__range=date_range,
         )))
-    ids = payments.order_by('reservation_group_id').values_list('reservation_group_id', flat=True).distinct()
-    return list(ids[:MAX_SYSTEM_ONLY + 1])
+        legacy = legacy.filter(Exists(Booking.all_objects.filter(
+            reservation__group_id=OuterRef('pk'), is_deleted=False, reservation__is_deleted=False, date__range=date_range,
+        )))
+    limit = MAX_SYSTEM_ONLY + 1
+    ids = set(payments.order_by('reservation_group_id').values_list('reservation_group_id', flat=True).distinct()[:limit])
+    ids |= set(legacy.order_by('pk').values_list('pk', flat=True)[:limit])
+    return sorted(ids)
 
 
 def load_orders(ids):
@@ -487,9 +510,18 @@ def describe(order):
 
 
 def classify(entry, key_matches, name_matches, orders):
-    """Return ``(grade, candidate orders, notes, flags)`` for one file order."""
+    """Return ``(grade, candidate orders, notes, flags, matched_by_name)`` for one file order."""
     if entry.problems:
-        return INVALID, [], list(entry.problems), []
+        return INVALID, [], list(entry.problems), [], False
+    grade, candidates, notes, flags = classify_by_key(entry, key_matches, orders)
+    if grade is not None:
+        return grade, candidates, notes, flags, False
+    grade, candidates, notes, flags = classify_by_name(entry, name_matches, orders, candidates, notes)
+    return grade, candidates, notes, flags, True
+
+
+def classify_by_key(entry, key_matches, orders):
+    """Old-number match; grade ``None`` means fall through to the name match (with archived hits and notes)."""
     notes = []
     by_key = sorted((orders[pk] for pk in key_matches.get(entry.key, ()) if pk in orders), key=lambda order: order.id)
     live_key = [order for order in by_key if not order.archived]
@@ -511,6 +543,13 @@ def classify(entry, key_matches, name_matches, orders):
         return (KEY_MISMATCH if differences else CONFIRMED), [order], differences + notes, flags
     if entry.key:
         notes.append('舊單號只對到已封存的單。' if archived_key else '舊單號在系統裡找不到。')
+    return None, archived_key, notes, []
+
+
+def classify_by_name(entry, name_matches, orders, archived_key, notes):
+    if entry.repeated_dates:
+        notes.append('檔案中同一位訂購人在 ' + '、'.join(iso(entry.repeated_dates))
+                     + ' 出現不只一次，可能是不同的訂單，請人工確認。')
     named = sorted({orders[pk] for key in entry.name_keys for pk in name_matches.get(key, ()) if pk in orders},
                    key=lambda order: order.id)
     live_named = [order for order in named if not order.archived]
@@ -528,7 +567,16 @@ def classify(entry, key_matches, name_matches, orders):
     full = [order for order in live_named if entry.dates <= order.match_dates]
     partial = [order for order in live_named if order not in full and entry.dates & order.match_dates]
     if len(full) == 1 and not partial:
-        return LIKELY, full, notes, ['cancelled'] if full[0].status == 'cancelled' else []
+        order = full[0]
+        flags = ['cancelled'] if order.status == 'cancelled' else []
+        if entry.key and order.old_numbers and entry.key not in order.old_numbers:
+            # The order already belongs to another old number: likely a different order under the same name.
+            return REVIEW, full, notes + [
+                '同名的系統單已有別的舊單號（' + '、'.join(order.old_numbers) + '），可能是同名客人的另一張單，請人工確認。'
+            ], flags
+        if entry.repeated_dates:
+            return REVIEW, full, notes, flags
+        return LIKELY, full, notes, flags
     if len(full) > 1:
         return REVIEW, full[:MAX_CANDIDATES], notes + [f'有 {len(full)} 張同名單都有這些日期的課，請人工確認是哪一張。'], []
     if full or partial:
@@ -540,6 +588,23 @@ def classify(entry, key_matches, name_matches, orders):
             notes.append('日期分散在多張同名單，請人工確認。')
         return REVIEW, candidates[:MAX_CANDIDATES], notes, []
     return NAME_ONLY, live_named[:MAX_CANDIDATES], notes + ['有同名的單，但上課日期都對不上。'], []
+
+
+def flag_shared_orders(results, claims, orders):
+    """One system order cannot prove two file orders exist: name-based matches to a shared order need a person."""
+    for order_id, claimants in sorted(claims.items()):
+        if len(claimants) < 2:
+            continue
+        rows = '、'.join(str(number) for number in sorted(results[index]['row_number'] for index, _ in claimants))
+        note = (f'系統單 {display_number(order_id, orders[order_id].created_at)} 同時被檔案第 {rows} 列對到，'
+                '可能其中有還沒建立的單，請人工確認。')
+        for index, by_name in claimants:
+            if by_name:
+                item = results[index]
+                item['grade'] = REVIEW
+                item['grade_label'] = GRADE_LABELS[REVIEW]
+                if note not in item['note']:
+                    item['note'] = ' '.join(part for part in (item['note'], note) if part)
 
 
 def reconcile(tenant, *, filename=None, content=None, text=None, columns=None, year=None):
@@ -558,10 +623,13 @@ def reconcile(tenant, *, filename=None, content=None, text=None, columns=None, y
 
     results = []
     referenced = set()
+    claims = defaultdict(list)  # order id -> (result index, matched by name) for every file order pointing at it
     for entry in entries:
-        grade, candidates, notes, flags = classify(entry, key_matches, name_matches, orders)
+        grade, candidates, notes, flags, by_name = classify(entry, key_matches, name_matches, orders)
         if grade in MATCHED_GRADES:
             referenced.update(order.id for order in candidates)
+            for order in candidates:
+                claims[order.id].append((len(results), by_name))
         results.append({
             'grade': grade,
             'grade_label': GRADE_LABELS[grade],
@@ -574,6 +642,7 @@ def reconcile(tenant, *, filename=None, content=None, text=None, columns=None, y
             'note': ' '.join(notes),
             'orders': [describe(order) for order in candidates],
         })
+    flag_shared_orders(results, claims, orders)
     results.sort(key=lambda item: item['row_number'])
     system_only = [describe(orders[pk]) for pk in tracked[:MAX_SYSTEM_ONLY] if pk in orders and pk not in referenced]
     grades = {grade: 0 for grade in GRADE_LABELS}

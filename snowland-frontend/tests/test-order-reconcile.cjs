@@ -150,6 +150,15 @@ async function verify() {
   assert.equal(nodes(tree, node => node.props.role === 'alert').length, 0)
   assert.ok(nodes(tree, node => node.type === mocked.ReconcileResults).length === 1)
   assert.ok(text(tree).includes('用目前設定重新檢查') || renderToStaticMarkup(nodes(tree, node => node.type === 'form')[0]).includes('用目前設定重新檢查'))
+  // 改貼上內容：清掉舊結果與手動指定的欄位，下次檢查重新自動判斷欄位。
+  nodes(tree, node => node.type === 'textarea')[0].props.onChange({ target: { value: '訂單編號\nB-2' } })
+  tree = card()
+  assert.equal(nodes(tree, node => node.type === mocked.ReconcileResults).length, 0)
+  assert.equal(nodes(tree, node => node.type === 'select').length, 0)
+  nodes(tree, node => node.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(calls.length, 3)
+  assert.equal(JSON.stringify(calls[2][1]), JSON.stringify({ columns: null, year: null }))
 }
 
 verify().then(() => console.log('order reconcile tests passed')).catch(error => {
