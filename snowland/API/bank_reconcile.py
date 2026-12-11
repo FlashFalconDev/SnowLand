@@ -55,6 +55,8 @@ HQ_ROLES = ('', 'hq_admin', 'assistant')
 DATE_ALIASES = ('交易日期', '入帳日期', '帳務日期', '日期', '帳務日', '入帳日', '交易日')
 AMOUNT_ALIASES = ('存入金額', '存入', '收入金額', '收入', '存款金額', '存款', '金額')
 WITHDRAW_ALIASES = ('提款金額', '提出金額', '支出金額', '提款', '提出', '支出', '提領')
+DIRECTION_ALIASES = ('借貸別', '借貸', '收支別', '收支', '存提別', '存提')
+OUTGOING_WORDS = ('借', '支', '提', '出')
 MEMO_ALIASES = ('摘要', '備註', '附言', '說明', '對方帳號', '轉出帳號', '帳號')
 FEE_WORDS = ('手續費',)
 
@@ -194,14 +196,16 @@ def detect_columns(rows, picks):
                                       avoid_words=WITHDRAW_ALIASES + ('餘額',))
         if amount_col is None:
             continue
-        used = {date_col, amount_col, withdraw_col}
+        direction_col = _find_column(headers, DIRECTION_ALIASES, exclude={date_col, amount_col, withdraw_col})
+        used = {date_col, amount_col, withdraw_col, direction_col}
         if picks.get('memo'):
             memo_cols = [_picked(headers, name, '備註') for name in picks['memo']]
         else:
             memo_cols = [index for index, header in enumerate(headers)
                          if index not in used and header and any(alias in header for alias in MEMO_ALIASES)]
         return header_index, headers, {
-            'date': date_col, 'amount': amount_col, 'withdraw': withdraw_col, 'memo': memo_cols,
+            'date': date_col, 'amount': amount_col, 'withdraw': withdraw_col, 'direction': direction_col,
+            'memo': memo_cols,
         }
     raise FileError('missing_column', '找不到日期或存入金額欄位，請在「欄位指定」選擇對應欄位',
                     ['日期', '存入金額'])
@@ -299,6 +303,10 @@ def parse_statement(filename, content, picks):
         memo_texts = [normalize_text(cell(index)) for index in columns['memo'] if normalize_text(cell(index))]
         withdraw = parse_amount(cell(columns['withdraw']))
         amount = parse_amount(cell(columns['amount']))
+        direction = normalize_text(cell(columns['direction']))
+        if direction and any(word in direction for word in OUTGOING_WORDS):
+            skipped['withdrawal'] += 1
+            continue
         if withdraw is not None and withdraw > 0 and (amount is None or amount <= 0):
             skipped['withdrawal'] += 1
             continue

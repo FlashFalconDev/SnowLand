@@ -208,6 +208,17 @@ class BankReconcileApiTests(TestCase):
                          (2, 1, 1, 1))
         self.assertEqual(data['rows'][0]['row_number'], 7)
 
+    def test_single_amount_column_with_direction_column_skips_outgoing(self):
+        self.order(12000, tail='45678')
+        upload = csv_file([('2026/12/10', '12,000', '借', '轉出 00012345678'),
+                           ('2026/12/10', '12,000', '貸', '轉入 00012345678')],
+                          header=('交易日期', '金額', '借貸別', '備註'))
+        response = self.post(upload)
+        self.assertEqual(response.status_code, 200, response.data)
+        data = response.data['data']
+        self.assertEqual((data['summary']['bank_rows'], data['summary']['skipped']['withdrawal']), (1, 1))
+        self.assertEqual((data['rows'][0]['row_number'], data['rows'][0]['tier']), (3, 'T1'))
+
     def test_roc_dates_full_width_amounts_and_title_rows(self):
         self.order(12000, tail='45678', posted=BANK_DAY)
         upload = csv_file([self.row(day='115/12/10', amount='ＮＴ＄１２，０００')],
