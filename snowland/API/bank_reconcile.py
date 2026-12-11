@@ -687,6 +687,7 @@ class BankReconcilePreview(APIView):
             statement = parse_statement(filename, uploaded.read(MAX_BYTES + 1), _picks(request.data))
         except FileError as exc:
             return Response({'detail': str(exc), 'code': exc.code, 'columns': exc.columns,
-                             'headers': getattr(exc, 'headers', [])}, status=400)
+                             'headers': getattr(exc, 'headers', [])}, status=400,
+                            headers={'Cache-Control': 'private, no-store'})
         data = build_preview(request.tenant, statement, int(raw_tolerance))
         return Response({'code': 200, 'data': data}, headers={'Cache-Control': 'private, no-store'})

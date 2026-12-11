@@ -327,6 +327,7 @@ class BankReconcileApiTests(TestCase):
         failed = self.post(upload)
         self.assertEqual((failed.status_code, failed.data['code']), (400, 'missing_column'))
         self.assertEqual(failed.data['headers'], ['記帳', '入金', '對象'], 'headers feed the column picker')
+        self.assertEqual(failed['Cache-Control'], 'private, no-store', 'file headers must not be cached')
         upload = csv_file([('2026-12-10', '4321', 'X 0000024680')], header=('記帳', '入金', '對象'))
         response = self.post(upload, date_column='記帳', amount_column='入金', memo_columns='對象')
         self.assertEqual(response.status_code, 200, response.data)
