@@ -3183,6 +3183,9 @@ class OrderAdminViewSet(ModelViewSet):
         release = body.get('release_import_manual', False)
         if type(release) is not bool:
             raise ValidationError({'msg': '「一併放掉匯入時建立的人工排定」須為是或否'})
+        keep_manual = body.get('keep_manual', False)
+        if type(keep_manual) is not bool:
+            raise ValidationError({'msg': '「保護後台手動排定」須為是或否'})
         scope = self._order_scope()
         if body.get('filters') is not None:
             after = body.get('after')
@@ -3199,6 +3202,7 @@ class OrderAdminViewSet(ModelViewSet):
             if not order_ids and not allow_empty:
                 raise ValidationError({'msg': '目前篩選條件下沒有可改回自動排課的訂單'})
             return order_ids, scope, release, {
+                'keep_manual': True,
                 'mode': 'filters', 'total_matching': total, 'remaining': remaining, 'next_after': next_after,
                 'has_more': next_after is not None, 'batch_limit': MAX_ORDERS,
             }
@@ -3214,6 +3218,7 @@ class OrderAdminViewSet(ModelViewSet):
         if tenant_orders - set(scope.filter(pk__in=tenant_orders).values_list('pk', flat=True)):
             raise PermissionDenied('包含非所屬校區的訂單，整批未處理')
         return order_ids, scope, release, {
+            'keep_manual': keep_manual,
             'mode': 'order_ids', 'total_matching': len(order_ids), 'remaining': 0, 'next_after': None,
             'has_more': False, 'batch_limit': MAX_ORDERS,
         }
@@ -3233,7 +3238,7 @@ class OrderAdminViewSet(ModelViewSet):
 
         order_ids, scope, release, extra = self._bulk_reschedule_selection(request)
         data = preview_bulk_reschedule(order_ids, scope=scope, release_import_manual=release,
-                                       filters_mode=extra['mode'] == 'filters')
+                                       filters_mode=extra['keep_manual'])
         return Response({'code': 200, 'msg': 'OK', 'data': {
             **data, **extra, 'order_ids': order_ids, 'release_import_manual': release,
         }})
@@ -3246,6 +3251,8 @@ class OrderAdminViewSet(ModelViewSet):
         Body：{"order_ids": [...]}（最多 50 張），或 {"filters": {...}, "after": {...}|null,
         "expected_order_ids": [...]}（依篩選全選；必須帶預覽回傳的 order_ids，批次內容有變就要求重新預覽）。
         可加 "release_import_manual": true（一併放掉匯入時建立的人工排定，預設 false）。
+        order_ids 模式可加 "keep_manual": true（從依篩選全選的結果重試時帶上，後台手動排定一律不放掉；
+        filters 模式固定視為 true）。
         """
         from .order_bulk_reschedule import bulk_reschedule_orders
 
@@ -3255,7 +3262,7 @@ class OrderAdminViewSet(ModelViewSet):
             if not order_ids or not isinstance(expected, list) or expected != order_ids:
                 return Response({'code': 409, 'msg': '訂單資料已有變動，請重新預覽後再確認執行'}, status=409)
         data = bulk_reschedule_orders(order_ids, tenant=request.tenant, user=request.user, scope=scope,
-                                      release_import_manual=release, filters_mode=extra['mode'] == 'filters')
+                                      release_import_manual=release, filters_mode=extra['keep_manual'])
         return Response({'code': 200, 'msg': 'OK', 'data': {**data, **{
             key: extra[key] for key in ('mode', 'total_matching', 'remaining', 'next_after', 'has_more')
         }, 'order_ids': order_ids}})

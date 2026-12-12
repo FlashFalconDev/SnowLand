@@ -341,6 +341,43 @@ class BulkRescheduleUnassignedAndSelectAllTests(TestCase):
         response = self.post_json(self.bulk_url, {'order_ids': [self.group.pk], 'release_import_manual': 'yes'})
         self.assertEqual(response.status_code, 400)
 
+    def test_keep_manual_flag_must_be_boolean(self):
+        for bad in ('yes', 1, None, []):
+            with self.subTest(bad=bad):
+                for url in (self.bulk_url, self.preview_url):
+                    response = self.post_json(url, {'order_ids': [self.group.pk], 'keep_manual': bad})
+                    self.assertEqual(response.status_code, 400, (url, bad, response.data))
+        response = self.post_json(self.bulk_url, {'filters': {'date_basis': 'lesson'}, 'keep_manual': 'x'})
+        self.assertEqual(response.status_code, 400)
+
+    def test_retry_from_select_all_with_keep_manual_never_releases_backoffice_manual_lessons(self):
+        """依篩選全選執行後，「再試一次」改以 order_ids 送出；帶 keep_manual 時仍不放掉後台手動排定。"""
+        coach = self.coach()
+        self.manual(self.reservation, coach)
+        # 同一張單再加一堂「不指定、沒教練」的待排堂次（會被重新排課）。
+        waiting = Reservation.objects.create(
+            group=self.group, resort=self.resort, status='manual_assignment_needed', course_type=self.kind,
+            course_template=self.template, max_ability_level='no_exp',
+        )
+        Booking.objects.create(reservation=waiting, date=timezone.localdate() + timedelta(days=3),
+                               start_time=time(14), end_time=time(18), course_template=self.template)
+        preview = self.post_json(self.preview_url, {'order_ids': [self.group.pk], 'keep_manual': True})
+        self.assertEqual(preview.status_code, 200, preview.data)
+        by_reservation = {row['reservation_id']: row for row in preview.data['data']['orders'][0]['reservations']}
+        self.assertEqual(by_reservation[self.reservation.pk]['reason_code'], 'manual_kept')
+        response = self.post_json(self.bulk_url, {'order_ids': [self.group.pk], 'keep_manual': True})
+        self.assertEqual(response.status_code, 200, response.data)
+        row = self.result_for(response, self.group)
+        by_reservation = {item['reservation_id']: item for item in row['reservations']}
+        self.assertEqual(by_reservation[self.reservation.pk]['reason_code'], 'manual_kept')
+        self.assertEqual(by_reservation[self.reservation.pk]['outcome'], 'skipped')
+        self.assertEqual(self.state(self.reservation)[:2], (coach.pk, 'manually_assigned'), '後台手動排定原封不動')
+        # 沒帶旗標的 order_ids 模式仍維持單筆／手動勾選的既有行為（放掉重排）。
+        again = self.post_json(self.bulk_url, {'order_ids': [self.group.pk]})
+        self.assertNotEqual(
+            {item['reservation_id']: item for item in self.result_for(again, self.group)['reservations']}[
+                self.reservation.pk]['reason_code'], 'manual_kept')
+
     def test_preview_lists_orders_and_lessons_without_writing_anything(self):
         coach = self.coach()
         self.manual(self.reservation, coach)

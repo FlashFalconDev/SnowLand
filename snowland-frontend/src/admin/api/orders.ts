@@ -402,7 +402,7 @@ export interface BulkRescheduleFilters {
 export interface BulkRescheduleCursor { date: string; id: number }
 /** 勾選的訂單，或「依目前篩選全選」（由後端依上課日期從早到晚每批最多 50 張）。 */
 export type BulkRescheduleSelection =
-  | { kind: 'ids'; ids: number[] }
+  | { kind: 'ids'; ids: number[]; keepManual?: boolean }  // keepManual：從「依篩選全選」結果重試，後台手動排定一律不放掉
   | { kind: 'filters'; filters: BulkRescheduleFilters; after: BulkRescheduleCursor | null }
 
 export interface BulkRescheduleBatchInfo {
@@ -443,7 +443,8 @@ export interface BulkRescheduleResponse extends Partial<BulkRescheduleBatchInfo>
 
 function bulkRescheduleBody(selection: BulkRescheduleSelection, releaseImportManual: boolean) {
   return {
-    ...(selection.kind === 'ids' ? { order_ids: selection.ids } : { filters: selection.filters, after: selection.after }),
+    ...(selection.kind === 'ids'
+      ? { order_ids: selection.ids, ...(selection.keepManual ? { keep_manual: true } : {}) } : { filters: selection.filters, after: selection.after }),
     release_import_manual: releaseImportManual,
   }
 }

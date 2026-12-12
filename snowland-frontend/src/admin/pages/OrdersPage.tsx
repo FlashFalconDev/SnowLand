@@ -34,7 +34,7 @@ import { settlementAmount } from '../../components/booking/SettlementSummary'
 import { formatPaymentValue, quoteJpyPreview } from '../../utils/settlementPreview'
 import { useAdminDialog } from '../hooks/useAdminDialog'
 import BulkRescheduleDialog from '../components/BulkRescheduleDialog'
-import { BULK_RESCHEDULE_LIMIT, filtersFromList, hasBulkReschedulable, selectOrderPage, toggleOrderSelection } from '../bulkReschedule'
+import { BULK_RESCHEDULE_LIMIT, filtersFromList, hasBulkReschedulable, mergeRetryResult, retrySelection, selectOrderPage, toggleOrderSelection } from '../bulkReschedule'
 
 const PRIMARY = '#8b5cf6'
 const taipeiDate = new Intl.DateTimeFormat('sv-SE', {
@@ -298,11 +298,12 @@ function useBulkReschedule(onDone?: () => void) {
     onSuccess: data => setPreview(data),
   })
   const mutation = useMutation({
-    mutationFn: (args: { selection: BulkRescheduleSelection; release: boolean; expected?: number[] }) =>
+    mutationFn: (args: { selection: BulkRescheduleSelection; release: boolean; expected?: number[]; isRetry?: boolean }) =>
       bulkRescheduleOrders(args.selection, args.release, args.expected),
     retry: false,
-    onSuccess: async (data) => {
-      setResult(data)
+    onSuccess: async (data, args) => {
+      // 重試只回重試那幾張的結果；保留原批次的游標與筆數，「預覽下一批」才不會消失。
+      setResult(prev => args.isRetry ? mergeRetryResult(prev, data) : data)
       onDone?.()
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['admin', 'orders'] }),
@@ -325,7 +326,7 @@ function useBulkReschedule(onDone?: () => void) {
       onReleaseChange={value => startPreview(selection, value)}
       onRefreshPreview={() => startPreview(selection, release)}
       onConfirm={() => { if (preview) mutation.mutate({ selection, release, expected: selection.kind === 'filters' ? preview.order_ids : undefined }) }}
-      onRetry={ids => { mutation.reset(); mutation.mutate({ selection: { kind: 'ids', ids }, release }) }}
+      onRetry={ids => { mutation.reset(); mutation.mutate({ selection: retrySelection(selection, ids), release, isRetry: true }) }}
       onNextBatch={() => {
         const next = result?.next_after ?? preview?.next_after
         if (selection.kind === 'filters' && next) startPreview({ ...selection, after: next }, release)

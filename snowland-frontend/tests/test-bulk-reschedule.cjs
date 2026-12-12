@@ -152,6 +152,25 @@ const batchShown = renderToStaticMarkup(React.createElement(Dialog, { ...basePro
 assert.ok(batchShown.includes('預覽下一批') && batchShown.includes('還有 117 張') && batchShown.includes('系統不會自動繼續'))
 assert.ok(!shown.includes('預覽下一批'), 'no next-batch button when everything is done')
 
+// Retrying from a select-all batch keeps backoffice manual assignments protected and keeps the batch cursor.
+const filtersSelection = { kind: 'filters', filters: {}, after: null }
+assert.deepEqual(plain(logic.retrySelection(filtersSelection, [2])), { kind: 'ids', ids: [2], keepManual: true })
+assert.deepEqual(plain(logic.retrySelection({ kind: 'ids', ids: [2, 3] }, [2])), { kind: 'ids', ids: [2], keepManual: false })
+const retried = { summary: { rescheduled: 0, kept: 1, skipped: 0 }, results: [result.results[1]],
+  mode: 'order_ids', order_ids: [2], total_matching: 1, remaining: 0, has_more: false, next_after: null }
+const merged = logic.mergeRetryResult(batchResult, retried)
+assert.deepEqual(plain(merged.results), plain(retried.results))
+assert.deepEqual(plain(merged.summary), plain(retried.summary))
+assert.equal(merged.has_more, true)
+assert.equal(merged.remaining, 120)
+assert.deepEqual(plain(merged.next_after), { date: '2027-01-30', id: 3 })
+assert.ok(renderToStaticMarkup(React.createElement(Dialog, { ...baseProps, result: merged })).includes('預覽下一批'), 'next batch survives a retry')
+assert.equal(logic.mergeRetryResult(null, retried), retried)
+const ordersApi = fs.readFileSync(path.join(__dirname, '../src/admin/api/orders.ts'), 'utf8')
+assert.ok(ordersApi.includes("keep_manual: true") && ordersApi.includes('selection.keepManual'), 'retry body carries keep_manual')
+const pageSrc = fs.readFileSync(path.join(__dirname, '../src/admin/pages/OrdersPage.tsx'), 'utf8')
+assert.ok(pageSrc.includes('retrySelection(selection, ids)') && pageSrc.includes('mergeRetryResult(prev, data)'))
+
 // Select-all sends the list filters (same keys as the list query) and never loads all orders into the page.
 assert.deepEqual(plain(logic.filtersFromList({
   search: '', status: '', paymentStatus: 'paid', includeTest: false, manualOnly: false,

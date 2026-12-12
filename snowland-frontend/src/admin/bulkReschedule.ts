@@ -1,4 +1,5 @@
 import type {
+  BulkRescheduleResponse, BulkRescheduleSelection,
   BulkRescheduleFilters, BulkRescheduleOrderResult, BulkRescheduleOutcome, BulkReschedulePreviewReservation, Order,
 } from './api/orders'
 
@@ -45,6 +46,18 @@ export function selectOrderPage(selected: number[], pageIds: number[]) {
 /** 只有「保持原教練」的訂單值得使用者自己再試一次；跳過的原因不會因重試而改變。 */
 export function retryableOrderIds(results: BulkRescheduleOrderResult[]) {
   return results.filter(row => row.outcome === 'kept').map(row => row.order_id)
+}
+
+/** 重試選到的幾張：從「依篩選全選」來的，後端要保護後台手動排定（keep_manual）。 */
+export function retrySelection(source: BulkRescheduleSelection, ids: number[]): BulkRescheduleSelection {
+  return { kind: 'ids', ids, keepManual: source.kind === 'filters' }
+}
+
+/** 重試只回重試那幾張的結果；保留原批次的游標與筆數，「預覽下一批」才不會消失。 */
+export function mergeRetryResult(previous: BulkRescheduleResponse | null, retried: BulkRescheduleResponse): BulkRescheduleResponse {
+  if (!previous) return retried
+  const { mode, order_ids, total_matching, remaining, has_more, next_after } = previous
+  return { ...retried, mode, order_ids, total_matching, remaining, has_more, next_after }
 }
 
 /** 抽屜的單筆捷徑：訂單內有人工排定、非客人指定的堂次才顯示。 */
