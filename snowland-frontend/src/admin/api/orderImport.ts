@@ -34,6 +34,9 @@ export interface ImportOrderResult {
     course: string
     resort: string
     coach: string | null
+    duration_hours?: number
+    course_fee?: number
+    group?: number
   }[]
   lessons?: number
   amount?: number | null

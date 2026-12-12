@@ -79,7 +79,10 @@ function PendingOrder({ batchId, order, busy, review }: {
     {order.member && !order.member_choices && <p>{order.member.message_zh}</p>}
     <ul className="space-y-1">
       {order.lesson_details?.length ? order.lesson_details.map(lesson => <li key={lesson.row_number}>
-        第 {lesson.row_number} 列 · {lesson.date} {lesson.start}–{lesson.end} · {lesson.course} · {lesson.resort}
+        {lesson.group != null && order.lesson_details!.length > 1 && `第 ${lesson.group} 組 · `}
+        第 {lesson.row_number} 列 · {lesson.date} {lesson.start}–{lesson.end} · {lesson.course}
+        {lesson.duration_hours != null && `（${lesson.duration_hours} 小時）`}
+        {lesson.course_fee != null && ' · 課程費 ' + currency.format(lesson.course_fee)} · {lesson.resort}
         {' · '}預定教練 {lesson.coach ?? '待安排'}
       </li>) : Object.entries(order.field_values ?? {}).map(([number, values]) => <li key={number}>
         第 {number} 列 · {values['上課日期'] || '日期待核對'} {values['開始時間'] || '—'}–{values['結束時間'] || '—'}

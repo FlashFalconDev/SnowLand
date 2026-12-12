@@ -68,6 +68,11 @@ class Candidate:
         self.issues.append(issue(row or self.first, self.key, 'warning' if warning else 'error', code, message, *columns))
 
     def result(self, status=None, **extra):
+        # Same grouping create_order() will use, so the preview shows one group per Reservation.
+        groups = {
+            lesson.row_number: number
+            for number, unit in enumerate(lesson_units(self.order.lessons, self.assignments), 1) for lesson in unit
+        } if self.order else {}
         if status is None:
             status = 'error' if has_error(self.issues) else 'full' if self.full else 'ready'
         return mask_contact_key(order_result(
@@ -85,6 +90,8 @@ class Candidate:
                     {'row_number': lesson.row_number, 'date': lesson.slot.date.isoformat(),
                      'start': serialize(lesson.slot.start_time), 'end': serialize(lesson.slot.end_time),
                      'course': lesson.slot.template.name, 'resort': lesson.resort.display_name or lesson.resort.name,
+                     'duration_hours': lesson.slot.template.duration_hours, 'course_fee': lesson.course_fee,
+                     'group': groups[lesson.row_number],
                      'coach': self.assignments[lesson.row_number].name if lesson.row_number in self.assignments else None}
                     for lesson in self.order.lessons
                 ],
