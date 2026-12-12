@@ -81,23 +81,10 @@ class SchedulerOrders:
 
 
 class OrderSchedulerTests(SchedulerOrders, TestCase):
-    def test_expired_hold_is_excluded_from_nearby_reoptimization_candidates(self):
-        expired = self.reservation_for(MIXED[:1], coach=self.first, status='auto_assigned')
-        open_order = self.reservation_for(MIXED[:1], coach=self.second, status='auto_assigned')
-        Payment.objects.create(reservation_group=expired.group, status='unpaid', expires_at=self.now)
-        target = self.reservation_for(MIXED[:1])
-        bookings = order_scheduler._bookings([target.pk])
-        check = order_scheduler.scheduler._no_deadline
-        parts = order_scheduler._new_parts([target], bookings, check)
-        nearby = order_scheduler._nearby_assignments(parts, self.tenant.pk, [target.pk], check)
-
-        self.assertEqual([part.reservation.pk for part in nearby], [open_order.pk])
-
     def test_november_11_to_13_one_coach_preserves_original_reservation_and_old_assignments(self):
         old = self.reservation_for([(DAYS[1], 8, 16)], coach=self.first, status='auto_assigned')
         target = self.reservation_for(MIXED)
-        with patch.object(order_scheduler, '_nearby_assignments', side_effect=AssertionError):
-            success, report = assign_coachs([target], new_order=True)
+        success, report = assign_coachs([target], new_order=True)
         self.assertTrue(success, report)
         self.assertEqual(self.assignments(target), [(self.second.pk, True)] * 3)
         self.assertEqual(target.group.reservations.live().count(), 1)
@@ -127,8 +114,7 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
         original_total, original_amount = 503, 429
         Reservation.objects.filter(pk=target.pk).update(total_fee=original_total, payment_amount=original_amount)
         payment = Payment.objects.create(reservation_group=target.group, status='paid', DataJSON={'amount': original_amount})
-        with patch.object(order_scheduler, '_nearby_assignments', side_effect=AssertionError):
-            success, report = assign_coachs([target])
+        success, report = assign_coachs([target])
         self.assertTrue(success, report)
         self.assertEqual(self.assignments(target), [(self.second.pk, True)] * 2 + [(self.first.pk, True)])
         pieces = list(target.group.reservations.live().order_by('pk'))
@@ -154,41 +140,6 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
         payment.refresh_from_db()
         self.assertEqual(payment.DataJSON['amount'], original_amount)
 
-    @patch.object(type(connections['default'].features), 'can_return_rows_from_bulk_insert', False)
-    def test_november_11_to_13_requires_all_relevant_days_in_one_reoptimization(self):
-        target = self.request_with_split()
-        self.leave(self.second, DAYS[1])
-        old_template = self.restrict(self.first, self.third)
-        old = [self.reservation_for([interval], template=old_template, coach=self.first, status='auto_assigned')
-               for interval in MIXED[1:]]
-        unrelated = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
-        outside = [Reservation(group=unrelated, resort=self.resort, course_type=self.kind, course_template=old_template,
-                               preferred_coach=self.first, status='auto_assigned',
-                               assignment_unpublished_until=self.now + timedelta(days=10)) for _ in range(80)]
-        Reservation.objects.bulk_create(outside)
-        reservation_ids = unrelated.reservations.values_list('pk', flat=True)
-        Booking.objects.bulk_create([
-            Booking(reservation_id=reservation_id, date=DAYS[0] - timedelta(days=1), start_time=time(8),
-                    end_time=time(16), is_scheduled=True) for reservation_id in reservation_ids
-        ])
-        actual_cohort = []
-        nearby = order_scheduler._nearby_assignments
-
-        def capture_cohort(*args):
-            parts = nearby(*args)
-            actual_cohort.extend(part.reservation.pk for part in parts)
-            return parts
-
-        with patch.object(order_scheduler, '_nearby_assignments', side_effect=capture_cohort):
-            success, report = assign_coachs([target])
-        self.assertTrue(success, report)
-        self.assertEqual(actual_cohort, [row.pk for row in old])
-        self.assertEqual(self.assignments(target), [(self.second.pk, True)] + [(self.first.pk, True)] * 2)
-        self.assertEqual(report['displaced_reservation_ids'], [row.pk for row in old])
-        self.assertEqual([self.old_coach(row) for row in old], [self.third.pk] * 2)
-        self.assertEqual(old[0].group.revisions.get().snapshot['displaced_reservation_ids'], [old[0].pk])
-        self.assertEqual(unrelated.reservations.filter(preferred_coach=self.first).count(), 80)
-
     def test_split_continuity_wins_before_weekly_minutes(self):
         target = self.request_with_split()
         # On the middle day both coaches are available. Continuity has one
@@ -203,17 +154,6 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
         self.assertEqual(actual[0], (self.second.pk, True))
         self.assertEqual(actual[-2:], [(self.first.pk, True)] * 2)
         self.assertEqual(sum(left != right for left, right in zip(actual, actual[1:])), 1)
-
-    @patch.object(type(connections['default'].features), 'can_return_rows_from_bulk_insert', False)
-    def test_same_day_morning_and_afternoon_can_have_different_coaches(self):
-        day = DAYS[0]
-        self.template.allowed_coaches.set([self.first, self.second])
-        self.reservation_for([(day, 8, 12)], coach=self.first, status='manually_assigned')
-        self.reservation_for([(day, 12, 16)], coach=self.second, status='manually_assigned')
-        target = self.reservation_for([(day, 8, 12), (day, 12, 16)])
-        self.assertTrue(assign_coachs([target])[0])
-        self.assertEqual(self.assignments(target), [(self.second.pk, True), (self.first.pk, True)])
-        self.assertEqual(target.group.reservations.live().count(), 2)
 
     def test_already_separate_order_lines_still_try_one_coach_for_the_whole_order(self):
         first = self.reservation_for([MIXED[0]])
@@ -310,34 +250,6 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
         self.assertEqual(self.assignments(old), [(self.first.pk, True)])
         self.assertFalse(old.group.revisions.exists())
 
-    def test_unlock_allows_moving_a_previously_eligible_assignment(self):
-        old = self.reservation_for([MIXED[1]], template=self.restrict(self.first, self.third),
-                                   coach=self.first, status='auto_assigned', scheduling_locked=True)
-        target = self.reservation_for([MIXED[1]], template=self.restrict(self.first))
-        member = MemberDetail.objects.create(reservation=old)
-        draft = CourseEvaluation.objects.create(
-            booking=old.bookings.get(), member=member, coach=self.first,
-            coach_notes='改期後的草稿', coach_assessment={COACH_DRAFT_KEY: True},
-        )
-        self.assertFalse(assign_coachs([target])[0])
-        Reservation.objects.filter(pk=old.pk).update(scheduling_locked=False)
-        self.assertTrue(assign_coachs([target])[0])
-        self.assertEqual(self.old_coach(old), self.third.pk)
-        draft.refresh_from_db()
-        self.assertEqual((draft.member_id, draft.coach_id, draft.coach_notes), (member.pk, self.third.pk, '改期後的草稿'))
-
-    def test_daily_cap_applies_only_to_moves_and_allows_exactly_three(self):
-        day = DAYS[0]
-        old_template = self.restrict(self.first, self.third)
-        original = [self.reservation_for([(day, hour, hour + 1)], template=old_template,
-                                         coach=self.first, status='auto_assigned') for hour in range(8, 12)]
-        target = self.reservation_for([(day, 8, 12)], template=self.restrict(self.first))
-        self.assertFalse(assign_coachs([target])[0])
-        self.assertEqual([self.old_coach(row) for row in original], [self.first.pk] * 4)
-        original.pop().delete()
-        self.assertTrue(assign_coachs([target])[0])
-        self.assertEqual([self.old_coach(row) for row in original], [self.third.pk] * 3)
-
     def test_time_budgets_are_two_seconds_per_distinct_day_and_at_most_ten(self):
         assign_unsplit = order_scheduler._assign_unsplit
         for days, seconds in ((DAYS[:1], 2), (DAYS, 6), ([DAYS[0] + timedelta(days=n) for n in range(8)], 10)):
@@ -411,18 +323,17 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
         recheck.assert_called_once()
         self.assertEqual(self.assignments(target), [(self.first.pk, True)])
 
-    def test_split_search_timeout_leaves_time_for_reoptimization(self):
+    def test_split_search_timeout_reports_a_timeout_and_moves_nobody(self):
         target = self.request_with_split()
-        self.leave(self.second, DAYS[1])
         old = self.reservation_for([MIXED[1]], template=self.restrict(self.first, self.third),
-                                   coach=self.first, status='auto_assigned')
+                                   coach=self.third, status='auto_assigned')
         clock = [0]
         has_conflict = order_scheduler._has_conflict
 
         def expire_after_tentative_assignment(part, coach_id, busy):
             # The new order's morning slot enters the busy map during backtracking.
             if clock[0] == 0 and (DAYS[0], time(8), time(12)) in busy[self.second.pk]:
-                clock[0] = 3.2
+                clock[0] = 4.4
             return has_conflict(part, coach_id, busy)
 
         with (
@@ -432,12 +343,12 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
         ):
             success, report = assign_coachs([target])
 
-        self.assertEqual(solve.call_count, 2)
-        self.assertEqual(clock[0], 3.2)
-        self.assertTrue(success, report)
-        self.assertEqual(report['displaced_reservation_ids'], [old.pk])
-        self.assertEqual(self.assignments(target), [(self.second.pk, True)] + [(self.first.pk, True)] * 2)
+        self.assertEqual(solve.call_count, 1, '規則 2A：沒有第二輪「挪動鄰近自動課」的搜尋')
+        self.assertFalse(success)
+        self.assertIn('逾時', report['error'])
+        self.assertEqual(self.assignments(target), [(None, False)] * 3)
         self.assertEqual(self.assignments(old), [(self.third.pk, True)])
+        self.assertFalse(old.group.revisions.exists())
 
     def test_split_search_timeout_applies_the_complete_solution_it_already_found(self):
         first = self.reservation_for([MIXED[0]])
@@ -467,7 +378,6 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
             patch.object(order_scheduler, 'monotonic', side_effect=clock),
             patch.object(order_scheduler, '_has_conflict', side_effect=detect_last_choice),
             patch.object(order_scheduler, '_assign_unsplit', side_effect=AssertionError('Order overlaps')),
-            patch.object(order_scheduler, '_nearby_assignments', side_effect=AssertionError('Split has a solution')),
             patch.object(order_scheduler, '_recheck', wraps=order_scheduler._recheck) as recheck,
         ):
             success, report = assign_coachs([first, second])
@@ -486,24 +396,18 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
         later.save(update_fields=['group'])
         clock = [0]
 
-        def expire_split(parts, tenant_id, days, check):
-            clock[0] = 3.3
+        def expire_split(parts, tenant_id, check, fixed=None):
+            clock[0] = 4.4
             check()
             self.fail('Split search continued after its cutoff')
-
-        def expire_nearby(parts, tenant_id, requested, check):
-            clock[0] = 4.5
-            check()
-            self.fail('Nearby search continued after its cutoff')
 
         with (
             patch.object(order_scheduler, 'monotonic', side_effect=lambda: clock[0]),
             patch.object(order_scheduler, '_solve', side_effect=expire_split),
-            patch.object(order_scheduler, '_nearby_assignments', side_effect=expire_nearby),
         ):
             success, report = assign_coachs([first, second, later])
 
-        self.assertEqual(clock[0], 4.5)
+        self.assertEqual(clock[0], 4.4)
         self.assertTrue(success, report)
         self.assertEqual(report['displaced_reservation_ids'], [])
         self.assertEqual(self.assignments(first), [(self.second.pk, True)] * 2 + [(self.third.pk, True)])
@@ -528,54 +432,230 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
         self.assertEqual(self.assignments(target), [(None, False)] * 3)
         self.assertEqual(target.group.reservations.live().count(), 1)
 
-    def test_split_write_timeout_rolls_back_before_trying_nearby(self):
+    def test_split_write_timeout_rolls_back_every_booking(self):
         target = self.request_with_split()
         old = self.reservation_for([(DAYS[0], 12, 16)], coach=self.second, status='auto_assigned')
         clock = [0]
         apply_solution = order_scheduler._apply_solution
 
-        def expire_first_write(*args):
+        def expire_after_write(*args):
             report = apply_solution(*args)
-            if clock[0] == 0:
-                clock[0] = 3.4
+            clock[0] = 4.6
             return report
 
         with (
             patch.object(order_scheduler, 'monotonic', side_effect=lambda: clock[0]),
-            patch.object(order_scheduler, '_apply_solution', side_effect=expire_first_write) as write,
+            patch.object(order_scheduler, '_apply_solution', side_effect=expire_after_write) as write,
         ):
             success, report = assign_coachs([target])
 
-        self.assertTrue(success, report)
-        self.assertEqual(write.call_count, 2)
-        self.assertEqual(target.group.reservations.live().count(), 2)
-        first, middle, last = self.assignments(target)
-        self.assertEqual(first, (self.second.pk, True))
-        self.assertIn(middle, [(self.first.pk, True), (self.second.pk, True)])
-        self.assertEqual(last, (self.first.pk, True))
+        self.assertFalse(success)
+        self.assertEqual(write.call_count, 1)
+        self.assertIn('逾時', report['error'])
+        self.assertEqual(self.assignments(target), [(None, False)] * 3)
+        self.assertEqual(target.group.reservations.live().count(), 1)
         self.assertEqual(self.assignments(old), [(self.second.pk, True)])
         self.assertFalse(old.group.revisions.exists())
 
-    def test_timeout_after_writing_rolls_back_every_booking_and_moved_id(self):
-        target = self.reservation_for([MIXED[1]], template=self.restrict(self.first))
+
+class OrderCoachContinuityRuleTests(SchedulerOrders, TestCase):
+    """規則 1A（同單盡量同一位、最多換一次、不來回、同天同一位）與規則 2A（不挪動別人已排定的課）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.template = self.restrict(self.first, self.second)
+        self.reservation_template = self.template
+
+    def order(self, intervals, **fields):
+        return self.reservation_for(intervals, template=self.template, **fields)
+
+    def coaches_of(self, reservation):
+        return [coach_id for coach_id, _ in self.assignments(reservation)]
+
+    def test_a_to_b_to_a_is_never_produced_even_when_it_is_the_only_way(self):
+        self.leave(self.first, DAYS[1])
+        self.leave(self.second, DAYS[0])
+        self.leave(self.second, DAYS[2])
+        target = self.order(MIXED)
+        success, report = assign_coachs([target])
+        self.assertFalse(success)
+        self.assertEqual(self.assignments(target), [(None, False)] * 3)
+        self.assertEqual(target.group.reservations.live().count(), 1)
+
+    @patch.object(type(connections['default'].features), 'can_return_rows_from_bulk_insert', False)
+    def test_one_switch_is_allowed_when_one_coach_cannot_take_every_day(self):
+        self.leave(self.first, DAYS[2])
+        self.leave(self.second, DAYS[0])
+        target = self.order(MIXED)
+        self.assertTrue(assign_coachs([target])[0])
+        coaches = self.coaches_of(target)
+        self.assertEqual(coaches[0], self.first.pk)
+        self.assertEqual(coaches[-1], self.second.pk)
+        self.assertEqual(sum(left != right for left, right in zip(coaches, coaches[1:])), 1)
+
+    def test_three_coaches_in_one_order_are_not_allowed(self):
+        self.template.allowed_coaches.set([self.first, self.second, self.third])
+        for coach, day in ((self.second, DAYS[0]), (self.third, DAYS[0]), (self.first, DAYS[1]), (self.third, DAYS[1]),
+                           (self.first, DAYS[2]), (self.second, DAYS[2])):
+            self.leave(coach, day)
+        target = self.order(MIXED)
+        self.assertFalse(assign_coachs([target])[0])
+        self.assertEqual(self.assignments(target), [(None, False)] * 3)
+
+    def test_same_day_morning_and_afternoon_must_be_the_same_coach(self):
+        day = DAYS[0]
+        self.reservation_for([(day, 8, 12)], template=self.template, coach=self.second, status='manually_assigned')
+        self.reservation_for([(day, 12, 16)], template=self.template, coach=self.first, status='manually_assigned')
+        target = self.order([(day, 8, 12), (day, 12, 16)])
+        self.assertFalse(assign_coachs([target])[0], '上午只有第一位有空、下午只有第二位有空時，不可拆給兩位教練')
+        self.assertEqual(self.assignments(target), [(None, False)] * 2)
+
+    def test_same_day_morning_and_afternoon_go_to_one_coach_when_someone_is_free_all_day(self):
+        day = DAYS[0]
+        self.reservation_for([(day, 8, 12)], template=self.template, coach=self.second, status='manually_assigned')
+        target = self.order([(day, 8, 12), (day, 12, 16)])
+        self.assertTrue(assign_coachs([target])[0])
+        self.assertEqual(self.assignments(target), [(self.first.pk, True)] * 2)
+        self.assertEqual(target.group.reservations.live().count(), 1)
+
+    def test_sibling_lines_of_the_same_order_keep_the_order_to_at_most_one_switch(self):
+        self.template.allowed_coaches.set([self.first, self.second, self.third])
+        group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        for coach, interval in ((self.first, MIXED[0]), (self.second, MIXED[2])):
+            row = self.reservation_for([interval], template=self.template, coach=coach, status='manually_assigned')
+            row.group = group
+            row.save(update_fields=['group'])
+        # 第三位教練本週已有很多課，不該被選；第一、二位本週已有課，會讓公平分配偏向第三位。
+        for coach in (self.first, self.second):
+            self.reservation_for([(DAYS[0] - timedelta(days=2), 8, 12)], coach=coach, status='auto_assigned')
+        target = self.order([MIXED[1]])
+        target.group = group
+        target.save(update_fields=['group'])
+        self.assertTrue(assign_coachs([target])[0])
+        self.assertIn(self.assignments(target)[0][0], {self.first.pk, self.second.pk},
+                      '同單前後已是第一位、第二位，中間不可再換成第三位（A→C→B 會多換一次）')
+
+    @patch.object(type(connections['default'].features), 'can_return_rows_from_bulk_insert', False)
+    def test_a_new_order_is_split_between_coaches_without_moving_any_other_customer(self):
+        movable = self.restrict(self.first, self.third)
+        other_morning = self.reservation_for([(DAYS[2], 12, 16)], template=movable, coach=self.first, status='auto_assigned')
+        self.reservation_for([(DAYS[0], 8, 12)], template=self.template, coach=self.second, status='manually_assigned')
+        target = self.order(MIXED)
+        self.assertTrue(assign_coachs([target])[0])
+        coaches = self.coaches_of(target)
+        self.assertEqual((coaches[0], coaches[-1]), (self.first.pk, self.second.pk))
+        self.assertEqual(sum(left != right for left, right in zip(coaches, coaches[1:])), 1)
+        self.assertEqual(self.old_coach(other_morning), self.first.pk, '規則 2A：別張單已排好的課不挪動')
+        self.assertFalse(other_morning.group.revisions.exists())
+
+    def test_a_new_order_never_displaces_another_customers_unpublished_auto_lesson(self):
         old = self.reservation_for([MIXED[1]], template=self.restrict(self.first, self.third),
                                    coach=self.first, status='auto_assigned')
-        clock = [0]
-        real_record = order_scheduler.record_order_revision
-
-        def expire(*args, **kwargs):
-            real_record(*args, **kwargs)
-            clock[0] = 2
-
-        with patch.object(order_scheduler, 'monotonic', side_effect=lambda: clock[0]), patch.object(
-            order_scheduler, 'record_order_revision', side_effect=expire,
-        ):
-            success, report = assign_coachs([target])
+        target = self.reservation_for([MIXED[1]], template=self.restrict(self.first))
+        success, report = assign_coachs([target])
         self.assertFalse(success)
-        self.assertIn('逾時', report['error'])
-        self.assertEqual(self.assignments(target), [(None, False)])
         self.assertEqual(self.old_coach(old), self.first.pk)
+        self.assertEqual(self.assignments(target), [(None, False)])
         self.assertFalse(old.group.revisions.exists())
+        Reservation.objects.filter(pk=old.pk).update(scheduling_locked=False)
+        self.assertFalse(assign_coachs([target])[0], '解鎖也不會被挪動')
+        self.assertEqual(self.old_coach(old), self.first.pk)
+
+    def test_fairness_only_chooses_among_candidates_that_keep_the_rule(self):
+        self.template.allowed_coaches.set([self.first, self.second, self.third])
+        # 第二天只有第二、三位有空；第一天與第三天三位都有空。
+        self.leave(self.first, DAYS[1])
+        # 讓第一位本季時數最少（公平分配最想選他），第二、三位都超過帶寬。
+        for coach in (self.second, self.third):
+            for offset in range(1, 6):
+                self.reservation_for([(DAYS[0] - timedelta(days=offset), 8, 16)], coach=coach, status='auto_assigned')
+        target = self.order(MIXED)
+        self.assertTrue(assign_coachs([target])[0])
+        coaches = self.coaches_of(target)
+        runs = [coach for index, coach in enumerate(coaches) if index == 0 or coach != coaches[index - 1]]
+        self.assertLessEqual(len(runs), 2, f'公平分配想挑最少時數的教練，但同單最多換一次：{coaches}')
+        self.assertEqual(len(set(runs)), len(runs), '不可 A→B→A')
+
+    # ---- 獨立審查第 1 輪（第 4、7 條）----
+
+    def equalize_season_hours(self):
+        """第一位同週已有工時、第二位的同樣工時在較早的週：整季時數相同（公平分配不介入），只有每週工時不同。"""
+        self.reservation_for([(DAYS[0] - timedelta(days=2), 8, 12)], coach=self.first, status='auto_assigned')
+        # 賽季 11/1 起；11/2、11/3 與目標訂單不同週，但同賽季。
+        for offset in (9, 8):
+            self.reservation_for([(DAYS[0] - timedelta(days=offset), 8, 12)], coach=self.second, status='auto_assigned')
+
+    def test_extra_lessons_of_an_order_keep_the_coach_who_already_has_the_order(self):
+        group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        existing = self.order([(DAYS[0], 8, 12)], coach=self.first, status='auto_assigned')
+        existing.group = group
+        existing.save(update_fields=['group'])
+        # 第一位已有同單前一堂，本週工時比第二位多；沒有 fixed 時排課器會改選第二位。
+        self.equalize_season_hours()
+        target = self.order([(DAYS[1], 8, 12)])
+        target.group = group
+        target.save(update_fields=['group'])
+        self.assertTrue(assign_coachs([target])[0])
+        self.assertEqual(self.assignments(target)[-1][0], self.first.pk, '增量加課要沿用同單原教練')
+
+    def test_solver_keeps_one_coach_for_non_consecutive_days_of_one_order(self):
+        target = self.order([(DAYS[0], 8, 12), (DAYS[2], 8, 12)])
+        rows = list(order_scheduler._reservations([target.pk]))
+        parts = order_scheduler._new_parts(rows, order_scheduler._bookings([target.pk]), lambda: None)
+        self.assertEqual(len(parts), 2)
+        solution = order_scheduler._solve(parts, self.tenant.pk, lambda: None)
+        self.assertEqual(len({coach.pk for coach in solution.values()}), 1, 'Day 1 + Day 3 兩位都空時不可主動拆成兩位')
+
+    def test_solver_counts_fixed_lessons_of_the_same_order_as_a_switch(self):
+        group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        existing = self.order([(DAYS[0], 8, 12)], coach=self.first, status='auto_assigned')
+        existing.group = group
+        existing.save(update_fields=['group'])
+        target = self.order([(DAYS[2], 8, 12)])
+        target.group = group
+        target.save(update_fields=['group'])
+        # 第二位本週完全沒課，工時成本較低；沿用原教練的優先權要高過工時。
+        self.equalize_season_hours()
+        rows = list(order_scheduler._reservations([target.pk]))
+        parts = order_scheduler._new_parts(rows, order_scheduler._bookings([target.pk]), lambda: None)
+        fixed = order_scheduler._fixed_coach_entries({group.pk}, {target.pk})
+        self.assertEqual({entry[3] for entry in fixed[group.pk]}, {self.first.pk})
+        solution = order_scheduler._solve(parts, self.tenant.pk, lambda: None, fixed)
+        self.assertEqual(solution[0].pk, self.first.pk)
+
+    def test_shared_class_lessons_are_not_used_as_fixed_coach_entries(self):
+        from .models import SharedCourseClass
+
+        group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        shared = self.order([(DAYS[0], 8, 12)], coach=self.first, status='auto_assigned')
+        shared.group = group
+        shared.save(update_fields=['group'])
+        self.assertIn(group.pk, order_scheduler._fixed_coach_entries({group.pk}))
+        shared_class = SharedCourseClass.objects.create(
+            client=self.tenant, campus=self.campus, resort=self.resort, template=self.template, date=DAYS[0],
+            start_time=time(8), end_time=time(12), ability_level='no_exp',
+        )
+        Reservation.objects.filter(pk=shared.pk).update(shared_course_class=shared_class)
+        self.assertNotIn(group.pk, order_scheduler._fixed_coach_entries({group.pk}))
+
+    def test_reassigning_after_a_coach_declines_keeps_one_coach_per_day(self):
+        from .scheduler import reassign_single_reservation
+
+        self.template.allowed_coaches.set([self.first, self.second, self.third])
+        day = DAYS[0]
+        group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        morning = self.order([(day, 8, 12)], coach=self.first, status='auto_assigned')
+        morning.group = group
+        morning.save(update_fields=['group'])
+        afternoon = self.order([(day, 12, 16)], coach=self.second, status='pending_coach_confirmation')
+        afternoon.group = group
+        afternoon.save(update_fields=['group'])
+        # 下午教練拒絕後改派：同一天上午是第一位，只能改派給第一位。
+        self.reservation_for([(day, 12, 16)], template=self.template, coach=self.first, status='manually_assigned')
+        # 第一位下午被別人占住 → 沒有符合 1A 的教練，不可改成第三位而造成同日兩位教練。
+        self.assertFalse(reassign_single_reservation(afternoon.pk))
+        afternoon.refresh_from_db()
+        self.assertNotEqual(afternoon.preferred_coach_id, self.third.pk)
 
 
 class MixedOrderCheckoutTests(TestCase):
@@ -683,9 +763,9 @@ class MixedOrderCheckoutTests(TestCase):
 
 @skipUnlessDBFeature('has_select_for_update')
 class OrderSchedulerConcurrencyTests(SchedulerOrders, TransactionTestCase):
-    def test_concurrent_orders_serialize_before_reoptimizing_the_same_old_course(self):
-        old = self.reservation_for([MIXED[1]], template=self.restrict(self.first, self.third),
-                                   coach=self.first, status='auto_assigned')
+    def test_concurrent_orders_serialize_for_the_only_eligible_coach(self):
+        # Rule 2A: nobody else's lesson is moved, so two orders racing for the only
+        # eligible coach must be serialized: one wins, the other fails untouched.
         template = self.restrict(self.first)
         targets = [self.reservation_for(MIXED, template=template) for _ in range(2)]
         start = Barrier(2, timeout=10)
@@ -705,6 +785,4 @@ class OrderSchedulerConcurrencyTests(SchedulerOrders, TransactionTestCase):
         for target, (success, report) in zip(targets, results):
             self.assertEqual(self.assignments(target), [(self.first.pk, True) if success else (None, False)] * 3)
             if success:
-                self.assertEqual(report['displaced_reservation_ids'], [old.pk])
-        self.assertEqual(self.old_coach(old), self.third.pk)
-        self.assertEqual(old.group.revisions.count(), 1)
+                self.assertFalse(report.get('displaced_reservation_ids'))

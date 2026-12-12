@@ -38,6 +38,7 @@ class ScheduleCalendarHoldsTests(StaffHoldFixture, TestCase):
 
     def test_live_hold_appears_with_documented_fields_and_coach(self):
         coach = Coach.objects.create(client=self.tenant, name='保留教練')
+        coach.campuses.add(self.campus)  # a designated coach must belong to the link's campus
         cart = self.cart_for(self.day)
         cart[0]['coach'] = coach.pk
         cart[0].pop('totalPrice')
@@ -142,6 +143,7 @@ class ScheduleCalendarHoldsTests(StaffHoldFixture, TestCase):
         template.resorts.add(resort)
         foreign_coach = Coach.objects.create(client=foreign, name='他租戶教練')
         own_coach = Coach.objects.create(client=self.tenant, name='本租戶教練')
+        own_coach.campuses.add(self.campus)
         creator = get_user_model().objects.create_user('foreign-creator')
         foreign_link = StaffBookingLink.objects.create(
             client=foreign, campus=campus, created_by=creator, title='他租戶連結',
@@ -198,6 +200,7 @@ class ScheduleCalendarHoldsTests(StaffHoldFixture, TestCase):
 
     def test_coach_without_a_name_falls_back_to_a_numbered_label(self):
         coach = Coach.objects.create(client=self.tenant, name=None)
+        coach.campuses.add(self.campus)
         self.take_hold(cart=self.designated_cart(self.day, coach))
         self.assertEqual(self.calendar()['holds'][0]['coaches'], [{'id': coach.pk, 'name': f'教練 #{coach.pk}'}])
 
@@ -208,6 +211,8 @@ class ScheduleCalendarHoldsTests(StaffHoldFixture, TestCase):
             return len(ctx)
 
         coaches = [Coach.objects.create(client=self.tenant, name=f'教練{i}') for i in range(6)]
+        for coach in coaches:
+            coach.campuses.add(self.campus)
         for offset in range(2):
             self.take_hold(cart=self.designated_cart(self.day + timedelta(days=offset), coaches[offset]))
         few = count()

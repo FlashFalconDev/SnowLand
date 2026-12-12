@@ -19,7 +19,7 @@ from Client.models import Client
 
 
 def reference_lesson_units(lessons, assignments):
-    """lesson_units() as it was before this change; the grouping must stay identical."""
+    """Independent reference for lesson_units(): groups by course type (not template), so full-day and half-day lessons of one order can combine."""
     if assignments is None:
         return [[lesson] for lesson in lessons]
     grouped = defaultdict(list)
@@ -27,7 +27,7 @@ def reference_lesson_units(lessons, assignments):
         template = lesson.slot.template
         coach = assignments.get(lesson.row_number)
         identity = (
-            lesson.resort.pk, template.pk, lesson.people, tuple(sorted(lesson.abilities.items())),
+            lesson.resort.pk, template.course_type_id, lesson.people, tuple(sorted(lesson.abilities.items())),
             lesson.learner_names, lesson.language, coach.pk if coach else None,
             lesson.designated, getattr(lesson.coach, 'pk', None),
             lesson.equipment, lesson.discount_note,
@@ -42,7 +42,9 @@ def reference_lesson_units(lessons, assignments):
 
 
 RESORT = SimpleNamespace(pk=1)
-TEMPLATE = SimpleNamespace(pk=7)
+TEMPLATE = SimpleNamespace(pk=7, course_type_id=3)
+HALF_TEMPLATE = SimpleNamespace(pk=8, course_type_id=3)
+OTHER_TYPE_TEMPLATE = SimpleNamespace(pk=9, course_type_id=4)
 COACH_A = SimpleNamespace(pk=11, name='Coach A')
 COACH_B = SimpleNamespace(pk=12, name='Coach B')
 
@@ -175,6 +177,35 @@ class SplitReasonTests(SimpleTestCase):
         self.assertEqual([item['message_zh'] for item in issues], [
             '第 3、5 列與第 4 列未合併為同一組：教練不同（第 3、5 列：Coach A；第 4 列：Coach B）。',
         ])
+
+    def test_full_and_half_day_on_different_days_form_one_unit(self):
+        days = [date(2027, 1, 26) + timedelta(days=offset) for offset in range(3)]
+        lessons = [
+            lesson(3, days[0]), lesson(4, days[1], slot=SimpleNamespace(template=HALF_TEMPLATE, date=days[1], start_time=time(9))),
+            lesson(5, days[2]),
+        ]
+        self.assertEqual([[item.row_number for item in unit] for unit in lesson_units(lessons, {})], [[3, 4, 5]])
+        self.assertEqual(split_reason_issues('K', lessons, {}), [])
+
+    def test_full_and_half_day_on_same_day_stay_separate(self):
+        day = date(2027, 1, 26)
+        lessons = [lesson(3, day), lesson(4, day, slot=SimpleNamespace(template=HALF_TEMPLATE, date=day, start_time=time(13)))]
+        self.assertEqual([[item.row_number for item in unit] for unit in lesson_units(lessons, {})], [[3], [4]])
+
+    def test_different_course_type_still_splits_and_is_reported(self):
+        days = [date(2027, 1, 26), date(2027, 1, 27)]
+        lessons = [lesson(3, days[0]), lesson(4, days[1], slot=SimpleNamespace(template=OTHER_TYPE_TEMPLATE, date=days[1], start_time=time(9)))]
+        self.assertEqual([[item.row_number for item in unit] for unit in lesson_units(lessons, {})], [[3], [4]])
+        self.assertEqual([item['message_zh'] for item in split_reason_issues('K', lessons, {})], [
+            '第 3 列與第 4 列未合併為同一組：課程類型不同。',
+        ])
+
+    def test_resort_and_people_differences_still_split(self):
+        days = [date(2027, 1, 26), date(2027, 1, 27)]
+        for changes in ({'resort': SimpleNamespace(pk=2)}, {'people': 3, 'abilities': {'no_exp': 3}}):
+            with self.subTest(changes=changes):
+                lessons = [lesson(3, days[0]), lesson(4, days[1], **changes)]
+                self.assertEqual(len(lesson_units(lessons, {})), 2)
 
     def test_assigned_coach_without_name_is_shown_by_id(self):
         days = [date(2027, 1, 26) + timedelta(days=offset) for offset in range(2)]

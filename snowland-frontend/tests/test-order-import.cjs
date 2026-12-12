@@ -25,7 +25,7 @@ const overpaid = issue('order_price_gap', 'warning', '待退款 200 元，匯入
 const preview = {
   batch_id: 17, status: 'previewed',
   summary: {
-    staging_version: 1, pending: 3, orders: 3, lessons: 4, amount: 3000, errors: 1, full: 1, closed: 1, skipped_examples: 2,
+    staging_version: 2, pending: 3, orders: 3, lessons: 4, amount: 3000, errors: 1, full: 1, closed: 1, skipped_examples: 2,
     committable: 1, warning_orders: 2, blocked_orders: 1, skipped_full: 1, already_imported: 0, full_amount: 1200,
   },
   row_results: [
@@ -252,6 +252,34 @@ async function verify() {
       review: operation => { reviews.push(JSON.parse(JSON.stringify(operation))); return Promise.resolve(true) } })
   }
   assert.match(renderToStaticMarkup(pendingCard()), /2026-12-20 09:00–12:00 · 私人課 · 測試雪場/)
+  // Merged groups: multi-lesson orders label each lesson with its group, hours and course fee; a single lesson stays plain.
+  const grouped = {
+    ...pending,
+    lesson_details: [
+      { row_number: 6, date: '2026-12-20', start: '09:00', end: '15:00', course: '全天', resort: '測試雪場', coach: null,
+        group: 1, duration_hours: 6, course_fee: 1800 },
+      { row_number: 7, date: '2026-12-22', start: '09:00', end: '12:00', course: '半天', resort: '測試雪場', coach: null,
+        group: 1, duration_hours: 3, course_fee: 1000 },
+      { row_number: 8, date: '2026-12-23', start: '09:00', end: '12:00', course: '半天', resort: '測試雪場', coach: null,
+        group: 2, duration_hours: 3, course_fee: 1000 },
+    ],
+  }
+  cursor = 0
+  const groupedHtml = renderToStaticMarkup(reviewContext.exports.PendingOrder({ batchId: 17, order: grouped, busy: false, review: () => Promise.resolve(true) }))
+  assert.match(groupedHtml, /第 1 組 · [\s\S]*?第 6 列 · 2026-12-20 09:00–15:00 · 全天（6 小時） · 課程費 \$?1,800/)
+  assert.match(groupedHtml, /第 1 組 · [\s\S]*?第 7 列 · 2026-12-22 09:00–12:00 · 半天（3 小時） · 課程費 \$?1,000/)
+  assert.match(groupedHtml, /第 2 組 · [\s\S]*?第 8 列/)
+  const single = { ...pending, lesson_details: [{ ...grouped.lesson_details[0] }] }
+  cursor = 0
+  const singleHtml = renderToStaticMarkup(reviewContext.exports.PendingOrder({ batchId: 17, order: single, busy: false, review: () => Promise.resolve(true) }))
+  assert.doesNotMatch(singleHtml, /第 1 組/)
+  assert.match(singleHtml, /全天（6 小時） · 課程費/)
+  assert.doesNotMatch(renderToStaticMarkup(pendingCard()), /客人指定/, '沒有客人指定時不顯示標籤')
+  // 客人指定的列在預覽上要標出誰被指定，審查的人才分得出它和一般人工排定。
+  const designatedOrder = { ...pending, lesson_details: [{ ...pending.lesson_details[0], designated: true, requested_coach: 'Elma' }] }
+  cursor = 0
+  assert.match(renderToStaticMarkup(reviewContext.exports.PendingOrder({ batchId: 17, order: designatedOrder, busy: false,
+    review: () => Promise.resolve(true) })), /客人指定：Elma/)
   // Review cards name the columns of each issue, like the preview table and the result list.
   assert.match(renderToStaticMarkup(pendingCard()), /第 6 列 · 欄位：指定教練 · 教練已佔用/)
   assert.match(renderToStaticMarkup(pendingCard()), /第 6 列 · 欄位：付款狀態、付款方式 · 「付款狀態」（R 欄）請填選項中的值：已付款/)

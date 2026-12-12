@@ -25,7 +25,6 @@ from django.contrib.auth.models import User
 from django.contrib.auth.tokens import default_token_generator
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.core.mail import EmailMessage
 from django.core.validators import validate_email
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
@@ -83,6 +82,7 @@ from .payment_access import can_access_payment, payment_url_for_group
 from .staff_link_snapshot import public_staff_cart_snapshot
 from .staff_link_holds import release_holds
 from .newebpay_settings import order_card_allowed, order_gateway
+from .password_reset_email import build_password_reset_message
 from .scheduling_metrics import Source as SchedulingSource, collect_scheduling_metrics, measure_scheduling
 from .trails import trail_names_as_list
 from snowland.settings import RUN_HOST
@@ -1223,6 +1223,26 @@ class CoachListAPI(APIView):
                 parsed_dates.append(parsed_date)
         return parsed_dates
 
+    def _requested_campus_id(self, request, tenant):
+        token = request.GET.get('staff_link')
+        if token:
+            try:
+                campus_id = StaffBookingLink.objects.filter(
+                    client=tenant, token=UUID(token),
+                ).values_list('campus_id', flat=True).first()
+            except ValueError:
+                campus_id = None
+            if campus_id:
+                return campus_id
+        raw = request.GET.get('campus_id') or request.GET.get('campusId')
+        if not raw:
+            return None
+        try:
+            campus_id = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return Campus.objects.filter(pk=campus_id, client=tenant).values_list('pk', flat=True).first()
+
     def _get_requested_session(self, request, tenant):
         session_id = (
             request.GET.get('timeSlot') or
@@ -1334,20 +1354,24 @@ class CoachListAPI(APIView):
             if user_profile:
                 is_manager = user_profile.is_manager
 
-        # 根據權限查詢教練
-        if is_manager:
-            coaches = Coach.objects.filter(id__in=coach_ids)
-        else:
-            # 一般用戶顯示主動接課與需確認接課；不可接課仍排除
-            coaches = Coach.objects.filter(
-                id__in=coach_ids,
-                availability_status__in=['active', 'passive']
-            )
-
         # This is the customer booking picker, including when staff previews it.
         # Console manual assignment uses a separate, campus-scoped endpoint.
-        coaches = coaches.filter(customer_selectable=True, client=tenant)
-        coaches = list(coaches)
+        coaches = list(Coach.objects.filter(id__in=coach_ids, customer_selectable=True, client=tenant))
+        # Campus, language and availability follow the scheduler's designated-coach
+        # rules, so every coach listed here can actually be scheduled.
+        from .scheduler import campus_coach_ids, coach_profile_reasons
+        campus_id = self._requested_campus_id(request, tenant)
+        if campus_id is None and (request.GET.get('campus_id') or request.GET.get('campusId') or request.GET.get('staff_link')):
+            # 明確帶了校區卻找不到（不存在或不屬於這所學校）：不可降級成不篩校區而列出全校區教練。
+            return Response({'coach_list': [], 'courses': [], 'unavailable_reason_zh': '找不到所選校區，請重新選擇校區'})
+        language = request.GET.get('language') or None
+        campus_coaches = campus_coach_ids([coach.pk for coach in coaches], campus_id, tenant.pk)
+        coaches = [
+            coach for coach in coaches
+            if not coach_profile_reasons(
+                coach, client_id=tenant.pk, campus_id=campus_id, language=language, campus_coaches=campus_coaches,
+            )
+        ]
         slots = [
             Slot(requested_session.template, day, requested_session.start_time, requested_session.end_time)
             for day in requested_dates
@@ -2710,10 +2734,10 @@ class CreateReservationAPI(APIView):
         except (PriceCalculationError, ValueError, TenantResolutionError) as e:
             transaction.set_rollback(True)
             # 算價失敗 / 前後端對帳不一致 / 租戶解析失敗 → 拒單,且明確告知前端原因
-            return Response({
-                'code': 400,
-                'msg': str(e)
-            }, status=status.HTTP_400_BAD_REQUEST)
+            data = {'code': 400, 'msg': str(e)}
+            if getattr(e, 'reason_codes', None):
+                data['reason_codes'] = e.reason_codes
+            return Response(data, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
             transaction.set_rollback(True)
             return Response({
@@ -2893,6 +2917,12 @@ class CreateReservationAPI(APIView):
             if not coach_matches_course_template(coach_instance, course_template):
                 rule_label = course_template_restriction_label(course_template) or '指定教練限制'
                 raise ValueError(f'此課程模板需要符合教練條件（{rule_label}），請重新選擇教練')
+            from .scheduler import require_coach_profile
+            # Same campus, language and availability rules as the scheduler.
+            require_coach_profile(
+                coach_instance, client_id=group.client_id, campus_id=group.campus_id,
+                language=item.get('language', 'zh') or 'zh',
+            )
         selected_session_start = first_course.get('timeSlotStart')
         if not selected_session_start and first_course.get('timeSlotId'):
             session = CourseSession.objects.filter(id=first_course.get('timeSlotId')).first()
@@ -5242,14 +5272,9 @@ class MemberAuthAPI(APIView):
             if user:
                 uid = urlsafe_base64_encode(force_bytes(user.pk))
                 token = default_token_generator.make_token(user)
-                reset_url = request.build_absolute_uri(
-                    f'/{client_code or "snowland"}/membership?reset_uid={uid}&reset_token={token}'
-                )
                 try:
-                    send_tenant_email(EmailMessage(
-                        f'{tenant.name} 會員密碼重設',
-                        f'請開啟以下連結重設密碼：\n{reset_url}',
-                        to=[user.email],
+                    send_tenant_email(build_password_reset_message(
+                        tenant.name, client_code, uid, token, user.email,
                     ), client_id=tenant.pk)
                 except Exception as exc:
                     record_email_failure(tenant.pk, 'password_reset', exc)
