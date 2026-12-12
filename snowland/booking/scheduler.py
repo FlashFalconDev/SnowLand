@@ -9,6 +9,7 @@ from django.db.models import F, Max, Min, Q
 from .models import Reservation, Booking
 from .capacity import coach_occupancy_bookings, held_coach_slots
 from .order_testing import exclude_test_orders
+from .schedule_publication import photo_lessons
 from .season_fairness import TIED, load_season_fairness
 from Coach.models import (
     Coach, CoachResort, CoachCourseLevel, CoachLeaveRequest,
@@ -1304,6 +1305,22 @@ def send_gmail(subject, body, to_email, *, client_id):
     send_tenant_email(EmailMessage(subject, body, to=[to_email]), client_id=client_id)
     return 'ok'
 
+def _reassign_by_splitting(reservation):
+    """No single coach fits a merged multi-lesson reservation: reuse the order scheduler, which keeps one
+    coach first and only splits per lesson template when it has to (小陌 2026-12-13). Rejected coaches are honoured."""
+    if reservation.bookings.live().count() < 2:
+        return False
+    # Photo reservations are skipped by the order scheduler (it returns success without assigning), so never split them.
+    if reservation.bookings.live().filter(photo_lessons()).exists():
+        return False
+    Reservation.objects.filter(pk=reservation.pk).update(status='created', preferred_coach=None)
+    reservation.bookings.live().update(is_scheduled=False)
+    success, _ = assign_coachs([reservation], new_order=False, fallback=True)
+    reservation.refresh_from_db()
+    # "success" alone can mean nothing was assigned; only a real coach counts.
+    return bool(success and reservation.preferred_coach_id)
+
+
 def reassign_single_reservation(reservation_id):
     """
     重新排課單個預約，不影響其他預約
@@ -1347,6 +1364,8 @@ def reassign_single_reservation(reservation_id):
         automatic_only=True,
     )
     if not feasible_coaches:
+        if _reassign_by_splitting(reservation):
+            return True
         print(f"預約 {reservation_id} 沒有可行的教練，設為需要人工處理")
         reservation.status = 'auto_assignment_failed'  # 需人工排定教練
         reservation.preferred_coach = None
@@ -1444,7 +1463,9 @@ def reassign_single_reservation(reservation_id):
         else:
             print(f"教練 {coach.name} 有時間衝突，跳過")
     
-    # 7. 如果所有教練都無法分配，恢復原狀態並設為需人工處理
+    # 7. 單一教練排不下：改走逐堂拆教練（同教練優先、真的不行才拆），仍不行才轉人工
+    if _reassign_by_splitting(reservation):
+        return True
     print(f"無法為預約 {reservation_id} 找到合適的教練")
     
     reservation.preferred_coach_id = original_coach_id

@@ -494,7 +494,7 @@ def unit_identity(lesson, assignments):
     template = lesson.slot.template
     coach = assignments.get(lesson.row_number)
     return (
-        lesson.resort.pk, template.pk, lesson.people, tuple(sorted(lesson.abilities.items())),
+        lesson.resort.pk, template.course_type_id, lesson.people, tuple(sorted(lesson.abilities.items())),
         lesson.learner_names, lesson.language, coach.pk if coach else None,
         lesson.designated, getattr(lesson.coach, 'pk', None),
         lesson.equipment, lesson.discount_note,
@@ -503,7 +503,7 @@ def unit_identity(lesson, assignments):
 
 # Labels for each unit_identity() position. Learner names are only reported as different.
 SPLIT_REASONS = (
-    ('雪場不同', RESORT), ('課程不同', TEMPLATE), ('人數不同', PEOPLE), ('學員程度不同', ABILITY), ('學員姓名不同', NAMES),
+    ('雪場不同', RESORT), ('課程類型不同', TEMPLATE), ('人數不同', PEOPLE), ('學員程度不同', ABILITY), ('學員姓名不同', NAMES),
     ('語言不同', LANGUAGE), ('教練不同', COACH), ('客人指定狀態不同', CUSTOMER_COACH), ('指定教練欄不同', COACH),
     ('協助狀況不同', EQUIPMENT), ('扣內容不同', DISCOUNT_NOTE),
 )
@@ -582,6 +582,8 @@ def split_reason_issues(key, lessons, assignments):
 
 def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_snapshot,
                  assignments=None, inherited_payment=None, manual_reasons=None, overbook_reason=None):
+    from booking.api_views import representative_course_template
+
     contact = order.contact
     balance = order.balance_amount
     user = member_for_order(tenant, order)
@@ -603,7 +605,9 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
     ]
     for index, unit in enumerate(lesson_units(order.lessons, assignments)):
         lesson = unit[0]
-        template = lesson.slot.template
+        # One unit may mix templates (e.g. full-day and half-day on different days). Like online
+        # booking, the reservation carries the representative template while every lesson keeps its own.
+        template = representative_course_template([row.slot.template for row in unit])
         coach = lesson.coach if assignments is None else assignments.get(lesson.row_number)
         status = 'manual_assignment_needed'
         manual_reason = None
@@ -632,9 +636,10 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
         )
         bookings = []
         for row in unit:
+            row_template = row.slot.template
             booking = Booking.objects.create(
-                reservation=reservation, course_template=template, course_type=template.course_type.name,
-                course_name=template.name, date=row.slot.date, start_time=row.slot.start_time, end_time=row.slot.end_time,
+                reservation=reservation, course_template=row_template, course_type=row_template.course_type.name,
+                course_name=row_template.name, date=row.slot.date, start_time=row.slot.start_time, end_time=row.slot.end_time,
                 is_scheduled=bool(coach), fee_snapshot={
                     'course': row.course_fee, 'coach': row.coach_fee or 0,
                     'coach_fee_known': row.coach_fee is not None, 'addon': row.addon_fee,
@@ -715,13 +720,14 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
         )
     scheduling, split_coaches = schedule_imported_lessons(batch, group, schedule_lessons)
     if assignments is not None:
-        ordered = sorted(order.lessons, key=lambda row: (row.slot.date, row.slot.start_time))
-        split_coaches = any(
-            not left.coach and not right.coach and (right.slot.date - left.slot.date).days <= 1
-            and assignments.get(left.row_number) != assignments.get(right.row_number)
-            and assignments.get(left.row_number) is not None and assignments.get(right.row_number) is not None
-            for left, right in zip(ordered, ordered[1:])
-        )
+        # Lessons that share every unit_identity() field except the coach (any gap between days, or the same day)
+        # but were given different coaches.
+        by_identity = defaultdict(set)
+        for lesson in order.lessons:
+            coach = assignments.get(lesson.row_number)
+            if not lesson.coach and coach:
+                by_identity[unit_identity(lesson, {})].add(coach.pk)
+        split_coaches = any(len(coaches) > 1 for coaches in by_identity.values())
     if split_coaches:
         reason += '\n' + SPLIT_COACH_WARNING
     revision = record_order_revision(

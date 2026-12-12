@@ -34,6 +34,9 @@ export interface ImportOrderResult {
     course: string
     resort: string
     coach: string | null
+    duration_hours?: number
+    course_fee?: number
+    group?: number
     /** 匯入檔的「客人指定教練」欄有值：客人指定，與一般人工排定不同。 */
     designated?: boolean
     requested_coach?: string | null
