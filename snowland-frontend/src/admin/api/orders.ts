@@ -525,7 +525,7 @@ export interface OrderAmendmentQuote {
     is_preferred_coach: boolean; preferred_coach_id: number | null
     courses: (OrderAmendmentCourse & { template_name: string })[]
     course_fee: number; coach_fee: number; language_fee: number; equipment_fee: number; discount_amount: number
-    addon_fee: number | null
+    addon_fee: number | null; addon_already_included?: boolean
     resort_change: OrderAmendmentResortChange | null
     coach_availability?: { message: string; blocked: boolean; candidates: { id: number; name: string }[]; selected_coach_id?: number } | null
     previous_amount: number; new_amount: number; price_basis_changed: boolean

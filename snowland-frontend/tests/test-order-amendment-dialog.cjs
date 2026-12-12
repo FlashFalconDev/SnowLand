@@ -146,6 +146,13 @@ async function main(){
   assert.equal(coachUi.calls[2][2].changes[0].reprice_coach_fee,true)
   assert.equal(coachUi.calls[2][2].quote_token,'new-signed')
 
+  const includedQuote=addon_already_included=>({...quote,items:[{...quote.items[0],addon_fee:1200,addon_already_included}]})
+  const includedUi=harness([1,draft,includedQuote(true),null,'QA原因',false,false,false,'',false])
+  assert.match(renderMarkup(includedUi.render()),/此單匯入時已含加購協助 NT\$ 1,200，本次不重複收費/)
+  const normalUi=harness([1,draft,includedQuote(false),null,'QA原因',false,false,false,'',false])
+  assert.doesNotMatch(renderMarkup(normalUi.render()),/本次不重複收費/)
+  assert.match(renderMarkup(normalUi.render()),/隨單加購 NT\$ 1,200/)
+
   const resortTemplate={id:5,name:'QA 模板',duration_hours:3,is_active:true}
   const targetTemplate={...resortTemplate,id:6,name:'QA 目標模板'}
   const resortItem={...coachItem,resort_id:11,templates:[resortTemplate],discount_amount:500,

@@ -1,4 +1,5 @@
 import uuid
+from unittest.mock import patch
 from django.contrib.auth.models import User
 from django.test import TestCase
 from rest_framework.test import APIClient
@@ -84,6 +85,54 @@ class AmendmentBalanceTests(TestCase):
         self.row.refresh_from_db();self.payment.refresh_from_db()
         self.assertEqual(self.row.status,'settled');self.assertEqual(self.payment.status,'paid')
         self.assertEqual(self.member_api.post(self.member_url,self.payload('refund_account',bank=bank),format='json').status_code,409)
+
+    def _to_refund_account_due(self):
+        self.report()
+        self.assertEqual(self.api.post(self.staff_url,self.payload('confirm_topup',confirmed=True,note='QA補款已核對'),format='json').status_code,200)
+        body=fixtures.OrderAmendmentConfirmTests.body(self,number_of_people=1,equipment=None,retained_member_ids=[self.member.pk])
+        self.assertEqual(self.api.post(self.url_confirm,body,format='json').status_code,201)
+        self.row=OrderAmendment.objects.order_by('-pk').first()
+        self.assertEqual((self.row.balance_amount,self.row.status),(-2000,'refund_account_due'))
+
+    def test_staff_can_settle_refund_account_due_without_member_bank(self):
+        self._to_refund_account_due()
+        self.assertEqual(self.member_api.post(self.member_url,self.payload('confirm_refund',confirmed=True,note='QA會員不可'),format='json').status_code,403)
+        self.assertEqual(self.api.post(self.staff_url,self.payload('confirm_refund',confirmed=False,note='QA'),format='json').status_code,400)
+        self.assertEqual(self.api.post(self.staff_url,self.payload('confirm_refund',confirmed=True),format='json').status_code,400)
+        response=self.api.post(self.staff_url,self.payload('confirm_refund',confirmed=True,note='QA客人未填帳戶，已系統外退款'),format='json')
+        self.assertEqual(response.status_code,200,getattr(response,'data',None))
+        self.row.refresh_from_db();self.payment.refresh_from_db()
+        self.assertEqual(self.row.status,'settled');self.assertEqual(self.row.settled_by_id,self.superuser.pk);self.assertEqual(self.payment.status,'paid')
+        event=self.row.events.latest('pk')
+        self.assertEqual((event.action,event.previous_status,event.status),('confirm_refund','refund_account_due','settled'))
+        self.assertEqual(event.payload['note'],'QA客人未填帳戶，已系統外退款')
+
+    def test_refund_account_due_settlement_is_idempotent_and_rejects_second_click(self):
+        self._to_refund_account_due()
+        body=self.payload('confirm_refund',confirmed=True,note='QA系統外退款')
+        first=self.api.post(self.staff_url,body,format='json')
+        again=self.api.post(self.staff_url,body,format='json')
+        self.assertEqual(first.status_code,200,getattr(first,'data',None));self.assertEqual(again.status_code,200,getattr(again,'data',None))
+        self.assertTrue(again.data['duplicate'])
+        self.assertEqual(self.row.events.filter(action='confirm_refund').count(),1)
+        other=self.api.post(self.staff_url,self.payload('confirm_refund',confirmed=True,note='QA第二次點擊'),format='json')
+        self.assertEqual(other.status_code,409)
+        self.assertEqual(self.row.events.filter(action='confirm_refund').count(),1)
+
+    def test_partial_cancel_refund_account_due_requires_order_refunds_permission(self):
+        self._to_refund_account_due()
+        revision=self.row.revision;revision.snapshot={**revision.snapshot,'adjustment_details':{'kind':'partial_cancel'}};revision.save()
+        with patch('booking.amendment_balances.user_has_admin_permission',return_value=False):
+            response=self.api.post(self.staff_url,self.payload('confirm_refund',confirmed=True,note='QA缺退款權限'),format='json')
+        self.assertEqual(response.status_code,403)
+        self.row.refresh_from_db();self.assertEqual(self.row.status,'refund_account_due')
+
+    def test_refund_account_due_settlement_still_checks_refund_cap(self):
+        self._to_refund_account_due()
+        revision=self.row.revision;revision.snapshot={**revision.snapshot,'adjustment_details':{'kind':OrderAmendment.NEGOTIATED_RESORT_DIFFERENCE}};revision.save()
+        response=self.api.post(self.staff_url,self.payload('confirm_refund',confirmed=True,note='QA超過上限'),format='json')
+        self.assertEqual(response.status_code,409)
+        self.row.refresh_from_db();self.assertEqual(self.row.status,'refund_account_due')
 
     def test_csrf_and_invalid_reference_or_unknown_fields_are_rejected(self):
         csrf=APIClient(enforce_csrf_checks=True);csrf.force_login(self.manager)
