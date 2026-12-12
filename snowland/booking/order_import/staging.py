@@ -37,7 +37,7 @@ STAGING_VERSION = 1
 REVIEW_CODES = {'price_mismatch', 'price_unavailable', 'lesson_price_gap', 'order_price_gap', 'equipment_pending',
                 'replacement_receipt', 'closed', 'full', 'manual_schedule', 'use_first_contact', 'use_first_campus',
                 'member_phone_review', 'member_changed_during_review', 'issues_changed_during_review'}
-MANUAL_ASSIGNMENT_CODES = {'coach_conflict', 'no_available_coach'}
+MANUAL_ASSIGNMENT_CODES = {'coach_conflict', 'no_available_coach', 'schedule_timeout'}
 PREVIEW_FIELDS = {
     CUSTOMER_COACH, COACH, CAMPUS, RESORT, TEMPLATE, DAY, START, END, PEOPLE, ABILITY,
     FEE, RECEIVED, ORIGINAL, DISCOUNT, COACH_FEE, ADDON_FEE, EQUIPMENT, LANGUAGE,
@@ -85,7 +85,10 @@ class Candidate:
                     {'row_number': lesson.row_number, 'date': lesson.slot.date.isoformat(),
                      'start': serialize(lesson.slot.start_time), 'end': serialize(lesson.slot.end_time),
                      'course': lesson.slot.template.name, 'resort': lesson.resort.display_name or lesson.resort.name,
-                     'coach': self.assignments[lesson.row_number].name if lesson.row_number in self.assignments else None}
+                     'coach': self.assignments[lesson.row_number].name if lesson.row_number in self.assignments else None,
+                     # 客人指定教練的列要在預覽上標出來，審查的人才不會把它當成一般人工排定。
+                     'designated': bool(lesson.designated),
+                     'requested_coach': lesson.coach.name if lesson.designated and lesson.coach else None}
                     for lesson in self.order.lessons
                 ],
             } if self.order else {}),
@@ -290,6 +293,7 @@ def proposed_assignments(tenant, candidates):
     dates = {lesson.slot.date for _, lesson in fixed}
     busy = manual_assignment_occupancy(coach_ids, dates, hold_client_id=tenant.pk) if coach_ids else defaultdict(list)
     planned = defaultdict(list)
+    holders = defaultdict(list)
     for designated in (True, False):
         eligible = defaultdict(list)
         for candidate, lesson in fixed:
@@ -310,6 +314,7 @@ def proposed_assignments(tenant, candidates):
             for index, (candidate, lesson, slot) in enumerate(lessons):
                 # Automatic orders must avoid eligible fixed slots, including conflicts awaiting review.
                 planned[coach_id].append(slot)
+                holders[coach_id].append((slot, candidate.first))
                 if is_conflict(*slot, (other for i, (_, _, other) in enumerate(lessons) if i != index)):
                     candidate.add_issue(
                         'coach_conflict', '同批次有同優先級的訂單指定此教練在重疊時段上課。',
@@ -343,15 +348,42 @@ def proposed_assignments(tenant, candidates):
                 continue
             automatic.append(lesson)
         if automatic and not has_error(candidate.issues):
-            assign_automatic(tenant, candidate, automatic, planned)
+            assign_automatic(tenant, candidate, automatic, planned, holders)
         if not has_error(candidate.issues) and not candidate.full:
             requested_slots.update(resort_slot(lesson) for lesson in order.lessons)
 
 
-def assign_automatic(tenant, candidate, automatic, planned):
+NO_COACH_MESSAGE = '這一堂沒有符合雪場、課程、語言與時段的可排教練。請調整教練或時段。'
+BUSY_MESSAGE = '可排的教練在這個時段都已有其他課程、保留或休假，沒有教練可接這一堂。請調整教練或時段。'
+TIMEOUT_MESSAGE = '試排逾時（不是沒有教練），這一堂還沒有排。請先建單待人工排課，或稍後重新核對。'
+CONTINUITY_MESSAGE = '同一張單最多只能換一次教練、同一天須同一位教練，這一堂在此限制下沒有教練可接。請調整教練或時段。'
+
+
+def occupied_message(rows):
+    labels = '、'.join(f'第 {row} 列' for row in sorted(rows))
+    return (f'可排的教練在這個時段被同批待確認的{labels}暫時占用（那些單還沒建立）。'
+            '請先確認或排除那些單後重新核對，或先建單待人工排課。')
+
+
+def assign_automatic(tenant, candidate, automatic, planned, holders):
+    """試排一張單的不指定課。
+
+    只把真的排不進的那一堂標成需人工（沒有教練、被同批待確認單占用、逾時、同單換教練限制），
+    其他堂照常排；整張單不會因為一堂失敗而全部失敗。
+    """
     days = {lesson.slot.date for lesson in automatic}
     check = _deadline_check(monotonic() + min(10, 2 * len(days)))
-    parts = []
+    flagged = {}
+    candidates = []
+    held = {}
+    unreached = list(automatic)
+    # 規則 1A：同一張單已固定（客人指定／人工排定）的堂次要算進換教練與同日同教練的限制。
+    # 預覽用的暫時預約都沒有訂單編號，所以同一張單共用鍵 None。
+    fixed_entries = [
+        (lesson.slot.date, lesson.slot.start_time, lesson.slot.end_time, candidate.assignments[lesson.row_number].pk)
+        for lesson in candidate.order.lessons if lesson.row_number in candidate.assignments
+    ]
+    fixed = {None: fixed_entries} if fixed_entries else None
     try:
         for lesson in automatic:
             booking = lesson_booking(tenant, candidate.order, lesson)
@@ -359,21 +391,71 @@ def assign_automatic(tenant, candidate, automatic, planned):
             choices = get_feasible_coaches(row.language, row.resort, row.course_type_id, row.max_ability_level,
                                           course_template=row.course_template, automatic_only=True, check=check)
             covered = coaches_covering_bookings([booking], [coach.pk for coach in choices], check=check)
-            choices = [coach for coach in choices if coach.pk in covered and not is_conflict(
-                booking.date, booking.start_time, booking.end_time, planned[coach.pk],
-            )]
-            parts.append(CoursePart(row, [booking], choices))
-        solution = _solve(parts, tenant.pk, days, check)
+            slot = (booking.date, booking.start_time, booking.end_time)
+            free, held_by = [], set()
+            for coach in choices:
+                if coach.pk not in covered:
+                    continue
+                if is_conflict(*slot, planned[coach.pk]):
+                    held_by.update(number for held, number in holders[coach.pk]
+                                   if is_conflict(*slot, [held]) and number != candidate.first)
+                else:
+                    free.append(coach)
+            unreached.remove(lesson)
+            held[lesson.row_number] = held_by
+            if free:
+                candidates.append((lesson, CoursePart(row, [booking], free)))
+            elif held_by:
+                flagged[lesson.row_number] = ('no_available_coach', occupied_message(held_by))
+            else:
+                flagged[lesson.row_number] = ('no_available_coach', NO_COACH_MESSAGE)
     except (ReoptimizationTimedOut, RecursionError):
-        solution = None
-    if solution is None:
-        for lesson in automatic:
-            candidate.add_issue('no_available_coach', '無可用教練可完成本單排課。請調整教練或時段。', COACH, row=lesson.row_number)
-        return
-    for index, coach in solution.items():
-        candidate.assignments[automatic[index].row_number] = coach
-        if not candidate.full:
-            planned[coach.pk].extend(parts[index].slots)
+        pass
+    for lesson in unreached:
+        flagged[lesson.row_number] = ('schedule_timeout', TIMEOUT_MESSAGE)
+
+    solved = {}
+    try:
+        # 先單獨看每一堂：可排的教練在那個時段都已有課或請假，就是真的沒有教練。
+        solvable = []
+        for lesson, part in candidates:
+            if _solve([part], tenant.pk, check, fixed) is None:
+                # 有同批待確認單暫時占用的教練時，要把占用原因講出來，不能只說一般忙碌。
+                holders_here = held.get(lesson.row_number)
+                flagged[lesson.row_number] = ('no_available_coach', occupied_message(holders_here) if holders_here else BUSY_MESSAGE)
+            else:
+                solvable.append((lesson, part))
+        candidates = solvable
+        parts = [part for _, part in candidates]
+        solution = _solve(parts, tenant.pk, check, fixed) if parts else {}
+        if solution is None:
+            # 一起排不進去（例如同單換教練限制）：照日期從早到晚逐堂加入，只標真正加不進去的那一堂。
+            accepted, solution = [], {}
+            for index in sorted(range(len(candidates)), key=lambda i: candidates[i][1].slots[0]):
+                trial = accepted + [index]
+                attempt = _solve([parts[i] for i in trial], tenant.pk, check, fixed)
+                if attempt is None:
+                    flagged[candidates[index][0].row_number] = ('no_available_coach', CONTINUITY_MESSAGE)
+                else:
+                    accepted, solution = trial, {trial[position]: coach for position, coach in attempt.items()}
+        solved = solution
+    except (ReoptimizationTimedOut, RecursionError):
+        for lesson, _ in candidates:
+            flagged.setdefault(lesson.row_number, ('schedule_timeout', TIMEOUT_MESSAGE))
+        solved = {}
+    for lesson in automatic:
+        if lesson.row_number in flagged:
+            code, message = flagged[lesson.row_number]
+            candidate.add_issue(code, message, COACH, row=lesson.row_number)
+    for index, coach in solved.items():
+        lesson, part = candidates[index]
+        if lesson.row_number in flagged:
+            continue
+        candidate.assignments[lesson.row_number] = coach
+        # 有錯誤（含這次標出的需人工堂次）或已額滿的單不會被批次建立，不可替它預占教練時段而擋住後面的正常單。
+        if not candidate.full and not has_error(candidate.issues):
+            planned[coach.pk].extend(part.slots)
+            holders[coach.pk].extend((slot, candidate.first) for slot in part.slots)
 
 
 def prepare_candidates(tenant, entries, *, lock=False):
@@ -648,12 +730,8 @@ def review_batch(tenant, actor, batch_id, *, operation, row_number=None, edits=(
                     member_code = ('existing_member' if ClientMemberProfile.objects.filter(client=tenant, user=user).exists()
                                    else 'new_membership')
                     order = replace(order, user=user, member_code=member_code)
-            if manual_reasons:
-                manual_reasons.update({
-                    lesson.row_number: '同單堂次有排課問題，請由行政安排。'
-                    for lesson in order.lessons
-                    if lesson.row_number not in candidate.assignments and lesson.row_number not in manual_reasons
-                })
+            # 只有真的排不進的那幾堂（manual_reasons）標成需人工；同單其他堂照預覽的結果建立，
+            # 沒有預排到的自動課會建成待排課，不會被連累。
             overbook_reason = redact(reason) if candidate.full else ''
             try:
                 with transaction.atomic():

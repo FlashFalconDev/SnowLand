@@ -3137,28 +3137,135 @@ class OrderAdminViewSet(ModelViewSet):
             )
         return Response({'code': 200, 'msg': '已鎖定自動重排' if locked else '已解除自動重排鎖定'})
 
-    @action(detail=False, methods=['post'], url_path='bulk-reschedule')
-    @collect_scheduling_metrics
-    def bulk_reschedule(self, request, *args, **kwargs):
-        """批次改回自動排課。Body: {"order_ids": [1, 2, ...]}（最多 50 張）。權限同訂單修改（order_edit）。"""
+    BULK_FILTER_KEYS = ('search', 'status', 'payment_status', 'manual_non_designated', 'include_test',
+                        'date_basis', 'start', 'end', 'unassigned_coach')
+
+    def _filtered_order_scope(self, filters):
+        """用訂單列表同一套篩選條件（只限 BULK_FILTER_KEYS）取得訂單 queryset；不分頁、不載入關聯。"""
+        from django.http import QueryDict
+        from .order_export import filter_orders_by_date, order_date_range
+
+        if not isinstance(filters, dict) or any(key not in self.BULK_FILTER_KEYS for key in filters):
+            raise ValidationError({'msg': '篩選條件無效'})
+        if any(not isinstance(value, (str, int, bool)) or value is None for value in filters.values()):
+            raise ValidationError({'msg': '篩選條件無效'})
+        params = QueryDict(mutable=True)
+        for key, value in filters.items():
+            params[key] = '1' if value is True else '0' if value is False else str(value)
+        original, original_action = self.request._request.GET, self.action
+        # 與訂單列表完全同一組條件（含列表專用的搜尋規則），所以暫時當成 list 來組 queryset。
+        self.request._request.GET, self.action = params, 'list'
+        try:
+            qs = self.get_queryset()
+            basis, date_range = order_date_range(self.request.query_params)
+            unassigned = self.request.query_params.get('unassigned_coach', '0')
+            if unassigned not in ('0', '1'):
+                raise ValidationError({'msg': '未指派教練篩選須為 0 或 1'})
+            qs = filter_orders_by_date(
+                qs, basis, date_range, unassigned_coach=unassigned == '1',
+                visible_lesson_range=self._campus_manager_lesson_range(),
+            )
+            return self._order_scope().filter(pk__in=qs.order_by().values('pk'))
+        finally:
+            self.request._request.GET, self.action = original, original_action
+
+    def _bulk_reschedule_selection(self, request, *, allow_empty=False):
+        """解析批次改回自動排課的請求：回傳 (order_ids, scope, release_import_manual, extra)。
+
+        兩種模式：order_ids（勾選的訂單，最多 50 張）；filters（依目前篩選全選，由後端依上課日期
+        從早到晚、每批最多 50 張，after 是上一批的游標）。
+        """
         from rest_framework.authentication import SessionAuthentication
-        from .order_bulk_reschedule import MAX_ORDERS, bulk_reschedule_orders
+        from .order_bulk_reschedule import MAX_ORDERS, select_filtered_batch
 
         SessionAuthentication().enforce_csrf(request)
-        raw = request.data.get('order_ids') if isinstance(request.data, dict) else None
+        body = request.data if isinstance(request.data, dict) else {}
+        release = body.get('release_import_manual', False)
+        if type(release) is not bool:
+            raise ValidationError({'msg': '「一併放掉匯入時建立的人工排定」須為是或否'})
+        keep_manual = body.get('keep_manual', False)
+        if type(keep_manual) is not bool:
+            raise ValidationError({'msg': '「保護後台手動排定」須為是或否'})
+        scope = self._order_scope()
+        if body.get('filters') is not None:
+            after = body.get('after')
+            if after is not None and not (
+                isinstance(after, dict) and set(after) == {'date', 'id'} and type(after['id']) is int
+                and isinstance(after['date'], str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', after['date'])
+                and self._valid_iso_date(after['date'])
+            ):
+                raise ValidationError({'msg': '分批游標無效，請重新預覽'})
+            filtered = self._filtered_order_scope(body['filters'])
+            order_ids, next_after, total, remaining = select_filtered_batch(
+                filtered, after=after, release_import_manual=release,
+            )
+            if not order_ids and not allow_empty:
+                raise ValidationError({'msg': '目前篩選條件下沒有可改回自動排課的訂單'})
+            return order_ids, scope, release, {
+                'keep_manual': True,
+                'mode': 'filters', 'total_matching': total, 'remaining': remaining, 'next_after': next_after,
+                'has_more': next_after is not None, 'batch_limit': MAX_ORDERS,
+            }
+        raw = body.get('order_ids')
         if not isinstance(raw, list) or not raw or any(type(value) is not int or value < 1 for value in raw):
-            return Response({'code': 400, 'msg': '請勾選要改回自動排課的訂單'}, status=400)
+            raise ValidationError({'msg': '請勾選要改回自動排課的訂單'})
         order_ids = list(dict.fromkeys(raw))
         if len(order_ids) > MAX_ORDERS:
-            return Response({'code': 400, 'msg': f'一次最多處理 {MAX_ORDERS} 張訂單'}, status=400)
-        scope = self._order_scope()
+            raise ValidationError({'msg': f'一次最多處理 {MAX_ORDERS} 張訂單'})
         tenant_orders = set(ReservationGroup.objects.live().filter(
             client=request.tenant, pk__in=order_ids,
         ).values_list('pk', flat=True))
         if tenant_orders - set(scope.filter(pk__in=tenant_orders).values_list('pk', flat=True)):
             raise PermissionDenied('包含非所屬校區的訂單，整批未處理')
-        data = bulk_reschedule_orders(order_ids, tenant=request.tenant, user=request.user, scope=scope)
-        return Response({'code': 200, 'msg': 'OK', 'data': data})
+        return order_ids, scope, release, {
+            'keep_manual': keep_manual,
+            'mode': 'order_ids', 'total_matching': len(order_ids), 'remaining': 0, 'next_after': None,
+            'has_more': False, 'batch_limit': MAX_ORDERS,
+        }
+
+    @staticmethod
+    def _valid_iso_date(value):
+        try:
+            date.fromisoformat(value)
+        except ValueError:
+            return False
+        return True
+
+    @action(detail=False, methods=['post'], url_path='bulk-reschedule/preview')
+    def bulk_reschedule_preview(self, request, *args, **kwargs):
+        """批次改回自動排課的預覽：只讀，不排課。Body 同 bulk-reschedule（order_ids 或 filters＋after）。"""
+        from .order_bulk_reschedule import preview_bulk_reschedule
+
+        order_ids, scope, release, extra = self._bulk_reschedule_selection(request)
+        data = preview_bulk_reschedule(order_ids, scope=scope, release_import_manual=release,
+                                       filters_mode=extra['keep_manual'])
+        return Response({'code': 200, 'msg': 'OK', 'data': {
+            **data, **extra, 'order_ids': order_ids, 'release_import_manual': release,
+        }})
+
+    @action(detail=False, methods=['post'], url_path='bulk-reschedule')
+    @collect_scheduling_metrics
+    def bulk_reschedule(self, request, *args, **kwargs):
+        """批次改回自動排課。權限同訂單修改（order_edit）。
+
+        Body：{"order_ids": [...]}（最多 50 張），或 {"filters": {...}, "after": {...}|null,
+        "expected_order_ids": [...]}（依篩選全選；必須帶預覽回傳的 order_ids，批次內容有變就要求重新預覽）。
+        可加 "release_import_manual": true（一併放掉匯入時建立的人工排定，預設 false）。
+        order_ids 模式可加 "keep_manual": true（從依篩選全選的結果重試時帶上，後台手動排定一律不放掉；
+        filters 模式固定視為 true）。
+        """
+        from .order_bulk_reschedule import bulk_reschedule_orders
+
+        order_ids, scope, release, extra = self._bulk_reschedule_selection(request, allow_empty=True)
+        if extra['mode'] == 'filters':
+            expected = request.data.get('expected_order_ids')
+            if not order_ids or not isinstance(expected, list) or expected != order_ids:
+                return Response({'code': 409, 'msg': '訂單資料已有變動，請重新預覽後再確認執行'}, status=409)
+        data = bulk_reschedule_orders(order_ids, tenant=request.tenant, user=request.user, scope=scope,
+                                      release_import_manual=release, filters_mode=extra['keep_manual'])
+        return Response({'code': 200, 'msg': 'OK', 'data': {**data, **{
+            key: extra[key] for key in ('mode', 'total_matching', 'remaining', 'next_after', 'has_more')
+        }, 'order_ids': order_ids}})
 
     def _parse_booking_date(self, value, fallback):
         if value in (None, ''):
@@ -4838,11 +4945,32 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         from booking.tenant_scope import require_open_booking_resorts
 
         snapshot = serializer.validated_data['cart_snapshot']
+        campus = serializer.validated_data.get('campus') or (link.campus if link.campus_id else None)
+        self._check_cart_coaches(link.client, campus, snapshot)
         try:
             require_open_booking_resorts((item['resort'] for item in snapshot), client=link.client)
             return staff_cart_price_preview(link, snapshot)
         except (PriceCalculationError, ValueError, KeyError, TypeError) as exc:
             raise ValidationError({'cart_snapshot': f'無法試算所選課程：{exc}'}) from exc
+
+    def _check_cart_coaches(self, client, campus, snapshot):
+        from booking.scheduler import CoachEligibilityError, require_coach_profile
+        from booking.tenant_scope import selected_coach_for_school
+
+        for item in snapshot:
+            try:
+                coach = selected_coach_for_school(item.get('coach'), client.pk)
+            except (ValueError, AttributeError):
+                continue  # Pricing reports unknown or closed coaches with its usual message.
+            if not coach:
+                continue
+            try:
+                require_coach_profile(
+                    coach, client_id=client.pk, campus_id=campus.pk if campus else None,
+                    language=item.get('language', 'zh') or 'zh',
+                )
+            except CoachEligibilityError as exc:
+                raise ValidationError({'cart_snapshot': str(exc), 'reason_codes': exc.reason_codes}) from exc
 
     @action(detail=True, methods=['post'], url_path='preview')
     @transaction.atomic
@@ -4876,6 +5004,9 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
             if expected is not None and expected != {'subtotal': preview['subtotal'], 'total': preview['total']}:
                 return Response({'msg': '價格已變更，請重新試算後再儲存'}, status=409)
             changes.update(cart_snapshot=snapshot, quoted_total=preview['total'])
+        elif link.cart_snapshot and serializer.validated_data.get('campus') not in (None, link.campus):
+            # 只改校區、沒重送課程時，已存的課程裡指定的教練也要符合新校區。
+            self._check_cart_coaches(link.client, serializer.validated_data['campus'], link.cart_snapshot)
         taking_hold = choice and staff_booking_link_hold_enabled(request.tenant)
         active = serializer.validated_data.get('is_active', True)
         new_slots = self._hold_slots(changes.get('cart_snapshot', link.cart_snapshot)) if taking_hold and active else []

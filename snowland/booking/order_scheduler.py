@@ -1,12 +1,17 @@
-"""Order scheduling fallbacks using the scheduler's coach and occupancy rules."""
+"""Order scheduling fallbacks using the scheduler's coach and occupancy rules.
+
+規則 1A（小陌 2026-12-11）：同一張訂單全程盡量同一位教練；真的必須換時最多換一次，不可 A→B→A；
+同一天上午、下午必須同一位教練。這是硬限制，公平分配（season_fairness）只在符合它的候選裡挑。
+規則 2A：新單排不進去時，寧可把這張新單拆給別的教練，也不挪動其他客人已排定或已確定的課，
+所以這裡不再有「打散重排附近自動課」。
+"""
 
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta
 from itertools import groupby
 from time import monotonic
 
-from django.db import OperationalError, connection, transaction
+from django.db import connection, transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -19,15 +24,12 @@ from .capacity import coach_occupancy_bookings, held_coach_slots
 from .models import Booking, CourseEvaluation, MemberDetail, OrderDiscountUsage, Reservation, ReservationGroup
 from .operations import record_order_revision
 from .season_fairness import load_season_fairness
-from .schedule_publication import (
-    TAIPEI, initial_publication_deadline, movable_assignments, photo_lessons, with_course_history,
-)
+from .schedule_publication import TAIPEI, initial_publication_deadline, photo_lessons, with_course_history
 
 
-MAX_MOVES_PER_DAY = 3
 SECONDS_PER_DAY = 2
 MAX_SECONDS = 10
-ADJACENT_MINUTES = 60
+ASSIGNED_STATUSES = ('auto_assigned', 'manually_assigned', 'pending_coach_confirmation')
 
 
 class ReoptimizationTimedOut(Exception):
@@ -47,7 +49,6 @@ class CoursePart:
     reservation: Reservation
     bookings: list
     coaches: list
-    existing: bool = False
 
     def __post_init__(self):
         self.slots = [(b.date, b.start_time, b.end_time) for b in self.bookings]
@@ -70,7 +71,7 @@ def _bookings(ids):
     return result
 
 
-def _candidate_coaches(reservation, bookings, check, *, existing=False, selected_id=None):
+def _candidate_coaches(reservation, bookings, check, *, selected_id=None):
     check()
     if not reservation.resort_id or scheduler.bookings_overlap(bookings):
         return []
@@ -95,8 +96,6 @@ def _candidate_coaches(reservation, bookings, check, *, existing=False, selected
             continue
         if reservation.is_preferred_coach and coach.pk != reservation.preferred_coach_id:
             continue
-        if existing and coach.availability_status != 'active':
-            continue
         if scheduler.coach_matches_booking_templates(coach, reservation, bookings, qualified_template=primary):
             result.append(coach)
     return result
@@ -105,15 +104,8 @@ def _candidate_coaches(reservation, bookings, check, *, existing=False, selected
 def _daily_parts(reservation, bookings, indivisible):
     if reservation.is_preferred_coach or reservation.shared_course_class_id or reservation.pk in indivisible:
         return [bookings]
-    parts = []
-    for _, lessons in groupby(bookings, key=lambda booking: booking.date):
-        same_day = list(lessons)
-        if (len(same_day) == 2 and same_day[0].start_time < time(12) <= same_day[1].start_time
-                and same_day[0].end_time <= same_day[1].start_time):
-            parts.extend([lesson] for lesson in same_day)
-        else:
-            parts.append(same_day)
-    return parts
+    # 規則 1A：同一天（含上午、下午）必須同一位教練，所以一天一個單位。
+    return [list(lessons) for _, lessons in groupby(bookings, key=lambda booking: booking.date)]
 
 
 def _new_parts(reservations, bookings, check):
@@ -124,40 +116,6 @@ def _new_parts(reservations, bookings, check):
         for lessons in _daily_parts(reservation, bookings[reservation.pk], indivisible):
             parts.append(CoursePart(reservation, lessons, _candidate_coaches(reservation, lessons, check)))
     return parts
-
-
-def _nearby_assignments(parts, tenant_id, input_ids, check):
-    check()
-    parts = [part for part in parts if not part.reservation.shared_course_class_id]
-    coaches = {coach.pk for part in parts for coach in part.coaches}
-    days = {day for part in parts for day in part.days}
-    nearby = Q(date__in=days, reservation__preferred_coach_id__in=coaches)
-    gap = timedelta(minutes=ADJACENT_MINUTES)
-    for part in parts:
-        for day, start, end in part.slots:
-            check()
-            earliest = max(datetime.combine(day, time.min), datetime.combine(day, start) - gap)
-            latest = min(datetime.combine(day, time.max), datetime.combine(day, end) + gap)
-            nearby |= Q(date=day, end_time__gte=earliest.time(), start_time__lte=latest.time())
-    rows = coach_occupancy_bookings().filter(
-        nearby, date__in=days, is_scheduled=True,
-        reservation__group__client_id=tenant_id,
-        reservation__group__is_test__in={part.reservation.group.is_test for part in parts},
-        reservation_id__in=movable_assignments().exclude(pk__in=input_ids).values('pk'),
-    )
-    ids = set(rows.values_list('reservation_id', flat=True).distinct())
-    check()
-    bookings = _bookings(ids)
-    result = []
-    for reservation in _reservations(ids):
-        check()
-        lessons = bookings[reservation.pk]
-        coaches = _candidate_coaches(reservation, lessons, check, existing=True)
-        # The current assignment is a valid unchanged choice even after later
-        # changes to leave, qualifications or the coach's auto-assignment switch.
-        current = reservation.preferred_coach
-        result.append(CoursePart(reservation, lessons, [current] + [c for c in coaches if c != current], True))
-    return result
 
 
 def _occupancy(parts, tenant_id, check):
@@ -186,7 +144,7 @@ def _continuity_pairs(parts):
     pairs = defaultdict(list)
     by_order = defaultdict(list)
     for index, part in enumerate(parts):
-        if not part.existing and not part.reservation.shared_course_class_id:
+        if not part.reservation.shared_course_class_id:
             by_order[part.reservation.group_id].append(index)
     for indices in by_order.values():
         indices.sort(key=lambda index: parts[index].slots[0])
@@ -194,8 +152,8 @@ def _continuity_pairs(parts):
             left, right = parts[first], parts[second]
             # Overlapping parts always switch coaches. Their constant cost
             # would delay pruning until the search had assigned both parts.
-            if ((min(right.days) - max(left.days)).days <= 1
-                    and not scheduler.bookings_overlap(left.bookings + right.bookings)):
+            # 規則 1A 看的是同一張單的先後順序，不論中間隔幾天（Day 1 + Day 3 也要盡量同一位）。
+            if not scheduler.bookings_overlap(left.bookings + right.bookings):
                 # Resort selections are fixed by the order. Preserve continuity
                 # of coach and resort first when both days are at the same resort.
                 same_resort = left.reservation.resort_id == right.reservation.resort_id
@@ -204,7 +162,57 @@ def _continuity_pairs(parts):
     return pairs
 
 
-def _solve(parts, tenant_id, new_days, check):
+def _has_overlap(entries):
+    latest_end = {}
+    for day, start, end, _ in sorted(entries, key=lambda entry: (entry[0], entry[1])):
+        if day in latest_end and start < latest_end[day]:
+            return True
+        latest_end[day] = max(latest_end.get(day, end), end)
+    return False
+
+
+def violates_coach_continuity(entries):
+    """規則 1A：entries 是同一張訂單的 (日期, 開始, 結束, 教練id)。
+
+    同一天有兩位以上教練，或依時間排序後教練出現超過兩段（換超過一次，包含 A→B→A），就違規。
+    同單有時間重疊的堂次（平行的學員組，本來就需要不同教練）時不套用這條規則。
+    """
+    if _has_overlap(entries):
+        return False
+    by_day = defaultdict(set)
+    runs = []
+    for day, _, _, coach_id in sorted(entries, key=lambda entry: (entry[0], entry[1])):
+        by_day[day].add(coach_id)
+        if not runs or runs[-1] != coach_id:
+            runs.append(coach_id)
+    return len(runs) > 2 or any(len(coaches) > 1 for coaches in by_day.values())
+
+
+def _fixed_coach_entries(group_ids, exclude_reservation_ids=()):
+    """同一張訂單裡，不在這次排課範圍、已經有教練的堂次：[(group_id, 日期, 開始時間, 教練id)]。"""
+    group_ids = {group_id for group_id in group_ids if group_id is not None}
+    if not group_ids:
+        return defaultdict(list)
+    rows = Booking.objects.live().filter(
+        reservation__group_id__in=group_ids, reservation__is_deleted=False,
+        reservation__preferred_coach__isnull=False, reservation__status__in=ASSIGNED_STATUSES,
+        reservation__shared_course_class__isnull=True,
+    ).exclude(reservation_id__in=exclude_reservation_ids).values_list(
+        'reservation__group_id', 'date', 'start_time', 'end_time', 'reservation__preferred_coach_id',
+    )
+    entries = defaultdict(list)
+    for group_id, day, start, end, coach_id in rows:
+        entries[group_id].append((day, start, end, coach_id))
+    return entries
+
+
+def _solve(parts, tenant_id, check, fixed=None):
+    """替各單位挑教練。
+
+    硬限制（規則 1A）：每張訂單的教練順序最多換一次、同一天同一位；fixed 是同單已排定、不在這次範圍的堂次
+    （若它們本身已經違規就不當限制，以免整張單永遠排不進去）。在符合限制的候選裡，依序比較：
+    換教練次數、雪場是否同、是否待確認教練、整季公平（#210）、每週負荷。
+    """
     busy = _occupancy(parts, tenant_id, check)
     choices = []
     for part in parts:
@@ -223,20 +231,19 @@ def _solve(parts, tenant_id, new_days, check):
         exclude_ids={part.reservation.pk for part in parts},
     )
     check()
-    new_parts = [part for part in parts if not part.existing]
     run = defaultdict(list)
-    for part in new_parts:
+    for part in parts:
         run[part.reservation.pk].extend(part.bookings)
     fairness = load_season_fairness(
         tenant_id, {coach.pk for candidates in choices for coach in candidates}, run,
-        designated_ids={part.reservation.pk for part in new_parts if part.reservation.is_preferred_coach},
+        designated_ids={part.reservation.pk for part in parts if part.reservation.is_preferred_coach},
     )
     ranks = [fairness.rank(candidates, part.bookings) for part, candidates in zip(parts, choices)]
     check()
     pairs = _continuity_pairs(parts)
-    order = sorted(range(len(parts)), key=lambda index: (len(choices[index]), parts[index].existing))
+    order = sorted(range(len(parts)), key=lambda index: len(choices[index]))
+    fixed = {key: entries for key, entries in (fixed or {}).items() if not violates_coach_continuity(entries)}
     assignments = {}
-    moved_by_day = defaultdict(int)
     best = best_score = None
 
     def assignment_cost(index, coach):
@@ -246,34 +253,50 @@ def _solve(parts, tenant_id, new_days, check):
     def over_band(index, coach_id):
         return ranks[index].get(coach_id, (1,))[0] > 0
 
+    def breaks_continuity(index, coach):
+        part = parts[index]
+        if part.reservation.shared_course_class_id:
+            return False
+        key = part.reservation.group_id
+        entries = list(fixed.get(key, ()))
+        for other, chosen in assignments.items():
+            if parts[other].reservation.group_id == key and not parts[other].reservation.shared_course_class_id:
+                entries.extend((b.date, b.start_time, b.end_time, chosen.pk) for b in parts[other].bookings)
+        entries.extend((b.date, b.start_time, b.end_time, coach.pk) for b in part.bookings)
+        return violates_coach_continuity(entries)
+
     def counted_switches(index, coach):
         # A switch is excused only when keeping one coach on both parts would use a
         # coach above the season band (or one that cannot take the other part).
-        return [same_resort for other, same_resort in pairs[index]
-                if other in assignments and assignments[other].pk != coach.pk
-                and not (over_band(index, assignments[other].pk) and over_band(other, coach.pk))]
+        switches = [same_resort for other, same_resort in pairs[index]
+                    if other in assignments and assignments[other].pk != coach.pk
+                    and not (over_band(index, assignments[other].pk) and over_band(other, coach.pk))]
+        # 同單已排定、不在這次範圍的堂次（fixed）也算：沿用原教練不算換，換別人才算一次。
+        part = parts[index]
+        if not part.reservation.shared_course_class_id:
+            fixed_coaches = {entry[3] for entry in fixed.get(part.reservation.group_id, ())}
+            switches.extend(True for fixed_id in fixed_coaches if fixed_id != coach.pk and not over_band(index, fixed_id))
+        return switches
 
-    def search(depth, moves, switches, resort_switches, pending, season, share, workload):
+    def search(depth, switches, resort_switches, pending, season, share, workload):
         nonlocal best, best_score
         check()
-        score = (moves, switches, resort_switches, pending, season, share, workload)
+        score = (switches, resort_switches, pending, season, share, workload)
         if best_score is not None:
             if score >= best_score:
                 return
-            if score[:6] == best_score[:6]:
+            if score[:5] == best_score[:5]:
                 remaining_cost = sum(min(
                     assignment_cost(index, coach) for coach in choices[index]
                 ) for index in order[depth:])
-                if workload + remaining_cost >= best_score[6]:
+                if workload + remaining_cost >= best_score[5]:
                     return
         if depth == len(order):
             best, best_score = assignments.copy(), score
             return
         index = order[depth]
         part = parts[index]
-        move_days = part.days & new_days
         ranked = sorted(choices[index], key=lambda coach: (
-            part.existing and part.reservation.preferred_coach_id != coach.pk,
             len(counted_switches(index, coach)),
             coach.availability_status == 'passive',
             *ranks[index][coach.pk],
@@ -281,34 +304,25 @@ def _solve(parts, tenant_id, new_days, check):
         ))
         for coach in ranked:
             check()
-            moved = part.existing and coach.pk != part.reservation.preferred_coach_id
-            if moved and (moves >= MAX_MOVES_PER_DAY * len(new_days) or any(
-                moved_by_day[day] >= MAX_MOVES_PER_DAY for day in move_days
-            )):
-                continue
-            if _has_conflict(part, coach.pk, busy):
+            if _has_conflict(part, coach.pk, busy) or breaks_continuity(index, coach):
                 continue
             switches_here = counted_switches(index, coach)
             cost = scheduler._weekly_assignment_cost(coach.pk, part.minutes, load)
             for week, minutes in part.minutes.items():
                 load[coach.pk, week] += minutes
-            for day in move_days:
-                moved_by_day[day] += moved
             busy[coach.pk].extend(part.slots)
             assignments[index] = coach
             band, share_penalty = ranks[index][coach.pk]
-            search(depth + 1, moves + moved, switches + len(switches_here),
+            search(depth + 1, switches + len(switches_here),
                    resort_switches + sum(switches_here), pending + (coach.availability_status == 'passive'),
                    season + band, share + share_penalty, workload + cost)
             del assignments[index]
             del busy[coach.pk][-len(part.slots):]
-            for day in move_days:
-                moved_by_day[day] -= moved
             for week, minutes in part.minutes.items():
                 load[coach.pk, week] -= minutes
 
     try:
-        search(0, 0, 0, 0, 0, 0, 0, 0)
+        search(0, 0, 0, 0, 0, 0, 0)
     except ReoptimizationTimedOut:
         if best is None:
             raise
@@ -335,10 +349,7 @@ def _recheck(parts, solution, tenant_id, check, *, nowait=False):
     check()
     current = {row.pk: row for row in _reservations(reservation_ids)}
     bookings = _bookings(reservation_ids)
-    moved_ids = {part.reservation.pk for index, part in enumerate(parts)
-                 if part.existing and part.reservation.preferred_coach_id != solution[index].pk}
-    movable_ids = set(movable_assignments().filter(pk__in=moved_ids).values_list('pk', flat=True))
-    if movable_ids != moved_ids or set(current) != reservation_ids:
+    if set(current) != reservation_ids:
         return False
     if booking_ids != {b.pk for lessons in bookings.values() for b in lessons}:
         return False
@@ -358,10 +369,7 @@ def _recheck(parts, solution, tenant_id, check, *, nowait=False):
         coach_id = solution[index].pk
         if _has_conflict(part, coach_id, busy):
             return False
-        if (not part.existing or original.pk in moved_ids) and coach_id not in {
-            coach.pk for coach in _candidate_coaches(row, refreshed, check, existing=part.existing,
-                                                     selected_id=coach_id)
-        }:
+        if coach_id not in {coach.pk for coach in _candidate_coaches(row, refreshed, check, selected_id=coach_id)}:
             return False
         busy[coach_id].extend(part.slots)
     check()
@@ -481,22 +489,10 @@ def _assign_new(reservation, segments, now, new_order):
 
 def _apply_solution(parts, solution, new_order, check):
     new = defaultdict(list)
-    moved = defaultdict(list)
     now = timezone.now()
     for index, part in enumerate(parts):
         check()
-        row, coach = part.reservation, solution[index]
-        if not part.existing:
-            new[row.pk].append((row, coach, part.bookings))
-        elif row.preferred_coach_id != coach.pk:
-            fields = {'preferred_coach_id': coach.pk}
-            if coach.schedule_visibility == 'full':
-                fields['assignment_unpublished_until'] = None
-            Reservation.objects.filter(pk=row.pk).update(**fields)
-            CourseEvaluation.objects.filter(
-                UNSUBMITTED_COACH_DRAFT, booking__reservation=row,
-            ).update(coach=coach)
-            moved[row.group_id].append(row.pk)
+        new[part.reservation.pk].append((part.reservation, solution[index], part.bookings))
     split_ids = {}
     for row_id, assigned in new.items():
         check()
@@ -506,28 +502,55 @@ def _apply_solution(parts, solution, new_order, check):
         added = _assign_new(assigned[0][0], segments, now, new_order)
         if added:
             split_ids[row_id] = added
-    for group_id, ids in sorted(moved.items()):
-        check()
-        group = ReservationGroup.objects.get(pk=group_id)
-        record_order_revision(group, reason='自動排課調整尚未公布的教練指派',
-                              displaced_reservation_ids=ids)
     check()
     affected = set(new) | {pk for ids in split_ids.values() for pk in ids}
     return {
         'split_reservation_ids': split_ids,
-        'displaced_reservation_ids': sorted(pk for ids in moved.values() for pk in ids),
+        # 規則 2A：不挪動其他客人已排定的課，所以永遠沒有被擠掉的預約；欄位保留給既有的呼叫端。
+        'displaced_reservation_ids': [],
         'pending_coach_confirmation_reservation_ids': list(Reservation.objects.filter(
             pk__in=affected, status='pending_coach_confirmation',
         ).values_list('pk', flat=True)),
     }
 
 
+def _continuity_violation(active, fixed):
+    """整筆指派後檢查規則 1A；原本就違規的訂單不拿來擋這次排課。回傳失敗報告或 None。"""
+    assigned = Reservation.objects.live().filter(
+        pk__in=[row.pk for row in active], preferred_coach__isnull=False, shared_course_class__isnull=True,
+    ).values_list('pk', 'group_id', 'preferred_coach_id')
+    coach_of = {pk: (group_id, coach_id) for pk, group_id, coach_id in assigned}
+    entries = defaultdict(list)
+    for booking in Booking.objects.live().filter(reservation_id__in=coach_of):
+        group_id, coach_id = coach_of[booking.reservation_id]
+        entries[group_id].append((booking.date, booking.start_time, booking.end_time, coach_id))
+    for group_id, rows in entries.items():
+        if violates_coach_continuity(fixed.get(group_id, [])):
+            continue
+        if violates_coach_continuity([*fixed.get(group_id, []), *rows]):
+            return {'error': '同一張訂單最多只能換一次教練、同一天須同一位教練，目前沒有符合的排法，請由行政安排',
+                    'reservation_id': active[0].pk}
+    return None
+
+
 @transaction.atomic
 def _assign_unsplit(active, bookings, tenant_id, new_order, check, *,
                     keep_group_coach=False, prefer_continuity=False):
+    fixed = _fixed_coach_entries({row.group_id for row in active}, {row.pk for row in active})
+    # 規則 1A：同單已有已排定的堂次時，新排的堂次先沿用那位教練（只有一位時；原本就違規的不拿來限制）。
+    seed = {}
+    for group_id, entries in fixed.items():
+        coaches = {entry[3] for entry in entries}
+        if len(coaches) == 1 and not violates_coach_continuity(entries):
+            seed[group_id] = next(iter(coaches))
     success, report = scheduler._assign_same_coach(
         active, keep_group_coach=keep_group_coach, prefer_continuity=prefer_continuity, check=check,
+        order_coach_seed=seed,
     )
+    if success:
+        broken = _continuity_violation(active, fixed)
+        if broken:
+            success, report = False, broken
     if success and tenant_id is not None:
         success = _check_same_coach_assignments(active, bookings, tenant_id, check)
         if not success:
@@ -551,8 +574,7 @@ def _assign_unsplit(active, bookings, tenant_id, new_order, check, *,
 def _assign_in_phases(active, bookings, tenant_id, requested, days, new_order, started_at, seconds):
     # Absolute cutoffs keep a failed stage from spending the next stage's time.
     # Candidate search stops earlier still, leaving time to recheck and write a complete plan.
-    split_deadline = started_at + seconds * 0.55
-    nearby_deadline = started_at + seconds * 0.75
+    split_deadline = started_at + seconds * 0.75
     write_reserve = min(0.25, seconds * 0.10)
     by_order = defaultdict(list)
     for row in active:
@@ -572,42 +594,20 @@ def _assign_in_phases(active, bookings, tenant_id, requested, days, new_order, s
         # The failed attempt may have mutated its ORM instances before rolling back.
         active = list(_reservations(row.pk for row in active))
 
-    new_parts = None
+    # 規則 2A：排不進就把這張新單拆給別的教練（最多換一次、不來回），不挪動別張單已排定的課。
     try:
         with transaction.atomic():
             search_check = _deadline_check(split_deadline - write_reserve)
             write_check = _deadline_check(split_deadline)
             new_parts = _new_parts(active, bookings, search_check)
-            solution = _solve(new_parts, tenant_id, days, search_check)
+            fixed = _fixed_coach_entries({row.group_id for row in active}, {row.pk for row in active})
+            solution = _solve(new_parts, tenant_id, search_check, fixed)
             if solution is not None and _recheck(new_parts, solution, tenant_id, write_check):
                 report = _apply_solution(new_parts, solution, new_order, write_check)
                 write_check()
                 return True, report
     except ReoptimizationTimedOut:
         timeout_report = {'error': '拆分排課逾時，請由行政安排', 'reservation_id': active[0].pk}
-
-    try:
-        with transaction.atomic():
-            search_check = _deadline_check(nearby_deadline - write_reserve)
-            write_check = _deadline_check(nearby_deadline)
-            if new_parts is None:
-                new_parts = _new_parts(active, bookings, search_check)
-            parts = new_parts + _nearby_assignments(new_parts, tenant_id, requested, search_check)
-            solution = _solve(parts, tenant_id, days, search_check) if len(parts) > len(new_parts) else None
-            if solution is not None and _recheck(parts, solution, tenant_id, write_check, nowait=True):
-                report = _apply_solution(parts, solution, new_order, write_check)
-                moved = set(report['displaced_reservation_ids'])
-                if any(part.reservation.pk in moved and part.reservation.assignment_unpublished_until <= timezone.now()
-                       for part in parts if part.existing):
-                    raise ReoptimizationTimedOut
-                write_check()
-                return True, report
-    except ReoptimizationTimedOut:
-        timeout_report = {'error': '緊鄰重排逾時，請由行政安排', 'reservation_id': active[0].pk}
-    except OperationalError as exc:
-        if connection.vendor != 'mysql' or exc.args[0] != 3572:
-            raise
-        timeout_report = {'error': '其他作業正在更新鄰近課程，請由行政安排', 'reservation_id': active[0].pk}
 
     # Try the original whole-reservation assignment with continuity preference.
     # Use fresh instances in case applying an earlier plan rolled back.

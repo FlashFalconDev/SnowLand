@@ -499,3 +499,37 @@ class OrderAmendmentQuoteTests(TestCase):
         self.assertEqual(self.api.post(self.url,self.draft(),format='json').status_code,403)
         api=APIClient(enforce_csrf_checks=True);api.force_login(self.superuser)
         self.assertEqual(api.post(self.url,self.draft(),format='json').status_code,403)
+
+
+class DesignatedWithoutCoachTests(TestCase):
+    """資料庫是「客人指定、但沒有教練」（匯入時撞課而待人工排課）時的修改課程行為。"""
+
+    draft = OrderAmendmentQuoteTests.draft
+
+    def setUp(self):
+        OrderAmendmentQuoteTests.setUp(self)
+        self.reservation.is_preferred_coach = True
+        self.reservation.preferred_coach = None
+        self.reservation.status = 'manual_assignment_needed'
+        self.reservation.save()
+
+    def test_editor_options_report_the_real_state_so_the_dropdown_cannot_show_a_false_choice(self):
+        response = self.api.get(f'/api/admin/snowland/orders/{self.group.pk}/amendment-options/')
+        self.assertEqual(response.status_code, 200, response.data)
+        item = response.data['data']['items'][0]
+        self.assertIs(item['is_preferred_coach'], True)
+        self.assertIsNone(item['preferred_coach_id'])
+
+    def test_saving_designated_without_a_coach_is_rejected_with_a_chinese_reason(self):
+        response = self.api.post(self.url, self.draft(is_preferred_coach=True, preferred_coach_id=None), format='json')
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('請選擇指定教練或改為不指定', str(response.data))
+        self.assertNotIn('清除指定教練編號', str(response.data))
+        self.reservation.refresh_from_db()
+        self.assertEqual((self.reservation.is_preferred_coach, self.reservation.preferred_coach_id), (True, None))
+
+    def test_choosing_no_designation_really_clears_the_designation(self):
+        response = self.api.post(self.url, self.draft(is_preferred_coach=False, preferred_coach_id=None), format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertIs(response.data['data']['items'][0]['is_preferred_coach'], False)
+        self.assertIsNone(response.data['data']['items'][0]['preferred_coach_id'])

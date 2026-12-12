@@ -68,6 +68,17 @@ function errorMessage(e:any):string {
   if(body) return Object.entries(body).map(([key,value])=>`${['detail','msg','changes','non_field_errors'].includes(key)?'':`${key}：`}${Array.isArray(value)?value.join('、'):typeof value==='object'?JSON.stringify(value):String(value)}`).join('\n')
   return '無法確認伺服器結果。請保留此視窗，使用相同識別碼重試，不要另開一筆修改。'
 }
+/** 資料庫可能是「客人指定、但沒有教練」：下拉要如實顯示，不能讓畫面看起來是「不指定」而草稿仍是指定。 */
+export function designatedWithoutCoach(draft:Pick<OrderAmendmentItem,'is_preferred_coach'|'preferred_coach_id'>|null|undefined){
+  return Boolean(draft?.is_preferred_coach&&!draft.preferred_coach_id)
+}
+export function designationSelectValue(draft:Pick<OrderAmendmentItem,'is_preferred_coach'|'preferred_coach_id'>){
+  return draft.is_preferred_coach?String(draft.preferred_coach_id||''):'none'
+}
+export function designationChange(value:string):Pick<OrderAmendmentItem,'is_preferred_coach'|'preferred_coach_id'|'reprice_coach_fee'>{
+  if(value==='none')return {is_preferred_coach:false,preferred_coach_id:null,reprice_coach_fee:false}
+  return {is_preferred_coach:true,preferred_coach_id:value===''?null:Number(value),reprice_coach_fee:false}
+}
 function initialDraft(item:OrderAmendmentEditorItem):OrderAmendmentItem {
   return {reservation_id:item.reservation_id,number_of_people:item.number_of_people,language:item.language,equipment:item.equipment,
     equipment_assistance_time_slot_id:item.equipment_assistance_time_slot_id,is_preferred_coach:item.is_preferred_coach,preferred_coach_id:item.preferred_coach_id,
@@ -427,7 +438,8 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
               {!!draft.removed_booking_ids?.length&&<p role="status" className="text-sm">確認後將移除 {draft.removed_booking_ids.length} 堂原有課程。</p>}
             </div>
             <div className="grid gap-4 sm:grid-cols-2"><label className="text-sm">裝備服務<select className={field} value={draft.equipment||''} onChange={event=>edit({equipment:(event.target.value||null) as OrderAmendmentItem['equipment']})}><option value="">未選擇</option><option value="ownWithoutAssistance">自備裝備、不需協助</option><option value="rentWithoutyourself">自行租借、不需協助</option><option value="assistDuringCourse">課程時間內協助</option><option value="purchaseAssistanceTime">加購裝備協助</option></select></label>{draft.equipment==='purchaseAssistanceTime'&&<label className="text-sm">裝備協助時段<select className={field} value={draft.equipment_assistance_time_slot_id||''} onChange={event=>edit({equipment_assistance_time_slot_id:Number(event.target.value)||null})}><option value="">請選擇適用時段</option>{settings.equipment_slots.map(slot=><option key={slot.id} value={slot.id}>{slot.name}</option>)}</select></label>}<label className="text-sm">人工折抵金額<input className={field} type="number" min="0" step="1" value={draft.discount_amount} disabled={!!target} onChange={event=>edit({discount_amount:Number(event.target.value)})}/></label></div>
-            <label className="block text-sm">客人是否指定教練？<select className={field} value={draft.is_preferred_coach?String(draft.preferred_coach_id||''): 'none'} onChange={event=>edit({is_preferred_coach:event.target.value!=='none',preferred_coach_id:event.target.value==='none'?null:Number(event.target.value),reprice_coach_fee:false})}><option value="none">不指定（原人工排定教練符合條件時保留）</option>{settings.coaches.filter(coach=>coach.customer_selectable||coach.id===item.preferred_coach_id).map(coach=><option key={coach.id} value={coach.id}>{coach.name}{coach.customer_selectable?'':'（原指定，現已隱藏）'}</option>)}</select></label>
+            <label className="block text-sm">客人是否指定教練？<select className={field} value={designationSelectValue(draft)} onChange={event=>edit(designationChange(event.target.value))}>{designatedWithoutCoach(draft)&&<option value="">客人指定（尚未排定教練）— 請選擇教練或改為不指定</option>}<option value="none">不指定（原人工排定教練符合條件時保留）</option>{settings.coaches.filter(coach=>coach.customer_selectable||coach.id===item.preferred_coach_id).map(coach=><option key={coach.id} value={coach.id}>{coach.name}{coach.customer_selectable?'':'（原指定，現已隱藏）'}</option>)}</select></label>
+            {designatedWithoutCoach(draft)&&<p role="alert" className="text-sm text-amber-700 dark:text-amber-300">這組目前是「客人指定、但還沒有教練」。請選擇指定教練，或改選「不指定」後再預覽差額。</p>}
             {!target&&coachChanged&&(item.coach_fee_known===false
               ? <p role="status" className="text-sm">原指定費金額未知。單改教練會保留原議價，計費前請人工核對原單。</p>
               : <label className="flex min-h-11 items-center gap-3 text-sm">
@@ -496,7 +508,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
             onClick={() => previewCancellation(cancellationQuote ? refundAmount ?? undefined : undefined)}>{pending ? '處理中…' : '重新試算退費'}</button>
           <button className={`${button} border-red-600 bg-red-600 text-white`} disabled={pending || !canConfirmCancellation || !reviewed || !reason.trim()}
             onClick={saveCancellation}>{uncertain ? '以相同識別碼查詢／重試' : '確認只取消此組'}</button>
-        </> : <><button className={button} disabled={pending||!draft||uncertain||preserveConflict||negotiationInvalid} onClick={()=>preview()}>{pending?'處理中…':'預覽差額'}</button><button className={`${button} border-violet-600 bg-violet-600 text-white`} disabled={pending||!quote||negotiationInvalid||coachAvailability?.blocked||!reviewed||!reason.trim()||(requiresOperationsReview&&!operationsReviewed)} onClick={confirm}>{uncertain?'以相同識別碼查詢／重試':'確認保存修改'}</button></>)}
+        </> : <><button className={button} disabled={pending||!draft||uncertain||preserveConflict||negotiationInvalid||designatedWithoutCoach(draft)} onClick={()=>preview()}>{pending?'處理中…':'預覽差額'}</button><button className={`${button} border-violet-600 bg-violet-600 text-white`} disabled={pending||!quote||negotiationInvalid||coachAvailability?.blocked||!reviewed||!reason.trim()||(requiresOperationsReview&&!operationsReviewed)} onClick={confirm}>{uncertain?'以相同識別碼查詢／重試':'確認保存修改'}</button></>)}
       </footer>
     </div>
   </div>

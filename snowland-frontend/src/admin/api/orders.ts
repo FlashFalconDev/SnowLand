@@ -60,6 +60,12 @@ export interface OrderReservation {
   candidate_status?: 'ok' | 'error'
   available_coaches?: OrderAvailableCoach[] | null
   unavailable_coaches?: OrderUnavailableCoach[] | null
+  designated_coach_check?: {
+    status: 'ok' | 'error'
+    coach_name?: string
+    reason_codes?: string[]
+    reason_details?: { code: string; message: string }[]
+  }
   bookings: OrderBooking[]
 }
 
@@ -359,7 +365,7 @@ export async function confirmExpiredOrderRecovery(id: number, token: string, leg
 export type BulkRescheduleOutcome = 'rescheduled' | 'kept' | 'skipped'
 export type BulkRescheduleReason =
   | 'not_found' | 'no_manual_lessons' | 'customer_designated' | 'locked' | 'started' | 'shared_class'
-  | 'photography' | 'resort_auto_off' | 'import_unpaid' | 'not_eligible' | 'no_coach' | 'error'
+  | 'photography' | 'resort_auto_off' | 'import_unpaid' | 'import_manual_kept' | 'manual_kept' | 'not_eligible' | 'no_coach' | 'error'
 
 export interface BulkRescheduleCoach { id: number; name: string }
 
@@ -381,15 +387,86 @@ export interface BulkRescheduleOrderResult {
   reservations: BulkRescheduleReservationResult[]
 }
 
-export interface BulkRescheduleResponse {
+/** 依目前篩選全選時送給後端的條件（與訂單列表同一組）。 */
+export interface BulkRescheduleFilters {
+  search?: string
+  status?: string
+  payment_status?: string
+  manual_non_designated?: '1'
+  include_test?: '1'
+  date_basis?: string
+  start?: string
+  end?: string
+  unassigned_coach?: string
+}
+export interface BulkRescheduleCursor { date: string; id: number }
+/** 勾選的訂單，或「依目前篩選全選」（由後端依上課日期從早到晚每批最多 50 張）。 */
+export type BulkRescheduleSelection =
+  | { kind: 'ids'; ids: number[]; keepManual?: boolean }  // keepManual：從「依篩選全選」結果重試，後台手動排定一律不放掉
+  | { kind: 'filters'; filters: BulkRescheduleFilters; after: BulkRescheduleCursor | null }
+
+export interface BulkRescheduleBatchInfo {
+  mode: 'order_ids' | 'filters'
+  order_ids: number[]
+  total_matching: number
+  remaining: number
+  has_more: boolean
+  next_after: BulkRescheduleCursor | null
+}
+
+export interface BulkReschedulePreviewLesson { date: string; start_time: string; end_time: string }
+export interface BulkReschedulePreviewReservation {
+  reservation_id: number
+  action: 'release' | 'schedule' | 'skip'
+  reason_code: BulkRescheduleReason | null
+  message: string
+  coach: BulkRescheduleCoach | null
+  status: string
+  lessons: BulkReschedulePreviewLesson[]
+}
+export interface BulkReschedulePreviewOrder {
+  order_id: number
+  order_number: string | null
+  message: string | null
+  reservations: BulkReschedulePreviewReservation[]
+}
+export interface BulkReschedulePreview extends BulkRescheduleBatchInfo {
+  release_import_manual: boolean
+  orders: BulkReschedulePreviewOrder[]
+  summary: { orders: number; release: number; schedule: number; skip: number; orders_with_work: number }
+}
+
+export interface BulkRescheduleResponse extends Partial<BulkRescheduleBatchInfo> {
   summary: Record<BulkRescheduleOutcome, number>
   results: BulkRescheduleOrderResult[]
 }
 
-/** 批次改回自動排課：清掉人工排定（非客人指定）的教練並重新排課；排不出來會保留原教練。單次最多 50 張。 */
-export async function bulkRescheduleOrders(orderIds: number[]): Promise<BulkRescheduleResponse> {
+function bulkRescheduleBody(selection: BulkRescheduleSelection, releaseImportManual: boolean) {
+  return {
+    ...(selection.kind === 'ids'
+      ? { order_ids: selection.ids, ...(selection.keepManual ? { keep_manual: true } : {}) } : { filters: selection.filters, after: selection.after }),
+    release_import_manual: releaseImportManual,
+  }
+}
+
+/** 預覽：只讀，不排課；回傳這一批會動哪些單、哪些堂次。 */
+export async function previewBulkReschedule(selection: BulkRescheduleSelection, releaseImportManual: boolean): Promise<BulkReschedulePreview> {
+  const response = await adminApi.post('/orders/bulk-reschedule/preview/', bulkRescheduleBody(selection, releaseImportManual)) as unknown as { data: BulkReschedulePreview }
+  return response.data
+}
+
+/**
+ * 批次改回自動排課（人工排定放掉重排；不指定且沒有教練的待排課堂次直接重排）。排不出來會保留原狀。單次最多 50 張。
+ * 依篩選全選時必須帶預覽回傳的 order_ids；批次內容有變會回 409，要求重新預覽。
+ */
+export async function bulkRescheduleOrders(
+  selection: BulkRescheduleSelection, releaseImportManual = false, expectedOrderIds?: number[],
+): Promise<BulkRescheduleResponse> {
   // 每張訂單各跑一次排課，50 張可能超過預設 15 秒；只放寬這個請求的等待時間，不重送。
-  const response = await adminApi.post('/orders/bulk-reschedule/', { order_ids: orderIds }, { timeout: 180000 }) as unknown as { data: BulkRescheduleResponse }
+  const response = await adminApi.post('/orders/bulk-reschedule/', {
+    ...bulkRescheduleBody(selection, releaseImportManual),
+    ...(expectedOrderIds ? { expected_order_ids: expectedOrderIds } : {}),
+  }, { timeout: 180000 }) as unknown as { data: BulkRescheduleResponse }
   return response.data
 }
 

@@ -45,7 +45,7 @@ class SeasonFairnessTestMixin(SchedulerOrders):
         bookings = order_scheduler._bookings([reservation.pk])
         parts = order_scheduler._new_parts([reservation], bookings, _no_deadline)
         days = {b.date for lessons in bookings.values() for b in lessons}
-        solution = order_scheduler._solve(parts, self.tenant.pk, days, _no_deadline)
+        solution = order_scheduler._solve(parts, self.tenant.pk, _no_deadline)
         self.assertIsNotNone(solution)
         return solution[0].pk
 
@@ -185,7 +185,7 @@ class ContinuityAndLockedLessonTests(SeasonFairnessTestMixin, TestCase):
     def solve(self, rows):
         bookings = order_scheduler._bookings([row.pk for row in rows])
         parts = order_scheduler._new_parts(rows, bookings, _no_deadline)
-        solution = order_scheduler._solve(parts, self.tenant.pk, set(DAYS), _no_deadline)
+        solution = order_scheduler._solve(parts, self.tenant.pk, _no_deadline)
         return [solution[index].pk for index in range(len(parts))]
 
     def test_continuity_coach_is_kept_at_exactly_two_hours(self):
