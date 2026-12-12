@@ -2054,6 +2054,9 @@ class OrderAdminSerializer(serializers.ModelSerializer):
             }
             if candidate_coaches is not None:
                 item.update(self.get_coach_candidates(r, bookings, candidate_coaches))
+                if (r.is_preferred_coach and r.preferred_coach_id
+                        and r.status in ('auto_assignment_failed', 'manual_assignment_needed')):
+                    item['designated_coach_check'] = self.get_designated_coach_check(r, bookings)
                 if is_unassigned_designation(r):
                     if import_assignments is None:
                         import_assignments = import_manual_assignments(obj)
@@ -2068,6 +2071,27 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                         }
             items.append(item)
         return items
+
+    def get_designated_coach_check(self, reservation, bookings):
+        """Explain, read-only, why the customer's designated coach cannot take this group now."""
+        try:
+            from booking.scheduler import check_manual_assignment, manual_assignment_occupancy
+            from .order_scheduling import manual_assignment_details
+
+            coach = reservation.preferred_coach
+            slots = [(booking.date, booking.start_time, booking.end_time) for booking in bookings]
+            busy = manual_assignment_occupancy(
+                {coach.pk}, {date for date, _, _ in slots}, hold_client_id=reservation.group.client_id,
+            )
+            candidate, = check_manual_assignment(reservation, bookings, [coach], busy, slots=slots)
+            return {
+                'status': 'ok', 'coach_id': coach.pk, 'coach_name': coach.name or f'教練 #{coach.pk}',
+                'reason_codes': candidate.reason_codes,
+                'reason_details': manual_assignment_details(candidate.reason_slots),
+            }
+        except Exception as exc:
+            logger.warning('Designated coach check failed for reservation %s (%s)', reservation.pk, type(exc).__name__)
+            return {'status': 'error'}
 
     def get_coach_candidates(self, reservation, bookings, coaches):
         try:

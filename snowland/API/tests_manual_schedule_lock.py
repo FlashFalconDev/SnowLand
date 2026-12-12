@@ -58,7 +58,8 @@ class ManualScheduleLockTests(TestCase):
         self.assertEqual(new.status, 'created')
         self.assertFalse(new.bookings.get().is_scheduled)
 
-    def test_existing_automatic_assignment_can_still_move_for_customer_preference(self):
+    def test_new_customer_preference_does_not_move_existing_automatic_assignment(self):
+        # Rule 2A: another customer's scheduled lesson is never moved for a new order.
         first, alternative = self.lock_original('auto_assigned')
         self.reservation.assignment_unpublished_until = timezone.now() + timedelta(days=10)
         self.reservation.save(update_fields=['assignment_unpublished_until'])
@@ -66,12 +67,10 @@ class ManualScheduleLockTests(TestCase):
         self.booking.save(update_fields=['date'])
         new = self.new_reservation(first)
         success, report = assign_coachs([new])
-        self.assertTrue(success, report)
-        self.reservation.refresh_from_db()
-        self.assertEqual(self.reservation.preferred_coach_id, alternative.pk)
+        self.assertFalse(success, report)
+        self.assert_original(first, 'auto_assigned')
         new.refresh_from_db()
-        self.assertEqual(new.preferred_coach_id, first.pk)
-        self.assertTrue(new.bookings.get().is_scheduled)
+        self.assertFalse(new.bookings.get().is_scheduled)
 
     def test_can_lock_edit_coach_and_time_and_unlock_with_audit(self):
         first, alternative = self.lock_original('auto_assigned')
@@ -183,7 +182,8 @@ class ManualScheduleLockTests(TestCase):
                 success, report = assign_coachs([target])
                 self.assertTrue(success, report)
                 target.refresh_from_db()
-                self.assertEqual(target.preferred_coach_id, alternative.pk)
+                # Rule 1A: same order, same day -> same coach as the fixed morning lesson.
+                self.assertEqual(target.preferred_coach_id, first.pk)
                 self.assert_original(first, status)
                 self.assertEqual(self.reservation.is_preferred_coach, specified)
 
@@ -319,7 +319,8 @@ class ManualScheduleLockTests(TestCase):
         self.assert_original(first, 'pending_coach_confirmation')
         legacy.refresh_from_db()
         failed.refresh_from_db()
-        self.assertEqual(legacy.preferred_coach_id, other.pk)
+        # Rule 1A: same order keeps the coach of the fixed lesson of that day.
+        self.assertEqual(legacy.preferred_coach_id, first.pk)
         for reservation in (legacy, failed):
             self.assertEqual(reservation.status, 'auto_assigned')
             self.assertTrue(reservation.bookings.get().is_scheduled)

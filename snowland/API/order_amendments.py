@@ -337,8 +337,10 @@ def _quote_item(group,reservation,change, *, imported=False):
     coach_id=change.get('preferred_coach_id',reservation.preferred_coach_id if specified else None)
     old_coach_id=reservation.preferred_coach_id if reservation.is_preferred_coach else None
     coach_changed=(specified,coach_id)!=(reservation.is_preferred_coach,old_coach_id)
+    if specified and not coach_id:
+        _fail('客人指定教練但沒有選擇教練：請選擇指定教練或改為不指定')
     if bool(coach_id)!=specified:
-        _fail('指定教練時須選擇教練；不指定時請清除指定教練編號')
+        _fail('不指定教練時請清除指定教練編號')
     coach=None
     if specified:
         candidates=Coach.objects.filter(pk=coach_id,client=group.client).exclude(availability_status='unavailable')

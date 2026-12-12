@@ -84,6 +84,8 @@ function PendingOrder({ batchId, order, busy, review }: {
         {lesson.duration_hours != null && `（${lesson.duration_hours} 小時）`}
         {lesson.course_fee != null && ' · 課程費 ' + currency.format(lesson.course_fee)} · {lesson.resort}
         {' · '}預定教練 {lesson.coach ?? '待安排'}
+        {lesson.designated && <span className="ml-2 rounded-full bg-purple-100 px-2 py-0.5 text-xs font-medium text-purple-900 dark:bg-purple-900/40 dark:text-purple-100">
+          客人指定{lesson.requested_coach ? `：${lesson.requested_coach}` : ''}</span>}
       </li>) : Object.entries(order.field_values ?? {}).map(([number, values]) => <li key={number}>
         第 {number} 列 · {values['上課日期'] || '日期待核對'} {values['開始時間'] || '—'}–{values['結束時間'] || '—'}
         {' · '}{values['課程代碼或名稱'] || '課程待核對'} · {values['雪場'] || '雪場待核對'} · 預定教練待安排

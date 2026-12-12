@@ -209,3 +209,48 @@ class FullAndHalfDayImportTests(ImportFixtures, TestCase):
         reservation, = self.reservations_of(result)
         self.assertIn(reservation.status, ('manual_assignment_needed', 'auto_assignment_failed'))
         self.assertNotEqual(reservation.status, 'created')
+
+    # 併組與規則 1A（最多換一次教練、不准 A→B→A）合併後的互動（合併 #215，2026-12-13）。
+    def lv2_full(self):
+        self.full.minimum_coach_price_level = 'Lv2'
+        self.full.save(update_fields=['minimum_coach_price_level'])
+        high, low = self.level_coach('高階教練', 'Lv2'), self.level_coach('低階教練', 'Lv1')
+        self.use_only(high, low)
+        return high, low
+
+    def coach_sequence(self, preview):
+        details = preview['order_results'][0]['lesson_details']
+        return [item['coach'] for item in sorted(details, key=lambda item: item['date'])]
+
+    def switches(self, names):
+        names = [name for name in names if name]
+        return sum(1 for left, right in zip(names, names[1:]) if left != right)
+
+    def test_merged_group_prefers_one_coach_for_every_lesson(self):
+        high, _low = self.lv2_full()
+        preview = self.merged_preview(self.full_row(0), self.half_row(1), self.full_row(2))
+        self.assertEqual(self.coach_sequence(preview), [high.name] * 3)
+        self.assertEqual([item['group'] for item in preview['order_results'][0]['lesson_details']], [1, 1, 1])
+
+    def test_forced_switch_changes_coach_at_most_once(self):
+        high, low = self.lv2_full()
+        self.occupy_coach(high, self.day + timedelta(days=2))  # 高階教練第 3 天沒空，只能換低階教練
+        preview = self.merged_preview(self.full_row(0), self.half_row(1), self.half_row(2))
+        names = self.coach_sequence(preview)
+        self.assertEqual(names[0], high.name)
+        self.assertEqual(names[-1], low.name)
+        self.assertEqual(self.switches(names), 1)
+
+    def test_split_never_produces_a_b_a(self):
+        high, low = self.lv2_full()
+        # 第 1、3 天全天只有高階教練有資格；第 2 天高階教練沒空 → 逐堂拆會變成 高→低→高（A→B→A），1A 不准。
+        self.occupy_coach(high, self.day + timedelta(days=1))
+        preview = self.merged_preview(self.full_row(0), self.half_row(1), self.full_row(2))
+        names = self.coach_sequence(preview)
+        self.assertLessEqual(self.switches(names), 1)
+        assigned = [name for name in names if name]
+        self.assertNotEqual(assigned, [high.name, low.name, high.name])
+        # 被擋下的那一堂要轉人工並說明原因，而不是靜默違規。
+        self.assertIn(None, names)
+        codes = [item['code'] for item in preview['order_results'][0]['issues']]
+        self.assertIn('no_available_coach', codes)

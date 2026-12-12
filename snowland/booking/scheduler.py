@@ -208,7 +208,7 @@ def _keep_same_coach(resv_list, bookings_by_id, coach_busy_map, check):
 
 
 def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
-                       prefer_continuity=False, check=_no_deadline):
+                       prefer_continuity=False, check=_no_deadline, order_coach_seed=None):
     """
     主要排程與分配教練的函數
     核心邏輯：
@@ -294,9 +294,32 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
                 return False, {'error': '同一張訂單需要多位教練', 'reservation_id': resv.pk}
 
             specified_bookings = list(resv.bookings.live())
+            profile = coach_profile_reasons(
+                coach, client_id=resv.group.client_id or getattr(resv.resort, 'client_id', None),
+                campus_id=resv.group.campus_id, language=resv.language,
+            )
+            if profile:
+                _restore_reservation_snapshots(state_snapshots)
+                reason = coach_profile_message(coach, profile, resv.language)
+                return False, {
+                    'error': reason,
+                    'reservation_id': resv.pk,
+                    'reason_codes': profile,
+                    'conflict_details': {
+                        'identifier': f"於「{resv.resort.display_name if resv.resort else '?'}」的「{resv.get_course_type_display()}」",
+                        'reason': reason,
+                    },
+                }
             if not coach_can_cover_bookings(specified_bookings, coach.id, check=check) or bookings_overlap(specified_bookings):
                 _restore_reservation_snapshots(state_snapshots)
-                return False,{'error':'指定教練不屬於此公司／校區、未開放此雪場，或上課日期已有核准請假','reservation_id':resv.pk}
+                reason = f'指定教練 {coach.name or coach.pk} 未開放此雪場、上課日期已有核准請假，或同組課程時段重疊'
+                return False, {
+                    'error': reason, 'reservation_id': resv.pk,
+                    'conflict_details': {
+                        'identifier': f"於「{resv.resort.display_name if resv.resort else '?'}」的「{resv.get_course_type_display()}」",
+                        'reason': reason,
+                    },
+                }
 
             if not coach_matches_course_template(coach, resv.course_template):
                 rule_label = course_template_restriction_label(resv.course_template) or '教練條件'
@@ -353,6 +376,11 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
             Booking.objects.live().filter(id__in=booking_ids).update(is_scheduled=True)
             designated_runs.append((resv, specified_bookings))
             # print(f"成功鎖定指定教練預約 {resv.id} 給 {coach.name}")
+
+    if order_coaches is not None and order_coach_seed:
+        # 同單已排定的堂次所用的教練；本次請求裡客人指定的教練優先（setdefault 不覆蓋）。
+        for group_id, coach_id in order_coach_seed.items():
+            order_coaches.setdefault(group_id, coach_id)
 
     resv_list = []
     lesson_minutes = {}
@@ -700,6 +728,61 @@ class ManualAssignmentCandidate:
         return list(self.reason_slots)
 
 
+# Coach profile rules shared by the customer coach picker, checkout and the
+# scheduler's designated-coach check, so a selectable coach is also schedulable.
+LANGUAGE_LABELS = {'zh': '中文', 'en': '英文', 'yue': '粵語'}
+
+
+def campus_coach_ids(coach_ids, campus_id, client_id):
+    if not campus_id:
+        return set()
+    return set(Coach.objects.filter(
+        pk__in=coach_ids, campuses__pk=campus_id, campuses__client_id=client_id,
+    ).values_list('pk', flat=True))
+
+
+def coach_profile_reasons(coach, *, client_id, campus_id=None, language=None, campus_coaches=None):
+    """Return the tenant, campus, language and availability rules this coach fails."""
+    reason = ManualAssignmentReason
+    reasons = []
+    if not client_id or coach.client_id != client_id:
+        reasons.append(reason.TENANT_MISMATCH)
+    if campus_id:
+        if campus_coaches is None:
+            campus_coaches = campus_coach_ids([coach.pk], campus_id, client_id)
+        if coach.pk not in campus_coaches:
+            reasons.append(reason.CAMPUS_MISMATCH)
+    if language and language not in _normalize_multiselect(coach.languages):
+        reasons.append(reason.MISSING_LANGUAGE)
+    if coach.availability_status == 'unavailable':
+        reasons.append(reason.UNAVAILABLE_STATUS)
+    return reasons
+
+
+def coach_profile_message(coach, reasons, language=None):
+    reason = ManualAssignmentReason
+    labels = {
+        reason.TENANT_MISMATCH: '不屬於此公司',
+        reason.CAMPUS_MISMATCH: '不屬於此校區',
+        reason.MISSING_LANGUAGE: f'語言不含{LANGUAGE_LABELS.get(language, language)}',
+        reason.UNAVAILABLE_STATUS: '目前不可接課',
+    }
+    name = coach.name or f'教練 #{coach.pk}'
+    return f"指定教練 {name} {'、'.join(labels[code] for code in reasons)}，請改選其他教練或「不指定教練」"
+
+
+class CoachEligibilityError(ValueError):
+    def __init__(self, coach, reasons, language=None):
+        super().__init__(coach_profile_message(coach, reasons, language))
+        self.reason_codes = list(reasons)
+
+
+def require_coach_profile(coach, *, client_id, campus_id=None, language=None):
+    reasons = coach_profile_reasons(coach, client_id=client_id, campus_id=campus_id, language=language)
+    if reasons:
+        raise CoachEligibilityError(coach, reasons, language)
+
+
 def manual_assignment_occupancy(coach_ids, dates, *, released_reservations=(), released_bookings=(), hold_client_id=None):
     # A live, scheduled booking occupies its coach even for legacy reservation
     # statuses such as form_filled. The resort and campus do not limit occupancy.
@@ -752,11 +835,7 @@ def check_manual_assignment(reservation, bookings, coaches, busy, *, slots):
     if reservation.resort_id and reservation.resort.client_id in (None, client_id):
         for link in CoachResort.objects.filter(coach_id__in=coach_ids, resort_id=reservation.resort_id).order_by('pk'):
             scores.setdefault(link.coach_id, link.assignment_score)
-    campus_coaches = set()
-    if campus_id:
-        campus_coaches = set(Coach.objects.filter(
-            pk__in=coach_ids, campuses__pk=campus_id, campuses__client_id=client_id,
-        ).values_list('pk', flat=True))
+    campus_coaches = campus_coach_ids(coach_ids, campus_id, client_id)
     rejected = {coach.pk for coach in reservation.rejected_coaches.all()} if reservation.pk else set()
     on_leave = defaultdict(set)
     if dates:
@@ -774,16 +853,18 @@ def check_manual_assignment(reservation, bookings, coaches, busy, *, slots):
         def add(code, affected_slots=slots):
             reasons[code].update(affected_slots)
 
-        if not client_id or coach.client_id != client_id:
-            add(reason.TENANT_MISMATCH)
-        if campus_id and coach_id not in campus_coaches:
-            add(reason.CAMPUS_MISMATCH)
+        profile = coach_profile_reasons(
+            coach, client_id=client_id, campus_id=campus_id, language=reservation.language,
+            campus_coaches=campus_coaches,
+        )
+        for code in (reason.TENANT_MISMATCH, reason.CAMPUS_MISMATCH):
+            if code in profile:
+                add(code)
         if coach_id not in scores:
             add(reason.MISSING_RESORT)
-        if reservation.language and reservation.language not in _normalize_multiselect(coach.languages):
-            add(reason.MISSING_LANGUAGE)
-        if coach.availability_status == 'unavailable':
-            add(reason.UNAVAILABLE_STATUS)
+        for code in (reason.MISSING_LANGUAGE, reason.UNAVAILABLE_STATUS):
+            if code in profile:
+                add(code)
         if not slots:
             add(reason.MISSING_BOOKINGS)
         if missing_course:
@@ -1319,10 +1400,22 @@ def reassign_single_reservation(reservation_id):
     fairness = load_season_fairness(
         reservation.group.client_id, coach_ids, {reservation.pk: bookings_list},
     )
+    # 規則 1A：改派後同單不可同一天兩位教練、不可換超過一次（原本就違規的訂單不拿來擋）。
+    from .order_scheduler import _fixed_coach_entries, violates_coach_continuity
+    fixed = [] if reservation.shared_course_class_id else _fixed_coach_entries(
+        {reservation.group_id}, {reservation.pk},
+    ).get(reservation.group_id, [])
+
+    def keeps_continuity(coach):
+        if not fixed or violates_coach_continuity(fixed):
+            return True
+        return not violates_coach_continuity([*fixed, *((b.date, b.start_time, b.end_time, coach.pk) for b in bookings_list)])
+
     open_coaches = [
         coach for coach in feasible_coaches
         if coach_matches_booking_templates(coach, reservation, bookings_list, qualified_template=reservation.course_template)
         and can_assign_all_bookings(bookings_list, coach.id, coach_busy_map)
+        and keeps_continuity(coach)
     ]
     ranks = fairness.rank(open_coaches, bookings_list)
 
@@ -1343,7 +1436,8 @@ def reassign_single_reservation(reservation_id):
         
         # 檢查是否可以分配所有時段
         if (coach_matches_booking_templates(coach, reservation, bookings_list, qualified_template=reservation.course_template)
-                and can_assign_all_bookings(bookings_list, coach.id, coach_busy_map)):
+                and can_assign_all_bookings(bookings_list, coach.id, coach_busy_map)
+                and keeps_continuity(coach)):
             print(f"教練 {coach.name} 無時間衝突，進行分配")
             
             # 分配成功

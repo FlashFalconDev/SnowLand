@@ -119,7 +119,11 @@ def _assignment(reservation,item,busy,levels):
     else:
         coach_id = (item['preferred_coach_id'] if item['is_preferred_coach']
                     else None if removes_specification else reservation.preferred_coach_id)
-    if not coach_id:return None,'created',False
+    if not coach_id:
+        if item['is_preferred_coach']:
+            # 不留下「客人指定、但沒有教練」的訂單：排課器與重試都會跳過這種堂次。
+            raise NotificationConflict('客人指定教練但沒有選擇教練：請選擇指定教練或改為不指定')
+        return None,'created',False
     coach=Coach.objects.get(pk=coach_id)
     campus_id = reservation.group.campus_id
     if (coach.client_id != reservation.group.client_id or coach.availability_status == 'unavailable'
