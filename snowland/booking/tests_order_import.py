@@ -2,6 +2,7 @@ import csv
 import hashlib
 import io
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from datetime import date, datetime, time, timedelta
@@ -1955,7 +1956,7 @@ class OrderImportTests(ImportFixtures, TestCase):
             result = visitor.post(auth, {'action': 'request_reset', 'email': group.user.email.upper()}, format='json')
         self.assertEqual(result.status_code, 200, result.data)
         send.assert_called_once()
-        url = send.call_args.args[0].body.splitlines()[-1]
+        url = re.search(r'https?://\S+reset_uid=\S+', send.call_args.args[0].body).group(0)
         params = parse_qs(urlsplit(url).query)
         password = 'a-local-test-password'
         result = visitor.post(auth, {
