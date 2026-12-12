@@ -97,6 +97,17 @@ assert.doesNotMatch(previewed, /<button[^>]*disabled=""[^>]*>確認改回自動�
 const idle = { ...preview, orders: [preview.orders[2]], summary: { orders: 1, release: 0, schedule: 0, skip: 1, orders_with_work: 0 } }
 assert.match(renderToStaticMarkup(React.createElement(Dialog, { ...baseProps, preview: idle })), /<button[^>]*disabled=""[^>]*>確認改回自動排課/)
 
+// Review round 1: a batch where everything is skipped must not trap the user on batch 1.
+const idleMarkup = renderToStaticMarkup(React.createElement(Dialog, { ...baseProps, preview: idle }))
+assert.ok(idleMarkup.includes('略過這批，預覽下一批'), 'preview state with has_more offers the next batch')
+assert.ok(idleMarkup.includes('這一批沒有可處理的堂次'))
+const idleLast = renderToStaticMarkup(React.createElement(Dialog, { ...baseProps, preview: { ...idle, has_more: false, next_after: null } }))
+assert.ok(!idleLast.includes('預覽下一批'), 'no next-batch button when the preview is the last batch')
+assert.ok(idleLast.includes('這一批沒有可處理的堂次'))
+const pageSource = fs.readFileSync(path.join(__dirname, '../src/admin/pages/OrdersPage.tsx'), 'utf8')
+assert.ok(pageSource.includes('result?.next_after ?? preview?.next_after'), 'next batch cursor also comes from the preview')
+assert.ok(logic.BULK_RESCHEDULE_CONFIRM_LINES.some(line => line.includes('後台手動安排的人工排定一律不放掉')))
+
 // A stale batch error offers a manual re-preview; a preview error too.
 const stale = renderToStaticMarkup(React.createElement(Dialog, { ...baseProps, preview, error: '訂單資料已有變動，請重新預覽後再確認執行' }))
 assert.ok(stale.includes('role="alert"') && stale.includes('>重新預覽<'))
@@ -155,6 +166,7 @@ assert.deepEqual(plain(logic.filtersFromList({
 const waiting = (overrides = {}) => ({ status: 'manual_assignment_needed', is_preferred_coach: false, preferred_coach_id: null, ...overrides })
 assert.equal(logic.hasBulkReschedulable({ reservations: [waiting()] }), true)
 assert.equal(logic.hasBulkReschedulable({ reservations: [waiting({ status: 'auto_assignment_failed' })] }), true)
+assert.equal(logic.hasBulkReschedulable({ reservations: [waiting({ status: 'created' })] }), true)
 assert.equal(logic.hasBulkReschedulable({ reservations: [waiting({ is_preferred_coach: true })] }), false)
 assert.equal(logic.hasBulkReschedulable({ reservations: [waiting({ status: 'auto_assigned', preferred_coach_id: 3 })] }), false)
 assert.equal(logic.hasBulkReschedulable({ reservations: [lesson()] }), true)

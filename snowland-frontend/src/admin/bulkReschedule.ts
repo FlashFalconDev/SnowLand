@@ -8,6 +8,7 @@ export const BULK_RESCHEDULE_CONFIRM_LINES = [
   '「人工排定」的堂次會清掉原教練，再重新自動排課（與「儲存並 AI 排課」相同）。',
   '「不指定、沒有教練」且狀態是需人工排課或排定失敗的堂次，會直接重新自動排課。',
   '排不出來（沒有可用教練或排課失敗）時，會保留原教練與原狀態，不會留下沒有教練的課。',
+  '依目前篩選全選時，後台手動安排的人工排定一律不放掉；只有匯入時建立、且你勾選下方選項的人工排定才會放掉。',
   '客人指定教練的堂次永遠不會動；已鎖定、已開始、團體班、攝影課與不符合自動排課資格的堂次會跳過並列出原因。',
   '不會寄送任何教練或客人通知，也不會自動重試；要再試請自己按「再試一次」。',
 ]
@@ -85,6 +86,6 @@ export function lessonLabel(lesson: { date: string; start_time: string; end_time
 export function hasBulkReschedulable(order: Pick<Order, 'reservations'>) {
   return hasManualNonDesignated(order) || order.reservations.some(reservation =>
     !reservation.is_preferred_coach && reservation.preferred_coach_id == null
-    && (reservation.status === 'manual_assignment_needed' || reservation.status === 'auto_assignment_failed'),
+    && (reservation.status === 'created' || reservation.status === 'manual_assignment_needed' || reservation.status === 'auto_assignment_failed'),
   )
 }

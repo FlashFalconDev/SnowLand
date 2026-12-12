@@ -365,7 +365,7 @@ export async function confirmExpiredOrderRecovery(id: number, token: string, leg
 export type BulkRescheduleOutcome = 'rescheduled' | 'kept' | 'skipped'
 export type BulkRescheduleReason =
   | 'not_found' | 'no_manual_lessons' | 'customer_designated' | 'locked' | 'started' | 'shared_class'
-  | 'photography' | 'resort_auto_off' | 'import_unpaid' | 'import_manual_kept' | 'not_eligible' | 'no_coach' | 'error'
+  | 'photography' | 'resort_auto_off' | 'import_unpaid' | 'import_manual_kept' | 'manual_kept' | 'not_eligible' | 'no_coach' | 'error'
 
 export interface BulkRescheduleCoach { id: number; name: string }
 

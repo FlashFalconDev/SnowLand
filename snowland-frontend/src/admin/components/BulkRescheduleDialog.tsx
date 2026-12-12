@@ -100,6 +100,8 @@ export default function BulkRescheduleDialog({
   const dialog = useAdminDialog(true, busy || previewBusy, onClose)
   const retryIds = result ? retryableOrderIds(result.results) : []
   const hasWork = Boolean(preview && preview.summary.orders_with_work > 0)
+  // 結果或預覽任一邊還有下一批都能往下看；整批都被跳過時不能卡在第一批。
+  const hasNextBatch = Boolean((result ?? preview)?.has_more)
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4">
       <section ref={node => { dialog.current = node }} role="dialog" aria-modal="true" aria-labelledby="bulk-reschedule-title"
@@ -134,6 +136,8 @@ export default function BulkRescheduleDialog({
                 : `共 ${preview.summary.orders} 張訂單。`}
             </p>
             <p>會動 {preview.summary.release + preview.summary.schedule} 組堂次（放掉原教練重排 {preview.summary.release}、直接重新排課 {preview.summary.schedule}）・跳過 {preview.summary.skip} 組。確認前不會排任何課。</p>
+            {!hasWork && <p role="status" className="rounded-lg bg-amber-50 p-3 text-amber-900 dark:bg-amber-950 dark:text-amber-100">
+              {preview.has_more ? '這一批沒有可處理的堂次（全部跳過）。可按「預覽下一批」看後面的訂單；系統不會自動繼續。' : '這一批沒有可處理的堂次（全部跳過）。'}</p>}
             <ul className="space-y-2">
               {preview.orders.map(order => <PreviewOrderRow key={order.order_id} order={order} />)}
             </ul>
@@ -150,8 +154,8 @@ export default function BulkRescheduleDialog({
         <div className="flex flex-wrap justify-end gap-2 border-t border-gray-200 p-4 text-sm dark:border-gray-700">
           {result && retryIds.length > 1 && <button type="button" disabled={busy} onClick={() => onRetry(retryIds)}
             className="min-h-11 rounded-lg border border-gray-300 px-3 dark:border-gray-600 disabled:opacity-50">保持原教練的 {retryIds.length} 張再試一次</button>}
-          {result?.has_more && <button type="button" disabled={busy} onClick={onNextBatch}
-            className="min-h-11 rounded-lg border border-purple-600 px-3 text-purple-700 dark:text-purple-300 disabled:opacity-50">預覽下一批</button>}
+          {hasNextBatch && <button type="button" disabled={busy || previewBusy} onClick={onNextBatch}
+            className="min-h-11 rounded-lg border border-purple-600 px-3 text-purple-700 dark:text-purple-300 disabled:opacity-50">{result ? '預覽下一批' : '略過這批，預覽下一批'}</button>}
           <button type="button" disabled={busy || previewBusy} onClick={onClose} className="min-h-11 rounded-lg border border-gray-300 px-3 dark:border-gray-600">{result ? '關閉' : '取消'}</button>
           {!result && <button type="button" disabled={busy || previewBusy || !hasWork} onClick={onConfirm}
             className="min-h-11 rounded-lg bg-purple-700 px-3 font-medium text-white disabled:opacity-50">

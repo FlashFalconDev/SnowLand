@@ -326,7 +326,10 @@ function useBulkReschedule(onDone?: () => void) {
       onRefreshPreview={() => startPreview(selection, release)}
       onConfirm={() => { if (preview) mutation.mutate({ selection, release, expected: selection.kind === 'filters' ? preview.order_ids : undefined }) }}
       onRetry={ids => { mutation.reset(); mutation.mutate({ selection: { kind: 'ids', ids }, release }) }}
-      onNextBatch={() => { if (selection.kind === 'filters' && result?.next_after) startPreview({ ...selection, after: result.next_after }, release) }}
+      onNextBatch={() => {
+        const next = result?.next_after ?? preview?.next_after
+        if (selection.kind === 'filters' && next) startPreview({ ...selection, after: next }, release)
+      }}
       onClose={() => { if (!mutation.isPending && !previewMutation.isPending) { setSelection(null); setPreview(null); setResult(null); mutation.reset(); previewMutation.reset() } }}
     />,
   }

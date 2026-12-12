@@ -369,7 +369,12 @@ class BulkRescheduleUnassignedAndSelectAllTests(TestCase):
         ticked = self.post_json(self.preview_url, {'order_ids': [import_group.pk], 'release_import_manual': True})
         self.assertEqual(ticked.data['data']['orders'][0]['reservations'][0]['action'], 'release')
 
+    def retire_base_order(self):
+        # setUp 的訂單狀態是 created、沒有教練，會被「依篩選全選」算進去；這幾個測試只看自己建的單。
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+
     def test_select_all_uses_the_list_filters_and_the_backend_batches_by_lesson_date(self):
+        self.retire_base_order()
         self.coach()
         groups = [self.import_order(days=day)[0] for day in (9, 7, 8)]
         outside, _ = self.import_order(days=40)
@@ -388,6 +393,7 @@ class BulkRescheduleUnassignedAndSelectAllTests(TestCase):
             self.assertFalse(rest.data['data']['has_more'])
 
     def test_select_all_execute_requires_the_previewed_batch_and_processes_only_that_batch(self):
+        self.retire_base_order()
         self.coach()
         self.coach()
         groups = [self.import_order(days=day)[0] for day in (7, 8, 9)]
@@ -411,6 +417,7 @@ class BulkRescheduleUnassignedAndSelectAllTests(TestCase):
             self.assertEqual(nxt['order_ids'], [groups[2].pk])
 
     def test_select_all_stays_within_the_staff_campus_and_rejects_unknown_filters(self):
+        self.retire_base_order()
         self.coach()
         own, _ = self.import_order(days=3)
         foreign_group, foreign_reservation = self.order(days=3, campus=self.other_campus, resort=self.other_resort)
@@ -433,3 +440,153 @@ class BulkRescheduleUnassignedAndSelectAllTests(TestCase):
     def test_empty_select_all_gives_a_clear_message(self):
         response = self.post_json(self.preview_url, {'filters': {'search': 'no-such-order-xyz'}})
         self.assertEqual(response.status_code, 400)
+
+
+class BulkRescheduleReviewRound1Tests(TestCase):
+    """獨立審查第 1 輪：空批不卡死、依篩選全選不放後台手動排定、日期驗證、409、created 狀態、查詢數。"""
+
+    setUp = BulkRescheduleUnassignedAndSelectAllTests.setUp
+    coach = BulkRescheduleUnassignedAndSelectAllTests.coach
+    bulk_url = BulkRescheduleTests.bulk_url
+    preview_url = BulkRescheduleUnassignedAndSelectAllTests.preview_url
+    manual = BulkRescheduleTests.manual
+    order = BulkRescheduleTests.order
+    post = BulkRescheduleTests.post
+    state = BulkRescheduleTests.state
+    result_for = BulkRescheduleTests.result_for
+    import_order = BulkRescheduleUnassignedAndSelectAllTests.import_order
+    post_json = BulkRescheduleUnassignedAndSelectAllTests.post_json
+    retire_base_order = BulkRescheduleUnassignedAndSelectAllTests.retire_base_order
+
+    # 審查第 1 條：整批都被跳過但後面還有單，預覽要給下一批游標，下一批要找得到可處理的單。
+    def test_a_fully_skipped_batch_still_offers_a_cursor_and_the_next_batch_has_the_work(self):
+        self.retire_base_order()
+        self.coach()
+        unpaid = [self.import_order(days=day, paid=False)[0] for day in (7, 8)]
+        good, _ = self.import_order(days=9)
+        filters = {'unassigned_coach': '1'}
+        with patch('API.order_bulk_reschedule.MAX_ORDERS', 2):
+            first = self.post_json(self.preview_url, {'filters': filters}).data['data']
+            self.assertEqual(first['order_ids'], [group.pk for group in unpaid])
+            self.assertEqual(first['summary']['orders_with_work'], 0)
+            self.assertTrue(first['has_more'])
+            self.assertIsNotNone(first['next_after'], '整批跳過時預覽也要帶游標，前端才能往下一批')
+            second = self.post_json(self.preview_url, {'filters': filters, 'after': first['next_after']}).data['data']
+            self.assertEqual(second['order_ids'], [good.pk])
+            self.assertEqual(second['summary']['orders_with_work'], 1)
+
+    def test_select_all_batches_skip_orders_that_can_never_be_processed(self):
+        self.retire_base_order()
+        coach = self.coach()
+        # 匯入建立的人工排定（沒勾選項）、鎖定、客人指定、已開始：粗篩就排除，不佔批次名額。
+        kept = [self.import_order(days=day, status='manually_assigned', coach=coach)[0] for day in (7, 8)]
+        locked, _ = self.import_order(days=9, scheduling_locked=True)
+        designated, _ = self.import_order(days=10, is_preferred_coach=True)
+        good, _ = self.import_order(days=11)
+        with patch('API.order_bulk_reschedule.MAX_ORDERS', 2):
+            data = self.post_json(self.preview_url, {'filters': {'date_basis': 'lesson'}}).data['data']
+        self.assertEqual(data['order_ids'], [good.pk])
+        self.assertEqual(data['total_matching'], 1)
+        self.assertTrue(set(data['order_ids']).isdisjoint({group.pk for group in kept} | {locked.pk, designated.pk}))
+
+    # 審查第 2 條（小陌決定）：依篩選全選時，後台手動安排的人工排定一律不放。
+    def test_select_all_never_releases_backoffice_manual_assignments_even_when_ticked(self):
+        self.retire_base_order()
+        coach = self.coach()
+        manual_group, manual_reservation = self.order(days=7)
+        self.manual(manual_reservation, coach)
+        import_group, import_reservation = self.import_order(days=8, status='manually_assigned', coach=coach)
+        filters = {'date_basis': 'lesson'}
+        unticked = self.post_json(self.preview_url, {'filters': filters, 'release_import_manual': False})
+        self.assertEqual(unticked.status_code, 400, '沒有可處理的單時要明確告知，不是放掉手動排定')
+        for ticked in (self.post_json(self.preview_url, {'filters': filters, 'release_import_manual': True}),):
+            self.assertEqual(ticked.data['data']['order_ids'], [import_group.pk])
+            self.assertEqual(ticked.data['data']['orders'][0]['reservations'][0]['action'], 'release')
+        done = self.post_json(self.bulk_url, {
+            'filters': filters, 'release_import_manual': True, 'expected_order_ids': [import_group.pk]})
+        self.assertEqual(done.status_code, 200, done.data)
+        self.assertEqual(self.state(manual_reservation)[:2], (coach.pk, 'manually_assigned'), '後台手動安排的單原封不動')
+        self.assertEqual(self.state(import_reservation)[1], 'auto_assigned')
+
+    def test_plan_reports_manual_kept_for_non_import_orders_only_in_select_all_mode(self):
+        from API.order_bulk_reschedule import _plan_order
+
+        coach = self.coach()
+        group, reservation = self.order(days=7)
+        self.manual(reservation, coach)
+        for release in (False, True):
+            with self.subTest(release=release):
+                filtered = _plan_order(group, release_import_manual=release, filters_mode=True)
+                self.assertEqual(filtered[0]['code'], 'manual_kept')
+        # 單筆／手動勾選的既有行為不變：非匯入的人工排定照舊放掉。
+        self.assertIsNone(_plan_order(group, release_import_manual=False)[0]['code'])
+
+    def test_select_all_release_only_touches_import_batch_orders_and_never_customer_designated(self):
+        self.retire_base_order()
+        coach = self.coach()
+        designated_group, designated = self.import_order(
+            days=7, status='manually_assigned', coach=coach, is_preferred_coach=True)
+        no_batch_group, no_batch = self.import_order(days=8, status='manually_assigned', coach=coach, batch=False)
+        batch_group, batch = self.import_order(days=9, status='manually_assigned', coach=coach)
+        data = self.post_json(self.preview_url, {
+            'filters': {'date_basis': 'lesson'}, 'release_import_manual': True}).data['data']
+        self.assertEqual(data['order_ids'], [batch_group.pk], '沒有 import_batch_id 的匯入單與客人指定單都不在批次裡')
+        self.assertEqual(self.state(designated)[:3], (coach.pk, 'manually_assigned', True))
+        self.assertEqual(self.state(no_batch)[:2], (coach.pk, 'manually_assigned'))
+
+    # 審查第 5 條
+    def test_cursor_date_must_be_a_real_calendar_date(self):
+        self.coach()
+        for bad in ('2027-02-30', '2027-13-01', '0000-00-00'):
+            with self.subTest(date=bad):
+                response = self.post_json(self.preview_url, {
+                    'filters': {'unassigned_coach': '1'}, 'after': {'date': bad, 'id': 1}})
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertIn('分批游標無效', str(response.data))
+
+    def test_execute_with_a_batch_that_emptied_after_preview_asks_for_a_new_preview_with_409(self):
+        self.retire_base_order()
+        self.coach()
+        group, reservation = self.import_order(days=7)
+        filters = {'unassigned_coach': '1'}
+        preview = self.post_json(self.preview_url, {'filters': filters}).data['data']
+        self.assertEqual(preview['order_ids'], [group.pk])
+        Reservation.objects.filter(pk=reservation.pk).update(status='completed')
+        response = self.post_json(self.bulk_url, {'filters': filters, 'expected_order_ids': preview['order_ids']})
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertIn('重新預覽', response.data['msg'])
+
+    # 審查第 6 條
+    def test_created_status_without_coach_is_reschedulable(self):
+        self.coach()
+        group, reservation = self.import_order(days=7, status='created')
+        row = self.result_for(self.post([group.pk]), group)
+        self.assertEqual(row['outcome'], 'rescheduled', row)
+        self.assertEqual(self.state(reservation)[1], 'auto_assigned')
+
+    def test_created_status_of_unpaid_import_is_still_blocked(self):
+        self.coach()
+        group, reservation = self.import_order(days=7, status='created', paid=False)
+        row = self.result_for(self.post([group.pk]), group)
+        self.assertEqual((row['outcome'], row['reason_code']), ('skipped', 'import_unpaid'))
+        self.assertEqual(self.state(reservation)[1], 'created')
+
+    def test_preview_does_not_look_up_import_origin_per_order(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        coach = self.coach()
+        groups = [self.import_order(days=7 + index, status='manually_assigned', coach=coach)[0] for index in range(6)]
+
+        def count(ids):
+            with CaptureQueriesContext(connection) as queries:
+                response = self.post_json(self.preview_url, {'order_ids': ids})
+            self.assertEqual(response.status_code, 200, response.data)
+            return len(queries), queries
+
+        few, _ = count([groups[0].pk, groups[1].pk])
+        many, queries = count([group.pk for group in groups])
+        per_order = (many - few) / 4
+        self.assertLessEqual(per_order, 8, f'每張訂單約 {per_order} 個查詢')
+        revision_lookups = [q for q in queries if 'booking_orderrevision' in q['sql'] and 'import_batch_id' in q['sql']]
+        self.assertEqual(len(revision_lookups), 1, '匯入來源整批只查一次')

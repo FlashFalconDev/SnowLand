@@ -1361,6 +1361,9 @@ class CoachListAPI(APIView):
         # rules, so every coach listed here can actually be scheduled.
         from .scheduler import campus_coach_ids, coach_profile_reasons
         campus_id = self._requested_campus_id(request, tenant)
+        if campus_id is None and (request.GET.get('campus_id') or request.GET.get('campusId') or request.GET.get('staff_link')):
+            # 明確帶了校區卻找不到（不存在或不屬於這所學校）：不可降級成不篩校區而列出全校區教練。
+            return Response({'coach_list': [], 'courses': [], 'unavailable_reason_zh': '找不到所選校區，請重新選擇校區'})
         language = request.GET.get('language') or None
         campus_coaches = campus_coach_ids([coach.pk for coach in coaches], campus_id, tenant.pk)
         coaches = [

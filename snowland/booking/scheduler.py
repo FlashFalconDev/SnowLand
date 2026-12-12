@@ -207,7 +207,7 @@ def _keep_same_coach(resv_list, bookings_by_id, coach_busy_map, check):
 
 
 def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
-                       prefer_continuity=False, check=_no_deadline):
+                       prefer_continuity=False, check=_no_deadline, order_coach_seed=None):
     """
     主要排程與分配教練的函數
     核心邏輯：
@@ -375,6 +375,11 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
             Booking.objects.live().filter(id__in=booking_ids).update(is_scheduled=True)
             designated_runs.append((resv, specified_bookings))
             # print(f"成功鎖定指定教練預約 {resv.id} 給 {coach.name}")
+
+    if order_coaches is not None and order_coach_seed:
+        # 同單已排定的堂次所用的教練；本次請求裡客人指定的教練優先（setdefault 不覆蓋）。
+        for group_id, coach_id in order_coach_seed.items():
+            order_coaches.setdefault(group_id, coach_id)
 
     resv_list = []
     lesson_minutes = {}
@@ -1376,10 +1381,22 @@ def reassign_single_reservation(reservation_id):
     fairness = load_season_fairness(
         reservation.group.client_id, coach_ids, {reservation.pk: bookings_list},
     )
+    # 規則 1A：改派後同單不可同一天兩位教練、不可換超過一次（原本就違規的訂單不拿來擋）。
+    from .order_scheduler import _fixed_coach_entries, violates_coach_continuity
+    fixed = [] if reservation.shared_course_class_id else _fixed_coach_entries(
+        {reservation.group_id}, {reservation.pk},
+    ).get(reservation.group_id, [])
+
+    def keeps_continuity(coach):
+        if not fixed or violates_coach_continuity(fixed):
+            return True
+        return not violates_coach_continuity([*fixed, *((b.date, b.start_time, b.end_time, coach.pk) for b in bookings_list)])
+
     open_coaches = [
         coach for coach in feasible_coaches
         if coach_matches_booking_templates(coach, reservation, bookings_list, qualified_template=reservation.course_template)
         and can_assign_all_bookings(bookings_list, coach.id, coach_busy_map)
+        and keeps_continuity(coach)
     ]
     ranks = fairness.rank(open_coaches, bookings_list)
 
@@ -1400,7 +1417,8 @@ def reassign_single_reservation(reservation_id):
         
         # 檢查是否可以分配所有時段
         if (coach_matches_booking_templates(coach, reservation, bookings_list, qualified_template=reservation.course_template)
-                and can_assign_all_bookings(bookings_list, coach.id, coach_busy_map)):
+                and can_assign_all_bookings(bookings_list, coach.id, coach_busy_map)
+                and keeps_continuity(coach)):
             print(f"教練 {coach.name} 無時間衝突，進行分配")
             
             # 分配成功

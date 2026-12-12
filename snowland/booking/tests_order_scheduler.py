@@ -576,6 +576,87 @@ class OrderCoachContinuityRuleTests(SchedulerOrders, TestCase):
         self.assertLessEqual(len(runs), 2, f'公平分配想挑最少時數的教練，但同單最多換一次：{coaches}')
         self.assertEqual(len(set(runs)), len(runs), '不可 A→B→A')
 
+    # ---- 獨立審查第 1 輪（第 4、7 條）----
+
+    def equalize_season_hours(self):
+        """第一位同週已有工時、第二位的同樣工時在較早的週：整季時數相同（公平分配不介入），只有每週工時不同。"""
+        self.reservation_for([(DAYS[0] - timedelta(days=2), 8, 12)], coach=self.first, status='auto_assigned')
+        # 賽季 11/1 起；11/2、11/3 與目標訂單不同週，但同賽季。
+        for offset in (9, 8):
+            self.reservation_for([(DAYS[0] - timedelta(days=offset), 8, 12)], coach=self.second, status='auto_assigned')
+
+    def test_extra_lessons_of_an_order_keep_the_coach_who_already_has_the_order(self):
+        group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        existing = self.order([(DAYS[0], 8, 12)], coach=self.first, status='auto_assigned')
+        existing.group = group
+        existing.save(update_fields=['group'])
+        # 第一位已有同單前一堂，本週工時比第二位多；沒有 fixed 時排課器會改選第二位。
+        self.equalize_season_hours()
+        target = self.order([(DAYS[1], 8, 12)])
+        target.group = group
+        target.save(update_fields=['group'])
+        self.assertTrue(assign_coachs([target])[0])
+        self.assertEqual(self.assignments(target)[-1][0], self.first.pk, '增量加課要沿用同單原教練')
+
+    def test_solver_keeps_one_coach_for_non_consecutive_days_of_one_order(self):
+        target = self.order([(DAYS[0], 8, 12), (DAYS[2], 8, 12)])
+        rows = list(order_scheduler._reservations([target.pk]))
+        parts = order_scheduler._new_parts(rows, order_scheduler._bookings([target.pk]), lambda: None)
+        self.assertEqual(len(parts), 2)
+        solution = order_scheduler._solve(parts, self.tenant.pk, lambda: None)
+        self.assertEqual(len({coach.pk for coach in solution.values()}), 1, 'Day 1 + Day 3 兩位都空時不可主動拆成兩位')
+
+    def test_solver_counts_fixed_lessons_of_the_same_order_as_a_switch(self):
+        group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        existing = self.order([(DAYS[0], 8, 12)], coach=self.first, status='auto_assigned')
+        existing.group = group
+        existing.save(update_fields=['group'])
+        target = self.order([(DAYS[2], 8, 12)])
+        target.group = group
+        target.save(update_fields=['group'])
+        # 第二位本週完全沒課，工時成本較低；沿用原教練的優先權要高過工時。
+        self.equalize_season_hours()
+        rows = list(order_scheduler._reservations([target.pk]))
+        parts = order_scheduler._new_parts(rows, order_scheduler._bookings([target.pk]), lambda: None)
+        fixed = order_scheduler._fixed_coach_entries({group.pk}, {target.pk})
+        self.assertEqual({entry[3] for entry in fixed[group.pk]}, {self.first.pk})
+        solution = order_scheduler._solve(parts, self.tenant.pk, lambda: None, fixed)
+        self.assertEqual(solution[0].pk, self.first.pk)
+
+    def test_shared_class_lessons_are_not_used_as_fixed_coach_entries(self):
+        from .models import SharedCourseClass
+
+        group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        shared = self.order([(DAYS[0], 8, 12)], coach=self.first, status='auto_assigned')
+        shared.group = group
+        shared.save(update_fields=['group'])
+        self.assertIn(group.pk, order_scheduler._fixed_coach_entries({group.pk}))
+        shared_class = SharedCourseClass.objects.create(
+            client=self.tenant, campus=self.campus, resort=self.resort, template=self.template, date=DAYS[0],
+            start_time=time(8), end_time=time(12), ability_level='no_exp',
+        )
+        Reservation.objects.filter(pk=shared.pk).update(shared_course_class=shared_class)
+        self.assertNotIn(group.pk, order_scheduler._fixed_coach_entries({group.pk}))
+
+    def test_reassigning_after_a_coach_declines_keeps_one_coach_per_day(self):
+        from .scheduler import reassign_single_reservation
+
+        self.template.allowed_coaches.set([self.first, self.second, self.third])
+        day = DAYS[0]
+        group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        morning = self.order([(day, 8, 12)], coach=self.first, status='auto_assigned')
+        morning.group = group
+        morning.save(update_fields=['group'])
+        afternoon = self.order([(day, 12, 16)], coach=self.second, status='pending_coach_confirmation')
+        afternoon.group = group
+        afternoon.save(update_fields=['group'])
+        # 下午教練拒絕後改派：同一天上午是第一位，只能改派給第一位。
+        self.reservation_for([(day, 12, 16)], template=self.template, coach=self.first, status='manually_assigned')
+        # 第一位下午被別人占住 → 沒有符合 1A 的教練，不可改成第三位而造成同日兩位教練。
+        self.assertFalse(reassign_single_reservation(afternoon.pk))
+        afternoon.refresh_from_db()
+        self.assertNotEqual(afternoon.preferred_coach_id, self.third.pk)
+
 
 class MixedOrderCheckoutTests(TestCase):
     def setUp(self):

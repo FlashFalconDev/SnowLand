@@ -2758,6 +2758,124 @@ class ImportPartialFailureTests(ImportFixtures, TestCase):
         self.assertEqual((passing.status, passing.preferred_coach_id), ('auto_assigned', coach.pk))
         self.assertEqual([(row['row_number'], row['status']) for row in results], [(3, 'manual'), (4, 'assigned')])
 
+    # ---- 獨立審查第 1 輪（第 3、4 條）----
+
+    def test_an_order_with_a_failed_lesson_does_not_hold_the_coach_for_later_orders(self):
+        from booking.order_import import staging
+
+        self.pool_coach()
+        self.resort.auto_scheduling_enabled = True
+        self.resort.save(update_fields=['auto_scheduling_enabled'])
+        failing_day = self.day + timedelta(days=1)
+        real = staging._solve
+
+        def solve(parts, tenant_id, check, fixed=None):
+            # 第 2 天單獨試排時失敗（模擬那一堂排不進去），其他照常。
+            if len(parts) == 1 and parts[0].slots[0][0] == failing_day:
+                return None
+            return real(parts, tenant_id, check, fixed)
+
+        with patch.object(staging, '_solve', side_effect=solve):
+            preview = self.preview(*self.three_day_order('first'), self.row(**{KEY: 'second'}))
+        by_key = {order['group_key']: order for order in preview['order_results']}
+        self.assertEqual(self.issues_of(by_key['first']), [('no_available_coach', 4)], '第 2 天沒有教練，整張單有錯誤')
+        self.assertEqual(self.issues_of(by_key['second']), [], '有錯誤的單不能替第 1 天預占教練而擋住後面的正常單')
+
+    def test_fixed_lessons_of_the_same_order_are_given_to_the_solver(self):
+        from booking.order_import import staging
+
+        requested = self.coach('Elma')
+        self.coach('乙')
+        rows = [
+            self.row(**{KEY: 'mixed', CUSTOMER_COACH: requested.pk, ORIGINAL: 1000}),
+            self.row(**{KEY: 'mixed', DAY: self.day + timedelta(days=1), ORIGINAL: 1000}),
+        ]
+        rows[0][RECEIVED] = 2000
+        real = staging._solve
+        seen = []
+
+        def spy(parts, tenant_id, check, fixed=None):
+            seen.append(fixed)
+            return real(parts, tenant_id, check, fixed)
+
+        with patch.object(staging, '_solve', side_effect=spy):
+            preview = self.preview(*rows)
+        entries = [entry for fixed in seen if fixed for entries in fixed.values() for entry in entries]
+        self.assertTrue(entries and all(entry[3] == requested.pk for entry in entries), seen)
+        order, = preview['order_results']
+        self.assertEqual(self.issues_of(order), [])
+
+    def test_a_lesson_held_by_an_unconfirmed_order_keeps_that_reason_when_the_other_coach_is_busy(self):
+        first_coach = self.pool_coach()
+        self.resort.auto_scheduling_enabled = True
+        self.resort.save(update_fields=['auto_scheduling_enabled'])
+        other = self.coach('乙')
+        self.occupy_coach(other, self.day)
+        preview = self.preview(self.row(**{KEY: 'first'}), self.row(**{KEY: 'second'}))
+        by_key = {order['group_key']: order for order in preview['order_results']}
+        self.assertEqual(self.issues_of(by_key['first']), [])
+        issue = next(item for item in by_key['second']['issues'] if item['code'] == 'no_available_coach')
+        self.assertIn('第 3 列', issue['message_zh'], '同批占用的原因不能被一般忙碌訊息蓋掉')
+        self.assertIsNotNone(first_coach)
+
+    def test_failed_batch_is_retried_per_day_before_per_reservation(self):
+        from booking.order_import import service
+
+        group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        coach = self.coach()
+        reservations = []
+        for day_offset in (0, 0, 3):
+            reservation = Reservation.objects.create(
+                group=group, resort=self.resort, course_template=self.template, course_type=self.kind,
+                status='created', max_ability_level='no_exp')
+            Booking.objects.create(reservation=reservation, date=self.day + timedelta(days=day_offset),
+                                   start_time=time(9) if len(reservations) == 0 else time(13),
+                                   end_time=time(12) if len(reservations) == 0 else time(16))
+            reservations.append(reservation)
+        morning, afternoon, later = reservations
+        attempts = []
+
+        def fake_assign(reservations_to_assign=None, **kwargs):
+            ids = [row.pk for row in reservations_to_assign]
+            attempts.append(ids)
+            if len(ids) == 3:
+                return False, {'error': '整批排不進去', 'reservation_id': morning.pk}
+            Reservation.objects.filter(pk__in=ids).update(preferred_coach=coach, status='auto_assigned')
+            return True, {}
+
+        batch = OrderImportBatch.objects.create(client=self.tenant, filename='x.xlsx', file_sha256='0' * 64)
+        lessons = [(3, morning, None), (4, afternoon, None), (5, later, None)]
+        with patch.object(service, 'assign_coachs', side_effect=fake_assign):
+            results, _ = service.schedule_imported_lessons(batch, group, lessons)
+        self.assertEqual(attempts, [[morning.pk, afternoon.pk, later.pk], [morning.pk, afternoon.pk], [later.pk]],
+                         '同一天的上午、下午要一起排，不能拆成逐堂各排')
+        self.assertEqual([row['status'] for row in results], ['assigned'] * 3)
+
+    def test_a_same_day_unit_that_fails_falls_back_to_each_reservation(self):
+        from booking.order_import import service
+
+        group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        coach = self.coach()
+        pair = []
+        for start in (9, 13):
+            reservation = Reservation.objects.create(
+                group=group, resort=self.resort, course_template=self.template, course_type=self.kind,
+                status='created', max_ability_level='no_exp')
+            Booking.objects.create(reservation=reservation, date=self.day, start_time=time(start), end_time=time(start + 3))
+            pair.append(reservation)
+        morning, afternoon = pair
+
+        def fake_assign(reservations_to_assign=None, **kwargs):
+            if len(reservations_to_assign) > 1 or reservations_to_assign[0].pk == afternoon.pk:
+                return False, {'error': '排不進去', 'reservation_id': afternoon.pk}
+            Reservation.objects.filter(pk=reservations_to_assign[0].pk).update(preferred_coach=coach, status='auto_assigned')
+            return True, {}
+
+        batch = OrderImportBatch.objects.create(client=self.tenant, filename='x.xlsx', file_sha256='0' * 64)
+        with patch.object(service, 'assign_coachs', side_effect=fake_assign):
+            results, _ = service.schedule_imported_lessons(batch, group, [(3, morning, None), (4, afternoon, None)])
+        self.assertEqual([(row['row_number'], row['status']) for row in results], [(3, 'assigned'), (4, 'manual')])
+
 
 class ConcurrentImportStagingTests(ImportFixtures, TransactionTestCase):
     def compete(self, first, second, **review_options):

@@ -418,6 +418,31 @@ def _schedule_reservations(batch, group, reservations):
     return None
 
 
+def _fresh_rows(group, reservations):
+    fresh = {row.pk: row for row in group.reservations.live().filter(pk__in=[row.pk for row in reservations])}
+    return [fresh[row.pk] for row in reservations]
+
+
+def _same_day_units(group, reservations):
+    """把有共同上課日的預約合成一個單位（日期早的在前）；沒有共同日的各自一個單位。"""
+    days = defaultdict(set)
+    for reservation_id, day in Booking.objects.live().filter(
+        reservation_id__in=[row.pk for row in reservations],
+    ).values_list('reservation_id', 'date'):
+        days[reservation_id].add(day)
+    units = []
+    for reservation in sorted(reservations, key=lambda row: (min(days[row.pk], default=None) is None,
+                                                             min(days[row.pk], default=None), row.pk)):
+        shared = [unit for unit in units if unit['days'] & days[reservation.pk]]
+        merged = {'days': set(days[reservation.pk]), 'rows': [reservation]}
+        for unit in shared:
+            merged['days'] |= unit['days']
+            merged['rows'] = unit['rows'] + merged['rows']
+            units.remove(unit)
+        units.append(merged)
+    return [unit['rows'] for unit in units]
+
+
 def schedule_imported_lessons(batch, group, lessons):
     candidates = [reservation for _, reservation, _ in lessons if reservation.status == 'created']
     same_coach_groups = consecutive_reservation_groups(candidates)
@@ -426,11 +451,19 @@ def schedule_imported_lessons(batch, group, lessons):
         reason = _schedule_reservations(batch, group, candidates)
         if reason and len(candidates) > 1:
             # 一組排不進去不可拖垮整張單：整批已回復，改成逐組各排一次，只有真的排不進的那一組標成需人工。
-            fresh = {row.pk: row for row in group.reservations.live().filter(pk__in=[row.pk for row in candidates])}
-            for reservation in candidates:
-                one_reason = _schedule_reservations(batch, group, [fresh[reservation.pk]])
-                if one_reason:
-                    failures[reservation.pk] = one_reason
+            # 規則 1A 同一天（含上午、下午）必須同一位教練，所以先以「同一天」為單位排，
+            # 同一天的整組排不進去才退回逐組。
+            for unit in _same_day_units(group, candidates):
+                unit_reason = _schedule_reservations(batch, group, _fresh_rows(group, unit))
+                if not unit_reason:
+                    continue
+                if len(unit) == 1:
+                    failures[unit[0].pk] = unit_reason
+                    continue
+                for reservation in unit:
+                    one_reason = _schedule_reservations(batch, group, _fresh_rows(group, [reservation]))
+                    if one_reason:
+                        failures[reservation.pk] = one_reason
         elif reason:
             failures[candidates[0].pk] = reason
         if failures:

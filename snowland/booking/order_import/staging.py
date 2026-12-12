@@ -375,7 +375,15 @@ def assign_automatic(tenant, candidate, automatic, planned, holders):
     check = _deadline_check(monotonic() + min(10, 2 * len(days)))
     flagged = {}
     candidates = []
+    held = {}
     unreached = list(automatic)
+    # 規則 1A：同一張單已固定（客人指定／人工排定）的堂次要算進換教練與同日同教練的限制。
+    # 預覽用的暫時預約都沒有訂單編號，所以同一張單共用鍵 None。
+    fixed_entries = [
+        (lesson.slot.date, lesson.slot.start_time, lesson.slot.end_time, candidate.assignments[lesson.row_number].pk)
+        for lesson in candidate.order.lessons if lesson.row_number in candidate.assignments
+    ]
+    fixed = {None: fixed_entries} if fixed_entries else None
     try:
         for lesson in automatic:
             booking = lesson_booking(tenant, candidate.order, lesson)
@@ -394,6 +402,7 @@ def assign_automatic(tenant, candidate, automatic, planned, holders):
                 else:
                     free.append(coach)
             unreached.remove(lesson)
+            held[lesson.row_number] = held_by
             if free:
                 candidates.append((lesson, CoursePart(row, [booking], free)))
             elif held_by:
@@ -410,19 +419,21 @@ def assign_automatic(tenant, candidate, automatic, planned, holders):
         # 先單獨看每一堂：可排的教練在那個時段都已有課或請假，就是真的沒有教練。
         solvable = []
         for lesson, part in candidates:
-            if _solve([part], tenant.pk, check) is None:
-                flagged[lesson.row_number] = ('no_available_coach', BUSY_MESSAGE)
+            if _solve([part], tenant.pk, check, fixed) is None:
+                # 有同批待確認單暫時占用的教練時，要把占用原因講出來，不能只說一般忙碌。
+                holders_here = held.get(lesson.row_number)
+                flagged[lesson.row_number] = ('no_available_coach', occupied_message(holders_here) if holders_here else BUSY_MESSAGE)
             else:
                 solvable.append((lesson, part))
         candidates = solvable
         parts = [part for _, part in candidates]
-        solution = _solve(parts, tenant.pk, check) if parts else {}
+        solution = _solve(parts, tenant.pk, check, fixed) if parts else {}
         if solution is None:
             # 一起排不進去（例如同單換教練限制）：照日期從早到晚逐堂加入，只標真正加不進去的那一堂。
             accepted, solution = [], {}
             for index in sorted(range(len(candidates)), key=lambda i: candidates[i][1].slots[0]):
                 trial = accepted + [index]
-                attempt = _solve([parts[i] for i in trial], tenant.pk, check)
+                attempt = _solve([parts[i] for i in trial], tenant.pk, check, fixed)
                 if attempt is None:
                     flagged[candidates[index][0].row_number] = ('no_available_coach', CONTINUITY_MESSAGE)
                 else:
@@ -441,7 +452,8 @@ def assign_automatic(tenant, candidate, automatic, planned, holders):
         if lesson.row_number in flagged:
             continue
         candidate.assignments[lesson.row_number] = coach
-        if not candidate.full:
+        # 有錯誤（含這次標出的需人工堂次）或已額滿的單不會被批次建立，不可替它預占教練時段而擋住後面的正常單。
+        if not candidate.full and not has_error(candidate.issues):
             planned[coach.pk].extend(part.slots)
             holders[coach.pk].extend((slot, candidate.first) for slot in part.slots)
 

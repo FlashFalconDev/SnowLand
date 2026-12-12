@@ -10,11 +10,12 @@ from datetime import time, timedelta
 from django.test import TestCase
 from django.utils import timezone
 
+from Control.models import TenantStaffMembership
 from Coach.models import Coach
 from Coursekit.models import CourseSession
 from Resorts.models import Campus
 from API.tests_staff_booking_link_edit import StaffLinkFixture
-from .models import Booking, Payment, Reservation, ReservationGroup
+from .models import Booking, Payment, Reservation, ReservationGroup, StaffBookingLink
 from .scheduler import assign_coachs
 from . import tests_capacity_recheck as recheck  # module import: do not re-run its tests here
 
@@ -93,6 +94,13 @@ class DesignatedCoachEligibilityTests(TestCase):
         # The link's campus wins over a campus parameter from the browser.
         self.assertNotIn(coach.pk, self.coach_ids(staff_link=str(link.token), campus_id=self.other_campus.pk))
         self.assertIn(coach.pk, self.coach_ids(campus_id=self.other_campus.pk))
+
+    def test_unknown_campus_is_not_treated_as_no_campus(self):
+        coach = self.ineligible_coach('campus_mismatch')
+        self.assertIn(coach.pk, self.coach_ids(campus_id=self.other_campus.pk))
+        self.assertEqual(self.coach_ids(campus_id=999999), [], '帶了不存在的校區不可降級成不篩校區而列出全部教練')
+        self.assertEqual(self.coach_ids(campus_id='abc'), [])
+        self.assertEqual(self.coach_ids(staff_link='00000000-0000-0000-0000-000000000000', campus_id=999999), [])
 
     def designated_failure(self, code):
         """An order created before this fix: designated coach that the scheduler rejects."""
@@ -195,3 +203,18 @@ class StaffLinkDesignatedCoachTests(StaffLinkFixture, TestCase):
         self.assertEqual(created.status_code, 400, created.data)
         self.assertIn('不屬於此校區', str(created.data['cart_snapshot']))
         self.assertEqual(list(map(str, created.data['reason_codes'])), ['campus_mismatch'])
+
+    def test_changing_only_the_campus_rechecks_the_saved_designated_coaches(self):
+        coach = Coach.objects.create(client=self.tenant, name='Elma', languages=['zh'])
+        coach.campuses.add(self.campus)
+        self.other_campus.resorts.add(self.resort)
+        saved = [{key: value for key, value in self.cart[0].items() if key != 'campusId'}
+                 | {'coach': coach.pk, 'coachName': coach.name}]
+        StaffBookingLink.objects.filter(pk=self.link.pk).update(cart_snapshot=saved)
+        both = self.manager('two-campus-manager', self.campus)
+        TenantStaffMembership.objects.get(user=both).campuses.add(self.other_campus)
+        response = self.api_for(both).patch(self.admin_url, {'campus': self.other_campus.pk}, format='json')
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('不屬於此校區', str(response.data['cart_snapshot']))
+        self.link.refresh_from_db()
+        self.assertEqual(self.link.campus_id, self.campus.pk, '沒通過檢查就不改校區')

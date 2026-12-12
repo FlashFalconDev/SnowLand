@@ -119,7 +119,9 @@ class SchedulerScopeLeaveTests(TestCase):
         sibling_order = ReservationGroup.objects.create(client=self.client_record, campus=self.campus)
         self.lesson(tuesday, 9, 12, coach=first, shared=shared, status='pending_coach_confirmation')
         self.lesson(tuesday, 9, 12, coach=first, shared=shared, group=sibling_order, status='completed')
-        self.lesson(tuesday, 9, 13, coach=second)
+        # 第二位的課是另一位客人的訂單；同一張訂單已有的教練會被沿用（規則 1A），不能混在目標訂單裡。
+        other_customer = ReservationGroup.objects.create(client=self.client_record, campus=self.campus)
+        self.lesson(tuesday, 9, 13, coach=second, group=other_customer)
         with self.assertNumQueries(1):
             load = _weekly_coach_load({first.pk, second.pk}, {monday})
         self.assertEqual(dict(load), {(first.pk, monday): 180, (second.pk, monday): 240})

@@ -152,8 +152,8 @@ def _continuity_pairs(parts):
             left, right = parts[first], parts[second]
             # Overlapping parts always switch coaches. Their constant cost
             # would delay pruning until the search had assigned both parts.
-            if ((min(right.days) - max(left.days)).days <= 1
-                    and not scheduler.bookings_overlap(left.bookings + right.bookings)):
+            # 規則 1A 看的是同一張單的先後順序，不論中間隔幾天（Day 1 + Day 3 也要盡量同一位）。
+            if not scheduler.bookings_overlap(left.bookings + right.bookings):
                 # Resort selections are fixed by the order. Preserve continuity
                 # of coach and resort first when both days are at the same resort.
                 same_resort = left.reservation.resort_id == right.reservation.resort_id
@@ -196,6 +196,7 @@ def _fixed_coach_entries(group_ids, exclude_reservation_ids=()):
     rows = Booking.objects.live().filter(
         reservation__group_id__in=group_ids, reservation__is_deleted=False,
         reservation__preferred_coach__isnull=False, reservation__status__in=ASSIGNED_STATUSES,
+        reservation__shared_course_class__isnull=True,
     ).exclude(reservation_id__in=exclude_reservation_ids).values_list(
         'reservation__group_id', 'date', 'start_time', 'end_time', 'reservation__preferred_coach_id',
     )
@@ -267,9 +268,15 @@ def _solve(parts, tenant_id, check, fixed=None):
     def counted_switches(index, coach):
         # A switch is excused only when keeping one coach on both parts would use a
         # coach above the season band (or one that cannot take the other part).
-        return [same_resort for other, same_resort in pairs[index]
-                if other in assignments and assignments[other].pk != coach.pk
-                and not (over_band(index, assignments[other].pk) and over_band(other, coach.pk))]
+        switches = [same_resort for other, same_resort in pairs[index]
+                    if other in assignments and assignments[other].pk != coach.pk
+                    and not (over_band(index, assignments[other].pk) and over_band(other, coach.pk))]
+        # 同單已排定、不在這次範圍的堂次（fixed）也算：沿用原教練不算換，換別人才算一次。
+        part = parts[index]
+        if not part.reservation.shared_course_class_id:
+            fixed_coaches = {entry[3] for entry in fixed.get(part.reservation.group_id, ())}
+            switches.extend(True for fixed_id in fixed_coaches if fixed_id != coach.pk and not over_band(index, fixed_id))
+        return switches
 
     def search(depth, switches, resort_switches, pending, season, share, workload):
         nonlocal best, best_score
@@ -510,7 +517,7 @@ def _apply_solution(parts, solution, new_order, check):
 def _continuity_violation(active, fixed):
     """整筆指派後檢查規則 1A；原本就違規的訂單不拿來擋這次排課。回傳失敗報告或 None。"""
     assigned = Reservation.objects.live().filter(
-        pk__in=[row.pk for row in active], preferred_coach__isnull=False,
+        pk__in=[row.pk for row in active], preferred_coach__isnull=False, shared_course_class__isnull=True,
     ).values_list('pk', 'group_id', 'preferred_coach_id')
     coach_of = {pk: (group_id, coach_id) for pk, group_id, coach_id in assigned}
     entries = defaultdict(list)
@@ -530,8 +537,15 @@ def _continuity_violation(active, fixed):
 def _assign_unsplit(active, bookings, tenant_id, new_order, check, *,
                     keep_group_coach=False, prefer_continuity=False):
     fixed = _fixed_coach_entries({row.group_id for row in active}, {row.pk for row in active})
+    # 規則 1A：同單已有已排定的堂次時，新排的堂次先沿用那位教練（只有一位時；原本就違規的不拿來限制）。
+    seed = {}
+    for group_id, entries in fixed.items():
+        coaches = {entry[3] for entry in entries}
+        if len(coaches) == 1 and not violates_coach_continuity(entries):
+            seed[group_id] = next(iter(coaches))
     success, report = scheduler._assign_same_coach(
         active, keep_group_coach=keep_group_coach, prefer_continuity=prefer_continuity, check=check,
+        order_coach_seed=seed,
     )
     if success:
         broken = _continuity_violation(active, fixed)
