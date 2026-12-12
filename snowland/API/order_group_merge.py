@@ -72,11 +72,15 @@ def _pair_rules(group, source, target):
     if source.need_equipment and target.need_equipment:
         if source.equipment != target.equipment:
             raise MergeBlocked('兩組課程的裝備租借內容不同，不能併組')
+        # 自動拆單會清空副本的協助時段；只有兩邊都有時段且不同才擋，單邊為空併回後保留有的那個。
         if (source.equipment == 'purchaseAssistanceTime'
+                and source.equipment_assistance_time_slot_id and target.equipment_assistance_time_slot_id
                 and source.equipment_assistance_time_slot_id != target.equipment_assistance_time_slot_id):
             raise MergeBlocked('兩組課程加購協助的時段不同，不能併組')
     if source.preferred_coach_id and not target.preferred_coach_id:
         raise MergeBlocked('只有來源課程有教練，請改選有教練的那組當目標')
+    if _is_scheduled(source) and not _is_scheduled(target):
+        raise MergeBlocked('來源課程已排定教練，目標尚未排定，請改選已排定教練的那組當目標')
     if source.is_preferred_coach and source.preferred_coach_id != target.preferred_coach_id:
         raise MergeBlocked('來源課程是客人指定的教練，與目標教練不同，不能併組')
     # 來源軟刪除會連帶隱藏它底下的學員（含已投保、已簽聲明書）。目標沒有學員時整批搬過去；
@@ -201,19 +205,26 @@ def merge_reservations(*, tenant, user, group_id, source_id, target_id, campus_i
             setattr(target, field, getattr(target, field) + getattr(source, field))
         if source.addon_fee is not None or target.addon_fee is not None:
             target.addon_fee = (target.addon_fee or 0) + (source.addon_fee or 0)
-        if not target.discount_code:
-            target.discount_code, target.discount_name = source.discount_code, source.discount_name
+        if not target.discount_code and source.discount_code:
+            target.discount_code = source.discount_code
+        if not target.discount_name and source.discount_name:
+            target.discount_name = source.discount_name
         if source.need_equipment and not target.need_equipment:
             target.need_equipment, target.equipment = source.need_equipment, source.equipment
-            target.equipment_assistance_time_slot = source.equipment_assistance_time_slot
-            target.equipment_assistance_time_label = source.equipment_assistance_time_label
+        if source.need_equipment and target.equipment == source.equipment:
+            if not target.equipment_assistance_time_slot_id and source.equipment_assistance_time_slot_id:
+                target.equipment_assistance_time_slot = source.equipment_assistance_time_slot
+            if not target.equipment_assistance_time_label and source.equipment_assistance_time_label:
+                target.equipment_assistance_time_label = source.equipment_assistance_time_label
         target.scheduling_locked = target.scheduling_locked or source.scheduling_locked
         target.is_preferred_coach = target.is_preferred_coach or source.is_preferred_coach
         # 金額直接相加，不重算，確保訂單總額完全不變。
         target.save(recalculate_fees=False)
 
         Reservation.objects.filter(pk=source.pk).update(
-            is_deleted=True, deleted_at=timezone.now(), deleted_by=user if getattr(user, 'is_authenticated', False) else None)
+            is_deleted=True, deleted_at=timezone.now(), deleted_by=user if getattr(user, 'is_authenticated', False) else None,
+            # 折扣已併入目標；清空來源，避免軟刪除的舊單被 rebuild_discount_usage 當成 legacy 折扣單。
+            discount_code='', discount_name='', discount_amount=0)
 
         after_total = _order_total(group)
         after_count = Booking.objects.live().filter(reservation__group=group).count()

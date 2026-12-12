@@ -242,11 +242,57 @@ class OrderGroupMergeTests(TestCase):
         Reservation.objects.filter(pk=self.target.pk).update(discount_code='')
         from Resorts.models import EquipmentAssistanceTimeSlot
         a = EquipmentAssistanceTimeSlot.objects.create(resort=self.resort, label='早', start_time=time(8), end_time=time(9))
+        b = EquipmentAssistanceTimeSlot.objects.create(resort=self.resort, label='午', start_time=time(12), end_time=time(13))
         Reservation.objects.filter(pk=self.source.pk).update(equipment_assistance_time_slot=a)
+        Reservation.objects.filter(pk=self.target.pk).update(equipment_assistance_time_slot=b)
         self.assertIn('加購協助', self.merge().data['msg'])
         Reservation.objects.filter(pk=self.target.pk).update(equipment_assistance_time_slot=a)
         Reservation.objects.filter(pk=self.source.pk).update(equipment='rental')
         self.assertIn('裝備', self.merge().data['msg'])
+
+    def _assistance_merge(self, slotted_is_source):
+        from Resorts.models import EquipmentAssistanceTimeSlot
+        a = EquipmentAssistanceTimeSlot.objects.create(resort=self.resort, label='早', start_time=time(8), end_time=time(9))
+        Reservation.objects.filter(pk__in=[self.source.pk, self.target.pk]).update(
+            need_equipment=True, equipment='purchaseAssistanceTime')
+        slotted = self.source if slotted_is_source else self.target
+        Reservation.objects.filter(pk=slotted.pk).update(equipment_assistance_time_slot=a, equipment_assistance_time_label='早')
+        self.assertEqual(self.merge().status_code, 200)
+        self.target.refresh_from_db()
+        self.assertEqual(self.target.equipment_assistance_time_slot_id, a.pk)
+        self.assertEqual(self.target.equipment_assistance_time_label, '早')
+
+    def test_assistance_slot_only_on_source_merges_and_keeps_slot(self):
+        self._assistance_merge(slotted_is_source=True)
+
+    def test_assistance_slot_only_on_target_merges_and_keeps_slot(self):
+        self._assistance_merge(slotted_is_source=False)
+
+    def test_empty_source_does_not_blank_target_discount_name(self):
+        Reservation.objects.filter(pk=self.target.pk).update(discount_code='', discount_name='早鳥優惠')
+        self.assertEqual(self.merge().status_code, 200)
+        self.target.refresh_from_db()
+        self.assertEqual(self.target.discount_name, '早鳥優惠')
+
+    def test_scheduled_source_into_unscheduled_target_with_preferred_coach_is_blocked(self):
+        coach = self.coach()
+        Reservation.objects.filter(pk=self.source.pk).update(preferred_coach=coach, status='manually_assigned')
+        Booking.objects.filter(reservation=self.source).update(is_scheduled=True)
+        Reservation.objects.filter(pk=self.target.pk).update(preferred_coach=coach, status='manual_assignment_needed')
+        response = self.merge()
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertTrue(Booking.objects.get(reservation=self.source).is_scheduled)
+        self.assertFalse(Reservation.objects.get(pk=self.source.pk).is_deleted)
+
+    def test_soft_deleted_source_discount_cleared_so_legacy_baseline_survives(self):
+        Reservation.objects.filter(pk=self.source.pk).update(discount_code='SNOW', discount_name='x', discount_amount=100)
+        self.assertEqual(self.merge().status_code, 200)
+        source = Reservation.all_objects.get(pk=self.source.pk)
+        self.assertTrue(source.is_deleted)
+        self.assertEqual((source.discount_code, source.discount_name, source.discount_amount), ('', '', 0))
+        self.target.refresh_from_db()
+        self.assertEqual(self.target.discount_code, 'SNOW')
+        self.assertEqual(self.target.discount_amount, 100)
 
     def test_permission_and_scope(self):
         from rest_framework.test import APIClient
