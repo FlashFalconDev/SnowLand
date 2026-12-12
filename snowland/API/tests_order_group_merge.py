@@ -9,8 +9,10 @@ from API import tests_order_assignment_scope as fixtures
 from Client.models import Client
 from Resorts.models import Resorts
 from booking.models import (
-    Booking, CourseEvaluation, MemberDetail, OrderAmendment, OrderRevision, Payment, Reservation, ReservationGroup,
+    Booking, CourseEvaluation, MemberDetail, OrderAmendment, OrderDiscountUsage, OrderRevision, Payment, Reservation,
+    ReservationGroup,
 )
+from Coursekit.models import CourseTemplate
 
 
 class OrderGroupMergeTests(TestCase):
@@ -107,7 +109,6 @@ class OrderGroupMergeTests(TestCase):
         self.assertFalse(Reservation.objects.get(pk=self.source.pk).is_deleted)
 
     def test_evaluated_lessons_are_blocked(self):
-        MemberDetail.objects.create(reservation=self.target, insurance_data={'full_name': 'QA'})
         member = MemberDetail.objects.create(reservation=self.source, insurance_data={'full_name': 'QA'})
         CourseEvaluation.objects.create(booking=self.source.bookings.get(), member=member)
         self.assertEqual(self.merge().status_code, 409)
@@ -146,3 +147,131 @@ class OrderGroupMergeTests(TestCase):
         row, = response.data['data']['targets']
         self.assertFalse(row['eligible'])
         self.assertIn('人數', row['reason'])
+
+    # ---- 第 1 輪審查修正 ----
+    def test_overlapping_lessons_are_blocked_without_coach(self):
+        Booking.objects.filter(reservation=self.source).update(date=self.target.bookings.get().date)
+        response = self.merge()
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertIn('重疊', response.data['msg'])
+        self.assertFalse(Reservation.objects.get(pk=self.source.pk).is_deleted)
+        row, = self.api.get(f'{self.merge_url}?source={self.source.pk}').data['data']['targets']
+        self.assertFalse(row['eligible'])
+
+    def test_higher_source_ability_is_enforced_and_kept(self):
+        coach = self.coach()
+        Reservation.objects.filter(pk=self.target.pk).update(preferred_coach=coach, status='manually_assigned')
+        from Coach.models import CoachCourseLevel
+        CoachCourseLevel.objects.filter(coach=coach).update(ability_levels=['no_exp'])
+        Reservation.objects.filter(pk=self.source.pk).update(max_ability_level='level4')
+        response = self.merge()
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertFalse(Reservation.objects.get(pk=self.source.pk).is_deleted)
+        self.assertEqual(Reservation.objects.get(pk=self.target.pk).max_ability_level, 'no_exp')
+        CoachCourseLevel.objects.filter(coach=coach).update(ability_levels=['level6'])
+        self.assertEqual(self.merge().status_code, 200)
+        self.assertEqual(Reservation.objects.get(pk=self.target.pk).max_ability_level, 'level4')
+
+    def test_missing_booking_template_is_backfilled_and_representative_template_used(self):
+        senior = CourseTemplate.objects.create(course_type=self.kind, name='QA八小時', duration_hours=8)
+        Reservation.objects.filter(pk=self.source.pk).update(course_template=senior)
+        Booking.objects.filter(reservation=self.source).update(course_template=None)
+        Booking.objects.filter(reservation=self.target).update(course_template=None)
+        self.assertEqual(self.merge().status_code, 200)
+        self.target.refresh_from_db()
+        self.assertEqual(self.target.course_template_id, senior.pk)
+        self.assertEqual(sorted(self.target.bookings.live().values_list('course_template_id', flat=True)),
+                         sorted([self.template.pk, senior.pk]))
+
+    def test_rejected_coach_of_source_blocks_and_is_merged(self):
+        coach = self.coach()
+        self.source.rejected_coaches.add(coach)
+        Reservation.objects.filter(pk=self.target.pk).update(preferred_coach=coach, status='manually_assigned')
+        response = self.merge()
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertFalse(Reservation.objects.get(pk=self.source.pk).is_deleted)
+        self.assertFalse(self.target.rejected_coaches.exists())
+        Reservation.objects.filter(pk=self.target.pk).update(preferred_coach=None, status='created')
+        self.assertEqual(self.merge().status_code, 200)
+        self.assertEqual(list(self.target.rejected_coaches.all()), [coach])
+
+    def test_discount_usage_moves_to_target(self):
+        Reservation.objects.filter(pk=self.source.pk).update(discount_code='SNOW', discount_name='x', discount_amount=100)
+        OrderDiscountUsage.objects.create(reservation=self.source, rule_id=7, checkout_key=uuid4())
+        self.assertEqual(self.merge().status_code, 200)
+        self.assertEqual(list(OrderDiscountUsage.objects.values_list('reservation_id', flat=True)), [self.target.pk])
+
+    def test_members_move_when_target_has_none_and_block_when_both_have(self):
+        member = MemberDetail.objects.create(reservation=self.source, insurance_data={'full_name': 'QA'},
+                                             insurance_processing_status='insured')
+        self.assertEqual(self.merge().status_code, 200)
+        member.refresh_from_db()
+        self.assertEqual(member.reservation_id, self.target.pk)
+        self.assertFalse(member.is_deleted)
+
+    def test_members_on_both_sides_block_even_with_equal_counts(self):
+        MemberDetail.objects.create(reservation=self.target, insurance_data={'full_name': 'A'})
+        MemberDetail.objects.create(reservation=self.source, insurance_data={'full_name': 'B'},
+                                    insurance_processing_status='insured', waiver_completed_at=timezone.now())
+        response = self.merge()
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertFalse(Reservation.objects.get(pk=self.source.pk).is_deleted)
+
+    def test_deleted_source_members_do_not_block(self):
+        MemberDetail.objects.create(reservation=self.target, insurance_data={'full_name': 'A'})
+        gone = MemberDetail.objects.create(reservation=self.source, insurance_data={'full_name': 'B'})
+        MemberDetail._base_manager.filter(pk=gone.pk).update(is_deleted=True)
+        self.assertEqual(self.merge().status_code, 200)
+
+    def test_coach_with_unscheduled_status_keeps_bookings_unscheduled(self):
+        coach = self.coach()
+        Reservation.objects.filter(pk=self.target.pk).update(preferred_coach=coach, status='manual_assignment_needed')
+        self.assertEqual(self.merge().status_code, 200)
+        self.target.refresh_from_db()
+        self.assertEqual(self.target.status, 'manual_assignment_needed')
+        self.assertFalse(self.target.bookings.live().filter(is_scheduled=True).exists())
+
+    def test_other_extra_rules_still_block(self):
+        for field, value, word in [('discount_code', 'A', '折扣碼'), ('language', 'en', '語言')]:
+            Reservation.objects.filter(pk=self.target.pk).update(**{field: 'B' if field == 'discount_code' else 'zh'})
+            Reservation.objects.filter(pk=self.source.pk).update(**{field: value})
+            self.assertIn(word, self.merge().data['msg'])
+        Reservation.objects.filter(pk=self.source.pk).update(discount_code='', language='zh')
+        Reservation.objects.filter(pk__in=[self.source.pk, self.target.pk]).update(
+            need_equipment=True, equipment='purchaseAssistanceTime')
+        Reservation.objects.filter(pk=self.target.pk).update(discount_code='')
+        from Resorts.models import EquipmentAssistanceTimeSlot
+        a = EquipmentAssistanceTimeSlot.objects.create(resort=self.resort, label='早', start_time=time(8), end_time=time(9))
+        Reservation.objects.filter(pk=self.source.pk).update(equipment_assistance_time_slot=a)
+        self.assertIn('加購協助', self.merge().data['msg'])
+        Reservation.objects.filter(pk=self.target.pk).update(equipment_assistance_time_slot=a)
+        Reservation.objects.filter(pk=self.source.pk).update(equipment='rental')
+        self.assertIn('裝備', self.merge().data['msg'])
+
+    def test_permission_and_scope(self):
+        from rest_framework.test import APIClient
+        from django.contrib.auth.models import User
+        plain = APIClient()
+        plain.force_authenticate(User.objects.create_user('nobody', 'n@example.test', 'pw'))
+        body = {'source_reservation_id': self.source.pk, 'target_reservation_id': self.target.pk}
+        self.assertIn(plain.post(self.merge_url, body, format='json').status_code, (401, 403))
+        self.assertFalse(Reservation.objects.get(pk=self.source.pk).is_deleted)
+        other = Client.objects.create(name='X', internal_code='x')
+        from Resorts.models import Campus
+        other_campus = Campus.objects.create(client=other, name='Z', code='z')
+        foreign = ReservationGroup.objects.create(client=other, campus=other_campus)
+        url = f'/api/admin/snowland/orders/{foreign.pk}/group-merge/'
+        self.assertEqual(self.api.post(url, body, format='json').status_code, 404)
+        self.assertEqual(self.api.get(f'{url}?source={self.source.pk}').status_code, 404)
+
+    def test_no_coach_merge_is_scheduled_as_one_group(self):
+        from booking.order_scheduler import assign_order
+        coach = self.coach()
+        self.assertEqual(self.merge().status_code, 200)
+        self.target.refresh_from_db()
+        ok, report = assign_order([self.target], new_order=False, fallback=False)
+        self.assertTrue(ok, report)
+        self.target.refresh_from_db()
+        self.assertEqual(self.target.preferred_coach_id, coach.pk)
+        self.assertEqual(self.target.bookings.live().filter(is_scheduled=True).count(), 2)
+        self.assertEqual(Reservation.objects.live().filter(group=self.group).count(), 1)

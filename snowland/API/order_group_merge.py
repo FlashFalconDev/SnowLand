@@ -19,11 +19,14 @@ from rest_framework.response import Response
 
 from Client.models import Client
 from Coach.models import Coach
+from booking.scheduler import ability_level_index
 from booking.models import Booking, CourseEvaluation, MemberDetail, Reservation, ReservationGroup
 
 from .admin_views import IsTenantManager, _require_admin_permission
 
 INACTIVE_STATUSES = ('cancelled', 'deleted', 'completed')
+# 這些狀態還沒排定教練；即使帶 preferred_coach（例如客人指定），堂次也不能標成已排定。
+UNSCHEDULED_STATUSES = ('created', 'auto_assignment_failed', 'manual_assignment_needed')
 SUM_FIELDS = ('course_fee', 'coach_fee', 'language_fee', 'equipment_rental_fee', 'discount_amount',
               'total_fee', 'payment_amount')
 REVISION_REASON = '併入同組'
@@ -38,6 +41,11 @@ class MergeBlocked(Exception):
 def _label(group, reservation):
     ids = list(group.reservations.live().order_by('pk').values_list('pk', flat=True))
     return f'第 {ids.index(reservation.pk) + 1} 組課程' if reservation.pk in ids else f'課程 {reservation.pk}'
+
+
+def _member_rows(reservation):
+    """該預約底下沒被刪除的學員（含已退出留底者），軟刪除預約時它們都會被連帶隱藏。"""
+    return MemberDetail._base_manager.filter(reservation=reservation, is_deleted=False)
 
 
 def _pair_rules(group, source, target):
@@ -61,15 +69,23 @@ def _pair_rules(group, source, target):
         raise MergeBlocked('兩組課程的語言不同，不能併組')
     if source.discount_code and target.discount_code and source.discount_code != target.discount_code:
         raise MergeBlocked('兩組課程套用了不同的折扣碼，不能併組')
-    if source.need_equipment and target.need_equipment and source.equipment != target.equipment:
-        raise MergeBlocked('兩組課程的裝備租借內容不同，不能併組')
+    if source.need_equipment and target.need_equipment:
+        if source.equipment != target.equipment:
+            raise MergeBlocked('兩組課程的裝備租借內容不同，不能併組')
+        if (source.equipment == 'purchaseAssistanceTime'
+                and source.equipment_assistance_time_slot_id != target.equipment_assistance_time_slot_id):
+            raise MergeBlocked('兩組課程加購協助的時段不同，不能併組')
     if source.preferred_coach_id and not target.preferred_coach_id:
         raise MergeBlocked('只有來源課程有教練，請改選有教練的那組當目標')
     if source.is_preferred_coach and source.preferred_coach_id != target.preferred_coach_id:
         raise MergeBlocked('來源課程是客人指定的教練，與目標教練不同，不能併組')
-    if (MemberDetail.objects.filter(reservation=source, is_active=True).count()
-            > MemberDetail.objects.filter(reservation=target, is_active=True).count()):
-        raise MergeBlocked('來源課程的學員資料比目標多，請先在目標課程補齊學員後再併組')
+    # 來源軟刪除會連帶隱藏它底下的學員（含已投保、已簽聲明書）。目標沒有學員時整批搬過去；
+    # 目標已有學員時，來源只要還有任何學員資料就擋下，避免資料被隱藏。
+    if _member_rows(source).exists() and MemberDetail.objects.live().filter(reservation=target).exists():
+        raise MergeBlocked('兩組課程都有學員資料，請先在其中一組整理學員後再併組（避免已投保或已簽聲明書的資料被隱藏）')
+    from booking.scheduler import bookings_overlap
+    if bookings_overlap(list(target.bookings.live()) + list(source.bookings.live())):
+        raise MergeBlocked('兩組課程的上課時段重疊，併組後無法排課', 409)
 
 
 def _state_rules(group, source, target):
@@ -85,9 +101,13 @@ def _state_rules(group, source, target):
         raise MergeBlocked('課程已有評量紀錄，不能併組', 409)
 
 
+def _is_scheduled(target):
+    return bool(target.preferred_coach_id) and target.status not in UNSCHEDULED_STATUSES
+
+
 def _check_coach(group, source, target, source_bookings):
-    """目標有教練時，併入後的整組要通過與人工排定相同的衝突檢查。回傳教練或 None。"""
-    if not target.preferred_coach_id:
+    """目標已排定教練時，併入後的整組要通過與人工排定相同的衝突檢查。回傳教練或 None。"""
+    if not _is_scheduled(target):
         return None
     from booking.scheduler import ManualAssignmentReason, check_manual_assignment, manual_assignment_occupancy
     from .order_scheduling import manual_assignment_failure
@@ -109,6 +129,19 @@ def _check_coach(group, source, target, source_bookings):
         raise MergeBlocked(f'併組後教練時間或資格衝突，未做任何變更。{failure["msg"]}', 409,
                            {'reason_codes': failure.get('reason_codes'), 'reason_details': failure.get('reason_details')})
     return coach
+
+
+def _move_discount_usages(source, target):
+    """折扣碼使用次數跟著目標；目標已有同一規則的紀錄就丟掉來源那筆（唯一鍵）。"""
+    from booking.models import OrderDiscountUsage
+    have = set(OrderDiscountUsage.objects.filter(reservation=target).values_list('rule_id', flat=True))
+    for usage in OrderDiscountUsage.objects.filter(reservation=source):
+        if usage.rule_id in have:
+            usage.delete()
+        else:
+            usage.reservation = target
+            usage.save(update_fields=['reservation'])
+            have.add(usage.rule_id)
 
 
 def _order_total(group):
@@ -135,6 +168,17 @@ def merge_reservations(*, tenant, user, group_id, source_id, target_id, campus_i
         source_bookings = list(source.bookings.live().order_by('date', 'start_time'))
         if not source_bookings:
             raise MergeBlocked('來源課程沒有可移動的堂次')
+        target_bookings = list(target.bookings.live().order_by('date', 'start_time'))
+        # 每堂各自帶著自己的模板：先回填空白的，才不會併進去後被誤套目標模板。
+        for row, owner in [(b, source) for b in source_bookings] + [(b, target) for b in target_bookings]:
+            if row.course_template_id is None and owner.course_template_id:
+                row.course_template_id = owner.course_template_id
+                Booking.objects.filter(pk=row.pk).update(course_template_id=owner.course_template_id)
+        # 資格以兩組中較高的程度、兩邊曾拒接的教練為準（交易回復時一併還原）。
+        if ability_level_index(source.max_ability_level) > ability_level_index(target.max_ability_level):
+            target.max_ability_level = source.max_ability_level
+            Reservation.objects.filter(pk=target.pk).update(max_ability_level=target.max_ability_level)
+        target.rejected_coaches.add(*source.rejected_coaches.all())
         coach = _check_coach(group, source, target, source_bookings)
 
         before_total = _order_total(group)
@@ -143,10 +187,16 @@ def merge_reservations(*, tenant, user, group_id, source_id, target_id, campus_i
 
         Booking.objects.filter(pk__in=[b.pk for b in source_bookings]).update(
             reservation=target, is_scheduled=coach is not None)
-        if coach is not None:
-            target.bookings.live().update(is_scheduled=True)
-        else:
-            target.bookings.live().update(is_scheduled=False)
+        target.bookings.live().update(is_scheduled=coach is not None)
+        # 學員、折扣使用紀錄跟著搬到目標，來源軟刪除後才不會懸空或被隱藏。
+        MemberDetail._base_manager.filter(reservation=source, is_deleted=False).update(reservation=target)
+        _move_discount_usages(source, target)
+        templates = {b.course_template_id: b.course_template for b in
+                     Booking.objects.live().filter(reservation=target).select_related('course_template')
+                     if b.course_template_id}
+        if templates:
+            from booking.api_views import representative_course_template
+            target.course_template = representative_course_template(list(templates.values()))
         for field in SUM_FIELDS:
             setattr(target, field, getattr(target, field) + getattr(source, field))
         if source.addon_fee is not None or target.addon_fee is not None:
@@ -212,8 +262,8 @@ def merge_candidates(*, tenant, group_id, source_id, campus_ids=None):
 
 
 def _scope(request):
-    if request.user.is_superuser or (getattr(request, 'can_view_all_campuses', False)
-                                     and getattr(request, 'selected_campus_id', None) is None):
+    if getattr(request, 'selected_campus_id', None) is None and (
+            request.user.is_superuser or getattr(request, 'can_view_all_campuses', False)):
         return None
     return getattr(request, 'campus_ids', [])
 
