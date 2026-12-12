@@ -213,9 +213,12 @@ def _was_imported(group):
 
 
 def _assistance_fee_included(reservation, bookings, imported):
-    # Imported order whose add-on total (addon_fee) covers the assistance fee: it never recorded a
-    # separate equipment fee (no rental fee now, no 'equipment' in any lesson fee snapshot).
-    return bool(imported and reservation.addon_fee and not reservation.equipment_rental_fee
+    # Only explicit import evidence counts: the imported order already carries 加購協助時間 (equipment is
+    # purchaseAssistanceTime) yet recorded no separate rental fee, so its fee sits in the imported add-on total
+    # (addon_fee). addon_fee alone is NOT evidence: the template's 加購金額 also holds photography etc.
+    # A cancelled/refunded assistance keeps its fee_snapshot['equipment'] marker, so buying it back is charged.
+    return bool(imported and reservation.equipment == 'purchaseAssistanceTime' and reservation.addon_fee
+                and not reservation.equipment_rental_fee
                 and not any('equipment' in (row.fee_snapshot or {}) for row in bookings))
 
 

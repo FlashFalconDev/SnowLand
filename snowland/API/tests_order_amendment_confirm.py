@@ -213,7 +213,7 @@ class OrderAmendmentConfirmTests(TestCase):
         self.assertFalse(self.group.amendments.exists())
         self.assertFalse(self.group.revisions.exists())
 
-    def test_imported_addon_assistance_confirm_writes_no_difference_and_keeps_payment(self):
+    def test_imported_addon_fee_without_assistance_evidence_confirm_charges_assistance(self):
         EquipmentPricingTier.objects.create(resort=self.resort_a, min_people=1, max_people=2, price=350)
         slot = EquipmentAssistanceTimeSlot.objects.create(resort=self.resort_a, label='QA協助', lesson_duration='half_day')
         self.reservation.addon_fee = 1200
@@ -226,15 +226,17 @@ class OrderAmendmentConfirmTests(TestCase):
         preview = self.api.post(self.url, draft, format='json')
         self.assertEqual(preview.status_code, 200, preview.data)
         quote = preview.data['data']
-        self.assertTrue(quote['items'][0]['addon_already_included'])
+        self.assertFalse(quote['items'][0]['addon_already_included'])
+        self.assertEqual(quote['difference_amount'], 350)
         response = self.api.post(self.url_confirm, self.confirm_body(draft, quote), format='json')
         self.assertEqual(response.status_code, 201, response.data)
         amendment = self.group.amendments.get()
-        self.assertEqual((amendment.status, amendment.difference_amount, amendment.balance_amount), ('no_difference', 0, 0))
+        self.assertNotEqual(amendment.status, 'no_difference')
+        self.assertEqual(amendment.difference_amount, 350)
         self.reservation.refresh_from_db()
         self.assertEqual((self.reservation.equipment, self.reservation.need_equipment, self.reservation.equipment_rental_fee,
-                          self.reservation.addon_fee, self.reservation.payment_amount),
-                         ('purchaseAssistanceTime', True, 0, 1200, before))
+                          self.reservation.addon_fee), ('purchaseAssistanceTime', True, 350, 1200))
+        self.assertEqual(self.reservation.payment_amount, before + 350)
 
     def test_negotiated_legacy_refund_checks_settled_balance_and_whole_cancellation_requires_review(self):
         draft = self.negotiated_refund_draft(-3000)

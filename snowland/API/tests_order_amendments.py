@@ -425,11 +425,19 @@ class OrderAmendmentQuoteTests(TestCase):
         self.assertEqual(response.status_code,200,getattr(response,'data',None))
         return response.data['data']
 
-    def test_imported_order_with_addon_fee_does_not_charge_assistance_twice(self):
-        quote=self._addon_quote(imported=True,addon_fee=1200)
+    def test_imported_photo_only_addon_fee_still_charges_assistance(self):
+        # 攝影加購金額 500 填在 addon_fee；沒有裝備協助證據（equipment None、無協助費）→ 照收協助費。
+        self.assertIsNone(self.reservation.equipment)
+        quote=self._addon_quote(imported=True,addon_fee=500)
         item=quote['items'][0]
-        self.assertEqual(quote['difference_amount'],0)
-        self.assertEqual((item['equipment_fee'],item['addon_fee'],item['addon_already_included']),(self.reservation.equipment_rental_fee,1200,True))
+        self.assertEqual(quote['difference_amount'],350)
+        self.assertEqual((item['equipment_fee'],item['addon_fee'],item['addon_already_included']),(350,500,False))
+
+    def test_imported_addon_amount_only_without_photo_row_still_charges_assistance(self):
+        # 只在加購金額欄填值、沒有攝影備註列，同樣不算已含協助。
+        quote=self._addon_quote(imported=True,addon_fee=1200)
+        self.assertEqual(quote['difference_amount'],350)
+        self.assertFalse(quote['items'][0]['addon_already_included'])
 
     def test_imported_order_without_addon_fee_still_charges_assistance(self):
         quote=self._addon_quote(imported=True,addon_fee=None)
@@ -458,14 +466,13 @@ class OrderAmendmentQuoteTests(TestCase):
         self.assertEqual(response.status_code,200,getattr(response,'data',None))
         return response.data['data']
 
-    def test_imported_addon_not_double_charged_when_repriced_in_same_amendment(self):
+    def test_imported_addon_without_assistance_evidence_is_charged_when_repriced_in_same_amendment(self):
         slot=self._imported_addon_setup()
         baseline=self._quote_item(slot,people=2,equipment='ownWithoutAssistance')
         quote=self._quote_item(slot,people=2)
-        self.assertGreater(baseline['difference_amount'],0)
-        self.assertEqual(quote['difference_amount'],baseline['difference_amount'])
+        self.assertEqual(quote['difference_amount']-baseline['difference_amount'],350)
         item=quote['items'][0]
-        self.assertEqual((item['price_mode'],item['equipment_fee'],item['addon_already_included']),('standard',0,True))
+        self.assertEqual((item['price_mode'],item['equipment_fee'],item['addon_already_included']),('standard',350,False))
 
     def test_second_amendment_after_assistance_added_does_not_charge_again(self):
         slot=self._imported_addon_setup(equipment='purchaseAssistanceTime',need_equipment=True,equipment_rental_fee=0)
