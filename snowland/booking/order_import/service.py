@@ -676,13 +676,14 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
         )
     scheduling, split_coaches = schedule_imported_lessons(batch, group, schedule_lessons)
     if assignments is not None:
-        ordered = sorted(order.lessons, key=lambda row: (row.slot.date, row.slot.start_time))
-        split_coaches = any(
-            not left.coach and not right.coach and (right.slot.date - left.slot.date).days <= 1
-            and assignments.get(left.row_number) != assignments.get(right.row_number)
-            and assignments.get(left.row_number) is not None and assignments.get(right.row_number) is not None
-            for left, right in zip(ordered, ordered[1:])
-        )
+        # Lessons that share every unit_identity() field except the coach (any gap between days, or the same day)
+        # but were given different coaches.
+        by_identity = defaultdict(set)
+        for lesson in order.lessons:
+            coach = assignments.get(lesson.row_number)
+            if not lesson.coach and coach:
+                by_identity[unit_identity(lesson, {})].add(coach.pk)
+        split_coaches = any(len(coaches) > 1 for coaches in by_identity.values())
     if split_coaches:
         reason += '\n' + SPLIT_COACH_WARNING
     revision = record_order_revision(

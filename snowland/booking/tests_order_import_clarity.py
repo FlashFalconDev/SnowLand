@@ -19,7 +19,7 @@ from Client.models import Client
 
 
 def reference_lesson_units(lessons, assignments):
-    """lesson_units() as it was before this change; the grouping must stay identical."""
+    """Independent reference for lesson_units(): groups by course type (not template), so full-day and half-day lessons of one order can combine."""
     if assignments is None:
         return [[lesson] for lesson in lessons]
     grouped = defaultdict(list)

@@ -33,7 +33,7 @@ from .validation import (
     Validator, group_rows, issue, redact,
 )
 
-STAGING_VERSION = 1
+STAGING_VERSION = 2
 REVIEW_CODES = {'price_mismatch', 'price_unavailable', 'lesson_price_gap', 'order_price_gap', 'equipment_pending',
                 'replacement_receipt', 'closed', 'full', 'manual_schedule', 'use_first_contact', 'use_first_campus',
                 'member_phone_review', 'member_changed_during_review', 'issues_changed_during_review'}
@@ -356,10 +356,18 @@ def proposed_assignments(tenant, candidates):
 
 
 def assign_automatic(tenant, candidate, automatic, planned):
+    """Automatic coach assignment, one coach per mergeable unit first (小陌 2026-12-13).
+
+    Lessons that ``lesson_units`` can combine into one Reservation (same resort, course type, people, level...,
+    on different days, consecutive or not) are first offered as ONE part to coaches who are qualified for every
+    lesson's own template and free for all of its slots. Only when no such solution exists are units split
+    back into per-lesson parts, last unit first, so the fewest units are split. Rule 1A (at most one coach
+    change, no A->B->A) is NOT enforced here; it lives in the scheduler branch that implements it.
+    """
     days = {lesson.slot.date for lesson in automatic}
     check = _deadline_check(monotonic() + min(10, 2 * len(days)))
-    parts = []
     try:
+        singles, choices_by_row = [], {}
         for lesson in automatic:
             booking = lesson_booking(tenant, candidate.order, lesson)
             row = booking.reservation
@@ -369,8 +377,33 @@ def assign_automatic(tenant, candidate, automatic, planned):
             choices = [coach for coach in choices if coach.pk in covered and not is_conflict(
                 booking.date, booking.start_time, booking.end_time, planned[coach.pk],
             )]
-            parts.append(CoursePart(row, [booking], choices))
-        solution = _solve(parts, tenant.pk, days, check)
+            singles.append((lesson, CoursePart(row, [booking], choices)))
+            choices_by_row[lesson.row_number] = {coach.pk: coach for coach in choices}
+        units = []
+        for unit in lesson_units(automatic, {}):
+            members = [part for lesson in unit for item, part in singles if item is lesson]
+            shared = set.intersection(*(set(choices_by_row[lesson.row_number]) for lesson in unit))
+            merged = None
+            if len(unit) > 1 and shared:
+                coaches = [choices_by_row[unit[0].row_number][pk] for pk in choices_by_row[unit[0].row_number] if pk in shared]
+                merged = CoursePart(members[0].reservation, [part.bookings[0] for part in members], coaches)
+            units.append((unit, members, merged))
+        solution = parts = groups = None
+        for merged_count in range(sum(1 for *_, merged in units if merged), -1, -1):
+            # Keep the first merged_count mergeable units combined; split the rest per lesson.
+            kept, parts, groups = 0, [], []
+            for unit, members, merged in units:
+                if merged and kept < merged_count:
+                    kept += 1
+                    parts.append(merged)
+                    groups.append(unit)
+                else:
+                    for lesson, part in zip(unit, members):
+                        parts.append(part)
+                        groups.append([lesson])
+            solution = _solve(parts, tenant.pk, days, check)
+            if solution is not None:
+                break
     except (ReoptimizationTimedOut, RecursionError):
         solution = None
     if solution is None:
@@ -378,7 +411,8 @@ def assign_automatic(tenant, candidate, automatic, planned):
             candidate.add_issue('no_available_coach', '無可用教練可完成本單排課。請調整教練或時段。', COACH, row=lesson.row_number)
         return
     for index, coach in solution.items():
-        candidate.assignments[automatic[index].row_number] = coach
+        for lesson in groups[index]:
+            candidate.assignments[lesson.row_number] = coach
         if not candidate.full:
             planned[coach.pk].extend(parts[index].slots)
 
