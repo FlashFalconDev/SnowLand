@@ -492,6 +492,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
               <dt>指定教練費差額</dt><dd className="text-right">{coachFeeChange.difference_amount>0?'+':''}{money(coachFeeChange.difference_amount)}</dd>
             </dl>}
             {quotedAddonFee!=null&&<p className="text-sm">隨單加購 {money(quotedAddonFee)} · 本次金額不變</p>}
+            {quote.items[0]?.addon_already_included&&quotedAddonFee!=null&&<p className="text-sm text-amber-800 dark:text-amber-200">此單匯入時已含加購協助 {money(quotedAddonFee)}，本次不重複收費</p>}
             <PreservedBalances balances={quote.preserved_balances}/>
             {!!resortMoves.length&&<p className="text-xs leading-6">已付款訂單的差額另行補退。未付款訂單使用本次確認的總額。</p>}
             {!resortMoves.length&&!quote.preserved_balances&&<p className="text-xs leading-6">這是本次改價，尚未實際收退。若原單已有未結清差額，保存後會合併計算；未付款訂單直接更新應付總額。</p>}<label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" disabled={pending||uncertain||coachAvailability?.blocked} checked={reviewed} onChange={event=>setReviewed(event.target.checked)}/>已核對課程、學員、原價、新價及差額</label></section>}

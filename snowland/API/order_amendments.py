@@ -212,6 +212,13 @@ def _was_imported(group):
     return Payment.all_objects.filter(reservation_group=group, DataJSON__has_key='import_fingerprint').exists()
 
 
+def _assistance_fee_included(reservation, bookings, imported):
+    # Imported order whose add-on total (addon_fee) covers the assistance fee: it never recorded a
+    # separate equipment fee (no rental fee now, no 'equipment' in any lesson fee snapshot).
+    return bool(imported and reservation.addon_fee and not reservation.equipment_rental_fee
+                and not any('equipment' in (row.fee_snapshot or {}) for row in bookings))
+
+
 def _coach_fee_known(bookings, imported):
     return all((booking.fee_snapshot or {}).get('coach_fee_known', not imported) for booking in bookings)
 
@@ -472,6 +479,10 @@ def _quote_item(group,reservation,change, *, imported=False):
         _fail('原指定費金額未知。請先人工核對原單，或單獨更換教練以保留原議價。')
     price_mode='standard'
     coach_fee_change=None
+    assistance_included = (equipment == 'purchaseAssistanceTime'
+                           and _assistance_fee_included(reservation, existing.values(), imported))
+    addon_already_included = assistance_included
+    priced_equipment = None if assistance_included else equipment
     equipment_slot_id = slot_id
     equipment_slot_label = reservation.equipment_assistance_time_label
     if not preserve_agreed_price or equipment_changed or schedule_changed:
@@ -497,11 +508,13 @@ def _quote_item(group,reservation,change, *, imported=False):
         assigned_coach = choose_move_coach(
             group, reservation, resort, templates, courses, specified_coach=coach, language=language, required_level=level,
         )
-        _configured_addons(resort, coach, representative, people, equipment)
+        _configured_addons(resort, coach, representative, people, priced_equipment)
         standard_coach, standard_language, standard_equipment = compute_addon_fees_authoritative(
             resort=resort, coach=coach, course_type=course_type, language=language,
-            equipment_value=equipment, people_count=people, bookings_count=len(courses), course_template=representative,
+            equipment_value=priced_equipment, people_count=people, bookings_count=len(courses), course_template=representative,
         )
+        if assistance_included:
+            standard_equipment = 0
         lesson_fees = [_lesson_fee(resort, template, people, row['date']) for template,row in zip(templates,courses)]
         target_standard = sum(lesson_fees) + standard_coach + standard_language + standard_equipment + (addon_fee or 0)
         resort_change = {
@@ -536,7 +549,9 @@ def _quote_item(group,reservation,change, *, imported=False):
                 language=language,equipment_value=None,people_count=people,bookings_count=len(courses),course_template=representative)
             coach_fee_change={'previous_fee':reservation.coach_fee,'new_fee':coach_fee,'difference_amount':coach_fee-reservation.coach_fee}
         purchased = equipment == 'purchaseAssistanceTime'
-        if purchased and reservation.equipment != 'purchaseAssistanceTime':
+        if assistance_included:
+            pass  # Imported total already includes the assistance fee (addon_fee); do not charge it twice.
+        elif purchased and reservation.equipment != 'purchaseAssistanceTime':
             _configured_addons(resort, None, templates[0], people, equipment, preserve_coach_fee=True)
             equipment_fee = int(ResortFee.get_equipment_fee(resort, people))
         elif not purchased and reservation.equipment == 'purchaseAssistanceTime':
@@ -574,10 +589,12 @@ def _quote_item(group,reservation,change, *, imported=False):
     else:
         if any(not template.is_active for template in templates):_fail('課程模板已停用，請先確認可使用的課程與定價')
         preserve_imported_coach_fee = imported and not coach_changed
-        _configured_addons(reservation.resort,coach,representative,people,equipment,
+        _configured_addons(reservation.resort,coach,representative,people,priced_equipment,
                            preserve_coach_fee=preserve_imported_coach_fee)
         coach_fee,language_fee,equipment_fee=compute_addon_fees_authoritative(resort=reservation.resort,coach=coach,course_type=course_type,
-            language=language,equipment_value=equipment,people_count=people,bookings_count=len(courses),course_template=representative)
+            language=language,equipment_value=priced_equipment,people_count=people,bookings_count=len(courses),course_template=representative)
+        if assistance_included:
+            equipment_fee = 0
         if preserve_imported_coach_fee:
             historical = _historical_lesson_fees(reservation, existing)
             if any(pk not in historical for pk in removed_ids):
@@ -599,6 +616,8 @@ def _quote_item(group,reservation,change, *, imported=False):
             if imported:
                 snapshot.setdefault('coach_fee_known', old_snapshot.get('coach_fee_known', coach_fee_known))
             snapshot['addon'] = old_snapshot.get('addon')
+            if 'equipment' in old_snapshot:
+                snapshot.setdefault('equipment', old_snapshot['equipment'])
             course['fee_snapshot'] = snapshot
             snapshots.append(snapshot)
         if addon_fee is not None and snapshots:
@@ -606,6 +625,12 @@ def _quote_item(group,reservation,change, *, imported=False):
             allocated = sum(snapshot['addon'] or 0 for snapshot in snapshots)
             if allocated != addon_fee or all(snapshot['addon'] is None for snapshot in snapshots):
                 snapshots[0]['addon'] = (snapshots[0]['addon'] or 0) + addon_fee - allocated
+        if snapshots and not any('equipment' in snapshot for snapshot in snapshots) and any(
+                'equipment' in (row.fee_snapshot or {}) for row in existing.values()):
+            # The equipment marker may sit on a removed/replaced lesson; keep it so a later re-purchase still charges.
+            marker = next((row.fee_snapshot['equipment'] for row in existing.values()
+                           if 'equipment' in (row.fee_snapshot or {})), None)
+            snapshots[0]['equipment'] = marker
     subtotal=course_fee+coach_fee+language_fee+equipment_fee+(addon_fee or 0)
     new_amount=subtotal-discount
     if moving and price_mode == 'preserve':
@@ -626,7 +651,7 @@ def _quote_item(group,reservation,change, *, imported=False):
         'course_documents_changed':changed_documents,'course_fee':course_fee,'coach_fee':coach_fee,'addon_fee':addon_fee,
         'language_fee':language_fee,'equipment_fee':equipment_fee,'discount_amount':discount,'previous_amount':reservation.payment_amount,
         'new_amount':new_amount,'price_basis_changed':moving or dates_changed or not same_price_basis or (coach_changed and not preserve_agreed_price),
-        'price_mode':price_mode,'coach_fee_change':coach_fee_change,
+        'price_mode':price_mode,'coach_fee_change':coach_fee_change,'addon_already_included':addon_already_included,
         **({'equipment_assistance_time_label': equipment_slot_label} if price_mode == 'addon_fees' else {}),
         'participant_review_required':people!=reservation.number_of_people,
         'discount_changed':discount!=old_discount,'ability_level_counts':change.get('ability_level_counts'),

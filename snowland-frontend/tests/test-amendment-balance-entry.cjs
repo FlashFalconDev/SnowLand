@@ -116,6 +116,13 @@ const disabled = render({ workflowAccess: { ...reviewAccess, enabled: false } },
 assert.match(disabled.html, /退款已核准/)
 assert.doesNotMatch(disabled.html, /記錄已在系統外退款|記錄已於系統外退款|駁回退款/)
 
+for (const status of ['refund_account_due', 'refund_due']) {
+  const legacy = render({}, { data: { items: [{ ...refundRow, status, refund_action: null }] } })
+  assert.match(legacy.html, /記錄已於系統外退款/, `${status} shows the manual settle button`)
+}
+const noAccount = render({ workflowAccess: reviewAccess }, { data: { items: [{ ...refundRow, status: 'refund_account_due', refund_action: null }] } })
+assert.doesNotMatch(noAccount.html, /記錄已於系統外退款/, 'tenants on the refund workflow keep using it')
+
 const guestOrder = { id: 42, user: null, amendment_balance: balance }
 const chargeAccess = { enabled: true, charge: true, request: false, review: false }
 const guestTopup = { data: { items: [{ ...reported, status: 'topup_due' }] } }

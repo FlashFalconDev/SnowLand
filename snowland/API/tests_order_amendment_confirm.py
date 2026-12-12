@@ -213,6 +213,29 @@ class OrderAmendmentConfirmTests(TestCase):
         self.assertFalse(self.group.amendments.exists())
         self.assertFalse(self.group.revisions.exists())
 
+    def test_imported_addon_assistance_confirm_writes_no_difference_and_keeps_payment(self):
+        EquipmentPricingTier.objects.create(resort=self.resort_a, min_people=1, max_people=2, price=350)
+        slot = EquipmentAssistanceTimeSlot.objects.create(resort=self.resort_a, label='QA協助', lesson_duration='half_day')
+        self.reservation.addon_fee = 1200
+        self.reservation.save()
+        self.payment.DataJSON = {'amount': self.reservation.payment_amount, 'import_fingerprint': 'qa-addon'}
+        self.payment.save(update_fields=['DataJSON'])
+        before = self.reservation.payment_amount
+        draft = fixtures.OrderAmendmentQuoteTests.draft(self, number_of_people=1, equipment='purchaseAssistanceTime')
+        draft['changes'][0]['equipment_assistance_time_slot_id'] = slot.pk
+        preview = self.api.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        quote = preview.data['data']
+        self.assertTrue(quote['items'][0]['addon_already_included'])
+        response = self.api.post(self.url_confirm, self.confirm_body(draft, quote), format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        amendment = self.group.amendments.get()
+        self.assertEqual((amendment.status, amendment.difference_amount, amendment.balance_amount), ('no_difference', 0, 0))
+        self.reservation.refresh_from_db()
+        self.assertEqual((self.reservation.equipment, self.reservation.need_equipment, self.reservation.equipment_rental_fee,
+                          self.reservation.addon_fee, self.reservation.payment_amount),
+                         ('purchaseAssistanceTime', True, 0, 1200, before))
+
     def test_negotiated_legacy_refund_checks_settled_balance_and_whole_cancellation_requires_review(self):
         draft = self.negotiated_refund_draft(-3000)
         order_url = self.url.removesuffix('amendment-quote/')
