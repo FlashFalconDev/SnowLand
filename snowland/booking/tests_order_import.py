@@ -1445,7 +1445,7 @@ class OrderImportTests(ImportFixtures, TestCase):
 
     def test_old_previews_must_be_reuploaded_under_the_current_rules(self):
         preview = self.preview(self.row())
-        self.assertEqual(preview['summary']['staging_version'], 1)
+        self.assertEqual(preview['summary']['staging_version'], 2)
         batch = OrderImportBatch.objects.get(pk=preview['batch_id'])
         batch.summary['staging_version'] = 0
         batch.save(update_fields=['summary'])
@@ -1570,7 +1570,7 @@ class OrderImportTests(ImportFixtures, TestCase):
         self.assertEqual(existing.reservation.preferred_coach_id, first.pk)
         self.assertTrue(existing.is_scheduled)
 
-    def test_import_does_not_treat_a_date_gap_as_continuous(self):
+    def test_import_warns_about_split_coaches_even_across_a_date_gap(self):
         first, second = self.coach(), self.coach()
         later = self.day + timedelta(days=2)
         self.occupy_coach(first, later)
@@ -1580,7 +1580,8 @@ class OrderImportTests(ImportFixtures, TestCase):
         ))['commit_results']
 
         self.assertEqual(result['status'], 'created')
-        self.assertNotIn('split_coaches', [issue['code'] for issue in result['issues']])
+        # Mergeable lessons are meant to share a coach (小陌 2026-12-13), so a forced split warns whatever the gap.
+        self.assertIn('split_coaches', [issue['code'] for issue in result['issues']])
         bookings = Booking.objects.filter(reservation__group_id=result['order_id']).order_by('date')
         self.assertEqual(list(bookings.values_list('reservation__preferred_coach_id', flat=True)), [first.pk, second.pk])
 
