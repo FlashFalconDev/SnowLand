@@ -197,3 +197,15 @@ class FullAndHalfDayImportTests(ImportFixtures, TestCase):
         self.assertFalse(reassign_single_reservation(reservation.pk))
         reservation, = self.reservations_of(result)
         self.assertIn(reservation.status, ('manual_assignment_needed', 'auto_assignment_failed'))
+
+    def test_multi_day_photo_refusal_without_replacement_is_not_a_fake_success(self):
+        high = self.coach('攝影師')
+        self.use_only(high)
+        result, = self.commit(self.merged_preview(self.full_row(0), self.half_row(1)))['commit_results']
+        reservation, = self.reservations_of(result)
+        Booking.objects.filter(reservation=reservation).update(course_name='旅拍')  # multi-day photo reservation
+        reservation.rejected_coaches.add(high)
+        self.assertFalse(reassign_single_reservation(reservation.pk))
+        reservation, = self.reservations_of(result)
+        self.assertIn(reservation.status, ('manual_assignment_needed', 'auto_assignment_failed'))
+        self.assertNotEqual(reservation.status, 'created')

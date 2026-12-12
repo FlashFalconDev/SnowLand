@@ -9,6 +9,7 @@ from django.db.models import F, Max, Min, Q
 from .models import Reservation, Booking
 from .capacity import coach_occupancy_bookings, held_coach_slots
 from .order_testing import exclude_test_orders
+from .schedule_publication import photo_lessons
 from .season_fairness import TIED, load_season_fairness
 from Coach.models import (
     Coach, CoachResort, CoachCourseLevel, CoachLeaveRequest,
@@ -1228,11 +1229,15 @@ def _reassign_by_splitting(reservation):
     coach first and only splits per lesson template when it has to (小陌 2026-12-13). Rejected coaches are honoured."""
     if reservation.bookings.live().count() < 2:
         return False
+    # Photo reservations are skipped by the order scheduler (it returns success without assigning), so never split them.
+    if reservation.bookings.live().filter(photo_lessons()).exists():
+        return False
     Reservation.objects.filter(pk=reservation.pk).update(status='created', preferred_coach=None)
     reservation.bookings.live().update(is_scheduled=False)
     success, _ = assign_coachs([reservation], new_order=False, fallback=True)
     reservation.refresh_from_db()
-    return bool(success)
+    # "success" alone can mean nothing was assigned; only a real coach counts.
+    return bool(success and reservation.preferred_coach_id)
 
 
 def reassign_single_reservation(reservation_id):
