@@ -474,6 +474,24 @@ export async function setOrderSchedulingLock(orderId: number, reservationId: num
   return await adminApi.put(`/orders/${orderId}/reservations/${reservationId}/scheduling-lock/`, { locked }) as unknown as ActionResp
 }
 
+export interface GroupMergeTarget { id: number; label: string; eligible: boolean; reason: string; coach: string }
+export interface GroupMergeResult {
+  order_id: number; source_reservation_id: number; target_reservation_id: number
+  moved_bookings: number; order_total: number; booking_count: number; coach_id: number | null
+}
+
+/** 併入同組：只在員工點開視窗時查一次，列出同訂單內各目標與不能併的原因。 */
+export async function fetchGroupMergeTargets(orderId: number, sourceReservationId: number): Promise<GroupMergeTarget[]> {
+  const res = await adminApi.get(`/orders/${orderId}/group-merge/`, { params: { source: sourceReservationId } }) as unknown as { data: { targets: GroupMergeTarget[] } }
+  return res.data.targets
+}
+
+export async function mergeOrderGroups(orderId: number, sourceReservationId: number, targetReservationId: number) {
+  return await adminApi.post(`/orders/${orderId}/group-merge/`, {
+    source_reservation_id: sourceReservationId, target_reservation_id: targetReservationId,
+  }) as unknown as ActionResp & { data: GroupMergeResult }
+}
+
 export async function rejectOrderTransferReport(orderId: number, paymentId: number) {
   return await adminApi.post(`/orders/${orderId}/payments/${paymentId}/reject-transfer-report/`) as unknown as ActionResp
 }
