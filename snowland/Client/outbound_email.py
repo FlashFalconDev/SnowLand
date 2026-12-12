@@ -3,7 +3,7 @@ import logging
 import smtplib
 import socket
 from contextlib import suppress
-from email.utils import formataddr
+from email.utils import formataddr, make_msgid, parseaddr
 from ipaddress import ip_address
 from time import monotonic
 
@@ -122,10 +122,20 @@ def record_email_failure(client_id, email_type, exc):
     return code
 
 
+def _use_sender_message_id_domain(message):
+    """Message-ID 預設會用伺服器內部主機名；改用寄件人信箱的網域。"""
+    _, sep, domain = parseaddr(message.from_email)[1].rpartition('@')
+    domain = domain.strip().lower()
+    headers = {key.lower() for key in message.extra_headers}
+    if sep and domain and 'message-id' not in headers:
+        message.extra_headers['Message-ID'] = make_msgid(domain=domain)
+
+
 @sensitive_variables()
 def send_tenant_email(message, *, client_id, timeout=15, candidate=None):
     try:
         message.connection, message.from_email = _transport(client_id, timeout, candidate)
+        _use_sender_message_id_domain(message)
         if message.send() != 1:
             raise EmailSettingsError('smtp_not_accepted')
     except EmailSettingsError as exc:

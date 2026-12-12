@@ -25,7 +25,6 @@ from django.contrib.auth.models import User
 from django.contrib.auth.tokens import default_token_generator
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.core.mail import EmailMessage
 from django.core.validators import validate_email
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
@@ -83,6 +82,7 @@ from .payment_access import can_access_payment, payment_url_for_group
 from .staff_link_snapshot import public_staff_cart_snapshot
 from .staff_link_holds import release_holds
 from .newebpay_settings import order_card_allowed, order_gateway
+from .password_reset_email import build_password_reset_message
 from .scheduling_metrics import Source as SchedulingSource, collect_scheduling_metrics, measure_scheduling
 from .trails import trail_names_as_list
 from snowland.settings import RUN_HOST
@@ -5242,14 +5242,9 @@ class MemberAuthAPI(APIView):
             if user:
                 uid = urlsafe_base64_encode(force_bytes(user.pk))
                 token = default_token_generator.make_token(user)
-                reset_url = request.build_absolute_uri(
-                    f'/{client_code or "snowland"}/membership?reset_uid={uid}&reset_token={token}'
-                )
                 try:
-                    send_tenant_email(EmailMessage(
-                        f'{tenant.name} 會員密碼重設',
-                        f'請開啟以下連結重設密碼：\n{reset_url}',
-                        to=[user.email],
+                    send_tenant_email(build_password_reset_message(
+                        tenant.name, client_code, uid, token, user.email,
                     ), client_id=tenant.pk)
                 except Exception as exc:
                     record_email_failure(tenant.pk, 'password_reset', exc)
