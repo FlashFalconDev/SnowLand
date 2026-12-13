@@ -5274,7 +5274,7 @@ class MemberAuthAPI(APIView):
                 token = default_token_generator.make_token(user)
                 try:
                     send_tenant_email(build_password_reset_message(
-                        tenant.name, client_code, uid, token, user.email,
+                        tenant.name, client_code, uid, token, user.email, client_id=tenant.pk,
                     ), client_id=tenant.pk)
                 except Exception as exc:
                     record_email_failure(tenant.pk, 'password_reset', exc)

@@ -1298,11 +1298,11 @@ def check_availability_and_get_suggestions(courses):
     return False, {"conflicts": final_report_conflicts}
 
 
-def send_gmail(subject, body, to_email, *, client_id):
+def send_gmail(subject, body, to_email, *, client_id, bcc=()):
     from django.core.mail import EmailMessage
     from Client.outbound_email import send_tenant_email
 
-    send_tenant_email(EmailMessage(subject, body, to=[to_email]), client_id=client_id)
+    send_tenant_email(EmailMessage(subject, body, to=[to_email], bcc=list(bcc)), client_id=client_id)
     return 'ok'
 
 def _reassign_by_splitting(reservation):
