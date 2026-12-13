@@ -60,10 +60,15 @@ const getEquipmentLabel = (option?: string | null, needsEquipment?: boolean) => 
 
 export default function CartModal({ isOpen, onClose, onConfirm, onEditGroup }: CartModalProps) {
   const { t, locale, siteText } = useSiteLocale()
-  const courseDisplayName = (course: { courseTemplateId?: number; courseTemplateName?: string; courseTypeId?: number; courseTypeName?: string }) =>
-    course.courseTemplateName
-      ? siteText?.(`template:${course.courseTemplateId}`, 'name', course.courseTemplateName) ?? course.courseTemplateName
-      : siteText?.(`type:${course.courseTypeId}`, 'name', course.courseTypeName ?? '') ?? course.courseTypeName
+  const courseDisplayName = (course: { courseTemplateId?: number | null; courseTemplateName?: string; courseTypeId?: number | null; courseTypeName?: string }): string => {
+    if (course.courseTemplateName) {
+      if (course.courseTemplateId == null) return course.courseTemplateName
+      return siteText?.(`template:${course.courseTemplateId}`, 'name', course.courseTemplateName) ?? course.courseTemplateName
+    }
+    const fallback = course.courseTypeName ?? ''
+    if (course.courseTypeId == null) return fallback
+    return siteText?.(`type:${course.courseTypeId}`, 'name', fallback) ?? fallback
+  }
   const currency = (value?: number | null) => t(formatCurrency(value))
   const cart = useBookingStore((state) => state.cart)
   const removeFromCart = useBookingStore((state) => state.removeFromCart)

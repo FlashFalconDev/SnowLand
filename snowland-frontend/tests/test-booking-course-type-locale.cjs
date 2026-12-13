@@ -32,7 +32,7 @@ html=renderCart({courseTemplateId:0,courseTemplateName:'',courseTypeId:5,courseT
 // English translations exist: translated names replace Chinese.
 translations={'type:5|name':'Snowboard Intro','template:9|name':'Beginner Snowboard'}
 html=renderModal();assert.ok(html.includes('Snowboard Intro')&&!html.includes('單板體驗'))
-html=renderGrid();assert.ok(html.includes('Snowboard Intro')&&!html.includes('單板體驗'))
+html=renderGrid();assert.ok(html.includes('Snowboard Intro')&&html.includes('Beginner Snowboard')&&!html.includes('單板體驗')&&!html.includes('單板初級'))
 html=renderCart({courseTemplateId:9,courseTemplateName:'單板初級',courseTypeId:5,courseTypeName:'單板體驗'});assert.ok(html.includes('Beginner Snowboard')&&!html.includes('單板初級'))
 html=renderCart({courseTemplateId:0,courseTemplateName:'',courseTypeId:5,courseTypeName:'單板體驗'});assert.ok(html.includes('Snowboard Intro'))
 console.log('PASS course type/template names translate via siteText in CourseTypeModal, CourseTemplateGrid, CartModal and fall back to Chinese')

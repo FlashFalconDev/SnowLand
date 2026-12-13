@@ -114,7 +114,7 @@ export default function CourseTemplateGrid({
                 {/* Content */}
                 <div>
                   <h3 className="text-xl font-bold text-gray-800">
-                    {template.name}
+                    {siteText?.(`template:${template.id}`, 'name', template.name) ?? template.name}
                   </h3>
                   <p className="mt-1 text-sm text-gray-600">
                     {siteText?.(`type:${template.course_type_id}`, 'name', template.course_type_name) ?? template.course_type_name}
