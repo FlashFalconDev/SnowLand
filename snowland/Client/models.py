@@ -28,6 +28,17 @@ class ClientOutboundEmailSettings(models.Model):
     updated_at = models.DateTimeField(null=True, blank=True, editable=False)
 
 
+class ClientEmailPolicy(models.Model):
+    """租戶信件政策：忘記密碼信文字覆寫、副本（BCC）收件人與事件。沒有這一列 = 全部用預設。"""
+    client = models.OneToOneField('Client', on_delete=models.CASCADE, related_name='email_policy')
+    texts = models.JSONField(default=dict, blank=True)
+    copy_emails = models.JSONField(default=list, blank=True)
+    copy_events = models.JSONField(default=dict, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+                                   related_name='+')
+
+
 class ContactInboxSettings(models.Model):
     client = models.OneToOneField('Client', on_delete=models.CASCADE, related_name='contact_inbox_settings')
     enabled = models.BooleanField(default=False)

@@ -30,3 +30,11 @@
 - 訂單、付款、到期取消、排課及聯絡留言的業務結果與 SMTP 寄送分開。寄送失敗會留下安全原因及原本的失敗狀態，密碼重設維持一般受理回覆。SMTP 已接受只代表伺服器接手，實際投遞請核對收件匣。
 - 付費 Workspace 帳號一般限滾動 24 小時約 2,000 封，試用帳號通常 500 封。手動寄信、別名共用同一使用者配額，另有收件人及短時間流量限制。[Google Workspace 寄信上限](https://knowledge.workspace.google.com/admin/gmail/gmail-sending-limits-in-google-workspace)
 - 如果 Workspace 政策限制應用程式密碼，由 Workspace 管理員評估 SMTP relay 或 OAuth，再另訂 SnowLand 的設定與驗證。第一版的允許主機僅 `smtp.gmail.com`。[Google SMTP relay](https://knowledge.workspace.google.com/admin/gmail/advanced/route-outgoing-smtp-relay-messages-through-google)
+
+## 忘記密碼信文字與副本收件信箱
+
+「設定 → 寄件信箱設定」同頁另有兩張卡片，權限同樣是 `email_settings`，資料存在 `ClientEmailPolicy`（沒有這一列＝全部預設）。
+
+- 忘記密碼信文字：可改標題、開頭、按鈕、連結備用說明、有效期限說明（必須保留 `{validity}`）、結尾提醒。變數只有 `{brand}`、`{validity}`。不可含網址、換行、`<`、`>`。空白＝預設，儲存值異常時寄信會靜默退回預設。問候語、品牌標題列、重設連結與版面由程式控制。預覽只回傳 HTML，不寄信。忘記密碼信永遠不寄副本。
+- 副本收件信箱：最多 3 個，以密件副本（BCC）寄出，只套用「訂單成立」「付款完成」「改單／補款／退款回執」，各自可取消勾選。排除與收件人相同的地址，實際副本記在發送紀錄 `payload.bcc`。手動寄信、客人自寄付款連結、課前提醒等不寄副本。副本內容可能含付款連結，只填可信任的信箱。
+- 訂單管理通知信箱（設定 → 收款帳戶與幣別）最多可填 3 個信箱，以逗號分隔存在原欄位；舊的單一信箱照常可用。

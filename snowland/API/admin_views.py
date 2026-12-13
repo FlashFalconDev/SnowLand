@@ -7424,12 +7424,15 @@ def payment_settings_view(request, client_code=None):
     payload = request.data or {}
     if 'order_management_email' in payload:
         from rest_framework.authentication import SessionAuthentication
-        from rest_framework.fields import EmailField
+
+        from Client.email_policy import PolicyError, clean_management_emails
 
         SessionAuthentication().enforce_csrf(request)
-        tenant.order_management_email = EmailField(max_length=200, allow_blank=True).run_validation(
-            payload['order_management_email'],
-        )
+        try:
+            # 最多 3 個信箱，以逗號分隔存在原欄位；單一舊值照舊可用。
+            tenant.order_management_email = clean_management_emails(payload['order_management_email'])
+        except PolicyError as exc:
+            return Response({'code': 400, 'msg': exc.message, 'data': {'order_management_email': [exc.message]}}, status=400)
     from booking.currency import currency_settings_payload, validate_currency_settings
     currency_values = None
     if 'currency_settings' in payload:

@@ -9,6 +9,7 @@ from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
+from Client.email_policy import bcc_for
 from Client.email_settings import EmailSettingsError
 from Client.outbound_email import record_email_failure, send_tenant_email
 from booking.group_qr_notifications import (
@@ -211,10 +212,13 @@ class Command(BaseCommand):
             if notification_qr_name(delivery):
                 delivery.payload = {**(delivery.payload or {}), 'in_app_group_qr_name': notification_qr_name(delivery)}
             if delivery.template.channel == 'email':
-                delivered = send_inline_group_qr(subject, body, delivery)
+                bcc = bcc_for(delivery.group.client_id, delivery.template.event, delivery.recipient)
+                if bcc:
+                    delivery.payload = {**(delivery.payload or {}), 'bcc': bcc}
+                delivered = send_inline_group_qr(subject, body, delivery, bcc=bcc)
                 if delivered is None:
                     delivered = send_tenant_email(
-                        EmailMessage(subject or 'SnowLand 通知', body, to=[delivery.recipient]),
+                        EmailMessage(subject or 'SnowLand 通知', body, to=[delivery.recipient], bcc=bcc),
                         client_id=delivery.group.client_id,
                     )
                 if delivered != 1:
