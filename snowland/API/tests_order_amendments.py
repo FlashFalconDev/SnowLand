@@ -412,6 +412,121 @@ class OrderAmendmentQuoteTests(TestCase):
         slot.lesson_duration='full_day';slot.save()
         self.assertEqual(self.api.post(self.url,draft,format='json').status_code,400)
 
+    def _addon_quote(self, *, imported, addon_fee):
+        EquipmentPricingTier.objects.create(resort=self.resort_a,min_people=1,max_people=2,price=350)
+        slot=EquipmentAssistanceTimeSlot.objects.create(resort=self.resort_a,label='QA協助',lesson_duration='half_day')
+        self.reservation.addon_fee=addon_fee;self.reservation.save()
+        if imported:
+            Payment.objects.create(reservation_group=self.group,user=self.manager,status='paid',
+                                   DataJSON={'amount':self.reservation.payment_amount,'import_fingerprint':'qa-addon'})
+        draft=self.draft(number_of_people=self.reservation.number_of_people,equipment='purchaseAssistanceTime')
+        draft['changes'][0]['equipment_assistance_time_slot_id']=slot.pk
+        response=self.api.post(self.url,draft,format='json')
+        self.assertEqual(response.status_code,200,getattr(response,'data',None))
+        return response.data['data']
+
+    def test_imported_photo_only_addon_fee_still_charges_assistance(self):
+        # 攝影加購金額 500 填在 addon_fee；沒有裝備協助證據（equipment None、無協助費）→ 照收協助費。
+        self.assertIsNone(self.reservation.equipment)
+        quote=self._addon_quote(imported=True,addon_fee=500)
+        item=quote['items'][0]
+        self.assertEqual(quote['difference_amount'],350)
+        self.assertEqual((item['equipment_fee'],item['addon_fee'],item['addon_already_included']),(350,500,False))
+
+    def test_imported_addon_amount_only_without_photo_row_still_charges_assistance(self):
+        # 只在加購金額欄填值、沒有攝影備註列，同樣不算已含協助。
+        quote=self._addon_quote(imported=True,addon_fee=1200)
+        self.assertEqual(quote['difference_amount'],350)
+        self.assertFalse(quote['items'][0]['addon_already_included'])
+
+    def test_imported_order_without_addon_fee_still_charges_assistance(self):
+        quote=self._addon_quote(imported=True,addon_fee=None)
+        self.assertEqual(quote['difference_amount'],350)
+        self.assertFalse(quote['items'][0]['addon_already_included'])
+
+    def test_non_imported_order_with_addon_fee_still_charges_assistance(self):
+        quote=self._addon_quote(imported=False,addon_fee=1200)
+        self.assertEqual(quote['difference_amount'],350)
+        self.assertFalse(quote['items'][0]['addon_already_included'])
+
+    def _imported_addon_setup(self, *, addon_fee=1200, **fields):
+        EquipmentPricingTier.objects.create(resort=self.resort_a,min_people=1,max_people=2,price=350)
+        slot=EquipmentAssistanceTimeSlot.objects.create(resort=self.resort_a,label='QA協助',lesson_duration='half_day')
+        for key,value in fields.items():
+            setattr(self.reservation,key,value)
+        self.reservation.addon_fee=addon_fee;self.reservation.save()
+        Payment.objects.create(reservation_group=self.group,user=self.manager,status='paid',
+                               DataJSON={'amount':self.reservation.payment_amount,'import_fingerprint':'qa-addon'})
+        return slot
+
+    def _quote_item(self, slot, *, people, equipment='purchaseAssistanceTime'):
+        draft=self.draft(number_of_people=people,equipment=equipment)
+        draft['changes'][0]['equipment_assistance_time_slot_id']=slot.pk
+        response=self.api.post(self.url,draft,format='json')
+        self.assertEqual(response.status_code,200,getattr(response,'data',None))
+        return response.data['data']
+
+    def test_imported_addon_without_assistance_evidence_is_charged_when_repriced_in_same_amendment(self):
+        slot=self._imported_addon_setup()
+        baseline=self._quote_item(slot,people=2,equipment='ownWithoutAssistance')
+        quote=self._quote_item(slot,people=2)
+        self.assertEqual(quote['difference_amount']-baseline['difference_amount'],350)
+        item=quote['items'][0]
+        self.assertEqual((item['price_mode'],item['equipment_fee'],item['addon_already_included']),('standard',350,False))
+
+    def test_second_amendment_after_assistance_added_does_not_charge_again(self):
+        slot=self._imported_addon_setup(equipment='purchaseAssistanceTime',need_equipment=True,equipment_rental_fee=0)
+        baseline=self._quote_item(slot,people=2,equipment='ownWithoutAssistance')
+        quote=self._quote_item(slot,people=2)
+        self.assertEqual(quote['difference_amount'],baseline['difference_amount'])
+        self.assertEqual(quote['items'][0]['equipment_fee'],0)
+
+    def test_imported_zero_addon_fee_still_charges_assistance(self):
+        slot=self._imported_addon_setup(addon_fee=0)
+        quote=self._quote_item(slot,people=self.reservation.number_of_people)
+        self.assertEqual(quote['difference_amount'],350)
+        self.assertFalse(quote['items'][0]['addon_already_included'])
+
+    def test_readding_assistance_after_separate_fee_was_refunded_is_charged(self):
+        slot=self._imported_addon_setup(addon_fee=1000,equipment='rentWithoutyourself',equipment_rental_fee=0)
+        self.booking.fee_snapshot={'course':10000,'coach':0,'coach_fee_known':True,'addon':1000,'equipment':1200}
+        self.booking.save()
+        for people in (self.reservation.number_of_people,2):
+            with self.subTest(people=people):
+                baseline=self._quote_item(slot,people=people,equipment='rentWithoutyourself')
+                quote=self._quote_item(slot,people=people)
+                self.assertEqual(quote['difference_amount']-baseline['difference_amount'],350)
+                self.assertFalse(quote['items'][0]['addon_already_included'])
+
+    def test_included_assistance_standard_recalc_needs_no_equipment_pricing_for_that_headcount(self):
+        slot=self._imported_addon_setup(equipment='purchaseAssistanceTime',need_equipment=True,equipment_rental_fee=0)
+        baseline=self._quote_item(slot,people=2,equipment='ownWithoutAssistance')
+        EquipmentPricingTier.objects.filter(resort=self.resort_a).delete()
+        quote=self._quote_item(slot,people=2)
+        self.assertEqual(quote['difference_amount'],baseline['difference_amount'])
+        self.assertEqual((quote['items'][0]['equipment_fee'],quote['items'][0]['addon_already_included']),(0,True))
+
+    def test_multi_lesson_equipment_marker_survives_removing_the_first_lesson(self):
+        slot=self._imported_addon_setup(addon_fee=1000,equipment='rentWithoutyourself',equipment_rental_fee=0,course_fee=20000)
+        self.booking.fee_snapshot={'course':10000,'coach':0,'coach_fee_known':True,'addon':1000,'equipment':1200}
+        self.booking.save()
+        other=Booking.objects.create(reservation=self.reservation,course_template=self.template,date=self.day+timedelta(days=1),
+            start_time=time(9),end_time=time(12),fee_snapshot={'course':10000,'coach':0,'coach_fee_known':True,'addon':None})
+        draft=self.draft(number_of_people=2,equipment='rentWithoutyourself')
+        draft['changes'][0]['courses']=[{'booking_id':other.pk,'template_id':self.template.pk,'date':str(other.date),
+                                         'start_time':'09:00','end_time':'12:00'}]
+        draft['changes'][0]['removed_booking_ids']=[self.booking.pk]
+        response=self.api.post(self.url,draft,format='json')
+        self.assertEqual(response.status_code,200,getattr(response,'data',None))
+        snapshot=response.data['data']['items'][0]['courses'][0]['fee_snapshot']
+        self.assertEqual((snapshot['equipment'],snapshot['addon']),(1200,1000))
+
+    def test_assistance_with_separate_fee_is_still_charged_when_repriced(self):
+        slot=self._imported_addon_setup(addon_fee=1000,equipment='purchaseAssistanceTime',equipment_rental_fee=1200)
+        quote=self._quote_item(slot,people=2)
+        self.assertEqual(quote['items'][0]['equipment_fee'],350)
+        self.assertFalse(quote['items'][0]['addon_already_included'])
+
     def test_hiding_a_coach_from_new_customers_does_not_break_existing_specified_order_quote(self):
         coach=Coach.objects.create(client=self.tenant,name='既有指定教練',customer_selectable=False)
         coach.campuses.add(self.campus_a);CoachResort.objects.create(coach=coach,resort=self.resort_a)

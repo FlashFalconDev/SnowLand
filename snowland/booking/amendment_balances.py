@@ -136,7 +136,7 @@ def process_balance(group, actor, data, *, staff=False, scope=None, workflow=Fal
             if not data.get('confirmed'):raise serializers.ValidationError({'confirmed':'請確認已在銀行查核到這筆補款，系統不會代收款'})
             row.status='settled'
         elif action=='reject_topup' and old=='topup_reported' and row.balance_amount>0:row.status='topup_due'
-        elif action=='confirm_refund' and old=='refund_due' and row.balance_amount<0:
+        elif action=='confirm_refund' and old in {'refund_account_due','refund_due'} and row.balance_amount<0:
             if order_refund_charge_enabled(group.client) or row.events.filter(action__in=REFUND_ACTIONS).exists():
                 raise PermissionDenied('請透過差額退款申請及審核流程記錄結果')
             if (row.revision.snapshot.get('adjustment_details', {}).get('kind') == 'partial_cancel'

@@ -212,7 +212,7 @@ export default function AmendmentBalancesPanel({ order, canReconcile, canRefund,
       {row.balance_amount<0&&row.refund_bank?.account_number&&<div className="space-y-1 break-all rounded-lg bg-gray-50 p-3 dark:bg-gray-900"><p>退款銀行：{row.refund_bank.bank_name}</p><p>退款帳號：{row.refund_bank.account_number}</p><p>戶名：{row.refund_bank.account_holder}</p></div>}
       {row.refund_bank?.overseas_details&&<p className="whitespace-pre-wrap break-words text-sm">海外退款資料：{row.refund_bank.overseas_details}</p>}
       {reportedTopup && !order.is_test && <div className="flex flex-wrap gap-2"><button className={button} onClick={()=>setReview({row,action:'reject_topup'})}>退回重填</button>{!charge && <button className={button} onClick={()=>setReview({row,action:'confirm_topup'})}>核對補款</button>}</div>}
-      {row.status==='refund_due' && !order.is_test && !workflowAccess?.enabled && !row.refund_action && (!partialRefund || workflowAccess?.wholeOrderRefund) && <button className={button} onClick={()=>setReview({row,action:'confirm_refund'})}>記錄已於系統外退款</button>}
+      {refundPending && !order.is_test && !workflowAccess?.enabled && !row.refund_action && (!partialRefund || workflowAccess?.wholeOrderRefund) && <button className={button} onClick={()=>setReview({row,action:'confirm_refund'})}>記錄已於系統外退款</button>}
       {!!actions.length && <div className="flex flex-wrap gap-2">
         {actions.map(action => <button key={action} className={`${button} border-purple-600 text-purple-700 dark:text-purple-300`}
           onClick={() => setReview({row, action})}>{workflowLabels[action]}</button>)}

@@ -6,7 +6,7 @@ import { currentClientCode, campusScopeKey } from '@/utils/tenant'
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query'
 import { Search, X, Eye, Edit2, Calendar, User, CreditCard, MapPin, Loader2, AlertCircle, Save, Zap, Mail, Link2, ChevronLeft, ChevronRight, Copy } from 'lucide-react'
-import { bulkRescheduleOrders, previewBulkReschedule, type BulkReschedulePreview, type BulkRescheduleResponse, type BulkRescheduleSelection, fetchOrder, fetchOrdersPaged, fetchCampusManagerOrdersPaged, fetchGuestPaymentLink, updateOrder, rejectOrderTransferReport, setOrderSchedulingLock, completeOrderCourse, saveClassGroupLink, previewOrderRefund, requestOrderCancellation, changeOrderTestStatus, type Order, type OrderTestStatusBlockReason, type PaymentStatus } from '../api/orders'
+import { bulkRescheduleOrders, previewBulkReschedule, type BulkReschedulePreview, type BulkRescheduleResponse, type BulkRescheduleSelection, fetchOrder, fetchOrdersPaged, fetchCampusManagerOrdersPaged, fetchGuestPaymentLink, updateOrder, rejectOrderTransferReport, setOrderSchedulingLock, completeOrderCourse, saveClassGroupLink, previewOrderRefund, requestOrderCancellation, changeOrderTestStatus, fetchGroupMergeTargets, mergeOrderGroups, type GroupMergeTarget, type Order, type OrderTestStatusBlockReason, type PaymentStatus } from '../api/orders'
 import { fetchAdminMe } from '../api/auth'
 import { useSearchParams } from 'react-router-dom'
 import { fetchOrderEmailMode, sendOrderEmail } from '../api/extras'
@@ -34,6 +34,8 @@ import { settlementAmount } from '../../components/booking/SettlementSummary'
 import { formatPaymentValue, quoteJpyPreview } from '../../utils/settlementPreview'
 import { useAdminDialog } from '../hooks/useAdminDialog'
 import BulkRescheduleDialog from '../components/BulkRescheduleDialog'
+import GroupMergeDialog from '../components/GroupMergeDialog'
+import { groupMergeErrorMessage } from '../groupMerge'
 import { BULK_RESCHEDULE_LIMIT, filtersFromList, hasBulkReschedulable, mergeRetryResult, retrySelection, selectOrderPage, toggleOrderSelection } from '../bulkReschedule'
 
 const PRIMARY = '#8b5cf6'
@@ -841,6 +843,21 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
     },
     onError: () => notify.error('無法更新自動重排鎖定，請重新載入訂單。'),
   })
+  const [groupMerge, setGroupMerge] = useState<{ sourceId: number; label: string; targets: GroupMergeTarget[]; error: string } | null>(null)
+  const openGroupMerge = useMutation({
+    mutationFn: ({ reservationId }: { reservationId: number; label: string }) => fetchGroupMergeTargets(order.id, reservationId),
+    onSuccess: (targets, { reservationId, label }) => setGroupMerge({ sourceId: reservationId, label, targets, error: '' }),
+    onError: (error) => notify.error(groupMergeErrorMessage(error)),
+  })
+  const confirmGroupMerge = useMutation({
+    mutationFn: ({ sourceId, targetId }: { sourceId: number; targetId: number }) => mergeOrderGroups(order.id, sourceId, targetId),
+    onSuccess: async (response) => {
+      setGroupMerge(null)
+      await qc.invalidateQueries({ queryKey: ['admin', 'orders'] })
+      notify.success(response.msg)
+    },
+    onError: (error) => setGroupMerge(current => current && { ...current, error: groupMergeErrorMessage(error) }),
+  })
   const mayReconcile = hasAdminPermission(noticeAdmin?.user, 'order_payments')
   const paymentsHref = mayReconcile
     ? `/${currentClientCode()}/console/orders/payments?search=${encodeURIComponent(order.sn)}${order.is_test ? '&include_test=1' : ''}`
@@ -1423,6 +1440,13 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                     {r.scheduling_locked ? '解除額外鎖定' : '加鎖，禁止自動重排'}
                   </button>
                 )}
+                {canEdit && !editing && order.reservations.length > 1 && !r.shared_course_class_id && !['completed', 'cancelled', 'deleted'].includes(r.status) && (
+                  <button type="button" disabled={openGroupMerge.isPending || confirmGroupMerge.isPending}
+                    onClick={() => openGroupMerge.mutate({ reservationId: r.id, label: `課程 #${idx + 1}` })}
+                    className="min-h-11 rounded-lg border border-gray-300 px-3 text-xs text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-700">
+                    併入同組
+                  </button>
+                )}
               </div>
               {r.shared_course_class_id && <p className="mb-3 rounded-lg border border-violet-200 bg-violet-50 p-3 text-sm leading-6 text-violet-900 dark:border-violet-700 dark:bg-violet-900/20 dark:text-violet-100">
                 跨訂單團體班（{r.shared_class_status === 'ready' ? '已成班' : r.shared_class_status === 'collecting' ? '湊班中' : '已取消'}）：時段與教練需整班調整，不能只修改這張訂單。{r.shared_class_status === 'collecting' ? '成班後才能確認付款。' : '付款狀態可依這張訂單單獨編輯。'}
@@ -1708,6 +1732,9 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
           onConfirm={(reason, acknowledgedReasons) => testStatusMutation.mutate({ reason, acknowledgedReasons })} />
       )}
       {singleReschedule.dialog}
+      {groupMerge && <GroupMergeDialog sourceLabel={groupMerge.label} targets={groupMerge.targets} busy={confirmGroupMerge.isPending}
+        error={groupMerge.error} onClose={() => setGroupMerge(null)}
+        onConfirm={targetId => confirmGroupMerge.mutate({ sourceId: groupMerge.sourceId, targetId })} />}
       {amending && <OrderAmendmentDialog orderId={order.id} onClose={() => setAmending(false)} paymentsHref={paymentsHref}
         canNegotiate={canEdit && mayReconcile} />}
       {/* Email Modal */}

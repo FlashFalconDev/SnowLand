@@ -117,6 +117,24 @@ class OrderAmendmentResortTests(TestCase):
         api.force_authenticate(user)
         return api
 
+    def test_included_assistance_resort_change_needs_no_target_equipment_pricing(self):
+        slot = EquipmentAssistanceTimeSlot.objects.create(resort=self.target, label='QA協助', lesson_duration='half_day')
+        self.reservation.equipment = 'purchaseAssistanceTime'
+        self.reservation.need_equipment = True
+        self.reservation.equipment_rental_fee = 0
+        self.reservation.addon_fee = 1200
+        self.reservation.save()
+        self.booking.fee_snapshot = {'course': 10000, 'coach': 0, 'coach_fee_known': True}
+        self.booking.save()
+        Payment.objects.create(reservation_group=self.group, user=self.manager, status='paid',
+                               DataJSON={'amount': self.reservation.payment_amount, 'import_fingerprint': 'qa-addon'})
+        self.coach(self.target)
+        draft = self.draft(equipment='purchaseAssistanceTime', reprice_resort=True)
+        draft['changes'][0]['equipment_assistance_time_slot_id'] = slot.pk
+        response = self.api.post(self.url, draft, format='json')
+        self.assertEqual(response.status_code, 200, getattr(response, 'data', None))
+        self.assertEqual(response.data['data']['items'][0]['equipment_fee'], 0)
+
     def test_negotiation_requires_both_permissions_and_existing_order_scope(self):
         self.paid_with_receipt()
         draft = self.negotiated_draft()
