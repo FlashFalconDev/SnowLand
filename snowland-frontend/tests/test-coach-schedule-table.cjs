@@ -155,10 +155,19 @@ for (const [discipline, label] of [['snowboard', '單板'], ['ski', '雙板'], [
   const coachDiscipline = renderToStaticMarkup(coachTable.default({ ...props, bookings: [{ ...booking, event_type: 'course', discipline }] }))
   assert.ok(coachDiscipline.includes(`title="${label}"`), `coach table badge ${label}`)
   assert.ok(coachDiscipline.includes(`>${label}</span>`), `coach table label ${label}`)
+  assert.ok(coachDiscipline.includes(`${label} 查看訂單`), `coach table aria-label ${label}`)
 }
-const noDiscipline = renderToStaticMarkup(coachTable.default({ ...props, bookings: [booking] }))
+const noDiscipline = renderToStaticMarkup(coachTable.default({ ...props, bookings: [{ ...booking, event_type: 'course' }] }))
 assert.doesNotMatch(noDiscipline, /title="(單板|雙板|未分類)"/)
 for (const eventType of ['photo', 'equipment_assistance']) {
   assert.doesNotMatch(renderToStaticMarkup(coachTable.default({ ...props, bookings: [{ ...booking, event_type: eventType, discipline: 'snowboard' }] })), /title="單板"/)
 }
 console.log('PASS coach schedule table discipline badge: shown for courses, hidden for photo/equipment assistance and missing data')
+
+// 透過 SchedulingPage 教練檢視整合渲染：課程顯示板型，且按鈕 aria-label 帶板型。
+{
+  const viaPage = renderSchedule('week', 'coaches', { ...oneDay, event_type: 'course', discipline: 'ski' })
+  assert.ok(viaPage.includes('title="雙板"') && viaPage.includes('雙板 查看訂單'), 'SchedulingPage coach view shows discipline')
+  assert.doesNotMatch(renderSchedule('week', 'coaches', { ...oneDay, event_type: 'course', discipline: undefined }), /title="(單板|雙板|未分類)"/)
+}
+console.log('PASS SchedulingPage coach view discipline badge')

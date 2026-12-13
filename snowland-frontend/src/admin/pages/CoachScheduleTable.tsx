@@ -1,5 +1,5 @@
 import type { ScheduleBooking, ScheduleCalendarData, ScheduleLeave } from '../api/schedule'
-import { DisciplineBadge, toDiscipline } from '../components/DisciplineBadge'
+import { DISCIPLINE_LABEL, DisciplineBadge, toDiscipline } from '../components/DisciplineBadge'
 import { getOrderDayBadge, ORDER_DAY_BADGE_CLASS } from './scheduleOrderDays'
 
 export function getUnassignedCoachLabel(booking: ScheduleBooking) {
@@ -56,13 +56,14 @@ export default function CoachScheduleTable({ coaches, leaves, bookings, days, co
                     const colors = unassigned ? 'bg-rose-100 text-rose-800 dark:bg-rose-900/40 dark:text-rose-200'
                       : booking.is_preferred_coach ? 'bg-orange-100 text-orange-900 dark:bg-orange-900/40 dark:text-orange-200' : 'bg-violet-100 text-violet-900 dark:bg-violet-900/40 dark:text-violet-200'
                     const orderDay = getOrderDayBadge(booking)
+                    const disciplineLabel = booking.discipline && booking.event_type === 'course' ? DISCIPLINE_LABEL[toDiscipline(booking.discipline)] : ''
                     const orderNumber = booking.sn || booking.order_number
                     return <button type="button" key={booking.id} onClick={() => onOpenOrder(booking)}
-                      aria-label={`${day.dateStr} ${row.name} ${booking.start_time.slice(0,5)} ${label}${booking.is_unpaid ? ' 未付款' : ''}${orderDay ? ` ${orderDay.label}` : ''} 查看訂單`}
+                      aria-label={`${day.dateStr} ${row.name} ${booking.start_time.slice(0,5)} ${label}${disciplineLabel ? ` ${disciplineLabel}` : ''}${booking.is_unpaid ? ' 未付款' : ''}${orderDay ? ` ${orderDay.label}` : ''} 查看訂單`}
                       className={`block min-h-11 w-full break-words rounded-lg p-2 text-left text-xs leading-5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-500 ${colors}`}
                       style={{ borderLeft: orderDay ? `3px solid ${orderDay.color}` : undefined }}>
-                      <span className="flex flex-wrap items-center gap-x-1 font-semibold">
-                        {booking.discipline && booking.event_type === 'course' && <DisciplineBadge discipline={toDiscipline(booking.discipline)} />}
+                      <span className="flex flex-wrap items-center gap-x-1 gap-y-0.5 font-semibold">
+                        {disciplineLabel && <DisciplineBadge discipline={toDiscipline(booking.discipline)} />}
                         <span className="min-w-0">{booking.start_time.slice(0,5)}–{booking.end_time.slice(0,5)} · {label}</span>
                       </span>
                       <span className="block">{booking.course_name} · {level}</span>
