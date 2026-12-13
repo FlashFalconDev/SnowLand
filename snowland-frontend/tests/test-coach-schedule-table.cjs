@@ -11,7 +11,8 @@ function loadPageModule(name, imports = {}) {
   return context.exports
 }
 const orderDays = loadPageModule('scheduleOrderDays.ts')
-const coachTable = loadPageModule('CoachScheduleTable.tsx', { './scheduleOrderDays': orderDays })
+const disciplineBadge = loadPageModule('../components/DisciplineBadge.tsx')
+const coachTable = loadPageModule('CoachScheduleTable.tsx', { './scheduleOrderDays': orderDays, '../components/DisciplineBadge': disciplineBadge })
 const scheduleHolds = loadPageModule('scheduleHolds.tsx')
 const coaches = [{ id: 1, name: '同名' }, { id: 2, name: '同名' }, { id: 3, name: '無課教練' }]
 const booking = { id: 20, coach_id: 1, coach_name: '同名', date: '2026-10-21', start_time: '09:00', end_time: '11:00', course_name: '單板四小時', resort: 'QA雪場', number_of_people: 2, is_preferred_coach: true, ability_level: 'level3', group_id: 8 }
@@ -148,3 +149,16 @@ for (const [discipline, short, label] of [['snowboard', '單', '單板'], ['ski'
 assert.doesNotMatch(renderSchedule('week', 'calendar', oneDay), /title="(單板|雙板|未分類)"/)
 assert.doesNotMatch(renderSchedule('week', 'calendar', { ...oneDay, event_type: 'photo', discipline: 'unknown' }), /title="未分類"/)
 console.log('PASS calendar discipline badge: compact in month, full label in week/day, hidden without data or for photo')
+
+// 教練排班表也顯示單板／雙板（與日期檢視同一個 DisciplineBadge）；非課程與無資料不顯示。
+for (const [discipline, label] of [['snowboard', '單板'], ['ski', '雙板'], ['unknown', '未分類']]) {
+  const coachDiscipline = renderToStaticMarkup(coachTable.default({ ...props, bookings: [{ ...booking, event_type: 'course', discipline }] }))
+  assert.ok(coachDiscipline.includes(`title="${label}"`), `coach table badge ${label}`)
+  assert.ok(coachDiscipline.includes(`>${label}</span>`), `coach table label ${label}`)
+}
+const noDiscipline = renderToStaticMarkup(coachTable.default({ ...props, bookings: [booking] }))
+assert.doesNotMatch(noDiscipline, /title="(單板|雙板|未分類)"/)
+for (const eventType of ['photo', 'equipment_assistance']) {
+  assert.doesNotMatch(renderToStaticMarkup(coachTable.default({ ...props, bookings: [{ ...booking, event_type: eventType, discipline: 'snowboard' }] })), /title="單板"/)
+}
+console.log('PASS coach schedule table discipline badge: shown for courses, hidden for photo/equipment assistance and missing data')

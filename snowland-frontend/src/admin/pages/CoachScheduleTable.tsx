@@ -1,4 +1,5 @@
 import type { ScheduleBooking, ScheduleCalendarData, ScheduleLeave } from '../api/schedule'
+import { DisciplineBadge, toDiscipline } from '../components/DisciplineBadge'
 import { getOrderDayBadge, ORDER_DAY_BADGE_CLASS } from './scheduleOrderDays'
 
 export function getUnassignedCoachLabel(booking: ScheduleBooking) {
@@ -60,7 +61,10 @@ export default function CoachScheduleTable({ coaches, leaves, bookings, days, co
                       aria-label={`${day.dateStr} ${row.name} ${booking.start_time.slice(0,5)} ${label}${booking.is_unpaid ? ' 未付款' : ''}${orderDay ? ` ${orderDay.label}` : ''} 查看訂單`}
                       className={`block min-h-11 w-full break-words rounded-lg p-2 text-left text-xs leading-5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-500 ${colors}`}
                       style={{ borderLeft: orderDay ? `3px solid ${orderDay.color}` : undefined }}>
-                      <span className="block font-semibold">{booking.start_time.slice(0,5)}–{booking.end_time.slice(0,5)} · {label}</span>
+                      <span className="flex flex-wrap items-center gap-x-1 font-semibold">
+                        {booking.discipline && booking.event_type === 'course' && <DisciplineBadge discipline={toDiscipline(booking.discipline)} />}
+                        <span className="min-w-0">{booking.start_time.slice(0,5)}–{booking.end_time.slice(0,5)} · {label}</span>
+                      </span>
                       <span className="block">{booking.course_name} · {level}</span>
                       <span className="block">{booking.resort} · {booking.number_of_people} 人</span>
                       {booking.is_unpaid && <span className="block font-semibold">未付款</span>}
