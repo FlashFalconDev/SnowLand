@@ -4,6 +4,7 @@ import { CourseType } from '@/types/booking'
 import { useBookingStore } from '@/store/bookingStore'
 import { BookOpen } from 'lucide-react'
 import { fetchCourseTypes } from '@/api/booking'
+import { useSiteLocale } from '@/contexts/SiteLocale'
 
 interface CourseTypeModalProps {
   isOpen: boolean
@@ -18,6 +19,7 @@ export default function CourseTypeModal({
   onNext,
   onBack,
 }: CourseTypeModalProps) {
+  const { siteText } = useSiteLocale()
   const [courseTypes, setCourseTypes] = useState<CourseType[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -114,7 +116,7 @@ export default function CourseTypeModal({
               </div>
               <div className="flex-1">
                 <h3 className="font-bold text-gray-800">
-                  {courseType.name}
+                  {siteText?.(`type:${courseType.id}`, 'name', courseType.name) ?? courseType.name}
                 </h3>
               </div>
             </div>
