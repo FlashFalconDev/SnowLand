@@ -332,6 +332,7 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
   const [draft, setDraft] = useState(savedDraft);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
+  const [consentReset, setConsentReset] = useState(false);
   const savedEligibility = form.insurance_eligibility;
   const residency = (editing ? draft : form).insurance_data?.insurance_residency;
   const nonResident = residency === 'non_resident';
@@ -357,14 +358,20 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
       id_number: value === 'non_resident' ? '' : current.id_number };
   });
   const resetSignature = { waiver_agreed: false, waiver_signature: '', waiver_signature_ink: null };
-  const updateInsurance = (key, value) => setDraft(current => ({
-    ...current, insurance_data: { ...current.insurance_data, [key]: value },
-    ...(['full_name', 'birth_date', 'waiver_signer_role', 'guardian_name', 'guardian_relationship', 'guardian_id_number'].includes(key) ? resetSignature : {}),
-  }));
+  const noteConsentReset = () => { if (draft.waiver_agreed || draft.waiver_signature || draft.waiver_signature_ink) setConsentReset(true); };
+  const resetsSignature = ['full_name', 'birth_date', 'waiver_signer_role', 'guardian_name', 'guardian_relationship', 'guardian_id_number'];
+  const updateInsurance = (key, value) => {
+    if (resetsSignature.includes(key)) noteConsentReset();
+    setDraft(current => ({
+      ...current, insurance_data: { ...current.insurance_data, [key]: value },
+      ...(resetsSignature.includes(key) ? resetSignature : {}),
+    }));
+  };
   const canPrefill = !form.insurance_data?.full_name && !draft.insurance_data.full_name;
   const useExistingStudent = (id) => {
     const previous = previousForms.find(item => String(item.id) === id);
     if (!previous) return;
+    noteConsentReset();
     const { full_name, nickname, birth_date } = previous.insurance_data;
     setDraft(current => ({
       ...current, ...resetSignature, media_consent: '', age_range: previous.age_range || current.age_range,
@@ -388,10 +395,19 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
   const experienceIncomplete = Boolean(snowlandWaiverRules && !draft.experience_assessment?.finished);
   const needsNewSignature = !form.waiver_completed || !draft.waiver_signature || !!draft.waiver_signature_ink;
   const guardianIdMissing = Boolean(snowlandWaiverRules && requiresGuardian && !draft.insurance_data.guardian_id_number?.trim());
+  const signingMissing = signingMissingKeys({
+    guardianSigning, signerName, hasBirthDate: birthStatus.age !== null, missingGuardianDetails, guardianIdMissing,
+    missingRequired, experienceIncomplete, mediaConsent: draft.media_consent, agreed: draft.waiver_agreed,
+  });
+  const signingMissingLabels = {
+    name: '學員姓名', birth: '出生日期', guardian: '法定代理人姓名及與學員的關係', guardianId: '法定代理人身分證字號',
+    required: '必填題目', experience: '程度自評（請按「完成程度自我評估」）', media: '宣傳影像授權', agree: '勾選「本人已完整閱讀並同意」',
+  };
   const signingDetailsIncomplete = needsNewSignature && (experienceIncomplete || guardianIdMissing);
-  const updateAnswer = (key, value) => setDraft(current => ({
-    ...current, ...resetSignature, question_answers: { ...current.question_answers, [key]: value },
-  }));
+  const updateAnswer = (key, value) => {
+    noteConsentReset();
+    setDraft(current => ({ ...current, ...resetSignature, question_answers: { ...current.question_answers, [key]: value } }));
+  };
   const toggleSkill = (field, value) => setDraft(current => {
     const skills = current[field];
     const selected = skills.includes(value);
@@ -428,7 +444,7 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
       <div className="mt-4 grid gap-3 text-sm sm:grid-cols-3"><p>{t('年齡：{age}',{age:ageLabel(form.age_range,t)})}</p>{!exclusion && <p>{t('保險資料：{status}',{status:t(insuranceClosed ? '已截止' : insuranceDocument?.needs_review && insuranceDocument.masked_number ? '證件待核對' : form.insurance_completed ? '已填寫' : '待補齊')})}</p>}<p>{t('聲明書：{status}',{status:t(form.waiver_completed?'完成':'需補齊或重新簽署')})}</p></div>
       <p className="mt-3 text-sm text-[#64748b]">{t('投保作業：{status}。填妥資料不代表已完成投保，作業狀態由行政核對及登錄。',{status:t(({pending:'尚未投保',checking:'行政核對中',processing:'行政處理中',insured:'已投保完成',pending_review:'待行政確認'})[form.insurance_processing_status] || '待行政確認')})}</p>
       <p className="mt-3 text-sm text-[#64748b]">{t('程度：{level}',{level:[...form.snowboard_skills,...form.ski_skills].map(value => t(value)).join('、') || t('尚未填寫')})}</p>
-      <button type="button" onClick={() => { setDraft(savedDraft()); setMessage(''); setEditing(true); }} className="mt-4 min-h-11 rounded-full bg-[#2b5f8f] px-5 py-2.5 text-sm font-semibold text-white">{t("填寫／修改資料")}</button>
+      <button type="button" onClick={() => { setDraft(savedDraft()); setMessage(''); setConsentReset(false); setEditing(true); }} className="mt-4 min-h-11 rounded-full bg-[#2b5f8f] px-5 py-2.5 text-sm font-semibold text-white">{t("填寫／修改資料")}</button>
     </> : <div className="mt-5 space-y-5">
       {!insuranceClosed && <p className="text-sm text-[#64748b]">{t("先填這位學員的姓名與年齡即可儲存；保險資料與聲明書可稍後補齊。")}</p>}
       {canPrefill && previousForms.length > 0 && <label className="block text-sm font-semibold">{t('帶入既有學員基本資料')}
@@ -482,20 +498,21 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
         <PreCourseQuestions questions={questions.filter(question => question.section === 'waiver')} answers={draft.question_answers} onChange={updateAnswer} />
         <fieldset className="mt-4"><legend className="text-sm font-semibold">{t("由誰簽署聲明書？")}</legend><div className="mt-2 flex flex-wrap gap-4 text-sm"><label className={`flex min-h-11 items-center gap-2 ${requiresGuardian ? 'text-[#94a3b8]' : ''}`}><input type="radio" name={`signer-role-${form.id}`} disabled={requiresGuardian} checked={!guardianSigning} onChange={() => updateInsurance('waiver_signer_role', 'self')} />{t("學員本人簽署")}</label><label className="flex min-h-11 items-center gap-2"><input type="radio" name={`signer-role-${form.id}`} checked={guardianSigning} onChange={() => updateInsurance('waiver_signer_role', 'guardian')} />{t("法定代理人代簽")}</label></div><p className="mt-2 text-xs text-[#64748b]">{t("簽署前需填寫出生日期。更改出生日期或簽署身分後，需重新確認並簽名。")}</p></fieldset>
         {guardianSigning && <div className="mt-3 grid gap-4 rounded-sm border border-[#dbe3ec] bg-white p-4 sm:grid-cols-2"><p className="text-sm leading-6 text-[#64748b] sm:col-span-2">{t("請填實際代簽人的資料；代簽人不需要另外建立會員帳號。")}</p><label className="text-sm font-semibold">{t("法定代理人姓名")}<input value={draft.insurance_data.guardian_name || ''} onChange={event => updateInsurance('guardian_name', event.target.value)} maxLength={120} className="mt-1 min-h-11 w-full rounded-sm border border-[#cbd5e1] px-3 py-2" /></label><label className="text-sm font-semibold">{t("與學員的關係")}<input value={draft.insurance_data.guardian_relationship || ''} onChange={event => updateInsurance('guardian_relationship', event.target.value)} maxLength={120} placeholder={t("例如：父親、母親、監護人")} className="mt-1 min-h-11 w-full rounded-sm border border-[#cbd5e1] px-3 py-2" /></label></div>}
-        <fieldset className="mt-4"><legend className="text-sm font-semibold">{t("宣傳影像授權（不影響上課權益）")}</legend><div className="mt-2 flex flex-wrap gap-4 text-sm"><label className="flex min-h-11 items-center gap-2"><input type="radio" name={`media-consent-${form.id}`} checked={draft.media_consent === 'agree'} onChange={() => setDraft({ ...draft, ...resetSignature, media_consent: 'agree' })} />{t("同意公開宣傳")}</label><label className="flex min-h-11 items-center gap-2"><input type="radio" name={`media-consent-${form.id}`} checked={draft.media_consent === 'decline'} onChange={() => setDraft({ ...draft, ...resetSignature, media_consent: 'decline' })} />{t("不同意公開宣傳")}</label></div></fieldset>
-        <label className="mt-4 flex items-start gap-2 text-sm"><input type="checkbox" checked={draft.waiver_agreed} onChange={(event) => setDraft({ ...draft, waiver_agreed: event.target.checked })} className="mt-1" />{t("本人已完整閱讀並同意此版本聲明書")}</label>
+        <fieldset className="mt-4"><legend className="text-sm font-semibold">{t("宣傳影像授權（不影響上課權益）")}</legend><div className="mt-2 flex flex-wrap gap-4 text-sm"><label className="flex min-h-11 items-center gap-2"><input type="radio" name={`media-consent-${form.id}`} checked={draft.media_consent === 'agree'} onChange={() => setDraft({ ...draft, media_consent: 'agree' })} />{t("同意公開宣傳")}</label><label className="flex min-h-11 items-center gap-2"><input type="radio" name={`media-consent-${form.id}`} checked={draft.media_consent === 'decline'} onChange={() => setDraft({ ...draft, media_consent: 'decline' })} />{t("不同意公開宣傳")}</label></div></fieldset>
+        <label className="mt-4 flex items-start gap-2 text-sm"><input type="checkbox" checked={draft.waiver_agreed} onChange={(event) => { if (event.target.checked) setConsentReset(false); setDraft({ ...draft, waiver_agreed: event.target.checked }); }} className="mt-1" />{t("本人已完整閱讀並同意此版本聲明書")}</label>
+        {consentReset && !draft.waiver_agreed && <p role="status" className="mt-2 text-sm font-semibold text-amber-800">{t('已取消同意，請重新勾選')}</p>}
         <div className="mt-3">
           <p className="text-sm font-semibold">{t('立書人（本人或法定代理人）簽名')}</p>
           {draft.waiver_signature && <p className="mt-1 text-sm">{draft.waiver_signature}</p>}
           {signaturePreview?.length > 0 && <WaiverSignaturePreview strokes={signaturePreview} label={t('手寫簽名預覽')} />}
+          {signingMissing.length > 0 && <div data-testid="signing-missing" role="status" className="mt-2 rounded-sm border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+            <span className="font-semibold">{t('還缺：')}</span>{signingMissing.map(key => t(signingMissingLabels[key])).join('、')}
+          </div>}
           <WaiverSignaturePad value={draft.waiver_signature_ink}
-            disabled={busy || !draft.waiver_agreed || birthStatus.age === null || missingGuardianDetails || missingRequired || experienceIncomplete || guardianIdMissing || !signerName || !draft.media_consent}
+            disabled={busy || signingMissing.length > 0}
             onConfirm={strokes => setDraft(current => ({ ...current, waiver_signature: signerName, waiver_signature_ink: strokes }))} />
-          {!draft.waiver_signature && <p className="mt-2 text-xs text-[#64748b]">{t('確認簽署人、閱讀聲明書並選擇影像授權後，即可開啟簽名板。')}</p>}
+          {!draft.waiver_signature && signingMissing.length === 0 && <p className="mt-2 text-xs text-[#64748b]">{t('資料已齊全，請按「開啟電子簽名板」簽名。')}</p>}
         </div>
-        {draft.waiver_agreed && missingGuardianDetails && <p role="alert" className="mt-2 text-sm text-amber-800">{t("請補齊法定代理人姓名及與學員的關係後再儲存簽署。")}</p>}
-        {draft.waiver_agreed && guardianIdMissing && <p role="status" className="mt-2 text-sm text-amber-800">{t('請填寫法定代理人身分證字號後再簽署')}</p>}
-        {draft.waiver_agreed && missingRequired && <p role="status" className="mt-2 text-sm text-amber-800">{t('請先填寫課前表單中的必填題目')}</p>}
       </div> : <p role="status" className="text-sm text-[#64748b]">{t('此學校尚未公開聲明書')}</p>}
       {(!draft.age_range || !draft.insurance_data.full_name?.trim()) && <p className="text-sm text-amber-800">{t("請先填寫學員姓名與年齡區間。")}</p>}
       <div className="flex gap-2"><button type="button" disabled={busy} onClick={() => setEditing(false)} className="min-h-11 rounded-full border border-[#cbd5e1] px-5 py-2.5 text-sm font-semibold disabled:opacity-50">{t("取消")}</button><button type="button" disabled={busy || insuranceIdInvalid || Boolean(birthStatus.error) || !draft.age_range || !draft.insurance_data.full_name?.trim() || (draft.waiver_agreed && (birthStatus.age === null || !draft.waiver_signature.trim() || !draft.media_consent || missingGuardianDetails || missingRequired || signingDetailsIncomplete))} onClick={save} className="min-h-11 rounded-full bg-[#2b5f8f] px-5 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{busy ? t("儲存中…") : t("儲存課前資料")}</button></div>
@@ -503,6 +520,20 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
     {message && <p role="status" className="mt-3 text-sm text-[#2b5f8f]">{t(message)}</p>}
     {/課程已變更|聲明書已有更新|課前題目已更新|證件資料已更新|加保截止/.test(message) && <button type="button" disabled={busy} onClick={() => { setEditing(false); onSaved(); }} className="mt-3 min-h-11 rounded-full border border-[#cbd5e1] px-5 py-2.5 text-sm font-semibold">{t("重新載入（放棄未儲存內容）")}</button>}
   </article>;
+}
+
+// 簽名板停用條件與「還缺」清單共用這一組判斷：回傳空陣列才可開啟簽名板。
+function signingMissingKeys({ guardianSigning, signerName, hasBirthDate, missingGuardianDetails, guardianIdMissing, missingRequired, experienceIncomplete, mediaConsent, agreed }) {
+  const missing = [];
+  if (!guardianSigning && !signerName) missing.push('name');
+  if (!hasBirthDate) missing.push('birth');
+  if (guardianSigning && (missingGuardianDetails || !signerName)) missing.push('guardian');
+  if (guardianIdMissing) missing.push('guardianId');
+  if (missingRequired) missing.push('required');
+  if (experienceIncomplete) missing.push('experience');
+  if (!mediaConsent) missing.push('media');
+  if (!agreed) missing.push('agree');
+  return missing;
 }
 
 function PreCourseQuestions({ questions, answers, onChange }) {
