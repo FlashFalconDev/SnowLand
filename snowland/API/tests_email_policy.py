@@ -126,7 +126,38 @@ class PolicyAPITests(TestCase):
                         {'copy_emails': ['bad']}, {'copy_events': {'order_created': 'yes'}}, {'other': 1}):
             response = self.api.put(self.url, payload, format='json')
             self.assertEqual(response.status_code, 400, payload)
-        self.assertEqual(ClientEmailPolicy.objects.filter(texts={'intro': 'see https://evil.test'}).count(), 0)
+        self.assertFalse(ClientEmailPolicy.objects.exists())
+
+    def test_invalid_restore_leaves_no_row(self):
+        for payload in ({'key': 'bogus'}, {'key': 'subject; drop'}):
+            self.assertEqual(self.api.post(self.url + 'restore/', payload, format='json').status_code, 400)
+        self.assertFalse(ClientEmailPolicy.objects.exists())
+
+    def test_other_tenant_is_isolated(self):
+        other = Client.objects.create(internal_code='other', name='別校')
+        self.assertEqual(self.api.put(self.url, {
+            'texts': {'subject': '甲校專用'}, 'copy_emails': ['a-copy@example.com']}, format='json').status_code, 200)
+        for method, url in (('get', '/api/admin/other/email-policy/'), ('put', '/api/admin/other/email-policy/'),
+                            ('post', '/api/admin/other/email-policy/preview/'),
+                            ('post', '/api/admin/other/email-policy/restore/')):
+            self.assertEqual(getattr(self.api, method)(url, {}, format='json').status_code, 403, url)
+        self.assertFalse(ClientEmailPolicy.objects.filter(client=other).exists())
+        self.assertEqual(reset_texts_for(other.pk)['subject'], default_texts()['subject'])
+        self.assertEqual(bcc_for(other.pk, 'order_created', 'x@example.com'), [])
+        message = build_password_reset_message('別校', 'other', 'uid', 'tok', 'm@example.test', client_id=other.pk)
+        self.assertEqual(message.subject, '別校 會員密碼重設')
+
+    def test_session_writes_require_csrf(self):
+        api = APIClient(enforce_csrf_checks=True)
+        api.force_login(self.staff.user)
+        self.assertEqual(api.get(self.url).status_code, 200)
+        self.assertEqual(api.put(self.url, {'texts': {'subject': 'x'}}, format='json').status_code, 403)
+        self.assertEqual(api.post(self.url + 'restore/', {}, format='json').status_code, 403)
+        self.assertEqual(api.post(self.url + 'preview/', {}, format='json').status_code, 403)
+        self.assertFalse(ClientEmailPolicy.objects.exists())
+        token = api.cookies['csrftoken'].value
+        self.assertEqual(api.put(self.url, {'texts': {'subject': 'x'}}, format='json',
+                                 HTTP_X_CSRFTOKEN=token).status_code, 200)
 
     def test_preview_sends_nothing_and_escapes(self):
         mail.outbox.clear()
@@ -175,6 +206,26 @@ class PasswordResetTextTests(TestCase):
         self.assertIn('嗨 雪地學校 會員 {unknown}', html)
         self.assertIn('嗨 雪地學校 會員 {unknown}', message.body)
         self.assertIn('http', html)  # 連結仍由程式產生
+
+    def test_variables_apply_to_all_six_texts_in_text_and_html(self):
+        ClientEmailPolicy.objects.create(client=self.tenant, texts={
+            'subject': 'S{brand}', 'intro': 'I{brand}', 'button': 'B{brand}',
+            'fallback_hint': 'H{brand}{validity}', 'validity_line': 'V{brand}[{validity}]&',
+            'footer': 'F{brand}{validity}'})
+        message = self.build(self.tenant.pk)
+        html = self.html(message)
+        self.assertNotIn('{brand}', html + message.body)
+        self.assertNotIn('{validity}', html + message.body)
+        for text in ('>B雪地學校</a>', 'H雪地學校', 'F雪地學校', 'V雪地學校[<strong>', '</strong>]&amp;'):
+            self.assertIn(text, html)
+        for text in ('H雪地學校', 'F雪地學校', 'V雪地學校['):
+            self.assertIn(text, message.body)
+        self.assertEqual(message.subject, 'S雪地學校')
+
+    def test_brand_with_markup_is_escaped_in_html(self):
+        message = build_password_reset_message('A&B', 'snowland', 'uid', 'tok', 'm@example.test',
+                                               texts={**default_texts(), 'footer': '{brand}'})
+        self.assertIn('A&amp;B', self.html(message))
 
     def test_corrupt_stored_values_fall_back_to_default(self):
         ClientEmailPolicy.objects.create(client=self.tenant, texts={

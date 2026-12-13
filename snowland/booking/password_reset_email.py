@@ -37,13 +37,14 @@ def default_texts():
 def _text_body(name, url, validity, texts):
     defaults = default_texts()
     intro = fill_variables(texts['intro'], name, validity)
-    hint = texts['fallback_hint']
+    hint = fill_variables(texts['fallback_hint'], name, validity)
     # 預設文字沿用原本純文字信的兩行寫法；被覆寫時直接用同一組句子。
     if texts['intro'] == defaults['intro']:
         intro = f'我們收到有人為此電子郵件申請重設「{name}」會員密碼。'
-    if hint == defaults['fallback_hint']:
+    if texts['fallback_hint'] == defaults['fallback_hint']:
         hint = '請開啟以下連結，設定新的密碼：'
     validity_line = fill_variables(texts['validity_line'], name, validity)
+    footer = fill_variables(texts['footer'], name, validity)
     return (
         f'{name}\n\n'
         '您好，\n\n'
@@ -51,7 +52,7 @@ def _text_body(name, url, validity, texts):
         f'{hint}\n\n'
         f'{url}\n\n'
         f'{validity_line}\n\n'
-        f'{texts["footer"]}\n'
+        f'{footer}\n'
     )
 
 
@@ -59,10 +60,12 @@ def _html_body(name, url, validity, texts):
     name_h, url_h, validity_h = escape(name), escape(url), escape(validity)
     subject_h = escape(fill_variables(texts['subject'], name, validity))
     intro_h = escape(fill_variables(texts['intro'], name, validity))
-    button_h = escape(texts['button'])
-    hint_h = escape(texts['fallback_hint'])
-    validity_line_h = escape(fill_variables(texts['validity_line'], name, '@@V@@')).replace('@@V@@', f'<strong>{validity_h}</strong>')
-    footer_h = escape(texts['footer'])
+    button_h = escape(fill_variables(texts['button'], name, validity))
+    hint_h = escape(fill_variables(texts['fallback_hint'], name, validity))
+    # 有效期限在這句以粗體顯示：先依 {validity} 切開，各段分別取代 {brand} 並跳脫，再用 <strong> 接回。
+    validity_line_h = f'<strong>{validity_h}</strong>'.join(
+        escape(part.replace('{brand}', name)) for part in texts['validity_line'].split('{validity}'))
+    footer_h = escape(fill_variables(texts['footer'], name, validity))
     return f'''<!DOCTYPE html>
 <html lang="zh-Hant">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{subject_h}</title></head>

@@ -138,7 +138,7 @@ export default function EmailPolicyCards() {
     <button className={secondary} type="button" onClick={() => void query.refetch()}>重新載入</button>
   </div>
   return <div className="space-y-4">
-    <ResetTextCard policy={query.data} onSaved={onSaved} />
-    <CopyRecipientsCard policy={query.data} onSaved={onSaved} />
+    <ResetTextCard key={tenant} policy={query.data} onSaved={onSaved} />
+    <CopyRecipientsCard key={tenant} policy={query.data} onSaved={onSaved} />
   </div>
 }

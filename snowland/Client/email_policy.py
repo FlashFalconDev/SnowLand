@@ -3,6 +3,7 @@ import re
 
 from django.core.exceptions import ValidationError
 from django.core.validators import EmailValidator
+from django.db import transaction
 
 from .models import ClientEmailPolicy
 
@@ -74,7 +75,7 @@ def reset_texts_for(client_id):
     """寄信時使用：任何儲存值不合法就靜默回預設，忘記密碼絕不因此失敗。"""
     stored = {}
     try:
-        row = ClientEmailPolicy.objects.filter(client_id=client_id).only('texts').first()
+        row = ClientEmailPolicy.objects.filter(client_id=client_id).only('texts').first() if client_id else None
         if row and isinstance(row.texts, dict):
             stored = row.texts
     except Exception:
@@ -156,30 +157,36 @@ def policy_payload(client):
 
 def save_policy(client, user, data):
     """data 可含 texts / copy_emails / copy_events；只更新有送的鍵。回傳最新 payload。"""
-    row, _ = ClientEmailPolicy.objects.get_or_create(client=client)
+    # 先全部驗證，通過才建立／更新資料列，避免 400 還留下空列。
+    cleaned = {}
     if 'texts' in data:
-        row.texts = clean_reset_texts(data['texts'])
+        cleaned['texts'] = clean_reset_texts(data['texts'])
     if 'copy_emails' in data:
-        row.copy_emails = clean_addresses(data['copy_emails'], 'copy_emails')
+        cleaned['copy_emails'] = clean_addresses(data['copy_emails'], 'copy_emails')
     if 'copy_events' in data:
-        row.copy_events = clean_copy_events(data['copy_events'])
-    row.updated_by = user if getattr(user, 'pk', None) else None
-    row.save()
+        cleaned['copy_events'] = clean_copy_events(data['copy_events'])
+    with transaction.atomic():
+        row, _ = ClientEmailPolicy.objects.get_or_create(client=client)
+        for field, value in cleaned.items():
+            setattr(row, field, value)
+        row.updated_by = user if getattr(user, 'pk', None) else None
+        row.save()
     return policy_payload(client)
 
 
 def restore_defaults(client, user, key=None):
-    row, _ = ClientEmailPolicy.objects.get_or_create(client=client)
-    texts = dict(row.texts) if isinstance(row.texts, dict) else {}
-    if key is None:
-        texts = {}
-    elif key in RESET_TEXT_FIELDS:
-        texts.pop(key, None)
-    else:
+    if key is not None and key not in RESET_TEXT_FIELDS:
         raise PolicyError('不支援的欄位', key)
-    row.texts = texts
-    row.updated_by = user if getattr(user, 'pk', None) else None
-    row.save()
+    with transaction.atomic():
+        row, _ = ClientEmailPolicy.objects.get_or_create(client=client)
+        texts = dict(row.texts) if isinstance(row.texts, dict) else {}
+        if key is None:
+            texts = {}
+        else:
+            texts.pop(key, None)
+        row.texts = texts
+        row.updated_by = user if getattr(user, 'pk', None) else None
+        row.save()
     return policy_payload(client)
 
 
