@@ -59,7 +59,11 @@ const getEquipmentLabel = (option?: string | null, needsEquipment?: boolean) => 
 }
 
 export default function CartModal({ isOpen, onClose, onConfirm, onEditGroup }: CartModalProps) {
-  const { t, locale } = useSiteLocale()
+  const { t, locale, siteText } = useSiteLocale()
+  const courseDisplayName = (course: { courseTemplateId?: number; courseTemplateName?: string; courseTypeId?: number; courseTypeName?: string }) =>
+    course.courseTemplateName
+      ? siteText?.(`template:${course.courseTemplateId}`, 'name', course.courseTemplateName) ?? course.courseTemplateName
+      : siteText?.(`type:${course.courseTypeId}`, 'name', course.courseTypeName ?? '') ?? course.courseTypeName
   const currency = (value?: number | null) => t(formatCurrency(value))
   const cart = useBookingStore((state) => state.cart)
   const removeFromCart = useBookingStore((state) => state.removeFromCart)
@@ -217,7 +221,7 @@ export default function CartModal({ isOpen, onClose, onConfirm, onEditGroup }: C
                           </div>
                           <div className="min-w-0 space-y-1">
                             <p className="truncate text-sm font-semibold text-[#1f2937]">
-                              {course.courseTemplateName || course.courseTypeName}
+                              {courseDisplayName(course)}
                             </p>
                             <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-[#64748b]">
                               <span className="inline-flex items-center gap-1.5">
@@ -236,7 +240,7 @@ export default function CartModal({ isOpen, onClose, onConfirm, onEditGroup }: C
                             </span>
                             <button
                               type="button"
-                              onClick={() => handleRemoveCourse(group.id, courseIndex, course.courseTemplateName || course.courseTypeName)}
+                              onClick={() => handleRemoveCourse(group.id, courseIndex, courseDisplayName(course))}
                               aria-label={t('移除課程')}
                               className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-transparent text-[#94a3b8] transition-colors hover:border-[#f1c7c7] hover:bg-[#fff1f1] hover:text-[#b42318]"
                             >

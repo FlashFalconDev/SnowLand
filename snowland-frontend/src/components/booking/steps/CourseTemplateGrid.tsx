@@ -3,6 +3,7 @@ import { useBookingStore } from '@/store/bookingStore'
 import { fetchCourseTemplates } from '@/api/booking'
 import { Users, MapPin } from 'lucide-react'
 import type { CourseTemplate } from '@/types/booking'
+import { useSiteLocale } from '@/contexts/SiteLocale'
 
 interface CourseTemplateGridProps {
   onNext: () => void
@@ -13,6 +14,7 @@ export default function CourseTemplateGrid({
   onNext,
   onBack,
 }: CourseTemplateGridProps) {
+  const { siteText } = useSiteLocale()
   const [templates, setTemplates] = useState<CourseTemplate[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -115,7 +117,7 @@ export default function CourseTemplateGrid({
                     {template.name}
                   </h3>
                   <p className="mt-1 text-sm text-gray-600">
-                    {template.course_type_name}
+                    {siteText?.(`type:${template.course_type_id}`, 'name', template.course_type_name) ?? template.course_type_name}
                   </p>
                   <div className="mt-2 flex flex-wrap gap-2 text-xs font-semibold">
                     <span className="rounded-full bg-primary-50 px-2.5 py-1 text-primary-700">
