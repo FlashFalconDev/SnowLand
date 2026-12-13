@@ -404,6 +404,14 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
     required: '必填題目', experience: '程度自評（請按「完成程度自我評估」）', media: '宣傳影像授權', agree: '勾選「本人已完整閱讀並同意」',
   };
   const signingDetailsIncomplete = needsNewSignature && (experienceIncomplete || guardianIdMissing);
+  // 未簽名時選影像授權不取消同意；已有簽名（既有已簽署表單或剛簽完）改授權會連簽名一起重置，與後端契約一致。
+  const changeMediaConsent = value => {
+    if (draft.media_consent === value) return;
+    if (draft.waiver_signature || draft.waiver_signature_ink) {
+      noteConsentReset();
+      setDraft(current => ({ ...current, ...resetSignature, media_consent: value }));
+    } else setDraft(current => ({ ...current, media_consent: value }));
+  };
   const updateAnswer = (key, value) => {
     noteConsentReset();
     setDraft(current => ({ ...current, ...resetSignature, question_answers: { ...current.question_answers, [key]: value } }));
@@ -498,7 +506,7 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
         <PreCourseQuestions questions={questions.filter(question => question.section === 'waiver')} answers={draft.question_answers} onChange={updateAnswer} />
         <fieldset className="mt-4"><legend className="text-sm font-semibold">{t("由誰簽署聲明書？")}</legend><div className="mt-2 flex flex-wrap gap-4 text-sm"><label className={`flex min-h-11 items-center gap-2 ${requiresGuardian ? 'text-[#94a3b8]' : ''}`}><input type="radio" name={`signer-role-${form.id}`} disabled={requiresGuardian} checked={!guardianSigning} onChange={() => updateInsurance('waiver_signer_role', 'self')} />{t("學員本人簽署")}</label><label className="flex min-h-11 items-center gap-2"><input type="radio" name={`signer-role-${form.id}`} checked={guardianSigning} onChange={() => updateInsurance('waiver_signer_role', 'guardian')} />{t("法定代理人代簽")}</label></div><p className="mt-2 text-xs text-[#64748b]">{t("簽署前需填寫出生日期。更改出生日期或簽署身分後，需重新確認並簽名。")}</p></fieldset>
         {guardianSigning && <div className="mt-3 grid gap-4 rounded-sm border border-[#dbe3ec] bg-white p-4 sm:grid-cols-2"><p className="text-sm leading-6 text-[#64748b] sm:col-span-2">{t("請填實際代簽人的資料；代簽人不需要另外建立會員帳號。")}</p><label className="text-sm font-semibold">{t("法定代理人姓名")}<input value={draft.insurance_data.guardian_name || ''} onChange={event => updateInsurance('guardian_name', event.target.value)} maxLength={120} className="mt-1 min-h-11 w-full rounded-sm border border-[#cbd5e1] px-3 py-2" /></label><label className="text-sm font-semibold">{t("與學員的關係")}<input value={draft.insurance_data.guardian_relationship || ''} onChange={event => updateInsurance('guardian_relationship', event.target.value)} maxLength={120} placeholder={t("例如：父親、母親、監護人")} className="mt-1 min-h-11 w-full rounded-sm border border-[#cbd5e1] px-3 py-2" /></label></div>}
-        <fieldset className="mt-4"><legend className="text-sm font-semibold">{t("宣傳影像授權（不影響上課權益）")}</legend><div className="mt-2 flex flex-wrap gap-4 text-sm"><label className="flex min-h-11 items-center gap-2"><input type="radio" name={`media-consent-${form.id}`} checked={draft.media_consent === 'agree'} onChange={() => setDraft({ ...draft, media_consent: 'agree' })} />{t("同意公開宣傳")}</label><label className="flex min-h-11 items-center gap-2"><input type="radio" name={`media-consent-${form.id}`} checked={draft.media_consent === 'decline'} onChange={() => setDraft({ ...draft, media_consent: 'decline' })} />{t("不同意公開宣傳")}</label></div></fieldset>
+        <fieldset className="mt-4"><legend className="text-sm font-semibold">{t("宣傳影像授權（不影響上課權益）")}</legend><div className="mt-2 flex flex-wrap gap-4 text-sm"><label className="flex min-h-11 items-center gap-2"><input type="radio" name={`media-consent-${form.id}`} checked={draft.media_consent === 'agree'} onChange={() => changeMediaConsent('agree')} />{t("同意公開宣傳")}</label><label className="flex min-h-11 items-center gap-2"><input type="radio" name={`media-consent-${form.id}`} checked={draft.media_consent === 'decline'} onChange={() => changeMediaConsent('decline')} />{t("不同意公開宣傳")}</label></div></fieldset>
         <label className="mt-4 flex items-start gap-2 text-sm"><input type="checkbox" checked={draft.waiver_agreed} onChange={(event) => { if (event.target.checked) setConsentReset(false); setDraft({ ...draft, waiver_agreed: event.target.checked }); }} className="mt-1" />{t("本人已完整閱讀並同意此版本聲明書")}</label>
         {consentReset && !draft.waiver_agreed && <p role="status" className="mt-2 text-sm font-semibold text-amber-800">{t('已取消同意，請重新勾選')}</p>}
         <div className="mt-3">

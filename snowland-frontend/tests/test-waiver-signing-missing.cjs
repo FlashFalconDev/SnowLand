@@ -29,7 +29,7 @@ assert.deepEqual(missingKeys({...full,guardianSigning:true,signerName:'',missing
 assert.deepEqual(missingKeys({signerName:'',hasBirthDate:false,experienceIncomplete:true,mediaConsent:'',agreed:false}),['name','birth','experience','media','agree'])
 
 // 元件：disabled 與清單來自同一組判斷
-const form={id:7,age_range:'25-34y',insurance_data:{full_name:'測試',birth_date:'1995-05-05'},snowboard_skills:[],ski_skills:[],waiver_completed:false,waiver_signature:'',media_consent:'',snowland_waiver_rules:true,experience_assessment:{kind:'new',recent:'no',finished:false}}
+let form={id:7,age_range:'25-34y',insurance_data:{full_name:'測試',birth_date:'1995-05-05'},snowboard_skills:[],ski_skills:[],waiver_completed:false,waiver_signature:'',media_consent:'',snowland_waiver_rules:true,experience_assessment:{kind:'new',recent:'no',finished:false}}
 const render=()=>{cursor=0;return context.PreCourseForm({form,waiverDocument:{title:'T',version:'v1',body:'本文',reference_date:'2026-12-13',guardian_age_limit:18,questions:[]},skillOptions:{},onSaved:async()=>{}})}
 find(render(),n=>n.type==='button'&&n.props.children===t('填寫／修改資料')).props.onClick()
 const padDisabled=()=>find(render(),n=>n.type===context.WaiverSignaturePad).props.disabled
@@ -60,6 +60,27 @@ input('學員姓名（保險用）').props.onChange({target:{value:'新名字'}}
 const html=renderToStaticMarkup(render())
 assert.ok(html.includes('已取消同意，請重新勾選'),'重置同意時要明確顯示提示')
 assert.ok(missingText().includes('勾選'),'重置後清單列出勾選同意')
+
+// 已簽署表單（載入 waiver_agreed=true、有簽名）切換影像授權：清掉簽名與同意並提示
+states.length=0;cursor=0
+form={...form,waiver_completed:true,waiver_signature:'測試',waiver_signature_strokes:[],media_consent:'agree',experience_assessment:{kind:'new',recent:'no',finished:true}}
+find(render(),n=>n.type==='button'&&n.props.children===t('填寫／修改資料')).props.onClick()
+const cur=()=>states.find(s=>s&&typeof s==='object'&&'waiver_agreed' in s)
+render();assert.equal(cur().waiver_agreed,true);assert.equal(cur().waiver_signature,'測試');assert.ok(!renderToStaticMarkup(render()).includes('已取消同意，請重新勾選'))
+input('不同意公開宣傳').props.onChange()
+render();assert.equal(cur().media_consent,'decline');assert.equal(cur().waiver_agreed,false,'已簽署表單改影像授權要取消同意')
+assert.equal(cur().waiver_signature,'');assert.equal(cur().waiver_signature_ink,null)
+assert.ok(renderToStaticMarkup(render()).includes('已取消同意，請重新勾選'))
+assert.ok(missingText().includes('勾選'))
+// 剛簽完名再改授權也要重置
+agree().props.onChange({target:{checked:true}})
+find(render(),n=>n.type===context.WaiverSignaturePad).props.onConfirm([[{x:1,y:1}]])
+render();assert.equal(cur().waiver_signature,'測試')
+input('同意公開宣傳').props.onChange()
+render();assert.equal(cur().waiver_signature_ink,null);assert.equal(cur().waiver_agreed,false)
+// 同值重點不重置
+agree().props.onChange({target:{checked:true}});input('同意公開宣傳').props.onChange()
+render();assert.equal(cur().waiver_agreed,true)
 
 // 沒有舊的「要先勾同意才出現」警告，且 en/ja 有翻譯
 assert.ok(!component.includes('draft.waiver_agreed && missingRequired'))
