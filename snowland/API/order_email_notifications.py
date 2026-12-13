@@ -7,6 +7,7 @@ from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework import serializers
 
+from Client.email_policy import bcc_for
 from Client.email_settings import EmailSettingsError
 from Client.models import Client
 from Client.outbound_email import record_email_failure, uses_local_email_backend
@@ -113,7 +114,11 @@ def deliver_order_email(delivery_id):
     # No database locks are held across SMTP. A crashed process remains "result unconfirmed", never auto-resends.
     try:
         from booking.scheduler import send_gmail
-        if send_gmail(delivery.template.subject, delivery.template.body, delivery.recipient, client_id=delivery.group.client_id) != 'ok':
+        # 只有改單／補款／退款回執套用副本；手動寄信與客人自寄付款連結沒有此 payload，不加副本。
+        bcc = (bcc_for(delivery.group.client_id, 'amendment_notice', delivery.recipient)
+               if delivery.payload.get('amendment_notice') else [])
+        if send_gmail(delivery.template.subject, delivery.template.body, delivery.recipient,
+                      client_id=delivery.group.client_id, bcc=bcc) != 'ok':
             raise EmailSettingsError('smtp_not_accepted')
     except Exception as exc:
         record_email_failure(delivery.group.client_id, delivery.template.event, exc)
@@ -127,7 +132,11 @@ def deliver_order_email(delivery_id):
         delivery = NotificationDelivery.objects.select_for_update().select_related('template', 'group__user').get(pk=delivery_id)
         now = timezone.now()
         delivery.status = 'sent'; delivery.sent_at = now; delivery.error_message = ''
-        delivery.save(update_fields=['status', 'sent_at', 'error_message'])
+        fields = ['status', 'sent_at', 'error_message']
+        if bcc:
+            delivery.payload = {**delivery.payload, 'bcc': bcc}
+            fields.append('payload')
+        delivery.save(update_fields=fields)
         current = set(sync_accounts(delivery.group, delivery.recipient))
         for user_id in current.intersection(delivery.payload.get('intended_account_ids', [])):
             NotificationDelivery.objects.create(template=delivery.template, group=delivery.group, recipient=str(user_id),

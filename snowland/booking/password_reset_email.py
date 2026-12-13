@@ -5,6 +5,8 @@ from django.conf import settings
 from django.core.mail import EmailMultiAlternatives
 from django.utils.html import escape
 
+from Client.email_policy import RESET_TEXT_FIELDS, fill_variables, reset_texts_for
+
 
 def reset_url(client_code, uid, token):
     """連結一律以設定的公開網站網址（FRONTEND_URL）為基底，不從請求推算 scheme。"""
@@ -28,23 +30,42 @@ def validity_text():
     return ' '.join(parts) or f'{seconds} 秒'
 
 
-def _text_body(name, url, validity):
+def default_texts():
+    return {key: spec['default'] for key, spec in RESET_TEXT_FIELDS.items()}
+
+
+def _text_body(name, url, validity, texts):
+    defaults = default_texts()
+    intro = fill_variables(texts['intro'], name, validity)
+    hint = texts['fallback_hint']
+    # 預設文字沿用原本純文字信的兩行寫法；被覆寫時直接用同一組句子。
+    if texts['intro'] == defaults['intro']:
+        intro = f'我們收到有人為此電子郵件申請重設「{name}」會員密碼。'
+    if hint == defaults['fallback_hint']:
+        hint = '請開啟以下連結，設定新的密碼：'
+    validity_line = fill_variables(texts['validity_line'], name, validity)
     return (
         f'{name}\n\n'
         '您好，\n\n'
-        f'我們收到有人為此電子郵件申請重設「{name}」會員密碼。\n'
-        '請開啟以下連結，設定新的密碼：\n\n'
+        f'{intro}\n'
+        f'{hint}\n\n'
         f'{url}\n\n'
-        f'此連結自寄出起 {validity}內有效，逾期請重新申請。\n\n'
-        '如果不是您本人申請，請忽略這封信，您的密碼不會被更改。\n'
+        f'{validity_line}\n\n'
+        f'{texts["footer"]}\n'
     )
 
 
-def _html_body(name, url, validity):
+def _html_body(name, url, validity, texts):
     name_h, url_h, validity_h = escape(name), escape(url), escape(validity)
+    subject_h = escape(fill_variables(texts['subject'], name, validity))
+    intro_h = escape(fill_variables(texts['intro'], name, validity))
+    button_h = escape(texts['button'])
+    hint_h = escape(texts['fallback_hint'])
+    validity_line_h = escape(fill_variables(texts['validity_line'], name, '@@V@@')).replace('@@V@@', f'<strong>{validity_h}</strong>')
+    footer_h = escape(texts['footer'])
     return f'''<!DOCTYPE html>
 <html lang="zh-Hant">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{name_h} 會員密碼重設</title></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{subject_h}</title></head>
 <body style="margin:0;padding:0;background:#eef3f8;font-family:'Microsoft JhengHei','PingFang TC','Noto Sans TC',Arial,sans-serif;color:#1f2d3d;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#eef3f8;padding:24px 12px;">
 <tr><td align="center">
@@ -52,18 +73,18 @@ def _html_body(name, url, validity):
 <tr><td style="background:#16436b;color:#ffffff;padding:24px 28px;font-size:22px;font-weight:bold;letter-spacing:2px;">{name_h}</td></tr>
 <tr><td style="padding:28px 28px 8px;font-size:16px;line-height:1.7;">
 <p style="margin:0 0 14px;">您好，</p>
-<p style="margin:0 0 14px;">我們收到有人為此電子郵件申請重設「{name_h}」會員密碼。請按下方按鈕設定新的密碼。</p>
+<p style="margin:0 0 14px;">{intro_h}</p>
 </td></tr>
 <tr><td align="center" style="padding:8px 28px 20px;">
-<a href="{url_h}" style="display:inline-block;background:#1b74c5;color:#ffffff;text-decoration:none;font-size:16px;font-weight:bold;padding:13px 32px;border-radius:6px;">重設密碼</a>
+<a href="{url_h}" style="display:inline-block;background:#1b74c5;color:#ffffff;text-decoration:none;font-size:16px;font-weight:bold;padding:13px 32px;border-radius:6px;">{button_h}</a>
 </td></tr>
 <tr><td style="padding:0 28px 8px;font-size:14px;line-height:1.7;color:#4a5b6c;">
-<p style="margin:0 0 6px;">若按鈕無法開啟，請複製以下完整連結到瀏覽器：</p>
+<p style="margin:0 0 6px;">{hint_h}</p>
 <p style="margin:0 0 16px;word-break:break-all;"><a href="{url_h}" style="color:#1b74c5;">{url_h}</a></p>
-<p style="margin:0 0 16px;">此連結自寄出起 <strong>{validity_h}</strong>內有效，逾期請重新申請。</p>
+<p style="margin:0 0 16px;">{validity_line_h}</p>
 </td></tr>
 <tr><td style="padding:16px 28px 26px;font-size:13px;line-height:1.7;color:#6b7a8a;border-top:1px solid #e3e9ef;">
-如果不是您本人申請，請忽略這封信，您的密碼不會被更改。
+{footer_h}
 </td></tr>
 </table>
 </td></tr>
@@ -73,13 +94,27 @@ def _html_body(name, url, validity):
 '''
 
 
-def build_password_reset_message(tenant_name, client_code, uid, token, to_email):
+def build_password_reset_message(tenant_name, client_code, uid, token, to_email, client_id=None, texts=None):
+    """忘記密碼信。永不加副本（沒有 bcc）。texts 為 None 時依租戶設定讀取，壞值回預設。"""
     url = reset_url(client_code, uid, token)
     validity = validity_text()
+    if texts is None:
+        texts = reset_texts_for(client_id)
     message = EmailMultiAlternatives(
-        f'{tenant_name} 會員密碼重設',
-        _text_body(tenant_name, url, validity),
+        fill_variables(texts['subject'], tenant_name, validity),
+        _text_body(tenant_name, url, validity, texts),
         to=[to_email],
     )
-    message.attach_alternative(_html_body(tenant_name, url, validity), 'text/html')
+    message.attach_alternative(_html_body(tenant_name, url, validity, texts), 'text/html')
     return message
+
+
+def preview_password_reset(texts, brand):
+    """後台預覽：假資料，不寄信。texts 為已驗證的覆寫（空白用預設）。"""
+    merged = {key: texts.get(key) or spec['default'] for key, spec in RESET_TEXT_FIELDS.items()}
+    validity = validity_text()
+    return {
+        'subject': fill_variables(merged['subject'], brand, validity),
+        'html': _html_body(brand, 'https://example.invalid/membership?reset_uid=PREVIEW&reset_token=PREVIEW',
+                           validity, merged),
+    }

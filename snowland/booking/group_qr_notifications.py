@@ -27,7 +27,7 @@ def body_with_group_qr(body, delivery):
     return f'{body}\n\n{instruction}'
 
 
-def send_inline_group_qr(subject, body, delivery):
+def send_inline_group_qr(subject, body, delivery, bcc=()):
     """None means no QR: caller keeps its existing plain-text mail transport."""
     name = notification_qr_name(delivery)
     if not name:
@@ -49,7 +49,7 @@ def send_inline_group_qr(subject, body, delivery):
     if kind != 'photo' or {'.png': 'png', '.jpg': 'jpeg', '.webp': 'webp'}.get(extension) != subtype:
         raise GroupQRImageError('上課群組 QR 碼圖片格式不正確，請重新上傳')
     cid = f'class-group-qr-{delivery.pk}@snowland'
-    message = EmailMultiAlternatives(subject or 'SnowLand 通知', body, to=[delivery.recipient])
+    message = EmailMultiAlternatives(subject or 'SnowLand 通知', body, to=[delivery.recipient], bcc=list(bcc))
     message.mixed_subtype = 'related'
     html = '<p>' + str(escape(body)).replace('\n', '<br>') + '</p>'
     if delivery.group.line_group_url:

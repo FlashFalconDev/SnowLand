@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { currentClientCode } from '@/utils/tenant'
+import EmailPolicyCards from './EmailPolicyCards'
 import {
   emailSettingsError, fetchEmailSettings, saveEmailSettings, testEmailSettings,
   type EmailSenderFields, type EmailSettingsStatus,
@@ -197,5 +198,6 @@ export default function EmailSettingsPage() {
     </div>}
     {query.isSuccess && <EmailSettingsForm key={tenant + ':' + revision} initial={query.data}
       onSaved={data => cache.setQueryData(key, data)} reload={() => void reload()} />}
+    <EmailPolicyCards />
   </div>
 }

@@ -139,10 +139,10 @@ export default function PaymentSettingsPage({ section = 'accounts' }: { section?
           {accounts && <div className="space-y-5">
           <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">
             訂單管理通知信箱（匯款待對帳、取消申請）
-            <input type="email" maxLength={200} value={form.order_management_email ?? ''}
+            <input type="text" inputMode="email" autoComplete="off" maxLength={200} value={form.order_management_email ?? ''}
               onChange={e => setForm({ ...form, order_management_email: e.target.value })}
               className="mt-2 min-h-11 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 dark:border-gray-600 dark:bg-gray-900" />
-            <span className="mt-1 block text-xs text-gray-500 dark:text-gray-400">留空時不寄管理通知，仍可在後台查看訂單。</span>
+            <span className="mt-1 block text-xs text-gray-500 dark:text-gray-400">最多 3 個信箱，以逗號分隔（例：a@example.com, b@example.com）。留空時不寄管理通知，仍可在後台查看訂單。</span>
           </label>
           <section aria-label="日幣匯款設定" className="space-y-4 rounded-lg border border-gray-200 p-4 dark:border-gray-700">
             <h2 className="text-sm font-semibold text-gray-900 dark:text-white">日幣匯款與匯率</h2>

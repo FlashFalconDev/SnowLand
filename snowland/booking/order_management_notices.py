@@ -10,14 +10,22 @@ from .notification_recipients import channel_recipient
 
 def prepare_management_notice(group, *, event, event_id, subject, instruction):
     """Record the staff-only receipt under the caller's order lock, then send on commit."""
-    from API.order_email_notifications import deliver_order_email, mail_mode
-
     if group.is_deleted:
         return
-    recipient = channel_recipient('email', group.client.order_management_email)
-    if not recipient:
-        return
-    key = uuid.uuid5(uuid.NAMESPACE_URL, f'snowland-management:{group.pk}:{event}:{event_id}')
+    from Client.email_policy import parse_management_emails
+
+    recipients = [r for r in (channel_recipient('email', a) for a in parse_management_emails(
+        group.client.order_management_email)) if r]
+    for recipient in recipients:
+        _prepare_one(group, recipient, event, event_id, subject, instruction, single=len(recipients) == 1)
+
+
+def _prepare_one(group, recipient, event, event_id, subject, instruction, *, single):
+    from API.order_email_notifications import deliver_order_email, mail_mode
+
+    # 單一收件人沿用舊的識別碼（升級前已寄過的紀錄不會重寄）；多收件人每個地址各一封。
+    identity = f'snowland-management:{group.pk}:{event}:{event_id}' + ('' if single else f':{recipient}')
+    key = uuid.uuid5(uuid.NAMESPACE_URL, identity)
     template, _ = NotificationTemplate.objects.get_or_create(manual_key=key, defaults={
         'client_id': group.client_id,
         'campus_id': group.campus_id,

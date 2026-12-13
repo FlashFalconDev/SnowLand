@@ -4,6 +4,7 @@ from rest_framework.routers import DefaultRouter
 from .views import LoginView, CustomTokenRefreshView, client_ip
 from .viewsManagerSet import ViewsManagerSet
 from .email_settings import EmailSettingsView, EmailSettingsTestView
+from .email_policy import EmailPolicyView, EmailPolicyPreviewView, EmailPolicyRestoreView
 from .scheduler_fairness_settings import SchedulerFairnessSettingsView
 from .admin_views import (
     SiteContentAdminViewSet,
@@ -186,6 +187,9 @@ urlpatterns = [
     path('admin/<str:client_code>/scheduler-fairness-settings/', SchedulerFairnessSettingsView.as_view(),
          name='admin-scheduler-fairness-settings'),
     path('admin/<str:client_code>/email-settings/test/', EmailSettingsTestView.as_view(), name='admin-email-settings-test'),
+    path('admin/<str:client_code>/email-policy/', EmailPolicyView.as_view(), name='admin-email-policy'),
+    path('admin/<str:client_code>/email-policy/preview/', EmailPolicyPreviewView.as_view(), name='admin-email-policy-preview'),
+    path('admin/<str:client_code>/email-policy/restore/', EmailPolicyRestoreView.as_view(), name='admin-email-policy-restore'),
     path('admin/<str:client_code>/newebpay-settings/', newebpay_settings_view, name='admin-newebpay-settings'),
     path('social/meta/callback/', meta_callback, name='meta-social-callback'),
     path('admin/<str:client_code>/', include(admin_router.urls)),
