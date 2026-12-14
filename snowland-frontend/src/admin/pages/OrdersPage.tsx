@@ -65,6 +65,17 @@ const PAYMENT_LABEL: Record<string, { label: string; cls: string }> = {
 }
 
 const getStatusPill = (s: string) => STATUS_LABEL[s] || { label: s, cls: 'bg-gray-100 text-gray-700' }
+// 自家教練額滿、靠支援教練才成立的訂單：客服指派教練前客人不能付款，列表與詳情都要看得出來。
+const getReservationPill = (r: { status: string; requires_support_confirmation?: boolean }) =>
+  r.requires_support_confirmation && ['created', 'manual_assignment_needed'].includes(r.status)
+    ? { label: '需支援教練確認', cls: 'bg-rose-100 text-rose-700 dark:bg-rose-900/30 dark:text-rose-300' }
+    : getStatusPill(r.status)
+// 一張訂單有多筆課程時，任一筆待支援教練確認就要顯示該徽章，不只看第一筆。
+const getOrderStatusPill = (reservations: Order['reservations']) => {
+  const waiting = reservations.find((r) => r.requires_support_confirmation && ['created', 'manual_assignment_needed'].includes(r.status))
+  const target = waiting || reservations[0]
+  return target ? getReservationPill(target) : { label: '無', cls: '' }
+}
 function getPaymentPill({ payment_status, received_settlement, amendment_balance }: Order) {
   if (payment_status === 'paid' && received_settlement?.currency === 'TWD' && amendment_balance) {
     return { label: '原款已收，差額待結清', cls: 'bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200' }
@@ -522,7 +533,7 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
           <>
           <div className="space-y-3 p-3 md:hidden">
             {orders.map((order) => {
-              const statusPill = order.reservations[0] ? getStatusPill(order.reservations[0].status) : { label: '無', cls: '' }
+              const statusPill = getOrderStatusPill(order.reservations)
               return <div key={order.id} className="rounded-lg border border-gray-200 p-4 dark:border-gray-700">
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
@@ -583,7 +594,7 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
               <tbody className="divide-y divide-gray-100 dark:divide-gray-700">
                 {orders.map((order) => {
                   const firstR = order.reservations[0]
-                  const statusPill = firstR ? getStatusPill(firstR.status) : { label: '無', cls: '' }
+                  const statusPill = getOrderStatusPill(order.reservations)
                   return (
                     <tr key={order.id} className="hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors">
                       {canBulkReschedule && <td className="px-3 py-3">
@@ -1206,7 +1217,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
     onError: (error) => notify.error(getOrderResponseMessage(error) || '更新失敗'),
   })
   const firstR = order.reservations[0]
-  const statusPill = firstR ? getStatusPill(firstR.status) : { label: '無', cls: '' }
+  const statusPill = getOrderStatusPill(order.reservations)
   const paymentPill = getPaymentPill(order)
   const courseBookings = order.reservations.flatMap((r) => r.bookings)
   const invalidBooking = courseBookings.find((booking) => {
@@ -1411,7 +1422,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
             const availableCoaches = r.candidate_status === 'error' ? [] : r.available_coaches ?? []
             const selectedCoachId = coachAssignments[r.id] ?? null
             const selectedCoachMissing = !!selectedCoachId && !availableCoaches.some((coach) => coach.id === selectedCoachId)
-            const reservationStatusPill = getStatusPill(r.status)
+            const reservationStatusPill = getReservationPill(r)
             const isSchedulingFailed = r.status === 'auto_assignment_failed' || r.status === 'manual_assignment_needed'
             const isStudentSpecifiedCoach = r.is_preferred_coach
             const importDesignation = r.import_designation
@@ -1430,6 +1441,9 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                   {reservationStatusPill.label}
                 </span>
                 {r.status === 'manually_assigned' && <span className="text-xs text-gray-600 dark:text-gray-300">保留現有教練，要重新安排請用修改排課</span>}
+                {r.requires_support_confirmation && ['created', 'manual_assignment_needed'].includes(r.status) && <span data-testid="support-confirmation-badge" className="rounded-full bg-rose-100 px-2.5 py-1 text-xs font-medium text-rose-800 dark:bg-rose-900/40 dark:text-rose-100">
+                  需支援教練確認（指派後客人才能付款）
+                </span>}
                 {r.scheduling_locked && <span className="rounded-full bg-amber-100 px-2.5 py-1 text-xs font-medium text-amber-900 dark:bg-amber-900/40 dark:text-amber-100">
                   已鎖定自動重排
                 </span>}
