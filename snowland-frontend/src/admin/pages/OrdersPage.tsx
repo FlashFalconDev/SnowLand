@@ -1735,6 +1735,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
       {singleReschedule.dialog}
       {groupMerge && <GroupMergeDialog sourceLabel={groupMerge.label} targets={groupMerge.targets} busy={confirmGroupMerge.isPending}
         error={groupMerge.error} onClose={() => setGroupMerge(null)}
+        onClearError={() => setGroupMerge(current => current && { ...current, error: '' })}
         onConfirm={(targetId, mode) => confirmGroupMerge.mutate({ sourceId: groupMerge.sourceId, targetId, mode })} />}
       {amending && <OrderAmendmentDialog orderId={order.id} onClose={() => setAmending(false)} paymentsHref={paymentsHref}
         canNegotiate={canEdit && mayReconcile} />}

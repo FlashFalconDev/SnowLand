@@ -12,16 +12,18 @@ interface Props {
   busy: boolean
   error: string
   onConfirm: (targetId: number, mode: GroupMergeChoice) => void
+  /** 切換模式時通知外層清掉上一個模式留下的錯誤訊息。 */
+  onClearError: () => void
   onClose: () => void
 }
 
 /** 併入同組：選目標 → 看後果 → 手動確認。不自動送出、不自動重試。 */
-export default function GroupMergeDialog({ sourceLabel, targets, busy, error, onConfirm, onClose }: Props) {
+export default function GroupMergeDialog({ sourceLabel, targets, busy, error, onConfirm, onClearError, onClose }: Props) {
   const dialog = useAdminDialog(true, busy, onClose)
   const [targetId, setTargetId] = useState<number | null>(null)
   const [mode, setMode] = useState<GroupMergeChoice>('merge')
   const eligible = eligibleGroupMergeTargets(targets, mode)
-  const chooseMode = (next: GroupMergeChoice) => { setMode(next); setTargetId(null) }
+  const chooseMode = (next: GroupMergeChoice) => { setMode(next); setTargetId(null); onClearError() }
   const modeButton = (value: GroupMergeChoice, label: string) => (
     <button type="button" disabled={busy} aria-pressed={mode === value} onClick={() => chooseMode(value)}
       className={`min-h-11 flex-1 rounded-lg border px-3 text-sm disabled:opacity-50 ${mode === value ? 'border-blue-600 bg-blue-50 font-medium text-blue-800 dark:bg-blue-900/30 dark:text-blue-100' : 'border-gray-300 dark:border-gray-600'}`}>{label}</button>
@@ -31,7 +33,7 @@ export default function GroupMergeDialog({ sourceLabel, targets, busy, error, on
       <section ref={node => { dialog.current = node }} role="dialog" aria-modal="true" aria-labelledby="group-merge-title"
         aria-busy={busy} tabIndex={-1}
         className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-xl bg-white p-5 shadow-xl dark:bg-gray-800 dark:text-gray-100">
-        <h2 id="group-merge-title" className="text-base font-semibold">併入同組：{sourceLabel}</h2>
+        <h2 id="group-merge-title" className="text-base font-semibold">{mode === 'merge' ? '併入同組' : '只統一教練'}：{sourceLabel}</h2>
         <div className="mt-3 flex gap-2">
           {modeButton('merge', '併入同組')}
           {modeButton('same_coach', '只統一教練（不併組）')}
