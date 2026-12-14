@@ -76,6 +76,9 @@ export interface CourseSession {
   end_time: string
   is_active: boolean
   is_full?: boolean
+  /** 自己的教練已滿，但有合格支援教練有空：仍不可選，提示聯繫客服 */
+  support_available?: boolean
+  support_contact?: 'line' | 'service'
   is_closed?: boolean
   closed_reason_zh?: string
   is_coach_occupied?: boolean

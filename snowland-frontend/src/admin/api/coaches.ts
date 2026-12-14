@@ -51,6 +51,7 @@ export interface Coach {
   availability_status: AvailabilityStatus
   auto_assignment_enabled: boolean
   customer_selectable: boolean
+  is_support_coach: boolean
   schedule_visibility: ScheduleVisibility
   assignment_score: number
   /** 時數比例（字串小數，例如 "1.10"）；排課以整季時數 ÷ 比例比較 */
@@ -76,6 +77,7 @@ export interface CoachWriteData {
   availability_status: AvailabilityStatus
   auto_assignment_enabled: boolean
   customer_selectable: boolean
+  is_support_coach: boolean
   schedule_visibility: ScheduleVisibility
   assignment_score: number
   hour_ratio: string

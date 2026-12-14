@@ -655,8 +655,8 @@ def get_feasible_coaches(language, resort, course_type, max_ability_level, rejec
     if resort.client_id:
         available_coaches = available_coaches.filter(client_id=resort.client_id)
     if automatic_only:
-        available_coaches = available_coaches.filter(auto_assignment_enabled=True)
-    
+        available_coaches = available_coaches.filter(auto_assignment_enabled=True, is_support_coach=False)
+
     # 1. 語言能力
     available_coaches = available_coaches.filter(languages__contains=language)
     

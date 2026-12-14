@@ -90,7 +90,9 @@ def choose_move_coach(group, reservation, resort, templates, courses, *, specifi
         candidates = [coach for coach in candidates if coach.pk == specified_coach.pk]
     else:
         rejected = set(reservation.rejected_coaches.values_list('pk', flat=True))
-        candidates = [coach for coach in candidates if coach.pk not in rejected]
+        # 支援教練不由系統自動換。只有客人指定教練才走 specified_coach 路徑；
+        # 原本由人工分派的支援教練換雪場時，仍走這裡而被排除，需人工重新分派。
+        candidates = [coach for coach in candidates if coach.pk not in rejected and not coach.is_support_coach]
         candidates.sort(key=lambda coach: coach.pk != reservation.preferred_coach_id)
     occupancy = manual_assignment_occupancy(
         {coach.pk for coach in candidates}, {course['date'] for course in courses},
