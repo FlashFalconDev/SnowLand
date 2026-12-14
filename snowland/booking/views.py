@@ -47,7 +47,7 @@ def home(request, client_code):
     next_url = RUN_HOST + f'/booking/{client_code}/'
 
     # 🔥 教練列表（過濾租戶）
-    coach_query = Coach.objects
+    coach_query = Coach.objects.filter(is_support_coach=False)
     if tenant:
         coach_query = coach_query.filter(client=tenant)
     coachs_list = list(coach_query.values('pk', 'name'))
@@ -325,7 +325,7 @@ def API(request, tunnel, Client_Info=None, client_code=None):
                 coachs = Coach.objects.filter(id__in=coach_ids)
             else:
                 # 一般用戶只顯示主動接課的教練（不顯示被動接課和不可接課的教練）
-                coachs = Coach.objects.filter(id__in=coach_ids, availability_status='active')
+                coachs = Coach.objects.filter(id__in=coach_ids, availability_status='active', is_support_coach=False)
             coach_list = []
             for coach in coachs:
                 # 處理 languages - 如果是字符串則分割為列表  

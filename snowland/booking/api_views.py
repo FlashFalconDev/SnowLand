@@ -146,11 +146,19 @@ def payment_hold_response(message, hold_status):
     return Response(data, status=400)
 
 
-def checkout_slot_conflicts(tenant, cart, *, split_reservations=False, exclude_staff_link_id=None):
+def checkout_slot_conflicts(tenant, cart, *, split_reservations=False, exclude_staff_link_id=None, staff_campus_id=None):
+    """staff_campus_id: the open staff link's campus. Support coaches count only when every
+    cart resort belongs to that campus."""
+    include_support = False
+    if exclude_staff_link_id is not None and staff_campus_id is not None:
+        names = {item.get('resort') for item in cart}
+        include_support = bool(names) and not (names - set(
+            Resorts.objects.filter(client=tenant, campuses__pk=staff_campus_id, name__in=names).values_list('name', flat=True),
+        ))
     return checkout_booking_conflicts(
         tenant, cart_booking_slots(tenant, cart, split_reservations=split_reservations),
         exclude_staff_link_id=exclude_staff_link_id, validate_sessions=True,
-        include_support=exclude_staff_link_id is not None,
+        include_support=include_support,
     )
 
 
@@ -1088,13 +1096,18 @@ class PublicSlotAvailability:
         self.include_support = False
         if token:
             try:
-                link = StaffBookingLink.objects.filter(client=tenant, token=UUID(token)).first()
+                link = StaffBookingLink.objects.select_related('campus').filter(
+                    client=tenant, token=UUID(token),
+                ).first()
             except ValueError:
                 raise ValueError('代客訂課連結格式錯誤')
             if link:
                 self.staff_link_id = link.pk
+                # Only an open link (active, unused, unexpired, active campus of this tenant)
+                # for a resort that belongs to the link's campus counts support coaches.
                 self.include_support = bool(
-                    link.is_active and link.used_at is None and link.expires_at and link.expires_at > self.now,
+                    link.is_open and self.resort
+                    and self.resort.campuses.filter(pk=link.campus_id).exists(),
                 )
 
     def support_available(self, slot, reasons):
@@ -1112,9 +1125,12 @@ class PublicSlotAvailability:
         return cache[slot.template.pk, resort_id].free(slot.date, slot.start_time, slot.end_time) >= 1
 
     def support_contact(self):
-        from Client.site_footer import tenant_has_line_contact
+        # Cached: one footer lookup per request, not one per slot.
+        if '_support_contact' not in self.__dict__:
+            from Client.site_footer import tenant_has_line_contact
 
-        return 'line' if tenant_has_line_contact(self.tenant) else 'service'
+            self.__dict__['_support_contact'] = 'line' if tenant_has_line_contact(self.tenant) else 'service'
+        return self.__dict__['_support_contact']
 
     def classes(self, template):
         if not template.shared_class_enabled or not self.ability_level:
@@ -1638,7 +1654,8 @@ class CoachBookingsAPI(APIView):
         unavailable_dates = []
 
         if coach_id and coach_id != "any":
-            coach_instance = get_object_or_404(Coach, pk=coach_id, client=tenant)
+            # 支援教練不開放客人端查詢
+            coach_instance = get_object_or_404(Coach, pk=coach_id, client=tenant, is_support_coach=False)
 
             # 獲取已預約時段
             booked_slots = get_booked_slots(coach_instance)
@@ -2318,7 +2335,8 @@ class CourseAvailableDatesAPI(APIView):
             'course_end_date': tmpl.course_end_date.isoformat() if tmpl.course_end_date else None,
             'available_dates': available_dates,
             'unavailable_dates': unavailable_dates,
-            **({'support_contact': availability.support_contact()} if support_days else {}),
+            **({'support_contact': availability.support_contact()} if any(
+                row.get('support_available') for row in unavailable_dates.values()) else {}),
             'shared_class_dates': shared_class_dates,
         }, status=status.HTTP_200_OK)
 
@@ -2525,6 +2543,7 @@ class CreateReservationAPI(APIView):
                     return Response({'code': 400, 'msg': str(exc)}, status=400)
             conflicts = checkout_slot_conflicts(
                 tenant_client, cart_data, exclude_staff_link_id=staff_link.pk if staff_link else None,
+                staff_campus_id=staff_link.campus_id if staff_link else None,
             )
             if conflicts:
                 return Response(slot_conflict_response(conflicts), status=409)

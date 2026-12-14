@@ -1,7 +1,10 @@
 """支援教練（Coach.is_support_coach）：不占線上名額、不自動排課、不進客人名單；人員路徑與人工分派照舊。"""
-from datetime import timedelta
+from datetime import time, timedelta
+from types import SimpleNamespace
 
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from API import tests_order_assignment_scope as scope_fixtures
@@ -10,8 +13,12 @@ from Client.models import SiteContent
 from Coach.models import Coach, CoachCourseLevel, CoachResort
 from . import tests_capacity_recheck as capacity_fixtures
 from .api_views import get_group_payment_hold
-from .capacity import Slot, private_coach_pool
+from Resorts.models import Campus
+from .capacity import Slot, group_capacity_conflicts, private_coach_pool, record_paid_capacity_conflict
 from .models import Booking, Payment, Reservation, StaffBookingLink
+from .order_import.service import placement_issues
+from .order_import.validation import CAMPUS, KEY
+from .tests_order_import import ImportFixtures
 from .scheduler import assign_coachs, get_feasible_coaches
 from .staff_link_holds import hold_conflicts
 
@@ -130,10 +137,123 @@ class SupportCoachCapacityTests(TestCase):
         link = self.link()
         self.assertIn(str(self.day), self.dates(staff_link=str(link.token))['available_dates'])
         self.assertNotIn('support_available', self.dates(staff_link=str(link.token))['unavailable_dates'].get(str(self.day), {}))
-        # A link that is spent or expired no longer unlocks support capacity.
-        expired = self.link()
-        StaffBookingLink.objects.filter(pk=expired.pk).update(expires_at=timezone.now() - timedelta(minutes=1))
-        self.assertNotIn(str(self.day), self.dates(staff_link=str(expired.token))['available_dates'])
+        self.assertNotIn('support_available', self.sessions(staff_link=str(link.token)).data[0])
+
+    def spoil_link(self, kind):
+        link = self.link()
+        if kind == 'used':
+            StaffBookingLink.objects.filter(pk=link.pk).update(used_at=timezone.now())
+        elif kind == 'inactive':
+            StaffBookingLink.objects.filter(pk=link.pk).update(is_active=False)
+        elif kind == 'expired':
+            StaffBookingLink.objects.filter(pk=link.pk).update(expires_at=timezone.now() - timedelta(minutes=1))
+        elif kind == 'campus_inactive':
+            Campus.objects.filter(pk=self.campus.pk).update(is_active=False)
+        elif kind == 'other_campus':
+            other = Campus.objects.create(client=self.client_record, name='其他校區', code='other')
+            StaffBookingLink.objects.filter(pk=link.pk).update(campus=other)
+        return link
+
+    def test_unusable_staff_links_never_unlock_support_in_calendar_sessions_or_checkout(self):
+        self.fill_own_coaches()
+        self.support()
+        for kind in ('used', 'inactive', 'expired', 'campus_inactive', 'other_campus'):
+            with self.subTest(kind=kind):
+                link = self.spoil_link(kind)
+                token = str(link.token)
+                result = self.dates(staff_link=token)
+                self.assertNotIn(str(self.day), result['available_dates'])
+                self.assertEqual(result['unavailable_dates'][str(self.day)]['code'], 'full')
+                session = self.sessions(staff_link=token).data[0]
+                self.assertTrue(session['is_full'])
+                before = self.counts()
+                response = self.api.post(self.submit_url, {**self.payload, 'staff_link': token}, format='json')
+                self.assertNotEqual(response.status_code, 200, response.data)
+                self.assertEqual(self.counts(), before)
+                link.refresh_from_db()
+                self.assertIsNone(link.used_at if kind != 'used' else None)
+                StaffBookingLink.objects.filter(pk=link.pk).delete()
+                Campus.objects.filter(pk=self.campus.pk).update(is_active=True)
+                Campus.objects.filter(code='other').delete()
+
+    def test_link_for_another_campus_resort_does_not_unlock_support(self):
+        """連結屬於 A 校區、雪場屬於 B 校區（連結本身有效）：日曆、時段、結帳都不算支援教練。"""
+        self.fill_own_coaches()
+        self.support()
+        other = Campus.objects.create(client=self.client_record, name='其他校區', code='other')
+        link = self.link()
+        StaffBookingLink.objects.filter(pk=link.pk).update(campus=other)
+        token = str(link.token)
+        self.assertNotIn(str(self.day), self.dates(staff_link=token)['available_dates'])
+        self.assertTrue(self.sessions(staff_link=token).data[0]['is_full'])
+        response = self.api.post(self.submit_url, {**self.payload, 'staff_link': token}, format='json')
+        self.assertNotEqual(response.status_code, 200, response.data)
+
+    def test_sessions_footer_is_looked_up_once_not_per_slot(self):
+        from Coursekit.models import CourseSession
+
+        self.fill_own_coaches()
+        self.support()
+        for hour in (14, 15, 16):
+            CourseSession.objects.create(
+                template=self.private_template, start_time=time(hour), end_time=time(hour, 30),
+            )
+            # Each extra slot is full for own coaches too, so every one is marked support_available.
+            self.create_booking(start_time=time(hour), end_time=time(hour, 30))
+
+        def footer_queries():
+            with CaptureQueriesContext(connection) as ctx:
+                data = self.sessions().data
+            return data, sum(1 for q in ctx.captured_queries if 'client_sitecontent' in q['sql'].lower())
+
+        data, count = footer_queries()
+        self.assertEqual(sum(1 for row in data if row.get('support_available')), 4)
+        self.assertEqual(count, 1)
+
+    def test_available_dates_only_has_support_contact_when_a_day_is_marked(self):
+        self.set_limit(1)
+        self.support()
+        # 上午滿、其他時段空：整天仍可預約，回應不帶 support_contact。
+        self.create_booking()
+        from Coursekit.models import CourseSession
+        CourseSession.objects.create(template=self.private_template, start_time=time(14), end_time=time(16))
+        result = self.dates()
+        self.assertIn(str(self.day), result['available_dates'])
+        self.assertNotIn('support_contact', result)
+
+    def test_import_capacity_preview_counts_support_coaches(self):
+        self.fill_own_coaches()
+        lesson = SimpleNamespace(
+            slot=Slot(self.private_template, self.day, self.slot.start_time, self.slot.end_time),
+            resort=self.resort, coach=None, row_number=1,
+        )
+        order = SimpleNamespace(lessons=[lesson], fields={CAMPUS: self.campus}, key='k', first_row=1)
+
+        def codes():
+            return [item['code'] for item in placement_issues(self.client_record, order, check_coach=False)]
+
+        self.assertEqual(codes(), ['full'])
+        self.support()
+        self.assertEqual(codes(), [])
+
+    def test_paid_support_assigned_group_is_not_reported_as_capacity_conflict(self):
+        """自有教練被已付款訂單占滿；人員把另一單人工分派給支援教練並付款：不是搶占公開名額，不誤報。"""
+        self.set_limit(1)
+        support = self.support()
+        paid_group = self.create_booking(status='manually_assigned', is_scheduled=True).reservation.group
+        Payment.objects.create(reservation_group=paid_group, status='paid')
+        own_group = self.create_booking(status='manually_assigned', is_scheduled=True)
+        Reservation.objects.filter(pk=own_group.reservation_id).update(preferred_coach=support)
+        group = own_group.reservation.group
+        payment = Payment.objects.create(reservation_group=group, status='paid', DataJSON={})
+        self.assertEqual(group_capacity_conflicts(group, paid_only=True), [])
+        record_paid_capacity_conflict(group, payment)
+        payment.refresh_from_db()
+        self.assertNotIn('capacity_conflict', payment.DataJSON)
+        self.assertFalse(group.revisions.exists())
+        # 對照：同樣情況但不是支援教練（沒有分派），仍會被標記。
+        Reservation.objects.filter(pk=own_group.reservation_id).update(preferred_coach=None)
+        self.assertTrue(group_capacity_conflicts(group, paid_only=True))
 
     def test_staff_order_on_support_only_slot_is_blocked_from_payment_until_assigned(self):
         """人員建的單落在只剩支援教練的時段：自動排課不選他 → 排課失敗、付款被擋；人工分派後才放行。"""
@@ -270,10 +390,29 @@ class SupportCoachAssignmentTests(TestCase):
         self.assertEqual(self.payment_link().status_code, 200)
 
     def test_current_behaviour_unassigned_created_or_manual_needed_orders_are_not_payment_blocked(self):
-        """現況：get_group_payment_hold 只擋 auto_assignment_failed／pending_coach_confirmation 等；
-        尚未分派的 created／manual_assignment_needed 不擋付款。本次不新增閘門，只鎖住現況（見 PR 說明）。"""
+        """現況：get_group_payment_hold（check_capacity=False，後台 payment_link 用）只擋 auto_assignment_failed／
+        pending_coach_confirmation 等；尚未分派的 created／manual_assignment_needed 不擋付款。本次不新增閘門，只鎖住現況（見 PR 說明）。
+        注意兩條路徑不同：客人端 PaymentInfoAPI／ProcessPaymentAPI 走 check_capacity=True，容量重驗開啟且自有教練已滿時，
+        capacity_payment_hold 會回 409 slot_full_at_payment；此測試不涵蓋該路徑。"""
         for status in ('created', 'manual_assignment_needed'):
             with self.subTest(status=status):
                 Reservation.objects.filter(pk=self.reservation.pk).update(status=status)
                 self.assertEqual(get_group_payment_hold(self.group), (None, None))
                 self.assertEqual(self.payment_link().status_code, 200)
+
+
+class SupportCoachImportTests(ImportFixtures, TestCase):
+    def test_import_auto_assignment_never_picks_support_coach(self):
+        Coach.objects.filter(pk__in=[default.pk for default in self.default_pool]).delete()
+        support = self.coach('支援')
+        Coach.objects.filter(pk=support.pk).update(is_support_coach=True)
+        preview = self.preview(self.row(**{KEY: 'automatic'}))
+        approved = self.commit_response(preview).data['data']
+        self.assertEqual(approved['order_results'][0]['code'], 'no_available_coach')
+        self.assertFalse(Payment.objects.exists())
+
+        own = self.coach('自有')
+        preview = self.preview(self.row(**{KEY: 'automatic'}))
+        self.commit_response(preview)
+        payment = Payment.objects.get(DataJSON__source_order_number='automatic')
+        self.assertEqual(payment.reservation_group.reservations.get().preferred_coach_id, own.pk)

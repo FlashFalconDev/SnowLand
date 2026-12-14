@@ -584,6 +584,20 @@ class OrderAmendmentResortTests(TestCase):
         self.assertEqual((trip.resort_id, trip.status), (self.resort_a.pk, 'approved'))
         self.assertEqual(self.reservation.preferred_coach_id, new_coach.pk)
 
+    def test_resort_move_never_auto_picks_a_support_coach(self):
+        CoachResort.objects.filter(resort=self.target).delete()
+        old_coach = self.coach(self.resort_a)
+        support = self.coach(self.target)
+        Coach.objects.filter(pk=support.pk).update(is_support_coach=True)
+        Reservation.objects.filter(pk=self.reservation.pk).update(preferred_coach=old_coach, status='manually_assigned')
+        Booking.objects.filter(pk=self.booking.pk).update(is_scheduled=True)
+        draft = self.draft()
+        blocked = self.api.post(self.url, draft, format='json')
+        self.assertNotEqual(blocked.status_code, 200, blocked.data)
+        own = self.coach(self.target)
+        quote = self.preview(draft)
+        self.assertEqual(quote['items'][0]['resort_change']['coach_id'], own.pk)
+
     def test_location_only_resigns_and_rechecks_without_bypassing_identity_guard(self):
         MemberDetail.objects.filter(pk=self.member.pk).update(
             insurance_data={'id_number':'QA-LEGACY'}, waiver_signature='QA', insurance_processing_status='insured',

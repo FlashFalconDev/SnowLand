@@ -15,7 +15,7 @@ import { useState, useEffect, useMemo, useRef } from 'react'
 import { useSiteLocale } from '../contexts/SiteLocale'
 import CheckoutPolicyConsent from '../components/booking/CheckoutPolicyConsent'
 import DateStatusLegend, { dateStatusExplanation } from '../components/booking/DateStatusLegend'
-import { SUPPORT_FULL_CELL, SUPPORT_FULL_SHORT, supportFullNotice } from '../utils/supportFullNotice'
+import { SUPPORT_FULL_CELL, supportFullNotice } from '../utils/supportFullNotice'
 import { CheckoutLearners, type LearnerChoices } from '../components/booking/LearnerSelection'
 import CurrencySelection, { type PaymentCurrencyQuote } from '../components/booking/CurrencySelection'
 import SettlementSummary, { settlementAmount, type OrderSettlement } from '../components/booking/SettlementSummary'
@@ -1117,6 +1117,13 @@ export default function BookingFlowPage() {
             for (const [index, dailySessions] of remaining.entries()) {
               const sameSlot = dailySessions.find(item => item.id === session.id)
               if (!isUsableSession(sameSlot)) {
+                // 另一天只是「額滿但可洽客服」：保留旗標，由畫面用翻譯字串顯示，不帶中文原文。
+                if (sameSlot?.support_available) {
+                  return {
+                    ...session, is_closed: true, support_available: true, support_contact: sameSlot.support_contact,
+                    unavailable_reason_zh: undefined,
+                  }
+                }
                 return {
                   ...session, is_closed: true,
                   unavailable_reason_zh: sameSlot?.unavailable_reason_zh || t('{date} 的此時段不可預約',{date:formatDateKey(dates[index + 1]!)}),
@@ -3652,7 +3659,7 @@ function Step2SkiConfiguration({
             </div>
             <DateStatusLegend reasons={dateInfo?.unavailable_dates} t={t} />
             {(Object.values(dateInfo?.unavailable_dates || {}) as { support_available?: boolean }[]).some(reason => reason.support_available) && <p data-testid="support-full-notice" className="mt-2 break-words text-xs leading-5 text-slate-600">
-              <span className="font-semibold">{t(SUPPORT_FULL_SHORT)}</span> — {t(supportFullNotice(dateInfo?.support_contact))}
+              <span className="font-semibold">{t(SUPPORT_FULL_CELL)}</span> — {t(supportFullNotice(dateInfo?.support_contact))}
             </p>}
             {!dateInfo && <p role="status" className="mt-3 text-xs text-slate-600">
               {dateInfoLoading ? t('正在查詢可預約日期') : t('目前無法載入可預約日期，請切換月份重試')}

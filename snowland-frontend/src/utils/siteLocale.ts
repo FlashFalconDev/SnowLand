@@ -1358,7 +1358,6 @@ const messages: Record<string, { en: string; ja: string }> = {
   '目前額滿，請聯繫 LINE 客服確認': { en: 'Fully booked for now. Please contact LINE support to confirm.', ja: '現在満席です。LINEサポートまでお問い合わせください。' },
   '目前額滿，請聯繫客服確認': { en: 'Fully booked for now. Please contact customer support to confirm.', ja: '現在満席です。カスタマーサポートまでお問い合わせください。' },
   '洽客服': { en: 'Ask us', ja: '要問合せ' },
-  '額滿・請洽客服': { en: 'Full · ask support', ja: '満席・要問合せ' },
   "已暫停接單": { en: "Bookings paused", ja: "予約受付停止中" },
   '已開始': { en: 'Started', ja: '開始済み' },
   '教練忙碌': { en: 'Coach busy', ja: '講師予約済み' },

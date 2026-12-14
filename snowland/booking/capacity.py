@@ -651,9 +651,14 @@ def group_capacity_conflicts(group, *, paid_only=False):
         reservation__group=group, reservation__shared_course_class__isnull=True,
     ).exclude(reservation__status__in=['cancelled', 'deleted']).select_related(
         'course_template__course_type__category', 'reservation__course_template__course_type__category',
+        'reservation__preferred_coach',
     ).order_by('date', 'start_time', 'pk')
     reservations_by_slot = {}
     for booking in bookings:
+        coach = booking.reservation.preferred_coach
+        if coach and coach.is_support_coach:
+            # Staff assigned a support coach: the lesson sits outside the public online capacity.
+            continue
         template = booking.course_template or booking.reservation.course_template
         if template and template.course_type.category.client_id == group.client_id:
             slot = Slot(template, booking.date, booking.start_time, booking.end_time, booking.reservation.resort_id)
