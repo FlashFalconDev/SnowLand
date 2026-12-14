@@ -355,7 +355,7 @@ def _quote_item(group,reservation,change, *, imported=False):
     if specified:
         candidates=Coach.objects.filter(pk=coach_id,client=group.client).exclude(availability_status='unavailable')
         if not (reservation.is_preferred_coach and reservation.preferred_coach_id==coach_id):
-            candidates=candidates.filter(customer_selectable=True)
+            candidates=candidates.filter(customer_selectable=True, is_support_coach=False)
         if group.campus_id:candidates=candidates.filter(campuses__id=group.campus_id)
         coach=candidates.filter(coachresort__resort=resort).distinct().first()
         if not coach or language not in coach.languages:
@@ -672,7 +672,7 @@ def _editor_resort_settings(group, reservation, resort, templates):
     coaches = Coach.objects.filter(client=group.client, coachresort__resort=resort).exclude(availability_status='unavailable')
     if group.campus_id:
         coaches = coaches.filter(campuses=group.campus)
-    coaches = coaches.filter(Q(customer_selectable=True) | Q(pk=reservation.preferred_coach_id)).distinct()
+    coaches = coaches.filter(Q(customer_selectable=True, is_support_coach=False) | Q(pk=reservation.preferred_coach_id)).distinct()
     return {
         'templates': [
             {'id':template.pk,'name':template.name,'is_active':template.is_active,'duration_hours':template.duration_hours,
@@ -792,7 +792,7 @@ def check_amendment_capacity(group, reservations, items):
         }
         if item['resort_change']:
             required.update(after[pk])
-    conflicts = reschedule_capacity_conflicts(group.client, before, after, required_slots=required)
+    conflicts = reschedule_capacity_conflicts(group.client, before, after, required_slots=required, include_support=True)
     if conflicts:
         raise NotificationConflict(conflicts[0].message_zh)
 

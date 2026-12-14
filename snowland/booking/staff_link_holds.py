@@ -28,6 +28,7 @@ def hold_slots_match(holds, slots, old_snapshot, new_snapshot):
 def hold_conflicts(tenant, slots, *, exclude_staff_link_id=None):
     return checkout_booking_conflicts(
         tenant, slots, exclude_staff_link_id=exclude_staff_link_id, check_capacity=True, validate_sessions=True,
+        include_support=True,
     )
 
 

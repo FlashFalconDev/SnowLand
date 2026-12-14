@@ -383,6 +383,7 @@ export default function CoachesPage() {
                       <span className="rounded bg-amber-50 px-2 py-1 text-xs text-amber-800 dark:bg-amber-900/30 dark:text-amber-200">不參與自動排課</span>
                     )}
                     {coach.customer_selectable === false && <span className="rounded bg-gray-100 px-2 py-1 text-xs text-gray-700 dark:bg-gray-700 dark:text-gray-200">不開放客人指定</span>}
+                    {coach.is_support_coach && <span data-testid="support-coach-badge" className="rounded bg-sky-50 px-2 py-1 text-xs font-medium text-sky-800 dark:bg-sky-900/30 dark:text-sky-200">支援教練</span>}
                   </div>
                   <div className="flex gap-2 border-t border-gray-100 pt-3 dark:border-gray-700">
                     <button type="button" onClick={() => setEditingId(coach.id)} disabled={!coach.can_manage}
@@ -444,6 +445,7 @@ export default function CoachesPage() {
                             )}
                             <div className="mt-1 flex flex-wrap gap-1">
                               {coach.customer_selectable === false && <span className="rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-700 dark:bg-gray-700 dark:text-gray-200">不開放客人指定</span>}
+                              {coach.is_support_coach && <span data-testid="support-coach-badge" className="rounded bg-sky-50 px-1.5 py-0.5 text-xs font-medium text-sky-800 dark:bg-sky-900/30 dark:text-sky-200">支援教練</span>}
                               {coach.campus_assignments?.map((campus) => (
                                 <span key={campus.id} className={`rounded px-1.5 py-0.5 text-xs ${campus.is_active
                                   ? 'bg-violet-50 text-violet-700 dark:bg-violet-900/30 dark:text-violet-200'
@@ -599,7 +601,7 @@ export default function CoachesPage() {
 function makeEmptyCoach(): Coach {
   return {
     id: 0, name: '', campus_ids: [], campus_assignments: [], can_manage: true, user_id: null, user_email: '', user_name: '', user_username: '', languages: ['zh'],
-    availability_status: 'active', auto_assignment_enabled: true, customer_selectable: true, schedule_visibility: 'fourteen_days', assignment_score: 0, hour_ratio: '1.00', snowboard_share_pct: null, img: '',
+    availability_status: 'active', auto_assignment_enabled: true, customer_selectable: true, is_support_coach: false, schedule_visibility: 'fourteen_days', assignment_score: 0, hour_ratio: '1.00', snowboard_share_pct: null, img: '',
     website_enabled: false, website_slug: '', website_sort_order: 0, website_card_bio: '',
     certifications: [],
     resorts: [], course_levels: [], created_at: '',
@@ -625,6 +627,7 @@ function CoachEditDrawer({
     schedule_visibility: coach.schedule_visibility || 'fourteen_days',
     auto_assignment_enabled: coach.auto_assignment_enabled !== false,
     customer_selectable: coach.customer_selectable !== false,
+    is_support_coach: coach.is_support_coach === true,
     img: coach.img || '',
     website_enabled: Boolean(coach.website_enabled),
     website_slug: coach.website_slug || '',
@@ -930,6 +933,7 @@ function CoachEditDrawer({
       availability_status: form.availability_status,
       auto_assignment_enabled: form.auto_assignment_enabled,
       customer_selectable: form.customer_selectable,
+      is_support_coach: form.is_support_coach,
       schedule_visibility: form.schedule_visibility,
       assignment_score: form.assignment_score,
       hour_ratio: hourRatio,
@@ -1342,6 +1346,10 @@ function CoachEditDrawer({
             <label className="mt-3 flex cursor-pointer items-start gap-3 rounded-lg border border-gray-200 bg-gray-50 p-3 dark:border-gray-600 dark:bg-gray-700/40">
               <input type="checkbox" checked={form.customer_selectable} onChange={event => setForm({ ...form, customer_selectable: event.target.checked })} className="mt-1 h-4 w-4 accent-violet-600" />
               <span><span className="block text-sm font-medium text-gray-900 dark:text-white">顯示在客人指定教練名單</span><span className="mt-1 block text-xs text-gray-600 dark:text-gray-300">關閉後，客人無法指定這位教練。後台仍可人工指派；是否參與自動排課，依上方開關設定。官網教練介紹的顯示不受影響。</span></span>
+            </label>
+            <label className="mt-3 flex cursor-pointer items-start gap-3 rounded-lg border border-gray-200 bg-gray-50 p-3 dark:border-gray-600 dark:bg-gray-700/40">
+              <input type="checkbox" data-testid="support-coach-toggle" checked={form.is_support_coach} onChange={event => setForm({ ...form, is_support_coach: event.target.checked })} className="mt-1 h-4 w-4 accent-violet-600" />
+              <span><span className="block text-sm font-medium text-gray-900 dark:text-white">支援教練</span><span className="mt-1 block text-xs text-gray-600 dark:text-gray-300">開啟後，這位教練不算入線上訂課名額、不參與自動排課、不出現在客人指定教練名單；後台仍可人工分派（設為「主動接課」或「需確認接課」即可）。</span></span>
             </label>
           </section>
 

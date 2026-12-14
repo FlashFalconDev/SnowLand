@@ -204,7 +204,7 @@ def _capacity_plan(group, reservations, lessons, classes):
     needed = concurrent_requests(additions)
     for slot, added in additions.items():
         template, day, start, end, resort_id = slot.template, slot.date, slot.start_time, slot.end_time, slot.resort_id
-        availability = PrivateCoachAvailability(template, [day], resort_id)
+        availability = PrivateCoachAvailability(template, [day], resort_id, include_support=True)
         free = availability.free(day, start, end)
         # The slot is bounded by free qualified coaches, not by max_capacity.
         capacity = len(availability.pool) if availability.pool is not None else added

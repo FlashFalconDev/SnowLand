@@ -125,6 +125,7 @@ function CoachSettings({ settings }: { settings: NonNullable<CoachWorkloadRow['s
         <div><dt className="font-semibold">自動排課</dt><dd>{settings.auto_assignment_enabled ? '參與' : '停用'}</dd></div>
         <div><dt className="font-semibold">可用校區</dt><dd>{settings.campuses.join('、') || '未設定'}</dd></div>
         <div><dt className="font-semibold">授課語言</dt><dd>{settings.languages.join('、') || '未設定'}</dd></div>
+        <div><dt className="font-semibold">支援教練</dt><dd>{settings.is_support_coach ? '是（不占線上名額、不自動排課）' : '否'}</dd></div>
         <div><dt className="font-semibold">客人可指定</dt><dd>{settings.customer_selectable ? '可指定' : '不開放'}</dd></div>
         <div><dt className="font-semibold">教練端課表可見範圍</dt><dd>{settings.schedule_visibility}</dd></div>
       </dl>

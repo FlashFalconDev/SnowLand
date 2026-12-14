@@ -150,6 +150,7 @@ def checkout_slot_conflicts(tenant, cart, *, split_reservations=False, exclude_s
     return checkout_booking_conflicts(
         tenant, cart_booking_slots(tenant, cart, split_reservations=split_reservations),
         exclude_staff_link_id=exclude_staff_link_id, validate_sessions=True,
+        include_support=exclude_staff_link_id is not None,
     )
 
 
@@ -1083,13 +1084,37 @@ class PublicSlotAvailability:
         self.people_count = max(1, int(people)) if people.isdecimal() else 1
         token = params.get('staff_link')
         self.staff_link_id = None
+        # Staff links count support coaches (is_support_coach); public visitors do not.
+        self.include_support = False
         if token:
             try:
-                self.staff_link_id = StaffBookingLink.objects.filter(
-                    client=tenant, token=UUID(token),
-                ).values_list('pk', flat=True).first()
+                link = StaffBookingLink.objects.filter(client=tenant, token=UUID(token)).first()
             except ValueError:
                 raise ValueError('代客訂課連結格式錯誤')
+            if link:
+                self.staff_link_id = link.pk
+                self.include_support = bool(
+                    link.is_active and link.used_at is None and link.expires_at and link.expires_at > self.now,
+                )
+
+    def support_available(self, slot, reasons):
+        """A full private slot where a qualified support coach is free: still not bookable online."""
+        if self.include_support or slot.template.shared_class_enabled or not any(r.code == 'full' for r in reasons):
+            return False
+        if any(r.code != 'full' for r in reasons):
+            return False
+        resort_id = slot.resort_id if slot.resort_id is not None else (self.resort.pk if self.resort else None)
+        cache = self.__dict__.setdefault('_support_pools', {})
+        if (slot.template.pk, resort_id) not in cache:
+            cache[slot.template.pk, resort_id] = PrivateCoachAvailability(
+                slot.template, self.dates, resort_id, exclude_staff_link_id=self.staff_link_id, include_support=True,
+            )
+        return cache[slot.template.pk, resort_id].free(slot.date, slot.start_time, slot.end_time) >= 1
+
+    def support_contact(self):
+        from Client.site_footer import tenant_has_line_contact
+
+        return 'line' if tenant_has_line_contact(self.tenant) else 'service'
 
     def classes(self, template):
         if not template.shared_class_enabled or not self.ability_level:
@@ -1132,6 +1157,7 @@ class PublicSlotAvailability:
             exclude_staff_link_id=self.staff_link_id, now=self.now,
             shared_class=shared_class, requested_students=self.people_count,
             coach_id=coach_id, coach_busy=coach_busy, free_coaches=free_coaches,
+            include_support=self.include_support,
         )
 
 
@@ -1356,7 +1382,7 @@ class CoachListAPI(APIView):
 
         # This is the customer booking picker, including when staff previews it.
         # Console manual assignment uses a separate, campus-scoped endpoint.
-        coaches = list(Coach.objects.filter(id__in=coach_ids, customer_selectable=True, client=tenant))
+        coaches = list(Coach.objects.filter(id__in=coach_ids, customer_selectable=True, is_support_coach=False, client=tenant))
         # Campus, language and availability follow the scheduler's designated-coach
         # rules, so every coach listed here can actually be scheduled.
         from .scheduler import campus_coach_ids, coach_profile_reasons
@@ -1675,7 +1701,7 @@ class CalculatePriceAPI(APIView):
             coach_id = request.GET.get('coach') or request.GET.get('coach_id')
             coach = selected_coach_for_school(coach_id, template.course_type.category.client_id)
             if coach:
-                if not coach.customer_selectable:
+                if not coach.customer_selectable or coach.is_support_coach:
                     return Response({'error': '這位教練目前不開放指定，請改選其他教練或「不指定教練」'}, status=400)
                 from .scheduler import coach_matches_course_template, course_template_restriction_label
                 if not coach_matches_course_template(coach, template):
@@ -2154,6 +2180,7 @@ class CourseSessionListAPI(APIView):
                                                    coach_id=coach_id, coach_busy=busy)
                 closed_reason = next((r.message_zh for r in reasons if r.code in ('closed', 'started', 'party_too_large')), '')
                 is_full = any(r.code == 'full' for r in reasons)
+                support_available = bool(check_date) and availability.support_available(Slot(tmpl, check_date, session.start_time, session.end_time), reasons)
                 shared_count = shared_class.registered_students if shared_class else 0
                 data.append({
                     'id': session.id,
@@ -2162,6 +2189,7 @@ class CourseSessionListAPI(APIView):
                     'end_time': session.end_time.strftime('%H:%M'),
                     'is_active': session.is_active,
                     'is_full': is_full,
+                    **({'support_available': True, 'support_contact': availability.support_contact()} if support_available else {}),
                     'is_closed': bool(closed_reason),
                     'closed_reason_zh': closed_reason,
                     **({'unavailable_reason_zh': reasons[0].message_zh} if reasons else {}),
@@ -2236,11 +2264,12 @@ class CourseAvailableDatesAPI(APIView):
         sessions = list(tmpl.sessions.filter(is_active=True).values_list('start_time', 'end_time'))
         coach_pool = None if tmpl.shared_class_enabled else PrivateCoachAvailability(
             tmpl, dates, availability.resort.pk if availability.resort else None,
-            exclude_staff_link_id=availability.staff_link_id,
+            exclude_staff_link_id=availability.staff_link_id, include_support=availability.include_support,
         )
         available_dates = []
         unavailable_dates = {}
         shared_class_dates = {}
+        support_days = set()
         for day in dates:
             if day < availability.now.date() or not template_open_on(tmpl, day, availability.now.date()):
                 continue
@@ -2257,6 +2286,8 @@ class CourseAvailableDatesAPI(APIView):
                 )
                 has_available_slot |= not slot_reasons
                 reasons.extend(slot_reasons)
+                if slot_reasons and availability.support_available(Slot(tmpl, day, start, end), slot_reasons):
+                    support_days.add(day_key)
                 if shared_class and not any(reason.code in ('closed', 'started') for reason in slot_reasons):
                     count = shared_class.registered_students
                     shared_class_dates.setdefault(day_key, []).append({
@@ -2274,6 +2305,7 @@ class CourseAvailableDatesAPI(APIView):
             elif reasons:
                 unavailable_dates[day_key] = {
                     'code': reasons[0].code, 'message_zh': reasons[0].message_zh,
+                    **({'support_available': True} if day_key in support_days else {}),
                 }
 
         return Response({
@@ -2286,6 +2318,7 @@ class CourseAvailableDatesAPI(APIView):
             'course_end_date': tmpl.course_end_date.isoformat() if tmpl.course_end_date else None,
             'available_dates': available_dates,
             'unavailable_dates': unavailable_dates,
+            **({'support_contact': availability.support_contact()} if support_days else {}),
             'shared_class_dates': shared_class_dates,
         }, status=status.HTTP_200_OK)
 

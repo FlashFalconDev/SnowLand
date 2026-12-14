@@ -125,7 +125,8 @@ export const fetchAvailableDates = async (
   course_start_date: string | null
   course_end_date: string | null
   available_dates: string[]
-  unavailable_dates?: Record<string, { code: string; message_zh: string }>
+  unavailable_dates?: Record<string, { code: string; message_zh: string; support_available?: boolean }>
+  support_contact?: 'line' | 'service'
   shared_class_dates: Record<string, Array<{
     start_time: string
     end_time: string

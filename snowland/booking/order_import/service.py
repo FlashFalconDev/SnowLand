@@ -208,7 +208,7 @@ def placement_issues(tenant, order, *, prior_slots=None, prior_coaches=None, loc
         # Preview adds preceding orders to the requested count.
         for reason in slot_unavailable_reasons(
             resort_slot(lesson), requested=needed[resort_slot(lesson)],
-            closures=closures, resort_id=lesson.resort.pk,
+            closures=closures, resort_id=lesson.resort.pk, include_support=True,
         ):
             message = (
                 f'{reason.date} {reason.start_time}–{reason.end_time} 名額不足。此單預設跳過，請核對名額。'

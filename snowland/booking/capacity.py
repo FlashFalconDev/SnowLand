@@ -154,12 +154,14 @@ def coachless_service(template):
     return infer_cart_item_service_type(template.course_type, [template.name]) == 'photo'
 
 
-def private_coach_pool(template, resort_id):
+def private_coach_pool(template, resort_id, *, include_support=False):
     """Coaches who may teach this template at the resort.
 
     None: coaches do not bound bookings (no resort, a photography service, or a manually
     scheduled resort/template that never had coaches configured).
     []: coach service without any usable coach, which blocks bookings (free <= 0).
+    Support coaches (is_support_coach) are outside the public online capacity;
+    staff-created orders pass include_support=True to count them.
     """
     from .scheduler import coach_matches_course_template
 
@@ -173,9 +175,12 @@ def private_coach_pool(template, resort_id):
         linked = CoachResort.objects.filter(resort_id=resort_id, coach__client_id=client_id).values('coach_id')
         if not CoachCourseLevel.objects.filter(coach_id__in=linked, course_type=template.course_type).exists():
             return None
-    coaches = list(Coach.objects.filter(
+    coaches = Coach.objects.filter(
         client_id=client_id, pk__in=CoachResort.objects.filter(resort_id=resort_id).values('coach_id'),
-    ).exclude(availability_status='unavailable'))
+    ).exclude(availability_status='unavailable')
+    if not include_support:
+        coaches = coaches.filter(is_support_coach=False)
+    coaches = list(coaches)
     levels = {}
     for level in CoachCourseLevel.objects.filter(
         coach__in=coaches, course_type=template.course_type,
@@ -193,8 +198,8 @@ class PrivateCoachAvailability:
     """Free qualified coaches per interval: pool minus busy coaches and coachless bookings or holds."""
 
     def __init__(self, template, dates, resort_id, *, exclude_group_id=None, paid_only=False,
-                 exclude_staff_link_id=None, exclude_reservation_ids=()):
-        self.pool = private_coach_pool(template, resort_id)
+                 exclude_staff_link_id=None, exclude_reservation_ids=(), include_support=False):
+        self.pool = private_coach_pool(template, resort_id, include_support=include_support)
         if self.pool is None:
             return
         client_id = template.course_type.category.client_id
@@ -298,6 +303,7 @@ def slot_unavailable_reasons(
     slot, *, requested=1, exclude_group_id=None, paid_only=False, exclude_staff_link_id=None,
     exclude_reservation_ids=(), closures=(), resort_id=None, check_capacity=True,
     now=None, coach_id=None, coach_busy=(), shared_class=None, requested_students=None, free_coaches=None,
+    include_support=False,
 ):
     if resort_id is not None and slot.resort_id is None:
         slot = replace(slot, resort_id=resort_id)
@@ -329,6 +335,7 @@ def slot_unavailable_reasons(
                 free_coaches = PrivateCoachAvailability(
                     slot.template, [slot.date], slot.resort_id, exclude_group_id=exclude_group_id, paid_only=paid_only,
                     exclude_staff_link_id=exclude_staff_link_id, exclude_reservation_ids=exclude_reservation_ids,
+                    include_support=include_support,
                 ).free(slot.date, slot.start_time, slot.end_time)
             if free_coaches < requested:
                 reasons.append(slot_reason(
@@ -478,14 +485,14 @@ def concurrent_requests(counts):
     return needed
 
 
-def checkout_conflicts(slots, *, exclude_staff_link_id=None, exclude_reservation_ids=()):
+def checkout_conflicts(slots, *, exclude_staff_link_id=None, exclude_reservation_ids=(), include_support=False):
     counts = Counter(slots)
     needed = concurrent_requests(counts)
     return [
         reason for slot in counts
         for reason in slot_unavailable_reasons(
             slot, requested=needed[slot], exclude_staff_link_id=exclude_staff_link_id,
-            exclude_reservation_ids=exclude_reservation_ids,
+            exclude_reservation_ids=exclude_reservation_ids, include_support=include_support,
         )
     ]
 
@@ -508,7 +515,7 @@ def booking_slot(booking):
     return Slot(template, booking.date, booking.start_time, booking.end_time, booking.reservation.resort_id) if template else None
 
 
-def reschedule_capacity_conflicts(tenant, before, after, *, required_slots=()):
+def reschedule_capacity_conflicts(tenant, before, after, *, required_slots=(), include_support=False):
     """Check additional capacity only, including all retained lessons on those slots."""
     old_counts = Counter(slot for slots in before.values() for slot in slots if slot)
     new_counts = Counter(slot for slots in after.values() for slot in slots if slot)
@@ -520,7 +527,9 @@ def reschedule_capacity_conflicts(tenant, before, after, *, required_slots=()):
     needed = concurrent_requests(new_counts)
     return [
         reason for slot in new_counts if slot in recheck
-        for reason in slot_unavailable_reasons(slot, requested=needed[slot], exclude_reservation_ids=after.keys())
+        for reason in slot_unavailable_reasons(
+            slot, requested=needed[slot], exclude_reservation_ids=after.keys(), include_support=include_support,
+        )
     ]
 
 
@@ -555,7 +564,7 @@ def cart_booking_slots(tenant, cart, *, split_reservations=False):
 
 
 def checkout_booking_conflicts(tenant, requests, *, exclude_staff_link_id=None, check_capacity=None,
-                               validate_sessions=False):
+                               validate_sessions=False, include_support=False):
     """Recheck public or staff requests after the enclosing transaction locks the tenant."""
     lock_booking_resources(
         template_ids={slot.template.pk for slot, _, _ in requests},
@@ -606,7 +615,9 @@ def checkout_booking_conflicts(tenant, requests, *, exclude_staff_link_id=None, 
         # An explicit hold promises the last place even when ordinary private
         # capacity rechecks are disabled for this school.
         private_slots = held_private_slots(tenant, private_slots, exclude_staff_link_id=exclude_staff_link_id)
-    return checkout_conflicts(private_slots, exclude_staff_link_id=exclude_staff_link_id)
+    return checkout_conflicts(
+        private_slots, exclude_staff_link_id=exclude_staff_link_id, include_support=include_support,
+    )
 
 
 def checkout_closure_conflicts(tenant, slots):

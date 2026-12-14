@@ -51,3 +51,18 @@ def validate_site_footer(attrs, instance, tenant):
     if value('status') == 'active' and not value('title').strip():
         raise ValueError('請填寫後台辨識名稱')
     return metadata
+
+
+def tenant_has_line_contact(tenant):
+    """True when the tenant published a valid https LINE link in its site footer."""
+    from .models import SiteContent
+
+    row = SiteContent.objects.filter(client=tenant, location_key='site.footer', status='active').first()
+    link = ((row.metadata or {}).get('social_links') or {}).get('line') if row else ''
+    if not isinstance(link, str) or not link or len(link) > 2000:
+        return False
+    try:
+        url = urlsplit(link)
+        return url.scheme == 'https' and bool(url.hostname) and not url.username and not url.password
+    except ValueError:
+        return False

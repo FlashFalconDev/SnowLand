@@ -368,7 +368,7 @@ def API(request, tunnel, Client_Info=None, client_code=None):
             unavailable_dates = []
             
             if coach_id and coach_id != "any":
-                coaches = Coach.objects.filter(customer_selectable=True)
+                coaches = Coach.objects.filter(customer_selectable=True, is_support_coach=False)
                 if client_code:
                     coaches = coaches.filter(client__internal_code=client_code, client__is_active=True)
                 coach_instance = get_object_or_404(coaches, pk=coach_id)

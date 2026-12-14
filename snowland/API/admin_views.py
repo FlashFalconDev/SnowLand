@@ -2986,7 +2986,7 @@ class OrderAdminViewSet(ModelViewSet):
                 template_ids={slot.template.pk for slots in after_slots.values() for slot in slots if slot},
                 coach_ids={coach_id for _, _, coach_id in coach_requests if coach_id},
             )
-            conflicts = reschedule_capacity_conflicts(instance.client, before_slots, after_slots)
+            conflicts = reschedule_capacity_conflicts(instance.client, before_slots, after_slots, include_support=True)
             if conflicts:
                 return Response(slot_conflict_response(conflicts), status=409)
             busy = manual_assignment_occupancy(
