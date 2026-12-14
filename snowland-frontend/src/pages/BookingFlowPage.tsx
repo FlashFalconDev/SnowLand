@@ -15,7 +15,7 @@ import { useState, useEffect, useMemo, useRef } from 'react'
 import { useSiteLocale } from '../contexts/SiteLocale'
 import CheckoutPolicyConsent from '../components/booking/CheckoutPolicyConsent'
 import DateStatusLegend, { dateStatusExplanation } from '../components/booking/DateStatusLegend'
-import { SUPPORT_FULL_CELL, supportConfirmDone, supportFullNotice } from '../utils/supportFullNotice'
+import { SUPPORT_FULL_CELL, supportFullNotice } from '../utils/supportFullNotice'
 import { CheckoutLearners, type LearnerChoices } from '../components/booking/LearnerSelection'
 import CurrencySelection, { type PaymentCurrencyQuote } from '../components/booking/CurrencySelection'
 import SettlementSummary, { settlementAmount, type OrderSettlement } from '../components/booking/SettlementSummary'
@@ -893,6 +893,8 @@ export default function BookingFlowPage() {
   const [submittedReservation, setSubmittedReservation] = useState<SubmittedReservation | null>(null)
   const [submittedCart, setSubmittedCart] = useState<CartItem[]>([])
   const [createdReservationIds, setCreatedReservationIds] = useState<number[]>([])
+  // 只含可付款的訂單編號；待客服確認的單不能放進付款資訊請求（會回 400）。
+  const [payableReservationIds, setPayableReservationIds] = useState<number[]>([])
   const [paymentAccessTokens, setPaymentAccessTokens] = useState<Record<number, string>>({})
   const [paymentInfoError, setPaymentInfoError] = useState('')
   const [completionNotice, setCompletionNotice] = useState('')
@@ -2066,9 +2068,9 @@ export default function BookingFlowPage() {
   }
 
   const retryPaymentInfo = async () => {
-    if (createdReservationIds.length === 0 || isSubmitting) return
+    if (payableReservationIds.length === 0 || isSubmitting) return
     setIsSubmitting(true)
-    await loadPaymentForCreatedOrder(createdReservationIds, paymentAccessTokens)
+    await loadPaymentForCreatedOrder(payableReservationIds, paymentAccessTokens)
     setIsSubmitting(false)
   }
 
@@ -2150,6 +2152,7 @@ export default function BookingFlowPage() {
       // 部分購物車項目需客服確認（不能付款）：其餘項目照常付款，這幾筆不進付款流程。
       const supportWaitingIds: number[] = response.support_confirmation_group_ids || []
       const payableIds = reservationGroupIds.filter(id => !supportWaitingIds.includes(id))
+      setPayableReservationIds(payableIds)
       if (supportWaitingIds.length > 0 && payableIds.length > 0) {
         showToast(response.msg || '部分訂單需由客服確認後才能付款', 'warning')
       }
@@ -2922,6 +2925,7 @@ export default function BookingFlowPage() {
             setCreatedReservationIds(reservationGroupIds)
             const accessTokens = getPaymentAccessTokensFromResponse(response)
             setPaymentAccessTokens(accessTokens)
+            setPayableReservationIds(reservationGroupIds)
             setSubmittedCart(cart)
             clearCart()
             if (response.requires_payment === false || response.pending_coach_confirmation) {

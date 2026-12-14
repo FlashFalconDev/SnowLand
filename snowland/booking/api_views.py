@@ -119,8 +119,12 @@ def support_confirmation_message(tenant):
 
 def group_awaiting_support_confirmation(group):
     """Flagged lessons stay locked until staff assign a coach (any assignment moves the status)."""
-    return group.reservations.live().filter(
-        requires_support_confirmation=True, status__in=UNASSIGNED_STATUSES,
+    # Locked while unassigned: either the status is still an unassigned one, or no coach is set yet
+    # (so a stray status change from another flow cannot unlock payment early). Cancelled/deleted never lock.
+    return group.reservations.live().filter(requires_support_confirmation=True).exclude(
+        status__in=('cancelled', 'deleted'),
+    ).filter(
+        Q(status__in=UNASSIGNED_STATUSES) | Q(preferred_coach__isnull=True),
     ).exists()
 
 
@@ -145,14 +149,19 @@ def support_confirmation_slots(tenant, cart, conflicts, **kwargs):
         return None
     if checkout_slot_conflicts(tenant, cart, count_support=True, **kwargs):
         return None
-    return {(reason.template_id, reason.date, reason.start_time, reason.end_time) for reason in conflicts}
+    return {
+        (reason.template_id, reason.resort_id, reason.date, reason.start_time, reason.end_time)
+        for reason in conflicts
+    }
 
 
-def cart_item_needs_support(item, support_slots):
+def cart_item_needs_support(item, support_slots, resort_ids=None):
+    resort_id = (resort_ids or {}).get(item.get('resort'))
     for course in item.get('courses') or []:
         try:
             key = (
-                int(course.get('courseTemplateId')), course['date'],
+                int(course.get('courseTemplateId')), resort_id,
+                datetime.strptime(course['date'], '%Y-%m-%d').date().isoformat(),
                 parse_booking_time(course['timeSlotStart']).strftime('%H:%M'),
                 parse_booking_time(course['timeSlotEnd']).strftime('%H:%M'),
             )
@@ -2601,9 +2610,16 @@ class CreateReservationAPI(APIView):
             if conflicts:
                 # Our own coaches are full but a support coach is free: the order is accepted,
                 # staff must confirm it (assign the coach) before the customer may pay.
-                support_slots = support_confirmation_slots(tenant_client, cart_data, conflicts, **conflict_scope)
+                # LINE chat booking keeps the strict full-slot rejection (no support-coach relaxation).
+                strict_channel = getattr(request, 'checkout_consent_channel', None) == 'legacy_chat'
+                support_slots = None if strict_channel else support_confirmation_slots(
+                    tenant_client, cart_data, conflicts, **conflict_scope,
+                )
                 if support_slots is None:
                     return Response(slot_conflict_response(conflicts), status=409)
+            support_resort_ids = dict(Resorts.objects.filter(
+                client=tenant_client, name__in={item.get('resort') for item in cart_data},
+            ).values_list('name', 'pk')) if support_slots else {}
             discount_code = request.data.get('discount_code') or request.data.get('discountCode') or ''
             rebuild_discount_usage(tenant_client)
             discount_summary = calculate_cart_discount_summary(
@@ -2655,7 +2671,7 @@ class CreateReservationAPI(APIView):
                     discount['id'] for discount in item_applied_discounts if 'id' in discount
                 }
                 reservation_groups.append(group)
-                if support_slots and not reservation.shared_course_class_id and cart_item_needs_support(item, support_slots):
+                if support_slots and not reservation.shared_course_class_id and cart_item_needs_support(item, support_slots, support_resort_ids):
                     reservation.requires_support_confirmation = True
                     reservation.status = 'manual_assignment_needed'
                     reservation.save(update_fields=['requires_support_confirmation', 'status'])

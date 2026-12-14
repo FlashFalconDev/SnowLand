@@ -1361,6 +1361,8 @@ const messages: Record<string, { en: string; ja: string }> = {
   '目前額滿，請聯繫客服確認': { en: 'Fully booked for now. Please contact customer support to confirm.', ja: '現在満席です。カスタマーサポートまでお問い合わせください。' },
   '洽客服': { en: 'Ask us', ja: '要問合せ' },
   '需客服確認': { en: 'Staff confirms', ja: 'スタッフ確認' },
+  '此訂單需由客服確認後才成立，確認前暫不開放付款，請聯繫 LINE 客服。': { en: 'This order is confirmed only after our staff review it, and payment is not available until then. Please contact LINE support.', ja: 'このご注文はスタッフの確認後に成立し、それまでお支払いはできません。LINEサポートまでご連絡ください。' },
+  '此訂單需由客服確認後才成立，確認前暫不開放付款，請聯繫客服。': { en: 'This order is confirmed only after our staff review it, and payment is not available until then. Please contact customer support.', ja: 'このご注文はスタッフの確認後に成立し、それまでお支払いはできません。カスタマーサポートまでご連絡ください。' },
   '您的訂單已建立，需由客服確認後才成立，確認前無法付款，請聯繫 LINE 客服。': { en: 'Your order has been created. It is confirmed only after our staff review it, and you cannot pay until then. Please contact LINE support.', ja: 'ご注文を受け付けました。スタッフの確認後に成立し、それまでお支払いはできません。LINEサポートまでご連絡ください。' },
   '您的訂單已建立，需由客服確認後才成立，確認前無法付款，請聯繫客服。': { en: 'Your order has been created. It is confirmed only after our staff review it, and you cannot pay until then. Please contact customer support.', ja: 'ご注文を受け付けました。スタッフの確認後に成立し、それまでお支払いはできません。カスタマーサポートまでご連絡ください。' },
   '此訂單需由客服確認並安排教練後才成立，現在不需要付款。': { en: 'This order is confirmed once our staff arrange a coach. No payment is needed now.', ja: 'このご注文はスタッフが講師を手配した後に成立します。今はお支払い不要です。' },

@@ -45,6 +45,13 @@ class SlotUnavailable:
     template_name: str
     occupied: int | None
     capacity: int | None
+    resort_id: int | None = None
+
+    def as_public_dict(self):
+        # resort_id is internal (used to match support-coach slots per resort), not part of the API payload.
+        data = asdict(self)
+        data.pop('resort_id', None)
+        return data
 
 
 def active_staff_link_holds(*, client_id):
@@ -287,6 +294,7 @@ def slot_reason(slot, code, message, *, occupied=None, capacity=None):
         code=code, message_zh=message, date=slot.date.isoformat(),
         start_time=slot.start_time.strftime('%H:%M'), end_time=slot.end_time.strftime('%H:%M'),
         template_id=slot.template.pk, template_name=slot.template.name, occupied=occupied, capacity=capacity,
+        resort_id=slot.resort_id,
     )
 
 
@@ -641,7 +649,7 @@ def slot_conflict_response(conflicts):
                  'coach_occupied': 'coach_occupied', 'full': 'slot_full',
                  'party_too_large': 'party_too_large'}[conflicts[0].code],
         'message': conflicts[0].message_zh,
-        'conflicts': [asdict(reason) for reason in conflicts],
+        'conflicts': [reason.as_public_dict() for reason in conflicts],
     }
 
 
@@ -696,7 +704,7 @@ def record_paid_capacity_conflict(group, payment, *, user=None):
 
         stored['capacity_conflict'] = {
             'detected_at': timezone.now().isoformat(),
-            'conflicts': [asdict(reason) for reason in conflicts],
+            'conflicts': [reason.as_public_dict() for reason in conflicts],
         }
         payment.DataJSON = stored
         payment.save(update_fields=['DataJSON', 'updated_at'])

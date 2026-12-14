@@ -10,7 +10,7 @@ from rest_framework.test import APIClient
 from Client.models import Client, SiteContent
 from Coach.models import Coach
 from . import tests_capacity_recheck as capacity_fixtures
-from .api_views import SUPPORT_CONFIRMATION_CODE, get_group_payment_hold
+from .api_views import SUPPORT_CONFIRMATION_CODE, cart_item_needs_support, get_group_payment_hold, group_awaiting_support_confirmation
 from .models import Payment, Reservation, ReservationGroup
 from .tasks import auto_cancel_unpaid_reservations, expire_unpaid_payment
 from . import tests_support_coach
@@ -276,3 +276,89 @@ class SupportPaymentHoldTests(TestCase):
         self.assertEqual(reservation.status, 'created')
         self.assertFalse(reservation.requires_support_confirmation)
         self.assertEqual(get_group_payment_hold(reservation.group), (None, None))
+
+    # ---- 第 1 輪審查修正 ----
+
+    def test_non_zero_padded_date_is_still_flagged(self):
+        """日期 2026-1-5 與 2026-01-05 是同一天：不能因格式不同繞過標記與付款鎖。"""
+        self.fill_own_coaches()
+        self.support()
+        day = self.day
+        body = deepcopy(self.payload)
+        body['cart'][0]['courses'][0]['date'] = f'{day.year}-{day.month}-{day.day}'
+        response = self.api.post(self.submit_url, body, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        reservation = Reservation.objects.get(group_id=response.data['reservation_group_ids'][0])
+        self.assertTrue(reservation.requires_support_confirmation)
+        self.assertEqual(reservation.status, 'manual_assignment_needed')
+        self.assertEqual(get_group_payment_hold(reservation.group)[1], SUPPORT_CONFIRMATION_CODE)
+
+    def test_cart_item_needs_support_normalizes_the_date_and_matches_the_resort(self):
+        item = {'resort': 'A', 'courses': [{
+            'courseTemplateId': 7, 'date': '2026-1-5', 'timeSlotStart': '09:00', 'timeSlotEnd': '13:00',
+        }]}
+        slots = {(7, 11, '2026-01-05', '09:00', '13:00')}
+        self.assertTrue(cart_item_needs_support(item, slots, {'A': 11}))
+        self.assertFalse(cart_item_needs_support(item, slots, {'A': 12}), '同模板同時段但不同雪場不算')
+        self.assertFalse(cart_item_needs_support({**item, 'resort': 'B'}, slots, {'A': 11}))
+
+    def test_full_slot_with_forged_flag_and_no_support_coach_is_still_rejected(self):
+        self.fill_own_coaches()
+        before = self.counts()
+        body = {**self.payload, 'support_confirmation_needed': True, 'requires_support_confirmation': True}
+        response = self.api.post(self.submit_url, body, format='json')
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(self.counts(), before)
+
+    # ---- 鎖的判斷 ----
+
+    def test_lock_holds_while_unassigned_even_if_status_was_changed_elsewhere(self):
+        _, group, _ = self.support_order()
+        Reservation.objects.filter(group=group).update(status='form_filled')  # 舊流程改了狀態，但還沒指派教練
+        self.assertTrue(group_awaiting_support_confirmation(group))
+        self.assertEqual(get_group_payment_hold(group)[1], SUPPORT_CONFIRMATION_CODE)
+
+    def test_lock_releases_after_assignment_and_ignores_cancelled(self):
+        support, group, _ = self.support_order()
+        self.assertEqual(self.assign(support.pk, group).status_code, 200)
+        self.assertFalse(group_awaiting_support_confirmation(group))
+        Reservation.objects.filter(group=group).update(preferred_coach=None, status='cancelled')
+        self.assertFalse(group_awaiting_support_confirmation(group))
+        Reservation.objects.filter(group=group).update(status='deleted')
+        self.assertFalse(group_awaiting_support_confirmation(group))
+
+    # ---- 其他付款入口與通知 ----
+
+    def test_admin_payment_entries_and_legacy_payment_reject_before_assignment(self):
+        _, group, _ = self.support_order()
+        admin = self.admin_client()
+        link = admin.get(f'/api/admin/snowland/orders/{group.pk}/payment-link/')
+        self.assertIn(link.status_code, (400, 409), link.content)
+        card = admin.put(f'/api/admin/snowland/orders/{group.pk}/card-payment/', {}, format='json')
+        self.assertIn(card.status_code, (400, 409), card.content)
+        legacy = self.api.post('/booking/api/process_payment/', {
+            'reservation_group_id': group.pk, 'payment_type': 'bank_transfer', 'sender_account': '12345',
+        }, format='json')
+        self.assertIn(legacy.status_code, (400, 401, 403, 404, 409), legacy.content)
+        self.assertEqual(group.payments.get().status, 'unpaid')
+
+    def test_order_created_notification_waits_for_the_assignment(self):
+        from unittest import mock
+        with mock.patch('booking.operations.schedule_group_notifications') as schedule:
+            support, group, _ = self.support_order()
+            created = [call for call in schedule.call_args_list if call.args[1:2] == ('order_created',)]
+            self.assertEqual(created, [], '下單時不寄訂單成立通知')
+            self.assertEqual(self.assign(support.pk, group).status_code, 200)
+            created = [call for call in schedule.call_args_list if call.args[1:2] == ('order_created',)]
+            self.assertEqual(len(created), 1, '指派後才寄')
+
+    def test_sync_without_a_payment_row_creates_it_and_sends_order_created(self):
+        from unittest import mock
+        from .operations import sync_group_payment_window
+        support, group, _ = self.support_order()
+        self.assertEqual(self.assign(support.pk, group).status_code, 200)
+        group.payments.all().delete()
+        with mock.patch('booking.operations.schedule_group_notifications') as schedule:
+            payment = sync_group_payment_window(group)
+        self.assertIsNotNone(payment)
+        schedule.assert_called_once_with(group, 'order_created')

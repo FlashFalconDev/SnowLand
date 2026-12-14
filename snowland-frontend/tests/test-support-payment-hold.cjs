@@ -47,6 +47,11 @@ assert.match(member,/awaiting_support_confirmation: '訂單待客服確認'/)
 assert.match(member,/awaiting_support_confirmation: '訂單需由客服確認後才成立/)
 assert.match(member,/canPay = order\.payment_status === 'unpaid' && !order\.payment_hold_status/,'有 hold 狀態就不顯示付款按鈕')
 assert.match(read('src/admin/pages/OrdersPage.tsx'),/data-testid="support-confirmation-badge"/)
+assert.match(read('src/admin/pages/OrdersPage.tsx'),/reservations\.find\(\(r\) => r\.requires_support_confirmation/,'列表徽章看任一筆，不只第一筆')
+assert.doesNotMatch(read('src/admin/pages/OrdersPage.tsx'),/getReservationPill\(order\.reservations\[0\]\)|getReservationPill\(firstR\)/)
+assert.match(source,/retryPaymentInfo[\s\S]{0,200}payableReservationIds/,'重試只帶可付款的訂單編號')
+assert.doesNotMatch(source,/loadPaymentForCreatedOrder\(createdReservationIds/)
+assert.doesNotMatch(source,/supportConfirmDone/,'未使用的 import 已移除')
 
 // 不自動重送：新增的畫面程式不可出現輪詢或自動重試。
 for(const file of ['src/pages/BookingFlowPage.tsx','src/utils/supportFullNotice.ts'])
@@ -54,6 +59,6 @@ for(const file of ['src/pages/BookingFlowPage.tsx','src/utils/supportFullNotice.
 
 // 三語翻譯都在。
 const locale=read('src/utils/siteLocale.ts')
-for(const key of [notice.SUPPORT_FULL_LINE,notice.SUPPORT_FULL_SERVICE,notice.SUPPORT_CONFIRM_DONE_LINE,notice.SUPPORT_CONFIRM_DONE_SERVICE,notice.SUPPORT_FULL_CELL,'訂單待客服確認','訂單已建立，需客服確認'])
+for(const key of [notice.SUPPORT_FULL_LINE,notice.SUPPORT_FULL_SERVICE,notice.SUPPORT_CONFIRM_DONE_LINE,notice.SUPPORT_CONFIRM_DONE_SERVICE,notice.SUPPORT_FULL_CELL,'訂單待客服確認','訂單已建立，需客服確認','此訂單需由客服確認後才成立，確認前暫不開放付款，請聯繫 LINE 客服。','此訂單需由客服確認後才成立，確認前暫不開放付款，請聯繫客服。'])
   assert.ok(locale.includes(`'${key}': { en:`),`缺少翻譯：${key}`)
 console.log('support payment hold frontend ok')
