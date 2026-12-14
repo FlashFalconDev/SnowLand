@@ -476,10 +476,14 @@ export async function setOrderSchedulingLock(orderId: number, reservationId: num
   return await adminApi.put(`/orders/${orderId}/reservations/${reservationId}/scheduling-lock/`, { locked }) as unknown as ActionResp
 }
 
-export interface GroupMergeTarget { id: number; label: string; eligible: boolean; reason: string; coach: string }
+export type GroupMergeMode = 'merge' | 'same_coach'
+export interface GroupMergeTarget {
+  id: number; label: string; eligible: boolean; reason: string; coach: string
+  same_coach_eligible?: boolean; same_coach_reason?: string
+}
 export interface GroupMergeResult {
   order_id: number; source_reservation_id: number; target_reservation_id: number
-  moved_bookings: number; order_total: number; booking_count: number; coach_id: number | null
+  moved_bookings?: number; order_total: number; booking_count?: number; coach_id: number | null
 }
 
 /** 併入同組：只在員工點開視窗時查一次，列出同訂單內各目標與不能併的原因。 */
@@ -488,9 +492,9 @@ export async function fetchGroupMergeTargets(orderId: number, sourceReservationI
   return res.data.targets
 }
 
-export async function mergeOrderGroups(orderId: number, sourceReservationId: number, targetReservationId: number) {
+export async function mergeOrderGroups(orderId: number, sourceReservationId: number, targetReservationId: number, mode: GroupMergeMode = 'merge') {
   return await adminApi.post(`/orders/${orderId}/group-merge/`, {
-    source_reservation_id: sourceReservationId, target_reservation_id: targetReservationId,
+    source_reservation_id: sourceReservationId, target_reservation_id: targetReservationId, mode,
   }) as unknown as ActionResp & { data: GroupMergeResult }
 }
 

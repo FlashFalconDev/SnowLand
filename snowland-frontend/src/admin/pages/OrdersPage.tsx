@@ -35,7 +35,7 @@ import { formatPaymentValue, quoteJpyPreview } from '../../utils/settlementPrevi
 import { useAdminDialog } from '../hooks/useAdminDialog'
 import BulkRescheduleDialog from '../components/BulkRescheduleDialog'
 import GroupMergeDialog from '../components/GroupMergeDialog'
-import { groupMergeErrorMessage } from '../groupMerge'
+import { groupMergeErrorMessage, type GroupMergeChoice } from '../groupMerge'
 import { BULK_RESCHEDULE_LIMIT, filtersFromList, hasBulkReschedulable, mergeRetryResult, retrySelection, selectOrderPage, toggleOrderSelection } from '../bulkReschedule'
 
 const PRIMARY = '#8b5cf6'
@@ -850,7 +850,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
     onError: (error) => notify.error(groupMergeErrorMessage(error)),
   })
   const confirmGroupMerge = useMutation({
-    mutationFn: ({ sourceId, targetId }: { sourceId: number; targetId: number }) => mergeOrderGroups(order.id, sourceId, targetId),
+    mutationFn: ({ sourceId, targetId, mode }: { sourceId: number; targetId: number; mode: GroupMergeChoice }) => mergeOrderGroups(order.id, sourceId, targetId, mode),
     onSuccess: async (response) => {
       setGroupMerge(null)
       await qc.invalidateQueries({ queryKey: ['admin', 'orders'] })
@@ -1735,7 +1735,8 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
       {singleReschedule.dialog}
       {groupMerge && <GroupMergeDialog sourceLabel={groupMerge.label} targets={groupMerge.targets} busy={confirmGroupMerge.isPending}
         error={groupMerge.error} onClose={() => setGroupMerge(null)}
-        onConfirm={targetId => confirmGroupMerge.mutate({ sourceId: groupMerge.sourceId, targetId })} />}
+        onClearError={() => setGroupMerge(current => current && { ...current, error: '' })}
+        onConfirm={(targetId, mode) => confirmGroupMerge.mutate({ sourceId: groupMerge.sourceId, targetId, mode })} />}
       {amending && <OrderAmendmentDialog orderId={order.id} onClose={() => setAmending(false)} paymentsHref={paymentsHref}
         canNegotiate={canEdit && mayReconcile} />}
       {/* Email Modal */}
