@@ -105,6 +105,25 @@ PENDING_COACH_CONFIRMATION_MESSAGE = '訂單已建立，但部分課程需要教
 SCHEDULING_FAILED_PAYMENT_MESSAGE = '訂單已建立但自動排課失敗，確認排課前暫不開放付款。'
 
 
+SUPPORT_CONFIRMATION_CODE = 'awaiting_support_confirmation'
+UNASSIGNED_STATUSES = ('created', 'manual_assignment_needed')
+
+
+def support_confirmation_message(tenant):
+    """Customer wording: LINE only when the tenant published a LINE link."""
+    from Client.site_footer import tenant_has_line_contact
+
+    contact = '請聯繫 LINE 客服' if tenant_has_line_contact(tenant) else '請聯繫客服'
+    return f'此訂單需由客服確認後才成立，確認前暫不開放付款，{contact}。'
+
+
+def group_awaiting_support_confirmation(group):
+    """Flagged lessons stay locked until staff assign a coach (any assignment moves the status)."""
+    return group.reservations.live().filter(
+        requires_support_confirmation=True, status__in=UNASSIGNED_STATUSES,
+    ).exists()
+
+
 def has_pending_coach_confirmation(reservations):
     return any(
         getattr(reservation, 'status', None) == 'pending_coach_confirmation'
@@ -114,6 +133,34 @@ def has_pending_coach_confirmation(reservations):
 
 def group_has_pending_coach_confirmation(group):
     return group.reservations.live().filter(status='pending_coach_confirmation').exists()
+
+
+def support_confirmation_slots(tenant, cart, conflicts, **kwargs):
+    """Slots that are full only for our own coaches while a support coach is free.
+
+    None when anything else blocks the order (closed, started, busy, party too large, or no support
+    coach either), so the caller keeps rejecting it. The recheck runs on the server; the browser flag is never trusted.
+    """
+    if not conflicts or any(reason.code != 'full' for reason in conflicts):
+        return None
+    if checkout_slot_conflicts(tenant, cart, count_support=True, **kwargs):
+        return None
+    return {(reason.template_id, reason.date, reason.start_time, reason.end_time) for reason in conflicts}
+
+
+def cart_item_needs_support(item, support_slots):
+    for course in item.get('courses') or []:
+        try:
+            key = (
+                int(course.get('courseTemplateId')), course['date'],
+                parse_booking_time(course['timeSlotStart']).strftime('%H:%M'),
+                parse_booking_time(course['timeSlotEnd']).strftime('%H:%M'),
+            )
+        except (TypeError, ValueError, KeyError):
+            continue
+        if key in support_slots:
+            return True
+    return False
 
 
 def get_group_payment_hold(group, *, check_capacity=False):
@@ -126,6 +173,8 @@ def get_group_payment_hold(group, *, check_capacity=False):
     if group.reservations.live().filter(status='auto_assignment_failed').exists():
         return SCHEDULING_FAILED_PAYMENT_MESSAGE, 'scheduling_failed'
     payment = group.payments.live().order_by('-created_at', '-pk').first()
+    if (payment is None or payment.status == 'unpaid') and group_awaiting_support_confirmation(group):
+        return support_confirmation_message(group.client), SUPPORT_CONFIRMATION_CODE
     if payment and payment.status == 'unpaid' and group.payments.live().exclude(pk=payment.pk).filter(status__in=['paid','pending','refunded']).exists():
         return '此訂單有既有收款或退款紀錄，請先聯絡客服核對；請勿再次付款', 'payment_records_review'
     if payment and payment.status == 'expired':
@@ -146,13 +195,15 @@ def payment_hold_response(message, hold_status):
     return Response(data, status=400)
 
 
-def checkout_slot_conflicts(tenant, cart, *, split_reservations=False, exclude_staff_link_id=None, staff_campus_id=None):
+def checkout_slot_conflicts(tenant, cart, *, split_reservations=False, exclude_staff_link_id=None, staff_campus_id=None,
+                            count_support=False):
     """staff_campus_id: the open staff link's campus. Support coaches count only when every
-    cart resort belongs to that campus."""
-    include_support = False
+    cart resort belongs to that campus. count_support: also count support coaches (used to find
+    orders that can only be fulfilled by one, which staff must confirm before payment)."""
+    include_support = count_support
     if exclude_staff_link_id is not None and staff_campus_id is not None:
         names = {item.get('resort') for item in cart}
-        include_support = bool(names) and not (names - set(
+        include_support = include_support or bool(names) and not (names - set(
             Resorts.objects.filter(client=tenant, campuses__pk=staff_campus_id, name__in=names).values_list('name', flat=True),
         ))
     return checkout_booking_conflicts(
@@ -2541,12 +2592,18 @@ class CreateReservationAPI(APIView):
                     contact_info['policy_acceptance'] = accepted_checkout_policies(tenant_client, request.data.get('policy_acceptance'))
                 except ValueError as exc:
                     return Response({'code': 400, 'msg': str(exc)}, status=400)
-            conflicts = checkout_slot_conflicts(
-                tenant_client, cart_data, exclude_staff_link_id=staff_link.pk if staff_link else None,
-                staff_campus_id=staff_link.campus_id if staff_link else None,
-            )
+            conflict_scope = {
+                'exclude_staff_link_id': staff_link.pk if staff_link else None,
+                'staff_campus_id': staff_link.campus_id if staff_link else None,
+            }
+            conflicts = checkout_slot_conflicts(tenant_client, cart_data, **conflict_scope)
+            support_slots = set()
             if conflicts:
-                return Response(slot_conflict_response(conflicts), status=409)
+                # Our own coaches are full but a support coach is free: the order is accepted,
+                # staff must confirm it (assign the coach) before the customer may pay.
+                support_slots = support_confirmation_slots(tenant_client, cart_data, conflicts, **conflict_scope)
+                if support_slots is None:
+                    return Response(slot_conflict_response(conflicts), status=409)
             discount_code = request.data.get('discount_code') or request.data.get('discountCode') or ''
             rebuild_discount_usage(tenant_client)
             discount_summary = calculate_cart_discount_summary(
@@ -2598,6 +2655,10 @@ class CreateReservationAPI(APIView):
                     discount['id'] for discount in item_applied_discounts if 'id' in discount
                 }
                 reservation_groups.append(group)
+                if support_slots and not reservation.shared_course_class_id and cart_item_needs_support(item, support_slots):
+                    reservation.requires_support_confirmation = True
+                    reservation.status = 'manual_assignment_needed'
+                    reservation.save(update_fields=['requires_support_confirmation', 'status'])
                 if reward.get('discount') and (reservation.discount_amount < item_discount_amount or reservation.payment_amount <= 0):
                     raise ValueError('課程價格已變更，請重新試算紅利折抵')
                 start_order_loyalty(group, loyalty_revision, loyalty_rules, **reward)
@@ -2632,7 +2693,7 @@ class CreateReservationAPI(APIView):
             # 只有當雪場啟用自動排課時才進行（包括指定教練的預約也需要檢查衝突）
             reservations_need_scheduling = []
             for resv in created_reservations:
-                if resv.shared_course_class_id:
+                if resv.shared_course_class_id or resv.requires_support_confirmation:
                     continue
                 if resv.resort and resv.resort.auto_scheduling_enabled:
                     reservations_need_scheduling.append(resv)
@@ -2727,6 +2788,7 @@ class CreateReservationAPI(APIView):
             from snowland.settings import PAYMENT_HOST
 
             payment_urls = []
+            support_group_ids = []
             groups_to_pay = list(reservation_groups)
             for shared_class in shared_classes.values():
                 if shared_class.status == 'ready':
@@ -2742,15 +2804,21 @@ class CreateReservationAPI(APIView):
                 else:
                     # 創建付款記錄
                     from .operations import payment_expiration_for, resolve_payment_account, schedule_group_notifications
+                    awaiting_support = group_awaiting_support_confirmation(group)
                     payment = Payment.objects.create(
                         reservation_group=group,
                         user=group.user,
                         status='unpaid',
                         payment_method='TT',  # 預設為匯款，用戶可在付款頁面選擇
                         payment_account=resolve_payment_account(group),
-                        expires_at=payment_expiration_for(group),
+                        # 等客服確認期間不計時；指派後 sync_group_payment_window 才開始算付款期限。
+                        expires_at=None if awaiting_support else payment_expiration_for(group),
                         DataJSON={'contact': group.booking_contact}
                     )
+                    if awaiting_support:
+                        # 付款連結的「訂單成立」通知等客服指派教練後才寄出。
+                        support_group_ids.append(group.pk)
+                        continue
                     schedule_group_notifications(group, 'order_created')
 
                     # 生成付款URL
@@ -2772,6 +2840,13 @@ class CreateReservationAPI(APIView):
                 'scheduling_failed': False
             }
 
+            if support_group_ids:
+                response_data['support_confirmation_needed'] = True
+                response_data['support_confirmation_group_ids'] = support_group_ids
+                response_data['msg'] = support_confirmation_message(tenant_client)
+            if support_group_ids and not payment_urls:
+                response_data['requires_payment'] = False
+                return Response(response_data, status=status.HTTP_200_OK)
             if len(payment_urls) == 1:
                 # 單一預約組，直接返回payment_url
                 response_data['payment_url'] = payment_urls[0]['payment_url']
@@ -3259,6 +3334,8 @@ class MemberCenterAPI(APIView):
                     payment_hold_status = 'pending_coach_approval'
                 elif group.reservations.live().filter(status='auto_assignment_failed').exists():
                     payment_hold_status = 'scheduling_failed'
+                elif group_awaiting_support_confirmation(group):
+                    payment_hold_status = SUPPORT_CONFIRMATION_CODE
                 elif payment and group.payments.live().exclude(pk=payment.pk).filter(status__in=['paid','pending','refunded']).exists():
                     payment_hold_status = 'payment_records_review'
                 elif payment and payment.expires_at and payment.expires_at <= timezone.now():

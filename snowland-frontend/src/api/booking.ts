@@ -299,6 +299,8 @@ export interface CreateReservationResponse {
   reservation_group_ids: number[]
   scheduling_failed?: boolean
   pending_coach_confirmation?: boolean
+  support_confirmation_needed?: boolean
+  support_confirmation_group_ids?: number[]
   conflict_details?: any
   requires_payment?: boolean
   shared_class_status?: 'collecting' | 'ready'

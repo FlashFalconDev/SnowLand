@@ -221,6 +221,10 @@ class Reservation(SoftDeleteModel):
     # is_preferred_coach = True 代表使用者要「指定」教練
     is_preferred_coach = models.BooleanField(default=False)
     scheduling_locked = models.BooleanField(default=False, db_default=False, editable=False)
+    # 自家教練額滿、只靠支援教練才成立的訂單：客服指派教練前不開放付款（狀態仍是 created／manual_assignment_needed）。
+    requires_support_confirmation = models.BooleanField(
+        default=False, db_default=False, verbose_name='需客服以支援教練確認',
+    )
     assignment_unpublished_until = models.DateTimeField(null=True, blank=True, editable=False)
     preferred_coach = models.ForeignKey(
         'Coach.Coach',  # <--- 改成字串

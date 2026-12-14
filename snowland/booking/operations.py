@@ -235,6 +235,9 @@ def sync_group_payment_window(group):
     if payment.expires_at is None:
         payment.expires_at = payment_expiration_for(group)
         payment.save(update_fields=['expires_at'])
+        if active.filter(requires_support_confirmation=True).exists():
+            # 客服剛確認教練：此刻才寄「訂單成立」付款通知，付款期限也從現在開始。
+            schedule_group_notifications(group, 'order_created')
     return payment
 
 

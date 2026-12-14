@@ -1430,6 +1430,9 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                   {reservationStatusPill.label}
                 </span>
                 {r.status === 'manually_assigned' && <span className="text-xs text-gray-600 dark:text-gray-300">保留現有教練，要重新安排請用修改排課</span>}
+                {r.requires_support_confirmation && ['created', 'manual_assignment_needed'].includes(r.status) && <span data-testid="support-confirmation-badge" className="rounded-full bg-rose-100 px-2.5 py-1 text-xs font-medium text-rose-800 dark:bg-rose-900/40 dark:text-rose-100">
+                  需支援教練確認（指派後客人才能付款）
+                </span>}
                 {r.scheduling_locked && <span className="rounded-full bg-amber-100 px-2.5 py-1 text-xs font-medium text-amber-900 dark:bg-amber-900/40 dark:text-amber-100">
                   已鎖定自動重排
                 </span>}

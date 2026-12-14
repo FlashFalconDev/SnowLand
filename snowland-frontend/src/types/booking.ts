@@ -143,6 +143,9 @@ export interface Course {
   timeSlotStart: string
   timeSlotEnd: string
   price: number | null // null 表示計算中
+  // 僅供畫面提醒：自家教練額滿、靠支援教練，需客服確認後才成立。後端會自己重新判斷，不信任這個旗標。
+  supportConfirmation?: boolean
+  supportContact?: string
 }
 
 // 預約組（一個預約可以包含多堂課）
