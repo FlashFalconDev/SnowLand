@@ -1501,7 +1501,8 @@ export default function BookingFlowPage() {
       if (dateInfo?.course_start_date && dateKey < dateInfo.course_start_date) return true
       if (dateInfo?.course_end_date && dateKey > dateInfo.course_end_date) return true
       if (Array.isArray(dateInfo?.available_dates) && dateInfo?.month === dateKey.slice(0, 7)) {
-        return !available.has(dateKey)
+        // 額滿但支援教練有空的日子仍可選（下單後由客服確認）。
+        return !available.has(dateKey) && !dateInfo.unavailable_dates?.[dateKey]?.support_available
       }
       return false
     })
@@ -3648,7 +3649,7 @@ function Step2SkiConfiguration({
                     aria-label={[dateKey, reasonText || sharedLabel, disabled && !reason ? t('不可預約') : ''].filter(Boolean).join(' · ')}
                     title={reasonText}
                     aria-pressed={Boolean(selected)}
-                    className={`flex ${selectedTemplateInfo?.shared_class_enabled ? 'min-h-14 flex-col' : 'h-11'} items-center justify-center rounded-sm border text-sm font-semibold transition-colors ${
+                    className={`flex ${selectedTemplateInfo?.shared_class_enabled || supportFull ? 'min-h-14 flex-col' : 'h-11'} items-center justify-center rounded-sm border text-sm font-semibold transition-colors ${
                       selected
                         ? 'border-[#2b5f8f] bg-[#2b5f8f] text-white'
                         : disabled

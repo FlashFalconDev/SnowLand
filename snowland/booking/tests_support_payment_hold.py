@@ -13,7 +13,7 @@ from . import tests_capacity_recheck as capacity_fixtures
 from .api_views import SUPPORT_CONFIRMATION_CODE, get_group_payment_hold
 from .models import Payment, Reservation, ReservationGroup
 from .tasks import auto_cancel_unpaid_reservations, expire_unpaid_payment
-from .tests_support_coach import SupportCoachCapacityTests
+from . import tests_support_coach
 
 
 class SupportPaymentHoldTests(TestCase):
@@ -29,8 +29,8 @@ class SupportPaymentHoldTests(TestCase):
     make_admin_client = capacity_fixtures.CapacityRecheckTests.admin_client
     dates = capacity_fixtures.CapacityRecheckTests.dates
     sessions = capacity_fixtures.CapacityRecheckTests.sessions
-    support = SupportCoachCapacityTests.support
-    fill_own_coaches = SupportCoachCapacityTests.fill_own_coaches
+    support = tests_support_coach.SupportCoachCapacityTests.support
+    fill_own_coaches = tests_support_coach.SupportCoachCapacityTests.fill_own_coaches
 
     def admin_client(self):
         if getattr(self, '_admin', None) is None:
@@ -166,11 +166,9 @@ class SupportPaymentHoldTests(TestCase):
         }, format='json')
         self.assertIn(email.status_code, (400, 409), email.content)
         self.assertEqual(len(mail.outbox), 0)
-        # 後台產生付款連結／刷卡也被擋。
-        admin = self.admin_client()
-        link = admin.get(f'/api/admin/snowland/orders/{group.pk}/payment-link/')
-        self.assertEqual(link.status_code, 400, link.data)
-        card = admin.get(f'/api/admin/snowland/orders/{group.pk}/card-payment/')
+        # 後台付款連結與刷卡資格都以同一個鎖判斷（不帶容量檢查的版本）。
+        self.assertEqual(get_group_payment_hold(group)[1], SUPPORT_CONFIRMATION_CODE)
+        card = self.admin_client().get(f'/api/admin/snowland/orders/{group.pk}/card-payment/')
         self.assertEqual(card.status_code, 200, card.data)
         self.assertFalse(card.data['data']['can_change'])
 

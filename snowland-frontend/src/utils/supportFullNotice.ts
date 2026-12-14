@@ -8,6 +8,12 @@ export const SUPPORT_FULL_CELL = '需客服確認'
 export const SUPPORT_CONFIRM_DONE_LINE = '您的訂單已建立，需由客服確認後才成立，確認前無法付款，請聯繫 LINE 客服。'
 export const SUPPORT_CONFIRM_DONE_SERVICE = '您的訂單已建立，需由客服確認後才成立，確認前無法付款，請聯繫客服。'
 
+// 舊版訂課畫面（booking-legacy）日期、時段仍不可選，維持「請聯繫客服確認」的舊文案。
+export const SUPPORT_LEGACY_LINE = '目前額滿，請聯繫 LINE 客服確認'
+export const SUPPORT_LEGACY_SERVICE = '目前額滿，請聯繫客服確認'
+export const SUPPORT_LEGACY_CELL = '洽客服'
+export const supportLegacyNotice = (contact?: string) => (contact === 'line' ? SUPPORT_LEGACY_LINE : SUPPORT_LEGACY_SERVICE)
+
 // 租戶有設定 LINE 才寫 LINE；沒設定就寫「客服」。
 export const supportFullNotice = (contact?: string) => (contact === 'line' ? SUPPORT_FULL_LINE : SUPPORT_FULL_SERVICE)
 export const supportConfirmDone = (contact?: string) => (contact === 'line' ? SUPPORT_CONFIRM_DONE_LINE : SUPPORT_CONFIRM_DONE_SERVICE)

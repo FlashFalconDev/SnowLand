@@ -4,7 +4,7 @@ import { fetchCourseSessions, calculatePrice } from '@/api/booking'
 import { Course, CourseSession } from '@/types/booking'
 import { Clock, CheckCircle, Plus, ShoppingCart } from 'lucide-react'
 import Toast from '@/components/ui/Toast'
-import { supportFullNotice } from '@/utils/supportFullNotice'
+import { supportLegacyNotice } from '@/utils/supportFullNotice'
 import { useToast } from '@/hooks/useToast'
 
 interface TimeSlotSelectorProps {
@@ -262,7 +262,7 @@ export default function TimeSlotSelector({
                       {formatTime(session.end_time)}
                     </h3>
                     <p className="mt-1 text-sm text-gray-600">
-                      {!isBookable(session) ? session.support_available ? supportFullNotice(session.support_contact) : session.unavailable_reason_zh || '此時段不可預約' : selectedSessionId === session.id
+                      {!isBookable(session) ? session.support_available ? supportLegacyNotice(session.support_contact) : session.unavailable_reason_zh || '此時段不可預約' : selectedSessionId === session.id
                         ? '✓ 已選擇此時段'
                         : '點擊選擇此時段'}
                     </p>
