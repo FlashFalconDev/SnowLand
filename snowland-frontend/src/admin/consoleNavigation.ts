@@ -38,7 +38,9 @@ export const consoleNavigation = [
     { path: 'orders/bank-reconcile', label: '銀行對帳', access: '@bank-reconcile' },
     { path: 'orders/refunds', label: '取消與退款', access: 'order_refunds' },
     { path: 'orders/import', label: '匯入已購訂單', access: '@order-import' },
+    { path: 'orders/date-backfill', label: '補原始訂購日期', access: '@order-import' },
     { path: 'orders/export', label: '匯出訂單', access: 'order_export' },
+    { path: 'orders/monthly-report', label: '訂課月報', access: 'order_export' },
   ] },
   { id: 'support', label: '客服與通知', icon: MessageCircle, pages: [
     { path: 'contact-inbox', label: '官網聯絡收件', access: 'contact_inbox' },

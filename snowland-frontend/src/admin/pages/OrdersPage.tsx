@@ -599,10 +599,10 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
                         {order.cancellation?.status === 'requested' && <div className="mt-1 text-xs font-medium text-amber-700 dark:text-amber-300">申請取消・待審核</div>}
                       </td>
                       <td className="px-5 py-3 text-gray-600 dark:text-gray-300 hidden md:table-cell whitespace-nowrap">
-                        {order.created_at ? (
+                        {(order.original_ordered_at || order.created_at) ? (
                           <>
-                            <div>{order.created_at.slice(0, 10)}</div>
-                            <div className="text-xs text-gray-500">{order.created_at.slice(11, 16)}</div>
+                            <div>{(order.original_ordered_at || order.created_at).slice(0, 10)}</div>
+                            <div className="text-xs text-gray-500">{(order.original_ordered_at || order.created_at).slice(11, 16)}{order.original_ordered_at && ' · 原始訂購'}</div>
                           </>
                         ) : '—'}
                       </td>
@@ -1683,6 +1683,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
             </div>
           </section>
 
+          {order.original_ordered_at && <div className="text-center text-sm font-medium text-gray-700 dark:text-gray-200" data-testid="original-ordered-at">原始訂購日期：{formatCreatedAt(order.original_ordered_at)}</div>}
           <div className="text-xs text-gray-500 text-center">建立於 {formatCreatedAt(order.created_at)}</div>
         </div>
 

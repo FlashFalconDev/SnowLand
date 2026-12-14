@@ -1,3 +1,4 @@
+from zoneinfo import ZoneInfo
 import csv
 import hashlib
 import io
@@ -686,6 +687,37 @@ class OrderImportTests(ImportFixtures, TestCase):
             with self.subTest(wrong=wrong):
                 response = self.preview_response(xlsx([first], header=LEGACY_HEADERS + wrong))
                 self.assertEqual(response.data['code'], 'invalid_header')
+
+    def test_original_ordered_date_column_is_stored_without_touching_created_at(self):
+        from booking.order_import.parser import ORIGINAL_ORDERED
+        for index, value in enumerate(('2026/03/05 14:30', '2026-03-05')):
+            with self.subTest(value=value):
+                ReservationGroup.objects.all().delete()
+                first = self.row(**{KEY: f'OD-{index}', RECEIVED: 1000, ORIGINAL_ORDERED: value})
+                preview = self.preview(content=xlsx([first], header=LEGACY_HEADERS + (RECEIVED, ORIGINAL_ORDERED)))
+                self.assertEqual(self.commit(preview)['summary']['created'], 1)
+                group = ReservationGroup.objects.get()
+                local = timezone.localtime(group.original_ordered_at, ZoneInfo('Asia/Taipei'))
+                self.assertEqual((local.date().isoformat(), local.hour), ('2026-03-05', 14 if index == 0 else 0))
+                self.assertGreater(group.created_at, group.original_ordered_at)
+
+    def test_original_ordered_date_blank_bad_and_future_values(self):
+        from booking.order_import.parser import ORIGINAL_ORDERED
+        header = LEGACY_HEADERS + (RECEIVED, ORIGINAL_ORDERED)
+        preview = self.preview(content=xlsx([self.row(**{RECEIVED: 1000})], header=header))
+        self.assertEqual(self.commit(preview)['summary']['created'], 1)
+        self.assertIsNone(ReservationGroup.objects.get().original_ordered_at)
+        for bad in ('昨天', '2999-01-01'):
+            with self.subTest(bad=bad):
+                result = self.preview(content=xlsx([self.row(**{KEY: 'BAD', RECEIVED: 1000, ORIGINAL_ORDERED: bad})], header=header))
+                self.assertEqual(result['summary']['committable'], 0)
+                self.assertIn(ORIGINAL_ORDERED, [column for row in result['row_results'] for column in row['columns']])
+
+    def test_template_has_original_ordered_date_column(self):
+        from booking.order_import.parser import ORIGINAL_ORDERED
+        sheet = load_workbook(TEMPLATE_PATH)['訂單匯入']
+        self.assertEqual(sheet['AG1'].value, ORIGINAL_ORDERED)
+        self.assertEqual(HEADERS[-1], ORIGINAL_ORDERED)
 
     def test_same_slot_allows_separate_group_labels(self):
         first = self.row(**{NOTE: '第一組', RECEIVED: 2500})

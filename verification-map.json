@@ -906,6 +906,32 @@
           "expected": "說明可閱讀、無水平溢出，訂單標題標出第二天沒課與待填人數。"
         }
       ]
+    },
+    {
+      "id": "order-original-ordered-date-and-monthly-report",
+      "name": "原始訂購日期、批次補日期與訂課月報",
+      "routes": {
+        "backfill": "/{client_code}/console/orders/date-backfill",
+        "report": "/{client_code}/console/orders/monthly-report",
+        "export": "/{client_code}/console/orders/export",
+        "api": "/api/admin/{client_code}/order-date-backfill/"
+      },
+      "permission": "補日期沿用「訂單匯入」權限（總部、order_edit、租戶啟用匯入）；訂課月報與訂單匯出沿用 order_export 且限總部。",
+      "checks": [
+        {
+          "id": "order-original-date-api",
+          "command": "cd snowland; python manage.py test API.tests_order_original_date booking.tests_order_import --settings=snowland.test_settings",
+          "expected": "批次補日期預覽（找不到、日期錯、覆蓋警告）、套用全有或全無、租戶隔離、權限；有效訂購日期篩選與按月／按日彙總；匯入範本原始訂購日期欄；匯出含訂單金額、付款狀態與 xlsx。"
+        },
+        {
+          "id": "order-original-date-console",
+          "command": "cd snowland-frontend; cmd /c npm test",
+          "tests": [
+            "tests/test-order-original-date.cjs"
+          ],
+          "expected": "補日期頁預覽有錯誤時不能套用、覆蓋需勾選確認、失敗不自動重送；月報按查詢才請求、失敗不自動重抓；訂單詳情顯示原始訂購日期。"
+        }
+      ]
     }
   ]
 }

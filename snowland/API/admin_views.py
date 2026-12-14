@@ -2052,6 +2052,7 @@ class OrderAdminViewSet(ModelViewSet):
         else:
             self.permission_key = {
                 'export': 'order_export',
+                'monthly_report': 'order_export',
                 'referral': referral_fees.PERMISSION,
                 'referral_report': referral_fees.PERMISSION,
                 'payment_link': 'order_payments',
@@ -2634,6 +2635,19 @@ class OrderAdminViewSet(ModelViewSet):
 
         _require_headquarters(request)
         return export_orders(self.filter_queryset(self.get_queryset()), request.query_params)
+
+    @action(detail=False, methods=['get'], url_path='monthly-report')
+    def monthly_report(self, request, *args, **kwargs):
+        from .order_export import monthly_report, monthly_report_xlsx
+
+        _require_headquarters(request)
+        report = monthly_report(self.filter_queryset(self.get_queryset()), request.query_params)
+        file_format = request.query_params.get('export', 'json')
+        if file_format == 'xlsx':
+            return monthly_report_xlsx(report)
+        if file_format != 'json':
+            raise ValidationError({'msg': '檔案格式須為 json 或 xlsx'})
+        return Response({'code': 200, 'data': report}, headers={'Cache-Control': 'private, no-store'})
 
     @action(detail=True, methods=['get'], url_path='payment-link')
     def payment_link(self, request, *args, **kwargs):

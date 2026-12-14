@@ -1905,7 +1905,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
             'campus', 'campus_name', 'marketing_source', 'marketing_source_detail', 'line_group_url', 'line_group_qr_url',
             'reservations', 'total_fee', 'payment_status', 'payment_method', 'capacity_conflict',
             'has_unrejected_transfer_report', 'latest_payment_has_unrejected_transfer_report',
-            'bank_account', 'bank_posted_date', 'settlement', 'received_settlement', 'revisions', 'cancellation', 'amendment_balance', 'created_at', 'is_test',
+            'bank_account', 'bank_posted_date', 'settlement', 'received_settlement', 'revisions', 'cancellation', 'amendment_balance', 'created_at', 'original_ordered_at', 'is_test',
             'source_order_number',
         ]
         read_only_fields = fields

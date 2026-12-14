@@ -41,7 +41,7 @@ from .photography import (
 )
 from .validation import (
     ABILITY, ADDON_MARKER, BANK_LAST_FIVE, CAMPUS, COACH, CUSTOMER_COACH, DAY, DISCOUNT_NOTE, EMAIL, END, EQUIPMENT,
-    IMPORT_CURRENCY, KEY, LANGUAGE, MARKETING, METHOD, NAME, NAMES, NOTE, PEOPLE, PHONE, POSTED, RESORT, START, TEMPLATE,
+    IMPORT_CURRENCY, KEY, LANGUAGE, MARKETING, METHOD, ORIGINAL_ORDERED, NAME, NAMES, NOTE, PEOPLE, PHONE, POSTED, RESORT, START, TEMPLATE,
     TAIPEI, Validator, group_rows, issue, order_key_display, redact,
 )
 
@@ -121,6 +121,8 @@ def order_fingerprint(order, *, include_addons=True):
     marketing = order.fields[MARKETING]
     if order.fields[BANK_LAST_FIVE] or marketing not in (None, SOURCE):
         data.extend((order.fields[BANK_LAST_FIVE], SOURCE if marketing is None else marketing))
+    if order.fields[ORIGINAL_ORDERED]:
+        data.append({'original_ordered_at': order.fields[ORIGINAL_ORDERED].isoformat()})
     if include_addons and order.addons:
         data.append(sorted(json_bytes([addon.label, addon.note, addon.resort_id]).decode() for addon in order.addons))
     return hashlib.sha256(json_bytes(data)).hexdigest()
@@ -591,6 +593,7 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
     group = ReservationGroup.objects.create(
         client=tenant, campus=order.fields[CAMPUS], user=user, name=contact['name'],
         booking_contact=contact, marketing_source=SOURCE if marketing is None else marketing, is_test=False,
+        original_ordered_at=order.fields[ORIGINAL_ORDERED],
     )
     lesson_notes = {}
     lesson_receipts = {}

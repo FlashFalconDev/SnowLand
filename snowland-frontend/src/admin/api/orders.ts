@@ -163,6 +163,8 @@ export interface Order {
   bank_posted_date?: string | null
   manual_payment_posting_date_mode?: ManualPaymentPostingDateMode
   created_at: string
+  /** 補登的客人實際下單時間（ISO）；沒補為 null。 */
+  original_ordered_at?: string | null
   order_number?: string
   campus?: number | null
   campus_code?: string
@@ -721,7 +723,7 @@ export async function processOrderCancellation(cancellationId: number, status: '
 
 export async function exportOrders(params: {
   date_basis: 'created' | 'lesson'; start: string; end: string; sort: 'asc' | 'desc'
-  search?: string; status?: string; payment_status?: string; include_test?: '1'
+  search?: string; status?: string; payment_status?: string; include_test?: '1'; export?: 'xlsx'
 }): Promise<Blob> {
   return await adminApi.get('/orders/export/', { params, responseType: 'blob' }) as unknown as Blob
 }

@@ -133,6 +133,12 @@ class ReservationGroup(SoftDeleteModel):
     booking_contact = models.JSONField(default=dict, blank=True, verbose_name='訂課聯絡資料')
     currency_snapshot = models.JSONField(default=dict, blank=True, editable=False, verbose_name='成立時收款幣別與匯率')
     created_at = models.DateTimeField(auto_now_add=True, verbose_name='建立時間')
+    original_ordered_at = models.DateTimeField(null=True, blank=True, verbose_name='原始訂購日期')
+
+    @property
+    def effective_ordered_at(self):
+        """客人實際下單時間：有補原始訂購日期就用它，否則用建立時間。"""
+        return self.original_ordered_at or self.created_at
 
     def __str__(self):
         return self.name or self.order_number or f"ReservationGroup #{self.pk}"
