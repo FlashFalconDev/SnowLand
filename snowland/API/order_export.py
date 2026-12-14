@@ -1,12 +1,12 @@
 from datetime import date, datetime, timedelta
 
-from django.db.models import Count, Exists, IntegerField, OuterRef, Subquery, Sum
+from django.db.models import Count, Exists, OuterRef, Sum
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from booking.models import Booking, Payment, Reservation
-from booking.order_dates import BUSINESS_TZ, effective_date_range, effective_period
+from booking.order_dates import BUSINESS_TZ, EFFECTIVE_ORDERED_AT_VIA_GROUP, effective_date_range, effective_period
 from booking.order_testing import exclude_test_orders
 from .dashboard_reports import csv_report, xlsx_report
 
@@ -93,13 +93,13 @@ def export_orders(queryset, params):
         payment = group.latest_live_payment()
         posted_date = payment.bank_posted_date.isoformat() if payment and payment.bank_posted_date else ''
         contact_name = _booking_contact_name(group, payment)
-        amount = sum(r.payment_amount or 0 for r in group.reservations.live().all() if r.status not in INACTIVE_RESERVATION)
+        active_reservations = [r for r in group.reservations.live().all() if r.status not in INACTIVE_RESERVATION]
+        amount = sum(r.payment_amount or 0 for r in active_reservations)
         pay_status = PAYMENT_STATUS_LABELS.get(payment.status, payment.status) if payment else '無付款紀錄'
         test_column = ('是' if group.is_test else '否',) if include_test else ()
         sessions = [
             (reservation, lesson)
-            for reservation in group.reservations.live().all()
-            if reservation.status not in ('cancelled', 'deleted')
+            for reservation in active_reservations
             for lesson in reservation.bookings.live().all()
             if basis == 'created' or start <= lesson.date <= end
         ]
@@ -131,7 +131,7 @@ def export_orders(queryset, params):
     file_format = params.get('export', 'csv')
     if file_format not in ('csv', 'xlsx'):
         raise ValidationError({'msg': '檔案格式須為 csv 或 xlsx'})
-    filename = f'SnowLand-orders-{start}-{end}.{file_format}'
+    filename = f'orders-{start}-{end}.{file_format}'
     if file_format == 'xlsx':
         return xlsx_report([header, *rows], filename, sheet_title='訂單匯出')
     return csv_report([header, *rows], filename)
@@ -178,21 +178,22 @@ def monthly_report(queryset, params):
     if params.get('include_test') != '1':
         queryset = exclude_test_orders(queryset)
     start, end, granularity = monthly_report_range(params)
-    active = Reservation.objects.live().filter(group_id=OuterRef('pk')).exclude(status__in=INACTIVE_RESERVATION)
-
-    def total(field):
-        return Coalesce(Subquery(
-            active.order_by().values('group_id').annotate(total=Sum(field)).values('total'),
-            output_field=IntegerField(),
-        ), 0)
-
+    # 先用「訂單範圍」子查詢挑出日期區間內的訂單，再對有效預約單次彙總；
+    # 訂單數用 distinct 計，不會因為一張單多筆預約而重複。
+    scoped_groups = effective_date_range(queryset.order_by(), start, end).values('pk')
     rows = (
-        effective_date_range(queryset.order_by(), start, end)
-        .filter(Exists(active))
-        .annotate(period=effective_period(granularity), order_amount=total('payment_amount'),
-                  order_people=total('number_of_people'))
+        Reservation.objects.live()
+        .exclude(status__in=INACTIVE_RESERVATION)
+        .filter(group_id__in=scoped_groups)
+        .annotate(effective_ordered_at_value=EFFECTIVE_ORDERED_AT_VIA_GROUP)
+        .annotate(period=effective_period(granularity))
+        .order_by()
         .values('period')
-        .annotate(orders=Count('pk'), participants=Sum('order_people'), amount=Sum('order_amount'))
+        .annotate(
+            orders=Count('group_id', distinct=True),
+            participants=Coalesce(Sum('number_of_people'), 0),
+            amount=Coalesce(Sum('payment_amount'), 0),
+        )
     )
     found = {(row['period'].date() if hasattr(row['period'], 'date') else row['period']): row for row in rows}
     data = []
@@ -212,4 +213,4 @@ def monthly_report_xlsx(report):
     rows.extend([row['label'], row['orders'], row['participants'], row['amount']] for row in report['rows'])
     rows.append(['合計', *(report['totals'][key] for key in ('orders', 'participants', 'amount'))])
     kind = 'monthly' if report['granularity'] == 'month' else 'daily'
-    return xlsx_report(rows, f'SnowLand-order-{kind}-{report["start"]}-{report["end"]}.xlsx', sheet_title='訂課月報')
+    return xlsx_report(rows, f'order-{kind}-{report["start"]}-{report["end"]}.xlsx', sheet_title='訂課月報')

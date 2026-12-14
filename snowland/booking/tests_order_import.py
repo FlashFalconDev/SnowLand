@@ -701,6 +701,25 @@ class OrderImportTests(ImportFixtures, TestCase):
                 self.assertEqual((local.date().isoformat(), local.hour), ('2026-03-05', 14 if index == 0 else 0))
                 self.assertGreater(group.created_at, group.original_ordered_at)
 
+    def test_original_ordered_date_excel_datetime_cell_keeps_time_through_staging(self):
+        import datetime as dt
+        from booking.order_import.parser import ORIGINAL_ORDERED
+        from booking.order_import.service import serialize
+        self.assertEqual(serialize(dt.datetime(2026, 3, 5, 14, 30)), '2026-03-05 14:30')
+        self.assertEqual(serialize(dt.datetime(2026, 3, 5, 14, 30, 45)), '2026-03-05 14:30:45')
+        self.assertEqual(serialize(dt.datetime(2026, 3, 5)), '2026-03-05')  # 午夜維持舊格式
+        header = LEGACY_HEADERS + (RECEIVED, ORIGINAL_ORDERED)
+        for value, hour, minute, second in ((dt.datetime(2026, 3, 5, 14, 30), 14, 30, 0),
+                                            (dt.datetime(2026, 3, 5, 14, 30, 45), 14, 30, 45)):
+            with self.subTest(value=value):
+                ReservationGroup.objects.all().delete()
+                first = self.row(**{KEY: 'XL-1', RECEIVED: 1000, ORIGINAL_ORDERED: value})
+                preview = self.preview(content=xlsx([first], header=header))
+                self.assertEqual(self.commit(preview)['summary']['created'], 1)
+                local = timezone.localtime(ReservationGroup.objects.get().original_ordered_at, ZoneInfo('Asia/Taipei'))
+                self.assertEqual((local.date().isoformat(), local.hour, local.minute, local.second),
+                                 ('2026-03-05', hour, minute, second))
+
     def test_original_ordered_date_blank_bad_and_future_values(self):
         from booking.order_import.parser import ORIGINAL_ORDERED
         header = LEGACY_HEADERS + (RECEIVED, ORIGINAL_ORDERED)

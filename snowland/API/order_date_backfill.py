@@ -57,7 +57,6 @@ class OrderDateBackfillAdminViewSet(ViewSet):
             result = build_preview(request.tenant, filename, content)
         except BackfillFileError as exc:
             return Response({'detail': str(exc)}, status=400)
-        result.pop('_parsed_rows')
         return Response({'code': 200, 'data': result}, headers={'Cache-Control': 'private, no-store'})
 
     @action(detail=False, methods=['post'], parser_classes=[MultiPartParser])
@@ -72,5 +71,4 @@ class OrderDateBackfillAdminViewSet(ViewSet):
             return Response({'detail': str(exc)}, status=400)
         except BackfillRefused as exc:
             return Response({'detail': str(exc)}, status=409)
-        result.pop('_parsed_rows')
         return Response({'code': 200, 'data': result}, headers={'Cache-Control': 'private, no-store'})

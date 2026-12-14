@@ -26,7 +26,8 @@ export default function OrderMonthlyReportPage() {
   const [error, setError] = useState('')
 
   const params: OrderReportParams = { start, end, granularity, include_test: includeTest ? '1' : undefined }
-  const unit = granularity === 'month' ? '月份' : '日期'
+  const shownGranularity = report?.granularity ?? granularity  // 表頭跟著畫面上已查到的資料，不跟尚未按「查詢」的下拉選單
+  const unit = shownGranularity === 'month' ? '月份' : '日期'
   const peak = Math.max(1, ...(report?.rows.map(row => row.orders) ?? [0]))
 
   async function load() {
@@ -48,7 +49,7 @@ export default function OrderMonthlyReportPage() {
     setAction('download')
     setError('')
     try {
-      saveBlob(await downloadOrderReport(params), `SnowLand-order-${granularity === 'month' ? 'monthly' : 'daily'}-${start}-${end}.xlsx`)
+      saveBlob(await downloadOrderReport(params), `order-${granularity === 'month' ? 'monthly' : 'daily'}-${start}-${end}.xlsx`)
     } catch (failure) {
       setError(await apiErrorText(failure, 'Excel 下載失敗，請按「下載 Excel」重試。'))
     } finally {
@@ -87,7 +88,7 @@ export default function OrderMonthlyReportPage() {
       </dl>
       <div className="mt-4 overflow-x-auto">
         <table className="w-full text-left text-sm">
-          <caption className="sr-only">{report.start} 至 {report.end} 按{granularity === 'month' ? '月' : '日'}統計</caption>
+          <caption className="sr-only">{report.start} 至 {report.end} 按{shownGranularity === 'month' ? '月' : '日'}統計</caption>
           <thead><tr className="border-b border-gray-200 dark:border-gray-700">
             <th scope="col" className="px-2 py-2 font-medium">{unit}</th>
             <th scope="col" className="px-2 py-2 text-right font-medium">訂單數</th>

@@ -72,6 +72,9 @@ COACH_MESSAGES = {
 
 def serialize(value):
     if isinstance(value, dt.datetime):
+        # 午夜維持舊的純日期格式（舊欄位與舊指紋不變）；有時間就保留，否則原始訂購日期的時間會被丟掉。
+        if value.hour or value.minute or value.second:
+            return value.strftime('%Y-%m-%d %H:%M:%S' if value.second else '%Y-%m-%d %H:%M')
         return value.date().isoformat()
     if isinstance(value, dt.time):
         return value.strftime('%H:%M')

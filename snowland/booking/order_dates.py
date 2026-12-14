@@ -9,13 +9,17 @@ import re
 from unicodedata import normalize
 from zoneinfo import ZoneInfo
 
-from django.db.models import DateTimeField
+from django.db.models import DateTimeField, ExpressionWrapper, F
 from django.db.models.functions import Coalesce, TruncDate, TruncMonth
 
 BUSINESS_TZ = ZoneInfo('Asia/Taipei')
 
 # DB 層：有原始訂購日期用它，否則用 created_at。
 EFFECTIVE_ORDERED_AT = Coalesce('original_ordered_at', 'created_at', output_field=DateTimeField())
+
+
+# 從預約（Reservation）端取所屬訂單的有效訂購日期。
+EFFECTIVE_ORDERED_AT_VIA_GROUP = Coalesce('group__original_ordered_at', 'group__created_at', output_field=DateTimeField())
 
 
 def with_effective_ordered_at(queryset):
@@ -31,10 +35,19 @@ def effective_date_range(queryset, start, end):
     )
 
 
+BUSINESS_UTC_OFFSET = dt.timedelta(hours=8)  # Asia/Taipei 固定 UTC+8、沒有日光節約時間
+
+
 def effective_period(granularity):
-    """分組用的 DB 運算式（台北時區的月或日）。"""
+    """分組用的 DB 運算式（台北時區的月或日）。
+
+    不用具名時區（Trunc(tzinfo=Asia/Taipei)）：MySQL 沒載入 time_zone 表時，
+    CONVERT_TZ 具名時區會回傳 NULL，整份報表歸零。改成先加固定 +8 小時，再用 UTC 截斷，
+    SQLite／MySQL／PostgreSQL 行為一致。
+    """
     trunc = TruncMonth if granularity == 'month' else TruncDate
-    return trunc('effective_ordered_at_value', tzinfo=BUSINESS_TZ)
+    shifted = ExpressionWrapper(F('effective_ordered_at_value') + BUSINESS_UTC_OFFSET, output_field=DateTimeField())
+    return trunc(shifted, tzinfo=dt.timezone.utc)
 
 
 _DATE = re.compile(r'([0-9]{4})([-/])([0-9]{1,2})\2([0-9]{1,2})(?:[ T]+([0-9]{1,2}):([0-9]{2})(?::([0-9]{2}))?)?')

@@ -33,7 +33,7 @@ export default function OrderDateBackfillPage() {
     setAction('template')
     setError('')
     try {
-      saveBlob(await downloadBackfillTemplate(), 'snowland-original-order-date-template.xlsx')
+      saveBlob(await downloadBackfillTemplate(), 'original-order-date-template.xlsx')
     } catch (failure) {
       setError(await apiErrorText(failure, '範本下載失敗，請按「下載範本」重試。'))
     } finally {
@@ -74,7 +74,14 @@ export default function OrderDateBackfillPage() {
       setResult(done)
       setApplied(done.applied ?? 0)
     } catch (failure) {
-      setError(await apiErrorText(failure, '套用失敗，整批都沒有寫入。請按「確認套用」重試。'))
+      const reason = await apiErrorText(failure, '套用失敗，整批都沒有寫入。請按「確認套用」重試。')
+      if ((failure as { response?: { status?: number } }).response?.status === 409) {
+        // 預覽之後訂單可能被別人改過：清掉舊預覽，請使用者手動重新預覽。
+        setResult(null)
+        setError(`${reason} 畫面上的預覽可能已過期，請重新按「預覽」確認最新內容。`)
+      } else {
+        setError(reason)
+      }
     } finally {
       setAction(null)
     }

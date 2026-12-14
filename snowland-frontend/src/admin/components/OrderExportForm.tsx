@@ -23,7 +23,7 @@ export default function OrderExportForm({ search, status, paymentStatus }: {
       const url = URL.createObjectURL(file)
       const link = document.createElement('a')
       link.href = url
-      link.download = `SnowLand-orders-${start}-${end}.${format}`
+      link.download = `orders-${start}-${end}.${format}`
       link.click()
       setTimeout(() => URL.revokeObjectURL(url), 1000)
     } catch (failure) {
