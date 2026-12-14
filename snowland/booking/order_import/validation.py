@@ -20,14 +20,16 @@ from Resorts.models import Campus, Resorts
 from booking.capacity import Slot
 from booking.models import ABILITY_LEVEL_CHOICES, EQUIPMENT_CHOICES, Booking, Payment, Reservation, ReservationGroup
 
-from .parser import ACTUAL, EXPECTED, HEADERS, LEGACY_HEADERS, PHOTO_DAY, PHOTO_HEADERS, PHOTO_PEOPLE, PHOTO_TEMPLATE, blank
+from booking.order_dates import parse_original_ordered_at
+
+from .parser import ORIGINAL_ORDERED, ACTUAL, EXPECTED, HEADERS, LEGACY_HEADERS, PHOTO_DAY, PHOTO_HEADERS, PHOTO_PEOPLE, PHOTO_TEMPLATE, blank
 
 (
     FLAG, KEY, NAME, PHONE, EMAIL, CAMPUS, RESORT, TEMPLATE, DAY, START, END, PEOPLE, ABILITY, NAMES, LANGUAGE,
     COACH, FEE, PAID, METHOD, POSTED, NOTE, LESSON_NOTE, EQUIPMENT, BANK_LAST_FIVE, ORIGINAL, DISCOUNT,
-    DISCOUNT_NOTE, RECEIVED, MARKETING, COACH_FEE, ADDON_FEE, CUSTOMER_COACH,
+    DISCOUNT_NOTE, RECEIVED, MARKETING, COACH_FEE, ADDON_FEE, CUSTOMER_COACH, ORIGINAL_ORDERED,
 ) = HEADERS
-ORDER_FIELDS = (NAME, PHONE, EMAIL, CAMPUS, PAID, METHOD, POSTED, BANK_LAST_FIVE, RECEIVED, MARKETING)
+ORDER_FIELDS = (NAME, PHONE, EMAIL, CAMPUS, PAID, METHOD, POSTED, BANK_LAST_FIVE, RECEIVED, MARKETING, ORIGINAL_ORDERED)
 REQUIRED_ORDER_FIELDS = (NAME, PHONE, EMAIL, CAMPUS, PAID, METHOD)
 CONTACT_FIELDS = (NAME, PHONE, EMAIL, MARKETING)
 MAX_INT = 2_147_483_647
@@ -205,6 +207,10 @@ def day(value):
             except ValueError:
                 pass
     raise ValueError('請填有效日期，建議使用 YYYY-MM-DD')
+
+
+def original_ordered_at(value):
+    return parse_original_ordered_at(value)
 
 
 def minute(value):
@@ -642,7 +648,7 @@ class Validator:
             PAID: lambda v: choice(v, PAID_CHOICES, PAID_ALIASES, label=self.label(PAID), listed=True),
             METHOD: lambda v: choice(v, Payment.PAYMENT_METHOD_CHOICES, METHOD_ALIASES, label=self.label(METHOD), listed=True),
             POSTED: day, BANK_LAST_FIVE: bank_last_five, RECEIVED: lambda v: integer(v, 0),
-            MARKETING: marketing_source,
+            MARKETING: marketing_source, ORIGINAL_ORDERED: original_ordered_at,
         }
         order_aliases = {
             PAID: (PAID_ALIASES, dict(PAID_CHOICES)), METHOD: (METHOD_ALIASES, dict(Payment.PAYMENT_METHOD_CHOICES)),
@@ -708,6 +714,8 @@ class Validator:
                 if (field == POSTED and not index and field not in invalid and blank(values[field])
                         and self.posting_mode == 'required'):
                     issues.append(row_issue('warning', 'posting_date_pending', '入帳日未填，之後請補', POSTED))
+                if field == ORIGINAL_ORDERED and value is not None and value > timezone.now():
+                    issues.append(row_issue('error', 'future_original_ordered_at', '原始訂購日期不可晚於今天', ORIGINAL_ORDERED))
                 if field == POSTED and value is not None:
                     if self.posting_mode == 'disabled':
                         issues.append(row_issue('error', 'posting_date_disabled', '此學校已停用手動入帳日，請將此欄留空', POSTED))

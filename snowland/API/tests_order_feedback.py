@@ -172,8 +172,8 @@ class OrderFeedbackTests(TestCase):
 
         header, *rows = self.order_export_rows(include_test='1')
         self.assertEqual(header, ['訂單編號', '下單時間', '校區', '上課日期', '開始時間', '結束時間', '雪場', '課程',
-                                  '入帳日期', '測試訂單', '訂課人', '上課教練', '上課時數'])
-        indexed = {row[3]: row[-3:] for row in rows}
+                                  '入帳日期', '測試訂單', '訂課人', '上課教練', '上課時數', '訂單金額', '付款狀態'])
+        indexed = {row[3]: row[-5:-2] for row in rows}
         self.assertEqual(len(rows), 4)
         self.assertEqual(indexed[self.booking_1.date.isoformat()], ['QA Booker', 'QA Coach', '3'])
         self.assertEqual(indexed[self.booking_2.date.isoformat()][::2], ['QA Booker', '6'])
@@ -189,7 +189,7 @@ class OrderFeedbackTests(TestCase):
                 _, *rows = self.order_export_rows()
                 row = next(row for row in rows if row[3] == self.booking_1.date.isoformat())
                 self.assertEqual(row[4:6], [start.strftime('%H:%M'), end.strftime('%H:%M')])
-                self.assertEqual(row[-1], '')
+                self.assertEqual(row[-3], '')
 
     def test_order_export_legacy_contact_fallback_and_spreadsheet_escaping(self):
         self.user.first_name = 'QA'
@@ -201,28 +201,28 @@ class OrderFeedbackTests(TestCase):
         coach = Coach.objects.create(client=self.client_tenant, name='-QA Coach')
         Reservation.objects.filter(pk=self.booking_1.reservation_id).update(preferred_coach=coach)
         _, first, *_ = self.order_export_rows()
-        self.assertEqual(first[-3:-1], ["'@QA Payer", "'-QA Coach"])
+        self.assertEqual(first[-5:-3], ["'@QA Payer", "'-QA Coach"])
 
         for prefix in ('=', '+', '-', '@'):
             with self.subTest(prefix=prefix):
                 self.group.booking_contact = {'name': f' {prefix}QA Booker'}
                 self.group.save(update_fields=['booking_contact'])
                 _, first, *_ = self.order_export_rows()
-                self.assertEqual(first[-3], f"'{prefix}QA Booker")
+                self.assertEqual(first[-5], f"'{prefix}QA Booker")
 
         self.group.booking_contact = {'name': '  '}
         self.group.save(update_fields=['booking_contact'])
         payment.DataJSON = {'contact': {'name': '  '}}
         payment.save(update_fields=['DataJSON'])
         _, first, *_ = self.order_export_rows()
-        self.assertEqual(first[-3], 'QA Account')
+        self.assertEqual(first[-5], 'QA Account')
 
     def test_order_export_ignores_a_foreign_coach_on_a_local_reservation(self):
         other = Client.objects.create(name='QA Foreign', internal_code='foreign-csv')
         coach = Coach.objects.create(client=other, name='QA Foreign Coach')
         Reservation.objects.filter(pk=self.booking_1.reservation_id).update(preferred_coach=coach)
         _, first, *_ = self.order_export_rows()
-        self.assertEqual(first[-2], '')
+        self.assertEqual(first[-4], '')
 
     def order_export_rows(self, **params):
         day = timezone.localdate(self.group.created_at).isoformat()

@@ -16,6 +16,8 @@ import PricingPage from './pages/PricingPage'
 import DiscountsPage from './pages/DiscountsPage'
 import OrdersPage from './pages/OrdersPage'
 import OrderImportPage from './pages/OrderImportPage'
+import OrderDateBackfillPage from './pages/OrderDateBackfillPage'
+import OrderMonthlyReportPage from './pages/OrderMonthlyReportPage'
 import BankReconcilePage from './pages/BankReconcilePage'
 import CustomersPage from './pages/CustomersPage'
 import SchedulingPage from './pages/SchedulingPage'
@@ -55,7 +57,9 @@ const pages: Record<ConsolePath, ReactElement> = {
   'booking-links': <OperationsHubPage initialTab="links" fixed />,
   'orders/bank-reconcile': <BankReconcilePage />,
   'orders/import': <OrderImportPage />,
+  'orders/date-backfill': <OrderDateBackfillPage />,
   'orders/export': <OrdersPage mode="export" />,
+  'orders/monthly-report': <OrderMonthlyReportPage />,
   'contact-inbox': <ContactInboxPage />,
   'social/dashboard': <SocialDashboardPage />,
   'social/inbox': <ChatSupportPage />,
