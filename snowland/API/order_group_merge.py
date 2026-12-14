@@ -8,6 +8,10 @@
 - 擋下：已開課、有評量、有未結清差額、跨團體班。
 - 不改價、不建立差額。整段在一個 transaction（訂單／兩筆預約／教練都加鎖），並寫 OrderRevision 與 LogEntry。
 不重試、不輪詢；只由員工手動觸發。
+
+另有「只統一教練」模式（mode=same_coach，2026-12-14 Lily）：同單、同雪場但人數不同的連續日，
+不能併成一筆（一筆預約只有一個人數，學員／保險／通知都吃它），改成兩筆各自保留、只把來源的教練改成目標的教練。
+人數、金額、學員、堂次都不動；教練檢查與人工排定相同（資格、請假、衝突、付款保留）。
 """
 from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.contenttypes.models import ContentType
@@ -30,6 +34,8 @@ UNSCHEDULED_STATUSES = ('created', 'auto_assignment_failed', 'manual_assignment_
 SUM_FIELDS = ('course_fee', 'coach_fee', 'language_fee', 'equipment_rental_fee', 'discount_amount',
               'total_fee', 'payment_amount')
 REVISION_REASON = '併入同組'
+SAME_COACH_REASON = '統一教練'
+MODE_MERGE, MODE_SAME_COACH = 'merge', 'same_coach'
 
 
 class MergeBlocked(Exception):
@@ -48,7 +54,7 @@ def _member_rows(reservation):
     return MemberDetail._base_manager.filter(reservation=reservation, is_deleted=False)
 
 
-def _pair_rules(group, source, target):
+def _pair_rules(group, source, target, mode=MODE_MERGE):
     """不碰教練與帳務狀態的配對規則；不符合就丟 MergeBlocked。"""
     if source.pk == target.pk:
         raise MergeBlocked('來源與目標不能是同一組課程')
@@ -56,13 +62,35 @@ def _pair_rules(group, source, target):
         if row.group_id != group.pk or row.is_deleted:
             raise MergeBlocked('只能併入同一張訂單內的課程')
         if row.status in INACTIVE_STATUSES:
-            raise MergeBlocked(f'{_label(group, row)}已取消、已刪除或已完成，不能併組')
+            raise MergeBlocked(f'{_label(group, row)}已取消、已刪除或已完成，不能' + ('統一教練' if mode == MODE_SAME_COACH else '併組'))
         if row.shared_course_class_id:
             raise MergeBlocked('跨訂單團體班需整班調整，不能併組')
     if not source.resort_id or source.resort_id != target.resort_id:
-        raise MergeBlocked('兩組課程的雪場不同，不能併組')
+        raise MergeBlocked('兩組課程的雪場不同，不能' + ('統一教練' if mode == MODE_SAME_COACH else '併組'))
+    if mode == MODE_SAME_COACH:
+        _same_coach_rules(source, target)
+    else:
+        _merge_only_rules(source, target)
+    from booking.scheduler import bookings_overlap
+    if bookings_overlap(list(target.bookings.live()) + list(source.bookings.live())):
+        raise MergeBlocked('兩組課程的上課時段重疊，' + ('無法由同一位教練上課' if mode == MODE_SAME_COACH else '併組後無法排課'), 409)
+
+
+def _same_coach_rules(source, target):
+    """只統一教練：兩筆預約都保留，不要求人數、課程類型、語言、折扣、裝備相同。"""
+    if not _is_scheduled(target):
+        if _is_scheduled(source):
+            raise MergeBlocked('目標課程尚未排定教練，請改選已排定教練的那組當目標')
+        raise MergeBlocked('兩組都還沒排定教練，不需要統一；自動排課會盡量把同一張訂單排給同一位教練')
+    if source.is_preferred_coach and source.preferred_coach_id != target.preferred_coach_id:
+        raise MergeBlocked('來源課程是客人指定的教練，與目標教練不同，不能統一教練')
+    if _is_scheduled(source) and source.preferred_coach_id == target.preferred_coach_id:
+        raise MergeBlocked('兩組課程已經是同一位教練')
+
+
+def _merge_only_rules(source, target):
     if source.number_of_people != target.number_of_people:
-        raise MergeBlocked('兩組課程的人數不同，不能併組')
+        raise MergeBlocked('兩組課程的人數不同，不能併組（併成一組會讓其中一天的人數錯誤）。若只想讓兩組由同一位教練上課，請改用「只統一教練」')
     if not source.course_type_id or source.course_type_id != target.course_type_id:
         raise MergeBlocked('兩組課程的課程類型不同，不能併組')
     if source.language != target.language:
@@ -87,9 +115,6 @@ def _pair_rules(group, source, target):
     # 目標已有學員時，來源只要還有任何學員資料就擋下，避免資料被隱藏。
     if _member_rows(source).exists() and MemberDetail.objects.live().filter(reservation=target).exists():
         raise MergeBlocked('兩組課程都有學員資料，請先在其中一組整理學員後再併組（避免已投保或已簽聲明書的資料被隱藏）')
-    from booking.scheduler import bookings_overlap
-    if bookings_overlap(list(target.bookings.live()) + list(source.bookings.live())):
-        raise MergeBlocked('兩組課程的上課時段重疊，併組後無法排課', 409)
 
 
 def _state_rules(group, source, target):
@@ -113,24 +138,29 @@ def _check_coach(group, source, target, source_bookings):
     """目標已排定教練時，併入後的整組要通過與人工排定相同的衝突檢查。回傳教練或 None。"""
     if not _is_scheduled(target):
         return None
+    bookings = list(target.bookings.live().order_by('date', 'start_time')) + source_bookings
+    return _coach_conflicts(group, target, bookings, target.preferred_coach_id, {source.pk, target.pk})
+
+
+def _coach_conflicts(group, reservation, bookings, coach_id, released, prefix='併組後'):
+    """用人工排定的同一套檢查（資格、請假、衝突、付款保留）驗證教練能上這些堂次；有問題就丟 MergeBlocked。"""
     from booking.scheduler import ManualAssignmentReason, check_manual_assignment, manual_assignment_occupancy
     from .order_scheduling import manual_assignment_failure
 
-    coach = Coach.objects.select_for_update().get(pk=target.preferred_coach_id)
-    bookings = list(target.bookings.live().order_by('date', 'start_time')) + source_bookings
+    coach = Coach.objects.select_for_update().get(pk=coach_id)
     slots = [(b.date, b.start_time, b.end_time) for b in bookings]
     busy = manual_assignment_occupancy(
         {coach.pk: coach}, {date for date, _, _ in slots},
-        released_reservations={source.pk, target.pk}, hold_client_id=group.client_id,
+        released_reservations=released, hold_client_id=group.client_id,
     )
     if coach.client_id != group.client_id:
         reasons = {ManualAssignmentReason.TENANT_MISMATCH: slots}
     else:
-        candidate, = check_manual_assignment(target, bookings, [coach], busy, slots=slots)
+        candidate, = check_manual_assignment(reservation, bookings, [coach], busy, slots=slots)
         reasons = candidate.reason_slots
     if reasons:
-        failure = manual_assignment_failure(target, reasons, status=409)
-        raise MergeBlocked(f'併組後教練時間或資格衝突，未做任何變更。{failure["msg"]}', 409,
+        failure = manual_assignment_failure(reservation, reasons, status=409)
+        raise MergeBlocked(f'{prefix}教練時間或資格衝突，未做任何變更。{failure["msg"]}', 409,
                            {'reason_codes': failure.get('reason_codes'), 'reason_details': failure.get('reason_details')})
     return coach
 
@@ -155,18 +185,7 @@ def _order_total(group):
 def merge_reservations(*, tenant, user, group_id, source_id, target_id, campus_ids=None):
     """回傳結果 dict；不符合就丟 MergeBlocked（整個 transaction 回復）。"""
     with transaction.atomic():
-        Client.objects.select_for_update().get(pk=tenant.pk)
-        groups = ReservationGroup.objects.live().filter(client=tenant, pk=group_id)
-        if campus_ids is not None:
-            groups = groups.filter(campus_id__in=campus_ids)
-        group = groups.select_for_update().first()
-        if group is None:
-            raise MergeBlocked('找不到這張訂單', 404)
-        rows = {r.pk: r for r in Reservation.objects.live().select_for_update()
-                .filter(group=group, pk__in=[source_id, target_id]).select_related('resort', 'preferred_coach').order_by('pk')}
-        if source_id not in rows or target_id not in rows:
-            raise MergeBlocked('只能併入同一張訂單內的課程')
-        source, target = rows[source_id], rows[target_id]
+        group, source, target = _lock_pair(tenant, group_id, source_id, target_id, campus_ids)
         _pair_rules(group, source, target)
         _state_rules(group, source, target)
         source_bookings = list(source.bookings.live().order_by('date', 'start_time'))
@@ -248,6 +267,62 @@ def merge_reservations(*, tenant, user, group_id, source_id, target_id, campus_i
             'coach_id': coach.pk if coach else None}
 
 
+def _lock_pair(tenant, group_id, source_id, target_id, campus_ids):
+    Client.objects.select_for_update().get(pk=tenant.pk)
+    groups = ReservationGroup.objects.live().filter(client=tenant, pk=group_id)
+    if campus_ids is not None:
+        groups = groups.filter(campus_id__in=campus_ids)
+    group = groups.select_for_update().first()
+    if group is None:
+        raise MergeBlocked('找不到這張訂單', 404)
+    rows = {r.pk: r for r in Reservation.objects.live().select_for_update()
+            .filter(group=group, pk__in=[source_id, target_id]).select_related('resort', 'preferred_coach').order_by('pk')}
+    if source_id not in rows or target_id not in rows:
+        raise MergeBlocked('只能併入同一張訂單內的課程')
+    return group, rows[source_id], rows[target_id]
+
+
+def same_coach_reservations(*, tenant, user, group_id, source_id, target_id, campus_ids=None):
+    """只統一教練：來源改由目標的教練上課。兩筆預約、人數、金額、學員、堂次都不動，不建立差額。"""
+    with transaction.atomic():
+        group, source, target = _lock_pair(tenant, group_id, source_id, target_id, campus_ids)
+        _pair_rules(group, source, target, MODE_SAME_COACH)
+        _state_rules(group, source, target)
+        source_bookings = list(source.bookings.live().order_by('date', 'start_time'))
+        if not source_bookings:
+            raise MergeBlocked('來源課程沒有可排定的堂次')
+        coach = _coach_conflicts(group, source, source_bookings, target.preferred_coach_id, {source.pk}, prefix='統一教練後')
+
+        total = _order_total(group)
+        source.preferred_coach = coach
+        source.status = 'pending_coach_confirmation' if coach.availability_status == 'passive' else 'manually_assigned'
+        source.assignment_unpublished_until = None
+        source.save(update_fields=['preferred_coach', 'status', 'assignment_unpublished_until'])
+        source.bookings.live().update(is_scheduled=True)
+
+        from booking.operations import record_order_revision, sync_group_payment_window, sync_pending_assessment_coach
+        sync_pending_assessment_coach(source)
+        sync_group_payment_window(group)
+        record_order_revision(group, user=user, change_type='modify', previous_total=total,
+                              reason=f'{SAME_COACH_REASON}：預約 {source.pk} 改由預約 {target.pk} 的教練上課')
+        LogEntry.objects.create(
+            user=user, content_type=ContentType.objects.get_for_model(Reservation), object_id=str(source.pk),
+            object_repr=f'訂單 {group.order_number} 預約 {source.pk}', action_flag=CHANGE,
+            change_message=f'{SAME_COACH_REASON}：改由預約 {target.pk} 的教練 {coach.pk} 上課，人數與金額不變',
+        )
+    return {'order_id': group.pk, 'source_reservation_id': source_id, 'target_reservation_id': target_id,
+            'coach_id': coach.pk, 'order_total': _order_total(group)}
+
+
+def _blocked_reason(group, source, target, mode):
+    try:
+        _pair_rules(group, source, target, mode)
+        _state_rules(group, source, target)
+    except MergeBlocked as blocked:
+        return blocked.msg
+    return ''
+
+
 def merge_candidates(*, tenant, group_id, source_id, campus_ids=None):
     """唯讀：來源可併入的各目標與不能併的原因（用同一套規則）。"""
     groups = ReservationGroup.objects.live().filter(client=tenant, pk=group_id)
@@ -261,13 +336,10 @@ def merge_candidates(*, tenant, group_id, source_id, campus_ids=None):
         raise MergeBlocked('找不到來源課程', 404)
     rows = []
     for target in group.reservations.live().exclude(pk=source.pk).select_related('preferred_coach').order_by('pk'):
-        try:
-            _pair_rules(group, source, target)
-            _state_rules(group, source, target)
-            reason = ''
-        except MergeBlocked as blocked:
-            reason = blocked.msg
-        rows.append({'id': target.pk, 'label': _label(group, target), 'eligible': not reason, 'reason': reason,
+        reasons = {mode: _blocked_reason(group, source, target, mode) for mode in (MODE_MERGE, MODE_SAME_COACH)}
+        rows.append({'id': target.pk, 'label': _label(group, target), 'eligible': not reasons[MODE_MERGE],
+                     'reason': reasons[MODE_MERGE],
+                     'same_coach_eligible': not reasons[MODE_SAME_COACH], 'same_coach_reason': reasons[MODE_SAME_COACH],
                      'coach': target.preferred_coach.name if target.preferred_coach_id else ''})
     return rows
 
@@ -282,7 +354,7 @@ def _scope(request):
 @api_view(['GET', 'POST'])
 @permission_classes([IsTenantManager])
 def order_group_merge(request, client_code, order_id):
-    """GET ?source=<預約ID>：列出可併入的目標。POST {source_reservation_id, target_reservation_id}：執行併組。"""
+    """GET ?source=<預約ID>：列出可併入的目標。POST {source_reservation_id, target_reservation_id, mode?}：執行併組；mode=same_coach 只統一教練。"""
     denied = _require_admin_permission(request, 'order_edit')
     if denied:
         return denied
@@ -299,8 +371,12 @@ def order_group_merge(request, client_code, order_id):
         ids = [body.get('source_reservation_id'), body.get('target_reservation_id')]
         if any(type(value) is not int for value in ids):
             return Response({'code': 400, 'msg': '請指定來源與目標課程'}, status=400)
-        data = merge_reservations(tenant=request.tenant, user=request.user, group_id=order_id,
-                                  source_id=ids[0], target_id=ids[1], campus_ids=_scope(request))
+        mode = body.get('mode', MODE_MERGE)
+        if mode not in (MODE_MERGE, MODE_SAME_COACH):
+            return Response({'code': 400, 'msg': '不支援的操作'}, status=400)
+        run = same_coach_reservations if mode == MODE_SAME_COACH else merge_reservations
+        data = run(tenant=request.tenant, user=request.user, group_id=order_id,
+                   source_id=ids[0], target_id=ids[1], campus_ids=_scope(request))
     except MergeBlocked as blocked:
         return Response({'code': blocked.status, 'msg': blocked.msg, **blocked.extra}, status=blocked.status)
-    return Response({'code': 200, 'msg': '已併入同組', 'data': data})
+    return Response({'code': 200, 'msg': '已統一教練' if mode == MODE_SAME_COACH else '已併入同組', 'data': data})

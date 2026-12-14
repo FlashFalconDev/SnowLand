@@ -321,3 +321,124 @@ class OrderGroupMergeTests(TestCase):
         self.assertEqual(self.target.preferred_coach_id, coach.pk)
         self.assertEqual(self.target.bookings.live().filter(is_scheduled=True).count(), 2)
         self.assertEqual(Reservation.objects.live().filter(group=self.group).count(), 1)
+
+    # ---- 只統一教練（2026-12-14 Lily）：同單、同雪場、人數不同的連續日，兩筆保留，只讓來源改由目標的教練上課 ----
+
+    def same_coach(self, source=None, target=None):
+        return self.api.post(self.merge_url, {
+            'source_reservation_id': (source or self.source).pk,
+            'target_reservation_id': (target or self.target).pk, 'mode': 'same_coach'}, format='json')
+
+    def assign_target(self, coach=None):
+        coach = coach or self.coach()
+        Reservation.objects.filter(pk=self.target.pk).update(preferred_coach=coach, status='manually_assigned')
+        Booking.objects.filter(reservation=self.target).update(is_scheduled=True)
+        return coach
+
+    def snapshot(self, reservation):
+        reservation = Reservation.objects.get(pk=reservation.pk)
+        return (reservation.number_of_people, reservation.payment_amount, reservation.course_fee,
+                reservation.bookings.live().count(), reservation.is_deleted)
+
+    def test_different_headcount_cannot_merge_but_can_share_coach(self):
+        coach = self.assign_target()
+        Reservation.objects.filter(pk=self.source.pk).update(number_of_people=3)
+        merge = self.merge()
+        self.assertEqual(merge.status_code, 400)
+        self.assertIn('只統一教練', merge.data['msg'])
+        row, = self.api.get(f'{self.merge_url}?source={self.source.pk}').data['data']['targets']
+        self.assertFalse(row['eligible'])
+        self.assertTrue(row['same_coach_eligible'], row)
+        before_totals, before_source, before_target = self.totals(), self.snapshot(self.source), self.snapshot(self.target)
+        response = self.same_coach()
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['msg'], '已統一教練')
+        self.source.refresh_from_db()
+        self.assertEqual(self.source.preferred_coach_id, coach.pk)
+        self.assertEqual(self.source.status, 'manually_assigned')
+        self.assertTrue(self.source.bookings.live().filter(is_scheduled=True).count())
+        # 兩筆保留、人數／金額／堂數都不變，沒有差額。
+        self.assertEqual(self.totals(), before_totals)
+        self.assertEqual(self.snapshot(self.source), before_source)
+        self.assertEqual(self.snapshot(self.target), before_target)
+        self.assertEqual(self.source.number_of_people, 3)
+        self.assertFalse(OrderAmendment.objects.filter(group=self.group).exists())
+        revision = OrderRevision.objects.filter(group=self.group).latest('version')
+        self.assertEqual(revision.difference_amount, 0)
+        self.assertIn('統一教練', revision.reason)
+        self.assertTrue(LogEntry.objects.filter(object_id=str(self.source.pk), change_message__contains='統一教練').exists())
+
+    def test_other_merge_only_fields_do_not_block_same_coach(self):
+        self.assign_target()
+        Reservation.objects.filter(pk=self.source.pk).update(discount_code='A', need_equipment=True, equipment='rental')
+        Reservation.objects.filter(pk=self.target.pk).update(discount_code='B', need_equipment=True, equipment='purchaseAssistanceTime')
+        self.assertEqual(self.merge().status_code, 400)
+        self.assertEqual(self.same_coach().status_code, 200)
+        # 語言不同時由教練資格（語言）把關，不是併組規則。
+        Reservation.objects.filter(pk=self.source.pk).update(language='en', preferred_coach=None, status='created')
+        self.assertEqual(self.same_coach().status_code, 409)
+
+    def test_different_order_and_resort_still_blocked(self):
+        self.assign_target()
+        other_group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        foreign = self.make_reservation(days=3, fee=1, group=other_group)
+        self.assertEqual(self.same_coach(source=foreign).status_code, 400)
+        Reservation.objects.filter(pk=self.source.pk).update(resort=self.other_resort)
+        response = self.same_coach()
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('雪場', response.data['msg'])
+        self.assertIsNone(Reservation.objects.get(pk=self.source.pk).preferred_coach_id)
+
+    def test_target_without_coach_is_blocked(self):
+        response = self.same_coach()
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('自動排課', response.data['msg'])
+        row, = self.api.get(f'{self.merge_url}?source={self.source.pk}').data['data']['targets']
+        self.assertFalse(row['same_coach_eligible'])
+
+    def test_coach_conflict_blocks_and_changes_nothing(self):
+        coach = self.assign_target()
+        other_group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        busy = self.make_reservation(days=3, fee=1, group=other_group)
+        Reservation.objects.filter(pk=busy.pk).update(preferred_coach=coach, status='manually_assigned')
+        Booking.objects.filter(reservation=busy).update(is_scheduled=True)
+        response = self.same_coach()
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertIsNone(Reservation.objects.get(pk=self.source.pk).preferred_coach_id)
+        self.assertEqual(OrderRevision.objects.filter(group=self.group).count(), 0)
+
+    def test_coach_leave_blocks(self):
+        from Coach.models import CoachLeaveRequest
+        coach = self.assign_target()
+        day = self.source.bookings.get().date
+        CoachLeaveRequest.objects.create(coach=coach, start_date=day, end_date=day, status='approved')
+        self.assertEqual(self.same_coach().status_code, 409)
+        self.assertIsNone(Reservation.objects.get(pk=self.source.pk).preferred_coach_id)
+
+    def test_support_coach_follows_manual_rules(self):
+        from Coach.models import Coach
+        coach = self.assign_target()
+        Coach.objects.filter(pk=coach.pk).update(is_support_coach=True)
+        self.assertEqual(self.same_coach().status_code, 200)
+        self.assertEqual(Reservation.objects.get(pk=self.source.pk).preferred_coach_id, coach.pk)
+
+    def test_customer_designated_other_coach_and_already_same_are_blocked(self):
+        coach = self.assign_target()
+        other = fixtures.OrderAssignmentScopeTests.coach(self)
+        Reservation.objects.filter(pk=self.source.pk).update(
+            preferred_coach=other, is_preferred_coach=True, status='manually_assigned')
+        self.assertIn('客人指定', self.same_coach().data['msg'])
+        Reservation.objects.filter(pk=self.source.pk).update(preferred_coach=coach)
+        self.assertIn('同一位教練', self.same_coach().data['msg'])
+
+    def test_overlap_started_and_unsettled_still_blocked(self):
+        self.assign_target()
+        Booking.objects.filter(reservation=self.source).update(date=self.target.bookings.get().date)
+        self.assertEqual(self.same_coach().status_code, 409)
+        Booking.objects.filter(reservation=self.source).update(date=timezone.localdate() - timedelta(days=1))
+        self.assertEqual(self.same_coach().status_code, 409)
+
+    def test_unknown_mode_rejected(self):
+        response = self.api.post(self.merge_url, {
+            'source_reservation_id': self.source.pk, 'target_reservation_id': self.target.pk, 'mode': 'x'}, format='json')
+        self.assertEqual(response.status_code, 400)
