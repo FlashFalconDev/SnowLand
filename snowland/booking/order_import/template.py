@@ -17,7 +17,7 @@ from Resorts.models import Campus, Resorts
 from booking.models import ABILITY_LEVEL_CHOICES, Payment, Reservation
 
 from .parser import (
-    CUSTOMER_COACH,
+    CUSTOMER_COACH, ORIGINAL_ORDERED,
     ACTUAL, ADDON_FEE, ADDON_ID, ATTACH, COACH_FEE, EXPECTED, GENERAL, MAIN_BOOKING, MAIN_NUMBER, NUMBER_TYPE, PHOTO, PHOTO_DAY,
     PHOTO_HEADERS, PHOTO_MODE, PHOTO_PEOPLE, PHOTO_TEMPLATE, SHEET_NAME, SOURCE_NUMBER, STANDALONE, SYSTEM_NUMBER,
 )
@@ -136,6 +136,11 @@ def build_template():
     for row in (1, 2):
         sheet[f'AF{row}']._style = copy(sheet[f'P{row}']._style)
     sheet.column_dimensions['AF'].width = 26
+    sheet['AG1'] = ORIGINAL_ORDERED
+    sheet['AG2'] = '選填，只填首列\n客人實際下單的日期，YYYY-MM-DD 或 YYYY/MM/DD，可加時間。留空則以匯入當天為訂購日期。'
+    for row in (1, 2):
+        sheet[f'AG{row}']._style = copy(sheet[f'AF{row}']._style)
+    sheet.column_dimensions['AG'].width = 26
     sheet.row_dimensions[2].height = 84
 
     for example_row, source_row in ((5, 3), (6, 4)):

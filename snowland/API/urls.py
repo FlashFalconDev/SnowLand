@@ -72,6 +72,7 @@ from .vehicle_views import VehicleDesk, VehicleFile, coach_lesson_resorts
 from .petty_cash import PettyCashDecision, PettyCashDesk, PettyCashExport, PettyCashLedger, PettyCashReceipt
 from .insurance_ledger import InsuranceLedgerAdminViewSet
 from .order_import import OrderImportAdminViewSet
+from .order_date_backfill import OrderDateBackfillAdminViewSet
 from .bank_reconcile import BankReconcileApply, BankReconcilePreview, BankReconcileRecent, BankReconcileRevert
 
 
@@ -99,6 +100,7 @@ admin_router.register(r'course-pricing', CoursePricingAdminViewSet, basename='ad
 admin_router.register(r'discount-codes', DiscountCodeAdminViewSet, basename='admin-discount-codes')
 admin_router.register(r'seasons', SeasonSettingAdminViewSet, basename='admin-seasons')
 admin_router.register(r'order-import', OrderImportAdminViewSet, basename='admin-order-import')
+admin_router.register(r'order-date-backfill', OrderDateBackfillAdminViewSet, basename='admin-order-date-backfill')
 admin_router.register(r'orders', OrderAdminViewSet, basename='admin-orders')
 admin_router.register(r'cancellations', CancellationAdminViewSet, basename='admin-cancellations')
 admin_router.register(r'notification-templates', NotificationTemplateAdminViewSet, basename='admin-notification-templates')

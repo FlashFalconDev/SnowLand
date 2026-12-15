@@ -180,6 +180,7 @@ export interface CoachWorkloadRow {
     availability: string
     auto_assignment_enabled: boolean
     customer_selectable: boolean
+    is_support_coach?: boolean
     schedule_visibility: string
     languages: string[]
     assignment_score: number

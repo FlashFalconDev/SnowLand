@@ -18,10 +18,13 @@ function load(file, imports = {}) {
 
 const logic = load('groupMerge.ts')
 const targets = [
-  { id: 2, label: '第 2 組課程', eligible: true, reason: '', coach: '' },
-  { id: 3, label: '第 3 組課程', eligible: false, reason: '兩組課程的人數不同，不能併組', coach: 'A' },
+  { id: 2, label: '第 2 組課程', eligible: true, reason: '', coach: '', same_coach_eligible: false, same_coach_reason: '兩組都還沒排定教練' },
+  { id: 3, label: '第 3 組課程', eligible: false, reason: '兩組課程的人數不同，不能併組', coach: 'A', same_coach_eligible: true, same_coach_reason: '' },
 ]
 assert.deepEqual(logic.eligibleGroupMergeTargets(targets).map(row => row.id), [2])
+assert.deepEqual(logic.eligibleGroupMergeTargets(targets, 'same_coach').map(row => row.id), [3])
+assert.equal(logic.groupMergeTargetReason(targets[1], 'merge'), '兩組課程的人數不同，不能併組')
+assert.equal(logic.groupMergeTargetReason(targets[0], 'same_coach'), '兩組都還沒排定教練')
 assert.equal(logic.groupMergeErrorMessage({ response: { data: { msg: '課程已開始' } } }), '課程已開始')
 assert.match(logic.groupMergeErrorMessage(new Error('x')), /無法確認/)
 
@@ -37,9 +40,69 @@ assert.match(html, /併入同組：課程 #1/)
 assert.match(html, /不能併入：兩組課程的人數不同/)
 assert.match(html, /disabled=""[^>]*checked=""|checked=""[^>]*disabled=""|name="group-merge-target"[^>]*disabled/)
 assert.match(html, /確認併入同組/)
+assert.match(html, /只統一教練（不併組）/)
+
+// 切換模式：用依序回傳的 useState stub（可操作 setter）真的驗證切換、清錯誤、onConfirm(targetId, mode)。
+function renderDialog({ targetId = null, mode = 'merge', error = '' } = {}) {
+  const states = [{ value: targetId, calls: [] }, { value: mode, calls: [] }]
+  let index = 0
+  const reactStub = { ...React, useState: () => {
+    const state = states[index++ % states.length]
+    return [state.value, next => { state.calls.push(next) }]
+  } }
+  const calls = { confirm: [], clearError: 0 }
+  const Component = load('components/GroupMergeDialog.tsx', {
+    react: reactStub,
+    '../hooks/useAdminDialog': { useAdminDialog: () => ({ current: null }) },
+    '../groupMerge': logic,
+  }).default
+  const element = Component({
+    sourceLabel: '課程 #1', targets, busy: false, error,
+    onConfirm: (id, picked) => calls.confirm.push([id, picked]), onClearError: () => { calls.clearError += 1 }, onClose() {},
+  })
+  return { element, states, calls, html: renderToStaticMarkup(element) }
+}
+function findAll(node, predicate, found = []) {
+  if (!node || typeof node !== 'object') return found
+  if (Array.isArray(node)) { node.forEach(child => findAll(child, predicate, found)); return found }
+  if (node.props) {
+    if (predicate(node)) found.push(node)
+    findAll(node.props.children, predicate, found)
+  }
+  return found
+}
+const textOf = node => [].concat(node.props.children).flat(Infinity).filter(x => typeof x === 'string').join('')
+
+const sameCoach = renderDialog({ mode: 'same_coach', targetId: 3, error: '上一個模式的錯誤' })
+assert.match(sameCoach.html, /只統一教練：課程 #1/)
+assert.doesNotMatch(sameCoach.html, /併入同組：課程 #1/)
+assert.match(sameCoach.html, /確認統一教練/)
+assert.match(sameCoach.html, /不能統一教練：兩組都還沒排定教練/)
+assert.doesNotMatch(sameCoach.html, /不能統一教練：兩組課程的人數不同/)
+assert.match(logic.SAME_COACH_CONFIRM_LINES.join(''), /人數、金額、學員與堂次完全不變/)
+assert.match(renderDialog({ mode: 'merge' }).html, /併入同組：課程 #1/)
+
+// 點「只統一教練」：mode 設為 same_coach、已選目標清空、外層錯誤被清掉。
+const merge = renderDialog({ mode: 'merge', targetId: 2 })
+const switchButton = findAll(merge.element, node => node.type === 'button' && textOf(node) === '只統一教練（不併組）')[0]
+assert.ok(switchButton, 'mode switch button exists')
+switchButton.props.onClick()
+assert.deepEqual(merge.states[1].calls, ['same_coach'])
+assert.deepEqual(merge.states[0].calls, [null])
+assert.equal(merge.calls.clearError, 1)
+
+// 確認：把選中的目標與目前模式一起交給 onConfirm。
+const confirmOf = (view, label) => findAll(view.element, node => node.type === 'button' && textOf(node) === label)[0]
+confirmOf(sameCoach, '確認統一教練').props.onClick()
+assert.deepEqual(sameCoach.calls.confirm, [[3, 'same_coach']])
+confirmOf(merge, '確認併入同組').props.onClick()
+assert.deepEqual(merge.calls.confirm, [[2, 'merge']])
+assert.equal(confirmOf(renderDialog(), '確認併入同組').props.disabled, true)
 
 // Source guard: user-triggered only, no auto fetch/retry for the merge flow.
 const page = fs.readFileSync(path.join(__dirname, '../src/admin/pages/OrdersPage.tsx'), 'utf8')
 assert.match(page, /openGroupMerge = useMutation/)
 assert.match(page, /confirmGroupMerge = useMutation/)
+assert.match(page, /mergeOrderGroups\(order\.id, sourceId, targetId, mode\)/)
+assert.match(page, /onClearError=\{\(\) => setGroupMerge\(current => current && \{ \.\.\.current, error: '' \}\)\}/)
 console.log('group merge tests passed')

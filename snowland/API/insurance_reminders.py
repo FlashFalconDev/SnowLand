@@ -38,18 +38,18 @@ class InsuranceReminderInput(serializers.Serializer):
 
 def reminder_preview(member, field):
     if field not in {'insurance','waiver'}:
-        raise serializers.ValidationError({'field':'請選擇保險資料或聲明書'})
+        raise serializers.ValidationError({'field':'請選擇學員投保資料或聲明書'})
     if member.reservation.status in {'cancelled','deleted'}:
         raise NotificationConflict('課程已取消或刪除，不發送課前資料提醒')
     if field == 'insurance' and member.insurance_processing_status == 'ineligible':
-        raise NotificationConflict('不符投保資格的學員不發送保險資料提醒')
+        raise NotificationConflict('不符投保資格的學員不發送學員投保資料提醒')
     if field == 'insurance':
         blocked = insurance_operation_block(member_insurance_eligibility(member)[0])
         if blocked:
-            raise NotificationConflict(f'{blocked}，不發送保險資料提醒')
+            raise NotificationConflict(f'{blocked}，不發送學員投保資料提醒')
     group = member.reservation.group
     if field == 'insurance' and insurance_intake_closed(member, insurance_cutoff_date(group.client)):
-        raise NotificationConflict('已超過加保截止時間，無法發送保險資料提醒。')
+        raise NotificationConflict('已超過加保截止時間，無法發送學員投保資料提醒。')
     document = get_current_waiver(group.client)
     requires_resign = field == 'waiver' and waiver_requires_resign(member, document)
     requires_update = field == 'insurance' and insurance_questions_need_update(member, document)
@@ -72,7 +72,7 @@ def reminder_preview(member, field):
         recipient = value.strip().lower(); break
     if not recipient:
         raise serializers.ValidationError({'recipient_email':'此學員、家長及訂購人尚無可用信箱，請先確認聯絡資料'})
-    label = '保險資料' if field == 'insurance' else '課前聲明書'
+    label = '學員投保資料' if field == 'insurance' else '課前聲明書'
     opening = '您好，SnowLand課前聲明書已更新，請重新閱讀並簽署最新版本。' if requires_resign else f'您好，您的課程尚有{label}未完成。'
     url = course_forms_url(member)
     message = opening+'請登入 SnowLand 網站的會員專區，開啟「我的訂單」或「同行課程」的課前資料，完成填寫。若由家長協助，請使用已綁定的家長帳號。謝謝。'

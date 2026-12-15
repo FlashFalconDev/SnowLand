@@ -76,6 +76,9 @@ export interface CourseSession {
   end_time: string
   is_active: boolean
   is_full?: boolean
+  /** 自己的教練已滿，但有合格支援教練有空：仍不可選，提示聯繫客服 */
+  support_available?: boolean
+  support_contact?: 'line' | 'service'
   is_closed?: boolean
   closed_reason_zh?: string
   is_coach_occupied?: boolean
@@ -140,6 +143,9 @@ export interface Course {
   timeSlotStart: string
   timeSlotEnd: string
   price: number | null // null 表示計算中
+  // 僅供畫面提醒：自家教練額滿、靠支援教練，需客服確認後才成立。後端會自己重新判斷，不信任這個旗標。
+  supportConfirmation?: boolean
+  supportContact?: string
 }
 
 // 預約組（一個預約可以包含多堂課）

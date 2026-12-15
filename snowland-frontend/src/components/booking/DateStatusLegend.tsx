@@ -1,4 +1,4 @@
-type Reasons = Record<string, { code?: string }> | undefined
+type Reasons = Record<string, { code?: string; support_available?: boolean }> | undefined
 type Translate = (key: string, values?: Record<string, string | number>) => string
 
 // 日期格提示與圖例共用的說明文字。
@@ -29,7 +29,8 @@ export function dateStatusExplanation(
 // 只解釋當月實際出現的標示，避免和一般可預約日曆混在一起。
 // API 整日不可選時只回第一個阻擋原因，說明文字不可寫成每個時段的結論。
 export default function DateStatusLegend({ reasons, t }: { reasons: Reasons; t: Translate }) {
-  const codes = new Set(Object.values(reasons || {}).map(reason => reason.code))
+  // 支援滿額的日子格內寫「洽客服」（說明在日曆下方），不算「已滿」，圖例只解釋實際出現的標示。
+  const codes = new Set(Object.values(reasons || {}).filter(reason => !reason.support_available).map(reason => reason.code))
   if (!codes.has('full') && !codes.has('closed')) return null
   return <dl aria-label={t('日期標示說明')} className="mt-3 space-y-1 break-words text-xs leading-5 text-slate-600">
     {codes.has('full') && <div>

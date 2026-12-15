@@ -105,6 +105,29 @@ PENDING_COACH_CONFIRMATION_MESSAGE = '訂單已建立，但部分課程需要教
 SCHEDULING_FAILED_PAYMENT_MESSAGE = '訂單已建立但自動排課失敗，確認排課前暫不開放付款。'
 
 
+SUPPORT_CONFIRMATION_CODE = 'awaiting_support_confirmation'
+UNASSIGNED_STATUSES = ('created', 'manual_assignment_needed')
+
+
+def support_confirmation_message(tenant):
+    """Customer wording: LINE only when the tenant published a LINE link."""
+    from Client.site_footer import tenant_has_line_contact
+
+    contact = '請聯繫 LINE 客服' if tenant_has_line_contact(tenant) else '請聯繫客服'
+    return f'此訂單需由客服確認後才成立，確認前暫不開放付款，{contact}。'
+
+
+def group_awaiting_support_confirmation(group):
+    """Flagged lessons stay locked until staff assign a coach (any assignment moves the status)."""
+    # Locked while unassigned: either the status is still an unassigned one, or no coach is set yet
+    # (so a stray status change from another flow cannot unlock payment early). Cancelled/deleted never lock.
+    return group.reservations.live().filter(requires_support_confirmation=True).exclude(
+        status__in=('cancelled', 'deleted'),
+    ).filter(
+        Q(status__in=UNASSIGNED_STATUSES) | Q(preferred_coach__isnull=True),
+    ).exists()
+
+
 def has_pending_coach_confirmation(reservations):
     return any(
         getattr(reservation, 'status', None) == 'pending_coach_confirmation'
@@ -114,6 +137,39 @@ def has_pending_coach_confirmation(reservations):
 
 def group_has_pending_coach_confirmation(group):
     return group.reservations.live().filter(status='pending_coach_confirmation').exists()
+
+
+def support_confirmation_slots(tenant, cart, conflicts, **kwargs):
+    """Slots that are full only for our own coaches while a support coach is free.
+
+    None when anything else blocks the order (closed, started, busy, party too large, or no support
+    coach either), so the caller keeps rejecting it. The recheck runs on the server; the browser flag is never trusted.
+    """
+    if not conflicts or any(reason.code != 'full' for reason in conflicts):
+        return None
+    if checkout_slot_conflicts(tenant, cart, count_support=True, **kwargs):
+        return None
+    return {
+        (reason.template_id, reason.resort_id, reason.date, reason.start_time, reason.end_time)
+        for reason in conflicts
+    }
+
+
+def cart_item_needs_support(item, support_slots, resort_ids=None):
+    resort_id = (resort_ids or {}).get(item.get('resort'))
+    for course in item.get('courses') or []:
+        try:
+            key = (
+                int(course.get('courseTemplateId')), resort_id,
+                datetime.strptime(course['date'], '%Y-%m-%d').date().isoformat(),
+                parse_booking_time(course['timeSlotStart']).strftime('%H:%M'),
+                parse_booking_time(course['timeSlotEnd']).strftime('%H:%M'),
+            )
+        except (TypeError, ValueError, KeyError):
+            continue
+        if key in support_slots:
+            return True
+    return False
 
 
 def get_group_payment_hold(group, *, check_capacity=False):
@@ -126,6 +182,8 @@ def get_group_payment_hold(group, *, check_capacity=False):
     if group.reservations.live().filter(status='auto_assignment_failed').exists():
         return SCHEDULING_FAILED_PAYMENT_MESSAGE, 'scheduling_failed'
     payment = group.payments.live().order_by('-created_at', '-pk').first()
+    if (payment is None or payment.status == 'unpaid') and group_awaiting_support_confirmation(group):
+        return support_confirmation_message(group.client), SUPPORT_CONFIRMATION_CODE
     if payment and payment.status == 'unpaid' and group.payments.live().exclude(pk=payment.pk).filter(status__in=['paid','pending','refunded']).exists():
         return '此訂單有既有收款或退款紀錄，請先聯絡客服核對；請勿再次付款', 'payment_records_review'
     if payment and payment.status == 'expired':
@@ -146,10 +204,21 @@ def payment_hold_response(message, hold_status):
     return Response(data, status=400)
 
 
-def checkout_slot_conflicts(tenant, cart, *, split_reservations=False, exclude_staff_link_id=None):
+def checkout_slot_conflicts(tenant, cart, *, split_reservations=False, exclude_staff_link_id=None, staff_campus_id=None,
+                            count_support=False):
+    """staff_campus_id: the open staff link's campus. Support coaches count only when every
+    cart resort belongs to that campus. count_support: also count support coaches (used to find
+    orders that can only be fulfilled by one, which staff must confirm before payment)."""
+    include_support = count_support
+    if exclude_staff_link_id is not None and staff_campus_id is not None:
+        names = {item.get('resort') for item in cart}
+        include_support = include_support or bool(names) and not (names - set(
+            Resorts.objects.filter(client=tenant, campuses__pk=staff_campus_id, name__in=names).values_list('name', flat=True),
+        ))
     return checkout_booking_conflicts(
         tenant, cart_booking_slots(tenant, cart, split_reservations=split_reservations),
         exclude_staff_link_id=exclude_staff_link_id, validate_sessions=True,
+        include_support=include_support,
     )
 
 
@@ -1083,13 +1152,45 @@ class PublicSlotAvailability:
         self.people_count = max(1, int(people)) if people.isdecimal() else 1
         token = params.get('staff_link')
         self.staff_link_id = None
+        # Staff links count support coaches (is_support_coach); public visitors do not.
+        self.include_support = False
         if token:
             try:
-                self.staff_link_id = StaffBookingLink.objects.filter(
+                link = StaffBookingLink.objects.select_related('campus').filter(
                     client=tenant, token=UUID(token),
-                ).values_list('pk', flat=True).first()
+                ).first()
             except ValueError:
                 raise ValueError('代客訂課連結格式錯誤')
+            if link:
+                self.staff_link_id = link.pk
+                # Only an open link (active, unused, unexpired, active campus of this tenant)
+                # for a resort that belongs to the link's campus counts support coaches.
+                self.include_support = bool(
+                    link.is_open and self.resort
+                    and self.resort.campuses.filter(pk=link.campus_id).exists(),
+                )
+
+    def support_available(self, slot, reasons):
+        """A full private slot where a qualified support coach is free: still not bookable online."""
+        if self.include_support or slot.template.shared_class_enabled or not any(r.code == 'full' for r in reasons):
+            return False
+        if any(r.code != 'full' for r in reasons):
+            return False
+        resort_id = slot.resort_id if slot.resort_id is not None else (self.resort.pk if self.resort else None)
+        cache = self.__dict__.setdefault('_support_pools', {})
+        if (slot.template.pk, resort_id) not in cache:
+            cache[slot.template.pk, resort_id] = PrivateCoachAvailability(
+                slot.template, self.dates, resort_id, exclude_staff_link_id=self.staff_link_id, include_support=True,
+            )
+        return cache[slot.template.pk, resort_id].free(slot.date, slot.start_time, slot.end_time) >= 1
+
+    def support_contact(self):
+        # Cached: one footer lookup per request, not one per slot.
+        if '_support_contact' not in self.__dict__:
+            from Client.site_footer import tenant_has_line_contact
+
+            self.__dict__['_support_contact'] = 'line' if tenant_has_line_contact(self.tenant) else 'service'
+        return self.__dict__['_support_contact']
 
     def classes(self, template):
         if not template.shared_class_enabled or not self.ability_level:
@@ -1132,6 +1233,7 @@ class PublicSlotAvailability:
             exclude_staff_link_id=self.staff_link_id, now=self.now,
             shared_class=shared_class, requested_students=self.people_count,
             coach_id=coach_id, coach_busy=coach_busy, free_coaches=free_coaches,
+            include_support=self.include_support,
         )
 
 
@@ -1356,7 +1458,7 @@ class CoachListAPI(APIView):
 
         # This is the customer booking picker, including when staff previews it.
         # Console manual assignment uses a separate, campus-scoped endpoint.
-        coaches = list(Coach.objects.filter(id__in=coach_ids, customer_selectable=True, client=tenant))
+        coaches = list(Coach.objects.filter(id__in=coach_ids, customer_selectable=True, is_support_coach=False, client=tenant))
         # Campus, language and availability follow the scheduler's designated-coach
         # rules, so every coach listed here can actually be scheduled.
         from .scheduler import campus_coach_ids, coach_profile_reasons
@@ -1612,7 +1714,8 @@ class CoachBookingsAPI(APIView):
         unavailable_dates = []
 
         if coach_id and coach_id != "any":
-            coach_instance = get_object_or_404(Coach, pk=coach_id, client=tenant)
+            # 支援教練不開放客人端查詢
+            coach_instance = get_object_or_404(Coach, pk=coach_id, client=tenant, is_support_coach=False)
 
             # 獲取已預約時段
             booked_slots = get_booked_slots(coach_instance)
@@ -1675,7 +1778,7 @@ class CalculatePriceAPI(APIView):
             coach_id = request.GET.get('coach') or request.GET.get('coach_id')
             coach = selected_coach_for_school(coach_id, template.course_type.category.client_id)
             if coach:
-                if not coach.customer_selectable:
+                if not coach.customer_selectable or coach.is_support_coach:
                     return Response({'error': '這位教練目前不開放指定，請改選其他教練或「不指定教練」'}, status=400)
                 from .scheduler import coach_matches_course_template, course_template_restriction_label
                 if not coach_matches_course_template(coach, template):
@@ -2154,6 +2257,7 @@ class CourseSessionListAPI(APIView):
                                                    coach_id=coach_id, coach_busy=busy)
                 closed_reason = next((r.message_zh for r in reasons if r.code in ('closed', 'started', 'party_too_large')), '')
                 is_full = any(r.code == 'full' for r in reasons)
+                support_available = bool(check_date) and availability.support_available(Slot(tmpl, check_date, session.start_time, session.end_time), reasons)
                 shared_count = shared_class.registered_students if shared_class else 0
                 data.append({
                     'id': session.id,
@@ -2162,6 +2266,7 @@ class CourseSessionListAPI(APIView):
                     'end_time': session.end_time.strftime('%H:%M'),
                     'is_active': session.is_active,
                     'is_full': is_full,
+                    **({'support_available': True, 'support_contact': availability.support_contact()} if support_available else {}),
                     'is_closed': bool(closed_reason),
                     'closed_reason_zh': closed_reason,
                     **({'unavailable_reason_zh': reasons[0].message_zh} if reasons else {}),
@@ -2236,11 +2341,12 @@ class CourseAvailableDatesAPI(APIView):
         sessions = list(tmpl.sessions.filter(is_active=True).values_list('start_time', 'end_time'))
         coach_pool = None if tmpl.shared_class_enabled else PrivateCoachAvailability(
             tmpl, dates, availability.resort.pk if availability.resort else None,
-            exclude_staff_link_id=availability.staff_link_id,
+            exclude_staff_link_id=availability.staff_link_id, include_support=availability.include_support,
         )
         available_dates = []
         unavailable_dates = {}
         shared_class_dates = {}
+        support_days = set()
         for day in dates:
             if day < availability.now.date() or not template_open_on(tmpl, day, availability.now.date()):
                 continue
@@ -2257,6 +2363,8 @@ class CourseAvailableDatesAPI(APIView):
                 )
                 has_available_slot |= not slot_reasons
                 reasons.extend(slot_reasons)
+                if slot_reasons and availability.support_available(Slot(tmpl, day, start, end), slot_reasons):
+                    support_days.add(day_key)
                 if shared_class and not any(reason.code in ('closed', 'started') for reason in slot_reasons):
                     count = shared_class.registered_students
                     shared_class_dates.setdefault(day_key, []).append({
@@ -2274,6 +2382,7 @@ class CourseAvailableDatesAPI(APIView):
             elif reasons:
                 unavailable_dates[day_key] = {
                     'code': reasons[0].code, 'message_zh': reasons[0].message_zh,
+                    **({'support_available': True} if day_key in support_days else {}),
                 }
 
         return Response({
@@ -2286,6 +2395,8 @@ class CourseAvailableDatesAPI(APIView):
             'course_end_date': tmpl.course_end_date.isoformat() if tmpl.course_end_date else None,
             'available_dates': available_dates,
             'unavailable_dates': unavailable_dates,
+            **({'support_contact': availability.support_contact()} if any(
+                row.get('support_available') for row in unavailable_dates.values()) else {}),
             'shared_class_dates': shared_class_dates,
         }, status=status.HTTP_200_OK)
 
@@ -2490,11 +2601,25 @@ class CreateReservationAPI(APIView):
                     contact_info['policy_acceptance'] = accepted_checkout_policies(tenant_client, request.data.get('policy_acceptance'))
                 except ValueError as exc:
                     return Response({'code': 400, 'msg': str(exc)}, status=400)
-            conflicts = checkout_slot_conflicts(
-                tenant_client, cart_data, exclude_staff_link_id=staff_link.pk if staff_link else None,
-            )
+            conflict_scope = {
+                'exclude_staff_link_id': staff_link.pk if staff_link else None,
+                'staff_campus_id': staff_link.campus_id if staff_link else None,
+            }
+            conflicts = checkout_slot_conflicts(tenant_client, cart_data, **conflict_scope)
+            support_slots = set()
             if conflicts:
-                return Response(slot_conflict_response(conflicts), status=409)
+                # Our own coaches are full but a support coach is free: the order is accepted,
+                # staff must confirm it (assign the coach) before the customer may pay.
+                # LINE chat booking keeps the strict full-slot rejection (no support-coach relaxation).
+                strict_channel = getattr(request, 'checkout_consent_channel', None) == 'legacy_chat'
+                support_slots = None if strict_channel else support_confirmation_slots(
+                    tenant_client, cart_data, conflicts, **conflict_scope,
+                )
+                if support_slots is None:
+                    return Response(slot_conflict_response(conflicts), status=409)
+            support_resort_ids = dict(Resorts.objects.filter(
+                client=tenant_client, name__in={item.get('resort') for item in cart_data},
+            ).values_list('name', 'pk')) if support_slots else {}
             discount_code = request.data.get('discount_code') or request.data.get('discountCode') or ''
             rebuild_discount_usage(tenant_client)
             discount_summary = calculate_cart_discount_summary(
@@ -2546,6 +2671,10 @@ class CreateReservationAPI(APIView):
                     discount['id'] for discount in item_applied_discounts if 'id' in discount
                 }
                 reservation_groups.append(group)
+                if support_slots and not reservation.shared_course_class_id and cart_item_needs_support(item, support_slots, support_resort_ids):
+                    reservation.requires_support_confirmation = True
+                    reservation.status = 'manual_assignment_needed'
+                    reservation.save(update_fields=['requires_support_confirmation', 'status'])
                 if reward.get('discount') and (reservation.discount_amount < item_discount_amount or reservation.payment_amount <= 0):
                     raise ValueError('課程價格已變更，請重新試算紅利折抵')
                 start_order_loyalty(group, loyalty_revision, loyalty_rules, **reward)
@@ -2580,7 +2709,7 @@ class CreateReservationAPI(APIView):
             # 只有當雪場啟用自動排課時才進行（包括指定教練的預約也需要檢查衝突）
             reservations_need_scheduling = []
             for resv in created_reservations:
-                if resv.shared_course_class_id:
+                if resv.shared_course_class_id or resv.requires_support_confirmation:
                     continue
                 if resv.resort and resv.resort.auto_scheduling_enabled:
                     reservations_need_scheduling.append(resv)
@@ -2675,6 +2804,7 @@ class CreateReservationAPI(APIView):
             from snowland.settings import PAYMENT_HOST
 
             payment_urls = []
+            support_group_ids = []
             groups_to_pay = list(reservation_groups)
             for shared_class in shared_classes.values():
                 if shared_class.status == 'ready':
@@ -2690,15 +2820,21 @@ class CreateReservationAPI(APIView):
                 else:
                     # 創建付款記錄
                     from .operations import payment_expiration_for, resolve_payment_account, schedule_group_notifications
+                    awaiting_support = group_awaiting_support_confirmation(group)
                     payment = Payment.objects.create(
                         reservation_group=group,
                         user=group.user,
                         status='unpaid',
                         payment_method='TT',  # 預設為匯款，用戶可在付款頁面選擇
                         payment_account=resolve_payment_account(group),
-                        expires_at=payment_expiration_for(group),
+                        # 等客服確認期間不計時；指派後 sync_group_payment_window 才開始算付款期限。
+                        expires_at=None if awaiting_support else payment_expiration_for(group),
                         DataJSON={'contact': group.booking_contact}
                     )
+                    if awaiting_support:
+                        # 付款連結的「訂單成立」通知等客服指派教練後才寄出。
+                        support_group_ids.append(group.pk)
+                        continue
                     schedule_group_notifications(group, 'order_created')
 
                     # 生成付款URL
@@ -2720,6 +2856,13 @@ class CreateReservationAPI(APIView):
                 'scheduling_failed': False
             }
 
+            if support_group_ids:
+                response_data['support_confirmation_needed'] = True
+                response_data['support_confirmation_group_ids'] = support_group_ids
+                response_data['msg'] = support_confirmation_message(tenant_client)
+            if support_group_ids and not payment_urls:
+                response_data['requires_payment'] = False
+                return Response(response_data, status=status.HTTP_200_OK)
             if len(payment_urls) == 1:
                 # 單一預約組，直接返回payment_url
                 response_data['payment_url'] = payment_urls[0]['payment_url']
@@ -3207,6 +3350,8 @@ class MemberCenterAPI(APIView):
                     payment_hold_status = 'pending_coach_approval'
                 elif group.reservations.live().filter(status='auto_assignment_failed').exists():
                     payment_hold_status = 'scheduling_failed'
+                elif group_awaiting_support_confirmation(group):
+                    payment_hold_status = SUPPORT_CONFIRMATION_CODE
                 elif payment and group.payments.live().exclude(pk=payment.pk).filter(status__in=['paid','pending','refunded']).exists():
                     payment_hold_status = 'payment_records_review'
                 elif payment and payment.expires_at and payment.expires_at <= timezone.now():
@@ -3519,7 +3664,7 @@ class MemberCenterAPI(APIView):
 
             insurance_data = request.data.get('insurance_data') or {}
             if not isinstance(insurance_data, dict):
-                return Response({'error': '保險資料格式不正確'}, status=400)
+                return Response({'error': '學員投保資料格式不正確'}, status=400)
             snowland_insurance = tenant.internal_code == 'snowland'
             cutoff_closed = insurance_intake_closed(member, insurance_cutoff_date(tenant))
             existing_insurance = member.insurance_data or {}
@@ -3737,7 +3882,7 @@ class MemberCenterAPI(APIView):
                     if tenant.internal_code == 'snowland' and not answers_snapshot.get('experience', {}).get('finished'):
                         return Response({'error': '請先完成程度自評再簽署聲明書，沒有經驗也可以選「沒有」。'}, status=400)
                     if guardian_id_missing:
-                        return Response({'error': '請填寫法定代理人身分證字號後再簽署'}, status=400)
+                        return Response({'error': '請填寫法定代理人身分證統一編號後再簽署'}, status=400)
                     expected_signer = guardian_name if signer_role == 'guardian' else insurance_data['full_name']
                     if not expected_signer or waiver_signature != expected_signer:
                         return Response({'error': '簽署人須與學員或法定代理人姓名相符'}, status=400)

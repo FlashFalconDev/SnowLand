@@ -20,7 +20,7 @@ export default function WaiverDocumentFields({value,onChange}:{value:SiteContent
       <div className="grid gap-3 sm:grid-cols-2">
         <label className="block text-sm">顯示區塊<select value={question.section} className={input}
           onChange={event => editQuestion(question.key,{section:event.target.value as PreCourseQuestion['section']})}>
-          <option value="insurance">保險資料</option><option value="waiver">課前聲明書</option>
+          <option value="insurance">學員投保資料</option><option value="waiver">課前聲明書</option>
         </select></label>
         <label className="block text-sm">題型<select value={question.kind} className={input}
           onChange={event => editQuestion(question.key,{kind:event.target.value as PreCourseQuestion['kind']})}>

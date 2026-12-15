@@ -57,6 +57,7 @@ from .models import (
 from .services import (
     add_current_booking_to_cart,
     confirm_quoted_session,
+    ChatBookingConflict,
     edit_cart_item,
     payment_snapshot_for_groups,
     make_quote,
@@ -2293,6 +2294,55 @@ class ChatBookingOrderIntegrationTests(TestCase):
         self.assertTrue(replay.replayed)
         self.assertEqual(ReservationGroup.objects.count(), 1)
         self.assertFalse(Payment.objects.exists())
+
+    def test_chat_booking_stays_strict_when_only_a_support_coach_is_free(self):
+        """LINE 聊天訂課不套用支援教練放寬：自家教練額滿仍回 slot_full，不建立待客服確認單。"""
+        self.pool_coach.delete()
+        own = Coach.objects.create(client=self.tenant, name="唯一合格教練", languages=["zh"], availability_status="active")
+        support = Coach.objects.create(
+            client=self.tenant, name="支援教練", languages=["zh"], availability_status="active", is_support_coach=True,
+        )
+        for coach in (own, support):
+            CoachResort.objects.create(coach=coach, resort=self.resort)
+            CoachCourseLevel.objects.create(
+                coach=coach, course_type=self.template.course_type, ability_levels=["no_exp"], price_level="Lv1",
+            )
+        session = self.create_complete_chat_session()
+        draft = make_quote(session)
+        other = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        reservation = Reservation.objects.create(group=other, course_template=self.template)
+        Booking.objects.create(
+            reservation=reservation, date=self.course_date,
+            start_time=self.course_session.start_time, end_time=self.course_session.end_time,
+        )
+        result = confirm_quoted_session(
+            session, self.member, idempotency_key="chat-strict-support",
+            expected_state_version=session.state_version, expected_quote_hash=draft.quote_hash,
+        )
+        self.assertEqual(result.status_code, 409)
+        self.assertEqual(result.output["code"], "slot_full")
+        self.assertEqual(ReservationGroup.objects.count(), 1)
+        self.assertFalse(Reservation.objects.filter(requires_support_confirmation=True).exists())
+
+    def test_chat_payment_entries_reject_a_group_awaiting_support_confirmation(self):
+        """待支援教練確認的單，聊天付款快照不回 bank_info，也不能回報匯款。"""
+        group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus, user=self.member)
+        Reservation.objects.create(
+            group=group, course_template=self.template, requires_support_confirmation=True,
+            status="manual_assignment_needed",
+        )
+        session = self.create_complete_chat_session()
+        ChatBookingDraft.objects.filter(session=session).update(
+            status=ChatBookingDraft.STATUS_COMMITTED, reservation_group_ids=[group.pk],
+            payment_snapshot={"payment_allowed": True},
+        )
+        with self.assertRaises(ChatBookingConflict) as raised:
+            payment_snapshot_for_groups(self.tenant, [group.pk])
+        self.assertEqual(raised.exception.payload["code"], "awaiting_support_confirmation")
+        self.assertNotIn("bank_info", raised.exception.payload)
+        with self.assertRaises(ChatBookingConflict):
+            submit_bank_transfer(session, "12345")
+        self.assertFalse(Payment.objects.filter(reservation_group=group).exists())
 
     def test_chat_payment_snapshot_and_transfer_hold_a_full_slot(self):
         self.pool_coach.delete()

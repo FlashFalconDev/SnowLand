@@ -598,7 +598,7 @@ class CoachAdminSerializer(serializers.ModelSerializer):
         model = Coach
         fields = [
             'id', 'name', 'user_id', 'user_email', 'user_name', 'user_username',
-            'languages', 'availability_status', 'auto_assignment_enabled', 'customer_selectable', 'schedule_visibility', 'assignment_score',
+            'languages', 'availability_status', 'auto_assignment_enabled', 'customer_selectable', 'is_support_coach', 'schedule_visibility', 'assignment_score',
             'hour_ratio', 'snowboard_share_pct', 'img',
             'website_enabled', 'website_slug', 'website_sort_order', 'website_card_bio',
             'certifications',
@@ -1905,7 +1905,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
             'campus', 'campus_name', 'marketing_source', 'marketing_source_detail', 'line_group_url', 'line_group_qr_url',
             'reservations', 'total_fee', 'payment_status', 'payment_method', 'capacity_conflict',
             'has_unrejected_transfer_report', 'latest_payment_has_unrejected_transfer_report',
-            'bank_account', 'bank_posted_date', 'settlement', 'received_settlement', 'revisions', 'cancellation', 'amendment_balance', 'created_at', 'is_test',
+            'bank_account', 'bank_posted_date', 'settlement', 'received_settlement', 'revisions', 'cancellation', 'amendment_balance', 'created_at', 'original_ordered_at', 'is_test',
             'source_order_number',
         ]
         read_only_fields = fields
@@ -2023,6 +2023,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                 'preferred_coach': r.preferred_coach.name if r.preferred_coach else None,
                 'is_preferred_coach': bool(r.is_preferred_coach),
                 'scheduling_locked': r.scheduling_locked,
+                'requires_support_confirmation': r.requires_support_confirmation,
                 'shared_course_class_id': r.shared_course_class_id,
                 'shared_class_status': r.shared_course_class.status if r.shared_course_class_id else None,
                 'language': r.language,

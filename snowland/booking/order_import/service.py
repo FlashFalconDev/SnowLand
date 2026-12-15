@@ -41,7 +41,7 @@ from .photography import (
 )
 from .validation import (
     ABILITY, ADDON_MARKER, BANK_LAST_FIVE, CAMPUS, COACH, CUSTOMER_COACH, DAY, DISCOUNT_NOTE, EMAIL, END, EQUIPMENT,
-    IMPORT_CURRENCY, KEY, LANGUAGE, MARKETING, METHOD, NAME, NAMES, NOTE, PEOPLE, PHONE, POSTED, RESORT, START, TEMPLATE,
+    IMPORT_CURRENCY, KEY, LANGUAGE, MARKETING, METHOD, ORIGINAL_ORDERED, NAME, NAMES, NOTE, PEOPLE, PHONE, POSTED, RESORT, START, TEMPLATE,
     TAIPEI, Validator, group_rows, issue, order_key_display, redact,
 )
 
@@ -72,6 +72,9 @@ COACH_MESSAGES = {
 
 def serialize(value):
     if isinstance(value, dt.datetime):
+        # 午夜維持舊的純日期格式（舊欄位與舊指紋不變）；有時間就保留，否則原始訂購日期的時間會被丟掉。
+        if value.hour or value.minute or value.second:
+            return value.strftime('%Y-%m-%d %H:%M:%S' if value.second else '%Y-%m-%d %H:%M')
         return value.date().isoformat()
     if isinstance(value, dt.time):
         return value.strftime('%H:%M')
@@ -121,6 +124,8 @@ def order_fingerprint(order, *, include_addons=True):
     marketing = order.fields[MARKETING]
     if order.fields[BANK_LAST_FIVE] or marketing not in (None, SOURCE):
         data.extend((order.fields[BANK_LAST_FIVE], SOURCE if marketing is None else marketing))
+    if order.fields[ORIGINAL_ORDERED]:
+        data.append({'original_ordered_at': order.fields[ORIGINAL_ORDERED].isoformat()})
     if include_addons and order.addons:
         data.append(sorted(json_bytes([addon.label, addon.note, addon.resort_id]).decode() for addon in order.addons))
     return hashlib.sha256(json_bytes(data)).hexdigest()
@@ -208,7 +213,7 @@ def placement_issues(tenant, order, *, prior_slots=None, prior_coaches=None, loc
         # Preview adds preceding orders to the requested count.
         for reason in slot_unavailable_reasons(
             resort_slot(lesson), requested=needed[resort_slot(lesson)],
-            closures=closures, resort_id=lesson.resort.pk,
+            closures=closures, resort_id=lesson.resort.pk, include_support=True,
         ):
             message = (
                 f'{reason.date} {reason.start_time}–{reason.end_time} 名額不足。此單預設跳過，請核對名額。'
@@ -591,6 +596,7 @@ def create_order(tenant, actor, batch, order, fingerprint, *, overbooked, bank_s
     group = ReservationGroup.objects.create(
         client=tenant, campus=order.fields[CAMPUS], user=user, name=contact['name'],
         booking_contact=contact, marketing_source=SOURCE if marketing is None else marketing, is_test=False,
+        original_ordered_at=order.fields[ORIGINAL_ORDERED],
     )
     lesson_notes = {}
     lesson_receipts = {}

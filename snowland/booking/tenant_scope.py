@@ -49,6 +49,6 @@ def selected_coach_for_school(coach_id, client_id):
         coach = Coach.objects.get(pk=coach_id, client_id=client_id)
     except (Coach.DoesNotExist, TypeError, ValueError):
         raise ValueError('找不到此學校可指定的教練，請重新選擇')
-    if not coach.customer_selectable:
+    if not coach.customer_selectable or coach.is_support_coach:
         raise ValueError('這位教練目前不開放指定，請改選其他教練或「不指定教練」')
     return coach

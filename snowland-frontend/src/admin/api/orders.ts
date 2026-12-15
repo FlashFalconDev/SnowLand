@@ -49,6 +49,7 @@ export interface OrderReservation {
   is_preferred_coach: boolean
   import_designation?: { coach_id: number | null; coach_name: string | null; reasons: Record<string, string> }
   scheduling_locked?: boolean
+  requires_support_confirmation?: boolean
   shared_course_class_id?: number | null
   shared_class_status?: 'collecting' | 'ready' | 'cancelled' | null
   language: string
@@ -163,6 +164,8 @@ export interface Order {
   bank_posted_date?: string | null
   manual_payment_posting_date_mode?: ManualPaymentPostingDateMode
   created_at: string
+  /** 補登的客人實際下單時間（ISO）；沒補為 null。 */
+  original_ordered_at?: string | null
   order_number?: string
   campus?: number | null
   campus_code?: string
@@ -474,10 +477,14 @@ export async function setOrderSchedulingLock(orderId: number, reservationId: num
   return await adminApi.put(`/orders/${orderId}/reservations/${reservationId}/scheduling-lock/`, { locked }) as unknown as ActionResp
 }
 
-export interface GroupMergeTarget { id: number; label: string; eligible: boolean; reason: string; coach: string }
+export type GroupMergeMode = 'merge' | 'same_coach'
+export interface GroupMergeTarget {
+  id: number; label: string; eligible: boolean; reason: string; coach: string
+  same_coach_eligible?: boolean; same_coach_reason?: string
+}
 export interface GroupMergeResult {
   order_id: number; source_reservation_id: number; target_reservation_id: number
-  moved_bookings: number; order_total: number; booking_count: number; coach_id: number | null
+  moved_bookings?: number; order_total: number; booking_count?: number; coach_id: number | null
 }
 
 /** 併入同組：只在員工點開視窗時查一次，列出同訂單內各目標與不能併的原因。 */
@@ -486,9 +493,9 @@ export async function fetchGroupMergeTargets(orderId: number, sourceReservationI
   return res.data.targets
 }
 
-export async function mergeOrderGroups(orderId: number, sourceReservationId: number, targetReservationId: number) {
+export async function mergeOrderGroups(orderId: number, sourceReservationId: number, targetReservationId: number, mode: GroupMergeMode = 'merge') {
   return await adminApi.post(`/orders/${orderId}/group-merge/`, {
-    source_reservation_id: sourceReservationId, target_reservation_id: targetReservationId,
+    source_reservation_id: sourceReservationId, target_reservation_id: targetReservationId, mode,
   }) as unknown as ActionResp & { data: GroupMergeResult }
 }
 
@@ -721,7 +728,7 @@ export async function processOrderCancellation(cancellationId: number, status: '
 
 export async function exportOrders(params: {
   date_basis: 'created' | 'lesson'; start: string; end: string; sort: 'asc' | 'desc'
-  search?: string; status?: string; payment_status?: string; include_test?: '1'
+  search?: string; status?: string; payment_status?: string; include_test?: '1'; export?: 'xlsx'
 }): Promise<Blob> {
   return await adminApi.get('/orders/export/', { params, responseType: 'blob' }) as unknown as Blob
 }

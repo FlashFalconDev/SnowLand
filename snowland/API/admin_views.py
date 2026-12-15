@@ -78,6 +78,7 @@ from booking.operations import (
     confirm_course_completion, course_completion_block_reason, evaluation_draft_block_reason, evaluation_end_block_reason,
     reset_rescheduled_assessment, sync_pending_assessment_coach, transfer_report_rejection_data,
 )
+from booking.order_dates import effective_date_range, with_effective_ordered_at
 from booking.order_recovery import pending_expiry_source, preview_recovery, recovery_base_amount, restore_order
 from booking.order_testing import (
     FinancialHistoryTestOrderError, InsuranceLedgerTestOrderError, exclude_test_orders, financial_history_reasons,
@@ -2052,6 +2053,7 @@ class OrderAdminViewSet(ModelViewSet):
         else:
             self.permission_key = {
                 'export': 'order_export',
+                'monthly_report': 'order_export',
                 'referral': referral_fees.PERMISSION,
                 'referral_report': referral_fees.PERMISSION,
                 'payment_link': 'order_payments',
@@ -2268,7 +2270,12 @@ class OrderAdminViewSet(ModelViewSet):
         qs = self._order_scope()
         if self.action == 'list' and self.request.query_params.get('include_test') != '1':
             qs = exclude_test_orders(qs)
-        qs = qs.order_by('-created_at').select_related('user', 'campus').prefetch_related(
+        if self.action == 'list':
+            # 列表依有效訂購日期（補過原始訂購日期的舊單排在實際下單時間）排序；pk 當同時間的穩定次序。
+            qs = with_effective_ordered_at(qs).order_by('-effective_ordered_at_value', '-pk')
+        else:
+            qs = qs.order_by('-created_at')
+        qs = qs.select_related('user', 'campus').prefetch_related(
             Prefetch(
                 'reservations',
                 queryset=Reservation.objects.live().select_related(
@@ -2635,6 +2642,20 @@ class OrderAdminViewSet(ModelViewSet):
         _require_headquarters(request)
         return export_orders(self.filter_queryset(self.get_queryset()), request.query_params)
 
+    @action(detail=False, methods=['get'], url_path='monthly-report')
+    def monthly_report(self, request, *args, **kwargs):
+        from .order_export import monthly_report, monthly_report_xlsx
+
+        _require_headquarters(request)
+        # 只用租戶／校區範圍，不套訂單列表的 search／payment_status 等篩選（那些會 JOIN 造成重複加總）。
+        report = monthly_report(self._order_scope(), request.query_params)
+        file_format = request.query_params.get('export', 'json')
+        if file_format == 'xlsx':
+            return monthly_report_xlsx(report)
+        if file_format != 'json':
+            raise ValidationError({'msg': '檔案格式須為 json 或 xlsx'})
+        return Response({'code': 200, 'data': report}, headers={'Cache-Control': 'private, no-store'})
+
     @action(detail=True, methods=['get'], url_path='payment-link')
     def payment_link(self, request, *args, **kwargs):
         """Let headquarters reissue a guest's expiring payment link."""
@@ -2986,7 +3007,7 @@ class OrderAdminViewSet(ModelViewSet):
                 template_ids={slot.template.pk for slots in after_slots.values() for slot in slots if slot},
                 coach_ids={coach_id for _, _, coach_id in coach_requests if coach_id},
             )
-            conflicts = reschedule_capacity_conflicts(instance.client, before_slots, after_slots)
+            conflicts = reschedule_capacity_conflicts(instance.client, before_slots, after_slots, include_support=True)
             if conflicts:
                 return Response(slot_conflict_response(conflicts), status=409)
             busy = manual_assignment_occupancy(
@@ -4490,7 +4511,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         if field == 'insurance':
             blocked = insurance_operation_block(member_insurance_eligibility(member)[0])
             if blocked:
-                return Response({'code': 409, 'msg': f'{blocked}，無法確認保險資料'}, status=409)
+                return Response({'code': 409, 'msg': f'{blocked}，無法確認學員投保資料'}, status=409)
         if field == 'insurance' and insurance_intake_closed(member, insurance_cutoff_date(request.tenant)):
             return Response({'code': 400, 'msg': INSURANCE_CUTOFF_MESSAGE}, status=400)
         if field == 'insurance' and insurance_questions_need_update(member, document):
@@ -6080,7 +6101,10 @@ def dashboard_stats(request, client_code):
 
     groups = exclude_test_orders(ReservationGroup.objects.live().filter(client=tenant))
     if date_basis == 'created':
-        groups = groups.filter(created_at__gte=start, created_at__lt=end)
+        # 下單日期用有效訂購日期（補過原始訂購日期的舊單算實際下單日），與訂課月報同一口徑。
+        groups = with_effective_ordered_at(groups).filter(
+            effective_ordered_at_value__gte=start, effective_ordered_at_value__lt=end,
+        )
     else:
         groups = groups.annotate(completion_date=Max('reservations__bookings__date',
             filter=Booking.live_filter('reservations__bookings') & ~Q(reservations__status__in=('cancelled', 'deleted')))).filter(
@@ -6188,7 +6212,7 @@ def dashboard_stats(request, client_code):
         and profile and profile.role in ('campus_manager', 'campus_principal')
     )
     recent_orders = []
-    for g in sorted(groups, key=lambda g: (g.created_at, g.pk), reverse=True)[:5]:
+    for g in sorted(groups, key=lambda g: (g.effective_ordered_at, g.pk), reverse=True)[:5]:
         item = {
             'sn': f'SL{g.created_at.year}-{g.id:04d}',
             'member': (
@@ -6196,7 +6220,7 @@ def dashboard_stats(request, client_code):
             ) if restricted_order_details else (
                 (g.user.get_full_name() or g.user.username) if g.user else (g.name or '訪客')
             ),
-            'created_at': timezone.localtime(g.created_at).strftime('%Y-%m-%d %H:%M'),
+            'created_at': timezone.localtime(g.effective_ordered_at).strftime('%Y-%m-%d %H:%M'),
         }
         if not restricted_order_details:
             p = max(g.payments.all(), key=lambda p: (p.created_at, p.pk), default=None)

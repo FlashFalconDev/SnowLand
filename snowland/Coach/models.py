@@ -96,6 +96,10 @@ class Coach(models.Model):
         default=True, verbose_name='顯示在客人指定教練名單',
         help_text='關閉不影響自動排課與後台人工指派。',
     )
+    is_support_coach = models.BooleanField(
+        default=False, db_default=False, verbose_name='支援教練',
+        help_text='支援教練不算入線上訂課名額、不參與自動排課、不出現在客人指定教練名單；後台仍可人工分派。',
+    )
 
     SCHEDULE_VISIBILITY_CHOICES = [
         ('ten_days', '過往及未來 10 天'),
