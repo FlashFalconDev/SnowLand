@@ -4511,7 +4511,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         if field == 'insurance':
             blocked = insurance_operation_block(member_insurance_eligibility(member)[0])
             if blocked:
-                return Response({'code': 409, 'msg': f'{blocked}，無法確認保險資料'}, status=409)
+                return Response({'code': 409, 'msg': f'{blocked}，無法確認學員投保資料'}, status=409)
         if field == 'insurance' and insurance_intake_closed(member, insurance_cutoff_date(request.tenant)):
             return Response({'code': 400, 'msg': INSURANCE_CUTOFF_MESSAGE}, status=400)
         if field == 'insurance' and insurance_questions_need_update(member, document):

@@ -67,7 +67,7 @@ const steps = [
   {
     num: '06',
     title: '查看訂單與課前資料',
-    desc: '到會員訂單查看最新安排及付款狀態，並逐位完成學員資料、保險資料及課前聲明；資料填妥不代表已完成投保。',
+    desc: '到會員訂單查看最新安排及付款狀態，並逐位完成學員資料、學員投保資料及課前聲明；資料填妥不代表已完成投保。',
     icon: (
       <svg className="w-7 h-7" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
         <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" />
