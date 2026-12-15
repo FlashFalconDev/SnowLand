@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react'
 import { useBookingStore } from '@/store/bookingStore'
 import { ChevronLeft, ChevronRight, Calendar } from 'lucide-react'
 import { fetchAvailableDates } from '@/api/booking'
-import { SUPPORT_FULL_CELL, supportFullNotice } from '@/utils/supportFullNotice'
+import { SUPPORT_LEGACY_CELL, supportLegacyNotice } from '@/utils/supportFullNotice'
 
 interface CustomCalendarProps {
   onNext: () => void
@@ -136,8 +136,8 @@ export default function CustomCalendar({
           key={day}
           onClick={() => handleSelectDate(day)}
           disabled={!isSelectable}
-          title={reason?.support_available ? supportFullNotice(dateInfo?.support_contact) : reason?.message_zh}
-          aria-label={reason ? `${key} ${reason.support_available ? supportFullNotice(dateInfo?.support_contact) : reason.message_zh}` : key}
+          title={reason?.support_available ? supportLegacyNotice(dateInfo?.support_contact) : reason?.message_zh}
+          aria-label={reason ? `${key} ${reason.support_available ? supportLegacyNotice(dateInfo?.support_contact) : reason.message_zh}` : key}
           className={`aspect-square rounded-lg p-2 text-center font-semibold transition-all ${
             !isSelectable
               ? 'cursor-not-allowed text-gray-300'
@@ -150,7 +150,7 @@ export default function CustomCalendar({
         >
           {day}
           {reason && <span className="block text-xs text-gray-500">
-            {reason.support_available ? SUPPORT_FULL_CELL : reason.code === 'full' ? '已滿' : reason.code === 'coach_occupied' ? '教練忙碌' : reason.code === 'party_too_large' ? '人數超過上限' : '不可預約'}
+            {reason.support_available ? SUPPORT_LEGACY_CELL : reason.code === 'full' ? '已滿' : reason.code === 'coach_occupied' ? '教練忙碌' : reason.code === 'party_too_large' ? '人數超過上限' : '不可預約'}
           </span>}
           {isToday && (
             <div className="mt-1 flex justify-center">

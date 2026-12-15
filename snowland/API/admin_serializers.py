@@ -2023,6 +2023,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                 'preferred_coach': r.preferred_coach.name if r.preferred_coach else None,
                 'is_preferred_coach': bool(r.is_preferred_coach),
                 'scheduling_locked': r.scheduling_locked,
+                'requires_support_confirmation': r.requires_support_confirmation,
                 'shared_course_class_id': r.shared_course_class_id,
                 'shared_class_status': r.shared_course_class.status if r.shared_course_class_id else None,
                 'language': r.language,

@@ -25,7 +25,6 @@ from booking.api_views import (
     get_category_frontend_resorts,
     get_group_payment_hold,
 )
-from booking.capacity import PAYMENT_CAPACITY_CODE
 from booking.models import Payment, Reservation, ReservationGroup
 
 from .flow import (
@@ -877,7 +876,8 @@ def make_quote(session):
 def require_payment_capacity(groups):
     for group in groups:
         message, code = get_group_payment_hold(group, check_capacity=True)
-        if code == PAYMENT_CAPACITY_CODE:
+        if code:
+            # Any payment lock (slot full, awaiting_support_confirmation, ...) blocks bank info and transfer reports.
             raise ChatBookingConflict({"code": code, "message": message})
 
 

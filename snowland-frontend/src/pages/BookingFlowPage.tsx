@@ -84,7 +84,7 @@ import {
 // ========== 類型 ==========
 type ServiceType = 'ski' | 'photo'
 type MainStep = 1 | 2 | 3 | 4
-type CompletionFlow = 'payment' | 'bank_submitted' | 'bank_later' | 'coach' | 'staff' | 'collecting_class'
+type CompletionFlow = 'payment' | 'bank_submitted' | 'bank_later' | 'coach' | 'staff' | 'collecting_class' | 'support'
 
 type BankInfo = {
   bank_name: string
@@ -321,7 +321,8 @@ const isBookableDateKey = (dateKey: string, dateInfo: any) => {
   if (dateInfo?.course_start_date && dateKey < dateInfo.course_start_date) return false
   if (dateInfo?.course_end_date && dateKey > dateInfo.course_end_date) return false
   if (Array.isArray(dateInfo?.available_dates) && dateInfo?.month === dateKey.slice(0, 7)) {
-    return dateInfo.available_dates.includes(dateKey)
+    // 自家教練額滿但支援教練有空：仍可選，下單後由客服確認。
+    return dateInfo.available_dates.includes(dateKey) || Boolean(dateInfo.unavailable_dates?.[dateKey]?.support_available)
   }
   return true
 }
@@ -371,7 +372,7 @@ const getTimeMinutes = (time?: string | null) => {
   return Number(hour) * 60 + Number(minute)
 }
 
-const isUsableSession = (session: any) => session && session.is_active !== false && !session.is_full && !session.is_closed && !session.is_coach_occupied
+const isUsableSession = (session: any) => session && session.is_active !== false && (!session.is_full || Boolean(session.support_available)) && !session.is_closed && !session.is_coach_occupied
 
 const chooseReplacementSession = (sessions: any[], original: Course, period?: string) => {
   const usableSessions = sessions.filter(isUsableSession)
@@ -892,6 +893,8 @@ export default function BookingFlowPage() {
   const [submittedReservation, setSubmittedReservation] = useState<SubmittedReservation | null>(null)
   const [submittedCart, setSubmittedCart] = useState<CartItem[]>([])
   const [createdReservationIds, setCreatedReservationIds] = useState<number[]>([])
+  // 只含可付款的訂單編號；待客服確認的單不能放進付款資訊請求（會回 400）。
+  const [payableReservationIds, setPayableReservationIds] = useState<number[]>([])
   const [paymentAccessTokens, setPaymentAccessTokens] = useState<Record<number, string>>({})
   const [paymentInfoError, setPaymentInfoError] = useState('')
   const [completionNotice, setCompletionNotice] = useState('')
@@ -1114,23 +1117,21 @@ export default function BookingFlowPage() {
           if (cancelled) return
           setSessions(first.map(session => {
             if (!isUsableSession(session)) return session
+            // 任何一天只靠支援教練：整張訂單需客服確認（可選，但要提醒、不能直接付款）。
+            let needsSupport = session
             for (const [index, dailySessions] of remaining.entries()) {
               const sameSlot = dailySessions.find(item => item.id === session.id)
               if (!isUsableSession(sameSlot)) {
-                // 另一天只是「額滿但可洽客服」：保留旗標，由畫面用翻譯字串顯示，不帶中文原文。
-                if (sameSlot?.support_available) {
-                  return {
-                    ...session, is_closed: true, support_available: true, support_contact: sameSlot.support_contact,
-                    unavailable_reason_zh: undefined,
-                  }
-                }
                 return {
                   ...session, is_closed: true,
                   unavailable_reason_zh: sameSlot?.unavailable_reason_zh || t('{date} 的此時段不可預約',{date:formatDateKey(dates[index + 1]!)}),
                 }
               }
+              if (sameSlot?.support_available && !needsSupport.support_available) {
+                needsSupport = { ...session, support_available: true, support_contact: sameSlot.support_contact }
+              }
             }
-            return session
+            return needsSupport
           }))
           for (const [index, dailySessions] of [first, ...remaining].entries()) {
             const day = dates[index]
@@ -1502,7 +1503,8 @@ export default function BookingFlowPage() {
       if (dateInfo?.course_start_date && dateKey < dateInfo.course_start_date) return true
       if (dateInfo?.course_end_date && dateKey > dateInfo.course_end_date) return true
       if (Array.isArray(dateInfo?.available_dates) && dateInfo?.month === dateKey.slice(0, 7)) {
-        return !available.has(dateKey)
+        // 額滿但支援教練有空的日子仍可選（下單後由客服確認）。
+        return !available.has(dateKey) && !dateInfo.unavailable_dates?.[dateKey]?.support_available
       }
       return false
     })
@@ -1956,6 +1958,7 @@ export default function BookingFlowPage() {
         timeSlotStart: session?.start_time || '',
         timeSlotEnd: session?.end_time || '',
         price: course.price,
+        ...(session?.support_available ? { supportConfirmation: true, supportContact: session.support_contact } : {}),
       }))
       const nextCart = cart.map((group) => {
         if (group.id !== appendTargetGroup.id) return group
@@ -2004,6 +2007,7 @@ export default function BookingFlowPage() {
         timeSlotStart: session?.start_time || '',
         timeSlotEnd: session?.end_time || '',
         price: course.price,
+        ...(session?.support_available ? { supportConfirmation: true, supportContact: session.support_contact } : {}),
       })
     })
     setCurrentGroupFees({ courseFee, coachFee, languageFee, equipmentRentalFee })
@@ -2064,9 +2068,9 @@ export default function BookingFlowPage() {
   }
 
   const retryPaymentInfo = async () => {
-    if (createdReservationIds.length === 0 || isSubmitting) return
+    if (payableReservationIds.length === 0 || isSubmitting) return
     setIsSubmitting(true)
-    await loadPaymentForCreatedOrder(createdReservationIds, paymentAccessTokens)
+    await loadPaymentForCreatedOrder(payableReservationIds, paymentAccessTokens)
     setIsSubmitting(false)
   }
 
@@ -2145,9 +2149,16 @@ export default function BookingFlowPage() {
       setSubmittedCart(cart)
       clearCart()
 
+      // 部分購物車項目需客服確認（不能付款）：其餘項目照常付款，這幾筆不進付款流程。
+      const supportWaitingIds: number[] = response.support_confirmation_group_ids || []
+      const payableIds = reservationGroupIds.filter(id => !supportWaitingIds.includes(id))
+      setPayableReservationIds(payableIds)
+      if (supportWaitingIds.length > 0 && payableIds.length > 0) {
+        showToast(response.msg || '部分訂單需由客服確認後才能付款', 'warning')
+      }
       if (response.requires_payment === false || response.pending_coach_confirmation) {
         setSubmittedReservation(null)
-        setCompletionFlow(response.shared_class_status === 'collecting' ? 'collecting_class' : 'coach')
+        setCompletionFlow(response.support_confirmation_needed ? 'support' : response.shared_class_status === 'collecting' ? 'collecting_class' : 'coach')
         setCompletionNotice(response.msg || '訂單已建立，目前等待教練確認接課，確認前不需要付款。')
         showToast(response.msg || '訂單已建立，等待教練確認', 'success')
         setCurrentStep(4)
@@ -2157,7 +2168,7 @@ export default function BookingFlowPage() {
       setLoadingStepIndex(4)
       setLoadingMessage('正在整理付款資訊')
       setLoadingDetail('預約已建立，正在準備付款資訊。')
-      await loadPaymentForCreatedOrder(reservationGroupIds, accessTokens)
+      await loadPaymentForCreatedOrder(payableIds, accessTokens)
     } catch (e: any) {
       if (handleFullSlotResponse(e)) return
       if (staffLinkToken && e?.response?.status === 409 && e.response.data?.error === 'staff_link_updated') {
@@ -2914,6 +2925,7 @@ export default function BookingFlowPage() {
             setCreatedReservationIds(reservationGroupIds)
             const accessTokens = getPaymentAccessTokensFromResponse(response)
             setPaymentAccessTokens(accessTokens)
+            setPayableReservationIds(reservationGroupIds)
             setSubmittedCart(cart)
             clearCart()
             if (response.requires_payment === false || response.pending_coach_confirmation) {
@@ -3641,11 +3653,13 @@ function Step2SkiConfiguration({
                     aria-label={[dateKey, reasonText || sharedLabel, disabled && !reason ? t('不可預約') : ''].filter(Boolean).join(' · ')}
                     title={reasonText}
                     aria-pressed={Boolean(selected)}
-                    className={`flex ${selectedTemplateInfo?.shared_class_enabled ? 'min-h-14 flex-col' : 'h-11'} items-center justify-center rounded-sm border text-sm font-semibold transition-colors ${
+                    className={`flex ${selectedTemplateInfo?.shared_class_enabled || supportFull ? 'min-h-14 flex-col' : 'h-11'} items-center justify-center rounded-sm border text-sm font-semibold transition-colors ${
                       selected
                         ? 'border-[#2b5f8f] bg-[#2b5f8f] text-white'
                         : disabled
                         ? 'cursor-not-allowed border-[#edf0f5] bg-[#f8fafc] text-[#cbd5e1]'
+                        : supportFull
+                        ? 'border-amber-300 bg-amber-50 text-[#1f2937] hover:border-amber-500'
                         : today
                         ? 'border-[#2b5f8f] bg-white text-[#2b5f8f]'
                         : 'border-[#e2e8f0] bg-white text-[#1f2937] hover:border-[#2b5f8f] hover:bg-[#e9eef3]'
@@ -3661,6 +3675,11 @@ function Step2SkiConfiguration({
             {(Object.values(dateInfo?.unavailable_dates || {}) as { support_available?: boolean }[]).some(reason => reason.support_available) && <p data-testid="support-full-notice" className="mt-2 break-words text-xs leading-5 text-slate-600">
               <span className="font-semibold">{t(SUPPORT_FULL_CELL)}</span> — {t(supportFullNotice(dateInfo?.support_contact))}
             </p>}
+            {(state.selectedCourseDates || []).some((dateKey: string) => dateInfo?.unavailable_dates?.[dateKey]?.support_available) && (
+              <p role="status" data-testid="support-confirm-warning" className="mt-3 break-words rounded-sm border border-amber-300 bg-amber-50 p-3 text-sm font-semibold leading-6 text-amber-900">
+                {t(supportFullNotice(dateInfo?.support_contact))}
+              </p>
+            )}
             {!dateInfo && <p role="status" className="mt-3 text-xs text-slate-600">
               {dateInfoLoading ? t('正在查詢可預約日期') : t('目前無法載入可預約日期，請切換月份重試')}
             </p>}
@@ -3750,11 +3769,21 @@ function Step2SkiConfiguration({
               </p>}
               {!isUsableSession(s) && (
                 <span className="mt-1 inline-block px-1.5 py-0.5 bg-red-100 text-red-700 rounded text-xs font-semibold">
-                  {s.support_available ? t(supportFullNotice(s.support_contact)) : s.unavailable_reason_zh || (s.is_closed ? t('已暫停接單') : t('已滿'))}
+                  {s.unavailable_reason_zh || (s.is_closed ? t('已暫停接單') : t('已滿'))}
+                </span>
+              )}
+              {isUsableSession(s) && s.support_available && (
+                <span data-testid="support-session-badge" className="mt-1 inline-block break-words rounded bg-amber-100 px-1.5 py-0.5 text-xs font-semibold text-amber-800">
+                  {t(SUPPORT_FULL_CELL)}
                 </span>
               )}
             </button>
           ))}
+          {sessions.some((s: any) => s.id === state.selectedTimeSlot && s.support_available) && (
+            <p role="status" data-testid="support-confirm-warning" className="col-span-full break-words rounded-sm border border-amber-300 bg-amber-50 p-3 text-sm font-semibold leading-6 text-amber-900">
+              {t(supportFullNotice(sessions.find((s: any) => s.id === state.selectedTimeSlot)?.support_contact))}
+            </p>
+          )}
           {sessions.length === 0 && (
             <p className="col-span-full text-center text-sm text-[#6b7280] py-8">
               {t(state.selectedDate ? '此日期沒有可用時段' : '載入時段中...')}
@@ -3853,6 +3882,9 @@ function Step3Confirmation({
     ? submittedReservation.total_amount
     : (discountPreview?.total ?? Math.max(cartSubtotal - discountTotal, 0))
   const isPaid = !!submittedReservation
+  // undefined = 購物車沒有需客服確認的課；否則回傳租戶客服管道（'line' 或空字串）。
+  const supportCartCourse = cart.flatMap((g: any) => g.courses || []).find((c: Course) => c.supportConfirmation)
+  const supportCartContact: string | undefined = supportCartCourse ? (supportCartCourse.supportContact || '') : undefined
   const paymentCurrency = submittedReservation ? submittedReservation.payment_infos[0]?.settlement?.currency || 'TWD' : currencyQuote.currency
   const currencyIsJpy=paymentCurrency!=='TWD'
   const actualJpyTotal=submittedReservation&&currencyIsJpy
@@ -4279,6 +4311,11 @@ function Step3Confirmation({
         {pricePending && <p role="status" className="mb-4 text-sm text-amber-800">{t(isDiscountPreviewLoading ? '正在確認最新價格…' : '尚未取得最新價格，請按課程「修改」重新確認日期、時段與價格後再送出。')}</p>}
         {currencyIsJpy&&!isPaid&&!jpyPreview&&<p role="status" className="mb-4 text-sm leading-6 text-amber-800">{t("外幣金額尚未確認，暫不能送出訂單。")}<button type="button" disabled={isDiscountPreviewLoading} onClick={onRetryPrice} className="mt-2 min-h-11 w-full rounded-sm border border-amber-300 px-3 font-semibold disabled:opacity-50">{isDiscountPreviewLoading?t("正在確認價格…"):t("重新確認價格")}</button></p>}
 
+        {!isPaid && supportCartContact !== undefined && (
+          <p role="status" data-testid="support-confirm-warning" className="mb-4 break-words rounded-sm border border-amber-300 bg-amber-50 p-3 text-sm font-semibold leading-6 text-amber-900">
+            {t(supportFullNotice(supportCartContact || undefined))}
+          </p>
+        )}
         <h4 className="text-sm font-semibold text-[#1f2937] mb-3">{t("付款方式")}</h4>
         {isSharedClassCart && !isPaid && (
           <p className="mb-3 text-xs leading-5 text-[#64748b]">{t("目前只需報名，不必先付款；滿成班人數後才會提供付款資訊。若排課尚待確認，會先暫停付款。")}</p>
@@ -4380,7 +4417,7 @@ function Step4Complete({ notice = '', flow = 'payment' }: { notice?: string; flo
         <Check size={40} />
       </div>
       <h2 className="text-2xl md:text-3xl font-semibold text-[#1f2937] font-display mb-4">
-        {t(flow === 'collecting_class' ? '報名已保留，等待成班' : flow === 'staff' ? '訂單已保留，待課服安排' : flow === 'coach' ? '訂單已建立，待教練確認' : '預約送出成功')}
+        {t(flow === 'support' ? '訂單已建立，需客服確認' : flow === 'collecting_class' ? '報名已保留，等待成班' : flow === 'staff' ? '訂單已保留，待課服安排' : flow === 'coach' ? '訂單已建立，待教練確認' : '預約送出成功')}
       </h2>
       <div className="max-w-md mx-auto mb-8 space-y-3 text-left text-sm text-[#6b7280] leading-relaxed">
         <p className="text-center">
@@ -4399,6 +4436,11 @@ function Step4Complete({ notice = '', flow = 'payment' }: { notice?: string; flo
               <>
                 <li>{t("課服會協助確認可用教練或與您討論其他日期。")}</li>
                 <li>{t("課程安排確認前不需要付款，請留意課服通知。")}</li>
+              </>
+            ) : flow === 'support' ? (
+              <>
+                <li>{t("此訂單需由客服確認並安排教練後才成立，現在不需要付款。")}</li>
+                <li>{t("客服確認後，會通知您付款；也可在會員訂單查看最新狀態。")}</li>
               </>
             ) : flow === 'coach' ? (
               <>

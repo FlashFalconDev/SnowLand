@@ -115,14 +115,17 @@ class SupportCoachCapacityTests(TestCase):
         Reservation.objects.filter(pk=taken.reservation_id).update(preferred_coach=support, status='manually_assigned')
         self.assertIn(str(self.day), self.dates()['available_dates'])
 
-    def test_public_checkout_cannot_use_support_capacity(self):
+    def test_public_checkout_never_schedules_support_capacity_but_waits_for_staff(self):
+        """自家教練額滿、支援教練有空：訂單成立但需客服確認（不自動排、不能付款）。細節見 tests_support_payment_hold。"""
         self.fill_own_coaches()
         self.support()
-        before = self.counts()
         response = self.api.post(self.submit_url, self.payload, format='json')
-        self.assertEqual(response.status_code, 409, response.data)
-        self.assertEqual(response.data['code'], 'slot_full')
-        self.assertEqual(self.counts(), before)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.data['support_confirmation_needed'])
+        self.assertFalse(response.data['requires_payment'])
+        created = Reservation.objects.exclude(pk=Reservation.objects.order_by('pk').first().pk).get()
+        self.assertIsNone(created.preferred_coach_id)
+        self.assertEqual(created.status, 'manual_assignment_needed')
 
     def test_staff_hold_check_counts_support_coaches(self):
         self.fill_own_coaches()

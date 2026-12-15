@@ -229,12 +229,18 @@ def sync_group_payment_window(group):
             payment.save(update_fields=['expires_at'])
         return payment
     if payment is None:
-        return Payment.objects.create(reservation_group=group, user=group.user,
+        payment = Payment.objects.create(reservation_group=group, user=group.user,
             status='unpaid', payment_method='TT', payment_account=resolve_payment_account(group),
             expires_at=payment_expiration_for(group), DataJSON={'contact': group.booking_contact})
+        if active.filter(requires_support_confirmation=True).exists():
+            schedule_group_notifications(group, 'order_created')
+        return payment
     if payment.expires_at is None:
         payment.expires_at = payment_expiration_for(group)
         payment.save(update_fields=['expires_at'])
+        if active.filter(requires_support_confirmation=True).exists():
+            # 客服剛確認教練：此刻才寄「訂單成立」付款通知，付款期限也從現在開始。
+            schedule_group_notifications(group, 'order_created')
     return payment
 
 
