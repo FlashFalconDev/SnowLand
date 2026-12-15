@@ -143,7 +143,7 @@ class HandwrittenWaiverTests(TestCase):
         self.assertFalse(draft.data['insurance_completed'])
         refused = self.api.post(self.url, minor, format='json')
         self.assertEqual(refused.status_code, 400, refused.data)
-        self.assertIn('法定代理人身分證字號', refused.data['error'])
+        self.assertIn('法定代理人身分證統一編號', refused.data['error'])
         minor['insurance_data']['guardian_id_number'] = 'QA GUARDIAN'
         signed = self.api.post(self.url, minor, format='json')
         self.assertEqual(signed.status_code, 200, signed.data)

@@ -6,7 +6,7 @@ from .insurance_ledger_models import InsuranceLedgerEntry
 
 ID_TYPES = ('national_id', 'resident_certificate')
 REGION_CODES = dict(zip('ABCDEFGHJKLMNPQRSTUVXYWZIO', range(10, 36)))
-ID_REQUIRED = '證件待核對，請先補齊有效的身分證字號或台灣居留證統一證號'
+ID_REQUIRED = '證件待核對，請先補齊有效的身分證統一編號或居留證統一證號'
 ID_LOCKED = '此筆已投保或已有保費紀錄，請交由保險與財務核對證件'
 ID_CONFLICT = '證件資料已更新，請重新載入後再填寫'
 

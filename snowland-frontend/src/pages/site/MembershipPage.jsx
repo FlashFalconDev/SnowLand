@@ -401,7 +401,7 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
     missingRequired, experienceIncomplete, mediaConsent: draft.media_consent, agreed: draft.waiver_agreed,
   });
   const signingMissingLabels = {
-    name: '學員姓名', birth: '出生年月日（西元）', guardian: '法定代理人姓名及與學員的關係', guardianId: '法定代理人身分證字號',
+    name: '學員姓名', birth: '出生年月日（西元）', guardian: '法定代理人姓名及與學員的關係', guardianId: '法定代理人身分證統一編號',
     required: '必填題目', experience: '程度自評（請按「完成程度自我評估」）', media: '宣傳影像授權', agree: '勾選「本人已完整閱讀並同意」',
   };
   const signingDetailsIncomplete = needsNewSignature && (experienceIncomplete || guardianIdMissing);
@@ -487,7 +487,7 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
             {insuranceIdInvalid ? <p role="alert" className="text-sm text-red-700 sm:col-span-2">{t(insuranceIdError)}</p> : <p className="text-sm text-[#64748b] sm:col-span-2">{t(insuranceDocument.masked_number ? '留空會保留目前證件。' : '證件可稍後補填。')}</p>}
           </>)}
         </div>}
-        {[['nickname', '學員暱稱（上課使用）', 80], ...(!hideInsuranceFields ? [['address', '通訊地址', 250]] : []), ['email', '學員 Email', 254], ...(requiresGuardian ? [['guardian_id_number', '法定代理人身分證字號', 120]] : [])].map(([key, label, limit]) => <label key={key} className="text-sm font-semibold">{t(label)}
+        {[['nickname', '學員暱稱（上課使用）', 80], ...(!hideInsuranceFields ? [['address', '通訊地址', 250]] : []), ['email', '學員 Email', 254], ...(requiresGuardian ? [['guardian_id_number', '法定代理人身分證統一編號', 120]] : [])].map(([key, label, limit]) => <label key={key} className="text-sm font-semibold">{t(label)}
           <input type={key === 'email' ? 'email' : 'text'} maxLength={limit} value={draft.insurance_data[key] || ''} onChange={event => updateInsurance(key, event.target.value)} className="mt-1 min-h-11 w-full rounded-sm border border-[#cbd5e1] px-3 py-2" />
         </label>)}
       </div>

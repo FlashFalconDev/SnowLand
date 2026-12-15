@@ -878,6 +878,7 @@ function insuranceBlockReason(row: InsuranceRecordDetail, target: 'insured' | 'p
   }
   if (row.insurance_cutoff_error) return '已過加保截止，不能新增保險。'
   if (target === 'insured') {
+    if (row.insurance_processing_status === 'ineligible') return '目前為不符投保資格，需先改回「對資料中」並儲存復原。'
     if (row.insurance_id_needs_review) return '證件待核對：請先補齊或更正有效證件。'
     if (qualification?.status === 'review') return '資格待核對：缺少出生日期或上課日，請先補齊。'
     return ''
@@ -1022,7 +1023,7 @@ function PreCourseAnswerSummary({ snapshot }: {snapshot?: PreCourseFormSnapshot}
 
 function InsuranceDetail({ id }: { id: number }) {
   const { data, isLoading, isError, refetch } = useQuery({ queryKey: ['admin', 'insurance-detail', id], queryFn: () => fetchInsuranceRecord(id), gcTime: 0 })
-  const fields = [['full_name', data?.insurance_document && data.insurance_qualification?.status !== 'ineligible' ? '被保險人姓名（與證件一致）' : '學員姓名'], ['nickname', '學員暱稱'], ['birth_date', '出生年月日（西元）'], ...(!data?.insurance_document ? [['id_number', '身分證／護照號碼']] : []), ['email', '學員 Email'], ['address', '通訊地址'], ['phone', '聯絡電話'], ['emergency_contact', '緊急聯絡人姓名'], ['emergency_phone', '緊急聯絡人電話'], ['guardian_name', '法定代理人姓名'], ['guardian_id_number', '法定代理人身分證字號'], ['guardian_relationship', '與學員的關係']]
+  const fields = [['full_name', data?.insurance_document && data.insurance_qualification?.status !== 'ineligible' ? '被保險人姓名（與證件一致）' : '學員姓名'], ['nickname', '學員暱稱'], ['birth_date', '出生年月日（西元）'], ...(!data?.insurance_document ? [['id_number', '身分證／護照號碼']] : []), ['email', '學員 Email'], ['address', '通訊地址'], ['phone', '聯絡電話'], ['emergency_contact', '緊急聯絡人姓名'], ['emergency_phone', '緊急聯絡人電話'], ['guardian_name', '法定代理人姓名'], ['guardian_id_number', '法定代理人身分證統一編號'], ['guardian_relationship', '與學員的關係']]
   return <div id={`insurance-detail-${id}`} className="mt-4 border-t border-gray-200 pt-4 dark:border-gray-700">
     {isLoading ? <p role="status" className="text-sm text-gray-500 dark:text-gray-400">正在載入學員資料…</p> : isError || !data ? <p role="alert" className="text-sm text-red-600 dark:text-red-400">無法載入這位學員的資料。<button onClick={() => refetch()} className="ml-3 min-h-11 underline">重試</button></p> : <>
       {data.insurance_qualification && <p className="mb-3 text-sm"><InsuranceQualification row={data} /></p>}
@@ -1165,7 +1166,7 @@ function InsuranceProcessingForm({ row }: { row: InsuranceRecordDetail }) {
     return value !== 'ineligible' || row.insurance_eligibility?.can_mark
   })
   const insuredReason = !options.some(([value]) => value === 'insured') ? insuranceBlockReason(row, 'insured') : ''
-  const premiumReason = !canEditPremium ? insuranceBlockReason(row, 'premium') : markingIneligible ? '已選擇不符投保資格，不登錄保費。' : ''
+  const premiumReason = !canEditPremium ? insuranceBlockReason(row, 'premium') : markingIneligible ? '已選擇不符投保資格，不登錄保費。' : wasIneligible ? '原為不符投保資格，需先儲存復原為「對資料中」後，才能登錄或變更保費。' : ''
   const needsConfirmation = status === 'insured' && row.insurance_processing_status !== 'insured'
   const oldAmount = row.insurance_premium_amount ?? ''
   const premiumChanged = !eligibilityOnly && (

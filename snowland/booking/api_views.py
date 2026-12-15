@@ -3789,7 +3789,7 @@ class MemberCenterAPI(APIView):
                     if tenant.internal_code == 'snowland' and not answers_snapshot.get('experience', {}).get('finished'):
                         return Response({'error': '請先完成程度自評再簽署聲明書，沒有經驗也可以選「沒有」。'}, status=400)
                     if guardian_id_missing:
-                        return Response({'error': '請填寫法定代理人身分證字號後再簽署'}, status=400)
+                        return Response({'error': '請填寫法定代理人身分證統一編號後再簽署'}, status=400)
                     expected_signer = guardian_name if signer_role == 'guardian' else insurance_data['full_name']
                     if not expected_signer or waiver_signature != expected_signer:
                         return Response({'error': '簽署人須與學員或法定代理人姓名相符'}, status=400)
