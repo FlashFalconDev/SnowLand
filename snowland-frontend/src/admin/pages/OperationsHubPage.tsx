@@ -20,7 +20,7 @@ import {
 } from '../api/operations'
 import { useNotification } from '../context'
 import { learningProgressFromText, learningProgressToText } from '@/utils/learningProgress'
-import { insuranceIdError, insuranceIdLocked, insuranceIdTypes, isValidInsuranceId, normalizeInsuranceId } from '@/utils/insuranceIdentity'
+import { insuranceIdError, insuranceIdHints, insuranceIdLocked, insuranceIdTypes, isValidInsuranceId, normalizeInsuranceId } from '@/utils/insuranceIdentity'
 import { payrollMonthRange } from '@/utils/payrollDates'
 import { getStaffBookingDraftStore, useBookingStore } from '@/store/bookingStore'
 import { useSiteLink } from '@/hooks/useSiteBasePath'
@@ -868,6 +868,29 @@ const canProcessInsurance = (row: { can_process_insurance?: boolean; can_mark_co
 const insuranceBlocked = (row: InsuranceRecord) => row.insurance_qualification?.status === 'ineligible'
   || row.insurance_qualification?.reason === 'needs_manual_review'
 
+// 說明「已投保完成」或保費為何不能操作。只讀取列表／明細已有的旗標，順序與下方選項／金額欄的判斷一致，不改任何規則。
+function insuranceBlockReason(row: InsuranceRecordDetail, target: 'insured' | 'premium'): string {
+  const qualification = row.insurance_qualification
+  if (insuranceBlocked(row)) {
+    return qualification?.reason === 'needs_manual_review'
+      ? '資格待核對：已有投保紀錄但資格已變，請先核對投保紀錄。'
+      : `不符投保資格（${(qualification?.label || '').replace('不投保：', '') || '資格不符'}），不能開始或確認投保。`
+  }
+  if (row.insurance_cutoff_error) return '已過加保截止，不能新增保險。'
+  if (target === 'insured') {
+    if (row.insurance_id_needs_review) return '證件待核對：請先補齊或更正有效證件。'
+    if (qualification?.status === 'review') return '資格待核對：缺少出生日期或上課日，請先補齊。'
+    return ''
+  }
+  const policy = row.premium_policy
+  if (policy && !policy.can_edit) {
+    return policy.enabled
+      ? '無保費扣款權限（或預付保費帳本的帳戶、幣別尚未就緒），目前只能更新投保進度。'
+      : '保費帳本已停用，不能新增或變更保費，目前只能更新投保進度。'
+  }
+  return ''
+}
+
 function InsuranceQualification({row}: {row: InsuranceRecord}) {
   return row.insurance_qualification && <span className="rounded bg-gray-100 px-2 py-1 dark:bg-gray-700">投保資格：{row.insurance_qualification.label}</span>
 }
@@ -952,13 +975,13 @@ function InsurancePanel() {
         <InsuranceOrderHeader rows={group.rows} />
         {group.rows.map(row => <div key={row.id} className="rounded-lg border border-gray-200 p-4 dark:border-gray-700">
         <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-          <div className="min-w-0"><b className="text-gray-900 dark:text-white">{row.member_name}</b><p className="break-words text-xs text-gray-500 dark:text-gray-400">{[row.sn || row.order_number, row.campus_name, row.course_dates.join('、')].filter(Boolean).join(' · ')}</p><p className="mt-2 text-xs text-gray-600 dark:text-gray-300">保險資料：{insuranceBlocked(row) ? '暫停收件' : row.insurance_id_needs_review ? '證件待核對' : row.insurance_requires_update ? '題目已更新，待補' : row.insurance_completed_at ? '已填寫／已確認' : '待補'}　聲明書：{row.waiver_requires_resign ? '需重新簽署（課程或文件已更新）' : row.waiver_completed_at ? '已完成／已確認' : '待補'}</p><p className="mt-2 flex flex-wrap items-center gap-2 text-xs text-gray-600 dark:text-gray-300"><span className={`rounded px-2 py-1 ${insuranceStatusColors[row.insurance_processing_status] ?? ''}`}><span className="sr-only">投保進度：</span>{insuranceStatusLabel(row.insurance_processing_status)}</span><InsuranceQualification row={row} /><span>投保金額：{row.insurance_premium_amount === null ? '尚未填寫' : `${row.insurance_premium_currency} ${row.insurance_premium_amount}`}</span></p></div>
+          <div className="min-w-0"><b className="text-gray-900 dark:text-white">{row.member_name}</b><p className="break-words text-xs text-gray-500 dark:text-gray-400">{[row.sn || row.order_number, row.campus_name, row.course_dates.join('、')].filter(Boolean).join(' · ')}</p><p className="mt-2 text-xs text-gray-600 dark:text-gray-300">學員投保資料：{insuranceBlocked(row) ? '暫停收件' : row.insurance_id_needs_review ? '證件待核對' : row.insurance_requires_update ? '題目已更新，待補' : row.insurance_completed_at ? '已填寫／已確認' : '待補'}　聲明書：{row.waiver_requires_resign ? '需重新簽署（課程或文件已更新）' : row.waiver_completed_at ? '已完成／已確認' : '待補'}</p><p className="mt-2 flex flex-wrap items-center gap-2 text-xs text-gray-600 dark:text-gray-300"><span className={`rounded px-2 py-1 ${insuranceStatusColors[row.insurance_processing_status] ?? ''}`}><span className="sr-only">投保進度：</span>{insuranceStatusLabel(row.insurance_processing_status)}</span><InsuranceQualification row={row} /><span>投保金額：{row.insurance_premium_amount === null ? '尚未填寫' : `${row.insurance_premium_currency} ${row.insurance_premium_amount}`}</span></p></div>
           <div className="flex flex-wrap gap-2">
             <button aria-expanded={expandedId === row.id} aria-controls={`insurance-detail-${row.id}`} onClick={() => setExpandedId(expandedId === row.id ? null : row.id)} className="min-h-11 rounded-lg border border-gray-300 px-3 py-2 text-xs font-semibold text-gray-700 dark:border-gray-600 dark:text-gray-200">{expandedId === row.id ? '收合資料' : '查看資料'}</button>
-            {row.can_remind && !insuranceBlocked(row) && !row.insurance_cutoff_error && row.insurance_processing_status !== 'ineligible' && (!row.insurance_completed_at || row.insurance_requires_update) && <button onClick={()=>setReminder({id:row.id,field:'insurance'})} className="min-h-11 rounded-lg border border-violet-300 px-3 py-2 text-xs font-semibold text-violet-700 dark:border-violet-500 dark:text-violet-200">提醒補保險資料</button>}
+            {row.can_remind && !insuranceBlocked(row) && !row.insurance_cutoff_error && row.insurance_processing_status !== 'ineligible' && (!row.insurance_completed_at || row.insurance_requires_update) && <button onClick={()=>setReminder({id:row.id,field:'insurance'})} className="min-h-11 rounded-lg border border-violet-300 px-3 py-2 text-xs font-semibold text-violet-700 dark:border-violet-500 dark:text-violet-200">提醒補學員投保資料</button>}
             {row.can_remind && (!row.waiver_completed_at || row.waiver_requires_resign) && <button onClick={()=>setReminder({id:row.id,field:'waiver'})} className="min-h-11 rounded-lg border border-violet-300 px-3 py-2 text-xs font-semibold text-violet-700 dark:border-violet-500 dark:text-violet-200">{row.waiver_requires_resign ? '提醒重新簽署' : '提醒補聲明書'}</button>}
-            {row.can_mark_complete && insuranceBlocked(row) && <button disabled title={row.insurance_qualification?.label} className="min-h-11 rounded-lg bg-blue-600 px-3 py-2 text-xs font-semibold text-white opacity-50">標記保險資料已確認</button>}
-            {row.can_mark_complete && !insuranceBlocked(row) && !row.insurance_cutoff_error && !row.insurance_completed_at && !row.insurance_id_needs_review && <button disabled={complete.isPending} onClick={() => complete.mutate({ id: row.id, field: 'insurance' })} className="min-h-11 rounded-lg bg-blue-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">標記保險資料已確認</button>}
+            {row.can_mark_complete && insuranceBlocked(row) && <button disabled title={row.insurance_qualification?.label} className="min-h-11 rounded-lg bg-blue-600 px-3 py-2 text-xs font-semibold text-white opacity-50">標記學員投保資料已確認</button>}
+            {row.can_mark_complete && !insuranceBlocked(row) && !row.insurance_cutoff_error && !row.insurance_completed_at && !row.insurance_id_needs_review && <button disabled={complete.isPending} onClick={() => complete.mutate({ id: row.id, field: 'insurance' })} className="min-h-11 rounded-lg bg-blue-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">標記學員投保資料已確認</button>}
             {row.can_mark_complete && !row.waiver_completed_at && !row.waiver_requires_resign && <button disabled={complete.isPending} onClick={() => complete.mutate({ id: row.id, field: 'waiver' })} className="min-h-11 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">標記聲明書完成</button>}
           </div>
         </div>
@@ -999,7 +1022,7 @@ function PreCourseAnswerSummary({ snapshot }: {snapshot?: PreCourseFormSnapshot}
 
 function InsuranceDetail({ id }: { id: number }) {
   const { data, isLoading, isError, refetch } = useQuery({ queryKey: ['admin', 'insurance-detail', id], queryFn: () => fetchInsuranceRecord(id), gcTime: 0 })
-  const fields = [['full_name', '學員姓名'], ['nickname', '學員暱稱'], ['birth_date', '出生日期'], ...(!data?.insurance_document ? [['id_number', '身分證／護照號碼']] : []), ['email', '學員 Email'], ['address', '保險聯絡地址'], ['phone', '聯絡電話'], ['emergency_contact', '緊急聯絡人'], ['emergency_phone', '緊急聯絡電話'], ['guardian_name', '法定代理人姓名'], ['guardian_id_number', '法定代理人身分證字號'], ['guardian_relationship', '與學員的關係']]
+  const fields = [['full_name', data?.insurance_document && data.insurance_qualification?.status !== 'ineligible' ? '被保險人姓名（與證件一致）' : '學員姓名'], ['nickname', '學員暱稱'], ['birth_date', '出生年月日（西元）'], ...(!data?.insurance_document ? [['id_number', '身分證／護照號碼']] : []), ['email', '學員 Email'], ['address', '通訊地址'], ['phone', '聯絡電話'], ['emergency_contact', '緊急聯絡人姓名'], ['emergency_phone', '緊急聯絡人電話'], ['guardian_name', '法定代理人姓名'], ['guardian_id_number', '法定代理人身分證字號'], ['guardian_relationship', '與學員的關係']]
   return <div id={`insurance-detail-${id}`} className="mt-4 border-t border-gray-200 pt-4 dark:border-gray-700">
     {isLoading ? <p role="status" className="text-sm text-gray-500 dark:text-gray-400">正在載入學員資料…</p> : isError || !data ? <p role="alert" className="text-sm text-red-600 dark:text-red-400">無法載入這位學員的資料。<button onClick={() => refetch()} className="ml-3 min-h-11 underline">重試</button></p> : <>
       {data.insurance_qualification && <p className="mb-3 text-sm"><InsuranceQualification row={data} /></p>}
@@ -1103,7 +1126,8 @@ function InsuranceDocument({ row }: { row: InsuranceRecordDetail }) {
           <option value="">請選擇證件類型</option>
           {Object.entries(insuranceIdTypes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select></Field>
-        <Field label="證件號碼"><input className={inputClass} type="password" autoComplete="off" required value={draft.id_number} aria-invalid={!!draft.id_number && !valid} onChange={event => setDraft({ ...draft, id_number: event.target.value })} /></Field>
+        <Field label={draft.id_type === 'national_id' ? '身分證統一編號' : draft.id_type === 'resident_certificate' ? '居留證統一證號' : '證件號碼'}><input className={inputClass} type="password" autoComplete="off" required value={draft.id_number} aria-invalid={!!draft.id_number && !valid} onChange={event => setDraft({ ...draft, id_number: event.target.value })} /></Field>
+        <ul className="list-disc space-y-1 pl-5 text-xs text-gray-600 dark:text-gray-300 sm:col-span-2">{insuranceIdHints.map(hint => <li key={hint}>{hint}</li>)}</ul>
         {draft.id_number && !valid && <p role="alert" className="text-red-600 dark:text-red-400 sm:col-span-2">{insuranceIdError}</p>}
         <div className="sm:col-span-2"><Field label="更正原因"><input className={inputClass} required maxLength={500} value={draft.reason} onChange={event => setDraft({ ...draft, reason: event.target.value })} /></Field></div>
       </fieldset>
@@ -1140,6 +1164,8 @@ function InsuranceProcessingForm({ row }: { row: InsuranceRecordDetail }) {
     if (blocked) return value === row.insurance_processing_status
     return value !== 'ineligible' || row.insurance_eligibility?.can_mark
   })
+  const insuredReason = !options.some(([value]) => value === 'insured') ? insuranceBlockReason(row, 'insured') : ''
+  const premiumReason = !canEditPremium ? insuranceBlockReason(row, 'premium') : markingIneligible ? '已選擇不符投保資格，不登錄保費。' : ''
   const needsConfirmation = status === 'insured' && row.insurance_processing_status !== 'insured'
   const oldAmount = row.insurance_premium_amount ?? ''
   const premiumChanged = !eligibilityOnly && (
@@ -1179,7 +1205,7 @@ function InsuranceProcessingForm({ row }: { row: InsuranceRecordDetail }) {
       <Field label="投保進度"><select className={`${inputClass} min-h-11`} value={status} onChange={event => { setStatus(event.target.value as typeof status); setConfirmed(false) }}>
         {!options.some(([value]) => value === status) && <option value={status} disabled>{insuranceStatusLabel(status)}</option>}
         {options.map(([value,label]) => <option key={value} value={value}>{label}</option>)}
-      </select></Field>
+      </select>{insuredReason && <p role="status" className="mt-1 text-xs text-amber-800 dark:text-amber-200">無法選「已投保完成」：{insuredReason}</p>}</Field>
       <Field label="投保金額（選填）"><input className={`${inputClass} min-h-11`} type="number" min="0" max="99999999.99" step="0.01" disabled={eligibilityOnly || !canEditPremium} value={eligibilityOnly ? oldAmount : amount} onChange={event => {
         setAmount(event.target.value)
         if (policy?.enabled) setCurrency(event.target.value === '' ? '' : policy.currency)
@@ -1188,7 +1214,7 @@ function InsuranceProcessingForm({ row }: { row: InsuranceRecordDetail }) {
     </fieldset>
     {row.insurance_cutoff_error && <p role="status" className="mt-2 text-sm text-amber-800 dark:text-amber-200">{row.insurance_cutoff_error}</p>}
     {blocked && <p className="mt-2 text-sm text-amber-800 dark:text-amber-200">{row.insurance_qualification?.label}，無法變更投保金額。</p>}
-    {!blocked && !row.insurance_cutoff_error && !canEditPremium && <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">目前只能更新投保進度。保費請由具扣款權限的人員在帳本可用時更新。</p>}
+    {!blocked && !row.insurance_cutoff_error && premiumReason && <p role="status" className="mt-2 text-sm text-amber-800 dark:text-amber-200">無法登錄投保金額：{premiumReason}</p>}
     {!eligibilityOnly && policy?.retained_deduction && <p className="mt-2 rounded-lg bg-amber-50 p-2 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">帳本仍有此學員未沖正的扣款。請核對是否有新支出，再登錄新保費。</p>}
     {policy?.deduction_reversed && <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">這筆保費原扣款已由帳本沖正，保費紀錄仍保留供核對。</p>}
     {willDeduct && <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">{needsCorrection

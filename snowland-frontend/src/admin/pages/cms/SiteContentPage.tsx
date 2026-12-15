@@ -254,7 +254,7 @@ const DEFAULT_GROUPS: GroupInfo[] = [
   },
   {id:'membership',label:'會員文件',description:'課前聲明書、保險說明與版本',locations:[
     {key:'membership.waiver',label:'課前聲明書',hint:'修改標題或正文會自動建立新版本；既有簽名快照會保留',type:'page'},
-    {key:'membership.insurance-notice',label:'保險說明',hint:'公開後顯示於會員課前資料的保險資料區',type:'page'},
+    {key:'membership.insurance-notice',label:'保險說明',hint:'公開後顯示於會員課前資料的學員投保資料區',type:'page'},
     {key:'policy.membership-terms',label:'會員服務條款',hint:'結帳前須閱讀；修改後新訂單使用新版，舊訂單保留快照',type:'page'},
     {key:'policy.privacy-policy',label:'隱私政策',hint:'結帳前獨立確認的個人資料使用規範',type:'page'},
     {key:'policy.cancellation-policy',label:'取消與退費規則',hint:'與服務條款一起提供訂課人閱讀確認',type:'page'},
@@ -1714,7 +1714,7 @@ function ContentDrawer({
                 }} />
                 文件仍待法務確認（儲存為草稿）
               </label>
-              <p className="text-xs leading-6 text-gray-500 dark:text-gray-400">法務確認後，取消勾選並將狀態設為「進行中」再儲存。公開後會員可在保險資料區閱讀。</p>
+              <p className="text-xs leading-6 text-gray-500 dark:text-gray-400">法務確認後，取消勾選並將狀態設為「進行中」再儲存。公開後會員可在學員投保資料區閱讀。</p>
             </section>}
             {isInsuranceNotice ? null : isCheckoutPolicy ? <section aria-label="訂課條款編輯" className="space-y-4"><p role="status" className="text-sm text-gray-600 dark:text-gray-300">草稿不會公開；公開後新訂單使用新版，原訂單同意的內容快照仍會保留。只有總部可變更。</p>{currentPolicies.isError && <p role="alert">現行條款載入失敗。<button type="button" className="min-h-11 px-3 underline" onClick={()=>currentPolicies.refetch()}>重試</button></p>}<label className="block text-sm text-gray-700 dark:text-gray-200">條款標題<input required value={form.title} onChange={event=>setForm(previous=>({...previous,title:event.target.value}))} className="mt-2 min-h-11 w-full rounded-lg border border-gray-300 bg-white p-3 text-gray-900 dark:border-gray-600 dark:bg-gray-900 dark:text-white" /></label><label className="block text-sm text-gray-700 dark:text-gray-200">條款完整正文<textarea required rows={16} value={form.body} onChange={event=>setForm(previous=>({...previous,body:event.target.value}))} className="mt-2 w-full rounded-lg border border-gray-300 bg-white p-3 text-gray-900 dark:border-gray-600 dark:bg-gray-900 dark:text-white" /></label></section> : isTracking ? <SiteTrackingFields value={form} onChange={patch=>setForm(prev=>({...prev,...patch}))}/> : isWaiver ? <><p role="status" className="text-xs text-gray-600 dark:text-gray-300">{currentWaiver.isError ? '現行文件尚未載入。' : currentWaiver.isLoading ? '正在讀取現行聲明書…' : !item ? '已帶入現行聲明書；儲存為草稿不會更改會員使用中的文件。' : '修改後儲存會更新這份文件；請先確認公開狀態。'}</p>{currentWaiver.isError&&<p role="alert" className="text-sm text-red-700 dark:text-red-200">現行文件無法載入。<button type="button" onClick={()=>currentWaiver.refetch()} className="min-h-11 px-2 underline">重試</button></p>}<WaiverDocumentFields value={form} onChange={patch=>setForm(prev=>({...prev,...patch}))}/></> : isSiteFooter ? <SiteFooterFields value={form} onChange={patch=>setForm(prev=>({...prev,...patch}))} /> : isHomepagePresentation ? <HomepagePresentationFields value={form} onChange={patch=>setForm(prev=>({...prev,...patch}))} /> : isArticlePage ? <p className="rounded-lg bg-gray-50 p-3 text-sm text-gray-600 dark:bg-gray-800 dark:text-gray-300">下方直接編輯文章標題、日期、首圖及原內文。</p> : form.location_key === 'course.pricing' || isPhotographyPage || isAboutPage ? (
               <FormSection title="2. 後台辨識名稱">

@@ -15,7 +15,7 @@ import SiteLink, { SiteBasePathContext } from '../../components/site/SiteLink';
 import { useBookingStore } from '../../store/bookingStore';
 import { formatLearningProgressEntry } from '../../utils/learningProgress';
 import { birthDateStatus } from '../../utils/participantAge';
-import { insuranceIdError, insuranceIdLocked, insuranceIdTypes, isValidInsuranceId, nonResidentInsuranceOption, normalizeInsuranceId } from '../../utils/insuranceIdentity';
+import { insuranceIdError, insuranceIdHints, insuranceIdLocked, insuranceIdTypes, isValidInsuranceId, nonResidentInsuranceOption, normalizeInsuranceId } from '../../utils/insuranceIdentity';
 import PreCourseExperience from '../../components/site/PreCourseExperience';
 import { LinkCourseLearner, ManageLearnerProfiles, MemberCourseAlbums, MemberLearnerFilter } from '../../components/site/MemberLearningTools';
 import { useSiteLocale } from '../../contexts/SiteLocale';
@@ -348,6 +348,7 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
     if (exclusion && insuranceDocument.has_history) exclusion = 'needs_manual_review';
   }
   const hideInsuranceFields = insuranceClosed || Boolean(exclusion);
+  const insuranceNumberLabel = draft.id_type === 'national_id' ? '身分證統一編號' : draft.id_type === 'resident_certificate' ? '居留證統一證號' : '證件號碼';
   const insuranceIdInvalid = Boolean(!hideInsuranceFields && insuranceDocument && draft.id_number.trim() && !isValidInsuranceId(draft.id_type, draft.id_number));
   const chooseInsuranceDocument = value => setDraft(current => {
     if (!value && form.insurance_data?.insurance_residency === 'non_resident') return current;
@@ -400,7 +401,7 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
     missingRequired, experienceIncomplete, mediaConsent: draft.media_consent, agreed: draft.waiver_agreed,
   });
   const signingMissingLabels = {
-    name: '學員姓名', birth: '出生日期', guardian: '法定代理人姓名及與學員的關係', guardianId: '法定代理人身分證字號',
+    name: '學員姓名', birth: '出生年月日（西元）', guardian: '法定代理人姓名及與學員的關係', guardianId: '法定代理人身分證字號',
     required: '必填題目', experience: '程度自評（請按「完成程度自我評估」）', media: '宣傳影像授權', agree: '勾選「本人已完整閱讀並同意」',
   };
   const signingDetailsIncomplete = needsNewSignature && (experienceIncomplete || guardianIdMissing);
@@ -449,12 +450,12 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
     {exclusion === 'needs_manual_review' && <p role="status" className="mt-3 text-sm text-amber-800">{t('資格需人工核對（已有投保紀錄）')}</p>}
     {form.waiver_resign_required && <p role="status" className="mt-4 rounded-sm border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">{t("課程日期或模板已修改，請重新閱讀並簽署聲明書。原簽署已留底；如已投保，將由行政重新核對。")}</p>}
     {!editing ? <>
-      <div className="mt-4 grid gap-3 text-sm sm:grid-cols-3"><p>{t('年齡：{age}',{age:ageLabel(form.age_range,t)})}</p>{!exclusion && <p>{t('保險資料：{status}',{status:t(insuranceClosed ? '已截止' : insuranceDocument?.needs_review && insuranceDocument.masked_number ? '證件待核對' : form.insurance_completed ? '已填寫' : '待補齊')})}</p>}<p>{t('聲明書：{status}',{status:t(form.waiver_completed?'完成':'需補齊或重新簽署')})}</p></div>
+      <div className="mt-4 grid gap-3 text-sm sm:grid-cols-3"><p>{t('年齡：{age}',{age:ageLabel(form.age_range,t)})}</p>{!exclusion && <p>{t('學員投保資料：{status}',{status:t(insuranceClosed ? '已截止' : insuranceDocument?.needs_review && insuranceDocument.masked_number ? '證件待核對' : form.insurance_completed ? '已填寫' : '待補齊')})}</p>}<p>{t('聲明書：{status}',{status:t(form.waiver_completed?'完成':'需補齊或重新簽署')})}</p></div>
       <p className="mt-3 text-sm text-[#64748b]">{t('投保作業：{status}。填妥資料不代表已完成投保，作業狀態由行政核對及登錄。',{status:t(({pending:'尚未投保',checking:'行政核對中',processing:'行政處理中',insured:'已投保完成',pending_review:'待行政確認'})[form.insurance_processing_status] || '待行政確認')})}</p>
       <p className="mt-3 text-sm text-[#64748b]">{t('程度：{level}',{level:[...form.snowboard_skills,...form.ski_skills].map(value => t(value)).join('、') || t('尚未填寫')})}</p>
       <button type="button" onClick={() => { setDraft(savedDraft()); setMessage(''); setConsentReset(false); setEditing(true); }} className="mt-4 min-h-11 rounded-full bg-[#2b5f8f] px-5 py-2.5 text-sm font-semibold text-white">{t("填寫／修改資料")}</button>
     </> : <div className="mt-5 space-y-5">
-      {!insuranceClosed && <p className="text-sm text-[#64748b]">{t("先填這位學員的姓名與年齡即可儲存；保險資料與聲明書可稍後補齊。")}</p>}
+      {!insuranceClosed && <p className="text-sm text-[#64748b]">{t("先填這位學員的姓名與年齡即可儲存；學員投保資料與聲明書可稍後補齊。")}</p>}
       {canPrefill && previousForms.length > 0 && <label className="block text-sm font-semibold">{t('帶入既有學員基本資料')}
         <select value="" onChange={event => useExistingStudent(event.target.value)} className="mt-1 min-h-11 w-full rounded-sm border border-[#cbd5e1] px-3 py-2">
           <option value="">{t('請選擇同一位學員')}</option>
@@ -472,7 +473,7 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
       </p>}
       <div className="grid gap-4 md:grid-cols-2">
         <label className="text-sm font-semibold">{t("年齡區間")}<select value={draft.age_range} onChange={(event) => setDraft({ ...draft, age_range: event.target.value })} className="mt-1 min-h-11 w-full rounded-sm border border-[#cbd5e1] px-3 py-2"><option value="">{t("請選擇年齡區間")}</option>{ageOptions.map((option) => <option key={option} value={option}>{ageLabel(option,t)}</option>)}</select></label>
-        {[['full_name', hideInsuranceFields ? '學員姓名' : '學員姓名（保險用）'], ['birth_date', '出生日期'], ...(!insuranceDocument && !insuranceClosed ? [['id_number', '身分證／護照號碼']] : []), ['phone', '聯絡電話'], ['emergency_contact', '緊急聯絡人'], ['emergency_phone', '緊急聯絡電話']].map(([key, label]) => <label key={key} className="text-sm font-semibold">{t(label)}<input type={key === 'birth_date' ? 'date' : 'text'} max={key === 'birth_date' ? waiverDocument.reference_date : undefined} value={draft.insurance_data[key] || ''} onChange={(event) => updateInsurance(key, event.target.value)} className="mt-1 min-h-11 w-full rounded-sm border border-[#cbd5e1] px-3 py-2" /></label>)}
+        {[['full_name', hideInsuranceFields ? '學員姓名' : '被保險人姓名（與證件一致）'], ['birth_date', '出生年月日（西元）'], ...(!insuranceDocument && !insuranceClosed ? [['id_number', '身分證／護照號碼']] : []), ['phone', '聯絡電話'], ['emergency_contact', '緊急聯絡人姓名'], ['emergency_phone', '緊急聯絡人電話']].map(([key, label]) => <label key={key} className="text-sm font-semibold">{t(label)}<input type={key === 'birth_date' ? 'date' : 'text'} max={key === 'birth_date' ? waiverDocument.reference_date : undefined} value={draft.insurance_data[key] || ''} onChange={(event) => updateInsurance(key, event.target.value)} className="mt-1 min-h-11 w-full rounded-sm border border-[#cbd5e1] px-3 py-2" /></label>)}
         {insuranceDocument && (!hideInsuranceFields || nonResident) && <div className="grid gap-3 sm:col-span-2 sm:grid-cols-2">
           {!hideInsuranceFields && insuranceDocument.masked_number && <p className="text-sm text-[#64748b] sm:col-span-2">{t('目前證件')}{' '}{insuranceDocument.masked_number}{insuranceDocument.needs_review && ` · ${t('證件待核對')}`}</p>}
           <label className="text-sm font-semibold">{t('證件類型')}<select value={nonResident ? 'non_resident' : draft.id_type} onChange={event => chooseInsuranceDocument(event.target.value)} className="mt-1 min-h-11 w-full rounded-sm border border-[#cbd5e1] px-3 py-2">
@@ -481,11 +482,12 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
             <option value="non_resident">{t(nonResidentInsuranceOption)}</option>
           </select></label>
           {!hideInsuranceFields && (insuranceDocument.locked ? <p className="text-sm text-amber-800 sm:col-span-2">{t(insuranceIdLocked)}</p> : <>
-            <label className="text-sm font-semibold">{t('證件號碼')}<input type="password" autoComplete="off" value={draft.id_number} onChange={event => setDraft(current => ({ ...current, id_number: event.target.value }))} aria-invalid={insuranceIdInvalid} className="mt-1 min-h-11 w-full rounded-sm border border-[#cbd5e1] px-3 py-2" /></label>
+            <label className="text-sm font-semibold">{t(insuranceNumberLabel)}<input type="password" autoComplete="off" value={draft.id_number} onChange={event => setDraft(current => ({ ...current, id_number: event.target.value }))} aria-invalid={insuranceIdInvalid} className="mt-1 min-h-11 w-full rounded-sm border border-[#cbd5e1] px-3 py-2" /></label>
+            <ul className="list-disc space-y-1 pl-5 text-sm text-[#64748b] sm:col-span-2">{insuranceIdHints.map(hint => <li key={hint}>{t(hint)}</li>)}</ul>
             {insuranceIdInvalid ? <p role="alert" className="text-sm text-red-700 sm:col-span-2">{t(insuranceIdError)}</p> : <p className="text-sm text-[#64748b] sm:col-span-2">{t(insuranceDocument.masked_number ? '留空會保留目前證件。' : '證件可稍後補填。')}</p>}
           </>)}
         </div>}
-        {[['nickname', '學員暱稱（上課使用）', 80], ...(!hideInsuranceFields ? [['address', '保險聯絡地址', 250]] : []), ['email', '學員 Email', 254], ...(requiresGuardian ? [['guardian_id_number', '法定代理人身分證字號', 120]] : [])].map(([key, label, limit]) => <label key={key} className="text-sm font-semibold">{t(label)}
+        {[['nickname', '學員暱稱（上課使用）', 80], ...(!hideInsuranceFields ? [['address', '通訊地址', 250]] : []), ['email', '學員 Email', 254], ...(requiresGuardian ? [['guardian_id_number', '法定代理人身分證字號', 120]] : [])].map(([key, label, limit]) => <label key={key} className="text-sm font-semibold">{t(label)}
           <input type={key === 'email' ? 'email' : 'text'} maxLength={limit} value={draft.insurance_data[key] || ''} onChange={event => updateInsurance(key, event.target.value)} className="mt-1 min-h-11 w-full rounded-sm border border-[#cbd5e1] px-3 py-2" />
         </label>)}
       </div>

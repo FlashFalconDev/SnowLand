@@ -3571,7 +3571,7 @@ class MemberCenterAPI(APIView):
 
             insurance_data = request.data.get('insurance_data') or {}
             if not isinstance(insurance_data, dict):
-                return Response({'error': '保險資料格式不正確'}, status=400)
+                return Response({'error': '學員投保資料格式不正確'}, status=400)
             snowland_insurance = tenant.internal_code == 'snowland'
             cutoff_closed = insurance_intake_closed(member, insurance_cutoff_date(tenant))
             existing_insurance = member.insurance_data or {}

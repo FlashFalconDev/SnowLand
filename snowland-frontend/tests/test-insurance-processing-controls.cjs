@@ -24,6 +24,7 @@ function render(states, editable=true, processing, overrides={}) {
     useInsuranceRequestKey:()=>({forPayload:()=>'qa-request-key'}),
     saveInsuranceProcessing:async (...args)=>calls.push(args),
     Field:({label,children})=>React.createElement('label',null,label,children),
+    insuranceIdHints:[],
   })
   vm.runInContext(compile(source.slice(source.indexOf('const insuranceStatuses ='),source.indexOf('function InsurancePanel'))),context)
   vm.runInContext(compile(source.slice(source.indexOf('function PreCourseAnswerSummary('),source.indexOf('function Empty('))),context)
@@ -119,10 +120,28 @@ async function main(){
   assert.match(excluded,/<input[^>]*type="number"[^>]*disabled=""/)
   assert.match(excluded,/<button[^>]*type="submit"[^>]*disabled=""[^>]*>儲存投保進度/)
   assert.doesNotMatch(excluded,/<option value="insured"/)
-  assert.match(source,/insuranceBlocked\(row\) && <button disabled title=\{row\.insurance_qualification\?\.label\}[^>]*>標記保險資料已確認/)
+  assert.match(source,/insuranceBlocked\(row\) && <button disabled title=\{row\.insurance_qualification\?\.label\}[^>]*>標記學員投保資料已確認/)
   const review = render(null,true,true,{insurance_qualification:{status:'review',reason:'missing_lesson_date',label:'待核對'}}).html
   assert.match(review,/投保資格：待核對/)
   assert.doesNotMatch(review,/<option value="insured"/)
+  // 2B：已投保完成／保費不能操作時，畫面要直接寫出原因（沿用既有旗標與優先序）
+  const reason = overrides => render(null,true,true,overrides).html
+  assert.match(excluded,/無法選「已投保完成」：不符投保資格（非台灣居民）/)
+  assert.match(reason({insurance_qualification:{status:'ineligible',reason:'under_15',label:'不投保：未滿 15 歲'}}),/不符投保資格（未滿 15 歲）/)
+  assert.match(reason({insurance_qualification:{status:'review',reason:'needs_manual_review',label:'資格需人工核對（已有投保紀錄）'}}),/無法選「已投保完成」：資格待核對：已有投保紀錄/)
+  const cutoff = reason({insurance_cutoff_error:'已超過加保截止時間，無法新增保險。',insurance_id_needs_review:true})
+  assert.match(cutoff,/無法選「已投保完成」：已過加保截止/)
+  assert.doesNotMatch(cutoff,/證件待核對：請先補齊/)
+  const idReview = reason({insurance_id_needs_review:true,insurance_qualification:{status:'review',reason:'residency_unknown',label:'待核對'}})
+  assert.match(idReview,/無法選「已投保完成」：證件待核對/)
+  assert.doesNotMatch(idReview,/資格待核對：缺少出生日期/)
+  assert.match(review,/無法選「已投保完成」：資格待核對：缺少出生日期或上課日/)
+  const noPermission = reason({premium_policy:{enabled:true,can_edit:false,currency:'TWD'}})
+  assert.match(noPermission,/無法登錄投保金額：無保費扣款權限/)
+  assert.doesNotMatch(noPermission,/無法選「已投保完成」/)
+  assert.match(reason({premium_policy:{enabled:false,can_edit:false,currency:'TWD'}}),/無法登錄投保金額：保費帳本已停用/)
+  assert.doesNotMatch(reason({premium_policy:{enabled:true,can_edit:true,currency:'TWD'}}),/無法登錄投保金額|無法選「已投保完成」/)
+  assert.doesNotMatch(reason({insurance_processing_status:'insured'}),/無法選「已投保完成」/)
   console.log('PASS insurance form: permissions, legal status options, preservation of saved premiums, restore and fallback')
 }
 main().catch(error=>{console.error(error);process.exitCode=1})

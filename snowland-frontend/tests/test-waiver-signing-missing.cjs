@@ -39,7 +39,7 @@ const agree=()=>find(render(),n=>n.type==='input'&&n.props.type==='checkbox'&&n.
 
 let text=missingText();render()
 assert.ok(text.includes('還缺：')&&text.includes('程度自評')&&text.includes('影像授權')&&text.includes('勾選'),text)
-assert.ok(!text.includes('出生日期')&&!text.includes('學員姓名'),text)
+assert.ok(!text.includes('出生年月日（西元）')&&!text.includes('學員姓名'),text)
 assert.equal(padDisabled(),true,'有缺項時按鈕要停用')
 
 // 先勾同意，再選影像授權：同意不可被取消
@@ -56,7 +56,7 @@ assert.equal(padDisabled(),false,'全部滿足後按鈕可按')
 
 // 改姓名會取消同意：畫面必須明確告知
 assert.ok(!renderToStaticMarkup(render()).includes('已取消同意，請重新勾選'))
-input('學員姓名（保險用）').props.onChange({target:{value:'新名字'}})
+input('被保險人姓名（與證件一致）').props.onChange({target:{value:'新名字'}})
 const html=renderToStaticMarkup(render())
 assert.ok(html.includes('已取消同意，請重新勾選'),'重置同意時要明確顯示提示')
 assert.ok(missingText().includes('勾選'),'重置後清單列出勾選同意')
