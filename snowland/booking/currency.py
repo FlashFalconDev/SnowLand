@@ -119,7 +119,7 @@ def order_settlement(group, *, base_amount=None):
 
 def settlement_summary(group, *, base_amount=None):
     """Order listings expose amounts, not bank instructions before payment opens."""
-    snapshot=order_settlement(group,base_amount=base_amount)
+    snapshot = {'base_currency': 'TWD', 'locked_at': None, **order_settlement(group, base_amount=base_amount)}
     return {key:snapshot[key] for key in ('currency','base_currency','base_amount','amount','rate','locked_at')}
 
 

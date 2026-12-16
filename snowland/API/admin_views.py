@@ -2114,10 +2114,10 @@ class OrderAdminViewSet(ModelViewSet):
     def amendment_quote(self,request,*args,**kwargs):
         from rest_framework.authentication import SessionAuthentication
         from .order_amendments import (
-            AmendmentQuoteInput, amendment_closure_warnings, quote_order_amendment, require_negotiated_difference_permission,
+            AmendmentQuoteInput, amendment_closure_warnings, quote_order_amendment, require_amendment_fee_permissions,
         )
         SessionAuthentication().enforce_csrf(request)
-        require_negotiated_difference_permission(request, request.data)
+        require_amendment_fee_permissions(request, request.data)
         group=self.get_object()
         serializer=AmendmentQuoteInput(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -2189,14 +2189,16 @@ class OrderAdminViewSet(ModelViewSet):
     def amendment_confirm(self,request,*args,**kwargs):
         from rest_framework.authentication import SessionAuthentication
         from .order_amendment_commit import AmendmentConfirmInput, amendment_summary, confirm_order_amendment
-        from .order_amendments import require_negotiated_difference_permission
+        from .order_amendments import require_amendment_fee_permissions
         SessionAuthentication().enforce_csrf(request)
-        require_negotiated_difference_permission(request, request.data)
+        require_amendment_fee_permissions(request, request.data)
         serializer=AmendmentConfirmInput(data=request.data);serializer.is_valid(raise_exception=True)
         row,duplicate=confirm_order_amendment(request,kwargs['pk'],serializer.validated_data,self.get_queryset())
         from booking.amendment_notifications import deliver_amendment_notice
         deliver_amendment_notice(row)
-        return Response({'code':200,'msg':'訂單修改已保存；差額另行處理，尚未收款或退款','data':amendment_summary(row,duplicate)},status=200 if duplicate else 201)
+        result = amendment_summary(row, duplicate)
+        result['order'] = self.retrieve(request, *args, **kwargs).data['data']
+        return Response({'code':200,'msg':'訂單修改已保存；差額另行處理，尚未收款或退款','data':result},status=200 if duplicate else 201)
 
     @action(detail=True, methods=['post'], url_path='partial-cancellation-quote')
     def partial_cancellation_quote(self, request, *args, **kwargs):

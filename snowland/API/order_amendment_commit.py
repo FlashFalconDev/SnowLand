@@ -51,6 +51,7 @@ def amendment_summary(row,duplicate=False):
         'difference_amount':row.difference_amount,'balance_amount':row.balance_amount,'status':row.status,
         'preserved_balances':preserved_balances,'resort_changes':row.before_snapshot.get('resort_changes',[]),
         'participant_changes':row.participant_changes,'bank_snapshot':row.bank_snapshot,'duplicate':duplicate,
+        'original_coach_fee_backfills': row.before_snapshot.get('original_coach_fee_backfills', []),
         **({'adjustment_details': adjustment_details} if adjustment_details else {}),
         'notification_status':notice_receipt(row)['email'],'notification':notice_receipt(row),
         'notice':'訂單修改已留底；通知狀態另列，系統沒有執行收款或退款。'+document_notice}
@@ -72,6 +73,8 @@ def _verify_quote(group,data,actor,original):
     quote=quote_order_amendment(group,draft,actor)
     quote.pop('quote_token')
     for item in quote['items']:
+        if item.get('fee_review_blocker'):
+            raise NotificationConflict(item['fee_review_blocker'])
         if item['coach_availability'] and item['coach_availability']['blocked']:
             raise NotificationConflict(item['coach_availability']['message'])
     if original.get('quote')!=amendment_digest(quote):
@@ -242,6 +245,12 @@ def confirm_order_amendment(request,group_id,data,scope):
     for coach_id, slots in occupancy.items():
         busy[coach_id]=[slot for _, slot in slots]
     before=order_snapshot(group);plans=[];document_archives=[]
+    backfills = [item['original_coach_fee'] for item in quote['items'] if 'original_coach_fee' in item]
+    if backfills:
+        before['original_coach_fee_backfills'] = [
+            {**entry, 'actor_id': request.user.pk, 'recorded_at': timezone.now().isoformat()}
+            for entry in backfills
+        ]
     if quote.get('preserved_balances'):
         before['preserved_balances']=quote['preserved_balances']
     if moves:
@@ -279,8 +288,14 @@ def confirm_order_amendment(request,group_id,data,scope):
         needs_reschedule=data['reschedule'] and reservation.status=='created' and not reservation.scheduling_locked
         if needs_reschedule:to_schedule.append(reservation)
         preserve_same_resort_price = item['price_mode'] == 'preserve' and not item['resort_change']
-        if needs_reschedule and preserve_same_resort_price:
-            protected_prices[reservation.pk]={'payment_amount':reservation.payment_amount,'total_fee':reservation.total_fee}
+        if not item['resort_change'] and item['price_mode'] != 'standard':
+            protected_prices[reservation.pk] = {
+                'payment_amount': item['new_amount'],
+                'total_fee': reservation.total_fee if preserve_same_resort_price else (
+                    item['course_fee'] + item['coach_fee'] + item['language_fee'] + item['equipment_fee']
+                    + (item['addon_fee'] or 0)
+                ),
+            }
         # Price preservation also applies to edits that need to save a new lesson schedule.
         if item['price_mode']!='standard' and not item['resort_change'] and not any(
             booking_schedule_changed(course, old[course['booking_id']], reservation.course_template_id)
@@ -297,18 +312,16 @@ def confirm_order_amendment(request,group_id,data,scope):
                     equipment_rental_fee=item['equipment_fee'], discount_amount=item['discount_amount'])
             coach_fee_changed = item['coach_fee_change'] is not None
             if coach_fee_changed:
-                fields['coach_fee'] = item['coach_fee']
-            if item['price_mode'] != 'preserve':
-                protected_prices[reservation.pk]={'payment_amount':item['new_amount'],
-                    'total_fee':item['course_fee']+item['coach_fee']+item['language_fee']+item['equipment_fee']+(item['addon_fee'] or 0)}
+                fields.update(coach_fee=item['coach_fee'], course_fee=item['course_fee'])
             Reservation.objects.filter(pk=reservation.pk).update(**fields)
             if needs_reschedule:
                 reservation.refresh_from_db()
             for course in item['courses']:
                 booking=old[course['booking_id']]
                 booking.is_scheduled=scheduled
-                booking.fee_snapshot=course['fee_snapshot']
-                booking.save(update_fields=['is_scheduled','fee_snapshot'] if coach_fee_changed else ['is_scheduled'])
+                snapshot_changed = booking.fee_snapshot != course['fee_snapshot']
+                booking.fee_snapshot = course['fee_snapshot']
+                booking.save(update_fields=['is_scheduled','fee_snapshot'] if snapshot_changed else ['is_scheduled'])
             continue
         from booking.api_views import resolve_equipment_assistance_time_slot
         reservation.resort_id = item['resort_id']
