@@ -8,11 +8,13 @@ from rest_framework.exceptions import APIException
 
 from Resorts.models import EquipmentAssistanceTimeSlot
 
-from .order_amendments import _editor_resort_settings, _same_resort_templates, _seconds, quote_order_amendment
+from .order_amendments import (
+    _editor_resort_settings, _same_resort_templates, _seconds, quote_order_amendment, shared_quote_reads,
+)
 
 # Slots do not change the equipment fee: the first one that quotes is enough.
 EQUIPMENT_QUOTE_LIMIT = 2
-FIELDS = ('equipment', 'coaches', 'templates')
+FIELDS = ('equipment', 'coaches', 'templates', 'coach_reprice')
 UNPRICEABLE = (APIException, ValueError)
 
 
@@ -78,8 +80,17 @@ def _meets_student_level(template, draft):
     )
 
 
-def amendment_option_prices(group, reservation, actor, field, booking_id=None):
-    """Prices for the options of one menu. field is one of FIELDS; templates need the lesson's booking_id."""
+def amendment_option_prices(group, reservation, actor, field, booking_id=None, coach_id=None):
+    """Prices for the options of one menu. field is one of FIELDS.
+
+    templates need the lesson's booking_id. coach_reprice needs the coach_id and prices that coach's designation
+    difference; the editor asks only after the user ticks it. All quotes of one call share what they read.
+    """
+    with shared_quote_reads():
+        return _amendment_option_prices(group, reservation, actor, field, booking_id, coach_id)
+
+
+def _amendment_option_prices(group, reservation, actor, field, booking_id, coach_id):
     result = {
         'currency': (group.currency_snapshot or {}).get('currency', 'TWD'),
         'equipment': None, 'coaches': {}, 'coach_reprice': {}, 'templates': {},
@@ -107,10 +118,15 @@ def amendment_option_prices(group, reservation, actor, field, booking_id=None):
     if field == 'coaches':
         coach_ids = [row['id'] for row in _editor_resort_settings(group, reservation, resort, [])['coaches']
                      if not (reservation.is_preferred_coach and row['id'] == reservation.preferred_coach_id)]
-        for coach_id in coach_ids:
-            selected = {**base, 'is_preferred_coach': True, 'preferred_coach_id': coach_id}
-            result['coaches'][str(coach_id)] = _difference(group, actor, selected)
-            result['coach_reprice'][str(coach_id)] = _difference(group, actor, {**selected, 'reprice_coach_fee': True})
+        for menu_coach_id in coach_ids:
+            selected = {**base, 'is_preferred_coach': True, 'preferred_coach_id': menu_coach_id}
+            result['coaches'][str(menu_coach_id)] = _difference(group, actor, selected)
+
+    if field == 'coach_reprice' and coach_id and not (
+            reservation.is_preferred_coach and coach_id == reservation.preferred_coach_id):
+        result['coach_reprice'][str(coach_id)] = _difference(group, actor, {
+            **base, 'is_preferred_coach': True, 'preferred_coach_id': coach_id, 'reprice_coach_fee': True,
+        })
 
     if field == 'templates':
         templates = list(_same_resort_templates(reservation, {template.pk for template in current})
