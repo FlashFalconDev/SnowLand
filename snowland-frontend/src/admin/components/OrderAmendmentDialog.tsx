@@ -142,6 +142,8 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
   // gets its amount. No automatic retry or refresh: a failure shows a manual button.
   const [openedMenus, setOpenedMenus] = useState<string[]>([])
   const openMenu = (field: OrderAmendmentPriceField, bookingId?: number) => {
+    // A lesson added in this editor has no booking yet: the server cannot price it, so it keeps the preview wording.
+    if (field === 'templates' && !bookingId) return
     const menu = `${selected}|${field}|${bookingId ?? ''}`
     setOpenedMenus(list => list.includes(menu) ? list : [...list, menu])
   }
