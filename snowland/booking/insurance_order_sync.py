@@ -4,6 +4,9 @@ An order is a ReservationGroup and a course group is a Reservation. A place is m
 bound LearnerProfile; names and the buyer's account never identify a person. An unbound place is
 written only when the person filling the form selects it. Existing values are never replaced.
 """
+import hashlib
+import json
+
 from django.db.models import Q
 from django.utils import timezone
 
@@ -244,10 +247,18 @@ def _save_pending(member, markers):
     member.save(update_fields=['pre_course_answers'])
 
 
-def _set_pending(member, source_id, reason):
+def _source_signature(source):
+    """Fingerprint of what the source currently offers, so a changed conflict is a new marker."""
+    section = _insurance_answers(source)
+    raw = json.dumps([source.insurance_data or {}, section.get('answers') or {}], sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def _set_pending(member, source_id, reason, signature=''):
     markers = _pending(member)
-    if (markers.get(str(source_id)) or {}).get('reason') != reason:
-        markers[str(source_id)] = {'reason': reason, 'at': timezone.now().isoformat()}
+    current = markers.get(str(source_id)) or {}
+    if current.get('reason') != reason or current.get('sig', '') != signature:
+        markers[str(source_id)] = {'reason': reason, 'at': timezone.now().isoformat(), 'sig': signature}
         _save_pending(member, markers)
 
 
@@ -349,6 +360,6 @@ def sync_order_insurance(source, requester, selected, *, source_complete, guardi
             _resolve_own_pending(target)
             result[outcome].append(row)
         else:
-            _set_pending(target, source.pk, outcome)
+            _set_pending(target, source.pk, outcome, _source_signature(source))
             result['skipped'].append({**row, 'reason': outcome, 'message': SKIP_MESSAGES[outcome]})
     return result

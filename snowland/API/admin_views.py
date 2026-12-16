@@ -4139,11 +4139,16 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             qs = self._with_course_date_order(qs)
             course_date = self._course_date_param(self.request)
             if isinstance(course_date, date):
+                # An extra day lists the order's members, but not those of a cancelled course group
+                # while the order still has a live one.
+                live_group = Exists(Reservation.objects.filter(group_id=OuterRef('reservation__group_id'))
+                                    .exclude(status__in=('cancelled', 'deleted')))
                 qs = qs.annotate(on_course_date=Exists(
                     self._live_course_bookings().filter(date=course_date)
-                ) | Exists(InsuranceExtraDay.objects.filter(
-                    group_id=OuterRef('reservation__group_id'), date=course_date, removed_at__isnull=True,
-                )))
+                ) | (~(Q(reservation__status__in=('cancelled', 'deleted')) & live_group)
+                     & Exists(InsuranceExtraDay.objects.filter(
+                         group_id=OuterRef('reservation__group_id'), date=course_date, removed_at__isnull=True,
+                     ))))
             return qs.order_by(
                 F('next_course_date').asc(nulls_last=True),
                 F('last_course_date').desc(nulls_last=True),
@@ -4260,16 +4265,29 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
 
     @classmethod
     def _insurance_calendar(cls, rows):
-        """Per-day counts matching the console calendar legend."""
+        """Per-day counts matching the console calendar legend.
+
+        An officer-added insurance day lists the order's members, so it counts them too.
+        """
         calendar = {}
+        extra_days = {}
+        for group_id, day in InsuranceExtraDay.objects.filter(
+            group_id__in={row['order_id'] for row in rows}, removed_at__isnull=True,
+        ).values_list('group_id', 'date'):
+            extra_days.setdefault(group_id, set()).add(str(day))
+        live_groups = set(Reservation.objects.filter(group_id__in=extra_days).exclude(
+            status__in=('cancelled', 'deleted')).values_list('group_id', flat=True))
         for row in rows:
+            cancelled = row['member'].reservation.status in ('cancelled', 'deleted')
+            hidden = cancelled and row['order_id'] in live_groups
+            days = set(row['course_dates']) | (set() if hidden else extra_days.get(row['order_id'], set()))
             qualification = row['insurance_qualification'] or {}
             needs_insurance = (qualification.get('status') != 'ineligible'
                                and qualification.get('reason') != 'needs_manual_review')
             missing = needs_insurance and (not row['insurance_completed_at'] or row['insurance_id_needs_review'])
             insured = row['insurance_processing_status'] == 'insured'
             ineligible = cls._summary_ineligible(row)
-            for day in set(row['course_dates']):
+            for day in days:
                 counts = calendar.setdefault(day, {
                     'total': 0, 'missing': 0, 'filled': 0, 'outstanding': 0, 'insured': 0, 'ineligible': 0,
                 })

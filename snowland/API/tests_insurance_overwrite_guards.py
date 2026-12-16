@@ -176,3 +176,62 @@ class SyncReviewedSeenMarkersTests(base.OrderInsuranceFixtures):
                 response = self.api.post(self.url, payload, format='json')
                 self.assertEqual(response.status_code, 409, response.data)
                 self.assertEqual(self.markers(), {str(self.source_a.pk)})
+
+
+class StaleReviewAfterSourceChangesTests(base.OrderInsuranceFixtures):
+    """A conflict that changed after the officer opened the to-do item is a different conflict."""
+
+    def test_source_phone_changed_again_keeps_the_marker_for_a_page_opened_before(self):
+        learner = self.learner()
+        source = self.place(self.course(0), learner)
+        target = self.place(self.course(1), learner, insurance_data={**base.FORM, 'phone': '0911111111'},
+                            insurance_completed_at=timezone.now(), waiver_signature='QA 簽名',
+                            waiver_completed_at=timezone.now(), waiver_document_version='QA')
+        self.save_form(source)
+        url = f'{base.ADMIN_URL}{target.pk}/sync-reviewed/'
+        seen = {row['id']: row for row in self.rows()['list']}[target.pk]['insurance_sync_pending']['seen']
+
+        self.save_form(source, data={'phone': '0922222222'})  # still different from the target
+        response = self.api.post(url, {'seen': seen}, format='json')
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.data['data']['has_new_markers'])
+        target.refresh_from_db()
+        self.assertIn(insurance_order_sync.PENDING_KEY, target.pre_course_answers)
+
+
+class DjangoAdminMediaConsentAndSnapshotTests(DjangoAdminStaleFormTests):
+    """Reuses the stale-form fixtures; the inherited tests run again, which is harmless."""
+
+    def test_media_consent_and_snapshot_updated_after_the_page_opened_are_kept(self):
+        draft = self.open_form()
+        MemberDetail.objects.filter(pk=self.target.pk).update(
+            media_consent='agree', waiver_document_snapshot='QA 新聲明書內容')
+        response = self.client.post(self.url, {**draft, 'age_range': '36-45y'})
+        self.assertEqual(response.status_code, 200)
+        self.target.refresh_from_db()
+        self.assertEqual((self.target.media_consent, self.target.waiver_document_snapshot, self.target.age_range),
+                         ('agree', 'QA 新聲明書內容', '25-35y'))
+
+
+class ExtraDayCancelledAndCountTests(base.OrderInsuranceFixtures):
+    def setUp(self):
+        super().setUp()
+        self.live_a = self.place(self.course(0, 2))
+        self.live_b = self.place(self.course(0, 2))
+        self.cancelled = self.place(self.course(0, status='cancelled'))
+        self.gap = str(self.day(1))
+        response = self.api.post(f'{base.ADMIN_URL}extra-days/', {
+            'order_id': self.group.pk, 'date': self.gap, 'selected': True}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+
+    def test_a_cancelled_course_group_member_is_not_on_the_extra_day_list_or_csv(self):
+        listed = {row['id'] for row in self.rows(course_date=self.gap)['list']}
+        self.assertEqual(listed, {self.live_a.pk, self.live_b.pk})
+        export = self.api.get(base.ADMIN_URL, {'status': 'all', 'export': 'csv', 'course_date': self.gap})
+        table = list(base.csv.reader(base.StringIO(export.content.decode('utf-8-sig'))))
+        self.assertEqual(len(table), 3)
+
+    def test_calendar_count_matches_the_extra_day_list(self):
+        data = self.rows(course_date=self.gap)
+        self.assertEqual(data['calendar'].get(self.gap, {}).get('total', 0), data['total'])

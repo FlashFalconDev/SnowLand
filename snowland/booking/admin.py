@@ -118,7 +118,8 @@ class PaymentArchiveAdmin(ArchivedOrderAdmin):
 
 STATE_FIELDS = (
     'user_id', 'guardian_id', 'learner_id',
-    'waiver_signature', 'waiver_document_version', 'waiver_completed_at', 'waiver_resign_required',
+    'waiver_signature', 'waiver_document_version', 'waiver_document_snapshot', 'waiver_completed_at',
+    'waiver_resign_required', 'media_consent',
 )
 STALE_ADMIN_FORM = '這筆學員資料的學員綁定或聲明書在你開啟頁面後已被更新，請重新整理頁面後再修改'
 
