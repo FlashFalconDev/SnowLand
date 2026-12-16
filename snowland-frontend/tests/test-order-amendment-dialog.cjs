@@ -23,6 +23,7 @@ function harness(initial,items=[item],paymentsHref,{canNegotiate=false,eligible=
     if (name==='react-router-dom') return {Link:({to,...props})=>React.createElement('a',{...props,href:to})}
     if (name.includes('settlementPreview')) return require('./helpers/settlement-harness.cjs')
     if (name.includes('AmendmentNoticeStatus')) return {default:()=>null}
+    if (name.includes('AmendmentPriceBreakdown')) return {default:()=>null,signedMoney:amount=>`${amount>0?'+':''}${amount}`}
     if (name==='react') return hooks
     if (name==='@tanstack/react-query') return {useQuery:()=>({data:{items,negotiated_difference_available:eligible},isLoading:false}),useQueryClient:()=>({invalidateQueries(){}})}
     return api

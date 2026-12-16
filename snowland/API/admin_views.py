@@ -2186,6 +2186,19 @@ class OrderAdminViewSet(ModelViewSet):
             )
         return Response({'code':200,'data':options})
 
+    @action(detail=True, methods=['get'], url_path='amendment-option-prices')
+    def amendment_option_prices(self, request, *args, **kwargs):
+        """Read-only price tags for the editor. Same gate as amendment-options and amendment-quote (order_edit)."""
+        from .order_amendment_option_prices import amendment_option_prices
+        from .order_amendments import WholeNumber
+
+        group = self.get_object()
+        reservation_id = WholeNumber(min_value=1).run_validation(request.query_params.get('reservation_id'))
+        reservation = get_object_or_404(group.reservations.live().select_related(
+            'group', 'resort', 'course_type__category', 'course_template__course_type__category',
+        ), pk=reservation_id)
+        return Response({'code': 200, 'data': amendment_option_prices(group, reservation, request.user)})
+
     @action(detail=True,methods=['post'],url_path='amendment-confirm')
     def amendment_confirm(self,request,*args,**kwargs):
         from rest_framework.authentication import SessionAuthentication

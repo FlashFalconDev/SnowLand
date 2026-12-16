@@ -1,0 +1,51 @@
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const vm = require('node:vm')
+const React = require('react')
+const ts = require('typescript')
+const { renderToStaticMarkup } = require('react-dom/server')
+
+function load(file, requireModule) {
+  const output = ts.transpileModule(fs.readFileSync(path.join(__dirname, '../src', file), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2020 },
+  }).outputText
+  const context = vm.createContext({ React, exports: {}, require: requireModule })
+  vm.runInContext(output, context)
+  return context.exports
+}
+
+const settlement = require('./helpers/settlement-harness.cjs')
+const { default: Breakdown, signedMoney } = load('admin/components/AmendmentPriceBreakdown.tsx', () => settlement)
+
+const quote = {
+  quote_token: 'signed', previous_total: 10000, new_total: 12000, difference_amount: 2000, items: [],
+  breakdown: {
+    currency: 'TWD', paid: true, coach_fee_unrecorded: false, previous_total: 10000, new_total: 12000, difference: 2000,
+    rows: [
+      { key: 'course', label: '課程費', previous: 10000, new: 11000, difference: 1000 },
+      { key: 'coach', label: '指定費', previous: 0, new: 1000, difference: 1000 },
+      { key: 'discount', label: '折扣（人工折抵、優惠）', previous: 0, new: 0, difference: 0 },
+    ],
+  },
+}
+const html = renderToStaticMarkup(React.createElement(Breakdown, { quote }))
+assert.match(html, /試算明細/)
+for (const label of ['課程費', '指定費', '合計', '原', '新', '差額']) assert.ok(html.includes(label), label)
+assert.match(html, /待補款/)
+assert.match(html, /\+.*2,?000/)
+// Server totals only: the rendered total equals the quote's own numbers.
+assert.ok(html.includes('10,000') && html.includes('12,000'))
+// No breakdown from the server (no permission or old server) renders nothing.
+assert.equal(renderToStaticMarkup(React.createElement(Breakdown, { quote: { ...quote, breakdown: undefined } })), '')
+
+// Wiring: the dialog shows the breakdown first, reads prices once, never retries by itself.
+const dialog = fs.readFileSync(path.join(__dirname, '../src/admin/components/OrderAmendmentDialog.tsx'), 'utf8')
+assert.ok(dialog.indexOf('<AmendmentPriceBreakdown quote={quote}/>') < dialog.indexOf('正在讀取原訂單與可用設定'))
+assert.match(dialog, /fetchOrderAmendmentOptionPrices/)
+assert.match(dialog, /retry: false[\s\S]*refetchOnWindowFocus: false[\s\S]*refetchOnReconnect: false/)
+assert.match(dialog, /重新讀取加價金額/)
+for (const tag of ["priceTag(optionPrices?.equipment", 'templateTag(course, template.id)', 'optionPrices?.coaches?.[String(coach.id)]', '{repriceTag}']) {
+  assert.ok(dialog.includes(tag), tag)
+}
+console.log('amendment price breakdown ok')
