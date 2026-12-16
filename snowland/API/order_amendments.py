@@ -892,6 +892,20 @@ def check_amendment_capacity(group, reservations, items):
         raise NotificationConflict(conflicts[0].message_zh)
 
 
+def _check_backfilled_refund(group, items, settlement, difference):
+    """A refund on an order with a supplemented designation fee is capped by a receipt we can confirm."""
+    from booking.amendment_workflow import available_refund
+    from booking.models import OrderAmendment
+    payment = group.latest_live_payment()
+    if not payment or payment.status != 'paid':
+        return
+    if not (any('original_coach_fee' in item for item in items) or OrderAmendment.has_fee_backfill(group)):
+        return
+    currency, refund = (settlement['currency'], -settlement['difference_amount']) if settlement else ('TWD', -difference)
+    if refund > available_refund(group, payment, currency, require_receipt=True):
+        _fail('補登原指定費的訂單，退款不能超過可確認的實收餘額，請先核對原收款及已結清差額。')
+
+
 def quote_order_amendment(group,data,actor):
     if group.cancellation_requests.filter(status__in=['requested','approved','refunded']).exists():
         raise NotificationConflict('訂單已有取消或退款流程，請先處理完成再修改')
@@ -970,6 +984,8 @@ def quote_order_amendment(group,data,actor):
     try:settlement=amendment_settlement(group,previous,previous+difference)
     except ValueError as error:_fail(str(error))
     if settlement:result['settlement']=settlement
+    if negotiated is None and difference < 0:
+        _check_backfilled_refund(group, items, settlement, difference)
     if any(item.get('fee_review_blocker') for item in items):
         return {**result, 'quote_token': None}
     result['quote_token']=signing.dumps({'actor':actor.pk,'group':group.pk,'state':amendment_state(group),

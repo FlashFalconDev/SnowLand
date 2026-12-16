@@ -953,6 +953,16 @@ class OrderAmendment(SoftDeleteModel):
     settled_at=models.DateTimeField(null=True,blank=True)
     settled_by=models.ForeignKey(User,on_delete=models.SET_NULL,null=True,blank=True,related_name='order_amendments_settled')
 
+    @staticmethod
+    def has_fee_backfill(group):
+        """The order has a supplemented original designation fee on record (#242)."""
+        return group.amendments.filter(before_snapshot__has_key='original_coach_fee_backfills').exists()
+
+    @property
+    def requires_confirmed_receipt(self):
+        """Negotiated or backfilled orders refund only up to a receipt the system can confirm."""
+        return self.is_resort_negotiated or self.has_fee_backfill(self.group)
+
     @property
     def is_resort_negotiated(self):
         details = self.revision.snapshot.get('adjustment_details') or {}
