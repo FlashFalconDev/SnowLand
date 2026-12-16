@@ -17,6 +17,8 @@ from Control.models import TenantStaffMembership
 from Coursekit.models import CourseCategory, CourseSession, CourseTemplate, CourseType
 from . import tests_advanced_booking_scope, tests_tenant_gateway, views
 from .capacity import PAID_CAPACITY_REVISION_REASON, Slot, capacity_payment_hold, occupied_count
+from .schedule_publication import movable_assignments
+from .staff_link_holds import hold_conflicts
 from .models import Booking, BookingClosure, MemberDetail, OrderRevision, Payment, Reservation, ReservationGroup, StaffBookingLink
 
 
@@ -226,6 +228,41 @@ class CapacityRecheckTests(TestCase):
         self.assertEqual(result.status_code, 200, result.data)
         self.assertFalse(Booking.objects.live().get().is_scheduled)
         self.assertEqual(self.book_coach(coach).data['code'], 'coach_occupied')
+
+    def test_unpublished_assignment_blocks_picker_staff_hold_and_checkout(self):
+        self.resort.auto_scheduling_enabled = True
+        self.resort.save(update_fields=['auto_scheduling_enabled'])
+        coach = self.coach('QA 已排課教練')
+        other = self.coach('QA 尚有空教練')
+        self.day = timezone.localdate() + timedelta(days=25)
+        self.lesson['date'] = self.day.isoformat()
+        booking = self.create_booking(template=self.per_person_template, status='auto_assigned', is_scheduled=True)
+        Reservation.objects.filter(pk=booking.reservation_id).update(
+            preferred_coach=coach, assignment_unpublished_until=timezone.now() + timedelta(days=10),
+        )
+        self.assertTrue(movable_assignments().filter(pk=booking.reservation_id).exists())
+        choices = self.coach_choices()
+        self.assertEqual([item['pk'] for item in choices['coach_list']], [other.pk])
+        self.assertIn('占用', choices['unavailable_reason_zh'])
+        slot = Slot(self.private_template, self.day, time(9), time(13))
+        hold_reasons = hold_conflicts(self.client_record, [(slot, self.resort.name, coach.pk)])
+        self.assertEqual([reason.code for reason in hold_reasons], ['coach_occupied'])
+        result = self.book_coach(coach)
+        self.assertEqual(result.status_code, 409, result.data)
+        self.assertEqual(result.data['code'], 'coach_occupied')
+        ordinary = deepcopy(self.payload)
+        ordinary['cart'][0]['courses'] = [self.lesson]
+        result = self.api.post(self.submit_url, ordinary, format='json')
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertFalse(result.data['scheduling_failed'])
+        self.assertEqual(
+            Reservation.objects.get(group_id__in=result.data['reservation_group_ids']).preferred_coach_id,
+            other.pk,
+        )
+        booking.refresh_from_db()
+        self.assertTrue(booking.is_scheduled)
+        self.assertEqual(booking.reservation.preferred_coach_id, coach.pk)
+        self.assertEqual(booking.reservation.status, 'auto_assigned')
 
     def test_started_slot_is_rejected_at_start_and_available_one_minute_before(self):
         self.set_limit(1)
