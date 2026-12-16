@@ -3034,7 +3034,7 @@ class OrderAdminViewSet(ModelViewSet):
                         availability_status='unavailable'
                     )
                     if instance.campus_id:
-                        coaches = coaches.filter(campuses__id=lesson_campus_id(instance, r.resort_id))
+                        coaches = coaches.filter(campuses__id=lesson_campus_id(instance, r.resort_id, r.pk))
                     if r.resort_id:
                         coaches = coaches.filter(coachresort__resort_id=r.resort_id)
                     if not coaches.exists():

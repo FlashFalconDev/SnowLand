@@ -38,6 +38,19 @@ def cross_campus_targets(group, reservation, actor):
     ]
 
 
+def holds_teaching_campus(group, reservation, actor):
+    """A lesson an earlier cross-campus move left at another campus can be moved again only with that campus's authority."""
+    from booking.lesson_campus import lesson_campus_id
+
+    teaching = lesson_campus_id(group, reservation.resort_id, reservation.pk)
+    return teaching == group.campus_id or teaching in accessible_campus_ids(actor, group.client)
+
+
+def require_teaching_campus(group, reservation, actor):
+    if not holds_teaching_campus(group, reservation, actor):
+        raise PermissionDenied('這堂課目前在其他校區授課，更換雪場需要該校區的「修改與排課」授權')
+
+
 def resolve_cross_target(group, change, actor):
     choice = change.get('cross_campus')
     if not choice:
@@ -70,12 +83,12 @@ def check_target_collection(group, campus, resort):
     account = resolve_payment_account(ledger_group(group, campus), currency=currency, resort_ids=[resort.pk])
     if account is None:
         raise NotificationConflict(
-            f'目標校區「{campus.name}」沒有可用的 {currency} 收款帳戶，與原單幣別的收款設定不同。'
+            f'收款校區「{campus.name}」沒有可用的 {currency} 收款帳戶，與原單幣別的收款設定不同。'
             '系統不會自動換幣，請先設定收款帳戶或由行政另行處理。')
     frozen = (snapshot.get('bank_info') or {}).get('bank_account_number')
     if frozen and frozen != account.account_number:
         raise NotificationConflict(
-            f'原單 {currency} 收款帳戶與目標校區「{campus.name}」的收款設定不同。'
+            f'原單 {currency} 收款帳戶與收款校區「{campus.name}」的收款設定不同。'
             '系統不會自動換幣或換帳戶，請由行政另行處理。')
 
 

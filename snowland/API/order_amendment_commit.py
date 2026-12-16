@@ -132,7 +132,7 @@ def _assignment(reservation,item,busy,levels):
             raise NotificationConflict('客人指定教練但沒有選擇教練：請選擇指定教練或改為不指定')
         return None,'created',False
     coach=Coach.objects.get(pk=coach_id)
-    campus_id = lesson_campus_id(reservation.group, reservation.resort_id)
+    campus_id = lesson_campus_id(reservation.group, reservation.resort_id, reservation.pk)
     if (coach.client_id != reservation.group.client_id or coach.availability_status == 'unavailable'
             or (campus_id and not coach.campuses.filter(pk=campus_id).exists())):
         raise NotificationConflict('原教練目前不能接此校區，請先選擇可接課的教練或重新排課')

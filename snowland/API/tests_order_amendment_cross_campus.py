@@ -396,6 +396,74 @@ class CrossCampusAmendmentTests(TestCase):
     def test_other_tenant_resort_is_rejected(self):
         self.rejected(self.draft(resort_id=self.other_resort.pk), message='同一公司')
 
+    # ---- Round 1 review fixes -------------------------------------------------------------
+
+    def test_moving_back_from_a_recorded_campus_still_needs_that_campus_authority(self):
+        self.paid()
+        self.save(self.draft('original', 'source'))
+        source_only = self.staff('qa-back-source-only', ['order_edit'], campus=self.campus_a)
+        back = resorts.OrderAmendmentResortTests.draft(self, resort_id=self.target.pk)
+        self.rejected(back, 403, '在其他校區授課', api=source_only)
+        self.coach(self.campus_a, self.target, name='QA 原校區教練')
+        both = self.staff('qa-back-both', ['order_edit'], campus=self.campus_a)
+        User.objects.get(username='qa-back-both').tenant_staff_memberships.get().campuses.add(self.campus_b)
+        response = both.post(self.url, back, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        # Confirmation rechecks the authority too.
+        body = {**back, 'quote_token': response.data['data']['quote_token'], 'request_key': str(uuid4()),
+                'reason': 'QA', 'confirmed': True, 'resort_operations_reviewed': True}
+        User.objects.get(username='qa-back-both').tenant_staff_memberships.get().campuses.remove(self.campus_b)
+        self.assertEqual(both.post(self.url_confirm, body, format='json').status_code, 403)
+
+    def test_staying_booking_uses_the_same_collection_account_in_preview_and_confirm(self):
+        self.paid()
+        PaymentAccount.objects.all().delete()
+        mine = PaymentAccount.objects.create(
+            client=self.tenant, name='QA A帳戶', bank_name='QA', account_number='QA-A', account_holder='QA')
+        mine.campuses.add(self.campus_a)
+        mine.resorts.add(self.resort_a)
+        theirs = PaymentAccount.objects.create(
+            client=self.tenant, name='QA B帳戶', bank_name='QA', account_number='QA-B', account_holder='QA')
+        theirs.campuses.add(self.campus_b)
+        theirs.resorts.add(self.remote)
+        draft = self.draft('recalculate', 'source')
+        # The order stays on A, which has no account for the destination resort: reject at preview.
+        self.rejected(draft, 409, '收款帳戶')
+        self.assert_unchanged()
+        mine.resorts.clear()
+        saved = self.save(draft)
+        self.assertEqual((saved['status'], saved['balance_amount']), ('topup_due', 6000))
+
+    def test_unpaid_unscheduled_move_does_not_count_coaches_of_other_campuses(self):
+        self.coach(self.campus_a, self.remote, name='QA 只屬原校區的教練')
+        self.assertFalse(Coach.objects.filter(campuses=self.campus_b, coachresort__resort=self.remote).exists())
+        self.rejected(self.draft(), 409, '沒有可用教練')
+        self.assert_unchanged()
+        self.coach(self.campus_b, self.remote, name='QA 目標校區教練')
+        self.assertEqual(self.save(self.draft())['status'], 'included_in_order')
+
+    def test_shared_resort_keeps_each_reservations_own_teaching_campus(self):
+        from Resorts.models import Campus
+        from booking.models import OrderAmendment, OrderRevision
+        campus_c = Campus.objects.create(client=self.tenant, name='C 校區')
+        campus_c.resorts.add(self.remote)
+        second = Reservation.objects.create(
+            group=self.group, resort=self.remote, course_type=self.template.course_type,
+            course_template=self.template, status='created',
+        )
+        revision = OrderRevision.objects.create(group=self.group, version=1, snapshot={})
+        records = [
+            {'reservation_id': res.pk, 'target_resort_id': self.remote.pk, 'target_campus_id': campus.pk}
+            for res, campus in ((self.reservation, self.campus_b), (second, campus_c))
+        ]
+        OrderAmendment.objects.create(
+            group=self.group, revision=revision, request_key=uuid4(), request_fingerprint='x', reason='QA',
+            previous_total=0, new_total=0, difference_amount=0, before_snapshot={'cross_campus': records},
+        )
+        Reservation.objects.filter(pk=self.reservation.pk).update(resort=self.remote)
+        self.assertEqual(lesson_campus_id(self.group, self.remote.pk, self.reservation.pk), self.campus_b.pk)
+        self.assertEqual(lesson_campus_id(self.group, self.remote.pk, second.pk), campus_c.pk)
+
 
 class CrossCampusBillingResortTests(TestCase):
     """Attribution follows Reservation.billing_resort(_fixed) of the completed-lesson resort correction."""

@@ -10,19 +10,20 @@ from .models import Booking, OrderAmendment
 CROSS_CAMPUS_KEY = 'cross_campus'
 
 
-def lesson_campus_id(group, resort_id):
+def lesson_campus_id(group, resort_id, reservation_id=None):
+    """Teaching campus of one lesson. Pass `reservation_id`: groups of one order may share a resort."""
     campus_id = group.campus_id
     # Proposed destinations are plain objects without a saved order: their campus is explicit.
     if not campus_id or not resort_id or not getattr(group, 'pk', None):
         return campus_id
     cache = group.__dict__.setdefault('_lesson_campus_cache', {})
-    key = (campus_id, resort_id)
+    key = (campus_id, resort_id, reservation_id)
     if key not in cache:
-        cache[key] = _recorded_campus(group.pk, resort_id, campus_id)
+        cache[key] = _recorded_campus(group.pk, resort_id, campus_id, reservation_id)
     return cache[key]
 
 
-def _recorded_campus(group_id, resort_id, campus_id):
+def _recorded_campus(group_id, resort_id, campus_id, reservation_id=None):
     snapshots = list(OrderAmendment.all_objects.filter(
         group_id=group_id, before_snapshot__has_key=CROSS_CAMPUS_KEY,
     ).order_by('-pk').values_list('before_snapshot', flat=True))
@@ -30,7 +31,8 @@ def _recorded_campus(group_id, resort_id, campus_id):
         return campus_id
     for snapshot in snapshots:
         for record in snapshot[CROSS_CAMPUS_KEY]:
-            if record['target_resort_id'] == resort_id:
+            if record['target_resort_id'] == resort_id and (
+                    reservation_id is None or record.get('reservation_id') in (None, reservation_id)):
                 return record['target_campus_id']
     return campus_id
 

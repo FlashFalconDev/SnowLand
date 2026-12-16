@@ -13,7 +13,7 @@ from rest_framework.exceptions import PermissionDenied
 
 from Coach.models import Coach
 from Coursekit.models import CoursePricing, CourseTemplate, SeasonSetting
-from Resorts.models import Campus, EquipmentPricingTier, ResortFee, Resorts
+from Resorts.models import EquipmentPricingTier, ResortFee, Resorts
 from booking.assessment import UNSUBMITTED_COACH_DRAFT
 from booking.capacity import Slot, booking_slot, reschedule_capacity_conflicts
 from booking.closures import active_booking_closures, closed_slot_message, matching_booking_closure
@@ -25,7 +25,7 @@ from .admin_permissions import can_negotiate_resort_difference
 from .manual_notifications import NotificationConflict
 from .order_amendment_campus import (
     BOOKING_CAMPUSES, PRICE_MODES, booking_campus_target, check_remaining_groups, check_target_collection,
-    cross_campus_targets, ledger_group, resolve_cross_target,
+    cross_campus_targets, holds_teaching_campus, ledger_group, require_teaching_campus, resolve_cross_target,
 )
 from .order_amendment_resorts import (
     check_destination_slots, choose_move_coach, has_location_addons, move_block_reason,
@@ -422,6 +422,7 @@ def _quote_item(group,reservation,change, *, actor, imported=False):
     if cross and not moving:
         _fail('跨校區選項須先選擇其他校區的雪場')
     if moving:
+        require_teaching_campus(group, reservation, actor)
         resort = move_resorts(group, reservation).filter(pk=change['resort_id']).first()
         if resort is not None and cross:
             _fail('原校區已開放這個雪場，不需要跨校區選項')
@@ -435,7 +436,7 @@ def _quote_item(group,reservation,change, *, actor, imported=False):
     manual_price = bool(target_campus and cross['price_mode'] == 'manual')
     preserve_resort_price = moving and not reprice and not manual_price
     teaching_campus_id = (target_campus.pk if target_campus
-                          else group.campus_id if moving else lesson_campus_id(group, resort.pk))
+                          else group.campus_id if moving else lesson_campus_id(group, resort.pk, reservation.pk))
     people=change.get('number_of_people',reservation.number_of_people)
     language=change.get('language',reservation.language)
     equipment=change.get('equipment',reservation.equipment)
@@ -850,7 +851,7 @@ def amendment_digest(value):
 def _editor_resort_settings(group, reservation, resort, templates, *, campus_id=None):
     from Resorts.models import EquipmentAssistanceTimeSlot
     coaches = Coach.objects.filter(client=group.client, coachresort__resort=resort).exclude(availability_status='unavailable')
-    campus_id = campus_id or lesson_campus_id(group, resort.pk if resort else None)
+    campus_id = campus_id or lesson_campus_id(group, resort.pk if resort else None, reservation.pk)
     if campus_id:
         coaches = coaches.filter(campuses=campus_id)
     coaches = coaches.filter(Q(customer_selectable=True, is_support_coach=False) | Q(pk=reservation.preferred_coach_id)).distinct()
@@ -887,7 +888,8 @@ def amendment_editor_options(group, actor):
         blocked='此課程已結束或取消，不能直接修改' if reservation.status in {'completed','cancelled','deleted'} else '跨訂單團體班請使用整班調整' if reservation.shared_course_class_id else ''
         targets = []
         cross_targets = []
-        if not (blocked or blocked_move) and reservation.resort_id and reservation.resort.client_id == group.client_id:
+        if not (blocked or blocked_move) and reservation.resort_id and reservation.resort.client_id == group.client_id \
+                and holds_teaching_campus(group, reservation, actor):
             for campus, resort in [
                 *((None, resort) for resort in move_resorts(group, reservation).order_by('display_name', 'pk')),
                 *cross_campus_targets(group, reservation, actor),
@@ -977,8 +979,10 @@ def check_amendment_capacity(group, reservations, items):
     for item in items:
         pk = item['reservation_id']
         before[pk] = {booking_slot(row) for row in reservations[pk].bookings.live()}
+        cross = (item['resort_change'] or {}).get('cross_campus')
         after[pk] = {
-            Slot(templates[course['template_id']], course['date'], course['start_time'], course['end_time'], item['resort_id'])
+            Slot(templates[course['template_id']], course['date'], course['start_time'], course['end_time'], item['resort_id'],
+                 cross['target_campus_id'] if cross else None)
             for course in item['courses']
         }
         if item['resort_change']:
@@ -1075,8 +1079,8 @@ def quote_order_amendment(group,data,actor):
             check_remaining_groups(ledger_campus, reservations, locations)
         for item in items:
             if cross := item['resort_change'] and item['resort_change'].get('cross_campus'):
-                check_target_collection(group, Campus.objects.get(pk=cross['target_campus_id']),
-                                        Resorts.objects.get(pk=item['resort_id']))
+                # Confirmation looks the account up for the campus that will hold the order.
+                check_target_collection(group, ledger_campus or group.campus, Resorts.objects.get(pk=item['resort_id']))
         result['payment_review_required'] = payment_resort_review(
             group, resort_ids, destination=ledger_group(group, ledger_campus) if ledger_campus else None)
     from booking.currency import amendment_settlement, foreign_currency

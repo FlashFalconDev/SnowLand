@@ -806,7 +806,7 @@ def check_manual_assignment(reservation, bookings, coaches, busy, *, slots):
     """Check every lesson, using the saved or proposed slots supplied by the caller."""
     reason = ManualAssignmentReason
     client_id = reservation.group.client_id
-    campus_id = lesson_campus_id(reservation.group, reservation.resort_id)
+    campus_id = lesson_campus_id(reservation.group, reservation.resort_id, reservation.pk)
     coach_ids = [coach.pk for coach in coaches]
     dates = {date for date, _, _ in slots}
     template_slots = defaultdict(set)
@@ -1034,7 +1034,7 @@ def coaches_covering_bookings(bookings, coach_ids, *, check=_no_deadline):
         reservation = booking.reservation
         group = reservation.group
         client_id = group.client_id or getattr(reservation.resort, 'client_id', None)
-        scopes.add((client_id, lesson_campus_id(group, reservation.resort_id), reservation.resort_id))
+        scopes.add((client_id, lesson_campus_id(group, reservation.resort_id, getattr(reservation, 'pk', None)), reservation.resort_id))
         days.add(booking.date)
     for client_id, campus_id, resort_id in scopes:
         check()
