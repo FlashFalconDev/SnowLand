@@ -27,3 +27,54 @@ class LegacyControlAccessTests(TestCase):
         request=RequestFactory().get('/control/api/manager/member_list/');request.user=self.user
         response=platform_only(lambda req:JsonResponse({'ok':True}))(request)
         self.assertEqual(response.status_code,200)
+
+
+class LegacyPaymentStatusTests(TestCase):
+    def setUp(self):
+        from Client.models import Client
+        from booking.models import Payment, ReservationGroup
+        self.api = APIClient()
+        self.user = User.objects.create_user('platform', is_superuser=True)
+        self.api.force_login(self.user)
+        self.client_row = Client.objects.create(name='A', internal_code='a')
+        self.group = ReservationGroup.objects.create(client=self.client_row, user=self.user)
+        self.payment = Payment.objects.create(
+            reservation_group=self.group, status='pending', payment_method='TT',
+            bank_account='12345', DataJSON={'keep': 1})
+
+    def post(self, status):
+        return self.api.post('/control/api/manager/all_course_permission/',
+                             {'id': self.group.pk, 'payment_status': status}, format='json')
+
+    def test_unknown_status_is_rejected_and_nothing_written(self):
+        response = self.post('whatever')
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()['code'], 400)
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, 'pending')
+
+    def test_known_status_saves_only_status_columns(self):
+        from unittest.mock import patch
+        from booking.models import Payment
+        with patch.object(Payment, 'save', autospec=True, side_effect=Payment.save) as save:
+            self.assertEqual(self.post('paid').json()['code'], 100)
+        self.assertEqual(save.call_args.kwargs.get('update_fields'), ['status', 'updated_at'])
+        self.payment.refresh_from_db()
+        self.assertEqual((self.payment.status, self.payment.bank_account), ('paid', '12345'))
+
+    def test_every_existing_status_is_accepted(self):
+        for status in ('unpaid', 'pending', 'paid', 'expired', 'refunded'):
+            self.assertEqual(self.post(status).json()['code'], 100, status)
+
+    def test_status_goes_to_latest_payment_when_group_has_two_rows(self):
+        from booking.models import Payment
+        newer = Payment.objects.create(reservation_group=self.group, status='unpaid')
+        self.assertEqual(self.post('paid').json()['code'], 100)
+        newer.refresh_from_db(); self.payment.refresh_from_db()
+        self.assertEqual((newer.status, self.payment.status), ('paid', 'pending'))
+
+    def test_no_payment_row_creates_one_with_valid_status(self):
+        from booking.models import Payment
+        Payment.objects.filter(reservation_group=self.group).delete()
+        self.assertEqual(self.post('unpaid').json()['code'], 100)
+        self.assertEqual(Payment.objects.live().get(reservation_group=self.group).status, 'unpaid')

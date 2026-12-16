@@ -74,3 +74,40 @@ class TenantGatewayTests(TestCase):
         self.payment.refresh_from_db()
         self.assertEqual(self.payment.status, 'unpaid')
         self.assertEqual(self.payment.DataJSON, {'original': 'keep'})
+
+
+class CallbackKeepsReportedTransferTests(TestCase):
+    """A customer's transfer report must survive the gateway callback (both rows kept, staff can review)."""
+    setUp = TenantGatewayTests.setUp
+    notify = TenantGatewayTests.notify
+
+    def report_transfer(self):
+        self.payment.status = 'pending'
+        self.payment.payment_method = 'TT'
+        self.payment.bank_account = '12345'
+        self.payment.save()
+
+    def test_callback_after_transfer_report_keeps_report_and_books_gateway_money(self):
+        self.report_transfer()
+        self.assertEqual(self.notify().status_code, 200)
+        reports = Payment.objects.live().filter(reservation_group=self.group, payment_method='TT')
+        self.assertEqual([(p.pk, p.status, p.bank_account) for p in reports], [(self.payment.pk, 'pending', '12345')])
+        latest = self.group.latest_live_payment()
+        self.assertNotEqual(latest.pk, self.payment.pk)
+        self.assertEqual((latest.status, latest.payment_method), ('paid', 'newebpay'))
+        self.assertEqual(latest.DataJSON['gateway_response']['Result']['Amt'], 1000)
+        self.assertEqual(latest.DataJSON['transfer_report_payment_id'], self.payment.pk)
+
+    def test_replayed_callback_is_idempotent_after_transfer_report(self):
+        self.report_transfer()
+        self.assertEqual(self.notify().status_code, 200)
+        self.assertEqual(self.notify().status_code, 200)
+        self.assertEqual(Payment.objects.live().filter(reservation_group=self.group).count(), 2)
+        self.assertEqual(Payment.objects.live().filter(reservation_group=self.group, status='paid').count(), 1)
+
+    def test_report_is_listed_for_staff_review_after_callback(self):
+        from booking.operations import UNREJECTED_TRANSFER_REPORT
+        self.report_transfer()
+        self.notify()
+        flagged = Payment.objects.live().filter(UNREJECTED_TRANSFER_REPORT, reservation_group=self.group)
+        self.assertEqual([p.pk for p in flagged], [self.payment.pk])

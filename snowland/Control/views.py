@@ -723,17 +723,24 @@ def all_course_permission(request, Client_Info=None):
             
             # 更新付款狀態
             if payment_status:
+                valid_statuses = {value for value, _label in Payment.STATUS_CHOICES}
+                if payment_status not in valid_statuses:
+                    return JsonResponse({
+                        'code': 400,
+                        'msg': f'付款狀態無效，僅接受：{"、".join(sorted(valid_statuses))}',
+                    }, status=400)
                 with transaction.atomic():
                     group = ReservationGroup.objects.live().select_for_update().get(pk=group.pk)
                     if group.is_test:
                         return JsonResponse({'code': 409, 'msg': '測試訂單不能變更正式付款紀錄'}, status=409)
-                    payment, created = Payment.objects.live().get_or_create(
-                        reservation_group=group,
-                        defaults={'status': payment_status}
-                    )
-                    if not created:
+                    # 訂單可有多筆付款（例如匯款回報加藍新實收），只改最新一筆，且只寫狀態欄位。
+                    payment = Payment.objects.live().select_for_update().filter(
+                        reservation_group=group).order_by('-created_at', '-pk').first()
+                    if payment is None:
+                        Payment.objects.create(reservation_group=group, status=payment_status)
+                    else:
                         payment.status = payment_status
-                        payment.save()
+                        payment.save(update_fields=['status', 'updated_at'])
             
             # 處理預約更新
             coach_changes = []  # 記錄教練變更的預約

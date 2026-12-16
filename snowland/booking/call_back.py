@@ -88,10 +88,20 @@ def call_back(request, tunnel):
     if payment.status not in {'unpaid','pending'}:
         return HttpResponse('Payment state requires reconciliation',status=409)
     stored=dict(payment.DataJSON) if isinstance(payment.DataJSON,dict) else {}
-    stored['gateway_response']=payload
-    payment.status='paid';payment.payment_method='newebpay';payment.user_id=group.user_id
-    payment.DataJSON=stored
-    payment.save(update_fields=['status','payment_method','user','DataJSON','updated_at'])
+    if payment.status == 'pending' and payment.payment_method == 'TT':
+        # The customer already reported a bank transfer. Keep that report untouched
+        # (it stays listed under "older transfer reports" for staff to verify or reject)
+        # and book the gateway money on its own, newer paid row.
+        gateway={'gateway_response':payload,'transfer_report_payment_id':payment.pk}
+        if 'settlement' in stored:
+            gateway['settlement']=stored['settlement']
+        payment=Payment.objects.create(reservation_group=group,user_id=group.user_id,status='paid',
+                                       payment_method='newebpay',DataJSON=gateway)
+    else:
+        stored['gateway_response']=payload
+        payment.status='paid';payment.payment_method='newebpay';payment.user_id=group.user_id
+        payment.DataJSON=stored
+        payment.save(update_fields=['status','payment_method','user','DataJSON','updated_at'])
     record_paid_capacity_conflict(group, payment)
     from .loyalty import sync_order_loyalty
     sync_order_loyalty(group, confirmed_base=int(amount))
