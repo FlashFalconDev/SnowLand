@@ -300,6 +300,16 @@ class Reservation(SoftDeleteModel):
         blank=True,
         verbose_name='雪場'
     )
+    # 帳算在哪個雪場：完課後更正實際授課雪場時，首次更正寫入原雪場；營收依雪場統計時
+    # 以它為準，空值退回 resort（未更正過的訂單行為不變）。
+    billing_resort = models.ForeignKey(
+        Resorts, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+        verbose_name='帳算雪場',
+    )
+
+    @property
+    def billing_resort_key(self):
+        return self.billing_resort_id or self.resort_id
 
     def get_resort_display(self):
         # 現在只需要簡單地返回關聯名稱

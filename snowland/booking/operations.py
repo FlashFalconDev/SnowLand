@@ -205,9 +205,14 @@ def correct_completed_resort(group_id, reservation_id, resort_id, *, tenant, act
         else:
             account = resolve_payment_account(group)
             frozen_id = account.pk if account else None
+    update_fields = ['resort']
+    if reservation.billing_resort_id is None and previous is not None:
+        # First correction: revenue stays booked under the resort the order was sold for.
+        reservation.billing_resort = previous
+        update_fields.append('billing_resort')
     reservation.resort = resort
     # Prices and the completion state stay as they are, so skip the fee recalculation.
-    reservation.save(update_fields=['resort'], recalculate_fees=False)
+    reservation.save(update_fields=update_fields, recalculate_fees=False)
     previous_name = previous.display_name if previous else '未填雪場'
     record_order_revision(
         group, user=actor, reason=f'更正實際授課雪場：{previous_name} → {resort.display_name}（{reason}）',
@@ -217,6 +222,7 @@ def correct_completed_resort(group_id, reservation_id, resort_id, *, tenant, act
             'from_resort_id': previous.pk if previous else None, 'from_resort_name': previous_name,
             'to_resort_id': resort.pk, 'to_resort_name': resort.display_name, 'reason': reason,
             'payment_account_id': frozen_id,
+            'billing_resort_id': reservation.billing_resort_id,
         }},
     )
     return resort, f'已將實際授課雪場更正為 {resort.display_name}；完課、付款與金額維持原樣'

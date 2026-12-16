@@ -91,7 +91,7 @@ class CompletedResortCorrectionTests(TestCase):
         response = self.post(self.superuser)
         self.assertEqual(response.status_code, 200, response.data)
 
-        expected_done = dict(before['done'], resort_id=self.resort_a2.pk)
+        expected_done = dict(before['done'], resort_id=self.resort_a2.pk, billing_resort_id=self.resort_a.pk)
         self.assertEqual(Reservation.objects.filter(pk=self.done.pk).values().get(), expected_done)
         self.assertEqual(Reservation.objects.filter(pk=self.pending.pk).values().get(), before['pending'])
         self.assertEqual(Payment.objects.filter(pk=self.payment.pk).values().get(), before['payment'])
@@ -367,3 +367,60 @@ class CrossCampusResortCorrectionTests(CompletedResortCorrectionTests):
         self.assertIn(self.resort_b.pk, workload_resorts(self.tenant, [self.campus.pk]).values_list('pk', flat=True))
         # a campus-B-only operator still cannot see campus A's order
         self.assertEqual(self.api(self.other_manager).get(f'/api/admin/snowland/orders/{self.group.pk}/').status_code, 404)
+
+
+class BillingResortTests(CrossCampusResortCorrectionTests):
+    """Revenue by resort keeps following the resort the order was sold for."""
+
+    def revenue(self, resort):
+        day = (timezone.localdate() + timedelta(days=10)).isoformat()
+        start = (timezone.localdate() - timedelta(days=30)).isoformat()
+        params = {'period': 'custom', 'start_date': start, 'end_date': day, 'date_basis': 'completed'}
+        if resort:
+            params['resort_id'] = resort.pk
+        response = self.api(self.superuser).get('/api/admin/snowland/dashboard/', params, HTTP_X_CAMPUS_ID='all')
+        self.assertEqual(response.status_code, 200, response.data)
+        return response.data['data']
+
+    def complete_all(self):
+        self.pending.status = 'completed'
+        self.pending.save(update_fields=['status'], recalculate_fees=False)
+        self.payment.status = 'paid'
+        self.payment.save(update_fields=['status'])
+
+    def test_first_correction_writes_original_resort_and_later_ones_keep_it(self):
+        self.assertEqual(self.post(self.superuser).status_code, 200)
+        self.done.refresh_from_db()
+        self.assertEqual((self.done.resort_id, self.done.billing_resort_id), (self.resort_a2.pk, self.resort_a.pk))
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
+        self.done.refresh_from_db()
+        self.assertEqual((self.done.resort_id, self.done.billing_resort_id), (self.resort_b.pk, self.resort_a.pk))
+
+    def test_revenue_filter_stays_on_original_resort_after_correction(self):
+        self.complete_all()
+        self.assertEqual(self.revenue(self.resort_a)['stats']['revenue'], 18000)
+        self.assertEqual(self.post(self.superuser).status_code, 200)
+        self.assertEqual(self.revenue(self.resort_a)['stats']['revenue'], 18000)
+        self.assertEqual(self.revenue(self.resort_a2)['stats']['revenue'], 0)
+        self.assertEqual(self.revenue(None)['stats']['revenue'], 18000)
+
+    def test_uncorrected_orders_and_django_admin_edits_fall_back_to_resort(self):
+        self.complete_all()
+        self.pending.resort = self.resort_a2
+        self.pending.save(update_fields=['resort'], recalculate_fees=False)
+        self.assertIsNone(self.pending.billing_resort_id)
+        self.assertEqual(self.revenue(self.resort_a2)['stats']['revenue'], 8000)
+        self.assertEqual(self.revenue(self.resort_a)['stats']['revenue'], 10000)
+
+    def test_corrected_from_resort_is_still_offered_to_a_campus_scoped_viewer(self):
+        self.complete_all()
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
+        options = {item['id'] for item in self.revenue(None)['resort_options']}
+        self.assertIn(self.resort_a.pk, options)
+
+    def test_resort_with_only_billing_history_cannot_be_deleted(self):
+        self.assertEqual(self.post(self.superuser).status_code, 200)
+        Reservation.objects.filter(pk=self.done.pk).update(resort=self.resort_a2)
+        response = self.api(self.superuser).delete(f'/api/admin/snowland/resorts/{self.resort_a.pk}/')
+        self.assertEqual(response.status_code, 400, getattr(response, 'data', None))
+        self.assertTrue(Resorts.objects.filter(pk=self.resort_a.pk).exists())

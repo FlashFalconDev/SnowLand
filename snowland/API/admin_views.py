@@ -1353,7 +1353,7 @@ class ResortAdminViewSet(ModelViewSet):
 
     def perform_destroy(self, instance):
         self._require_unshared_resort(instance)
-        if (Reservation.objects.filter(resort=instance).exists()
+        if (Reservation.objects.filter(Q(resort=instance) | Q(billing_resort=instance)).exists()
                 or instance.shared_course_classes.exists()
                 or instance.courses.exists()):
             raise ValidationError('此雪場已有訂單或課程紀錄，無法刪除；請保留雪場以維持歷史資料')
@@ -6232,7 +6232,8 @@ def dashboard_stats(request, client_code):
 
     accessible_resorts = Resorts.objects.filter(client=tenant)
     if not request.can_view_all_campuses or request.selected_campus_id is not None:
-        history = exclude_test_orders(Reservation.objects.live(), 'group').filter(group__client=tenant, group__campus_id__in=campus_ids).values('resort_id')
+        history = exclude_test_orders(Reservation.objects.live(), 'group').filter(group__client=tenant, group__campus_id__in=campus_ids)
+        history = list(history.values_list('resort_id', flat=True)) + list(history.exclude(billing_resort=None).values_list('billing_resort_id', flat=True))
         accessible_resorts = accessible_resorts.filter(Q(campuses__id__in=campus_ids) | Q(pk__in=history)).distinct()
     resort_options = list(accessible_resorts.order_by('id').values('id', 'display_name'))
     resort_names = {item['id']: item['display_name'] for item in resort_options}
@@ -6246,8 +6247,9 @@ def dashboard_stats(request, client_code):
             return Response({'code': 400, 'msg': '請選擇有效雪場'}, status=400)
         if resort_id not in resort_names:
             return Response({'code': 403, 'msg': '無權查看此雪場的統計'}, status=403)
-        groups = groups.filter(pk__in=Reservation.objects.live().filter(resort_id=resort_id)
-                               .exclude(status__in=('cancelled', 'deleted')).values('group_id'))
+        # Revenue follows the resort the order was billed under (corrected orders keep their original one).
+        groups = groups.filter(pk__in=Reservation.objects.live().annotate(billing_key=Coalesce('billing_resort', 'resort'))
+                               .filter(billing_key=resort_id).exclude(status__in=('cancelled', 'deleted')).values('group_id'))
 
     from booking.operations import prefetch_order_activity
     groups = list(prefetch_order_activity(groups.select_related('campus', 'user')))
@@ -6259,7 +6261,7 @@ def dashboard_stats(request, client_code):
         payment = max(g.payments.all(), key=lambda p: (p.created_at, p.pk), default=None)
         if (reservations and payment and payment.status == 'paid'
                 and all(r.status == 'completed' and r.bookings.all() for r in reservations)):
-            recognized_orders[g.pk] = [r for r in reservations if not resort_id or r.resort_id == resort_id]
+            recognized_orders[g.pk] = [r for r in reservations if not resort_id or r.billing_resort_key == resort_id]
     revenue_by_group = {
         pk: sum(r.payment_amount or 0 for r in reservations)
         for pk, reservations in recognized_orders.items()
@@ -6340,7 +6342,7 @@ def dashboard_stats(request, client_code):
         if not restricted_order_details:
             p = max(g.payments.all(), key=lambda p: (p.created_at, p.pk), default=None)
             item['amount'] = sum((r.payment_amount or 0) for r in g.reservations.all()
-                                 if r.status not in ('cancelled', 'deleted') and (not resort_id or r.resort_id == resort_id))
+                                 if r.status not in ('cancelled', 'deleted') and (not resort_id or r.billing_resort_key == resort_id))
             item['status'] = p.status if p else 'unpaid'
         recent_orders.append(item)
 
