@@ -643,6 +643,7 @@ class Validator:
         addons = []
         first = rows[0].number
         seen_lessons = {}
+        seen_groups = {}
         order_normalizers = {
             NAME: lambda v: text(v, 100), PHONE: phone, EMAIL: email, CAMPUS: self.campus,
             PAID: lambda v: choice(v, PAID_CHOICES, PAID_ALIASES, label=self.label(PAID), listed=True),
@@ -903,14 +904,25 @@ class Validator:
             if not any(value is None for value in (resort, template, course_day, start, end, people, abilities, fee)):
                 slot = Slot(template, course_day, start, end)
                 lesson_key = (resort.pk, slot, coach.pk if coach else None)
-                labels = seen_lessons.setdefault(lesson_key, set())
-                if labels and (not lesson_note or lesson_note in labels):
+                # 同組 = 同學員、同人數、同程度、同語言；教練只是排課結果，不同教練不代表不同組。
+                group_key = (resort.pk, slot, people, tuple(sorted(abilities.items())), names, language)
+                label = lesson_note or (order_fields[NOTE] if not index else None)
+                duplicate_of = None
+                for seen, seen_key in ((seen_lessons, lesson_key), (seen_groups, group_key)):
+                    earlier = seen.setdefault(seen_key, {})
+                    if earlier and (not lesson_note or lesson_note in earlier):
+                        duplicate_of = duplicate_of or next(iter(earlier.values()))
+                if duplicate_of is not None:
                     issues.append(row_issue(
                         'error', 'duplicate_lesson',
-                        '同一張訂單已有相同雪場、課程和時段的堂次。若是不同組，請在堂次備註填不同組別；若是重複列，請刪除。',
+                        f'第 {duplicate_of} 列與第 {row.number} 列重複：同一張訂單、同一組學員在 {course_day:%Y-%m-%d}（週{"一二三四五六日"[course_day.weekday()]}）'
+                        f'{start:%H:%M}–{end:%H:%M} 有相同的「{course_label(template)}」。'
+                        '系統不會自動刪除或合併。若是重複列，請刪除其中一列後重傳；'
+                        '若是不同組，請在兩列的「堂次備註」填不同組別，或改填各組自己的學員姓名。',
                         RESORT, TEMPLATE, DAY, START, END, COACH, LESSON_NOTE,
                     ))
-                labels.add(lesson_note or (order_fields[NOTE] if not index else None))
+                for seen, seen_key in ((seen_lessons, lesson_key), (seen_groups, group_key)):
+                    seen[seen_key].setdefault(label, row.number)
                 lessons.append(Lesson(
                     row.number, resort, slot, people, abilities, names, language, coach, fee, original, discount,
                     discount_note, equipment_option, lesson_note, coach_fee, addon_fee, designated=bool(specified_coach),

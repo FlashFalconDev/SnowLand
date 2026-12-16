@@ -748,6 +748,52 @@ class OrderImportTests(ImportFixtures, TestCase):
         repeating = self.preview(first, second, {**second})
         self.assertIn('duplicate_lesson', [item['code'] for item in repeating['row_results'] if item['row_number'] == 5])
 
+    def test_same_group_same_slot_with_different_coach_is_blocked_with_row_numbers(self):
+        coach = self.coach()
+        first = self.row(**{FEE: 900, RECEIVED: 1900})
+        second = self.row(**{COACH: coach.pk})
+        preview = self.preview(first, second)
+        errors = [item for item in preview['row_results'] if item['code'] == 'duplicate_lesson']
+        self.assertEqual([item['row_number'] for item in errors], [4])
+        message = errors[0]['message_zh']
+        for expected in ('第 3 列', '第 4 列', self.day.isoformat(), '09:00', '12:00', '堂次備註'):
+            self.assertIn(expected, message)
+        self.assertEqual(preview['summary']['committable'], 0)
+        self.assertEqual(self.commit(preview)['status'], 'previewed')
+        self.assertFalse(ReservationGroup.objects.exists())
+
+    def test_server_rechecks_duplicate_slot_when_confirming(self):
+        from booking.order_import.validation import Validator
+        from booking.order_import.parser import InputRow
+        coach = self.coach()
+        rows = [InputRow(number, tuple(self.row(**changes).get(header) for header in HEADERS))
+                for number, changes in ((3, {FEE: 900, RECEIVED: 1900}), (4, {COACH: coach.pk}))]
+        _, issues, _ = Validator(self.tenant).validate('0001', rows)
+        self.assertIn('duplicate_lesson', [item['code'] for item in issues])
+
+    def test_legitimate_same_slot_layouts_are_not_blocked(self):
+        coach = self.coach()
+        other = self.coach('另一位教練')
+        cases = {
+            'different learners and coaches': (
+                self.row(**{FEE: 900, RECEIVED: 1900, COACH: coach.pk}),
+                self.row(**{NAMES: '學員三、學員四', COACH: other.pk}),
+            ),
+            'same day other slot': (
+                self.row(**{FEE: 900, RECEIVED: 1900}),
+                self.row(**{START: time(13), END: time(16)}),
+            ),
+            'other day': (
+                self.row(**{FEE: 900, RECEIVED: 1900}),
+                self.row(**{DAY: self.day + timedelta(days=1)}),
+            ),
+            'other order number': (self.row(), self.row(**{KEY: '0002'})),
+        }
+        for name, rows in cases.items():
+            with self.subTest(name):
+                preview = self.preview(*rows)
+                self.assertNotIn('duplicate_lesson', [item['code'] for item in preview['row_results']])
+
     def test_optional_columns_create_consistent_paid_order(self):
         first = self.row(**{
             LESSON_NOTE: '上午組', EQUIPMENT: '課程時間內協助', BANK_LAST_FIVE: 123.0,
