@@ -797,28 +797,51 @@ class OrderImportTests(ImportFixtures, TestCase):
     def dup_rows(self, preview):
         return {item['row_number']: item['message_zh'] for item in preview['row_results'] if item['code'] == 'duplicate_lesson'}
 
-    def test_different_learners_or_coaches_same_slot_are_not_blocked(self):
-        coach = self.coach()
-        other = self.coach('另一位教練')
-        cases = {
-            'different learners, no coach': (
-                self.row(**{FEE: 900, RECEIVED: 1900}), self.row(**{NAMES: '學員三、學員四'})),
-            'blank names, different coaches': (
-                self.row(**{FEE: 900, RECEIVED: 1900, NAMES: None, COACH: coach.pk}), self.row(**{NAMES: None, COACH: other.pk})),
-        }
-        for name, rows in cases.items():
+    def test_duplicate_slot_decision_table(self):
+        """同單、同雪場、課程、日期、時段兩列：1 組別標記優先；2 學員都有填比名單；3 任一留空比雙方指定教練。"""
+        A, B, A_REORDERED = '學員一、學員二', '學員三、學員四', '學員二、學員一'
+        c1, c2 = self.coach(), self.coach('另一位教練')
+        N, L = NOTE, LESSON_NOTE
+        # (名稱, 第一列變更, 第二列變更, 是否擋下)
+        table = [
+            # 判準 1：標記
+            ('1 兩列堂次備註不同、其餘全同', {L: '第一組'}, {L: '第二組'}, False),
+            ('1 兩列備註不同、其餘全同', {N: '第一組'}, {N: '第二組'}, False),
+            ('1 一列堂次備註、一列備註，內容不同', {L: '第一組'}, {N: '第二組'}, False),
+            ('1 標記不同優先於學員相同、教練相同', {L: '甲'}, {L: '乙', COACH: c1.pk}, False),
+            ('1 標記不同優先於學員留空', {L: '甲', NAMES: None}, {L: '乙', NAMES: None}, False),
+            ('1 兩列標記相同、學員相同', {L: '同組'}, {L: '同組'}, True),
+            ('1 兩列標記相同、學員不同 → 回到判準 2 放行', {L: '同組'}, {L: '同組', NAMES: B}, False),
+            ('1 只有第二列有標記、其餘全同', {}, {L: '普通備註'}, True),
+            ('1 只有第一列有標記、其餘全同', {L: '普通備註'}, {}, True),
+            ('1 只有一列有標記、教練不同、學員相同', {L: '普通備註', COACH: c1.pk}, {COACH: c2.pk}, True),
+            # 判準 2：兩列學員都有填
+            ('2 名單不同', {}, {NAMES: B}, False),
+            ('2 名單不同、教練相同', {COACH: c1.pk}, {NAMES: B, COACH: c1.pk}, False),
+            ('2 名單部分重疊仍不同', {}, {NAMES: '學員一、學員三'}, False),
+            ('2 名單相同、順序對調', {}, {NAMES: A_REORDERED}, True),
+            ('2 名單相同、教練不同', {COACH: c1.pk}, {COACH: c2.pk}, True),
+            ('2 名單相同、一列指定一列未指定教練', {COACH: c1.pk}, {}, True),
+            # 判準 3：任一列學員留空
+            ('3 兩列留空、教練不同', {NAMES: None, COACH: c1.pk}, {NAMES: None, COACH: c2.pk}, False),
+            ('3 兩列留空、教練相同', {NAMES: None, COACH: c1.pk}, {NAMES: None, COACH: c1.pk}, True),
+            ('3 兩列留空、都未指定教練', {NAMES: None}, {NAMES: None}, True),
+            ('3 兩列留空、只有一列指定教練', {NAMES: None, COACH: c1.pk}, {NAMES: None}, True),
+            ('3 第一列留空、第二列有填、教練不同', {NAMES: None, COACH: c1.pk}, {COACH: c2.pk}, False),
+            ('3 第二列留空、第一列有填、教練不同', {COACH: c1.pk}, {NAMES: None, COACH: c2.pk}, False),
+            ('3 一列留空、教練相同', {NAMES: None, COACH: c1.pk}, {COACH: c1.pk}, True),
+            ('3 一列留空、都未指定教練', {NAMES: None}, {}, True),
+            ('3 一列留空、只有一列指定教練', {}, {NAMES: None, COACH: c2.pk}, True),
+        ]
+        for name, first, second, blocked in table:
             with self.subTest(name):
-                self.assertEqual(self.dup_rows(self.preview(*rows)), {})
-
-    def test_reordered_names_or_single_plain_note_do_not_bypass_duplicate(self):
-        cases = {
-            'reordered names': (self.row(**{FEE: 900, RECEIVED: 1900}), self.row(**{NAMES: '學員二、學員一'})),
-            'only second row has lesson note': (
-                self.row(**{FEE: 900, RECEIVED: 1900}), self.row(**{LESSON_NOTE: '普通備註'})),
-        }
-        for name, rows in cases.items():
-            with self.subTest(name):
-                self.assertEqual(list(self.dup_rows(self.preview(*rows))), [4])
+                base = {NOTE: None, LESSON_NOTE: None}
+                rows = (self.row(**{**base, FEE: 900, RECEIVED: 1900, **first}), self.row(**{**base, **second}))
+                preview = self.preview(*rows)
+                self.assertEqual(list(self.dup_rows(preview)), [4] if blocked else [])
+                if blocked:
+                    self.assertEqual(preview['summary']['committable'], 0)
+                    self.assertEqual(self.commit(preview)['status'], 'previewed')
 
     def test_duplicate_message_points_to_the_real_duplicate_rows(self):
         rows = (
