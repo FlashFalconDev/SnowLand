@@ -12,7 +12,7 @@ from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 
 from Coach.models import Coach
-from Coursekit.models import CoursePricing, CourseTemplate, SeasonSetting
+from Coursekit.models import CourseCategory, CoursePricing, CourseTemplate, SeasonSetting
 from Resorts.models import EquipmentPricingTier, ResortFee
 from booking.assessment import UNSUBMITTED_COACH_DRAFT
 from booking.capacity import Slot, booking_slot, reschedule_capacity_conflicts
@@ -22,6 +22,7 @@ from booking.course_documents import INSURANCE_RECHECK_STATUSES
 from booking.operations import order_snapshot, outstanding_amendments
 from .admin_permissions import can_negotiate_resort_difference
 from .manual_notifications import NotificationConflict
+from .order_amendment_breakdown import price_breakdown
 from .order_amendment_resorts import (
     check_destination_slots, choose_move_coach, has_location_addons, move_block_reason,
     move_resorts, move_templates, payment_resort_review, vehicle_review,
@@ -274,6 +275,11 @@ def _original_coach_fee_split(reservation, bookings, amount, *, imported):
             raise ValueError('原指定費超過可拆分的單堂原費用，請核對原單')
         snapshots[pk] = {**old, 'coach_fee_known': True, ORIGINAL_COACH_FEE_SHIFT: shift}
     return snapshots
+
+
+def _recorded_coach_fee(bookings, imported):
+    """Designation fees already recorded lesson by lesson."""
+    return sum((row.fee_snapshot or {}).get('coach', 0) for row in bookings if _lesson_coach_fee_known(row, imported))
 
 
 def _preserve_move_fees(reservation, existing, courses):
@@ -740,6 +746,21 @@ def _quote_item(group,reservation,change, *, imported=False):
         'language_fee':language_fee,'equipment_fee':equipment_fee,'discount_amount':discount,'previous_amount':reservation.payment_amount,
         'new_amount':new_amount,'price_basis_changed':moving or dates_changed or not same_price_basis or (coach_changed and not preserve_agreed_price),
         'price_mode':price_mode,'coach_fee_change':coach_fee_change,'addon_already_included':addon_already_included,
+        # Inputs of the itemised breakdown. previous_fees is the recorded split a repriced designation starts from.
+        'previous_fees': {
+            'course': reservation.course_fee - original_coach_shift,
+            'coach': reservation.coach_fee + original_coach_shift,
+            'addon': reservation.addon_fee, 'equipment': reservation.equipment_rental_fee,
+            'language': reservation.language_fee, 'discount': old_discount},
+        # The verified original designation fee still sits in the live course fee until a repricing replaces it.
+        # Taken from the lessons that are saved, so a removed lesson's share is not shown as kept.
+        'kept_coach_shift': 0 if reprice_designation else sum(
+            (course.get('fee_snapshot') or {}).get(ORIGINAL_COACH_FEE_SHIFT, 0) for course in courses),
+        'photography': course_type.category.service_type == CourseCategory.SERVICE_TYPE_PHOTO,
+        'coach_fee_known': coach_fee_known or bool(supplemented_snapshots),
+        'previous_known_coach_fee': _recorded_coach_fee(existing.values(), imported),
+        'known_coach_fee': sum((course.get('fee_snapshot') or {}).get('coach', 0) for course in courses
+                               if (course.get('fee_snapshot') or {}).get('coach_fee_known', not imported)),
         **({'fee_review_blocker': fee_review_blocker} if fee_review_blocker else {}),
         **({'original_coach_fee': {
             **supplement, 'reservation_id': reservation.pk, 'coach_id': old_coach_id,
@@ -892,6 +913,53 @@ def check_amendment_capacity(group, reservations, items):
         raise NotificationConflict(conflicts[0].message_zh)
 
 
+_ADDON_NOTE = re.compile(r'^第 \d+ 列隨單加購，待後台補記（(.+?)）(?:。[^\n]*)?$', re.MULTILINE)
+
+
+def _photo_recorded_bookings(group):
+    """Lessons with a photography record. Neither import kind stores that item's own amount."""
+    recorded, labelled = set(), {}
+    for data in Payment.all_objects.filter(reservation_group=group).values_list('DataJSON', flat=True):
+        data = data or {}
+        recorded.update(row.get('booking_id') for row in data.get('import_photo_addons', []))
+        for booking_id, notes in (data.get('import_lesson_notes') or {}).items():
+            for label in _ADDON_NOTE.findall(notes if isinstance(notes, str) else ''):
+                labelled.setdefault(label, set()).add(int(booking_id))
+    if labelled:
+        photo_names = set(CourseTemplate.objects.filter(
+            course_type__category__client_id=group.client_id,
+            course_type__category__service_type=CourseCategory.SERVICE_TYPE_PHOTO,
+        ).values_list('name', flat=True))
+        for label, booking_ids in labelled.items():
+            if '攝影' in label or label in photo_names:
+                recorded.update(booking_ids)
+    return recorded
+
+
+def settle_amendment(group, quote, payment, pending):
+    """Balance and status a confirmed amendment is saved with. Preview and confirmation both use this.
+
+    pending are the group's outstanding amendments, merged into the balance. Raises ValueError when they cannot be.
+    """
+    from Client.tenant_settings import order_refund_charge_enabled
+    from booking.amendment_workflow import can_rehearse
+    from booking.currency import amendment_settlement
+
+    paid = bool((payment and payment.status == 'paid') or (
+        can_rehearse(group, payment) and order_refund_charge_enabled(group.client)))
+    balance = quote.get('balance_amount', quote['difference_amount']) + sum(row.balance_amount for row in pending) if paid else 0
+    status = ('topup_due' if balance > 0 else 'refund_account_due' if balance < 0 else 'no_difference') if paid else 'included_in_order'
+    settlement = amendment_settlement(group, quote['previous_total'], quote['new_total'], pending=pending)
+    if settlement:
+        if paid:
+            native = settlement['balance_amount']
+            status = 'topup_due' if native > 0 else 'refund_account_due' if native < 0 else 'no_difference'
+        else:
+            settlement['balance_amount'] = 0
+    return {'paid': paid, 'balance': balance, 'status': status, 'settlement': settlement,
+            'includes_prior': bool(pending)}
+
+
 def _check_backfilled_refund(group, items, settlement, difference):
     """A refund on an order with a supplemented designation fee is capped by a receipt we can confirm."""
     from booking.amendment_workflow import available_refund
@@ -915,7 +983,7 @@ def _check_backfilled_refund(group, items, settlement, difference):
               '請先核對原收款及已結清差額，或先處理現有待退款，再改單。')
 
 
-def quote_order_amendment(group,data,actor):
+def quote_order_amendment(group,data,actor, *, signed=True):
     if group.cancellation_requests.filter(status__in=['requested','approved','refunded']).exists():
         raise NotificationConflict('訂單已有取消或退款流程，請先處理完成再修改')
     reservations={reservation.pk:reservation for reservation in group.reservations.live().select_related(
@@ -999,8 +1067,24 @@ def quote_order_amendment(group,data,actor):
         _check_backfilled_refund(group, items, settlement, difference)
     else:
         _check_backfilled_refund(group, items, None, negotiated['amount'])
+    payment = group.latest_live_payment()
+    photo_bookings = _photo_recorded_bookings(group)
+    for item in items:
+        # Includes removed lessons: their record still explains the original add-on amount.
+        item['photo_recorded'] = not photo_bookings.isdisjoint(
+            [course['booking_id'] for course in item['courses']] + item['removed_booking_ids'])
+    pending = [] if 'preserved_balances' in result else list(outstanding_amendments(group))
+    try:
+        outcome = settle_amendment(group, result, payment, pending)
+    except ValueError as error:
+        _fail(str(error))
+    result['breakdown'] = price_breakdown(
+        items, previous_total=previous, new_total=previous + difference, settlement=settlement, outcome=outcome,
+    )
     if any(item.get('fee_review_blocker') for item in items):
         return {**result, 'quote_token': None}
+    if not signed:
+        return result
     result['quote_token']=signing.dumps({'actor':actor.pk,'group':group.pk,'state':amendment_state(group),
         'quote':amendment_digest(result),'draft':amendment_digest(data),
         'move_coaches':sorted({item['resort_change']['coach_id'] for item in items
