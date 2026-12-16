@@ -124,6 +124,28 @@ class EmailDispatchTests(DispatchBase):
         delivery.refresh_from_db()
         self.assertEqual(delivery.status, 'sent')
 
+    def test_bookkeeping_pass_can_never_reach_smtp_while_still_scheduled(self):
+        # Repro: the second (real) pass after a "would not send" dry pass must not transmit a row still `scheduled`.
+        from booking.management.commands.process_snowland_jobs import Command as JobCommand
+        delivery = self.make()
+        calls = []
+
+        def fake(sender, row, now, dry_run):
+            if dry_run:
+                return 0, 0
+            calls.append(NotificationDelivery.objects.get(pk=row.pk).status)
+            return sender._transmit(row, now)  # what the full job's group-class payment branch would do
+        with patch.object(JobCommand, '_send_delivery', fake),                 patch('booking.management.commands.process_snowland_jobs.send_tenant_email') as smtp:
+            self.send()
+        delivery.refresh_from_db()
+        self.assertEqual((calls, smtp.call_count, delivery.status), (['scheduled'], 0, 'scheduled'))
+
+    def test_transmit_refuses_a_row_that_is_not_committed_as_sending(self):
+        delivery = self.make()
+        with patch('booking.management.commands.process_snowland_jobs.send_tenant_email') as smtp:
+            result = EmailOnlySender()._transmit(delivery, timezone.now())
+        self.assertEqual((result, smtp.call_count), ((0, 0), 0))
+
     def test_smtp_crash_leaves_sending_and_is_never_resent_only_counted(self):
         delivery = self.make()
         with patch('booking.management.commands.process_snowland_jobs.send_tenant_email', side_effect=SystemExit):
@@ -386,6 +408,38 @@ class BacklogCommandTests(DispatchBase):
         self.assertEqual(done.status, 'scheduled')
         self.assertIn('cancelled=0, reclassified_skipped=1', text)
 
+    def cancel_with_lock_change(self, before_lock=lambda d: None, after_lock=lambda original, group, today: original(group, today)):
+        """Dry-run scan sees a 'done' order; ``mutate`` changes things before the locked re-check."""
+        from booking.management.commands import resolve_email_backlog as module
+        original = module.classify_group
+        delivery = self.delivery_for(self.new_order(-5, n=1))
+        calls = []
+
+        def flip(group, today):
+            calls.append(1)
+            if len(calls) == 1:  # the scan; whatever changes now lands after it and before the locked re-check
+                kind = original(group, today)
+                before_lock(delivery)
+                return kind
+            return after_lock(original, group, today)
+        with tempfile.TemporaryDirectory() as folder, patch.object(module, 'classify_group', flip):
+            text = self.backlog('--action=cancel', f'--before={self.cutoff()}', '--apply',
+                                f'--record={os.path.join(folder, "r.json")}')
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.status, 'scheduled')
+        self.assertIn('cancelled=0, reclassified_skipped=1', text)
+
+    def test_cancel_skips_when_class_differs_from_dry_run_even_if_still_a_cancel_class(self):
+        self.cancel_with_lock_change(after_lock=lambda original, group, today: 'cancel')  # scan said 'done'
+
+    def test_cancel_skips_when_template_event_left_scope_under_lock(self):
+        self.cancel_with_lock_change(
+            before_lock=lambda d: NotificationTemplate.objects.filter(pk=d.template_id).update(event='pre_course'))
+
+    def test_cancel_skips_when_template_is_no_longer_email_under_lock(self):
+        self.cancel_with_lock_change(
+            before_lock=lambda d: NotificationTemplate.objects.filter(pk=d.template_id).update(channel='line'))
+
     def test_resend_rechecks_class_under_lock(self):
         from booking.management.commands import resolve_email_backlog as module
         upcoming = self.delivery_for(self.new_order(1, n=1))
@@ -400,6 +454,64 @@ class BacklogCommandTests(DispatchBase):
         upcoming.refresh_from_db()
         self.assertEqual((upcoming.status, len(mail.outbox)), ('scheduled', 0))
         self.assertIn('reclassified_skipped=1', text)
+
+    def make_stuck(self, minutes_ago, group=None):
+        row = self.make(age_days=30, status='sending')
+        started = (timezone.now() - timedelta(minutes=minutes_ago)).isoformat()
+        NotificationDelivery.objects.filter(pk=row.pk).update(payload={'sending_started_at': started})
+        if group is not None:
+            NotificationDelivery.objects.filter(pk=row.pk).update(group=group)
+        return row
+
+    def test_fail_stuck_dry_run_by_default_and_only_old_sending(self):
+        old = self.make_stuck(600)
+        fresh = self.make_stuck(5)
+        text = self.backlog('--action=fail-stuck', '--stuck-minutes=120')
+        self.assertIn('stuck_sending=2 eligible=1', text)
+        self.assertNotIn('@', text)
+        for row in (old, fresh):
+            row.refresh_from_db()
+            self.assertEqual(row.status, 'sending')
+
+    def test_fail_stuck_apply_marks_failed_without_sending_and_is_reversible(self):
+        old = self.make_stuck(600)
+        fresh = self.make_stuck(5)
+        with tempfile.TemporaryDirectory() as folder:
+            record = os.path.join(folder, 'r.json')
+            self.backlog('--action=fail-stuck', '--stuck-minutes=120', '--apply', f'--record={record}')
+            old.refresh_from_db(); fresh.refresh_from_db()
+            self.assertEqual((old.status, fresh.status, len(mail.outbox)), ('failed', 'sending', 0))
+            self.assertNotIn('@', open(record).read())
+            self.send()  # failed rows are never retried
+            old.refresh_from_db()
+            self.assertEqual((old.status, len(mail.outbox)), ('failed', 0))
+            self.backlog('--action=restore', f'--record={record}', '--apply')
+            old.refresh_from_db()
+            self.assertEqual((old.status, old.error_message), ('sending', ''))
+
+    def test_fail_stuck_needs_record_and_tenant_and_ignores_other_tenants(self):
+        from django.core.management.base import CommandError
+        from Client.models import Client
+        self.make_stuck(600)
+        with self.assertRaises(CommandError):
+            self.backlog('--action=fail-stuck', '--apply')
+        other = Client.objects.create(name='Other', internal_code='other-tenant')
+        text = self.backlog('--action=fail-stuck', '--client-code=other-tenant')
+        self.assertIn('stuck_sending=0 eligible=0', text)
+
+    def test_fail_stuck_skips_row_that_finished_under_lock(self):
+        from booking.management.commands import resolve_email_backlog as module
+        row = self.make_stuck(600)
+        real = module.ReservationGroup.objects
+
+        class Settle:
+            def __getattr__(self, name):
+                NotificationDelivery.objects.filter(pk=row.pk).update(status='sent')  # the slow send finally finished
+                return getattr(real, name)
+        with tempfile.TemporaryDirectory() as folder, patch.object(module.ReservationGroup, 'objects', Settle()):
+            self.backlog('--action=fail-stuck', '--apply', f'--record={os.path.join(folder, "r.json")}')
+        row.refresh_from_db()
+        self.assertEqual(row.status, 'sent')
 
     def test_before_required(self):
         from django.core.management.base import CommandError
