@@ -13,14 +13,21 @@ def can_view_fee_backfill(user, tenant):
 
 
 def backfill_scope(group):
-    """(first revision version, reservation ids) of the group's backfills, or None."""
-    version, reservation_ids = None, set()
+    """(first revision version, reservation ids, booking ids) of the group's backfills, or None."""
+    version, reservation_ids, booking_ids = None, set(), set()
     for row in group.amendments.filter(
         before_snapshot__has_key='original_coach_fee_backfills',
     ).select_related('revision'):
         version = row.revision.version if version is None else min(version, row.revision.version)
-        reservation_ids.update(entry.get('reservation_id') for entry in row.before_snapshot['original_coach_fee_backfills'])
-    return None if version is None else (version, reservation_ids)
+        for entry in row.before_snapshot['original_coach_fee_backfills']:
+            reservation_ids.add(entry.get('reservation_id'))
+            booking_ids.update(lesson.get('booking_id') for lesson in entry.get('lessons', []))
+    return None if version is None else (version, reservation_ids, booking_ids)
+
+
+def is_backfilled(scope, reservation_id, booking_ids=()):
+    # Booking ids follow a backfilled lesson into a merged or split reservation.
+    return bool(scope) and (reservation_id in scope[1] or not scope[2].isdisjoint(booking_ids))
 
 
 def hide_lesson_split(fee_snapshot):
@@ -32,7 +39,8 @@ def hide_lesson_split(fee_snapshot):
 def mask_quote(quote, group):
     scope = backfill_scope(group)
     for item in quote['items']:
-        if 'original_coach_fee' not in item and not (scope and item['reservation_id'] in scope[1]):
+        if 'original_coach_fee' not in item and not is_backfilled(
+                scope, item['reservation_id'], [course['booking_id'] for course in item['courses']]):
             continue
         item.pop('original_coach_fee', None)
         item.update(course_fee=None, coach_fee=None, coach_fee_change=None)
@@ -48,7 +56,7 @@ def mask_snapshot(snapshot, version, scope):
         return snapshot
     reservations = []
     for item in snapshot['reservations']:
-        if item.get('id') in scope[1]:
+        if is_backfilled(scope, item.get('id'), [lesson.get('id') for lesson in item.get('bookings', [])]):
             item = {**item, 'course_fee': None, 'coach_fee': None, 'bookings': [
                 {**lesson, 'fee_snapshot': hide_lesson_split(lesson.get('fee_snapshot'))}
                 for lesson in item.get('bookings', [])]}

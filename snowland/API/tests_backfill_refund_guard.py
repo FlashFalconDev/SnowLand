@@ -83,6 +83,18 @@ class BackfillRefundGuardTests(TestCase):
         self.set_receipt(CONFIRMABLE)
         self.assertEqual(self.preview(later)['difference_amount'], -400)
 
+    def test_refund_cap_counts_existing_pending_refund(self):
+        row = self.backfill_only_row()
+        OrderAmendment.objects.filter(pk=row.pk).update(status='refund_due', balance_amount=-400)  # pending refund
+        later = quote_fixtures.OrderAmendmentQuoteTests.draft(
+            self, number_of_people=1, equipment=self.reservation.equipment, is_preferred_coach=True,
+            preferred_coach_id=self.third_coach.pk, reprice_coach_fee=True)
+        self.set_receipt({'amount': 700, 'import_fingerprint': 'qa-receipt'})
+        # a second -400 would make 800 pending against a 700 receipt
+        self.assertIn('實收', str(self.preview(later, 400).data))
+        self.set_receipt({'amount': 800, 'import_fingerprint': 'qa-receipt'})
+        self.assertEqual(self.preview(later)['difference_amount'], -400)
+
     def test_save_rechecks_receipt(self):
         draft = self.backfill_draft(self.next_coach, reprice_coach_fee=True)
         quote = self.preview(draft)
@@ -168,3 +180,33 @@ class BackfillRefundGuardTests(TestCase):
         detail = editor.get(self.order_url).data['data']['revisions']
         snap = next(item for item in detail if item['id'] == row.revision_id)['snapshot']
         self.assertIsNone(snap['reservations'][0]['coach_fee'])
+
+    def test_order_detail_hides_backfilled_reservation_split_without_order_payments(self):
+        self.backfilled_refund_row()  # reprice leaves the reservation row split changed by the backfill
+        editor = self.actor('assistant', ['order_view', 'order_edit'])
+        full = self.api.get(self.order_url).data['data']['reservations'][0]
+        hidden = editor.get(self.order_url).data['data']['reservations'][0]
+        self.assertEqual((hidden['course_fee'], hidden['coach_fee']), (None, None))
+        self.assertEqual(hidden['payment_amount'], full['payment_amount'])
+
+    def test_merged_snapshot_hides_split_by_booking_id(self):
+        from API.fee_backfill_mask import mask_snapshot
+        scope = (1, {10}, {55})
+        snapshot = {'reservations': [{'id': 99, 'course_fee': 5, 'coach_fee': 6, 'bookings': [
+            {'id': 55, 'fee_snapshot': {'course': 1, 'coach': 2, 'original_coach_fee_shift': 3, 'addon': 4}}]}]}
+        item = mask_snapshot(snapshot, 1, scope)['reservations'][0]
+        self.assertEqual((item['course_fee'], item['coach_fee']), (None, None))
+        self.assertEqual(item['bookings'][0]['fee_snapshot'], {'addon': 4})
+
+    def test_editor_unassign_quote_difference_stays_visible(self):
+        # Not masked on purpose: the difference is the order-level change the editor must sign and, if it is a
+        # refund, settle. It equals new_total - previous_total, which stay visible; the split stays hidden.
+        self.backfill_only_row()
+        editor = self.actor('assistant', ['order_view', 'order_edit'])
+        draft = quote_fixtures.OrderAmendmentQuoteTests.draft(
+            self, number_of_people=1, equipment=self.reservation.equipment, is_preferred_coach=False,
+            reprice_coach_fee=True)
+        quote = self.preview(draft, api=editor)
+        self.assertEqual(quote['new_total'] - quote['previous_total'], quote['difference_amount'])
+        self.assertEqual(quote['difference_amount'], -1100)
+        self.assertIsNone(quote['items'][0]['coach_fee_change'])
