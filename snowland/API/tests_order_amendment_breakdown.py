@@ -102,10 +102,22 @@ class OrderAmendmentBreakdownTests(TestCase):
         api.force_authenticate(user)
         return api
 
-    def prices(self):
-        response = self.api.get(self.url_prices, {'reservation_id': self.reservation.pk})
+    def prices_for(self, field, booking_id=None):
+        params = {'reservation_id': self.reservation.pk, 'field': field}
+        if booking_id:
+            params['booking_id'] = booking_id
+        response = self.api.get(self.url_prices, params)
         self.assertEqual(response.status_code, 200, response.data)
         return response.data['data']
+
+    def prices(self):
+        """What the editor shows once every menu has been opened."""
+        coaches = self.prices_for('coaches')
+        result = {**coaches, 'equipment': self.prices_for('equipment')['equipment']}
+        result['templates'] = {}
+        for booking in self.reservation.bookings.live():
+            result['templates'].update(self.prices_for('templates', booking.pk)['templates'])
+        return result
 
 
     # -- itemised quote --------------------------------------------------
@@ -233,7 +245,7 @@ class OrderAmendmentBreakdownTests(TestCase):
         finance_only = self.staff('qa-prices-finance', ['order_payments'])
         response = finance_only.get(self.url_prices, {'reservation_id': self.reservation.pk})
         self.assertEqual(response.status_code, 403)
-        self.assertEqual(self.api.get(self.url_prices, {'reservation_id': 999999}).status_code, 404)
+        self.assertEqual(self.api.get(self.url_prices, {'reservation_id': 999999, 'field': 'equipment'}).status_code, 404)
         self.assertEqual(self.api.get(self.url_prices).status_code, 400)
 
     # -- refund limit across merged balances ------------------------------
@@ -321,29 +333,50 @@ class OrderAmendmentBreakdownTests(TestCase):
         draft['changes'][0]['courses'][0].update(template_id=full.pk, start_time='08:00', end_time='14:00')
         self.assertEqual(self.preview(draft)['difference_amount'], tag['amount'])
 
-    # Each tag runs a full quote (about 20 queries); 20 coaches and 8 templates must stay bounded.
-    OPTION_PRICE_QUERY_LIMIT = 600
-
-    def test_option_price_lookup_stays_within_its_query_budget(self):
-        self.booking.course_template = self.template
-        self.booking.save()
-        for number in range(19):
+    def add_coaches(self, count):
+        for number in range(count):
             coach = Coach.objects.create(client=self.tenant, name=f'QA加價教練{number}', languages=['zh'],
                                          customer_selectable=True)
             coach.campuses.add(self.campus_a)
             CoachResort.objects.create(coach=coach, resort=self.resort_a)
             CoachCourseLevel.objects.create(coach=coach, course_type=self.template.course_type,
                                             price_level='Lv1', ability_levels=['no_exp'])
-        for number in range(7):
-            template = CourseTemplate.objects.create(course_type=self.template.course_type, name=f'QA加價時段{number}',
-                                                     duration_hours=3, max_capacity=4)
-            template.resorts.add(self.resort_a)
-            template.sessions.create(start_time=time(9), end_time=time(12))
-            self.pricing.templates.add(template)
-        with CaptureQueriesContext(connection) as queries:
-            prices = self.prices()
+
+    def test_every_coach_option_has_an_amount_when_the_menu_is_opened(self):
+        self.booking.course_template = self.template
+        self.booking.save()
+        self.add_coaches(19)
+        prices = self.prices_for('coaches')
         self.assertEqual(len(prices['coaches']), 20)
-        self.assertLessEqual(len(queries), self.OPTION_PRICE_QUERY_LIMIT)
+        self.assertNotIn(None, prices['coaches'].values())
+        self.assertNotIn(None, prices['coach_reprice'].values())
+        draft = self.draft(is_preferred_coach=True, preferred_coach_id=self.coach.pk, reprice_coach_fee=True)
+        self.assertEqual(prices['coach_reprice'][str(self.coach.pk)], self.preview(draft)['difference_amount'])
+
+    def test_menu_prices_are_read_only_when_their_menu_is_opened(self):
+        with CaptureQueriesContext(connection) as queries:
+            self.prices_for('equipment')
+        self.assertFalse([q for q in queries if q['sql'].lstrip().upper().startswith(('INSERT', 'UPDATE', 'DELETE'))])
+        self.assertEqual(self.api.get(self.url_prices, {'reservation_id': self.reservation.pk}).status_code, 400)
+
+    def test_every_lesson_template_option_has_an_amount_beyond_the_fifth_lesson(self):
+        self.booking.course_template = self.template
+        self.booking.save()
+        others = []
+        for number in range(4):
+            other = CourseTemplate.objects.create(course_type=self.template.course_type, name=f'QA另一時段{number}',
+                                                  duration_hours=3, max_capacity=4)
+            other.resorts.add(self.resort_a)
+            other.sessions.create(start_time=time(9), end_time=time(12))
+            self.pricing.templates.add(other)
+            others.append(other)
+        extra = [Booking.objects.create(reservation=self.reservation, course_template=self.template,
+                                        date=self.day + timedelta(days=number), start_time=time(9), end_time=time(12))
+                 for number in range(1, 6)]
+        for booking in [self.booking, *extra]:
+            tags = self.prices_for('templates', booking.pk)['templates'][str(booking.pk)]
+            for other in others:
+                self.assertIsNotNone(tags[str(other.pk)], (booking.pk, other.pk))
 
     # -- review round 1 ----------------------------------------------------
 
@@ -390,6 +423,43 @@ class OrderAmendmentBreakdownTests(TestCase):
         self.assertEqual(self.rows(quote)['coach'], (1100, 1100, 0))
         self.assertEqual(self.rows(quote)['course'], (8900, 8900, 0))
         self.assertFalse(quote['breakdown']['coach_fee_unrecorded'])
+
+    # -- review round 2 ----------------------------------------------------
+
+    def two_lessons_backfilled(self):
+        self.imported_without_coach_fee()
+        self.booking.fee_snapshot = {'course': 10000, 'coach': 0, 'coach_fee_known': False, 'addon': None}
+        self.booking.save()
+        second = Booking.objects.create(
+            reservation=self.reservation, course_template=self.template, date=self.day + timedelta(days=1),
+            start_time=time(9), end_time=time(12),
+            fee_snapshot={'course': 10000, 'coach': 0, 'coach_fee_known': False, 'addon': None})
+        Reservation.objects.filter(pk=self.reservation.pk).update(course_fee=20000, coach_fee=0, payment_amount=20000)
+        self.reservation.refresh_from_db()
+        draft = self.draft(is_preferred_coach=True, preferred_coach_id=self.coach.pk,
+                           original_coach_fee={'amount': 1100, 'reason': 'QA原單收據'})
+        draft['changes'][0]['courses'] = [
+            {'booking_id': row.pk, 'template_id': self.template.pk, 'date': str(row.date),
+             'start_time': '09:00', 'end_time': '12:00'} for row in (self.booking, second)]
+        self.confirm(draft, self.preview(draft))
+        return second
+
+    def saved_designation_fee(self):
+        self.reservation.refresh_from_db()
+        return sum((row.fee_snapshot or {}).get('coach', 0) + (row.fee_snapshot or {}).get('original_coach_fee_shift', 0)
+                   for row in self.reservation.bookings.live())
+
+    def test_breakdown_designation_fee_equals_saved_value_after_removing_a_backfilled_lesson(self):
+        second = self.two_lessons_backfilled()
+        draft = self.draft(is_preferred_coach=True, preferred_coach_id=self.coach.pk)
+        draft['changes'][0]['courses'] = [
+            {'booking_id': self.booking.pk, 'template_id': self.template.pk, 'date': str(self.booking.date),
+             'start_time': '09:00', 'end_time': '12:00'}]
+        draft['changes'][0]['removed_booking_ids'] = [second.pk]
+        quote = self.preview(draft)
+        self.assert_adds_up(quote)
+        self.confirm(draft, quote)
+        self.assertEqual(self.rows(quote)['coach'][1], self.saved_designation_fee())
 
     def test_confirmed_amounts_equal_the_previewed_breakdown(self):
         draft = self.draft(number_of_people=2)

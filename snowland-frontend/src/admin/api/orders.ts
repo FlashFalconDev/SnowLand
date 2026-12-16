@@ -640,9 +640,13 @@ export interface OrderAmendmentOptionPrices {
   /** The amount applies only to the returned time selection. */
   templates: Record<string, Record<string, { amount: number; start_time: string; end_time: string } | null>>
 }
-export async function fetchOrderAmendmentOptionPrices(orderId: number, reservationId: number): Promise<OrderAmendmentOptionPrices> {
+export type OrderAmendmentPriceField = 'equipment' | 'coaches' | 'templates'
+/** One menu per request, asked only when the user opens it. Templates are priced per lesson. */
+export async function fetchOrderAmendmentOptionPrices(
+  orderId: number, reservationId: number, field: OrderAmendmentPriceField, bookingId?: number,
+): Promise<OrderAmendmentOptionPrices> {
   const result = await adminApi.get(`/orders/${orderId}/amendment-option-prices/`, {
-    params: { reservation_id: reservationId },
+    params: { reservation_id: reservationId, field, ...(bookingId ? { booking_id: bookingId } : {}) },
   }) as unknown as { data: OrderAmendmentOptionPrices }
   return result.data
 }

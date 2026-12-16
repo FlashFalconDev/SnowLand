@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 import AmendmentNoticeStatus from '../../components/AmendmentNoticeStatus'
-import { confirmOrderAmendment, fetchOrderAmendmentOptionPrices, fetchOrderAmendmentOptions, previewOrderAmendment, type Order, type OrdersPage, type OrderAmendmentCourse, type OrderAmendmentEditorItem, type OrderAmendmentItem, type OrderAmendmentQuote, type OrderAmendmentResortChange, type OrderAmendmentResult, type PreservedAmendmentBalance } from '../api/orders'
+import { confirmOrderAmendment, fetchOrderAmendmentOptionPrices, fetchOrderAmendmentOptions, type OrderAmendmentOptionPrices, type OrderAmendmentPriceField, previewOrderAmendment, type Order, type OrdersPage, type OrderAmendmentCourse, type OrderAmendmentEditorItem, type OrderAmendmentItem, type OrderAmendmentQuote, type OrderAmendmentResortChange, type OrderAmendmentResult, type PreservedAmendmentBalance } from '../api/orders'
 import AmendmentPriceBreakdown, { signedMoney } from './AmendmentPriceBreakdown'
 import { confirmPartialCancellation, previewPartialCancellation, type PartialCancellationQuote } from '../api/orders'
 
@@ -138,13 +138,34 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
   const [negotiation, setNegotiation] = useState<{ amount: string; reason: string } | null>(null)
   const [originalFee, setOriginalFee] = useState({ amount: '', reason: '' })
   const key=useRef(crypto.randomUUID()),busy=useRef(false),dialog=useRef<HTMLDivElement>(null),content=useRef<HTMLDivElement>(null),qc=useQueryClient()
-  // One read-only fetch per selected group. No automatic retry or refresh: a failure shows a manual button.
-  const { data: optionPrices, isError: optionPricesFailed, refetch: refetchPrices } = useQuery({
-    queryKey: ['admin', 'order-amendment-option-prices', orderId, selected],
-    queryFn: () => fetchOrderAmendmentOptionPrices(orderId, selected!),
-    enabled: selected !== null, retry: false, gcTime: 0, staleTime: Infinity,
-    refetchOnWindowFocus: false, refetchOnReconnect: false, refetchOnMount: false,
+  // Price tags are read-only and fetched once per menu, only when the user opens that menu, so every option
+  // gets its amount. No automatic retry or refresh: a failure shows a manual button.
+  const [openedMenus, setOpenedMenus] = useState<string[]>([])
+  const openMenu = (field: OrderAmendmentPriceField, bookingId?: number) => {
+    const menu = `${selected}|${field}|${bookingId ?? ''}`
+    setOpenedMenus(list => list.includes(menu) ? list : [...list, menu])
+  }
+  const priceQueries = useQueries({
+    queries: openedMenus.filter(menu => menu.startsWith(`${selected}|`)).map(menu => {
+      const [, field, bookingId] = menu.split('|')
+      return {
+        queryKey: ['admin', 'order-amendment-option-prices', orderId, menu],
+        queryFn: () => fetchOrderAmendmentOptionPrices(orderId, selected!, field as OrderAmendmentPriceField, bookingId ? Number(bookingId) : undefined),
+        enabled: selected !== null, retry: false, gcTime: 0, staleTime: Infinity,
+        refetchOnWindowFocus: false, refetchOnReconnect: false, refetchOnMount: false,
+      }
+    }),
   })
+  const optionPricesFailed = priceQueries.some(query => query.isError)
+  const refetchPrices = () => priceQueries.forEach(query => { if (query.isError) void query.refetch() })
+  const optionPrices = priceQueries.reduce<OrderAmendmentOptionPrices | undefined>((all, query) => query.data ? {
+    ...(all ?? query.data),
+    currency: query.data.currency,
+    equipment: query.data.equipment ?? all?.equipment ?? null,
+    coaches: { ...all?.coaches, ...query.data.coaches },
+    coach_reprice: { ...all?.coach_reprice, ...query.data.coach_reprice },
+    templates: { ...all?.templates, ...query.data.templates },
+  } : all, undefined)
   const item=data?.items.find(row=>row.reservation_id===selected)
   const resortBlockedReason = item?.resort_blocked_reason
   const resortPaymentBlocked = !item?.resort_options?.length && (
@@ -486,7 +507,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
                 {originalLabel && <p className="text-xs text-gray-600 dark:text-gray-300">
                   原課程模板：{originalLabel}
                 </p>}
-                <label className="block text-sm">課程模板<select className={field} value={course.template_id || ''} onChange={event => {
+                <label className="block text-sm">課程模板<select className={field} value={course.template_id || ''} onFocus={() => openMenu('templates', course.booking_id ?? undefined)} onMouseDown={() => openMenu('templates', course.booking_id ?? undefined)} onChange={event => {
                   const next = selectTemplate(course, Number(event.target.value), settings.templates, original)
                   edit({ courses: draft.courses.map((row, i) => i === index ? next : row) })
                 }}>
@@ -516,9 +537,9 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
               <button type="button" className={button} disabled={draft.courses.length>=100} onClick={addCourse}>新增一堂課</button>
               {!!draft.removed_booking_ids?.length&&<p role="status" className="text-sm">確認後將移除 {draft.removed_booking_ids.length} 堂原有課程。</p>}
             </div>
-            <div className="grid gap-4 sm:grid-cols-2"><label className="text-sm">裝備服務<select className={field} value={draft.equipment||''} onChange={event=>edit({equipment:(event.target.value||null) as OrderAmendmentItem['equipment']})}><option value="">未選擇</option><option value="ownWithoutAssistance">自備裝備、不需協助</option><option value="rentWithoutyourself">自行租借、不需協助</option><option value="assistDuringCourse">課程時間內協助</option><option value="purchaseAssistanceTime">加購裝備協助{item.equipment==='purchaseAssistanceTime'?'':priceTag(optionPrices?.equipment,unchanged('equipment'))}</option></select></label>{draft.equipment==='purchaseAssistanceTime'&&<label className="text-sm">裝備協助時段<select className={field} value={draft.equipment_assistance_time_slot_id||''} onChange={event=>edit({equipment_assistance_time_slot_id:Number(event.target.value)||null})}><option value="">請選擇適用時段</option>{settings.equipment_slots.map(slot=><option key={slot.id} value={slot.id}>{slot.name}</option>)}</select></label>}<label className="text-sm">人工折抵金額<input className={field} type="number" min="0" step="1" value={draft.discount_amount} disabled={!!target} onChange={event=>edit({discount_amount:Number(event.target.value)})}/></label></div>
+            <div className="grid gap-4 sm:grid-cols-2"><label className="text-sm">裝備服務<select className={field} value={draft.equipment||''} onFocus={()=>openMenu('equipment')} onMouseDown={()=>openMenu('equipment')} onChange={event=>edit({equipment:(event.target.value||null) as OrderAmendmentItem['equipment']})}><option value="">未選擇</option><option value="ownWithoutAssistance">自備裝備、不需協助</option><option value="rentWithoutyourself">自行租借、不需協助</option><option value="assistDuringCourse">課程時間內協助</option><option value="purchaseAssistanceTime">加購裝備協助{item.equipment==='purchaseAssistanceTime'?'':priceTag(optionPrices?.equipment,unchanged('equipment'))}</option></select></label>{draft.equipment==='purchaseAssistanceTime'&&<label className="text-sm">裝備協助時段<select className={field} value={draft.equipment_assistance_time_slot_id||''} onChange={event=>edit({equipment_assistance_time_slot_id:Number(event.target.value)||null})}><option value="">請選擇適用時段</option>{settings.equipment_slots.map(slot=><option key={slot.id} value={slot.id}>{slot.name}</option>)}</select></label>}<label className="text-sm">人工折抵金額<input className={field} type="number" min="0" step="1" value={draft.discount_amount} disabled={!!target} onChange={event=>edit({discount_amount:Number(event.target.value)})}/></label></div>
             {optionPricesFailed&&<p role="status" className="text-xs">加價金額暫時讀不到，選項改以預覽試算為準。<button type="button" className="ml-2 min-h-11 underline" onClick={()=>refetchPrices()}>重新讀取加價金額</button></p>}
-            <label className="block text-sm">客人是否指定教練？<select className={field} value={designationSelectValue(draft)} onChange={event=>edit(designationChange(event.target.value))}>{designatedWithoutCoach(draft)&&<option value="">客人指定（尚未排定教練）— 請選擇教練或改為不指定</option>}<option value="none">不指定（原人工排定教練符合條件時保留）</option>{settings.coaches.filter(coach=>coach.customer_selectable||coach.id===item.preferred_coach_id).map(coach=><option key={coach.id} value={coach.id}>{coach.name}{coach.customer_selectable?'':'（原指定，現已隱藏）'}{item.is_preferred_coach&&coach.id===item.preferred_coach_id?'':priceTag(target?null:optionPrices?.coaches?.[String(coach.id)],coachTagReliable)}</option>)}</select></label>
+            <label className="block text-sm">客人是否指定教練？<select className={field} value={designationSelectValue(draft)} onFocus={()=>openMenu('coaches')} onMouseDown={()=>openMenu('coaches')} onChange={event=>edit(designationChange(event.target.value))}>{designatedWithoutCoach(draft)&&<option value="">客人指定（尚未排定教練）— 請選擇教練或改為不指定</option>}<option value="none">不指定（原人工排定教練符合條件時保留）</option>{settings.coaches.filter(coach=>coach.customer_selectable||coach.id===item.preferred_coach_id).map(coach=><option key={coach.id} value={coach.id}>{coach.name}{coach.customer_selectable?'':'（原指定，現已隱藏）'}{item.is_preferred_coach&&coach.id===item.preferred_coach_id?'':priceTag(target?null:optionPrices?.coaches?.[String(coach.id)],coachTagReliable)}</option>)}</select></label>
             {designatedWithoutCoach(draft)&&<p role="alert" className="text-sm text-amber-700 dark:text-amber-300">這組目前是「客人指定、但還沒有教練」。請選擇指定教練，或改選「不指定」後再預覽差額。</p>}
             {originalFeeUnknown && <section className="space-y-3 rounded-lg border border-amber-400 p-3 text-sm">
               <h3 className="font-semibold">原指定費未記錄</h3>

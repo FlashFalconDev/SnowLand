@@ -753,7 +753,9 @@ def _quote_item(group,reservation,change, *, imported=False):
             'addon': reservation.addon_fee, 'equipment': reservation.equipment_rental_fee,
             'language': reservation.language_fee, 'discount': old_discount},
         # The verified original designation fee still sits in the live course fee until a repricing replaces it.
-        'kept_coach_shift': 0 if reprice_designation else original_coach_shift,
+        # Taken from the lessons that are saved, so a removed lesson's share is not shown as kept.
+        'kept_coach_shift': 0 if reprice_designation else sum(
+            (course.get('fee_snapshot') or {}).get(ORIGINAL_COACH_FEE_SHIFT, 0) for course in courses),
         'photography': course_type.category.service_type == CourseCategory.SERVICE_TYPE_PHOTO,
         'coach_fee_known': coach_fee_known or bool(supplemented_snapshots),
         'previous_known_coach_fee': _recorded_coach_fee(existing.values(), imported),

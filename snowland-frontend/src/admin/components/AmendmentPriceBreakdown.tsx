@@ -14,8 +14,9 @@ export default function AmendmentPriceBreakdown({ quote }: { quote: OrderAmendme
     : `${amount < 0 ? '−' : ''}${formatPaymentValue(Math.abs(amount), currency).replace(/^.*\s/, '')}`
   const change = (amount: number | null) => amount === null ? '—'
     : amount === 0 ? '0' : `${amount > 0 ? '+' : ''}${value(amount)}`
-  const outcome = difference > 0 ? (paid ? '待補款' : '應付增加')
-    : difference < 0 ? (paid ? '待退款' : '應付減少') : '沒有差額'
+  // Only the saved balance below may name 待補／待退; the difference itself just says up or down.
+  const outcome = difference > 0 ? (paid ? '總額增加' : '應付增加')
+    : difference < 0 ? (paid ? '總額減少' : '應付減少') : '沒有差額'
   // Paid orders: the amount saved on confirmation, which may include older unsettled differences.
   const settle = paid ? (balance.amount > 0 ? '待補款' : balance.amount < 0 ? '待退款' : '無待結差額') : ''
   const unit = currency === 'TWD' ? 'NT$' : currency
@@ -44,7 +45,7 @@ export default function AmendmentPriceBreakdown({ quote }: { quote: OrderAmendme
       確認後{settle}{balance.amount !== 0 && ` ${signedMoney(Math.abs(balance.amount), balance.currency).replace(/^\+/, '')}`}
       {balance.includes_prior && <span className="block text-xs font-normal">已併入舊的未結差額</span>}
     </p>}
-    <p className="text-xs">正數＝待補款，負數＝待退款。{!paid && '本單尚未付款，差額直接併入應付總額。'}</p>
+    <p className="text-xs">正數＝增加，負數＝減少。{!paid && '本單尚未付款，差額直接併入應付總額。'}</p>
     {breakdown.coach_fee_unrecorded && <p className="text-xs">
       原指定費未記錄的部分，金額含在上列課程或攝影費用內，本次不計指定費退款。
     </p>}

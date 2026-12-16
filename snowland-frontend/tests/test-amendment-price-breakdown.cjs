@@ -41,6 +41,13 @@ const refundQuote = { ...quote, breakdown: { ...quote.breakdown, currency: 'USD'
 const merged = renderToStaticMarkup(React.createElement(Breakdown, { quote: refundQuote }))
 assert.match(merged, /確認後待補款[^<]*USD[^<]*50/)
 assert.match(merged, /已併入舊的未結差額/)
+// One pending-amount source: the saved balance. A paid order's headline difference never names 待補／待退.
+assert.equal((merged.match(/待退款/g) || []).length, 0)
+assert.equal((merged.match(/待補款/g) || []).length, 1)
+const refundBalance = renderToStaticMarkup(React.createElement(Breakdown, { quote: { ...quote, breakdown: { ...quote.breakdown, difference: 2000,
+  balance: { amount: -1500, currency: 'TWD', status: 'refund_account_due', includes_prior: true } } } }))
+assert.equal((refundBalance.match(/待補款/g) || []).length, 0)
+assert.equal((refundBalance.match(/待退款/g) || []).length, 1)
 assert.doesNotMatch(merged, /確認後待退款/)
 const unpaid = renderToStaticMarkup(React.createElement(Breakdown, { quote: { ...quote, breakdown: { ...quote.breakdown, paid: false,
   balance: { amount: 0, currency: 'TWD', status: 'included_in_order', includes_prior: false } } } }))
@@ -56,6 +63,11 @@ assert.ok(dialog.indexOf('<AmendmentPriceBreakdown quote={quote}/>') < dialog.in
 assert.match(dialog, /fetchOrderAmendmentOptionPrices/)
 assert.match(dialog, /retry: false[\s\S]*refetchOnWindowFocus: false[\s\S]*refetchOnReconnect: false/)
 assert.match(dialog, /重新讀取加價金額/)
+// Prices load per menu, only when the user opens it: no up-front batch that could cap or drop tags.
+assert.match(dialog, /openMenu\('equipment'\)/)
+assert.match(dialog, /openMenu\('coaches'\)/)
+assert.match(dialog, /openMenu\('templates', course\.booking_id/)
+assert.doesNotMatch(dialog, /refetchInterval/)
 for (const tag of ["priceTag(optionPrices?.equipment", 'templateTag(course, template.id)', 'optionPrices?.coaches?.[String(coach.id)]', '{repriceTag}']) {
   assert.ok(dialog.includes(tag), tag)
 }

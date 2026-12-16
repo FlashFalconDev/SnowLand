@@ -2,6 +2,7 @@
 
 Each amount comes from the same quote the editor would request with that one change.
 None means the quote rejects it or it cannot be determined before a preview. Amounts use the order currency.
+The editor asks for one menu at a time, only when the user opens it, so every option in it gets its amount.
 """
 from rest_framework.exceptions import APIException
 
@@ -9,12 +10,9 @@ from Resorts.models import EquipmentAssistanceTimeSlot
 
 from .order_amendments import _editor_resort_settings, _same_resort_templates, _seconds, quote_order_amendment
 
-# Every tag runs a full read-only quote (about 20 queries each). One request may run at most
-# QUOTE_BUDGET of them so the lookup stays fast on large menus; the rest show「依試算」instead.
+# Slots do not change the equipment fee: the first one that quotes is enough.
 EQUIPMENT_QUOTE_LIMIT = 2
-COACH_LIMIT = 8
-TEMPLATE_QUOTE_LIMIT = 12
-QUOTE_BUDGET = EQUIPMENT_QUOTE_LIMIT + 2 * COACH_LIMIT + TEMPLATE_QUOTE_LIMIT
+FIELDS = ('equipment', 'coaches', 'templates')
 UNPRICEABLE = (APIException, ValueError)
 
 
@@ -80,7 +78,8 @@ def _meets_student_level(template, draft):
     )
 
 
-def amendment_option_prices(group, reservation, actor):
+def amendment_option_prices(group, reservation, actor, field, booking_id=None):
+    """Prices for the options of one menu. field is one of FIELDS; templates need the lesson's booking_id."""
     result = {
         'currency': (group.currency_snapshot or {}).get('currency', 'TWD'),
         'equipment': None, 'coaches': {}, 'coach_reprice': {}, 'templates': {},
@@ -95,7 +94,7 @@ def amendment_option_prices(group, reservation, actor):
         return result
     base = _unchanged_draft(reservation, bookings)
 
-    if reservation.equipment != 'purchaseAssistanceTime':
+    if field == 'equipment' and reservation.equipment != 'purchaseAssistanceTime':
         # The editor asks for a slot after the option is chosen. Slots do not change the fee.
         for slot in EquipmentAssistanceTimeSlot.objects.filter(
                 resort=resort, is_active=True, equipment_option='purchaseAssistanceTime')[:EQUIPMENT_QUOTE_LIMIT]:
@@ -105,31 +104,31 @@ def amendment_option_prices(group, reservation, actor):
             if result['equipment'] is not None:
                 break
 
-    coach_ids = [row['id'] for row in _editor_resort_settings(group, reservation, resort, [])['coaches']
-                 if not (reservation.is_preferred_coach and row['id'] == reservation.preferred_coach_id)]
-    for index, coach_id in enumerate(coach_ids):
-        selected = {**base, 'is_preferred_coach': True, 'preferred_coach_id': coach_id}
-        priced = index < COACH_LIMIT
-        result['coaches'][str(coach_id)] = _difference(group, actor, selected) if priced else None
-        result['coach_reprice'][str(coach_id)] = (
-            _difference(group, actor, {**selected, 'reprice_coach_fee': True}) if priced else None)
+    if field == 'coaches':
+        coach_ids = [row['id'] for row in _editor_resort_settings(group, reservation, resort, [])['coaches']
+                     if not (reservation.is_preferred_coach and row['id'] == reservation.preferred_coach_id)]
+        for coach_id in coach_ids:
+            selected = {**base, 'is_preferred_coach': True, 'preferred_coach_id': coach_id}
+            result['coaches'][str(coach_id)] = _difference(group, actor, selected)
+            result['coach_reprice'][str(coach_id)] = _difference(group, actor, {**selected, 'reprice_coach_fee': True})
 
-    templates = list(_same_resort_templates(reservation, {template.pk for template in current})
-                     .select_related('course_type__category').prefetch_related('sessions'))
-    quoted = 0
-    for index, booking in enumerate(bookings):
-        prices = result['templates'][str(booking.pk)] = {}
-        for template in templates:
-            if template.pk == current[index].pk or not template.is_active:
+    if field == 'templates':
+        templates = list(_same_resort_templates(reservation, {template.pk for template in current})
+                         .select_related('course_type__category').prefetch_related('sessions'))
+        for index, booking in enumerate(bookings):
+            if booking.pk != booking_id:
                 continue
-            times = _session(current[index], template, booking)
-            tag = None
-            if times and quoted < TEMPLATE_QUOTE_LIMIT and _meets_student_level(template, base):
-                quoted += 1
-                courses = [dict(course) for course in base['courses']]
-                courses[index].update(template_id=template.pk, start_time=times[0], end_time=times[1])
-                amount = _difference(group, actor, {**base, 'courses': courses})
-                if amount is not None:
-                    tag = {'amount': amount, 'start_time': times[0].isoformat(), 'end_time': times[1].isoformat()}
-            prices[str(template.pk)] = tag
+            prices = result['templates'][str(booking.pk)] = {}
+            for template in templates:
+                if template.pk == current[index].pk or not template.is_active:
+                    continue
+                times = _session(current[index], template, booking)
+                tag = None
+                if times and _meets_student_level(template, base):
+                    courses = [dict(course) for course in base['courses']]
+                    courses[index].update(template_id=template.pk, start_time=times[0], end_time=times[1])
+                    amount = _difference(group, actor, {**base, 'courses': courses})
+                    if amount is not None:
+                        tag = {'amount': amount, 'start_time': times[0].isoformat(), 'end_time': times[1].isoformat()}
+                prices[str(template.pk)] = tag
     return result
