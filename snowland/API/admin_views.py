@@ -4162,8 +4162,10 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             if isinstance(course_date, date):
                 # An extra day lists the order's members, but not those of a cancelled course group
                 # while the order still has a live one.
+                # Only a group that still has a live session counts; with none, the order is listed as before.
                 live_group = Exists(Reservation.objects.filter(group_id=OuterRef('reservation__group_id'))
-                                    .exclude(status__in=('cancelled', 'deleted')))
+                                    .exclude(status__in=('cancelled', 'deleted')).filter(
+                                        Exists(Booking.objects.filter(reservation_id=OuterRef('pk'), is_deleted=False))))
                 qs = qs.annotate(on_course_date=Exists(
                     self._live_course_bookings().filter(date=course_date)
                 ) | (~(Q(reservation__status__in=('cancelled', 'deleted')) & live_group)
@@ -4297,7 +4299,9 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         ).values_list('group_id', 'date'):
             extra_days.setdefault(group_id, set()).add(str(day))
         live_groups = set(Reservation.objects.filter(group_id__in=extra_days).exclude(
-            status__in=('cancelled', 'deleted')).values_list('group_id', flat=True))
+            status__in=('cancelled', 'deleted')).filter(
+            Exists(Booking.objects.filter(reservation_id=OuterRef('pk'), is_deleted=False)),
+        ).values_list('group_id', flat=True))
         for row in rows:
             cancelled = row['member'].reservation.status in ('cancelled', 'deleted')
             hidden = cancelled and row['order_id'] in live_groups

@@ -5,6 +5,7 @@ bound LearnerProfile; names and the buyer's account never identify a person. An 
 written only when the person filling the form selects it. Existing values are never replaced.
 """
 import hashlib
+from datetime import datetime, timedelta
 import json
 
 from django.db.models import Q
@@ -254,12 +255,26 @@ def _source_signature(source):
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
+def _next_at(previous):
+    """A write time strictly after the marker's previous one, so every re-confirmation is a new version."""
+    now = timezone.now()
+    try:
+        last = datetime.fromisoformat(previous) if previous else None
+    except ValueError:
+        last = None
+    if last is not None and timezone.is_naive(last):
+        last = timezone.make_aware(last, timezone.utc)
+    if last is not None and now <= last:
+        now = last + timedelta(microseconds=1)
+    return now.isoformat()
+
+
 def _set_pending(member, source_id, reason, signature=''):
+    """Raise or re-confirm a marker. Every call is a new version, even when nothing in it changed."""
     markers = _pending(member)
     current = markers.get(str(source_id)) or {}
-    if current.get('reason') != reason or current.get('sig', '') != signature:
-        markers[str(source_id)] = {'reason': reason, 'at': timezone.now().isoformat(), 'sig': signature}
-        _save_pending(member, markers)
+    markers[str(source_id)] = {'reason': reason, 'at': _next_at(current.get('at')), 'sig': signature}
+    _save_pending(member, markers)
 
 
 def _drop_pending(member, source_id):
@@ -311,6 +326,8 @@ def _resolve_own_pending(member):
         fills, missing_answers, conflict = _compare(origin, member)
         if not (fills or missing_answers or conflict):
             del markers[source_id]
+        else:
+            marker['at'] = _next_at(marker.get('at'))  # still open: confirmed again, so earlier pages are stale
     _save_pending(member, markers)
 
 

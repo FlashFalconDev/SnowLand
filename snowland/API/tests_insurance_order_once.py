@@ -291,6 +291,26 @@ class FillOnceAcrossCourseGroupsTests(OrderInsuranceFixtures):
         target.refresh_from_db()
         self.assertNotIn(insurance_order_sync.PENDING_KEY, target.pre_course_answers)
 
+    def test_a_page_opened_before_the_conflict_was_saved_again_cannot_clear_it(self):
+        for definitions_differ in (False, True):
+            with self.subTest(definitions_differ=definitions_differ):
+                learner = self.learner(f'QA 學員 {definitions_differ}')
+                source = self.place(self.course(0), learner)
+                target = self.place(self.course(1), learner, insurance_data={**FORM, 'phone': '0911111111'},
+                                    insurance_completed_at=timezone.now(), waiver_signature='QA 簽名',
+                                    waiver_completed_at=timezone.now(), waiver_document_version='QA')
+                self.save_form(source)
+                seen = {row['id']: row for row in self.rows()['list']}[target.pk]['insurance_sync_pending']['seen']
+                # The member saves the same answers again (or after the question definition changed).
+                with patch.object(insurance_order_sync, '_definitions_differ', return_value=definitions_differ):
+                    self.save_form(source)
+                url = f'{ADMIN_URL}{target.pk}/sync-reviewed/'
+                response = self.api.post(url, {'seen': seen}, format='json')
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertTrue(response.data['data']['has_new_markers'])
+                target.refresh_from_db()
+                self.assertIn(insurance_order_sync.PENDING_KEY, target.pre_course_answers)
+
     def test_incomplete_draft_is_not_copied(self):
         learner = self.learner()
         source = self.place(self.course(0), learner)
@@ -1179,6 +1199,18 @@ class ExtraInsuranceDayTests(OrderInsuranceFixtures):
                                HTTP_X_CAMPUS_ID=str(self.campus_a.pk))
         table = list(csv.reader(StringIO(response.content.decode('utf-8-sig'))))
         self.assertEqual([row[1] for row in table[1:]], [sn])
+
+    def test_an_order_with_no_effective_class_day_lists_its_members_on_the_extra_day_as_before(self):
+        # A cancelled group beside live groups: while a live class day remains, the cancelled member is hidden.
+        # Once every live session is archived nothing is left to attend, so everyone is listed again.
+        cancelled = self.place(self.course(1, status='cancelled'))
+        gap = str(self.day(1))
+        self.toggle()
+        ids = lambda: {row['id'] for row in self.rows(course_date=gap)['list']}
+        self.assertEqual(ids(), {self.member.pk, self.later.pk})
+        self.archive_sessions()
+        self.assertEqual(ids(), {self.member.pk, self.later.pk, cancelled.pk})
+        self.assertEqual(len(self.export(course_date=gap)), 4)
 
     def test_csv_keeps_extra_days_when_every_learner_row_is_archived_or_filtered_out(self):
         self.toggle()
