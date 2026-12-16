@@ -1,9 +1,12 @@
+import threading
 from datetime import timedelta
+from unittest import mock
 from uuid import uuid4
 
 from django import forms
 from django.contrib.auth.models import User
-from django.test import TestCase
+from django.db import connection, connections
+from django.test import Client, TransactionTestCase, TestCase
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -614,3 +617,56 @@ class CoachRejectionReassignmentTests(TestCase):
         self.reservation.refresh_from_db()
         self.assertEqual(self.reservation.preferred_coach_id, replacement.pk)
         self.assert_single_receivable()
+
+
+class ConcurrentAdminSaveTests(TransactionTestCase):
+    """Two people save the same reservation from forms opened on the same amounts."""
+
+    setUp = CoachRejectionReassignmentTests.setUp
+    alternative = CoachRejectionReassignmentTests.alternative
+    set_negotiated_price = CoachRejectionReassignmentTests.set_negotiated_price
+    admin_form_data = CoachRejectionReassignmentTests.admin_form_data
+    reservation_url = CoachRejectionReassignmentTests.reservation_url
+
+    def test_two_simultaneous_admin_saves_never_write_inconsistent_total(self):
+        self.set_negotiated_price()
+        manager = User.objects.create_superuser('qa-race-manager', 'qa-race@example.test', 'QA-only')
+        profile = manager.userprofile
+        profile.is_manager = True
+        profile.save(update_fields=['is_manager'])
+        clients = [Client(), Client()]
+        for client in clients:
+            client.force_login(manager)
+        forms_ = [self.admin_form_data(c.get(self.reservation_url()).context['adminform'].form) for c in clients]
+        forms_[0]['coach_fee'] = 1500
+        forms_[1]['course_fee'] = 9000
+        gate = threading.Barrier(2, timeout=3)
+        real_save = Reservation.save
+        statuses = {}
+
+        def racing_save(instance, *args, **kwargs):
+            # Both requests reach the write together unless the second one is held
+            # back by the row lock until the first has committed.
+            try:
+                gate.wait()
+            except threading.BrokenBarrierError:
+                pass
+            return real_save(instance, *args, **kwargs)
+
+        def submit(index):
+            try:
+                statuses[index] = clients[index].post(self.reservation_url(), forms_[index]).status_code
+            finally:
+                connections.close_all()
+
+        with mock.patch.object(Reservation, 'save', racing_save):
+            threads = [threading.Thread(target=submit, args=(i,)) for i in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+        self.assertEqual(sorted(statuses.values()), [200, 302], statuses)
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.total_fee, self.reservation.coach_fee + self.reservation.course_fee)
+        self.assertEqual(self.reservation.total_fee, 10000)
+        self.assertEqual(self.reservation.payment_amount, self.reservation.total_fee)
