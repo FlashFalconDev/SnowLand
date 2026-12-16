@@ -1,6 +1,8 @@
 from datetime import time, timedelta
 
 from django.contrib.auth.models import User
+from django.db import transaction
+from django.db.models import ProtectedError
 from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -91,7 +93,7 @@ class CompletedResortCorrectionTests(TestCase):
         response = self.post(self.superuser)
         self.assertEqual(response.status_code, 200, response.data)
 
-        expected_done = dict(before['done'], resort_id=self.resort_a2.pk, billing_resort_id=self.resort_a.pk)
+        expected_done = dict(before['done'], resort_id=self.resort_a2.pk, billing_resort_id=self.resort_a.pk, billing_resort_fixed=True)
         self.assertEqual(Reservation.objects.filter(pk=self.done.pk).values().get(), expected_done)
         self.assertEqual(Reservation.objects.filter(pk=self.pending.pk).values().get(), before['pending'])
         self.assertEqual(Payment.objects.filter(pk=self.payment.pk).values().get(), before['payment'])
@@ -318,6 +320,17 @@ class CrossCampusResortCorrectionTests(CompletedResortCorrectionTests):
         self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
         self.assertEqual(self.shown_account(), '999')
 
+    def test_disabled_original_account_keeps_showing_the_general_account_after_correction(self):
+        general = self.make_account('通用帳戶', '999', None)
+        self.payment.payment_account = self.account_a
+        self.payment.save(update_fields=['payment_account'])
+        PaymentAccount.objects.filter(pk=self.account_a.pk).update(is_active=False)
+        self.assertEqual(self.shown_account(), '999')
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
+        self.assertEqual(self.shown_account(), '999')
+        self.assertEqual(self.post(self.both, resort_id=self.resort_a2.pk, reason='再更正').status_code, 200)
+        self.assertEqual(self.shown_account(), '999')
+
     def test_django_admin_resort_edit_before_correction_cannot_move_the_account(self):
         self.payment.payment_account = self.account_a
         self.payment.save(update_fields=['payment_account'])
@@ -411,6 +424,35 @@ class BillingResortTests(CrossCampusResortCorrectionTests):
         self.assertIsNone(self.pending.billing_resort_id)
         self.assertEqual(self.revenue(self.resort_a2)['stats']['revenue'], 8000)
         self.assertEqual(self.revenue(self.resort_a)['stats']['revenue'], 10000)
+
+    def test_order_without_resort_stays_outside_every_resort_after_correction(self):
+        self.complete_all()
+        Reservation.objects.filter(pk=self.done.pk).update(resort=None)
+        self.assertEqual(self.revenue(self.resort_a2)['stats']['revenue'], 0)
+        self.assertEqual(self.post(self.superuser).status_code, 200)
+        self.done.refresh_from_db()
+        self.assertEqual(self.done.resort_id, self.resort_a2.pk)
+        self.assertIsNone(self.done.billing_resort_key)
+        self.assertEqual(self.revenue(self.resort_a2)['stats']['revenue'], 0)
+        self.assertEqual(self.post(self.superuser, resort_id=self.resort_a.pk, reason='再更正').status_code, 200)
+        self.assertEqual(self.revenue(self.resort_a2)['stats']['revenue'], 0)
+        self.assertEqual(self.revenue(self.resort_a)['stats']['revenue'], 8000)
+
+    def test_django_admin_cannot_delete_a_resort_used_by_orders(self):
+        self.assertEqual(self.post(self.superuser).status_code, 200)
+        Reservation.objects.filter(pk=self.done.pk).update(resort=self.resort_a2)
+        self.client.force_login(self.superuser)
+        self.superuser.is_staff = True
+        self.superuser.save(update_fields=['is_staff'])
+        url = f'/admin/Resorts/resorts/{self.resort_a.pk}/delete/'
+        self.client.post(url, {'post': 'yes'})
+        self.assertTrue(Resorts.objects.filter(pk=self.resort_a.pk).exists())
+        self.done.refresh_from_db()
+        self.assertEqual(self.done.billing_resort_id, self.resort_a.pk)
+        with self.assertRaises(ProtectedError), transaction.atomic():
+            Resorts.objects.filter(pk=self.resort_a.pk).delete()
+        with self.assertRaises(ProtectedError), transaction.atomic():
+            self.resort_a.delete()
 
     def test_corrected_from_resort_is_still_offered_to_a_campus_scoped_viewer(self):
         self.complete_all()

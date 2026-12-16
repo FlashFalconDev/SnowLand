@@ -17,4 +17,9 @@ class Migration(migrations.Migration):
                 to='Resorts.resorts', verbose_name='帳算雪場',
             ),
         ),
+        migrations.AddField(
+            model_name='reservation',
+            name='billing_resort_fixed',
+            field=models.BooleanField(default=False, verbose_name='帳算雪場已固定'),
+        ),
     ]

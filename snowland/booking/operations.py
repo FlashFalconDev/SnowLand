@@ -198,18 +198,21 @@ def correct_completed_resort(group_id, reservation_id, resort_id, *, tenant, act
     # Freeze what the customer sees before the resort moves (first correction only; later ones keep it).
     frozen, frozen_id = correction_payment_account(group)
     if not frozen:
-        # The account stored on the order's payment is the original one; only orders without it fall back to lookup.
+        # Freeze what the customer is shown right now. The stored account counts only while it is still usable;
+        # a disabled one means the page already shows the fallback (e.g. the general account), and that is kept.
         payment = group.payments.live().order_by('-created_at', '-pk').first()
-        if payment and payment.payment_account_id:
-            frozen_id = payment.payment_account_id
+        stored = payment.payment_account if payment and payment.payment_account_id else None
+        if stored is not None and stored.is_active:
+            frozen_id = stored.pk
         else:
             account = resolve_payment_account(group)
             frozen_id = account.pk if account else None
     update_fields = ['resort']
-    if reservation.billing_resort_id is None and previous is not None:
-        # First correction: revenue stays booked under the resort the order was sold for.
+    if not reservation.billing_resort_fixed:
+        # First correction: revenue stays booked under the resort the order was sold for (none if it had none).
         reservation.billing_resort = previous
-        update_fields.append('billing_resort')
+        reservation.billing_resort_fixed = True
+        update_fields += ['billing_resort', 'billing_resort_fixed']
     reservation.resort = resort
     # Prices and the completion state stay as they are, so skip the fee recalculation.
     reservation.save(update_fields=update_fields, recalculate_fees=False)

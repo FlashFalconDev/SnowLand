@@ -6248,7 +6248,7 @@ def dashboard_stats(request, client_code):
         if resort_id not in resort_names:
             return Response({'code': 403, 'msg': '無權查看此雪場的統計'}, status=403)
         # Revenue follows the resort the order was billed under (corrected orders keep their original one).
-        groups = groups.filter(pk__in=Reservation.objects.live().annotate(billing_key=Coalesce('billing_resort', 'resort'))
+        groups = groups.filter(pk__in=Reservation.objects.live().annotate(billing_key=Case(When(billing_resort_fixed=True, then=F('billing_resort')), default=F('resort')))
                                .filter(billing_key=resort_id).exclude(status__in=('cancelled', 'deleted')).values('group_id'))
 
     from booking.operations import prefetch_order_activity
