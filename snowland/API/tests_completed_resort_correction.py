@@ -612,3 +612,24 @@ class BillingResortTests(CrossCampusResortCorrectionTests):
         Reservation.objects.filter(pk=self.done.pk).update(resort=None)
         self.assertEqual(self.post(self.superuser).status_code, 200)
         self.assertEqual(resolve_payment_account(self.group).pk, general.pk)
+
+    def test_uncorrected_unpaid_order_keeps_its_account_after_one_group_is_cancelled(self):
+        """Same as origin/bot: a cancelled group of an uncorrected order still counts toward the account."""
+        from booking.operations import resolve_payment_account
+        Reservation.objects.filter(pk=self.pending.pk).update(resort=self.resort_b)
+        self.payment.status = 'unpaid'
+        self.payment.save(update_fields=['status'])
+        self.assertEqual(resolve_payment_account(self.group).pk, self.account_a.pk)
+        Reservation.objects.filter(pk=self.done.pk).update(status='cancelled')
+        self.assertEqual(resolve_payment_account(self.group).pk, self.account_a.pk)
+        self.assertEqual(self.shown_account(), self.account_a.account_number)
+
+    def test_django_admin_shows_billing_resort_fields_read_only(self):
+        from django.contrib import admin as django_admin
+        from django.test import RequestFactory
+        model_admin = django_admin.site._registry[Reservation]
+        request = RequestFactory().get('/')
+        request.user = self.superuser
+        readonly = model_admin.get_readonly_fields(request, self.done)
+        self.assertIn('billing_resort', readonly)
+        self.assertIn('billing_resort_fixed', readonly)

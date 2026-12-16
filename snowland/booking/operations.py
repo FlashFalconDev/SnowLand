@@ -280,16 +280,18 @@ def get_operating_policy(group):
     return OperatingPolicy.objects.filter(client=group.client, campus__isnull=True).first() or OperatingPolicy.objects.create(client=group.client)
 
 
-def account_resort_ids(reservations, destinations=None):
-    """Resorts that decide the payment account: the billing resort, never the corrected actual one.
+def account_resort_ids(reservations, destinations=None, *, skip_closed=False):
+    """Resorts that decide the payment account.
 
-    ``destinations`` maps reservation pk -> resort an amendment is about to move it to; it only applies to
-    orders whose billing resort was never fixed (uncorrected), whose billing resort is simply their resort.
+    Uncorrected orders (``billing_resort_fixed`` False) behave exactly as before the correction feature:
+    their current resort counts, ``destinations`` (reservation pk -> resort an amendment is moving it to)
+    applies, and cancelled groups count unless the caller asks ``skip_closed`` (the amendment path does).
+    Only corrected orders use the billing resort, never the corrected actual one.
     """
     destinations = destinations or {}
     ids = []
     for row in reservations:
-        if row.status in ('cancelled', 'deleted'):
+        if skip_closed and row.status in ('cancelled', 'deleted'):
             continue
         key = row.billing_resort_id if row.billing_resort_fixed else destinations.get(row.pk, row.resort_id)
         if key:

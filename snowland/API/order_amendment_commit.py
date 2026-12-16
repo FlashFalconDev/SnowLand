@@ -213,7 +213,7 @@ def confirm_order_amendment(request,group_id,data,scope):
     except ValueError as error:raise serializers.ValidationError({'settlement':str(error)})
     balance,status,settlement=outcome['balance'],outcome['status'],outcome['settlement']
     destinations = {item['reservation_id']: item['resort_id'] for item in quote['items']}
-    resort_ids = account_resort_ids(reservations.values(), destinations) if moves else None
+    resort_ids = account_resort_ids(reservations.values(), destinations, skip_closed=True) if moves else None
     bank=resolve_payment_account(group, resort_ids=resort_ids) if balance>0 and not settlement else None
     bank_snapshot={key:getattr(bank,key) for key in ['name','bank_name','bank_branch','account_number','account_holder','overseas_details']} if bank else {}
     if settlement and settlement['balance_amount']>0:
