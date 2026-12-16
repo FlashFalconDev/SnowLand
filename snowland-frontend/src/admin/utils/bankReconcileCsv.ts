@@ -78,11 +78,12 @@ export function buildBankReconcileCsv(preview: BankReconcilePreview, appliedKeys
     }
     for (const match of row.matches) {
       lines.push([
-        '銀行入帳', ...bank, `${match.tier} ${match.tier_label}`, match.suggest_only ? '是' : '否',
+        '銀行入帳', ...bank, `${match.tier} ${match.tier_label}`, match.suggest_only || match.blocked_reasons?.length ? '是' : '否',
         match.order_number, match.order_id, match.payment_id, match.campus, match.contact_name,
         match.payment_status_label, accountText('後五碼', match.system_account), match.system_posted_date,
         match.expected_amount,
-        match.changes.map(describeChange).join('；'), match.flag_labels.join('；'),
+        match.changes.map(describeChange).join('；'),
+        [...new Set([...match.flag_labels, ...(match.blocked_reasons ?? []).map(reason => reason.detail)])].join('；'),
         match.applied || appliedKeys.has(`${row.row_number}:${match.payment_id}`) ? '是' : '否',
       ])
     }

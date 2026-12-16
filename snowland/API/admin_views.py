@@ -1938,7 +1938,7 @@ class ManualPaymentStatusChange:
         self.bank_posted_date = None
         self.foreign_receipt = None
 
-    def validate(self):
+    def validate(self, *, payment_only=False):
         instance, payment_status, data = self.instance, self.payment_status, self.data
         payment = None
         if payment_status:
@@ -1976,6 +1976,8 @@ class ManualPaymentStatusChange:
             if mode == 'required' and bank_posted_date is None:
                 return Response({'code': 400, 'msg': '核對為已付款時，請填寫入帳日期'}, status=400)
         self.bank_posted_date = bank_posted_date
+        if payment_only and was_paid and payment_status == 'paid' and self.posting_date_supplied:
+            return None
 
         if payment_status:
             from booking.models import OrderLoyalty
@@ -1999,7 +2001,7 @@ class ManualPaymentStatusChange:
             return Response({'code': 400, 'msg': '團體班仍在湊班中，成班後才能修改付款狀態'}, status=400)
         return None
 
-    def save(self):
+    def save(self, *, payment_only=False):
         instance, payment_status = self.instance, self.payment_status
         payment, was_paid, expiry = self.payment, self.was_paid, self.expiry
         if not payment_status:
@@ -2025,6 +2027,9 @@ class ManualPaymentStatusChange:
             save_reopened_payment(instance, current)
         else:
             current.save()
+        # Bank reconciliation allows this transition only after checking these side effects.
+        if payment_only:
+            return current
         if payment_status == 'paid' and not was_paid and not expiry:
             from booking.capacity import record_paid_capacity_conflict
             record_paid_capacity_conflict(instance, current, user=self.user)
@@ -3592,6 +3597,7 @@ class NotificationTemplateAdminViewSet(ModelViewSet):
                 qs = qs.filter(campus_id__in=campus_ids)
         return qs.order_by('event', 'channel', 'id')
 
+    @transaction.atomic
     def perform_create(self, serializer):
         campus = serializer.validated_data.get('campus')
         campus_ids = _campus_ids(self.request)
@@ -3599,8 +3605,10 @@ class NotificationTemplateAdminViewSet(ModelViewSet):
             raise PermissionDenied('只能建立自己校區的通知範本')
         if self.request.selected_campus_id and (campus is None or campus.id != self.request.selected_campus_id):
             raise PermissionDenied('請先切換到要建立範本的校區')
+        Client.objects.select_for_update().get(pk=self.request.tenant.pk)
         serializer.save()
 
+    @transaction.atomic
     def perform_update(self, serializer):
         campus = serializer.validated_data.get('campus', serializer.instance.campus)
         campus_ids = _campus_ids(self.request)
@@ -3608,7 +3616,13 @@ class NotificationTemplateAdminViewSet(ModelViewSet):
             raise PermissionDenied('只能修改自己校區的通知範本')
         if self.request.selected_campus_id and (campus is None or campus.id != self.request.selected_campus_id):
             raise PermissionDenied('請先切換到要修改範本的校區')
+        Client.objects.select_for_update().get(pk=self.request.tenant.pk)
         serializer.save()
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        Client.objects.select_for_update().get(pk=self.request.tenant.pk)
+        super().perform_destroy(instance)
 
     def get_serializer_context(self):
         return {**super().get_serializer_context(), 'request': self.request}
