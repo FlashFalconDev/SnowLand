@@ -126,7 +126,8 @@ ALB 健康檢查設定為 `/healthz/`，成功碼僅 `200`。路由不要求登�
   - 取消或無有效課（cancel）：訂單取消／軟刪，或只剩軟刪堂次、沒有有效課程。
   - 未付款（unpaid）：不動，dry-run 列筆數與單號。
   - 停用模板的積壓信另列 `inactive_template`：補寄不寄、取消可取消。
-  - `--action cancel` 取消 done + cancel 類；`--action resend` 只補寄 resend 類。實際執行時在訂單鎖內重新分類，分類已變就跳過。
+  - `--action cancel` 取消 done + cancel 類；`--action resend` 只補寄 resend 類。實際執行時在訂單鎖內重新分類，分類與 dry-run 完全相同、模板仍是範圍內事件且為 Email 才會取消，任一不符就跳過。
   - 取消不寄：`python manage.py resolve_email_backlog --client-code <租戶> --action cancel --before <ISO> --record <新檔> --apply`（紀錄檔已存在會拒絕，不覆寫）
   - 回復：`python manage.py resolve_email_backlog --client-code <租戶> --action restore --record <檔> --apply`
   - 補寄（每次一批，不重試）：`python manage.py resolve_email_backlog --client-code <租戶> --action resend --before <ISO> --limit 50 --apply`
+  - 卡住的 `sending`（只人工處理，不會自動做）：`python manage.py resolve_email_backlog --client-code <租戶> --action fail-stuck --stuck-minutes 120`（預設 dry-run，印 `stuck_sending` 與 `eligible`）；確認後加 `--record <新檔> --apply`，只把卡超過該分鐘數的 Email `sending` 改成 `failed`（不重寄、訂單封存不再被擋）。先確認收信狀況再執行，因為不知道當時有沒有寄出。回復：同 `--action restore --record <檔> --apply`。

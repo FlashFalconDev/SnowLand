@@ -113,14 +113,27 @@ class EmailOnlySender(JobCommand):
             would_send, _ = JobCommand._send_delivery(self, delivery, now, True)
             if not would_send:
                 if not dry_run:
-                    JobCommand._send_delivery(self, delivery, now, False)
+                    self._bookkeeping_only = True  # the real pass may cancel / reschedule, never transmit
+                    try:
+                        JobCommand._send_delivery(self, delivery, now, False)
+                    finally:
+                        self._bookkeeping_only = False
                 return None
             if dry_run:
                 self.would_send += 1
                 return None
             delivery.status = 'sending'
+            delivery.payload = {**(delivery.payload or {}), 'sending_started_at': now.isoformat()}
             delivery.save(update_fields=['status', 'payload'])
             return delivery
+
+    _bookkeeping_only = False
+
+    def _transmit(self, delivery, now):
+        """The only SMTP entry point of this sender. Refuses unless the row was already committed as ``sending``."""
+        if self._bookkeeping_only or NotificationDelivery.objects.filter(pk=delivery.pk).values_list('status', flat=True).first() != 'sending':
+            return 0, 0
+        return super()._transmit(delivery, now)
 
     def _deliver_due(self, delivery_id, now, dry_run):
         delivery = self._claim(delivery_id, now, dry_run)
