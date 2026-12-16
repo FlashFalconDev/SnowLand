@@ -1,13 +1,18 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from threading import Barrier
+from unittest import skipUnless
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
-from django.db import connection
-from django.test import TestCase
+from django.db import connection, connections
+from django.test import TestCase, TransactionTestCase
 from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from Client.models import ModuleInfo, ModuleSetting
+from booking.models import MemberLoyaltyAccount, NotificationDelivery, NotificationTemplate, OrderLoyalty
 from booking.models import OrderRevision, Payment
 
 from . import tests_bank_reconcile as base
@@ -83,8 +88,7 @@ class BankReconcileApplyTests(TestCase):
         revision = OrderRevision.objects.get(group=group)
         self.assertIn('銀行對帳套用', revision.reason)
 
-    def test_apply_uses_the_same_paid_path_as_manual_edit(self):
-        """Side effects of the console 改已付款 and of 套用 must be identical (shared ManualPaymentStatusChange)."""
+    def test_apply_uses_manual_settlement_without_untracked_side_effects(self):
         manual_group, manual_payment = self.order(9000, tail='11111', created=BANK_DAY - timedelta(days=200),
                                                   lesson=BANK_DAY - timedelta(days=100))
         _, payment = self.order(12000, tail='45678')
@@ -108,12 +112,11 @@ class BankReconcileApplyTests(TestCase):
                 mock.reset_mock()
             self.assertEqual(self.apply(apply_item(row, match))['applied'], 1)
             calls['apply'] = {key: mock.call_count for key, mock in mocks.items()}
-            self.assertEqual(mocks['notify'].call_args.args[1], 'payment_confirmed')
         finally:
             for p in patches.values():
                 p.stop()
         self.assertEqual(calls['manual'], {'loyalty': 1, 'notify': 1, 'capacity': 1})
-        self.assertEqual(calls['apply'], calls['manual'])
+        self.assertEqual(calls['apply'], {'loyalty': 0, 'notify': 0, 'capacity': 0})
         manual_payment.refresh_from_db()
         payment.refresh_from_db()
         self.assertEqual(set(manual_payment.DataJSON) | {'bank_reconcile'}, set(payment.DataJSON))
@@ -231,7 +234,8 @@ class BankReconcileApplyTests(TestCase):
         _, payment = self.order(12000, tail='45678')
         row, match = self.first(self.preview([self.row()]))
         outcome = self.apply(apply_item(row, match))['results'][0]
-        self.assertEqual((outcome['code'], outcome['detail']), ('status_path_rejected', '此租戶已停用入帳日期輸入'))
+        self.assertEqual(match['blocked_reasons'][0]['code'], 'posting_date_disabled')
+        self.assertEqual((outcome['code'], outcome['detail']), ('unsafe_to_revert', '此租戶已停用入帳日期輸入'))
         self.assertEqual(self.values(payment), ('pending', '45678', None))
         self.assertFalse(OrderRevision.objects.exists())
 
@@ -380,9 +384,11 @@ class BankReconcileApplyTests(TestCase):
         self.assertEqual(response.status_code, 200, response.data)
         body = response.data['data']
         self.assertEqual(body['restored'], {'status': 'pending', 'bank_account': '45678', 'bank_posted_date': None})
-        self.assertIn('通知不會收回', body['notes'][0])
+        self.assertEqual(body['notes'], [])
         self.assertEqual(self.values(payment), ('pending', '45678', None))
         entry, = payment.DataJSON['bank_reconcile']
+        self.assertNotIn('settlement', payment.DataJSON)
+        self.assertNotIn('settlement_confirmations', payment.DataJSON)
         self.assertEqual(entry['reverted_by'], 'bank-hq')
         self.assertIsNotNone(entry['reverted_at'])
         self.assertIn('銀行對帳還原', OrderRevision.objects.filter(group=group).latest('version').reason)
@@ -394,6 +400,97 @@ class BankReconcileApplyTests(TestCase):
         self.assertEqual(self.values(payment), ('paid', '45678', BANK_DAY))
         self.assertEqual(self.revert(payment.pk, entry_id).status_code, 200)
         self.assertEqual(self.values(payment), ('pending', '11111', BANK_DAY - timedelta(days=1)))
+
+    def test_paid_overwrite_rejects_tail_and_keeps_date_only_even_with_notifications(self):
+        _, payment = self.order(12000, status='paid', tail='11111', posted=BANK_DAY - timedelta(days=1))
+        NotificationTemplate.objects.create(
+            client=self.tenant, event='payment_confirmed', channel='email', name='付款確認',
+        )
+        row, match = self.first(self.preview([self.row()]))
+        self.assertIn('paid_account_differs', match['flags'])
+        self.assertEqual(match['blocked_reasons'], [])
+        date_change = {'field': 'bank_posted_date', 'new': BANK_DAY.isoformat()}
+        forged = apply_item(row, match, changes=[date_change, {'field': 'bank_account', 'new': '45678'}],
+                            confirm=True, overwrite=True)
+        self.assertEqual(self.apply(forged)['results'][0]['code'], 'paid_date_only')
+        self.assertEqual(self.values(payment), ('paid', '11111', BANK_DAY - timedelta(days=1)))
+        item = apply_item(row, match, changes=[date_change], confirm=True, overwrite=True)
+        outcome = self.apply(item)['results'][0]
+        self.assertEqual(self.values(payment), ('paid', '11111', BANK_DAY))
+        self.assertEqual(self.revert(payment.pk, outcome['entry_id']).status_code, 200)
+        self.assertFalse(NotificationDelivery.objects.exists())
+
+    def test_status_rechecks_loyalty_and_activated_template_after_preview(self):
+        group, payment = self.order(12000, tail='45678')
+        template = NotificationTemplate.objects.create(
+            client=self.tenant, campus=self.campus, event='payment_confirmed', channel='email',
+            name='付款確認', is_active=False,
+        )
+        row, match = self.first(self.preview([self.row()]))
+        self.assertEqual(match['blocked_reasons'], [])
+        user = User.objects.create_user('bank-loyalty-user')
+        account = MemberLoyaltyAccount.objects.create(user=user, client=self.tenant)
+        loyalty = OrderLoyalty.objects.create(group=group, account=account, policy_revision=1, rules={})
+        NotificationTemplate.objects.filter(pk=template.pk).update(is_active=True)
+        result = self.apply(apply_item(row, match))['results'][0]
+        self.assertEqual(result['code'], 'unsafe_to_revert')
+        self.assertIn('會員紅利', result['detail'])
+        self.assertIn('通知範本', result['detail'])
+        _, updated_match = self.first(self.preview([self.row()]))
+        self.assertEqual([reason['code'] for reason in updated_match['blocked_reasons']],
+                         ['loyalty', 'payment_confirmation'])
+        loyalty.refresh_from_db()
+        self.assertIsNone(loyalty.paid_base)
+        self.assertEqual(self.values(payment), ('pending', '45678', None))
+        self.assertEqual(NotificationDelivery.objects.count(), 0)
+        self.assertEqual(OrderRevision.objects.count(), 0)
+
+    def test_recorded_capacity_conflict_blocks_preview_and_apply(self):
+        _, payment = self.order(12000, tail='45678')
+        data = {'capacity_conflict': {'conflicts': [{'code': 'full'}]}}
+        Payment.objects.filter(pk=payment.pk).update(DataJSON=data)
+        row, match = self.first(self.preview([self.row()]))
+        self.assertEqual([reason['code'] for reason in match['blocked_reasons']], ['capacity_conflict'])
+        self.assertEqual(self.apply(apply_item(row, match))['results'][0]['code'], 'unsafe_to_revert')
+        self.assertEqual(self.values(payment), ('pending', '45678', None))
+        self.assertEqual(payment.DataJSON, data)
+
+    def test_restore_preserves_older_settlement_and_unrelated_payment_data(self):
+        prior = {'settlement': {'amount': 12000}, 'settlement_confirmations': [{'amount': 12000}], 'other': True}
+        _, payment = self.order(12000, tail='45678')
+        Payment.objects.filter(pk=payment.pk).update(DataJSON=prior)
+        row, match = self.first(self.preview([self.row()]))
+        outcome = self.apply(apply_item(row, match))['results'][0]
+        self.assertEqual(self.revert(payment.pk, outcome['entry_id']).status_code, 200)
+        payment.refresh_from_db()
+        self.assertEqual({key: payment.DataJSON[key] for key in prior}, prior)
+
+    def test_status_revert_refuses_new_unsent_and_sent_confirmation(self):
+        group, payment, entry_id = self.applied()
+        template = NotificationTemplate.objects.create(
+            client=self.tenant, event='payment_confirmed', channel='email', name='付款確認',
+        )
+        delivery = NotificationDelivery.objects.create(
+            group=group, template=template, recipient='demo@example.test', scheduled_at=timezone.now(),
+        )
+        for status in ('scheduled', 'sent'):
+            with self.subTest(status=status):
+                NotificationDelivery.objects.filter(pk=delivery.pk).update(status=status)
+                entry, = self.hq.get(RECENT_URL).data['data']['entries']
+                self.assertFalse(entry['can_revert'])
+                response = self.revert(payment.pk, entry_id)
+                self.assertEqual((response.status_code, response.data['code']), (409, 'unsafe_to_revert'))
+        self.assertEqual(self.values(payment), ('paid', '45678', BANK_DAY))
+
+    def test_old_status_entry_requires_manual_review(self):
+        _, payment, entry_id = self.applied()
+        payment.refresh_from_db()
+        del payment.DataJSON['bank_reconcile'][0]['status_revert']
+        Payment.objects.filter(pk=payment.pk).update(DataJSON=payment.DataJSON)
+        entry, = self.hq.get(RECENT_URL).data['data']['entries']
+        self.assertFalse(entry['can_revert'])
+        self.assertIn('舊版', entry['blocked_reason'])
+        self.assertEqual(self.revert(payment.pk, entry_id).status_code, 409)
 
     def test_revert_is_refused_when_someone_changed_the_payment_after_apply(self):
         _, payment, entry_id = self.applied()
@@ -466,3 +563,44 @@ class BankReconcileApplyTests(TestCase):
         self.assertEqual(api.post(APPLY_URL, {'rows': [{'payment_id': 1}]}, format='json').status_code, 403)
         self.assertEqual(api.post(REVERT_URL, {'payment_id': 1, 'entry_id': 'x'}, format='json').status_code, 403)
         self.assertEqual(api.get(RECENT_URL).status_code, 200)
+        self.assertEqual(self.hq.get(APPLY_URL).status_code, 405)
+        self.assertEqual(self.hq.get(REVERT_URL).status_code, 405)
+
+
+@skipUnless(connection.vendor == 'mysql', 'Requires MySQL row locks')
+class BankReconcileConcurrencyTests(TransactionTestCase):
+    setUp = base.BankReconcileApiTests.setUp
+    actor = base.BankReconcileApiTests.actor
+    order = base.BankReconcileApiTests.order
+    post = base.BankReconcileApiTests.post
+    preview = base.BankReconcileApiTests.preview
+    row = staticmethod(base.BankReconcileApiTests.row)
+
+    def test_concurrent_requests_cannot_apply_one_deposit_to_two_orders(self):
+        _, first = self.order(12000, tail='45678')
+        _, second = self.order(12000, tail='45678')
+        row, = self.preview([self.row()])['rows']
+        self.assertEqual(len(row['matches']), 2)
+        barrier = Barrier(2, timeout=10)
+        user_id = User.objects.get(username='bank-hq').pk
+
+        def apply_match(match):
+            try:
+                api = APIClient()
+                api.force_authenticate(User.objects.get(pk=user_id))
+                barrier.wait()
+                response = api.post(APPLY_URL, {'rows': [apply_item(row, match, confirm=True)]}, format='json')
+                self.assertEqual(response.status_code, 200, response.data)
+                return response.data['data']['results'][0]
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            tasks = [workers.submit(apply_match, match) for match in row['matches']]
+            outcomes = [task.result(timeout=20) for task in tasks]
+        self.assertCountEqual([item.get('code', item['status']) for item in outcomes],
+                              ['applied', 'bank_row_already_applied'])
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertCountEqual([first.status, second.status], ['paid', 'pending'])
+        self.assertEqual(OrderRevision.objects.count(), 1)
