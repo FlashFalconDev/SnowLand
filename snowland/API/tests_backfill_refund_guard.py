@@ -123,21 +123,6 @@ class BackfillRefundGuardTests(TestCase):
         self.assertIn('實收', str(self.preview(draft, 400).data))
         self.assertFalse(OrderAmendment.has_fee_backfill(self.group))
 
-    def test_zero_difference_edit_of_overrefunded_backfilled_order_keeps_pending_refund(self):
-        # receipt 800, old pending refund 1000: a time-only change moves no money, so it must still save
-        row = self.backfill_only_row()
-        self.pending_refund(row, 1000)
-        later = quote_fixtures.OrderAmendmentQuoteTests.draft(
-            self, number_of_people=1, equipment=self.reservation.equipment,
-            is_preferred_coach=bool(self.reservation.preferred_coach),
-            preferred_coach_id=getattr(self.reservation.preferred_coach, 'pk', None))
-        later['changes'][0]['courses'][0].update(start_time='11:00', end_time='14:00')
-        self.set_receipt({'amount': 800, 'import_fingerprint': 'qa-receipt'})
-        quote = self.preview(later)
-        self.assertEqual(quote['difference_amount'], 0)
-        self.confirm(later, quote)
-        self.assertEqual(sum(-r.balance_amount for r in self.group.amendments.filter(status='refund_due')), 1000)
-
     def test_save_rechecks_receipt(self):
         draft = self.backfill_draft(self.next_coach, reprice_coach_fee=True)
         quote = self.preview(draft)

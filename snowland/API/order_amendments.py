@@ -903,8 +903,6 @@ def _check_backfilled_refund(group, items, settlement, difference):
         return
     from booking.amendment_workflow import cash_amount
     currency, refund = (settlement['currency'], -settlement['difference_amount']) if settlement else ('TWD', -difference)
-    if refund == 0 and not any('original_coach_fee' in item for item in items):
-        return  # nothing is added to the pending refund; only the first backfill is capped at zero difference
     # The new row absorbs the open balances, so the refund it will owe is this change plus every open one.
     for row in outstanding_amendments(group):
         row_currency, amount = cash_amount(row)
