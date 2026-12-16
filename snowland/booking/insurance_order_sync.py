@@ -233,7 +233,10 @@ def _pending(member):
     """Unresolved markers on this place, one per source place: {source id: {reason, at}}."""
     answers = member.pre_course_answers if isinstance(member.pre_course_answers, dict) else {}
     markers = answers.get(PENDING_KEY)
-    return dict(markers) if isinstance(markers, dict) else {}
+    # Deep copy: callers edit markers in place, and a shared inner dict would hide the change from _save_pending.
+    if not isinstance(markers, dict):
+        return {}
+    return {key: dict(marker) if isinstance(marker, dict) else marker for key, marker in markers.items()}
 
 
 def _save_pending(member, markers):

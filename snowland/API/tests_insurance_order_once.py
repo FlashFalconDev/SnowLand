@@ -311,6 +311,24 @@ class FillOnceAcrossCourseGroupsTests(OrderInsuranceFixtures):
                 target.refresh_from_db()
                 self.assertIn(insurance_order_sync.PENDING_KEY, target.pre_course_answers)
 
+    def test_the_conflicted_place_saving_its_own_form_again_makes_an_older_page_stale(self):
+        learner = self.learner()
+        source = self.place(self.course(0), learner)
+        target = self.place(self.course(1), learner, insurance_data={**FORM, 'phone': '0911111111'},
+                            insurance_completed_at=timezone.now(), waiver_signature='QA 簽名',
+                            waiver_completed_at=timezone.now(), waiver_document_version='QA')
+        self.save_form(source)
+        seen = {row['id']: row for row in self.rows()['list']}[target.pk]['insurance_sync_pending']['seen']
+        # The conflicted place saves its own form again and the conflict is still there.
+        self.save_form(target, data={'phone': '0911111111'})
+        target.refresh_from_db()
+        self.assertIn(insurance_order_sync.PENDING_KEY, target.pre_course_answers)
+        response = self.api.post(f'{ADMIN_URL}{target.pk}/sync-reviewed/', {'seen': seen}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.data['data']['has_new_markers'])
+        target.refresh_from_db()
+        self.assertIn(insurance_order_sync.PENDING_KEY, target.pre_course_answers)
+
     def test_incomplete_draft_is_not_copied(self):
         learner = self.learner()
         source = self.place(self.course(0), learner)
