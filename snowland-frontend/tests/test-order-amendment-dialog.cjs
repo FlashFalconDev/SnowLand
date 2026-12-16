@@ -25,7 +25,7 @@ function harness(initial,items=[item],paymentsHref,{canNegotiate=false,eligible=
     if (name.includes('AmendmentNoticeStatus')) return {default:()=>null}
     if (name.includes('AmendmentPriceBreakdown')) return {default:()=>null,signedMoney:amount=>`${amount>0?'+':''}${amount}`}
     if (name==='react') return hooks
-    if (name==='@tanstack/react-query') return {useQuery:()=>({data:{items,negotiated_difference_available:eligible},isLoading:false}),useQueryClient:()=>({invalidateQueries(){}})}
+    if (name==='@tanstack/react-query') return {useQuery:()=>({data:{items,negotiated_difference_available:eligible},isLoading:false}),useQueries:()=>[],useQueryClient:()=>({invalidateQueries(){}})}
     return api
   }})
   vm.runInContext(compiled,context)
