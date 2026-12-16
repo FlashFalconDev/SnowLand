@@ -17,6 +17,7 @@ from rest_framework.test import APIClient
 from Client.models import Client, SiteContent
 from Coach.models import Coach, CoachCourseLevel, CoachResort
 from Control.models import TenantStaffMembership
+from booking.admin import member_state_version
 from booking import tests_participants as fixtures
 from booking.coach_pre_course_summary import COACH_SUMMARY_LOCATION
 from booking.models import (
@@ -181,7 +182,9 @@ class LearnerHistoryTests(TestCase):
         self.assertIsNone(MemberDetail.objects.get(pk=evaluation.member_id).learner_id)
         self.assertEqual(self.api.patch(path, [], format='json').status_code, 400)
         self.assertEqual(self.api.patch(path, {'profile_id': self.child_a}, format='json').status_code, 400)
-        self.assertEqual(self.api.patch(path, {'profile_id': self.child_a, 'verified': True}, format='json').status_code, 200)
+        version = choices.data['data']['link_version']
+        self.assertEqual(self.api.patch(path, {'profile_id': self.child_a, 'verified': True, 'link_version': version},
+                                        format='json').status_code, 200)
         self.assertEqual(MemberDetail.objects.get(pk=evaluation.member_id).learner_id, self.child_a)
 
     def test_staff_rebind_clears_display_name_but_selecting_same_profile_keeps_it(self):
@@ -198,14 +201,15 @@ class LearnerHistoryTests(TestCase):
         path = f'/api/admin/snowland/evaluations/{evaluation.pk}/learner-profile/'
         audits = LogEntry.objects.filter(content_type=ContentType.objects.get_for_model(MemberDetail), object_id=str(place.pk))
 
-        kept = self.api.patch(path, {'profile_id': self.child_a, 'verified': True}, format='json')
+        version = self.api.get(path).data['data']['link_version']
+        kept = self.api.patch(path, {'profile_id': self.child_a, 'verified': True, 'link_version': version}, format='json')
         self.assertEqual(kept.status_code, 200, kept.data)
         place.refresh_from_db()
         self.assertEqual(place.evaluation_display_name, '原學員暱稱')
         self.assertFalse(audits.exists())
 
         before = timezone.now()
-        changed = self.api.patch(path, {'profile_id': self.child_b, 'verified': True}, format='json')
+        changed = self.api.patch(path, {'profile_id': self.child_b, 'verified': True, 'link_version': version}, format='json')
         self.assertEqual(changed.status_code, 200, changed.data)
         place.refresh_from_db()
         self.assertEqual(place.learner_id, self.child_b)
@@ -228,6 +232,7 @@ class LearnerHistoryTests(TestCase):
         form = {'reservation': reservation.pk, 'filled_by': place.filled_by, 'age_range': '19-24y', 'is_active': 'on'}
         audits = LogEntry.objects.filter(content_type=ContentType.objects.get_for_model(MemberDetail),
                                          object_id=str(place.pk), change_message__startswith='{')
+        form['loaded_state_version'] = member_state_version(place)
         same = self.client.post(path, {**form, 'user': self.owner.pk})
         self.assertEqual(same.status_code, 302)
         place.refresh_from_db()

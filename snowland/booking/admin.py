@@ -1,12 +1,11 @@
+import hashlib
+
 from django import forms
 from django.contrib import admin
 from django.db.models import FileField
+from django.forms.models import BaseInlineFormSet
 
 from .evaluation_display_names import set_evaluation_display_name
-from .insurance_cutoff import (
-    INSURANCE_CUTOFF_MESSAGE, INSURANCE_INTAKE_STARTED, changes_insurance_fields,
-    insurance_course_dates, insurance_cutoff_date, insurance_intake_closed, preserve_insurance_intake,
-)
 from .media_files import PrivateCourseMediaStorage
 from .models import (
     InsuranceLedgerEntry, InsurancePrepaidAccount, InsuranceReconciliation, Reservation, ReservationGroup,
@@ -80,8 +79,115 @@ class ArchivedOrderAdmin(admin.ModelAdmin):
         return super().get_fields(request, obj)
 
 
+RESERVATION_FEE_FIELDS = {
+    'equipment_rental_fee', 'language_fee', 'coach_fee', 'course_fee', 'addon_fee', 'discount_amount',
+}
+
+
+RESERVATION_MONEY_FIELDS = RESERVATION_FEE_FIELDS | {'total_fee', 'payment_amount'}
+
+
+class RenderedValueGuardForm(forms.ModelForm):
+    """Remember the value each field was rendered with.
+
+    A form opened before someone else changed the reservation (an amendment, a
+    rejection, a reassignment) must not write its old values back. Django then
+    compares the posted value with the rendered one, so only what the person
+    really edited counts as changed, and an edit on top of a newer value is
+    refused instead of overwriting it.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for name, field in self.fields.items():
+            model_field = self._meta.model._meta.get_field(name) if name in {
+                f.name for f in self._meta.model._meta.get_fields()
+            } else None
+            if model_field is None or model_field.many_to_many or isinstance(field.widget, forms.FileInput):
+                continue
+            field.show_hidden_initial = True
+
+    def _money_changed_since_rendered(self, name):
+        field = self.fields[name]
+        # A form without the rendered value (opened before this guard existed)
+        # cannot prove the amounts are unchanged, so it counts as changed.
+        rendered = field.hidden_widget().value_from_datadict(
+            self.data, self.files, self.add_initial_prefix(name))
+        try:
+            return field.has_changed(self.initial.get(name), rendered)
+        except forms.ValidationError:
+            return True
+
+    def clean(self):
+        cleaned = super().clean()
+        if self.instance.pk is None:
+            return cleaned
+        money = [
+            str(self.fields[name].label or name) for name in sorted(RESERVATION_MONEY_FIELDS & set(self.fields))
+            if self.fields[name].show_hidden_initial and self._money_changed_since_rendered(name)
+        ]
+        if money:
+            raise forms.ValidationError(
+                '這筆預約的金額在您開啟表單後已被更新（%s）。為避免算錯應收，已拒絕儲存，請重新載入後再修改。'
+                % '、'.join(money))
+        stale = []
+        for name in self.changed_data:
+            field = self.fields[name]
+            if not field.show_hidden_initial:
+                continue
+            rendered = field.hidden_widget().value_from_datadict(
+                self.data, self.files, self.add_initial_prefix(name))
+            try:
+                # Posting the value the row already has again (a resend) is harmless.
+                posted = field.hidden_widget().value_from_datadict(self.data, self.files, self.add_prefix(name))
+                if field.has_changed(self.initial.get(name), rendered) and field.has_changed(
+                        self.initial.get(name), posted):
+                    stale.append(str(field.label or name))
+            except forms.ValidationError:
+                stale.append(str(field.label or name))
+        if stale:
+            raise forms.ValidationError(
+                '這筆預約已被更新，頁面上的舊值已過期（%s）。請重新載入後再修改，避免覆蓋新資料。' % '、'.join(stale))
+        return cleaned
+
+
+def _saved_field_names(model, form):
+    return [
+        name for name in form.changed_data
+        if name in {f.name for f in model._meta.concrete_fields} and not model._meta.get_field(name).primary_key
+    ]
+
+
+class ReservationAdmin(ArchivedOrderAdmin):
+    form = RenderedValueGuardForm
+
+    def save_model(self, request, obj, form, change):
+        if not change:
+            return super().save_model(request, obj, form, change)
+        names = _saved_field_names(type(obj), form)
+        if not names:
+            return
+        # Only what was edited is written; the agreed receivable is recalculated
+        # only when a fee component or discount itself was edited.
+        if RESERVATION_FEE_FIELDS & set(names):
+            obj.save(update_fields=sorted({*names, 'total_fee', 'payment_amount'}))
+        else:
+            obj.save(update_fields=names, recalculate_fees=False)
+
+
+class ReservationInlineFormSet(BaseInlineFormSet):
+    def save_existing(self, form, instance, commit=True):
+        instance = form.save(commit=False)
+        names = _saved_field_names(type(instance), form)
+        if commit and names:
+            instance.save(update_fields=names, recalculate_fees=False)
+        return instance
+
+
 class ReservationInline(admin.TabularInline):
     model = Reservation
+    form = RenderedValueGuardForm
+    formset = ReservationInlineFormSet
     extra = 0
     fields = ['group', 'course_type', 'status', 'preferred_coach']
     can_delete = False
@@ -118,51 +224,62 @@ class PaymentArchiveAdmin(ArchivedOrderAdmin):
     form = PaymentAdminForm
 
 
+STATE_FIELDS = (
+    'user_id', 'guardian_id', 'learner_id',
+    'waiver_signature', 'waiver_document_version', 'waiver_document_snapshot', 'waiver_completed_at',
+    'waiver_resign_required', 'media_consent',
+)
+STALE_ADMIN_FORM = '這筆學員資料的學員綁定或聲明書在你開啟頁面後已被更新，請重新整理頁面後再修改'
+
+
+def member_state_version(member):
+    """Opaque token of the binding and the current waiver that this form can overwrite."""
+    raw = '|'.join(str(getattr(member, name)) for name in STATE_FIELDS)
+    return hashlib.sha256(raw.encode()).hexdigest()[:32]
+
+
 class MemberDetailAdminForm(forms.ModelForm):
+    # The version the page was opened with. It travels with the form, so a page left open
+    # cannot write an old binding or waiver over a newer one.
+    loaded_state_version = forms.CharField(widget=forms.HiddenInput, required=False)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.instance.pk:
+            self.fields['loaded_state_version'].initial = member_state_version(self.instance)
+
     def clean(self):
         data = super().clean()
-        reservation = data.get('reservation')
-        if not reservation or not reservation.group.client_id:
-            return data
-        saved = self.instance
-        answers = data.get('pre_course_answers')
-        old_answers = saved.pre_course_answers
-        new_answers = isinstance(answers, dict) and answers.get('insurance', {}) != (
-            old_answers.get('insurance', {}) if isinstance(old_answers, dict) else {}
-        )
-        new_request = (
-            (data.get('insurance_completed_at') and not saved.insurance_completed_at)
-            or changes_insurance_fields(data.get('insurance_data'), saved.insurance_data)
-            or new_answers
-        )
-        if new_request and insurance_intake_closed(
-            saved, insurance_cutoff_date(reservation.group.client),
-            dates=insurance_course_dates(reservation),
-        ):
-            raise forms.ValidationError(INSURANCE_CUTOFF_MESSAGE)
-        if 'pre_course_answers' in data:
-            if isinstance(answers, dict):
-                answers = {key: value for key, value in answers.items() if key != INSURANCE_INTAKE_STARTED}
-            data['pre_course_answers'] = preserve_insurance_intake(saved, answers)
+        if self.instance.pk:
+            # Lock the row for the rest of the admin transaction, then compare with what is stored now.
+            current = self._meta.model.all_objects.select_for_update().get(pk=self.instance.pk)
+            if data.get('loaded_state_version') != member_state_version(current):
+                raise forms.ValidationError(STALE_ADMIN_FORM)
         return data
 
 
 class MemberDetailAdmin(ArchivedOrderAdmin):
     form = MemberDetailAdminForm
+    # Insurance records change only through the member form and the console, which validate and lock them.
+    # pre_course_answers is one JSON column, so its other sections are read-only here too.
     readonly_fields = [
         *ArchivedOrderAdmin.readonly_fields,
-        'insurance_premium_amount', 'insurance_premium_currency',
-        'insurance_processing_status', 'insurance_premium_ledger_key',
+        'insurance_data', 'pre_course_answers', 'insurance_completed_at',
+        'insurance_processing_status', 'insurance_processing_updated_at', 'insurance_processing_updated_by',
+        'insurance_premium_amount', 'insurance_premium_currency', 'insurance_premium_ledger_key',
     ]
 
     def save_model(self, request, obj, form, change):
-        if change:
-            saved = self.model.all_objects.select_for_update().only(
-                'user', 'guardian', 'learner', 'evaluation_display_name',
-            ).get(pk=obj.pk)
-            obj.evaluation_display_name = saved.evaluation_display_name
-        super().save_model(request, obj, form, change)
-        if change and (saved.user_id, saved.guardian_id, saved.learner_id) != (obj.user_id, obj.guardian_id, obj.learner_id):
+        if not change:
+            super().save_model(request, obj, form, change)
+            return
+        saved = self.model.all_objects.select_for_update().only(
+            'user', 'guardian', 'learner', 'evaluation_display_name',
+        ).get(pk=obj.pk)
+        obj.evaluation_display_name = saved.evaluation_display_name
+        # Write only what the form can edit, so an insurance write made during this request survives.
+        obj.save(update_fields=[field.name for field in obj._meta.concrete_fields if field.name in form.fields])
+        if (saved.user_id, saved.guardian_id, saved.learner_id) != (obj.user_id, obj.guardian_id, obj.learner_id):
             set_evaluation_display_name(obj, None, actor=request.user)
 
 
@@ -186,6 +303,8 @@ for scope in SCOPES:
         } else PlatformArchiveAdmin
         if scope.model._meta.model_name == 'payment':
             admin_class = PaymentArchiveAdmin
+        elif scope.model._meta.model_name == 'reservation':
+            admin_class = ReservationAdmin
         elif scope.model._meta.model_name == 'memberdetail':
             admin_class = MemberDetailAdmin
         admin.site.register(scope.model, admin_class)

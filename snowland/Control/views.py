@@ -587,7 +587,7 @@ def all_course_info(request, Client_Info=None):
             user_email = ''
         
         # 獲取付款資訊
-        latest_payment = group.payments.live().first()
+        latest_payment = group.payments.live().order_by('-created_at', '-pk').first()
         payment_status = latest_payment.status if latest_payment else 'unpaid'
         payment_status_display = latest_payment.get_status_display() if latest_payment else '未付款'
         payment_method = latest_payment.payment_method if latest_payment else ''
@@ -720,20 +720,37 @@ def all_course_permission(request, Client_Info=None):
                 return JsonResponse({'code': 400, 'msg': '缺少預約群組ID參數'})
 
             group = ReservationGroup.objects.live().get(pk=group_id)
-            
+
+            # 教練必須屬於這張訂單的租戶，且先全部驗證，避免寫到一半才失敗
+            for update in reservation_updates:
+                coach_id = update.get('coach_id') if isinstance(update, dict) else None
+                if coach_id in (None, ''):
+                    continue
+                if not str(coach_id).isdecimal() or not Coach.objects.filter(
+                    pk=int(coach_id), client_id=group.client_id,
+                ).exists():
+                    return JsonResponse({'code': 400, 'msg': '教練不屬於這張訂單的學校，未做任何變更'}, status=400)
+
             # 更新付款狀態
-            if payment_status:
+            if payment_status is not None and payment_status != '':
+                valid_statuses = {value for value, _label in Payment.STATUS_CHOICES}
+                if not isinstance(payment_status, str) or payment_status not in valid_statuses:
+                    return JsonResponse({
+                        'code': 400,
+                        'msg': f'付款狀態無效，僅接受：{"、".join(sorted(valid_statuses))}',
+                    }, status=400)
                 with transaction.atomic():
                     group = ReservationGroup.objects.live().select_for_update().get(pk=group.pk)
                     if group.is_test:
                         return JsonResponse({'code': 409, 'msg': '測試訂單不能變更正式付款紀錄'}, status=409)
-                    payment, created = Payment.objects.live().get_or_create(
-                        reservation_group=group,
-                        defaults={'status': payment_status}
-                    )
-                    if not created:
+                    # 訂單可有多筆付款（例如匯款回報加藍新實收），只改最新一筆，且只寫狀態欄位。
+                    payment = Payment.objects.live().select_for_update().filter(
+                        reservation_group=group).order_by('-created_at', '-pk').first()
+                    if payment is None:
+                        Payment.objects.create(reservation_group=group, status=payment_status)
+                    else:
                         payment.status = payment_status
-                        payment.save()
+                        payment.save(update_fields=['status', 'updated_at'])
             
             # 處理預約更新
             coach_changes = []  # 記錄教練變更的預約
@@ -778,7 +795,7 @@ def all_course_permission(request, Client_Info=None):
                         if reservation.status in ['auto_assigned', 'manually_assigned']:
                             reservation.status = 'created'  # 待排課
                     
-                    reservation.save()
+                    reservation.save(update_fields=['preferred_coach', 'status'])
                 
                 return JsonResponse({'code': 100, 'msg': '保存成功'})
                 
@@ -814,7 +831,7 @@ def all_course_permission(request, Client_Info=None):
                             # 設為待排課狀態
                             reservation.status = 'created'  # 待排課
                         
-                        reservation.save()
+                        reservation.save(update_fields=['preferred_coach', 'status'])
                     
                     # 導入排課模組並執行排課
                     try:
@@ -841,7 +858,7 @@ def all_course_permission(request, Client_Info=None):
                                 
                                 # 恢復其他狀態
                                 reservation.status = backup['old_status']
-                                reservation.save()
+                                reservation.save(update_fields=['preferred_coach', 'status'])
                                 
                                 # 恢復booking的排課狀態
                                 for booking_id, old_scheduled in backup['old_bookings_scheduled']:
@@ -865,7 +882,7 @@ def all_course_permission(request, Client_Info=None):
                             else:
                                 reservation.preferred_coach = None
                             reservation.status = backup['old_status']
-                            reservation.save()
+                            reservation.save(update_fields=['preferred_coach', 'status'])
                         
                         return JsonResponse({'code': 500, 'msg': '排課模組無法載入，請聯繫技術人員'})
                     
@@ -882,7 +899,7 @@ def all_course_permission(request, Client_Info=None):
                             else:
                                 reservation.preferred_coach = None
                             reservation.status = backup['old_status']
-                            reservation.save()
+                            reservation.save(update_fields=['preferred_coach', 'status'])
                     except Exception as restore_error:
                         print(f'恢復狀態時發生錯誤: {restore_error}')
                     
@@ -1191,7 +1208,7 @@ def reservation_detail(request, Client_Info=None):
                 lesson_count += len(day_bookings)
 
         # 獲取付款信息
-        latest_payment = group.payments.live().first()
+        latest_payment = group.payments.live().order_by('-created_at', '-pk').first()
         payment_info = None
         if control_user.is_manager:
             payment_info = {
@@ -2366,7 +2383,7 @@ def leave_review(request, Client_Info=None):
                             reservation.rejected_coaches.add(coach_on_leave)
                             reservation.status = 'created'  # 重置為待排課
                             reservation.preferred_coach = None
-                            reservation.save()
+                            reservation.save(update_fields=['preferred_coach', 'status'])
                             for booking in reservation.bookings.live().all():
                                 booking.is_scheduled = False
                                 booking.save()
@@ -2474,7 +2491,7 @@ def coach_confirm_course(request, Client_Info=None):
         if action == 'accept':
             # 教練接受課程
             reservation.status = 'manually_assigned'  # 已自動排定教練
-            reservation.save()
+            reservation.save(update_fields=['status'])
             
             return JsonResponse({
                 'success': True, 
@@ -2492,7 +2509,9 @@ def coach_confirm_course(request, Client_Info=None):
             # 2. 重置為待排課狀態
             reservation.status = 'created'  # 創建預約（待排課）
             reservation.preferred_coach = None  # 清除教練指派
-            reservation.save()
+            # 與新版拒接一致：指定教練拒接後不再鎖定該教練，後台才能改派
+            reservation.is_preferred_coach = False
+            reservation.save(update_fields=['preferred_coach', 'is_preferred_coach', 'status'])
             
             # 3. 清除相關 booking 的排程狀態
             for booking in reservation.bookings.live().all():
@@ -2556,7 +2575,7 @@ def coach_confirm_course(request, Client_Info=None):
                 print('無法導入排課模組')
                 # 如果無法執行排課，設為需要人工處理
                 reservation.status = 'manual_assignment_needed'  # 需人工排定教練
-                reservation.save()
+                reservation.save(update_fields=['status'])
                 
                 return JsonResponse({
                     'success': True, 
@@ -2567,7 +2586,7 @@ def coach_confirm_course(request, Client_Info=None):
                 print(f'重新排課過程發生錯誤: {e}')
                 # 如果排課過程出錯，設為需要人工處理
                 reservation.status = 'manual_assignment_needed'  # 需人工排定教練
-                reservation.save()
+                reservation.save(update_fields=['status'])
                 
                 return JsonResponse({
                     'success': True, 

@@ -544,6 +544,15 @@ export interface OrderAmendmentItem {
   courses: OrderAmendmentCourse[]
   removed_booking_ids?: number[]
 }
+export interface OrderAmendmentBreakdown {
+  currency: PaymentCurrency
+  rows: { key: string; label: string; previous: number | null; new: number | null; difference: number | null; note?: string }[]
+  previous_total: number; new_total: number; difference: number
+  paid: boolean
+  coach_fee_unrecorded: boolean
+  /** What confirmation saves, in the order currency, with older unsettled differences merged in. */
+  balance: { amount: number; currency: PaymentCurrency; status: string; includes_prior: boolean }
+}
 export interface OrderAmendmentResortChange {
   previous_id: number; previous_name: string; new_id: number; new_name: string; reprice: boolean
   standard_amount: number; standard_difference: number
@@ -560,6 +569,7 @@ export interface OrderAmendmentQuote {
   closure_warnings?: string[]
   payment_review_required?: boolean
   negotiated_difference?: Pick<NegotiatedResortDetails, 'system_amount' | 'amount'>
+  breakdown?: OrderAmendmentBreakdown
   balance_amount?: number
   previous_total: number; new_total: number; difference_amount: number
   status: 'preview_only'; notice: string; quote_token: string | null
@@ -620,6 +630,27 @@ export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmend
   members: { id: number; name: string }[]
 }
 type OrderAmendmentOptions = { items: OrderAmendmentEditorItem[]; negotiated_difference_available?: boolean }
+/** Server-priced increase for one change at a time. null means only a preview can tell. */
+export interface OrderAmendmentOptionPrices {
+  currency: PaymentCurrency
+  equipment: number | null
+  /** The default draft, without the separate designation difference. */
+  coaches: Record<string, number | null>
+  /** Only the coach asked for, and only after the user ticks the designation difference. */
+  coach_reprice: Record<string, number | null>
+  /** The amount applies only to the returned time selection. */
+  templates: Record<string, Record<string, { amount: number; start_time: string; end_time: string } | null>>
+}
+export type OrderAmendmentPriceField = 'equipment' | 'coaches' | 'templates' | 'coach_reprice'
+/** One menu per request, asked only when the user opens it. Templates are priced per lesson. */
+export async function fetchOrderAmendmentOptionPrices(
+  orderId: number, reservationId: number, field: OrderAmendmentPriceField, bookingId?: number, coachId?: number,
+): Promise<OrderAmendmentOptionPrices> {
+  const result = await adminApi.get(`/orders/${orderId}/amendment-option-prices/`, {
+    params: { reservation_id: reservationId, field, ...(bookingId ? { booking_id: bookingId } : {}), ...(coachId ? { coach_id: coachId } : {}) },
+  }) as unknown as { data: OrderAmendmentOptionPrices }
+  return result.data
+}
 export async function fetchOrderAmendmentOptions(orderId: number): Promise<OrderAmendmentOptions> {
   const result = await adminApi.get(`/orders/${orderId}/amendment-options/`) as unknown as { data: OrderAmendmentOptions }
   return result.data
