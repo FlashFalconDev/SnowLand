@@ -440,6 +440,25 @@ class BacklogCommandTests(DispatchBase):
         self.cancel_with_lock_change(
             before_lock=lambda d: NotificationTemplate.objects.filter(pk=d.template_id).update(channel='line'))
 
+    def test_cancel_skips_when_rescheduled_to_after_before_under_lock(self):
+        self.cancel_with_lock_change(
+            before_lock=lambda d: NotificationDelivery.objects.filter(pk=d.pk).update(
+                scheduled_at=timezone.now() - timedelta(hours=1)))
+
+    def test_resend_skips_and_counts_when_rescheduled_to_after_before_under_lock(self):
+        from booking.email_dispatch import EmailOnlySender
+        upcoming = self.delivery_for(self.new_order(1, n=1))
+        original = EmailOnlySender._claim
+
+        def move_then_claim(sender, delivery_id, now, dry_run):  # candidates were listed; re-scheduled before the locked claim
+            NotificationDelivery.objects.filter(pk=upcoming.pk).update(scheduled_at=timezone.now() - timedelta(hours=1))
+            return original(sender, delivery_id, now, dry_run)
+        with patch.object(EmailOnlySender, '_claim', move_then_claim):
+            text = self.backlog('--action=resend', f'--before={self.cutoff()}', '--apply')
+        upcoming.refresh_from_db()
+        self.assertEqual((upcoming.status, len(mail.outbox)), ('scheduled', 0))
+        self.assertIn('reclassified_skipped=1', text)
+
     def test_resend_rechecks_class_under_lock(self):
         from booking.management.commands import resolve_email_backlog as module
         upcoming = self.delivery_for(self.new_order(1, n=1))

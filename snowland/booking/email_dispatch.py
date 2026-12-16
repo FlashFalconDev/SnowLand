@@ -95,7 +95,12 @@ class EmailOnlySender(JobCommand):
             delivery = exclude_test_orders(NotificationDelivery.objects.select_for_update(), 'group').filter(
                 self._due_status(), pk=delivery_id, scheduled_at__lte=now,
             ).select_related('group', 'template').first()
-            if delivery is None or delivery.template.channel != 'email':
+            if delivery is None:
+                if self.window_end is not None and NotificationDelivery.objects.filter(
+                        pk=delivery_id, status='scheduled', scheduled_at__gte=self.window_end).exists():
+                    self.reclassified += 1  # re-scheduled to/after --before since the scan
+                return None
+            if delivery.template.channel != 'email':
                 return None
             if self.recheck is not None and not self.recheck(delivery):
                 self.reclassified += 1

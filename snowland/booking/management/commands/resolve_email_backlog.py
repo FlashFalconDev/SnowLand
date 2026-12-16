@@ -114,7 +114,7 @@ class Command(BaseCommand):
             return
         if action == 'cancel':
             wanted = {pk: kind for (event, kind), ids in classes.items() if kind in CANCEL_CLASSES for pk in ids}
-            self.cancel(wanted, options['record'], today)
+            self.cancel(wanted, options['record'], today, before)
         else:
             wanted = [pk for (event, kind), ids in classes.items() if kind == 'resend' for pk in ids]
             sender.only_ids = wanted
@@ -125,7 +125,7 @@ class Command(BaseCommand):
             self.stdout.write(f'DONE resend: sent={sent}, failed={failed}, skipped={skipped}, '
                               f'reclassified_skipped={sender.reclassified}')
 
-    def cancel(self, wanted, record_path, today):
+    def cancel(self, wanted, record_path, today, before):
         """``wanted`` maps delivery id -> the class it had in the dry-run scan; the locked re-check must match exactly."""
         try:
             handle = open(record_path, 'x', encoding='utf-8')  # exclusive: never overwrite an earlier record
@@ -142,7 +142,8 @@ class Command(BaseCommand):
                         pk=delivery_id, status='scheduled').first()
                     if delivery is None:
                         continue
-                    if (delivery.template.event not in IN_SCOPE_EVENTS or delivery.template.channel != 'email'
+                    if (delivery.scheduled_at >= before or delivery.template.event not in IN_SCOPE_EVENTS
+                            or delivery.template.channel != 'email'
                             or classify_group(delivery.group, today) != scanned_kind):
                         reclassified += 1  # changed since the scan (e.g. a lesson was added): leave it alone
                         continue
