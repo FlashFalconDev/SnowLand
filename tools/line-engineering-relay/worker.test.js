@@ -179,6 +179,26 @@ function assertNoRelay(fetch, ctx) {
   assert.equal(ctx.waitUntil.mock.callCount(), 0);
 }
 
+const targetUrl = "mock-relay-target";
+for (const [scenario, configuredTarget, expectedUrl, status] of [
+  ["prefers the new target", targetUrl, targetUrl, 204],
+  ["uses the legacy target when the new target is unset", undefined, env.RELAY_WEBHOOK_URL, 204],
+  ["uses the legacy target when the new target is empty", "", env.RELAY_WEBHOOK_URL, 204],
+  ["does not retry or fall back on an HTTP error", targetUrl, targetUrl, 503],
+  ["does not retry or fall back on a network error", targetUrl, targetUrl, null],
+]) {
+  test("relay target " + scenario, async (t) => {
+    const { fetch, ctx } = mockFetch(t, async () => {
+      if (status === null) throw new Error("Mock delivery failure");
+      return new Response(null, { status });
+    });
+    const bindings = { ...env, CHAT_HISTORY: memoryKV(t) };
+    if (configuredTarget !== undefined) bindings.RELAY_TARGET_URL = configuredTarget;
+    await receive([event], bindings, ctx);
+    assert.deepEqual(fetch.mock.calls.map(({ arguments: [url] }) => url), [expectedUrl]);
+  });
+}
+
 test("acknowledges signed raw bytes while the relay is pending and signs the exact outbound body", { timeout: 2000 }, async (t) => {
   const signingTime = Date.parse("2026-01-02T03:04:06.987Z");
   t.mock.method(Date, "now", () => signingTime);
