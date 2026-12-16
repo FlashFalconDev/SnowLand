@@ -24,9 +24,10 @@ from pathlib import PurePosixPath
 from zipfile import BadZipFile, ZipFile
 from xml.etree.ElementTree import ParseError
 from zlib import error as ZipError
+from zoneinfo import ZoneInfo
 
 from django.db import transaction
-from django.db.models import Min, OuterRef, Q, Subquery, Sum
+from django.db.models import Exists, Min, OuterRef, Q, Subquery, Sum
 from django.utils import timezone
 from openpyxl import load_workbook
 from openpyxl.utils.datetime import from_excel
@@ -38,10 +39,14 @@ from rest_framework.permissions import SAFE_METHODS
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from booking.capacity import group_capacity_conflicts
 from booking.currency import order_settlement
-from booking.models import Booking, Payment, Reservation, ReservationGroup
+from booking.models import Booking, NotificationDelivery, NotificationTemplate, OrderLoyalty, OrderRevision
+from booking.models import Payment, Reservation, ReservationGroup
 from booking.operations import record_order_revision
+from booking.order_recovery import payment_data, pending_expiry_source
 from Client.models import Client
+from Client.tenant_settings import booking_capacity_recheck_enabled, manual_payment_posting_date_mode
 from booking.order_import.parser import MAX_BYTES, MAX_EXPANDED_BYTES, FileError
 from Control.tenant_memberships import staff_profile
 
@@ -76,7 +81,7 @@ FLAG_LABELS = {
     'multi_bank': '多筆銀行入帳對到同一張訂單（分期或訂金＋尾款？）',
     'amount_mismatch': '金額與應收不同（部分付款、合併付款或手續費？）',
     'paid_date_differs': '系統已付款但入帳日不同，不會覆蓋',
-    'paid_account_differs': '系統已付款但後五碼不同，不會覆蓋',
+    'paid_account_differs': '已付款訂單的後五碼不同，請人工核對',
     'refunded': '此訂單已退款',
     'multi_tail': '銀行摘要有多組末五碼，請人工確認是哪一組',
 }
@@ -396,18 +401,35 @@ class Candidate:
 def candidate_queryset(tenant):
     """Latest-payment candidates of this tenant, annotated with the live base amount and first lesson."""
     latest = Payment.objects.live().filter(reservation_group=OuterRef('reservation_group')).order_by('-created_at', '-pk')
-    base = (Reservation.objects.live().filter(group=OuterRef('reservation_group'))
-            .exclude(status__in=['deleted', 'cancelled']).order_by().values('group')
+    active = Reservation.objects.live().exclude(status__in=['deleted', 'cancelled'])
+    base = (active.filter(group=OuterRef('reservation_group')).order_by().values('group')
             .annotate(total=Sum('payment_amount')).values('total'))
+    capacity_bookings = Booking.objects.live().filter(
+        reservation__group_id=OuterRef('reservation_group_id'), reservation__shared_course_class__isnull=True,
+    ).exclude(reservation__status__in=['deleted', 'cancelled']).filter(
+        Q(course_template__isnull=False) | Q(reservation__course_template__isnull=False),
+    )
     first_lesson = (Booking.objects.live().filter(reservation__group=OuterRef('reservation_group'))
                     .exclude(reservation__status__in=['deleted', 'cancelled'])
                     .order_by().values('reservation__group').annotate(first=Min('date')).values('first'))
+    courses = active.filter(group=OuterRef(OuterRef('reservation_group_id'))).values('course_template_id')
+    confirmations = NotificationTemplate.objects.filter(client=tenant, event='payment_confirmed', is_active=True).filter(
+        Q(campus__isnull=True) | Q(campus_id=OuterRef('reservation_group__campus_id')),
+        Q(course_templates__isnull=True) | Q(course_templates__in=Subquery(courses)),
+    )
     return (
         Payment.objects.live()
         .filter(reservation_group__client=tenant, reservation_group__is_test=False,
                 payment_method='TT', status__in=CANDIDATE_STATUSES)
         .annotate(latest_id=Subquery(latest.values('pk')[:1]), base_amount=Subquery(base),
-                  first_lesson=Subquery(first_lesson))
+                  first_lesson=Subquery(first_lesson),
+                  has_loyalty=Exists(OrderLoyalty.objects.filter(group_id=OuterRef('reservation_group_id'))),
+                  has_active_courses=Exists(active.filter(group_id=OuterRef('reservation_group_id'))),
+                  has_capacity_bookings=Exists(capacity_bookings),
+                  has_collecting_class=Exists(Reservation.objects.live().filter(
+                      group_id=OuterRef('reservation_group_id'), shared_course_class__status='collecting',
+                  )),
+                  has_payment_confirmation=Exists(confirmations))
         .select_related('reservation_group', 'reservation_group__campus')
     )
 
@@ -490,7 +512,7 @@ def classify(row, candidate, tolerance):
     return tier, flags
 
 
-def proposed_changes(row, candidate, tier, flags):
+def proposed_changes(row, candidate, flags):
     payment = candidate.payment
     if 'refunded' in flags or 'amount_mismatch' in flags:
         return []
@@ -502,7 +524,7 @@ def proposed_changes(row, candidate, tier, flags):
     if posted is None or (posted != row.bank_date and not paid):
         changes.append({'field': 'bank_posted_date', 'old': posted.isoformat() if posted else None,
                         'new': row.bank_date.isoformat()})
-    if len(row.tails) == 1 and candidate.tail != row.tails[0] and (not paid or not candidate.tail):
+    if not paid and len(row.tails) == 1 and candidate.tail != row.tails[0]:
         changes.append({'field': 'bank_account', 'old': payment.bank_account or None, 'new': row.tails[0]})
     return changes
 
@@ -551,10 +573,67 @@ def match_rows(rows, candidates, tolerance):
     return payment_rows
 
 
-def match_payload(row, tier, flags, candidate):
+BLOCK_DETAILS = {
+    'loyalty': '改為已付款會結算會員紅利，請人工核對',
+    'payment_confirmation': '此訂單有啟用的付款確認通知範本，請人工核對',
+    'capacity_conflict': '此訂單有名額或時段衝突，請人工核對',
+    'needs_course_recovery': '此訂單需先核對逾期取消的課程，請人工處理',
+    'no_active_courses': '此訂單沒有有效課程，請人工核對',
+    'collecting_class': '團體班仍在湊班中，成班後才能修改付款狀態',
+    'posting_date_disabled': '此租戶已停用入帳日期輸入',
+    'future_posting_date': '入帳日期不可晚於今天（台北時間）',
+    'paid_account_differs': FLAG_LABELS['paid_account_differs'],
+    'paid_account_missing': '已付款訂單的後五碼空白，請人工核對',
+    'refunded': FLAG_LABELS['refunded'],
+    'amount_mismatch': FLAG_LABELS['amount_mismatch'],
+}
+
+
+def posting_date_blockers(row, posting_mode):
+    reasons = []
+    if posting_mode == 'disabled':
+        reasons.append('posting_date_disabled')
+    if row.bank_date > timezone.localdate(timezone=ZoneInfo('Asia/Taipei')):
+        reasons.append('future_posting_date')
+    return reasons
+
+
+def paid_transition_blockers(candidate, recheck_capacity):
+    payment = candidate.payment
+    group = payment.reservation_group
+    reasons = []
+    if payment.has_loyalty:
+        reasons.append('loyalty')
+    if payment.has_payment_confirmation:
+        reasons.append('payment_confirmation')
+    if pending_expiry_source(group, payment):
+        reasons.append('needs_course_recovery')
+    elif not payment.has_active_courses:
+        reasons.append('no_active_courses')
+    if payment.has_collecting_class:
+        reasons.append('collecting_class')
+    if payment_data(payment).get('capacity_conflict') or (
+        not reasons and recheck_capacity and payment.has_capacity_bookings
+        and group_capacity_conflicts(group, paid_only=True)
+    ):
+        reasons.append('capacity_conflict')
+    return reasons
+
+
+def match_payload(row, tier, flags, candidate, status_blockers, posting_mode):
     payment = candidate.payment
     group = payment.reservation_group
     all_flags = sorted(flags | row.flags)
+    proposed = proposed_changes(row, candidate, flags)
+    allowed = allowed_changes(row, candidate, flags, confirm_overwrite=True)
+    blockers = status_blockers if 'status' in allowed else []
+    reasons = [*blockers]
+    if 'bank_posted_date' in allowed:
+        reasons.extend(posting_date_blockers(row, posting_mode))
+    if not allowed:
+        reasons.extend(reason for reason in ('refunded', 'amount_mismatch', 'paid_account_differs') if reason in flags)
+        if not reasons and payment.status == 'paid' and not candidate.tail and row.tails:
+            reasons.append('paid_account_missing')
     return {
         'tier': tier, 'tier_label': TIER_LABELS[tier],
         # Only tail-backed tiers (T1/T2) without any flag can be applied without a human decision.
@@ -569,7 +648,8 @@ def match_payload(row, tier, flags, candidate):
         'expected_amount': candidate.expected,
         'order_created_date': candidate.created.isoformat(),
         'first_lesson_date': candidate.first_lesson.isoformat() if candidate.first_lesson else None,
-        'changes': proposed_changes(row, candidate, tier, flags),
+        'changes': proposed,
+        'blocked_reasons': [{'code': reason, 'detail': BLOCK_DETAILS[reason]} for reason in reasons],
         'flags': all_flags, 'flag_labels': [FLAG_LABELS[flag] for flag in all_flags],
         # Same key as the server's apply check (date + amount + bank row number).
         'applied': _active_entry_for_row(payment, row),
@@ -608,8 +688,17 @@ def build_preview(tenant, statement, tolerance):
     tier_counts = {key: 0 for key in ('T1', 'T2', 'T3', 'T4', 'unmatched')}
     conflict_rows = 0
     rendered = []
+    posting_mode = manual_payment_posting_date_mode(tenant)
+    recheck_capacity = booking_capacity_recheck_enabled(tenant)
+    status_blockers = {}
     for row in rows:
-        matches = [match_payload(row, tier, flags, candidate) for tier, flags, candidate in row.matches]
+        matches = []
+        for tier, flags, candidate in row.matches:
+            payment = candidate.payment
+            if payment.status in ('unpaid', 'pending') and not flags & {'amount_mismatch', 'refunded'}:
+                if payment.pk not in status_blockers:
+                    status_blockers[payment.pk] = paid_transition_blockers(candidate, recheck_capacity)
+            matches.append(match_payload(row, tier, flags, candidate, status_blockers.get(payment.pk, []), posting_mode))
         tier = matches[0]['tier'] if matches else 'unmatched'
         tier_counts[tier] += 1
         flags = sorted({flag for match in matches for flag in match['flags']})
@@ -658,8 +747,8 @@ APPLY_FIELDS = ('status', 'bank_account', 'bank_posted_date')
 MAX_APPLY_ROWS = 200
 RECENT_LIMIT = 50
 MAX_RECENT_LIMIT = 200
-REVERT_STATUS_NOTE = ('已送出的付款確認通知不會收回，已排程但還沒送出的也不會取消（之後仍可能寄出）；'
-                      '已建立的名額衝突紀錄保留。')
+SETTLEMENT_KEYS = ('settlement', 'settlement_confirmations')
+LEGACY_REVERT_REASON = '舊版套用缺少副作用紀錄，請人工核對付款確認通知、會員紅利及名額衝突'
 
 
 class ApplyRejected(Exception):
@@ -752,15 +841,13 @@ def parse_apply_item(item):
     }
 
 
-def allowed_changes(row, candidate, tier, flags, confirm_overwrite):
+def allowed_changes(row, candidate, flags, confirm_overwrite):
     """What the preview proposes, plus explicitly confirmed overwrites of an already-paid payment."""
-    changes = {change['field']: change['new'] for change in proposed_changes(row, candidate, tier, flags)}
+    changes = {change['field']: change['new'] for change in proposed_changes(row, candidate, flags)}
     payment = candidate.payment
     if confirm_overwrite and payment.status == 'paid' and not flags & {'refunded', 'amount_mismatch'}:
         if payment.bank_posted_date and payment.bank_posted_date != row.bank_date:
             changes['bank_posted_date'] = row.bank_date.isoformat()
-        if candidate.tail and len(row.tails) == 1 and candidate.tail != row.tails[0]:
-            changes['bank_account'] = row.tails[0]
     return changes
 
 
@@ -781,13 +868,13 @@ def _run_status_path(group, request, payment_status, data):
     change = ManualPaymentStatusChange(group, user=request.user, tenant=request.tenant,
                                        payment_status=payment_status, data=data)
     try:
-        error = change.validate()
+        error = change.validate(payment_only=True)
     except ValidationError as exc:
         detail = exc.detail[0] if isinstance(exc.detail, list) and exc.detail else exc.detail
         raise ApplyRejected('status_path_rejected', str(detail)) from None
     if error is not None:
         raise ApplyRejected('status_path_rejected', str(error.data.get('msg') or '付款狀態無法變更'))
-    change.save()
+    change.save(payment_only=True)
     return change
 
 
@@ -833,6 +920,8 @@ def apply_one(request, parsed, tolerance):
     if candidate is None:
         raise ApplyRejected('not_candidate', '此付款不在銀行對帳範圍（非台幣、已過期或狀態不符），不能套用')
     row = parsed['row']
+    if _active_entry_for_row(payment, row):
+        raise ApplyRejected('bank_row_already_applied', '這筆銀行入帳已套用到此訂單')
     result = classify(row, candidate, tolerance)
     if result is None:
         raise ApplyRejected('no_longer_matches', '此訂單已不符合這筆銀行入帳（金額或日期已變），請重新預覽')
@@ -848,24 +937,34 @@ def apply_one(request, parsed, tolerance):
                  | ({'multi_tail'} if len(row.tails) > 1 else set()))
     if (tier in ('T3', 'T4') or all_flags) and not parsed['confirm_suggestion']:
         raise ApplyRejected('needs_confirmation', '此列只是建議（T3／T4 或有旗標），必須逐筆勾選並確認')
-    allowed = allowed_changes(row, candidate, tier, flags, parsed['confirm_overwrite'])
+    allowed = allowed_changes(row, candidate, flags, parsed['confirm_overwrite'])
+    if payment.status == 'paid' and parsed['requested'].keys() - {'bank_posted_date'}:
+        raise ApplyRejected('paid_date_only', '已付款訂單只能變更入帳日，後五碼請人工核對')
     if not allowed:
         raise ApplyRejected('nothing_to_apply', '此列沒有可套用的變更（已退款、金額不符或資料已一致）')
     if parsed['requested'] != allowed:
         raise ApplyRejected('changes_differ', '要套用的內容和系統重新計算的不同，請重新預覽')
 
-    restore_hint = False
+    status_changed = 'status' in allowed
+    reasons = paid_transition_blockers(candidate, booking_capacity_recheck_enabled(tenant)) if status_changed else []
+    if 'bank_posted_date' in allowed:
+        reasons.extend(posting_date_blockers(row, manual_payment_posting_date_mode(tenant)))
+    if reasons:
+        raise ApplyRejected('unsafe_to_revert', '；'.join(BLOCK_DETAILS[reason] for reason in reasons))
+    original_payload = payment_data(payment)
     if 'bank_account' in allowed:
         payment.bank_account = allowed['bank_account']
         payment.save(update_fields=['bank_account', 'updated_at'])
     if 'status' in allowed or 'bank_posted_date' in allowed:
         data = {'bank_posted_date': allowed['bank_posted_date']} if 'bank_posted_date' in allowed else {}
-        restore_hint = _run_status_path(group, request, 'paid', data).recovery_hint
+        _run_status_path(group, request, 'paid', data)
     payment = Payment.objects.get(pk=payment.pk)
     after = payment_values(payment)
+    applied_at = timezone.now()
     entry = {
         'id': uuid.uuid4().hex[:16],
-        'applied_at': timezone.now().isoformat(),
+        'applied_at': applied_at.isoformat(),
+        'payment_updated_at': applied_at.isoformat(),
         'applied_by_id': request.user.pk,
         'applied_by': request.user.get_username(),
         'bank_row': row.row_number, 'bank_date': row.bank_date.isoformat(), 'amount': row.amount,
@@ -873,15 +972,23 @@ def apply_one(request, parsed, tolerance):
         'before': before, 'after': after,
         'reverted_at': None, 'reverted_by_id': None, 'reverted_by': None,
     }
-    payload = payment.DataJSON if isinstance(payment.DataJSON, dict) else {}
-    payment.DataJSON = {**payload, 'bank_reconcile': [*reconcile_entries(payment), entry]}
-    payment.save(update_fields=['DataJSON', 'updated_at'])
-    record_order_revision(group, user=request.user, change_type='modify',
-                          reason=f'銀行對帳套用（銀行檔第 {row.row_number} 列，{tier}）')
+    payload = payment_data(payment)
+    revision = record_order_revision(group, user=request.user, change_type='modify',
+                                     reason=f'銀行對帳套用（銀行檔第 {row.row_number} 列，{tier}）')
+    if status_changed:
+        entry['status_revert'] = {
+            'revision_version': revision.version,
+            'before': settlement_values(original_payload),
+            'after': settlement_values(payload),
+        }
+    Payment.objects.filter(pk=payment.pk).update(
+        DataJSON={**payload, 'bank_reconcile': [*reconcile_entries(payment), entry]},
+        updated_at=applied_at,
+    )
     return {
         'status': 'applied', 'entry_id': entry['id'], 'tier': tier, 'before': before, 'after': after,
         'order_id': group.pk, 'order_number': group.order_number or str(group.pk),
-        'restore_expired_courses': restore_hint,
+        'restore_expired_courses': False,
     }
 
 
@@ -923,6 +1030,40 @@ def apply_rows(request, items, tolerance):
     return results
 
 
+def settlement_values(payload):
+    return {key: payload[key] for key in SETTLEMENT_KEYS if key in payload}
+
+
+def status_revert_blocker(payment, entry):
+    if entry['before']['status'] == entry['after']['status']:
+        return ''
+    guard = entry.get('status_revert')
+    if guard is None:
+        return LEGACY_REVERT_REASON
+    if payment.has_loyalty:
+        return '此訂單已有會員紅利紀錄，請人工核對'
+    if payment.last_payment_confirmation and payment.last_payment_confirmation.isoformat() >= entry['applied_at']:
+        return '套用後已有付款確認通知，請人工核對'
+    if payment.latest_revision_version != guard['revision_version']:
+        return '套用後訂單已有後續異動，請人工核對'
+    if settlement_values(payment_data(payment)) != guard['after']:
+        return '套用後的結算資料已有異動，請人工核對'
+    return ''
+
+
+def with_revert_guards(payments):
+    group_ref = OuterRef('reservation_group_id')
+    revisions = OrderRevision.all_objects.filter(group_id=group_ref).order_by('-version')
+    confirmations = NotificationDelivery.objects.filter(group_id=group_ref, template__event='payment_confirmed').exclude(
+        status='cancelled',
+    ).order_by('-created_at')
+    return payments.annotate(
+        has_loyalty=Exists(OrderLoyalty.objects.filter(group_id=group_ref)),
+        latest_revision_version=Subquery(revisions.values('version')[:1]),
+        last_payment_confirmation=Subquery(confirmations.values('created_at')[:1]),
+    )
+
+
 def revert_entry(request, payment_id, entry_id):
     """Restore one applied entry. Returns (status_code, body)."""
     group, payment = _locked_payment(request.tenant, payment_id)
@@ -941,33 +1082,45 @@ def revert_entry(request, payment_id, entry_id):
     differences = _differences(current, entry['after'])
     if differences:
         return 409, {'detail': '套用後此付款已被修改，不能還原：' + '；'.join(differences), 'code': 'changed_after_apply'}
+    if entry.get('payment_updated_at', payment.updated_at.isoformat()) != payment.updated_at.isoformat():
+        return 409, {'detail': '套用後此付款已被修改，不能還原', 'code': 'changed_after_apply'}
+    payment = with_revert_guards(Payment.objects.filter(pk=payment.pk)).get()
+    blocked = status_revert_blocker(payment, entry)
+    if blocked:
+        return 409, {'detail': blocked, 'code': 'unsafe_to_revert'}
     before = entry['before']
-    notes = []
     try:
         with transaction.atomic():
+            payload = payment_data(payment).copy()
             if before['status'] != current['status']:
                 _run_status_path(group, request, before['status'], {})
-                notes.append(REVERT_STATUS_NOTE)
-            payment = Payment.objects.select_for_update().get(pk=payment.pk)
-            payment.bank_account = before['bank_account'] or None
-            payment.bank_posted_date = date.fromisoformat(before['bank_posted_date']) if before['bank_posted_date'] else None
+                payment.status = before['status']
+                for key in SETTLEMENT_KEYS:
+                    payload.pop(key, None)
+                payload.update(entry['status_revert']['before'])
+            fields = ['DataJSON', 'updated_at']
+            if before['bank_account'] != current['bank_account']:
+                payment.bank_account = before['bank_account'] or None
+                fields.append('bank_account')
+            if before['bank_posted_date'] != current['bank_posted_date']:
+                payment.bank_posted_date = date.fromisoformat(before['bank_posted_date']) if before['bank_posted_date'] else None
+                fields.append('bank_posted_date')
             stamp = {'reverted_at': timezone.now().isoformat(), 'reverted_by_id': request.user.pk,
                      'reverted_by': request.user.get_username()}
-            payload = payment.DataJSON if isinstance(payment.DataJSON, dict) else {}
             payment.DataJSON = {**payload, 'bank_reconcile': [
                 {**item, **stamp} if item.get('id') == entry_id else item for item in reconcile_entries(payment)
             ]}
-            payment.save(update_fields=['bank_account', 'bank_posted_date', 'DataJSON', 'updated_at'])
+            payment.save(update_fields=fields)
             record_order_revision(group, user=request.user, change_type='modify',
                                   reason=f'銀行對帳還原（銀行檔第 {entry.get("bank_row")} 列）')
     except ApplyRejected as exc:
         return 409, {'detail': f'付款狀態無法還原：{exc.detail}', 'code': exc.code}
-    return 200, {'status': 'reverted', 'entry_id': entry_id, 'restored': payment_values(payment), 'notes': notes}
+    return 200, {'status': 'reverted', 'entry_id': entry_id, 'restored': payment_values(payment), 'notes': []}
 
 
 def recent_entries(tenant, limit):
     latest = Payment.objects.live().filter(reservation_group=OuterRef('reservation_group')).order_by('-created_at', '-pk')
-    payments = (Payment.objects.live()
+    payments = (with_revert_guards(Payment.objects.live())
                 .filter(reservation_group__client=tenant, DataJSON__has_key='bank_reconcile')
                 .annotate(latest_id=Subquery(latest.values('pk')[:1]))
                 .select_related('reservation_group', 'reservation_group__campus')
@@ -984,8 +1137,11 @@ def recent_entries(tenant, limit):
                 blocked = '已還原'
             elif payment.latest_id != payment.pk:
                 blocked = '已有較新的付款紀錄'
-            elif _differences(current, entry['after']):
+            elif (_differences(current, entry['after'])
+                  or entry.get('payment_updated_at', payment.updated_at.isoformat()) != payment.updated_at.isoformat()):
                 blocked = '套用後已被修改'
+            else:
+                blocked = status_revert_blocker(payment, entry)
             rows.append({
                 'entry_id': entry.get('id'), 'payment_id': payment.pk,
                 'order_id': group.pk, 'order_number': group.order_number or str(group.pk),

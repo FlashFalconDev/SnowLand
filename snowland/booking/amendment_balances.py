@@ -143,10 +143,12 @@ def process_balance(group, actor, data, *, staff=False, scope=None, workflow=Fal
                     and not user_has_admin_permission(actor, 'order_refunds', group.client)):
                 raise PermissionDenied('部分取消的差額退款須同時具備取消與退款權限。')
             if not data.get('confirmed'):raise serializers.ValidationError({'confirmed':'請確認已於系統外完成實際退款，這裡只記錄核對結果'})
-            if row.is_resort_negotiated and -row.balance_amount > available_refund(
-                group, payment, 'TWD', require_receipt=True,
+            currency, amount = cash_amount(row)
+            if row.requires_confirmed_receipt and -amount > available_refund(
+                group, payment, currency, require_receipt=True,
             ):
-                raise NotificationConflict('協商退款超過可確認的實收餘額，請先核對原收款及已結清差額。')
+                label = '協商退款' if row.is_resort_negotiated else '退款金額'
+                raise NotificationConflict(f'{label}超過可確認的實收餘額，請先核對原收款及已結清差額。')
             row.status='settled'
         else:raise NotificationConflict('目前差額狀態不能執行這項核對，請重新載入')
     else:

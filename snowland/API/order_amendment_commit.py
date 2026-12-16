@@ -44,7 +44,7 @@ class AmendmentConfirmInput(AmendmentQuoteInput):
         return value
 
 
-def amendment_summary(row,duplicate=False):
+def amendment_summary(row,duplicate=False,include_fee_backfill=True):
     from booking.amendment_notifications import notice_receipt
     document_notice=' 課程變更的舊文件已留底；已簽學員須重新簽署，已投保者請行政重新核對。' if row.revision.member_document_revisions.exists() else ''
     preserved_balances=row.before_snapshot.get('preserved_balances',[])
@@ -55,7 +55,7 @@ def amendment_summary(row,duplicate=False):
         'difference_amount':row.difference_amount,'balance_amount':row.balance_amount,'status':row.status,
         'preserved_balances':preserved_balances,'resort_changes':row.before_snapshot.get('resort_changes',[]),
         'participant_changes':row.participant_changes,'bank_snapshot':row.bank_snapshot,'duplicate':duplicate,
-        'original_coach_fee_backfills': row.before_snapshot.get('original_coach_fee_backfills', []),
+        'original_coach_fee_backfills': row.before_snapshot.get('original_coach_fee_backfills', []) if include_fee_backfill else [],
         **({'adjustment_details': adjustment_details} if adjustment_details else {}),
         'notification_status':notice_receipt(row)['email'],'notification':notice_receipt(row),
         'notice':'訂單修改已留底；通知狀態另列，系統沒有執行收款或退款。'+document_notice}
