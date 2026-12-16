@@ -516,6 +516,15 @@ import type { ForeignPaymentCurrency, PaymentCurrency } from '../../utils/settle
 export interface OrderAmendmentCourse {
   booking_id: number | null; template_id: number; date: string; start_time: string; end_time: string
 }
+export interface OriginalCoachFeeInput {
+  amount: number
+  reason: string
+}
+export interface OriginalCoachFeeSplit extends OriginalCoachFeeInput {
+  reservation_id: number
+  course_fee: number
+  lessons: { booking_id: number; course_fee: number; coach_fee: number }[]
+}
 export interface OrderAmendmentItem {
   reservation_id: number
   resort_id?: number
@@ -527,6 +536,7 @@ export interface OrderAmendmentItem {
   equipment_assistance_time_slot_id?: number | null
   is_preferred_coach?: boolean; preferred_coach_id?: number | null
   reprice_coach_fee?: boolean
+  original_coach_fee?: OriginalCoachFeeInput
   replacement_coach_id?: number
   discount_amount?: number
   retained_member_ids?: number[]
@@ -552,7 +562,7 @@ export interface OrderAmendmentQuote {
   negotiated_difference?: Pick<NegotiatedResortDetails, 'system_amount' | 'amount'>
   balance_amount?: number
   previous_total: number; new_total: number; difference_amount: number
-  status: 'preview_only'; notice: string; quote_token: string
+  status: 'preview_only'; notice: string; quote_token: string | null
   items: {
     reservation_id: number; number_of_people: number; language: string; equipment: string | null
     is_preferred_coach: boolean; preferred_coach_id: number | null
@@ -564,6 +574,8 @@ export interface OrderAmendmentQuote {
     previous_amount: number; new_amount: number; price_basis_changed: boolean
     price_mode: 'standard' | 'preserve' | 'coach_fee' | 'addon_fees'
     coach_fee_change: { previous_fee: number; new_fee: number; difference_amount: number } | null
+    original_coach_fee?: OriginalCoachFeeSplit
+    fee_review_blocker?: string
     participant_review_required: boolean; discount_changed: boolean
     waiver_resign_count: number; insurance_recheck_count: number
     retained_member_ids: number[] | null; ability_level_counts: Record<string, number> | null
@@ -613,6 +625,8 @@ export async function fetchOrderAmendmentOptions(orderId: number): Promise<Order
   return result.data
 }
 export interface OrderAmendmentResult {
+  order?: Order
+  original_coach_fee_backfills?: OriginalCoachFeeSplit[]
   settlement?: AmendmentSettlement
   adjustment_details?: OrderAdjustmentDetails
   preserved_balances?: PreservedAmendmentBalance[]
