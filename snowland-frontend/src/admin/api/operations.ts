@@ -142,7 +142,11 @@ type StaffBookingLinkEdit = { cart_snapshot: CartItem[]; snapshot_version: numbe
 
 export type InsuranceProcessingStatus = 'pending' | 'checking' | 'processing' | 'insured' | 'ineligible'
 
+export interface InsuranceExtraDay { date: string; note: string }
+
 export interface InsuranceRecord {
+  insurance_sync_pending?: { reason: string; label: string; seen: string[] } | null
+  order_extra_days?: InsuranceExtraDay[]
   can_remind: boolean
   can_mark_complete: boolean
   can_process_insurance?: boolean
@@ -162,6 +166,7 @@ export interface InsuranceOrderSummary {
   order_id: number; sn: string; order_number: string; campus_name: string
   order_course_dates: string[]; order_pending_count: number; order_cutoff_missing_count: number
   order_unbuilt_count: number; order_learner_count: number
+  order_extra_days?: InsuranceExtraDay[]; order_addable_days?: string[]; order_extra_days_locked?: boolean
 }
 
 export interface InsuranceRecordDetail extends InsuranceRecord {
@@ -298,15 +303,25 @@ export async function fetchInsuranceRecords(query: InsuranceRecordQuery) {
   const { data } = await adminApi.get('/insurance-records/', { params: insuranceRecordParams(query) }) as unknown as DetailResponse<{
     list: InsuranceRecord[]; insurance_eligibility_enabled?: boolean; total?: number; page?: number; total_pages?: number
     base_total?: number; calendar?: Record<string, InsuranceDayCounts>
-    order_summaries?: InsuranceOrderSummary[]; listed_order_ids?: number[]; day_order_ids?: number[]
+    order_summaries?: InsuranceOrderSummary[]; can_manage_extra_days?: boolean; listed_order_ids?: number[]; day_order_ids?: number[]
   }>
   const rows = data?.list ?? []
   return {
     rows, eligibilityEnabled: data?.insurance_eligibility_enabled === true,
     total: data?.total ?? rows.length, page: data?.page ?? query.page, totalPages: data?.total_pages ?? 1,
     baseTotal: data?.base_total ?? rows.length, calendar: data?.calendar ?? {},
-    orders: data?.order_summaries ?? [], listedOrderIds: data?.listed_order_ids ?? [], dayOrderIds: data?.day_order_ids ?? [],
+    orders: data?.order_summaries ?? [], canManageExtraDays: data?.can_manage_extra_days === true, listedOrderIds: data?.listed_order_ids ?? [], dayOrderIds: data?.day_order_ids ?? [],
   }
+}
+
+export async function saveInsuranceExtraDay(data: { order_id: number; date: string; selected: boolean }) {
+  await adminApi.post('/insurance-records/extra-days/', data)
+}
+
+// 只結束承辦畫面上看到的標記（seen）；之後新增的標記仍留在待處理。
+export async function resolveInsuranceSyncPending(id: number, seen: string[]) {
+  const { data } = await adminApi.post(`/insurance-records/${id}/sync-reviewed/`, { seen }) as unknown as DetailResponse<{ has_new_markers?: boolean }>
+  return { hasNewMarkers: data?.has_new_markers === true }
 }
 
 export async function exportInsuranceRecords(status: string, includeIneligible: boolean, processingStatus: string, date: string, search: string) {
