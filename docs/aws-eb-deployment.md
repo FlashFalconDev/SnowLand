@@ -118,11 +118,15 @@ ALB 健康檢查設定為 `/healthz/`，成功碼僅 `200`。路由不要求登�
 
 - 「訂單成立」「付款完成」等通知只會建立 `scheduled` 紀錄，必須由排程寄出。`.ebextensions/05_send_due_emails.config` 每 5 分鐘執行 `send_due_notification_emails`（flock、timeout 240s），只寄已到期且已排入的 Email，不取消訂單、不重試 failed。
 - 起始時間 `SNOWLAND_EMAIL_SEND_NOT_BEFORE`（含時區的 ISO 時間，例如 `2026-12-17T09:00:00+08:00`）沒設或格式錯誤時一封都不寄。只寄 `scheduled_at` 不早於此時間的信，部署本身不會寄出積壓信。
-- 積壓信（起始時間之前、停在 scheduled 的信）用 `resolve_email_backlog` 處理，預設 dry-run 只印彙總數字。範圍只含 `order_created`、`payment_confirmed`，其他事件不動、另列筆數。每單分四類（加總＝範圍總數）：
-  - 補寄（resend）：有任一未取消課程日期 >= 今天（台北）、已付款（最新未軟刪付款紀錄）。
-  - 取消（cancel）：課都上完，或訂單取消／沒有有效課程（已排除軟刪堂次、cancelled/deleted 預約、取消或軟刪共用班）。
-  - 未付款（unpaid）：兩邊都不動，dry-run 列筆數與單號。
-  - `--action cancel` 只取消 cancel 類；`--action resend` 只補寄 resend 類。
-  - 取消不寄：`python manage.py resolve_email_backlog --action cancel --before <ISO> --record <檔> --apply`
-  - 回復：`python manage.py resolve_email_backlog --action restore --record <檔> --apply`
-  - 補寄（每次一批，不重試）：`python manage.py resolve_email_backlog --action resend --before <ISO> --limit 50 --apply`
+- 寄信 cron 用獨立腳本 `.platform/run_send_due_emails.sh`（固定只跑 `send_due_notification_emails`，不經過 `run_payment_expiry.sh`，所以版本回退也不會變成取消未付款單）；`run_payment_expiry.sh` 保持原狀。
+- 每封信寄之前先在訂單鎖內重新檢查並把狀態改 `sending` 後提交，之後才寄（SMTP 期間不持有鎖）：最多寄一次、不重試。程序中斷而卡在 `sending` 的信不會自動重寄，指令輸出 `stuck_sending=N` 列出筆數，由人工確認。
+- 積壓信（起始時間之前、停在 scheduled 的信）用 `resolve_email_backlog` 處理，必填 `--client-code`（只動該租戶），預設 dry-run 只印彙總數字。`--before` 不得晚於 `SNOWLAND_EMAIL_SEND_NOT_BEFORE`（有設定時）。範圍只含 `order_created`、`payment_confirmed`，其他事件不動、另列筆數。每單分四類（加總＝範圍總數）：
+  - 補寄（resend）：有效課程（排除軟刪堂次、cancelled/deleted 預約、取消或軟刪共用班）最後一堂 >= 今天（台北）、已付款。
+  - 課上完（done）：有效課程都已結束、已付款。
+  - 取消或無有效課（cancel）：訂單取消／軟刪，或只剩軟刪堂次、沒有有效課程。
+  - 未付款（unpaid）：不動，dry-run 列筆數與單號。
+  - 停用模板的積壓信另列 `inactive_template`：補寄不寄、取消可取消。
+  - `--action cancel` 取消 done + cancel 類；`--action resend` 只補寄 resend 類。實際執行時在訂單鎖內重新分類，分類已變就跳過。
+  - 取消不寄：`python manage.py resolve_email_backlog --client-code <租戶> --action cancel --before <ISO> --record <新檔> --apply`（紀錄檔已存在會拒絕，不覆寫）
+  - 回復：`python manage.py resolve_email_backlog --client-code <租戶> --action restore --record <檔> --apply`
+  - 補寄（每次一批，不重試）：`python manage.py resolve_email_backlog --client-code <租戶> --action resend --before <ISO> --limit 50 --apply`

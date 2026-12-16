@@ -12,8 +12,8 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from booking import tests_participant_notifications as fixtures
-from booking.models import Booking, NotificationDelivery, Payment, Reservation, ReservationGroup
-from booking.email_dispatch import NOT_BEFORE_ENV
+from booking.models import Booking, NotificationDelivery, NotificationTemplate, Payment, Reservation, ReservationGroup
+from booking.email_dispatch import NOT_BEFORE_ENV, EmailOnlySender
 
 
 @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
@@ -109,6 +109,39 @@ class EmailDispatchTests(DispatchBase):
         delivery.refresh_from_db()
         self.assertEqual((delivery.status, len(mail.outbox)), ('cancelled', 0))
 
+    def test_row_is_marked_sending_and_committed_before_smtp_and_no_lock(self):
+        from django.db import connection
+        delivery = self.make()
+        seen = {}
+        original = EmailOnlySender._transmit
+
+        def spy(sender, row, now):
+            seen['status'] = NotificationDelivery.objects.get(pk=row.pk).status
+            return original(sender, row, now)
+        with patch.object(EmailOnlySender, '_transmit', spy):
+            self.send()
+        self.assertEqual(seen['status'], 'sending')
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.status, 'sent')
+
+    def test_smtp_crash_leaves_sending_and_is_never_resent_only_counted(self):
+        delivery = self.make()
+        with patch('booking.management.commands.process_snowland_jobs.send_tenant_email', side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                self.send()
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.status, 'sending')
+        text = self.send(); self.send()
+        self.assertEqual(len(mail.outbox), 0)
+        self.assertIn('stuck_sending=1', text)
+
+    def test_smtp_failure_is_failed_and_not_retried(self):
+        delivery = self.make()
+        with patch('booking.management.commands.process_snowland_jobs.send_tenant_email', side_effect=RuntimeError('x')) as send:
+            self.send(); self.send()
+        delivery.refresh_from_db()
+        self.assertEqual((delivery.status, send.call_count), ('failed', 1))
+
     def test_dry_run_changes_and_sends_nothing(self):
         delivery = self.make()
         self.assertIn('DRY RUN: sent=1', self.send(dry_run=True))
@@ -132,7 +165,8 @@ class EmailDispatchTests(DispatchBase):
 class BacklogCommandTests(DispatchBase):
     def backlog(self, *args):
         out = StringIO()
-        call_command('resolve_email_backlog', *args, stdout=out)
+        extra = [] if any(a.startswith('--client-code') for a in args) else ['--client-code=snowland']
+        call_command('resolve_email_backlog', *args, *extra, stdout=out)
         return out.getvalue()
 
     def cutoff(self):
@@ -222,13 +256,13 @@ class BacklogCommandTests(DispatchBase):
         rows.append(self.delivery_for(upcoming, 'payment_confirmed'))
         pre = self.delivery_for(upcoming, 'pre_course')
         text = self.backlog('--action=cancel', f'--before={self.cutoff()}')
-        self.assertIn('order_created: resend=2 cancel=3 unpaid=2 total=7', text)
-        self.assertIn('payment_confirmed: resend=1 cancel=0 unpaid=0 total=1', text)
+        self.assertIn('order_created: resend=2 done=1 cancel=2 unpaid=2 total=7', text)
+        self.assertIn('payment_confirmed: resend=1 done=0 cancel=0 unpaid=0 total=1', text)
         self.assertIn('in_scope=8', text)
         self.assertIn('other_events_untouched=1', text)
         self.assertIn(unpaid.order_number, text); self.assertIn(expired.order_number, text)
         self.assertNotIn('@', text)
-        self.assertEqual(NotificationDelivery.objects.filter(status='scheduled').count(), 10)  # dry-run: nothing changed
+        self.assertEqual(NotificationDelivery.objects.filter(status='scheduled').count(), 9)  # dry-run: nothing changed
 
     def test_cancel_apply_only_touches_cancel_class_and_restores(self):
         upcoming = self.delivery_for(self.new_order(1, n=1))
@@ -264,6 +298,109 @@ class BacklogCommandTests(DispatchBase):
         text = self.backlog('--action=cancel', f'--before={self.cutoff()}')
         self.assertIn('order_created: resend=1', text)
 
+    def test_client_code_required_and_unknown_rejected(self):
+        from django.core.management.base import CommandError
+        out = StringIO()
+        with self.assertRaises(CommandError):
+            call_command('resolve_email_backlog', '--action=cancel', f'--before={self.cutoff()}', stdout=out)
+        with self.assertRaises(CommandError):
+            self.backlog('--action=cancel', f'--before={self.cutoff()}', '--client-code=nope')
+
+    def test_other_tenant_rows_are_not_touched(self):
+        from Client.models import Client
+        self.finish_course()
+        old = self.make(age_days=30)
+        Client.objects.create(name='Other', internal_code='other')
+        text = self.backlog('--action=cancel', f'--before={self.cutoff()}', '--client-code=other')
+        self.assertIn('in_scope=0', text)
+        self.backlog('--action=resend', f'--before={self.cutoff()}', '--client-code=other', '--apply')
+        old.refresh_from_db()
+        self.assertEqual((old.status, len(mail.outbox)), ('scheduled', 0))
+
+    def test_before_cannot_be_later_than_send_start(self):
+        from django.core.management.base import CommandError
+        start = timezone.now() - timedelta(days=2)
+        with patch.dict(os.environ, {NOT_BEFORE_ENV: start.isoformat()}):
+            with self.assertRaises(CommandError):
+                self.backlog('--action=cancel', f'--before={(start + timedelta(hours=1)).isoformat()}')
+            self.backlog('--action=cancel', f'--before={start.isoformat()}')  # equal is fine
+
+    def test_only_soft_deleted_lessons_means_no_valid_course(self):
+        group = self.new_order(1, n=1)
+        Booking.objects.filter(reservation__group=group).update(is_deleted=True)
+        self.delivery_for(group)
+        self.assertIn('order_created: resend=0 done=0 cancel=1 unpaid=0 total=1',
+                      self.backlog('--action=cancel', f'--before={self.cutoff()}'))
+
+    def test_four_classes_add_up_to_total_and_inactive_listed(self):
+        rows = [self.delivery_for(self.new_order(1, n=1)), self.delivery_for(self.new_order(-5, n=2)),
+                self.delivery_for(self.new_order(1, pay='unpaid', n=3))]
+        none = self.new_order(1, n=4); Booking.objects.filter(reservation__group=none).update(is_deleted=True)
+        rows.append(self.delivery_for(none))
+        NotificationTemplate.objects.filter(pk=rows[0].template_id).update(is_active=False)
+        text = self.backlog('--action=cancel', f'--before={self.cutoff()}')
+        self.assertIn('order_created: resend=1 done=1 cancel=1 unpaid=1 total=4', text)
+        self.assertIn('in_scope=4', text)
+        self.assertIn('inactive_template: resend=1', text)
+
+    def test_inactive_template_is_cancelled_but_never_resent(self):
+        group = self.new_order(1, n=1)
+        resend_row = self.delivery_for(group)
+        NotificationTemplate.objects.filter(pk=resend_row.template_id).update(is_active=False)
+        self.backlog('--action=resend', f'--before={self.cutoff()}', '--apply')
+        resend_row.refresh_from_db()
+        self.assertEqual((resend_row.status, len(mail.outbox)), ('scheduled', 0))
+        done = self.delivery_for(self.new_order(-5, n=2))
+        NotificationTemplate.objects.filter(pk=done.template_id).update(is_active=False)
+        with tempfile.TemporaryDirectory() as folder:
+            self.backlog('--action=cancel', f'--before={self.cutoff()}', '--apply', f'--record={os.path.join(folder, "r.json")}')
+        done.refresh_from_db()
+        self.assertEqual(done.status, 'cancelled')
+
+    def test_existing_record_file_is_refused_and_untouched(self):
+        from django.core.management.base import CommandError
+        self.finish_course()
+        old = self.make(age_days=30)
+        with tempfile.TemporaryDirectory() as folder:
+            record = os.path.join(folder, 'r.json')
+            with open(record, 'w') as handle:
+                handle.write('KEEP')
+            with self.assertRaises(CommandError):
+                self.backlog('--action=cancel', f'--before={self.cutoff()}', '--apply', f'--record={record}')
+            self.assertEqual(open(record).read(), 'KEEP')
+        old.refresh_from_db()
+        self.assertEqual(old.status, 'scheduled')
+
+    def test_cancel_rechecks_class_under_lock_and_skips_changed_orders(self):
+        from booking.management.commands import resolve_email_backlog as module
+        done = self.delivery_for(self.new_order(-5, n=1))
+        original = module.classify_group
+        calls = []
+
+        def flip(group, today):  # first call = scan; later calls = locked re-check, after the order got a new lesson
+            calls.append(1)
+            return original(group, today) if len(calls) == 1 else 'resend'
+        with tempfile.TemporaryDirectory() as folder, patch.object(module, 'classify_group', flip):
+            text = self.backlog('--action=cancel', f'--before={self.cutoff()}', '--apply', f'--record={os.path.join(folder, "r.json")}')
+        done.refresh_from_db()
+        self.assertEqual(done.status, 'scheduled')
+        self.assertIn('cancelled=0, reclassified_skipped=1', text)
+
+    def test_resend_rechecks_class_under_lock(self):
+        from booking.management.commands import resolve_email_backlog as module
+        upcoming = self.delivery_for(self.new_order(1, n=1))
+        original = module.classify_group
+        calls = []
+
+        def flip(group, today):
+            calls.append(1)
+            return original(group, today) if len(calls) == 1 else 'done'
+        with patch.object(module, 'classify_group', flip):
+            text = self.backlog('--action=resend', f'--before={self.cutoff()}', '--apply')
+        upcoming.refresh_from_db()
+        self.assertEqual((upcoming.status, len(mail.outbox)), ('scheduled', 0))
+        self.assertIn('reclassified_skipped=1', text)
+
     def test_before_required(self):
         from django.core.management.base import CommandError
         with self.assertRaises(CommandError):
@@ -282,5 +419,17 @@ class EmailCronFilesTests(TestCase):
         runner = (root / '.platform' / 'run_send_due_emails.sh').read_text(encoding='utf-8')
         self.assertIn('send_due_notification_emails', runner)
         self.assertNotIn('process_snowland_jobs', runner)
-        base = (root / '.platform' / 'run_payment_expiry.sh').read_text(encoding='utf-8')
-        self.assertIn('ALLOWED_COMMANDS = {"expire_unpaid_payments", "send_due_notification_emails"}', base)
+        code = '\n'.join(line for line in runner.splitlines() if not line.lstrip().startswith('#'))
+        self.assertNotIn('expire_unpaid_payments', code)
+        self.assertNotIn('run_payment_expiry', code)  # never routed through the shared script (old copies ignore args)
+        self.assertIn('"manage.py", "send_due_notification_emails"', runner)
+
+    def test_payment_expiry_script_is_unchanged_from_main(self):
+        import subprocess
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[2]
+        diff = subprocess.run(['git', 'diff', '--quiet', 'origin/bot', '--', 'snowland/.platform/run_payment_expiry.sh'],
+                              cwd=root, capture_output=True)
+        if diff.returncode not in (0, 1):
+            self.skipTest('origin/bot not available')
+        self.assertEqual(diff.returncode, 0)

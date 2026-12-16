@@ -8,6 +8,7 @@ class Command(BaseCommand):
     help = (
         'Send only already-due, already-scheduled Email notices. Needs '
         f'{NOT_BEFORE_ENV} (ISO time with UTC offset); older rows are never sent. '
+        'Each row is marked sending before the send, so it is sent at most once. '
         'No order cancellation, previews, reminders, payroll, Instagram or failed retries.'
     )
 
@@ -24,4 +25,5 @@ class Command(BaseCommand):
         sender.window_start = start
         sent, failed, skipped = sender.run(timezone.now(), dry_run=options['dry_run'], limit=max(options['limit'], 0))
         mode = 'DRY RUN' if options['dry_run'] else 'DONE'
-        self.stdout.write(f'{mode}: sent={sent}, failed={failed}, skipped={skipped}')
+        self.stdout.write(f'{mode}: sent={sent}, failed={failed}, skipped={skipped}, '
+                          f'stuck_sending={sender.stuck_count()} (never re-sent automatically)')

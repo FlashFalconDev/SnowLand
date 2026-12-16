@@ -5,7 +5,7 @@ source /var/app/venv/*/bin/activate
 
 # EB secret environment variables are unavailable through get-config. Read the
 # serving process and the fallback file as data inside Python.
-exec python - "${1:-expire_unpaid_payments}" <<'PY'
+exec python - <<'PY'
 import os
 from pathlib import Path
 import re
@@ -13,11 +13,6 @@ import subprocess
 import sys
 
 
-# Only these jobs may be started; the argument comes from our own cron files.
-ALLOWED_COMMANDS = {"expire_unpaid_payments", "send_due_notification_emails"}
-COMMAND = sys.argv[1] if len(sys.argv) > 1 else "expire_unpaid_payments"
-if COMMAND not in ALLOWED_COMMANDS:
-    sys.exit("Unknown job command")
 REQUIRED_SECRETS = ("DJANGO_SECRET_KEY", "Mysql_PASSWORD")
 PROC = Path("/proc")
 APP_ENV_PREFIXES = ("DJANGO_", "Mysql_", "SNOWLAND_", "EMAIL_", "NEWEBPAY_", "LINE_", "OPENAI_")
@@ -181,7 +176,7 @@ if missing:
 try:
     os.execve(
         sys.executable,
-        [sys.executable, "manage.py", COMMAND],
+        [sys.executable, "manage.py", "expire_unpaid_payments"],
         {**os.environ, **environment},
     )
 except (OSError, ValueError):
