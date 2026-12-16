@@ -9,9 +9,12 @@ from Resorts.models import EquipmentAssistanceTimeSlot
 
 from .order_amendments import _editor_resort_settings, _same_resort_templates, _seconds, quote_order_amendment
 
-# Every tag runs a full read-only quote. Larger menus show「依試算」instead.
-TEMPLATE_QUOTE_LIMIT = 80
-COACH_LIMIT = 40
+# Every tag runs a full read-only quote (about 20 queries each). One request may run at most
+# QUOTE_BUDGET of them so the lookup stays fast on large menus; the rest show「依試算」instead.
+EQUIPMENT_QUOTE_LIMIT = 2
+COACH_LIMIT = 8
+TEMPLATE_QUOTE_LIMIT = 12
+QUOTE_BUDGET = EQUIPMENT_QUOTE_LIMIT + 2 * COACH_LIMIT + TEMPLATE_QUOTE_LIMIT
 UNPRICEABLE = (APIException, ValueError)
 
 
@@ -95,7 +98,7 @@ def amendment_option_prices(group, reservation, actor):
     if reservation.equipment != 'purchaseAssistanceTime':
         # The editor asks for a slot after the option is chosen. Slots do not change the fee.
         for slot in EquipmentAssistanceTimeSlot.objects.filter(
-                resort=resort, is_active=True, equipment_option='purchaseAssistanceTime'):
+                resort=resort, is_active=True, equipment_option='purchaseAssistanceTime')[:EQUIPMENT_QUOTE_LIMIT]:
             result['equipment'] = _difference(group, actor, {
                 **base, 'equipment': 'purchaseAssistanceTime', 'equipment_assistance_time_slot_id': slot.pk,
             })

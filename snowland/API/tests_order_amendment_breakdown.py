@@ -5,9 +5,10 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from django.contrib.auth.models import User
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import QuerySet
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -261,7 +262,9 @@ class OrderAmendmentBreakdownTests(TestCase):
                  'photography': False, 'coach_fee_known': True}
         unknown = {**known, 'reservation_id': 1, 'previous_fees': {**known['previous_fees'], 'coach': 900},
                    'previous_amount': 5900, 'coach_fee': 900, 'new_amount': 5900, 'coach_fee_known': False}
-        breakdown = price_breakdown([unknown, known], previous_total=10900, new_total=12300, settlement={}, paid=True)
+        breakdown = price_breakdown([unknown, known], previous_total=10900, new_total=12300, settlement={},
+                                    outcome={'paid': True, 'balance': 0, 'status': 'no_difference',
+                                             'settlement': {}, 'includes_prior': False})
         rows = {row['key']: row for row in breakdown['rows']}
         self.assertEqual([rows['coach'][key] for key in ('previous', 'new', 'difference')], [0, 1400, 1400])
         self.assertEqual(rows['coach']['label'], '指定費（部分未記錄）')
@@ -317,6 +320,76 @@ class OrderAmendmentBreakdownTests(TestCase):
         draft = self.draft()
         draft['changes'][0]['courses'][0].update(template_id=full.pk, start_time='08:00', end_time='14:00')
         self.assertEqual(self.preview(draft)['difference_amount'], tag['amount'])
+
+    # Each tag runs a full quote (about 20 queries); 20 coaches and 8 templates must stay bounded.
+    OPTION_PRICE_QUERY_LIMIT = 600
+
+    def test_option_price_lookup_stays_within_its_query_budget(self):
+        self.booking.course_template = self.template
+        self.booking.save()
+        for number in range(19):
+            coach = Coach.objects.create(client=self.tenant, name=f'QA加價教練{number}', languages=['zh'],
+                                         customer_selectable=True)
+            coach.campuses.add(self.campus_a)
+            CoachResort.objects.create(coach=coach, resort=self.resort_a)
+            CoachCourseLevel.objects.create(coach=coach, course_type=self.template.course_type,
+                                            price_level='Lv1', ability_levels=['no_exp'])
+        for number in range(7):
+            template = CourseTemplate.objects.create(course_type=self.template.course_type, name=f'QA加價時段{number}',
+                                                     duration_hours=3, max_capacity=4)
+            template.resorts.add(self.resort_a)
+            template.sessions.create(start_time=time(9), end_time=time(12))
+            self.pricing.templates.add(template)
+        with CaptureQueriesContext(connection) as queries:
+            prices = self.prices()
+        self.assertEqual(len(prices['coaches']), 20)
+        self.assertLessEqual(len(queries), self.OPTION_PRICE_QUERY_LIMIT)
+
+    # -- review round 1 ----------------------------------------------------
+
+    def paid_with_pending_topup(self, currency=None):
+        if currency:
+            self.group.currency_snapshot = {'currency': currency, 'base_currency': 'TWD', 'rate': '0.03333333',
+                                       'bank_info': {'bank_name': 'QA銀行', 'bank_account_number': 'QA-1',
+                                                     'bank_account_holder': 'QA戶名'}}
+            self.group.save()
+        Payment.objects.create(reservation_group=self.group, user=self.manager, status='paid',
+                               DataJSON={'amount': 9500})
+        first = self.draft(number_of_people=2)
+        self.confirm(first, self.preview(first))
+        self.assertEqual(OrderAmendment.objects.get().status, 'topup_due')
+
+    def assert_balance_matches_saved(self, currency=None):
+        self.paid_with_pending_topup(currency)
+        draft = self.draft(number_of_people=2, discount_amount=int(self.reservation.discount_amount) + 700)
+        quote = self.preview(draft)
+        shown = quote['breakdown']['balance']
+        self.confirm(draft, quote)
+        saved = OrderAmendment.objects.order_by('-pk').first()
+        saved_amount = (saved.currency_snapshot or {}).get('balance_amount', saved.balance_amount) if currency else saved.balance_amount
+        self.assertEqual((shown['amount'], shown['status'], shown['currency']),
+                         (saved_amount, saved.status, currency or 'TWD'))
+        self.assertTrue(shown['includes_prior'])
+
+    def test_balance_shown_matches_saved_balance_with_prior_difference_merged(self):
+        self.assert_balance_matches_saved()
+
+    def test_balance_shown_matches_saved_balance_in_order_currency(self):
+        self.assert_balance_matches_saved('USD')
+
+    def test_unpaid_order_shows_no_balance_to_settle(self):
+        quote = self.preview(self.draft(number_of_people=2))
+        self.assertEqual((quote['breakdown']['balance']['amount'], quote['breakdown']['balance']['status']),
+                         (0, 'included_in_order'))
+
+    def test_backfilled_designation_fee_is_shown_with_its_amount(self):
+        self.imported_without_coach_fee()
+        quote = self.preview(self.draft(is_preferred_coach=True, preferred_coach_id=self.coach.pk,
+                                        original_coach_fee={'amount': 1100, 'reason': 'QA原單收據'}))
+        self.assert_adds_up(quote)
+        self.assertEqual(self.rows(quote)['coach'], (1100, 1100, 0))
+        self.assertEqual(self.rows(quote)['course'], (8900, 8900, 0))
+        self.assertFalse(quote['breakdown']['coach_fee_unrecorded'])
 
     def test_confirmed_amounts_equal_the_previewed_breakdown(self):
         draft = self.draft(number_of_people=2)

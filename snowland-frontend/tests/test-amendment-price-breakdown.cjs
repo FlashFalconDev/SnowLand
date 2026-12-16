@@ -21,7 +21,8 @@ const { default: Breakdown, signedMoney } = load('admin/components/AmendmentPric
 const quote = {
   quote_token: 'signed', previous_total: 10000, new_total: 12000, difference_amount: 2000, items: [],
   breakdown: {
-    currency: 'TWD', paid: true, coach_fee_unrecorded: false, previous_total: 10000, new_total: 12000, difference: 2000,
+    currency: 'TWD', paid: true, coach_fee_unrecorded: false,
+    balance: { amount: 2000, currency: 'TWD', status: 'topup_due', includes_prior: false }, previous_total: 10000, new_total: 12000, difference: 2000,
     rows: [
       { key: 'course', label: '課程費', previous: 10000, new: 11000, difference: 1000 },
       { key: 'coach', label: '指定費', previous: 0, new: 1000, difference: 1000 },
@@ -34,6 +35,16 @@ assert.match(html, /試算明細/)
 for (const label of ['課程費', '指定費', '合計', '原', '新', '差額']) assert.ok(html.includes(label), label)
 assert.match(html, /待補款/)
 assert.match(html, /\+.*2,?000/)
+// Paid order: the headline balance is the server's saved amount, with older differences merged in and its currency.
+const refundQuote = { ...quote, breakdown: { ...quote.breakdown, currency: 'USD', difference: -1666,
+  balance: { amount: 5000, currency: 'USD', status: 'topup_due', includes_prior: true } } }
+const merged = renderToStaticMarkup(React.createElement(Breakdown, { quote: refundQuote }))
+assert.match(merged, /確認後待補款[^<]*USD[^<]*50/)
+assert.match(merged, /已併入舊的未結差額/)
+assert.doesNotMatch(merged, /確認後待退款/)
+const unpaid = renderToStaticMarkup(React.createElement(Breakdown, { quote: { ...quote, breakdown: { ...quote.breakdown, paid: false,
+  balance: { amount: 0, currency: 'TWD', status: 'included_in_order', includes_prior: false } } } }))
+assert.doesNotMatch(unpaid, /確認後/)
 // Server totals only: the rendered total equals the quote's own numbers.
 assert.ok(html.includes('10,000') && html.includes('12,000'))
 // No breakdown from the server (no permission or old server) renders nothing.

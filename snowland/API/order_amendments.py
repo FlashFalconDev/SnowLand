@@ -748,10 +748,12 @@ def _quote_item(group,reservation,change, *, imported=False):
         'price_mode':price_mode,'coach_fee_change':coach_fee_change,'addon_already_included':addon_already_included,
         # Inputs of the itemised breakdown. previous_fees is the recorded split a repriced designation starts from.
         'previous_fees': {
-            'course': reservation.course_fee - (original_coach_shift if reprice_designation else 0),
-            'coach': reservation.coach_fee + (original_coach_shift if reprice_designation else 0),
+            'course': reservation.course_fee - original_coach_shift,
+            'coach': reservation.coach_fee + original_coach_shift,
             'addon': reservation.addon_fee, 'equipment': reservation.equipment_rental_fee,
             'language': reservation.language_fee, 'discount': old_discount},
+        # The verified original designation fee still sits in the live course fee until a repricing replaces it.
+        'kept_coach_shift': 0 if reprice_designation else original_coach_shift,
         'photography': course_type.category.service_type == CourseCategory.SERVICE_TYPE_PHOTO,
         'coach_fee_known': coach_fee_known or bool(supplemented_snapshots),
         'previous_known_coach_fee': _recorded_coach_fee(existing.values(), imported),
@@ -932,6 +934,30 @@ def _photo_recorded_bookings(group):
     return recorded
 
 
+def settle_amendment(group, quote, payment, pending):
+    """Balance and status a confirmed amendment is saved with. Preview and confirmation both use this.
+
+    pending are the group's outstanding amendments, merged into the balance. Raises ValueError when they cannot be.
+    """
+    from Client.tenant_settings import order_refund_charge_enabled
+    from booking.amendment_workflow import can_rehearse
+    from booking.currency import amendment_settlement
+
+    paid = bool((payment and payment.status == 'paid') or (
+        can_rehearse(group, payment) and order_refund_charge_enabled(group.client)))
+    balance = quote.get('balance_amount', quote['difference_amount']) + sum(row.balance_amount for row in pending) if paid else 0
+    status = ('topup_due' if balance > 0 else 'refund_account_due' if balance < 0 else 'no_difference') if paid else 'included_in_order'
+    settlement = amendment_settlement(group, quote['previous_total'], quote['new_total'], pending=pending)
+    if settlement:
+        if paid:
+            native = settlement['balance_amount']
+            status = 'topup_due' if native > 0 else 'refund_account_due' if native < 0 else 'no_difference'
+        else:
+            settlement['balance_amount'] = 0
+    return {'paid': paid, 'balance': balance, 'status': status, 'settlement': settlement,
+            'includes_prior': bool(pending)}
+
+
 def quote_order_amendment(group,data,actor, *, signed=True):
     if group.cancellation_requests.filter(status__in=['requested','approved','refunded']).exists():
         raise NotificationConflict('訂單已有取消或退款流程，請先處理完成再修改')
@@ -1016,9 +1042,13 @@ def quote_order_amendment(group,data,actor, *, signed=True):
         # Includes removed lessons: their record still explains the original add-on amount.
         item['photo_recorded'] = not photo_bookings.isdisjoint(
             [course['booking_id'] for course in item['courses']] + item['removed_booking_ids'])
+    pending = [] if 'preserved_balances' in result else list(outstanding_amendments(group))
+    try:
+        outcome = settle_amendment(group, result, payment, pending)
+    except ValueError as error:
+        _fail(str(error))
     result['breakdown'] = price_breakdown(
-        items, previous_total=previous, new_total=previous + difference, settlement=settlement,
-        paid=bool(payment and payment.status == 'paid'),
+        items, previous_total=previous, new_total=previous + difference, settlement=settlement, outcome=outcome,
     )
     if any(item.get('fee_review_blocker') for item in items):
         return {**result, 'quote_token': None}

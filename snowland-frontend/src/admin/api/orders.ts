@@ -550,6 +550,8 @@ export interface OrderAmendmentBreakdown {
   previous_total: number; new_total: number; difference: number
   paid: boolean
   coach_fee_unrecorded: boolean
+  /** What confirmation saves, in the order currency, with older unsettled differences merged in. */
+  balance: { amount: number; currency: PaymentCurrency; status: string; includes_prior: boolean }
 }
 export interface OrderAmendmentResortChange {
   previous_id: number; previous_name: string; new_id: number; new_name: string; reprice: boolean

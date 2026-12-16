@@ -36,13 +36,14 @@ def _item_amounts(fees, amount, *, photography):
     return values
 
 
-def price_breakdown(items, *, previous_total, new_total, settlement, paid):
+def price_breakdown(items, *, previous_total, new_total, settlement, outcome):
     previous = dict.fromkeys((key for key, _, _ in ROWS), 0)
     new = dict(previous)
     for item in items:
         old_values = _item_amounts(item['previous_fees'], item['previous_amount'], photography=item['photography'])
+        kept = item.get('kept_coach_shift', 0)
         new_values = _item_amounts(
-            {'course': item['course_fee'], 'coach': item['coach_fee'], 'addon': item['addon_fee'],
+            {'course': item['course_fee'] - kept, 'coach': item['coach_fee'] + kept, 'addon': item['addon_fee'],
              'equipment': item['equipment_fee'], 'language': item['language_fee'], 'discount': item['discount_amount']},
             item['new_amount'], photography=item['photography'],
         )
@@ -100,5 +101,10 @@ def price_breakdown(items, *, previous_total, new_total, settlement, paid):
                      'new': rounding_new, 'difference': rounding_new - rounding_previous})
     return {
         'currency': currency, 'rows': rows, 'previous_total': total_previous, 'new_total': total_new,
-        'difference': total_new - total_previous, 'paid': paid, 'coach_fee_unrecorded': unrecorded,
+        'difference': total_new - total_previous, 'paid': outcome['paid'], 'coach_fee_unrecorded': unrecorded,
+        # What confirmation saves: the order-currency balance with older unsettled differences merged in.
+        'balance': {
+            'amount': outcome['settlement']['balance_amount'] if outcome['settlement'] else outcome['balance'],
+            'currency': currency, 'status': outcome['status'], 'includes_prior': outcome['includes_prior'],
+        },
     }
