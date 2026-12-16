@@ -141,18 +141,19 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
   // Price tags are read-only and fetched once per menu, only when the user opens that menu, so every option
   // gets its amount. No automatic retry or refresh: a failure shows a manual button.
   const [openedMenus, setOpenedMenus] = useState<string[]>([])
-  const openMenu = (field: OrderAmendmentPriceField, bookingId?: number) => {
+  const openMenu = (field: OrderAmendmentPriceField, bookingId?: number, coachId?: number) => {
     // A lesson added in this editor has no booking yet: the server cannot price it, so it keeps the preview wording.
     if (field === 'templates' && !bookingId) return
-    const menu = `${selected}|${field}|${bookingId ?? ''}`
+    if (field === 'coach_reprice' && !coachId) return
+    const menu = `${selected}|${field}|${bookingId ?? ''}|${coachId ?? ''}`
     setOpenedMenus(list => list.includes(menu) ? list : [...list, menu])
   }
   const priceQueries = useQueries({
     queries: openedMenus.filter(menu => menu.startsWith(`${selected}|`)).map(menu => {
-      const [, field, bookingId] = menu.split('|')
+      const [, field, bookingId, coachId] = menu.split('|')
       return {
         queryKey: ['admin', 'order-amendment-option-prices', orderId, menu],
-        queryFn: () => fetchOrderAmendmentOptionPrices(orderId, selected!, field as OrderAmendmentPriceField, bookingId ? Number(bookingId) : undefined),
+        queryFn: () => fetchOrderAmendmentOptionPrices(orderId, selected!, field as OrderAmendmentPriceField, bookingId ? Number(bookingId) : undefined, coachId ? Number(coachId) : undefined),
         enabled: selected !== null, retry: false, gcTime: 0, staleTime: Infinity,
         refetchOnWindowFocus: false, refetchOnReconnect: false, refetchOnMount: false,
       }
@@ -560,7 +561,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
             </section>}
             {!target && coachChanged && (!originalFeeUnknown || (canBackfillFee && validOriginalFee) || draft.reprice_coach_fee) &&
               <label className="flex min-h-11 items-center gap-3 text-sm">
-                <input type="checkbox" checked={draft.reprice_coach_fee??false} onChange={event=>edit({reprice_coach_fee:event.target.checked})}/>
+                <input type="checkbox" checked={draft.reprice_coach_fee??false} onChange={event=>{edit({reprice_coach_fee:event.target.checked});if(event.target.checked)openMenu('coach_reprice',undefined,draft.preferred_coach_id??undefined)}}/>
                 <span>另計指定教練費差額 {repriceTag}<span className="block text-xs text-gray-500 dark:text-gray-400">用原指定費與新指定費相減。只改時間與教練時沿用其餘原價。</span></span>
               </label>}
             {!target&&<label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" checked={reschedule} onChange={event=>{setReschedule(event.target.checked);setReviewed(false)}}/>沒有保留教練時，嘗試依新條件自動排課</label>}
