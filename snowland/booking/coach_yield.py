@@ -8,7 +8,7 @@ reservation goes back to the staff queue with its fees untouched.
 """
 import json
 from collections import defaultdict
-from datetime import timedelta
+from datetime import time as dt_time, datetime, timedelta
 
 from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.contenttypes.models import ContentType
@@ -46,6 +46,73 @@ def displaced_reservation_ids(group):
     return set(Reservation.objects.live().filter(group=group, pk__in=ids, status=QUEUED_STATUS).exclude(
         Exists(Booking.objects.live().filter(reservation_id=OuterRef('pk'), is_scheduled=True)),
     ).values_list('pk', flat=True))
+
+
+def lapsed_reservation_ids(group):
+    """Displaced reservations of this order whose coach the paid new order now holds.
+
+    The only thing payment pages look at. Once staff place the lesson again it is no longer
+    waiting in the staff queue, so the mark stops applying (it is not cleared)."""
+    return set(Reservation.objects.live().filter(
+        group=group, coach_slot_lapsed=True, status=QUEUED_STATUS,
+    ).exclude(
+        Exists(Booking.objects.live().filter(reservation_id=OuterRef('pk'), is_scheduled=True)),
+    ).values_list('pk', flat=True))
+
+
+def takeovers(created_group_ids, displaced):
+    """Map each new order to the displaced reservations whose designated coach and time it took."""
+    taken = defaultdict(list)
+    for row in displaced:
+        for lesson in row['lessons']:
+            taken[row['coach_id']].append((
+                row['reservation_id'], datetime.fromisoformat(lesson['date']).date(),
+                dt_time.fromisoformat(lesson['start_time']), dt_time.fromisoformat(lesson['end_time']),
+            ))
+    result = defaultdict(set)
+    overlapping = set()
+    for reservation_id, group_id, coach_id, day, start, end in Booking.objects.live().filter(
+        reservation__group_id__in=created_group_ids, reservation__is_preferred_coach=True,
+        reservation__preferred_coach_id__in=taken,
+    ).exclude(reservation__status__in=['cancelled', 'deleted']).values_list(
+        'reservation_id', 'reservation__group_id', 'reservation__preferred_coach_id', 'date', 'start_time', 'end_time',
+    ):
+        for old_id, d, s, e in taken[coach_id]:
+            if d == day and s < end and e > start:
+                overlapping.add(reservation_id)
+                result[group_id].add(old_id)
+    return overlapping, result
+
+
+def lapse_taken_over(group, *, actor=None):
+    """Call when finance confirms this order's payment, inside the order lock.
+
+    Marks the displaced reservations this order took; an unpaid or unreported new order never calls this."""
+    ids = set()
+    for snapshot in OrderRevision.objects.live().filter(group=group).values_list('snapshot', flat=True):
+        listed = snapshot.get('takeover_reservation_ids') if isinstance(snapshot, dict) else None
+        if isinstance(listed, list):
+            ids.update(item for item in listed if isinstance(item, int) and not isinstance(item, bool))
+    if not ids:
+        return
+    rows = list(Reservation.objects.live().select_for_update().filter(
+        pk__in=ids, group__client_id=group.client_id, status=QUEUED_STATUS, coach_slot_lapsed=False,
+    ).exclude(
+        Exists(Booking.objects.live().filter(reservation_id=OuterRef('pk'), is_scheduled=True)),
+    ).select_related('group').order_by('pk'))
+    if not rows:
+        return
+    Reservation.objects.filter(pk__in=[row.pk for row in rows]).update(coach_slot_lapsed=True)
+    for old_group in sorted({row.group for row in rows}, key=lambda g: g.pk):
+        LogEntry.objects.create(
+            user=actor if getattr(actor, 'pk', None) else None,
+            content_type=ContentType.objects.get_for_model(ReservationGroup), object_id=str(old_group.pk),
+            object_repr=old_group.order_number, action_flag=CHANGE,
+            change_message='指定教練名額已失效 ' + json.dumps({
+                'reservation_ids': [row.pk for row in rows if row.group_id == old_group.pk],
+                'taken_by_group_id': group.pk,
+            }, ensure_ascii=False),
+        )
 
 
 def _candidate_queryset(now, coach_ids=None):

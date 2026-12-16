@@ -453,6 +453,12 @@ class CoachYieldConcurrencyTests(CoachYieldFixture, TransactionTestCase):
 
 
 class CoachYieldRound2Tests(CoachYieldFixture, TestCase):
+    def confirm_paid(self, group_id):
+        from booking.capacity import record_paid_capacity_conflict
+
+        group = ReservationGroup.objects.get(pk=group_id)
+        record_paid_capacity_conflict(group, group.payments.get(), user=self.hq)
+
     def test_displaced_order_gets_no_payment_info_once_the_new_order_is_paid(self):
         original = self.manual_order()
         # The old lesson's template can only be taught by coach X, so once the new order pays X it has no coach pool.
@@ -475,6 +481,7 @@ class CoachYieldRound2Tests(CoachYieldFixture, TestCase):
         self.assertEqual(payment_info().status_code, 200)
         new_group_id = checkout.data['reservation_group_ids'][0]
         self.assertEqual(Payment.objects.filter(reservation_group_id=new_group_id, status='unpaid').update(status='paid'), 1)
+        self.confirm_paid(new_group_id)
         result = payment_info()
         self.assertNotEqual(result.status_code, 200, result.data)
         self.assertFalse(result.data.get('requires_payment', False), result.data)
@@ -552,3 +559,76 @@ class CoachYieldRound2Tests(CoachYieldFixture, TestCase):
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(self.fresh().status, 'manual_assignment_needed')
         self.assertEqual(Reservation.objects.get(resort=resort).status, 'created')
+
+
+class CoachYieldMarkerTests(CoachYieldFixture, TestCase):
+    """Round 4: the paid new order marks the displaced reservation; payment pages read only the mark."""
+
+    def displaced_flow(self, *, extra_scheduled_item=False, recheck=True):
+        original = self.manual_order()
+        if extra_scheduled_item:
+            other = Reservation.objects.create(
+                group=original.group, resort=self.resort, course_template=self.template, course_type=self.kind,
+                course_fee=1000, total_fee=1000, payment_amount=1000, number_of_people=1,
+                status='manually_assigned', preferred_coach=self.helper,
+            )
+            Booking.objects.create(
+                reservation=other, date=self.day + timedelta(days=9), start_time=time(9), end_time=time(10),
+                is_scheduled=True, fee_snapshot={'course': 1000},
+            )
+        self.setting.settings = {'staff_link_coach_yield_enabled': True}
+        if not recheck:
+            self.setting.settings['booking_capacity_recheck_enabled'] = False
+        self.setting.save(update_fields=['settings'])
+        response = self.checkout()
+        self.assertEqual(response.status_code, 200, response.data)
+        return original, response.data['reservation_group_ids'][0]
+
+    def info(self, original):
+        return self.api_for(self.member).get('/booking/snowland/api/payment-info/', {'reservation_group': original.group_id})
+
+    def pay(self, group_id):
+        from booking.capacity import record_paid_capacity_conflict
+
+        Payment.objects.filter(reservation_group_id=group_id, status='unpaid').update(status='paid')
+        group = ReservationGroup.objects.get(pk=group_id)
+        record_paid_capacity_conflict(group, group.payments.get(), user=self.hq)
+
+    def test_unpaid_new_order_leaves_the_old_order_alone(self):
+        original, _ = self.displaced_flow(recheck=False)
+        self.assertEqual(self.info(original).status_code, 200)
+        self.assertFalse(self.fresh().coach_slot_lapsed)
+
+    def test_paid_new_order_marks_old_order_with_backup_coach_and_recheck_off(self):
+        original, new_group = self.displaced_flow(recheck=False)
+        self.pay(new_group)
+        self.assertTrue(self.fresh().coach_slot_lapsed)
+        result = self.info(original)
+        self.assertEqual(result.status_code, 409, result.data)
+        self.assertEqual(result.data['code'], 'slot_full_at_payment')
+        self.assertTrue(LogEntry.objects.filter(object_id=str(original.group_id), change_message__startswith='指定教練名額已失效').exists())
+
+    def test_old_order_with_another_scheduled_item_is_still_blocked(self):
+        original, new_group = self.displaced_flow(extra_scheduled_item=True)
+        self.assertEqual(self.info(original).status_code, 200)
+        self.pay(new_group)
+        self.assertEqual(self.info(original).status_code, 409)
+
+    def test_another_link_holding_only_the_place_does_not_hide_the_mark(self):
+        third = Coach.objects.create(client=self.tenant, name='第三教練', languages=['zh'], availability_status='active')
+        third.campuses.add(self.campus)
+        CoachResort.objects.create(coach=third, resort=self.resort)
+        CoachCourseLevel.objects.create(coach=third, course_type=self.kind, ability_levels=['no_exp'])
+        self.take_hold(cart=self.cart_for(self.day))
+        original, new_group = self.displaced_flow()
+        self.assertEqual(self.info(original).status_code, 200)
+        self.assertFalse(self.fresh().coach_slot_lapsed)
+        self.pay(new_group)
+        self.assertEqual(self.info(original).status_code, 409)
+
+    def test_staff_placing_the_lesson_again_ends_the_block(self):
+        original, new_group = self.displaced_flow()
+        self.pay(new_group)
+        Reservation.objects.filter(pk=original.pk).update(status='manually_assigned', preferred_coach=self.helper)
+        Booking.objects.filter(reservation=original).update(is_scheduled=True)
+        self.assertEqual(self.info(original).status_code, 200)

@@ -56,7 +56,7 @@ from .pre_course_questions import required_answers_complete, saved_section_answe
 from .assessment import RUBRIC_LOCATION, has_coach_draft, learning_reports, public_coach_assessment
 from .coach_pre_course_summary import COACH_SUMMARY_LOCATION, experience_assessment_enabled
 from .capacity import (
-    PAYMENT_CAPACITY_CODE, Slot, capacity_payment_hold, cart_booking_slots, checkout_booking_conflicts,
+    PAYMENT_CAPACITY_CODE, PAYMENT_CAPACITY_MESSAGE, Slot, capacity_payment_hold, cart_booking_slots, checkout_booking_conflicts,
     coach_leave_dates, customer_coach_occupancy, PrivateCoachAvailability, party_limit_message, parse_booking_time, shared_class_unavailable,
     slot_conflict_response, slot_unavailable_reasons, template_open_on,
 )
@@ -83,7 +83,7 @@ from .staff_link_snapshot import public_staff_cart_snapshot
 from .staff_link_holds import release_holds
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.exceptions import PermissionDenied as DRFPermissionDenied
-from .coach_yield import CoachYieldConflict, lock_candidates, yield_displaced, candidate_ids_for
+from .coach_yield import CoachYieldConflict, lapsed_reservation_ids, lock_candidates, takeovers, yield_displaced, candidate_ids_for
 from Client.tenant_settings import staff_link_coach_yield_enabled
 from .newebpay_settings import order_card_allowed, order_gateway
 from .password_reset_email import build_password_reset_message
@@ -181,6 +181,10 @@ def get_group_payment_hold(group, *, check_capacity=False):
         return '測試訂單不開放付款或匯款回報', 'test_order'
     if group.reservations.live().filter(shared_course_class__status='collecting').exists():
         return '團體班尚未成班，滿人後才會開放付款', 'collecting_class'
+    if lapsed_reservation_ids(group):
+        # Only the mark counts: nothing is recomputed from capacity, so a school with capacity rechecks off,
+        # a support coach or a lesson placed elsewhere in the order cannot hide it.
+        return PAYMENT_CAPACITY_MESSAGE, PAYMENT_CAPACITY_CODE
     if group.reservations.live().filter(status='pending_coach_confirmation').exists():
         return PENDING_COACH_CONFIRMATION_MESSAGE, 'pending_coach_approval'
     if group.reservations.live().filter(status='auto_assignment_failed').exists():
@@ -2519,22 +2523,7 @@ def coach_yield_unsettled(created_group_ids, displaced):
     ordinary checkout rules."""
     from .capacity import capacity_payment_hold
 
-    taken = defaultdict(list)
-    for row in displaced:
-        for lesson in row['lessons']:
-            taken[row['coach_id']].append((
-                datetime.fromisoformat(lesson['date']).date(), dt_time.fromisoformat(lesson['start_time']),
-                dt_time.fromisoformat(lesson['end_time']),
-            ))
-    overlapping = set()
-    for reservation_id, coach_id, day, start, end in Booking.objects.live().filter(
-        reservation__group_id__in=created_group_ids, reservation__is_preferred_coach=True,
-        reservation__preferred_coach_id__in=taken,
-    ).exclude(reservation__status__in=['cancelled', 'deleted']).values_list(
-        'reservation_id', 'reservation__preferred_coach_id', 'date', 'start_time', 'end_time',
-    ):
-        if any(d == day and s < end and e > start for d, s, e in taken[coach_id]):
-            overlapping.add(reservation_id)
+    overlapping, _ = takeovers(created_group_ids, displaced)
     designated = Reservation.objects.live().filter(pk__in=overlapping)
     if not designated.exists() or designated.exclude(
         status__in=['auto_assigned', 'manually_assigned'],
@@ -2870,6 +2859,13 @@ class CreateReservationAPI(APIView):
                 msg = f'成功創建 {len(created_group_ids)} 個預約（等待手動分配教練）'
             if yielded and coach_yield_unsettled(created_group_ids, yielded):
                 return coach_yield_refusal()
+            if yielded:
+                from .operations import record_order_revision
+                for taker_id, old_ids in takeovers(created_group_ids, yielded)[1].items():
+                    record_order_revision(
+                        ReservationGroup.objects.live().get(pk=taker_id), user=request_user,
+                        reason='代客連結指定教練取得讓位名額', takeover_reservation_ids=old_ids,
+                    )
 
             for shared_class in shared_classes.values():
                 if shared_class.status != 'ready':
