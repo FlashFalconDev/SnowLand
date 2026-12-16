@@ -20,6 +20,6 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name='reservation',
             name='billing_resort_fixed',
-            field=models.BooleanField(default=False, verbose_name='帳算雪場已固定'),
+            field=models.BooleanField(default=False, db_default=False, verbose_name='帳算雪場已固定'),
         ),
     ]

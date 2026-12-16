@@ -331,6 +331,16 @@ class CrossCampusResortCorrectionTests(CompletedResortCorrectionTests):
         self.assertEqual(self.post(self.both, resort_id=self.resort_a2.pk, reason='再更正').status_code, 200)
         self.assertEqual(self.shown_account(), '999')
 
+    def test_active_stored_account_that_differs_from_the_displayed_one_is_not_what_gets_frozen(self):
+        # Payment row still points at an active account (333) but the page shows the resort-matched one (111).
+        self.payment.payment_account = self.account_c
+        self.payment.save(update_fields=['payment_account'])
+        self.assertEqual(self.shown_account(), '111')
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
+        self.assertEqual(self.shown_account(), '111')
+        self.assertEqual(self.post(self.both, resort_id=self.resort_a2.pk, reason='再更正').status_code, 200)
+        self.assertEqual(self.shown_account(), '111')
+
     def test_django_admin_resort_edit_before_correction_cannot_move_the_account(self):
         self.payment.payment_account = self.account_a
         self.payment.save(update_fields=['payment_account'])
