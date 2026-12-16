@@ -696,6 +696,7 @@ export async function completeOrderCourse(orderId: number, reservationId: number
 }
 
 export interface CompletedResortOption { id: number; name: string }
+export interface CorrectedResortResp { code: number; msg: string; data: { reservation_id: number; resort: CompletedResortOption } }
 export async function fetchCompletedResortOptions(orderId: number, reservationId: number): Promise<CompletedResortOption[]> {
   const result = await adminApi.get(`/orders/${orderId}/correct-course-resort/`, {
     params: { reservation_id: reservationId },
@@ -704,8 +705,8 @@ export async function fetchCompletedResortOptions(orderId: number, reservationId
 }
 export async function correctCompletedCourseResort(
   orderId: number, input: { reservation_id: number; resort_id: number; reason: string },
-): Promise<{ code: number; msg: string }> {
-  return await adminApi.post(`/orders/${orderId}/correct-course-resort/`, input) as unknown as ActionResp
+): Promise<CorrectedResortResp> {
+  return await adminApi.post(`/orders/${orderId}/correct-course-resort/`, input) as unknown as CorrectedResortResp
 }
 
 export async function saveClassGroupLink(orderId: number, line_group_url: string): Promise<ActionResp> {

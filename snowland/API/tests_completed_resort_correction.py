@@ -156,3 +156,38 @@ class CompletedResortCorrectionTests(TestCase):
         response = self.api(self.manager).get(self.url, {'reservation_id': self.done.pk})
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(response.data['data']['resorts'], [{'id': self.resort_a2.pk, 'name': 'A2 雪場'}])
+
+    def test_response_carries_updated_resort_so_the_screen_needs_no_reload(self):
+        response = self.post(self.superuser)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['data'], {
+            'reservation_id': self.done.pk, 'resort': {'id': self.resort_a2.pk, 'name': 'A2 雪場'},
+        })
+
+    def test_head_and_other_methods_never_reach_the_write_branch(self):
+        api = self.api(self.superuser)
+        payload = {'reservation_id': self.done.pk, 'resort_id': self.resort_a2.pk, 'reason': 'x'}
+        self.assertEqual(api.head(self.url, payload).status_code, 200)
+        for method in ('put', 'patch', 'delete'):
+            with self.subTest(method=method):
+                self.assertEqual(getattr(api, method)(self.url, payload, format='json').status_code, 405)
+        self.assert_unchanged()
+
+    def test_post_requires_csrf_token_and_accepts_the_cookie_header_pair(self):
+        api = APIClient(enforce_csrf_checks=True)
+        api.force_login(self.superuser)
+        payload = {'reservation_id': self.done.pk, 'resort_id': self.resort_a2.pk, 'reason': '實際在 A2 上課'}
+        self.assertEqual(api.post(self.url, payload, format='json').status_code, 403)
+        self.assert_unchanged()
+        # The option list (GET) issues the cookie the admin frontend then echoes in X-CSRFToken.
+        self.assertEqual(api.get(self.url, {'reservation_id': self.done.pk}).status_code, 200)
+        token = api.cookies['csrftoken'].value
+        response = api.post(self.url, payload, format='json', HTTP_X_CSRFTOKEN=token)
+        self.assertEqual(response.status_code, 200, response.data)
+
+    def test_revision_shows_no_amount_difference_even_when_totals_drifted(self):
+        from booking.operations import record_order_revision
+        record_order_revision(self.group, user=self.superuser, change_type='create')
+        Reservation.objects.filter(pk=self.done.pk).update(payment_amount=12345)
+        self.assertEqual(self.post(self.superuser).status_code, 200)
+        self.assertEqual(self.group.revisions.order_by('-version').first().difference_amount, 0)

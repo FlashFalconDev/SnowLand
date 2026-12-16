@@ -13,7 +13,7 @@ from rest_framework.parsers import MultiPartParser
 from rest_framework.response import Response
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework import status
-from rest_framework.exceptions import PermissionDenied, ValidationError, NotFound
+from rest_framework.exceptions import MethodNotAllowed, PermissionDenied, ValidationError, NotFound
 from rest_framework.fields import CharField, IntegerField
 from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.auth import authenticate, login, logout
@@ -2685,9 +2685,12 @@ class OrderAdminViewSet(ModelViewSet):
 
     @action(detail=True, methods=['get', 'post'], url_path='correct-course-resort')
     def correct_course_resort(self, request, *args, **kwargs):
-        """List or apply the actual-resort correction for one completed lesson group."""
-        group = self.get_object()
-        if request.method == 'GET':
+        """List (GET/HEAD) or apply (POST only) the actual-resort correction for one completed lesson group."""
+        from django.middleware.csrf import get_token
+        from rest_framework.authentication import SessionAuthentication
+        if request.method in ('GET', 'HEAD'):
+            get_token(request._request)
+            group = self.get_object()
             reservation = group.reservations.live().filter(pk=request.query_params.get('reservation_id') or 0).first()
             if reservation is None:
                 return Response({'code': 404, 'msg': '此訂單沒有這門課程'}, status=404)
@@ -2695,16 +2698,24 @@ class OrderAdminViewSet(ModelViewSet):
                 {'id': resort.pk, 'name': resort.display_name}
                 for resort in completed_resort_options(group, reservation)
             ]}})
+        if request.method != 'POST':
+            raise MethodNotAllowed(request.method)
+        SessionAuthentication().enforce_csrf(request)
+        group = self.get_object()
         try:
-            message = correct_completed_resort(
+            result = correct_completed_resort(
                 group.pk, request.data.get('reservation_id'), request.data.get('resort_id'),
                 tenant=request.tenant, actor=request.user, reason=request.data.get('reason'),
             )
         except CourseCompletionError as exc:
             return Response({'code': 400, 'msg': str(exc)}, status=400)
-        if message is None:
+        if result is None:
             return Response({'code': 404, 'msg': '此訂單沒有這門課程'}, status=404)
-        return Response({'code': 200, 'msg': message})
+        resort, message = result
+        return Response({'code': 200, 'msg': message, 'data': {
+            'reservation_id': int(request.data.get('reservation_id')),
+            'resort': {'id': resort.pk, 'name': resort.display_name},
+        }})
 
     @action(detail=True, methods=['get'], url_path='refund-preview')
     def refund_preview(self, request, *args, **kwargs):

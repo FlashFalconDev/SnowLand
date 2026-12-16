@@ -9,12 +9,12 @@ const component = admin('components/CompletedResortCorrection.tsx')
 const orders = admin('pages/OrdersPage.tsx')
 const api = admin('api/orders.ts')
 
-const compiled = ts.transpileModule(component.slice(component.indexOf('export function canCorrectCompletedResort'), component.indexOf('const field =')), {
+const compiled = ts.transpileModule(component.slice(component.indexOf('export function applyCorrectedResort'), component.indexOf('const field =')), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText
 const exported = {}
 new Function('exports', compiled)(exported)
-const { canCorrectCompletedResort } = exported
+const { canCorrectCompletedResort, applyCorrectedResort } = exported
 
 // 已完課且有權限才可更正；未完課、無權限、跨訂單團體班都不顯示。
 assert.equal(canCorrectCompletedResort(true, 'completed', null), true)
@@ -34,8 +34,21 @@ assert.match(api, /get\(`\/orders\/\$\{orderId\}\/correct-course-resort\/`, \{\s
 assert.match(api, /post\(`\/orders\/\$\{orderId\}\/correct-course-resort\/`, input\)/)
 
 // 不自動重試／重抓／輪詢：選單由按鈕觸發的 mutation 載入，沒有 useQuery、refetch、interval、reload。
-assert.doesNotMatch(component, /buseQueryb|refetch|setInterval|setTimeout|location\.(reload|href|assign)|retry/)
+assert.doesNotMatch(component, /invalidateQueries|useQuery|refetch|setInterval|setTimeout|location\.(reload|href|assign)|retry/)
 assert.match(component, /onClick=\{\(\) => load\.mutate\(\)\}/)
 // 必填原因與雪場，送出前停用按鈕。
 assert.match(component, /disabled=\{save\.isPending \|\| !resortId \|\| !reason\.trim\(\)\}/)
+
+// 儲存後只用回應更新已載入的訂單資料（詳情、列表分頁、陣列），其他訂單與其他組維持原樣，不重抓。
+const order = { id: 5, reservations: [{ id: 1, resort: 'A' }, { id: 2, resort: 'A' }] }
+const patched = applyCorrectedResort(order, 5, 2, 'B')
+assert.deepEqual(patched.reservations.map(r => r.resort), ['A', 'B'])
+assert.equal(order.reservations[1].resort, 'A', '不改原物件')
+const page = { data: { results: [{ id: 9, reservations: [{ id: 2, resort: 'A' }] }, order], count: 2 } }
+const patchedPage = applyCorrectedResort(page, 5, 2, 'B')
+assert.equal(patchedPage.data.results[0], page.data.results[0], '其他訂單沿用原物件')
+assert.equal(patchedPage.data.results[1].reservations[1].resort, 'B')
+assert.equal(applyCorrectedResort(page, 77, 2, 'B'), page, '找不到訂單時不變')
+assert.equal(applyCorrectedResort(undefined, 5, 2, 'B'), undefined)
+assert.match(component, /setQueriesData\(\{ queryKey: \['admin', 'orders'\] \}/)
 console.log('completed resort correction ok')

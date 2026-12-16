@@ -157,12 +157,25 @@ def correct_completed_resort(group_id, reservation_id, resort_id, *, tenant, act
     """Fix the resort a finished lesson group was really taught at.
 
     Only ``Reservation.resort`` changes. Completion, payment, fees, lessons and coach stay as they were;
-    the correction is recorded as an order revision.
+    the correction is recorded as an order revision with no amount difference.
+
+    Lock order is fixed to avoid deadlocks between concurrent corrections (e.g. two orders swapping
+    resorts): resort rows by ascending pk first, then the order group, then its reservation.
     """
+    group = get_object_or_404(ReservationGroup.objects.live(), pk=group_id, client=tenant)
+    current = group.reservations.live().filter(pk=reservation_id).values_list('resort_id', flat=True)
+    current = list(current[:1])
+    if not current:
+        return None
+    lock_ids = sorted({value for value in (current[0], int(resort_id) if str(resort_id).isdigit() else None) if value})
+    if lock_ids:
+        list(Resorts.objects.select_for_update().filter(pk__in=lock_ids).order_by('pk').values_list('pk', flat=True))
     group = get_object_or_404(ReservationGroup.objects.live().select_for_update(), pk=group_id, client=tenant)
     reservation = group.reservations.live().select_for_update().select_related('resort').filter(pk=reservation_id).first()
     if reservation is None:
         return None
+    if reservation.resort_id != current[0]:
+        raise CourseCompletionError('這一組的雪場剛被其他人更正過，請重新開啟訂單確認後再操作')
     if reservation.status != 'completed':
         raise CourseCompletionError('只有已確認完課的課程組可以更正實際雪場；未完課請用「修改排課」或改單')
     if reservation.shared_course_class_id:
@@ -183,13 +196,21 @@ def correct_completed_resort(group_id, reservation_id, resort_id, *, tenant, act
     previous_name = previous.display_name if previous else '未填雪場'
     record_order_revision(
         group, user=actor, reason=f'更正實際授課雪場：{previous_name} → {resort.display_name}（{reason}）',
+        previous_total=_live_order_total(group),
         import_metadata={'resort_correction': {
             'reservation_id': reservation.pk,
             'from_resort_id': previous.pk if previous else None, 'from_resort_name': previous_name,
             'to_resort_id': resort.pk, 'to_resort_name': resort.display_name, 'reason': reason,
         }},
     )
-    return f'已將實際授課雪場更正為 {resort.display_name}；完課、付款與金額維持原樣'
+    return resort, f'已將實際授課雪場更正為 {resort.display_name}；完課、付款與金額維持原樣'
+
+
+def _live_order_total(group):
+    return sum(
+        value for value in group.reservations.live().exclude(status__in=('deleted', 'cancelled'))
+        .values_list('payment_amount', flat=True)
+    )
 
 
 def prefetch_order_activity(groups):

@@ -5,6 +5,30 @@ import { useNotification } from '../context'
 
 // 已完課的單組更正實際授課雪場：只改雪場，完課、付款與金額維持原樣。
 // 選單只在使用者按下按鈕時載入一次；失敗時顯示提示，由使用者自己再按。
+// 用儲存回應直接改畫面上已載入的訂單資料，不重抓清單、詳情或排課。
+export function applyCorrectedResort<T>(cached: T, orderId: number, reservationId: number, resortName: string): T {
+  if (Array.isArray(cached)) {
+    const rows = cached.map(item => applyCorrectedResort(item, orderId, reservationId, resortName))
+    return rows.some((row, index) => row !== cached[index]) ? rows as unknown as T : cached
+  }
+  if (!cached || typeof cached !== 'object') return cached
+  const record = cached as Record<string, unknown>
+  if (record.id === orderId && Array.isArray(record.reservations)) {
+    return { ...record, reservations: record.reservations.map(item => {
+      const row = item as Record<string, unknown>
+      return row.id === reservationId ? { ...row, resort: resortName } : row
+    }) } as unknown as T
+  }
+  let changed = false
+  const next: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(record)) {
+    const updated = key === 'results' || key === 'data' || key === 'orders' ? applyCorrectedResort(value, orderId, reservationId, resortName) : value
+    if (updated !== value) changed = true
+    next[key] = updated
+  }
+  return changed ? next as T : cached
+}
+
 export function canCorrectCompletedResort(canEdit: boolean, status: string, sharedClassId?: number | null) {
   return canEdit && status === 'completed' && !sharedClassId
 }
@@ -21,6 +45,7 @@ export default function CompletedResortCorrection({ orderId, reservationId, reso
   const [resortId, setResortId] = useState('')
   const [reason, setReason] = useState('')
   const [loadError, setLoadError] = useState('')
+  const [savedResortName, setSavedResortName] = useState('')
 
   const load = useMutation({
     mutationFn: () => fetchCompletedResortOptions(orderId, reservationId),
@@ -30,9 +55,10 @@ export default function CompletedResortCorrection({ orderId, reservationId, reso
   const save = useMutation({
     mutationFn: () => correctCompletedCourseResort(orderId, { reservation_id: reservationId, resort_id: Number(resortId), reason: reason.trim() }),
     onSuccess: response => {
-      setOpen(false); setResortId(''); setReason('')
-      qc.invalidateQueries({ queryKey: ['admin', 'orders'] })
-      qc.invalidateQueries({ queryKey: ['admin', 'bookings'] })
+      const name = response.data.resort.name
+      setOpen(false); setResortId(''); setReason(''); setSavedResortName(name)
+      qc.setQueriesData({ queryKey: ['admin', 'orders'] }, (cached: unknown) =>
+        applyCorrectedResort(cached, orderId, response.data.reservation_id, name))
       notify.success(response.msg)
     },
     onError: (error: any) => notify.error(error?.response?.data?.msg || error?.response?.data?.detail || '更正雪場失敗'),
@@ -50,7 +76,7 @@ export default function CompletedResortCorrection({ orderId, reservationId, reso
   return <form className="mt-3 space-y-3 rounded-lg border border-emerald-300 bg-white p-3 text-sm dark:border-emerald-700 dark:bg-gray-800"
     aria-label="更正實際授課雪場"
     onSubmit={event => { event.preventDefault(); if (!save.isPending) save.mutate() }}>
-    <p className="leading-6 text-gray-700 dark:text-gray-200">目前記錄的雪場：<strong>{resortName || '未填'}</strong>。只更正這一組的實際雪場，完課狀態、付款、金額與其他組都不會變，並會留下修改紀錄。</p>
+    <p className="leading-6 text-gray-700 dark:text-gray-200">目前記錄的雪場：<strong>{savedResortName || resortName || '未填'}</strong>。只更正這一組的實際雪場，完課狀態、付款、金額與其他組都不會變，並會留下修改紀錄。</p>
     {options.length === 0
       ? <p role="status" className="text-amber-800 dark:text-amber-200">此校區沒有其他可選的雪場。</p>
       : <label className="block">實際授課雪場
