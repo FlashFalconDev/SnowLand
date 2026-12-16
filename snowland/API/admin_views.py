@@ -56,8 +56,9 @@ from .coach_workload import (
     coach_workload, coach_workload_lessons, photography_booking_filter, resort_daily, workload_resorts,
 )
 from .order_scheduling import (
-    PaymentReopenConflict, console_schedule_choices, deferred_import_designation, import_manual_assignments,
-    is_unassigned_designation, photography_reservations, save_reopened_payment,
+    PaymentReopenConflict, console_schedule_choices, deferred_import_designation, designated_coach_assignment,
+    designated_restore_eligible, import_manual_assignments, is_unassigned_designation,
+    manual_assignment_failure, photography_reservations, save_reopened_payment,
 )
 from Coach.course_summary import summarize_course_payroll
 from Coach.models import Coach, CoachLeaveRequest, CoachPayRule, PayrollLine, PayrollStatement, StaffIncentiveRule
@@ -2286,7 +2287,7 @@ class OrderAdminViewSet(ModelViewSet):
                     'shared_course_class',
                     'equipment_assistance_time_slot',
                 ).prefetch_related('bookings', 'members', 'rejected_coaches'),
-                to_attr='live_order_reservations' if self.action in ('list', 'retrieve') else None,
+                to_attr='live_order_reservations' if self.action in ('list', 'retrieve', 'restore_designated_coach') else None,
             ),
             Prefetch('payments', queryset=Payment.objects.live().order_by('-created_at', '-pk').annotate(
                 unrejected_transfer_report=Case(When(UNREJECTED_TRANSFER_REPORT, then=True), default=False),
@@ -2429,6 +2430,7 @@ class OrderAdminViewSet(ModelViewSet):
         from django.middleware.csrf import get_token
         get_token(request._request)  # Issue the same-origin token used by QR uploads/removal.
         context = self.get_serializer_context()
+        context['order_detail'] = True
         is_campus_viewer = self._is_campus_order_viewer()
         if not is_campus_viewer:
             coaches = Coach.objects.filter(client=instance.client_id)
@@ -2477,6 +2479,71 @@ class OrderAdminViewSet(ModelViewSet):
 
     def _can_restore_expired_order(self, request):
         return _is_headquarters(request) and user_has_admin_permission(request.user, 'order_edit', request.tenant)
+
+    @action(detail=True, methods=['post'], url_path=r'reservations/(?P<reservation_id>\d+)/restore-designated-coach')
+    @transaction.atomic
+    def restore_designated_coach(self, request, pk=None, reservation_id=None, **kwargs):
+        from rest_framework.authentication import SessionAuthentication
+        from booking.capacity import checkout_conflicts
+        from booking.operations import PAYMENT_RECONCILIATION, record_order_revision, sync_group_payment_window
+
+        SessionAuthentication().enforce_csrf(request)
+        data = request.data
+        if not isinstance(data, dict) or set(data) != {'coach_id'} or type(data['coach_id']) is not int:
+            raise ValidationError({'msg': '請確認原指定教練'})
+
+        Client.objects.select_for_update().get(pk=request.tenant.pk)
+        group = get_object_or_404(self._order_scope().select_for_update(), pk=pk)
+        reservation = get_object_or_404(group.reservations.live().select_for_update(), pk=reservation_id)
+        bookings = list(reservation.bookings.live().select_for_update().order_by('pk'))
+        coach_id = reservation.preferred_coach_id
+        if is_unassigned_designation(reservation):
+            designation = deferred_import_designation(bookings, import_manual_assignments(group))
+            coach_id = designation[0] if designation else None
+        if not coach_id or coach_id != data['coach_id']:
+            return Response({'code': 409, 'msg': '原指定教練已變更或無法確認，請重新核對訂單'}, status=409)
+
+        slots = [slot for booking in bookings if (slot := booking_slot(booking))]
+        lock_booking_resources(template_ids={slot.template.pk for slot in slots}, coach_ids={coach_id})
+        coach = Coach.objects.filter(pk=coach_id, client_id=group.client_id).first()
+        if coach is None:
+            return Response({'code': 409, 'msg': '原指定教練不屬於此公司或已移除'}, status=409)
+        payments = group.payments.live()
+        locked_payments = list(payments.select_for_update().order_by('pk'))
+        if not designated_restore_eligible(reservation, bookings):
+            return Response({'code': 409, 'msg': '只有未開課且尚未排定的指定教練失敗課程可以指回原教練'}, status=409)
+        payment = max(locked_payments, key=lambda row: (row.created_at, row.pk), default=None)
+        if payment and (
+            payment.status not in ('paid', 'unpaid')
+            or (payment.status == 'unpaid' and (
+                (payment.expires_at and payment.expires_at <= timezone.now())
+                or payments.filter(PAYMENT_RECONCILIATION | Q(status='expired')).exists()
+            ))
+        ):
+            return Response({'code': 409, 'msg': '付款保留期已結束或付款紀錄需核對，請先處理付款狀態'}, status=409)
+
+        candidate = designated_coach_assignment(reservation, bookings, coach)
+        if candidate.reason_slots:
+            return Response(manual_assignment_failure(reservation, candidate.reason_slots, status=409), status=409)
+        conflicts = checkout_conflicts(slots, exclude_reservation_ids=[reservation.pk], include_support=True)
+        if conflicts:
+            return Response(slot_conflict_response(conflicts), status=409)
+
+        reservation.preferred_coach = coach
+        reservation.status = 'pending_coach_confirmation' if coach.availability_status == 'passive' else 'manually_assigned'
+        reservation.assignment_unpublished_until = None
+        reservation.save(
+            update_fields=['preferred_coach', 'status', 'assignment_unpublished_until'], recalculate_fees=False,
+        )
+        reservation.bookings.live().update(is_scheduled=True)
+        sync_pending_assessment_coach(reservation)
+        if not group.is_test and (payment is None or (payment.status == 'unpaid' and payment.expires_at is None)):
+            sync_group_payment_window(group)
+        message = '已指回原指定教練'
+        record_order_revision(group, user=request.user, change_type='modify', reason=message)
+        response = self.retrieve(request, pk=pk)
+        response.data['msg'] = message
+        return response
 
     @action(detail=True, methods=['get', 'post'], url_path='restore-expired')
     @transaction.atomic

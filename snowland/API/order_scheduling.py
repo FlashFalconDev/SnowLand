@@ -9,7 +9,9 @@ from booking.capacity import coach_occupancy_bookings, held_coach_slots, lock_bo
 from booking.models import Booking
 from booking.operations import payment_expiration_for
 from booking.schedule_publication import photo_lessons
-from booking.scheduler import ManualAssignmentReason as Reason, is_conflict
+from booking.scheduler import (
+    ManualAssignmentReason as Reason, check_manual_assignment, is_conflict, manual_assignment_occupancy,
+)
 
 
 _ASSIGNMENT_FEEDBACK = {
@@ -153,6 +155,28 @@ def deferred_import_designation(bookings, assignments):
     if len(coach_ids) == 1:
         return coach_ids.pop(), reasons
     return None
+
+
+def designated_restore_eligible(reservation, bookings):
+    if (not reservation.is_preferred_coach or reservation.shared_course_class_id
+            or reservation.status not in ('auto_assignment_failed', 'manual_assignment_needed') or not bookings):
+        return False
+    now = timezone.localtime(timezone=ZoneInfo('Asia/Tokyo'))
+    return all(
+        not booking.is_scheduled and booking.start_time < booking.end_time
+        and (booking.date, booking.start_time) > (now.date(), now.time())
+        for booking in bookings
+    ) and not reservation.bookings.live().filter(photo_lessons()).exists()
+
+
+def designated_coach_assignment(reservation, bookings, coach):
+    slots = [(booking.date, booking.start_time, booking.end_time) for booking in bookings]
+    busy = manual_assignment_occupancy(
+        {coach.pk}, {day for day, _, _ in slots}, released_reservations=[reservation.pk],
+        hold_client_id=reservation.group.client_id,
+    )
+    candidate, = check_manual_assignment(reservation, bookings, [coach], busy, slots=slots)
+    return candidate
 
 
 def console_schedule_choices(group, *, edited_ids=()):

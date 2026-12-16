@@ -1486,8 +1486,9 @@ class CoachListAPI(APIView):
             ]
         except ValueError as exc:
             return Response({'error': str(exc)}, status=400)
-        if slot_reasons:
-            return Response({'coach_list': [], 'courses': [], 'unavailable_reason_zh': slot_reasons[0].message_zh})
+        blocking_reason = next((reason for reason in slot_reasons if reason.code != 'full'), None)
+        if blocking_reason:
+            return Response({'coach_list': [], 'courses': [], 'unavailable_reason_zh': blocking_reason.message_zh})
         busy = availability.coach_busy({coach.pk for coach in coaches}) if availability else {}
 
         # 組裝教練資料
@@ -1519,7 +1520,12 @@ class CoachListAPI(APIView):
                 )
             ]
             if conflicts:
-                unavailable_reason = conflicts[0].message_zh
+                unavailable_reason = (
+                    '所選時段有教練已被占用，目前沒有可用教練，請改選其他日期或時段。'
+                    if slot_reasons else '部分教練在所選時段已被占用，請改選教練或時段。'
+                )
+                continue
+            if slot_reasons:
                 continue
             price_level = course_level.price_level if course_level else 'Lv1'
             ability_levels_raw = course_level.ability_levels if course_level else []
@@ -1563,7 +1569,7 @@ class CoachListAPI(APIView):
             'coach_list': coach_list,
             'courses': [],
             'template_rule': course_template.get_minimum_coach_price_level_display() if course_template and course_template.minimum_coach_price_level else '',
-            'unavailable_reason_zh': unavailable_reason,
+            'unavailable_reason_zh': unavailable_reason or (slot_reasons[0].message_zh if slot_reasons else ''),
         }, status=status.HTTP_200_OK)
 
 
@@ -2737,7 +2743,7 @@ class CreateReservationAPI(APIView):
                     error_detail = report.get('error', '自動排課失敗')
                     conflict_info = report.get('conflict_details', {})
 
-                    # 將所有相關預約標記為排課失敗（讓後台/課服可介入處理）
+                    # 將所有相關預約標記為排課失敗，交由客服處理。
                     affected_reservations = list(created_reservations)
                     for shared_class in shared_classes.values():
                         affected_reservations.extend(shared_class.reservations.live().exclude(
@@ -2749,7 +2755,7 @@ class CreateReservationAPI(APIView):
 
                     return Response({
                         'code': 200,
-                        'msg': '訂單已建立但自動排課失敗，請等待課服聯繫或改選其他日期',
+                        'msg': '訂單已建立但自動排課失敗，請等待客服聯繫或改選其他日期',
                         'reservation_group_ids': created_group_ids,
                         'scheduling_failed': True,
                         'conflict_details': conflict_info,

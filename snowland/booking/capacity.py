@@ -404,12 +404,6 @@ def coach_occupancy_bookings(coach_ids=None):
     )
 
 
-def hard_coach_bookings(bookings):
-    from .schedule_publication import movable_assignments
-
-    return bookings.exclude(reservation_id__in=movable_assignments().values('pk'))
-
-
 def snapshot_slot_coaches(snapshot):
     coaches = defaultdict(set)
     for item in public_staff_cart_snapshot(snapshot):
@@ -446,7 +440,7 @@ def customer_coach_occupancy(tenant, coach_ids, dates=None, *, exclude_staff_lin
     if not coach_ids:
         return {}
     busy = defaultdict(list)
-    bookings = hard_coach_bookings(coach_occupancy_bookings(coach_ids))
+    bookings = coach_occupancy_bookings(coach_ids)
     if dates is not None:
         bookings = bookings.filter(date__in=dates)
     for coach_id, day, start, end in bookings.values_list(

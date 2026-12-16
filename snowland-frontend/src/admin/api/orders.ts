@@ -47,6 +47,7 @@ export interface OrderReservation {
   preferred_coach_id: number | null
   preferred_coach: string | null
   is_preferred_coach: boolean
+  can_restore_designated_coach?: boolean
   import_designation?: { coach_id: number | null; coach_name: string | null; reasons: Record<string, string> }
   scheduling_locked?: boolean
   requires_support_confirmation?: boolean
@@ -329,6 +330,13 @@ export async function updateOrder(
 ): Promise<ActionResp> {
   const res = (await adminApi.put(`/orders/${id}/`, payload)) as unknown as ActionResp
   return res
+}
+
+export async function restoreOrderDesignatedCoach(id: number, reservationId: number, coachId: number, allCampuses = false) {
+  return await adminApi.post(
+    `/orders/${id}/reservations/${reservationId}/restore-designated-coach/`, { coach_id: coachId },
+    allCampuses ? { headers: { 'X-Campus-ID': 'all' } } : undefined,
+  ) as unknown as { code: number; msg: string; data: Order }
 }
 
 export interface ExpiredOrderRecovery {
