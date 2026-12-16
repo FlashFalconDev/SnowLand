@@ -69,6 +69,8 @@ def _content(row,event=None):
                   f'\n沿用訂單匯率1 TWD＝{settlement["rate"]} {currency}，請勿把台幣基準當成另一筆應付金額。')
         for move in row.before_snapshot.get('resort_changes', []):
             text+=f'\n上課雪場已由 {move["previous_name"]} 改為 {move["new_name"]}。請依最新通知核對集合及接送安排。'
+            if move.get('new_campus_name'):
+                text+=f'\n上課校區已由 {move["previous_campus_name"]} 改為 {move["new_campus_name"]}，集合地點須重新確認。'
         for reservation in row.revision.snapshot.get('reservations',[]):
             if reservation.get('status') in {'cancelled','deleted'}:continue
             for booking in reservation.get('bookings',[]):

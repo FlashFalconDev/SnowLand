@@ -32,6 +32,8 @@ class Slot:
     start_time: time
     end_time: time
     resort_id: int | None = None
+    # Set when only coaches of this campus may teach the slot (a cross-campus move).
+    campus_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -161,7 +163,7 @@ def coachless_service(template):
     return infer_cart_item_service_type(template.course_type, [template.name]) == 'photo'
 
 
-def private_coach_pool(template, resort_id, *, include_support=False):
+def private_coach_pool(template, resort_id, *, include_support=False, campus_id=None):
     """Coaches who may teach this template at the resort.
 
     None: coaches do not bound bookings (no resort, a photography service, or a manually
@@ -187,6 +189,8 @@ def private_coach_pool(template, resort_id, *, include_support=False):
     ).exclude(availability_status='unavailable')
     if not include_support:
         coaches = coaches.filter(is_support_coach=False)
+    if campus_id is not None:
+        coaches = coaches.filter(campuses__pk=campus_id).distinct()
     coaches = list(coaches)
     levels = {}
     for level in CoachCourseLevel.objects.filter(
@@ -205,8 +209,8 @@ class PrivateCoachAvailability:
     """Free qualified coaches per interval: pool minus busy coaches and coachless bookings or holds."""
 
     def __init__(self, template, dates, resort_id, *, exclude_group_id=None, paid_only=False,
-                 exclude_staff_link_id=None, exclude_reservation_ids=(), include_support=False):
-        self.pool = private_coach_pool(template, resort_id, include_support=include_support)
+                 exclude_staff_link_id=None, exclude_reservation_ids=(), include_support=False, campus_id=None):
+        self.pool = private_coach_pool(template, resort_id, include_support=include_support, campus_id=campus_id)
         if self.pool is None:
             return
         client_id = template.course_type.category.client_id
@@ -343,7 +347,7 @@ def slot_unavailable_reasons(
                 free_coaches = PrivateCoachAvailability(
                     slot.template, [slot.date], slot.resort_id, exclude_group_id=exclude_group_id, paid_only=paid_only,
                     exclude_staff_link_id=exclude_staff_link_id, exclude_reservation_ids=exclude_reservation_ids,
-                    include_support=include_support,
+                    include_support=include_support, campus_id=slot.campus_id,
                 ).free(slot.date, slot.start_time, slot.end_time)
             if free_coaches < requested:
                 reasons.append(slot_reason(

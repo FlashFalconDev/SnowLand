@@ -7,7 +7,7 @@ const writes=[],invalidations=[],updated={id:1,total:9100}
 const ctx=vm.createContext({
   exports:{},draft:{},quote:{quote_token:'qa'},reviewed:true,requiresOperationsReview:false,operationsReviewed:false,
   reason:'QA改期',busy:{current:false},orderId:1,key:{current:'qa'},reschedule:false,negotiationInvalid:false,
-  originalFeeInvalid:false,withFeeInputs:change=>change,confirmOrderAmendment:async()=>({id:1,order:updated}),
+  originalFeeInvalid:false,crossIncomplete:false,withFeeInputs:change=>change,confirmOrderAmendment:async()=>({id:1,order:updated}),
   setPending(){},setError(){},setResult(){},setUncertain(){},
   qc:{
     setQueriesData:(filters,updater)=>writes.push([filters.queryKey.join('/'),updater]),

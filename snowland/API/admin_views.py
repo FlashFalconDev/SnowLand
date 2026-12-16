@@ -65,6 +65,7 @@ from Coach.course_summary import summarize_course_payroll
 from Coach.models import Coach, CoachLeaveRequest, CoachPayRule, PayrollLine, PayrollStatement, StaffIncentiveRule
 from Resorts.models import Resorts, Campus, PaymentAccount, OperatingPolicy
 from Coursekit.models import CourseCategory, CourseType, CourseTemplate, CourseSession, CoursePricing, SeasonSetting, DiscountCode
+from booking.lesson_campus import cross_campus_lessons, lesson_campus_id
 from booking.insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, insurance_cutoff_date, insurance_intake_closed,
     preserve_insurance_intake, record_insurance_processing, with_insurance_history,
@@ -1359,7 +1360,7 @@ class ResortAdminViewSet(ModelViewSet):
 
     def perform_destroy(self, instance):
         self._require_unshared_resort(instance)
-        if (Reservation.objects.filter(resort=instance).exists()
+        if (Reservation.objects.filter(Q(resort=instance) | Q(billing_resort=instance)).exists()
                 or instance.shared_course_classes.exists()
                 or instance.courses.exists()):
             raise ValidationError('此雪場已有訂單或課程紀錄，無法刪除；請保留雪場以維持歷史資料')
@@ -2194,7 +2195,7 @@ class OrderAdminViewSet(ModelViewSet):
         from .order_amendments import amendment_editor_options, negotiated_difference_block_reason
 
         group = self.get_object()
-        options = amendment_editor_options(group)
+        options = amendment_editor_options(group, request.user)
         if can_negotiate_resort_difference(request.user, request.tenant):
             options['negotiated_difference_available'] = not negotiated_difference_block_reason(
                 group, group.latest_live_payment(),
@@ -2226,6 +2227,7 @@ class OrderAdminViewSet(ModelViewSet):
 
     @action(detail=True,methods=['post'],url_path='amendment-confirm')
     def amendment_confirm(self,request,*args,**kwargs):
+        from django.http import Http404
         from rest_framework.authentication import SessionAuthentication
         from .order_amendment_commit import AmendmentConfirmInput, amendment_summary, confirm_order_amendment
         from .order_amendments import require_amendment_fee_permissions
@@ -2237,7 +2239,11 @@ class OrderAdminViewSet(ModelViewSet):
         deliver_amendment_notice(row)
         from .fee_backfill_mask import can_view_fee_backfill
         result = amendment_summary(row, duplicate, can_view_fee_backfill(request.user, request.tenant))
-        result['order'] = self.retrieve(request, *args, **kwargs).data['data']
+        try:
+            result['order'] = self.retrieve(request, *args, **kwargs).data['data']
+        except Http404:
+            # A cross-campus move can leave the order outside the console's campus filter.
+            result['order'] = None
         return Response({'code':200,'msg':'訂單修改已保存；差額另行處理，尚未收款或退款','data':result},status=200 if duplicate else 201)
 
     @action(detail=True, methods=['post'], url_path='partial-cancellation-quote')
@@ -3058,7 +3064,7 @@ class OrderAdminViewSet(ModelViewSet):
                         availability_status='unavailable'
                     )
                     if instance.campus_id:
-                        coaches = coaches.filter(campuses__id=instance.campus_id)
+                        coaches = coaches.filter(campuses__id=lesson_campus_id(instance, r.resort_id, r.pk))
                     if r.resort_id:
                         coaches = coaches.filter(coachresort__resort_id=r.resort_id)
                     if not coaches.exists():
@@ -4813,6 +4819,11 @@ class CoachPayRuleAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
         qs = Coach.objects.filter(client=request.tenant)
         allowed = set(_campus_ids(request))
+        lesson_campuses = defaultdict(set)
+        for coach_id, campus_id in cross_campus_lessons(request.tenant.pk).filter(
+            reservation__group__campus_id__in=allowed, reservation__preferred_coach_id__isnull=False,
+        ).values_list('reservation__preferred_coach_id', 'reservation__group__campus_id').order_by().distinct():
+            lesson_campuses[coach_id].add(campus_id)
         referral_campuses = defaultdict(set)
         if request.query_params.get('include_referrals') == '1':
             eligible = eligible_referral_coaches(request.tenant).values('user_id')
@@ -4824,7 +4835,8 @@ class CoachPayRuleAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         if allowed and (
             not request.can_view_all_campuses or request.selected_campus_id is not None
         ):
-            qs = qs.filter(Q(campuses__id__in=allowed) | Q(user_id__in=referral_campuses)).distinct()
+            qs = qs.filter(Q(campuses__id__in=allowed) | Q(user_id__in=referral_campuses)
+                           | Q(pk__in=lesson_campuses)).distinct()
         rows = []
         for coach in qs.prefetch_related('campuses').order_by('name', 'id'):
             assigned = {campus.id for campus in coach.campuses.all()}
@@ -4833,6 +4845,7 @@ class CoachPayRuleAdminViewSet(PayrollCsrfMixin, ModelViewSet):
                 'name': coach.name,
                 'campus_ids': sorted(assigned),
                 'referral_campus_ids': sorted(referral_campuses[coach.user_id]),
+                **({'lesson_campus_ids': sorted(lesson_campuses[coach.id])} if coach.id in lesson_campuses else {}),
                 'can_manage': bool(getattr(request, 'can_view_all_campuses', False) or (assigned and assigned.issubset(allowed))),
             })
         return Response({'code': 200, 'msg': '教練清單取得成功', 'data': {'list': rows, 'total': len(rows)}})
@@ -5081,7 +5094,10 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
             period_end = datetime.strptime(request.data.get('period_end', ''), '%Y-%m-%d').date()
             if period_end < period_start:
                 raise ValueError('結束日不能早於開始日')
-            if not coach.campuses.filter(pk=campus.id).exists() and not (
+            if not coach.campuses.filter(pk=campus.id).exists() and not cross_campus_lessons(request.tenant.pk).filter(
+                reservation__preferred_coach=coach, reservation__group__campus=campus,
+                date__range=(period_start, period_end),
+            ).exists() and not (
                 eligible_referral_coaches(request.tenant).filter(pk=coach.pk).exists()
                 and coach_referral_orders(coach, campus, period_start, period_end).exists()
             ):
@@ -6389,7 +6405,8 @@ def dashboard_stats(request, client_code):
 
     accessible_resorts = Resorts.objects.filter(client=tenant)
     if not request.can_view_all_campuses or request.selected_campus_id is not None:
-        history = exclude_test_orders(Reservation.objects.live(), 'group').filter(group__client=tenant, group__campus_id__in=campus_ids).values('resort_id')
+        history = exclude_test_orders(Reservation.objects.live(), 'group').filter(group__client=tenant, group__campus_id__in=campus_ids)
+        history = list(history.values_list('resort_id', flat=True)) + list(history.exclude(billing_resort=None).values_list('billing_resort_id', flat=True))
         accessible_resorts = accessible_resorts.filter(Q(campuses__id__in=campus_ids) | Q(pk__in=history)).distinct()
     resort_options = list(accessible_resorts.order_by('id').values('id', 'display_name'))
     resort_names = {item['id']: item['display_name'] for item in resort_options}
@@ -6403,8 +6420,9 @@ def dashboard_stats(request, client_code):
             return Response({'code': 400, 'msg': '請選擇有效雪場'}, status=400)
         if resort_id not in resort_names:
             return Response({'code': 403, 'msg': '無權查看此雪場的統計'}, status=403)
-        groups = groups.filter(pk__in=Reservation.objects.live().filter(resort_id=resort_id)
-                               .exclude(status__in=('cancelled', 'deleted')).values('group_id'))
+        # Revenue follows the resort the order was billed under (corrected orders keep their original one).
+        groups = groups.filter(pk__in=Reservation.objects.live().annotate(billing_key=Case(When(billing_resort_fixed=True, then=F('billing_resort')), default=F('resort')))
+                               .filter(billing_key=resort_id).exclude(status__in=('cancelled', 'deleted')).values('group_id'))
 
     from booking.operations import prefetch_order_activity
     groups = list(prefetch_order_activity(groups.select_related('campus', 'user')))
@@ -6416,7 +6434,7 @@ def dashboard_stats(request, client_code):
         payment = max(g.payments.all(), key=lambda p: (p.created_at, p.pk), default=None)
         if (reservations and payment and payment.status == 'paid'
                 and all(r.status == 'completed' and r.bookings.all() for r in reservations)):
-            recognized_orders[g.pk] = [r for r in reservations if not resort_id or r.resort_id == resort_id]
+            recognized_orders[g.pk] = [r for r in reservations if not resort_id or r.billing_resort_key == resort_id]
     revenue_by_group = {
         pk: sum(r.payment_amount or 0 for r in reservations)
         for pk, reservations in recognized_orders.items()
@@ -6497,7 +6515,7 @@ def dashboard_stats(request, client_code):
         if not restricted_order_details:
             p = max(g.payments.all(), key=lambda p: (p.created_at, p.pk), default=None)
             item['amount'] = sum((r.payment_amount or 0) for r in g.reservations.all()
-                                 if r.status not in ('cancelled', 'deleted') and (not resort_id or r.resort_id == resort_id))
+                                 if r.status not in ('cancelled', 'deleted') and (not resort_id or r.billing_resort_key == resort_id))
             item['status'] = p.status if p else 'unpaid'
         recent_orders.append(item)
 

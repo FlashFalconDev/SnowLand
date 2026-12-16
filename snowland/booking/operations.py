@@ -181,7 +181,12 @@ def get_operating_policy(group):
 def resolve_payment_account(group, *, currency=None, lock=False, resort_ids=None):
     currency = currency or (group.currency_snapshot or {}).get('currency', 'TWD')
     if resort_ids is None:
-        resort_ids = list(group.reservations.live().exclude(resort_id=None).values_list('resort_id', flat=True))
+        # Billing resort, not the resort a course group is taught at: a cross-campus move can leave them apart.
+        resort_ids = [
+            billing if fixed else resort for resort, billing, fixed in group.reservations.live().values_list(
+                'resort_id', 'billing_resort_id', 'billing_resort_fixed')
+            if (billing if fixed else resort)
+        ]
     candidates = PaymentAccount.objects.filter(client=group.client, is_active=True, currency=currency)
     if lock:
         candidates = candidates.select_for_update()
@@ -293,6 +298,7 @@ def order_snapshot(group):
 def record_order_revision(
     group, user=None, change_type='modify', reason='', previous_total=None, *, test_override_reasons=(),
     import_metadata=None, adjustment_details=None, displaced_reservation_ids=(), completed_reservation_id=None,
+    cross_campus=None,
 ):
     if group.is_deleted:
         raise ValueError('封存訂單不能新增版本')
@@ -305,6 +311,8 @@ def record_order_revision(
         snapshot['adjustment_details'] = adjustment_details
     if completed_reservation_id is not None:
         snapshot['completed_reservation_id'] = completed_reservation_id
+    if cross_campus:
+        snapshot['cross_campus'] = cross_campus
     current_total = sum(item['payable'] for item in snapshot['reservations'] if item.get('status') not in {'deleted', 'cancelled'})
     if change_type in ('mark_test', 'unmark_test'):
         snapshot['is_test'] = group.is_test

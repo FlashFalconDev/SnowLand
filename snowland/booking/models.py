@@ -6,7 +6,7 @@ from allauth.account.signals import user_signed_up
 from django.contrib.auth.models import User
 from django.utils import timezone
 import uuid
-from Resorts.models import Resorts
+from Resorts.models import Campus, Resorts
 from Coursekit.models import CourseType
 from .media_files import PrivateCourseMediaStorage
 from snowland.soft_delete import SoftDeleteManager, SoftDeleteModel
@@ -300,6 +300,26 @@ class Reservation(SoftDeleteModel):
         blank=True,
         verbose_name='雪場'
     )
+
+    # 帳算在哪個雪場（與 PR #237 同名同義）：跨校區換雪場時，留原校區＝原雪場、記新校區＝新雪場；
+    # 營收報表與之後補款的收款帳戶依 billing_resort_key，不跟著實際授課雪場走。
+    billing_resort = models.ForeignKey(
+        Resorts, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+        verbose_name='帳算雪場',
+    )
+
+    # 為 True 時帳算雪場以 billing_resort 為準（空值＝不歸任何雪場）；否則沿用 resort（未換過場的單行為不變）。
+    billing_resort_fixed = models.BooleanField(default=False, db_default=False, verbose_name='帳算雪場已固定')
+
+    # 跨校區換雪場後由哪個校區的教練授課；空值＝訂單所屬校區。直接存在課程組上，不由稽核紀錄反推。
+    lesson_campus = models.ForeignKey(
+        Campus, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+        verbose_name='授課校區',
+    )
+
+    @property
+    def billing_resort_key(self):
+        return self.billing_resort_id if self.billing_resort_fixed else self.resort_id
 
     def get_resort_display(self):
         # 現在只需要簡單地返回關聯名稱
