@@ -3560,7 +3560,8 @@ class CancellationAdminViewSet(PayrollCsrfMixin, ReadOnlyModelViewSet):
                 shared_class.refresh_readiness()
         if next_status == 'refunded':
             # An unverified transfer report is not received money; leave it for staff to verify or reject.
-            cancellation.group.payments.live().exclude(status='pending',payment_method='TT').update(status='refunded')
+            cancellation.group.payments.live().exclude(
+                UNREJECTED_TRANSFER_REPORT | Q(status='pending', payment_method='TT')).update(status='refunded')
             outstanding_amendments(group).update(status='cancelled',updated_at=timezone.now())
             from booking.loyalty import release_unpaid_redemption, sync_order_loyalty
             sync_order_loyalty(group, refund=cancellation.refund_amount or 0,

@@ -909,7 +909,9 @@ def apply_one(request, parsed, tolerance):
         raise ApplyRejected('not_found', '找不到這筆匯款付款紀錄（可能已刪除或不屬於本租戶）')
     if group.is_test:
         raise ApplyRejected('test_order', '測試訂單不能變更正式付款紀錄')
-    latest = group.payments.live().order_by('-created_at', '-pk').values_list('pk', flat=True).first()
+    # A gateway receipt row is booked beside the transfer report, not after it.
+    latest = (group.payments.live().exclude(payment_method='newebpay', DataJSON__has_key='gateway_response')
+              .order_by('-created_at', '-pk').values_list('pk', flat=True).first())
     if latest != payment.pk:
         raise ApplyRejected('not_latest', '這張訂單已有較新的付款紀錄，請重新預覽')
     before = payment_values(payment)
@@ -1076,7 +1078,9 @@ def revert_entry(request, payment_id, entry_id):
         return 404, {'detail': '找不到這筆套用紀錄', 'code': 'entry_not_found'}
     if entry.get('reverted_at'):
         return 409, {'detail': '這筆套用已經還原過', 'code': 'already_reverted'}
-    latest = group.payments.live().order_by('-created_at', '-pk').values_list('pk', flat=True).first()
+    # A gateway receipt row is booked beside the transfer report, not after it.
+    latest = (group.payments.live().exclude(payment_method='newebpay', DataJSON__has_key='gateway_response')
+              .order_by('-created_at', '-pk').values_list('pk', flat=True).first())
     if latest != payment.pk:
         return 409, {'detail': '這張訂單已有較新的付款紀錄，不能還原', 'code': 'not_latest'}
     current = payment_values(payment)

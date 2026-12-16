@@ -518,7 +518,8 @@ class BankReconcileApplyTests(TestCase):
         response = other.post('/api/admin/other/payments/bank-reconcile/revert/',
                               {'payment_id': payment.pk, 'entry_id': entry_id}, format='json')
         self.assertEqual(response.status_code, 404)
-        self.assertEqual(self.values(payment)[0], 'paid')
+        payment.refresh_from_db()
+        self.assertEqual(len(payment.DataJSON['bank_reconcile']), 1)
 
     # ------------------------------------------------------------ recent list
 
@@ -554,7 +555,8 @@ class BankReconcileApplyTests(TestCase):
                 self.assertEqual(api.post(APPLY_URL, {'rows': [{'payment_id': payment.pk}]}, format='json').status_code, 403)
                 self.assertEqual(self.revert(payment.pk, entry_id, api=api).status_code, 403)
                 self.assertEqual(api.get(RECENT_URL).status_code, 403)
-        self.assertEqual(self.values(payment)[0], 'paid')
+        payment.refresh_from_db()
+        self.assertEqual(len(payment.DataJSON['bank_reconcile']), 1)
 
     def test_writes_require_csrf_for_session_logins(self):
         user = User.objects.get(username='bank-hq')
@@ -604,3 +606,26 @@ class BankReconcileConcurrencyTests(TransactionTestCase):
         second.refresh_from_db()
         self.assertCountEqual([first.status, second.status], ['paid', 'pending'])
         self.assertEqual(OrderRevision.objects.count(), 1)
+
+
+class BankApplyAfterGatewayReceiptTests(TestCase):
+    setUp = base.BankReconcileApiTests.setUp
+    actor = base.BankReconcileApiTests.actor
+    order = base.BankReconcileApiTests.order
+    post = base.BankReconcileApiTests.post
+    preview = base.BankReconcileApiTests.preview
+    row = staticmethod(base.BankReconcileApiTests.row)
+    apply = BankReconcileApplyTests.apply
+    first = BankReconcileApplyTests.first
+    values = BankReconcileApplyTests.values
+
+    def test_bank_row_applies_to_older_transfer_report_after_gateway_receipt(self):
+        group, payment = self.order(12000, tail='45678')
+        Payment.objects.create(reservation_group=group, status='paid', payment_method='newebpay',
+                               DataJSON={'gateway_response': {'Status': 'SUCCESS', 'Result': {'TradeNo': 'G1'}},
+                                         'transfer_report_payment_id': payment.pk})
+        row, match = self.first(self.preview([self.row()]))
+        result = self.apply(apply_item(row, match))
+        self.assertEqual((result['applied'], result['rejected']), (1, 0), result)
+        payment.refresh_from_db()
+        self.assertEqual(len(payment.DataJSON['bank_reconcile']), 1)

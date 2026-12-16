@@ -157,3 +157,19 @@ class CancellationCashReviewTests(TestCase):
             self.api.post(self.process_url,self.review(),format='json')
         row.refresh_from_db();self.assertEqual(row.status,'requested');self.assertIsNone(row.actual_received_amount)
         self.assertEqual(row.cash_review_snapshot,snapshot);self.assertEqual(row.refund_amount,0)
+
+
+class FullRefundKeepsUnverifiedReportTests(TestCase):
+    setUp = CancellationCashReviewTests.setUp
+    request_cancel = CancellationCashReviewTests.request_cancel
+    review = CancellationCashReviewTests.review
+
+    def test_full_refund_leaves_unverified_report_even_when_unpaid(self):
+        from booking.models import Payment
+        self.request_cancel()
+        report = Payment.objects.create(reservation_group=self.group, status='unpaid', payment_method='TT',
+                                        bank_account='12345', DataJSON={'settlement': {'amount': 1}})
+        self.assertEqual(self.api.post(self.process_url, self.review(), format='json').status_code, 200)
+        self.assertEqual(self.api.post(self.process_url, {'status': 'refunded'}, format='json').status_code, 200)
+        report.refresh_from_db()
+        self.assertEqual(report.status, 'unpaid')

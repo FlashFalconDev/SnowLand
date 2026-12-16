@@ -2,6 +2,7 @@
 import json
 import logging
 import re
+from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from hmac import compare_digest
 from django.conf import settings
@@ -25,6 +26,24 @@ def _trade_no(payment):
     gateway=data.get('gateway_response') if isinstance(data.get('gateway_response'),dict) else {}
     result=gateway.get('Result') if isinstance(gateway.get('Result'),dict) else {}
     return str(result.get('TradeNo') or '')
+
+
+def has_transfer_data(payment):
+    """True when the row carries anything a customer or the bank reconciliation wrote for a transfer."""
+    data=payment.DataJSON if isinstance(payment.DataJSON,dict) else {}
+    return bool(payment.bank_account or payment.bank_posted_date or data.get('settlement') or data.get('bank_reconcile')
+                or any(str(key).startswith('transfer_report') for key in data))
+
+
+def _store_gateway_row(group,rows,gateway,newest):
+    """Add a gateway row. A review row is dated before the order's other rows so it never becomes the
+    "latest" payment (that would change the order's displayed status or hide its capacity warning)."""
+    row=Payment.objects.create(reservation_group=group,user_id=group.user_id,status='paid',
+                               payment_method='newebpay',DataJSON=gateway)
+    if not newest:
+        oldest=min(item.created_at for item in rows)
+        Payment.objects.filter(pk=row.pk).update(created_at=oldest-timedelta(microseconds=1))
+    return row
 
 
 @csrf_exempt
@@ -86,10 +105,12 @@ def call_back(request, tunnel):
         return HttpResponse('OK')
     contact=next((row.DataJSON['contact'] for row in rows
                   if isinstance(row.DataJSON,dict) and isinstance(row.DataJSON.get('contact'),dict)),None)
-    already_settled=payment.status in {'paid','refunded'}
-    if already_settled and not trade_no:
+    # Receipts that cannot become the order's payment: the order already has money booked (paid/refunded)
+    # or an earlier gateway transaction. They are stored for staff to check and change nothing else.
+    duplicate=any(row.status in {'paid','refunded'} or _trade_no(row) for row in rows)
+    if duplicate and not trade_no:
         return HttpResponse('OK')
-    if not already_settled:
+    if not duplicate:
         if payment.status == 'expired' or (
             payment.status == 'unpaid' and payment.expires_at and payment.expires_at <= timezone.now()
         ):
@@ -102,30 +123,25 @@ def call_back(request, tunnel):
             return HttpResponse('Amount requires reconciliation',status=409)
         if payment.status not in {'unpaid','pending'}:
             return HttpResponse('Payment state requires reconciliation',status=409)
-    stored=dict(payment.DataJSON) if isinstance(payment.DataJSON,dict) else {}
-    if already_settled:
-        # Money arrived on top of a payment that is already paid/refunded (e.g. the bank statement
-        # was reconciled first). Keep the gateway receipt as its own row and flag it for staff.
-        gateway={'gateway_response':payload,'needs_review':'duplicate_receipt','duplicate_of_payment_id':payment.pk}
-        if contact: gateway['contact']=contact
-        Payment.objects.create(reservation_group=group,user_id=group.user_id,status='paid',
-                               payment_method='newebpay',DataJSON=gateway)
+    gateway={'gateway_response':payload}
+    if contact: gateway['contact']=contact
+    if duplicate:
+        gateway.update(needs_review='duplicate_receipt',duplicate_of_payment_id=payment.pk)
+        _store_gateway_row(group,rows,gateway,newest=False)
         logger.warning('Gateway receipt on already settled order %s stored for review',group.pk)
         return HttpResponse('OK')
-    if payment.status == 'pending' and payment.payment_method == 'TT':
-        # The customer already reported a bank transfer. Keep that report untouched
-        # (staff verify or reject it) and book the gateway money on its own, newer paid row.
-        gateway={'gateway_response':payload,'transfer_report_payment_id':payment.pk}
-        if contact: gateway['contact']=contact
-        if 'settlement' in stored:
-            gateway['settlement']=stored['settlement']
-        payment=Payment.objects.create(reservation_group=group,user_id=group.user_id,status='paid',
-                                       payment_method='newebpay',DataJSON=gateway)
-    else:
+    if payment.status in {'unpaid','pending'} and not has_transfer_data(payment):
+        # Only an untouched payment row is filled in; anything else is left exactly as it is.
+        stored=dict(payment.DataJSON) if isinstance(payment.DataJSON,dict) else {}
         stored['gateway_response']=payload
         payment.status='paid';payment.payment_method='newebpay';payment.user_id=group.user_id
         payment.DataJSON=stored
         payment.save(update_fields=['status','payment_method','user','DataJSON','updated_at'])
+    else:
+        if has_transfer_data(payment):
+            gateway['transfer_report_payment_id']=payment.pk
+            if 'settlement' in (payment.DataJSON or {}): gateway['settlement']=payment.DataJSON['settlement']
+        payment=_store_gateway_row(group,rows,gateway,newest=True)
     record_paid_capacity_conflict(group, payment)
     from .loyalty import sync_order_loyalty
     sync_order_loyalty(group, confirmed_base=int(amount))

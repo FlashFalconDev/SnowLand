@@ -166,3 +166,62 @@ class GatewayReceiptSafetyTests(TenantGatewayTests):
         NotificationTemplate.objects.create(client=self.a,event='payment_confirmed',channel='line',name='t',body='x')
         deliveries=schedule_group_notifications(self.group,'payment_confirmed')
         self.assertEqual([d.recipient for d in deliveries],['U1'])
+
+
+class CallbackWriteRuleTests(TenantGatewayTests):
+    """The callback only adds gateway rows, or fills a never-reported, never-booked card row."""
+
+    def report_transfer(self, status='pending'):
+        self.payment.status = status
+        self.payment.payment_method = 'TT'
+        self.payment.bank_account = '12345'
+        self.payment.DataJSON = {'settlement': {'amount': 1000}, 'contact': {'messenger_id': 'U1'}}
+        self.payment.save()
+
+    def test_reported_transfer_reverted_to_unpaid_is_never_overwritten(self):
+        self.report_transfer(status='unpaid')
+        before = Payment.objects.get(pk=self.payment.pk)
+        self.assertEqual(self.notify(trade='R1').status_code, 200)
+        after = Payment.objects.get(pk=self.payment.pk)
+        self.assertEqual((after.status, after.payment_method, after.bank_account, after.DataJSON),
+                         (before.status, before.payment_method, before.bank_account, before.DataJSON))
+        self.assertEqual(Payment.objects.filter(reservation_group=self.group, status='paid',
+                                                payment_method='newebpay').count(), 1)
+
+    def test_row_with_trade_no_is_never_overwritten_by_a_second_trade(self):
+        with patch('booking.loyalty.sync_order_loyalty') as loyalty:
+            self.assertEqual(self.notify(trade='F1').status_code, 200)
+            self.payment.refresh_from_db()
+            self.payment.status = 'unpaid'
+            self.payment.save()
+            self.assertEqual(self.notify(trade='F2').status_code, 200)
+        self.assertEqual(loyalty.call_count, 1)
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.DataJSON['gateway_response']['Result']['TradeNo'], 'F1')
+        review = Payment.objects.get(reservation_group=self.group, DataJSON__needs_review='duplicate_receipt')
+        self.assertEqual(review.DataJSON['gateway_response']['Result']['TradeNo'], 'F2')
+
+    def test_new_trade_on_refunded_order_keeps_refunded_display_and_conflict_marker(self):
+        from API.admin_serializers import OrderAdminSerializer
+        marker = {'reason': 'kept'}
+        self.payment.status = 'refunded'
+        self.payment.DataJSON = {'capacity_conflict': marker}
+        self.payment.save()
+        with patch('booking.loyalty.sync_order_loyalty') as loyalty:
+            self.assertEqual(self.notify(trade='L1').status_code, 200)
+        loyalty.assert_not_called()
+        serializer = OrderAdminSerializer()
+        self.assertEqual(serializer.get_payment_status(self.group), 'refunded')
+        self.assertEqual(serializer.get_capacity_conflict(self.group), marker)
+        self.assertEqual(Payment.objects.filter(reservation_group=self.group,
+                                                DataJSON__needs_review='duplicate_receipt').count(), 1)
+
+    def test_duplicate_on_paid_order_keeps_capacity_marker_visible(self):
+        from API.admin_serializers import OrderAdminSerializer
+        self.assertEqual(self.notify(trade='P1').status_code, 200)
+        marker = {'reason': 'kept'}
+        self.payment.refresh_from_db()
+        self.payment.DataJSON['capacity_conflict'] = marker
+        self.payment.save()
+        self.assertEqual(self.notify(trade='P2').status_code, 200)
+        self.assertEqual(OrderAdminSerializer().get_capacity_conflict(self.group), marker)
