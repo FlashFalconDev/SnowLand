@@ -479,7 +479,7 @@ def _quote_item(group,reservation,change, *, actor, imported=False):
     manual_price = bool(target_campus and cross['price_mode'] == 'manual')
     preserve_resort_price = moving and not reprice and not manual_price
     teaching_campus_id = (target_campus.pk if target_campus
-                          else group.campus_id if moving else lesson_campus_id(group, resort.pk, reservation.pk))
+                          else group.campus_id if moving else reservation.lesson_campus_id or group.campus_id)
     people=change.get('number_of_people',reservation.number_of_people)
     language=change.get('language',reservation.language)
     equipment=change.get('equipment',reservation.equipment)
