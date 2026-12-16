@@ -34,6 +34,7 @@ class EmailOnlySender(JobCommand):
     """
     window_start = None  # inclusive lower bound on scheduled_at
     window_end = None    # exclusive upper bound (backlog resend only)
+    only_ids = None      # when set, restrict candidates to these delivery ids (backlog resend only)
 
     def _due_status(self):
         condition = Q(status='scheduled', template__channel='email', template__is_active=True,
@@ -44,9 +45,12 @@ class EmailOnlySender(JobCommand):
 
     def candidate_queryset(self, now):
         from booking.order_testing import exclude_test_orders
-        return exclude_test_orders(NotificationDelivery.objects.all(), 'group').filter(
+        queryset = exclude_test_orders(NotificationDelivery.objects.all(), 'group').filter(
             self._due_status(), scheduled_at__lte=now,
-        ).order_by('scheduled_at', 'pk')
+        )
+        if self.only_ids is not None:
+            queryset = queryset.filter(pk__in=self.only_ids)
+        return queryset.order_by('scheduled_at', 'pk')
 
     @staticmethod
     def ineligible_reason(delivery):
