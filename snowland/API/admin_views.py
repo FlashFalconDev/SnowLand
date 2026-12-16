@@ -64,6 +64,7 @@ from Coach.course_summary import summarize_course_payroll
 from Coach.models import Coach, CoachLeaveRequest, CoachPayRule, PayrollLine, PayrollStatement, StaffIncentiveRule
 from Resorts.models import Resorts, Campus, PaymentAccount, OperatingPolicy
 from Coursekit.models import CourseCategory, CourseType, CourseTemplate, CourseSession, CoursePricing, SeasonSetting, DiscountCode
+from booking.lesson_campus import cross_campus_lessons, lesson_campus_id
 from booking.insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, insurance_cutoff_date, insurance_intake_closed,
     preserve_insurance_intake, with_insurance_history,
@@ -2179,7 +2180,7 @@ class OrderAdminViewSet(ModelViewSet):
         from .order_amendments import amendment_editor_options, negotiated_difference_block_reason
 
         group = self.get_object()
-        options = amendment_editor_options(group)
+        options = amendment_editor_options(group, request.user)
         if can_negotiate_resort_difference(request.user, request.tenant):
             options['negotiated_difference_available'] = not negotiated_difference_block_reason(
                 group, group.latest_live_payment(),
@@ -2188,6 +2189,7 @@ class OrderAdminViewSet(ModelViewSet):
 
     @action(detail=True,methods=['post'],url_path='amendment-confirm')
     def amendment_confirm(self,request,*args,**kwargs):
+        from django.http import Http404
         from rest_framework.authentication import SessionAuthentication
         from .order_amendment_commit import AmendmentConfirmInput, amendment_summary, confirm_order_amendment
         from .order_amendments import require_amendment_fee_permissions
@@ -2198,7 +2200,11 @@ class OrderAdminViewSet(ModelViewSet):
         from booking.amendment_notifications import deliver_amendment_notice
         deliver_amendment_notice(row)
         result = amendment_summary(row, duplicate)
-        result['order'] = self.retrieve(request, *args, **kwargs).data['data']
+        try:
+            result['order'] = self.retrieve(request, *args, **kwargs).data['data']
+        except Http404:
+            # A cross-campus move can leave the order outside the console's campus filter.
+            result['order'] = None
         return Response({'code':200,'msg':'訂單修改已保存；差額另行處理，尚未收款或退款','data':result},status=200 if duplicate else 201)
 
     @action(detail=True, methods=['post'], url_path='partial-cancellation-quote')
@@ -3019,7 +3025,7 @@ class OrderAdminViewSet(ModelViewSet):
                         availability_status='unavailable'
                     )
                     if instance.campus_id:
-                        coaches = coaches.filter(campuses__id=instance.campus_id)
+                        coaches = coaches.filter(campuses__id=lesson_campus_id(instance, r.resort_id))
                     if r.resort_id:
                         coaches = coaches.filter(coachresort__resort_id=r.resort_id)
                     if not coaches.exists():
@@ -4610,6 +4616,11 @@ class CoachPayRuleAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
         qs = Coach.objects.filter(client=request.tenant)
         allowed = set(_campus_ids(request))
+        lesson_campuses = defaultdict(set)
+        for coach_id, campus_id in cross_campus_lessons(request.tenant.pk).filter(
+            reservation__group__campus_id__in=allowed, reservation__preferred_coach_id__isnull=False,
+        ).values_list('reservation__preferred_coach_id', 'reservation__group__campus_id').order_by().distinct():
+            lesson_campuses[coach_id].add(campus_id)
         referral_campuses = defaultdict(set)
         if request.query_params.get('include_referrals') == '1':
             eligible = eligible_referral_coaches(request.tenant).values('user_id')
@@ -4621,7 +4632,8 @@ class CoachPayRuleAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         if allowed and (
             not request.can_view_all_campuses or request.selected_campus_id is not None
         ):
-            qs = qs.filter(Q(campuses__id__in=allowed) | Q(user_id__in=referral_campuses)).distinct()
+            qs = qs.filter(Q(campuses__id__in=allowed) | Q(user_id__in=referral_campuses)
+                           | Q(pk__in=lesson_campuses)).distinct()
         rows = []
         for coach in qs.prefetch_related('campuses').order_by('name', 'id'):
             assigned = {campus.id for campus in coach.campuses.all()}
@@ -4630,6 +4642,7 @@ class CoachPayRuleAdminViewSet(PayrollCsrfMixin, ModelViewSet):
                 'name': coach.name,
                 'campus_ids': sorted(assigned),
                 'referral_campus_ids': sorted(referral_campuses[coach.user_id]),
+                **({'lesson_campus_ids': sorted(lesson_campuses[coach.id])} if coach.id in lesson_campuses else {}),
                 'can_manage': bool(getattr(request, 'can_view_all_campuses', False) or (assigned and assigned.issubset(allowed))),
             })
         return Response({'code': 200, 'msg': '教練清單取得成功', 'data': {'list': rows, 'total': len(rows)}})
@@ -4878,7 +4891,10 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
             period_end = datetime.strptime(request.data.get('period_end', ''), '%Y-%m-%d').date()
             if period_end < period_start:
                 raise ValueError('結束日不能早於開始日')
-            if not coach.campuses.filter(pk=campus.id).exists() and not (
+            if not coach.campuses.filter(pk=campus.id).exists() and not cross_campus_lessons(request.tenant.pk).filter(
+                reservation__preferred_coach=coach, reservation__group__campus=campus,
+                date__range=(period_start, period_end),
+            ).exists() and not (
                 eligible_referral_coaches(request.tenant).filter(pk=coach.pk).exists()
                 and coach_referral_orders(coach, campus, period_start, period_end).exists()
             ):
