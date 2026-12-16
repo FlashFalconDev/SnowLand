@@ -488,62 +488,92 @@ class CrossCampusAmendmentTests(TestCase):
         self.coach(self.campus_a, self.target, name='QA 原校區教練')
         self.assertEqual(self.save(back)['status'], 'included_in_order')
 
-    def test_two_groups_to_a_shared_resort_count_each_target_campus_pool(self):
-        from copy import deepcopy
+    def other_campus(self, name='C 校區', *resort_list):
         from Resorts.models import Campus
-        campus_c = Campus.objects.create(client=self.tenant, name='C 校區')
-        campus_c.resorts.add(self.remote)
+        campus = Campus.objects.create(client=self.tenant, name=name)
+        for resort in resort_list or (self.remote,):
+            campus.resorts.add(resort)
+        return campus
+
+    def second_draft(self, second, booking, campus, resort=None):
+        from copy import deepcopy
+        draft = self.draft('original', 'source')
+        change = deepcopy(draft['changes'][0])
+        change['reservation_id'] = second.pk
+        change['courses'][0]['booking_id'] = booking.pk
+        change['resort_id'] = (resort or self.remote).pk
+        change['cross_campus']['campus_id'] = campus.pk
+        return draft, change
+
+    def unpaid_first_move(self):
+        Payment.objects.create(reservation_group=self.group, status='paid')
+        self.save(self.draft('original', 'source'))
+
+    def second_alone(self, campus, resort=None):
+        second, booking = self.second_reservation(campus)
+        draft, change = self.second_draft(second, booking, campus, resort)
+        return {**draft, 'changes': [change]}
+
+    def test_overlapping_groups_cannot_cross_campus_in_one_amendment(self):
+        campus_c = self.other_campus()
         self.coach(self.campus_b, self.remote, name='QA B 教練')
         self.coach(campus_c, self.remote, name='QA C 教練')
         second, booking = self.second_reservation(campus_c)
         self.group.campus.resorts.add(self.resort_a)
-        draft = self.draft('recalculate', 'source')
-        other = deepcopy(draft['changes'][0])
-        other['reservation_id'] = second.pk
-        other['courses'][0]['booking_id'] = booking.pk
-        other['cross_campus']['campus_id'] = campus_c.pk
-        draft['changes'].append(other)
-        both = self.api.post(self.url, draft, format='json')
-        self.assertEqual(both.status_code, 200, both.data)
-        # Each group alone previews, and together they confirm with their own campus's coach.
-        response = self.confirm(draft, both.data['data'], resort_operations_reviewed=True)
-        self.assertEqual(response.status_code, 201, response.data)
-        self.assertEqual(Reservation.objects.get(pk=second.pk).lesson_campus_id, campus_c.pk)
-        self.assertEqual(Reservation.objects.get(pk=self.reservation.pk).lesson_campus_id, self.campus_b.pk)
+        draft, change = self.second_draft(second, booking, campus_c)
+        draft['changes'].append(change)
+        self.rejected(draft, 400, '請一組一組改')
+        # Each group alone is fine.
+        self.assertEqual(self.api.post(self.url, self.draft('original', 'source'), format='json').status_code, 200)
+        self.assertEqual(self.api.post(self.url, {**draft, 'changes': [change]}, format='json').status_code, 200)
 
-    def test_one_coach_shared_by_two_campuses_cannot_take_two_groups_at_once(self):
-        from copy import deepcopy
-        from Resorts.models import Campus
-        campus_c = Campus.objects.create(client=self.tenant, name='C 校區')
-        campus_c.resorts.add(self.remote)
+    def test_second_group_cannot_reuse_the_coach_the_first_group_took(self):
+        campus_c = self.other_campus()
         shared = self.coach(self.campus_b, self.remote, name='QA 共用教練')
         shared.campuses.add(campus_c)
-        second, booking = self.second_reservation(campus_c)
+        self.unpaid_first_move()
         self.group.campus.resorts.add(self.resort_a)
-        draft = self.draft('recalculate', 'source')
-        other = deepcopy(draft['changes'][0])
-        other['reservation_id'] = second.pk
-        other['courses'][0]['booking_id'] = booking.pk
-        other['cross_campus']['campus_id'] = campus_c.pk
-        draft['changes'].append(other)
-        self.rejected(draft, 409)
-        # Either group alone still fits the one coach.
-        self.assertEqual(self.api.post(self.url, self.draft('recalculate', 'source'), format='json').status_code, 200)
+        self.rejected(self.second_alone(campus_c), 409)
+
+    def test_a_support_coach_does_not_make_room_for_the_second_group(self):
+        campus_c = self.other_campus()
+        shared = self.coach(self.campus_b, self.remote, name='QA 共用教練')
+        shared.campuses.add(campus_c)
+        support = self.coach(campus_c, self.remote, name='QA 支援教練')
+        Coach.objects.filter(pk=support.pk).update(is_support_coach=True)
+        self.unpaid_first_move()
+        self.group.campus.resorts.add(self.resort_a)
+        self.rejected(self.second_alone(campus_c), 409)
+
+    def test_second_group_at_another_resort_cannot_reuse_the_same_coach(self):
+        remote2 = Resorts.objects.create(client=self.tenant, name='remote2', display_name='QA 遠方雪場二')
+        self.template.resorts.add(remote2)
+        pricing = CoursePricing.objects.create(
+            resort=remote2, base_price_off_peak=16000, peak_season_surcharge=0, additional_person_fee=2000, max_capacity=4)
+        pricing.templates.add(self.template)
+        campus_c = self.other_campus('C 校區', remote2)
+        shared = self.coach(self.campus_b, self.remote, remote2, name='QA 共用教練')
+        shared.campuses.add(campus_c)
+        self.unpaid_first_move()
+        self.group.campus.resorts.add(self.resort_a)
+        self.rejected(self.second_alone(campus_c, remote2), 409)
+
+    def test_second_group_is_not_blocked_when_another_qualified_coach_is_free(self):
+        campus_c = self.other_campus()
+        shared = self.coach(self.campus_b, self.remote, name='QA 共用教練')
+        shared.campuses.add(campus_c)
+        self.unpaid_first_move()
+        self.coach(campus_c, self.remote, name='QA C 另一位教練')
+        self.group.campus.resorts.add(self.resort_a)
+        response = self.api.post(self.url, self.second_alone(campus_c), format='json')
+        self.assertEqual(response.status_code, 200, response.data)
 
     def test_second_group_without_its_own_campus_coach_is_still_rejected(self):
-        from copy import deepcopy
-        from Resorts.models import Campus
-        campus_c = Campus.objects.create(client=self.tenant, name='C 校區')
-        campus_c.resorts.add(self.remote)
+        campus_c = self.other_campus()
         self.coach(self.campus_b, self.remote, name='QA B 教練')
-        second, booking = self.second_reservation(campus_c)
-        draft = self.draft('recalculate', 'source')
-        other = deepcopy(draft['changes'][0])
-        other['reservation_id'] = second.pk
-        other['courses'][0]['booking_id'] = booking.pk
-        other['cross_campus']['campus_id'] = campus_c.pk
-        draft['changes'].append(other)
-        self.rejected(draft, 409)
+        self.unpaid_first_move()
+        self.group.campus.resorts.add(self.resort_a)
+        self.rejected(self.second_alone(campus_c), 409)
 
     def collection_accounts(self, *, resort_a_holder=''):
         PaymentAccount.objects.all().delete()

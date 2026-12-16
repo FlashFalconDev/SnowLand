@@ -542,6 +542,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
             {crossTarget&&cross&&<section aria-label="跨校區選擇" className="space-y-2 rounded-lg border border-amber-400 p-3 text-sm">
               <p className="font-semibold">跨校區：保險與聲明書需重新辦理</p>
               <p>新的集合地點與接送需重新確認。</p>
+              {(data?.items.length??0)>1&&<p>同一時段的多個課程組不能一起跨校區換雪場，請一組一組改。</p>}
               {cross.choice
                 ? <p>價格：{priceModeLabels[cross.choice.price_mode]}{cross.choice.price_mode==='manual'&&` ${money(Number(cross.choice.manual_amount))}`}；記帳：{bookingCampusLabels[cross.choice.booking_campus]}</p>
                 : <p role="alert">請先選擇價格與記帳方式，才能預覽差額。</p>}

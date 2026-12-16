@@ -185,6 +185,16 @@ async function main() {
   await settle()
   assert.match(refused.html(), /目前無法試算：其他課程組仍在原校區/)
 
+  // Several groups: explain that overlapping groups move across campuses one at a time.
+  const many = dialog([item, { ...item, reservation_id: 2 }])
+  many.choose()
+  await many.resort('campus:2:8')
+  assert.match(many.html(), /同一時段的多個課程組不能一起跨校區換雪場，請一組一組改/)
+  const single = dialog()
+  single.choose()
+  await single.resort('campus:2:8')
+  assert.doesNotMatch(single.html(), /請一組一組改/)
+
   const none = dialog([{ ...item, resort_options: [], cross_campus_options: [] }])
   none.choose()
   assert.doesNotMatch(none.html(), /上課雪場/, 'No authority on another campus, no cross-campus choices')

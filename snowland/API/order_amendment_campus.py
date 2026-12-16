@@ -11,6 +11,7 @@ from .manual_notifications import NotificationConflict
 
 PRICE_MODES = ('recalculate', 'original', 'manual')
 BOOKING_CAMPUSES = ('target', 'source')
+ONE_GROUP_AT_A_TIME = '同一時段的多個課程組不能一起跨校區換雪場，請一組一組改'
 OTHER_GROUPS_REMAIN = '其他課程組仍在原校區，請改選留在原校區或一起移'
 
 
@@ -93,6 +94,22 @@ def check_target_collection(group, campus, resort_ids):
         raise NotificationConflict(
             f'原單 {currency} 收款帳戶與收款校區「{campus.name}」的收款設定不同。'
             '系統不會自動換幣或換帳戶，請由行政另行處理。')
+
+
+def check_one_overlapping_group_moves(items):
+    """Course groups whose lessons overlap in time may not move across campuses in the same amendment.
+
+    Each group is checked against the coaches of its own campus pool, which cannot see a sibling group
+    leaving at the same time; moving them one by one makes the second check see the first.
+    """
+    moving = [
+        [(course['date'], course['start_time'], course['end_time']) for course in item['courses']]
+        for item in items if item['resort_change'] and item['resort_change'].get('cross_campus')
+    ]
+    for index, first in enumerate(moving):
+        for second in moving[index + 1:]:
+            if any(a[0] == b[0] and a[1] < b[2] and b[1] < a[2] for a in first for b in second):
+                raise serializers.ValidationError({'changes': ONE_GROUP_AT_A_TIME})
 
 
 def booking_campus_target(items):

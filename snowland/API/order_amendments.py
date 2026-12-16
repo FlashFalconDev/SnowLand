@@ -26,7 +26,8 @@ from booking.operations import order_snapshot, outstanding_amendments, resolve_p
 from .admin_permissions import can_negotiate_resort_difference
 from .manual_notifications import NotificationConflict
 from .order_amendment_campus import (
-    BOOKING_CAMPUSES, PRICE_MODES, booking_campus_target, check_remaining_groups, check_target_collection,
+    BOOKING_CAMPUSES, PRICE_MODES, booking_campus_target, check_one_overlapping_group_moves, check_remaining_groups,
+    check_target_collection,
     collection_bank_block, collection_resort_ids,
     cross_campus_targets, holds_teaching_campus, ledger_group, require_teaching_campus, resolve_cross_target,
 )
@@ -1186,6 +1187,7 @@ def quote_order_amendment(group,data,actor, *, signed=True):
         'status':'preview_only','notice':'只預覽價格；尚未修改訂單、重排教練、寄信、收款或退款。原折抵金額保留，不會重新兌換優惠碼。'}
     resort_ids = ledger_campus = None
     if moving:
+        check_one_overlapping_group_moves(items)
         check_amendment_capacity(group, reservations, items)
         locations = {item['reservation_id']: item['resort_id'] for item in items}
         resort_ids = collection_resort_ids(reservations, items)
