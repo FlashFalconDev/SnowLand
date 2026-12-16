@@ -149,7 +149,8 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     setOpenedMenus(list => list.includes(menu) ? list : [...list, menu])
   }
   const priceQueries = useQueries({
-    queries: openedMenus.filter(menu => menu.startsWith(`${selected}|`)).map(menu => {
+    // The designation quote only lives while the box is checked: unchecking drops it, so checking again re-quotes.
+    queries: openedMenus.filter(menu => menu.startsWith(`${selected}|`) && (!menu.includes('|coach_reprice|') || draft?.reprice_coach_fee)).map(menu => {
       const [, field, bookingId, coachId] = menu.split('|')
       return {
         queryKey: ['admin', 'order-amendment-option-prices', orderId, menu],
