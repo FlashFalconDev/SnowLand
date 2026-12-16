@@ -1,6 +1,7 @@
 from django import forms
 from django.contrib import admin
 from django.db.models import FileField
+from django.forms.models import BaseInlineFormSet
 
 from .evaluation_display_names import set_evaluation_display_name
 from .insurance_cutoff import (
@@ -80,8 +81,115 @@ class ArchivedOrderAdmin(admin.ModelAdmin):
         return super().get_fields(request, obj)
 
 
+RESERVATION_FEE_FIELDS = {
+    'equipment_rental_fee', 'language_fee', 'coach_fee', 'course_fee', 'addon_fee', 'discount_amount',
+}
+
+
+RESERVATION_MONEY_FIELDS = RESERVATION_FEE_FIELDS | {'total_fee', 'payment_amount'}
+
+
+class RenderedValueGuardForm(forms.ModelForm):
+    """Remember the value each field was rendered with.
+
+    A form opened before someone else changed the reservation (an amendment, a
+    rejection, a reassignment) must not write its old values back. Django then
+    compares the posted value with the rendered one, so only what the person
+    really edited counts as changed, and an edit on top of a newer value is
+    refused instead of overwriting it.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for name, field in self.fields.items():
+            model_field = self._meta.model._meta.get_field(name) if name in {
+                f.name for f in self._meta.model._meta.get_fields()
+            } else None
+            if model_field is None or model_field.many_to_many or isinstance(field.widget, forms.FileInput):
+                continue
+            field.show_hidden_initial = True
+
+    def _money_changed_since_rendered(self, name):
+        field = self.fields[name]
+        # A form without the rendered value (opened before this guard existed)
+        # cannot prove the amounts are unchanged, so it counts as changed.
+        rendered = field.hidden_widget().value_from_datadict(
+            self.data, self.files, self.add_initial_prefix(name))
+        try:
+            return field.has_changed(self.initial.get(name), rendered)
+        except forms.ValidationError:
+            return True
+
+    def clean(self):
+        cleaned = super().clean()
+        if self.instance.pk is None:
+            return cleaned
+        money = [
+            str(self.fields[name].label or name) for name in sorted(RESERVATION_MONEY_FIELDS & set(self.fields))
+            if self.fields[name].show_hidden_initial and self._money_changed_since_rendered(name)
+        ]
+        if money:
+            raise forms.ValidationError(
+                '這筆預約的金額在您開啟表單後已被更新（%s）。為避免算錯應收，已拒絕儲存，請重新載入後再修改。'
+                % '、'.join(money))
+        stale = []
+        for name in self.changed_data:
+            field = self.fields[name]
+            if not field.show_hidden_initial:
+                continue
+            rendered = field.hidden_widget().value_from_datadict(
+                self.data, self.files, self.add_initial_prefix(name))
+            try:
+                # Posting the value the row already has again (a resend) is harmless.
+                posted = field.hidden_widget().value_from_datadict(self.data, self.files, self.add_prefix(name))
+                if field.has_changed(self.initial.get(name), rendered) and field.has_changed(
+                        self.initial.get(name), posted):
+                    stale.append(str(field.label or name))
+            except forms.ValidationError:
+                stale.append(str(field.label or name))
+        if stale:
+            raise forms.ValidationError(
+                '這筆預約已被更新，頁面上的舊值已過期（%s）。請重新載入後再修改，避免覆蓋新資料。' % '、'.join(stale))
+        return cleaned
+
+
+def _saved_field_names(model, form):
+    return [
+        name for name in form.changed_data
+        if name in {f.name for f in model._meta.concrete_fields} and not model._meta.get_field(name).primary_key
+    ]
+
+
+class ReservationAdmin(ArchivedOrderAdmin):
+    form = RenderedValueGuardForm
+
+    def save_model(self, request, obj, form, change):
+        if not change:
+            return super().save_model(request, obj, form, change)
+        names = _saved_field_names(type(obj), form)
+        if not names:
+            return
+        # Only what was edited is written; the agreed receivable is recalculated
+        # only when a fee component or discount itself was edited.
+        if RESERVATION_FEE_FIELDS & set(names):
+            obj.save(update_fields=sorted({*names, 'total_fee', 'payment_amount'}))
+        else:
+            obj.save(update_fields=names, recalculate_fees=False)
+
+
+class ReservationInlineFormSet(BaseInlineFormSet):
+    def save_existing(self, form, instance, commit=True):
+        instance = form.save(commit=False)
+        names = _saved_field_names(type(instance), form)
+        if commit and names:
+            instance.save(update_fields=names, recalculate_fees=False)
+        return instance
+
+
 class ReservationInline(admin.TabularInline):
     model = Reservation
+    form = RenderedValueGuardForm
+    formset = ReservationInlineFormSet
     extra = 0
     fields = ['group', 'course_type', 'status', 'preferred_coach']
     can_delete = False
@@ -186,6 +294,8 @@ for scope in SCOPES:
         } else PlatformArchiveAdmin
         if scope.model._meta.model_name == 'payment':
             admin_class = PaymentArchiveAdmin
+        elif scope.model._meta.model_name == 'reservation':
+            admin_class = ReservationAdmin
         elif scope.model._meta.model_name == 'memberdetail':
             admin_class = MemberDetailAdmin
         admin.site.register(scope.model, admin_class)
