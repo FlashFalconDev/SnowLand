@@ -73,6 +73,16 @@ class NegotiatedDifferenceInput(StrictInput):
         return super().to_internal_value(data)
 
 
+class OriginalCoachFeeInput(StrictInput):
+    amount = WholeNumber(min_value=0, max_value=2147483647)
+    reason = serializers.CharField(max_length=1000)
+
+    def to_internal_value(self, data):
+        if isinstance(data, dict) and 'reason' in data and not isinstance(data['reason'], str):
+            raise serializers.ValidationError({'reason': '請填寫原單或收款憑據及核對理由'})
+        return super().to_internal_value(data)
+
+
 class AmendmentItemInput(StrictInput):
     reservation_id=WholeNumber(min_value=1)
     resort_id=WholeNumber(min_value=1,required=False)
@@ -86,6 +96,7 @@ class AmendmentItemInput(StrictInput):
     preferred_coach_id=WholeNumber(min_value=1,allow_null=True,required=False)
     replacement_coach_id=WholeNumber(min_value=1,required=False)
     reprice_coach_fee=serializers.BooleanField(required=False)
+    original_coach_fee = OriginalCoachFeeInput(required=False)
     discount_amount=WholeNumber(min_value=0,required=False)
     retained_member_ids=serializers.ListField(child=WholeNumber(min_value=1),required=False,allow_empty=True)
     ability_level_counts=serializers.DictField(child=WholeNumber(min_value=0),required=False)
@@ -97,11 +108,14 @@ class AmendmentQuoteInput(StrictInput):
     changes=AmendmentItemInput(many=True,allow_empty=False,max_length=50)
 
 
-def require_negotiated_difference_permission(request, data):
+def require_amendment_fee_permissions(request, data):
     changes = data.get('changes') if isinstance(data, dict) else None
-    if isinstance(changes, list) and any(isinstance(change, dict) and 'negotiated_difference' in change for change in changes):
-        if not can_negotiate_resort_difference(request.user, request.tenant):
-            raise PermissionDenied('手動協商差額需要「修改與排課」及「對帳與差額」權限')
+    if not isinstance(changes, list):
+        return
+    for field, label in (('negotiated_difference', '手動協商差額'), ('original_coach_fee', '補登原指定費')):
+        if any(isinstance(change, dict) and field in change for change in changes):
+            if not can_negotiate_resort_difference(request.user, request.tenant):
+                raise PermissionDenied(f'{label}需要「修改與排課」及「對帳與差額」權限')
 
 
 def _seconds(start,end):
@@ -222,8 +236,44 @@ def _assistance_fee_included(reservation, bookings, imported):
                 and not any('equipment' in (row.fee_snapshot or {}) for row in bookings))
 
 
+def _lesson_coach_fee_known(booking, imported):
+    return (booking.fee_snapshot or {}).get('coach_fee_known', not imported)
+
+
 def _coach_fee_known(bookings, imported):
-    return all((booking.fee_snapshot or {}).get('coach_fee_known', not imported) for booking in bookings)
+    return all(_lesson_coach_fee_known(booking, imported) for booking in bookings)
+
+
+# A verified part of the original course fee. Keep the live payroll split until
+# staff explicitly reprice the designation. The revision records the original split.
+ORIGINAL_COACH_FEE_SHIFT = 'original_coach_fee_shift'
+
+
+def _original_coach_fee_split(reservation, bookings, amount, *, imported):
+    for booking in bookings.values():
+        snapshot = booking.fee_snapshot
+        if snapshot is not None and (
+            not isinstance(snapshot, dict) or any(type(snapshot.get(key)) is not int or snapshot[key] < 0
+                                                  for key in ('course', 'coach'))
+        ):
+            raise ValueError('缺少可核對的逐堂原始費用，請先核對原單')
+    historical = _historical_lesson_fees(reservation, bookings)
+    if len(historical) != len(bookings) or not historical:
+        raise ValueError('缺少可核對的逐堂原始費用，請先核對原單')
+    unknown = sorted(pk for pk, booking in bookings.items() if not _lesson_coach_fee_known(booking, imported))
+    recorded = sum(snapshot['coach'] + snapshot.get(ORIGINAL_COACH_FEE_SHIFT, 0)
+                   for pk, snapshot in historical.items() if pk not in unknown)
+    if amount < recorded or amount > reservation.course_fee + reservation.coach_fee:
+        raise ValueError('原指定費合計須涵蓋已知堂次，且不可超過原課程費與指定費合計')
+    share, remainder = divmod(amount - recorded, len(unknown))
+    snapshots = {}
+    for index, pk in enumerate(unknown):
+        old = historical[pk]
+        shift = share + (index < remainder) - old['coach']
+        if shift > old['course']:
+            raise ValueError('原指定費超過可拆分的單堂原費用，請核對原單')
+        snapshots[pk] = {**old, 'coach_fee_known': True, ORIGINAL_COACH_FEE_SHIFT: shift}
+    return snapshots
 
 
 def _preserve_move_fees(reservation, existing, courses):
@@ -459,7 +509,6 @@ def _quote_item(group,reservation,change, *, imported=False):
         _fail('指定教練不符合這個課程模板的等級或名單')
     representative = representative_course_template(templates)
     course_type = representative.course_type
-    # A simultaneous coach change continues to use the existing pricing rules.
     time_only_change = time_only_change and not coach_changed
     if time_only_change and template_or_duration_changed:
         previous_templates = [existing[row['booking_id']].course_template or reservation.course_template for row in courses]
@@ -476,10 +525,39 @@ def _quote_item(group,reservation,change, *, imported=False):
                 coach=coach, language=language,
             )
     same_price_basis = same_price_basis and (same_course_basis or time_only_change)
-    preserve_agreed_price = time_only_change or (not moving and same_course_basis and same_slots
-                             and (same_price_basis or coach_changed or equipment_changed))
-    if not coach_fee_known and (change.get('reprice_coach_fee') or (coach_changed and not preserve_agreed_price)):
+    supplement = change.get('original_coach_fee')
+    has_saved_split = any(ORIGINAL_COACH_FEE_SHIFT in (row.fee_snapshot or {}) for row in existing.values())
+    same_day_backfill_coach_change = (
+        (supplement is not None or has_saved_split) and coach_changed and same_price_basis and not dates_changed
+    )
+    preserve_agreed_price = time_only_change or (not moving and same_course_basis and (
+        same_day_backfill_coach_change or (same_slots and (same_price_basis or coach_changed or equipment_changed))
+    ))
+    supplemented_snapshots = {}
+    fee_review_blocker = None
+    if supplement is not None:
+        if coach_fee_known:
+            _fail('這組課程已有原指定費紀錄，不能再補登')
+        if not preserve_agreed_price or template_or_duration_changed:
+            fee_review_blocker = '請先在同雪場、原堂次與原計價條件下補登，再處理其他改價'
+        else:
+            try:
+                supplemented_snapshots = _original_coach_fee_split(
+                    reservation, existing, supplement['amount'], imported=imported,
+                )
+            except ValueError as error:
+                fee_review_blocker = str(error)
+    if supplement is None and not coach_fee_known and (
+        change.get('reprice_coach_fee') or (coach_changed and not preserve_agreed_price)
+    ):
         _fail('原指定費金額未知。請先人工核對原單，或單獨更換教練以保留原議價。')
+    previous_snapshots = {pk: supplemented_snapshots.get(pk, booking.fee_snapshot) for pk, booking in existing.items()}
+    original_coach_shift = sum((snapshot or {}).get(ORIGINAL_COACH_FEE_SHIFT, 0)
+                               for snapshot in previous_snapshots.values())
+    has_verified_split = has_saved_split or bool(supplemented_snapshots)
+    if has_verified_split and change.get('reprice_coach_fee') and not preserve_agreed_price:
+        fee_review_blocker = '請將另計指定費與其他改價分開，依原價試算指定費差額'
+    reprice_designation = coach_changed and change.get('reprice_coach_fee') and not fee_review_blocker
     price_mode='standard'
     coach_fee_change=None
     assistance_included = (equipment == 'purchaseAssistanceTime'
@@ -544,13 +622,18 @@ def _quote_item(group,reservation,change, *, imported=False):
     elif preserve_agreed_price:
         course_fee,coach_fee,language_fee,equipment_fee=reservation.course_fee,reservation.coach_fee,reservation.language_fee,reservation.equipment_rental_fee
         price_mode = 'addon_fees' if equipment_changed or discount != old_discount else 'preserve'
-        if coach_changed and change.get('reprice_coach_fee'):
+        if reprice_designation:
             if price_mode == 'preserve':
                 price_mode = 'coach_fee'
             _configured_addons(reservation.resort,coach,representative,people,None)
             coach_fee,_,_=compute_addon_fees_authoritative(resort=reservation.resort,coach=coach,course_type=course_type,
                 language=language,equipment_value=None,people_count=people,bookings_count=len(courses),course_template=representative)
-            coach_fee_change={'previous_fee':reservation.coach_fee,'new_fee':coach_fee,'difference_amount':coach_fee-reservation.coach_fee}
+            previous_coach_fee = reservation.coach_fee + original_coach_shift
+            course_fee -= original_coach_shift
+            if course_fee < 0 or previous_coach_fee < 0:
+                _fail('原指定費拆分已無法對應目前的課程費，請先核對原單')
+            coach_fee_change = {'previous_fee': previous_coach_fee, 'new_fee': coach_fee,
+                                'difference_amount': coach_fee - previous_coach_fee}
         purchased = equipment == 'purchaseAssistanceTime'
         if assistance_included:
             pass  # Imported total already includes the assistance fee (addon_fee); do not charge it twice.
@@ -561,9 +644,11 @@ def _quote_item(group,reservation,change, *, imported=False):
             equipment_fee = 0
         per_lesson, remainder = divmod(coach_fee, len(courses))
         for index, course in enumerate(courses):
-            snapshot=existing[course['booking_id']].fee_snapshot
+            snapshot = previous_snapshots[course['booking_id']]
             if coach_fee_change and snapshot is not None:
-                snapshot={**snapshot,'coach':per_lesson + (index < remainder)}
+                snapshot = {**snapshot, 'coach': per_lesson + (index < remainder)}
+                if ORIGINAL_COACH_FEE_SHIFT in snapshot:
+                    snapshot['course'] -= snapshot.pop(ORIGINAL_COACH_FEE_SHIFT)
             course['fee_snapshot']=snapshot
     elif same_price_basis and not coach_changed:
         course_fee,coach_fee,language_fee,equipment_fee=reservation.course_fee,reservation.coach_fee,reservation.language_fee,reservation.equipment_rental_fee
@@ -591,7 +676,7 @@ def _quote_item(group,reservation,change, *, imported=False):
             coach_fee += lesson_coach_fee
     else:
         if any(not template.is_active for template in templates):_fail('課程模板已停用，請先確認可使用的課程與定價')
-        preserve_imported_coach_fee = imported and not coach_changed
+        preserve_imported_coach_fee = (imported and not coach_changed) or bool(fee_review_blocker or has_verified_split)
         _configured_addons(reservation.resort,coach,representative,people,priced_equipment,
                            preserve_coach_fee=preserve_imported_coach_fee)
         coach_fee,language_fee,equipment_fee=compute_addon_fees_authoritative(resort=reservation.resort,coach=coach,course_type=course_type,
@@ -608,7 +693,7 @@ def _quote_item(group,reservation,change, *, imported=False):
             course['fee_snapshot'] = {'course': _lesson_fee(reservation.resort, template, people, course['date']),
                                       'coach': per_lesson + (index < remainder)}
         course_fee = sum(course['fee_snapshot']['course'] for course in courses)
-    if price_mode == 'standard' and (imported or addon_fee is not None):
+    if price_mode == 'standard' and (imported or addon_fee is not None or has_verified_split):
         snapshots = []
         for course in courses:
             if course['fee_snapshot'] is None:
@@ -639,7 +724,7 @@ def _quote_item(group,reservation,change, *, imported=False):
     if moving and price_mode == 'preserve':
         new_amount = reservation.payment_amount
     elif preserve_agreed_price:
-        new_amount = (reservation.payment_amount + (coach_fee - reservation.coach_fee)
+        new_amount = (reservation.payment_amount + (coach_fee_change['difference_amount'] if coach_fee_change else 0)
                       + (equipment_fee - reservation.equipment_rental_fee) - (discount - old_discount))
     if price_mode!='preserve' and (new_amount < 0 or (not preserve_agreed_price and discount > subtotal)):
         _fail('原折抵金額超過修改後總價，請先核對並調整折抵金額')
@@ -655,6 +740,16 @@ def _quote_item(group,reservation,change, *, imported=False):
         'language_fee':language_fee,'equipment_fee':equipment_fee,'discount_amount':discount,'previous_amount':reservation.payment_amount,
         'new_amount':new_amount,'price_basis_changed':moving or dates_changed or not same_price_basis or (coach_changed and not preserve_agreed_price),
         'price_mode':price_mode,'coach_fee_change':coach_fee_change,'addon_already_included':addon_already_included,
+        **({'fee_review_blocker': fee_review_blocker} if fee_review_blocker else {}),
+        **({'original_coach_fee': {
+            **supplement, 'reservation_id': reservation.pk, 'coach_id': old_coach_id,
+            'previous_payable': reservation.payment_amount,
+            'course_fee': reservation.course_fee - original_coach_shift,
+            'lessons': [{
+                'booking_id': pk, 'course_fee': snapshot['course'] - snapshot[ORIGINAL_COACH_FEE_SHIFT],
+                'coach_fee': snapshot['coach'] + snapshot[ORIGINAL_COACH_FEE_SHIFT],
+            } for pk, snapshot in supplemented_snapshots.items()],
+        }} if supplemented_snapshots else {}),
         **({'equipment_assistance_time_label': equipment_slot_label} if price_mode == 'addon_fees' else {}),
         'participant_review_required':people!=reservation.number_of_people,
         'discount_changed':discount!=old_discount,'ability_level_counts':change.get('ability_level_counts'),
@@ -875,6 +970,8 @@ def quote_order_amendment(group,data,actor):
     try:settlement=amendment_settlement(group,previous,previous+difference)
     except ValueError as error:_fail(str(error))
     if settlement:result['settlement']=settlement
+    if any(item.get('fee_review_blocker') for item in items):
+        return {**result, 'quote_token': None}
     result['quote_token']=signing.dumps({'actor':actor.pk,'group':group.pk,'state':amendment_state(group),
         'quote':amendment_digest(result),'draft':amendment_digest(data),
         'move_coaches':sorted({item['resort_change']['coach_id'] for item in items

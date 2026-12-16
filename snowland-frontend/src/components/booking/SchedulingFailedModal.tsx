@@ -5,7 +5,7 @@ interface SchedulingFailedModalProps {
   isOpen: boolean
   onClose: () => void
   onTrySuperSchedule?: () => void
-  onWaitForStaff?: () => void   // 等待課服處理（新）
+  onWaitForStaff?: () => void   // 等待客服處理（新）
   onChangeDate?: () => void     // 改其他日期（回 Step 2）（新）
   onSelectSuggestion?: (date: string, period: string) => void
   isSuggestionBookable?: (date: string) => boolean
@@ -67,8 +67,8 @@ export default function SchedulingFailedModal({
             <button
               type="button"
               onClick={onClose}
-              aria-label={t('關閉並保留訂單，等待課服處理')}
-              title={t('保留訂單，等待課服處理')}
+              aria-label={t('關閉並保留訂單，等待客服處理')}
+              title={t('保留訂單，等待客服處理')}
               className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-full p-2 text-gray-400 transition-colors hover:bg-white hover:text-gray-600"
             >
               <X size={24} />
@@ -164,7 +164,7 @@ export default function SchedulingFailedModal({
                 onClick={onWaitForStaff}
                 className="rounded-lg bg-[#2b5f8f] px-4 py-3 text-center font-semibold text-white hover:opacity-90 transition-opacity"
               >
-                {t('等待課服處理')}
+                {t('等待客服處理')}
               </button>
             )}
             {onChangeDate && (
@@ -186,7 +186,7 @@ export default function SchedulingFailedModal({
             </button>}
           </div>
           <p className="mt-3 text-center text-xs text-gray-500">
-            {t(onChangeDate ? '訂單已建立但需要進一步處理 — 課服會主動聯繫您，或您可改選其他日期/嘗試進階排課' : '訂單已保留，課服會聯絡您協助處理。')}
+            {t(onChangeDate ? '訂單已建立但需要進一步處理 — 客服會主動聯繫您，或您可改選其他日期/嘗試進階排課' : '訂單已保留，客服會聯絡您協助處理。')}
           </p>
         </div>
       </div>

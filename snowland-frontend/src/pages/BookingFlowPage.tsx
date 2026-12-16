@@ -2293,9 +2293,9 @@ export default function BookingFlowPage() {
     setSchedulingFailed((p) => ({ ...p, isOpen: false }))
     clearCart()
     setCompletionFlow('staff')
-    setCompletionNotice('訂單已保留，暫不需要付款；課服將協助安排課程。')
+    setCompletionNotice('訂單已保留，暫不需要付款；客服將協助安排課程。')
     setCurrentStep(4)
-    showToast('訂單已保留，課服將主動聯繫您', 'success')
+    showToast('訂單已保留，客服將主動聯繫您', 'success')
   }
 
   const replaceCartAfterSchedulingFailure = async (suggested: { date: string; period?: string }) => {
@@ -3390,7 +3390,7 @@ function Step2SkiConfiguration({
           </button>
 
           {!isCoachesLoading && coachUnavailableReason && (
-            <p role="status" className="rounded-sm bg-amber-50 p-3 text-sm text-amber-900">{coachUnavailableReason}</p>
+            <p role="status" className="rounded-sm bg-amber-50 p-3 text-sm text-amber-900">{t(coachUnavailableReason)}</p>
           )}
           {isCoachesLoading ? (
             <div className="rounded-sm border border-[#bfdbfe] bg-[#eff6ff] p-4">
@@ -4417,7 +4417,7 @@ function Step4Complete({ notice = '', flow = 'payment' }: { notice?: string; flo
         <Check size={40} />
       </div>
       <h2 className="text-2xl md:text-3xl font-semibold text-[#1f2937] font-display mb-4">
-        {t(flow === 'support' ? '訂單已建立，需客服確認' : flow === 'collecting_class' ? '報名已保留，等待成班' : flow === 'staff' ? '訂單已保留，待課服安排' : flow === 'coach' ? '訂單已建立，待教練確認' : '預約送出成功')}
+        {t(flow === 'support' ? '訂單已建立，需客服確認' : flow === 'collecting_class' ? '報名已保留，等待成班' : flow === 'staff' ? '訂單已保留，待客服安排' : flow === 'coach' ? '訂單已建立，待教練確認' : '預約送出成功')}
       </h2>
       <div className="max-w-md mx-auto mb-8 space-y-3 text-left text-sm text-[#6b7280] leading-relaxed">
         <p className="text-center">
@@ -4434,8 +4434,8 @@ function Step4Complete({ notice = '', flow = 'payment' }: { notice?: string; flo
               </>
             ) : flow === 'staff' ? (
               <>
-                <li>{t("課服會協助確認可用教練或與您討論其他日期。")}</li>
-                <li>{t("課程安排確認前不需要付款，請留意課服通知。")}</li>
+                <li>{t("客服會協助確認可用教練或與您討論其他日期。")}</li>
+                <li>{t("課程安排確認前不需要付款，請留意客服通知。")}</li>
               </>
             ) : flow === 'support' ? (
               <>

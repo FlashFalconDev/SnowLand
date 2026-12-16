@@ -9,7 +9,7 @@ export default function DesignatedCoachCheck({ check }: { check: Check }) {
   }
   const reasons = check.reason_details ?? []
   if (!reasons.length) {
-    return <p role="status" className="mt-2 font-medium">客人指定的 {check.coach_name} 目前已符合排課條件，可用「修改排課」指派。</p>
+    return <p role="status" className="mt-2 font-medium">客人指定的 {check.coach_name} 目前符合教練資格與時段條件。</p>
   }
   return (
     <div role="status" className="mt-2">

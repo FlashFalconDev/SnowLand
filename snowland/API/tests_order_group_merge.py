@@ -1,18 +1,24 @@
 from datetime import time, timedelta
 from uuid import uuid4
 
-from django.contrib.admin.models import LogEntry
+from django.contrib.admin.models import CHANGE, LogEntry
+from django.contrib.auth.models import User
+from django.contrib.contenttypes.models import ContentType
+from django.db import transaction
 from django.test import TestCase
 from django.utils import timezone
 
 from API import tests_order_assignment_scope as fixtures
 from Client.models import Client
+from Coursekit.models import CourseTemplate, CourseType
 from Resorts.models import Resorts
+from booking.insurance_ledger_models import InsuranceLedgerEntry, InsurancePrepaidAccount
 from booking.models import (
-    Booking, CourseEvaluation, MemberDetail, OrderAmendment, OrderDiscountUsage, OrderRevision, Payment, Reservation,
-    ReservationGroup,
+    Booking, CourseEvaluation, InsuranceIdentityCorrection, LearnerProfile, MemberCourseDocumentRevision, MemberDetail,
+    MemberWaiverSignature, OrderAmendment, OrderDiscountUsage, OrderRevision, ParticipantInvitation, Payment,
+    Reservation, ReservationGroup,
 )
-from Coursekit.models import CourseTemplate
+from booking.participants import ensure_reservation_members
 
 
 class OrderGroupMergeTests(TestCase):
@@ -40,6 +46,12 @@ class OrderGroupMergeTests(TestCase):
         return self.api.post(self.merge_url, {
             'source_reservation_id': (source or self.source).pk,
             'target_reservation_id': (target or self.target).pk}, format='json')
+
+    def candidate(self):
+        response = self.api.get(self.merge_url, {'source': self.source.pk})
+        self.assertEqual(response.status_code, 200, response.data)
+        row, = response.data['data']['targets']
+        return row
 
     def totals(self, group=None):
         group = group or self.group
@@ -215,6 +227,173 @@ class OrderGroupMergeTests(TestCase):
                                     insurance_processing_status='insured', waiver_completed_at=timezone.now())
         response = self.merge()
         self.assertEqual(response.status_code, 400, response.data)
+        self.assertFalse(Reservation.objects.get(pk=self.source.pk).is_deleted)
+
+    def test_system_placeholders_merge_without_duplicating_places(self):
+        organizer = User.objects.create_user('organizer')
+        ReservationGroup.objects.filter(pk=self.group.pk).update(user=organizer)
+        target_members = ensure_reservation_members(self.target)
+        source_members = ensure_reservation_members(self.source)
+        before = self.totals()
+
+        self.assertTrue(self.candidate()['eligible'])
+        response = self.merge()
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.totals(), before)
+        self.target.refresh_from_db()
+        self.assertEqual(self.target.number_of_people, 2)
+        self.assertCountEqual(self.target.members.live().values_list('pk', flat=True), [m.pk for m in target_members])
+        self.assertEqual(
+            MemberDetail.all_objects.filter(pk__in=[m.pk for m in source_members], is_deleted=True).count(), 2,
+        )
+
+    def test_system_placeholders_on_one_side_preserve_filled_members_on_either_side(self):
+        self.assert_merge_preserves_filled_members(self.source)
+
+    def test_filled_target_keeps_its_members_when_source_has_only_placeholders(self):
+        self.assert_merge_preserves_filled_members(self.target)
+
+    def test_blank_target_fills_missing_place_but_keeps_its_archived_history(self):
+        archived = MemberDetail.all_objects.create(
+            reservation=self.target, is_active=False, archived_at=timezone.now(), insurance_data={'full_name': 'QA留底'},
+        )
+        filled = MemberDetail.objects.create(reservation=self.source, age_range='25-35y')
+        kept_blank, extra_blank = ensure_reservation_members(self.target)
+        self.assertTrue(self.candidate()['eligible'])
+        response = self.merge()
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertCountEqual(self.target.members.live().values_list('pk', flat=True), [filled.pk, kept_blank.pk])
+        self.assertTrue(MemberDetail.all_objects.get(pk=extra_blank.pk).is_deleted)
+        archived.refresh_from_db()
+        self.assertEqual(archived.reservation_id, self.target.pk)
+        self.assertFalse(archived.is_deleted)
+
+    def assert_merge_preserves_filled_members(self, filled_reservation):
+        filled_members = ensure_reservation_members(filled_reservation)
+        other_reservation = self.target if filled_reservation == self.source else self.source
+        ensure_reservation_members(other_reservation)
+        filled = filled_members[0]
+        insurance = {'full_name': 'QA學員'}
+        answers = {'experience': False}
+        signed_at = timezone.now()
+        MemberDetail.all_objects.filter(pk=filled.pk).update(
+            insurance_data=insurance, insurance_processing_status='insured',
+            pre_course_answers=answers, waiver_signature='QA學員', waiver_completed_at=signed_at,
+        )
+        before = self.totals()
+
+        self.assertTrue(self.candidate()['eligible'])
+        response = self.merge()
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.totals(), before)
+        filled.refresh_from_db()
+        self.assertEqual(filled.reservation_id, self.target.pk)
+        self.assertEqual(filled.insurance_data, insurance)
+        self.assertEqual(filled.pre_course_answers, answers)
+        self.assertEqual(filled.waiver_signature, 'QA學員')
+        self.assertEqual(filled.waiver_completed_at, signed_at)
+        self.assertCountEqual(
+            self.target.members.live().values_list('pk', flat=True), [m.pk for m in filled_members],
+        )
+
+    def test_ambiguous_or_filled_placeholder_fields_still_block(self):
+        account = User.objects.create_user('learner')
+        learner = LearnerProfile.objects.create(client=self.tenant, owner=account, name='QA學員')
+        source_member, _ = ensure_reservation_members(self.source)
+        MemberDetail.objects.create(reservation=self.target, age_range='25-35y')
+        changes = (
+            {'user_id': account.pk}, {'guardian_id': account.pk}, {'learner_id': learner.pk},
+            {'filled_by': 'coach'}, {'age_range': '19-24y'}, {'ski_skills': ['無經驗']},
+            {'insurance_data': {'unknown': None}}, {'insurance_premium_amount': 0},
+            {'waiver_resign_required': True}, {'media_consent': 'decline'}, {'is_active': False},
+        )
+        for fields in changes:
+            with self.subTest(fields=fields), transaction.atomic():
+                MemberDetail.all_objects.filter(pk=source_member.pk).update(**fields)
+                self.assert_both_member_rows_blocked()
+                transaction.set_rollback(True)
+
+    def test_related_records_and_audit_are_member_data_even_when_archived(self):
+        source_member, _ = ensure_reservation_members(self.source)
+        MemberDetail.objects.create(reservation=self.target, age_range='25-35y')
+        revision = OrderRevision.objects.create(group=self.group, version=1, change_type='modify')
+        actor = User.objects.get(username='hq')
+        account = InsurancePrepaidAccount.objects.create(client=self.tenant, currency='TWD')
+        records = (
+            (ParticipantInvitation.all_objects, {
+                'member': source_member, 'expires_at': timezone.now() - timedelta(days=1), 'is_deleted': True,
+            }),
+            (MemberCourseDocumentRevision.all_objects, {
+                'member': source_member, 'revision': revision, 'is_deleted': True,
+            }),
+            (MemberWaiverSignature.objects, {
+                'member': source_member, 'signed_at': timezone.now(), 'strokes': [],
+            }),
+            (InsuranceIdentityCorrection.objects, {
+                'member': source_member, 'reason': 'QA', 'changes': {},
+            }),
+            (InsuranceLedgerEntry.objects, {
+                'account': account, 'sequence': 1, 'kind': 'deduction', 'amount': 1, 'balance_after': 0,
+                'member_record_id': source_member.pk, 'actor': actor,
+            }),
+            (CourseEvaluation.all_objects, {
+                'member': source_member, 'booking': self.source.bookings.get(), 'is_deleted': True,
+            }),
+            (LogEntry.objects, {
+                'object_id': str(source_member.pk), 'user': actor, 'action_flag': CHANGE,
+                'content_type': ContentType.objects.get_for_model(MemberDetail),
+            }),
+        )
+        for manager, fields in records:
+            with self.subTest(model=manager.model.__name__), transaction.atomic():
+                manager.create(**fields)
+                self.assert_both_member_rows_blocked()
+                transaction.set_rollback(True)
+
+    def assert_both_member_rows_blocked(self):
+        before = self.totals()
+        candidate = self.candidate()
+        self.assertFalse(candidate['eligible'])
+        response = self.merge()
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('都有學員資料', response.data['msg'])
+        self.assertEqual(candidate['reason'], response.data['msg'])
+        self.assertEqual(self.totals(), before)
+
+    def test_confirmation_rechecks_placeholder_filled_since_candidate_lookup(self):
+        source_member, _ = ensure_reservation_members(self.source)
+        target_member, _ = ensure_reservation_members(self.target)
+        MemberDetail.all_objects.filter(pk=target_member.pk).update(age_range='25-35y')
+        self.assertTrue(self.candidate()['eligible'])
+
+        MemberDetail.all_objects.filter(pk=source_member.pk).update(pre_course_answers={'answer': False})
+        before = self.totals()
+        response = self.merge()
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('都有學員資料', response.data['msg'])
+        self.assertEqual(self.candidate()['reason'], response.data['msg'])
+        self.assertEqual(self.totals(), before)
+        self.assertFalse(Reservation.objects.get(pk=self.source.pk).is_deleted)
+        source_member.refresh_from_db()
+        self.assertEqual(source_member.pre_course_answers, {'answer': False})
+        self.assertFalse(source_member.is_deleted)
+
+    def test_different_course_types_still_block_with_only_placeholders(self):
+        ensure_reservation_members(self.source)
+        ensure_reservation_members(self.target)
+        other_kind = CourseType.objects.create(category=self.kind.category, name='QA初階雙板')
+        other_template = CourseTemplate.objects.create(course_type=other_kind, name='QA四小時雙板', duration_hours=4)
+        Reservation.objects.filter(pk=self.source.pk).update(course_type=other_kind, course_template=other_template)
+        Booking.objects.filter(reservation=self.source).update(course_template=other_template)
+        before = self.totals()
+
+        candidate = self.candidate()
+        self.assertFalse(candidate['eligible'])
+        response = self.merge()
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('課程類型不同', response.data['msg'])
+        self.assertEqual(candidate['reason'], response.data['msg'])
+        self.assertEqual(self.totals(), before)
         self.assertFalse(Reservation.objects.get(pk=self.source.pk).is_deleted)
 
     def test_deleted_source_members_do_not_block(self):
