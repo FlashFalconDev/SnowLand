@@ -901,7 +901,13 @@ def _check_backfilled_refund(group, items, settlement, difference):
         return
     if not (any('original_coach_fee' in item for item in items) or OrderAmendment.has_fee_backfill(group)):
         return
+    from booking.amendment_workflow import cash_amount
     currency, refund = (settlement['currency'], -settlement['difference_amount']) if settlement else ('TWD', -difference)
+    # The new row absorbs the open balances, so the refund it will owe is this change plus every open one.
+    for row in outstanding_amendments(group):
+        row_currency, amount = cash_amount(row)
+        if row_currency == currency and type(amount) is int:
+            refund -= amount
     if refund > available_refund(group, payment, currency, require_receipt=True):
         _fail('補登原指定費的訂單，退款不能超過可確認的實收餘額，請先核對原收款及已結清差額。')
 

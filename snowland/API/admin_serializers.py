@@ -2013,8 +2013,11 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         items = []
         candidate_coaches = self.context.get('candidate_coaches')
         import_assignments = None
+        scope = _hidden_backfill_scope(self.context, obj)
         for r in sorted(_live_order_reservations(obj), key=lambda reservation: reservation.pk):
             bookings = list(r.bookings.live().all())
+            from .fee_backfill_mask import is_backfilled
+            hide_split = is_backfilled(scope, r.pk, [booking.pk for booking in bookings])
             item = {
                 'id': r.id,
                 'resort': r.resort.display_name if r.resort else '',
@@ -2035,8 +2038,8 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                 'equipment_assistance_time_label': r.get_equipment_assistance_time_display(),
                 'number_of_people': r.number_of_people,
                 'status': r.status,
-                'course_fee': r.course_fee,
-                'coach_fee': r.coach_fee,
+                'course_fee': None if hide_split else r.course_fee,
+                'coach_fee': None if hide_split else r.coach_fee,
                 'addon_fee': r.addon_fee,
                 'language_fee': r.language_fee,
                 'equipment_rental_fee': r.equipment_rental_fee,
