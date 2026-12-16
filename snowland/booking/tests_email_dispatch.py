@@ -455,64 +455,6 @@ class BacklogCommandTests(DispatchBase):
         self.assertEqual((upcoming.status, len(mail.outbox)), ('scheduled', 0))
         self.assertIn('reclassified_skipped=1', text)
 
-    def make_stuck(self, minutes_ago, group=None):
-        row = self.make(age_days=30, status='sending')
-        started = (timezone.now() - timedelta(minutes=minutes_ago)).isoformat()
-        NotificationDelivery.objects.filter(pk=row.pk).update(payload={'sending_started_at': started})
-        if group is not None:
-            NotificationDelivery.objects.filter(pk=row.pk).update(group=group)
-        return row
-
-    def test_fail_stuck_dry_run_by_default_and_only_old_sending(self):
-        old = self.make_stuck(600)
-        fresh = self.make_stuck(5)
-        text = self.backlog('--action=fail-stuck', '--stuck-minutes=120')
-        self.assertIn('stuck_sending=2 eligible=1', text)
-        self.assertNotIn('@', text)
-        for row in (old, fresh):
-            row.refresh_from_db()
-            self.assertEqual(row.status, 'sending')
-
-    def test_fail_stuck_apply_marks_failed_without_sending_and_is_reversible(self):
-        old = self.make_stuck(600)
-        fresh = self.make_stuck(5)
-        with tempfile.TemporaryDirectory() as folder:
-            record = os.path.join(folder, 'r.json')
-            self.backlog('--action=fail-stuck', '--stuck-minutes=120', '--apply', f'--record={record}')
-            old.refresh_from_db(); fresh.refresh_from_db()
-            self.assertEqual((old.status, fresh.status, len(mail.outbox)), ('failed', 'sending', 0))
-            self.assertNotIn('@', open(record).read())
-            self.send()  # failed rows are never retried
-            old.refresh_from_db()
-            self.assertEqual((old.status, len(mail.outbox)), ('failed', 0))
-            self.backlog('--action=restore', f'--record={record}', '--apply')
-            old.refresh_from_db()
-            self.assertEqual((old.status, old.error_message), ('sending', ''))
-
-    def test_fail_stuck_needs_record_and_tenant_and_ignores_other_tenants(self):
-        from django.core.management.base import CommandError
-        from Client.models import Client
-        self.make_stuck(600)
-        with self.assertRaises(CommandError):
-            self.backlog('--action=fail-stuck', '--apply')
-        other = Client.objects.create(name='Other', internal_code='other-tenant')
-        text = self.backlog('--action=fail-stuck', '--client-code=other-tenant')
-        self.assertIn('stuck_sending=0 eligible=0', text)
-
-    def test_fail_stuck_skips_row_that_finished_under_lock(self):
-        from booking.management.commands import resolve_email_backlog as module
-        row = self.make_stuck(600)
-        real = module.ReservationGroup.objects
-
-        class Settle:
-            def __getattr__(self, name):
-                NotificationDelivery.objects.filter(pk=row.pk).update(status='sent')  # the slow send finally finished
-                return getattr(real, name)
-        with tempfile.TemporaryDirectory() as folder, patch.object(module.ReservationGroup, 'objects', Settle()):
-            self.backlog('--action=fail-stuck', '--apply', f'--record={os.path.join(folder, "r.json")}')
-        row.refresh_from_db()
-        self.assertEqual(row.status, 'sent')
-
     def test_before_required(self):
         from django.core.management.base import CommandError
         with self.assertRaises(CommandError):

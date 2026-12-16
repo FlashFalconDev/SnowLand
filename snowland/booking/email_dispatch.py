@@ -123,8 +123,7 @@ class EmailOnlySender(JobCommand):
                 self.would_send += 1
                 return None
             delivery.status = 'sending'
-            delivery.payload = {**(delivery.payload or {}), 'sending_started_at': now.isoformat()}
-            delivery.save(update_fields=['status', 'payload'])
+            delivery.save(update_fields=['status'])
             return delivery
 
     _bookkeeping_only = False
