@@ -153,6 +153,14 @@ def staff_booking_link_hold_enabled(client):
     return not isinstance(config, dict) or config.get('staff_booking_link_hold_enabled') is not False
 
 
+def staff_link_coach_yield_enabled(client):
+    """Opt-in only: a missing, blank or invalid value keeps this off."""
+    config = ModuleSetting.objects.filter(
+        client=client, module__module_sid='booking', module__is_active=True, is_active=True,
+    ).values_list('settings', flat=True).first()
+    return isinstance(config, dict) and config.get('staff_link_coach_yield_enabled') is True
+
+
 def booking_capacity_recheck_enabled(client):
     config = ModuleSetting.objects.filter(
         client=client, module__module_sid='booking', module__is_active=True, is_active=True,

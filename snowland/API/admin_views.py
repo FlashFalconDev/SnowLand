@@ -48,6 +48,7 @@ from Client.tenant_settings import (
     order_source_override_enabled,
     staff_booking_link_edit_enabled,
     staff_booking_link_hold_enabled,
+    staff_link_coach_yield_enabled,
     test_order_financial_override_enabled, test_order_marking_enabled,
 )
 from .payroll_security import PayrollCsrfMixin
@@ -2492,7 +2493,7 @@ class OrderAdminViewSet(ModelViewSet):
     def restore_designated_coach(self, request, pk=None, reservation_id=None, **kwargs):
         from rest_framework.authentication import SessionAuthentication
         from booking.capacity import checkout_conflicts
-        from booking.operations import PAYMENT_RECONCILIATION, record_order_revision, sync_group_payment_window
+        from booking.operations import PAYMENT_RECONCILIATION, record_order_revision, staff_assignment_evidence, sync_group_payment_window
 
         SessionAuthentication().enforce_csrf(request)
         data = request.data
@@ -2547,7 +2548,10 @@ class OrderAdminViewSet(ModelViewSet):
         if not group.is_test and (payment is None or (payment.status == 'unpaid' and payment.expires_at is None)):
             sync_group_payment_window(group)
         message = '已指回原指定教練'
-        record_order_revision(group, user=request.user, change_type='modify', reason=message)
+        record_order_revision(
+            group, user=request.user, change_type='modify', reason=message,
+            staff_assignments=staff_assignment_evidence([reservation]),
+        )
         response = self.retrieve(request, pk=pk)
         response.data['msg'] = message
         return response
@@ -3163,10 +3167,15 @@ class OrderAdminViewSet(ModelViewSet):
                 sync_pending_assessment_coach(r)
 
             save_payment_status()
-            from booking.operations import record_order_revision, sync_group_payment_window
+            from booking.operations import record_order_revision, staff_assignment_evidence, sync_group_payment_window
             if coach_changes:
                 sync_group_payment_window(instance)
-            record_order_revision(instance, user=request.user, change_type='modify', reason=data.get('reason', '後台修改訂單'))
+            record_order_revision(
+                instance, user=request.user, change_type='modify', reason=data.get('reason', '後台修改訂單'),
+                staff_assignments=staff_assignment_evidence(
+                    c['reservation'] for c in coach_changes if c['new_coach_id'] is not None
+                ),
+            )
 
             changed_count = len(coach_changes) + len(booking_changes)
             if payment_status and not changed_count:
@@ -5164,6 +5173,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         response.data['data'].update({
             'can_create_hold': can_manage and staff_booking_link_hold_enabled(request.tenant),
             'can_release_hold': can_manage,
+            'coach_yield_enabled': staff_link_coach_yield_enabled(request.tenant),
         })
         return response
 
@@ -5936,12 +5946,15 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
                     reservation.status = next_status
                 reservation.save(update_fields=['preferred_coach', 'is_preferred_coach', 'status'])
             Booking.objects.live().filter(pk__in=[booking.id for booking in bookings]).update(is_scheduled=True)
-            from booking.operations import record_order_revision, sync_group_payment_window
+            from booking.operations import record_order_revision, staff_assignment_evidence, sync_group_payment_window
             for group_id in {reservation.group_id for reservation in reservations}:
                 sync_group_payment_window(ReservationGroup.objects.live().get(pk=group_id))
                 record_order_revision(
                     ReservationGroup.objects.live().get(pk=group_id), user=request.user,
                     reason=f'跨訂單團體班整班改派教練：{coach.name}',
+                    staff_assignments=staff_assignment_evidence(
+                        item for item in reservations if item.group_id == group_id
+                    ),
                 )
             data['current_coach_id'] = coach.id
             data['current_coach_name'] = coach.name

@@ -693,6 +693,11 @@ function BookingLinksPanel() {
     <input type="checkbox" checked={holdCapacity} onChange={event => { setHoldCapacity(event.target.checked); setConflicts([]) }} />
     先保留名額（私人課）
   </label>
+  const yieldNote = <p className="mt-2 text-xs text-gray-500" data-testid="coach-yield-note">
+    {data?.coach_yield_enabled
+      ? '指定教練讓位：已開啟。客人用連結指定的教練若在該時段只有符合條件的人工排課，送出後該課會回到排課表待排，並留下訂單修改紀錄；不會自動重排或寄信，請員工聯絡原教練。'
+      : '指定教練讓位：未開啟。連結指定的教練在該時段已有排課時，客人無法送出。'}
+  </p>
   const conflictList = conflicts.length > 0 && <div role="alert" className="mt-3 rounded-lg border border-red-200 p-3 text-sm text-red-700 dark:text-red-300">
     <p className="font-semibold">以下堂次無法保留</p>
     <ul className="mt-1 list-disc space-y-1 pl-5">{conflicts.map((slot, index) =>
@@ -793,6 +798,7 @@ function BookingLinksPanel() {
         </ul>
         {cart.length > 0 && !validEditCart && <p role="alert" className="mt-2 text-sm text-red-600">請選擇原校區且有課程的組別。</p>}
         {holdOption}
+        {yieldNote}
         {conflictList}
         {quote && <div role="status" className="mt-4 rounded-lg bg-gray-50 p-4 text-sm dark:bg-gray-900">
           {quote.previous_subtotal !== null && <p>原小計 {amount(quote.previous_subtotal)}</p>}
@@ -827,6 +833,7 @@ function BookingLinksPanel() {
         <button disabled={!cartCampusMatches || Number(form.campus) !== selectedCartCampus || !form.title || create.isPending} onClick={() => create.mutate()} className="flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold text-white disabled:opacity-40" style={{ backgroundColor: PRIMARY }}><Plus size={16} />建立連結</button>
       </div>
       {holdOption}
+      {yieldNote}
       {conflictList}
     </section>}
     <section className={cardClass}>
