@@ -42,10 +42,11 @@ def hide_lesson_split(fee_snapshot):
 
 def mask_quote(quote, group):
     scope = backfill_scope(group)
-    masked = False
+    masked = bool(scope)
     for item in quote['items']:
-        if 'original_coach_fee' not in item and not is_backfilled(
-                scope, item['reservation_id'], [course['booking_id'] for course in item['courses']]):
+        # A backfilled lesson merged into another group no longer shows up as an item, so once the order has any
+        # backfill on record every item (and the breakdown) is masked.
+        if 'original_coach_fee' not in item and not scope:
             continue
         masked = True
         for key in ITEM_SPLIT_KEYS:
