@@ -25,7 +25,7 @@ function harness(initial) {
     if (name.includes('settlementPreview')) return require('./helpers/settlement-harness.cjs')
     if (name.includes('AmendmentNoticeStatus')) return { default: () => null }
     if (name === 'react') return hooks
-    if (name === '@tanstack/react-query') return { useQuery: () => ({ data: { items: [item] }, isLoading: false }), useQueryClient: () => ({ invalidateQueries() {} }) }
+    if (name === '@tanstack/react-query') return { useQuery: () => ({ data: { items: [item] }, isLoading: false }), useQueries: () => [], useQueryClient: () => ({ invalidateQueries() {} }) }
     return { fetchOrderAmendmentOptions: async () => ({ items: [item] }) }
   } })
   vm.runInContext(compiled, context)
