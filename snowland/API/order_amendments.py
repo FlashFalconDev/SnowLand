@@ -908,8 +908,11 @@ def _check_backfilled_refund(group, items, settlement, difference):
         row_currency, amount = cash_amount(row)
         if row_currency == currency and type(amount) is int:
             refund -= amount
+    # Conservative on purpose: an order already over its receipt is blocked from every change that would store a
+    # still-excess pending refund, even a price rise that shrinks it. Staff fix the receipt record or the pending refund first.
     if refund > available_refund(group, payment, currency, require_receipt=True):
-        _fail('補登原指定費的訂單，退款不能超過可確認的實收餘額，請先核對原收款及已結清差額。')
+        _fail('補登原指定費的訂單，待退款（含本次改單後仍待退的金額）不能超過可確認的實收餘額。'
+              '請先核對原收款及已結清差額，或先處理現有待退款，再改單。')
 
 
 def quote_order_amendment(group,data,actor):
@@ -990,8 +993,12 @@ def quote_order_amendment(group,data,actor):
     try:settlement=amendment_settlement(group,previous,previous+difference)
     except ValueError as error:_fail(str(error))
     if settlement:result['settlement']=settlement
-    if negotiated is None and difference < 0:
+    # Every change is checked, not only refunds: a price rise or a zero-difference backfill still stores the
+    # pending refund it absorbs, and that must not exceed the confirmable receipt.
+    if negotiated is None:
         _check_backfilled_refund(group, items, settlement, difference)
+    else:
+        _check_backfilled_refund(group, items, None, negotiated['amount'])
     if any(item.get('fee_review_blocker') for item in items):
         return {**result, 'quote_token': None}
     result['quote_token']=signing.dumps({'actor':actor.pk,'group':group.pk,'state':amendment_state(group),
