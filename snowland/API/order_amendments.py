@@ -155,6 +155,10 @@ def require_amendment_fee_permissions(request, data):
         if any(isinstance(change, dict) and field in change for change in changes):
             if not can_negotiate_resort_difference(request.user, request.tenant):
                 raise PermissionDenied(f'{label}需要「修改與排課」及「對帳與差額」權限')
+    manual_cross = any(isinstance(change, dict) and isinstance(change.get('cross_campus'), dict)
+                       and change['cross_campus'].get('price_mode') == 'manual' for change in changes)
+    if manual_cross and not can_negotiate_resort_difference(request.user, request.tenant):
+        raise PermissionDenied('跨校區手動輸入價格需要「修改與排課」及「對帳與差額」權限')
 
 
 def _seconds(start,end):

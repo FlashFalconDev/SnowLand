@@ -122,7 +122,8 @@ def apply_billing_resort(reservation, move):
 
     `billing_resort_key` is billing_resort once `billing_resort_fixed`, else the resort itself.
     Staying on the source campus pins the resort the course was sold under (an earlier correction's pin is kept).
-    Booking to the target campus records the new resort and moves any earlier pin along with it.
+    Booking to the target campus records the new resort and releases any earlier pin, so later resort changes
+    inside that campus keep the revenue and top-up account on the resort actually used.
     """
     cross = (move or {}).get('cross_campus')
     if not cross:
@@ -133,6 +134,7 @@ def apply_billing_resort(reservation, move):
             reservation.billing_resort_fixed = True
     else:
         reservation.billing_resort_id = move['new_id']
+        reservation.billing_resort_fixed = False
 
 
 def apply_lesson_campus(reservation, move):

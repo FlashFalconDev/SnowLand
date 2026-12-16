@@ -475,14 +475,25 @@ def lock_booking_resources(*, template_ids=(), coach_ids=()):
 
 
 def concurrent_requests(counts):
-    """Coaches needed at once per slot, counting other requests that overlap it in the same coach pool."""
+    """Coaches needed at once per slot, counting other requests that overlap it in the same coach pool.
+
+    Requests for different campuses still compete when one coach belongs to both campus pools.
+    """
+    pools = {}
+
+    def pool(slot):
+        if slot not in pools:
+            pools[slot] = set(private_coach_pool(slot.template, slot.resort_id, campus_id=slot.campus_id) or ())
+        return pools[slot]
+
     needed = {}
     for slot in counts:
         peers = [
             (other, count) for other, count in counts.items()
-            if other.resort_id == slot.resort_id and other.campus_id == slot.campus_id and other.date == slot.date
+            if other.resort_id == slot.resort_id and other.date == slot.date
             and other.template.course_type_id == slot.template.course_type_id
             and other.start_time < slot.end_time and other.end_time > slot.start_time
+            and (other.campus_id == slot.campus_id or pool(other) & pool(slot))
         ]
         points = {max(other.start_time, slot.start_time) for other, _ in peers}
         needed[slot] = max(

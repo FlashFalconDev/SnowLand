@@ -511,6 +511,25 @@ class CrossCampusAmendmentTests(TestCase):
         self.assertEqual(Reservation.objects.get(pk=second.pk).lesson_campus_id, campus_c.pk)
         self.assertEqual(Reservation.objects.get(pk=self.reservation.pk).lesson_campus_id, self.campus_b.pk)
 
+    def test_one_coach_shared_by_two_campuses_cannot_take_two_groups_at_once(self):
+        from copy import deepcopy
+        from Resorts.models import Campus
+        campus_c = Campus.objects.create(client=self.tenant, name='C 校區')
+        campus_c.resorts.add(self.remote)
+        shared = self.coach(self.campus_b, self.remote, name='QA 共用教練')
+        shared.campuses.add(campus_c)
+        second, booking = self.second_reservation(campus_c)
+        self.group.campus.resorts.add(self.resort_a)
+        draft = self.draft('recalculate', 'source')
+        other = deepcopy(draft['changes'][0])
+        other['reservation_id'] = second.pk
+        other['courses'][0]['booking_id'] = booking.pk
+        other['cross_campus']['campus_id'] = campus_c.pk
+        draft['changes'].append(other)
+        self.rejected(draft, 409)
+        # Either group alone still fits the one coach.
+        self.assertEqual(self.api.post(self.url, self.draft('recalculate', 'source'), format='json').status_code, 200)
+
     def test_second_group_without_its_own_campus_coach_is_still_rejected(self):
         from copy import deepcopy
         from Resorts.models import Campus
@@ -574,6 +593,40 @@ class CrossCampusAmendmentTests(TestCase):
         self.assertEqual(self.reservation.billing_resort_id, self.remote.pk)
         self.assertEqual(self.reservation.billing_resort_key, self.remote.pk)
 
+    def test_manual_cross_campus_price_needs_the_negotiation_permissions(self):
+        self.paid()
+        draft = self.manual(9500)
+        editor = self.staff('qa-manual-editor', ['order_edit'])
+        principal = self.staff('qa-manual-principal', ['order_edit', 'order_payments'], role='campus_principal')
+        authorized = self.staff('qa-manual-dual', ['order_edit', 'order_payments'])
+        self.rejected(draft, 403, '對帳與差額', api=editor)
+        self.rejected(draft, 403, api=principal)
+        quote = authorized.post(self.url, draft, format='json')
+        self.assertEqual(quote.status_code, 200, quote.data)
+        body = {**draft, 'quote_token': quote.data['data']['quote_token'], 'request_key': str(uuid4()),
+                'reason': 'QA', 'confirmed': True, 'resort_operations_reviewed': True}
+        self.assertEqual(editor.post(self.url_confirm, body, format='json').status_code, 403)
+        self.assert_unchanged()
+        # Recalculated and original prices stay with order_edit alone.
+        self.assertEqual(editor.post(self.url, self.draft('recalculate'), format='json').status_code, 200)
+        self.assertEqual(editor.post(self.url, self.draft('original'), format='json').status_code, 200)
+
+    def test_changing_resort_again_on_the_new_campus_moves_the_billing_resort_along(self):
+        self.paid()
+        # An earlier correction pinned the original resort; booking to the new campus must release it.
+        Reservation.objects.filter(pk=self.reservation.pk).update(billing_resort=self.resort_a, billing_resort_fixed=True)
+        self.save(self.draft('original', 'target'))
+        other = Resorts.objects.create(client=self.tenant, name='remote2', display_name='QA 遠方雪場二')
+        self.campus_b.resorts.add(other)
+        self.template.resorts.add(other)
+        pricing = CoursePricing.objects.create(resort=other, base_price_off_peak=16000, peak_season_surcharge=0,
+                                               additional_person_fee=2000, max_capacity=4)
+        pricing.templates.add(self.template)
+        self.coach(self.campus_b, other, name='QA 遠方教練二')
+        self.save(resorts.OrderAmendmentResortTests.draft(self, resort_id=other.pk))
+        self.assertEqual(self.reservation.resort_id, other.pk)
+        self.assertEqual(self.reservation.billing_resort_key, other.pk)
+
     def test_old_app_version_can_insert_without_the_new_columns(self):
         from django.db import connection
         if connection.vendor != 'mysql':
@@ -616,7 +669,7 @@ class CrossCampusBillingResortTests(TestCase):
         apply_billing_resort(earlier, self.move('source'))
         self.assertEqual(earlier.billing_resort_id, 9)
         apply_billing_resort(earlier, self.move('target'))
-        self.assertEqual(earlier.billing_resort_id, 2)
+        self.assertEqual((earlier.billing_resort_id, earlier.billing_resort_fixed), (2, False))
 
     def test_same_campus_moves_change_nothing(self):
         from API.order_amendment_campus import apply_billing_resort
