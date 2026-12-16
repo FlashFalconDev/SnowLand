@@ -524,7 +524,7 @@ function summaryBudget(setting, fallback, min) {
   return Math.max(min, byteBudget(setting, fallback, HARD_MAX_SUMMARY));
 }
 
-async function forwardEvent(trigger, group, history, names, origin, env) {
+async function forwardEvent(trigger, group, history, names, origin, targetUrl, env) {
   try {
     const { candidates, selected } = selectHistory(trigger, history);
     const recentRecords = selected.slice(0, RECENT_LIMIT);
@@ -586,7 +586,7 @@ async function forwardEvent(trigger, group, history, names, origin, env) {
       .update(`${t}.${body}`)
       .digest("hex");
 
-    const response = await fetch(env.RELAY_WEBHOOK_URL, {
+    const response = await fetch(targetUrl, {
       method: "POST",
       redirect: "manual",
       headers: {
@@ -673,7 +673,8 @@ async function relayEvents(rawBody, origin, env) {
 
   const triggered = [...groups].filter(([, group]) => group.triggers.length > 0);
   if (triggered.length === 0) return;
-  if (!env.RELAY_SIGNING_SECRET || !env.RELAY_WEBHOOK_URL) {
+  const targetUrl = env.RELAY_TARGET_URL || env.RELAY_WEBHOOK_URL;
+  if (!env.RELAY_SIGNING_SECRET || !targetUrl) {
     console.warn("Relay configuration incomplete");
     return;
   }
@@ -705,7 +706,7 @@ async function relayEvents(rawBody, origin, env) {
       .sort((a, b) => b.timestampMs - a.timestampMs));
     const names = await lookup.read(senders.map(({ userId }) => userId), group.groupId);
     for (const trigger of group.triggers) {
-      await forwardEvent(trigger, group, history, names, origin, env);
+      await forwardEvent(trigger, group, history, names, origin, targetUrl, env);
     }
   }
   lookup.close();
