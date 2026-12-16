@@ -69,10 +69,12 @@ function dialog(items = [item]) {
     if (name === 'react-router-dom') return { Link: ({ to, ...rest }) => React.createElement('a', { ...rest, href: to }) }
     if (name.includes('settlementPreview')) return settlement
     if (name.includes('AmendmentNoticeStatus')) return { default: () => null }
+    if (name.includes('AmendmentPriceBreakdown')) return { default: () => null, signedMoney: value => String(value) }
     if (name.includes('CrossCampusChoiceDialog')) return choiceModule
     if (name === '@tanstack/react-query') return {
       useQuery: ({ queryKey }) => queryKey[1] === 'order-amendment-option-prices'
         ? { data: undefined } : { data: { items }, isLoading: false },
+      useQueries: () => [],
       useQueryClient: () => ({ invalidateQueries() {} }),
     }
     return api

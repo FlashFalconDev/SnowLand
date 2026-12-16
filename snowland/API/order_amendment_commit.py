@@ -9,12 +9,11 @@ from django.utils import timezone
 from rest_framework import serializers
 
 from Client.models import Client
-from Client.tenant_settings import order_refund_charge_enabled
 from Coach.models import Coach, CoachLeaveRequest
 from Coursekit.models import CourseTemplate
 from booking.models import Booking, MemberDetail, OrderAmendment, Reservation, ReservationGroup
 from booking.capacity import lock_booking_resources
-from booking.amendment_workflow import active_refunds, can_rehearse
+from booking.amendment_workflow import active_refunds
 from booking.course_documents import capture_course_documents, save_course_documents
 from booking.lesson_campus import CROSS_CAMPUS_KEY, lesson_campus_id
 from booking.operations import (
@@ -228,19 +227,10 @@ def confirm_order_amendment(request,group_id,data,scope):
     # A zero-difference coach change leaves prior balance records and payment links active.
     pending=[] if 'preserved_balances' in quote else list(outstanding_amendments(group).select_for_update())
     if any(row.status=='topup_reported' for row in pending):raise NotificationConflict('已有回報補款待核對，請先確認實際收款再修改')
-    paid = (previous and previous.status == 'paid') or (
-        can_rehearse(group, previous) and order_refund_charge_enabled(group.client)
-    )
-    balance=quote.get('balance_amount', quote['difference_amount'])+sum(row.balance_amount for row in pending) if paid else 0
-    status=('topup_due' if balance>0 else 'refund_account_due' if balance<0 else 'no_difference') if paid else 'included_in_order'
-    from booking.currency import amendment_settlement
-    try:settlement=amendment_settlement(group,quote['previous_total'],quote['new_total'],pending=pending)
+    from .order_amendments import settle_amendment
+    try:outcome=settle_amendment(group,quote,previous,pending)
     except ValueError as error:raise serializers.ValidationError({'settlement':str(error)})
-    if settlement:
-        if paid:
-            native_balance=settlement['balance_amount']
-            status='topup_due' if native_balance>0 else 'refund_account_due' if native_balance<0 else 'no_difference'
-        else:settlement['balance_amount']=0
+    balance,status,settlement=outcome['balance'],outcome['status'],outcome['settlement']
     destinations = {item['reservation_id']: item['resort_id'] for item in quote['items']}
     resort_ids = [destinations.get(pk, row.resort_id) for pk,row in reservations.items()
                   if row.resort_id and row.status not in {'cancelled','deleted'}] if moves else None

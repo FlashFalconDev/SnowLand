@@ -226,6 +226,20 @@ class BackfillRefundGuardTests(TestCase):
         self.assertEqual((item['course_fee'], item['coach_fee']), (None, None))
         self.assertEqual(item['bookings'][0]['fee_snapshot'], {'addon': 4})
 
+    def test_quote_masks_whole_order_when_backfilled_lesson_is_merged_away(self):
+        # The backfilled lesson moved into another course group, so the preview no longer lists it.
+        from API.fee_backfill_mask import mask_quote
+        self.backfill_only_row()
+        quote = {'items': [{'reservation_id': 987654, 'courses': [{'booking_id': 987655}],
+                            'course_fee': 5000, 'coach_fee': 1100}],
+                 'breakdown': {'coach_fee_unrecorded': True, 'rows': [
+                     {'key': 'course', 'label': 'c', 'previous': 5000, 'new': 4000, 'difference': -1000},
+                     {'key': 'coach', 'label': 'k', 'previous': 1100, 'new': 1100, 'difference': 0}]}}
+        masked = mask_quote(quote, self.group)
+        self.assertEqual([row['key'] for row in masked['breakdown']['rows']], ['course_coach'])
+        self.assertIsNone(masked['items'][0]['course_fee'])
+        self.assertIsNone(masked['items'][0]['coach_fee'])
+
     def test_editor_unassign_quote_difference_stays_visible(self):
         # Not masked on purpose: the difference is the order-level change the editor must sign and, if it is a
         # refund, settle. It equals new_total - previous_total, which stay visible; the split stays hidden.
