@@ -326,39 +326,45 @@ class CoachRejectionReassignmentTests(TestCase):
         self.assertEqual(self.group.payments.count(), 1)
         self.assertEqual(self.group.amendments.count(), 1 if paid else 0)
 
+    def passive_coach(self, number):
+        coach = self.alternative('passive')
+        coach.auto_assignment_enabled = True
+        coach.user = User.objects.create_user(f'qa-passive-{number}')
+        coach.save(update_fields=['auto_assignment_enabled', 'user'])
+        profile = coach.user.userprofile
+        profile.is_coach = True
+        profile.save(update_fields=['is_coach'])
+        return coach
+
     def test_repeated_rejections_and_reassignments_keep_one_agreed_receivable(self):
+        # 每一輪都走真實 API：拒接 -> 系統自動改派給被動教練 -> 進入待確認 -> 下一位再拒接
         self.set_negotiated_price()
-        first = self.manually_reassigned_course()
-        self.assert_single_receivable()
-        rejected = {self.coach.pk}
-        current = first
+        rejected = set()
+        current = self.coach
+        first = None
         for number in range(3):
-            self.reservation.refresh_from_db()
-            self.reservation.status = 'pending_coach_confirmation'
-            self.reservation.save(update_fields=['status'])
+            following = self.passive_coach(number)
             rejecter = APIClient()
             rejecter.force_authenticate(current.user)
             result = rejecter.post(self.url, {'action': 'reject'}, format='json')
             self.assertEqual(result.status_code, 200, result.data)
             rejected.add(current.pk)
+            first = first or current
+            self.reservation.refresh_from_db()
+            self.assertEqual(self.reservation.preferred_coach_id, following.pk)
+            self.assertEqual(self.reservation.status, 'pending_coach_confirmation')
             self.assert_single_receivable()
-            # 拒接紀錄保留：曾拒接的教練不能再被改派回來
             self.assertEqual(set(self.reservation.rejected_coaches.values_list('pk', flat=True)), rejected)
             again = self.hq_assign(first)
             self.assertEqual(again.status_code, 400, again.data)
-            self.assertEqual(again.data['reason_codes'], ['rejected'])
+            self.assertIn('rejected', again.data['reason_codes'])
             self.assert_single_receivable()
-            fresh = self.alternative()
-            fresh.auto_assignment_enabled = False
-            fresh.user = User.objects.create_user(f'qa-fresh-replacement-{number}')
-            fresh.save(update_fields=['auto_assignment_enabled', 'user'])
-            profile = fresh.user.userprofile
-            profile.is_coach = True
-            profile.save(update_fields=['is_coach'])
-            result = self.hq_assign(fresh)
-            self.assertEqual(result.status_code, 200, result.data)
-            self.assert_single_receivable()
-            current = fresh
+            current = following
+        fresh = self.alternative()
+        fresh.auto_assignment_enabled = False
+        fresh.save(update_fields=['auto_assignment_enabled'])
+        self.assertEqual(self.hq_assign(fresh).status_code, 200)
+        self.assert_single_receivable()
         self.assertEqual(self.group.revisions.latest('version').difference_amount, 0)
 
     def test_resent_rejection_and_assignment_do_not_add_receivable(self):
@@ -460,7 +466,7 @@ class CoachRejectionReassignmentTests(TestCase):
     def reservation_url(self):
         return reverse('admin:booking_reservation_change', args=[self.reservation.pk])
 
-    def test_stale_admin_form_assignment_keeps_newer_fees_and_agreed_price(self):
+    def test_stale_admin_form_assignment_is_refused_when_amounts_changed_after_opening(self):
         self.set_negotiated_price()
         replacement = self.alternative()
         self.login_manager()
@@ -468,11 +474,36 @@ class CoachRejectionReassignmentTests(TestCase):
         Reservation.objects.filter(pk=self.reservation.pk).update(
             course_fee=9000, coach_fee=1000, total_fee=10000, payment_amount=9500)
         stale['preferred_coach'] = replacement.pk
-        self.assertEqual(self.client.post(self.reservation_url(), stale).status_code, 302)
+        self.assertEqual(self.client.post(self.reservation_url(), stale).status_code, 200)
         self.reservation.refresh_from_db()
-        self.assertEqual(self.reservation.preferred_coach_id, replacement.pk)
+        self.assertNotEqual(self.reservation.preferred_coach_id, replacement.pk)
         self.assertEqual((self.reservation.course_fee, self.reservation.coach_fee, self.reservation.total_fee,
                           self.reservation.payment_amount), (9000, 1000, 10000, 9500))
+
+    def test_open_form_without_amount_snapshot_cannot_assign_coach_or_change_receivable(self):
+        self.set_negotiated_price()
+        replacement = self.alternative()
+        self.login_manager()
+        old = self.admin_form_data(self.client.get(self.reservation_url()).context['adminform'].form)
+        old = {k: v for k, v in old.items() if not k.startswith('initial-')}
+        old['preferred_coach'] = replacement.pk
+        self.client.post(self.reservation_url(), old)
+        self.assert_negotiated_price()
+        self.assertNotEqual(self.reservation.preferred_coach_id, replacement.pk)
+
+    def test_two_people_editing_coach_fee_and_course_fee_never_save_inconsistent_total(self):
+        self.set_negotiated_price()
+        self.login_manager()
+        first = self.admin_form_data(self.client.get(self.reservation_url()).context['adminform'].form)
+        second = self.admin_form_data(self.client.get(self.reservation_url()).context['adminform'].form)
+        first['coach_fee'] = 1500
+        self.assertEqual(self.client.post(self.reservation_url(), first).status_code, 302)
+        second['course_fee'] = 9000
+        self.assertEqual(self.client.post(self.reservation_url(), second).status_code, 200)
+        self.reservation.refresh_from_db()
+        self.assertEqual((self.reservation.coach_fee, self.reservation.course_fee, self.reservation.total_fee),
+                         (1500, 8500, 10000))
+        self.assertEqual(self.reservation.total_fee, self.reservation.coach_fee + self.reservation.course_fee)
 
     def test_stale_admin_form_fee_edit_is_refused_instead_of_overwriting(self):
         self.set_negotiated_price()

@@ -86,6 +86,9 @@ RESERVATION_FEE_FIELDS = {
 }
 
 
+RESERVATION_MONEY_FIELDS = RESERVATION_FEE_FIELDS | {'total_fee', 'payment_amount'}
+
+
 class RenderedValueGuardForm(forms.ModelForm):
     """Remember the value each field was rendered with.
 
@@ -106,10 +109,29 @@ class RenderedValueGuardForm(forms.ModelForm):
                 continue
             field.show_hidden_initial = True
 
+    def _money_changed_since_rendered(self, name):
+        field = self.fields[name]
+        # A form without the rendered value (opened before this guard existed)
+        # cannot prove the amounts are unchanged, so it counts as changed.
+        rendered = field.hidden_widget().value_from_datadict(
+            self.data, self.files, self.add_initial_prefix(name))
+        try:
+            return field.has_changed(self.initial.get(name), rendered)
+        except forms.ValidationError:
+            return True
+
     def clean(self):
         cleaned = super().clean()
         if self.instance.pk is None:
             return cleaned
+        money = [
+            str(self.fields[name].label or name) for name in sorted(RESERVATION_MONEY_FIELDS & set(self.fields))
+            if self.fields[name].show_hidden_initial and self._money_changed_since_rendered(name)
+        ]
+        if money:
+            raise forms.ValidationError(
+                '這筆預約的金額在您開啟表單後已被更新（%s）。為避免算錯應收，已拒絕儲存，請重新載入後再修改。'
+                % '、'.join(money))
         stale = []
         for name in self.changed_data:
             field = self.fields[name]
