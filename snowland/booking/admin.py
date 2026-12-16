@@ -1,6 +1,7 @@
 from django import forms
 from django.contrib import admin
 from django.db.models import FileField
+from django.forms.models import BaseInlineFormSet
 
 from .evaluation_display_names import set_evaluation_display_name
 from .insurance_cutoff import (
@@ -80,8 +81,29 @@ class ArchivedOrderAdmin(admin.ModelAdmin):
         return super().get_fields(request, obj)
 
 
+RESERVATION_ASSIGNMENT_FIELDS = {'preferred_coach', 'is_preferred_coach', 'status'}
+
+
+class ReservationAdmin(ArchivedOrderAdmin):
+    def save_model(self, request, obj, form, change):
+        if change and form.changed_data and set(form.changed_data) <= RESERVATION_ASSIGNMENT_FIELDS:
+            obj.save(update_fields=form.changed_data)
+        else:
+            super().save_model(request, obj, form, change)
+
+
+class ReservationInlineFormSet(BaseInlineFormSet):
+    def save_existing(self, form, instance, commit=True):
+        if commit and set(form.changed_data) <= RESERVATION_ASSIGNMENT_FIELDS:
+            instance = form.save(commit=False)
+            instance.save(update_fields=form.changed_data)
+            return instance
+        return super().save_existing(form, instance, commit=commit)
+
+
 class ReservationInline(admin.TabularInline):
     model = Reservation
+    formset = ReservationInlineFormSet
     extra = 0
     fields = ['group', 'course_type', 'status', 'preferred_coach']
     can_delete = False
@@ -186,6 +208,8 @@ for scope in SCOPES:
         } else PlatformArchiveAdmin
         if scope.model._meta.model_name == 'payment':
             admin_class = PaymentArchiveAdmin
+        elif scope.model._meta.model_name == 'reservation':
+            admin_class = ReservationAdmin
         elif scope.model._meta.model_name == 'memberdetail':
             admin_class = MemberDetailAdmin
         admin.site.register(scope.model, admin_class)

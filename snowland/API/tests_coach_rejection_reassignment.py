@@ -1,14 +1,18 @@
 from datetime import timedelta
+from uuid import uuid4
 
+from django import forms
 from django.contrib.auth.models import User
 from django.test import TestCase
+from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from API import tests_operations as fixtures
 from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, CoachResort
 from Resorts.models import Campus
-from booking.models import Booking, Payment, Reservation, ReservationGroup
+from booking.models import Booking, OrderAmendment, Payment, Reservation, ReservationGroup
+from booking.operations import record_order_revision
 
 
 class CoachRejectionReassignmentTests(TestCase):
@@ -48,11 +52,163 @@ class CoachRejectionReassignmentTests(TestCase):
         self.assertNotIn('False', result.data['msg'])
         return result
 
+    def set_negotiated_price(self, *, paid=True):
+        self.reservation.is_preferred_coach = True
+        self.reservation.course_fee = 8500
+        self.reservation.coach_fee = 1000
+        self.reservation.discount_amount = 0
+        self.reservation.total_fee = 9500
+        self.reservation.payment_amount = 9000
+        self.reservation.save(recalculate_fees=False)
+        self.payment = self.group.payments.get()
+        self.payment.status = 'paid' if paid else 'unpaid'
+        self.payment.DataJSON = {'amount': 8000} if paid else {}
+        self.payment.save(update_fields=['status', 'DataJSON'])
+        if paid:
+            revision = record_order_revision(self.group, reason='QA 議價', previous_total=8000)
+            OrderAmendment.objects.create(
+                group=self.group, revision=revision, request_key=uuid4(), request_fingerprint='qa-agreed-price',
+                reason='QA 議價', previous_total=8000, new_total=9000, difference_amount=1000,
+                balance_amount=1000, status='topup_due',
+            )
+
+    def assert_negotiated_price(self, *, paid=True):
+        self.reservation.refresh_from_db()
+        self.assertEqual(
+            (self.reservation.course_fee, self.reservation.coach_fee, self.reservation.total_fee,
+             self.reservation.payment_amount),
+            (8500, 1000, 9500, 9000),
+        )
+        payment = self.group.payments.get()
+        self.assertEqual(payment.pk, self.payment.pk)
+        self.assertEqual((payment.status, payment.DataJSON), ('paid', {'amount': 8000}) if paid else ('unpaid', {}))
+        self.assertEqual(
+            list(self.group.amendments.values_list('new_total', 'difference_amount', 'balance_amount', 'status')),
+            [(9000, 1000, 1000, 'topup_due')] if paid else [],
+        )
+
+    def test_unpaid_negotiated_price_survives_rejection_and_automatic_reassignment(self):
+        self.set_negotiated_price(paid=False)
+        replacement = self.alternative('passive')
+        replacement.user = User.objects.create_user('qa-passive-replacement')
+        replacement.save(update_fields=['user'])
+        profile = replacement.user.userprofile
+        profile.is_coach = True
+        profile.save(update_fields=['is_coach'])
+        self.reject()
+        self.assertEqual(self.reservation.preferred_coach_id, replacement.pk)
+        self.assertEqual(self.reservation.status, 'pending_coach_confirmation')
+        self.assert_negotiated_price(paid=False)
+
+        self.api.force_authenticate(replacement.user)
+        self.assertEqual(self.api.post(self.url, {'action': 'accept'}, format='json').status_code, 200)
+        self.assert_negotiated_price(paid=False)
+        self.assertEqual(self.reservation.status, 'manually_assigned')
+
+    def test_paid_negotiated_price_survives_rejection_and_manual_reassignment(self):
+        self.set_negotiated_price()
+        self.manually_reassigned_course()
+        self.assert_negotiated_price()
+        self.assertEqual(self.group.revisions.latest('version').difference_amount, 0)
+
+    def test_paid_negotiated_price_survives_legacy_leave_approval_and_reassignment(self):
+        self.set_negotiated_price()
+        replacement = self.alternative()
+        leave = CoachLeaveRequest.objects.create(coach=self.coach, start_date=self.day, end_date=self.day, reason='QA')
+        leave.affected_reservations.add(self.reservation)
+        self.login_manager()
+        response = self.client.post(reverse('control:leave_review'), {
+            'request_id': leave.pk, 'action': 'approve',
+        }, content_type='application/json')
+        self.assertTrue(response.json()['success'], response.json())
+        leave.refresh_from_db()
+        self.assertEqual(leave.status, 'approved')
+        self.assert_negotiated_price()
+        self.assertEqual(self.reservation.preferred_coach_id, replacement.pk)
+
+    def login_manager(self):
+        manager = User.objects.create_superuser('qa-reassign-manager', 'qa-reassign@example.test', 'QA-only')
+        profile = manager.userprofile
+        profile.is_manager = True
+        profile.save(update_fields=['is_manager'])
+        self.client.force_login(manager)
+
+    def test_paid_negotiated_price_survives_legacy_rejection(self):
+        self.set_negotiated_price()
+        replacement = self.alternative()
+        self.coach_user.is_superuser = True
+        self.coach_user.save(update_fields=['is_superuser'])
+        self.client.force_login(self.coach_user)
+        response = self.client.post(reverse('control:coach_confirm_course'), {
+            'reservation_id': self.reservation.pk, 'action': 'reject',
+        }, content_type='application/json')
+        self.assertTrue(response.json()['success'], response.json())
+        self.assert_negotiated_price()
+        self.assertEqual(self.reservation.preferred_coach_id, replacement.pk)
+
+    def test_paid_negotiated_price_survives_legacy_manual_assignment(self):
+        self.set_negotiated_price()
+        replacement = self.alternative()
+        self.login_manager()
+        response = self.client.post(reverse('control:all_course_permission'), {
+            'id': self.group.pk, 'action': 'save',
+            'reservation_updates': [{'reservation_id': self.reservation.pk, 'coach_id': replacement.pk}],
+        }, content_type='application/json')
+        self.assertEqual(response.json()['code'], 100, response.json())
+        self.assert_negotiated_price()
+        self.assertEqual(self.reservation.preferred_coach_id, replacement.pk)
+
+    def admin_form_data(self, form):
+        data = {}
+        for item in form:
+            value = item.value()
+            if isinstance(item.field.widget, forms.FileInput) or value is None:
+                continue
+            data[item.html_name] = value
+            if item.field.show_hidden_initial:
+                data[item.html_initial_name] = value
+        return data
+
+    def test_paid_negotiated_price_survives_django_admin_inline_assignment(self):
+        self.set_negotiated_price()
+        replacement = self.alternative()
+        self.login_manager()
+        url = reverse('admin:booking_reservationgroup_change', args=[self.group.pk])
+        response = self.client.get(url)
+        formset = response.context['inline_admin_formsets'][0].formset
+        data = self.admin_form_data(response.context['adminform'].form)
+        for inline in [formset.management_form, *formset.forms]:
+            data.update(self.admin_form_data(inline))
+        data[f'{formset.forms[0].prefix}-preferred_coach'] = replacement.pk
+        response = self.client.post(url, data)
+        self.assertEqual(response.status_code, 302)
+        self.assert_negotiated_price()
+        self.assertEqual(self.reservation.preferred_coach_id, replacement.pk)
+
+    def test_django_admin_assignment_preserves_price_and_fee_edit_recalculates(self):
+        self.set_negotiated_price()
+        replacement = self.alternative()
+        self.login_manager()
+        url = reverse('admin:booking_reservation_change', args=[self.reservation.pk])
+        form = self.client.get(url).context['adminform'].form
+        data = self.admin_form_data(form)
+        data['preferred_coach'] = replacement.pk
+        self.assertEqual(type(form)(data=data, instance=self.reservation).changed_data, ['preferred_coach'])
+        self.assertEqual(self.client.post(url, data).status_code, 302)
+        self.assert_negotiated_price()
+        self.assertEqual(self.reservation.preferred_coach_id, replacement.pk)
+
+        data['course_fee'] = 9000
+        self.assertEqual(self.client.post(url, data).status_code, 302)
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.payment_amount, 10000)
+
     def test_real_reject_reassigns_all_lessons_to_available_alternative(self):
         coach = self.alternative()
         result = self.reject()
         self.assertEqual(self.reservation.preferred_coach_id, coach.pk)
         self.assertEqual(self.reservation.status, 'auto_assigned')
+        self.assertEqual(self.reservation.payment_amount, 10000)
         self.assertFalse(self.reservation.bookings.filter(is_scheduled=False).exists())
         self.assertIn('重新安排', result.data['msg'])
         self.assertEqual(self.api.get('/api/admin/snowland/coach/pending/').data['data']['list'], [])
