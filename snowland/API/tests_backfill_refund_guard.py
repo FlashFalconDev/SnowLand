@@ -1,4 +1,6 @@
 """Backfilled designation fee (#242): refunds need a confirmable receipt; split amounts need order_payments."""
+import uuid
+
 from django.test import TestCase
 
 from API import tests_amendment_workflow as workflow
@@ -7,6 +9,7 @@ from API import tests_order_amendments as quote_fixtures
 from API.order_amendment_commit import amendment_summary
 from Resorts.models import ResortFee
 from booking.models import OrderAmendment, Payment
+from booking.operations import record_order_revision
 
 UNCONFIRMABLE = {'import_fingerprint': 'qa-no-receipt'}
 CONFIRMABLE = {'amount': 9500, 'import_fingerprint': 'qa-receipt'}
@@ -94,6 +97,31 @@ class BackfillRefundGuardTests(TestCase):
         self.assertIn('實收', str(self.preview(later, 400).data))
         self.set_receipt({'amount': 800, 'import_fingerprint': 'qa-receipt'})
         self.assertEqual(self.preview(later)['difference_amount'], -400)
+
+    def pending_refund(self, row, amount=1000):
+        OrderAmendment.objects.filter(pk=row.pk).update(status='refund_due', balance_amount=-amount)
+
+    def test_price_increase_cannot_store_pending_refund_above_receipt(self):
+        # receipt 800, pending refund 1000: a price increase must not store a still-excess pending refund
+        row = self.backfill_only_row()
+        self.pending_refund(row, 1000)
+        ResortFee.objects.filter(resort=self.resort_a, fee_type='coach_general').update(price=1200)  # +100 against pending 1000: stores 900 > receipt 800
+        later = quote_fixtures.OrderAmendmentQuoteTests.draft(
+            self, number_of_people=1, equipment=self.reservation.equipment, is_preferred_coach=True,
+            preferred_coach_id=self.third_coach.pk, reprice_coach_fee=True)
+        self.set_receipt({'amount': 800, 'import_fingerprint': 'qa-receipt'})
+        response = self.preview(later, 400)
+        self.assertIn('實收', str(response.data))
+        self.assertEqual(self.group.amendments.count(), 1)
+
+    def test_first_zero_difference_backfill_cannot_keep_pending_refund_above_receipt(self):
+        draft = self.backfill_draft(self.reservation.preferred_coach or self.next_coach)
+        OrderAmendment.objects.create(
+            group=self.group, revision=record_order_revision(self.group, user=self.superuser), request_key=uuid.uuid4(),
+            previous_total=9500, new_total=8500, difference_amount=-1000, balance_amount=-1000, status='refund_due')
+        self.set_receipt({'amount': 800, 'import_fingerprint': 'qa-receipt'})
+        self.assertIn('實收', str(self.preview(draft, 400).data))
+        self.assertFalse(OrderAmendment.has_fee_backfill(self.group))
 
     def test_save_rechecks_receipt(self):
         draft = self.backfill_draft(self.next_coach, reprice_coach_fee=True)
