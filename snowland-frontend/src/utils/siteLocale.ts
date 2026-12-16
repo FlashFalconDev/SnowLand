@@ -1413,6 +1413,7 @@ const messages: Record<string, { en: string; ja: string }> = {
   "購物車是空的": { en: "Your cart is empty", ja: "カートは空です" },
   "增加新組別課程": { en: "Add a separate group", ja: "別のグループを追加" },
   "新增同組其他課程": { en: "Add another lesson to this group", ja: "同じグループに別のレッスンを追加" },
+  '這組已有同日期、同時段的相同課程，請改選日期或時段。': { en: 'This group already has this lesson on the same date and time. Choose another date or time.', ja: 'このグループには同じ日時の同じレッスンがすでにあります。別の日付または時間帯を選んでください。' },
   "修改": { en: "Edit", ja: "変更" },
   "刪除": { en: "Remove", ja: "削除" },
   "程度": { en: "Ability", ja: "レベル" },
