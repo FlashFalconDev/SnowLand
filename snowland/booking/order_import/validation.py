@@ -696,7 +696,7 @@ class Validator:
                         if not same:
                             contact_differences.append(field)
                     continue
-                # 入帳日「必填」只限後台手動改已付款；匯入只提醒，不擋。
+                # 入帳日「必填」只限後台手動改已付款；匯入只提醒匯款單。
                 required = not index and field in REQUIRED_ORDER_FIELDS
                 normalizer = order_normalizers[field]
                 if field == MARKETING and not blank(values[field]):
@@ -712,7 +712,7 @@ class Validator:
                     if choice_token(values[field]) in aliases:
                         issues.append(row_issue('warning', 'choice_normalized', f'已整理為「{labels[value]}」，請核對。', field))
                 if (field == POSTED and not index and field not in invalid and blank(values[field])
-                        and self.posting_mode == 'required'):
+                        and self.posting_mode == 'required' and order_fields[METHOD] == 'TT'):
                     issues.append(row_issue('warning', 'posting_date_pending', '入帳日未填，之後請補', POSTED))
                 if field == ORIGINAL_ORDERED and value is not None and value > timezone.now():
                     issues.append(row_issue('error', 'future_original_ordered_at', '原始訂購日期不可晚於今天', ORIGINAL_ORDERED))
