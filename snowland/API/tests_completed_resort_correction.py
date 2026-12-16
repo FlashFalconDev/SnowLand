@@ -370,6 +370,62 @@ class CrossCampusResortCorrectionTests(CompletedResortCorrectionTests):
         self.assertTrue(fired)
         self.assertEqual(self.shown_account(), '111')
 
+    def make_jpy_order(self):
+        """JPY order whose stored snapshot says 111, while the resort-matched JPY account now would be 333."""
+        def jpy(name, number, resort):
+            account = self.make_account(name, number, resort)
+            PaymentAccount.objects.filter(pk=account.pk).update(currency='JPY')
+            return account
+        self.jpy_a, self.jpy_c = jpy('日幣 A', '111', self.resort_a), jpy('日幣 C', '333', self.resort_a2)
+        self.group.currency_snapshot = {
+            'currency': 'JPY', 'base_currency': 'TWD', 'rate': '4.00000000', 'base_amount': 1000, 'amount': 4000,
+            'bank_info': {'account_id': self.jpy_a.pk, 'bank_name': '銀行', 'bank_branch': '分行',
+                          'bank_account_number': '111', 'bank_account_holder': '戶名'}}
+        self.group.save(update_fields=['currency_snapshot'])
+        self.payment.payment_account = self.jpy_a
+        self.payment.save(update_fields=['payment_account'])
+        Reservation.objects.filter(group=self.group).update(resort=self.resort_a2)  # now matches 333
+
+    def test_foreign_order_keeps_the_stored_payment_snapshot_account_after_correction(self):
+        from booking.operations import correction_payment_account, resolve_payment_account
+        self.make_jpy_order()
+        self.assertEqual(self.shown_account(), '111')
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
+        self.assertEqual(self.shown_account(), '111')
+        self.assertEqual(resolve_payment_account(self.group).account_number, '111')
+        self.assertFalse(correction_payment_account(self.group)[0])  # nothing extra is frozen for foreign orders
+        self.assertEqual(self.post(self.both, resort_id=self.resort_a.pk, reason='再更正').status_code, 200)
+        self.assertEqual(resolve_payment_account(self.group).account_number, '111')
+
+    def test_foreign_order_new_payment_record_uses_the_snapshot_account(self):
+        from booking.operations import sync_group_payment_window
+        self.make_jpy_order()
+        self.payment.delete()
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
+        self.assertEqual(sync_group_payment_window(self.group).payment_account.account_number, '111')
+
+    def test_every_foreign_currency_follows_its_stored_snapshot_account(self):
+        from booking.currency import PAYMENT_CURRENCY_CODES
+        from booking.operations import resolve_payment_account
+        for code in PAYMENT_CURRENCY_CODES[1:]:
+            with self.subTest(currency=code):
+                first = self.make_account(f'{code} A', '111', self.resort_a)
+                second = self.make_account(f'{code} C', '333', self.resort_a2)
+                PaymentAccount.objects.filter(pk__in=[first.pk, second.pk]).update(currency=code)
+                self.group.currency_snapshot = {'currency': code, 'bank_info': {'account_id': first.pk}}
+                self.group.save(update_fields=['currency_snapshot'])
+                Reservation.objects.filter(group=self.group).update(resort=self.resort_a2)
+                self.assertEqual(resolve_payment_account(self.group).account_number, '111')
+                self.assertEqual(resolve_payment_account(self.group, resort_ids=[self.resort_a2.pk]).account_number, '333')
+
+    def test_foreign_order_amendment_allowed_before_still_allowed_after_correction(self):
+        from API.order_amendment_resorts import payment_resort_review
+        self.make_jpy_order()
+        Reservation.objects.filter(group=self.group).update(resort=self.resort_a)
+        self.assertTrue(payment_resort_review(self.group, [self.resort_a.pk]))  # allowed before the correction
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
+        self.assertTrue(payment_resort_review(self.group, [self.resort_a.pk]))
+
     def test_normal_amendment_after_correction_never_moves_an_unpaid_orders_account_silently(self):
         from API.order_amendment_resorts import payment_resort_review
         from booking.operations import resolve_payment_account

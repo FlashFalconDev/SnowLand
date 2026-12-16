@@ -197,7 +197,13 @@ def correct_completed_resort(group_id, reservation_id, resort_id, *, tenant, act
     previous = reservation.resort
     # Freeze what the customer sees before the resort moves (first correction only; later ones keep it).
     frozen, frozen_id = correction_payment_account(group)
-    if not frozen:
+    from .currency import foreign_currency
+    foreign = foreign_currency((group.currency_snapshot or {}).get('currency'))
+    if foreign:
+        # Foreign-currency orders already carry their own payment snapshot (resolve_payment_account follows it),
+        # so no collection account is written here.
+        frozen_id = None
+    elif not frozen:
         # Freeze exactly what the payment page shows right now: the page picks its account with
         # resolve_payment_account(group), so the freeze uses that same function (not the stored Payment row).
         account = resolve_payment_account(group)
@@ -219,7 +225,7 @@ def correct_completed_resort(group_id, reservation_id, resort_id, *, tenant, act
             'reservation_id': reservation.pk,
             'from_resort_id': previous.pk if previous else None, 'from_resort_name': previous_name,
             'to_resort_id': resort.pk, 'to_resort_name': resort.display_name, 'reason': reason,
-            'payment_account_id': frozen_id,
+            **({} if foreign else {'payment_account_id': frozen_id}),
             'billing_resort_id': reservation.billing_resort_id,
         }},
     )
@@ -284,7 +290,18 @@ def correction_payment_account(group):
 
 def resolve_payment_account(group, *, currency=None, lock=False, resort_ids=None):
     currency = currency or (group.currency_snapshot or {}).get('currency', 'TWD')
+    from .currency import foreign_currency
     frozen = False
+    if resort_ids is None and foreign_currency(currency):
+        # Foreign-currency orders keep the account stored in the order's payment snapshot.
+        stored = ((group.currency_snapshot or {}).get('bank_info') or {}).get('account_id')
+        if stored:
+            account = PaymentAccount.objects.filter(client=group.client, pk=stored, currency=currency)
+            if lock:
+                account = account.select_for_update()
+            account = account.first()
+            if account:
+                return account
     if resort_ids is None:
         # Read the resorts first, then the correction marker: a correction commits both in one transaction,
         # so a page that already saw the new resort is guaranteed to see the marker too.
