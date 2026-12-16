@@ -123,6 +123,8 @@ function ResortPreview({move}:{move:OrderAmendmentResortChange}) {
   </section>
 }
 
+// Request numbers live at module level so closing and reopening the dialog never repeats one (a repeat would reuse an old query key).
+let repriceSeq = 0
 export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNegotiate=false}:{
   orderId:number;onClose:()=>void;paymentsHref?:string;canNegotiate?:boolean
 }) {
@@ -150,7 +152,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     const menu = `${selected}|${field}|${bookingId ?? ''}|${coachId ?? ''}`
     setOpenedMenus(list => list.includes(menu) ? list : [...list, menu])
   }
-  const startReprice = () => setRepriceRun(run => run + 1)
+  const startReprice = () => setRepriceRun(++repriceSeq)
   const repriceCoachId = selected !== null && draft?.reprice_coach_fee && draft.is_preferred_coach ? draft.preferred_coach_id : null
   const repriceQuery = repriceCoachId ? [{
     queryKey: ['admin', 'order-amendment-option-prices', orderId, 'coach_reprice', selected, repriceCoachId, repriceRun],
