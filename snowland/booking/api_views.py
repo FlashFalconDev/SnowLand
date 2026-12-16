@@ -2512,18 +2512,22 @@ def coach_yield_refusal(message='新單沒有排成，原有課程未變更，�
 
 
 def coach_yield_unsettled(created_group_ids, displaced):
-    """True when the new order does not hold its coach or a displaced order could no longer pay."""
+    """True when the order that took a displaced coach does not hold it, or a displaced order could no longer pay.
+
+    Only the designated lessons of the displaced coaches decide this; other items of the cart
+    (for example a resort that schedules by hand) are judged by the ordinary checkout rules."""
     from .capacity import capacity_payment_hold
 
-    created = Reservation.objects.live().filter(group_id__in=created_group_ids).exclude(
-        status__in=['cancelled', 'deleted'],
-    )
-    if not created.exists() or created.exclude(
-        status__in=['auto_assigned', 'manually_assigned'], preferred_coach_id__isnull=False,
+    coach_ids = {row['coach_id'] for row in displaced}
+    designated = Reservation.objects.live().filter(
+        group_id__in=created_group_ids, is_preferred_coach=True, preferred_coach_id__in=coach_ids,
+    ).exclude(status__in=['cancelled', 'deleted'])
+    if not designated.exists() or designated.exclude(
+        status__in=['auto_assigned', 'manually_assigned'],
     ).exists():
         return True
     for group in ReservationGroup.objects.live().filter(pk__in={row['group_id'] for row in displaced}):
-        if capacity_payment_hold(group, group.latest_live_payment())[0]:
+        if capacity_payment_hold(group, group.latest_live_payment(), skip_displaced=False)[0]:
             return True
     return False
 

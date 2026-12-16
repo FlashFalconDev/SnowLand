@@ -1,5 +1,6 @@
 """Let a staff-link designated coach take over a narrow class of manually assigned lessons.
 
+Only a coach without a login account can yield: nothing records past schedule visibility.
 Only used for open staff booking links of schools that turned
 ``staff_link_coach_yield_enabled`` on. Ordinary customer checkout keeps strict
 coach occupancy. Nothing here reschedules or sends a message: a displaced
@@ -33,6 +34,20 @@ class CoachYieldConflict(Exception):
     """The set of lessons that may yield changed or is not safe any more."""
 
 
+def displaced_reservation_ids(group):
+    """Reservations of this order that a designated-coach checkout sent back to staff and nobody placed again."""
+    ids = set()
+    for snapshot in OrderRevision.objects.live().filter(group=group, reason=REVISION_REASON).values_list('snapshot', flat=True):
+        listed = snapshot.get('displaced_reservation_ids') if isinstance(snapshot, dict) else None
+        if isinstance(listed, list):
+            ids.update(item for item in listed if isinstance(item, int) and not isinstance(item, bool))
+    if not ids:
+        return set()
+    return set(Reservation.objects.live().filter(group=group, pk__in=ids, status=QUEUED_STATUS).exclude(
+        Exists(Booking.objects.live().filter(reservation_id=OuterRef('pk'), is_scheduled=True)),
+    ).values_list('pk', flat=True))
+
+
 def _candidate_queryset(now, coach_ids=None):
     cutoff = (now + timedelta(hours=YIELD_WINDOW_HOURS)).astimezone(TAIPEI)
     lessons = Booking.objects.live().filter(reservation_id=OuterRef('pk'))
@@ -62,6 +77,9 @@ def _candidate_queryset(now, coach_ids=None):
         group__line_group_url='', group__line_group_qr='',
         group__client_id=F('preferred_coach__client_id'),
         preferred_coach__availability_status='active', preferred_coach__is_support_coach=False,
+        # The schedule visibility setting has no history, so a coach who has a login may once have
+        # seen any lesson (for example while on the full schedule). Only a coach without an account is safe.
+        preferred_coach__user_id__isnull=True,
     ).exclude(pk__in=with_course_history(Reservation.objects.live()).values('pk'))
     if coach_ids is not None:
         candidates = candidates.filter(preferred_coach_id__in=coach_ids)

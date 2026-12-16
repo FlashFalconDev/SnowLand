@@ -450,3 +450,77 @@ class CoachYieldConcurrencyTests(CoachYieldFixture, TransactionTestCase):
         self.assertEqual(Reservation.objects.filter(preferred_coach=self.coach_x, is_preferred_coach=True).count(), 1)
         self.assertEqual(self.fresh().status, 'manual_assignment_needed')
         self.assertEqual(OrderRevision.objects.filter(group=self.manual.group, reason=REVISION_REASON).count(), 1)
+
+
+class CoachYieldRound2Tests(CoachYieldFixture, TestCase):
+    def test_displaced_order_keeps_payment_eligibility_after_the_new_order_is_paid(self):
+        original = self.manual_order()
+        # The old lesson's template can only be taught by coach X, so once the new order pays X it has no coach pool.
+        old_template = type(self.template).objects.get(pk=self.template.pk)
+        old_template.pk = None
+        old_template._state.adding = True
+        old_template.name = 'Old lesson with one qualified coach'
+        old_template.save(force_insert=True)
+        old_template.allowed_coaches.set([self.coach_x])
+        Reservation.objects.filter(pk=original.pk).update(course_template=old_template)
+        Booking.objects.filter(reservation=original).update(course_template=old_template)
+        self.turn_on()
+        api = self.api_for(self.member)
+
+        def payment_info():
+            return api.get('/booking/snowland/api/payment-info/', {'reservation_group': original.group_id})
+
+        checkout = self.checkout()
+        self.assertEqual(checkout.status_code, 200, checkout.data)
+        self.assertEqual(payment_info().status_code, 200)
+        new_group_id = checkout.data['reservation_group_ids'][0]
+        self.assertEqual(Payment.objects.filter(reservation_group_id=new_group_id, status='unpaid').update(status='paid'), 1)
+        result = payment_info()
+        self.assertEqual(result.status_code, 200, result.data)
+
+    def test_a_lesson_staff_rescheduled_is_no_longer_exempt(self):
+        from booking.coach_yield import displaced_reservation_ids
+
+        manual = self.manual_order()
+        self.turn_on()
+        self.assertEqual(self.checkout().status_code, 200)
+        self.assertEqual(displaced_reservation_ids(manual.group), {manual.pk})
+        Reservation.objects.filter(pk=manual.pk).update(status='manually_assigned', preferred_coach=self.helper)
+        self.assertEqual(displaced_reservation_ids(manual.group), set())
+
+    def test_coach_who_once_saw_the_full_schedule_is_never_displaced(self):
+        # Visibility is not recorded over time; a coach with a login could have seen it, so block.
+        user = self.hq.__class__.objects.create_user(username='coach-x-login', password='x')
+        Coach.objects.filter(pk=self.coach_x.pk).update(user=user, schedule_visibility='full')
+        self.manual_order()
+        Coach.objects.filter(pk=self.coach_x.pk).update(schedule_visibility='fourteen_days')
+        self.turn_on()
+        response = self.checkout()
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertUntouched()
+        self.assertEqual(yieldable_reservation_ids({self.coach_x.pk}), set())
+
+    def test_ordinary_manual_item_does_not_block_a_qualified_designated_yield(self):
+        from copy import deepcopy
+
+        resort = type(self.resort).objects.create(
+            name='manual-resort', display_name='Manual Resort', client=self.tenant, auto_scheduling_enabled=False,
+        )
+        self.campus.resorts.add(resort)
+        self.template.resorts.add(resort)
+        pricing = type(self.pricing).objects.get(pk=self.pricing.pk)
+        pricing.pk = None
+        pricing._state.adding = True
+        pricing.resort = resort
+        pricing.save(force_insert=True)
+        pricing.templates.add(self.template)
+        item = deepcopy(self.cart[0])
+        item.update(id='second-group', resort=resort.name, resortName=resort.display_name)
+        self.link.cart_snapshot = [*self.designated_cart, item]
+        self.link.save(update_fields=['cart_snapshot'])
+        manual = self.manual_order()
+        self.turn_on()
+        response = self.checkout()
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.fresh().status, 'manual_assignment_needed')
+        self.assertEqual(Reservation.objects.get(resort=resort).status, 'created')

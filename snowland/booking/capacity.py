@@ -666,11 +666,19 @@ def slot_conflict_response(conflicts):
     }
 
 
-def group_capacity_conflicts(group, *, paid_only=False):
-    """Use each lesson's selected template, with the reservation as a legacy fallback."""
+def group_capacity_conflicts(group, *, paid_only=False, skip_displaced=False):
+    """Use each lesson's selected template, with the reservation as a legacy fallback.
+
+    skip_displaced: lessons a designated-coach checkout sent back to staff keep their payment
+    eligibility, however full the slot became afterwards (booking.coach_yield)."""
     bookings = Booking.objects.live().filter(
         reservation__group=group, reservation__shared_course_class__isnull=True,
-    ).exclude(reservation__status__in=['cancelled', 'deleted']).select_related(
+    ).exclude(reservation__status__in=['cancelled', 'deleted'])
+    if skip_displaced:
+        from .coach_yield import displaced_reservation_ids
+
+        bookings = bookings.exclude(reservation_id__in=displaced_reservation_ids(group))
+    bookings = bookings.select_related(
         'course_template__course_type__category', 'reservation__course_template__course_type__category',
         'reservation__preferred_coach',
     ).order_by('date', 'start_time', 'pk')
@@ -693,7 +701,7 @@ def group_capacity_conflicts(group, *, paid_only=False):
     ]
 
 
-def capacity_payment_hold(group, payment):
+def capacity_payment_hold(group, payment, *, skip_displaced=True):
     if (payment is not None and payment.status != 'unpaid') or not booking_capacity_recheck_enabled(group.client):
         return None, None
     if group.reservations.live().exclude(status__in=['cancelled', 'deleted']).filter(
@@ -701,7 +709,7 @@ def capacity_payment_hold(group, payment):
         | Q(bookings__is_deleted=False, bookings__is_scheduled=True),
     ).exists():
         return None, None
-    if group_capacity_conflicts(group):
+    if group_capacity_conflicts(group, skip_displaced=skip_displaced):
         return PAYMENT_CAPACITY_MESSAGE, PAYMENT_CAPACITY_CODE
     return None, None
 
@@ -711,7 +719,7 @@ def record_paid_capacity_conflict(group, payment, *, user=None):
     stored = dict(payment.DataJSON) if isinstance(payment.DataJSON, dict) else {}
     if stored.get('capacity_conflict') or not booking_capacity_recheck_enabled(group.client):
         return
-    conflicts = group_capacity_conflicts(group, paid_only=True)
+    conflicts = group_capacity_conflicts(group, paid_only=True, skip_displaced=True)
     if conflicts:
         from .operations import record_order_revision
 
