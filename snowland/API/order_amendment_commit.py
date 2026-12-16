@@ -22,7 +22,8 @@ from booking.operations import (
 )
 from .manual_notifications import NotificationConflict
 from .order_amendment_campus import (
-    accessible_campus_ids, apply_billing_resort, audit_records, booking_campus_target, ledger_group,
+    accessible_campus_ids, apply_billing_resort, apply_lesson_campus, audit_records, booking_campus_target, collection_resort_ids,
+    ledger_group,
 )
 from .order_amendments import (
     AmendmentQuoteInput, amendment_digest, amendment_state, booking_schedule_changed,
@@ -231,9 +232,7 @@ def confirm_order_amendment(request,group_id,data,scope):
     try:outcome=settle_amendment(group,quote,previous,pending)
     except ValueError as error:raise serializers.ValidationError({'settlement':str(error)})
     balance,status,settlement=outcome['balance'],outcome['status'],outcome['settlement']
-    destinations = {item['reservation_id']: item['resort_id'] for item in quote['items']}
-    resort_ids = [destinations.get(pk, row.resort_id) for pk,row in reservations.items()
-                  if row.resort_id and row.status not in {'cancelled','deleted'}] if moves else None
+    resort_ids = collection_resort_ids(reservations, quote['items']) if moves else None
     ledger_campus=booking_campus_target(quote['items'])
     bank=(resolve_payment_account(ledger_group(group,ledger_campus) if ledger_campus else group, resort_ids=resort_ids)
           if balance>0 and not settlement else None)
@@ -343,6 +342,7 @@ def confirm_order_amendment(request,group_id,data,scope):
         from booking.api_views import resolve_equipment_assistance_time_slot
         reservation.resort_id = item['resort_id']
         apply_billing_resort(reservation, item['resort_change'])
+        apply_lesson_campus(reservation, item['resort_change'])
         if item['resort_change'] and item['price_mode'] == 'preserve':
             protected_prices[reservation.pk] = {'payment_amount':reservation.payment_amount,'total_fee':reservation.total_fee}
         reservation.course_type_id = item['course_type_id']

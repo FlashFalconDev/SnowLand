@@ -480,7 +480,7 @@ def concurrent_requests(counts):
     for slot in counts:
         peers = [
             (other, count) for other, count in counts.items()
-            if other.resort_id == slot.resort_id and other.date == slot.date
+            if other.resort_id == slot.resort_id and other.campus_id == slot.campus_id and other.date == slot.date
             and other.template.course_type_id == slot.template.course_type_id
             and other.start_time < slot.end_time and other.end_time > slot.start_time
         ]

@@ -41,6 +41,13 @@ class OrderAmendmentResortTests(TestCase):
         )
         self.target_pricing.templates.add(self.template)
         add_pool_coaches(self.tenant, self.target, self.template.course_type)
+        # A move is counted against the coaches of the campus that teaches it.
+        for coach in Coach.objects.filter(client=self.tenant, coachresort__resort=self.target):
+            coach.campuses.add(self.campus_a)
+        # A top-up preview needs the account details a confirmation would write.
+        PaymentAccount.objects.create(
+            client=self.tenant, name='QA 預設收款', bank_name='QA銀行', account_number='QA-DEFAULT',
+            account_holder='QA戶名', is_default=True)
         self.url_options = self.url.replace('amendment-quote/', 'amendment-options/')
         self.url_confirm = self.url.replace('amendment-quote/', 'amendment-confirm/')
 
@@ -510,6 +517,7 @@ class OrderAmendmentResortTests(TestCase):
         Coach.objects.filter(name__startswith=f'QA 基本教練 {self.target.pk}-').delete()  # this test builds a one-coach pool
         pool_coach = Coach.objects.create(client=self.tenant, name='唯一合格教練', languages=['zh'], availability_status='active')
         CoachResort.objects.create(coach=pool_coach, resort=self.target)
+        pool_coach.campuses.add(self.campus_a)
         CoachCourseLevel.objects.create(coach=pool_coach, course_type=self.template.course_type, ability_levels=['no_exp'], price_level='Lv1')
         draft = self.draft()
         previous_slot = Slot(self.template, self.day, time(9), time(12), self.resort_a.pk)
@@ -533,6 +541,7 @@ class OrderAmendmentResortTests(TestCase):
         ModuleSetting.objects.create(client=self.tenant, module=module, settings={'booking_capacity_recheck_enabled':False})
         pool_coach = Coach.objects.create(client=self.tenant, name='唯一合格教練', languages=['zh'], availability_status='active')
         CoachResort.objects.create(coach=pool_coach, resort=self.target)
+        pool_coach.campuses.add(self.campus_a)
         CoachCourseLevel.objects.create(coach=pool_coach, course_type=self.template.course_type, ability_levels=['no_exp'], price_level='Lv1')
         expires = timezone.now() + timedelta(days=1)
         link = StaffBookingLink.objects.create(
@@ -561,6 +570,8 @@ class OrderAmendmentResortTests(TestCase):
     def test_scheduled_coach_conflict_after_quote_rolls_back_and_vehicle_is_manual(self):
         old_coach = self.coach(self.resort_a)
         new_coach = self.coach(self.target)
+        for pool_coach in Coach.objects.filter(client=self.tenant, coachresort__resort=self.target).exclude(pk=new_coach.pk):
+            pool_coach.campuses.clear()  # only this coach may take the moved lesson
         Reservation.objects.filter(pk=self.reservation.pk).update(preferred_coach=old_coach, status='manually_assigned')
         Booking.objects.filter(pk=self.booking.pk).update(is_scheduled=True)
         trip = VehicleTrip.objects.create(

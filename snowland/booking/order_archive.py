@@ -95,6 +95,8 @@ SCOPES = (
     Scope(Reservation, 'group__client_id', (
         TenantLink('shared_course_class__client_id', 'shared_course_class_id'),
         TenantLink('resort__client_id', 'resort_id'),
+        TenantLink('billing_resort__client_id', 'billing_resort_id'),
+        TenantLink('lesson_campus__client_id', 'lesson_campus_id'),
         TenantLink('preferred_coach__client_id', 'preferred_coach_id'),
     )),
     Scope(Booking, 'reservation__group__client_id'),

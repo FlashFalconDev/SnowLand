@@ -181,7 +181,12 @@ def get_operating_policy(group):
 def resolve_payment_account(group, *, currency=None, lock=False, resort_ids=None):
     currency = currency or (group.currency_snapshot or {}).get('currency', 'TWD')
     if resort_ids is None:
-        resort_ids = list(group.reservations.live().exclude(resort_id=None).values_list('resort_id', flat=True))
+        # Billing resort, not the resort a course group is taught at: a cross-campus move can leave them apart.
+        resort_ids = [
+            billing if fixed else resort for resort, billing, fixed in group.reservations.live().values_list(
+                'resort_id', 'billing_resort_id', 'billing_resort_fixed')
+            if (billing if fixed else resort)
+        ]
     candidates = PaymentAccount.objects.filter(client=group.client, is_active=True, currency=currency)
     if lock:
         candidates = candidates.select_for_update()

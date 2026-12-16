@@ -76,11 +76,14 @@ def ledger_group(group, campus):
                            currency_snapshot=group.currency_snapshot, reservations=group.reservations)
 
 
-def check_target_collection(group, campus, resort):
-    """The first version never converts currency or switches a frozen foreign account."""
+def check_target_collection(group, campus, resort_ids):
+    """The first version never converts currency or switches a frozen foreign account.
+
+    `resort_ids` are the billing resorts of the whole order after the move, the same list confirmation uses.
+    """
     snapshot = group.currency_snapshot or {}
     currency = snapshot.get('currency', 'TWD')
-    account = resolve_payment_account(ledger_group(group, campus), currency=currency, resort_ids=[resort.pk])
+    account = resolve_payment_account(ledger_group(group, campus), currency=currency, resort_ids=resort_ids)
     if account is None:
         raise NotificationConflict(
             f'收款校區「{campus.name}」沒有可用的 {currency} 收款帳戶，與原單幣別的收款設定不同。'
@@ -115,23 +118,52 @@ def check_remaining_groups(campus, reservations, destinations):
 
 
 def apply_billing_resort(reservation, move):
-    """Revenue attribution of a cross-campus move, same meaning as Reservation.billing_resort (#237).
+    """Revenue attribution of a cross-campus move, stored in Reservation.billing_resort (same meaning as #237).
 
     `billing_resort_key` is billing_resort once `billing_resort_fixed`, else the resort itself.
-    Booking to the target campus follows the new resort; staying on the source campus pins the
-    resort the course was sold under. A resort already pinned by an earlier correction is kept
-    for 'source' and moved along for 'target'. Before that field exists nothing is written;
-    the audit record still carries the intended resort.
+    Staying on the source campus pins the resort the course was sold under (an earlier correction's pin is kept).
+    Booking to the target campus records the new resort and moves any earlier pin along with it.
     """
     cross = (move or {}).get('cross_campus')
-    if not cross or not hasattr(reservation, 'billing_resort_fixed'):
+    if not cross:
         return
     if cross['booking_campus'] == 'source':
         if not reservation.billing_resort_fixed:
             reservation.billing_resort_id = move['previous_id']
             reservation.billing_resort_fixed = True
-    elif reservation.billing_resort_fixed:
+    else:
         reservation.billing_resort_id = move['new_id']
+
+
+def apply_lesson_campus(reservation, move):
+    """The course group is taught by the target campus after a cross-campus move; any other move clears it."""
+    if move:
+        cross = move.get('cross_campus')
+        reservation.lesson_campus_id = cross['target_campus_id'] if cross else None
+
+
+def collection_resort_ids(reservations, items):
+    """Billing resorts of every active course group once `items` are applied: where payment accounts are looked up."""
+    moves = {item['reservation_id']: item['resort_change'] for item in items if item['resort_change']}
+    ids = []
+    for pk, row in reservations.items():
+        if row.status in {'cancelled', 'deleted'}:
+            continue
+        move = moves.get(pk)
+        probe = SimpleNamespace(resort_id=move['new_id'] if move else row.resort_id,
+                                billing_resort_id=row.billing_resort_id, billing_resort_fixed=row.billing_resort_fixed)
+        apply_billing_resort(probe, move)
+        key = probe.billing_resort_id if probe.billing_resort_fixed else probe.resort_id
+        if key:
+            ids.append(key)
+    return ids
+
+
+def collection_bank_block(account):
+    """Why top-up details cannot be written from this account ('' when complete); same check in preview and confirm."""
+    if not account or not all(getattr(account, key) for key in ('bank_name', 'account_number', 'account_holder')):
+        return '補款前請先在後台設定此校區可用的銀行、帳號及戶名'
+    return ''
 
 
 def audit_records(items, changes, actor, recorded_at):

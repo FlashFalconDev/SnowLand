@@ -20,11 +20,12 @@ from booking.closures import active_booking_closures, closed_slot_message, match
 from booking.models import Booking, EQUIPMENT_CHOICES, MemberDetail, OrderAmendment, Payment
 from booking.course_documents import INSURANCE_RECHECK_STATUSES
 from booking.lesson_campus import lesson_campus_id
-from booking.operations import order_snapshot, outstanding_amendments
+from booking.operations import order_snapshot, outstanding_amendments, resolve_payment_account
 from .admin_permissions import can_negotiate_resort_difference
 from .manual_notifications import NotificationConflict
 from .order_amendment_campus import (
     BOOKING_CAMPUSES, PRICE_MODES, booking_campus_target, check_remaining_groups, check_target_collection,
+    collection_bank_block, collection_resort_ids,
     cross_campus_targets, holds_teaching_campus, ledger_group, require_teaching_campus, resolve_cross_target,
 )
 from .order_amendment_breakdown import price_breakdown
@@ -642,7 +643,7 @@ def _quote_item(group,reservation,change, *, actor, imported=False):
                 _fail(str(error))
         level = max(levels,key=ABILITY_LEVEL_KEYS.index) if levels else reservation.max_ability_level or 'no_exp'
         check_destination_slots(group, [
-            Slot(template, course['date'], course['start_time'], course['end_time'], resort.pk)
+            Slot(template, course['date'], course['start_time'], course['end_time'], resort.pk, teaching_campus_id)
             for template, course in zip(templates, courses)
         ])
         assigned_coach = choose_move_coach(
@@ -662,6 +663,7 @@ def _quote_item(group,reservation,change, *, actor, imported=False):
             'previous_id': reservation.resort_id, 'previous_name': reservation.resort.display_name,
             'new_id': resort.pk, 'new_name': resort.display_name, 'reprice': reprice,
             'standard_amount': target_standard, 'standard_difference': target_standard - discount - reservation.payment_amount,
+            'teaching_campus_id': teaching_campus_id,
             'coach_id': assigned_coach.pk if assigned_coach else None, 'coach_name': assigned_coach.name if assigned_coach else '',
             'vehicle': vehicle_review(
                 group, reservation, resort, existing.values(), courses, will_be_scheduled=bool(assigned_coach),
@@ -1000,10 +1002,11 @@ def check_amendment_capacity(group, reservations, items):
     for item in items:
         pk = item['reservation_id']
         before[pk] = {booking_slot(row) for row in reservations[pk].bookings.live()}
-        cross = (item['resort_change'] or {}).get('cross_campus')
+        # Each course group is counted against the coaches of the campus that will teach it.
+        teaching = (item['resort_change'] or {}).get('teaching_campus_id')
         after[pk] = {
             Slot(templates[course['template_id']], course['date'], course['start_time'], course['end_time'], item['resort_id'],
-                 cross['target_campus_id'] if cross else None)
+                 teaching)
             for course in item['courses']
         }
         if item['resort_change']:
@@ -1137,18 +1140,18 @@ def quote_order_amendment(group,data,actor, *, signed=True):
     difference=sum(item['new_amount']-item['previous_amount'] for item in items)
     result={'previous_total':previous,'new_total':previous+difference,'difference_amount':difference,'items':items,
         'status':'preview_only','notice':'只預覽價格；尚未修改訂單、重排教練、寄信、收款或退款。原折抵金額保留，不會重新兌換優惠碼。'}
+    resort_ids = ledger_campus = None
     if moving:
         check_amendment_capacity(group, reservations, items)
         locations = {item['reservation_id']: item['resort_id'] for item in items}
-        resort_ids = [locations.get(pk, row.resort_id) for pk, row in reservations.items()
-                      if row.status not in {'cancelled','deleted'}]
+        resort_ids = collection_resort_ids(reservations, items)
         ledger_campus = booking_campus_target(items)
         if ledger_campus:
             check_remaining_groups(ledger_campus, reservations, locations)
         for item in items:
             if cross := item['resort_change'] and item['resort_change'].get('cross_campus'):
-                # Confirmation looks the account up for the campus that will hold the order.
-                check_target_collection(group, ledger_campus or group.campus, Resorts.objects.get(pk=item['resort_id']))
+                # Confirmation looks the account up for the campus that will hold the order, by billing resort.
+                check_target_collection(group, ledger_campus or group.campus, resort_ids)
         result['payment_review_required'] = payment_resort_review(
             group, resort_ids, destination=ledger_group(group, ledger_campus) if ledger_campus else None)
     from booking.currency import amendment_settlement, foreign_currency
@@ -1187,6 +1190,12 @@ def quote_order_amendment(group,data,actor, *, signed=True):
         outcome = settle_amendment(group, result, payment, pending)
     except ValueError as error:
         _fail(str(error))
+    if moving and outcome['status'] == 'topup_due' and outcome['balance'] > 0 and not outcome['settlement']:
+        # Confirmation writes this account into the top-up record; reject here what it would reject there.
+        account = resolve_payment_account(ledger_group(group, ledger_campus) if ledger_campus else group,
+                                          resort_ids=resort_ids)
+        if block := collection_bank_block(account):
+            _fail(block)
     result['breakdown'] = price_breakdown(
         items, previous_total=previous, new_total=previous + difference, settlement=settlement, outcome=outcome,
     )
