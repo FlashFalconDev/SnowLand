@@ -113,3 +113,26 @@ ALB 健康檢查設定為 `/healthz/`，成功碼僅 `200`。路由不要求登�
 執行：`manage.py test snowland.tests_deployment API.tests_course_media_uploads API.tests_class_group_qr API.tests_payroll_documents booking.tests_google_login_config --settings=snowland.test_settings`，51 項通過。`manage.py check --settings=snowland.test_settings`、Python 語法與 Git whitespace 檢查通過。
 
 尚未進行真實 AWS S3／IAM／ALB／IMDS 與 EB 部署驗收，不能將遠端邊界 mock 的結果當成雲端實測。部署時仍需設定新密鑰、Bucket 與角色，搬遷附件並完成實機驗收。
+
+## 通知 Email 排程（send_due_notification_emails）
+
+- 「訂單成立」「付款完成」等通知只會建立 `scheduled` 紀錄，必須由排程寄出。`.ebextensions/05_send_due_emails.config` 每 5 分鐘執行 `send_due_notification_emails`（flock、timeout 240s），只寄已到期且已排入的 Email，不取消訂單、不重試 failed。
+- 起始時間 `SNOWLAND_EMAIL_SEND_NOT_BEFORE`（含時區的 ISO 時間，例如 `2026-12-17T09:00:00+08:00`）沒設或格式錯誤時一封都不寄。只寄 `scheduled_at` 不早於此時間的信，部署本身不會寄出積壓信。
+- 寄信 cron 用獨立腳本 `.platform/run_send_due_emails.sh`（固定只跑 `send_due_notification_emails`，不經過 `run_payment_expiry.sh`，所以版本回退也不會變成取消未付款單）；`run_payment_expiry.sh` 保持原狀。
+- 每封信寄之前先在訂單鎖內重新檢查並把狀態改 `sending` 後提交，之後才寄（SMTP 期間不持有鎖）：最多寄一次、不重試。寄信中途當掉（程序中斷、逾時）的信會停在 `sending`，不會自動重寄（不知道是否已寄出），指令輸出 `stuck_sending=N` 列出筆數；該訂單要人工處理（先確認收信狀況）才能封存，目前沒有指令代為處理。
+- 積壓信（起始時間之前、停在 scheduled 的信）用 `resolve_email_backlog` 處理，必填 `--client-code`（只動該租戶），預設 dry-run 只印彙總數字。`--before` 不得晚於 `SNOWLAND_EMAIL_SEND_NOT_BEFORE`（有設定時）。範圍只含 `order_created`、`payment_confirmed`，其他事件不動、另列筆數。每單分四類（加總＝範圍總數）：
+  - 補寄（resend）：有效課程（排除軟刪堂次、cancelled/deleted 預約、取消或軟刪共用班）最後一堂 >= 今天（台北）、已付款。
+  - 課上完（done）：有效課程都已結束、已付款。
+  - 取消或無有效課（cancel）：訂單取消／軟刪，或只剩軟刪堂次、沒有有效課程。
+  - 未付款（unpaid）：不動，dry-run 列筆數與單號。
+  - 停用模板的積壓信另列 `inactive_template`：補寄不寄、取消可取消。
+  - `--action cancel` 取消 done + cancel 類；`--action resend` 只補寄 resend 類。實際執行時在訂單鎖內重新分類，分類與 dry-run 完全相同、模板仍是範圍內事件且為 Email 才會取消，任一不符就跳過。
+  - 取消不寄：`python manage.py resolve_email_backlog --client-code <租戶> --action cancel --before <ISO> --record <新檔> --apply`（紀錄檔已存在會拒絕，不覆寫）
+  - 回復：`python manage.py resolve_email_backlog --client-code <租戶> --action restore --record <檔> --apply`
+  - 補寄（每次一批，不重試）：`python manage.py resolve_email_backlog --client-code <租戶> --action resend --before <ISO> --limit 50 --apply`
+
+### 上線步驟
+
+1. 部署後先確認新排程只寄新信：`SNOWLAND_EMAIL_SEND_NOT_BEFORE` 已設為上線起始時間（含時區），未設定時 cron 一封都不寄；確認 `send_due_notification_emails` 輸出只涵蓋起始時間之後的信。
+2. 跑 `resolve_email_backlog --client-code <租戶> --action resend --before <ISO>`（不加 `--apply`，同樣可用 `--action cancel`）：只看補寄／取消筆數與 `stuck_sending`，不改資料。
+3. `--apply` 要另行兩步確認：先把 dry-run 數字回報給負責人確認，再由負責人明確同意後才加 `--apply` 執行；取消要附新的 `--record` 檔。
