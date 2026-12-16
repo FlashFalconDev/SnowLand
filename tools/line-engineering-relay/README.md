@@ -1,6 +1,6 @@
 # SnowLand LINE 工程訊息中繼
 
-Cloudflare Worker 接收 LINE 群組訊息。含「工程」的文字會觸發一筆 Cursor Automation POST，附上該群組自台北當日午夜起、最近最多 50 則對話與附件資訊及觸發訊息。
+Cloudflare Worker 接收 LINE 群組訊息。含「工程」的文字會觸發一筆轉送至接收端的 POST，附上該群組自台北當日午夜起、最近最多 50 則對話與附件資訊及觸發訊息。
 
 ## 運作方式
 
@@ -45,6 +45,24 @@ npm test
 3. 確認 Cloudflare 已建立私有 R2 bucket `snowland-line-relay-media`，且 `expire-after-2-days` 規則適用整個 bucket。物件自建立起 2 天（48 小時）到期。維持 `r2.dev` 與公開網域停用。
 4. 以 `npx wrangler secret list` 確認媒體下載所需的 secret 名稱已存在，並依下方指令部署。首次設定時，在 LINE Developers 填入 Worker Webhook URL 並執行 **Verify**。若該頻道已有預約 webhook，先確認切換後的流量安排。
 
+### 切換轉發目的端
+
+Worker 優先使用 secret `RELAY_TARGET_URL`。未設定或為空字串時才使用 `wrangler.toml` 既有的 `RELAY_WEBHOOK_URL`。每則觸發事件只送往選定的目的端一次，送出失敗時不重試，也不改送舊目的端。
+
+部署支援 `RELAY_TARGET_URL` 的 Worker 版本後，在 `tools/line-engineering-relay/` 執行下列指令，並在互動提示輸入新網址。
+
+```powershell
+npx.cmd --no-install wrangler secret put RELAY_TARGET_URL --config wrangler.toml
+```
+
+要切回 `RELAY_WEBHOOK_URL`，刪除 `RELAY_TARGET_URL`。
+
+```powershell
+npx.cmd --no-install wrangler secret delete RELAY_TARGET_URL --config wrangler.toml
+```
+
+兩個 secret 指令都會建立並立即部署 Worker 版本，僅在核准變更後執行。
+
 ### 部署後檢查指令
 
 由調度端在核准部署的 worktree 內進入 `tools\line-engineering-relay`，使用 PowerShell 5.1 和已安裝的 Wrangler。先核對設定名稱與綁定，再部署並比對版本 ID。
@@ -82,14 +100,14 @@ if (-not $relayPublishedVersion -or $relayPublishedVersion -notin $relayLatestVe
 $relayLatestVersions
 ```
 
-Worker 讀 `RELAY_WEBHOOK_URL` 做為轉發目的端。目前 `wrangler.toml` 以一般變數配置它。下方只比對 host 和接收端管理者提供的預期 host。若部署採用 secret，`wrangler secret list` 只回傳名稱等中繼資料，請以配置當時核對的 host 或 UTF-8 SHA-256 前 8 碼比對可信紀錄，並由接收端確認有收到已驗簽的請求。僅列出名稱時無法從 Worker 端確認目前 secret 的目的端值。
+下方列出目的端 secret 名稱，並比對舊目的端變數的 host。新目的端啟用後，這項 host 比對僅供確認備用設定。若部署採用 secret，`wrangler secret list` 只回傳名稱等中繼資料，請以配置當時核對的 host 或 UTF-8 SHA-256 前 8 碼比對可信紀錄，並由接收端確認有收到已驗簽的請求。僅列出名稱時無法從 Worker 端確認目前 secret 的目的端值。
 
 ```powershell
 $relaySecrets = npx.cmd --no-install wrangler secret list --config wrangler.toml --format json 2>$null
 if ($LASTEXITCODE -ne 0) { throw '無法列出 Worker secret 名稱' }
 try { $relayNames = ($relaySecrets -join "`n") | ConvertFrom-Json -ErrorAction Stop }
 catch { throw '無法解析 Worker secret 名稱' }
-$relayNames | Where-Object { $_.name -eq 'RELAY_WEBHOOK_URL' } | Select-Object -ExpandProperty name
+$relayNames | Where-Object { $_.name -in 'RELAY_TARGET_URL', 'RELAY_WEBHOOK_URL' } | Select-Object -ExpandProperty name
 
 $relayVar = Select-String -LiteralPath .\wrangler.toml -Pattern '^\s*RELAY_WEBHOOK_URL\s*=\s*"([^"]+)"' |
   Select-Object -First 1
