@@ -1,14 +1,37 @@
 """Handle the overdue Email backlog: cancel (reversible) or resend. Dry-run by default; prints counts only."""
 import json
 from datetime import datetime, timezone as dt_timezone
-from collections import Counter
+from collections import Counter, defaultdict
+from zoneinfo import ZoneInfo
 
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
+from django.db.models import Max, Q
 from django.utils import timezone
 
 from booking.email_dispatch import EmailOnlySender, parse_aware_datetime
-from booking.models import NotificationDelivery
+from booking.models import Booking, NotificationDelivery
+
+TAIPEI = ZoneInfo('Asia/Taipei')
+IN_SCOPE_EVENTS = ('order_created', 'payment_confirmed')
+CLASSES = ('resend', 'cancel', 'unpaid')  # resend = course not finished; cancel = finished / order cancelled / no course
+
+
+def classify_group(group, today):
+    """Return resend / cancel / unpaid for an order, following the reviewed production classification."""
+    if group is None or group.is_deleted:
+        return 'cancel'
+    live_class = Q(reservation__shared_course_class__isnull=True) | (
+        Q(reservation__shared_course_class__is_deleted=False) & ~Q(reservation__shared_course_class__status='cancelled'))
+    last = Booking.objects.filter(live_class, reservation__group=group, reservation__is_deleted=False).exclude(
+        reservation__status__in=['cancelled', 'deleted']).aggregate(m=Max('date'))['m']
+    dates = [last] if last else []
+    if not dates:
+        return 'cancel'
+    payment = group.payments.live().order_by('-created_at', '-pk').first()
+    if payment is None or payment.status != 'paid':
+        return 'unpaid'
+    return 'resend' if max(dates) >= today else 'cancel'
 
 MARK = 'backlog_cancelled'
 
@@ -37,17 +60,37 @@ class Command(BaseCommand):
         sender.window_start = datetime(2000, 1, 1, tzinfo=dt_timezone.utc)
         sender.window_end = before
         now = timezone.now()
-        queryset = sender.candidate_queryset(now)
-        rows = list(queryset.values_list('pk', 'template__event', 'group__client_id'))
-        by_event = Counter(event for _, event, _ in rows)
-        by_tenant = Counter(client for _, _, client in rows)
-        self.stdout.write(f'backlog={len(rows)} by_event={dict(by_event)} by_tenant={dict(by_tenant)}')
+        today = now.astimezone(TAIPEI).date()
+        rows = list(sender.candidate_queryset(now).select_related('group', 'template'))
+        classes, cache = defaultdict(list), {}
+        unpaid_orders, other = set(), Counter()
+        for delivery in rows:
+            event = delivery.template.event
+            if event not in IN_SCOPE_EVENTS:
+                other[event] += 1
+                continue
+            if delivery.group_id not in cache:
+                cache[delivery.group_id] = classify_group(delivery.group, today)
+            kind = cache[delivery.group_id]
+            classes[(event, kind)].append(delivery.pk)
+            if kind == 'unpaid':
+                unpaid_orders.add(delivery.group.order_number)
+        scope_total = sum(len(v) for v in classes.values())
+        self.stdout.write(f'today_taipei={today} in_scope={scope_total} other_events_untouched={sum(other.values())} {dict(other)}')
+        for event in IN_SCOPE_EVENTS:
+            counts = {kind: len(classes[(event, kind)]) for kind in CLASSES}
+            self.stdout.write(f'{event}: resend={counts["resend"]} cancel={counts["cancel"]} '
+                              f'unpaid={counts["unpaid"]} total={sum(counts.values())}')
+        self.stdout.write(f'unpaid_untouched={sum(len(classes[(e, "unpaid")]) for e in IN_SCOPE_EVENTS)} '
+                          f'orders={sorted(unpaid_orders)}')
         if not apply:
             self.stdout.write(f'DRY RUN: action={action}; nothing changed')
             return
+        wanted = [pk for (event, kind), ids in classes.items() if kind == action for pk in ids]
         if action == 'cancel':
-            self.cancel([pk for pk, _, _ in rows], options['record'])
+            self.cancel(wanted, options['record'])
         else:
+            sender.only_ids = wanted
             sent, failed, skipped = sender.run(now, limit=max(options['limit'], 0))
             self.stdout.write(f'DONE resend: sent={sent}, failed={failed}, skipped={skipped}')
 
