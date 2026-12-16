@@ -2218,10 +2218,12 @@ class OrderAdminViewSet(ModelViewSet):
         if field not in FIELDS:
             raise serializers.ValidationError({'field': '請指定要查價的選單'})
         booking_id = WholeNumber(min_value=1).run_validation(request.query_params.get('booking_id'))             if field == 'templates' else None
+        coach_id = WholeNumber(min_value=1).run_validation(request.query_params.get('coach_id'))             if field == 'coach_reprice' else None
         reservation = get_object_or_404(group.reservations.live().select_related(
             'group', 'resort', 'course_type__category', 'course_template__course_type__category',
         ), pk=reservation_id)
-        return Response({'code': 200, 'data': amendment_option_prices(group, reservation, request.user, field, booking_id)})
+        return Response({'code': 200, 'data': amendment_option_prices(
+            group, reservation, request.user, field, booking_id, coach_id)})
 
     @action(detail=True,methods=['post'],url_path='amendment-confirm')
     def amendment_confirm(self,request,*args,**kwargs):

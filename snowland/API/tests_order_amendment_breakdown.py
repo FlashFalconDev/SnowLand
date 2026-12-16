@@ -102,8 +102,10 @@ class OrderAmendmentBreakdownTests(TestCase):
         api.force_authenticate(user)
         return api
 
-    def prices_for(self, field, booking_id=None):
+    def prices_for(self, field, booking_id=None, coach_id=None):
         params = {'reservation_id': self.reservation.pk, 'field': field}
+        if coach_id:
+            params['coach_id'] = coach_id
         if booking_id:
             params['booking_id'] = booking_id
         response = self.api.get(self.url_prices, params)
@@ -113,6 +115,9 @@ class OrderAmendmentBreakdownTests(TestCase):
     def prices(self):
         """What the editor shows once every menu has been opened."""
         coaches = self.prices_for('coaches')
+        # The designation difference is priced only when the user ticks it: one coach at a time.
+        for coach_id in coaches['coaches']:
+            coaches['coach_reprice'].update(self.prices_for('coach_reprice', coach_id=coach_id)['coach_reprice'])
         result = {**coaches, 'equipment': self.prices_for('equipment')['equipment']}
         result['templates'] = {}
         for booking in self.reservation.bookings.live():
@@ -349,9 +354,12 @@ class OrderAmendmentBreakdownTests(TestCase):
         prices = self.prices_for('coaches')
         self.assertEqual(len(prices['coaches']), 20)
         self.assertNotIn(None, prices['coaches'].values())
-        self.assertNotIn(None, prices['coach_reprice'].values())
-        draft = self.draft(is_preferred_coach=True, preferred_coach_id=self.coach.pk, reprice_coach_fee=True)
-        self.assertEqual(prices['coach_reprice'][str(self.coach.pk)], self.preview(draft)['difference_amount'])
+        # The designation difference is not part of the menu: it is asked per coach once the user ticks it.
+        self.assertEqual(prices['coach_reprice'], {})
+        for coach_id in (self.coach.pk, Coach.objects.filter(name='QA加價教練3').get().pk):
+            draft = self.draft(is_preferred_coach=True, preferred_coach_id=coach_id, reprice_coach_fee=True)
+            self.assertEqual(self.prices_for('coach_reprice', coach_id=coach_id)['coach_reprice'],
+                             {str(coach_id): self.preview(draft)['difference_amount']})
 
     def test_menu_prices_are_read_only_when_their_menu_is_opened(self):
         with CaptureQueriesContext(connection) as queries:

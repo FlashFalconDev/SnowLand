@@ -653,17 +653,18 @@ export interface OrderAmendmentOptionPrices {
   equipment: number | null
   /** The default draft, without the separate designation difference. */
   coaches: Record<string, number | null>
+  /** Only the coach asked for, and only after the user ticks the designation difference. */
   coach_reprice: Record<string, number | null>
   /** The amount applies only to the returned time selection. */
   templates: Record<string, Record<string, { amount: number; start_time: string; end_time: string } | null>>
 }
-export type OrderAmendmentPriceField = 'equipment' | 'coaches' | 'templates'
+export type OrderAmendmentPriceField = 'equipment' | 'coaches' | 'templates' | 'coach_reprice'
 /** One menu per request, asked only when the user opens it. Templates are priced per lesson. */
 export async function fetchOrderAmendmentOptionPrices(
-  orderId: number, reservationId: number, field: OrderAmendmentPriceField, bookingId?: number,
+  orderId: number, reservationId: number, field: OrderAmendmentPriceField, bookingId?: number, coachId?: number,
 ): Promise<OrderAmendmentOptionPrices> {
   const result = await adminApi.get(`/orders/${orderId}/amendment-option-prices/`, {
-    params: { reservation_id: reservationId, field, ...(bookingId ? { booking_id: bookingId } : {}) },
+    params: { reservation_id: reservationId, field, ...(bookingId ? { booking_id: bookingId } : {}), ...(coachId ? { coach_id: coachId } : {}) },
   }) as unknown as { data: OrderAmendmentOptionPrices }
   return result.data
 }
