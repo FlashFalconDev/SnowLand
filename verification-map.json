@@ -818,7 +818,7 @@
           "id": "coach-reassignment-agreed-price",
           "command": "cd snowland; python manage.py test API.tests_coach_rejection_reassignment --settings=snowland.test_settings",
           "tests": ["snowland/API/tests_coach_rejection_reassignment.py"],
-          "expected": "含指定費的議價單在拒接後自動或人工改派、舊版請假核准改派、舊排課頁及 Django 管理站直接換教練時，保留原應收。合成未付款與已付款訂單的議定應收為 NT$9,000、牌價合計為 NT$9,500，原付款與待補差額維持原值。一般訂單沿用原計價，管理站修改費用仍重新計算。"
+          "expected": "含指定費的議價單在拒接後自動或人工改派、舊版請假核准改派、舊排課頁及 Django 管理站直接換教練時，保留原應收。合成未付款與已付款訂單的議定應收為 NT$9,000、牌價合計為 NT$9,500，原付款與待補差額維持原值。一般訂單沿用原計價，管理站修改費用仍重新計算；管理站舊表單重送或版本已過期時只寫入實際編輯的欄位，費用欄位已被更新則拒絕覆蓋。舊版排課頁拒絕改派到其他學校的教練；舊版拒接指定教練課程後，新版後台可改派，曾拒接的教練仍不能改派回來。外幣訂單的待補款（原幣）維持原值。"
         },
         {
           "id": "order-amendment-time-only-price",

@@ -720,7 +720,17 @@ def all_course_permission(request, Client_Info=None):
                 return JsonResponse({'code': 400, 'msg': '缺少預約群組ID參數'})
 
             group = ReservationGroup.objects.live().get(pk=group_id)
-            
+
+            # 教練必須屬於這張訂單的租戶，且先全部驗證，避免寫到一半才失敗
+            for update in reservation_updates:
+                coach_id = update.get('coach_id') if isinstance(update, dict) else None
+                if coach_id in (None, ''):
+                    continue
+                if not str(coach_id).isdecimal() or not Coach.objects.filter(
+                    pk=int(coach_id), client_id=group.client_id,
+                ).exists():
+                    return JsonResponse({'code': 400, 'msg': '教練不屬於這張訂單的學校，未做任何變更'}, status=400)
+
             # 更新付款狀態
             if payment_status:
                 with transaction.atomic():
@@ -2492,7 +2502,9 @@ def coach_confirm_course(request, Client_Info=None):
             # 2. 重置為待排課狀態
             reservation.status = 'created'  # 創建預約（待排課）
             reservation.preferred_coach = None  # 清除教練指派
-            reservation.save(update_fields=['preferred_coach', 'status'])
+            # 與新版拒接一致：指定教練拒接後不再鎖定該教練，後台才能改派
+            reservation.is_preferred_coach = False
+            reservation.save(update_fields=['preferred_coach', 'is_preferred_coach', 'status'])
             
             # 3. 清除相關 booking 的排程狀態
             for booking in reservation.bookings.live().all():

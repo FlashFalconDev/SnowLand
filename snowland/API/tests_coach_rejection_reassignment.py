@@ -198,6 +198,7 @@ class CoachRejectionReassignmentTests(TestCase):
         self.assert_negotiated_price()
         self.assertEqual(self.reservation.preferred_coach_id, replacement.pk)
 
+        data = self.admin_form_data(self.client.get(url).context['adminform'].form)
         data['course_fee'] = 9000
         self.assertEqual(self.client.post(url, data).status_code, 302)
         self.reservation.refresh_from_db()
@@ -329,28 +330,35 @@ class CoachRejectionReassignmentTests(TestCase):
         self.set_negotiated_price()
         first = self.manually_reassigned_course()
         self.assert_single_receivable()
-        second = self.alternative()
-        second.auto_assignment_enabled = False
-        second.user = User.objects.create_user('qa-second-replacement')
-        second.save(update_fields=['auto_assignment_enabled', 'user'])
-        profile = second.user.userprofile
-        profile.is_coach = True
-        profile.save(update_fields=['is_coach'])
-        for _ in range(2):
-            for coach in (second, first):
-                self.reservation.refresh_from_db()
-                self.reservation.status = 'pending_coach_confirmation'
-                self.reservation.preferred_coach = coach
-                self.reservation.save(update_fields=['status', 'preferred_coach'])
-                rejecter = APIClient()
-                rejecter.force_authenticate(coach.user)
-                result = rejecter.post(self.url, {'action': 'reject'}, format='json')
-                self.assertEqual(result.status_code, 200, result.data)
-                self.assert_single_receivable()
-                other = first if coach == second else second
-                self.reservation.rejected_coaches.clear()
-                self.assertEqual(self.hq_assign(other).status_code, 200)
-                self.assert_single_receivable()
+        rejected = {self.coach.pk}
+        current = first
+        for number in range(3):
+            self.reservation.refresh_from_db()
+            self.reservation.status = 'pending_coach_confirmation'
+            self.reservation.save(update_fields=['status'])
+            rejecter = APIClient()
+            rejecter.force_authenticate(current.user)
+            result = rejecter.post(self.url, {'action': 'reject'}, format='json')
+            self.assertEqual(result.status_code, 200, result.data)
+            rejected.add(current.pk)
+            self.assert_single_receivable()
+            # 拒接紀錄保留：曾拒接的教練不能再被改派回來
+            self.assertEqual(set(self.reservation.rejected_coaches.values_list('pk', flat=True)), rejected)
+            again = self.hq_assign(first)
+            self.assertEqual(again.status_code, 400, again.data)
+            self.assertEqual(again.data['reason_codes'], ['rejected'])
+            self.assert_single_receivable()
+            fresh = self.alternative()
+            fresh.auto_assignment_enabled = False
+            fresh.user = User.objects.create_user(f'qa-fresh-replacement-{number}')
+            fresh.save(update_fields=['auto_assignment_enabled', 'user'])
+            profile = fresh.user.userprofile
+            profile.is_coach = True
+            profile.save(update_fields=['is_coach'])
+            result = self.hq_assign(fresh)
+            self.assertEqual(result.status_code, 200, result.data)
+            self.assert_single_receivable()
+            current = fresh
         self.assertEqual(self.group.revisions.latest('version').difference_amount, 0)
 
     def test_resent_rejection_and_assignment_do_not_add_receivable(self):
@@ -362,21 +370,34 @@ class CoachRejectionReassignmentTests(TestCase):
             self.assertEqual(self.hq_assign(replacement).status_code, 200)
             self.assert_single_receivable()
         again = self.api.post(self.url, {'action': 'reject'}, format='json')
-        self.assertGreaterEqual(again.status_code, 200)
+        self.assertEqual(again.status_code, 404, again.data)
         self.assert_single_receivable()
         self.assertEqual(self.group.revisions.count(), revisions)
 
-    def test_foreign_currency_snapshots_survive_rejection_and_reassignment(self):
+    def native_receivable(self):
+        admin = APIClient()
+        admin.force_authenticate(User.objects.get_or_create(
+            username='native-hq', defaults={'is_superuser': True, 'is_staff': True})[0])
+        response = admin.get(f'/api/admin/snowland/orders/{self.group.pk}/')
+        self.assertEqual(response.status_code, 200, response.data)
+        balance = response.data['amendment_balance'] if 'amendment_balance' in response.data else response.data['data']['amendment_balance']
+        return balance['amount'], balance['settlement']
+
+    def test_foreign_currency_receivable_survives_rejection_and_reassignment(self):
         self.set_negotiated_price()
-        group_snapshot = {'currency': 'JPY', 'rate': '4.5', 'original_total': '40500'}
-        amendment_snapshot = {'currency': 'JPY', 'rate': '4.5', 'original_balance': '4500'}
+        group_snapshot = {'currency': 'JPY', 'rate': '4.5'}
+        amendment_snapshot = {'currency': 'JPY', 'rate': '4.5', 'balance_amount': 4500}
         type(self.group).objects.filter(pk=self.group.pk).update(currency_snapshot=group_snapshot)
         self.group.amendments.update(currency_snapshot=amendment_snapshot)
+        expected = (1000, {'currency': 'JPY', 'amount': 4500})
+        self.assertEqual(self.native_receivable(), expected)
         self.manually_reassigned_course()
         self.group.refresh_from_db()
         self.assertEqual(self.group.currency_snapshot, group_snapshot)
         self.assertEqual(list(self.group.amendments.values_list('currency_snapshot', flat=True)), [amendment_snapshot])
+        self.assertEqual(self.native_receivable(), expected)
         self.assert_single_receivable()
+
     def test_reject_then_hq_manual_assignment_moves_all_lessons_between_coach_views(self):
         replacement = self.manually_reassigned_course()
         for path in ('my-courses/', 'my-calendar/', 'pending/'):
@@ -434,3 +455,131 @@ class CoachRejectionReassignmentTests(TestCase):
         self.assertIsNone(self.reservation.preferred_coach_id)
         self.assertFalse(self.reservation.bookings.filter(is_scheduled=True).exists())
         self.assertEqual(list(self.group.payments.values_list('status', flat=True)), ['paid'])
+
+    # ---- 第 1 輪審查 ----
+    def reservation_url(self):
+        return reverse('admin:booking_reservation_change', args=[self.reservation.pk])
+
+    def test_stale_admin_form_assignment_keeps_newer_fees_and_agreed_price(self):
+        self.set_negotiated_price()
+        replacement = self.alternative()
+        self.login_manager()
+        stale = self.admin_form_data(self.client.get(self.reservation_url()).context['adminform'].form)
+        Reservation.objects.filter(pk=self.reservation.pk).update(
+            course_fee=9000, coach_fee=1000, total_fee=10000, payment_amount=9500)
+        stale['preferred_coach'] = replacement.pk
+        self.assertEqual(self.client.post(self.reservation_url(), stale).status_code, 302)
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.preferred_coach_id, replacement.pk)
+        self.assertEqual((self.reservation.course_fee, self.reservation.coach_fee, self.reservation.total_fee,
+                          self.reservation.payment_amount), (9000, 1000, 10000, 9500))
+
+    def test_stale_admin_form_fee_edit_is_refused_instead_of_overwriting(self):
+        self.set_negotiated_price()
+        self.login_manager()
+        stale = self.admin_form_data(self.client.get(self.reservation_url()).context['adminform'].form)
+        Reservation.objects.filter(pk=self.reservation.pk).update(
+            course_fee=9000, total_fee=10000, payment_amount=9500)
+        stale['course_fee'] = 8800
+        response = self.client.post(self.reservation_url(), stale)
+        self.assertEqual(response.status_code, 200)
+        self.reservation.refresh_from_db()
+        self.assertEqual((self.reservation.course_fee, self.reservation.payment_amount), (9000, 9500))
+
+    def test_admin_non_fee_edit_keeps_agreed_receivable(self):
+        self.set_negotiated_price()
+        self.login_manager()
+        data = self.admin_form_data(self.client.get(self.reservation_url()).context['adminform'].form)
+        data['language'] = 'en'
+        self.assertEqual(self.client.post(self.reservation_url(), data).status_code, 302)
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.language, 'en')
+        self.assert_negotiated_price()
+
+    def test_admin_resubmitted_form_keeps_agreed_receivable(self):
+        self.set_negotiated_price()
+        replacement = self.alternative()
+        self.login_manager()
+        data = self.admin_form_data(self.client.get(self.reservation_url()).context['adminform'].form)
+        data['preferred_coach'] = replacement.pk
+        for _ in range(2):
+            self.assertEqual(self.client.post(self.reservation_url(), data).status_code, 302)
+            self.assert_negotiated_price()
+
+    def test_admin_inline_non_assignment_edit_keeps_agreed_receivable(self):
+        from Coursekit.models import CourseType
+        self.set_negotiated_price()
+        other_type = CourseType.objects.create(category=self.course_type.category, name='進階QA')
+        self.login_manager()
+        url = reverse('admin:booking_reservationgroup_change', args=[self.group.pk])
+        response = self.client.get(url)
+        formset = response.context['inline_admin_formsets'][0].formset
+        data = self.admin_form_data(response.context['adminform'].form)
+        for inline in [formset.management_form, *formset.forms]:
+            data.update(self.admin_form_data(inline))
+        data[f'{formset.forms[0].prefix}-course_type'] = other_type.pk
+        self.assertEqual(self.client.post(url, data).status_code, 302)
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.course_type_id, other_type.pk)
+        self.assert_negotiated_price()
+
+    def legacy_assign(self, user, group, coach, action='save'):
+        self.client.force_login(user)
+        return self.client.post(reverse('control:all_course_permission'), {
+            'id': group.pk, 'action': action,
+            'reservation_updates': [{'reservation_id': self.reservation.pk, 'coach_id': coach.pk}],
+        }, content_type='application/json')
+
+    def other_tenant_manager(self):
+        from Client.models import Client
+        other = Client.objects.create(name='其他學校QA', internal_code='other-school-qa')
+        user = User.objects.create_user('other-tenant-manager')
+        profile = user.userprofile
+        profile.is_manager = True
+        profile.manager_client = other
+        profile.save()
+        return other, user
+
+    def test_legacy_backoffice_cannot_reassign_across_tenants(self):
+        self.set_negotiated_price()
+        replacement = self.alternative()
+        _, outsider = self.other_tenant_manager()
+        response = self.legacy_assign(outsider, self.group, replacement)
+        self.assertIn(response.status_code, (403, 404), response.content)
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.preferred_coach_id, self.coach.pk)
+        self.assert_negotiated_price()
+
+    def test_legacy_backoffice_refuses_non_manager_and_foreign_coach(self):
+        self.set_negotiated_price()
+        replacement = self.alternative()
+        plain = User.objects.create_user('plain-legacy-user')
+        self.assertIn(self.legacy_assign(plain, self.group, replacement).status_code, (403, 404))
+        other, _ = self.other_tenant_manager()
+        foreign = Coach.objects.create(client=other, name='外校教練', languages=['zh'])
+        self.login_manager()
+        response = self.legacy_assign(User.objects.get(username='qa-reassign-manager'), self.group, foreign)
+        self.assertEqual(response.status_code, 400, response.content)
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.preferred_coach_id, self.coach.pk)
+
+    def test_legacy_rejection_then_new_admin_reassignment_succeeds(self):
+        self.set_negotiated_price()
+        replacement = self.alternative()
+        replacement.auto_assignment_enabled = False
+        replacement.save(update_fields=['auto_assignment_enabled'])
+        self.coach_user.is_superuser = True
+        self.coach_user.save(update_fields=['is_superuser'])
+        self.client.force_login(self.coach_user)
+        response = self.client.post(reverse('control:coach_confirm_course'), {
+            'reservation_id': self.reservation.pk, 'action': 'reject',
+        }, content_type='application/json')
+        self.assertTrue(response.json()['success'], response.json())
+        self.reservation.refresh_from_db()
+        self.assertIsNone(self.reservation.preferred_coach_id)
+        self.assertTrue(self.reservation.rejected_coaches.filter(pk=self.coach.pk).exists())
+        result = self.hq_assign(replacement)
+        self.assertEqual(result.status_code, 200, result.data)
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.preferred_coach_id, replacement.pk)
+        self.assert_single_receivable()
