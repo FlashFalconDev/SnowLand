@@ -280,10 +280,27 @@ def get_operating_policy(group):
     return OperatingPolicy.objects.filter(client=group.client, campus__isnull=True).first() or OperatingPolicy.objects.create(client=group.client)
 
 
+def account_resort_ids(reservations, destinations=None):
+    """Resorts that decide the payment account: the billing resort, never the corrected actual one.
+
+    ``destinations`` maps reservation pk -> resort an amendment is about to move it to; it only applies to
+    orders whose billing resort was never fixed (uncorrected), whose billing resort is simply their resort.
+    """
+    destinations = destinations or {}
+    ids = []
+    for row in reservations:
+        if row.status in ('cancelled', 'deleted'):
+            continue
+        key = row.billing_resort_id if row.billing_resort_fixed else destinations.get(row.pk, row.resort_id)
+        if key:
+            ids.append(key)
+    return ids
+
+
 def resolve_payment_account(group, *, currency=None, lock=False, resort_ids=None):
     currency = currency or (group.currency_snapshot or {}).get('currency', 'TWD')
     if resort_ids is None:
-        resort_ids = list(group.reservations.live().exclude(resort_id=None).values_list('resort_id', flat=True))
+        resort_ids = account_resort_ids(group.reservations.live())
     candidates = PaymentAccount.objects.filter(client=group.client, is_active=True, currency=currency)
     if lock:
         candidates = candidates.select_for_update()

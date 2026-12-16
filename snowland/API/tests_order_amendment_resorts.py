@@ -404,6 +404,37 @@ class OrderAmendmentResortTests(TestCase):
                 draft['changes'][0]['courses'][0].update(changes)
                 self.assert_preserve_rejected(draft)
 
+    def test_corrected_order_topup_account_and_billing_resort_stay_on_the_original_resort(self):
+        """A corrected order (billed under resort A) amended to a third resort: top-up uses A's account, billing stays A."""
+        self.paid_with_receipt()
+        account = PaymentAccount.objects.create(client=self.tenant, name='QA 原雪場帳戶', bank_name='QA銀行',
+                                                account_number='QA-ORIGIN', account_holder='QA戶名')
+        account.resorts.add(self.resort_a)  # the target resort has no account at all
+        Reservation.objects.filter(pk=self.reservation.pk).update(billing_resort=self.resort_a, billing_resort_fixed=True)
+        draft = self.negotiated_draft(1200)
+        preview = self.preview(draft)
+        saved = self.confirm(draft, preview, resort_operations_reviewed=True)
+        self.assertEqual(saved.status_code, 201, saved.data)
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.resort_id, self.target.pk)  # actual resort recorded
+        self.assertEqual((self.reservation.billing_resort_id, self.reservation.billing_resort_fixed), (self.resort_a.pk, True))
+        self.assertEqual(self.group.amendments.get().bank_snapshot['account_number'], 'QA-ORIGIN')
+
+    def test_uncorrected_order_topup_account_still_follows_the_new_resort(self):
+        self.paid_with_receipt()
+        origin = PaymentAccount.objects.create(client=self.tenant, name='QA 原', bank_name='QA銀行',
+                                               account_number='QA-ORIGIN', account_holder='QA戶名')
+        origin.resorts.add(self.resort_a)
+        target = PaymentAccount.objects.create(client=self.tenant, name='QA 目標', bank_name='QA銀行',
+                                               account_number='QA-TARGET', account_holder='QA戶名')
+        target.resorts.add(self.target)
+        draft = self.negotiated_draft(1200)
+        saved = self.confirm(draft, self.preview(draft), resort_operations_reviewed=True)
+        self.assertEqual(saved.status_code, 201, saved.data)
+        self.assertEqual(self.group.amendments.get().bank_snapshot['account_number'], 'QA-TARGET')
+        self.reservation.refresh_from_db()
+        self.assertFalse(self.reservation.billing_resort_fixed)
+
     def test_explicit_reprice_charges_added_people_and_lesson_in_original_currency(self):
         self.coach(self.target)
         self.group.currency_snapshot = {'currency': 'JPY', 'rate': '4.50000000', 'bank_info': {

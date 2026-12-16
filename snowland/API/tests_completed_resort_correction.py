@@ -442,18 +442,14 @@ class CrossCampusResortCorrectionTests(CompletedResortCorrectionTests):
         Reservation.objects.filter(group=self.group).update(resort=self.resort_b)
         self.assertEqual(resolve_payment_account(self.group).pk, self.account_b.pk)
 
-    def test_twd_account_page_and_payment_record_behave_like_origin_bot_after_account_swap(self):
-        # review round 7 case 1: disabled/deleted original account + same-data replacement
+    def test_account_lookup_after_correction_uses_the_billing_resort_not_the_actual_one(self):
         from booking.operations import resolve_payment_account, sync_group_payment_window
         self.pending.delete()
         self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
-        replacement = self.make_account('台幣 新', '111', self.resort_a)
-        PaymentAccount.objects.filter(pk=self.account_a.pk).update(is_active=False)
-        # exactly what origin/bot does: the account follows the order's current (actual) resort
-        self.assertEqual(resolve_payment_account(self.group).pk, self.account_b.pk)
-        self.assertNotEqual(resolve_payment_account(self.group).pk, replacement.pk)
+        self.assertEqual(resolve_payment_account(self.group).pk, self.account_a.pk)
+        self.assertEqual(self.shown_account(), '111')
         self.payment.delete()
-        self.assertEqual(sync_group_payment_window(self.group).payment_account_id, self.account_b.pk)
+        self.assertEqual(sync_group_payment_window(self.group).payment_account_id, self.account_a.pk)
 
     def test_resolve_payment_account_has_no_correction_special_case(self):
         import inspect
@@ -463,22 +459,23 @@ class CrossCampusResortCorrectionTests(CompletedResortCorrectionTests):
         self.assertNotIn('frozen', source)
         self.assertFalse(hasattr(operations, 'correction_payment_account'))
 
-    def test_later_amendment_topup_account_follows_the_actual_resort_like_any_resort_move(self):
-        """Paid + corrected order, later amended into a balance due.
-
-        Documented behaviour (unchanged from origin/bot, nothing special for corrections): the original Payment keeps
-        its account; the new top-up is collected on the account matching the order's *current* (actual) resort.
-        A paid order has no unpaid link, so payment_resort_review does not raise.
-        """
+    def test_later_topup_account_is_the_billing_resorts_and_only_that_account_is_needed(self):
+        """Corrected order: later top-up accounts come from the billing (original) resort; the actual resort's account is irrelevant."""
         from API.order_amendment_resorts import payment_resort_review
-        from booking.operations import resolve_payment_account
+        from booking.operations import account_resort_ids, resolve_payment_account
         self.pending.delete()
+        PaymentAccount.objects.exclude(pk=self.account_a.pk).delete()  # only the original resort has an account
         Payment.objects.filter(pk=self.payment.pk).update(payment_account=self.account_a)
         self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
         self.payment.refresh_from_db()
-        self.assertEqual(self.payment.payment_account_id, self.account_a.pk)  # original receipt untouched
-        self.assertEqual(resolve_payment_account(self.group).pk, self.account_b.pk)  # top-up account = actual resort
-        self.assertFalse(payment_resort_review(self.group, [self.resort_a2.pk]))  # paid: no unpaid-link conflict
+        self.assertEqual(self.payment.payment_account_id, self.account_a.pk)
+        self.assertEqual(resolve_payment_account(self.group).pk, self.account_a.pk)
+        rows = list(self.group.reservations.live())
+        # an amendment moving the lesson to the third resort still resolves the original resort's account
+        self.assertEqual(
+            resolve_payment_account(self.group, resort_ids=account_resort_ids(rows, {self.done.pk: self.resort_a2.pk})).pk,
+            self.account_a.pk)
+        self.assertFalse(payment_resort_review(self.group, [self.resort_a2.pk]))
 
     def test_reports_stay_inside_the_orders_campus(self):
         from API.coach_workload import workload_resorts
@@ -574,3 +571,44 @@ class BillingResortTests(CrossCampusResortCorrectionTests):
         response = self.api(self.superuser).delete(f'/api/admin/snowland/resorts/{self.resort_a.pk}/')
         self.assertEqual(response.status_code, 400, getattr(response, 'data', None))
         self.assertTrue(Resorts.objects.filter(pk=self.resort_a.pk).exists())
+
+    def test_correction_keeps_revenue_on_original_resort_and_account_on_original_resort(self):
+        from booking.operations import resolve_payment_account
+        self.complete_all()
+        self.pending.delete()
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
+        self.assertEqual(self.revenue(self.resort_a)['stats']['revenue'], 10000)
+        self.assertEqual(self.revenue(self.resort_b)['stats']['revenue'], 0)
+        self.assertEqual(resolve_payment_account(self.group).pk, self.account_a.pk)
+
+    def test_third_resort_move_after_correction_keeps_billing_on_the_first_resort(self):
+        """Documented: A -> correct to B -> amend to A2. Actual resort follows the amendment (A2);
+        billing resort (revenue + payment account) stays A. Amendments never rewrite it."""
+        from booking.operations import account_resort_ids, resolve_payment_account
+        self.complete_all()
+        self.pending.delete()
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
+        Reservation.objects.filter(pk=self.done.pk).update(resort=self.resort_a2)  # what an amendment writes
+        self.done.refresh_from_db()
+        self.assertEqual((self.done.resort_id, self.done.billing_resort_id, self.done.billing_resort_fixed),
+                         (self.resort_a2.pk, self.resort_a.pk, True))
+        self.assertEqual(self.revenue(self.resort_a)['stats']['revenue'], 10000)
+        self.assertEqual(self.revenue(self.resort_a2)['stats']['revenue'], 0)
+        self.assertEqual(resolve_payment_account(self.group).pk, self.account_a.pk)
+        self.assertEqual(
+            resolve_payment_account(self.group, resort_ids=account_resort_ids(
+                self.group.reservations.live(), {self.done.pk: self.resort_b.pk})).pk,
+            self.account_a.pk)
+
+    def test_uncorrected_order_account_still_follows_the_current_resort(self):
+        from booking.operations import resolve_payment_account
+        Reservation.objects.filter(group=self.group).update(resort=self.resort_b)
+        self.assertEqual(resolve_payment_account(self.group).pk, self.account_b.pk)
+
+    def test_order_without_resort_corrected_gets_no_resort_account_match(self):
+        from booking.operations import resolve_payment_account
+        general = self.make_account('通用', '999', None)
+        self.pending.delete()
+        Reservation.objects.filter(pk=self.done.pk).update(resort=None)
+        self.assertEqual(self.post(self.superuser).status_code, 200)
+        self.assertEqual(resolve_payment_account(self.group).pk, general.pk)
