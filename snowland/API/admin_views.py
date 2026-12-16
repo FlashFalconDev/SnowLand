@@ -32,6 +32,7 @@ from django.shortcuts import get_object_or_404
 from calendar import monthrange
 from datetime import timedelta, datetime, date, time
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from zoneinfo import ZoneInfo
 import json
 import logging
@@ -4507,8 +4508,13 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         order_id = scoped.reservation.group_id
         lock_order(order_id)
         # Read again under the lock: school, campus and the place's order must still match.
-        clear_pending(get_object_or_404(self.get_queryset(), pk=scoped.pk, reservation__group_id=order_id))
-        return Response({'code': 200, 'msg': '已記錄核對完成，學員資料未變更'})
+        place = get_object_or_404(self.get_queryset(), pk=scoped.pk, reservation__group_id=order_id)
+        seen = request.data.get('seen') if isinstance(request.data, Mapping) else None
+        if not isinstance(seen, list) or not seen or not all(isinstance(item, str) for item in seen):
+            return Response({'code': 409, 'msg': '請重新讀取待處理清單後再核對'}, status=409)
+        has_new = clear_pending(place, seen)
+        msg = '已結束你看到的待處理；另有新的待處理，請重新讀取' if has_new else '已記錄核對完成，學員資料未變更'
+        return Response({'code': 200, 'msg': msg, 'data': {'has_new_markers': has_new}})
 
     @action(detail=True, methods=['get'], url_path='document-number')
     @sensitive_variables()

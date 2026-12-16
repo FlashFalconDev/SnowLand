@@ -35,14 +35,16 @@ export default function InsuranceExtraDays({ order, canManage }: { order?: Insur
 export function InsuranceSyncPending({ row, canResolve }: { row: InsuranceRecord; canResolve?: boolean }) {
   const qc = useQueryClient(), notify = useNotification()
   const resolve = useMutation({
-    mutationFn: () => resolveInsuranceSyncPending(row.id),
-    onSuccess: () => notify.success('已記錄核對完成，學員資料未變更'),
+    mutationFn: (seen: string[]) => resolveInsuranceSyncPending(row.id, seen),
+    onSuccess: result => result.hasNewMarkers
+      ? notify.error('另有新的待處理標記尚未結束，請重新整理頁面後再核對')
+      : notify.success('已記錄核對完成，學員資料未變更'),
     onError: (error: any) => notify.error(error?.response?.data?.msg || '更新失敗'),
     onSettled: () => qc.invalidateQueries({ queryKey: ['admin', 'insurance-records'] }),
   })
   if (!row.insurance_sync_pending) return null
   return <div role="status" className="mt-2 flex flex-wrap items-center gap-2 rounded-lg bg-amber-50 p-2 text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-200">
     <span>待處理（同訂單跨課程套用）：{row.insurance_sync_pending.label}</span>
-    {canResolve && <button type="button" disabled={resolve.isPending} onClick={() => resolve.mutate()} className="min-h-11 underline disabled:opacity-50">已核對，結束待處理</button>}
+    {canResolve && <button type="button" disabled={resolve.isPending} onClick={() => resolve.mutate(row.insurance_sync_pending?.seen ?? [])} className="min-h-11 underline disabled:opacity-50">已核對，結束待處理</button>}
   </div>
 }

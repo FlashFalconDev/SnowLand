@@ -143,7 +143,7 @@ export type InsuranceProcessingStatus = 'pending' | 'checking' | 'processing' | 
 export interface InsuranceExtraDay { date: string; note: string }
 
 export interface InsuranceRecord {
-  insurance_sync_pending?: { reason: string; label: string } | null
+  insurance_sync_pending?: { reason: string; label: string; seen: string[] } | null
   order_extra_days?: InsuranceExtraDay[]
   can_remind: boolean
   can_mark_complete: boolean
@@ -316,8 +316,10 @@ export async function saveInsuranceExtraDay(data: { order_id: number; date: stri
   await adminApi.post('/insurance-records/extra-days/', data)
 }
 
-export async function resolveInsuranceSyncPending(id: number) {
-  await adminApi.post(`/insurance-records/${id}/sync-reviewed/`, {})
+// 只結束承辦畫面上看到的標記（seen）；之後新增的標記仍留在待處理。
+export async function resolveInsuranceSyncPending(id: number, seen: string[]) {
+  const { data } = await adminApi.post(`/insurance-records/${id}/sync-reviewed/`, { seen }) as unknown as DetailResponse<{ has_new_markers?: boolean }>
+  return { hasNewMarkers: data?.has_new_markers === true }
 }
 
 export async function exportInsuranceRecords(status: string, includeIneligible: boolean, processingStatus: string, date: string, search: string) {

@@ -257,9 +257,21 @@ def _drop_pending(member, source_id):
     _save_pending(member, markers)
 
 
-def clear_pending(member):
-    """Staff reviewed the place, so every source's marker ends."""
-    _save_pending(member, {})
+def marker_tokens(markers):
+    """One token per marker (source and raise time), so a marker raised again is a different one."""
+    return sorted(f"{key}:{(marker or {}).get('at') or ''}" for key, marker in markers.items())
+
+
+def clear_pending(member, seen):
+    """Staff reviewed exactly the markers they saw. Newer or re-raised markers stay queued.
+
+    Returns True when markers remain that the staff member did not see.
+    """
+    markers = _pending(member)
+    shown = set(seen)
+    kept = {key: marker for key, marker in markers.items() if marker_tokens({key: marker})[0] not in shown}
+    _save_pending(member, kept)
+    return bool(kept)
 
 
 def pending_notice(member):
@@ -269,7 +281,7 @@ def pending_notice(member):
     reasons = list(dict.fromkeys(
         markers[key].get('reason') for key in sorted(markers, key=lambda key: markers[key].get('at') or '')
     ))
-    return {'reason': reasons[0],
+    return {'reason': reasons[0], 'seen': marker_tokens(markers),
             'label': '；'.join(SKIP_MESSAGES.get(reason, '請核對跨課程的保險資料') for reason in reasons)}
 
 

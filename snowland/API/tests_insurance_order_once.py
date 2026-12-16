@@ -279,7 +279,8 @@ class FillOnceAcrossCourseGroupsTests(OrderInsuranceFixtures):
             self.profile.save()
             staff = self.authenticated(User.objects.get(pk=self.manager.pk))
             self.assertEqual(staff.post(url, {}, format='json').status_code, 403)
-        self.assertEqual(self.api.post(url, {}, format='json').status_code, 200)
+        seen = {row['id']: row for row in self.rows()['list']}[target.pk]['insurance_sync_pending']['seen']
+        self.assertEqual(self.api.post(url, {'seen': seen}, format='json').status_code, 200)
         listed = {row['id']: row for row in self.rows()['list']}
         self.assertIsNone(listed[target.pk]['insurance_sync_pending'])
         target.refresh_from_db()
@@ -1073,6 +1074,7 @@ class ExtraInsuranceDayTests(OrderInsuranceFixtures):
         MemberDetail.objects.filter(pk=self.later.pk).update(
             pre_course_answers={insurance_order_sync.PENDING_KEY: markers})
         officer = self.sign_in('insurance')
+        seen = insurance_order_sync.marker_tokens(markers)
         real_lock = insurance_order_sync.lock_order
         elsewhere = self.course(0, group=self.new_order())
         changes = (
@@ -1087,14 +1089,15 @@ class ExtraInsuranceDayTests(OrderInsuranceFixtures):
                 real_lock(order_id)
 
             with patch('API.admin_views.lock_order', lock_after_change):
-                response = officer.post(f'{ADMIN_URL}{self.later.pk}/sync-reviewed/',
+                response = officer.post(f'{ADMIN_URL}{self.later.pk}/sync-reviewed/', {'seen': seen}, format='json',
                                         HTTP_X_CAMPUS_ID=str(self.campus_a.pk))
             self.assertEqual(response.status_code, 404, response.data)
             self.later.refresh_from_db()
             self.assertEqual(self.later.pre_course_answers[insurance_order_sync.PENDING_KEY], markers)
             ReservationGroup.objects.filter(pk=self.group.pk).update(campus=self.campus_a)
             MemberDetail.objects.filter(pk=self.later.pk).update(reservation_id=original)
-        response = officer.post(f'{ADMIN_URL}{self.later.pk}/sync-reviewed/', HTTP_X_CAMPUS_ID=str(self.campus_a.pk))
+        response = officer.post(f'{ADMIN_URL}{self.later.pk}/sync-reviewed/', {'seen': seen}, format='json',
+                                HTTP_X_CAMPUS_ID=str(self.campus_a.pk))
         self.assertEqual(response.status_code, 200, response.data)
 
     def test_a_withdrawn_but_insured_learner_row_still_locks_the_order(self):

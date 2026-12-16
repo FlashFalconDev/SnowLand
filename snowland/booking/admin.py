@@ -1,3 +1,5 @@
+import hashlib
+
 from django import forms
 from django.contrib import admin
 from django.db.models import FileField
@@ -114,7 +116,41 @@ class PaymentArchiveAdmin(ArchivedOrderAdmin):
     form = PaymentAdminForm
 
 
+STATE_FIELDS = (
+    'user_id', 'guardian_id', 'learner_id',
+    'waiver_signature', 'waiver_document_version', 'waiver_completed_at', 'waiver_resign_required',
+)
+STALE_ADMIN_FORM = '這筆學員資料的學員綁定或聲明書在你開啟頁面後已被更新，請重新整理頁面後再修改'
+
+
+def member_state_version(member):
+    """Opaque token of the binding and the current waiver that this form can overwrite."""
+    raw = '|'.join(str(getattr(member, name)) for name in STATE_FIELDS)
+    return hashlib.sha256(raw.encode()).hexdigest()[:32]
+
+
+class MemberDetailAdminForm(forms.ModelForm):
+    # The version the page was opened with. It travels with the form, so a page left open
+    # cannot write an old binding or waiver over a newer one.
+    loaded_state_version = forms.CharField(widget=forms.HiddenInput, required=False)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.instance.pk:
+            self.fields['loaded_state_version'].initial = member_state_version(self.instance)
+
+    def clean(self):
+        data = super().clean()
+        if self.instance.pk:
+            # Lock the row for the rest of the admin transaction, then compare with what is stored now.
+            current = self._meta.model.all_objects.select_for_update().get(pk=self.instance.pk)
+            if data.get('loaded_state_version') != member_state_version(current):
+                raise forms.ValidationError(STALE_ADMIN_FORM)
+        return data
+
+
 class MemberDetailAdmin(ArchivedOrderAdmin):
+    form = MemberDetailAdminForm
     # Insurance records change only through the member form and the console, which validate and lock them.
     # pre_course_answers is one JSON column, so its other sections are read-only here too.
     readonly_fields = [

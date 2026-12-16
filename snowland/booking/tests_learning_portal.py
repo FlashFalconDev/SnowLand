@@ -17,6 +17,7 @@ from rest_framework.test import APIClient
 from Client.models import Client, SiteContent
 from Coach.models import Coach, CoachCourseLevel, CoachResort
 from Control.models import TenantStaffMembership
+from booking.admin import member_state_version
 from booking import tests_participants as fixtures
 from booking.coach_pre_course_summary import COACH_SUMMARY_LOCATION
 from booking.models import (
@@ -231,6 +232,7 @@ class LearnerHistoryTests(TestCase):
         form = {'reservation': reservation.pk, 'filled_by': place.filled_by, 'age_range': '19-24y', 'is_active': 'on'}
         audits = LogEntry.objects.filter(content_type=ContentType.objects.get_for_model(MemberDetail),
                                          object_id=str(place.pk), change_message__startswith='{')
+        form['loaded_state_version'] = member_state_version(place)
         same = self.client.post(path, {**form, 'user': self.owner.pk})
         self.assertEqual(same.status_code, 302)
         place.refresh_from_db()

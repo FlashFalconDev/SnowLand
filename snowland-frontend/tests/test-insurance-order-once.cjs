@@ -77,7 +77,7 @@ let invalidated=0
 const adminContext=vm.createContext({React,exports:{},require:name=>({
   '@tanstack/react-query':{useQueryClient:()=>({invalidateQueries:()=>invalidated++}),
     useMutation:options=>({isPending:false,mutate:value=>{options.mutationFn(value);options.onSettled()}})},
-  '../api/operations':{saveInsuranceExtraDay:value=>calls.push(value),resolveInsuranceSyncPending:id=>calls.push({resolved:id})},
+  '../api/operations':{saveInsuranceExtraDay:value=>calls.push(value),resolveInsuranceSyncPending:(id,seen)=>calls.push({resolved:id,seen})},
   '../context':{useNotification:()=>({success:text=>notices.push(text),error:text=>notices.push(text)})},
 }[name])})
 vm.runInContext(compile(read('src/admin/components/InsuranceExtraDays.tsx')),adminContext)
@@ -98,26 +98,29 @@ const flagged=renderToStaticMarkup(ExtraDays({order:{...order,order_course_dates
   order_extra_days:[{date:'2026-12-02',note:'已無有效課日，請核對'}]},canManage:true}))
 assert.match(flagged,/2026-12-02（已無有效課日，請核對）/)
 assert.match(flagged,/加保日期距今天須多於收件要求的提前天數（台北時間）/)
-const pendingRow={id:5,insurance_sync_pending:{reason:'locked',label:'這個名額已有投保進度或保費紀錄，未變更'}}
+const pendingRow={id:5,insurance_sync_pending:{reason:'locked',label:'這個名額已有投保進度或保費紀錄，未變更',seen:['9:2026-12-01T00:00:00+00:00']}}
 assert.equal(InsuranceSyncPending({row:{id:5},canResolve:true}),null)
 assert.doesNotMatch(renderToStaticMarkup(InsuranceSyncPending({row:pendingRow,canResolve:false})),/結束待處理/)
 const pending=InsuranceSyncPending({row:pendingRow,canResolve:true})
 assert.match(renderToStaticMarkup(pending),/待處理（同訂單跨課程套用）/)
 find(pending,item=>item.type==='button')[0].props.onClick()
-assert.deepEqual({...calls.pop()},{resolved:5})
+// 只送出畫面上看到的標記，不是整個待處理清單。
+assert.deepEqual({...calls.pop()},{resolved:5,seen:['9:2026-12-01T00:00:00+00:00']})
 
 let month='2026-12'
 const calendarContext=vm.createContext({React,exports:{},Date,require:()=>({...React,useState:()=>[month,value=>{month=value}],useMemo:fn=>fn()})})
 vm.runInContext(compile(read('src/admin/components/InsuranceCalendar.tsx')),calendarContext)
 const {default:Calendar,insuranceDayOrders,InsuranceOrderHeader}=calendarContext.exports
 const rows=[{id:1,order_id:7,course_dates:['2026-12-01'],insurance_completed_at:null,insurance_processing_status:'pending',order_extra_days:added.order_extra_days}]
-const calendar=renderToStaticMarkup(Calendar({rows,orders:[added],selectedDate:'2026-12-02',onSelect(){}}))
+const counts={'2026-12-01':{total:1,missing:1,filled:0,outstanding:1,insured:0,ineligible:0}}
+const calendar=renderToStaticMarkup(Calendar({counts,orders:[added],orderCount:1,selectedDate:'2026-12-02',onSelect(){}}))
 assert.match(calendar,/2026-12-02，0 位學員[^"]*，加保日訂單 1 張/)
 assert.match(calendar,/>加保日 1<\/span>/)
 assert.doesNotMatch(calendar,/2026-12-01，[^"]*加保日訂單/,'一般上課日不標加保日')
 assert.match(calendar,/0 位學員，1 張訂單/)
-assert.equal(insuranceDayOrders(rows,[added],'2026-12-02').length,1)
-assert.equal(insuranceDayOrders(rows,[order],'2026-12-02').length,0)
+assert.equal(insuranceDayOrders([],[added],'2026-12-02').length,1)
+assert.equal(insuranceDayOrders([],[order],'2026-12-02').length,0)
+assert.equal(insuranceDayOrders([added.order_id],[added],'2026-12-02').length,0,'當天已有學員列的訂單不重複列出')
 for(const header of [InsuranceOrderHeader({order:added}),InsuranceOrderHeader({rows})]){
   assert.match(renderToStaticMarkup(header),/加保日：2026-12-02/)
 }

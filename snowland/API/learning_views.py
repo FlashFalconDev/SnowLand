@@ -190,9 +190,10 @@ STALE_EVALUATION_LINK = '評量資料已被更新，請重新載入後再核對'
 
 
 def evaluation_link_version(evaluation, place):
-    """Opaque token for the seat, session and course groups that the manager reviews."""
+    """Opaque token for the seat, session, course groups and current binding that the manager reviews."""
     parts = (evaluation.pk, evaluation.member_id, evaluation.booking_id,
-             evaluation.booking.reservation_id, place.reservation_id)
+             evaluation.booking.reservation_id, place.reservation_id,
+             place.learner_id, place.user_id, place.guardian_id)
     return salted_hmac('evaluation-learner-link', ':'.join(map(str, parts)), algorithm='sha256').hexdigest()
 
 
