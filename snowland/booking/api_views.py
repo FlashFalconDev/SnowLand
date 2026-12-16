@@ -2505,6 +2505,29 @@ class DiscountPreviewAPI(APIView):
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
+def coach_yield_refusal(message='新單沒有排成，原有課程未變更，請回到選課頁重新確認教練與時段'):
+    """Undo everything written in this request, including any displaced lesson."""
+    transaction.set_rollback(True)
+    return Response({'code': 409, 'error': 'coach_occupied', 'msg': message}, status=409)
+
+
+def coach_yield_unsettled(created_group_ids, displaced):
+    """True when the new order does not hold its coach or a displaced order could no longer pay."""
+    from .capacity import capacity_payment_hold
+
+    created = Reservation.objects.live().filter(group_id__in=created_group_ids).exclude(
+        status__in=['cancelled', 'deleted'],
+    )
+    if not created.exists() or created.exclude(
+        status__in=['auto_assigned', 'manually_assigned'], preferred_coach_id__isnull=False,
+    ).exists():
+        return True
+    for group in ReservationGroup.objects.live().filter(pk__in={row['group_id'] for row in displaced}):
+        if capacity_payment_hold(group, group.latest_live_payment())[0]:
+            return True
+    return False
+
+
 def coach_yield_locks(coach_ids, dates):
     """Rows the checkout may move, locked once and in fixed order before any template or coach lock."""
     return lock_candidates(candidate_ids_for(coach_ids, dates))
@@ -2638,6 +2661,7 @@ class CreateReservationAPI(APIView):
                 'staff_campus_id': staff_link.campus_id if staff_link else None,
             }
             yield_requests = []
+            yielded = []
             if staff_link and staff_link_coach_yield_enabled(tenant_client):
                 # Lock order: tenant, link, displaced orders and lessons (by pk), then templates and coaches.
                 yield_requests = cart_booking_slots(tenant_client, cart_data)
@@ -2689,6 +2713,8 @@ class CreateReservationAPI(APIView):
                 discount_code=discount_code,
             )
             if discount_code and discount_summary.get('discount_code_error'):
+                if yielded:
+                    transaction.set_rollback(True)
                 return Response({
                     'code': 400,
                     'msg': discount_summary['discount_code_error']
@@ -2791,6 +2817,8 @@ class CreateReservationAPI(APIView):
                     reservations_to_assign=reservations_need_scheduling, new_order=True,
                 )
 
+                if not success and yielded:
+                    return coach_yield_refusal()
                 if not success:
                     # 自動排課失敗：訂單保留，標記為待人工排課（不刪、不可付款）
                     error_detail = report.get('error', '自動排課失敗')
@@ -2822,6 +2850,8 @@ class CreateReservationAPI(APIView):
             else:
                 # 雪場未啟用自動排課
                 msg = f'成功創建 {len(created_group_ids)} 個預約（等待手動分配教練）'
+            if yielded and coach_yield_unsettled(created_group_ids, yielded):
+                return coach_yield_refusal()
 
             for shared_class in shared_classes.values():
                 if shared_class.status != 'ready':

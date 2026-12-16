@@ -36,15 +36,24 @@ class CoachYieldConflict(Exception):
 def _candidate_queryset(now, coach_ids=None):
     cutoff = (now + timedelta(hours=YIELD_WINDOW_HOURS)).astimezone(TAIPEI)
     lessons = Booking.objects.live().filter(reservation_id=OuterRef('pk'))
+    today = now.astimezone(TAIPEI).date()
+    # "My courses" shows a manual lesson to its coach inside this window (all of it for full visibility).
+    visible_to_coach = (
+        Q(reservation__preferred_coach__schedule_visibility='full')
+        | Q(reservation__preferred_coach__schedule_visibility='fourteen_days', date__lte=today + timedelta(days=14))
+        | (~Q(reservation__preferred_coach__schedule_visibility__in=('full', 'fourteen_days'))
+           & Q(date__lte=today + timedelta(days=10)))
+    )
     unsafe = lessons.filter(
         Q(date__lt=cutoff.date()) | Q(date=cutoff.date(), start_time__lte=cutoff.time())
-        | Q(is_scheduled=False) | photo_lessons(),
+        | Q(is_scheduled=False) | photo_lessons() | visible_to_coach,
     )
     # A failed send may have reached the provider, so include every non-scheduled row.
     published = NotificationDelivery.all_objects.filter(group_id=OuterRef('group_id')).filter(
         Q(sent_at__isnull=False) | ~Q(status__in=('scheduled', 'cancelled')),
     ).exclude(template__event__in=GENERIC_NOTICE_EVENTS)
     candidates = Reservation.objects.live().filter(
+        Q(addon_fee__isnull=True) | Q(addon_fee=0),
         Exists(lessons), ~Exists(unsafe), ~Exists(published),
         group__client_id__isnull=False, group__is_test=False, preferred_coach_id__isnull=False,
         is_preferred_coach=False, status='manually_assigned', scheduling_locked=False,
@@ -60,24 +69,29 @@ def _candidate_queryset(now, coach_ids=None):
 
 
 def _has_not_accepted(reservation, revisions):
-    """Positive evidence only: no pending-confirmation history and a recorded staff assignment.
+    """Positive evidence only: a recorded direct staff assignment of this coach that nothing later changed.
 
-    Accepting a pending assignment writes plain ``manually_assigned`` with no record, so an
-    order without readable revision history cannot prove the coach never accepted.
-    """
-    recorded_staff_assignment = False
+    Accepting a pending assignment writes plain ``manually_assigned`` with no record, and a later
+    payment save snapshots that status too, so a snapshot alone proves nothing. Only a revision
+    carrying ``staff_assignments`` (written when staff place an active coach) counts, and any later
+    snapshot that shows another coach or a pending state cancels it. ``revisions`` is oldest first."""
+    proven = False
     for snapshot in revisions:
         rows = snapshot.get('reservations') if isinstance(snapshot, dict) else None
         if not isinstance(rows, list):
             return False
-        for row in rows:
-            if not isinstance(row, dict) or row.get('id') != reservation.pk:
-                continue
-            if row.get('status') == 'pending_coach_confirmation':
-                return False
-            if row.get('status') == 'manually_assigned' and row.get('coach_id') == reservation.preferred_coach_id:
-                recorded_staff_assignment = True
-    return recorded_staff_assignment
+        marked = snapshot.get('staff_assignments')
+        row = next((item for item in rows if isinstance(item, dict) and item.get('id') == reservation.pk), None)
+        if row is None:
+            continue
+        if row.get('status') == 'pending_coach_confirmation':
+            return False
+        same = row.get('status') == 'manually_assigned' and row.get('coach_id') == reservation.preferred_coach_id
+        if isinstance(marked, dict) and marked.get(str(reservation.pk)) == reservation.preferred_coach_id and same:
+            proven = True
+        elif not same:
+            proven = False
+    return proven
 
 
 def _fee_value_blocks(value):
@@ -92,7 +106,8 @@ def _lesson_surcharge_ids(reservation_ids):
     ):
         if snapshot in (None, {}):
             continue
-        if not isinstance(snapshot, dict) or any(_fee_value_blocks(snapshot.get(key, 0)) for key in ('coach', 'language')):
+        if (not isinstance(snapshot, dict) or snapshot.get('coach_fee_known') is False
+                or any(_fee_value_blocks(snapshot.get(key, 0)) for key in ('coach', 'language', 'addon'))):
             blocked.add(reservation_id)
     return blocked
 
@@ -145,7 +160,7 @@ def yieldable_reservation_ids(coach_ids, *, within=None, dates=None, now=None):
     quiet = _quiet_group_ids(group_ids)
     surcharged = _lesson_surcharge_ids([row.pk for row in candidates])
     revisions = defaultdict(list)
-    for group_id, snapshot in OrderRevision.all_objects.filter(group_id__in=group_ids).values_list('group_id', 'snapshot'):
+    for group_id, snapshot in OrderRevision.all_objects.filter(group_id__in=group_ids).order_by('version').values_list('group_id', 'snapshot'):
         revisions[group_id].append(snapshot)
     return {
         row.pk for row in candidates
@@ -210,7 +225,7 @@ def yield_displaced(tenant, requests, locked, *, actor, staff_link, before_write
             raise CoachYieldConflict('教練的課程不屬於此學校')
         lessons = list(Booking.objects.live().filter(reservation=reservation).order_by('date', 'start_time', 'pk'))
         before = {
-            'reservation_id': reservation.pk, 'order_number': reservation.group.order_number,
+            'reservation_id': reservation.pk, 'group_id': reservation.group_id, 'order_number': reservation.group.order_number,
             'coach_id': reservation.preferred_coach_id, 'coach_name': reservation.preferred_coach.name,
             'before_status': reservation.status, 'after_status': QUEUED_STATUS,
             'fees': {key: getattr(reservation, key) for key in (

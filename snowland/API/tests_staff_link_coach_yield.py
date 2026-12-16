@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta
 from threading import Barrier
+from unittest.mock import patch
 
 from django.contrib.admin.models import LogEntry
 from django.core import mail
@@ -14,6 +15,7 @@ from Client.models import ModuleInfo, ModuleSetting
 from Coach.models import Coach, CoachCourseLevel, CoachResort
 from Coursekit.models import CourseSession
 from booking.coach_yield import AUDIT_PREFIX, REVISION_REASON, yieldable_reservation_ids
+from booking.schedule_publication import TAIPEI
 from booking.models import (
     Booking, MemberDetail, NotificationDelivery, NotificationTemplate, OrderRevision, Payment, Reservation,
     ReservationGroup, StaffBookingLink,
@@ -47,7 +49,7 @@ class CoachYieldFixture(StaffHoldFixture):
         self.setting.save(update_fields=['settings'])
 
     def manual_order(self, *, coach=None, day=None, start=time(9), end=time(13), pay='unpaid', history=True,
-                     tenant=None, **fields):
+                     evidence=True, tenant=None, **fields):
         tenant = tenant or self.tenant
         coach = coach or self.coach_x
         owner = self.member
@@ -67,7 +69,10 @@ class CoachYieldFixture(StaffHoldFixture):
                 expires_at=timezone.now() + timedelta(days=3) if pay == 'unpaid' else None,
             )
         if history:
-            record_order_revision(group, user=self.hq, reason='後台排定教練')
+            record_order_revision(
+                group, user=self.hq, reason='後台排定教練',
+                staff_assignments={reservation.pk: coach.pk} if evidence else None,
+            )
         self.manual = reservation
         return reservation
 
@@ -151,31 +156,33 @@ class CoachYieldCheckoutTests(CoachYieldFixture, TestCase):
         self.assertEqual(response.status_code, 409, response.data)
         self.assertUntouched()
 
-    def test_lesson_boundary_is_48_hours(self):
-        now = timezone.localtime()
-        for hours, allowed in ((47, False), (49, True)):
-            with self.subTest(hours=hours):
+    def test_lesson_window_boundaries_use_a_fixed_clock(self):
+        now = datetime(2026, 12, 16, 10, 0, tzinfo=TAIPEI)
+        cases = (
+            ('fourteen_days', 14, False), ('fourteen_days', 15, True),
+            ('ten_days', 10, False), ('ten_days', 11, True),
+            ('full', 60, False), ('fourteen_days', 2, False),
+        )
+        for visibility, days, allowed in cases:
+            with self.subTest(visibility=visibility, days=days):
                 Reservation.objects.all().delete()
-                target = now + timedelta(hours=hours)
-                self.manual_order(day=target.date(), start=target.time().replace(microsecond=0),
-                                  end=(target + timedelta(hours=1)).time().replace(microsecond=0))
-                self.day = target.date()
-                self.designated_cart[0]['courses'][0].update(
-                    date=target.date().isoformat(), timeSlotStart=target.strftime('%H:%M'),
-                    timeSlotEnd=(target + timedelta(hours=1)).strftime('%H:%M'),
+                Coach.objects.filter(pk=self.coach_x.pk).update(schedule_visibility=visibility)
+                self.manual_order(day=(now + timedelta(days=days)).date(), start=time(10), end=time(12))
+                self.assertEqual(
+                    yieldable_reservation_ids({self.coach_x.pk}, now=now) == {self.manual.pk}, allowed,
                 )
-                CourseSession.objects.all().delete()
-                CourseSession.objects.create(template=self.template, start_time=target.time().replace(second=0, microsecond=0),
-                                             end_time=(target + timedelta(hours=1)).time().replace(second=0, microsecond=0))
-                self.link.cart_snapshot = self.designated_cart
-                self.link.snapshot_version += 1
-                self.link.save(update_fields=['cart_snapshot', 'snapshot_version'])
-                self.turn_on()
-                self.assertEqual(self.checkout().status_code, 200 if allowed else 409)
-                StaffBookingLink.objects.filter(pk=self.link.pk).update(used_at=None, used_by=None)
 
-    def blocked(self, mutate, *, revision=True):
-        manual = self.manual_order(history=revision)
+    def test_exactly_48_hours_and_the_second_before_are_blocked(self):
+        now = datetime(2026, 12, 16, 10, 0, tzinfo=TAIPEI)
+        for delta in (timedelta(hours=48), timedelta(hours=48) - timedelta(seconds=1)):
+            with self.subTest(delta=delta):
+                Reservation.objects.all().delete()
+                target = now + delta
+                self.manual_order(day=target.date(), start=target.time().replace(microsecond=0), end=time(23, 59))
+                self.assertEqual(yieldable_reservation_ids({self.coach_x.pk}, now=now), set())
+
+    def blocked(self, mutate, *, revision=True, evidence=True):
+        manual = self.manual_order(history=revision, evidence=evidence)
         mutate(manual)
         self.turn_on()
         response = self.checkout()
@@ -199,6 +206,20 @@ class CoachYieldCheckoutTests(CoachYieldFixture, TestCase):
         def snapshot_fee(r):
             Booking.objects.filter(reservation=r).update(fee_snapshot={'course': 10000, 'coach': 300})
 
+        def snapshot_addon(r):
+            Booking.objects.filter(reservation=r).update(fee_snapshot={'course': 10000, 'addon': 500})
+
+        def fee_unknown(r):
+            Booking.objects.filter(reservation=r).update(
+                fee_snapshot={'course': 10000, 'coach': 0, 'coach_fee_known': False},
+            )
+
+        def reservation_addon(r):
+            Reservation.objects.filter(pk=r.pk).update(addon_fee=500)
+
+        def visible_to_coach(r):
+            Coach.objects.filter(pk=self.coach_x.pk).update(schedule_visibility='full')
+
         def line_group(r):
             ReservationGroup.objects.filter(pk=r.group_id).update(line_group_url='https://line.me/x')
 
@@ -219,14 +240,15 @@ class CoachYieldCheckoutTests(CoachYieldFixture, TestCase):
 
         for name, mutate in (
             ('locked', locked), ('customer_designated', customer_designated), ('coach_fee', coach_fee),
-            ('snapshot_fee', snapshot_fee), ('line_group', line_group), ('course_history', course_history),
+            ('snapshot_fee', snapshot_fee), ('snapshot_addon', snapshot_addon), ('fee_unknown', fee_unknown),
+            ('reservation_addon', reservation_addon), ('visible_to_coach', visible_to_coach), ('line_group', line_group), ('course_history', course_history),
             ('passive', passive), ('pending', shared),
             ('refunded', refunded), ('test_order', test_order),
         ):
             with self.subTest(name):
                 Reservation.objects.all().delete()
                 ReservationGroup.objects.all().delete()
-                Coach.objects.filter(pk=self.coach_x.pk).update(availability_status='active')
+                Coach.objects.filter(pk=self.coach_x.pk).update(availability_status='active', schedule_visibility='fourteen_days')
                 StaffBookingLink.objects.filter(pk=self.link.pk).update(used_at=None, used_by=None)
                 self.blocked(mutate)
 
@@ -243,6 +265,70 @@ class CoachYieldCheckoutTests(CoachYieldFixture, TestCase):
                 Reservation.objects.filter(pk=r.pk).update(status='manually_assigned')
 
             self.blocked(was_pending)
+
+    def test_payment_save_snapshot_is_not_assignment_evidence(self):
+        # Coach accepted silently; finance later saved "paid", snapshotting manually_assigned.
+        with self.subTest('only a plain snapshot'):
+            self.blocked(lambda r: None, revision=True, evidence=False)
+        with self.subTest('earlier snapshot without coach, then plain save'):
+            Reservation.objects.all().delete()
+            ReservationGroup.objects.all().delete()
+
+            def silent_accept(r):
+                OrderRevision.objects.filter(group=r.group).delete()
+                Reservation.objects.filter(pk=r.pk).update(preferred_coach=None, status='created')
+                record_order_revision(r.group, user=self.hq, change_type='create', reason='客戶建立訂單')
+                Reservation.objects.filter(pk=r.pk).update(preferred_coach=self.coach_x, status='manually_assigned')
+                record_order_revision(r.group, user=self.hq, reason='付款狀態已儲存')
+
+            self.blocked(silent_accept)
+        with self.subTest('a later pending snapshot cancels the evidence'):
+            Reservation.objects.all().delete()
+            ReservationGroup.objects.all().delete()
+
+            def later_pending(r):
+                Reservation.objects.filter(pk=r.pk).update(status='pending_coach_confirmation')
+                record_order_revision(r.group, user=self.hq, reason='改回待確認')
+                Reservation.objects.filter(pk=r.pk).update(status='manually_assigned')
+                record_order_revision(r.group, user=self.hq, reason='付款狀態已儲存')
+
+            self.blocked(later_pending)
+
+    def assertNothingMoved(self, response, status_code):
+        self.assertEqual(response.status_code, status_code, response.data)
+        self.assertUntouched()
+        self.assertEqual(Reservation.objects.count(), 1)
+        self.assertFalse(OrderRevision.objects.filter(group=self.manual.group, reason=REVISION_REASON).exists())
+        self.assertFalse(LogEntry.objects.filter(change_message__startswith=AUDIT_PREFIX).exists())
+        self.assertTrue(Payment.objects.get(reservation_group=self.manual.group).expires_at)
+
+    def test_invalid_discount_code_rolls_back_the_displaced_lesson(self):
+        self.manual_order()
+        self.turn_on()
+        payload = {**self.use_link(self.link), 'discount_code': 'NO-SUCH-CODE'}
+        response = self.api_for(self.member).post(self.checkout_url, payload, format='json')
+        self.assertNothingMoved(response, 400)
+
+    def test_scheduling_failure_rolls_back_the_displaced_lesson(self):
+        self.manual_order()
+        self.turn_on()
+        with patch('booking.scheduler.assign_coachs', return_value=(False, {'error': '排不進去'})):
+            response = self.checkout()
+        self.assertNothingMoved(response, 409)
+
+    def test_resort_without_auto_scheduling_rolls_back_the_displaced_lesson(self):
+        self.manual_order()
+        self.turn_on()
+        self.resort.auto_scheduling_enabled = False
+        self.resort.save(update_fields=['auto_scheduling_enabled'])
+        self.assertNothingMoved(self.checkout(), 409)
+
+    def test_displaced_unpaid_order_must_stay_payable(self):
+        # Only coach X can teach this slot: once the new order owns X the old order could not pay.
+        CoachResort.objects.filter(coach=self.helper).delete()
+        self.manual_order()
+        self.turn_on()
+        self.assertNothingMoved(self.checkout(), 409)
 
     def test_evidence_query_count_does_not_grow_with_orders(self):
         self.manual_order()
