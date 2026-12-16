@@ -24,7 +24,9 @@ type AlbumUpload = { file: File } & (
   | { status: 'invalid' | 'failed'; error: string }
   | { status: 'uploading'; progress: number | null }
 )
-type LinkOptions = { profiles: Person[]; current_id: number | null }
+type LinkOptions = { profiles: Person[]; current_id: number | null; link_version: string }
+type LinkUpdate = { profile_id: number; verified: boolean; link_version: string }
+type LinkError = { response?: { status?: number; data?: { msg?: string } } }
 const actionClass = 'min-h-11 rounded-lg border border-violet-300 px-3 text-sm font-semibold text-violet-700 disabled:opacity-50 dark:text-violet-200'
 const fieldClass = 'min-h-11 max-w-full rounded border border-slate-300 bg-white px-2 dark:border-gray-600 dark:bg-gray-800'
 
@@ -306,13 +308,18 @@ export function CoachCourseAlbum({ bookingId, coachView = true }: { bookingId: n
 export function EvaluationLearnerLink({ evaluationId }: { evaluationId: number }) {
   const [open, setOpen] = useState(false)
   const [profile, setProfile] = useState('')
-  const [verified, setVerified] = useState(false)
+  // The version the manager ticked against; a reload that changes it clears the tick.
+  const [reviewed, setReviewed] = useState('')
   const path = `/evaluations/${evaluationId}/learner-profile/`
   const query = useQuery({ queryKey: ['evaluation-learner-link', currentClientCode(), evaluationId], queryFn: () => get<LinkOptions>(path), enabled: open })
+  const verified = !!reviewed && reviewed === query.data?.link_version
   const save = useMutation({
-    mutationFn: () => adminApi.patch(path, { profile_id: Number(profile), verified }),
-    onSuccess: () => { setVerified(false); return query.refetch() },
+    mutationFn: (update: LinkUpdate) => adminApi.patch(path, update),
+    onSuccess: () => { setReviewed(''); return query.refetch() },
   })
+  const failure = save.error as LinkError | null
+  const stale = failure?.response?.status === 409
+  const reload = () => { setProfile(''); setReviewed(''); save.reset(); return query.refetch() }
   const current = query.data?.profiles.find(row => row.id === query.data?.current_id)?.name
   return <div className="mt-3 text-sm">
     <button type="button" aria-expanded={open} className={actionClass} onClick={() => setOpen(!open)}>核對並連結學員歷程</button>
@@ -322,15 +329,17 @@ export function EvaluationLearnerLink({ evaluationId }: { evaluationId: number }
       {current && <p>目前連結：{current}</p>}
       {query.isSuccess && !query.data.profiles.length && <p>這個學員或家長尚未建立學員檔案。</p>}
       {!!query.data?.profiles.length && <>
-        <label className="block">選擇同一位學員 <select value={profile} onChange={event => { setProfile(event.target.value); setVerified(false); save.reset() }} className={fieldClass}>
+        <label className="block">選擇同一位學員 <select value={profile} onChange={event => { setProfile(event.target.value); setReviewed(''); if (!stale) save.reset() }} className={fieldClass}>
           <option value="">請選擇</option>
           {query.data.profiles.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
         </select></label>
-        <label className="flex min-h-11 items-center gap-2"><input type="checkbox" checked={verified} onChange={event => setVerified(event.target.checked)} />已核對為同一位學員</label>
-        <button type="button" className={actionClass} disabled={!profile || !verified || save.isPending} onClick={() => save.mutate()}>儲存學員連結</button>
+        <label className="flex min-h-11 items-center gap-2"><input type="checkbox" checked={verified} onChange={event => setReviewed(event.target.checked ? query.data.link_version : '')} />已核對為同一位學員</label>
+        <button type="button" className={actionClass} disabled={!profile || !verified || stale || save.isPending}
+          onClick={() => save.mutate({ profile_id: Number(profile), verified, link_version: reviewed })}>儲存學員連結</button>
       </>}
       {save.isSuccess && <p role="status">學員歷程連結已儲存。</p>}
-      {save.isError && <p role="alert">{(save.error as { response?: { data?: { msg?: string } } }).response?.data?.msg || '連結未儲存，請重試。'}</p>}
+      {save.isError && !stale && <p role="alert">{failure?.response?.data?.msg || '連結未儲存，請重試。'}</p>}
+      {stale && <p role="alert">評量資料已被更新，請重新載入後再核對。<button type="button" className={actionClass} onClick={() => void reload()}>重新載入</button></p>}
     </div>}
   </div>
 }
