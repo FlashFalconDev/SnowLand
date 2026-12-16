@@ -794,6 +794,44 @@ class OrderImportTests(ImportFixtures, TestCase):
                 preview = self.preview(*rows)
                 self.assertNotIn('duplicate_lesson', [item['code'] for item in preview['row_results']])
 
+    def dup_rows(self, preview):
+        return {item['row_number']: item['message_zh'] for item in preview['row_results'] if item['code'] == 'duplicate_lesson'}
+
+    def test_different_learners_or_coaches_same_slot_are_not_blocked(self):
+        coach = self.coach()
+        other = self.coach('另一位教練')
+        cases = {
+            'different learners, no coach': (
+                self.row(**{FEE: 900, RECEIVED: 1900}), self.row(**{NAMES: '學員三、學員四'})),
+            'blank names, different coaches': (
+                self.row(**{FEE: 900, RECEIVED: 1900, NAMES: None, COACH: coach.pk}), self.row(**{NAMES: None, COACH: other.pk})),
+        }
+        for name, rows in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.dup_rows(self.preview(*rows)), {})
+
+    def test_reordered_names_or_single_plain_note_do_not_bypass_duplicate(self):
+        cases = {
+            'reordered names': (self.row(**{FEE: 900, RECEIVED: 1900}), self.row(**{NAMES: '學員二、學員一'})),
+            'only second row has lesson note': (
+                self.row(**{FEE: 900, RECEIVED: 1900}), self.row(**{LESSON_NOTE: '普通備註'})),
+        }
+        for name, rows in cases.items():
+            with self.subTest(name):
+                self.assertEqual(list(self.dup_rows(self.preview(*rows))), [4])
+
+    def test_duplicate_message_points_to_the_real_duplicate_rows(self):
+        rows = (
+            self.row(**{FEE: 900, RECEIVED: 2900}),
+            self.row(**{NAMES: '學員三、學員四'}),
+            self.row(**{NAMES: '學員四、學員三'}),
+        )
+        found = self.dup_rows(self.preview(*rows))
+        self.assertEqual(list(found), [5])
+        self.assertIn('第 4 列', found[5])
+        self.assertIn('第 5 列', found[5])
+        self.assertNotIn('第 3 列', found[5])
+
     def test_optional_columns_create_consistent_paid_order(self):
         first = self.row(**{
             LESSON_NOTE: '上午組', EQUIPMENT: '課程時間內協助', BANK_LAST_FIVE: 123.0,

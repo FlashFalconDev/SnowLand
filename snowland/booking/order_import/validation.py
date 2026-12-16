@@ -307,6 +307,16 @@ def learner_names(value, people):
     return names
 
 
+def same_group(first, second):
+    """兩列（學員集合、教練 pk、堂次備註）是否可能是同一組；無法證明不同組就算同組。"""
+    (names_a, coach_a, note_a), (names_b, coach_b, note_b) = first, second
+    if names_a != names_b:
+        return False
+    if coach_a and coach_b and coach_a != coach_b:
+        return False
+    return not (note_a and note_b and note_a[0] == note_b[0] and note_a != note_b)
+
+
 def group_rows(rows):
     groups = {}
     issues = []
@@ -643,7 +653,6 @@ class Validator:
         addons = []
         first = rows[0].number
         seen_lessons = {}
-        seen_groups = {}
         order_normalizers = {
             NAME: lambda v: text(v, 100), PHONE: phone, EMAIL: email, CAMPUS: self.campus,
             PAID: lambda v: choice(v, PAID_CHOICES, PAID_ALIASES, label=self.label(PAID), listed=True),
@@ -776,6 +785,9 @@ class Validator:
                     addons.append(Addon(row.number, str(values[TEMPLATE]).strip(), lesson_note or note, resort.pk if resort else None))
                 continue
 
+            label = ('lesson', lesson_note) if lesson_note else None
+            if note and not lesson_note:
+                label = ('note', note)
             if index and note and note != order_fields[NOTE] and not lesson_note:
                 lesson_note = note
                 issues.append(row_issue('warning', 'legacy_lesson_note', '這列的備註已當作堂次備註，整單備註沿用首列。', NOTE, LESSON_NOTE))
@@ -903,15 +915,13 @@ class Validator:
 
             if not any(value is None for value in (resort, template, course_day, start, end, people, abilities, fee)):
                 slot = Slot(template, course_day, start, end)
-                lesson_key = (resort.pk, slot, coach.pk if coach else None)
-                # 同組 = 同學員、同人數、同程度、同語言；教練只是排課結果，不同教練不代表不同組。
-                group_key = (resort.pk, slot, people, tuple(sorted(abilities.items())), names, language)
-                label = lesson_note or (order_fields[NOTE] if not index else None)
-                duplicate_of = None
-                for seen, seen_key in ((seen_lessons, lesson_key), (seen_groups, group_key)):
-                    earlier = seen.setdefault(seen_key, {})
-                    if earlier and (not lesson_note or lesson_note in earlier):
-                        duplicate_of = duplicate_of or next(iter(earlier.values()))
+                # 同組判準（對齊 PR #246 代客連結：同課程模板＋日期＋時段算同堂）：
+                # 同雪場同堂次的兩列，只有「能證明是不同組」才放行——兩列都填了學員且名單不同（不論順序）、
+                # 兩列都指定了不同教練，或兩列用同一種方式（都用堂次備註欄，或都用備註欄）標了不同組別。其餘一律視為同組重複。
+                mine = (frozenset(names), coach.pk if coach else None, label)
+                earlier_rows = seen_lessons.setdefault((resort.pk, slot), [])
+                duplicate_of = next((number for number, other in earlier_rows if same_group(mine, other)), None)
+                earlier_rows.append((row.number, mine))
                 if duplicate_of is not None:
                     issues.append(row_issue(
                         'error', 'duplicate_lesson',
@@ -921,8 +931,6 @@ class Validator:
                         '若是不同組，請在兩列的「堂次備註」填不同組別，或改填各組自己的學員姓名。',
                         RESORT, TEMPLATE, DAY, START, END, COACH, LESSON_NOTE,
                     ))
-                for seen, seen_key in ((seen_lessons, lesson_key), (seen_groups, group_key)):
-                    seen[seen_key].setdefault(label, row.number)
                 lessons.append(Lesson(
                     row.number, resort, slot, people, abilities, names, language, coach, fee, original, discount,
                     discount_note, equipment_option, lesson_note, coach_fee, addon_fee, designated=bool(specified_coach),
