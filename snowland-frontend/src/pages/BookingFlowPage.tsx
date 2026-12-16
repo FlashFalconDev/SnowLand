@@ -1041,6 +1041,7 @@ export default function BookingFlowPage() {
         courseDates: selectedDates.join(','),
         timeSlot: selectedTimeSlot,
         staff_link: staffHoldToken,
+        staff_prepare: staffPrepareMode ? '1' : undefined,
         campus_id: selectedCampusId || undefined,
         language: selectedLanguage || undefined,
       }).then((data) => {
@@ -1107,6 +1108,7 @@ export default function BookingFlowPage() {
       const lookup = {
         campus_id: selectedCampusId, resort: selectedResort,
         staff_link: staffHoldToken,
+        staff_prepare: staffPrepareMode ? '1' : undefined,
         coach_id: appendTargetGroupId ? selectedCoach : null,
         ability_level: levels.length === 1 ? levels[0][0] : null,
         language: selectedLanguage || 'zh', people_count: peopleCount,
@@ -1154,6 +1156,7 @@ export default function BookingFlowPage() {
         campus_id: selectedCampusId, resort: selectedResort,
         ability_level: levels.length === 1 ? levels[0][0] : null,
         language: selectedLanguage || 'zh', people_count: peopleCount, staff_link: staffHoldToken,
+        staff_prepare: staffPrepareMode ? '1' : undefined,
         coach_id: appendTargetGroupId ? selectedCoach : null,
       })
         .then((data) => {
@@ -3445,6 +3448,11 @@ function Step2SkiConfiguration({
                         </span>
                       )}
                     </div>
+                    {coach.coach_yield && (
+                      <p className="mt-2 rounded-sm border border-[#bbf7d0] bg-[#f0fdf4] px-3 py-2 text-xs leading-5 text-[#166534]">
+                        {t("此教練在這個時段已有人工排課。送出後該課會回到員工待排，原費用與付款不變。")}
+                      </p>
+                    )}
                     {coach.requires_confirmation && (
                       <p className="mt-2 rounded-sm border border-[#fed7aa] bg-[#fff7ed] px-3 py-2 text-xs leading-5 text-[#9a3412]">
                         {t("指定此教練需經客服確認後才成立，可能依實際行程調整。")}

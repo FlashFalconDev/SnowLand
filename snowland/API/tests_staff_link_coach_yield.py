@@ -1,0 +1,366 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, time, timedelta
+from threading import Barrier
+
+from django.contrib.admin.models import LogEntry
+from django.core import mail
+from django.db import connection, connections
+from django.test.utils import CaptureQueriesContext
+from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from Client.models import ModuleInfo, ModuleSetting
+from Coach.models import Coach, CoachCourseLevel, CoachResort
+from Coursekit.models import CourseSession
+from booking.coach_yield import AUDIT_PREFIX, REVISION_REASON, yieldable_reservation_ids
+from booking.models import (
+    Booking, MemberDetail, NotificationDelivery, NotificationTemplate, OrderRevision, Payment, Reservation,
+    ReservationGroup, StaffBookingLink,
+)
+from booking.operations import record_order_revision
+
+from .tests_staff_link_capacity_holds import StaffHoldFixture
+
+
+class CoachYieldFixture(StaffHoldFixture):
+    """Coach X is the designated coach of the link cart. Another order holds X manually."""
+
+    def setUp(self):
+        super().setUp()
+        self.coach_x = self.pool_coach
+        self.coach_x.customer_selectable = True
+        self.coach_x.save(update_fields=['customer_selectable'])
+        self.helper = Coach.objects.create(client=self.tenant, name='備用教練', languages=['zh'], availability_status='active')
+        self.helper.campuses.add(self.campus)
+        CoachResort.objects.create(coach=self.helper, resort=self.resort)
+        CoachCourseLevel.objects.create(coach=self.helper, course_type=self.kind, ability_levels=['no_exp'])
+        self.module = ModuleInfo.objects.create(module_sid='booking', module_name='預約')
+        self.setting = ModuleSetting.objects.create(client=self.tenant, module=self.module, settings={})
+        self.designated_cart = [{**self.cart[0], 'coach': self.coach_x.pk, 'coachName': self.coach_x.name, 'totalPrice': 11000}]
+        self.link.cart_snapshot = self.designated_cart
+        self.link.save(update_fields=['cart_snapshot'])
+        self.manual = None
+
+    def turn_on(self, value=True):
+        self.setting.settings = {'staff_link_coach_yield_enabled': value}
+        self.setting.save(update_fields=['settings'])
+
+    def manual_order(self, *, coach=None, day=None, start=time(9), end=time(13), pay='unpaid', history=True,
+                     tenant=None, **fields):
+        tenant = tenant or self.tenant
+        coach = coach or self.coach_x
+        owner = self.member
+        group = ReservationGroup.objects.create(client=tenant, campus=self.campus, user=owner)
+        reservation = Reservation.objects.create(
+            group=group, resort=self.resort, course_template=self.template, course_type=self.kind,
+            course_fee=10000, total_fee=10000, payment_amount=10000, number_of_people=1,
+            status=fields.pop('status', 'manually_assigned'), preferred_coach=coach, **fields,
+        )
+        Booking.objects.create(
+            reservation=reservation, date=day or self.day, start_time=start, end_time=end, is_scheduled=True,
+            fee_snapshot={'course': 10000},
+        )
+        if pay:
+            Payment.objects.create(
+                reservation_group=group, user=owner, status=pay, payment_method='TT',
+                expires_at=timezone.now() + timedelta(days=3) if pay == 'unpaid' else None,
+            )
+        if history:
+            record_order_revision(group, user=self.hq, reason='後台排定教練')
+        self.manual = reservation
+        return reservation
+
+    def fresh(self):
+        return Reservation.objects.get(pk=self.manual.pk)
+
+    def checkout(self, link=None, **kwargs):
+        link = link or self.link
+        payload = self.use_link(link)
+        return self.api_for(self.member).post(self.checkout_url, payload, format='json', **kwargs)
+
+    def assertUntouched(self, reservation=None):
+        reservation = self.fresh() if reservation is None else reservation
+        self.assertEqual(reservation.status, 'manually_assigned')
+        self.assertEqual(reservation.preferred_coach_id, self.coach_x.pk)
+        self.assertTrue(reservation.bookings.get().is_scheduled)
+
+
+class CoachYieldCheckoutTests(CoachYieldFixture, TestCase):
+    def test_default_off_keeps_coach_occupied(self):
+        self.manual_order()
+        response = self.checkout()
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(response.data['code'], 'coach_occupied')
+        self.assertUntouched()
+
+    def test_only_json_true_turns_it_on(self):
+        self.manual_order()
+        for value in ('true', 1, None, 'yes', []):
+            self.turn_on(value)
+            self.assertEqual(self.checkout().status_code, 409)
+            self.assertUntouched()
+
+    def test_enabled_moves_unpaid_manual_lesson_to_staff_queue(self):
+        manual = self.manual_order()
+        before = Reservation.objects.filter(pk=manual.pk).values(
+            'course_fee', 'coach_fee', 'language_fee', 'equipment_rental_fee', 'addon_fee', 'total_fee',
+            'discount_amount', 'payment_amount',
+        ).get()
+        payment_before = Payment.objects.filter(reservation_group=manual.group).values('status', 'payment_method').get()
+        sent_before = NotificationDelivery.all_objects.filter(group=manual.group).count()
+        self.turn_on()
+        response = self.checkout()
+        self.assertEqual(response.status_code, 200, response.data)
+        moved = self.fresh()
+        self.assertEqual(moved.status, 'manual_assignment_needed')
+        self.assertIsNone(moved.preferred_coach_id)
+        self.assertFalse(moved.bookings.get().is_scheduled)
+        self.assertEqual(Reservation.objects.filter(pk=manual.pk).values(*before).get(), before)
+        self.assertEqual(Payment.objects.filter(reservation_group=manual.group).values('status', 'payment_method').get(),
+                         payment_before)
+        # The unpaid deadline pauses until staff schedule the lesson again.
+        self.assertIsNone(Payment.objects.get(reservation_group=manual.group).expires_at)
+        revision = OrderRevision.objects.filter(group=manual.group).order_by('-version').first()
+        self.assertEqual(revision.reason, REVISION_REASON)
+        self.assertEqual(revision.snapshot['displaced_reservation_ids'], [manual.pk])
+        self.assertEqual(revision.difference_amount, 0)
+        audit = LogEntry.objects.get(object_id=str(manual.group.pk), change_message__startswith=AUDIT_PREFIX)
+        self.assertIn(str(manual.pk), audit.change_message)
+        # The new order owns coach X. Nothing was rescheduled, mailed or re-notified for the old order.
+        new = Reservation.objects.exclude(pk=manual.pk).get()
+        self.assertEqual(new.preferred_coach_id, self.coach_x.pk)
+        self.assertEqual(NotificationDelivery.all_objects.filter(group=manual.group).count(), sent_before)
+        self.assertEqual(mail.outbox, [])
+        self.assertEqual(self.fresh().status, 'manual_assignment_needed')
+
+    def test_paid_order_keeps_payment_and_fees(self):
+        manual = self.manual_order(pay='paid')
+        self.turn_on()
+        self.assertEqual(self.checkout().status_code, 200)
+        self.assertEqual(self.fresh().status, 'manual_assignment_needed')
+        self.assertEqual(Payment.objects.get(reservation_group=manual.group).status, 'paid')
+        self.assertEqual(self.fresh().payment_amount, 10000)
+
+    def test_ordinary_checkout_without_link_stays_strict(self):
+        self.manual_order()
+        self.turn_on()
+        payload = self.load_tab()
+        del payload['staff_link'], payload['staff_link_version']
+        response = self.api_for(self.member).post(self.checkout_url, payload, format='json')
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertUntouched()
+
+    def test_lesson_boundary_is_48_hours(self):
+        now = timezone.localtime()
+        for hours, allowed in ((47, False), (49, True)):
+            with self.subTest(hours=hours):
+                Reservation.objects.all().delete()
+                target = now + timedelta(hours=hours)
+                self.manual_order(day=target.date(), start=target.time().replace(microsecond=0),
+                                  end=(target + timedelta(hours=1)).time().replace(microsecond=0))
+                self.day = target.date()
+                self.designated_cart[0]['courses'][0].update(
+                    date=target.date().isoformat(), timeSlotStart=target.strftime('%H:%M'),
+                    timeSlotEnd=(target + timedelta(hours=1)).strftime('%H:%M'),
+                )
+                CourseSession.objects.all().delete()
+                CourseSession.objects.create(template=self.template, start_time=target.time().replace(second=0, microsecond=0),
+                                             end_time=(target + timedelta(hours=1)).time().replace(second=0, microsecond=0))
+                self.link.cart_snapshot = self.designated_cart
+                self.link.snapshot_version += 1
+                self.link.save(update_fields=['cart_snapshot', 'snapshot_version'])
+                self.turn_on()
+                self.assertEqual(self.checkout().status_code, 200 if allowed else 409)
+                StaffBookingLink.objects.filter(pk=self.link.pk).update(used_at=None, used_by=None)
+
+    def blocked(self, mutate, *, revision=True):
+        manual = self.manual_order(history=revision)
+        mutate(manual)
+        self.turn_on()
+        response = self.checkout()
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(response.data['code'], 'coach_occupied')
+        manual.refresh_from_db()
+        self.assertNotEqual(manual.status, 'manual_assignment_needed')
+        self.assertIsNotNone(manual.preferred_coach_id)
+        self.assertEqual(Reservation.objects.count(), 1)
+
+    def test_blocked_cases(self):
+        def locked(r):
+            Reservation.objects.filter(pk=r.pk).update(scheduling_locked=True)
+
+        def customer_designated(r):
+            Reservation.objects.filter(pk=r.pk).update(is_preferred_coach=True)
+
+        def coach_fee(r):
+            Reservation.objects.filter(pk=r.pk).update(coach_fee=500)
+
+        def snapshot_fee(r):
+            Booking.objects.filter(reservation=r).update(fee_snapshot={'course': 10000, 'coach': 300})
+
+        def line_group(r):
+            ReservationGroup.objects.filter(pk=r.group_id).update(line_group_url='https://line.me/x')
+
+        def course_history(r):
+            MemberDetail.objects.create(reservation=r, filled_by='coach')
+
+        def passive(r):
+            Coach.objects.filter(pk=self.coach_x.pk).update(availability_status='passive')
+
+        def shared(r):
+            Reservation.objects.filter(pk=r.pk).update(status='pending_coach_confirmation')
+
+        def refunded(r):
+            Payment.objects.filter(reservation_group=r.group).update(status='refunded')
+
+        def test_order(r):
+            ReservationGroup.objects.filter(pk=r.group_id).update(is_test=True)
+
+        for name, mutate in (
+            ('locked', locked), ('customer_designated', customer_designated), ('coach_fee', coach_fee),
+            ('snapshot_fee', snapshot_fee), ('line_group', line_group), ('course_history', course_history),
+            ('passive', passive), ('pending', shared),
+            ('refunded', refunded), ('test_order', test_order),
+        ):
+            with self.subTest(name):
+                Reservation.objects.all().delete()
+                ReservationGroup.objects.all().delete()
+                Coach.objects.filter(pk=self.coach_x.pk).update(availability_status='active')
+                StaffBookingLink.objects.filter(pk=self.link.pk).update(used_at=None, used_by=None)
+                self.blocked(mutate)
+
+    def test_missing_or_pending_acceptance_evidence_blocks(self):
+        with self.subTest('no revision history'):
+            self.blocked(lambda r: None, revision=False)
+        with self.subTest('was pending confirmation'):
+            Reservation.objects.all().delete()
+            ReservationGroup.objects.all().delete()
+
+            def was_pending(r):
+                Reservation.objects.filter(pk=r.pk).update(status='pending_coach_confirmation')
+                record_order_revision(r.group, user=self.hq, reason='待確認')
+                Reservation.objects.filter(pk=r.pk).update(status='manually_assigned')
+
+            self.blocked(was_pending)
+
+    def test_evidence_query_count_does_not_grow_with_orders(self):
+        self.manual_order()
+        with CaptureQueriesContext(connection) as one:
+            self.assertEqual(len(yieldable_reservation_ids({self.coach_x.pk})), 1)
+        for hour in range(14, 20):
+            self.manual_order(start=time(hour), end=time(hour, 30))
+        with CaptureQueriesContext(connection) as many:
+            self.assertEqual(len(yieldable_reservation_ids({self.coach_x.pk})), 7)
+        self.assertEqual(len(many), len(one))
+
+    def test_removed_evidence_after_menu_blocks_submit(self):
+        manual = self.manual_order()
+        self.turn_on()
+        payload = self.use_link(self.link)
+        Reservation.objects.filter(pk=manual.pk).update(scheduling_locked=True)
+        response = self.api_for(self.member).post(self.checkout_url, payload, format='json')
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(Reservation.objects.count(), 1)
+
+    def test_csrf_is_enforced_before_any_write(self):
+        manual = self.manual_order()
+        self.turn_on()
+        payload = self.use_link(self.link)
+        api = APIClient(enforce_csrf_checks=True)
+        api.force_authenticate(self.member)
+        response = api.post(self.checkout_url, payload, format='json')
+        self.assertEqual(response.status_code, 403, response.data)
+        self.assertUntouched(Reservation.objects.get(pk=manual.pk))
+        self.assertEqual(Reservation.objects.count(), 1)
+        self.assertEqual(OrderRevision.objects.filter(group=manual.group).count(), 1)
+
+    def test_get_is_not_accepted(self):
+        self.assertEqual(self.api_for(self.member).get(self.checkout_url).status_code, 405)
+
+    def test_other_school_manual_order_is_untouched(self):
+        other = self.manual_order()
+        self.turn_on()
+        # Same coach row id cannot be reused across schools; a foreign order is outside the tenant filter.
+        ReservationGroup.objects.filter(pk=other.group_id).update(client=self.other_tenant)
+        response = self.checkout()
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(Reservation.objects.get(pk=other.pk).preferred_coach_id, self.coach_x.pk)
+
+    def test_second_new_order_cannot_take_the_same_coach(self):
+        self.manual_order()
+        self.turn_on()
+        second = StaffBookingLink.objects.create(
+            client=self.tenant, campus=self.campus, created_by=self.link.created_by, title='第二張',
+            expires_at=self.link.expires_at, cart_snapshot=self.designated_cart,
+        )
+        self.assertEqual(self.checkout().status_code, 200)
+        response = self.checkout(second)
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(Reservation.objects.filter(preferred_coach=self.coach_x).count(), 1)
+
+    def test_menu_and_hold_use_the_same_rule(self):
+        self.manual_order()
+        hold = lambda: self.create_link(hold_capacity=True, cart=self.designated_cart)  # noqa: E731
+        self.assertEqual(hold().status_code, 409)
+        self.turn_on()
+        response = hold()
+        self.assertEqual(response.status_code, 201, response.data)
+        link = StaffBookingLink.objects.get(pk=response.data['id'])
+        self.assertEqual(self.checkout(link).status_code, 200)
+
+    def test_coach_list_marks_yieldable_for_staff_only(self):
+        self.manual_order()
+        base = {
+            'resort': self.resort.name, 'courseType': self.kind.pk, 'courseTemplate': self.template.pk,
+            'abilityLevel': 'no_exp', 'timeSlot': CourseSession.objects.get().pk,
+            'courseDates': self.day.isoformat(), 'language': 'zh', 'campus_id': self.campus.pk,
+        }
+        url = '/booking/snowland/api/coaches/'
+
+        def listed(api, **extra):
+            response = api.get(url, {**base, **extra})
+            self.assertEqual(response.status_code, 200, response.data)
+            return {row['pk']: row for row in response.data['coach_list']}
+
+        link = {'staff_link': str(self.link.token)}
+        prepare = {'staff_prepare': '1'}
+        # Off: coach X is occupied for everyone, including a link and staff preparing a new link.
+        for api, extra in ((APIClient(), link), (self.api_for(self.hq), link), (self.api_for(self.hq), prepare)):
+            self.assertNotIn(self.coach_x.pk, listed(api, **extra))
+        self.turn_on()
+        # A customer on the link sees the coach but no sign of another order. Staff see the marker.
+        self.assertNotIn('coach_yield', listed(APIClient(), **link)[self.coach_x.pk])
+        self.assertTrue(listed(self.api_for(self.hq), **link)[self.coach_x.pk]['coach_yield'])
+        self.assertTrue(listed(self.api_for(self.hq), **prepare)[self.coach_x.pk]['coach_yield'])
+        # Ordinary visitors, and customers who only claim to be preparing, stay strict.
+        self.assertNotIn(self.coach_x.pk, listed(APIClient()))
+        self.assertNotIn(self.coach_x.pk, listed(APIClient(), **prepare))
+        self.assertNotIn(self.coach_x.pk, listed(self.api_for(self.member), **prepare))
+
+
+@skipUnlessDBFeature('has_select_for_update')
+class CoachYieldConcurrencyTests(CoachYieldFixture, TransactionTestCase):
+    def test_two_new_orders_race_for_one_coach(self):
+        self.manual_order()
+        self.turn_on()
+        second = StaffBookingLink.objects.create(
+            client=self.tenant, campus=self.campus, created_by=self.link.created_by, title='第二張',
+            expires_at=self.link.expires_at, cart_snapshot=self.designated_cart,
+        )
+        payloads = [self.use_link(self.link), self.use_link(second)]
+        barrier = Barrier(2)
+
+        def submit(payload):
+            try:
+                barrier.wait(timeout=10)
+                return self.api_for(self.member).post(self.checkout_url, payload, format='json').status_code
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            codes = sorted(pool.map(submit, payloads))
+        self.assertEqual(codes, [200, 409])
+        self.assertEqual(Reservation.objects.filter(preferred_coach=self.coach_x, is_preferred_coach=True).count(), 1)
+        self.assertEqual(self.fresh().status, 'manual_assignment_needed')
+        self.assertEqual(OrderRevision.objects.filter(group=self.manual.group, reason=REVISION_REASON).count(), 1)

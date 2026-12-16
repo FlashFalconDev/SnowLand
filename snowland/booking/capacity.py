@@ -436,11 +436,28 @@ def held_coach_slots(*, client_id, dates=None, exclude_staff_link_id=None):
             yield coach_id, (day, start, end)
 
 
-def customer_coach_occupancy(tenant, coach_ids, dates=None, *, exclude_staff_link_id=None):
+def customer_coach_occupancy(tenant, coach_ids, dates=None, *, exclude_staff_link_id=None, coach_yield=None,
+                             yielded=None):
+    """coach_yield: None keeps strict occupancy. True, or a set of locked reservation ids, lets
+    reservations that may yield (booking.coach_yield) stop counting; yielded collects them per coach."""
     if not coach_ids:
         return {}
     busy = defaultdict(list)
     bookings = coach_occupancy_bookings(coach_ids)
+    if coach_yield is not None and coach_yield is not False:
+        from .coach_yield import yieldable_reservation_ids
+
+        ids = yieldable_reservation_ids(
+            coach_ids, within=None if coach_yield is True else coach_yield, dates=dates,
+        )
+        if ids:
+            if yielded is not None:
+                for coach_id, day, start, end in bookings.filter(reservation_id__in=ids).values_list(
+                    'reservation__preferred_coach_id', 'date', 'start_time', 'end_time',
+                ):
+                    if dates is None or day in dates:
+                        yielded[coach_id].append((day, start, end))
+            bookings = bookings.exclude(reservation_id__in=ids)
     if dates is not None:
         bookings = bookings.filter(date__in=dates)
     for coach_id, day, start, end in bookings.values_list(
@@ -566,7 +583,7 @@ def cart_booking_slots(tenant, cart, *, split_reservations=False):
 
 
 def checkout_booking_conflicts(tenant, requests, *, exclude_staff_link_id=None, check_capacity=None,
-                               validate_sessions=False, include_support=False):
+                               validate_sessions=False, include_support=False, coach_yield=None):
     """Recheck public or staff requests after the enclosing transaction locks the tenant."""
     lock_booking_resources(
         template_ids={slot.template.pk for slot, _, _ in requests},
@@ -591,7 +608,9 @@ def checkout_booking_conflicts(tenant, requests, *, exclude_staff_link_id=None, 
     now = timezone.localtime()
     dates = {slot.date for slot, _, _ in requests}
     coach_ids = {coach_id for _, _, coach_id in requests if coach_id}
-    busy = customer_coach_occupancy(tenant, coach_ids, dates, exclude_staff_link_id=exclude_staff_link_id)
+    busy = customer_coach_occupancy(
+        tenant, coach_ids, dates, exclude_staff_link_id=exclude_staff_link_id, coach_yield=coach_yield,
+    )
     leave_dates = {coach_id: coach_leave_dates(coach_id, dates) for coach_id in coach_ids}
     for slot, _, coach_id in requests:
         if slot.end_time <= slot.start_time or (

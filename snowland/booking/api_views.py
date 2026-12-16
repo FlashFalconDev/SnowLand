@@ -28,7 +28,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import validate_email
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
-from collections import deque
+from collections import defaultdict, deque
 from datetime import datetime, time as dt_time, timedelta
 import logging
 from pathlib import Path
@@ -81,6 +81,10 @@ from .participant_invitations import InvitationError, accept_invitation, binding
 from .payment_access import can_access_payment, payment_url_for_group
 from .staff_link_snapshot import public_staff_cart_snapshot
 from .staff_link_holds import release_holds
+from rest_framework.authentication import SessionAuthentication
+from rest_framework.exceptions import PermissionDenied as DRFPermissionDenied
+from .coach_yield import CoachYieldConflict, lock_candidates, yield_displaced, candidate_ids_for
+from Client.tenant_settings import staff_link_coach_yield_enabled
 from .newebpay_settings import order_card_allowed, order_gateway
 from .password_reset_email import build_password_reset_message
 from .scheduling_metrics import Source as SchedulingSource, collect_scheduling_metrics, measure_scheduling
@@ -205,7 +209,7 @@ def payment_hold_response(message, hold_status):
 
 
 def checkout_slot_conflicts(tenant, cart, *, split_reservations=False, exclude_staff_link_id=None, staff_campus_id=None,
-                            count_support=False):
+                            count_support=False, coach_yield=None):
     """staff_campus_id: the open staff link's campus. Support coaches count only when every
     cart resort belongs to that campus. count_support: also count support coaches (used to find
     orders that can only be fulfilled by one, which staff must confirm before payment)."""
@@ -218,7 +222,7 @@ def checkout_slot_conflicts(tenant, cart, *, split_reservations=False, exclude_s
     return checkout_booking_conflicts(
         tenant, cart_booking_slots(tenant, cart, split_reservations=split_reservations),
         exclude_staff_link_id=exclude_staff_link_id, validate_sessions=True,
-        include_support=include_support,
+        include_support=include_support, coach_yield=coach_yield,
     )
 
 
@@ -1139,7 +1143,7 @@ class SiteContentListAPI(APIView):
 
 
 class PublicSlotAvailability:
-    def __init__(self, tenant, params, dates):
+    def __init__(self, tenant, params, dates, user=None):
         self.tenant = tenant
         self.dates = dates
         self.now = timezone.localtime()
@@ -1152,6 +1156,8 @@ class PublicSlotAvailability:
         self.people_count = max(1, int(people)) if people.isdecimal() else 1
         token = params.get('staff_link')
         self.staff_link_id = None
+        self.coach_yield = False
+        self.yielded = defaultdict(list)
         # Staff links count support coaches (is_support_coach); public visitors do not.
         self.include_support = False
         if token:
@@ -1163,12 +1169,21 @@ class PublicSlotAvailability:
                 raise ValueError('代客訂課連結格式錯誤')
             if link:
                 self.staff_link_id = link.pk
+                # Only an open link of a school that turned yielding on; public checkout stays strict.
+                from Client.tenant_settings import staff_link_coach_yield_enabled
+                self.coach_yield = bool(link.is_open and staff_link_coach_yield_enabled(tenant))
                 # Only an open link (active, unused, unexpired, active campus of this tenant)
                 # for a resort that belongs to the link's campus counts support coaches.
                 self.include_support = bool(
                     link.is_open and self.resort
                     and self.resort.campuses.filter(pk=link.campus_id).exists(),
                 )
+
+        if not self.staff_link_id and params.get('staff_prepare') == '1' and getattr(user, 'is_authenticated', False):
+            # A manager preparing a new link has no token yet. Same rule as the link they are about to save.
+            from Client.tenant_settings import staff_link_coach_yield_enabled
+            profile = staff_profile(user, tenant)
+            self.coach_yield = bool(profile and profile.is_manager and staff_link_coach_yield_enabled(tenant))
 
     def support_available(self, slot, reasons):
         """A full private slot where a qualified support coach is free: still not bookable online."""
@@ -1221,6 +1236,7 @@ class PublicSlotAvailability:
     def coach_busy(self, coach_ids):
         busy = customer_coach_occupancy(
             self.tenant, coach_ids, self.dates, exclude_staff_link_id=self.staff_link_id,
+            coach_yield=True if self.coach_yield else None, yielded=self.yielded,
         )
         for coach_id in coach_ids:
             for day in coach_leave_dates(coach_id, self.dates):
@@ -1479,7 +1495,7 @@ class CoachListAPI(APIView):
             for day in requested_dates
         ] if requested_session else []
         try:
-            availability = PublicSlotAvailability(tenant, request.GET, requested_dates) if slots else None
+            availability = PublicSlotAvailability(tenant, request.GET, requested_dates, request.user) if slots else None
             slot_reasons = [
                 reason for slot in slots if not slot.template.shared_class_enabled
                 for reason in availability.reasons(slot)
@@ -1560,6 +1576,11 @@ class CoachListAPI(APIView):
                     coach.availability_status
                 ),
                 'requires_confirmation': coach.availability_status == 'passive',
+                # Staff only: another order's manual lesson on this slot moves back to the staff queue.
+                **({'coach_yield': True} if is_manager and availability and any(
+                    day == slot.date and start < slot.end_time and end > slot.start_time
+                    for slot in slots for day, start, end in availability.yielded.get(coach.pk, ())
+                ) else {}),
                 'certifications': certifications,
                 'certification_text': ' / '.join([item['text'] for item in certifications]),
             }
@@ -2239,7 +2260,7 @@ class CourseSessionListAPI(APIView):
                 return Response({'error': '日期格式錯誤'}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
-            availability = PublicSlotAvailability(client, request.GET, [check_date]) if check_date else None
+            availability = PublicSlotAvailability(client, request.GET, [check_date], request.user) if check_date else None
             coach_id = slot_coach_id(request.GET, client) if check_date else None
             busy = availability.coach_busy({coach_id}).get(coach_id, ()) if coach_id else ()
             classes = {}
@@ -2337,7 +2358,7 @@ class CourseAvailableDatesAPI(APIView):
         _, last_day = monthrange(year, month)
         dates = [date(year, month, day) for day in range(1, last_day + 1)]
         try:
-            availability = PublicSlotAvailability(client, request.GET, dates)
+            availability = PublicSlotAvailability(client, request.GET, dates, request.user)
             classes = availability.classes(tmpl)
             coach_id = slot_coach_id(request.GET, client)
             busy = availability.coach_busy({coach_id}).get(coach_id, ()) if coach_id else ()
@@ -2484,6 +2505,11 @@ class DiscountPreviewAPI(APIView):
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
+def coach_yield_locks(coach_ids, dates):
+    """Rows the checkout may move, locked once and in fixed order before any template or coach lock."""
+    return lock_candidates(candidate_ids_for(coach_ids, dates))
+
+
 class CreateReservationAPI(APIView):
     """
     POST /api/create-reservation/
@@ -2611,6 +2637,13 @@ class CreateReservationAPI(APIView):
                 'exclude_staff_link_id': staff_link.pk if staff_link else None,
                 'staff_campus_id': staff_link.campus_id if staff_link else None,
             }
+            yield_requests = []
+            if staff_link and staff_link_coach_yield_enabled(tenant_client):
+                # Lock order: tenant, link, displaced orders and lessons (by pk), then templates and coaches.
+                yield_requests = cart_booking_slots(tenant_client, cart_data)
+                conflict_scope['coach_yield'] = coach_yield_locks(
+                    {coach for _, _, coach in yield_requests if coach}, {slot.date for slot, _, _ in yield_requests},
+                )
             conflicts = checkout_slot_conflicts(tenant_client, cart_data, **conflict_scope)
             support_slots = set()
             if conflicts:
@@ -2626,6 +2659,26 @@ class CreateReservationAPI(APIView):
             support_resort_ids = dict(Resorts.objects.filter(
                 client=tenant_client, name__in={item.get('resort') for item in cart_data},
             ).values_list('name', 'pk')) if support_slots else {}
+            if yield_requests:
+                try:
+                    yielded = yield_displaced(
+                        tenant_client, yield_requests,
+                        conflict_scope['coach_yield'], actor=request_user, staff_link=staff_link,
+                        before_write=lambda: SessionAuthentication().enforce_csrf(request),
+                    )
+                    if yielded and any(reason.code == 'coach_occupied' for reason in checkout_slot_conflicts(
+                        tenant_client, cart_data, **{**conflict_scope, 'coach_yield': None},
+                    )):
+                        raise CoachYieldConflict('教練的人工排課已變更')
+                except DRFPermissionDenied:
+                    transaction.set_rollback(True)
+                    return Response({'code': 403, 'msg': 'CSRF 驗證失敗，請重新整理頁面後再送出'}, status=403)
+                except CoachYieldConflict:
+                    transaction.set_rollback(True)
+                    return Response({
+                        'code': 409, 'error': 'coach_occupied',
+                        'msg': '所選教練的時段剛剛已變更，請回到選課頁重新確認教練與時段',
+                    }, status=409)
             discount_code = request.data.get('discount_code') or request.data.get('discountCode') or ''
             rebuild_discount_usage(tenant_client)
             discount_summary = calculate_cart_discount_summary(
@@ -3213,6 +3266,9 @@ class StaffBookingLinkResolveAPI(APIView):
         link = StaffBookingLink.objects.filter(token=token, client=tenant).select_related('campus', 'created_by').first()
         if not link or not link.is_available:
             return Response({'error': '這個代客訂課連結已失效'}, status=404)
+        # Checkout can move another order's lesson for this link, so the browser needs a CSRF cookie first.
+        from django.middleware.csrf import get_token
+        get_token(request._request)
         return Response({
             'token': str(link.token), 'title': link.title,
             'campus': {'id': link.campus_id, 'name': link.campus.name},

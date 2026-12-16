@@ -79,6 +79,7 @@ export const fetchCoaches = async (params: {
   courseDates?: string
   timeSlot?: number | string
   staff_link?: string
+  staff_prepare?: string
   campus_id?: number | string
   language?: string
 }): Promise<{ coach_list: any[]; courses?: any[]; unavailable_reason_zh?: string }> => {
@@ -102,6 +103,7 @@ export interface SharedClassLookup {
   people_count?: number
   coach_id?: number | 'any' | null
   staff_link?: string
+  staff_prepare?: string
 }
 
 export const fetchCourseSessions = async (templateId?: number, date?: string, lookup?: SharedClassLookup): Promise<CourseSession[]> => {

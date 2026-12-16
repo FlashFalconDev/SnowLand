@@ -48,6 +48,7 @@ from Client.tenant_settings import (
     order_source_override_enabled,
     staff_booking_link_edit_enabled,
     staff_booking_link_hold_enabled,
+    staff_link_coach_yield_enabled,
     test_order_financial_override_enabled, test_order_marking_enabled,
 )
 from .payroll_security import PayrollCsrfMixin
@@ -5150,6 +5151,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         response.data['data'].update({
             'can_create_hold': can_manage and staff_booking_link_hold_enabled(request.tenant),
             'can_release_hold': can_manage,
+            'coach_yield_enabled': staff_link_coach_yield_enabled(request.tenant),
         })
         return response
 

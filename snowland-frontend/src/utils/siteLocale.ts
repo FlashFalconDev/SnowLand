@@ -1365,6 +1365,7 @@ const messages: Record<string, { en: string; ja: string }> = {
   "正在查詢可接課教練": { en: "Finding available instructors", ja: "対応可能なインストラクターを検索中" },
   "系統正在依照日期、時段、雪場與課程條件比對教練。": { en: "Checking instructors for your dates, times, resort and lesson.", ja: "日程・時間帯・スキー場・レッスン条件に合うインストラクターを確認しています。" },
   "需確認": { en: "Confirmation required", ja: "要確認" },
+  "此教練在這個時段已有人工排課。送出後該課會回到員工待排，原費用與付款不變。": { en: "This instructor already has a manual lesson in this slot. After you submit, that lesson returns to the staff queue. Its fees and payment do not change.", ja: "このインストラクターはこの時間帯に手動で割り当てられたレッスンがあります。送信後、そのレッスンはスタッフの待機一覧に戻ります。料金と支払いは変わりません。" },
   "指定此教練需經客服確認後才成立，可能依實際行程調整。": { en: "This instructor request needs staff confirmation and may change with availability.", ja: "この指名はスタッフの確認後に確定します。実際の日程により変更される場合があります。" },
   "正在載入開放課程": { en: "Loading available lessons", ja: "予約可能なレッスンを読み込み中" },
   "系統正在確認這個雪場目前可預約的課程。": { en: "Checking lessons currently available at this resort.", ja: "このスキー場で現在予約できるレッスンを確認しています。" },
