@@ -13,9 +13,13 @@
 不能併成一筆（一筆預約只有一個人數，學員／保險／通知都吃它），改成兩筆各自保留、只把來源的教練改成目標的教練。
 人數、金額、學員、堂次都不動；教練檢查與人工排定相同（資格、請假、衝突、付款保留）。
 """
+from collections import defaultdict
+
 from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
+from django.db.models import CharField, Exists, OuterRef, Q
+from django.db.models.functions import Cast
 from django.utils import timezone
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import api_view, permission_classes
@@ -23,8 +27,12 @@ from rest_framework.response import Response
 
 from Client.models import Client
 from Coach.models import Coach
+from booking.insurance_ledger_models import InsuranceLedgerEntry
+from booking.models import (
+    Booking, CourseAlbumAsset, CourseEvaluation, InsuranceIdentityCorrection, MemberCourseDocumentRevision,
+    MemberDetail, MemberWaiverSignature, ParticipantInvitation, Reservation, ReservationGroup,
+)
 from booking.scheduler import ability_level_index
-from booking.models import Booking, CourseEvaluation, MemberDetail, Reservation, ReservationGroup
 
 from .admin_views import IsTenantManager, _require_admin_permission
 
@@ -49,9 +57,69 @@ def _label(group, reservation):
     return f'第 {ids.index(reservation.pk) + 1} 組課程' if reservation.pk in ids else f'課程 {reservation.pk}'
 
 
-def _member_rows(reservation):
-    """該預約底下沒被刪除的學員（含已退出留底者），軟刪除預約時它們都會被連帶隱藏。"""
-    return MemberDetail._base_manager.filter(reservation=reservation, is_deleted=False)
+def _has_placeholder_fields(member, organizer_id):
+    # 建立名額時可能預填訂購人帳號，但不會綁定 LearnerProfile 或填入表單。
+    # 只承認建名額流程留下的空值。預設成人年齡、含空值的 JSON 等資料仍保留。
+    return (
+        member.is_active and member.user_id in (None, organizer_id)
+        and member.filled_by == 'user' and member.age_range == ''
+        and member.snowboard_skills in (None, []) and member.ski_skills in (None, [])
+        and member.insurance_data == {} and member.pre_course_answers == {}
+        and member.insurance_processing_status == 'pending'
+        and member.insurance_premium_currency == '' and member.waiver_signature == ''
+        and member.waiver_document_version == '' and member.waiver_document_snapshot == ''
+        and member.media_consent == '' and not member.waiver_resign_required
+        and all(value is None for value in (
+            member.learner_id, member.guardian_id, member.archived_at, member.evaluation_display_name,
+            member.insurance_premium_amount, member.insurance_premium_ledger_key,
+            member.insurance_processing_updated_at, member.insurance_processing_updated_by_id,
+            member.insurance_completed_at, member.waiver_completed_at, member.deleted_at, member.deleted_by_id,
+        ))
+    )
+
+
+def _merge_member_rows(group, reservation_ids, *, lock=False):
+    # 包含已退出留底的學員。確認時先取得列鎖，再查表單及歷史。
+    rows = MemberDetail.all_objects.filter(reservation_id__in=reservation_ids, is_deleted=False).order_by('pk')
+    if lock:
+        rows = rows.select_for_update()
+    by_reservation = defaultdict(list)
+    possible_placeholders = set()
+    for member in rows:
+        by_reservation[member.reservation_id].append(member)
+        if _has_placeholder_fields(member, group.user_id):
+            possible_placeholders.add(member.pk)
+    if not possible_placeholders:
+        return by_reservation, possible_placeholders
+
+    # 封存或過期的紀錄同樣是歷史。帳本的名額編號可能在外鍵清除後仍保留。
+    member_id = OuterRef('pk')
+    member_type = ContentType.objects.get_for_model(MemberDetail)
+    with_history = MemberDetail.all_objects.filter(pk__in=possible_placeholders).filter(
+        Exists(ParticipantInvitation.all_objects.filter(member_id=member_id))
+        | Exists(InsuranceIdentityCorrection.objects.filter(member_id=member_id))
+        | Exists(InsuranceLedgerEntry.objects.filter(Q(member_id=member_id) | Q(member_record_id=member_id)))
+        | Exists(MemberCourseDocumentRevision.all_objects.filter(member_id=member_id))
+        | Exists(MemberWaiverSignature.objects.filter(member_id=member_id))
+        | Exists(CourseEvaluation.all_objects.filter(member_id=member_id))
+        | Exists(CourseAlbumAsset.objects.filter(tagged_members=member_id))
+        | Exists(LogEntry.objects.filter(content_type=member_type, object_id=Cast(member_id, CharField())))
+    ).values_list('pk', flat=True)
+    return by_reservation, possible_placeholders.difference(with_history)
+
+
+def _redundant_placeholders(source, target, by_reservation, placeholders):
+    source_rows, target_rows = by_reservation[source.pk], by_reservation[target.pk]
+    source_has_data = any(member.pk not in placeholders for member in source_rows)
+    # 目標已退出的學員原地留底，不佔名額。來源已退出的歷史仍須保留或擋下。
+    target_has_data = any(member.is_active and member.pk not in placeholders for member in target_rows)
+    if source_has_data and target_has_data:
+        raise MergeBlocked('兩組課程都有學員資料，請先在其中一組整理學員後再併組（避免已投保或已簽聲明書的資料被隱藏）')
+    # 優先留有資料那組的名額。兩組都空白時優先留目標，缺額才從另一組補。
+    rows = source_rows + target_rows if source_has_data else target_rows + source_rows
+    occupied = sum(member.is_active for member in rows if member.pk not in placeholders)
+    empty_slots = max(0, target.number_of_people - occupied)
+    return [member.pk for member in rows if member.pk in placeholders][empty_slots:]
 
 
 def _action(mode):
@@ -64,8 +132,8 @@ def _course_no(group, reservation):
     return f'課程 #{ids.index(reservation.pk) + 1}' if reservation.pk in ids else f'課程 #{reservation.pk}'
 
 
-def _pair_rules(group, source, target, mode=MODE_MERGE):
-    """不碰教練與帳務狀態的配對規則；不符合就丟 MergeBlocked。"""
+def _pair_rules(group, source, target, mode=MODE_MERGE, *, member_rows=None):
+    """確認配對是否符合規則，回傳併組後多出的空白名額。"""
     if source.pk == target.pk:
         raise MergeBlocked('來源與目標不能是同一組課程')
     for row in (source, target):
@@ -77,13 +145,16 @@ def _pair_rules(group, source, target, mode=MODE_MERGE):
             raise MergeBlocked(f'跨訂單團體班需整班調整，不能{_action(mode)}')
     if not source.resort_id or source.resort_id != target.resort_id:
         raise MergeBlocked('兩組課程的雪場不同，不能' + _action(mode))
+    redundant = []
     if mode == MODE_SAME_COACH:
         _same_coach_rules(source, target)
     else:
         _merge_only_rules(source, target)
+        redundant = _redundant_placeholders(source, target, *member_rows)
     from booking.scheduler import bookings_overlap
     if bookings_overlap(list(target.bookings.live()) + list(source.bookings.live())):
         raise MergeBlocked('兩組課程的上課時段重疊，' + ('無法由同一位教練上課' if mode == MODE_SAME_COACH else '併組後無法排課'), 409)
+    return redundant
 
 
 def _same_coach_rules(source, target):
@@ -121,10 +192,6 @@ def _merge_only_rules(source, target):
         raise MergeBlocked('來源課程已排定教練，目標尚未排定，請改選已排定教練的那組當目標')
     if source.is_preferred_coach and source.preferred_coach_id != target.preferred_coach_id:
         raise MergeBlocked('來源課程是客人指定的教練，與目標教練不同，不能併組')
-    # 來源軟刪除會連帶隱藏它底下的學員（含已投保、已簽聲明書）。目標沒有學員時整批搬過去；
-    # 目標已有學員時，來源只要還有任何學員資料就擋下，避免資料被隱藏。
-    if _member_rows(source).exists() and MemberDetail.objects.live().filter(reservation=target).exists():
-        raise MergeBlocked('兩組課程都有學員資料，請先在其中一組整理學員後再併組（避免已投保或已簽聲明書的資料被隱藏）')
 
 
 def _state_rules(group, source, target, mode=MODE_MERGE):
@@ -196,7 +263,8 @@ def merge_reservations(*, tenant, user, group_id, source_id, target_id, campus_i
     """回傳結果 dict；不符合就丟 MergeBlocked（整個 transaction 回復）。"""
     with transaction.atomic():
         group, source, target = _lock_pair(tenant, group_id, source_id, target_id, campus_ids)
-        _pair_rules(group, source, target)
+        member_rows = _merge_member_rows(group, (source.pk, target.pk), lock=True)
+        redundant = _pair_rules(group, source, target, member_rows=member_rows)
         _state_rules(group, source, target)
         source_bookings = list(source.bookings.live().order_by('date', 'start_time'))
         if not source_bookings:
@@ -222,8 +290,11 @@ def merge_reservations(*, tenant, user, group_id, source_id, target_id, campus_i
         Booking.objects.filter(pk__in=[b.pk for b in source_bookings]).update(
             reservation=target, is_scheduled=coach is not None)
         target.bookings.live().update(is_scheduled=coach is not None)
-        # 學員、折扣使用紀錄跟著搬到目標，來源軟刪除後才不會懸空或被隱藏。
-        MemberDetail._base_manager.filter(reservation=source, is_deleted=False).update(reservation=target)
+        # 只封存確定多出的空白名額，其餘學員與折扣紀錄跟著搬到目標。
+        MemberDetail.all_objects.filter(pk__in=redundant).update(
+            is_deleted=True, deleted_at=timezone.now(), deleted_by=user if getattr(user, 'is_authenticated', False) else None,
+        )
+        MemberDetail.all_objects.filter(reservation=source, is_deleted=False).update(reservation=target)
         _move_discount_usages(source, target)
         templates = {b.course_template_id: b.course_template for b in
                      Booking.objects.live().filter(reservation=target).select_related('course_template')
@@ -329,9 +400,9 @@ def same_coach_reservations(*, tenant, user, group_id, source_id, target_id, cam
             'coach_id': coach.pk, 'order_total': after_total}
 
 
-def _blocked_reason(group, source, target, mode):
+def _blocked_reason(group, source, target, mode, member_rows):
     try:
-        _pair_rules(group, source, target, mode)
+        _pair_rules(group, source, target, mode, member_rows=member_rows)
         _state_rules(group, source, target, mode)
     except MergeBlocked as blocked:
         return blocked.msg
@@ -349,9 +420,13 @@ def merge_candidates(*, tenant, group_id, source_id, campus_ids=None):
     source = Reservation.objects.live().filter(group=group, pk=source_id).select_related('preferred_coach').first()
     if source is None:
         raise MergeBlocked('找不到來源課程', 404)
+    targets = list(group.reservations.live().exclude(pk=source.pk).select_related('preferred_coach').order_by('pk'))
+    member_rows = _merge_member_rows(group, [source.pk, *(target.pk for target in targets)])
     rows = []
-    for target in group.reservations.live().exclude(pk=source.pk).select_related('preferred_coach').order_by('pk'):
-        reasons = {mode: _blocked_reason(group, source, target, mode) for mode in (MODE_MERGE, MODE_SAME_COACH)}
+    for target in targets:
+        reasons = {
+            mode: _blocked_reason(group, source, target, mode, member_rows) for mode in (MODE_MERGE, MODE_SAME_COACH)
+        }
         rows.append({'id': target.pk, 'label': _label(group, target), 'eligible': not reasons[MODE_MERGE],
                      'reason': reasons[MODE_MERGE],
                      'same_coach_eligible': not reasons[MODE_SAME_COACH], 'same_coach_reason': reasons[MODE_SAME_COACH],
