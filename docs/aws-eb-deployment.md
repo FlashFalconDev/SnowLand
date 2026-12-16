@@ -113,3 +113,12 @@ ALB 健康檢查設定為 `/healthz/`，成功碼僅 `200`。路由不要求登�
 執行：`manage.py test snowland.tests_deployment API.tests_course_media_uploads API.tests_class_group_qr API.tests_payroll_documents booking.tests_google_login_config --settings=snowland.test_settings`，51 項通過。`manage.py check --settings=snowland.test_settings`、Python 語法與 Git whitespace 檢查通過。
 
 尚未進行真實 AWS S3／IAM／ALB／IMDS 與 EB 部署驗收，不能將遠端邊界 mock 的結果當成雲端實測。部署時仍需設定新密鑰、Bucket 與角色，搬遷附件並完成實機驗收。
+
+## 通知 Email 排程（send_due_notification_emails）
+
+- 「訂單成立」「付款完成」等通知只會建立 `scheduled` 紀錄，必須由排程寄出。`.ebextensions/05_send_due_emails.config` 每 5 分鐘執行 `send_due_notification_emails`（flock、timeout 240s），只寄已到期且已排入的 Email，不取消訂單、不重試 failed。
+- 起始時間 `SNOWLAND_EMAIL_SEND_NOT_BEFORE`（含時區的 ISO 時間，例如 `2026-12-17T09:00:00+08:00`）沒設或格式錯誤時一封都不寄。只寄 `scheduled_at` 不早於此時間的信，部署本身不會寄出積壓信。
+- 積壓信（起始時間之前、停在 scheduled 的信）用 `resolve_email_backlog` 處理，預設 dry-run 只印彙總數字：
+  - 取消不寄：`python manage.py resolve_email_backlog --action cancel --before <ISO> --record <檔> --apply`
+  - 回復：`python manage.py resolve_email_backlog --action restore --record <檔> --apply`
+  - 補寄（每次一批，不重試）：`python manage.py resolve_email_backlog --action resend --before <ISO> --limit 50 --apply`
