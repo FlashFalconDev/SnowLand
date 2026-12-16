@@ -1,4 +1,4 @@
-import type { CampusManagerOrder, OrderWorkflow } from '../api/orders'
+import type { CampusManagerOrder, OrdersPage as OrdersPageData, OrderWorkflow } from '../api/orders'
 import { currentClientCode, campusScopeKey } from '@/utils/tenant'
 /**
  * 訂單管理（接 API）
@@ -8,6 +8,7 @@ import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tansta
 import { Search, X, Eye, Edit2, Calendar, User, CreditCard, MapPin, Loader2, AlertCircle, Save, Zap, Mail, Link2, ChevronLeft, ChevronRight, Copy } from 'lucide-react'
 import { bulkRescheduleOrders, previewBulkReschedule, type BulkReschedulePreview, type BulkRescheduleResponse, type BulkRescheduleSelection, fetchOrder, fetchOrdersPaged, fetchCampusManagerOrdersPaged, fetchGuestPaymentLink, updateOrder, rejectOrderTransferReport, setOrderSchedulingLock, completeOrderCourse, saveClassGroupLink, previewOrderRefund, requestOrderCancellation, changeOrderTestStatus, fetchGroupMergeTargets, mergeOrderGroups, type GroupMergeTarget, type Order, type OrderTestStatusBlockReason, type PaymentStatus } from '../api/orders'
 import { fetchAdminMe } from '../api/auth'
+import { restoreOrderDesignatedCoach } from '../api/orders'
 import { useSearchParams } from 'react-router-dom'
 import { fetchOrderEmailMode, sendOrderEmail } from '../api/extras'
 import { useNotification } from '../context'
@@ -722,7 +723,7 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
           onClose={closeOrderDetail}
         />
       )}
-      {viewingId !== null && viewing && (viewingError as { response?: { status?: number } } | null)?.response?.status !== 404 && <div className={isViewingLoading || viewingError ? 'invisible' : undefined} aria-hidden={Boolean(isViewingLoading || viewingError)}><OrderDetailDrawer order={viewing} workflow={workflow} onClose={closeOrderDetail} /></div>}
+      {viewingId !== null && viewing && (viewingError as { response?: { status?: number } } | null)?.response?.status !== 404 && <div className={isViewingLoading || viewingError ? 'invisible' : undefined} aria-hidden={Boolean(isViewingLoading || viewingError)}><OrderDetailDrawer order={viewing} workflow={workflow} allCampuses={Boolean(directOrderId)} onClose={closeOrderDetail} /></div>}
     </div>
   )
 }
@@ -830,7 +831,7 @@ function OrderTestOverrideDialog({ reasons, initialReason, busy, onClose, onConf
   )
 }
 
-export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }: { order: Order; onClose: () => void; readOnly?: boolean; workflow?: OrderWorkflow }) {
+export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, allCampuses = false }: { order: Order; onClose: () => void; readOnly?: boolean; workflow?: OrderWorkflow; allCampuses?: boolean }) {
   const notify = useNotification()
   const qc = useQueryClient()
   const orderPanel = useRef<HTMLDivElement>(null)
@@ -1159,17 +1160,23 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
     ]),
   })
 
-  const assignImportedCoach = useMutation({
-    mutationFn: ({ reservationId, coachId }: { reservationId: number; coachId: number }) => updateOrder(order.id, {
-      action: 'save',
-      reservation_updates: [{ reservation_id: reservationId, coach_id: coachId }],
-    }),
-    onSuccess: async (response) => {
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ['admin', 'orders'] }),
-        qc.invalidateQueries({ queryKey: ['admin', 'bookings'] }),
-      ])
-      notify.success(response.msg)
+  const restoreDesignatedCoach = useMutation({
+    retry: false,
+    mutationFn: ({ reservationId, coachId }: { reservationId: number; coachId: number }) =>
+      restoreOrderDesignatedCoach(order.id, reservationId, coachId, allCampuses),
+    onSuccess: ({ data, msg }) => {
+      qc.setQueriesData<Order>({ queryKey: ['admin', 'orders', 'detail', order.id] }, data)
+      qc.setQueriesData<Order>({ queryKey: ['admin', 'orders', order.id], exact: true }, data)
+      qc.setQueriesData<OrdersPageData>({
+        queryKey: ['admin', 'orders'],
+        predicate: ({ queryKey }) => typeof queryKey[2] === 'object',
+      }, (cached) => cached && {
+        ...cached,
+        items: cached.items.map((row) => row.id === data.id ? {
+          ...row, reservations: data.reservations, payment_status: data.payment_status, payment_method: data.payment_method,
+        } : row),
+      })
+      notify.success(msg)
     },
   })
 
@@ -1426,7 +1433,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
             const isSchedulingFailed = r.status === 'auto_assignment_failed' || r.status === 'manual_assignment_needed'
             const isStudentSpecifiedCoach = r.is_preferred_coach
             const importDesignation = r.import_designation
-            const originalCoachId = importDesignation?.coach_id
+            const originalCoachId = importDesignation ? importDesignation.coach_id : r.preferred_coach_id
             const canChangeCourse = canEdit && !['completed', 'cancelled', 'deleted'].includes(r.status) && !r.shared_course_class_id
             const canEditCourse = canChangeCourse && editing
             const canComplete = canEdit && !editing && order.payment_status === 'paid' &&
@@ -1536,16 +1543,6 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                       <li key={booking.id}>{booking.date} {formatTime(booking.start_time)}–{formatTime(booking.end_time)}　匯入時原因：{importDesignation.reasons[booking.id]}</li>
                     ))}
                   </ul>
-                  {canEdit && !editing && typeof originalCoachId === 'number' && (
-                    <button type="button" disabled={assignImportedCoach.isPending}
-                      className="min-h-11 rounded-lg border border-amber-300 px-3 font-medium hover:bg-amber-100 disabled:opacity-50 dark:border-amber-700 dark:hover:bg-amber-900/50"
-                      onClick={() => assignImportedCoach.mutate({ reservationId: r.id, coachId: originalCoachId })}>
-                      指派原指定教練
-                    </button>
-                  )}
-                  {assignImportedCoach.isError && assignImportedCoach.variables?.reservationId === r.id && (
-                    <p role="alert" className="text-red-700 dark:text-red-300">{getOrderResponseMessage(assignImportedCoach.error) || '指派失敗，請重新核對。'}</p>
-                  )}
                   {canEdit && <p className="text-xs">如需更換教練，請使用「修改課程／人數與差額」。</p>}
                 </div>
               )}
@@ -1556,6 +1553,16 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow }
                     ? '這筆訂單已付款，但課程尚未排課成功。請由行政重新指派可用教練，原付款紀錄保留，不需重複付款。'
                     : '這筆課程尚未排課成功。請先由行政確認可用教練與訂單付款狀態，再安排排課或調整日期。'}
                   {r.designated_coach_check && <DesignatedCoachCheck check={r.designated_coach_check} />}
+                  {canEdit && !editing && r.can_restore_designated_coach && typeof originalCoachId === 'number' && (
+                    <button type="button" disabled={restoreDesignatedCoach.isPending}
+                      className="mt-2 min-h-11 rounded-lg border border-current px-3 font-medium hover:bg-red-100 disabled:opacity-50 dark:hover:bg-red-900/30"
+                      onClick={() => restoreDesignatedCoach.mutate({ reservationId: r.id, coachId: originalCoachId })}>
+                      指回原指定教練
+                    </button>
+                  )}
+                  {restoreDesignatedCoach.isError && restoreDesignatedCoach.variables?.reservationId === r.id && (
+                    <p role="alert" className="mt-2 font-medium">{getOrderResponseMessage(restoreDesignatedCoach.error) || '指派失敗，請重新核對。'}</p>
+                  )}
                 </div>
               )}
               {r.status === 'manually_assigned' && <p className="mt-3 rounded-lg bg-violet-50 p-3 text-sm leading-6 text-violet-800 dark:bg-violet-900/20 dark:text-violet-200">人工排定會保留現有教練。其他訂單自動排課時也會保留這個安排。要重新安排，請用這張訂單的「修改排課」。</p>}
