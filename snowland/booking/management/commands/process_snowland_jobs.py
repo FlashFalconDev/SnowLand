@@ -199,6 +199,10 @@ class Command(BaseCommand):
                 return 0, 0
         if dry_run:
             return 1, 0
+        return self._transmit(delivery, now)
+
+    def _transmit(self, delivery, now):
+        """Render and send one delivery that already passed every check, then record sent or failed."""
         try:
             # Tenant templates can mention insurance even when the only outstanding
             # document for this recipient is an exempt learner's waiver.
