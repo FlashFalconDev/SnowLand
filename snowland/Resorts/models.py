@@ -417,3 +417,21 @@ class EquipmentAssistanceTimeSlot(models.Model):
 
     def __str__(self):
         return f"{self.resort.display_name}: {self.display_label()}"
+
+
+from django.db.models import ProtectedError, Q  # noqa: E402
+from django.db.models.signals import pre_delete  # noqa: E402
+from django.dispatch import receiver  # noqa: E402
+
+
+def resort_in_use_by_orders(resort):
+    from booking.models import Reservation
+    return Reservation.objects.filter(Q(resort=resort) | Q(billing_resort=resort))
+
+
+@receiver(pre_delete, sender=Resorts)
+def protect_resort_used_by_orders(sender, instance, **kwargs):
+    """A resort that orders (or their billing history) point at can never be deleted, whichever way it is tried."""
+    used = resort_in_use_by_orders(instance)
+    if used.exists():
+        raise ProtectedError('此雪場已有訂單或帳算紀錄，無法刪除；請保留雪場以維持歷史資料', set(used[:5]))

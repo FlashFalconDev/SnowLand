@@ -17,7 +17,7 @@ from booking.amendment_workflow import active_refunds
 from booking.course_documents import capture_course_documents, save_course_documents
 from booking.operations import (
     order_snapshot, outstanding_amendments, record_order_revision, reset_rescheduled_assessment,
-    resolve_payment_account, sync_group_payment_window, sync_pending_assessment_coach,
+    account_resort_ids, resolve_payment_account, sync_group_payment_window, sync_pending_assessment_coach,
 )
 from .manual_notifications import NotificationConflict
 from .order_amendments import (
@@ -213,8 +213,7 @@ def confirm_order_amendment(request,group_id,data,scope):
     except ValueError as error:raise serializers.ValidationError({'settlement':str(error)})
     balance,status,settlement=outcome['balance'],outcome['status'],outcome['settlement']
     destinations = {item['reservation_id']: item['resort_id'] for item in quote['items']}
-    resort_ids = [destinations.get(pk, row.resort_id) for pk,row in reservations.items()
-                  if row.resort_id and row.status not in {'cancelled','deleted'}] if moves else None
+    resort_ids = account_resort_ids(reservations.values(), destinations, skip_closed=True) if moves else None
     bank=resolve_payment_account(group, resort_ids=resort_ids) if balance>0 and not settlement else None
     bank_snapshot={key:getattr(bank,key) for key in ['name','bank_name','bank_branch','account_number','account_holder','overseas_details']} if bank else {}
     if settlement and settlement['balance_amount']>0:

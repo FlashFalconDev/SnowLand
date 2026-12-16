@@ -24,6 +24,7 @@ import { orderListStudentName } from '../orderListStudentName'
 import { ExpiredOrderRecoveryPanel } from '../components/ExpiredOrderRecoveryPanel'
 import { openDashboardRefreshChannel } from '../dashboardRefresh'
 import OrderAmendmentDialog from '../components/OrderAmendmentDialog'
+import CompletedResortCorrection, { canCorrectCompletedResort } from '../components/CompletedResortCorrection'
 import AmendmentBalancesPanel, { amendmentBalanceLabel } from '../components/AmendmentBalancesPanel'
 import OrderCurrencySummary from '../components/OrderCurrencySummary'
 import OrderMarketingSource from '../components/OrderMarketingSource'
@@ -1575,6 +1576,9 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
                 </div> : <button onClick={() => setConfirmCompletionId(r.id)} className="mt-3 min-h-11 rounded-lg bg-violet-600 px-3 py-2 text-sm font-semibold text-white">標記課程完成</button>}
               </div>}
               {r.status === 'completed' && <p className="mt-3 rounded-lg bg-emerald-50 p-3 text-sm text-emerald-800 dark:bg-emerald-900/20 dark:text-emerald-200">已確認完課；時段與教練已鎖定，評量可在「學習評量」查看，教練時數可在「薪資結算」計算。</p>}
+              {canCorrectCompletedResort(canEdit && !editing, r.status, r.shared_course_class_id) && (
+                <CompletedResortCorrection orderId={order.id} reservationId={r.id} resortName={r.resort} />
+              )}
 
               {r.bookings.length > 0 && (
                 <div className="mt-3">

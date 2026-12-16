@@ -13,7 +13,7 @@ from rest_framework.parsers import MultiPartParser
 from rest_framework.response import Response
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework import status
-from rest_framework.exceptions import PermissionDenied, ValidationError, NotFound
+from rest_framework.exceptions import MethodNotAllowed, PermissionDenied, ValidationError, NotFound
 from rest_framework.fields import CharField, IntegerField
 from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.auth import authenticate, login, logout
@@ -77,7 +77,8 @@ from booking.models import (
 from booking.payment_access import PAYMENT_LINK_MAX_AGE, payment_url_for_group
 from booking.operations import (
     COURSE_COMPLETION_STATUSES, UNREJECTED_TRANSFER_REPORT, CourseCompletionError, coach_course_reservations,
-    confirm_course_completion, course_completion_block_reason, evaluation_draft_block_reason, evaluation_end_block_reason,
+    completed_resort_block_reason, completed_resort_options, confirm_course_completion, correct_completed_resort, course_completion_block_reason,
+    evaluation_draft_block_reason, evaluation_end_block_reason,
     reset_rescheduled_assessment, sync_pending_assessment_coach, transfer_report_rejection_data,
 )
 from booking.order_dates import effective_date_range, with_effective_ordered_at
@@ -1359,7 +1360,7 @@ class ResortAdminViewSet(ModelViewSet):
 
     def perform_destroy(self, instance):
         self._require_unshared_resort(instance)
-        if (Reservation.objects.filter(resort=instance).exists()
+        if (Reservation.objects.filter(Q(resort=instance) | Q(billing_resort=instance)).exists()
                 or instance.shared_course_classes.exists()
                 or instance.courses.exists()):
             raise ValidationError('此雪場已有訂單或課程紀錄，無法刪除；請保留雪場以維持歷史資料')
@@ -2789,6 +2790,54 @@ class OrderAdminViewSet(ModelViewSet):
     def complete_course(self, request, *args, **kwargs):
         group = self.get_object()
         return _complete_course_response(request, group.pk, request.data.get('reservation_id'))
+
+    @staticmethod
+    def _correction_campus_ids(request):
+        """Campuses the operator manages, ignoring the X-Campus-ID view filter (same tenant, active only)."""
+        accessible, can_view_all = _campus_scope_for_user(request.user, request.tenant)
+        if can_view_all:  # a resort that also belongs to a paused campus must not block an all-campus operator
+            return set(Campus.objects.filter(client=request.tenant).values_list('id', flat=True))
+        return set(accessible.values_list('id', flat=True))
+
+    @action(detail=True, methods=['get', 'post'], url_path='correct-course-resort')
+    def correct_course_resort(self, request, *args, **kwargs):
+        """List (GET/HEAD) or apply (POST only) the actual-resort correction for one completed lesson group."""
+        from django.middleware.csrf import get_token
+        from rest_framework.authentication import SessionAuthentication
+        if request.method in ('GET', 'HEAD'):
+            get_token(request._request)
+            group = self.get_object()
+            reservation = group.reservations.live().filter(pk=request.query_params.get('reservation_id') or 0).first()
+            if reservation is None:
+                return Response({'code': 404, 'msg': '此訂單沒有這門課程'}, status=404)
+            blocked = completed_resort_block_reason(group)
+            if blocked:
+                return Response({'code': 200, 'data': {'resorts': [], 'blocked_reason': blocked}})
+            accessible = self._correction_campus_ids(request)
+            return Response({'code': 200, 'data': {'resorts': [
+                {'id': resort.pk, 'name': resort.display_name,
+                 'campus_names': [campus.name for campus in resort.campuses.all()]}
+                for resort in completed_resort_options(group, reservation, accessible).prefetch_related('campuses')
+            ]}})
+        if request.method != 'POST':
+            raise MethodNotAllowed(request.method)
+        SessionAuthentication().enforce_csrf(request)
+        group = self.get_object()
+        try:
+            result = correct_completed_resort(
+                group.pk, request.data.get('reservation_id'), request.data.get('resort_id'),
+                tenant=request.tenant, actor=request.user, reason=request.data.get('reason'),
+                accessible_campus_ids=self._correction_campus_ids(request),
+            )
+        except CourseCompletionError as exc:
+            return Response({'code': 400, 'msg': str(exc)}, status=400)
+        if result is None:
+            return Response({'code': 404, 'msg': '此訂單沒有這門課程'}, status=404)
+        resort, message = result
+        return Response({'code': 200, 'msg': message, 'data': {
+            'reservation_id': int(request.data.get('reservation_id')),
+            'resort': {'id': resort.pk, 'name': resort.display_name},
+        }})
 
     @action(detail=True, methods=['get'], url_path='refund-preview')
     def refund_preview(self, request, *args, **kwargs):
@@ -6389,7 +6438,8 @@ def dashboard_stats(request, client_code):
 
     accessible_resorts = Resorts.objects.filter(client=tenant)
     if not request.can_view_all_campuses or request.selected_campus_id is not None:
-        history = exclude_test_orders(Reservation.objects.live(), 'group').filter(group__client=tenant, group__campus_id__in=campus_ids).values('resort_id')
+        history = exclude_test_orders(Reservation.objects.live(), 'group').filter(group__client=tenant, group__campus_id__in=campus_ids)
+        history = list(history.values_list('resort_id', flat=True)) + list(history.exclude(billing_resort=None).values_list('billing_resort_id', flat=True))
         accessible_resorts = accessible_resorts.filter(Q(campuses__id__in=campus_ids) | Q(pk__in=history)).distinct()
     resort_options = list(accessible_resorts.order_by('id').values('id', 'display_name'))
     resort_names = {item['id']: item['display_name'] for item in resort_options}
@@ -6403,8 +6453,9 @@ def dashboard_stats(request, client_code):
             return Response({'code': 400, 'msg': '請選擇有效雪場'}, status=400)
         if resort_id not in resort_names:
             return Response({'code': 403, 'msg': '無權查看此雪場的統計'}, status=403)
-        groups = groups.filter(pk__in=Reservation.objects.live().filter(resort_id=resort_id)
-                               .exclude(status__in=('cancelled', 'deleted')).values('group_id'))
+        # Revenue follows the resort the order was billed under (corrected orders keep their original one).
+        groups = groups.filter(pk__in=Reservation.objects.live().annotate(billing_key=Case(When(billing_resort_fixed=True, then=F('billing_resort')), default=F('resort')))
+                               .filter(billing_key=resort_id).exclude(status__in=('cancelled', 'deleted')).values('group_id'))
 
     from booking.operations import prefetch_order_activity
     groups = list(prefetch_order_activity(groups.select_related('campus', 'user')))
@@ -6416,7 +6467,7 @@ def dashboard_stats(request, client_code):
         payment = max(g.payments.all(), key=lambda p: (p.created_at, p.pk), default=None)
         if (reservations and payment and payment.status == 'paid'
                 and all(r.status == 'completed' and r.bookings.all() for r in reservations)):
-            recognized_orders[g.pk] = [r for r in reservations if not resort_id or r.resort_id == resort_id]
+            recognized_orders[g.pk] = [r for r in reservations if not resort_id or r.billing_resort_key == resort_id]
     revenue_by_group = {
         pk: sum(r.payment_amount or 0 for r in reservations)
         for pk, reservations in recognized_orders.items()
@@ -6497,7 +6548,7 @@ def dashboard_stats(request, client_code):
         if not restricted_order_details:
             p = max(g.payments.all(), key=lambda p: (p.created_at, p.pk), default=None)
             item['amount'] = sum((r.payment_amount or 0) for r in g.reservations.all()
-                                 if r.status not in ('cancelled', 'deleted') and (not resort_id or r.resort_id == resort_id))
+                                 if r.status not in ('cancelled', 'deleted') and (not resort_id or r.billing_resort_key == resort_id))
             item['status'] = p.status if p else 'unpaid'
         recent_orders.append(item)
 

@@ -161,6 +161,10 @@ def _saved_field_names(model, form):
 class ReservationAdmin(ArchivedOrderAdmin):
     form = RenderedValueGuardForm
 
+    def get_readonly_fields(self, request, obj=None):
+        # Billing resort decides revenue and the payment account; only the correction flow may write it.
+        return [*super().get_readonly_fields(request, obj), 'billing_resort', 'billing_resort_fixed']
+
     def save_model(self, request, obj, form, change):
         if not change:
             return super().save_model(request, obj, form, change)

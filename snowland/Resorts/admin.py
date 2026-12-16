@@ -1,5 +1,6 @@
 from django.contrib import admin
 from .models import *
+from .models import resort_in_use_by_orders
 
 class ResortFeeInline(admin.TabularInline):
     """在雪場管理頁面中內嵌顯示費用設定"""
@@ -40,6 +41,13 @@ class ResortsAdmin(admin.ModelAdmin):
     
     inlines = [ResortFeeInline, EquipmentRentalItemInline, EquipmentAssistanceTimeSlotInline]
     
+    def get_deleted_objects(self, objs, request):
+        deleted, model_count, perms_needed, protected = super().get_deleted_objects(objs, request)
+        for obj in objs:
+            if resort_in_use_by_orders(obj).exists():
+                protected.append(f'雪場「{obj}」已有訂單或帳算紀錄，無法刪除')
+        return deleted, model_count, perms_needed, protected
+
     def get_fee_count(self, obj):
         """顯示該雪場的費用設定數量"""
         count = obj.fees.filter(is_active=True).count()

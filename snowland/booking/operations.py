@@ -9,7 +9,7 @@ from django.db.models import Prefetch, Q
 from django.utils import timezone
 from django.shortcuts import get_object_or_404
 
-from Resorts.models import OperatingPolicy, PaymentAccount
+from Resorts.models import Campus, OperatingPolicy, PaymentAccount, Resorts
 
 from .models import (
     Booking, CancellationRequest, CourseEvaluation, NotificationDelivery, OrderAmendment, OrderLoyalty, OrderRevision, Payment,
@@ -143,6 +143,108 @@ def confirm_course_completion(group_id, reservation_id, *, tenant, actor, as_coa
     return '課程已完成，評量與薪資時數已可處理'
 
 
+FOREIGN_CORRECTION_BLOCK = '外幣訂單目前不支援更正實際授課雪場（收款帳戶與外幣金額依訂單付款快照固定），請改由行政人員處理'
+
+
+UNSETTLED_CORRECTION_BLOCK = '請先收完款再更正：此訂單尚未付清，或還有待收款／待退款（含改單差額待補、待退）'
+
+
+def completed_resort_block_reason(group):
+    """Why this order cannot be corrected ('' when it can): TWD orders only, fully paid, nothing left to collect or refund."""
+    from .currency import foreign_currency
+    if foreign_currency((group.currency_snapshot or {}).get('currency')):
+        return FOREIGN_CORRECTION_BLOCK
+    payment = group.latest_live_payment()
+    if (payment is None or payment.status != 'paid' or outstanding_amendments(group).exists()
+            or group.cancellation_requests.filter(status__in=('requested', 'approved')).exists()):
+        return UNSETTLED_CORRECTION_BLOCK
+    return ''
+
+
+def completed_resort_options(group, reservation, accessible_campus_ids=None):
+    """Resorts a completed lesson can be corrected to (same tenant).
+
+    The operator must manage the order's original campus *and* every campus the target resort belongs to
+    (``accessible_campus_ids``); otherwise nothing is offered, so campus names of others never leak.
+    Only the actual resort is recorded; the order's campus, price and payment never move.
+    """
+    accessible = set(accessible_campus_ids or ())
+    if not group.campus_id or group.campus_id not in accessible:
+        return Resorts.objects.none()
+    outside = Campus.objects.filter(client_id=group.client_id).exclude(pk__in=accessible).values('pk')
+    return Resorts.objects.filter(
+        client_id=group.client_id, campuses__in=accessible,
+    ).exclude(
+        pk__in=Resorts.objects.filter(campuses__in=outside).values('pk'),
+    ).exclude(pk=reservation.resort_id).order_by('display_order', 'id').distinct()
+
+
+@transaction.atomic
+def correct_completed_resort(group_id, reservation_id, resort_id, *, tenant, actor, reason, accessible_campus_ids=None):
+    """Fix the resort a finished lesson group was really taught at.
+
+    Only ``Reservation.resort`` changes (cross-campus allowed for operators who manage both campuses).
+    The order's campus, payable, payments, bonuses, payroll, lessons, coach and template stay as they were;
+    the correction is recorded as an order revision with no amount difference.
+
+    Lock order matches the normal order amendment (order group, then its reservations, then resort rows),
+    and resort rows are taken by ascending pk, so a correction racing an amendment of the same order, or two
+    orders swapping resorts, queue up instead of deadlocking. No retry is needed or added.
+    """
+    group = get_object_or_404(ReservationGroup.objects.live().select_for_update(), pk=group_id, client=tenant)
+    reservations = {row.pk: row for row in group.reservations.live().select_for_update().order_by('pk')}
+    reservation = reservations.get(int(reservation_id)) if str(reservation_id).isdigit() else None
+    if reservation is None:
+        return None
+    lock_ids = sorted({value for value in (reservation.resort_id, int(resort_id) if str(resort_id).isdigit() else None) if value})
+    if lock_ids:
+        list(Resorts.objects.select_for_update().filter(pk__in=lock_ids).order_by('pk').values_list('pk', flat=True))
+    if reservation.status != 'completed':
+        raise CourseCompletionError('只有已確認完課的課程組可以更正實際雪場；未完課請用「修改排課」或改單')
+    if reservation.shared_course_class_id:
+        raise CourseCompletionError('跨訂單團體班請使用整班調整，不能在單一訂單更正雪場')
+    if completed_resort_block_reason(group):
+        raise CourseCompletionError(completed_resort_block_reason(group))
+    reason = str(reason or '').strip()
+    if not reason:
+        raise CourseCompletionError('請填寫更正原因')
+    if len(reason) > 200:
+        raise CourseCompletionError('更正原因請在200字以內')
+    resort = completed_resort_options(group, reservation, accessible_campus_ids).filter(pk=resort_id).first() if str(resort_id).isdigit() else None
+    if resort is None:
+        raise CourseCompletionError('請選擇您有權限的校區內、且與目前不同的雪場')
+
+    previous = reservation.resort
+    update_fields = ['resort']
+    if not reservation.billing_resort_fixed:
+        # First correction: revenue stays booked under the resort the order was sold for (none if it had none).
+        reservation.billing_resort = previous
+        reservation.billing_resort_fixed = True
+        update_fields += ['billing_resort', 'billing_resort_fixed']
+    reservation.resort = resort
+    # Prices and the completion state stay as they are, so skip the fee recalculation.
+    reservation.save(update_fields=update_fields, recalculate_fees=False)
+    previous_name = previous.display_name if previous else '未填雪場'
+    record_order_revision(
+        group, user=actor, reason=f'更正實際授課雪場：{previous_name} → {resort.display_name}（{reason}）',
+        previous_total=_live_order_total(group),
+        import_metadata={'resort_correction': {
+            'reservation_id': reservation.pk,
+            'from_resort_id': previous.pk if previous else None, 'from_resort_name': previous_name,
+            'to_resort_id': resort.pk, 'to_resort_name': resort.display_name, 'reason': reason,
+            'billing_resort_id': reservation.billing_resort_id,
+        }},
+    )
+    return resort, f'已將實際授課雪場更正為 {resort.display_name}；完課、付款與金額維持原樣'
+
+
+def _live_order_total(group):
+    return sum(
+        value for value in group.reservations.live().exclude(status__in=('deleted', 'cancelled'))
+        .values_list('payment_amount', flat=True)
+    )
+
+
 def prefetch_order_activity(groups):
     """Populate the reverse caches used when calculating completed-order revenue."""
     reservations = Reservation.objects.live().prefetch_related(
@@ -178,10 +280,29 @@ def get_operating_policy(group):
     return OperatingPolicy.objects.filter(client=group.client, campus__isnull=True).first() or OperatingPolicy.objects.create(client=group.client)
 
 
+def account_resort_ids(reservations, destinations=None, *, skip_closed=False):
+    """Resorts that decide the payment account.
+
+    Uncorrected orders (``billing_resort_fixed`` False) behave exactly as before the correction feature:
+    their current resort counts, ``destinations`` (reservation pk -> resort an amendment is moving it to)
+    applies, and cancelled groups count unless the caller asks ``skip_closed`` (the amendment path does).
+    Only corrected orders use the billing resort, never the corrected actual one.
+    """
+    destinations = destinations or {}
+    ids = []
+    for row in reservations:
+        if skip_closed and row.status in ('cancelled', 'deleted'):
+            continue
+        key = row.billing_resort_id if row.billing_resort_fixed else destinations.get(row.pk, row.resort_id)
+        if key:
+            ids.append(key)
+    return ids
+
+
 def resolve_payment_account(group, *, currency=None, lock=False, resort_ids=None):
     currency = currency or (group.currency_snapshot or {}).get('currency', 'TWD')
     if resort_ids is None:
-        resort_ids = list(group.reservations.live().exclude(resort_id=None).values_list('resort_id', flat=True))
+        resort_ids = account_resort_ids(group.reservations.live())
     candidates = PaymentAccount.objects.filter(client=group.client, is_active=True, currency=currency)
     if lock:
         candidates = candidates.select_for_update()
