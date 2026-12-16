@@ -1936,6 +1936,11 @@ class OrderImportTests(ImportFixtures, TestCase):
         self.assertEqual([(item['level'], item['code'], item['columns']) for item in issues],
                          [('warning', 'posting_date_pending', [POSTED])])
         self.assertEqual(issues[0]['message_zh'], '入帳日未填，之後請補')
+        for method, expected in [('匯款轉帳', 'posting_date_pending'), ('credit_card', None), (None, 'required')]:
+            with self.subTest(method=method):
+                codes = [item['code'] for item in self.preview(self.row(**{METHOD: method}))['row_results']]
+                self.assertEqual('posting_date_pending' in codes, expected == 'posting_date_pending')
+                self.assertEqual('required' in codes, expected == 'required')
         dated = self.preview(self.row(**{POSTED: date.today()}))['row_results']
         self.assertEqual([item['code'] for item in dated], ['ok'])
         self.flags(manual_payment_posting_date_mode='optional')
