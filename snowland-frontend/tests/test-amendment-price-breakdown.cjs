@@ -69,8 +69,8 @@ assert.match(dialog, /openMenu\('coaches'\)/)
 assert.match(dialog, /openMenu\('templates', course\.booking_id/)
 assert.doesNotMatch(dialog, /refetchInterval/)
 // The designation difference is priced only after the user ticks it, for that one coach.
-assert.match(dialog, /if\(event\.target\.checked\)openMenu\('coach_reprice',undefined,draft\.preferred_coach_id/)
-assert.equal(dialog.split("openMenu('coach_reprice'").length - 1, 1) // only the tick asks, never a menu
+assert.match(dialog, /if\(event\.target\.checked\)startReprice\(\)/)
+assert.equal(dialog.split("openMenu('coach_reprice'").length - 1, 0) // only the tick asks, never a menu
 const api = fs.readFileSync(path.join(__dirname, '../src/admin/api/orders.ts'), 'utf8')
 assert.match(api, /coach_id: coachId/)
 for (const tag of ["priceTag(optionPrices?.equipment", 'templateTag(course, template.id)', 'optionPrices?.coaches?.[String(coach.id)]', '{repriceTag}']) {
