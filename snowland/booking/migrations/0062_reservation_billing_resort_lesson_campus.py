@@ -7,7 +7,7 @@ class Migration(migrations.Migration):
 
     dependencies = [
         ('Resorts', '0008_campus_operatingpolicy_paymentaccount_and_more'),
-        ('booking', '0060_reservation_requires_support_confirmation'),
+        ('booking', '0061_insurance_extra_day'),
     ]
 
     operations = [
