@@ -719,11 +719,12 @@ export async function completeOrderCourse(orderId: number, reservationId: number
 
 export interface CompletedResortOption { id: number; name: string; campus_names?: string[] }
 export interface CorrectedResortResp { code: number; msg: string; data: { reservation_id: number; resort: { id: number; name: string } } }
-export async function fetchCompletedResortOptions(orderId: number, reservationId: number): Promise<CompletedResortOption[]> {
+export interface CompletedResortOptions { resorts: CompletedResortOption[]; blocked_reason?: string }
+export async function fetchCompletedResortOptions(orderId: number, reservationId: number): Promise<CompletedResortOptions> {
   const result = await adminApi.get(`/orders/${orderId}/correct-course-resort/`, {
     params: { reservation_id: reservationId },
-  }) as unknown as { data: { resorts: CompletedResortOption[] } }
-  return result.data.resorts
+  }) as unknown as { data: CompletedResortOptions }
+  return result.data
 }
 export async function correctCompletedCourseResort(
   orderId: number, input: { reservation_id: number; resort_id: number; reason: string },

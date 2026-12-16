@@ -49,7 +49,11 @@ export default function CompletedResortCorrection({ orderId, reservationId, reso
 
   const load = useMutation({
     mutationFn: () => fetchCompletedResortOptions(orderId, reservationId),
-    onSuccess: rows => { setOptions(rows); setLoadError(''); setOpen(true) },
+    onSuccess: result => {
+      // 外幣單不支援更正：不開表單，直接在按鈕下寫出原因。
+      if (result.blocked_reason) { setLoadError(result.blocked_reason); return }
+      setOptions(result.resorts); setLoadError(''); setOpen(true)
+    },
     onError: (error: any) => setLoadError(error?.response?.data?.msg || error?.response?.data?.detail || '無法取得雪場清單，請再按一次「更正實際授課雪場」'),
   })
   const save = useMutation({

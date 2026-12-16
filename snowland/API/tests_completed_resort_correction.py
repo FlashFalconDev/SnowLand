@@ -370,61 +370,109 @@ class CrossCampusResortCorrectionTests(CompletedResortCorrectionTests):
         self.assertTrue(fired)
         self.assertEqual(self.shown_account(), '111')
 
-    def make_jpy_order(self):
-        """JPY order whose stored snapshot says 111, while the resort-matched JPY account now would be 333."""
-        def jpy(name, number, resort):
-            account = self.make_account(name, number, resort)
-            PaymentAccount.objects.filter(pk=account.pk).update(currency='JPY')
-            return account
-        self.jpy_a, self.jpy_c = jpy('日幣 A', '111', self.resort_a), jpy('日幣 C', '333', self.resort_a2)
+    def make_foreign_order(self, code='JPY', *, bank_number='111'):
+        """Foreign order: stored snapshot account (disabled later by tests) plus a resort-matched account."""
+        stored = self.make_account(f'{code} 舊', bank_number, self.resort_a)
+        PaymentAccount.objects.filter(pk=stored.pk).update(currency=code)
         self.group.currency_snapshot = {
-            'currency': 'JPY', 'base_currency': 'TWD', 'rate': '4.00000000', 'base_amount': 1000, 'amount': 4000,
-            'bank_info': {'account_id': self.jpy_a.pk, 'bank_name': '銀行', 'bank_branch': '分行',
-                          'bank_account_number': '111', 'bank_account_holder': '戶名'}}
+            'currency': code, 'base_currency': 'TWD', 'rate': '4.00000000', 'base_amount': 1000, 'amount': 4000,
+            'bank_info': {'account_id': stored.pk, 'bank_name': '銀行', 'bank_branch': '分行',
+                          'bank_account_number': bank_number, 'bank_account_holder': '戶名'}}
         self.group.save(update_fields=['currency_snapshot'])
-        self.payment.payment_account = self.jpy_a
-        self.payment.save(update_fields=['payment_account'])
-        Reservation.objects.filter(group=self.group).update(resort=self.resort_a2)  # now matches 333
+        self.payment.payment_account = None
+        self.payment.status = 'unpaid'
+        self.payment.save(update_fields=['payment_account', 'status'])
+        return stored
 
-    def test_foreign_order_keeps_the_stored_payment_snapshot_account_after_correction(self):
-        from booking.operations import correction_payment_account, resolve_payment_account
-        self.make_jpy_order()
-        self.assertEqual(self.shown_account(), '111')
-        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
-        self.assertEqual(self.shown_account(), '111')
-        self.assertEqual(resolve_payment_account(self.group).account_number, '111')
-        self.assertFalse(correction_payment_account(self.group)[0])  # nothing extra is frozen for foreign orders
-        self.assertEqual(self.post(self.both, resort_id=self.resort_a.pk, reason='再更正').status_code, 200)
-        self.assertEqual(resolve_payment_account(self.group).account_number, '111')
+    def swap_for_same_data_account(self, stored, code):
+        replacement = self.make_account(f'{code} 新', stored.account_number, self.resort_a)
+        PaymentAccount.objects.filter(pk=replacement.pk).update(currency=code)
+        PaymentAccount.objects.filter(pk=stored.pk).update(is_active=False)
+        return replacement
 
-    def test_foreign_order_new_payment_record_uses_the_snapshot_account(self):
-        from booking.operations import sync_group_payment_window
-        self.make_jpy_order()
-        self.payment.delete()
-        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
-        self.assertEqual(sync_group_payment_window(self.group).payment_account.account_number, '111')
-
-    def test_every_foreign_currency_follows_its_stored_snapshot_account(self):
+    def test_foreign_currency_orders_cannot_be_corrected(self):
         from booking.currency import PAYMENT_CURRENCY_CODES
-        from booking.operations import resolve_payment_account
+        from booking.models import OrderRevision
         for code in PAYMENT_CURRENCY_CODES[1:]:
             with self.subTest(currency=code):
-                first = self.make_account(f'{code} A', '111', self.resort_a)
-                second = self.make_account(f'{code} C', '333', self.resort_a2)
-                PaymentAccount.objects.filter(pk__in=[first.pk, second.pk]).update(currency=code)
-                self.group.currency_snapshot = {'currency': code, 'bank_info': {'account_id': first.pk}}
-                self.group.save(update_fields=['currency_snapshot'])
-                Reservation.objects.filter(group=self.group).update(resort=self.resort_a2)
-                self.assertEqual(resolve_payment_account(self.group).account_number, '111')
-                self.assertEqual(resolve_payment_account(self.group, resort_ids=[self.resort_a2.pk]).account_number, '333')
+                self.make_foreign_order(code)
+                revisions = OrderRevision.objects.filter(group=self.group).count()
+                response = self.post(self.both, resort_id=self.resort_b.pk)
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertIn('外幣', response.data['msg'])
+                self.assertIn('不支援', response.data['msg'])
+                self.done.refresh_from_db()
+                self.assertEqual(self.done.resort_id, self.resort_a.pk)
+                self.assertFalse(self.done.billing_resort_fixed)
+                self.assertEqual(OrderRevision.objects.filter(group=self.group).count(), revisions)
 
-    def test_foreign_order_amendment_allowed_before_still_allowed_after_correction(self):
+    def test_foreign_order_options_explain_why_nothing_can_be_picked(self):
+        self.make_foreign_order('JPY')
+        listed = self.api(self.both).get(self.url, {'reservation_id': self.done.pk})
+        self.assertEqual(listed.status_code, 200, listed.data)
+        self.assertEqual(listed.data['data']['resorts'], [])
+        self.assertIn('外幣', listed.data['data']['blocked_reason'])
+        self.make_foreign_order('TWD')
+        self.group.currency_snapshot = {}
+        self.group.save(update_fields=['currency_snapshot'])
+        listed = self.api(self.both).get(self.url, {'reservation_id': self.done.pk})
+        self.assertNotIn('blocked_reason', listed.data['data'])
+        self.assertTrue(listed.data['data']['resorts'])
+
+    def test_foreign_order_disabled_account_replaced_by_same_data_account_can_still_be_amended(self):
         from API.order_amendment_resorts import payment_resort_review
-        self.make_jpy_order()
-        Reservation.objects.filter(group=self.group).update(resort=self.resort_a)
-        self.assertTrue(payment_resort_review(self.group, [self.resort_a.pk]))  # allowed before the correction
-        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
+        stored = self.make_foreign_order('JPY')
+        self.swap_for_same_data_account(stored, 'JPY')
         self.assertTrue(payment_resort_review(self.group, [self.resort_a.pk]))
+
+    def test_foreign_order_payment_record_behaves_as_before_when_snapshot_account_is_gone(self):
+        from booking.operations import resolve_payment_account, sync_group_payment_window
+        stored = self.make_foreign_order('JPY')
+        replacement = self.swap_for_same_data_account(stored, 'JPY')
+        self.assertEqual(resolve_payment_account(self.group).pk, replacement.pk)
+        self.payment.delete()
+        self.assertEqual(sync_group_payment_window(self.group).payment_account_id, replacement.pk)
+        stored.delete()
+        Payment.all_objects.filter(reservation_group=self.group).delete()
+        self.assertEqual(sync_group_payment_window(self.group).payment_account_id, replacement.pk)
+
+    def test_foreign_order_account_choice_ignores_the_snapshot_account_like_before(self):
+        from booking.operations import resolve_payment_account
+        self.make_foreign_order('JPY')
+        other = self.make_account('日幣 C', '333', self.resort_a2)
+        PaymentAccount.objects.filter(pk=other.pk).update(currency='JPY')
+        Reservation.objects.filter(group=self.group).update(resort=self.resort_a2)
+        self.assertEqual(resolve_payment_account(self.group).account_number, '333')
+
+    def freeze_twd_account_then_swap(self):
+        """TWD order corrected once (frozen 111), then 111 is disabled and replaced by same-data account."""
+        self.payment.payment_account = None
+        self.payment.save(update_fields=['payment_account'])
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
+        replacement = self.make_account('台幣 新', '111', self.resort_a)
+        PaymentAccount.objects.filter(pk=self.account_a.pk).update(is_active=False)
+        return replacement
+
+    def test_twd_order_disabled_account_replaced_by_same_data_account_can_still_be_amended_after_correction(self):
+        from API.order_amendment_resorts import payment_resort_review
+        self.pending.delete()
+        self.payment.status = 'unpaid'
+        self.payment.save(update_fields=['status'])
+        self.freeze_twd_account_then_swap()
+        # frozen account is disabled: falls back to the pool of the current resort exactly like an uncorrected order
+        self.assertEqual(self.shown_account(), '222')
+        self.assertTrue(payment_resort_review(self.group, [self.resort_b.pk]))
+
+    def test_twd_order_frozen_account_deleted_falls_back_like_a_normal_order(self):
+        from booking.operations import sync_group_payment_window
+        self.pending.delete()
+        self.payment.status = 'unpaid'
+        self.payment.save(update_fields=['status'])
+        self.freeze_twd_account_then_swap()
+        self.account_a.delete()
+        self.payment.delete()
+        self.assertEqual(self.shown_account(), '222')
+        self.assertEqual(sync_group_payment_window(self.group).payment_account_id, self.account_b.pk)
 
     def test_normal_amendment_after_correction_never_moves_an_unpaid_orders_account_silently(self):
         from API.order_amendment_resorts import payment_resort_review

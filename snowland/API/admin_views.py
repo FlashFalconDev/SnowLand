@@ -76,7 +76,7 @@ from booking.models import (
 from booking.payment_access import PAYMENT_LINK_MAX_AGE, payment_url_for_group
 from booking.operations import (
     COURSE_COMPLETION_STATUSES, UNREJECTED_TRANSFER_REPORT, CourseCompletionError, coach_course_reservations,
-    completed_resort_options, confirm_course_completion, correct_completed_resort, course_completion_block_reason,
+    completed_resort_block_reason, completed_resort_options, confirm_course_completion, correct_completed_resort, course_completion_block_reason,
     evaluation_draft_block_reason, evaluation_end_block_reason,
     reset_rescheduled_assessment, sync_pending_assessment_coach, transfer_report_rejection_data,
 )
@@ -2776,6 +2776,9 @@ class OrderAdminViewSet(ModelViewSet):
             reservation = group.reservations.live().filter(pk=request.query_params.get('reservation_id') or 0).first()
             if reservation is None:
                 return Response({'code': 404, 'msg': '此訂單沒有這門課程'}, status=404)
+            blocked = completed_resort_block_reason(group)
+            if blocked:
+                return Response({'code': 200, 'data': {'resorts': [], 'blocked_reason': blocked}})
             accessible = self._correction_campus_ids(request)
             return Response({'code': 200, 'data': {'resorts': [
                 {'id': resort.pk, 'name': resort.display_name,

@@ -54,4 +54,8 @@ assert.match(component, /setQueriesData\(\{ queryKey: \['admin', 'orders'\] \}/)
 // 跨校區：選項顯示所屬校區，文案說明訂單校區與收款帳戶不變。
 assert.match(component, /option\.campus_names\?\.length/)
 assert.match(component, /訂單校區、價格、付款、帳務、薪資、教練與其他組都不會變，客人看到的收款帳戶也維持原單/)
+// 外幣單：後端回 blocked_reason，畫面不開表單，只在按鈕下顯示原因。
+assert.match(api, /blocked_reason\?: string/)
+assert.match(component, /if \(result\.blocked_reason\) \{ setLoadError\(result\.blocked_reason\); return \}/)
+assert.match(component, /<p role="alert"[^>]*>\{loadError\}<\/p>/)
 console.log('completed resort correction ok')

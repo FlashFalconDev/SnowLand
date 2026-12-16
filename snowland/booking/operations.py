@@ -143,6 +143,17 @@ def confirm_course_completion(group_id, reservation_id, *, tenant, actor, as_coa
     return '課程已完成，評量與薪資時數已可處理'
 
 
+FOREIGN_CORRECTION_BLOCK = '外幣訂單目前不支援更正實際授課雪場（收款帳戶與外幣金額依訂單付款快照固定），請改由行政人員處理'
+
+
+def completed_resort_block_reason(group):
+    """Why this order cannot be corrected at all ('' when it can). Only TWD orders are supported."""
+    from .currency import foreign_currency
+    if foreign_currency((group.currency_snapshot or {}).get('currency')):
+        return FOREIGN_CORRECTION_BLOCK
+    return ''
+
+
 def completed_resort_options(group, reservation, accessible_campus_ids=None):
     """Resorts a completed lesson can be corrected to (same tenant).
 
@@ -185,6 +196,8 @@ def correct_completed_resort(group_id, reservation_id, resort_id, *, tenant, act
         raise CourseCompletionError('只有已確認完課的課程組可以更正實際雪場；未完課請用「修改排課」或改單')
     if reservation.shared_course_class_id:
         raise CourseCompletionError('跨訂單團體班請使用整班調整，不能在單一訂單更正雪場')
+    if completed_resort_block_reason(group):
+        raise CourseCompletionError(completed_resort_block_reason(group))
     reason = str(reason or '').strip()
     if not reason:
         raise CourseCompletionError('請填寫更正原因')
@@ -197,13 +210,7 @@ def correct_completed_resort(group_id, reservation_id, resort_id, *, tenant, act
     previous = reservation.resort
     # Freeze what the customer sees before the resort moves (first correction only; later ones keep it).
     frozen, frozen_id = correction_payment_account(group)
-    from .currency import foreign_currency
-    foreign = foreign_currency((group.currency_snapshot or {}).get('currency'))
-    if foreign:
-        # Foreign-currency orders already carry their own payment snapshot (resolve_payment_account follows it),
-        # so no collection account is written here.
-        frozen_id = None
-    elif not frozen:
+    if not frozen:
         # Freeze exactly what the payment page shows right now: the page picks its account with
         # resolve_payment_account(group), so the freeze uses that same function (not the stored Payment row).
         account = resolve_payment_account(group)
@@ -225,7 +232,7 @@ def correct_completed_resort(group_id, reservation_id, resort_id, *, tenant, act
             'reservation_id': reservation.pk,
             'from_resort_id': previous.pk if previous else None, 'from_resort_name': previous_name,
             'to_resort_id': resort.pk, 'to_resort_name': resort.display_name, 'reason': reason,
-            **({} if foreign else {'payment_account_id': frozen_id}),
+            'payment_account_id': frozen_id,
             'billing_resort_id': reservation.billing_resort_id,
         }},
     )
@@ -290,18 +297,7 @@ def correction_payment_account(group):
 
 def resolve_payment_account(group, *, currency=None, lock=False, resort_ids=None):
     currency = currency or (group.currency_snapshot or {}).get('currency', 'TWD')
-    from .currency import foreign_currency
     frozen = False
-    if resort_ids is None and foreign_currency(currency):
-        # Foreign-currency orders keep the account stored in the order's payment snapshot.
-        stored = ((group.currency_snapshot or {}).get('bank_info') or {}).get('account_id')
-        if stored:
-            account = PaymentAccount.objects.filter(client=group.client, pk=stored, currency=currency)
-            if lock:
-                account = account.select_for_update()
-            account = account.first()
-            if account:
-                return account
     if resort_ids is None:
         # Read the resorts first, then the correction marker: a correction commits both in one transaction,
         # so a page that already saw the new resort is guaranteed to see the marker too.
