@@ -1,0 +1,41 @@
+// 已完課單組更正實際雪場：只有已完課、有修改權限、非跨訂單團體班才顯示；不自動重試。
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const ts = require('typescript')
+
+const admin = file => fs.readFileSync(path.join(__dirname, '../src/admin', file), 'utf8')
+const component = admin('components/CompletedResortCorrection.tsx')
+const orders = admin('pages/OrdersPage.tsx')
+const api = admin('api/orders.ts')
+
+const compiled = ts.transpileModule(component.slice(component.indexOf('export function canCorrectCompletedResort'), component.indexOf('const field =')), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText
+const exported = {}
+new Function('exports', compiled)(exported)
+const { canCorrectCompletedResort } = exported
+
+// 已完課且有權限才可更正；未完課、無權限、跨訂單團體班都不顯示。
+assert.equal(canCorrectCompletedResort(true, 'completed', null), true)
+assert.equal(canCorrectCompletedResort(true, 'completed', undefined), true)
+assert.equal(canCorrectCompletedResort(false, 'completed', null), false, '無修改權限')
+for (const status of ['auto_assigned', 'manually_assigned', 'form_filled', 'cancelled', 'deleted']) {
+  assert.equal(canCorrectCompletedResort(true, status, null), false, status)
+}
+assert.equal(canCorrectCompletedResort(true, 'completed', 12), false, '跨訂單團體班')
+
+// OrdersPage 逐組掛上元件，並綁修改權限、非編輯中。多組時每組各自一個按鈕，用該組的 id。
+assert.match(orders, /canCorrectCompletedResort\(canEdit && !editing, r\.status, r\.shared_course_class_id\)/)
+assert.match(orders, /<CompletedResortCorrection orderId=\{order\.id\} reservationId=\{r\.id\}/)
+
+// API：選單用 GET、儲存用 POST，只帶這一組與所選雪場、原因。
+assert.match(api, /get\(`\/orders\/\$\{orderId\}\/correct-course-resort\/`, \{\s*params: \{ reservation_id: reservationId \}/)
+assert.match(api, /post\(`\/orders\/\$\{orderId\}\/correct-course-resort\/`, input\)/)
+
+// 不自動重試／重抓／輪詢：選單由按鈕觸發的 mutation 載入，沒有 useQuery、refetch、interval、reload。
+assert.doesNotMatch(component, /buseQueryb|refetch|setInterval|setTimeout|location\.(reload|href|assign)|retry/)
+assert.match(component, /onClick=\{\(\) => load\.mutate\(\)\}/)
+// 必填原因與雪場，送出前停用按鈕。
+assert.match(component, /disabled=\{save\.isPending \|\| !resortId \|\| !reason\.trim\(\)\}/)
+console.log('completed resort correction ok')

@@ -75,7 +75,8 @@ from booking.models import (
 from booking.payment_access import PAYMENT_LINK_MAX_AGE, payment_url_for_group
 from booking.operations import (
     COURSE_COMPLETION_STATUSES, UNREJECTED_TRANSFER_REPORT, CourseCompletionError, coach_course_reservations,
-    confirm_course_completion, course_completion_block_reason, evaluation_draft_block_reason, evaluation_end_block_reason,
+    completed_resort_options, confirm_course_completion, correct_completed_resort, course_completion_block_reason,
+    evaluation_draft_block_reason, evaluation_end_block_reason,
     reset_rescheduled_assessment, sync_pending_assessment_coach, transfer_report_rejection_data,
 )
 from booking.order_dates import effective_date_range, with_effective_ordered_at
@@ -2681,6 +2682,29 @@ class OrderAdminViewSet(ModelViewSet):
     def complete_course(self, request, *args, **kwargs):
         group = self.get_object()
         return _complete_course_response(request, group.pk, request.data.get('reservation_id'))
+
+    @action(detail=True, methods=['get', 'post'], url_path='correct-course-resort')
+    def correct_course_resort(self, request, *args, **kwargs):
+        """List or apply the actual-resort correction for one completed lesson group."""
+        group = self.get_object()
+        if request.method == 'GET':
+            reservation = group.reservations.live().filter(pk=request.query_params.get('reservation_id') or 0).first()
+            if reservation is None:
+                return Response({'code': 404, 'msg': '此訂單沒有這門課程'}, status=404)
+            return Response({'code': 200, 'data': {'resorts': [
+                {'id': resort.pk, 'name': resort.display_name}
+                for resort in completed_resort_options(group, reservation)
+            ]}})
+        try:
+            message = correct_completed_resort(
+                group.pk, request.data.get('reservation_id'), request.data.get('resort_id'),
+                tenant=request.tenant, actor=request.user, reason=request.data.get('reason'),
+            )
+        except CourseCompletionError as exc:
+            return Response({'code': 400, 'msg': str(exc)}, status=400)
+        if message is None:
+            return Response({'code': 404, 'msg': '此訂單沒有這門課程'}, status=404)
+        return Response({'code': 200, 'msg': message})
 
     @action(detail=True, methods=['get'], url_path='refund-preview')
     def refund_preview(self, request, *args, **kwargs):

@@ -1,0 +1,74 @@
+import { useState } from 'react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { correctCompletedCourseResort, fetchCompletedResortOptions, type CompletedResortOption } from '../api/orders'
+import { useNotification } from '../context'
+
+// 已完課的單組更正實際授課雪場：只改雪場，完課、付款與金額維持原樣。
+// 選單只在使用者按下按鈕時載入一次；失敗時顯示提示，由使用者自己再按。
+export function canCorrectCompletedResort(canEdit: boolean, status: string, sharedClassId?: number | null) {
+  return canEdit && status === 'completed' && !sharedClassId
+}
+
+const field = 'mt-1 w-full min-h-11 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 dark:border-gray-600 dark:bg-gray-900 dark:text-white'
+
+export default function CompletedResortCorrection({ orderId, reservationId, resortName }: {
+  orderId: number; reservationId: number; resortName?: string
+}) {
+  const qc = useQueryClient()
+  const notify = useNotification()
+  const [open, setOpen] = useState(false)
+  const [options, setOptions] = useState<CompletedResortOption[]>([])
+  const [resortId, setResortId] = useState('')
+  const [reason, setReason] = useState('')
+  const [loadError, setLoadError] = useState('')
+
+  const load = useMutation({
+    mutationFn: () => fetchCompletedResortOptions(orderId, reservationId),
+    onSuccess: rows => { setOptions(rows); setLoadError(''); setOpen(true) },
+    onError: (error: any) => setLoadError(error?.response?.data?.msg || error?.response?.data?.detail || '無法取得雪場清單，請再按一次「更正實際授課雪場」'),
+  })
+  const save = useMutation({
+    mutationFn: () => correctCompletedCourseResort(orderId, { reservation_id: reservationId, resort_id: Number(resortId), reason: reason.trim() }),
+    onSuccess: response => {
+      setOpen(false); setResortId(''); setReason('')
+      qc.invalidateQueries({ queryKey: ['admin', 'orders'] })
+      qc.invalidateQueries({ queryKey: ['admin', 'bookings'] })
+      notify.success(response.msg)
+    },
+    onError: (error: any) => notify.error(error?.response?.data?.msg || error?.response?.data?.detail || '更正雪場失敗'),
+  })
+
+  if (!open) {
+    return <div className="mt-3">
+      <button type="button" onClick={() => load.mutate()} disabled={load.isPending}
+        className="min-h-11 rounded-lg border border-emerald-300 px-3 py-2 text-sm font-medium text-emerald-900 hover:bg-emerald-50 disabled:opacity-40 dark:border-emerald-700 dark:text-emerald-100 dark:hover:bg-emerald-900/30">
+        {load.isPending ? '載入中…' : '更正實際授課雪場'}
+      </button>
+      {loadError && <p role="alert" className="mt-2 text-sm text-red-700 dark:text-red-300">{loadError}</p>}
+    </div>
+  }
+  return <form className="mt-3 space-y-3 rounded-lg border border-emerald-300 bg-white p-3 text-sm dark:border-emerald-700 dark:bg-gray-800"
+    aria-label="更正實際授課雪場"
+    onSubmit={event => { event.preventDefault(); if (!save.isPending) save.mutate() }}>
+    <p className="leading-6 text-gray-700 dark:text-gray-200">目前記錄的雪場：<strong>{resortName || '未填'}</strong>。只更正這一組的實際雪場，完課狀態、付款、金額與其他組都不會變，並會留下修改紀錄。</p>
+    {options.length === 0
+      ? <p role="status" className="text-amber-800 dark:text-amber-200">此校區沒有其他可選的雪場。</p>
+      : <label className="block">實際授課雪場
+        <select required value={resortId} onChange={event => setResortId(event.target.value)} className={field}>
+          <option value="">請選擇雪場</option>
+          {options.map(option => <option key={option.id} value={option.id}>{option.name}</option>)}
+        </select>
+      </label>}
+    <label className="block">更正原因（必填）
+      <input required maxLength={200} value={reason} onChange={event => setReason(event.target.value)} placeholder="例如：實際改在另一個雪場上課" className={field} />
+    </label>
+    <div className="flex flex-wrap gap-2">
+      <button type="button" onClick={() => setOpen(false)} disabled={save.isPending}
+        className="min-h-11 rounded-lg border border-gray-300 px-3 py-2 disabled:opacity-40 dark:border-gray-600">取消</button>
+      <button type="submit" disabled={save.isPending || !resortId || !reason.trim()}
+        className="min-h-11 rounded-lg bg-emerald-600 px-3 py-2 font-semibold text-white disabled:opacity-40">
+        {save.isPending ? '處理中…' : '確認更正雪場'}
+      </button>
+    </div>
+  </form>
+}

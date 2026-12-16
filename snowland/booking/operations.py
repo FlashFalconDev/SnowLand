@@ -9,7 +9,7 @@ from django.db.models import Prefetch, Q
 from django.utils import timezone
 from django.shortcuts import get_object_or_404
 
-from Resorts.models import OperatingPolicy, PaymentAccount
+from Resorts.models import OperatingPolicy, PaymentAccount, Resorts
 
 from .models import (
     Booking, CancellationRequest, CourseEvaluation, NotificationDelivery, OrderAmendment, OrderLoyalty, OrderRevision, Payment,
@@ -141,6 +141,55 @@ def confirm_course_completion(group_id, reservation_id, *, tenant, actor, as_coa
     from .loyalty import sync_order_loyalty
     sync_order_loyalty(group)
     return '課程已完成，評量與薪資時數已可處理'
+
+
+def completed_resort_options(group, reservation):
+    """Resorts of the order's own campus that a completed lesson can be corrected to."""
+    if not group.campus_id:
+        return Resorts.objects.none()
+    return Resorts.objects.filter(client_id=group.client_id, campuses=group.campus_id).exclude(
+        pk=reservation.resort_id,
+    ).order_by('display_order', 'id').distinct()
+
+
+@transaction.atomic
+def correct_completed_resort(group_id, reservation_id, resort_id, *, tenant, actor, reason):
+    """Fix the resort a finished lesson group was really taught at.
+
+    Only ``Reservation.resort`` changes. Completion, payment, fees, lessons and coach stay as they were;
+    the correction is recorded as an order revision.
+    """
+    group = get_object_or_404(ReservationGroup.objects.live().select_for_update(), pk=group_id, client=tenant)
+    reservation = group.reservations.live().select_for_update().select_related('resort').filter(pk=reservation_id).first()
+    if reservation is None:
+        return None
+    if reservation.status != 'completed':
+        raise CourseCompletionError('只有已確認完課的課程組可以更正實際雪場；未完課請用「修改排課」或改單')
+    if reservation.shared_course_class_id:
+        raise CourseCompletionError('跨訂單團體班請使用整班調整，不能在單一訂單更正雪場')
+    reason = str(reason or '').strip()
+    if not reason:
+        raise CourseCompletionError('請填寫更正原因')
+    if len(reason) > 200:
+        raise CourseCompletionError('更正原因請在200字以內')
+    resort = completed_resort_options(group, reservation).filter(pk=resort_id).first() if str(resort_id).isdigit() else None
+    if resort is None:
+        raise CourseCompletionError('請選擇此訂單校區內、且與目前不同的雪場')
+
+    previous = reservation.resort
+    reservation.resort = resort
+    # Prices and the completion state stay as they are, so skip the fee recalculation.
+    reservation.save(update_fields=['resort'], recalculate_fees=False)
+    previous_name = previous.display_name if previous else '未填雪場'
+    record_order_revision(
+        group, user=actor, reason=f'更正實際授課雪場：{previous_name} → {resort.display_name}（{reason}）',
+        import_metadata={'resort_correction': {
+            'reservation_id': reservation.pk,
+            'from_resort_id': previous.pk if previous else None, 'from_resort_name': previous_name,
+            'to_resort_id': resort.pk, 'to_resort_name': resort.display_name, 'reason': reason,
+        }},
+    )
+    return f'已將實際授課雪場更正為 {resort.display_name}；完課、付款與金額維持原樣'
 
 
 def prefetch_order_activity(groups):
