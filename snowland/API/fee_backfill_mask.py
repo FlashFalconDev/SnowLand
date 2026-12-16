@@ -6,6 +6,10 @@ Responses are masked after signing, so the signed quote digest still covers the 
 from .admin_permissions import user_has_admin_permission
 
 SPLIT_KEYS = ('course', 'coach', 'original_coach_fee_shift')
+# Quote item inputs of the itemised breakdown that expose the course/designation split.
+ITEM_SPLIT_KEYS = ('previous_fees', 'kept_coach_shift', 'previous_known_coach_fee', 'known_coach_fee',
+                   'course_fee', 'coach_fee', 'coach_fee_change', 'original_coach_fee')
+MERGED_ROW = ('course_coach', '課程費＋指定費（含攝影）')
 
 
 def can_view_fee_backfill(user, tenant):
@@ -38,17 +42,38 @@ def hide_lesson_split(fee_snapshot):
 
 def mask_quote(quote, group):
     scope = backfill_scope(group)
+    masked = bool(scope)
     for item in quote['items']:
-        if 'original_coach_fee' not in item and not is_backfilled(
-                scope, item['reservation_id'], [course['booking_id'] for course in item['courses']]):
+        # A backfilled lesson merged into another group no longer shows up as an item, so once the order has any
+        # backfill on record every item (and the breakdown) is masked.
+        if 'original_coach_fee' not in item and not scope:
             continue
-        item.pop('original_coach_fee', None)
+        masked = True
+        for key in ITEM_SPLIT_KEYS:
+            item.pop(key, None)
         item.update(course_fee=None, coach_fee=None, coach_fee_change=None)
         item['courses'] = [
             {**course, 'fee_snapshot': hide_lesson_split(course['fee_snapshot'])} if 'fee_snapshot' in course else course
             for course in item['courses']
         ]
+    if masked and quote.get('breakdown'):
+        merge_breakdown_split(quote['breakdown'])
     return quote
+
+
+def merge_breakdown_split(breakdown):
+    """Fold the course, designation and photography rows into one so their split is not readable."""
+    split = [row for row in breakdown['rows'] if row['key'] in ('course', 'coach', 'photo')]
+    if not split:
+        return breakdown
+    merged = {'key': MERGED_ROW[0], 'label': MERGED_ROW[1]}
+    for field in ('previous', 'new', 'difference'):
+        merged[field] = sum(row[field] or 0 for row in split)
+    rows = [row for row in breakdown['rows'] if row not in split]
+    rows.insert(0, merged)
+    breakdown['rows'] = rows
+    breakdown['coach_fee_unrecorded'] = False
+    return breakdown
 
 
 def mask_snapshot(snapshot, version, scope):
