@@ -587,7 +587,7 @@ def all_course_info(request, Client_Info=None):
             user_email = ''
         
         # 獲取付款資訊
-        latest_payment = group.payments.live().first()
+        latest_payment = group.payments.live().order_by('-created_at', '-pk').first()
         payment_status = latest_payment.status if latest_payment else 'unpaid'
         payment_status_display = latest_payment.get_status_display() if latest_payment else '未付款'
         payment_method = latest_payment.payment_method if latest_payment else ''
@@ -722,9 +722,9 @@ def all_course_permission(request, Client_Info=None):
             group = ReservationGroup.objects.live().get(pk=group_id)
             
             # 更新付款狀態
-            if payment_status:
+            if payment_status is not None and payment_status != '':
                 valid_statuses = {value for value, _label in Payment.STATUS_CHOICES}
-                if payment_status not in valid_statuses:
+                if not isinstance(payment_status, str) or payment_status not in valid_statuses:
                     return JsonResponse({
                         'code': 400,
                         'msg': f'付款狀態無效，僅接受：{"、".join(sorted(valid_statuses))}',
@@ -1198,7 +1198,7 @@ def reservation_detail(request, Client_Info=None):
                 lesson_count += len(day_bookings)
 
         # 獲取付款信息
-        latest_payment = group.payments.live().first()
+        latest_payment = group.payments.live().order_by('-created_at', '-pk').first()
         payment_info = None
         if control_user.is_manager:
             payment_info = {

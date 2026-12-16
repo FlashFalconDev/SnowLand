@@ -22,8 +22,8 @@ class TenantGatewayTests(TestCase):
         self.payment=Payment.objects.create(reservation_group=self.group,DataJSON={'original':'keep'})
         self.credentials={'MerchantID':'A-merchant','HashKey':'K'*32,'HashIV':'I'*16}
 
-    def notify(self,school='school-a',amount=1000,order=None,signature=None):
-        result={'MerchantOrderNo':str(order or self.group.pk),'Amt':amount,'MerchantID':'A-merchant','TradeNo':'QA-ONLY'}
+    def notify(self,school='school-a',amount=1000,order=None,signature=None,trade='QA-ONLY'):
+        result={'MerchantOrderNo':str(order or self.group.pk),'Amt':amount,'MerchantID':'A-merchant','TradeNo':trade}
         plain=json.dumps({'Status':'SUCCESS','Result':result}).encode()
         info=AES.new(b'K'*32,AES.MODE_CBC,iv=b'I'*16).encrypt(pad(plain,32)).hex()
         data={'MerchantID':'A-merchant','TradeInfo':info,'TradeSha':signature or sha256_hash(info,'K'*32,'I'*16)}
@@ -111,3 +111,58 @@ class CallbackKeepsReportedTransferTests(TestCase):
         self.notify()
         flagged = Payment.objects.live().filter(UNREJECTED_TRANSFER_REPORT, reservation_group=self.group)
         self.assertEqual([p.pk for p in flagged], [self.payment.pk])
+
+
+class GatewayReceiptSafetyTests(TenantGatewayTests):
+    """Money already received by the gateway is always kept, once per TradeNo."""
+
+    def report_transfer(self):
+        self.payment.status='pending';self.payment.payment_method='TT'
+        self.payment.DataJSON={'contact':{'email':'c@example.test','messenger_id':'U1'},'keep':1}
+        self.payment.save()
+
+    def gateway_rows(self):
+        return Payment.objects.filter(reservation_group=self.group,payment_method='newebpay')
+
+    def test_same_trade_no_is_not_booked_again_after_latest_row_changes(self):
+        self.report_transfer()
+        self.assertEqual(self.notify(trade='T1').status_code,200)
+        newer=Payment.objects.create(reservation_group=self.group,status='unpaid')
+        with patch('booking.loyalty.sync_order_loyalty') as loyalty:
+            self.assertEqual(self.notify(trade='T1').status_code,200)
+        loyalty.assert_not_called()
+        self.assertEqual(self.gateway_rows().count(),1)
+        newer.refresh_from_db();self.assertEqual(newer.status,'unpaid')
+
+    def test_bank_reconciled_transfer_then_gateway_receipt_is_stored_for_review(self):
+        self.report_transfer()
+        self.payment.status='paid';self.payment.save()
+        with patch('booking.loyalty.sync_order_loyalty') as loyalty:
+            self.assertEqual(self.notify(trade='T2').status_code,200)
+            self.assertEqual(self.notify(trade='T2').status_code,200)
+        loyalty.assert_not_called()
+        rows=self.gateway_rows();self.assertEqual(rows.count(),1)
+        self.assertTrue(rows.get().DataJSON.get('needs_review'))
+        self.assertEqual(rows.get().DataJSON['gateway_response']['Result']['TradeNo'],'T2')
+        self.payment.refresh_from_db();self.assertEqual((self.payment.status,self.payment.payment_method),('paid','TT'))
+
+    def test_second_distinct_trade_after_payment_is_also_stored(self):
+        self.assertEqual(self.notify(trade='T3').status_code,200)
+        self.assertEqual(self.notify(trade='T4').status_code,200)
+        trades=sorted(p.DataJSON['gateway_response']['Result']['TradeNo'] for p in Payment.objects.filter(reservation_group=self.group)
+                      if 'gateway_response' in p.DataJSON)
+        self.assertEqual(trades,['T3','T4'])
+
+    def test_gateway_row_keeps_customer_contact(self):
+        self.report_transfer()
+        self.assertEqual(self.notify(trade='T5').status_code,200)
+        self.assertEqual(self.gateway_rows().get().DataJSON['contact']['messenger_id'],'U1')
+
+    def test_notification_schedule_finds_contact_on_older_transfer_report(self):
+        from booking.models import NotificationTemplate
+        from booking.operations import schedule_group_notifications
+        self.report_transfer()
+        Payment.objects.create(reservation_group=self.group,status='paid',payment_method='newebpay',DataJSON={'gateway_response':{}})
+        NotificationTemplate.objects.create(client=self.a,event='payment_confirmed',channel='line',name='t',body='x')
+        deliveries=schedule_group_notifications(self.group,'payment_confirmed')
+        self.assertEqual([d.recipient for d in deliveries],['U1'])

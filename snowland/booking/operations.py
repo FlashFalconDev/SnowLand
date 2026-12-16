@@ -603,9 +603,11 @@ def schedule_group_notifications(group, event):
     first_course = Booking.objects.live().filter(reservation__group=group).exclude(
         reservation__status__in=['cancelled', 'deleted'],
     ).order_by('date').values_list('date', flat=True).first()
-    payment = group.payments.live().order_by('-created_at').first()
-    payment_data = payment.DataJSON if payment and isinstance(payment.DataJSON, dict) else {}
-    contact = payment_data.get('contact') if isinstance(payment_data.get('contact'), dict) else {}
+    contact = {}
+    for payment in group.payments.live().order_by('-created_at', '-pk'):
+        data = payment.DataJSON if isinstance(payment.DataJSON, dict) else {}
+        if isinstance(data.get('contact'), dict):
+            contact = {**data['contact'], **{k: v for k, v in contact.items() if v}}
     booking_contact = group.booking_contact if isinstance(group.booking_contact, dict) else {}
     email = contact.get('email') or booking_contact.get('email') or (group.user.email if group.user_id else '')
     recipient_by_channel = {'email': email, 'line': contact.get('messenger_id', ''), 'in_app': str(group.user_id or '')}

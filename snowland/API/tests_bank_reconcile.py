@@ -152,6 +152,13 @@ class BankReconcileApiTests(TestCase):
         self.assertFalse(match['suggest_only'])
         self.assertEqual(data['summary']['tiers']['T1'], 1)
 
+    def test_transfer_report_still_matches_after_newer_gateway_row(self):
+        group, payment = self.order(12000, tail='45678')
+        Payment.objects.create(reservation_group=group, status='paid', payment_method='newebpay')
+        row = self.preview([self.row()])['rows'][0]
+        self.assertEqual(row['tier'], 'T1')
+        self.assertEqual(row['matches'][0]['payment_id'], payment.pk)
+
     def test_t1_same_date_on_paid_order_needs_no_change(self):
         self.order(12000, tail='45678', status='paid', posted=BANK_DAY)
         match = self.preview([self.row()])['rows'][0]['matches'][0]

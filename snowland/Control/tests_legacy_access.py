@@ -78,3 +78,20 @@ class LegacyPaymentStatusTests(TestCase):
         Payment.objects.filter(reservation_group=self.group).delete()
         self.assertEqual(self.post('unpaid').json()['code'], 100)
         self.assertEqual(Payment.objects.live().get(reservation_group=self.group).status, 'unpaid')
+
+    def test_wrong_type_status_is_400_not_500(self):
+        for bad in (['paid'], {'a': 1}, 123, False):
+            response = self.api.post('/control/api/manager/all_course_permission/',
+                                     {'id': self.group.pk, 'payment_status': bad}, format='json')
+            self.assertEqual(response.status_code, 400, bad)
+        self.payment.refresh_from_db(); self.assertEqual(self.payment.status, 'pending')
+
+    def test_list_shows_the_same_row_that_save_changes(self):
+        from booking.models import Payment, Reservation
+        Reservation.objects.create(group=self.group, course_fee=1000)
+        Payment.objects.create(reservation_group=self.group, status='paid', payment_method='newebpay')
+        self.assertEqual(self.post('refunded').json()['code'], 100)
+        rows = self.api.get('/control/api/manager/all_course_info/').json()
+        text = str(rows)
+        self.assertIn('refunded', text)
+        self.payment.refresh_from_db(); self.assertEqual(self.payment.status, 'pending')

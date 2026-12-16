@@ -101,6 +101,16 @@ class CancellationCashReviewTests(TestCase):
         self.payment.refresh_from_db();self.assertEqual(self.payment.status,'refunded')
         self.assertEqual(self.api.post(self.process_url,{'status':'refunded'},format='json').status_code,400)
 
+    def test_refund_does_not_mark_unverified_transfer_report_as_refunded(self):
+        from booking.models import Payment
+        report=Payment.objects.create(reservation_group=self.group,status='pending',payment_method='TT',DataJSON={'keep':1})
+        Payment.objects.filter(pk=report.pk).update(created_at=timezone.now()-timedelta(days=3))
+        row=self.request_cancel()
+        self.assertEqual(self.api.post(self.process_url,self.review(),format='json').status_code,200)
+        self.assertEqual(self.api.post(self.process_url,{'status':'refunded'},format='json').status_code,200)
+        report.refresh_from_db();self.assertEqual((report.status,report.DataJSON),('pending',{'keep':1}))
+        self.payment.refresh_from_db();self.assertEqual(self.payment.status,'refunded')
+
     def test_rejection_needs_no_cash_review_and_leaves_balance_open(self):
         row=self.request_cancel()
         self.assertEqual(self.api.post(self.process_url,{'status':'rejected'},format='json').status_code,200)

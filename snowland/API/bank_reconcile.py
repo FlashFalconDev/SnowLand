@@ -400,7 +400,8 @@ class Candidate:
 
 def candidate_queryset(tenant):
     """Latest-payment candidates of this tenant, annotated with the live base amount and first lesson."""
-    latest = Payment.objects.live().filter(reservation_group=OuterRef('reservation_group')).order_by('-created_at', '-pk')
+    latest = (Payment.objects.live().filter(reservation_group=OuterRef('reservation_group'), payment_method='TT')
+              .order_by('-created_at', '-pk'))
     active = Reservation.objects.live().exclude(status__in=['deleted', 'cancelled'])
     base = (active.filter(group=OuterRef('reservation_group')).order_by().values('group')
             .annotate(total=Sum('payment_amount')).values('total'))

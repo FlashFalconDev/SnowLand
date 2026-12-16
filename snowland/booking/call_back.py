@@ -20,6 +20,13 @@ from booking.newebpay_settings import merchant_credentials, merchant_environment
 logger = logging.getLogger(__name__)
 
 
+def _trade_no(payment):
+    data=payment.DataJSON if isinstance(payment.DataJSON,dict) else {}
+    gateway=data.get('gateway_response') if isinstance(data.get('gateway_response'),dict) else {}
+    result=gateway.get('Result') if isinstance(gateway.get('Result'),dict) else {}
+    return str(result.get('TradeNo') or '')
+
+
 @csrf_exempt
 @transaction.atomic
 def call_back(request, tunnel):
@@ -69,30 +76,47 @@ def call_back(request, tunnel):
         return HttpResponse('Archived order requires reconciliation', status=409)
     if group.is_test:
         return HttpResponse('Test order requires reconciliation', status=409)
-    payment=Payment.objects.live().select_for_update().filter(reservation_group=group).order_by('-created_at','-pk').first()
-    if not payment:
+    rows=list(Payment.objects.live().select_for_update().filter(reservation_group=group).order_by('-created_at','-pk'))
+    if not rows:
         return HttpResponse('Payment not found',status=404)
-    # A genuine replay after payment/refund must not mutate status, ownership or metadata.
-    if payment.status in {'paid','refunded'}:
+    payment=rows[0]
+    trade_no=str(result.get('TradeNo') or '')
+    if trade_no and any(_trade_no(row)==trade_no for row in rows):
+        # Same gateway transaction already booked on this order: a replay must change nothing.
         return HttpResponse('OK')
-    if payment.status == 'expired' or (
-        payment.status == 'unpaid' and payment.expires_at and payment.expires_at <= timezone.now()
-    ):
-        logger.warning('Authenticated payment callback after expiry for order %s requires reconciliation', group.pk)
-        return HttpResponse('Payment state requires reconciliation', status=409)
-    if (group.currency_snapshot or {}).get('currency','TWD') != 'TWD':
-        return HttpResponse('Currency requires reconciliation',status=409)
-    expected=group.reservations.live().exclude(status__in=['deleted','cancelled']).aggregate(total=Sum('payment_amount'))['total'] or 0
-    if amount != Decimal(str(expected)):
-        return HttpResponse('Amount requires reconciliation',status=409)
-    if payment.status not in {'unpaid','pending'}:
-        return HttpResponse('Payment state requires reconciliation',status=409)
+    contact=next((row.DataJSON['contact'] for row in rows
+                  if isinstance(row.DataJSON,dict) and isinstance(row.DataJSON.get('contact'),dict)),None)
+    already_settled=payment.status in {'paid','refunded'}
+    if already_settled and not trade_no:
+        return HttpResponse('OK')
+    if not already_settled:
+        if payment.status == 'expired' or (
+            payment.status == 'unpaid' and payment.expires_at and payment.expires_at <= timezone.now()
+        ):
+            logger.warning('Authenticated payment callback after expiry for order %s requires reconciliation', group.pk)
+            return HttpResponse('Payment state requires reconciliation', status=409)
+        if (group.currency_snapshot or {}).get('currency','TWD') != 'TWD':
+            return HttpResponse('Currency requires reconciliation',status=409)
+        expected=group.reservations.live().exclude(status__in=['deleted','cancelled']).aggregate(total=Sum('payment_amount'))['total'] or 0
+        if amount != Decimal(str(expected)):
+            return HttpResponse('Amount requires reconciliation',status=409)
+        if payment.status not in {'unpaid','pending'}:
+            return HttpResponse('Payment state requires reconciliation',status=409)
     stored=dict(payment.DataJSON) if isinstance(payment.DataJSON,dict) else {}
+    if already_settled:
+        # Money arrived on top of a payment that is already paid/refunded (e.g. the bank statement
+        # was reconciled first). Keep the gateway receipt as its own row and flag it for staff.
+        gateway={'gateway_response':payload,'needs_review':'duplicate_receipt','duplicate_of_payment_id':payment.pk}
+        if contact: gateway['contact']=contact
+        Payment.objects.create(reservation_group=group,user_id=group.user_id,status='paid',
+                               payment_method='newebpay',DataJSON=gateway)
+        logger.warning('Gateway receipt on already settled order %s stored for review',group.pk)
+        return HttpResponse('OK')
     if payment.status == 'pending' and payment.payment_method == 'TT':
         # The customer already reported a bank transfer. Keep that report untouched
-        # (it stays listed under "older transfer reports" for staff to verify or reject)
-        # and book the gateway money on its own, newer paid row.
+        # (staff verify or reject it) and book the gateway money on its own, newer paid row.
         gateway={'gateway_response':payload,'transfer_report_payment_id':payment.pk}
+        if contact: gateway['contact']=contact
         if 'settlement' in stored:
             gateway['settlement']=stored['settlement']
         payment=Payment.objects.create(reservation_group=group,user_id=group.user_id,status='paid',
