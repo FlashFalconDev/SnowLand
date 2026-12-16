@@ -666,11 +666,11 @@ def slot_conflict_response(conflicts):
     }
 
 
-def group_capacity_conflicts(group, *, paid_only=False, skip_displaced=False):
+def group_capacity_conflicts(group, *, paid_only=False, skip_displaced=False, only_displaced=False):
     """Use each lesson's selected template, with the reservation as a legacy fallback.
 
-    skip_displaced: lessons a designated-coach checkout sent back to staff keep their payment
-    eligibility, however full the slot became afterwards (booking.coach_yield)."""
+    skip_displaced: leave out the lessons a designated-coach checkout sent back to staff
+    (booking.coach_yield). only_displaced: look at just those lessons."""
     bookings = Booking.objects.live().filter(
         reservation__group=group, reservation__shared_course_class__isnull=True,
     ).exclude(reservation__status__in=['cancelled', 'deleted'])
@@ -678,6 +678,10 @@ def group_capacity_conflicts(group, *, paid_only=False, skip_displaced=False):
         from .coach_yield import displaced_reservation_ids
 
         bookings = bookings.exclude(reservation_id__in=displaced_reservation_ids(group))
+    elif only_displaced:
+        from .coach_yield import displaced_reservation_ids
+
+        bookings = bookings.filter(reservation_id__in=displaced_reservation_ids(group))
     bookings = bookings.select_related(
         'course_template__course_type__category', 'reservation__course_template__course_type__category',
         'reservation__preferred_coach',
@@ -710,6 +714,10 @@ def capacity_payment_hold(group, payment, *, skip_displaced=True):
     ).exists():
         return None, None
     if group_capacity_conflicts(group, skip_displaced=skip_displaced):
+        return PAYMENT_CAPACITY_MESSAGE, PAYMENT_CAPACITY_CODE
+    # A displaced lesson may still be paid for while the new order is only unpaid, but not once
+    # finance has confirmed the new order's payment: that coach is then really taken.
+    if skip_displaced and group_capacity_conflicts(group, paid_only=True, only_displaced=True):
         return PAYMENT_CAPACITY_MESSAGE, PAYMENT_CAPACITY_CODE
     return None, None
 

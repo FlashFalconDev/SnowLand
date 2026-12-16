@@ -453,7 +453,7 @@ class CoachYieldConcurrencyTests(CoachYieldFixture, TransactionTestCase):
 
 
 class CoachYieldRound2Tests(CoachYieldFixture, TestCase):
-    def test_displaced_order_keeps_payment_eligibility_after_the_new_order_is_paid(self):
+    def test_displaced_order_gets_no_payment_info_once_the_new_order_is_paid(self):
         original = self.manual_order()
         # The old lesson's template can only be taught by coach X, so once the new order pays X it has no coach pool.
         old_template = type(self.template).objects.get(pk=self.template.pk)
@@ -476,7 +476,8 @@ class CoachYieldRound2Tests(CoachYieldFixture, TestCase):
         new_group_id = checkout.data['reservation_group_ids'][0]
         self.assertEqual(Payment.objects.filter(reservation_group_id=new_group_id, status='unpaid').update(status='paid'), 1)
         result = payment_info()
-        self.assertEqual(result.status_code, 200, result.data)
+        self.assertNotEqual(result.status_code, 200, result.data)
+        self.assertFalse(result.data.get('requires_payment', False), result.data)
 
     def test_a_lesson_staff_rescheduled_is_no_longer_exempt(self):
         from booking.coach_yield import displaced_reservation_ids
@@ -519,6 +520,33 @@ class CoachYieldRound2Tests(CoachYieldFixture, TestCase):
         self.link.cart_snapshot = [*self.designated_cart, item]
         self.link.save(update_fields=['cart_snapshot'])
         manual = self.manual_order()
+        self.turn_on()
+        response = self.checkout()
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.fresh().status, 'manual_assignment_needed')
+        self.assertEqual(Reservation.objects.get(resort=resort).status, 'created')
+
+    def test_other_day_manual_item_with_the_same_coach_does_not_fail_the_cart(self):
+        from copy import deepcopy
+
+        resort = type(self.resort).objects.create(
+            name='manual-resort', display_name='Manual Resort', client=self.tenant, auto_scheduling_enabled=False,
+        )
+        self.campus.resorts.add(resort)
+        self.template.resorts.add(resort)
+        pricing = type(self.pricing).objects.get(pk=self.pricing.pk)
+        pricing.pk = None
+        pricing._state.adding = True
+        pricing.resort = resort
+        pricing.save(force_insert=True)
+        pricing.templates.add(self.template)
+        item = deepcopy(self.designated_cart[0])
+        other_day = self.day + timedelta(days=1)
+        item.update(id='second-group', resort=resort.name, resortName=resort.display_name)
+        item['courses'] = [{**item['courses'][0], 'date': other_day.isoformat()}]
+        self.link.cart_snapshot = [*self.designated_cart, item]
+        self.link.save(update_fields=['cart_snapshot'])
+        self.manual_order()
         self.turn_on()
         response = self.checkout()
         self.assertEqual(response.status_code, 200, response.data)

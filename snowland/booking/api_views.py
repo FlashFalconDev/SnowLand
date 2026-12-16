@@ -2514,14 +2514,28 @@ def coach_yield_refusal(message='新單沒有排成，原有課程未變更，�
 def coach_yield_unsettled(created_group_ids, displaced):
     """True when the order that took a displaced coach does not hold it, or a displaced order could no longer pay.
 
-    Only the designated lessons of the displaced coaches decide this; other items of the cart
-    (for example a resort that schedules by hand) are judged by the ordinary checkout rules."""
+    Only the designated lessons that overlap a displaced lesson of the same coach decide this;
+    other items of the cart (another day, or a resort that schedules by hand) are judged by the
+    ordinary checkout rules."""
     from .capacity import capacity_payment_hold
 
-    coach_ids = {row['coach_id'] for row in displaced}
-    designated = Reservation.objects.live().filter(
-        group_id__in=created_group_ids, is_preferred_coach=True, preferred_coach_id__in=coach_ids,
-    ).exclude(status__in=['cancelled', 'deleted'])
+    taken = defaultdict(list)
+    for row in displaced:
+        for lesson in row['lessons']:
+            taken[row['coach_id']].append((
+                datetime.fromisoformat(lesson['date']).date(), dt_time.fromisoformat(lesson['start_time']),
+                dt_time.fromisoformat(lesson['end_time']),
+            ))
+    overlapping = set()
+    for reservation_id, coach_id, day, start, end in Booking.objects.live().filter(
+        reservation__group_id__in=created_group_ids, reservation__is_preferred_coach=True,
+        reservation__preferred_coach_id__in=taken,
+    ).exclude(reservation__status__in=['cancelled', 'deleted']).values_list(
+        'reservation_id', 'reservation__preferred_coach_id', 'date', 'start_time', 'end_time',
+    ):
+        if any(d == day and s < end and e > start for d, s, e in taken[coach_id]):
+            overlapping.add(reservation_id)
+    designated = Reservation.objects.live().filter(pk__in=overlapping)
     if not designated.exists() or designated.exclude(
         status__in=['auto_assigned', 'manually_assigned'],
     ).exists():
