@@ -960,6 +960,29 @@ def settle_amendment(group, quote, payment, pending):
             'includes_prior': bool(pending)}
 
 
+def _check_backfilled_refund(group, items, settlement, difference):
+    """A refund on an order with a supplemented designation fee is capped by a receipt we can confirm."""
+    from booking.amendment_workflow import available_refund
+    from booking.models import OrderAmendment
+    payment = group.latest_live_payment()
+    if not payment or payment.status != 'paid':
+        return
+    if not (any('original_coach_fee' in item for item in items) or OrderAmendment.has_fee_backfill(group)):
+        return
+    from booking.amendment_workflow import cash_amount
+    currency, refund = (settlement['currency'], -settlement['difference_amount']) if settlement else ('TWD', -difference)
+    # The new row absorbs the open balances, so the refund it will owe is this change plus every open one.
+    for row in outstanding_amendments(group):
+        row_currency, amount = cash_amount(row)
+        if row_currency == currency and type(amount) is int:
+            refund -= amount
+    # Conservative on purpose: an order already over its receipt is blocked from every change that would store a
+    # still-excess pending refund, even a price rise that shrinks it. Staff fix the receipt record or the pending refund first.
+    if refund > available_refund(group, payment, currency, require_receipt=True):
+        _fail('補登原指定費的訂單，待退款（含本次改單後仍待退的金額）不能超過可確認的實收餘額。'
+              '請先核對原收款及已結清差額，或先處理現有待退款，再改單。')
+
+
 def quote_order_amendment(group,data,actor, *, signed=True):
     if group.cancellation_requests.filter(status__in=['requested','approved','refunded']).exists():
         raise NotificationConflict('訂單已有取消或退款流程，請先處理完成再修改')
@@ -1038,6 +1061,12 @@ def quote_order_amendment(group,data,actor, *, signed=True):
     try:settlement=amendment_settlement(group,previous,previous+difference)
     except ValueError as error:_fail(str(error))
     if settlement:result['settlement']=settlement
+    # Every change is checked, not only refunds: a price rise or a zero-difference backfill still stores the
+    # pending refund it absorbs, and that must not exceed the confirmable receipt.
+    if negotiated is None:
+        _check_backfilled_refund(group, items, settlement, difference)
+    else:
+        _check_backfilled_refund(group, items, None, negotiated['amount'])
     payment = group.latest_live_payment()
     photo_bookings = _photo_recorded_bookings(group)
     for item in items:

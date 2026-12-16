@@ -427,7 +427,7 @@ class OrderAmendmentBreakdownTests(TestCase):
     # -- review round 2 ----------------------------------------------------
 
     def two_lessons_backfilled(self):
-        self.imported_without_coach_fee()
+        self.imported_without_coach_fee(received=19500)
         self.booking.fee_snapshot = {'course': 10000, 'coach': 0, 'coach_fee_known': False, 'addon': None}
         self.booking.save()
         second = Booking.objects.create(
@@ -448,6 +448,35 @@ class OrderAmendmentBreakdownTests(TestCase):
         self.reservation.refresh_from_db()
         return sum((row.fee_snapshot or {}).get('coach', 0) + (row.fee_snapshot or {}).get('original_coach_fee_shift', 0)
                    for row in self.reservation.bookings.live())
+
+    def test_breakdown_hides_backfill_split_without_order_payments(self):
+        self.two_lessons_backfilled()
+        later = self.draft(is_preferred_coach=True, preferred_coach_id=self.coach.pk, reprice_coach_fee=True)
+        later['changes'][0]['courses'] = [
+            {'booking_id': row.pk, 'template_id': self.template.pk, 'date': str(row.date),
+             'start_time': '09:00', 'end_time': '12:00'} for row in self.reservation.bookings.live()]
+        editor = self.staff('qa-editor-no-payments', ['order_view', 'order_edit'])
+        full = self.preview(later)
+        self.assertIn('coach', self.rows(full))
+        hidden = self.preview(later, api=editor)
+        self.assert_adds_up(hidden)
+        rows = self.rows(hidden)
+        self.assertNotIn('coach', rows)
+        self.assertNotIn('course', rows)
+        self.assertNotIn('photo', rows)
+        self.assertEqual(rows['course_coach'][:2],
+                         tuple(sum(self.rows(full)[key][i] for key in ('course', 'coach', 'photo') if key in self.rows(full))
+                               for i in (0, 1)))
+        item = hidden['items'][0]
+        for key in ('previous_fees', 'kept_coach_shift', 'known_coach_fee', 'previous_known_coach_fee'):
+            self.assertNotIn(key, item)
+        self.assertEqual(hidden['breakdown']['balance'], full['breakdown']['balance'])
+
+    def test_breakdown_split_stays_visible_on_orders_without_backfill(self):
+        editor = self.staff('qa-editor-plain', ['order_view', 'order_edit'])
+        quote = self.preview(self.draft(is_preferred_coach=True, preferred_coach_id=self.coach.pk), api=editor)
+        self.assertIn('coach', self.rows(quote))
+        self.assertIn('previous_fees', quote['items'][0])
 
     def test_breakdown_designation_fee_equals_saved_value_after_removing_a_backfilled_lesson(self):
         second = self.two_lessons_backfilled()

@@ -2129,6 +2129,9 @@ class OrderAdminViewSet(ModelViewSet):
         serializer.is_valid(raise_exception=True)
         result=quote_order_amendment(group,serializer.validated_data,request.user)
         result['closure_warnings'] = amendment_closure_warnings(group, result['items'])
+        from .fee_backfill_mask import can_view_fee_backfill, mask_quote
+        if not can_view_fee_backfill(request.user, request.tenant):
+            mask_quote(result, group)
         return Response({'code':200,'msg':'價格預覽完成，尚未修改訂單','data':result})
 
     @action(detail=True,methods=['get','post'],url_path='amendment-balances')
@@ -2223,7 +2226,8 @@ class OrderAdminViewSet(ModelViewSet):
         row,duplicate=confirm_order_amendment(request,kwargs['pk'],serializer.validated_data,self.get_queryset())
         from booking.amendment_notifications import deliver_amendment_notice
         deliver_amendment_notice(row)
-        result = amendment_summary(row, duplicate)
+        from .fee_backfill_mask import can_view_fee_backfill
+        result = amendment_summary(row, duplicate, can_view_fee_backfill(request.user, request.tenant))
         result['order'] = self.retrieve(request, *args, **kwargs).data['data']
         return Response({'code':200,'msg':'訂單修改已保存；差額另行處理，尚未收款或退款','data':result},status=200 if duplicate else 201)
 
