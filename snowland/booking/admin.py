@@ -1,6 +1,5 @@
 from django import forms
 from django.contrib import admin
-from django.db import transaction
 from django.db.models import FileField
 from django.forms.models import BaseInlineFormSet
 
@@ -110,14 +109,14 @@ class RenderedValueGuardForm(forms.ModelForm):
                 continue
             field.show_hidden_initial = True
 
-    def _money_changed_since_rendered(self, name, current):
+    def _money_changed_since_rendered(self, name):
         field = self.fields[name]
         # A form without the rendered value (opened before this guard existed)
         # cannot prove the amounts are unchanged, so it counts as changed.
         rendered = field.hidden_widget().value_from_datadict(
             self.data, self.files, self.add_initial_prefix(name))
         try:
-            return field.has_changed(current[name], rendered)
+            return field.has_changed(self.initial.get(name), rendered)
         except forms.ValidationError:
             return True
 
@@ -125,20 +124,9 @@ class RenderedValueGuardForm(forms.ModelForm):
         cleaned = super().clean()
         if self.instance.pk is None:
             return cleaned
-        names = sorted(
-            name for name in RESERVATION_MONEY_FIELDS & set(self.fields) if self.fields[name].show_hidden_initial)
-        # Lock the row until the request commits (the admin saves inside one
-        # transaction), then compare with the committed amounts. Two people saving
-        # at the same moment are serialised here, so the second one sees the
-        # first one's amounts and is refused instead of overwriting them.
-        with transaction.atomic():
-            current = type(self.instance)._default_manager.select_for_update().filter(
-                pk=self.instance.pk).values(*names).first()
-        if current is None:
-            return cleaned
         money = [
-            str(self.fields[name].label or name) for name in names
-            if self._money_changed_since_rendered(name, current)
+            str(self.fields[name].label or name) for name in sorted(RESERVATION_MONEY_FIELDS & set(self.fields))
+            if self.fields[name].show_hidden_initial and self._money_changed_since_rendered(name)
         ]
         if money:
             raise forms.ValidationError(
