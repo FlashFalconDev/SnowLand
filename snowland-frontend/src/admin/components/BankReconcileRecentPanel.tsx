@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { RotateCcw, Undo2 } from 'lucide-react'
+import { useSiteLocale } from '../../contexts/SiteLocale'
 import { fetchRecentBankApplies, type BankAppliedEntry, type PaymentValues } from '../api/bankReconcile'
 import { describeChange } from '../utils/bankReconcileCsv'
 
@@ -24,6 +25,7 @@ export default function BankReconcileRecentPanel({ refreshToken, reverting, onRe
   reverting: string | null
   onRevert: (entry: BankAppliedEntry) => void
 }) {
+  const { t } = useSiteLocale()
   const { data, isLoading, isFetching, error, refetch } = useQuery({
     queryKey: ['admin', 'bank-reconcile', 'applied', refreshToken],
     queryFn: () => fetchRecentBankApplies(50),
@@ -38,9 +40,7 @@ export default function BankReconcileRecentPanel({ refreshToken, reverting, onRe
       </button>
     </div>
     <p className="mt-1 text-sm text-gray-600 dark:text-gray-300">
-      本租戶最近 50 筆銀行對帳套用。還原會把付款狀態、後五碼、入帳日改回套用前；套用後已被別人改過的不能還原。
-      還原被拒時會顯示原因：有開會員紅利的租戶，網站訂單改已付款後會記錄紅利基準，系統會拒絕還原付款狀態（整筆不會改）。
-      已送出的付款確認通知不會收回，已排程還沒送出的也不會取消。
+      {t('這裡列出最近 50 筆套用。符合條件時，可還原該次對帳變更。舊版付款狀態變更須人工核對，已發送的通知無法收回。')}
     </p>
     {isLoading && <p className="mt-2 text-sm">讀取中…</p>}
     {error && <div role="alert" className="mt-2 flex flex-wrap items-center gap-3 rounded-lg bg-red-50 p-3 text-sm text-red-800 dark:bg-red-950 dark:text-red-200">
@@ -60,7 +60,7 @@ export default function BankReconcileRecentPanel({ refreshToken, reverting, onRe
           : entry.can_revert
             ? <button type="button" className={secondary + ' mt-2'} disabled={reverting !== null}
               onClick={() => onRevert(entry)}><Undo2 size={16} />{reverting === entry.entry_id ? '還原中…' : '還原'}</button>
-            : <p className="text-amber-800 dark:text-amber-300">不能還原：{entry.blocked_reason}</p>}
+            : <p className="text-amber-800 dark:text-amber-300">{t('不能還原：{reason}', { reason: t(entry.blocked_reason) })}</p>}
       </li>)}</ul>}
   </section>
 }
