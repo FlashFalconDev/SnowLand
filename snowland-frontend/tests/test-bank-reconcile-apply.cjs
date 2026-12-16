@@ -18,6 +18,8 @@ function load(file, imports = {}) {
 
 const csv = load('utils/bankReconcileCsv.ts')
 const apply = load('utils/bankReconcileApply.ts')
+const siteLocale = { useSiteLocale: () => ({ t: (source, values = {}) =>
+  source.replace(/\{(\w+)\}/g, (_, key) => values[key] ?? '') }) }
 
 const match = (overrides = {}) => ({
   tier: 'T1', tier_label: '對上', suggest_only: false, order_id: 11, order_number: 'SL-20261201-000011',
@@ -76,6 +78,9 @@ assert.deepEqual(JSON.parse(JSON.stringify(item)), {
 const overwriteItem = apply.buildApplyItem(paidRow, paidRow.matches[0], { overwrite: true, confirmed: true })
 assert.deepEqual(JSON.parse(JSON.stringify(overwriteItem.changes)), [{ field: 'bank_posted_date', new: '2026-12-10' }])
 assert.equal(overwriteItem.confirm_overwrite, true)
+const legacyPaid = { ...paidRow.matches[0], system_account: '11111',
+  changes: [{ field: 'bank_account', old: '11111', new: '45678' }] }
+assert.deepEqual([...apply.plannedChanges(paidRow, legacyPaid, true)].map(change => change.field), ['bank_posted_date'])
 assert.deepEqual(apply.selectedPairs(rows, { '4:23': { overwrite: false, confirmed: true }, '2:21': { overwrite: false, confirmed: false } })
   .map(pair => pair.key), ['2:21', '4:23'], 'pairs follow bank-row order')
 
@@ -108,6 +113,7 @@ assert.ok(panelSource.includes('retry: false') && panelSource.includes('refetchO
 function renderPage(states) {
   const calls = []
   const { default: Page } = load('pages/BankReconcilePage.tsx', {
+    '../../contexts/SiteLocale': siteLocale,
     react: { useState: initial => [states.length ? states.shift() : initial, () => {}] },
     'lucide-react': { CheckSquare: () => null, Download: () => null, RotateCcw: () => null, Undo2: () => null, Upload: () => null },
     '../api/bankReconcile': new Proxy({}, { get: (_, name) => name === 'bankErrorHeaders' ? () => [] : (...args) => { calls.push([name, args]); return Promise.resolve(null) } }),
@@ -127,9 +133,17 @@ assert.ok(idle.html.includes('全選可安全套用的列（2）'))
 assert.ok(idle.html.includes('套用 0 筆') && /<button[^>]*disabled=""[^>]*>套用 0 筆/.test(idle.html), 'nothing selected: apply disabled')
 assert.ok(idle.html.includes('（建議列，需逐筆確認）'))
 assert.ok(idle.html.includes('✓ 已套用'))
-assert.ok(idle.html.includes('確認覆蓋已付款訂單的值：入帳日：2026-12-05 → 2026-12-10'))
+assert.ok(idle.html.includes('確認覆蓋入帳日 2026-12-05 → 2026-12-10'))
 assert.ok(idle.html.includes('id="recent-panel"'))
 assert.equal(idle.calls.length, 0, 'nothing is fetched or written on render')
+const blockedRow = row({ matches: [match({ blocked_reasons: [{ code: 'loyalty', detail: '需要人工核對會員紅利' }] })] })
+const blockedPreview = { ...preview, rows: [blockedRow] }
+const blocked = renderPage([file, '3', { date: '', amount: '', memo: '' }, blockedPreview, false, '', 'all', [],
+  { '2:21': { overwrite: false, confirmed: false } }])
+assert.ok(blocked.html.includes('暫停套用：需要人工核對會員紅利'))
+assert.ok(blocked.html.includes('全選可安全套用的列（0）'))
+assert.ok(!blocked.html.includes('aria-label="勾選套用'))
+assert.ok(csv.buildBankReconcileCsv(blockedPreview).includes('需要人工核對會員紅利'))
 
 const chosen = renderPage([...base, { '2:21': { overwrite: false, confirmed: false }, '4:23': { overwrite: false, confirmed: true } }])
 assert.ok(chosen.html.includes('將寫入 2 筆'))
@@ -185,6 +199,7 @@ const entries = [
 ]
 let queryOptions = null
 const { default: Panel, entryChanges } = load('components/BankReconcileRecentPanel.tsx', {
+  '../../contexts/SiteLocale': siteLocale,
   '@tanstack/react-query': { useQuery: options => { queryOptions = options; return { data: entries, isLoading: false, isFetching: false, error: null, refetch: () => {} } } },
   'lucide-react': { RotateCcw: () => null, Undo2: () => null },
   '../api/bankReconcile': { fetchRecentBankApplies: () => Promise.resolve(entries) },

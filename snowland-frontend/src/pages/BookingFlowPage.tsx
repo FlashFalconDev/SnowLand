@@ -1851,6 +1851,16 @@ export default function BookingFlowPage() {
       setAppendTargetGroupId(null)
       return false
     }
+    const session = sessions.find((s: any) => s.id === selectedTimeSlot)
+    if (appendTargetGroup?.courses.some((course) => {
+      if (course.courseTemplateId !== selectedCourseTemplate || !courseDates.includes(course.date)) return false
+      if (!session || !course.timeSlotStart || !course.timeSlotEnd) return course.timeSlotId === selectedTimeSlot
+      return course.timeSlotStart.slice(0, 5) === session.start_time.slice(0, 5)
+        && course.timeSlotEnd.slice(0, 5) === session.end_time.slice(0, 5)
+    })) {
+      showToast('這組已有同日期、同時段的相同課程，請改選日期或時段。', 'warning')
+      return false
+    }
     if (unavailableSelectedDates.length > 0) {
       showToast(t('以下日期目前不可預約：{dates}',{dates:unavailableSelectedDates.map(formatDateKey).join('、')}), 'warning')
       return false
@@ -1940,8 +1950,6 @@ export default function BookingFlowPage() {
       setLoadingMessage('')
     }
 
-    // 找時段資訊
-    const session = sessions.find((s: any) => s.id === selectedTimeSlot)
     const segmentId = `${appendTargetGroup?.id || `group-${Date.now()}`}-segment-${Date.now()}`
 
     if (appendTargetGroup) {
