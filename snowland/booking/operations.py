@@ -146,11 +146,18 @@ def confirm_course_completion(group_id, reservation_id, *, tenant, actor, as_coa
 FOREIGN_CORRECTION_BLOCK = '外幣訂單目前不支援更正實際授課雪場（收款帳戶與外幣金額依訂單付款快照固定），請改由行政人員處理'
 
 
+UNSETTLED_CORRECTION_BLOCK = '請先收完款再更正：此訂單尚未付清，或還有待收款／待退款（含改單差額待補、待退）'
+
+
 def completed_resort_block_reason(group):
-    """Why this order cannot be corrected at all ('' when it can). Only TWD orders are supported."""
+    """Why this order cannot be corrected ('' when it can): TWD orders only, fully paid, nothing left to collect or refund."""
     from .currency import foreign_currency
     if foreign_currency((group.currency_snapshot or {}).get('currency')):
         return FOREIGN_CORRECTION_BLOCK
+    payment = group.latest_live_payment()
+    if (payment is None or payment.status != 'paid' or outstanding_amendments(group).exists()
+            or group.cancellation_requests.filter(status__in=('requested', 'approved')).exists()):
+        return UNSETTLED_CORRECTION_BLOCK
     return ''
 
 
@@ -208,13 +215,6 @@ def correct_completed_resort(group_id, reservation_id, resort_id, *, tenant, act
         raise CourseCompletionError('請選擇您有權限的校區內、且與目前不同的雪場')
 
     previous = reservation.resort
-    # Freeze what the customer sees before the resort moves (first correction only; later ones keep it).
-    frozen, frozen_id = correction_payment_account(group)
-    if not frozen:
-        # Freeze exactly what the payment page shows right now: the page picks its account with
-        # resolve_payment_account(group), so the freeze uses that same function (not the stored Payment row).
-        account = resolve_payment_account(group)
-        frozen_id = account.pk if account else None
     update_fields = ['resort']
     if not reservation.billing_resort_fixed:
         # First correction: revenue stays booked under the resort the order was sold for (none if it had none).
@@ -232,7 +232,6 @@ def correct_completed_resort(group_id, reservation_id, resort_id, *, tenant, act
             'reservation_id': reservation.pk,
             'from_resort_id': previous.pk if previous else None, 'from_resort_name': previous_name,
             'to_resort_id': resort.pk, 'to_resort_name': resort.display_name, 'reason': reason,
-            'payment_account_id': frozen_id,
             'billing_resort_id': reservation.billing_resort_id,
         }},
     )
@@ -281,37 +280,13 @@ def get_operating_policy(group):
     return OperatingPolicy.objects.filter(client=group.client, campus__isnull=True).first() or OperatingPolicy.objects.create(client=group.client)
 
 
-def correction_payment_account(group):
-    """The collection account frozen by the first completed-lesson resort correction.
-
-    Returns ``(found, account_id)``. The first correction stores the account the customer was shown at that
-    moment (``None`` when the legacy company bank was used), so later corrections, Django-admin resort edits or
-    a second correction racing a page read can never move the account (no replay of resort history).
-    """
-    for revision in group.revisions.filter(reason__startswith='更正實際授課雪場').order_by('version').only('snapshot')[:1]:
-        correction = (revision.snapshot or {}).get('resort_correction') or {}
-        if 'payment_account_id' in correction:
-            return True, correction['payment_account_id']
-    return False, None
-
-
 def resolve_payment_account(group, *, currency=None, lock=False, resort_ids=None):
     currency = currency or (group.currency_snapshot or {}).get('currency', 'TWD')
-    frozen = False
     if resort_ids is None:
-        # Read the resorts first, then the correction marker: a correction commits both in one transaction,
-        # so a page that already saw the new resort is guaranteed to see the marker too.
         resort_ids = list(group.reservations.live().exclude(resort_id=None).values_list('resort_id', flat=True))
-        frozen, frozen_id = correction_payment_account(group)
     candidates = PaymentAccount.objects.filter(client=group.client, is_active=True, currency=currency)
     if lock:
         candidates = candidates.select_for_update()
-    if frozen:
-        if frozen_id is None:
-            return None
-        original = candidates.filter(pk=frozen_id).first()
-        if original:
-            return original
     pools = (
         (candidates.filter(campuses=group.campus), candidates.filter(campuses__isnull=True))
         if group.campus_id else (candidates,)

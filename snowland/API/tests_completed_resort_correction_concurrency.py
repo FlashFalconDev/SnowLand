@@ -10,7 +10,7 @@ from django.utils import timezone
 
 from Client.models import Client
 from Resorts.models import Campus, OperatingPolicy, Resorts
-from booking.models import Reservation, ReservationGroup
+from booking.models import Payment, Reservation, ReservationGroup
 from booking.operations import correct_completed_resort
 
 
@@ -33,6 +33,7 @@ class CompletedResortCorrectionConcurrencyTests(TransactionTestCase):
         rows = []
         for resort in (resort_a, resort_b):
             group = ReservationGroup.objects.create(client=tenant, campus=campus, user=student, name=f'訂單{resort.pk}')
+            Payment.objects.create(reservation_group=group, user=student, status='paid', payment_method='bank_transfer')  # only paid orders can be corrected
             reservation = Reservation.objects.create(group=group, resort=resort, status='completed', number_of_people=1, course_fee=100)
             rows.append((group, reservation, resort_b if resort == resort_a else resort_a))
 

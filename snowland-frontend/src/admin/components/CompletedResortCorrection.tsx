@@ -50,7 +50,7 @@ export default function CompletedResortCorrection({ orderId, reservationId, reso
   const load = useMutation({
     mutationFn: () => fetchCompletedResortOptions(orderId, reservationId),
     onSuccess: result => {
-      // 外幣單不支援更正：不開表單，直接在按鈕下寫出原因。
+      // 外幣單、未付清或有待收款的單不能更正（後端回原因，例如「請先收完款再更正」）：不開表單，直接在按鈕下寫出原因。
       if (result.blocked_reason) { setLoadError(result.blocked_reason); return }
       setOptions(result.resorts); setLoadError(''); setOpen(true)
     },

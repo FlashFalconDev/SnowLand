@@ -1,3 +1,4 @@
+import uuid
 from datetime import time, timedelta
 
 from django.contrib.auth.models import User
@@ -207,8 +208,6 @@ class CrossCampusResortCorrectionTests(CompletedResortCorrectionTests):
         self.account_a = self.make_account('帳戶 A', '111', self.resort_a)
         self.account_b = self.make_account('帳戶 B', '222', self.resort_b)
         self.account_c = self.make_account('帳戶 C', '333', self.resort_a2)
-        self.payment.status = 'unpaid'
-        self.payment.save(update_fields=['status'])
 
     def make_account(self, name, number, resort):
         account = PaymentAccount.objects.create(
@@ -276,100 +275,6 @@ class CrossCampusResortCorrectionTests(CompletedResortCorrectionTests):
                             format='json', HTTP_X_CAMPUS_ID=str(self.campus.pk))
         self.assertEqual(response.status_code, 200, response.data)
 
-    def test_customer_payment_account_never_changes_after_corrections(self):
-        self.assertEqual(self.shown_account(), '111')
-        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
-        self.assertEqual(self.shown_account(), '111')
-        # corrected again and again: still the original account
-        self.assertEqual(self.post(self.both, resort_id=self.resort_a2.pk, reason='再更正').status_code, 200)
-        self.assertEqual(self.shown_account(), '111')
-        self.assertEqual(self.post(self.both, resort_id=self.resort_a.pk, reason='改回').status_code, 200)
-        self.assertEqual(self.shown_account(), '111')
-
-    def test_each_order_keeps_its_own_original_account(self):
-        other = ReservationGroup.objects.create(client=self.tenant, campus=self.other_campus, user=self.student, name='B 單')
-        reservation = Reservation.objects.create(
-            group=other, resort=self.resort_b, course_type=self.done.course_type, preferred_coach=self.done.preferred_coach,
-            status='completed', number_of_people=1, course_fee=5000,
-        )
-        Booking.objects.create(reservation=reservation, course_type='單板', course_name='初階',
-                               date=timezone.localdate() - timedelta(days=3), start_time=time(9), end_time=time(11), is_scheduled=True)
-        Payment.objects.create(reservation_group=other, user=self.student, status='unpaid', payment_method='bank_transfer')
-        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
-        url = f'/api/admin/snowland/orders/{other.pk}/correct-course-resort/'
-        self.assertEqual(self.api(self.both).post(url, {
-            'reservation_id': reservation.pk, 'resort_id': self.resort_a2.pk, 'reason': '互換'}, format='json').status_code, 200)
-        self.assertEqual(self.shown_account(), '111')
-        self.assertEqual(self.shown_account(other), '222')
-
-    def test_blank_original_resort_keeps_the_general_account(self):
-        general = self.make_account('通用帳戶', '999', None)
-        Reservation.objects.filter(group=self.group).update(resort=None)
-        self.payment.payment_account = general
-        self.payment.save(update_fields=['payment_account'])
-        self.assertEqual(self.shown_account(), '999')
-        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
-        self.assertEqual(self.shown_account(), '999')
-        self.assertEqual(self.post(self.both, resort_id=self.resort_a2.pk, reason='再更正').status_code, 200)
-        self.assertEqual(self.shown_account(), '999')
-
-    def test_blank_original_resort_without_stored_payment_account_keeps_what_the_customer_saw(self):
-        self.make_account('通用帳戶', '999', None)
-        Reservation.objects.filter(group=self.group).update(resort=None)
-        self.assertEqual(self.shown_account(), '999')
-        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
-        self.assertEqual(self.shown_account(), '999')
-
-    def test_disabled_original_account_keeps_showing_the_general_account_after_correction(self):
-        general = self.make_account('通用帳戶', '999', None)
-        self.payment.payment_account = self.account_a
-        self.payment.save(update_fields=['payment_account'])
-        PaymentAccount.objects.filter(pk=self.account_a.pk).update(is_active=False)
-        self.assertEqual(self.shown_account(), '999')
-        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
-        self.assertEqual(self.shown_account(), '999')
-        self.assertEqual(self.post(self.both, resort_id=self.resort_a2.pk, reason='再更正').status_code, 200)
-        self.assertEqual(self.shown_account(), '999')
-
-    def test_active_stored_account_that_differs_from_the_displayed_one_is_not_what_gets_frozen(self):
-        # Payment row still points at an active account (333) but the page shows the resort-matched one (111).
-        self.payment.payment_account = self.account_c
-        self.payment.save(update_fields=['payment_account'])
-        self.assertEqual(self.shown_account(), '111')
-        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
-        self.assertEqual(self.shown_account(), '111')
-        self.assertEqual(self.post(self.both, resort_id=self.resort_a2.pk, reason='再更正').status_code, 200)
-        self.assertEqual(self.shown_account(), '111')
-
-    def test_django_admin_resort_edit_before_correction_cannot_move_the_account(self):
-        self.payment.payment_account = self.account_a
-        self.payment.save(update_fields=['payment_account'])
-        Reservation.objects.filter(pk=self.done.pk).update(resort=self.resort_a2)  # Django admin edit, no revision
-        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
-        self.assertEqual(self.shown_account(), '111')
-        Reservation.objects.filter(pk=self.done.pk).update(resort=self.resort_a2)  # and again after the correction
-        self.assertEqual(self.shown_account(), '111')
-
-    def test_second_correction_during_the_page_read_cannot_change_what_is_shown(self):
-        from unittest import mock
-        from booking import operations
-        self.payment.payment_account = self.account_a
-        self.payment.save(update_fields=['payment_account'])
-        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
-        real = operations.correction_payment_account
-        fired = []
-
-        def second_correction_mid_read(group):
-            if not fired:
-                fired.append(True)
-                self.assertEqual(self.post(self.both, resort_id=self.resort_a2.pk, reason='讀取中再更正').status_code, 200)
-            return real(group)
-
-        with mock.patch.object(operations, 'correction_payment_account', second_correction_mid_read):
-            self.assertEqual(self.shown_account(), '111')
-        self.assertTrue(fired)
-        self.assertEqual(self.shown_account(), '111')
-
     def make_foreign_order(self, code='JPY', *, bank_number='111'):
         """Foreign order: stored snapshot account (disabled later by tests) plus a resort-matched account."""
         stored = self.make_account(f'{code} 舊', bank_number, self.resort_a)
@@ -412,9 +317,9 @@ class CrossCampusResortCorrectionTests(CompletedResortCorrectionTests):
         self.assertEqual(listed.status_code, 200, listed.data)
         self.assertEqual(listed.data['data']['resorts'], [])
         self.assertIn('外幣', listed.data['data']['blocked_reason'])
-        self.make_foreign_order('TWD')
         self.group.currency_snapshot = {}
         self.group.save(update_fields=['currency_snapshot'])
+        Payment.objects.filter(pk=self.payment.pk).update(status='paid')
         listed = self.api(self.both).get(self.url, {'reservation_id': self.done.pk})
         self.assertNotIn('blocked_reason', listed.data['data'])
         self.assertTrue(listed.data['data']['resorts'])
@@ -444,47 +349,136 @@ class CrossCampusResortCorrectionTests(CompletedResortCorrectionTests):
         Reservation.objects.filter(group=self.group).update(resort=self.resort_a2)
         self.assertEqual(resolve_payment_account(self.group).account_number, '333')
 
-    def freeze_twd_account_then_swap(self):
-        """TWD order corrected once (frozen 111), then 111 is disabled and replaced by same-data account."""
-        self.payment.payment_account = None
-        self.payment.save(update_fields=['payment_account'])
+    # ---- 只允許「已付清、無待收款」的台幣單 ----
+    SETTLE_MSG = '請先收完款再更正'
+
+    def assert_blocked(self):
+        from booking.models import OrderRevision
+        revisions = OrderRevision.objects.filter(group=self.group).count()
+        response = self.post(self.both, resort_id=self.resort_b.pk)
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn(self.SETTLE_MSG, response.data['msg'])
+        self.done.refresh_from_db()
+        self.assertEqual(self.done.resort_id, self.resort_a.pk)
+        self.assertFalse(self.done.billing_resort_fixed)
+        self.assertEqual(OrderRevision.objects.filter(group=self.group).count(), revisions)
+        listed = self.api(self.both).get(self.url, {'reservation_id': self.done.pk})
+        self.assertEqual(listed.data['data']['resorts'], [])
+        self.assertIn(self.SETTLE_MSG, listed.data['data']['blocked_reason'])
+
+    def test_unpaid_or_unconfirmed_payment_is_blocked(self):
+        for status in ('unpaid', 'pending', 'expired', 'refunded'):
+            with self.subTest(status=status):
+                Payment.objects.filter(pk=self.payment.pk).update(status=status)
+                self.assert_blocked()
+
+    def test_order_without_any_payment_is_blocked(self):
+        Payment.all_objects.filter(reservation_group=self.group).delete()
+        self.assert_blocked()
+
+    def test_latest_payment_decides_not_an_older_paid_one(self):
+        Payment.objects.create(reservation_group=self.group, user=self.student, status='unpaid', payment_method='bank_transfer')
+        self.assert_blocked()
+
+    def test_every_outstanding_amendment_state_is_blocked_but_settled_ones_are_not(self):
+        from booking.models import OrderAmendment, OrderRevision
+        for status in ('topup_due', 'topup_reported', 'refund_account_due', 'refund_due'):
+            with self.subTest(status=status):
+                revision = OrderRevision.objects.create(group=self.group, version=900 + len(status), reason='改單', snapshot={})
+                row = OrderAmendment.objects.create(group=self.group, revision=revision, previous_total=1, new_total=2,
+                                                    difference_amount=1000, balance_amount=1000 if 'topup' in status else -1000, status=status,
+                                                    request_key=uuid.uuid4(), request_fingerprint='x', reason='改單')
+                self.assert_blocked()
+                row.delete()
+        for status in ('included_in_order', 'no_difference', 'settled', 'superseded', 'cancelled'):
+            with self.subTest(status=status):
+                revision = OrderRevision.objects.create(group=self.group, version=800 + len(status), reason='改單', snapshot={})
+                row = OrderAmendment.objects.create(group=self.group, revision=revision, previous_total=1, new_total=1,
+                                                    difference_amount=0, balance_amount=0, status=status,
+                                                    request_key=uuid.uuid4(), request_fingerprint='x', reason='改單')
+                listed = self.api(self.both).get(self.url, {'reservation_id': self.done.pk})
+                self.assertNotIn('blocked_reason', listed.data['data'])
+                row.delete()
+
+    def test_pending_cancellation_refund_is_blocked(self):
+        from booking.models import CancellationRequest
+        for status in ('requested', 'approved'):
+            with self.subTest(status=status):
+                request = CancellationRequest.objects.create(group=self.group, status=status, reason='other')
+                self.assert_blocked()
+                request.delete()
+
+    def test_paid_order_with_nothing_outstanding_is_still_corrected(self):
+        response = self.post(self.both, resort_id=self.resort_b.pk)
+        self.assertEqual(response.status_code, 200, response.data)
+
+    def test_status_is_rechecked_under_the_lock_not_only_in_the_menu(self):
+        # the menu was opened while paid; the payment is reversed before the POST arrives
+        listed = self.api(self.both).get(self.url, {'reservation_id': self.done.pk})
+        self.assertNotIn('blocked_reason', listed.data['data'])
+        Payment.objects.filter(pk=self.payment.pk).update(status='refunded')
+        self.assert_blocked()
+
+    # ---- 收款帳戶：不另外凍結，和 origin/bot 一樣 ----
+    def test_correction_never_touches_payments_or_accounts(self):
+        Payment.objects.filter(pk=self.payment.pk).update(payment_account=self.account_a)
+        before = list(Payment.all_objects.filter(reservation_group=self.group).values('pk', 'status', 'payment_account_id', 'DataJSON'))
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
+        self.assertEqual(list(Payment.all_objects.filter(reservation_group=self.group).values('pk', 'status', 'payment_account_id', 'DataJSON')), before)
+        self.assertFalse(hasattr(self.group, 'frozen_payment_account'))
+
+    def test_no_freeze_marker_is_written_into_the_revision(self):
+        from booking.models import OrderRevision
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
+        snapshot = OrderRevision.objects.filter(group=self.group).latest('version').snapshot
+        self.assertNotIn('payment_account_id', snapshot['resort_correction'])
+
+    def test_old_revision_with_correction_reason_prefix_does_not_freeze_anything(self):
+        # review round 7 case 2: a revision whose reason merely starts with the old prefix must not pin the account
+        from booking.models import OrderRevision
+        from booking.operations import resolve_payment_account
+        OrderRevision.objects.create(group=self.group, version=1, reason='更正實際授課雪場：舊紀錄', snapshot={'resort_correction': {'payment_account_id': self.account_b.pk}})
+        self.assertEqual(resolve_payment_account(self.group).pk, self.account_a.pk)
+        Reservation.objects.filter(group=self.group).update(resort=self.resort_b)
+        self.assertEqual(resolve_payment_account(self.group).pk, self.account_b.pk)
+
+    def test_twd_account_page_and_payment_record_behave_like_origin_bot_after_account_swap(self):
+        # review round 7 case 1: disabled/deleted original account + same-data replacement
+        from booking.operations import resolve_payment_account, sync_group_payment_window
+        self.pending.delete()
         self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
         replacement = self.make_account('台幣 新', '111', self.resort_a)
         PaymentAccount.objects.filter(pk=self.account_a.pk).update(is_active=False)
-        return replacement
-
-    def test_twd_order_disabled_account_replaced_by_same_data_account_can_still_be_amended_after_correction(self):
-        from API.order_amendment_resorts import payment_resort_review
-        self.pending.delete()
-        self.payment.status = 'unpaid'
-        self.payment.save(update_fields=['status'])
-        self.freeze_twd_account_then_swap()
-        # frozen account is disabled: falls back to the pool of the current resort exactly like an uncorrected order
-        self.assertEqual(self.shown_account(), '222')
-        self.assertTrue(payment_resort_review(self.group, [self.resort_b.pk]))
-
-    def test_twd_order_frozen_account_deleted_falls_back_like_a_normal_order(self):
-        from booking.operations import sync_group_payment_window
-        self.pending.delete()
-        self.payment.status = 'unpaid'
-        self.payment.save(update_fields=['status'])
-        self.freeze_twd_account_then_swap()
-        self.account_a.delete()
+        # exactly what origin/bot does: the account follows the order's current (actual) resort
+        self.assertEqual(resolve_payment_account(self.group).pk, self.account_b.pk)
+        self.assertNotEqual(resolve_payment_account(self.group).pk, replacement.pk)
         self.payment.delete()
-        self.assertEqual(self.shown_account(), '222')
         self.assertEqual(sync_group_payment_window(self.group).payment_account_id, self.account_b.pk)
 
-    def test_normal_amendment_after_correction_never_moves_an_unpaid_orders_account_silently(self):
+    def test_resolve_payment_account_has_no_correction_special_case(self):
+        import inspect
+        from booking import operations
+        source = inspect.getsource(operations.resolve_payment_account)
+        self.assertNotIn('correction', source)
+        self.assertNotIn('frozen', source)
+        self.assertFalse(hasattr(operations, 'correction_payment_account'))
+
+    def test_later_amendment_topup_account_follows_the_actual_resort_like_any_resort_move(self):
+        """Paid + corrected order, later amended into a balance due.
+
+        Documented behaviour (unchanged from origin/bot, nothing special for corrections): the original Payment keeps
+        its account; the new top-up is collected on the account matching the order's *current* (actual) resort.
+        A paid order has no unpaid link, so payment_resort_review does not raise.
+        """
         from API.order_amendment_resorts import payment_resort_review
         from booking.operations import resolve_payment_account
         self.pending.delete()
+        Payment.objects.filter(pk=self.payment.pk).update(payment_account=self.account_a)
         self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
-        self.assertEqual(resolve_payment_account(self.group).account_number, '111')
-        # an amendment toward the account the customer already has is fine; toward another one it needs review
-        self.assertTrue(payment_resort_review(self.group, [self.resort_a.pk]))
-        with self.assertRaises(Exception) as caught:
-            payment_resort_review(self.group, [self.resort_a2.pk])
-        self.assertIn('收款帳戶', str(caught.exception))
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.payment_account_id, self.account_a.pk)  # original receipt untouched
+        self.assertEqual(resolve_payment_account(self.group).pk, self.account_b.pk)  # top-up account = actual resort
+        self.assertFalse(payment_resort_review(self.group, [self.resort_a2.pk]))  # paid: no unpaid-link conflict
 
     def test_reports_stay_inside_the_orders_campus(self):
         from API.coach_workload import workload_resorts

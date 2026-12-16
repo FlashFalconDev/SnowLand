@@ -1,0 +1,4 @@
+/snowland/payment?reservation_group=1&access_token=WzEsMV0%3A1xdsuC%3AkDCFhxjHMz32VnZK0K0pzOAIP_kynOR3RaPZn1CE9f0
+/snowland/payment?reservation_group=2&access_token=WzEsMl0%3A1xdsuC%3ARG0oK5wvY03M3z2TL8bWm9nCM3YiOjLWoUKeTWk9QBg
+/snowland/payment?reservation_group=3&access_token=WzEsM10%3A1xdsuC%3AnEYKSpQ07XP_rFgbIICV2t1hZWQc3alOadXT3Paf9wc
+/snowland/payment?reservation_group=4&access_token=WzEsNF0%3A1xdsuC%3Ar5jlDrm5MdXhApdRFraaVTwQbKeMBMofXw-seL36oQ0
