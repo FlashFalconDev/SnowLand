@@ -212,7 +212,8 @@ class CrossCampusResortCorrectionTests(CompletedResortCorrectionTests):
         account = PaymentAccount.objects.create(
             client=self.tenant, name=name, bank_name='銀行', bank_branch='分行', account_number=number, account_holder='戶名',
         )
-        account.resorts.add(resort)
+        if resort is not None:
+            account.resorts.add(resort)
         return account
 
     def shown_account(self, group=None):
@@ -247,6 +248,26 @@ class CrossCampusResortCorrectionTests(CompletedResortCorrectionTests):
         self.assertEqual(names(self.both), ['A2 雪場'])
         self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 400)
 
+    def test_resort_shared_with_a_campus_the_operator_cannot_manage_is_hidden_and_refused(self):
+        third = Campus.objects.create(client=self.tenant, name='C 校區', code='c')
+        third.resorts.add(self.resort_a2)  # A2 belongs to the order's campus A *and* to C, which `manager` cannot manage
+        listed = self.api(self.manager).get(self.url, {'reservation_id': self.done.pk})
+        self.assertEqual(listed.data['data']['resorts'], [])
+        self.assertNotIn('C 校區', str(listed.data))
+        self.assertEqual(self.post(self.manager).status_code, 400)
+        self.assert_unchanged()
+        self.assertEqual(self.group.revisions.count(), 0)
+        # an operator of both A and C can use it; a superuser always can
+        both_ac = self.make_manager('both-ac', ['orders'], self.campus)
+        UserProfile.objects.get(user=both_ac).campuses.add(third)
+        self.assertEqual(self.post(both_ac).status_code, 200)
+
+    def test_operator_not_managing_the_orders_own_campus_gets_no_options(self):
+        listed = self.api(self.other_manager).get(self.url, {'reservation_id': self.done.pk})
+        self.assertIn(listed.status_code, (200, 404))
+        if listed.status_code == 200:
+            self.assertEqual(listed.data['data']['resorts'], [])
+
     def test_selected_campus_header_does_not_widen_or_narrow_permission_checks(self):
         api = self.api(self.both)
         response = api.post(self.url, {'reservation_id': self.done.pk, 'resort_id': self.resort_b.pk, 'reason': '跨校區'},
@@ -279,30 +300,64 @@ class CrossCampusResortCorrectionTests(CompletedResortCorrectionTests):
         self.assertEqual(self.shown_account(), '111')
         self.assertEqual(self.shown_account(other), '222')
 
-    def test_normal_amendment_after_correction_is_not_frozen_to_the_old_account(self):
-        from booking.operations import payment_resort_ids, record_order_revision
-        self.pending.delete()  # one live lesson group, so the account depends on its resort alone
+    def test_blank_original_resort_keeps_the_general_account(self):
+        general = self.make_account('通用帳戶', '999', None)
+        Reservation.objects.filter(group=self.group).update(resort=None)
+        self.payment.payment_account = general
+        self.payment.save(update_fields=['payment_account'])
+        self.assertEqual(self.shown_account(), '999')
         self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
-        self.assertEqual(payment_resort_ids(self.group), [self.resort_a.pk])
-        # an ordinary amendment later moves the lesson to A2: the account follows the new resort
-        Reservation.objects.filter(pk=self.done.pk).update(resort=self.resort_a2)
-        record_order_revision(self.group, user=self.both, reason='正常改單換雪場')
-        self.assertEqual(payment_resort_ids(self.group), [self.resort_a2.pk])
-        self.assertEqual(self.shown_account(), '333')
-        # and a new correction afterwards freezes from that new starting point
-        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk, reason='再更正').status_code, 200)
-        self.assertEqual(self.shown_account(), '333')
+        self.assertEqual(self.shown_account(), '999')
+        self.assertEqual(self.post(self.both, resort_id=self.resort_a2.pk, reason='再更正').status_code, 200)
+        self.assertEqual(self.shown_account(), '999')
 
-    def test_returning_to_corrected_resort_by_amendment_is_not_frozen(self):
-        from booking.operations import payment_resort_ids, record_order_revision
-        self.pending.delete()  # one live lesson group, so the account depends on its resort alone
+    def test_blank_original_resort_without_stored_payment_account_keeps_what_the_customer_saw(self):
+        self.make_account('通用帳戶', '999', None)
+        Reservation.objects.filter(group=self.group).update(resort=None)
+        self.assertEqual(self.shown_account(), '999')
         self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
-        Reservation.objects.filter(pk=self.done.pk).update(resort=self.resort_a2)
-        record_order_revision(self.group, user=self.both, reason='改單 A2')
-        Reservation.objects.filter(pk=self.done.pk).update(resort=self.resort_b)
-        record_order_revision(self.group, user=self.both, reason='改單 B')
-        self.assertIn(self.resort_b.pk, payment_resort_ids(self.group))
-        self.assertEqual(self.shown_account(), '222')
+        self.assertEqual(self.shown_account(), '999')
+
+    def test_django_admin_resort_edit_before_correction_cannot_move_the_account(self):
+        self.payment.payment_account = self.account_a
+        self.payment.save(update_fields=['payment_account'])
+        Reservation.objects.filter(pk=self.done.pk).update(resort=self.resort_a2)  # Django admin edit, no revision
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
+        self.assertEqual(self.shown_account(), '111')
+        Reservation.objects.filter(pk=self.done.pk).update(resort=self.resort_a2)  # and again after the correction
+        self.assertEqual(self.shown_account(), '111')
+
+    def test_second_correction_during_the_page_read_cannot_change_what_is_shown(self):
+        from unittest import mock
+        from booking import operations
+        self.payment.payment_account = self.account_a
+        self.payment.save(update_fields=['payment_account'])
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
+        real = operations.correction_payment_account
+        fired = []
+
+        def second_correction_mid_read(group):
+            if not fired:
+                fired.append(True)
+                self.assertEqual(self.post(self.both, resort_id=self.resort_a2.pk, reason='讀取中再更正').status_code, 200)
+            return real(group)
+
+        with mock.patch.object(operations, 'correction_payment_account', second_correction_mid_read):
+            self.assertEqual(self.shown_account(), '111')
+        self.assertTrue(fired)
+        self.assertEqual(self.shown_account(), '111')
+
+    def test_normal_amendment_after_correction_never_moves_an_unpaid_orders_account_silently(self):
+        from API.order_amendment_resorts import payment_resort_review
+        from booking.operations import resolve_payment_account
+        self.pending.delete()
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
+        self.assertEqual(resolve_payment_account(self.group).account_number, '111')
+        # an amendment toward the account the customer already has is fine; toward another one it needs review
+        self.assertTrue(payment_resort_review(self.group, [self.resort_a.pk]))
+        with self.assertRaises(Exception) as caught:
+            payment_resort_review(self.group, [self.resort_a2.pk])
+        self.assertIn('收款帳戶', str(caught.exception))
 
     def test_reports_stay_inside_the_orders_campus(self):
         from API.coach_workload import workload_resorts

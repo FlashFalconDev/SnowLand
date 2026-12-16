@@ -2686,7 +2686,9 @@ class OrderAdminViewSet(ModelViewSet):
     @staticmethod
     def _correction_campus_ids(request):
         """Campuses the operator manages, ignoring the X-Campus-ID view filter (same tenant, active only)."""
-        accessible, _ = _campus_scope_for_user(request.user, request.tenant)
+        accessible, can_view_all = _campus_scope_for_user(request.user, request.tenant)
+        if can_view_all:  # a resort that also belongs to a paused campus must not block an all-campus operator
+            return set(Campus.objects.filter(client=request.tenant).values_list('id', flat=True))
         return set(accessible.values_list('id', flat=True))
 
     @action(detail=True, methods=['get', 'post'], url_path='correct-course-resort')

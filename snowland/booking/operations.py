@@ -146,20 +146,19 @@ def confirm_course_completion(group_id, reservation_id, *, tenant, actor, as_coa
 def completed_resort_options(group, reservation, accessible_campus_ids=None):
     """Resorts a completed lesson can be corrected to (same tenant).
 
-    The order's own campus resorts are always offered. Resorts of other campuses are offered only when the
-    operator can manage the order's campus *and* every campus the resort belongs to (``accessible_campus_ids``).
+    The operator must manage the order's original campus *and* every campus the target resort belongs to
+    (``accessible_campus_ids``); otherwise nothing is offered, so campus names of others never leak.
     Only the actual resort is recorded; the order's campus, price and payment never move.
     """
-    if not group.campus_id:
-        return Resorts.objects.none()
-    scope = Q(campuses=group.campus_id)
     accessible = set(accessible_campus_ids or ())
-    if group.campus_id in accessible:
-        outside = Campus.objects.filter(client_id=group.client_id).exclude(pk__in=accessible).values('pk')
-        scope |= Q(campuses__in=accessible) & ~Q(pk__in=Resorts.objects.filter(campuses__in=outside).values('pk'))
-    return Resorts.objects.filter(scope, client_id=group.client_id).exclude(
-        pk=reservation.resort_id,
-    ).order_by('display_order', 'id').distinct()
+    if not group.campus_id or group.campus_id not in accessible:
+        return Resorts.objects.none()
+    outside = Campus.objects.filter(client_id=group.client_id).exclude(pk__in=accessible).values('pk')
+    return Resorts.objects.filter(
+        client_id=group.client_id, campuses__in=accessible,
+    ).exclude(
+        pk__in=Resorts.objects.filter(campuses__in=outside).values('pk'),
+    ).exclude(pk=reservation.resort_id).order_by('display_order', 'id').distinct()
 
 
 @transaction.atomic
@@ -170,23 +169,18 @@ def correct_completed_resort(group_id, reservation_id, resort_id, *, tenant, act
     The order's campus, payable, payments, bonuses, payroll, lessons, coach and template stay as they were;
     the correction is recorded as an order revision with no amount difference.
 
-    Lock order is fixed to avoid deadlocks between concurrent corrections (e.g. two orders swapping
-    resorts): resort rows by ascending pk first, then the order group, then its reservation.
+    Lock order matches the normal order amendment (order group, then its reservations, then resort rows),
+    and resort rows are taken by ascending pk, so a correction racing an amendment of the same order, or two
+    orders swapping resorts, queue up instead of deadlocking. No retry is needed or added.
     """
-    group = get_object_or_404(ReservationGroup.objects.live(), pk=group_id, client=tenant)
-    current = group.reservations.live().filter(pk=reservation_id).values_list('resort_id', flat=True)
-    current = list(current[:1])
-    if not current:
-        return None
-    lock_ids = sorted({value for value in (current[0], int(resort_id) if str(resort_id).isdigit() else None) if value})
-    if lock_ids:
-        list(Resorts.objects.select_for_update().filter(pk__in=lock_ids).order_by('pk').values_list('pk', flat=True))
     group = get_object_or_404(ReservationGroup.objects.live().select_for_update(), pk=group_id, client=tenant)
-    reservation = group.reservations.live().select_for_update().select_related('resort').filter(pk=reservation_id).first()
+    reservations = {row.pk: row for row in group.reservations.live().select_for_update().order_by('pk')}
+    reservation = reservations.get(int(reservation_id)) if str(reservation_id).isdigit() else None
     if reservation is None:
         return None
-    if reservation.resort_id != current[0]:
-        raise CourseCompletionError('這一組的雪場剛被其他人更正過，請重新開啟訂單確認後再操作')
+    lock_ids = sorted({value for value in (reservation.resort_id, int(resort_id) if str(resort_id).isdigit() else None) if value})
+    if lock_ids:
+        list(Resorts.objects.select_for_update().filter(pk__in=lock_ids).order_by('pk').values_list('pk', flat=True))
     if reservation.status != 'completed':
         raise CourseCompletionError('只有已確認完課的課程組可以更正實際雪場；未完課請用「修改排課」或改單')
     if reservation.shared_course_class_id:
@@ -201,6 +195,16 @@ def correct_completed_resort(group_id, reservation_id, resort_id, *, tenant, act
         raise CourseCompletionError('請選擇您有權限的校區內、且與目前不同的雪場')
 
     previous = reservation.resort
+    # Freeze what the customer sees before the resort moves (first correction only; later ones keep it).
+    frozen, frozen_id = correction_payment_account(group)
+    if not frozen:
+        # The account stored on the order's payment is the original one; only orders without it fall back to lookup.
+        payment = group.payments.live().order_by('-created_at', '-pk').first()
+        if payment and payment.payment_account_id:
+            frozen_id = payment.payment_account_id
+        else:
+            account = resolve_payment_account(group)
+            frozen_id = account.pk if account else None
     reservation.resort = resort
     # Prices and the completion state stay as they are, so skip the fee recalculation.
     reservation.save(update_fields=['resort'], recalculate_fees=False)
@@ -212,6 +216,7 @@ def correct_completed_resort(group_id, reservation_id, resort_id, *, tenant, act
             'reservation_id': reservation.pk,
             'from_resort_id': previous.pk if previous else None, 'from_resort_name': previous_name,
             'to_resort_id': resort.pk, 'to_resort_name': resort.display_name, 'reason': reason,
+            'payment_account_id': frozen_id,
         }},
     )
     return resort, f'已將實際授課雪場更正為 {resort.display_name}；完課、付款與金額維持原樣'
@@ -259,44 +264,37 @@ def get_operating_policy(group):
     return OperatingPolicy.objects.filter(client=group.client, campus__isnull=True).first() or OperatingPolicy.objects.create(client=group.client)
 
 
-def payment_resort_ids(group):
-    """Resort ids that decide the order's collection account.
+def correction_payment_account(group):
+    """The collection account frozen by the first completed-lesson resort correction.
 
-    Completed-lesson resort corrections only record where the lesson really happened, so they must not
-    move the account the customer was told to pay. Replay the order's revisions: a correction keeps the
-    resort it started from until a later normal amendment changes that resort again.
+    Returns ``(found, account_id)``. The first correction stores the account the customer was shown at that
+    moment (``None`` when the legacy company bank was used), so later corrections, Django-admin resort edits or
+    a second correction racing a page read can never move the account (no replay of resort history).
     """
-    reservations = list(group.reservations.live().exclude(resort_id=None).values_list('pk', 'resort_id'))
-    current = dict(reservations)
-    if not group.revisions.filter(reason__startswith='更正實際授課雪場').exists():
-        return list(current.values())
-    origin, corrected_to = {}, {}
-    for revision in group.revisions.order_by('version').only('snapshot'):
-        snapshot = revision.snapshot or {}
-        correction = snapshot.get('resort_correction')
-        if correction:
-            rid = correction.get('reservation_id')
-            origin.setdefault(rid, correction.get('from_resort_id'))
-            corrected_to[rid] = correction.get('to_resort_id')
-            continue
-        for item in snapshot.get('reservations', []):
-            rid = item.get('id')
-            if rid in origin and item.get('resort_id') != corrected_to.get(rid):
-                origin.pop(rid, None)
-                corrected_to.pop(rid, None)
-    return [
-        origin[rid] if rid in origin and resort_id == corrected_to.get(rid) and origin[rid] else resort_id
-        for rid, resort_id in current.items()
-    ]
+    for revision in group.revisions.filter(reason__startswith='更正實際授課雪場').order_by('version').only('snapshot')[:1]:
+        correction = (revision.snapshot or {}).get('resort_correction') or {}
+        if 'payment_account_id' in correction:
+            return True, correction['payment_account_id']
+    return False, None
 
 
 def resolve_payment_account(group, *, currency=None, lock=False, resort_ids=None):
     currency = currency or (group.currency_snapshot or {}).get('currency', 'TWD')
+    frozen = False
     if resort_ids is None:
-        resort_ids = payment_resort_ids(group)
+        # Read the resorts first, then the correction marker: a correction commits both in one transaction,
+        # so a page that already saw the new resort is guaranteed to see the marker too.
+        resort_ids = list(group.reservations.live().exclude(resort_id=None).values_list('resort_id', flat=True))
+        frozen, frozen_id = correction_payment_account(group)
     candidates = PaymentAccount.objects.filter(client=group.client, is_active=True, currency=currency)
     if lock:
         candidates = candidates.select_for_update()
+    if frozen:
+        if frozen_id is None:
+            return None
+        original = candidates.filter(pk=frozen_id).first()
+        if original:
+            return original
     pools = (
         (candidates.filter(campuses=group.campus), candidates.filter(campuses__isnull=True))
         if group.campus_id else (candidates,)
