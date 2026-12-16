@@ -147,7 +147,11 @@ def add_workload_slot(slots, row):
 def workload_resorts(tenant, campus_ids):
     resorts = Resorts.objects.filter(client=tenant)
     if campus_ids is not None:
-        resorts = resorts.filter(campuses__id__in=campus_ids)
+        # A completed lesson corrected to another campus's resort stays reportable by its own campus.
+        corrected = Reservation.objects.live().filter(
+            group__client=tenant, group__campus_id__in=campus_ids,
+        ).exclude(resort_id=None).values('resort_id')
+        resorts = resorts.filter(Q(campuses__id__in=campus_ids) | Q(pk__in=corrected))
     return resorts.order_by('display_order', 'id').distinct()
 
 

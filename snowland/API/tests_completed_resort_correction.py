@@ -9,7 +9,7 @@ from Client.models import Client
 from Control.models import UserProfile
 from Coach.models import Coach
 from Coursekit.models import CourseCategory, CourseType
-from Resorts.models import Campus, OperatingPolicy, Resorts
+from Resorts.models import Campus, OperatingPolicy, PaymentAccount, Resorts
 from booking.models import Booking, Payment, Reservation, ReservationGroup
 
 
@@ -128,6 +128,8 @@ class CompletedResortCorrectionTests(TestCase):
     def test_manager_of_another_campus_cannot_correct(self):
         self.assertIn(self.post(self.other_manager).status_code, (403, 404))
         self.assert_unchanged()
+        self.assertIn(self.post(self.other_manager, resort_id=self.resort_b.pk).status_code, (403, 404))
+        self.assert_unchanged()
 
     def test_unfinished_group_is_rejected(self):
         response = self.post(self.superuser, reservation_id=self.pending.pk)
@@ -139,7 +141,6 @@ class CompletedResortCorrectionTests(TestCase):
     def test_invalid_targets_and_missing_reason_are_rejected(self):
         for overrides in (
             {'resort_id': self.resort_a.pk},
-            {'resort_id': self.resort_b.pk},
             {'resort_id': self.foreign_resort.pk},
             {'resort_id': 'abc'},
             {'resort_id': None},
@@ -155,7 +156,7 @@ class CompletedResortCorrectionTests(TestCase):
     def test_options_list_only_other_resorts_of_the_order_campus(self):
         response = self.api(self.manager).get(self.url, {'reservation_id': self.done.pk})
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(response.data['data']['resorts'], [{'id': self.resort_a2.pk, 'name': 'A2 雪場'}])
+        self.assertEqual(response.data['data']['resorts'], [{'id': self.resort_a2.pk, 'name': 'A2 雪場', 'campus_names': ['A 校區']}])
 
     def test_response_carries_updated_resort_so_the_screen_needs_no_reload(self):
         response = self.post(self.superuser)
@@ -191,3 +192,123 @@ class CompletedResortCorrectionTests(TestCase):
         Reservation.objects.filter(pk=self.done.pk).update(payment_amount=12345)
         self.assertEqual(self.post(self.superuser).status_code, 200)
         self.assertEqual(self.group.revisions.order_by('-version').first().difference_amount, 0)
+
+
+class CrossCampusResortCorrectionTests(CompletedResortCorrectionTests):
+    """Cross-campus correction records only the real resort; campus, money and the paying account stay."""
+
+    def setUp(self):
+        super().setUp()
+        self.student = self.group.user
+        self.both = self.make_manager('both', ['orders'], self.campus)
+        UserProfile.objects.get(user=self.both).campuses.add(self.other_campus)
+        self.account_a = self.make_account('帳戶 A', '111', self.resort_a)
+        self.account_b = self.make_account('帳戶 B', '222', self.resort_b)
+        self.account_c = self.make_account('帳戶 C', '333', self.resort_a2)
+        self.payment.status = 'unpaid'
+        self.payment.save(update_fields=['status'])
+
+    def make_account(self, name, number, resort):
+        account = PaymentAccount.objects.create(
+            client=self.tenant, name=name, bank_name='銀行', bank_branch='分行', account_number=number, account_holder='戶名',
+        )
+        account.resorts.add(resort)
+        return account
+
+    def shown_account(self, group=None):
+        group = group or self.group
+        response = self.api(group.user).get('/booking/snowland/api/payment-info/', {'reservation_group': group.pk})
+        self.assertEqual(response.status_code, 200, response.data)
+        return response.data['bank_info']['bank_account_number']
+
+    def test_operator_with_both_campuses_can_record_other_campus_resort_and_nothing_else_moves(self):
+        group_before = ReservationGroup.objects.filter(pk=self.group.pk).values().get()
+        pending_before = Reservation.objects.filter(pk=self.pending.pk).values().get()
+        response = self.post(self.both, resort_id=self.resort_b.pk)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.done.refresh_from_db()
+        self.assertEqual(self.done.resort_id, self.resort_b.pk)
+        self.assertEqual(ReservationGroup.objects.filter(pk=self.group.pk).values().get(), group_before)
+        self.assertEqual(Reservation.objects.filter(pk=self.pending.pk).values().get(), pending_before)
+        self.assertEqual(self.group.revisions.get().difference_amount, 0)
+
+    def test_superuser_can_cross_campus_but_one_campus_operator_cannot(self):
+        self.assertEqual(self.post(self.manager, resort_id=self.resort_b.pk).status_code, 400)
+        self.assert_unchanged()
+        self.assertEqual(self.post(self.superuser, resort_id=self.resort_b.pk).status_code, 200)
+
+    def test_options_include_other_campus_only_when_operator_manages_it_and_all_its_campuses(self):
+        names = lambda user: [row['name'] for row in self.api(user).get(
+            self.url, {'reservation_id': self.done.pk}).data['data']['resorts']]
+        self.assertEqual(names(self.manager), ['A2 雪場'])
+        self.assertEqual(sorted(names(self.both)), ['A2 雪場', 'B 雪場'])
+        third = Campus.objects.create(client=self.tenant, name='C 校區', code='c')
+        third.resorts.add(self.resort_b)  # B resort now also belongs to a campus the operator cannot manage
+        self.assertEqual(names(self.both), ['A2 雪場'])
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 400)
+
+    def test_selected_campus_header_does_not_widen_or_narrow_permission_checks(self):
+        api = self.api(self.both)
+        response = api.post(self.url, {'reservation_id': self.done.pk, 'resort_id': self.resort_b.pk, 'reason': '跨校區'},
+                            format='json', HTTP_X_CAMPUS_ID=str(self.campus.pk))
+        self.assertEqual(response.status_code, 200, response.data)
+
+    def test_customer_payment_account_never_changes_after_corrections(self):
+        self.assertEqual(self.shown_account(), '111')
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
+        self.assertEqual(self.shown_account(), '111')
+        # corrected again and again: still the original account
+        self.assertEqual(self.post(self.both, resort_id=self.resort_a2.pk, reason='再更正').status_code, 200)
+        self.assertEqual(self.shown_account(), '111')
+        self.assertEqual(self.post(self.both, resort_id=self.resort_a.pk, reason='改回').status_code, 200)
+        self.assertEqual(self.shown_account(), '111')
+
+    def test_each_order_keeps_its_own_original_account(self):
+        other = ReservationGroup.objects.create(client=self.tenant, campus=self.other_campus, user=self.student, name='B 單')
+        reservation = Reservation.objects.create(
+            group=other, resort=self.resort_b, course_type=self.done.course_type, preferred_coach=self.done.preferred_coach,
+            status='completed', number_of_people=1, course_fee=5000,
+        )
+        Booking.objects.create(reservation=reservation, course_type='單板', course_name='初階',
+                               date=timezone.localdate() - timedelta(days=3), start_time=time(9), end_time=time(11), is_scheduled=True)
+        Payment.objects.create(reservation_group=other, user=self.student, status='unpaid', payment_method='bank_transfer')
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
+        url = f'/api/admin/snowland/orders/{other.pk}/correct-course-resort/'
+        self.assertEqual(self.api(self.both).post(url, {
+            'reservation_id': reservation.pk, 'resort_id': self.resort_a2.pk, 'reason': '互換'}, format='json').status_code, 200)
+        self.assertEqual(self.shown_account(), '111')
+        self.assertEqual(self.shown_account(other), '222')
+
+    def test_normal_amendment_after_correction_is_not_frozen_to_the_old_account(self):
+        from booking.operations import payment_resort_ids, record_order_revision
+        self.pending.delete()  # one live lesson group, so the account depends on its resort alone
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
+        self.assertEqual(payment_resort_ids(self.group), [self.resort_a.pk])
+        # an ordinary amendment later moves the lesson to A2: the account follows the new resort
+        Reservation.objects.filter(pk=self.done.pk).update(resort=self.resort_a2)
+        record_order_revision(self.group, user=self.both, reason='正常改單換雪場')
+        self.assertEqual(payment_resort_ids(self.group), [self.resort_a2.pk])
+        self.assertEqual(self.shown_account(), '333')
+        # and a new correction afterwards freezes from that new starting point
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk, reason='再更正').status_code, 200)
+        self.assertEqual(self.shown_account(), '333')
+
+    def test_returning_to_corrected_resort_by_amendment_is_not_frozen(self):
+        from booking.operations import payment_resort_ids, record_order_revision
+        self.pending.delete()  # one live lesson group, so the account depends on its resort alone
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
+        Reservation.objects.filter(pk=self.done.pk).update(resort=self.resort_a2)
+        record_order_revision(self.group, user=self.both, reason='改單 A2')
+        Reservation.objects.filter(pk=self.done.pk).update(resort=self.resort_b)
+        record_order_revision(self.group, user=self.both, reason='改單 B')
+        self.assertIn(self.resort_b.pk, payment_resort_ids(self.group))
+        self.assertEqual(self.shown_account(), '222')
+
+    def test_reports_stay_inside_the_orders_campus(self):
+        from API.coach_workload import workload_resorts
+        self.assertEqual(self.post(self.both, resort_id=self.resort_b.pk).status_code, 200)
+        self.done.refresh_from_db()
+        self.assertEqual(self.done.group.campus_id, self.campus.pk)
+        self.assertIn(self.resort_b.pk, workload_resorts(self.tenant, [self.campus.pk]).values_list('pk', flat=True))
+        # a campus-B-only operator still cannot see campus A's order
+        self.assertEqual(self.api(self.other_manager).get(f'/api/admin/snowland/orders/{self.group.pk}/').status_code, 404)

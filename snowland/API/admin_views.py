@@ -2683,6 +2683,12 @@ class OrderAdminViewSet(ModelViewSet):
         group = self.get_object()
         return _complete_course_response(request, group.pk, request.data.get('reservation_id'))
 
+    @staticmethod
+    def _correction_campus_ids(request):
+        """Campuses the operator manages, ignoring the X-Campus-ID view filter (same tenant, active only)."""
+        accessible, _ = _campus_scope_for_user(request.user, request.tenant)
+        return set(accessible.values_list('id', flat=True))
+
     @action(detail=True, methods=['get', 'post'], url_path='correct-course-resort')
     def correct_course_resort(self, request, *args, **kwargs):
         """List (GET/HEAD) or apply (POST only) the actual-resort correction for one completed lesson group."""
@@ -2694,9 +2700,11 @@ class OrderAdminViewSet(ModelViewSet):
             reservation = group.reservations.live().filter(pk=request.query_params.get('reservation_id') or 0).first()
             if reservation is None:
                 return Response({'code': 404, 'msg': '此訂單沒有這門課程'}, status=404)
+            accessible = self._correction_campus_ids(request)
             return Response({'code': 200, 'data': {'resorts': [
-                {'id': resort.pk, 'name': resort.display_name}
-                for resort in completed_resort_options(group, reservation)
+                {'id': resort.pk, 'name': resort.display_name,
+                 'campus_names': [campus.name for campus in resort.campuses.all()]}
+                for resort in completed_resort_options(group, reservation, accessible).prefetch_related('campuses')
             ]}})
         if request.method != 'POST':
             raise MethodNotAllowed(request.method)
@@ -2706,6 +2714,7 @@ class OrderAdminViewSet(ModelViewSet):
             result = correct_completed_resort(
                 group.pk, request.data.get('reservation_id'), request.data.get('resort_id'),
                 tenant=request.tenant, actor=request.user, reason=request.data.get('reason'),
+                accessible_campus_ids=self._correction_campus_ids(request),
             )
         except CourseCompletionError as exc:
             return Response({'code': 400, 'msg': str(exc)}, status=400)

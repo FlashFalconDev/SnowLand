@@ -695,8 +695,8 @@ export async function completeOrderCourse(orderId: number, reservationId: number
   return await adminApi.post(`/orders/${orderId}/complete-course/`, { reservation_id: reservationId }) as unknown as ActionResp
 }
 
-export interface CompletedResortOption { id: number; name: string }
-export interface CorrectedResortResp { code: number; msg: string; data: { reservation_id: number; resort: CompletedResortOption } }
+export interface CompletedResortOption { id: number; name: string; campus_names?: string[] }
+export interface CorrectedResortResp { code: number; msg: string; data: { reservation_id: number; resort: { id: number; name: string } } }
 export async function fetchCompletedResortOptions(orderId: number, reservationId: number): Promise<CompletedResortOption[]> {
   const result = await adminApi.get(`/orders/${orderId}/correct-course-resort/`, {
     params: { reservation_id: reservationId },

@@ -76,13 +76,13 @@ export default function CompletedResortCorrection({ orderId, reservationId, reso
   return <form className="mt-3 space-y-3 rounded-lg border border-emerald-300 bg-white p-3 text-sm dark:border-emerald-700 dark:bg-gray-800"
     aria-label="更正實際授課雪場"
     onSubmit={event => { event.preventDefault(); if (!save.isPending) save.mutate() }}>
-    <p className="leading-6 text-gray-700 dark:text-gray-200">目前記錄的雪場：<strong>{savedResortName || resortName || '未填'}</strong>。只更正這一組的實際雪場，完課狀態、付款、金額與其他組都不會變，並會留下修改紀錄。</p>
+    <p className="leading-6 text-gray-700 dark:text-gray-200">目前記錄的雪場：<strong>{savedResortName || resortName || '未填'}</strong>。只記錄這一組實際上課的雪場（可選您有權限的其他校區雪場）；訂單校區、價格、付款、帳務、薪資、教練與其他組都不會變，客人看到的收款帳戶也維持原單，並會留下修改紀錄。</p>
     {options.length === 0
-      ? <p role="status" className="text-amber-800 dark:text-amber-200">此校區沒有其他可選的雪場。</p>
+      ? <p role="status" className="text-amber-800 dark:text-amber-200">沒有其他您有權限可選的雪場。</p>
       : <label className="block">實際授課雪場
         <select required value={resortId} onChange={event => setResortId(event.target.value)} className={field}>
           <option value="">請選擇雪場</option>
-          {options.map(option => <option key={option.id} value={option.id}>{option.name}</option>)}
+          {options.map(option => <option key={option.id} value={option.id}>{option.campus_names?.length ? `${option.name}（${option.campus_names.join('、')}）` : option.name}</option>)}
         </select>
       </label>}
     <label className="block">更正原因（必填）

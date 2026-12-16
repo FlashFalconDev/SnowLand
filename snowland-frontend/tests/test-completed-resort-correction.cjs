@@ -51,4 +51,7 @@ assert.equal(patchedPage.data.results[1].reservations[1].resort, 'B')
 assert.equal(applyCorrectedResort(page, 77, 2, 'B'), page, '找不到訂單時不變')
 assert.equal(applyCorrectedResort(undefined, 5, 2, 'B'), undefined)
 assert.match(component, /setQueriesData\(\{ queryKey: \['admin', 'orders'\] \}/)
+// 跨校區：選項顯示所屬校區，文案說明訂單校區與收款帳戶不變。
+assert.match(component, /option\.campus_names\?\.length/)
+assert.match(component, /訂單校區、價格、付款、帳務、薪資、教練與其他組都不會變，客人看到的收款帳戶也維持原單/)
 console.log('completed resort correction ok')
