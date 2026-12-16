@@ -306,6 +306,7 @@ export default function OrderImportPage() {
       </div> : <>
       <p className="mt-3 text-sm text-gray-600 dark:text-gray-300">從最後一列範例的下一列開始填。一堂填一列，同一團連續天要合成一張單時，各堂 B 欄複製相同的匯入訂單編號。聯絡和付款資料只填首列。行政安排填 P 欄，客人指定填 AF 欄，兩欄填姓名或 ID。客人指定優先，兩欄留空時系統會安排符合條件的教練。</p>
       <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">同單攝影另填一列，沿用主課單號，堂次備註整格只寫「隨單加購」，排課資料和金額留空。攝影應收計入對應主課列的 Y 原價，新版範本另在 AE 填加購金額以拆帳。攝影已收的部分也要計入同一堂 Q 實收。</p>
+      <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">同一張單、同雪場、同課程、同日期與時段的兩列，會依「堂次備註」或第一列「備註」的組別標記、學員姓名（連人數一起比）與教練判斷是否同組。若被判為重複、其實是不同組，在其中一組加「堂次備註」即可匯入。</p>
       <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">多堂或有差價時，首列 AB 填整單實收，須等於各堂 Q 加總。各堂實收相同或有差價時，請逐堂填 Y 原價與適用的 Z 折扣。待補款或待退款會列在「對帳與差額」。</p>
       <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">新版範本的 AD 指定費與 AE 加購留空表示未知，填 0 表示確認無費用。填了 AD 或 AE 時，Y 原價須包含這些費用。舊版範本也能上傳。</p>
       </>}

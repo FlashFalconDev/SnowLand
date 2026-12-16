@@ -820,6 +820,12 @@ class OrderImportTests(ImportFixtures, TestCase):
             ('2 名單不同、教練相同', {COACH: c1.pk}, {NAMES: B, COACH: c1.pk}, False),
             ('2 名單部分重疊仍不同', {}, {NAMES: '學員一、學員三'}, False),
             ('2 名單相同、順序對調', {}, {NAMES: A_REORDERED}, True),
+            ('2 同名學員 1 位與 2 位、教練不同 → 人數不同視為不同組', {NAMES: '王小明、王小明', COACH: c1.pk},
+             {NAMES: '王小明', PEOPLE: 1, ABILITY: '等級 0:1', COACH: c2.pk}, False),
+            ('2 同名學員 1 位與 2 位、教練相同 → 仍是不同組', {NAMES: '王小明、王小明'},
+             {NAMES: '王小明', PEOPLE: 1, ABILITY: '等級 0:1'}, False),
+            ('2 同名學員各 2 位、教練不同 → 同組', {NAMES: '王小明、王小明', COACH: c1.pk},
+             {NAMES: '王小明、王小明', COACH: c2.pk}, True),
             ('2 名單相同、教練不同', {COACH: c1.pk}, {COACH: c2.pk}, True),
             ('2 名單相同、一列指定一列未指定教練', {COACH: c1.pk}, {}, True),
             # 判準 3：任一列學員留空

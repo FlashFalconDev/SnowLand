@@ -311,7 +311,7 @@ def same_group(first, second):
     """兩列（學員集合、教練 pk、組別標記）是否算同一組；無法證明不同組就算同組。
 
     1. 組別標記（堂次備註或備註任一欄）兩列都有且內容不同 → 不同組。只有一列有 → 不算依據。
-    2. 兩列學員都有填：名單（不計順序）不同 → 不同組，相同 → 同組（教練不同也一樣）。
+    2. 兩列學員都有填：名單（不計順序，但人數一併比：同名 1 位與 2 位視為不同）不同 → 不同組，相同 → 同組（教練不同也一樣）。
     3. 任一列學員留空：兩列都指定教練且不同 → 不同組，否則同組。
     """
     (names_a, coach_a, mark_a), (names_b, coach_b, mark_b) = first, second
@@ -920,7 +920,7 @@ class Validator:
                 # 同組判準（對齊 PR #246 代客連結：同課程模板＋日期＋時段算同堂）：
                 # 同雪場同堂次的兩列，只有「能證明是不同組」才放行——兩列都標了不同組別（堂次備註或備註任一欄）、
                 # 兩列學員都填且名單不同（不論順序），或任一列學員留空但兩列都指定了不同教練。其餘一律視為同組重複。
-                mine = (frozenset(names), coach.pk if coach else None, lesson_note or note)
+                mine = (tuple(sorted(names)), coach.pk if coach else None, lesson_note or note)
                 earlier_rows = seen_lessons.setdefault((resort.pk, slot), [])
                 duplicate_of = next((number for number, other in earlier_rows if same_group(mine, other)), None)
                 earlier_rows.append((row.number, mine))

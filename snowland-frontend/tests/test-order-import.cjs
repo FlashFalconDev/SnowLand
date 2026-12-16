@@ -167,6 +167,8 @@ async function verify() {
   assert.match(instructions, /從最後一列範例的下一列開始填/)
   assert.match(instructions, /行政安排填 P 欄，客人指定填 AF 欄/)
   assert.match(instructions, /同單攝影另填一列，沿用主課單號，堂次備註整格只寫「隨單加購」，排課資料和金額留空/)
+  assert.match(instructions, /第一列「備註」的組別標記/)
+  assert.match(instructions, /在其中一組加「堂次備註」即可匯入/)
   assert.match(instructions, /連續天要合成一張單時，各堂 B 欄複製相同的匯入訂單編號/)
   assert.match(instructions, /兩欄留空時系統會安排符合條件的教練/)
   assert.match(instructions, /Y 原價，新版範本另在 AE 填加購金額以拆帳。攝影已收的部分也要計入同一堂 Q 實收/)
