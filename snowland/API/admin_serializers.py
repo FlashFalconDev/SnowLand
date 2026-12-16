@@ -1941,7 +1941,8 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                    if revision.change_type in ('mark_test', 'unmark_test') else {}),
                 **({'adjustment_details': details}
                    if (details := console_adjustment_details(revision, include_negotiation)) is not None else {}),
-                **({'snapshot': console_revision_snapshot(revision, include_negotiation)} if is_detail else {}),
+                **({'snapshot': console_revision_snapshot(
+                    revision, include_negotiation, _hidden_backfill_scope(self.context, obj))} if is_detail else {}),
             }
             for revision in revisions
         ]
@@ -2012,8 +2013,11 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         items = []
         candidate_coaches = self.context.get('candidate_coaches')
         import_assignments = None
+        scope = _hidden_backfill_scope(self.context, obj)
         for r in sorted(_live_order_reservations(obj), key=lambda reservation: reservation.pk):
             bookings = list(r.bookings.live().all())
+            from .fee_backfill_mask import is_backfilled
+            hide_split = is_backfilled(scope, r.pk, [booking.pk for booking in bookings])
             item = {
                 'id': r.id,
                 'resort': r.resort.display_name if r.resort else '',
@@ -2034,8 +2038,8 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                 'equipment_assistance_time_label': r.get_equipment_assistance_time_display(),
                 'number_of_people': r.number_of_people,
                 'status': r.status,
-                'course_fee': r.course_fee,
-                'coach_fee': r.coach_fee,
+                'course_fee': None if hide_split else r.course_fee,
+                'coach_fee': None if hide_split else r.coach_fee,
                 'addon_fee': r.addon_fee,
                 'language_fee': r.language_fee,
                 'equipment_rental_fee': r.equipment_rental_fee,
@@ -2163,6 +2167,19 @@ class OrderAdminSerializer(serializers.ModelSerializer):
 IMPORT_AUDIT_FIELDS = frozenset({'import_predecessor_ids', 'import_source_order_number', 'import_payment_id'})
 
 
+def _hidden_backfill_scope(context, group):
+    """The group's fee backfills, for viewers without order_payments; computed once per serializer."""
+    from .fee_backfill_mask import backfill_scope, can_view_fee_backfill
+
+    request = context.get('request')
+    if request and can_view_fee_backfill(request.user, getattr(request, 'tenant', None)):
+        return None
+    cache = context.setdefault('_backfill_scope', {})
+    if group.pk not in cache:
+        cache[group.pk] = backfill_scope(group)
+    return cache[group.pk]
+
+
 def can_view_resort_negotiation(context):
     from .admin_permissions import can_negotiate_resort_difference
 
@@ -2180,8 +2197,13 @@ def console_adjustment_details(revision, include_negotiation):
     return details
 
 
-def console_revision_snapshot(revision, include_negotiation=False):
-    snapshot = {key: value for key, value in revision.snapshot.items() if key not in IMPORT_AUDIT_FIELDS}
+def console_revision_snapshot(revision, include_negotiation=False, backfill_scope=None):
+    from .fee_backfill_mask import mask_snapshot
+
+    snapshot = mask_snapshot(
+        {key: value for key, value in revision.snapshot.items() if key not in IMPORT_AUDIT_FIELDS},
+        revision.version, backfill_scope,
+    )
     if console_adjustment_details(revision, include_negotiation) is None:
         snapshot.pop('adjustment_details', None)
     return snapshot
@@ -2191,7 +2213,9 @@ class OrderRevisionAdminSerializer(serializers.ModelSerializer):
     snapshot = serializers.SerializerMethodField()
 
     def get_snapshot(self, obj):
-        return console_revision_snapshot(obj, can_view_resort_negotiation(self.context))
+        return console_revision_snapshot(
+            obj, can_view_resort_negotiation(self.context), _hidden_backfill_scope(self.context, obj.group),
+        )
 
     created_by_name = serializers.CharField(source='created_by.username', read_only=True, default='')
 
