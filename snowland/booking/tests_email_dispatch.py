@@ -1,19 +1,23 @@
 import json
 import os
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import time, timedelta
 from io import StringIO
+from threading import Barrier
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from django.core import mail
 from django.core.management import call_command
-from django.test import TestCase, override_settings
+from django.db import connections
+from django.test import TestCase, TransactionTestCase, override_settings, skipUnlessDBFeature
 from django.utils import timezone
 
 from booking import tests_participant_notifications as fixtures
 from booking.models import Booking, NotificationDelivery, NotificationTemplate, Payment, Reservation, ReservationGroup
-from booking.email_dispatch import NOT_BEFORE_ENV, EmailOnlySender
+from booking.email_dispatch import NOT_BEFORE_ENV, AutomaticEmailSender, EmailOnlySender
+from booking.operations import payment_confirmation_timestamp
 
 
 @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
@@ -123,6 +127,26 @@ class EmailDispatchTests(DispatchBase):
 
         row.refresh_from_db()
         self.assertEqual(row.status, 'sent')
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_recent_payment_event_timestamp_cannot_be_replaced_by_a_new_schedule(self):
+        from booking.operations import payment_confirmation_timestamp
+
+        start = timezone.now() - timedelta(hours=1)
+        overdue = self.make('payment_confirmed')
+        exact = self.make('payment_confirmed')
+        NotificationDelivery.objects.filter(pk=overdue.pk).update(payload={
+            'payment_confirmed_at_us': payment_confirmation_timestamp(start - timedelta(microseconds=1)),
+        })
+        NotificationDelivery.objects.filter(pk=exact.pk).update(payload={
+            'payment_confirmed_at_us': payment_confirmation_timestamp(start),
+        })
+
+        self.send(start=start.astimezone(ZoneInfo('Asia/Taipei')).isoformat())
+
+        overdue.refresh_from_db()
+        exact.refresh_from_db()
+        self.assertEqual((overdue.status, exact.status), ('scheduled', 'sent'))
         self.assertEqual(len(mail.outbox), 1)
 
     def test_ordinary_reminder_keeps_the_existing_schedule_cutoff(self):
@@ -573,6 +597,46 @@ class BacklogCommandTests(DispatchBase):
         from django.core.management.base import CommandError
         with self.assertRaises(CommandError):
             self.backlog('--action=cancel')
+
+
+@skipUnlessDBFeature('has_select_for_update')
+class PaymentEmailClaimConcurrencyTests(TransactionTestCase):
+    setUp = fixtures.ParticipantNotificationTests.setUp
+    make = DispatchBase.make
+
+    def test_workers_that_scan_together_only_transmit_new_payment_once(self):
+        start = timezone.now() - timedelta(hours=1)
+        event_at = timezone.now() - timedelta(minutes=2)
+        old = self.make('payment_confirmed', age_days=2)
+        NotificationDelivery.objects.filter(pk=old.pk).update(created_at=old.scheduled_at)
+        row = NotificationDelivery.objects.create(
+            group=self.group, template=old.template, recipient=self.owner.email,
+            scheduled_at=event_at, payload={'payment_confirmed_at_us': payment_confirmation_timestamp(event_at)},
+        )
+        scanned = Barrier(2, timeout=10)
+
+        def scan_and_claim():
+            try:
+                sender = AutomaticEmailSender()
+                sender.window_start = start
+                now = timezone.now()
+                ids = list(sender.candidate_queryset(now).values_list('pk', flat=True))
+                scanned.wait()
+                return ids, sender._deliver_due(row.pk, now, dry_run=False)
+            finally:
+                connections.close_all()
+
+        with patch(
+            'booking.management.commands.process_snowland_jobs.send_tenant_email', return_value=1,
+        ) as transmit, ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: scan_and_claim(), range(2)))
+
+        self.assertEqual([ids for ids, _ in results], [[row.pk], [row.pk]])
+        self.assertCountEqual([result for _, result in results], [(1, 0), (0, 0)])
+        transmit.assert_called_once()
+        row.refresh_from_db()
+        old.refresh_from_db()
+        self.assertEqual((row.status, old.status), ('sent', 'scheduled'))
 
 
 class EmailCronFilesTests(TestCase):

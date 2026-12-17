@@ -1,4 +1,4 @@
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone as datetime_timezone
 from decimal import Decimal, ROUND_HALF_UP
 from urllib.parse import urlsplit
 
@@ -590,8 +590,13 @@ def notification_template_matches_group(template, group):
     ).filter(course_template__in=template.course_templates.all()).exists()
 
 
+def payment_confirmation_timestamp(confirmed_at):
+    """Encode the confirmed event as UTC microseconds for exact database comparisons."""
+    return (confirmed_at - datetime(1970, 1, 1, tzinfo=datetime_timezone.utc)) // timedelta(microseconds=1)
+
+
 @transaction.atomic
-def schedule_group_notifications(group, event, *, allow_new_email=True):
+def schedule_group_notifications(group, event, *, payment_was_already_confirmed=False, payment_confirmed_at=None):
     # Serialize scheduling for the same order so concurrent callers cannot add duplicate recipients.
     group = ReservationGroup.objects.live().select_for_update().select_related('client', 'user').get(pk=group.pk)
     if group.is_test:
@@ -613,6 +618,9 @@ def schedule_group_notifications(group, event, *, allow_new_email=True):
     for template in templates.distinct():
         if not notification_template_matches_group(template, group):
             continue
+        payment_email = event == 'payment_confirmed' and template.channel == 'email'
+        if payment_email and payment_was_already_confirmed:
+            continue  # An already-paid save is not a new confirmation.
         scheduled_at = timezone.now()
         if template.days_before and first_course and event not in {'order_created', 'shared_class_ready', 'payment_confirmed'}:
             scheduled_at = timezone.make_aware(datetime.combine(first_course - timedelta(days=template.days_before), time.min))
@@ -632,10 +640,21 @@ def schedule_group_notifications(group, event, *, allow_new_email=True):
             recipient_date = context['first_course']
             if template.days_before and recipient_date and event not in {'order_created', 'shared_class_ready', 'payment_confirmed'}:
                 scheduled_at = timezone.make_aware(datetime.combine(recipient_date - timedelta(days=template.days_before), time.min))
-            delivery = NotificationDelivery.objects.filter(
+            previous_deliveries = NotificationDelivery.objects.filter(
                 template=template, group=group, recipient=recipient,
-            ).exclude(status='cancelled').order_by('-id').first()
+            ).exclude(status='cancelled')
             payload = dict(context['payload'])
+            if payment_email and payment_confirmed_at is not None:
+                confirmed_at_us = payment_confirmation_timestamp(payment_confirmed_at)
+                previous_deliveries = previous_deliveries.filter(payload__payment_confirmed_at_us=confirmed_at_us)
+                payload['payment_confirmed_at_us'] = confirmed_at_us
+                scheduled_at = payment_confirmed_at
+            delivery = previous_deliveries.order_by('-id').first()
+            if (
+                payment_email and payment_confirmed_at is None and delivery
+                and 'payment_confirmed_at_us' in (delivery.payload or {})
+            ):
+                continue
             if delivery and delivery.status == 'sent' and event == 'missing_documents' and template.repeat_interval_days:
                 next_reminder = (delivery.sent_at or delivery.scheduled_at) + timedelta(days=template.repeat_interval_days)
                 if next_reminder <= timezone.now():
@@ -653,8 +672,6 @@ def schedule_group_notifications(group, event, *, allow_new_email=True):
                 if previous:
                     scheduled_at = max(scheduled_at, (previous.sent_at or previous.scheduled_at) + timedelta(days=template.repeat_interval_days))
             if delivery is None:
-                if template.channel == 'email' and not allow_new_email:
-                    continue
                 delivery = NotificationDelivery.objects.create(
                     template=template, group=group, recipient=recipient, scheduled_at=scheduled_at, payload=payload,
                 )
