@@ -34,6 +34,7 @@ class BalanceActionInput(StrictInput):
     bank=RefundAccountInput(required=False)
     note=serializers.CharField(max_length=1000,required=False)
     confirmed=serializers.BooleanField(required=False)
+    notify_customer=serializers.BooleanField(required=False)
     currency=serializers.ChoiceField(choices=PAYMENT_CURRENCY_CODES,required=False)
     expected_amount=WholeNumber(min_value=0,max_value=9007199254740991,required=False)
 
@@ -96,7 +97,12 @@ def process_balance(group, actor, data, *, staff=False, scope=None, workflow=Fal
     elif group.is_test:
         raise NotificationConflict('測試訂單不能進行正式差額核對')
     row=get_object_or_404(OrderAmendment.objects.select_for_update().select_related('revision'),group=group,pk=data['amendment_id'])
-    fingerprint=amendment_digest({'group':group.pk,'actor':actor.pk,'staff':staff,'data':data})
+    fingerprint_data = data
+    if 'notify_customer' in data:
+        if action != 'waive_topup':
+            raise serializers.ValidationError({'notify_customer': '只有折讓／免補可指定是否通知客人。'})
+        fingerprint_data = {key: value for key, value in data.items() if key != 'notify_customer'}
+    fingerprint=amendment_digest({'group':group.pk,'actor':actor.pk,'staff':staff,'data':fingerprint_data})
     previous_event=OrderAmendmentEvent.all_objects.filter(request_key=data['request_key']).first()
     if previous_event:
         if previous_event.is_deleted or previous_event.amendment_id!=row.pk or previous_event.request_fingerprint!=fingerprint:

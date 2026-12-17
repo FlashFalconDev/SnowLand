@@ -716,7 +716,7 @@ export interface AmendmentBalance {
 export interface AmendmentBalanceAction {
   currency?:PaymentCurrency;expected_amount?:number
   amendment_id: number; expected_updated_at: string; request_key: string
-  action: 'confirm_topup' | 'reject_topup' | 'confirm_refund' | 'waive_topup'; note: string; confirmed?: boolean
+  action: 'confirm_topup' | 'reject_topup' | 'confirm_refund' | 'waive_topup'; note: string; confirmed?: boolean; notify_customer?: boolean
 }
 export async function fetchAmendmentBalances(orderId:number):Promise<{items:AmendmentBalance[]}> {
   const result=await adminApi.get(`/orders/${orderId}/amendment-balances/`) as unknown as {data:{items:AmendmentBalance[]}}

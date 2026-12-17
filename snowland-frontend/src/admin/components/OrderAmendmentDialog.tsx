@@ -281,7 +281,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
   useEffect(()=>{if(result)dialog.current?.focus()},[result])
   useEffect(()=>{if(quote||result)content.current?.scrollTo?.({top:0})},[quote,result])
   const invalidateQuote=()=>{setQuote(null);setReviewed(false);setOperationsReviewed(false);setError('');key.current=crypto.randomUUID()}
-  const choose=(id:number)=>{const row=data?.items.find(value=>value.reservation_id===id);if(!row)return;setSelected(id);setDraft(initialDraft(row));setNegotiation(null);setOriginalFee({ amount: '', reason: '' });invalidateQuote()}
+  const choose=(id:number)=>{const row=data?.items.find(value=>value.reservation_id===id);if(!row)return;setSelected(id);setDraft(initialDraft(row));setNotifyCustomer(false);setNegotiation(null);setOriginalFee({ amount: '', reason: '' });invalidateQuote()}
   const edit=(patch:Partial<OrderAmendmentItem>)=>{setDraft(value=>value?{...value,replacement_coach_id:undefined,...patch}:value);invalidateQuote()}
   const editNegotiation=(next:typeof negotiation)=>{setNegotiation(next);invalidateQuote()}
   const choosePriceMode=(mode:'preserve'|'reprice'|'negotiate')=>{
@@ -424,7 +424,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
         </section>:<>
           <label className="block text-sm font-medium">要修改哪一組課程？<select className={field} value={selected||''} disabled={pending||uncertain||cancellingGroup||!data?.items.some(row=>!row.blocked_reason)} onChange={event=>choose(Number(event.target.value))}><option value="">請選擇課程</option>{data?.items.map((row, index)=><option key={row.reservation_id} value={row.reservation_id} disabled={!!row.blocked_reason}>課程 #{index + 1} · {row.resort}／{row.course_type} · {row.number_of_people}人{row.blocked_reason?`（${row.blocked_reason}）`:''}</option>)}</select></label>
           {item && !cancellingGroup && <button type="button" className={button} disabled={pending || uncertain} onClick={() => {
-            setCancellingGroup(true); setReason(''); setReviewed(false)
+            setCancellingGroup(true); setNotifyCustomer(false); setReason(''); setReviewed(false)
             key.current = crypto.randomUUID()
             return previewCancellation()
           }}>取消此組，保留其他課程</button>}
@@ -641,7 +641,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
       <footer className="flex flex-wrap justify-end gap-2 border-t border-gray-200 p-4 dark:border-gray-700"><button className={button} disabled={pending||uncertain} onClick={onClose}>{result?'完成':'關閉'}</button>
         {!result && (cancellingGroup ? <>
           <button className={button} disabled={pending || uncertain} onClick={() => {
-            setCancellingGroup(false); setCancellationQuote(null); setError(''); setReviewed(false); setReason('')
+            setCancellingGroup(false); setNotifyCustomer(false); setCancellationQuote(null); setError(''); setReviewed(false); setReason('')
           }}>返回修改課程</button>
           <button className={button} disabled={pending || uncertain || (cancellationQuote !== null && !refundFits)}
             onClick={() => previewCancellation(cancellationQuote ? refundAmount ?? undefined : undefined)}>{pending ? '處理中…' : '重新試算退費'}</button>

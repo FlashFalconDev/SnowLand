@@ -177,9 +177,10 @@ def confirm_partial_cancellation(request, group_id, data, scope):
     else:
         from booking.loyalty import sync_order_loyalty
         sync_order_loyalty(group)
+    notify_customer = data.get('notify_customer', False)
     for event in sorted(COURSE_RECIPIENT_EVENTS):
-        schedule_group_notifications(group, event)
+        schedule_group_notifications(group, event, allow_new_customer_email=notify_customer)
     from booking.amendment_notifications import prepare_amendment_notice
-    prepare_amendment_notice(row, actor, notify_email=data.get('notify_customer', False))
+    prepare_amendment_notice(row, actor, notify_email=notify_customer)
     transaction.on_commit(lambda: clear_course_data_cache([group.client.internal_code], legacy=True), robust=True)
     return row, False

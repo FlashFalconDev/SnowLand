@@ -34,6 +34,7 @@ function BalanceReviewDialog({orderId,row,action,onClose}:{orderId:number;row:Am
   const [note,setNote]=useState(''),[confirmed,setConfirmed]=useState(false),[busy,setBusy]=useState(false),[uncertain,setUncertain]=useState(false),[error,setError]=useState('')
   const [amount, setAmount] = useState('')
   const [reference, setReference] = useState('')
+  const [notifyCustomer, setNotifyCustomer] = useState(false)
   const key=useRef(crypto.randomUUID()),locked=useRef(false),dialog=useRef<HTMLDivElement>(null),qc=useQueryClient(),notify=useNotification()
   const rejecting=action==='reject_topup'
   const waiving = action === 'waive_topup'
@@ -59,7 +60,7 @@ function BalanceReviewDialog({orderId,row,action,onClose}:{orderId:number;row:Am
       note: note.trim(), ...(needsConfirmation ? { confirmed } : {}) }
     try {
       const result = legacy
-        ? await processAmendmentBalance(orderId, { ...input, action, ...(settlement ? { currency, expected_amount: enteredAmount } : {}) })
+        ? await processAmendmentBalance(orderId, { ...input, action, ...(waiving ? { notify_customer: notifyCustomer } : {}), ...(settlement ? { currency, expected_amount: enteredAmount } : {}) })
         : await processAmendmentWorkflow(orderId, { ...input, action, currency, expected_amount: enteredAmount,
           ...(recordsCash ? { external_reference: reference.trim() } : {}) })
       if (result.data?.id !== row.id) throw new Error('核對結果未確認')
@@ -89,6 +90,10 @@ function BalanceReviewDialog({orderId,row,action,onClose}:{orderId:number;row:Am
     <label className="block">{waiving ? '折讓原因（必填）' : rejecting?'退回原因（會員可見）':action === 'request_refund' || action === 'reject_refund' ? '原因（必填）' : '核對依據／備註（必填）'}<textarea className="mt-2 min-h-24 w-full rounded-lg border border-gray-300 bg-white p-3 text-gray-900 dark:border-gray-600 dark:bg-gray-900 dark:text-white" maxLength={1000} disabled={busy||uncertain} value={note} onChange={event=>setNote(event.target.value)}/></label>
     {recordsCash && <label className="block">外部交易參考（必填）
       <input className={`${button} mt-1 block w-full`} maxLength={100} disabled={busy || uncertain} value={reference} onChange={event => setReference(event.target.value)} />
+    </label>}
+    {waiving && <label className="flex min-h-11 items-center gap-3">
+      <input type="checkbox" disabled={busy || uncertain} checked={notifyCustomer} onChange={event => setNotifyCustomer(event.target.checked)} />
+      通知客人（勾選才會寄 Email 給客人；站內通知照舊保留）
     </label>}
     {needsConfirmation&&<label className="flex min-h-11 items-center gap-3"><input type="checkbox" disabled={busy||uncertain} checked={confirmed} onChange={event=>setConfirmed(event.target.checked)}/>{acknowledgement}</label>}
     {error&&<p role="alert" className="rounded-lg bg-red-50 p-3 text-red-800 dark:bg-red-950 dark:text-red-200">{error}</p>}</div>
