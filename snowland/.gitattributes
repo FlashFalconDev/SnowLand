@@ -1,3 +1,4 @@
 # Auto detect text files and perform LF normalization
 * text=auto
 .platform/run_payment_expiry.sh text eol=lf
+.platform/run_send_due_emails.sh text eol=lf
