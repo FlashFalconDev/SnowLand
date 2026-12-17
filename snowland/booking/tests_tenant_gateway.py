@@ -12,7 +12,7 @@ from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
 from Client.models import Client
 from booking.Newebpay import sha256_hash
-from booking.models import ReservationGroup, Reservation, Payment
+from booking.models import NewebpayMerchant, Payment, Reservation, ReservationGroup
 
 
 def notification_data(order, amount=1000, trade_no='QA-ONLY', signature=None, gateway_status='SUCCESS'):
@@ -176,6 +176,137 @@ class TenantGatewayTests(TestCase):
         self.assertFalse(self.group.newebpay_receipts.exists())
         self.assertEqual(self.notify().status_code, 200)
         self.assertEqual(self.group.newebpay_receipts.count(), 1)
+
+
+    def test_review_unapplied_receipts_record_reason_without_changing_ack(self):
+        for status, reason in (
+            ('paid', 'Order payment already paid'),
+            ('refunded', 'Order payment already refunded'),
+        ):
+            with self.subTest(status=status), patch('booking.loyalty.sync_order_loyalty') as settle:
+                Payment.objects.filter(pk=self.payment.pk).update(status=status)
+                trade_no = f'FAKE-{status}'
+                self.assertEqual(self.notify(trade_no=trade_no).content, b'OK')
+                self.assertEqual(self.notify(trade_no=trade_no).content, b'OK')
+                receipt = self.group.newebpay_receipts.get(trade_no=trade_no)
+                self.assertEqual(receipt.reconciliation_reason, reason)
+                self.assertIsNone(receipt.applied_payment_id)
+                self.payment.refresh_from_db()
+                self.assertEqual(self.payment.status, status)
+                settle.assert_not_called()
+
+    def test_review_archived_success_keeps_receipt_and_does_not_settle_when_restored(self):
+        self.group.is_deleted = True
+        self.group.save(update_fields=['is_deleted'])
+        self.assertEqual(self.notify(trade_no='').status_code, 409)
+        self.assertFalse(self.group.newebpay_receipts.exists())
+        with patch('booking.loyalty.sync_order_loyalty') as settle:
+            self.assertEqual(self.notify().status_code, 409)
+            self.group.is_deleted = False
+            self.group.save(update_fields=['is_deleted'])
+            self.assertEqual(self.notify().status_code, 409)
+            settle.assert_not_called()
+
+        receipt = self.group.newebpay_receipts.get()
+        self.assertEqual(receipt.reconciliation_reason, 'Archived order requires reconciliation')
+        self.assertIsNone(receipt.applied_payment_id)
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, 'unpaid')
+
+    def test_review_missing_live_payment_keeps_receipt_without_later_auto_settlement(self):
+        Payment.all_objects.filter(pk=self.payment.pk).update(is_deleted=True)
+        with patch('booking.loyalty.sync_order_loyalty') as settle:
+            self.assertEqual(self.notify().status_code, 404)
+            new_payment = Payment.objects.create(reservation_group=self.group)
+            self.assertEqual(self.notify().status_code, 404)
+            settle.assert_not_called()
+
+        receipt = self.group.newebpay_receipts.get()
+        self.assertEqual(receipt.reconciliation_reason, 'Payment not found')
+        self.assertIsNone(receipt.applied_payment_id)
+        new_payment.refresh_from_db()
+        self.assertEqual(new_payment.status, 'unpaid')
+
+    def test_review_identified_legacy_trade_cannot_settle_a_different_order(self):
+        self.payment.DataJSON = {'gateway_response': {'Status': 'SUCCESS', 'Result': {
+            'MerchantOrderNo': str(self.group.pk), 'MerchantID': 'A-merchant',
+            'TradeNo': 'QA-ONLY', 'Amt': 1000,
+        }}}
+        self.payment.status = 'paid'
+        self.payment.save(update_fields=['DataJSON', 'status'])
+        other_group = ReservationGroup.objects.create(client=self.a, user=self.user)
+        Reservation.objects.create(group=other_group, course_fee=1000)
+        other_payment = Payment.objects.create(reservation_group=other_group)
+
+        with patch('booking.loyalty.sync_order_loyalty') as settle:
+            self.assertEqual(self.notify(order=other_group.pk).status_code, 409)
+            settle.assert_not_called()
+        self.assertFalse(self.group.newebpay_receipts.exists())
+        self.assertFalse(other_group.newebpay_receipts.exists())
+        other_payment.refresh_from_db()
+        self.assertEqual(other_payment.status, 'unpaid')
+        self.assertEqual(self.notify().status_code, 200)
+        self.assertEqual(self.group.newebpay_receipts.get().applied_payment_id, self.payment.pk)
+
+    def test_review_legacy_trade_in_a_different_environment_is_not_a_conflict(self):
+        sandbox_merchant = NewebpayMerchant.objects.create(
+            client=self.a, environment='sandbox', encrypted_credentials='fake',
+        )
+        other_group = ReservationGroup.objects.create(client=self.a, newebpay_merchant=sandbox_merchant)
+        Payment.objects.create(reservation_group=other_group, status='paid', DataJSON={
+            'gateway_response': {'Status': 'SUCCESS', 'Result': {
+                'MerchantOrderNo': str(other_group.pk), 'MerchantID': 'A-merchant',
+                'TradeNo': 'QA-ONLY', 'Amt': 1000,
+            }},
+        })
+
+        self.assertEqual(self.notify().status_code, 200)
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, 'paid')
+
+    def test_review_legacy_replay_does_not_rebind_an_already_linked_payment(self):
+        self.payment.DataJSON = {'gateway_response': {'Status': 'SUCCESS', 'Result': {
+            'MerchantOrderNo': str(self.group.pk), 'MerchantID': 'A-merchant',
+            'TradeNo': 'QA-ONLY', 'Amt': 1000,
+        }}}
+        self.payment.status = 'paid'
+        self.payment.save(update_fields=['DataJSON', 'status'])
+        previous = self.group.newebpay_receipts.create(
+            client=self.a, environment='production', merchant_id='A-merchant',
+            trade_no='FAKE-PREVIOUS', merchant_order_no=str(self.group.pk),
+            amount_twd=1000, applied_payment=self.payment,
+        )
+
+        with patch('booking.loyalty.sync_order_loyalty') as settle:
+            self.assertEqual(self.notify().status_code, 200)
+            self.assertEqual(self.notify().status_code, 200)
+            settle.assert_not_called()
+        previous.refresh_from_db()
+        self.assertEqual(previous.applied_payment_id, self.payment.pk)
+        receipt = self.group.newebpay_receipts.get(trade_no='QA-ONLY')
+        self.assertIsNone(receipt.applied_payment_id)
+        self.assertEqual(receipt.reconciliation_reason, 'Order already has a recorded payment')
+
+    def test_review_snapshot_preserves_digits_accepted_by_chat_transfer(self):
+        self.payment.status = 'pending'
+        self.payment.bank_account = '０１２３４'
+        self.payment.save(update_fields=['status', 'bank_account'])
+
+        self.assertEqual(self.notify().status_code, 200)
+        snapshot = self.group.newebpay_receipts.get().prior_transfer_report
+        self.assertEqual(snapshot['bank_account'], '０１２３４')
+        self.assertEqual(snapshot['payment_method'], 'TT')
+
+    def test_review_snapshot_preserves_explicit_rejection_when_tail_is_missing(self):
+        rejection = timezone.now().isoformat()
+        self.payment.DataJSON = {'transfer_report_rejected_at': rejection, 'transfer_report_rejected_by_id': self.user.pk}
+        self.payment.save(update_fields=['DataJSON'])
+
+        self.assertEqual(self.notify().status_code, 200)
+        snapshot = self.group.newebpay_receipts.get().prior_transfer_report
+        self.assertIsNone(snapshot['bank_account'])
+        self.assertEqual(snapshot['status'], 'unpaid')
+        self.assertEqual(snapshot['rejected_at'], rejection)
 
 
 class NewebpayReceiptConcurrencyTests(TransactionTestCase):
