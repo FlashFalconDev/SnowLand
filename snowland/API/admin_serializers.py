@@ -47,7 +47,10 @@ from booking.insurance_identity import (
     insurance_id_ready, insurance_id_valid, mask_id_number, normalize_id_number,
 )
 from .admin_permissions import can_correct_insurance_id, user_has_admin_permission
-from .order_scheduling import deferred_import_designation, import_manual_assignments, is_unassigned_designation
+from .order_scheduling import (
+    deferred_import_designation, designated_coach_assignment, designated_restore_eligible,
+    import_manual_assignments, is_unassigned_designation,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -1921,7 +1924,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         return display_marketing_source(obj.marketing_source)
 
     def get_revisions(self, obj):
-        is_detail = getattr(self.context.get('view'), 'action', '') == 'retrieve'
+        is_detail = self.context.get('order_detail') or getattr(self.context.get('view'), 'action', '') == 'retrieve'
         include_negotiation = can_view_resort_negotiation(self.context)
         revisions = obj.revisions.all()
         if not is_detail:
@@ -1938,7 +1941,8 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                    if revision.change_type in ('mark_test', 'unmark_test') else {}),
                 **({'adjustment_details': details}
                    if (details := console_adjustment_details(revision, include_negotiation)) is not None else {}),
-                **({'snapshot': console_revision_snapshot(revision, include_negotiation)} if is_detail else {}),
+                **({'snapshot': console_revision_snapshot(
+                    revision, include_negotiation, _hidden_backfill_scope(self.context, obj))} if is_detail else {}),
             }
             for revision in revisions
         ]
@@ -2009,8 +2013,11 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         items = []
         candidate_coaches = self.context.get('candidate_coaches')
         import_assignments = None
+        scope = _hidden_backfill_scope(self.context, obj)
         for r in sorted(_live_order_reservations(obj), key=lambda reservation: reservation.pk):
             bookings = list(r.bookings.live().all())
+            from .fee_backfill_mask import is_backfilled
+            hide_split = is_backfilled(scope, r.pk, [booking.pk for booking in bookings])
             item = {
                 'id': r.id,
                 'resort': r.resort.display_name if r.resort else '',
@@ -2031,8 +2038,8 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                 'equipment_assistance_time_label': r.get_equipment_assistance_time_display(),
                 'number_of_people': r.number_of_people,
                 'status': r.status,
-                'course_fee': r.course_fee,
-                'coach_fee': r.coach_fee,
+                'course_fee': None if hide_split else r.course_fee,
+                'coach_fee': None if hide_split else r.coach_fee,
                 'addon_fee': r.addon_fee,
                 'language_fee': r.language_fee,
                 'equipment_rental_fee': r.equipment_rental_fee,
@@ -2058,6 +2065,9 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                 if (r.is_preferred_coach and r.preferred_coach_id
                         and r.status in ('auto_assignment_failed', 'manual_assignment_needed')):
                     item['designated_coach_check'] = self.get_designated_coach_check(r, bookings)
+                    item['can_restore_designated_coach'] = (
+                        r.preferred_coach.client_id == obj.client_id and designated_restore_eligible(r, bookings)
+                    )
                 if is_unassigned_designation(r):
                     if import_assignments is None:
                         import_assignments = import_manual_assignments(obj)
@@ -2070,21 +2080,17 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                             'coach_name': (coach['name'] or f'教練 #{coach_id}') if coach else None,
                             'reasons': reasons,
                         }
+                        item['can_restore_designated_coach'] = bool(coach) and designated_restore_eligible(r, bookings)
             items.append(item)
         return items
 
     def get_designated_coach_check(self, reservation, bookings):
         """Explain, read-only, why the customer's designated coach cannot take this group now."""
         try:
-            from booking.scheduler import check_manual_assignment, manual_assignment_occupancy
             from .order_scheduling import manual_assignment_details
 
             coach = reservation.preferred_coach
-            slots = [(booking.date, booking.start_time, booking.end_time) for booking in bookings]
-            busy = manual_assignment_occupancy(
-                {coach.pk}, {date for date, _, _ in slots}, hold_client_id=reservation.group.client_id,
-            )
-            candidate, = check_manual_assignment(reservation, bookings, [coach], busy, slots=slots)
+            candidate = designated_coach_assignment(reservation, bookings, coach)
             return {
                 'status': 'ok', 'coach_id': coach.pk, 'coach_name': coach.name or f'教練 #{coach.pk}',
                 'reason_codes': candidate.reason_codes,
@@ -2161,6 +2167,19 @@ class OrderAdminSerializer(serializers.ModelSerializer):
 IMPORT_AUDIT_FIELDS = frozenset({'import_predecessor_ids', 'import_source_order_number', 'import_payment_id'})
 
 
+def _hidden_backfill_scope(context, group):
+    """The group's fee backfills, for viewers without order_payments; computed once per serializer."""
+    from .fee_backfill_mask import backfill_scope, can_view_fee_backfill
+
+    request = context.get('request')
+    if request and can_view_fee_backfill(request.user, getattr(request, 'tenant', None)):
+        return None
+    cache = context.setdefault('_backfill_scope', {})
+    if group.pk not in cache:
+        cache[group.pk] = backfill_scope(group)
+    return cache[group.pk]
+
+
 def can_view_resort_negotiation(context):
     from .admin_permissions import can_negotiate_resort_difference
 
@@ -2178,8 +2197,13 @@ def console_adjustment_details(revision, include_negotiation):
     return details
 
 
-def console_revision_snapshot(revision, include_negotiation=False):
-    snapshot = {key: value for key, value in revision.snapshot.items() if key not in IMPORT_AUDIT_FIELDS}
+def console_revision_snapshot(revision, include_negotiation=False, backfill_scope=None):
+    from .fee_backfill_mask import mask_snapshot
+
+    snapshot = mask_snapshot(
+        {key: value for key, value in revision.snapshot.items() if key not in IMPORT_AUDIT_FIELDS},
+        revision.version, backfill_scope,
+    )
     if console_adjustment_details(revision, include_negotiation) is None:
         snapshot.pop('adjustment_details', None)
     return snapshot
@@ -2189,7 +2213,9 @@ class OrderRevisionAdminSerializer(serializers.ModelSerializer):
     snapshot = serializers.SerializerMethodField()
 
     def get_snapshot(self, obj):
-        return console_revision_snapshot(obj, can_view_resort_negotiation(self.context))
+        return console_revision_snapshot(
+            obj, can_view_resort_negotiation(self.context), _hidden_backfill_scope(self.context, obj.group),
+        )
 
     created_by_name = serializers.CharField(source='created_by.username', read_only=True, default='')
 

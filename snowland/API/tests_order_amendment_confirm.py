@@ -36,6 +36,154 @@ class OrderAmendmentConfirmTests(TestCase):
         self.assertEqual(preview.status_code,200,getattr(preview,'data',None))
         return {**draft,'quote_token':preview.data['data']['quote_token'],'request_key':str(uuid.uuid4()),'reason':'QA客人要求修改','confirmed':True}
 
+    def designation_backfill_draft(self, amount=1100, **changes):
+        original = self.make_designation_coach('QA原指定')
+        self.reservation.is_preferred_coach = True
+        self.reservation.preferred_coach = original
+        self.reservation.save()
+        self.booking.course_template = self.template
+        self.booking.fee_snapshot = {'course': 10000, 'coach': 0, 'coach_fee_known': False}
+        self.booking.save()
+        self.payment.DataJSON = {'amount': 9500, 'import_fingerprint': 'qa-original-fee'}
+        self.payment.save(update_fields=['DataJSON'])
+        return fixtures.OrderAmendmentQuoteTests.draft(
+            self, **{'number_of_people': 1, 'equipment': self.reservation.equipment,
+                     'is_preferred_coach': True, 'preferred_coach_id': original.pk,
+                     'original_coach_fee': {'amount': amount, 'reason': '核對 QA 原收據'},
+                     **changes},
+        )
+
+    def make_designation_coach(self, name):
+        coach = Coach.objects.create(client=self.tenant, name=name, languages=['zh'], customer_selectable=True)
+        coach.campuses.add(self.campus_a)
+        CoachResort.objects.create(coach=coach, resort=self.resort_a)
+        CoachCourseLevel.objects.create(coach=coach, course_type=self.template.course_type,
+                                       price_level='Lv1', ability_levels=['no_exp'])
+        return coach
+
+    def test_backfill_then_reprice_uses_verified_original_fee_and_preserves_receipt(self):
+        next_coach = self.make_designation_coach('QA新指定')
+        ResortFee.objects.create(resort=self.resort_a, fee_type='coach_general', price=700)
+        draft = self.designation_backfill_draft(preferred_coach_id=next_coach.pk)
+        change = draft['changes'][0]
+        change['courses'][0].update(start_time='10:00', end_time='13:00')
+        preview = self.api.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        quote = preview.data['data']
+        self.assertEqual((quote['previous_total'], quote['new_total'], quote['difference_amount']), (9500, 9500, 0))
+        self.assertEqual(quote['items'][0]['original_coach_fee']['course_fee'], 8900)
+        self.booking.refresh_from_db()
+        self.assertFalse(self.booking.fee_snapshot['coach_fee_known'])
+        self.assertFalse(self.group.amendments.exists())
+
+        body = self.confirm_body(draft, quote)
+        changed = {**change, 'original_coach_fee': {'amount': 0, 'reason': '不同原據'}}
+        self.assertEqual(self.api.post(self.url_confirm, {**body, 'changes': [changed]}, format='json').status_code, 409)
+        response = self.api.post(self.url_confirm, body, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data['data']['order']['id'], self.group.pk)
+        audit, = response.data['data']['original_coach_fee_backfills']
+        self.assertEqual((audit['amount'], audit['reason'], audit['actor_id']), (1100, '核對 QA 原收據', self.superuser.pk))
+        self.assertEqual(audit['lessons'], [{'booking_id': self.booking.pk, 'course_fee': 8900, 'coach_fee': 1100}])
+        self.assertEqual(self.group.amendments.get().before_snapshot['original_coach_fee_backfills'], [audit])
+        saved_versions = self.group.revisions.count()
+        duplicate = self.api.post(self.url_confirm, body, format='json')
+        self.assertEqual(duplicate.status_code, 200)
+        self.assertTrue(duplicate.data['data']['duplicate'])
+        self.assertEqual(self.group.revisions.count(), saved_versions)
+        self.assertEqual(self.group.amendments.count(), 1)
+        self.assertEqual(self.api.post(self.url, draft, format='json').status_code, 400)
+
+        # A later amendment uses the saved basis even though the first amendment switched coaches.
+        third_coach = self.make_designation_coach('QA第二次指定')
+        change.pop('original_coach_fee')
+        change.update(preferred_coach_id=third_coach.pk, reprice_coach_fee=True)
+        preview = self.api.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        quote = preview.data['data']
+        self.assertEqual(quote['items'][0]['coach_fee_change'], {
+            'previous_fee': 1100, 'new_fee': 700, 'difference_amount': -400,
+        })
+        response = self.api.post(self.url_confirm, self.confirm_body(draft, quote), format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.reservation.refresh_from_db()
+        self.booking.refresh_from_db()
+        self.payment.refresh_from_db()
+        self.assertEqual((self.reservation.course_fee, self.reservation.coach_fee,
+                          self.reservation.payment_amount), (8900, 700, 9100))
+        self.assertEqual(self.booking.fee_snapshot, {'course': 8900, 'coach': 700, 'coach_fee_known': True})
+        self.assertEqual(self.payment.DataJSON['amount'], 9500)
+
+    def test_time_and_designation_reprice_uses_native_difference_and_keeps_included_assistance(self):
+        next_coach = self.make_designation_coach('QA新指定')
+        ResortFee.objects.create(resort=self.resort_a, fee_type='coach_general', price=700)
+        slot = EquipmentAssistanceTimeSlot.objects.create(resort=self.resort_a, label='QA協助', lesson_duration='half_day')
+        self.reservation.equipment = 'purchaseAssistanceTime'
+        self.reservation.equipment_assistance_time_slot = slot
+        self.reservation.addon_fee = 1500
+        draft = self.designation_backfill_draft(preferred_coach_id=next_coach.pk, reprice_coach_fee=True,
+                                                equipment_assistance_time_slot_id=slot.pk)
+        draft['changes'][0]['courses'][0].update(start_time='10:00', end_time='13:00')
+        self.group.currency_snapshot = {'currency': 'JPY', 'rate': '4.5'}
+        self.group.save(update_fields=['currency_snapshot'])
+        receipt = {**settlement_summary(self.group, base_amount=10800), 'confirmed_at': timezone.now().isoformat()}
+        self.payment.DataJSON = {**self.payment.DataJSON, 'settlement': receipt}
+        self.payment.save(update_fields=['DataJSON'])
+        # Legacy stored payable predates the current course/discount total.
+        Reservation.objects.filter(pk=self.reservation.pk).update(payment_amount=10800)
+        preview = self.api.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        quote = preview.data['data']
+        self.assertTrue(quote['items'][0]['addon_already_included'])
+        self.assertEqual((quote['previous_total'], quote['new_total'], quote['difference_amount']), (10800, 10400, -400))
+        self.assertEqual(quote['settlement']['difference_amount'], -1800)
+        response = self.api.post(self.url_confirm, self.confirm_body(draft, quote), format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.reservation.refresh_from_db()
+        self.payment.refresh_from_db()
+        self.assertEqual((self.reservation.payment_amount, self.reservation.equipment_rental_fee), (10400, 0))
+        self.assertEqual(self.payment.DataJSON['settlement'], receipt)
+        self.assertEqual(response.data['data']['settlement']['balance_amount'], -1800)
+
+    def test_backfill_missing_basis_is_preview_only_and_known_zero_cannot_be_overwritten(self):
+        draft = self.designation_backfill_draft(amount=0)
+        # A conflicting original split cannot support a supplement, even when the claimed fee is zero.
+        Booking.objects.filter(pk=self.booking.pk).update(fee_snapshot={'course': 9999, 'coach': 0, 'coach_fee_known': False})
+        preview = self.api.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        quote = preview.data['data']
+        self.assertIsNone(quote['quote_token'])
+        self.assertIn('核對原單', quote['items'][0]['fee_review_blocker'])
+        response = self.api.post(self.url_confirm, self.confirm_body(draft, quote), format='json')
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertFalse(self.group.revisions.exists())
+
+        Booking.objects.filter(pk=self.booking.pk).update(fee_snapshot={'course': 10000, 'coach': 0, 'coach_fee_known': True})
+        self.assertEqual(self.api.post(self.url, draft, format='json').status_code, 400)
+        draft['changes'][0].pop('original_coach_fee')
+        response = self.api.post(self.url, draft, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['data']['items'][0]['coach_fee'], 0)
+
+    def test_zero_backfill_uses_post_and_csrf_and_is_known_on_second_amendment(self):
+        draft = self.designation_backfill_draft(amount=0)
+        draft['changes'][0]['courses'][0].update(start_time='10:00', end_time='13:00')
+        preview = self.api.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        body = self.confirm_body(draft, preview.data['data'])
+        api = APIClient(enforce_csrf_checks=True)
+        api.force_login(self.superuser)
+        self.assertEqual(api.get(self.url_confirm).status_code, 405)
+        self.assertEqual(api.post(self.url_confirm, body, format='json').status_code, 403)
+        self.assertFalse(self.group.amendments.exists())
+
+        response = self.api.post(self.url_confirm, body, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data['data']['original_coach_fee_backfills'][0]['amount'], 0)
+        options = self.api.get(self.url.replace('amendment-quote/', 'amendment-options/'))
+        self.assertTrue(options.data['data']['items'][0]['coach_fee_known'])
+        self.assertEqual(self.api.post(self.url, draft, format='json').status_code, 400)
+
     def historical_price_draft(self):
         coach = Coach.objects.create(client=self.tenant, name='QA教練', languages=['zh'], customer_selectable=True)
         coach.campuses.add(self.campus_a)

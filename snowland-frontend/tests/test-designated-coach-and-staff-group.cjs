@@ -79,7 +79,7 @@ const failed = renderToStaticMarkup(React.createElement(Check, { check: {
 assert.ok(failed.includes('客人指定的 Elma 排不上，原因：'))
 assert.ok(failed.includes('教練未加入此校區'))
 const ok = renderToStaticMarkup(React.createElement(Check, { check: { status: 'ok', coach_name: 'Elma', reason_details: [] } }))
-assert.ok(ok.includes('目前已符合排課條件'))
+assert.ok(ok.includes('目前符合教練資格與時段條件'))
 const error = renderToStaticMarkup(React.createElement(Check, { check: { status: 'error' } }))
 assert.ok(error.includes('重新開啟訂單'))
 const orders = read('admin/pages/OrdersPage.tsx')
