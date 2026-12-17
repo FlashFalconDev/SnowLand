@@ -15,6 +15,7 @@ import {
   correctInsuranceDocument, fetchInsuranceDocumentNumber,
   fetchCourseUploadLimits, uploadCourseFile,
   previewStaffBookingLink, updateStaffBookingLink, releaseStaffBookingLinkHold, type StaffBookingLink,
+  previewStaffAutoYield, confirmStaffAutoYield,
   confirmCoachCourseCompletion, fetchCoachCourseCompletion, saveEvaluationDisplayName, savePendingEvaluation,
   updateEvaluation, type Evaluation, type EvaluationDateFilters, type EvaluationPage, type PendingEvaluation,
 } from '../api/operations'
@@ -700,22 +701,26 @@ function BookingLinksPanel() {
       <li key={index}>{slot.template_name} · {slot.message_zh}</li>,
     )}</ul>
   </div>
-  const create = useMutation({
-    mutationFn: () => {
-      const expires = new Date(form.expires_at)
-      if (Number.isNaN(expires.getTime())) throw new Error('請選擇連結到期時間')
-      return createStaffBookingLink({
+  const createPayload = () => {
+    const expires = new Date(form.expires_at)
+    if (Number.isNaN(expires.getTime())) throw new Error('請選擇連結到期時間')
+    return {
       campus: Number(form.campus), title: form.title, expires_at: expires.toISOString(),
       cart_snapshot: cart, hold_capacity: holdChoice,
-      })
-    },
+    }
+  }
+  const linkCreated = () => {
+    clearCart()
+    setHoldCapacity(true)
+    setForm(current => ({ ...current, title: '' }))
+    notify.success('已建立含課程明細的訂課連結')
+  }
+  const create = useMutation({
+    mutationFn: () => createStaffBookingLink(createPayload()),
     onMutate: () => setConflicts([]),
     onSuccess: () => {
       invalidateAfterHoldChange(qc, linksKey)
-      clearCart()
-      setHoldCapacity(true)
-      setForm(current => ({ ...current, title: '' }))
-      notify.success('已建立含課程明細的訂課連結')
+      linkCreated()
     },
     onError: error => showLinkError(error, '建立連結失敗'),
   })
@@ -752,6 +757,35 @@ function BookingLinksPanel() {
     },
     onError: error => showLinkError(error, '釋放名額保留失敗'),
   })
+  const yieldPreview = useMutation({
+    retry: false,
+    mutationFn: async () => {
+      const payload = createPayload()
+      return { form, cart, payload, result: await previewStaffAutoYield(payload) }
+    },
+    onMutate: () => setConflicts([]),
+    onError: error => showLinkError(error, '無法預覽指定教練讓位'),
+  })
+  const pendingYield = yieldPreview.data?.form === form && yieldPreview.data.cart === cart && holdCapacity
+    ? yieldPreview.data
+    : undefined
+  const confirmYield = useMutation({
+    retry: false,
+    mutationFn: ({ payload, token }: { payload: ReturnType<typeof createPayload>; token: string }) =>
+      confirmStaffAutoYield(payload, token),
+    onSuccess: () => {
+      yieldPreview.reset()
+      invalidateAfterHoldChange(qc, linksKey)
+      linkCreated()
+    },
+    onError: error => {
+      yieldPreview.reset()
+      showLinkError(error, '讓位確認失敗，請重新預覽')
+    },
+  })
+  const canMakeLink = cartCampusMatches && Number(form.campus) === selectedCartCampus && Boolean(form.title)
+  const yieldBusy = yieldPreview.isPending || confirmYield.isPending
+
   const editHref = (key: string) => `${prepareUrl}&staff_edit=${encodeURIComponent(key)}`
   const startEdit = (row: StaffBookingLink) => {
     const key = `${row.id}:${row.snapshot_version}`
@@ -825,10 +859,37 @@ function BookingLinksPanel() {
         <Field label="訂單歸屬校區"><select className={inputClass} value={form.campus} onChange={e => setForm({ ...form, campus: e.target.value })}><option value="">請選校區</option>{activeCampuses.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
         <Field label="用途／客人名稱"><input className={inputClass} placeholder="例如：王小姐三日課" value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} /></Field>
         <Field label="連結失效時間"><input className={inputClass} type="datetime-local" value={form.expires_at} onChange={e => setForm({ ...form, expires_at: e.target.value })} /></Field>
-        <button disabled={!cartCampusMatches || Number(form.campus) !== selectedCartCampus || !form.title || create.isPending} onClick={() => create.mutate()} className="flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold text-white disabled:opacity-40" style={{ backgroundColor: PRIMARY }}><Plus size={16} />建立連結</button>
+        <button disabled={!canMakeLink || create.isPending || yieldBusy} onClick={() => create.mutate()} className="flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold text-white disabled:opacity-40" style={{ backgroundColor: PRIMARY }}><Plus size={16} />建立連結</button>
       </div>
       {holdOption}
       {conflictList}
+      {data?.can_create_hold && holdCapacity && cart.some(group => typeof group.coach === 'number') && (
+        <button type="button" disabled={!canMakeLink || yieldBusy || create.isPending}
+          onClick={() => yieldPreview.mutate()} className="mt-2 min-h-11 rounded-lg border px-3 text-sm font-semibold disabled:opacity-40">
+          {yieldPreview.isPending ? '預覽中…' : '預覽指定教練讓位'}
+        </button>
+      )}
+      {pendingYield && <section aria-label="指定教練讓位預覽" className="mt-3 space-y-3 rounded-lg border border-amber-300 p-4 text-sm">
+        <h3 className="font-semibold">指定教練讓位預覽</h3>
+        <p>確認後，合格自動課會整組回行政待排。原費用和付款照留，指定時段為新代客連結保留。</p>
+        {!pendingYield.result.groups.length && <p>沒有需要讓位的課組，可直接建立連結。</p>}
+        {pendingYield.result.blocks.map(message => <p role="alert" key={message}>{message}</p>)}
+        <ul className="space-y-2">
+          {pendingYield.result.groups.map((group, index) => <li key={group.reservation_id ?? index}>
+            <b>{group.order_number ? `${group.order_number} · 第 ${group.course_group} 組` : '其他安排'} · {group.can_yield ? '可讓位' : '無法讓位'}</b>
+            <p>{group.reason}</p>
+            {group.lessons?.map(lesson => <p key={lesson.id}>{lesson.date} {lesson.start.slice(0,5)}–{lesson.end.slice(0,5)}</p>)}
+          </li>)}
+        </ul>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" disabled={confirmYield.isPending} onClick={() => yieldPreview.reset()} className="min-h-11 rounded-lg border px-4">取消預覽</button>
+          {pendingYield.result.preview_token && <button type="button" disabled={confirmYield.isPending || create.isPending}
+            onClick={() => confirmYield.mutate({ payload: pendingYield.payload, token: pendingYield.result.preview_token! })}
+            className="min-h-11 rounded-lg bg-violet-700 px-4 font-semibold text-white disabled:opacity-40">
+            {confirmYield.isPending ? '確認中…' : '確認讓位並建立連結'}
+          </button>}
+        </div>
+      </section>}
     </section>}
     <section className={cardClass}>
       <div className="space-y-3">
