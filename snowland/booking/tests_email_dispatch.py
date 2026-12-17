@@ -63,6 +63,101 @@ class EmailDispatchTests(DispatchBase):
         old.refresh_from_db()
         self.assertEqual((old.status, len(mail.outbox)), ('scheduled', 0))
 
+    def test_rescheduled_old_order_emails_stay_queued(self):
+        from booking.operations import schedule_group_notifications
+
+        start = timezone.now() - timedelta(hours=1)
+        cases = (
+            ('order_created', 3, {}),
+            ('payment_confirmed', 0, {'old_context': True}),
+        )
+        for event, days_before, payload in cases:
+            with self.subTest(event=event):
+                row = self.make(event, age_days=2)
+                before = start - timedelta(seconds=1)
+                NotificationDelivery.objects.filter(pk=row.pk).update(created_at=before, payload=payload)
+                row.template.days_before = days_before
+                row.template.save(update_fields=['days_before'])
+
+                schedule_group_notifications(self.group, event)
+                row.refresh_from_db()
+                self.assertGreater(row.scheduled_at, start)
+                self.send(start=start.isoformat())
+                row.refresh_from_db()
+                self.assertEqual(row.status, 'scheduled')
+                self.assertIsNone(row.sent_at)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_recreated_email_matches_old_event_across_recipient_and_template(self):
+        from booking.operations import schedule_group_notifications
+
+        start = timezone.now() - timedelta(hours=1)
+        old = self.make('order_created', age_days=2)
+        NotificationDelivery.all_objects.filter(pk=old.pk).update(
+            created_at=start - timedelta(seconds=1), is_deleted=True,
+        )
+        old.template.is_active = False
+        old.template.save(update_fields=['is_active'])
+        self.group.booking_contact = {'email': 'updated@example.test'}
+        self.group.save(update_fields=['booking_contact'])
+        fixtures.ParticipantNotificationTests.template(self, 'order_created')
+        recreated, = schedule_group_notifications(self.group, 'order_created')
+        self.assertEqual(recreated.recipient, 'updated@example.test')
+        self.assertGreater(recreated.created_at, start)
+        payment_notice = self.make('payment_confirmed')
+
+        self.send(start=start.isoformat())
+
+        recreated.refresh_from_db()
+        payment_notice.refresh_from_db()
+        self.assertEqual(recreated.status, 'scheduled')
+        self.assertEqual(payment_notice.status, 'sent')
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_new_row_can_be_sent_at_exact_cutoff_in_another_zone(self):
+        start = timezone.now() - timedelta(hours=1)
+        row = self.make()
+        NotificationDelivery.objects.filter(pk=row.pk).update(created_at=start, scheduled_at=start)
+
+        self.send(start=start.astimezone(ZoneInfo('Asia/Taipei')).isoformat())
+
+        row.refresh_from_db()
+        self.assertEqual(row.status, 'sent')
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_ordinary_reminder_keeps_the_existing_schedule_cutoff(self):
+        start = timezone.now() - timedelta(hours=1)
+        row = self.make('pre_course')
+        NotificationDelivery.objects.filter(pk=row.pk).update(
+            created_at=start - timedelta(days=1), recipient=self.adult.email,
+        )
+
+        self.send(start=start.isoformat())
+
+        row.refresh_from_db()
+        self.assertEqual(row.status, 'sent')
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_locked_claim_rechecks_for_old_event_after_candidate_scan(self):
+        start = timezone.now() - timedelta(hours=1)
+        row = self.make()
+        original_deliver = EmailOnlySender._deliver_due
+
+        def add_old_history(sender, delivery_id, now, dry_run):
+            old = NotificationDelivery.all_objects.create(
+                group=self.group, template=row.template, recipient='historical@example.test',
+                scheduled_at=start - timedelta(days=1), status='cancelled',
+            )
+            NotificationDelivery.all_objects.filter(pk=old.pk).update(created_at=old.scheduled_at)
+            return original_deliver(sender, delivery_id, now, dry_run)
+
+        with patch.object(EmailOnlySender, '_deliver_due', add_old_history):
+            self.send(start=start.isoformat())
+
+        row.refresh_from_db()
+        self.assertEqual(row.status, 'scheduled')
+        self.assertEqual(len(mail.outbox), 0)
+
     def test_failed_not_retried_and_non_email_or_inactive_template_ignored(self):
         failed = self.make(status='failed')
         line = self.make(channel='line')

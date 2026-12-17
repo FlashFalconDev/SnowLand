@@ -591,7 +591,7 @@ def notification_template_matches_group(template, group):
 
 
 @transaction.atomic
-def schedule_group_notifications(group, event):
+def schedule_group_notifications(group, event, *, allow_new_email=True):
     # Serialize scheduling for the same order so concurrent callers cannot add duplicate recipients.
     group = ReservationGroup.objects.live().select_for_update().select_related('client', 'user').get(pk=group.pk)
     if group.is_test:
@@ -653,6 +653,8 @@ def schedule_group_notifications(group, event):
                 if previous:
                     scheduled_at = max(scheduled_at, (previous.sent_at or previous.scheduled_at) + timedelta(days=template.repeat_interval_days))
             if delivery is None:
+                if template.channel == 'email' and not allow_new_email:
+                    continue
                 delivery = NotificationDelivery.objects.create(
                     template=template, group=group, recipient=recipient, scheduled_at=scheduled_at, payload=payload,
                 )

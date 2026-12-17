@@ -2033,7 +2033,8 @@ class ManualPaymentStatusChange:
             from booking.loyalty import sync_order_loyalty
             sync_order_loyalty(instance, confirmed_base=settlement_summary(instance)['base_amount'])
             from booking.operations import schedule_group_notifications
-            schedule_group_notifications(instance, 'payment_confirmed')
+            # Saving an already-paid order cannot create a new payment email.
+            schedule_group_notifications(instance, 'payment_confirmed', allow_new_email=not was_paid)
         return current
 
 

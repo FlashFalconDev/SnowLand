@@ -930,6 +930,32 @@ class OperationsTests(TestCase):
         self.assertEqual(len(deliveries), 1)
         self.assertEqual(deliveries[0].recipient, 'student@example.com')
 
+    def test_saving_already_paid_does_not_recreate_payment_email(self):
+        email = NotificationTemplate.objects.create(
+            client=self.client_tenant, name='付款 Email', event='payment_confirmed', channel='email',
+        )
+        in_app = NotificationTemplate.objects.create(
+            client=self.client_tenant, name='付款站內通知', event='payment_confirmed', channel='in_app',
+        )
+        payment = Payment.objects.create(reservation_group=self.group, user=self.user, status='paid')
+        api = APIClient()
+        api.force_authenticate(User.objects.create_superuser('payment-notice-admin', 'admin@example.test'))
+        url = f'/api/admin/snowland/orders/{self.group.pk}/'
+        payload = {'action': 'save', 'payment_status': 'paid'}
+        deliveries = NotificationDelivery.objects.filter(group=self.group)
+
+        response = api.put(url, payload, format='json')
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertFalse(deliveries.filter(template=email).exists())
+        self.assertTrue(deliveries.filter(template=in_app).exists())
+
+        Payment.objects.filter(pk=payment.pk).update(status='pending')
+        response = api.put(url, payload, format='json')
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(deliveries.filter(template=email, status='scheduled').count(), 1)
+
     def test_order_and_payment_confirmations_ignore_course_advance_days(self):
         Payment.objects.create(
             reservation_group=self.group, user=self.user,
