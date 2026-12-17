@@ -5340,6 +5340,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         return serializer, campus, slots, requests, details, list(dict.fromkeys(global_blocks))
 
     @action(detail=False, methods=['post'], url_path='preview-auto-yield')
+    @transaction.atomic
     def preview_auto_yield(self, request, *args, **kwargs):
         from booking.staff_auto_yield import (
             PREVIEW_SECONDS, preview_conflicts, sign_yield_preview, yield_signature,
