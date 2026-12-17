@@ -29,6 +29,7 @@ class PartialCancellationConfirmInput(PartialCancellationQuoteInput):
     quote_token = serializers.CharField(max_length=4000)
     request_key = serializers.UUIDField()
     reason = serializers.CharField(max_length=1000)
+    notify_customer = serializers.BooleanField(default=False)
 
 
 def quote_partial_cancellation(group, data, actor):
@@ -114,7 +115,8 @@ def confirm_partial_cancellation(request, group_id, data, scope):
     Client.objects.select_for_update().get(pk=request.tenant.pk)
     group = get_object_or_404(ReservationGroup.objects.live().select_for_update(),
                               pk=group_id, client=request.tenant, pk__in=scope.values('pk'))
-    fingerprint = amendment_digest({'group': group.pk, 'actor': actor.pk, 'operation': 'partial_cancel', 'data': data})
+    fingerprint = amendment_digest({'group': group.pk, 'actor': actor.pk, 'operation': 'partial_cancel',
+                                    'data': {key: value for key, value in data.items() if key != 'notify_customer'}})
     existing = OrderAmendment.all_objects.select_related('revision').filter(request_key=data['request_key']).first()
     if existing:
         if existing.is_deleted or existing.revision.is_deleted or existing.request_fingerprint != fingerprint:
@@ -178,6 +180,6 @@ def confirm_partial_cancellation(request, group_id, data, scope):
     for event in sorted(COURSE_RECIPIENT_EVENTS):
         schedule_group_notifications(group, event)
     from booking.amendment_notifications import prepare_amendment_notice
-    prepare_amendment_notice(row, actor)
+    prepare_amendment_notice(row, actor, notify_email=data.get('notify_customer', False))
     transaction.on_commit(lambda: clear_course_data_cache([group.client.internal_code], legacy=True), robust=True)
     return row, False

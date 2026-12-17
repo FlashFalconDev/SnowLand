@@ -133,7 +133,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
   const [quote,setQuote]=useState<OrderAmendmentQuote|null>(null),[result,setResult]=useState<OrderAmendmentResult|null>(null)
   const [reason,setReason]=useState(''),[reviewed,setReviewed]=useState(false),[reschedule,setReschedule]=useState(false)
   const [pending,setPending]=useState(false),[error,setError]=useState(''),[uncertain,setUncertain]=useState(false)
-  const [operationsReviewed,setOperationsReviewed]=useState(false)
+  const [operationsReviewed,setOperationsReviewed]=useState(false),[notifyCustomer,setNotifyCustomer]=useState(false)
   const [cancellingGroup, setCancellingGroup] = useState(false)
   const [cancellationQuote, setCancellationQuote] = useState<PartialCancellationQuote | null>(null)
   const [refund, setRefund] = useState('')
@@ -354,7 +354,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     if(!draft||!quote?.quote_token||negotiationInvalid||originalFeeInvalid||quote.items?.some(row=>row.coach_availability?.blocked)||!reviewed||!reason.trim()||busy.current||(requiresOperationsReview&&!operationsReviewed))return
     busy.current=true;setPending(true);setError('')
     try{
-      const saved=await confirmOrderAmendment(orderId,{changes:[withFeeInputs(draft)],quote_token:quote.quote_token,request_key:key.current,reason:reason.trim(),confirmed:true,reschedule,resort_operations_reviewed:operationsReviewed})
+      const saved=await confirmOrderAmendment(orderId,{changes:[withFeeInputs(draft)],quote_token:quote.quote_token,request_key:key.current,reason:reason.trim(),confirmed:true,reschedule,resort_operations_reviewed:operationsReviewed,notify_customer:notifyCustomer})
       setResult(saved)
       setUncertain(false)
       const updated = saved.order
@@ -390,7 +390,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     try {
       setResult(await confirmPartialCancellation(orderId, {
         reservation_id: item.reservation_id, refund_amount: cancellationQuote.refund_amount,
-        quote_token: cancellationQuote.quote_token, reason: reason.trim(), request_key: key.current,
+        quote_token: cancellationQuote.quote_token, reason: reason.trim(), request_key: key.current, notify_customer: notifyCustomer,
       }))
       setUncertain(false)
       for (const query of ['orders', 'bookings', 'group-candidates', 'dashboard']) {
@@ -447,6 +447,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
               onChange={event => { setRefund(event.target.value); setReviewed(false) }} /></label>
             <label className="block">取消及退費原因（必填）<textarea className={field} maxLength={1000} value={reason} disabled={pending || uncertain}
               onChange={event => { setReason(event.target.value); setReviewed(false) }} /></label>
+            <label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" checked={notifyCustomer} disabled={pending||uncertain} onChange={event=>setNotifyCustomer(event.target.checked)}/>通知客人（勾選才會寄 Email 給客人；站內通知照舊保留）</label>
             <label className="flex min-h-11 items-center gap-3"><input type="checkbox" checked={reviewed} disabled={!canConfirmCancellation || pending || uncertain}
               onChange={event => setReviewed(event.target.checked)} />已核對取消組、保留課程與待退差額</label>
           </section>}
@@ -578,6 +579,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
               </label>}
             {!target&&<label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" checked={reschedule} onChange={event=>{setReschedule(event.target.checked);setReviewed(false)}}/>沒有保留教練時，嘗試依新條件自動排課</label>}
             <label className="block text-sm">修改原因（必填）<textarea className={field} maxLength={1000} value={reason} onChange={event=>{setReason(event.target.value);setReviewed(false)}}/></label>
+            <label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" checked={notifyCustomer} disabled={pending||uncertain} onChange={event=>setNotifyCustomer(event.target.checked)}/>通知客人（勾選才會寄 Email 給客人；站內通知照舊保留）</label>
           </fieldset>}
           {!!quote?.closure_warnings?.length && <div role="status" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-100">
             <p className="font-semibold">新時段已暫停前台接單，仍可保存行政修改。</p>
