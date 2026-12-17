@@ -1,15 +1,25 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
-from decimal import Decimal
+from threading import Barrier
 from unittest.mock import patch
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 from django.contrib.auth.models import User
-from django.test import TestCase
+from django.db import connections
+from django.test import Client as TestClient
+from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
 from Client.models import Client
 from booking.Newebpay import sha256_hash
 from booking.models import ReservationGroup, Reservation, Payment
+
+
+def notification_data(order, amount=1000, trade_no='QA-ONLY', signature=None, gateway_status='SUCCESS'):
+    result = {'MerchantOrderNo': str(order), 'Amt': amount, 'MerchantID': 'A-merchant', 'TradeNo': trade_no}
+    plain = json.dumps({'Status': gateway_status, 'Result': result}).encode()
+    info = AES.new(b'K' * 32, AES.MODE_CBC, iv=b'I' * 16).encrypt(pad(plain, 32)).hex()
+    return {'MerchantID': 'A-merchant', 'TradeInfo': info, 'TradeSha': signature or sha256_hash(info, 'K' * 32, 'I' * 16)}
 
 
 class TenantGatewayTests(TestCase):
@@ -22,13 +32,10 @@ class TenantGatewayTests(TestCase):
         self.payment=Payment.objects.create(reservation_group=self.group,DataJSON={'original':'keep'})
         self.credentials={'MerchantID':'A-merchant','HashKey':'K'*32,'HashIV':'I'*16}
 
-    def notify(self,school='school-a',amount=1000,order=None,signature=None):
-        result={'MerchantOrderNo':str(order or self.group.pk),'Amt':amount,'MerchantID':'A-merchant','TradeNo':'QA-ONLY'}
-        plain=json.dumps({'Status':'SUCCESS','Result':result}).encode()
-        info=AES.new(b'K'*32,AES.MODE_CBC,iv=b'I'*16).encrypt(pad(plain,32)).hex()
-        data={'MerchantID':'A-merchant','TradeInfo':info,'TradeSha':signature or sha256_hash(info,'K'*32,'I'*16)}
-        with patch('booking.call_back.gateway_settings',return_value=self.credentials):
-            return self.client.post('/call_back/NewebPay/?client_code='+school+'&user_id=999999',data)
+    def notify(self, school='school-a', amount=1000, order=None, signature=None, trade_no='QA-ONLY', gateway_status='SUCCESS'):
+        data = notification_data(order or self.group.pk, amount, trade_no, signature, gateway_status)
+        with patch('booking.call_back.gateway_settings', return_value=self.credentials):
+            return self.client.post('/call_back/NewebPay/?client_code=' + school + '&user_id=999999', data)
 
     def test_signed_callback_uses_school_order_owner_and_keeps_original_metadata(self):
         result=self.notify()
@@ -74,3 +81,132 @@ class TenantGatewayTests(TestCase):
         self.payment.refresh_from_db()
         self.assertEqual(self.payment.status, 'unpaid')
         self.assertEqual(self.payment.DataJSON, {'original': 'keep'})
+
+    def test_success_preserves_the_transfer_report_as_it_was_submitted(self):
+        self.payment.status = 'pending'
+        self.payment.bank_account = '01234'
+        self.payment.user = self.user
+        self.payment.DataJSON = {'settlement': {'currency': 'TWD'}, 'contact': {'name': 'Fake'}}
+        self.payment.save()
+
+        response = self.notify()
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.payment.refresh_from_db()
+        self.assertEqual((self.payment.status, self.payment.payment_method), ('paid', 'newebpay'))
+        self.assertEqual(self.payment.newebpay_receipt.prior_transfer_report['status'], 'pending')
+        self.assertEqual(self.payment.newebpay_receipt.prior_transfer_report['bank_account'], '01234')
+        self.assertEqual(self.payment.DataJSON['contact'], {'name': 'Fake'})
+
+    def test_distinct_success_after_paid_or_refunded_only_records_the_receipt(self):
+        original = self.payment.DataJSON.copy()
+        for status in ('paid', 'refunded'):
+            with self.subTest(status=status):
+                self.payment.status = status
+                self.payment.save(update_fields=['status'])
+                with patch('booking.loyalty.sync_order_loyalty') as settle:
+                    self.assertEqual(self.notify(trade_no=f'FAKE-{status}').status_code, 200)
+                    settle.assert_not_called()
+                self.payment.refresh_from_db()
+                self.assertEqual(self.payment.status, status)
+                self.assertEqual(self.payment.DataJSON, original)
+                receipt = self.group.newebpay_receipts.get(trade_no=f'FAKE-{status}')
+                self.assertEqual(receipt.amount_twd, 1000)
+                self.assertIsNone(receipt.applied_payment_id)
+
+    def test_replay_and_later_trade_do_not_resettle_after_payment_status_reset(self):
+        with patch('booking.loyalty.sync_order_loyalty') as settle:
+            self.assertEqual(self.notify().status_code, 200)
+            Payment.objects.filter(pk=self.payment.pk).update(status='unpaid', DataJSON={})
+            self.assertEqual(self.notify().status_code, 200)
+            self.assertEqual(self.notify(trade_no='FAKE-SECOND').status_code, 200)
+            settle.assert_called_once()
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, 'unpaid')
+        self.assertEqual(self.group.newebpay_receipts.count(), 2)
+        self.assertEqual(self.group.newebpay_receipts.get(applied_payment=self.payment).trade_no, 'QA-ONLY')
+
+    def test_legacy_success_replay_creates_receipt_without_settling_again(self):
+        self.payment.DataJSON = {'gateway_response': {'Status': 'SUCCESS', 'Result': {
+            'MerchantOrderNo': str(self.group.pk), 'MerchantID': 'A-merchant',
+            'TradeNo': 'QA-ONLY', 'Amt': 1000,
+        }}}
+        self.payment.save()
+        with patch('booking.loyalty.sync_order_loyalty') as settle:
+            self.assertEqual(self.notify(trade_no='FAKE-NEW').status_code, 200)
+            self.assertEqual(self.notify().status_code, 200)
+            settle.assert_not_called()
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, 'unpaid')
+        self.assertEqual(self.group.newebpay_receipts.count(), 2)
+        self.assertEqual(self.payment.newebpay_receipt.trade_no, 'QA-ONLY')
+
+    def test_conflicting_replay_keeps_the_original_receipt(self):
+        self.assertEqual(self.notify().status_code, 200)
+        other_group = ReservationGroup.objects.create(client=self.a, user=self.user)
+        Reservation.objects.create(group=other_group, course_fee=1000)
+        other = Payment.objects.create(reservation_group=other_group)
+        self.assertEqual(self.notify(order=other_group.pk).status_code, 409)
+        self.assertEqual(self.notify(amount=1200).status_code, 409)
+        other.refresh_from_db()
+        self.assertEqual(other.status, 'unpaid')
+        self.assertEqual(self.group.newebpay_receipts.get().amount_twd, 1000)
+
+    def test_unmatched_amount_is_traceable_without_applying_payment(self):
+        self.assertEqual(self.notify(amount=901).status_code, 409)
+        self.assertEqual(self.notify(amount=901).status_code, 409)
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, 'unpaid')
+        receipt = self.group.newebpay_receipts.get()
+        self.assertEqual(receipt.amount_twd, 901)
+        self.assertIsNone(receipt.applied_payment_id)
+
+    def test_invalid_identity_signature_or_failed_notice_creates_no_receipt(self):
+        for kwargs in ({'trade_no': ''}, {'signature': 'BAD'}, {'gateway_status': 'FAIL'}):
+            with self.subTest(kwargs=kwargs):
+                self.assertEqual(self.notify(**kwargs).status_code, 400)
+        self.assertFalse(self.group.newebpay_receipts.exists())
+
+    def test_settlement_failure_rolls_back_receipt_and_payment(self):
+        with patch('booking.loyalty.sync_order_loyalty', side_effect=RuntimeError('fake failure')):
+            with self.assertRaisesRegex(RuntimeError, 'fake failure'):
+                self.notify()
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, 'unpaid')
+        self.assertFalse(self.group.newebpay_receipts.exists())
+        self.assertEqual(self.notify().status_code, 200)
+        self.assertEqual(self.group.newebpay_receipts.count(), 1)
+
+
+class NewebpayReceiptConcurrencyTests(TransactionTestCase):
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_simultaneous_identical_notifications_apply_once(self):
+        school = Client.objects.create(name='Fake', internal_code='school-a')
+        user = User.objects.create_user('owner')
+        group = ReservationGroup.objects.create(client=school, user=user)
+        Reservation.objects.create(group=group, course_fee=1000)
+        payment = Payment.objects.create(reservation_group=group, status='pending', bank_account='01234')
+        ready = Barrier(2)
+        credentials = {'MerchantID': 'A-merchant', 'HashKey': 'K' * 32, 'HashIV': 'I' * 16}
+        data = notification_data(group.pk)
+
+        def notify():
+            try:
+                ready.wait(timeout=10)
+                return TestClient().post('/call_back/NewebPay/?client_code=school-a', data).status_code
+            finally:
+                connections.close_all()
+
+        with (
+            patch('booking.call_back.gateway_settings', return_value=credentials),
+            patch('booking.loyalty.sync_order_loyalty') as settle,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            calls = [pool.submit(notify) for _ in range(2)]
+            self.assertEqual([call.result(timeout=20) for call in calls], [200, 200])
+            settle.assert_called_once()
+
+        payment.refresh_from_db()
+        self.assertEqual(group.newebpay_receipts.count(), 1)
+        self.assertEqual(payment.status, 'paid')
+        self.assertEqual(payment.newebpay_receipt.prior_transfer_report['bank_account'], '01234')
