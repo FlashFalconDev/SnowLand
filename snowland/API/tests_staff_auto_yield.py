@@ -11,7 +11,7 @@ from django.utils import timezone
 
 from Coach.models import Coach, CoachCourseLevel, CoachResort
 from Coursekit.models import CourseSession
-from booking.models import Booking, NotificationDelivery, NotificationTemplate, Payment, Reservation, ReservationGroup, StaffBookingLink, StaffLinkCapacityHold
+from booking.models import Booking, BookingClosure, NotificationDelivery, NotificationTemplate, Payment, Reservation, ReservationGroup, StaffBookingLink, StaffLinkCapacityHold
 from booking.operations import record_order_revision
 
 from .tests_staff_link_capacity_holds import StaffHoldFixture
@@ -232,6 +232,19 @@ class StaffAutoYieldTests(AutoYieldFixture, TestCase):
         self.assertEqual(self.confirm(token).status_code, 409)
         self.assertEqual(StaffBookingLink.objects.count(), 1)
         self.assert_old_intact()
+
+    def test_resort_closure_blocks_preview_and_invalidates_a_pristine_preview(self):
+        token = self.preview().data['preview_token']
+        self.assertIsNotNone(token)
+        BookingClosure.objects.create(client=self.tenant, resort=self.resort,
+                                      date_from=self.day, date_to=self.day)
+        result = self.preview()
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertIsNone(result.data['preview_token'])
+        self.assertTrue(result.data['blocks'], result.data)
+        self.assertEqual(self.confirm(token).status_code, 409)
+        self.assert_old_intact()
+        self.assertEqual(StaffBookingLink.objects.count(), 1)
 
     def test_capacity_failure_rolls_back_audit_payment_link_and_yield(self):
         token = self.preview().data['preview_token']

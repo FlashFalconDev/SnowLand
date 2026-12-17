@@ -5269,6 +5269,8 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         return Response(serializer.data, status=201, headers=self.get_success_headers(serializer.data))
 
     def _auto_yield_input(self, request):
+        from dataclasses import replace
+
         from booking.api_views import infer_cart_item_service_type, normalize_ability_level
         from booking.capacity import cart_booking_slots, checkout_closure_conflicts, coach_leave_dates, held_coach_slots
         from booking.scheduler import get_feasible_coaches, is_conflict
@@ -5327,7 +5329,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
                for coach_id, periods in requests.items()):
             global_blocks.append('指定教練在所選日期請假')
         global_blocks.extend(reason.message_zh for reason in checkout_closure_conflicts(
-            request.tenant, [slot for slot, _, _ in slots],
+            request.tenant, [replace(slot, resort_id=resorts[name].pk) for slot, name, _ in slots],
         ))
         details = {
             'campus': campus.pk,
