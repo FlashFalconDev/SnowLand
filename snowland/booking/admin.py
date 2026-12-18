@@ -7,6 +7,7 @@ from .insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, INSURANCE_INTAKE_STARTED, changes_insurance_fields,
     insurance_course_dates, insurance_cutoff_date, insurance_intake_closed, preserve_insurance_intake,
 )
+from .lesson_member_origins import evidence_dates
 from .media_files import PrivateCourseMediaStorage
 from .models import (
     InsuranceLedgerEntry, InsurancePrepaidAccount, InsuranceReconciliation, Reservation, ReservationGroup,
@@ -137,7 +138,7 @@ class MemberDetailAdminForm(forms.ModelForm):
         )
         if new_request and insurance_intake_closed(
             saved, insurance_cutoff_date(reservation.group.client),
-            dates=insurance_course_dates(reservation),
+            dates=evidence_dates(saved) if saved.pk and saved.reservation_id == reservation.pk else insurance_course_dates(reservation),
         ):
             raise forms.ValidationError(INSURANCE_CUTOFF_MESSAGE)
         if 'pre_course_answers' in data:
