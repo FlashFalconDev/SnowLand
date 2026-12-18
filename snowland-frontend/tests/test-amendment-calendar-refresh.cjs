@@ -5,7 +5,7 @@ let confirm
 function walk(node){if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='confirm')confirm=node.initializer;ts.forEachChild(node,walk)}walk(ast);assert.ok(confirm)
 const writes=[],invalidations=[],updated={id:1,total:9100}
 const ctx=vm.createContext({
-  exports:{},draft:{},quote:{quote_token:'qa'},reviewed:true,requiresOperationsReview:false,operationsReviewed:false,
+  exports:{},draft:{},quote:{quote_token:'qa'},reviewed:true,requiresOperationsReview:false,operationsReviewed:false,notifyCustomer:false,
   reason:'QA改期',busy:{current:false},orderId:1,key:{current:'qa'},reschedule:false,negotiationInvalid:false,
   originalFeeInvalid:false,withFeeInputs:change=>change,confirmOrderAmendment:async()=>({id:1,order:updated}),
   setPending(){},setError(){},setResult(){},setUncertain(){},

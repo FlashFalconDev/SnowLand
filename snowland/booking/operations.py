@@ -712,7 +712,7 @@ def notification_template_matches_group(template, group):
 
 
 @transaction.atomic
-def schedule_group_notifications(group, event):
+def schedule_group_notifications(group, event, *, allow_new_customer_email=True):
     # Serialize scheduling for the same order so concurrent callers cannot add duplicate recipients.
     group = ReservationGroup.objects.live().select_for_update().select_related('client', 'user').get(pk=group.pk)
     if group.is_test:
@@ -745,6 +745,7 @@ def schedule_group_notifications(group, event):
             NotificationDelivery.objects.filter(template=template, group=group, status='scheduled').exclude(
                 recipient__in=recipients,
             ).update(status='cancelled')
+        allow_new_delivery = allow_new_customer_email or template.channel != 'email'
         initial_scheduled_at = scheduled_at
         for recipient, context in recipients.items():
             if not recipient:
@@ -774,15 +775,19 @@ def schedule_group_notifications(group, event):
                 if previous:
                     scheduled_at = max(scheduled_at, (previous.sent_at or previous.scheduled_at) + timedelta(days=template.repeat_interval_days))
             if delivery is None:
+                if not allow_new_delivery:
+                    continue
                 delivery = NotificationDelivery.objects.create(
                     template=template, group=group, recipient=recipient, scheduled_at=scheduled_at, payload=payload,
                 )
                 deliveries.append(delivery)
-            elif delivery.status == 'scheduled' and (
-                (template.days_before and recipient_date and delivery.scheduled_at != scheduled_at)
-                or delivery.payload != payload
-            ):
-                delivery.scheduled_at = scheduled_at
-                delivery.payload = payload
-                delivery.save(update_fields=['scheduled_at', 'payload'])
+            elif delivery.status == 'scheduled':
+                if not allow_new_delivery:
+                    # A silent edit may clean up reminders, but cannot make them due earlier.
+                    scheduled_at = max(scheduled_at, delivery.scheduled_at)
+                if ((template.days_before and recipient_date and delivery.scheduled_at != scheduled_at)
+                        or delivery.payload != payload):
+                    delivery.scheduled_at = scheduled_at
+                    delivery.payload = payload
+                    delivery.save(update_fields=['scheduled_at', 'payload'])
     return deliveries

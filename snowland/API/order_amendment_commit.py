@@ -33,6 +33,7 @@ class AmendmentConfirmInput(AmendmentQuoteInput):
     confirmed=serializers.BooleanField()
     reschedule=serializers.BooleanField(default=False)
     resort_operations_reviewed=serializers.BooleanField(default=False)
+    notify_customer=serializers.BooleanField(default=False)
 
     def validate_confirmed(self,value):
         if not value:raise serializers.ValidationError('請核對原價、新價、差額及學員後確認修改')
@@ -375,5 +376,5 @@ def confirm_order_amendment(request,group_id,data,scope):
     except IntegrityError:raise NotificationConflict('修改識別碼已使用，原訂單未重複修改，請重新載入確認')
     save_course_documents(document_archives,revision,request.user)
     from booking.amendment_notifications import prepare_amendment_notice
-    prepare_amendment_notice(amendment,request.user)
+    prepare_amendment_notice(amendment,request.user,notify_email=data.get('notify_customer',False))
     return amendment,False

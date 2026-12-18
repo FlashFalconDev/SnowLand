@@ -83,7 +83,8 @@ def _content(row,event=None):
     return subject,body
 
 
-def prepare_amendment_notice(row,actor,event=None):
+def prepare_amendment_notice(row,actor,event=None,notify_email=True):
+    # notify_email=False keeps the in-app record but creates no Email row, so nothing can be sent or re-dispatched later.
     # Called within the business transaction holding the client/order lock.
     if row.is_deleted or row.group.is_deleted or row.group.is_test or (event and event.is_deleted):
         return
@@ -93,14 +94,14 @@ def prepare_amendment_notice(row,actor,event=None):
     subject,body=_content(row,event)
     now=timezone.now()
     payload={'amendment_notice':True,'amendment_id':row.pk,'amendment_event_id':event.pk if event else None,
-        'expected_owner_id':owner.pk,'notice_updated_at':row.updated_at.isoformat(),
+        'expected_owner_id':owner.pk,'email_requested':bool(notify_email),'notice_updated_at':row.updated_at.isoformat(),
         'in_app_subject':subject,'in_app_body':body,'in_app_group_url':'','in_app_action_path':_order_path(row.group),**mail_mode()}
     template,_=NotificationTemplate.objects.get_or_create(manual_key=_key(row,event,'in_app'),defaults={
         'client':row.group.client,'campus':row.group.campus,'event':'manual','channel':'in_app','name':subject[:100],
         'subject':subject,'body':body,'is_active':False})
     NotificationDelivery.objects.get_or_create(template=template,group=row.group,recipient=str(owner.pk),defaults={
         'status':'sent','scheduled_at':now,'sent_at':now,'payload':payload})
-    recipient=channel_recipient('email',owner.email)
+    recipient=channel_recipient('email',owner.email) if notify_email else None
     if recipient:
         delivery_id=prepare_email(SimpleNamespace(tenant=row.group.client,user=actor),row.group,{
             'request_key':_key(row,event),'recipient_email':recipient,'subject':subject,'message':body})
@@ -130,7 +131,7 @@ def notice_receipt(row,event=None):
     from API.order_email_notifications import mail_mode
     site=NotificationDelivery.objects.filter(template__manual_key=_key(row,event,'in_app'),group=row.group).first()
     email=NotificationDelivery.objects.filter(template__manual_key=_key(row,event),group=row.group).first()
-    status=email.status if email else 'not_configured'
+    status=email.status if email else 'not_requested' if site and site.payload.get('email_requested') is False else 'not_configured'
     if email and status=='sending' and not email.payload.get('email_claimed'):status='queued'
     return {'in_app':site.status if site else 'not_available','email':status,**mail_mode()}
 
