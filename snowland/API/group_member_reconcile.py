@@ -17,7 +17,7 @@ from booking.models import (
 )
 from booking.insurance_ledger_models import InsuranceLedgerEntry
 
-from .order_group_merge import MergeBlocked
+from .order_group_merge import MergeBlocked, REVISION_REASON
 
 
 EVIDENCE_KIND = 'learner_profile'
@@ -103,7 +103,35 @@ def _roster(reservation, rows, profiles, tenant):
     return result
 
 
-def _lesson_origin_rows(group, reservation, bookings, logical_members, target_ids):
+def _require_known_legacy_origin(booking, reservation, revisions):
+    previous = {}
+    for revision in revisions:
+        snapshot = revision['snapshot']
+        is_merge = revision['reason'].startswith(REVISION_REASON)
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get('reservations'), list):
+            if is_merge:
+                raise MergeBlocked('舊併組歷程不足，無法安全核對原始學員來源')
+            previous = {}
+            continue
+        current = {}
+        for item in snapshot['reservations']:
+            if not isinstance(item, dict) or type(item.get('id')) is not int or not isinstance(item.get('bookings'), list):
+                raise MergeBlocked('舊課程歷程不足，無法安全核對原始學員來源')
+            if any(not isinstance(lesson, dict) or type(lesson.get('id')) is not int for lesson in item['bookings']):
+                raise MergeBlocked('舊堂次歷程不足，無法安全核對原始學員來源')
+            current[item['id']] = {lesson['id'] for lesson in item['bookings']}
+        if any(owner != reservation.pk and booking.pk in ids for owner, ids in current.items()):
+            raise MergeBlocked('舊堂次曾移動且缺少原始學員來源，無法安全核對')
+        # An old merge may have replaced the target's blank roster even though
+        # the target booking itself never moved. Its member provenance cannot
+        # be recovered from a post-merge reservation snapshot.
+        if (is_merge and booking.pk in current.get(reservation.pk, set())
+                and current[reservation.pk] != previous.get(reservation.pk)):
+            raise MergeBlocked('舊堂次曾併組且缺少原始學員來源，無法安全核對')
+        previous = current
+
+
+def _lesson_origin_rows(group, reservation, bookings, logical_members, target_ids, revisions):
     """Carry the original evidence forward when an already linked lesson moves."""
     rows = []
     expected = {member.pk for member in logical_members}
@@ -129,10 +157,7 @@ def _lesson_origin_rows(group, reservation, bookings, logical_members, target_id
         else:
             # Legacy orders can have moved bookings without an identity mapping.
             # Any observed prior ownership change makes the original seats unknown.
-            for revision in group.revisions.order_by('version').values_list('snapshot', flat=True):
-                if any(item.get('id') != reservation.pk and any(lesson.get('id') == booking.pk for lesson in item.get('bookings', []))
-                       for item in revision.get('reservations', [])):
-                    raise MergeBlocked('舊堂次曾移動且缺少原始學員來源，無法安全核對')
+            _require_known_legacy_origin(booking, reservation, revisions)
             rows.extend((booking.pk, target_ids[member.pk][0], member.pk, reservation.pk, target_ids[member.pk][1]) for member in logical_members)
     return rows
 
@@ -203,6 +228,7 @@ def plan_reconciliation(group, source, target, member_rows, *, lock=False):
         matched_targets.add(counterpart.pk)
         pairs.append({'source_member_id': member.pk, 'target_member_id': counterpart.pk, 'evidence_kind': kind})
     origin_rows = []
+    revisions = list(OrderRevision.all_objects.filter(group=group).order_by('version').values('reason', 'snapshot'))
     for reservation, roster, ids in (
         (source, source_members, {pair['source_member_id']: (pair['target_member_id'], pair['evidence_kind']) for pair in pairs}),
         (target, target_members, {pair['target_member_id']: (pair['target_member_id'], pair['evidence_kind']) for pair in pairs}),
@@ -210,7 +236,7 @@ def plan_reconciliation(group, source, target, member_rows, *, lock=False):
         own_bookings = [row for row in bookings if row.reservation_id == reservation.pk]
         if not own_bookings:
             raise MergeBlocked('課程沒有可核對的堂次')
-        origin_rows.extend(_lesson_origin_rows(group, reservation, own_bookings, roster, ids))
+        origin_rows.extend(_lesson_origin_rows(group, reservation, own_bookings, roster, ids, revisions))
     fingerprint = _fingerprint(group, source, target, members, bookings, profiles, origin_rows, lock=lock)
     return {
         'pairs': pairs, 'origins': origin_rows, 'fingerprint': fingerprint,

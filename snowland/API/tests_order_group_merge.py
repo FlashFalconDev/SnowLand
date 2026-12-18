@@ -367,6 +367,16 @@ class OrderGroupMergeTests(TestCase):
         self.assertIn('缺少原始學員來源', response.data['msg'])
         self.assertFalse(LessonMemberOrigin.objects.exists())
 
+    def test_reconciliation_rejects_legacy_merge_with_only_post_merge_snapshot(self):
+        self.reconciled_rosters()
+        from booking.operations import order_snapshot
+
+        OrderRevision.objects.create(group=self.group, version=1, reason='併入同組：舊單', snapshot=order_snapshot(self.group))
+        response = self.reconcile_preview()
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('缺少原始學員來源', response.data['msg'])
+        self.assertFalse(LessonMemberOrigin.objects.exists())
+
     def test_reconciliation_further_merge_appends_links_to_original_records(self):
         from API.order_group_merge import merge_reservations, reconciliation_preview
         from booking.lesson_member_origins import current_origins
