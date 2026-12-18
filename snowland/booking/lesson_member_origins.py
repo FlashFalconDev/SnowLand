@@ -95,7 +95,7 @@ def evidence_bookings(member):
     ).exclude(reservation__status__in=('cancelled', 'deleted')).select_related('reservation')
 
 
-def conflicting_origin_slots(reservation, bookings, slots, coach_id):
+def conflicting_origin_slots(reservation, bookings, slots, coach_id, *, released_reservations=()):
     """A split must preserve one coach for each original group on its lesson day."""
     if not reservation.pk:
         return set()
@@ -109,7 +109,36 @@ def conflicting_origin_slots(reservation, bookings, slots, coach_id):
     fallback = set(current.filter(booking__reservation_id=reservation.pk).values_list('original_reservation_id', flat=True))
     others = current.filter(booking__date__in={slot[0] for slot in slots}, booking__is_scheduled=True).exclude(
         booking__reservation_id=reservation.pk,
-    ).exclude(booking_id__in=ids).exclude(booking__reservation__preferred_coach_id=coach_id)
+    ).exclude(booking__reservation_id__in=released_reservations).exclude(booking_id__in=ids).exclude(booking__reservation__preferred_coach_id=coach_id)
     occupied = set(others.values_list('original_reservation_id', 'booking__date'))
     return {slot for booking, slot in zip(bookings, slots)
             if any((origin, slot[0]) in occupied for origin in mapped.get(getattr(booking, 'pk', None), fallback))}
+
+
+def has_origin_day_coach_conflict(group):
+    """Check the final assignment state, including multiple changes in one save."""
+    origins = {}
+    reservation_origins = {}
+    for booking_id, reservation_id, original_id in live_origins().filter(revision__group=group).values_list(
+        'booking_id', 'booking__reservation_id', 'original_reservation_id',
+    ):
+        origins.setdefault(booking_id, set()).add(original_id)
+        reservation_origins.setdefault(reservation_id, set()).add(original_id)
+    if not origins:
+        return False
+    assigned = {}
+    for booking_id, reservation_id, day, coach_id in Booking.objects.live().filter(
+        reservation__group=group, is_scheduled=True, reservation__preferred_coach__isnull=False,
+        reservation_id__in=reservation_origins,
+    ).exclude(reservation__status__in=('cancelled', 'deleted')).values_list(
+        'pk', 'reservation_id', 'date', 'reservation__preferred_coach_id',
+    ):
+        # Newly added lessons without provenance must not bypass the staffing
+        # rule. Treat all known origins of their current group as possible for
+        # the check only; do not store inferred provenance.
+        for original_id in origins.get(booking_id, reservation_origins[reservation_id]):
+            key = (original_id, day)
+            if key in assigned and assigned[key] != coach_id:
+                return True
+            assigned[key] = coach_id
+    return False

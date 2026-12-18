@@ -149,6 +149,25 @@ class GroupSplitTests(SplitSetup, TestCase):
         # Selecting both lessons on the same date may be committed.
         self.assertTrue(self.preview(self.preview_body([self.second.pk, self.third.pk]))['can_confirm'])
 
+    def test_same_day_split_cannot_bypass_gate_in_batch_manual_assignment(self):
+        Booking.objects.filter(pk=self.third.pk).update(date=self.second.date, start_time=time(14), end_time=time(17))
+        preview = self.preview(self.preview_body(coach_id=self.alpha.pk))
+        result = self.confirm(preview['preview_token'])
+        self.assertEqual(result.status_code, 200, result.data)
+        ids = [self.reservation.pk, result.data['data']['new_reservation_id']]
+        def assign(coaches):
+            return self.api.put(self.url, {'action': 'save', 'reservation_updates': [
+                {'reservation_id': reservation_id, 'coach_id': coach_id} for reservation_id, coach_id in zip(ids, coaches)
+            ]}, format='json')
+        self.assertEqual(assign([None, None]).status_code, 200)
+        before = self.state()
+        different = assign([self.alpha.pk, self.beta.pk])
+        self.assertEqual(different.status_code, 400, different.data)
+        self.assertIn('same_origin_day', different.data['reason_codes'])
+        self.assertEqual(self.state(), before)
+        self.assertEqual(assign([self.alpha.pk, self.alpha.pk]).status_code, 200)
+        self.assertEqual(assign([self.beta.pk, self.beta.pk]).status_code, 200)
+
     def test_mixed_templates_and_legacy_fallback_keep_effective_lesson_templates(self):
         different = CourseTemplate.objects.create(course_type=self.kind, name='虛構另一模板', duration_hours=4)
         different.resorts.add(self.resort)

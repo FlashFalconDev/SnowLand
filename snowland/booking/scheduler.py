@@ -802,7 +802,7 @@ def manual_assignment_occupancy(coach_ids, dates, *, released_reservations=(), r
     return busy
 
 
-def check_manual_assignment(reservation, bookings, coaches, busy, *, slots):
+def check_manual_assignment(reservation, bookings, coaches, busy, *, slots, origin_released_reservations=()):
     """Check every lesson, using the saved or proposed slots supplied by the caller."""
     reason = ManualAssignmentReason
     client_id = reservation.group.client_id
@@ -885,7 +885,8 @@ def check_manual_assignment(reservation, bookings, coaches, busy, *, slots):
         if on_leave[coach_id]:
             add(reason.ON_LEAVE, on_leave[coach_id])
         from .lesson_member_origins import conflicting_origin_slots
-        origin_conflicts = conflicting_origin_slots(reservation, bookings, slots, coach_id)
+        origin_conflicts = conflicting_origin_slots(reservation, bookings, slots, coach_id,
+                                                  released_reservations=origin_released_reservations)
         if origin_conflicts:
             add(reason.SAME_ORIGIN_DAY, origin_conflicts)
         busy_slots = [slot for pk, slot in busy.get(coach_id, ()) if pk is not None and pk != reservation.pk]
