@@ -6,6 +6,8 @@ import SiteFooter from '../../components/site/SiteFooter';
 import SiteHeader from '../../components/site/SiteHeader';
 import { fetchWebsiteCoaches, websiteCoachDetail } from '../../api/websiteCoaches';
 
+const prefersReducedMotion = () => typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
 const CashFadeIn = forwardRef(function CashFadeIn(
   { as: Tag = "div", className = "", delay = 0, style, children, ...props },
   forwardedRef
@@ -28,7 +30,7 @@ const CashFadeIn = forwardRef(function CashFadeIn(
         observer.unobserve(node);
       },
       {
-        threshold: 0.15,
+        threshold: 0,
         rootMargin: "0px 0px -8% 0px",
       }
     );
@@ -57,7 +59,7 @@ const CashFadeIn = forwardRef(function CashFadeIn(
   return (
     <Component
       ref={setRefs}
-      className={`opacity-0 transition-opacity duration-700 ease-out motion-reduce:opacity-100 motion-reduce:transition-none ${
+      className={`opacity-0 transition-opacity duration-700 ease-out motion-reduce:opacity-100 motion-reduce:transition-none focus-within:opacity-100 ${
         isVisible ? "opacity-100" : ""
       } ${className}`}
       style={{ transitionDelay: `${delay}ms`, ...style }}
@@ -182,9 +184,10 @@ function CashPhotoCarousel({ images, mediaSurfaceClass, mediaShadowClass, label 
   }, [images.length]);
 
   useEffect(() => {
-    if (images.length < 2) return;
+    if (images.length < 2 || prefersReducedMotion()) return;
 
     const timer = window.setInterval(() => {
+      if (prefersReducedMotion()) return;
       const node = carouselRef.current;
       if (!node) return;
       const nextIndex = (activeIndex + 1) % images.length;
@@ -193,7 +196,7 @@ function CashPhotoCarousel({ images, mediaSurfaceClass, mediaShadowClass, label 
 
       node.scrollTo({
         left: slide.offsetLeft,
-        behavior: "smooth",
+        behavior: prefersReducedMotion() ? "auto" : "smooth",
       });
       setActiveIndex(nextIndex);
 
@@ -217,7 +220,7 @@ function CashPhotoCarousel({ images, mediaSurfaceClass, mediaShadowClass, label 
 
     node.scrollTo({
       left: slide.offsetLeft,
-      behavior: "smooth",
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
     });
     setActiveIndex(nextIndex);
 
@@ -251,7 +254,7 @@ function CashPhotoCarousel({ images, mediaSurfaceClass, mediaShadowClass, label 
       >
         <div
           ref={carouselRef}
-          className="flex overflow-x-auto snap-x snap-mandatory scroll-smooth hide-scrollbar"
+          className="flex overflow-x-auto snap-x snap-mandatory scroll-smooth motion-reduce:scroll-auto hide-scrollbar"
         >
           {images.map((image, imageIndex) => (
             <figure
@@ -503,7 +506,7 @@ function CoachPage() {
     id,
     title: coachTeachingSection.title,
     type: "teaching",
-    lead: coachTeachingSection.lead || "",
+    lead: id === "teaching" ? coachTeachingSection.lead || "" : "",
     bgClass: "bg-[#dbe2f0]",
     textClass: "text-[#2b5f8f]",
     bodyClass: "text-[#2b5f8f]",
@@ -511,7 +514,7 @@ function CoachPage() {
     mediaBorderClass: "border-[#d8e0ee]",
     mediaSurfaceClass: "bg-[#eef3fb]",
     mediaShadowClass: "shadow-[0_14px_32px_rgba(15,23,42,0.08)]",
-    media: [],
+    media: id === "teaching" ? coachTeachingSection.media : [],
     lines,
   });
   const coachTeachingCards = coachTeachingSection
@@ -585,36 +588,13 @@ function CoachPage() {
 
   const renderStackCardMedia = (card) => {
     if (!card.media.length) return null;
-    if (card.id === "intro" || card.id === "ski-experience" || card.type === "extra" || card.type === "ski-experience") {
-      return (
-        <CashPhotoCarousel
-          images={card.media}
-          mediaSurfaceClass={card.mediaSurfaceClass}
-          mediaShadowClass={card.mediaShadowClass}
-          label={t('{title} 照片，按 Enter 或空白鍵切換',{title:t(card.title)})}
-        />
-      );
-    }
-
     return (
-      <div className="space-y-3">
-        <div
-          className="flex gap-4 overflow-x-auto snap-x snap-mandatory scroll-smooth hide-scrollbar pb-2 touch-pan-x lg:flex-col lg:overflow-visible lg:snap-none lg:pb-0"
-        >
-          {card.media.map((image, imageIndex) => (
-            <figure
-              key={`${card.id}-media-${imageIndex}`}
-              className="shrink-0 w-[220px] sm:w-[260px] lg:w-[280px] lg:shrink lg:snap-none"
-            >
-              <img loading="lazy" decoding="async"
-                src={image.src}
-                alt={image.alt}
-                className="block w-full h-auto object-contain"
-              />
-            </figure>
-          ))}
-        </div>
-      </div>
+      <CashPhotoCarousel
+        images={card.media}
+        mediaSurfaceClass={card.mediaSurfaceClass}
+        mediaShadowClass={card.mediaShadowClass}
+        label={t('{title} 照片，按 Enter 或空白鍵切換',{title:t(card.title)})}
+      />
     );
   };
 
@@ -686,7 +666,7 @@ function CoachPage() {
 
     node.scrollTo({
       left: slide.offsetLeft,
-      behavior: "smooth",
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
     });
     setCashVideoActiveIndex(nextIndex);
     setCashVideoScrollProgress(clampedProgress);
@@ -935,7 +915,7 @@ function CoachPage() {
   const mainClassName = "pt-28 pb-0 flex-1 w-full";
 
   return (
-    <div className="min-h-screen bg-[#f6f8fb] flex flex-col">
+    <div className="coach-detail-page min-h-screen bg-[#f6f8fb] flex flex-col">
       <SiteHeader forceTransparent forceDarkText forceLogoColor />
       <main className={mainClassName}>
         {isCashLikeCoach ? (
@@ -961,7 +941,7 @@ function CoachPage() {
                   <CashFadeIn
                     as="figure"
                     delay={40}
-                    className="overflow-hidden rounded-sm bg-[#e2e8f0] lg:sticky lg:top-24 lg:h-[calc(100svh-12rem)] lg:w-fit lg:max-w-full lg:self-start"
+                    className="overflow-hidden rounded-sm bg-[#e2e8f0] motion-safe:lg:sticky lg:top-24 lg:h-[calc(100svh-12rem)] lg:w-fit lg:max-w-full lg:self-start"
                   >
                     {coachDetailImage ? <img loading="lazy" decoding="async"
                       src={coachDetailImage}
@@ -1092,6 +1072,7 @@ function CoachPage() {
                               ) : null}
                             </div>
 
+                            {renderStackCardMedia(cashTeachingCard)}
                             <div className="space-y-5 pt-2">
                               {renderTeachingQuoteSection(
                                 { title: cashTeachingCard.title, lines: cashTeachingCard.lines },
@@ -1107,7 +1088,7 @@ function CoachPage() {
               </div>
             </section>
 
-            <section className="max-w-6xl mx-auto px-6 md:px-10 py-14 md:py-16 border-t border-[#d7dde3]">
+            {(cashCertificateSection || heroAbilityTags?.snowboard?.length > 0 || heroAbilityTags?.ski?.length > 0) && <section className="max-w-6xl mx-auto px-6 md:px-10 py-14 md:py-16 border-t border-[#d7dde3]">
               <div
                 className={`grid gap-10 ${
                   heroAbilityTags?.snowboard?.length || heroAbilityTags?.ski?.length
@@ -1193,7 +1174,7 @@ function CoachPage() {
                   ) : null}
                 </div>
               </div>
-            </section>
+            </section>}
 
             {cashCoachStackCardsBelowHero.length > 0 ? (
               <section
@@ -1201,17 +1182,7 @@ function CoachPage() {
                 className="w-full pt-0 pb-14 md:pb-16 space-y-4 lg:space-y-0"
               >
                 {cashCoachStackCardsBelowHero.map((card, index) => {
-                  const renderCard = index === 1
-                    ? {
-                        ...card,
-                        type: "ski-experience",
-                        bgClass: "bg-[#dbe2f0]",
-                        borderClass: "border-[#cfd8e8]",
-                        mediaBorderClass: "border-[#cfd8e8]",
-                        mediaSurfaceClass: "bg-inherit",
-                        mediaShadowClass: "shadow-[0_14px_32px_rgba(15,23,42,0.08)]",
-                      }
-                    : card;
+                  const renderCard = card;
                   const isIntroCard = renderCard.type === "intro";
 
                   return (
@@ -1219,7 +1190,7 @@ function CoachPage() {
                       as="article"
                       key={renderCard.id}
                       delay={index * 160}
-                      className={`${isIntroCard ? "relative md:sticky md:top-0" : "sticky top-0 md:top-0"} w-full`}
+                      className={`${isIntroCard ? "relative motion-safe:md:sticky md:top-0" : "motion-safe:sticky top-0 md:top-0"} w-full`}
                       style={{ zIndex: index + 1 }}
                       >
                       <div
@@ -1240,7 +1211,7 @@ function CoachPage() {
                           </div>
 
                           {isIntroCard ? (
-                            <div className="md:hidden sticky top-16 z-20 -mx-6 mt-6 bg-white/95 px-6 py-4 shadow-[0_8px_24px_rgba(15,23,42,0.06)] backdrop-blur">
+                            <div className="md:hidden motion-safe:sticky top-16 z-20 -mx-6 mt-6 bg-white/95 px-6 py-4 shadow-[0_8px_24px_rgba(15,23,42,0.06)] backdrop-blur">
                               <div className="space-y-4">
                                 <div className="space-y-4">
                                   {renderStackCardMedia(renderCard)}
@@ -1270,27 +1241,24 @@ function CoachPage() {
                             ) : null}
 
                             <div className={`${isIntroCard ? "space-y-0 md:space-y-5" : "space-y-4 md:space-y-5"} lg:pt-8`}>
-                              {!isIntroCard ? (
-                                <div className="space-y-4">
-                                  <h3
-                                    className={`${cashHeroTitleClass} ${renderCard.textClass} ${
-                                      renderCard.type === "teaching" ? "text-center" : ""
+                              <div className={`space-y-4 ${isIntroCard ? 'hidden md:block' : ''}`}>
+                                <h3
+                                  className={`${cashHeroTitleClass} ${renderCard.textClass} ${
+                                    renderCard.type === "teaching" ? "text-center" : ""
+                                  }`}
+                                >
+                                  {t(renderCard.title)}
+                                </h3>
+                                {renderCard.type !== "intro" && renderCard.type !== "ski-experience" && renderCard.lead ? (
+                                  <p
+                                    className={`max-w-xl text-sm md:text-base leading-relaxed ${renderCard.bodyClass} ${
+                                      renderCard.type === "teaching" ? "mx-auto text-center" : ""
                                     }`}
                                   >
-                                    {t(renderCard.title)}
-                                  </h3>
-                                  {renderCard.type !== "intro" && renderCard.type !== "ski-experience" && renderCard.lead ? (
-                                    <p
-                                      className={`max-w-xl text-sm md:text-base leading-relaxed ${renderCard.bodyClass} ${
-                                        renderCard.type === "teaching" ? "mx-auto text-center" : ""
-                                      }`}
-                                    >
-                                      {renderCard.lead}
-                                    </p>
-                                  ) : null}
-                                </div>
-                              ) : null}
-
+                                    {renderCard.lead}
+                                  </p>
+                                ) : null}
+                              </div>
                               {renderCard.type === "teaching" ? (
                                 <div className="space-y-5 pt-4">
                                   {renderTeachingQuoteSection(
@@ -1365,7 +1333,7 @@ function CoachPage() {
                 <CashFadeIn
                   as="div"
                   ref={cashVideoCarouselRef}
-                  className="flex gap-4 overflow-x-auto snap-x snap-mandatory scroll-smooth hide-scrollbar"
+                  className="flex gap-4 overflow-x-auto snap-x snap-mandatory scroll-smooth motion-reduce:scroll-auto hide-scrollbar"
                 >
                   {cashVideoSlides.map((video, index) => (
                     <CashFadeIn

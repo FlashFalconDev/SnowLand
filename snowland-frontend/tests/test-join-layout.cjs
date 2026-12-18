@@ -10,6 +10,13 @@ function render(source,page,recruitmentEnabled=false){
 const source=fs.readFileSync(path.join(front,'src/pages/site/LegacyContentPage.jsx'),'utf8'),file=path.join(root,'snowland/Client/fixtures/join_page_defaults.json')
 const schema=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{sections:[{fields:[{key:'join_001',kind:'text',value:'原稿'}]}]}
 const values=Object.fromEntries(schema.sections.flatMap(s=>s.fields.map(f=>[f.key,f.value]))),page={...original,layout:{version:1,page_key:'join-us',values}}
+// Reproduce a published legacy CMS layout with missing and empty step fields.
+const partialValues={...values,join_001:'CMS Step One',join_004:'  ',join_008:'CMS contact'}
+delete partialValues.join_002
+delete partialValues.join_005
+const partialHtml=render(source,{...page,layout:{...page.layout,values:partialValues}})
+for(const key of ['join_002','join_004','join_005']) assert.ok(partialHtml.includes(values[key]),`missing ${key} should keep the approved original step text`)
+assert.ok(partialHtml.includes('CMS Step One')&&partialHtml.includes('CMS contact'))
 const html=render(source,page),hash=crypto.createHash('sha256').update(html).digest('hex')
 if(process.argv.includes('--baseline')){console.log(hash);process.exit(0)}
 const text=schema.sections.flatMap(s=>s.fields).find(f=>f.kind==='text')

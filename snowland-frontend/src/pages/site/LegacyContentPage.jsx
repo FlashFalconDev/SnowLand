@@ -157,6 +157,23 @@ const getSectionParagraphs = (blocks = [], headingText) => {
 
 const stripLeadingBullet = (text = "") => text.replace(/^[–-]\s*/, "").trim();
 
+const JOIN_STEP_DEFAULTS = {
+  "join_001": "Step 1.",
+  "join_002": "填寫下方履歷表",
+  "join_003": "Step 2.",
+  "join_004": "送出應徵表單",
+  "join_005": "Step 3.",
+  "join_006": "加入SnowLand官方客服",
+  "join_007": "Step 4.",
+  "join_008": "通知SnowLand",
+  "join_009": "Step 5.",
+  "join_010": "等待SnowLand回覆",
+  "join_011": "Step 6.",
+  "join_012": "面談",
+  "join_013": "Step 7.",
+  "join_014": "錄取通知"
+};
+
 const CMS_LOCATION_BY_PAGE_KEY = {
   about: "about.snowland",
   "join-us": "about.join-us",
@@ -205,7 +222,10 @@ function LegacyContentPage({ pageKey, forceDarkHeader = false, forceLogoColor = 
 function LegacyContentLayout({ pageKey, page, guidesArticles, recruitmentEnabled = false, forceDarkHeader = false, forceLogoColor = false }) {
   const { t } = useSiteLocale();
   const isAboutPage = pageKey === "about";
-  const j = (key) => page.layout?.values?.[key] ?? "";
+  const j = (key) => {
+    const value = page.layout?.values?.[key] ?? "";
+    return value.trim() ? value : JOIN_STEP_DEFAULTS[key] ?? value;
+  };
   const aboutContent = page.layout;
   const c = (key) => aboutContent?.values?.[key] ?? "";
   const isJoinUsPage = pageKey === "join-us";
@@ -733,7 +753,7 @@ function LegacyContentLayout({ pageKey, page, guidesArticles, recruitmentEnabled
                 <div className="space-y-8 md:space-y-12">
                   {joinUsSteps.map((step, index) => (
                     <article
-                      key={step.title}
+                      key={index}
                       ref={(node) => {
                         joinUsStepRefs.current[index] = node;
                       }}
