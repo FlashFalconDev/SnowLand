@@ -349,6 +349,7 @@ function CoachPage() {
   const cashStudentReviews = coachReviews;
   const cashVideoCarouselRef = useRef(null);
   const cashVideoSlideRefs = useRef([]);
+  const cashVideoTargetRef = useRef(null);
   const cashCoachStackSectionRef = useRef(null);
   const cashReviewPreviewRefs = useRef({});
   const [cashVideoScrollEdges, setCashVideoScrollEdges] = useState({ atStart: true, atEnd: true });
@@ -599,6 +600,7 @@ function CoachPage() {
   };
 
   useEffect(() => {
+    cashVideoTargetRef.current = null;
     if (!isCashLikeCoach) return;
 
     const node = cashVideoCarouselRef.current;
@@ -611,8 +613,12 @@ function CoachPage() {
       rafId = 0;
       const maxScrollLeft = Math.max(node.scrollWidth - node.clientWidth, 0);
       const nextProgress = maxScrollLeft > 0 ? node.scrollLeft / maxScrollLeft : 1;
-      const atStart = node.scrollLeft <= 1;
-      const atEnd = node.scrollLeft >= maxScrollLeft - 1;
+      if (cashVideoTargetRef.current !== null && Math.abs(node.scrollLeft - cashVideoTargetRef.current) <= 1) {
+        cashVideoTargetRef.current = null;
+      }
+      const edgeLeft = cashVideoTargetRef.current ?? node.scrollLeft;
+      const atStart = edgeLeft <= 1;
+      const atEnd = edgeLeft >= maxScrollLeft - 1;
       const clampedProgress = Math.min(1, Math.max(0, nextProgress));
 
       setCashVideoScrollProgress((current) =>
@@ -628,18 +634,26 @@ function CoachPage() {
       rafId = window.requestAnimationFrame(updateCarouselState);
     };
 
+    const rebase = () => {
+      cashVideoTargetRef.current = null;
+      requestUpdate();
+    };
+    const motionPreference = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    const rebaseEvents = ["scrollend", "wheel", "pointerdown", "touchmove", "keydown"];
     requestUpdate();
     node.addEventListener("scroll", requestUpdate, { passive: true });
-    node.addEventListener("touchmove", requestUpdate, { passive: true });
-    window.addEventListener("resize", requestUpdate);
+    rebaseEvents.forEach((event) => node.addEventListener(event, rebase, { passive: true }));
+    window.addEventListener("resize", rebase);
+    motionPreference?.addEventListener("change", rebase);
 
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
       node.removeEventListener("scroll", requestUpdate);
-      node.removeEventListener("touchmove", requestUpdate);
-      window.removeEventListener("resize", requestUpdate);
+      rebaseEvents.forEach((event) => node.removeEventListener(event, rebase));
+      window.removeEventListener("resize", rebase);
+      motionPreference?.removeEventListener("change", rebase);
     };
-  }, [cashVideoSlides.length, isCashLikeCoach]);
+  }, [slug, coach, cashVideoSlides.length, isCashLikeCoach]);
 
   const scrollCashVideoCarousel = (direction) => {
     const node = cashVideoCarouselRef.current;
@@ -652,11 +666,14 @@ function CoachPage() {
       const left = slide.getBoundingClientRect().left - viewportLeft + currentLeft;
       return Math.min(maxScrollLeft, Math.max(0, left));
     });
-    // Choose the next reachable snap position in the requested direction.
+    // Rapid clicks advance from the last command while native scrolling catches up.
+    const fromLeft = cashVideoTargetRef.current ?? currentLeft;
     const targetLeft = direction < 0
-      ? positions.reverse().find((left) => left < currentLeft - 1) ?? 0
-      : positions.find((left) => left > currentLeft + 1) ?? maxScrollLeft;
+      ? positions.reverse().find((left) => left < fromLeft - 1) ?? 0
+      : positions.find((left) => left > fromLeft + 1) ?? maxScrollLeft;
 
+    cashVideoTargetRef.current = targetLeft;
+    setCashVideoScrollEdges({ atStart: targetLeft <= 1, atEnd: targetLeft >= maxScrollLeft - 1 });
     node.scrollTo({
       left: targetLeft,
       behavior: prefersReducedMotion() ? "auto" : "smooth",

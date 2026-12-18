@@ -22,7 +22,9 @@ window.requestAnimationFrame = callback => {
   return frameId
 }
 window.cancelAnimationFrame = id => frames.delete(id)
-window.matchMedia = () => ({ matches: reducedMotion })
+const motionPreference = new window.EventTarget()
+Object.defineProperty(motionPreference, 'matches', { get: () => reducedMotion })
+window.matchMedia = () => motionPreference
 
 const source = fs.readFileSync(path.resolve(__dirname, '../src/pages/site/CoachPage.jsx'), 'utf8')
 const context = vm.createContext({
@@ -85,9 +87,10 @@ async function verify({ count, width, step, cardWidth, ancestorOffset }) {
       scroller.scrollLeft = clamped
       scroller.dispatchEvent(new window.Event('scroll'))
     }
+    let deferSmooth = false
     scroller.scrollTo = options => {
       calls.push(options)
-      move(options.left)
+      if (!deferSmooth || options.behavior !== 'smooth') move(options.left)
     }
     const click = async button => {
       await act(async () => button.click())
@@ -114,6 +117,44 @@ async function verify({ count, width, step, cardWidth, ancestorOffset }) {
     const startCalls = calls.length
     await click(prev)
     assert.equal(calls.length, startCalls)
+
+    // A smooth scroll can still be near the start when several clicks arrive.
+    // Each command must advance from the previous target, including reversals.
+    if (count === 9) {
+      deferSmooth = true
+      const snapPoints = [...new Set(slides.map((_, index) => Math.min(max, step * index)))]
+      const targets = []
+      for (let i = 0; i < 6; i++) {
+        if (!next.disabled) {
+          await click(next)
+          targets.push(calls.at(-1).left)
+        }
+        if (i === 0) await act(async () => move(5))
+      }
+      assert.deepEqual(targets, snapPoints.slice(1, 7), 'rapid next advances one reachable snap per effective click')
+      assert.equal(prev.disabled, false)
+      if (targets.at(-1) === max) assert.equal(next.disabled, true)
+      await click(prev)
+      assert.equal(calls.at(-1).left, snapPoints[snapPoints.indexOf(targets.at(-1)) - 1], 'reverse starts from last commanded target')
+
+      // Native input interrupts a pending command and uses the actual position.
+      await act(async () => {
+        scroller.dispatchEvent(new window.Event('wheel'))
+        move(step)
+      })
+      await flushFrames()
+      await click(next)
+      assert.equal(calls.at(-1).left, step * 2)
+
+      // A preference change must also forget the in-flight smooth target.
+      reducedMotion = true
+      await act(async () => motionPreference.dispatchEvent(new window.Event('change')))
+      await flushFrames()
+      await click(prev)
+      assert.equal(calls.at(-1).left, 0)
+      assert.equal(calls.at(-1).behavior, 'auto')
+      deferSmooth = false
+    }
 
     reducedMotion = true
     for (let i = 0; i < count && !next.disabled; i++) {
