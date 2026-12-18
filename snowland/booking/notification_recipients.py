@@ -8,6 +8,7 @@ from .insurance_cutoff import insurance_course_dates, with_insurance_history
 from .insurance_eligibility import insurance_operation_block, member_insurance_eligibility
 from .legal_documents import get_current_waiver
 from .models import MemberDetail
+from .lesson_member_origins import current_origins, evidence_dates, live_origins, members_for_booking, prefetch_member_origins
 from .participant_forms import insurance_details_complete, signer_details_complete
 from .pre_course_questions import insurance_questions_need_update
 
@@ -43,6 +44,16 @@ def group_documents_missing(group):
         'members', queryset=with_insurance_history(MemberDetail.objects.live()), to_attr='live_members',
     )).distinct()
     for reservation in reservations:
+        if current_origins().filter(booking__reservation=reservation, booking__is_deleted=False).exists():
+            for booking in reservation.bookings.all():
+                if booking.is_deleted or booking.date < today:
+                    continue
+                places = list(with_insurance_history(members_for_booking(booking)))
+                if reservation.number_of_people > len(places) or any(
+                    _document_reminder(member, document, dates=evidence_dates(member)) for member in places
+                ):
+                    return True
+            continue
         dates = insurance_course_dates(reservation)
         if reservation.number_of_people > len(reservation.live_members) or any(
             _document_reminder(member, document, dates=dates) for member in reservation.live_members
@@ -107,14 +118,28 @@ def course_notification_recipients(group, template, *, channel=None):
         return {}
     dates = {reservation.pk: insurance_course_dates(reservation) for reservation in reservations}
     first_dates = {reservation_id: next(day for day in days if day >= today) for reservation_id, days in dates.items()}
-    queryset = MemberDetail.objects.live().filter(reservation_id__in=first_dates).select_related(
+    links = list(live_origins().filter(booking__reservation_id__in=first_dates, booking__date__gte=today)
+                 .values_list('booking__reservation_id', 'original_member_id', 'booking__date'))
+    linked_reservations = set(current_origins().filter(booking__reservation_id__in=first_dates,
+                                                     booking__is_deleted=False).values_list('booking__reservation_id', flat=True))
+    mapped_ids = {member_id for _, member_id, _ in links}
+    from django.db.models import Q
+    queryset = MemberDetail.all_objects.filter(
+        Q(MemberDetail.live_filter(), reservation_id__in=set(first_dates) - linked_reservations) | Q(pk__in=mapped_ids),
+        is_active=True, is_deleted=False,
+    ).select_related(
         'user__snowland_member_profile', 'guardian__snowland_member_profile', 'reservation__group__client',
     )
     document = get_current_waiver(group.client) if template.event == 'missing_documents' else None
-    members = list(with_insurance_history(queryset) if document is not None else queryset)
+    members = list(prefetch_member_origins(with_insurance_history(queryset)) if document is not None else queryset)
+    member_first_dates = {member.pk: first_dates[member.reservation_id] for member in members if member.pk not in mapped_ids}
+    for _, member_id, day in links:
+        member_first_dates[member_id] = min(member_first_dates.get(member_id, day), day)
     missing_members = {
         member.pk: reminder for member in members
-        if document is not None and (reminder := _document_reminder(member, document, dates=dates[member.reservation_id]))
+        if document is not None and (reminder := _document_reminder(
+            member, document, dates=evidence_dates(member) if member.pk in mapped_ids else dates[member.reservation_id],
+        ))
     }
     contact_data = payment.DataJSON if isinstance(payment.DataJSON, dict) else {}
     contact = contact_data.get('contact') if isinstance(contact_data.get('contact'), dict) else {}
@@ -130,7 +155,7 @@ def course_notification_recipients(group, template, *, channel=None):
         recipient = channel_recipient(channel, recipient)
         if not recipient:
             return
-        first_date = first_date or (first_dates[member.reservation_id] if member else min(first_dates.values()))
+        first_date = first_date or (member_first_dates[member.pk] if member else min(first_dates.values()))
         payload = {'audience': 'participant'}
         if waiver_only:
             payload['waiver_only'] = True
@@ -147,11 +172,18 @@ def course_notification_recipients(group, template, *, channel=None):
     )]
     owner_missing = [member for member in owned_members if member.pk in missing_members]
     unfilled_courses = {reservation.pk for reservation in reservations if reservation.number_of_people > len(reservation.members.live().all())}
-    owner_missing_courses = {member.reservation_id for member in owner_missing} | unfilled_courses
+    for reservation in reservations:
+        if reservation.pk in linked_reservations and any(
+            members_for_booking(booking).count() < reservation.number_of_people
+            for booking in reservation.bookings.all() if not booking.is_deleted and booking.date >= today
+        ):
+            unfilled_courses.add(reservation.pk)
+    owner_missing_dates = [member_first_dates[member.pk] for member in owner_missing]
+    owner_missing_dates.extend(first_dates[pk] for pk in unfilled_courses)
     if template.event != 'missing_documents':
         add(primary, organizer=True)
-    elif owner_missing_courses:
-        add(primary, organizer=True, first_date=min(first_dates[pk] for pk in owner_missing_courses),
+    elif owner_missing_dates:
+        add(primary, organizer=True, first_date=min(owner_missing_dates),
             waiver_only=not unfilled_courses and all(missing_members[member.pk] == 'waiver_only' for member in owner_missing))
     for member in members:
         if document is not None and member.pk not in missing_members:

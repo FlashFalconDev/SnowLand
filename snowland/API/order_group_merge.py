@@ -18,9 +18,10 @@ from collections import defaultdict
 from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
-from django.db.models import CharField, Count, Exists, OuterRef, Q
-from django.db.models.functions import Cast
+from django.db.models import BigIntegerField, CharField, Count, Exists, OuterRef, Q
+from django.db.models.functions import Cast, Coalesce
 from django.utils import timezone
+from django.middleware.csrf import get_token
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
@@ -444,8 +445,8 @@ def _blocked_reason(group, source, target, mode, member_rows):
         _pair_rules(group, source, target, mode, member_rows=member_rows)
         _state_rules(group, source, target, mode)
     except MergeBlocked as blocked:
-        return blocked.msg
-    return ''
+        return blocked.msg, isinstance(blocked, MemberReconcileRequired)
+    return '', False
 
 
 def reconciliation_preview(*, tenant, user, group_id, source_id, target_id, campus_ids=None):
@@ -474,6 +475,9 @@ def reconciliation_preview(*, tenant, user, group_id, source_id, target_id, camp
 
 def reconciliation_origins(*, tenant, group_id, reservation_id, campus_ids=None):
     from booking.lesson_member_origins import current_origins
+    from booking.legal_documents import get_current_waiver, waiver_requires_resign
+    from booking.pre_course_questions import insurance_questions_need_update
+    from booking.insurance_identity import insurance_id_ready
 
     reservations = Reservation.objects.live().filter(group_id=group_id, group__client=tenant, pk=reservation_id)
     if campus_ids is not None:
@@ -486,8 +490,9 @@ def reconciliation_origins(*, tenant, group_id, reservation_id, campus_ids=None)
         original_member__reservation__group_id=group_id,
     ).select_related('booking', 'revision', 'original_member').order_by('booking__date', 'booking_id', 'logical_member_id'))
     member_ids = {row.original_member_id for row in origins}
-    ledger_counts = dict(InsuranceLedgerEntry.objects.filter(account__client=tenant, member_record_id__in=member_ids)
-                         .values('member_record_id').annotate(count=Count('pk')).values_list('member_record_id', 'count'))
+    ledger_counts = dict(InsuranceLedgerEntry.objects.filter(account__client=tenant).annotate(
+        source_member_id=Coalesce('member_record_id', 'member_id', output_field=BigIntegerField()),
+    ).filter(source_member_id__in=member_ids).values('source_member_id').annotate(count=Count('pk')).values_list('source_member_id', 'count'))
     signatures = dict(MemberWaiverSignature.objects.filter(member_id__in=member_ids)
                       .values('member_id').annotate(count=Count('pk')).values_list('member_id', 'count'))
     history = dict(MemberCourseDocumentRevision.all_objects.filter(member_id__in=member_ids)
@@ -496,6 +501,7 @@ def reconciliation_origins(*, tenant, group_id, reservation_id, campus_ids=None)
         booking_id__in={row.booking_id for row in origins}, member_id__in=member_ids, is_deleted=False,
     ).values('booking_id', 'member_id').annotate(count=Count('pk')).values_list('booking_id', 'member_id', 'count')}
     rows = []
+    document = get_current_waiver(tenant)
     for origin in origins:
         member = origin.original_member
         rows.append({
@@ -506,9 +512,12 @@ def reconciliation_origins(*, tenant, group_id, reservation_id, campus_ids=None)
             'evidence_kind': origin.evidence_kind, 'archived': member.is_deleted or not member.is_active,
             'insurance_status': member.insurance_processing_status,
             'insurance_completed': bool(member.insurance_completed_at),
+            'insurance_requires_update': bool(insurance_questions_need_update(member, document) or (
+                tenant.internal_code == 'snowland' and not insurance_id_ready(member.insurance_data)
+            )),
             'insurance_premium_amount': member.insurance_premium_amount,
             'insurance_premium_currency': member.insurance_premium_currency,
-            'waiver_completed': bool(member.waiver_completed_at), 'waiver_resign_required': member.waiver_resign_required,
+            'waiver_completed': bool(member.waiver_completed_at), 'waiver_resign_required': waiver_requires_resign(member, document),
             'ledger_count': ledger_counts.get(member.pk, 0),
             'signature_count': signatures.get(member.pk, 0),
             'document_history_count': history.get(member.pk, 0),
@@ -517,7 +526,7 @@ def reconciliation_origins(*, tenant, group_id, reservation_id, campus_ids=None)
     return rows
 
 
-def merge_candidates(*, tenant, group_id, source_id, campus_ids=None):
+def merge_candidates(*, tenant, group_id, source_id, campus_ids=None, can_reconcile=False):
     """唯讀：來源可併入的各目標與不能併的原因（用同一套規則）。"""
     groups = ReservationGroup.objects.live().filter(client=tenant, pk=group_id)
     if campus_ids is not None:
@@ -535,9 +544,9 @@ def merge_candidates(*, tenant, group_id, source_id, campus_ids=None):
         reasons = {
             mode: _blocked_reason(group, source, target, mode, member_rows) for mode in (MODE_MERGE, MODE_SAME_COACH)
         }
-        rows.append({'id': target.pk, 'label': _label(group, target), 'eligible': not reasons[MODE_MERGE],
-                     'reason': reasons[MODE_MERGE],
-                     'same_coach_eligible': not reasons[MODE_SAME_COACH], 'same_coach_reason': reasons[MODE_SAME_COACH],
+        rows.append({'id': target.pk, 'label': _label(group, target), 'eligible': not reasons[MODE_MERGE][0],
+                     'reason': reasons[MODE_MERGE][0], 'reconcile_required': can_reconcile and reasons[MODE_MERGE][1],
+                     'same_coach_eligible': not reasons[MODE_SAME_COACH][0], 'same_coach_reason': reasons[MODE_SAME_COACH][0],
                      'coach': target.preferred_coach.name if target.preferred_coach_id else ''})
     return rows
 
@@ -558,6 +567,7 @@ def order_group_merge(request, client_code, order_id):
         return denied
     try:
         if request.method == 'GET':
+            get_token(request._request)
             origins = request.query_params.get('origins')
             if origins is not None:
                 denied = _require_admin_permission(request, 'insurance_records')
@@ -567,7 +577,7 @@ def order_group_merge(request, client_code, order_id):
                     return Response({'code': 400, 'msg': '請指定課程'}, status=400)
                 rows = reconciliation_origins(tenant=request.tenant, group_id=order_id, reservation_id=int(origins),
                                               campus_ids=_scope(request))
-                return Response({'code': 200, 'data': {'origins': rows}})
+                return Response({'code': 200, 'data': {'origins': rows}}, headers={'Cache-Control': 'no-store'})
             source = request.query_params.get('source', '')
             if not source.isdigit():
                 return Response({'code': 400, 'msg': '請指定來源課程'}, status=400)
@@ -577,9 +587,10 @@ def order_group_merge(request, client_code, order_id):
                     return Response({'code': 400, 'msg': '請指定目標課程'}, status=400)
                 data = reconciliation_preview(tenant=request.tenant, user=request.user, group_id=order_id,
                                               source_id=int(source), target_id=int(reconcile_target), campus_ids=_scope(request))
-                return Response({'code': 200, 'data': data})
+                return Response({'code': 200, 'data': data}, headers={'Cache-Control': 'no-store'})
             rows = merge_candidates(tenant=request.tenant, group_id=order_id, source_id=int(source),
-                                    campus_ids=_scope(request))
+                                    campus_ids=_scope(request), can_reconcile=user_has_admin_permission(
+                                        request.user, 'insurance_records', request.tenant))
             return Response({'code': 200, 'data': {'targets': rows}})
         SessionAuthentication().enforce_csrf(request)
         body = request.data if isinstance(request.data, dict) else {}
@@ -587,11 +598,16 @@ def order_group_merge(request, client_code, order_id):
         if any(type(value) is not int for value in ids):
             return Response({'code': 400, 'msg': '請指定來源與目標課程'}, status=400)
         mode = body.get('mode', MODE_MERGE)
-        if mode not in (MODE_MERGE, MODE_SAME_COACH):
+        if mode not in (MODE_MERGE, MODE_SAME_COACH, 'reconcile'):
             return Response({'code': 400, 'msg': '不支援的操作'}, status=400)
         run = same_coach_reservations if mode == MODE_SAME_COACH else merge_reservations
+        kwargs = {}
+        if mode == 'reconcile':
+            if not isinstance(body.get('preview_token'), str) or not isinstance(body.get('pairs'), list):
+                raise MergeBlocked('請重新預覽並逐一確認學員配對')
+            kwargs['reconciliation'] = {'token': body['preview_token'], 'pairs': body['pairs']}
         data = run(tenant=request.tenant, user=request.user, group_id=order_id,
-                   source_id=ids[0], target_id=ids[1], campus_ids=_scope(request))
+                   source_id=ids[0], target_id=ids[1], campus_ids=_scope(request), **kwargs)
     except MergeBlocked as blocked:
         return Response({'code': blocked.status, 'msg': blocked.msg, **blocked.extra}, status=blocked.status)
     return Response({'code': 200, 'msg': '已統一教練' if mode == MODE_SAME_COACH else '已併入同組', 'data': data})

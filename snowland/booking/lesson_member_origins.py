@@ -34,6 +34,10 @@ def members_for_booking(booking):
     """
     current = current_origins().filter(booking=booking)
     if not current.exists():
+        if current_origins().filter(booking__reservation_id=booking.reservation_id, booking__is_deleted=False).exists():
+            # A new/unmapped lesson in a reconciled group has no known origin.
+            # Reusing a confirmed form from another lesson would fabricate evidence.
+            return MemberDetail.all_objects.none()
         return booking.reservation.members.live()
     return MemberDetail.all_objects.filter(
         pk__in=current.filter(revision__group_id=booking.reservation.group_id).values('original_member_id'),
@@ -75,15 +79,15 @@ def evidence_dates(member):
     if not bookings:
         return []
     if all(hasattr(row, 'has_member_origins') for row in bookings):
-        return sorted({row.date for row in bookings if not row.has_member_origins})
+        return [] if any(row.has_member_origins for row in bookings) else sorted({row.date for row in bookings})
     mapped = set(current_origins().filter(booking_id__in=[row.pk for row in bookings]).values_list('booking_id', flat=True))
-    return sorted({row.date for row in bookings if row.pk not in mapped})
+    return [] if mapped else sorted({row.date for row in bookings})
 
 
 def evidence_bookings(member):
     """Resolve the current live lessons without using a historical parent's dates."""
     links = live_origins().filter(original_member=member)
-    mapped = LessonMemberOrigin.objects.filter(booking_id=OuterRef('pk'))
+    mapped = LessonMemberOrigin.objects.filter(booking__reservation_id=OuterRef('reservation_id'), booking__is_deleted=False)
     return Booking.objects.live().filter(
         Q(pk__in=links.values('booking_id')) | (Q(reservation_id=member.reservation_id) & ~Exists(mapped)),
     ).exclude(reservation__status__in=('cancelled', 'deleted')).select_related('reservation')

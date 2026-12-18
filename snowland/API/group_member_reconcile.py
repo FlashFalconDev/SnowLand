@@ -4,9 +4,12 @@ from django.core import signing
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db.models import Max
 from django.utils.crypto import salted_hmac
+from django.views.decorators.debug import sensitive_variables
+from datetime import date
 import json
 
-from booking.insurance_identity import normalize_id_number
+from booking.insurance_identity import insurance_id_ready, normalize_id_number
+from booking.insurance_eligibility import insurance_operation_block, member_insurance_eligibility
 from booking.lesson_member_origins import origins_for_booking
 from booking.models import (
     Booking, InsuranceIdentityCorrection, LearnerProfile, LessonMemberOrigin, MemberCourseDocumentRevision,
@@ -18,17 +21,51 @@ from .order_group_merge import MergeBlocked
 
 
 EVIDENCE_KIND = 'learner_profile'
+DOCUMENT_EVIDENCE_KIND = 'insurance_document'
 PREVIEW_SALT = 'order-group-member-reconcile'
 PREVIEW_MAX_AGE = 15 * 60
 
 
 def _verified_profile(member, profiles, tenant_id):
+    if not member.learner_id:
+        return None
     profile = profiles.get(member.learner_id)
     if not profile or profile.client_id != tenant_id or profile.owner_id != (member.guardian_id or member.user_id):
         raise MergeBlocked('學員尚無可核實的同租戶學員檔案，請核對身分後再試')
     return profile
 
 
+@sensitive_variables()
+def _document_key(member, tenant):
+    # This is only the identity evidence already available to SnowLand's
+    # insurance operators. Do not return or persist its underlying contents.
+    data = member.insurance_data or {}
+    if (tenant.internal_code != 'snowland' or not insurance_id_ready(data)
+            or not (member.insurance_completed_at or member.insurance_processing_status == 'insured')
+            or insurance_operation_block(member_insurance_eligibility(member)[0])):
+        return None
+    birth_date = data.get('birth_date')
+    name = data.get('full_name')
+    try:
+        if date.fromisoformat(birth_date).isoformat() != birth_date:
+            return None
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(name, str) or not name.strip():
+        return None
+    return data['id_type'], normalize_id_number(data['id_number']), birth_date, name.strip().casefold()
+
+
+@sensitive_variables()
+def _match_kind(left_profile, right_profile, left_document, right_document):
+    if left_profile and right_profile:
+        return EVIDENCE_KIND if left_profile.pk == right_profile.pk else None
+    if left_document and left_document == right_document:
+        return DOCUMENT_EVIDENCE_KIND
+    return None
+
+
+@sensitive_variables()
 def _identity_conflict(source, target):
     # A common profile cannot override contradictory original identity evidence.
     left, right = source.insurance_data or {}, target.insurance_data or {}
@@ -43,15 +80,26 @@ def _identity_conflict(source, target):
     return False
 
 
-def _roster(reservation, rows, profiles, tenant_id):
+@sensitive_variables()
+def _roster(reservation, rows, profiles, tenant):
     if len(rows) != reservation.number_of_people or any(not row.is_active for row in rows):
         raise MergeBlocked('學員名額數或留底學員不一致，無法安全核對')
     result = {}
+    used_profiles, used_documents = set(), set()
     for member in rows:
-        profile = _verified_profile(member, profiles, tenant_id)
-        if profile.pk in result:
+        profile = _verified_profile(member, profiles, tenant.pk)
+        document = _document_key(member, tenant)
+        if not profile and not document:
+            raise MergeBlocked('學員尚無可核實的同租戶學員檔案或原始身分證據，請先核對身分')
+        if profile and profile.pk in used_profiles:
             raise MergeBlocked('同一學員檔案佔用多個名額，請先人工核對')
-        result[profile.pk] = member
+        if document and document[:2] in used_documents:
+            raise MergeBlocked('原始身分證據佔用多個名額，請先人工核對')
+        if profile:
+            used_profiles.add(profile.pk)
+        if document:
+            used_documents.add(document[:2])
+        result[member.pk] = (profile, document)
     return result
 
 
@@ -69,18 +117,27 @@ def _lesson_origin_rows(group, reservation, bookings, logical_members, target_id
                         or row.original_member.reservation.group_id != group.pk
                         or row.original_member.is_deleted or not row.original_member.is_active):
                     raise MergeBlocked('既有堂次來源不足或已封存，無法安全再次併組')
-                rows.append((booking.pk, target_ids[row.logical_member_id], row.original_member_id, row.original_reservation_id))
+                original, logical = row.original_member, row.logical_member
+                original_profile = _verified_profile(original, {original.learner_id: original.learner}, group.client_id)
+                logical_profile = _verified_profile(logical, {logical.learner_id: logical.learner}, group.client_id)
+                if (_identity_conflict(original, logical) or not _match_kind(
+                    original_profile, logical_profile, _document_key(original, group.client), _document_key(logical, group.client),
+                )):
+                    raise MergeBlocked('既有原始學員與現行學員身分有衝突，需先人工核對')
+                logical_id, kind = target_ids[row.logical_member_id]
+                rows.append((booking.pk, logical_id, row.original_member_id, row.original_reservation_id, kind))
         else:
             # Legacy orders can have moved bookings without an identity mapping.
             # Any observed prior ownership change makes the original seats unknown.
             for revision in group.revisions.order_by('version').values_list('snapshot', flat=True):
-                if any(item['id'] != reservation.pk and any(lesson['id'] == booking.pk for lesson in item.get('bookings', []))
+                if any(item.get('id') != reservation.pk and any(lesson.get('id') == booking.pk for lesson in item.get('bookings', []))
                        for item in revision.get('reservations', [])):
                     raise MergeBlocked('舊堂次曾移動且缺少原始學員來源，無法安全核對')
-            rows.extend((booking.pk, target_ids[member.pk], member.pk, reservation.pk) for member in logical_members)
+            rows.extend((booking.pk, target_ids[member.pk][0], member.pk, reservation.pk, target_ids[member.pk][1]) for member in logical_members)
     return rows
 
 
+@sensitive_variables()
 def _fingerprint(group, source, target, members, bookings, profiles, origin_rows, *, lock):
     # Only a keyed digest is included in the signed preview, not member form data.
     original_ids = {row[2] for row in origin_rows} - {row.pk for row in members}
@@ -95,6 +152,7 @@ def _fingerprint(group, source, target, members, bookings, profiles, origin_rows
         'reservations': [source.pk, target.pk],
         'reservation_state': [{field.attname: getattr(row, field.attname) for field in row._meta.concrete_fields}
                               for row in (source, target)],
+        'rejected_coaches': [list(row.rejected_coaches.order_by('pk').values_list('pk', flat=True)) for row in (source, target)],
         'members': [{field.attname: getattr(row, field.attname) for field in row._meta.concrete_fields} for row in members],
         'bookings': [{field.attname: getattr(row, field.attname) for field in row._meta.concrete_fields} for row in bookings],
         'profiles': sorted((row.pk, row.client_id, row.owner_id, row.name) for row in profiles.values()),
@@ -109,6 +167,7 @@ def _fingerprint(group, source, target, members, bookings, profiles, origin_rows
     return salted_hmac(PREVIEW_SALT, encoded, algorithm='sha256').hexdigest()
 
 
+@sensitive_variables()
 def plan_reconciliation(group, source, target, member_rows, *, lock=False):
     by_reservation, placeholders = member_rows
     source_members, target_members = by_reservation[source.pk], by_reservation[target.pk]
@@ -122,20 +181,31 @@ def plan_reconciliation(group, source, target, member_rows, *, lock=False):
         bookings = bookings.select_for_update()
     profiles = {row.pk: row for row in profiles}
     bookings = list(bookings)
-    left = _roster(source, source_members, profiles, group.client_id)
-    right = _roster(target, target_members, profiles, group.client_id)
-    if left.keys() != right.keys():
-        raise MergeBlocked('兩組學員檔案不同，無法確認為同一批學員')
+    left = _roster(source, source_members, profiles, group.client)
+    right = _roster(target, target_members, profiles, group.client)
     pairs = []
-    for profile_id, member in left.items():
-        counterpart = right[profile_id]
+    matched_targets = set()
+    for member in source_members:
+        candidates = []
+        left_profile, left_document = left[member.pk]
+        for counterpart in target_members:
+            right_profile, right_document = right[counterpart.pk]
+            kind = _match_kind(left_profile, right_profile, left_document, right_document)
+            if kind:
+                candidates.append((counterpart, kind))
+        if len(candidates) != 1:
+            raise MergeBlocked('兩組學員身分不同或配對衝突，無法確認為同一批學員')
+        counterpart, kind = candidates[0]
+        if counterpart.pk in matched_targets:
+            raise MergeBlocked('學員配對重複，請先人工核對')
         if _identity_conflict(member, counterpart):
             raise MergeBlocked('既有身分資料有衝突，需先人工核對')
-        pairs.append({'source_member_id': member.pk, 'target_member_id': counterpart.pk, 'evidence_kind': EVIDENCE_KIND})
+        matched_targets.add(counterpart.pk)
+        pairs.append({'source_member_id': member.pk, 'target_member_id': counterpart.pk, 'evidence_kind': kind})
     origin_rows = []
     for reservation, roster, ids in (
-        (source, source_members, {pair['source_member_id']: pair['target_member_id'] for pair in pairs}),
-        (target, target_members, {row.pk: row.pk for row in target_members}),
+        (source, source_members, {pair['source_member_id']: (pair['target_member_id'], pair['evidence_kind']) for pair in pairs}),
+        (target, target_members, {pair['target_member_id']: (pair['target_member_id'], pair['evidence_kind']) for pair in pairs}),
     ):
         own_bookings = [row for row in bookings if row.reservation_id == reservation.pk]
         if not own_bookings:
@@ -147,7 +217,7 @@ def plan_reconciliation(group, source, target, member_rows, *, lock=False):
         'groups': [{
             'reservation_id': reservation.pk,
             'dates': sorted({str(row.date) for row in bookings if row.reservation_id == reservation.pk}),
-            'members': [{'id': member.pk, 'name': profiles[member.learner_id].name,
+            'members': [{'id': member.pk, 'name': profiles[member.learner_id].name if member.learner_id else member.insurance_data['full_name'],
                          'insurance_status': member.insurance_processing_status,
                          'insurance_completed': bool(member.insurance_completed_at),
                          'waiver_completed': bool(member.waiver_completed_at)}
@@ -181,6 +251,6 @@ def record_origins(plan, revision):
     LessonMemberOrigin.objects.bulk_create([
         LessonMemberOrigin(revision=revision, booking_id=booking, logical_member_id=logical,
                            original_member_id=original, original_reservation_id=reservation,
-                           evidence_kind=EVIDENCE_KIND)
-        for booking, logical, original, reservation in plan['origins']
+                           evidence_kind=kind)
+        for booking, logical, original, reservation, kind in plan['origins']
     ])

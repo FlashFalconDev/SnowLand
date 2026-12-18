@@ -4,6 +4,7 @@ from os.path import splitext
 
 from django.contrib.auth.models import User
 from django.db import transaction
+from django.db.models import Exists, OuterRef, Q
 from django.http import Http404
 from django.middleware.csrf import get_token
 from django.shortcuts import get_object_or_404
@@ -18,6 +19,7 @@ from .learning_portal import (
 )
 from .media_files import private_file_response
 from .models import Booking, CourseAlbumAsset, LearnerProfile, MemberDetail, Reservation
+from .lesson_member_origins import current_origins, live_origins, members_for_booking
 
 
 def tenant_for(code):
@@ -31,8 +33,12 @@ def tenant_for(code):
 
 def member_album_bookings(tenant, user):
     reservations = MemberDetail.objects.live().filter(owned_places(user), reservation__group__client=tenant).values('reservation_id')
+    mapped = current_origins().filter(booking__reservation_id=OuterRef('reservation_id'), booking__is_deleted=False)
+    owned = live_origins().filter(booking_id=OuterRef('pk')).filter(
+        Q(original_member__guardian=user) | Q(original_member__guardian__isnull=True, original_member__user=user),
+    )
     return Booking.objects.live().filter(
-        ended_sessions(), reservation_id__in=reservations,
+        ended_sessions(), (Q(reservation_id__in=reservations) & ~Exists(mapped)) | Exists(owned),
         reservation__status__in=CONFIRMED_COURSE_STATES, reservation__group__client=tenant,
     )
 
@@ -116,7 +122,6 @@ class MemberCourseAlbumsAPI(PrivateLearningAPI):
         ).order_by('-date', 'start_time', 'pk')
         albums = []
         for booking in bookings:
-            from .lesson_member_origins import members_for_booking
             own = [place for place in members_for_booking(booking) if (place.guardian_id or place.user_id) == request.user.pk]
             ids = {place.pk for place in own}
             albums.append({
@@ -142,7 +147,6 @@ class MemberCourseAlbumsAPI(PrivateLearningAPI):
             return Response({'error': str(exc)}, status=400)
         asset = get_object_or_404(CourseAlbumAsset.objects.select_for_update(), pk=asset_id,
                                   booking__in=member_album_bookings(tenant, request.user))
-        from .lesson_member_origins import members_for_booking
         place = get_object_or_404(members_for_booking(asset.booking).select_for_update().filter(owned_places(request.user)),
                                    pk=member_id)
         if request.data['tagged']:

@@ -4147,7 +4147,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
     @staticmethod
     def _live_course_bookings():
         """Bookings that count as course days, matching insurance_course_dates()."""
-        mapped = current_origins().filter(booking_id=OuterRef('pk'))
+        mapped = current_origins().filter(booking__reservation_id=OuterRef('reservation_id'), booking__is_deleted=False)
         matched = live_origins().filter(booking_id=OuterRef('pk'), original_member_id=OuterRef(OuterRef('pk')))
         return Booking.objects.live().filter(
             (Q(reservation_id=OuterRef('reservation_id')) & ~Exists(mapped)) | Exists(matched),

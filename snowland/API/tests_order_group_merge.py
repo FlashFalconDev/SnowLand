@@ -1,12 +1,15 @@
 from datetime import time, timedelta
 from uuid import uuid4
 from unittest.mock import patch
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+import time as system_time
 
 from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.auth.models import User
 from django.contrib.contenttypes.models import ContentType
-from django.db import transaction
-from django.test import TestCase
+from django.db import close_old_connections, transaction
+from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
 
 from API import tests_order_assignment_scope as fixtures
@@ -16,7 +19,7 @@ from Resorts.models import Resorts
 from booking.insurance_ledger_models import InsuranceLedgerEntry, InsurancePrepaidAccount
 from booking.models import (
     Booking, CourseEvaluation, InsuranceIdentityCorrection, LearnerProfile, LessonMemberOrigin, MemberCourseDocumentRevision, MemberDetail,
-    MemberWaiverSignature, OrderAmendment, OrderDiscountUsage, OrderRevision, ParticipantInvitation, Payment,
+    MemberWaiverSignature, NotificationDelivery, OrderAmendment, OrderDiscountUsage, OrderRevision, ParticipantInvitation, Payment,
     Reservation, ReservationGroup,
 )
 from booking.participants import ensure_reservation_members
@@ -268,6 +271,7 @@ class OrderGroupMergeTests(TestCase):
         )
         before = self.totals()
         payment = Payment.objects.filter(pk=self.payment.pk).values().get()
+        notification_count = NotificationDelivery.objects.count()
         member_state = {row.pk: MemberDetail.all_objects.filter(pk=row.pk).values().get()
                         for row in source_members + target_members}
         preview = self.reconcile_preview()
@@ -275,9 +279,16 @@ class OrderGroupMergeTests(TestCase):
         self.assertEqual(preview.data['data']['groups'][0]['dates'], [str(source_booking.date)])
         self.assertEqual(LessonMemberOrigin.objects.count(), 0)
         self.assertEqual(self.merge().status_code, 400)  # Existing guard requires explicit reconciliation.
-        self.confirm_reconciliation(preview.data['data'])
+        data = preview.data['data']
+        payload = {'source_reservation_id': self.source.pk, 'target_reservation_id': self.target.pk,
+                   'mode': 'reconcile', 'preview_token': data['token'],
+                   'pairs': [{key: pair[key] for key in ('source_member_id', 'target_member_id')} for pair in data['pairs']]}
+        confirmed = self.api.post(self.merge_url, payload, format='json')
+        self.assertEqual(confirmed.status_code, 200, confirmed.data)
+        self.assertEqual(self.api.post(self.merge_url, payload, format='json').status_code, 400)
         self.assertEqual(self.totals(), before)
         self.assertEqual(Payment.objects.filter(pk=self.payment.pk).values().get(), payment)
+        self.assertEqual(NotificationDelivery.objects.count(), notification_count)
         self.source.refresh_from_db()
         source_booking.refresh_from_db()
         target_booking.refresh_from_db()
@@ -308,6 +319,21 @@ class OrderGroupMergeTests(TestCase):
         self.assertEqual(pending['insurance_status'], 'pending')
         self.assertEqual(pending['ledger_count'], 0)
         self.assertNotIn('insurance_data', str(response.data))
+        source_record = self.api.get(f'/api/admin/snowland/insurance-records/{source_members[0].pk}/')
+        target_record = self.api.get(f'/api/admin/snowland/insurance-records/{target_members[0].pk}/')
+        self.assertEqual(source_record.status_code, 200, source_record.data)
+        self.assertEqual(target_record.status_code, 200, target_record.data)
+        self.assertEqual(source_record.data['course_dates'], [source_booking.date])
+        self.assertEqual(target_record.data['course_dates'], [target_booking.date])
+        evaluation = CourseEvaluation.objects.create(booking=source_booking, member=source_members[0])
+        self.assertTrue(CourseEvaluation.objects.live().filter(pk=evaluation.pk).exists())
+        self.api.force_authenticate(source_members[0].user)
+        member_center = self.api.get('/booking/snowland/api/member-center/')
+        self.assertEqual(member_center.status_code, 200, member_center.data)
+        forms = {form['id']: form for form in member_center.data['pre_course_forms']}
+        self.assertEqual(forms[source_members[0].pk]['course_dates'], [str(source_booking.date)])
+        self.assertEqual(forms[target_members[0].pk]['course_dates'], [str(target_booking.date)])
+        self.assertEqual(forms[source_members[0].pk]['reservation_id'], self.target.pk)
 
     def test_reconciliation_rejects_duplicate_wrong_and_stale_pairs(self):
         from API.order_group_merge import MergeBlocked
@@ -323,6 +349,44 @@ class OrderGroupMergeTests(TestCase):
         self.assertFalse(Reservation.objects.get(pk=self.source.pk).is_deleted)
         self.assertFalse(LessonMemberOrigin.objects.exists())
 
+    def test_reconciliation_expired_preview_and_legacy_transfer_without_origin_block(self):
+        from API.group_member_reconcile import PREVIEW_MAX_AGE
+        from API.order_group_merge import MergeBlocked
+        self.reconciled_rosters()
+        preview = self.reconcile_preview().data['data']
+        with patch('django.core.signing.time.time', return_value=system_time.time() + PREVIEW_MAX_AGE + 5):
+            with self.assertRaises(MergeBlocked) as error:
+                self.confirm_reconciliation(preview)
+        self.assertEqual(error.exception.status, 409)
+        booking = self.source.bookings.get()
+        OrderRevision.objects.create(group=self.group, version=1, snapshot={
+            'reservations': [{'id': self.target.pk, 'bookings': [{'id': booking.pk}]}],
+        })
+        response = self.reconcile_preview()
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('缺少原始學員來源', response.data['msg'])
+        self.assertFalse(LessonMemberOrigin.objects.exists())
+
+    def test_reconciliation_further_merge_appends_links_to_original_records(self):
+        from API.order_group_merge import merge_reservations, reconciliation_preview
+        from booking.lesson_member_origins import current_origins
+        source, target = self.reconciled_rosters()
+        first = self.reconcile_preview().data['data']
+        self.confirm_reconciliation(first)
+        third = self.make_reservation(days=5, fee=100)
+        for member in target:
+            MemberDetail.objects.create(reservation=third, user=member.user, learner=member.learner)
+        args = {'tenant': self.tenant, 'user': User.objects.get(username='hq'), 'group_id': self.group.pk,
+                'source_id': self.target.pk, 'target_id': third.pk}
+        second = reconciliation_preview(**args)
+        pairs = [{key: pair[key] for key in ('source_member_id', 'target_member_id')} for pair in second['pairs']]
+        merge_reservations(**args, reconciliation={'token': second['token'], 'pairs': pairs})
+        self.assertEqual(LessonMemberOrigin.objects.count(), 10)
+        self.assertEqual(current_origins().count(), 6)
+        self.assertEqual(set(current_origins().filter(original_reservation=self.source).values_list('original_member_id', flat=True)),
+                         {row.pk for row in source})
+        self.assertEqual(OrderRevision.objects.filter(group=self.group).count(), 2)
+
     def test_reconciliation_rejects_same_name_distinct_profiles_and_conflicting_identity(self):
         source, target = self.reconciled_rosters()
         duplicate = LearnerProfile.objects.create(client=self.tenant, owner=target[0].user, name=target[0].learner.name)
@@ -333,6 +397,40 @@ class OrderGroupMergeTests(TestCase):
         conflict = self.reconcile_preview()
         self.assertEqual(conflict.status_code, 400)
         self.assertIn('身分資料有衝突', conflict.data['msg'])
+
+    def test_reconciliation_accepts_verified_original_documents_without_rebinding_accounts(self):
+        from API.tests_insurance_identity import NATIONAL, NEW_RESIDENT
+        from booking.learning_views import member_album_bookings
+
+        source, target = self.reconciled_rosters()
+        another_account = User.objects.create_user('reconcile-document-qa')
+        for index, (id_type, number) in enumerate((NATIONAL, NEW_RESIDENT)):
+            data = {'id_type': id_type, 'id_number': number, 'full_name': f'QA document {index}',
+                    'birth_date': '2000-01-01', 'insurance_residency': 'resident'}
+            MemberDetail.all_objects.filter(pk=source[index].pk).update(learner=None, insurance_data=data)
+            MemberDetail.all_objects.filter(pk=target[index].pk).update(
+                learner=None, user=another_account, insurance_data=data, insurance_completed_at=timezone.now(),
+            )
+        preview = self.reconcile_preview()
+        self.assertEqual(preview.status_code, 200, preview.data)
+        self.assertEqual({pair['evidence_kind'] for pair in preview.data['data']['pairs']}, {'insurance_document'})
+        self.assertNotIn(NATIONAL[1], str(preview.data))
+        self.assertNotIn(NEW_RESIDENT[1], str(preview.data))
+        self.confirm_reconciliation(preview.data['data'])
+        self.assertEqual(set(LessonMemberOrigin.objects.values_list('evidence_kind', flat=True)), {'insurance_document'})
+        source[0].refresh_from_db(); target[0].refresh_from_db()
+        self.assertIsNone(source[0].learner_id)
+        self.assertIsNone(target[0].learner_id)
+        self.assertNotEqual(source[0].user_id, target[0].user_id)
+        self.assertNotIn(NATIONAL[1], str(OrderRevision.objects.get(group=self.group).snapshot))
+        # Original participant permissions stay tied to each named lesson even
+        # when the same learner was booked by two different accounts.
+        source_booking = LessonMemberOrigin.objects.filter(original_member=source[0]).get().booking
+        target_booking = LessonMemberOrigin.objects.filter(original_member=target[0]).get().booking
+        Booking.objects.filter(pk__in=[source_booking.pk, target_booking.pk]).update(date=timezone.localdate() - timedelta(days=1))
+        Reservation.objects.filter(pk=self.target.pk).update(status='completed')
+        self.assertEqual(set(member_album_bookings(self.tenant, source[0].user).values_list('pk', flat=True)), {source_booking.pk})
+        self.assertEqual(set(member_album_bookings(self.tenant, another_account).values_list('pk', flat=True)), {target_booking.pk})
 
     def test_reconciliation_keeps_course_type_and_draft_evaluation_guards(self):
         source, _ = self.reconciled_rosters()
@@ -370,6 +468,22 @@ class OrderGroupMergeTests(TestCase):
         with patch('API.order_group_merge.user_has_admin_permission', side_effect=lambda user, key, tenant: key != 'insurance_records' and original_check(user, key, tenant)):
             self.assertEqual(self.reconcile_preview().status_code, 403)
         self.assertFalse(LessonMemberOrigin.objects.exists())
+
+    def test_reconciliation_session_requires_csrf_and_preview_issues_cookie(self):
+        from rest_framework.test import APIClient
+        self.reconciled_rosters()
+        browser = APIClient(enforce_csrf_checks=True)
+        browser.force_login(User.objects.get(username='hq'))
+        preview = browser.get(self.merge_url, {'source': self.source.pk, 'reconcile_target': self.target.pk})
+        self.assertEqual(preview.status_code, 200, preview.data)
+        self.assertEqual(preview.headers['Cache-Control'], 'no-store')
+        data = preview.data['data']
+        body = {'source_reservation_id': self.source.pk, 'target_reservation_id': self.target.pk,
+                'mode': 'reconcile', 'preview_token': data['token'],
+                'pairs': [{key: pair[key] for key in ('source_member_id', 'target_member_id')} for pair in data['pairs']]}
+        self.assertEqual(browser.post(self.merge_url, body, format='json').status_code, 403)
+        response = browser.post(self.merge_url, body, format='json', HTTP_X_CSRFTOKEN=browser.cookies['csrftoken'].value)
+        self.assertEqual(response.status_code, 200, response.data)
 
     def test_system_placeholders_merge_without_duplicating_places(self):
         organizer = User.objects.create_user('organizer')
@@ -920,3 +1034,36 @@ class OrderGroupMergeTests(TestCase):
         response = self.api.post(self.merge_url, {
             'source_reservation_id': self.source.pk, 'target_reservation_id': self.target.pk, 'mode': 'x'}, format='json')
         self.assertEqual(response.status_code, 400)
+
+
+class GroupMemberReconciliationLockTests(TransactionTestCase):
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_concurrent_confirmations_commit_one_provenance_version(self):
+        from API.order_group_merge import MergeBlocked, merge_reservations, reconciliation_preview
+
+        fixture = OrderGroupMergeTests()
+        fixture.setUp()
+        fixture.reconciled_rosters()
+        actor = User.objects.get(username='hq')
+        args = dict(tenant=fixture.tenant, group_id=fixture.group.pk, source_id=fixture.source.pk,
+                    target_id=fixture.target.pk, user=actor)
+        preview = reconciliation_preview(**args)
+        pairs = [{key: pair[key] for key in ('source_member_id', 'target_member_id')} for pair in preview['pairs']]
+        barrier = Barrier(2)
+
+        def confirm():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                merge_reservations(**args, reconciliation={'token': preview['token'], 'pairs': pairs})
+                return 'success'
+            except MergeBlocked:
+                return 'blocked'
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = [workers.submit(confirm) for _ in range(2)]
+            self.assertCountEqual([result.result(timeout=30) for result in results], ['success', 'blocked'])
+        self.assertEqual(OrderRevision.objects.filter(group=fixture.group).count(), 1)
+        self.assertEqual(LessonMemberOrigin.objects.count(), 4)
