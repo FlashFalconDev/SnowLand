@@ -1,7 +1,7 @@
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 
-from booking.email_dispatch import NOT_BEFORE_ENV, EmailOnlySender, configured_not_before
+from booking.email_dispatch import NOT_BEFORE_ENV, AutomaticEmailSender, configured_not_before
 
 
 class Command(BaseCommand):
@@ -21,7 +21,7 @@ class Command(BaseCommand):
         if start is None:
             self.stdout.write(f'SKIPPED: {NOT_BEFORE_ENV} is missing or invalid; sent=0')
             return
-        sender = EmailOnlySender()
+        sender = AutomaticEmailSender()
         sender.window_start = start
         sent, failed, skipped = sender.run(timezone.now(), dry_run=options['dry_run'], limit=max(options['limit'], 0))
         mode = 'DRY RUN' if options['dry_run'] else 'DONE'

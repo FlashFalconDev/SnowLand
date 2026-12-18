@@ -3,10 +3,11 @@ import os
 from datetime import datetime
 
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 
 from booking.management.commands.process_snowland_jobs import Command as JobCommand
 from booking.models import NotificationDelivery, ReservationGroup
+from booking.operations import payment_confirmation_timestamp
 
 NOT_BEFORE_ENV = 'SNOWLAND_EMAIL_SEND_NOT_BEFORE'
 INELIGIBLE_ERROR = 'order_not_eligible'
@@ -156,3 +157,26 @@ class EmailOnlySender(JobCommand):
             sent += delivery_sent
             failed += delivery_failed
         return sent + self.would_send, failed, self.skipped
+
+
+class AutomaticEmailSender(EmailOnlySender):
+    """Keep pre-cutover order events out of automatic runs, even after re-queuing."""
+
+    def _due_status(self):
+        historical_email = NotificationDelivery.all_objects.filter(
+            group_id=OuterRef('group_id'),
+            template__event=OuterRef('template__event'),
+            template__channel='email',
+            created_at__lt=self.window_start,
+        )
+        payment_event = Q(template__event='payment_confirmed', payload__payment_confirmed_at_us__isnull=False)
+        recent_payment_event = payment_event & Q(
+            payload__payment_confirmed_at_us__gte=payment_confirmation_timestamp(self.window_start),
+        )
+        return super()._due_status() & (
+            ~Q(template__event__in=('order_created', 'payment_confirmed'))
+            | (
+                Q(created_at__gte=self.window_start)
+                & (recent_payment_event | (~payment_event & ~Q(Exists(historical_email))))
+            )
+        )
