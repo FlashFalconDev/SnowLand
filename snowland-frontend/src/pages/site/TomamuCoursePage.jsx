@@ -10,6 +10,38 @@ import tomamuSlopeMap from '../../assets/site/tomamu/course-map0102-cn.png';
 import { useSiteLink } from '../../hooks/useSiteBasePath';
 import { siteContentToResort, useCoursePricing, useSiteContent } from '../../hooks/useSiteContent';
 
+// Public winter packages also appear in Client/fixtures/photography_page_defaults.json.
+// These are published display prices, independent of booking or settlement calculations.
+const photographyPackages = [
+  { title: '1 小時快閃旅行', price: 'NT$15,000', photos: 30, description: '適合單一地點拍攝' },
+  { title: '2 小時經典旅行', price: 'NT$24,000', photos: 60, description: '適合家庭、情侶或多場景拍攝' },
+  { title: '3 小時半日樂活', price: 'NT$32,000', photos: 90, description: '適合滑雪側拍 + 外景寫真' },
+];
+
+function TomamuPhotographyDisplay() {
+  const { t } = useSiteLocale();
+  return <section aria-labelledby="tomamu-photography-title" className="grid items-center gap-8 py-8 md:grid-cols-[1.1fr_1fr]">
+    <img src="/photography-gallery/gallery-049.jpg" alt={t('星野雪地攝影作品')} loading="lazy" decoding="async" className="aspect-[4/3] w-full rounded-md object-cover" />
+    <div className="space-y-5">
+      <h3 id="tomamu-photography-title" className="text-xl font-semibold font-display md:text-2xl">{t('加購專業雪地攝影')}</h3>
+      <p className="text-sm leading-relaxed text-[#475569]">{t('預約滑雪課程加購攝影，每小時折扣 NT$3,000。')}</p>
+      <ul className="space-y-3">
+        {photographyPackages.map((item, index) => <li key={item.title} className={`grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3 rounded-sm border border-[#dbe2f0] p-4 ${index === 0 ? 'bg-[#dbe2f0]' : 'bg-white'}`}>
+          <div className="space-y-1 text-sm">
+            <p className="font-semibold">{t(item.title)}</p>
+            <p className="text-xs leading-relaxed text-[#475569]">{t('保證至少 {count} 張照片', {count:item.photos})}</p>
+            <p className="text-xs leading-relaxed text-[#475569]">{t(item.description)}</p>
+          </div>
+          <div className="text-right">
+            <p className="text-xs text-[#475569]">{t('原價')}</p>
+            <p className="whitespace-nowrap font-bold text-[#2b5f8f]">{item.price}</p>
+          </div>
+        </li>)}
+      </ul>
+    </div>
+  </section>;
+}
+
 function TomamuCoursePage() {
   const {t} = useSiteLocale();
   const { section } = useParams();
@@ -20,6 +52,7 @@ function TomamuCoursePage() {
   const heroSectionRef = useRef(null);
   const [isHeroActive, setIsHeroActive] = useState(false);
   const bookingUrl = useSiteLink('/booking');
+  const isSnowland = useSiteLink('/') === "/snowland/";
   const { items: resortItems } = useSiteContent('course.resorts');
   const { pricing, isStale: pricingStale, isLoading: pricingLoading, error: pricingError } = useCoursePricing('tomamu');
   const skiResorts = resortItems.map(siteContentToResort);
@@ -802,6 +835,7 @@ function TomamuCoursePage() {
               ))}
             </div>
 
+            {isSnowland && <TomamuPhotographyDisplay />}
           </div>
 
           <div className="bg-[#e9eef3]">
