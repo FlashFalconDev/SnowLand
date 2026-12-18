@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { GroupMemberPair, GroupMemberReconcilePreview, GroupMemberReview } from '../api/orders'
-import { GROUP_MERGE_CONFIRM_LINES } from '../groupMerge'
+import { GROUP_MERGE_CONFIRM_LINES, groupMemberEvidenceLabel } from '../groupMerge'
 
 const insuranceStatus: Record<string, string> = {
   pending: '尚未投保', checking: '對資料中', processing: '處理中', insured: '已投保完成', ineligible: '不符投保資格',
@@ -39,7 +39,7 @@ export default function GroupMemberReconcilePanel({ preview, busy, onConfirm, on
         <label className="flex min-h-11 items-center gap-2 px-1 text-sm">
           <input type="checkbox" disabled={busy} checked={confirmed.includes(pair.source_member_id)}
             onChange={event => setConfirmed(current => event.target.checked ? [...current, pair.source_member_id] : current.filter(id => id !== pair.source_member_id))} />
-          確認是同一位學員（{pair.evidence_kind === 'insurance_document' ? '原始證件與生日' : '學員檔案'}）
+          {pair.evidence_kind === 'current_place' ? '確認沿用同一原始名額' : '確認是同一位學員'}（{groupMemberEvidenceLabel(pair.evidence_kind)}）
         </label>
       </div>
     })}
