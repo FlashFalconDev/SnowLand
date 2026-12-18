@@ -28,6 +28,7 @@ _ASSIGNMENT_FEEDBACK = {
     Reason.ON_LEAVE: ('教練在上課日期有已核准的請假', '請改選教練或調整時段'),
     Reason.SCHEDULE_CONFLICT: ('教練的課程時段重疊', '請改選教練或調整時段'),
     Reason.STAFF_LINK_HOLD: ('代客連結已暫留此教練', '請改選教練、調整時段或等候暫留解除'),
+    Reason.SAME_ORIGIN_DAY: ('同一原組同日堂次須由同一位教練授課', '請沿用同日原組教練'),
     Reason.MISSING_BOOKINGS: ('此組課程沒有上課時段', '請先核對並補齊堂次'),
 }
 
