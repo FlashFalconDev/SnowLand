@@ -1,0 +1,347 @@
+from datetime import time, timedelta
+from threading import Barrier, Thread
+from unittest.mock import patch
+
+from django.contrib.admin.models import LogEntry
+from django.contrib.auth.models import User
+from django.db import close_old_connections, transaction
+from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from API import tests_order_assignment_scope as fixtures
+from API.order_group_split import confirm_group_split, preview_group_split
+from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, PayrollLine, PayrollStatement
+from Control.models import TenantStaffMembership
+from Coursekit.models import CourseTemplate
+from booking.group_split import SplitBlocked
+from booking.models import (
+    Booking, CourseEvaluation, MemberDetail, NotificationDelivery, NotificationTemplate,
+    OrderRevision, Payment, Reservation, ReservationGroup,
+)
+
+
+class SplitSetup:
+    coach = fixtures.OrderAssignmentScopeTests.coach
+
+    def setUp(self):
+        fixtures.OrderAssignmentScopeTests.setUp(self)
+        self.actor = User.objects.get(username='hq')
+        self.alpha, self.beta = self.coach(), self.coach()
+        self.alpha.name, self.beta.name = '虛構甲', '虛構乙'
+        self.alpha.save(update_fields=['name'])
+        self.beta.save(update_fields=['name'])
+        Reservation.objects.filter(pk=self.reservation.pk).update(
+            number_of_people=2, preferred_coach=self.alpha, status='manually_assigned',
+            course_fee=4200, total_fee=4200, payment_amount=4200,
+        )
+        self.reservation.refresh_from_db()
+        Booking.objects.filter(pk=self.booking.pk).update(is_scheduled=True, fee_snapshot={'course': 1000, 'coach': 0})
+        self.second = Booking.objects.create(
+            reservation=self.reservation, date=self.booking.date + timedelta(days=1),
+            start_time=time(9), end_time=time(13), course_template=self.template,
+            is_scheduled=True, fee_snapshot={'course': 2000, 'coach': 0},
+        )
+        self.third = Booking.objects.create(
+            reservation=self.reservation, date=self.booking.date + timedelta(days=2),
+            start_time=time(9), end_time=time(13), course_template=self.template,
+            is_scheduled=True, fee_snapshot={'course': 1200, 'coach': 0},
+        )
+        self.payment.expires_at = timezone.now() + timedelta(days=1)
+        self.payment.save(update_fields=['expires_at'])
+        template = NotificationTemplate.objects.create(client=self.tenant, event='pre_course', channel='email',
+                                                       name='虛構提醒', body='虛構內容')
+        NotificationDelivery.objects.create(template=template, group=self.group, recipient='fake@example.test',
+                                            scheduled_at=timezone.now() + timedelta(days=1))
+        self.split_url = f'/api/admin/snowland/orders/{self.group.pk}/group-split/'
+
+    def preview_body(self, ids=None, coach_id=None):
+        return {'action': 'preview', 'reservation_id': self.reservation.pk,
+                'booking_ids': [self.second.pk] if ids is None else ids,
+                'coach_id': self.beta.pk if coach_id is None else coach_id}
+
+    def preview(self, body=None):
+        response = self.api.post(self.split_url, body or self.preview_body(), format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        return response.data['data']
+
+    def confirm(self, token, **kwargs):
+        return self.api.post(self.split_url, {'action': 'confirm', 'preview_token': token, 'confirmed': True, **kwargs},
+                             format='json')
+
+    def state(self):
+        return (
+            list(Reservation.objects.filter(group=self.group).order_by('pk').values()),
+            list(Booking.objects.filter(reservation__group=self.group).order_by('pk').values()),
+            list(Payment.objects.filter(reservation_group=self.group).order_by('pk').values()),
+            list(NotificationDelivery.objects.filter(group=self.group).order_by('pk').values()),
+            list(OrderRevision.objects.filter(group=self.group).order_by('pk').values()),
+            LogEntry.objects.count(),
+        )
+
+    def service_args(self):
+        return {'tenant': self.tenant, 'user': self.actor, 'order_id': self.group.pk}
+
+
+class GroupSplitTests(SplitSetup, TestCase):
+    def test_three_days_middle_only_substituted_and_original_slots_and_payment_kept(self):
+        for payment_status in ('paid', 'pending', 'unpaid'):
+            with self.subTest(payment=payment_status):
+                # Each subcase uses an isolated savepoint so the same fixture is reusable.
+                with transaction.atomic():
+                    Payment.objects.filter(pk=self.payment.pk).update(status=payment_status)
+                    before = self.state()
+                    preview = self.preview()
+                    self.assertTrue(preview['can_confirm'], preview)
+                    self.assertEqual(self.state(), before, 'preview is read-only')
+                    self.assertEqual([b['id'] for b in preview['retained']['lessons']], [self.booking.pk, self.third.pk])
+                    self.assertEqual(preview['retained']['coach_id'], self.alpha.pk)
+                    self.assertEqual(preview['moved']['coach_id'], self.beta.pk)
+                    self.assertEqual(preview['moved']['fees']['payment_amount'], 2000)
+                    with self.captureOnCommitCallbacks() as callbacks:
+                        response = self.confirm(preview['preview_token'])
+                    self.assertEqual(callbacks, [])
+                    self.assertEqual(response.status_code, 200, response.data)
+                    moved = Reservation.objects.get(pk=response.data['data']['new_reservation_id'])
+                    self.assertEqual(moved.preferred_coach_id, self.beta.pk)
+                    self.assertEqual(moved.bookings.get().pk, self.second.pk)
+                    self.assertEqual(moved.status, 'manually_assigned')
+                    self.reservation.refresh_from_db()
+                    self.assertEqual(self.reservation.preferred_coach_id, self.alpha.pk)
+                    self.assertEqual(self.reservation.payment_amount, 2200)
+                    self.assertEqual(moved.payment_amount + self.reservation.payment_amount, 4200)
+                    after = self.state()
+                    self.assertEqual(after[2:4], before[2:4])
+                    self.assertFalse(PayrollLine.objects.exists())
+                    for old, new in zip(before[1], after[1]):
+                        self.assertEqual({k: v for k, v in old.items() if k != 'reservation_id'},
+                                         {k: v for k, v in new.items() if k != 'reservation_id'})
+                    self.assertEqual(OrderRevision.objects.get(group=self.group).difference_amount, 0)
+                    self.assertTrue(LogEntry.objects.filter(object_id=str(moved.pk), change_message__contains='拆組').exists())
+                    self.assertEqual(self.confirm(preview['preview_token']).status_code, 409)
+                    self.assertEqual(self.state(), after)
+                    transaction.set_rollback(True)
+                self.reservation.refresh_from_db()
+
+    def test_same_day_partial_cannot_be_given_different_coaches_or_confirmed(self):
+        Booking.objects.filter(pk=self.third.pk).update(date=self.second.date, start_time=time(14), end_time=time(17))
+        preview = self.preview()
+        self.assertIn('same_day_coach', {b['code'] for b in preview['blockers']})
+        self.assertFalse(preview['can_confirm'])
+        self.assertNotIn('preview_token', preview)
+        keep = self.preview(self.preview_body(coach_id=self.alpha.pk))
+        self.assertIn('same_day_source_required', {b['code'] for b in keep['blockers']})
+        self.assertFalse(keep['can_confirm'])
+        # Selecting both lessons on the same date may be committed.
+        self.assertTrue(self.preview(self.preview_body([self.second.pk, self.third.pk]))['can_confirm'])
+
+    def test_mixed_templates_and_legacy_fallback_keep_effective_lesson_templates(self):
+        different = CourseTemplate.objects.create(course_type=self.kind, name='虛構另一模板', duration_hours=4)
+        different.resorts.add(self.resort)
+        Booking.objects.filter(pk=self.second.pk).update(course_template=different)
+        Booking.objects.filter(pk=self.third.pk).update(course_template=None)
+        preview = self.preview()
+        self.assertEqual(preview['moved']['lessons'][0]['course_template_id'], different.pk)
+        self.assertEqual(preview['retained']['lessons'][1]['course_template_id'], self.template.pk)
+        response = self.confirm(preview['preview_token'])
+        self.assertEqual(response.status_code, 200, response.data)
+        self.second.refresh_from_db()
+        self.third.refresh_from_db()
+        self.assertEqual(self.second.course_template_id, different.pk)
+        self.assertEqual(self.second.reservation.course_template_id, different.pk)
+        self.assertIsNone(self.third.course_template_id)
+        self.assertEqual(self.third.reservation.course_template_id, self.template.pk)
+
+    def test_passive_coach_rechecks_state_and_preserves_pending_payment(self):
+        token = self.preview()['preview_token']
+        Coach.objects.filter(pk=self.beta.pk).update(availability_status='passive')
+        self.assertEqual(self.confirm(token).data['reason_code'], 'stale_preview')
+        preview = self.preview()
+        self.assertEqual(preview['moved']['status'], 'pending_coach_confirmation')
+        self.assertTrue(preview['can_confirm'])
+        before = self.state()
+        response = self.confirm(preview['preview_token'])
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(Reservation.objects.get(pk=response.data['data']['new_reservation_id']).status,
+                         'pending_coach_confirmation')
+        self.assertEqual(self.state()[2:4], before[2:4])
+
+    def test_existing_payroll_line_and_designated_coach_are_blocked(self):
+        token = self.preview()['preview_token']
+        statement = PayrollStatement.objects.create(coach=self.alpha, campus=self.campus,
+            period_start=self.booking.date, period_end=self.third.date, status='paid')
+        line = PayrollLine.objects.create(statement=statement, booking=self.second, line_type='course',
+                                           quantity=4, total_amount=400)
+        before = list(PayrollLine.objects.values())
+        self.assertEqual(self.confirm(token).data['reason_code'], 'payroll_source_required')
+        Reservation.objects.filter(pk=self.reservation.pk).update(is_preferred_coach=True)
+        self.assertIn('designated_coach', {b['code'] for b in self.preview()['blockers']})
+        self.assertEqual(list(PayrollLine.objects.values()), before)
+        self.assertEqual(PayrollLine.objects.get().pk, line.pk)
+
+    def test_other_current_group_on_same_day_requires_verified_origin(self):
+        other = Reservation.objects.create(group=self.group, resort=self.resort, course_type=self.kind)
+        Booking.objects.create(reservation=other, date=self.second.date, start_time=time(14), end_time=time(17))
+        preview = self.preview()
+        self.assertIn('sibling_source_required', {b['code'] for b in preview['blockers']})
+        self.assertNotIn('preview_token', preview)
+
+    def test_qualification_campus_resort_and_leave_are_checked_only_for_selected_lessons(self):
+        for coach in (self.coach(campus=self.other_campus), self.coach(resort=self.other_resort)):
+            with self.subTest(coach=coach.pk):
+                self.assertFalse(self.preview(self.preview_body(coach_id=coach.pk))['can_confirm'])
+        CoachCourseLevel.objects.filter(coach=self.beta).delete()
+        self.assertIn('coach_qualification', {b['code'] for b in self.preview()['blockers']})
+        CoachCourseLevel.objects.create(coach=self.beta, course_type=self.kind, ability_levels=['level6'], price_level='Lv1')
+        leave = CoachLeaveRequest.objects.create(coach=self.beta, start_date=self.second.date,
+                                                 end_date=self.second.date, status='approved')
+        self.assertFalse(self.preview()['can_confirm'])
+        leave.start_date = leave.end_date = self.third.date
+        leave.save(update_fields=['start_date', 'end_date'])
+        self.assertTrue(self.preview()['can_confirm'])
+
+    def test_conflict_after_preview_does_not_displace_other_order(self):
+        preview = self.preview()
+        other = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        Payment.objects.create(reservation_group=other, status='paid')
+        res = Reservation.objects.create(group=other, resort=self.resort, course_type=self.kind,
+                                         preferred_coach=self.beta, status='manually_assigned')
+        occupied = Booking.objects.create(reservation=res, date=self.second.date, start_time=time(10),
+                                            end_time=time(12), is_scheduled=True)
+        before = self.state()
+        result = self.confirm(preview['preview_token'])
+        self.assertEqual(result.status_code, 409, result.data)
+        self.assertEqual(result.data['reason_code'], 'coach_qualification')
+        occupied.refresh_from_db()
+        self.assertEqual(occupied.reservation_id, res.pk)
+        self.assertTrue(occupied.is_scheduled)
+        self.assertEqual(self.state(), before)
+
+    def test_stale_and_expired_preview_and_explicit_confirmation(self):
+        token = self.preview()['preview_token']
+        self.assertEqual(self.confirm(token, confirmed=False).status_code, 400)
+        self.assertEqual(self.confirm(token + 'x').status_code, 409)
+        with patch('django.core.signing.time.time', return_value=timezone.now().timestamp() + 601):
+            self.assertEqual(self.confirm(token).data['reason_code'], 'stale_preview')
+        Payment.objects.filter(pk=self.payment.pk).update(status='paid')
+        before = self.state()
+        self.assertEqual(self.confirm(token).data['reason_code'], 'stale_preview')
+        self.assertEqual(self.state(), before)
+
+    def test_permission_order_campus_and_actor_isolation(self):
+        token = self.preview()['preview_token']
+        before = self.state()
+        unauthorized = APIClient()
+        unauthorized.force_authenticate(User.objects.create_user('ordinary'))
+        self.assertEqual(unauthorized.post(self.split_url, self.preview_body(), format='json').status_code, 403)
+        staff = User.objects.create_user('office-staff')
+        membership = TenantStaffMembership.objects.create(client=self.tenant, user=staff, is_manager=True,
+            role='assistant', all_campuses=False, admin_permissions=['order_view'])
+        membership.campuses.set([self.campus])
+        unauthorized.force_authenticate(staff)
+        self.assertEqual(unauthorized.post(self.split_url, self.preview_body(), format='json').status_code, 403)
+        membership.admin_permissions = ['order_view', 'order_edit']
+        membership.save(update_fields=['admin_permissions'])
+        self.assertEqual(unauthorized.post(self.split_url, self.preview_body(), format='json').status_code, 200)
+        other = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        url = f'/api/admin/snowland/orders/{other.pk}/group-split/'
+        self.assertEqual(self.api.post(url, self.preview_body(), format='json').status_code, 404)
+        other_reservation = Reservation.objects.create(group=other)
+        other_booking = Booking.objects.create(reservation=other_reservation, date=self.second.date,
+                                                start_time=time(9), end_time=time(13))
+        self.assertEqual(self.api.post(self.split_url, self.preview_body([other_booking.pk]), format='json').status_code, 400)
+        foreign_group = ReservationGroup.objects.create(client=self.other_tenant)
+        foreign_url = f'/api/admin/snowland/orders/{foreign_group.pk}/group-split/'
+        self.assertEqual(self.api.post(foreign_url, self.preview_body(), format='json').status_code, 404)
+        self.assertEqual(self.api.post(url, {'action': 'confirm', 'confirmed': True, 'preview_token': token}, format='json').status_code, 409)
+        response = self.api.post(self.split_url, self.preview_body(), format='json', HTTP_X_CAMPUS_ID=str(self.other_campus.pk))
+        self.assertEqual(response.status_code, 404, response.data)
+        different_actor = APIClient()
+        different_actor.force_authenticate(User.objects.create_superuser('other-hq', 'other@example.test', 'test'))
+        self.assertEqual(different_actor.post(self.split_url, {'action': 'confirm', 'confirmed': True, 'preview_token': token},
+                                             format='json').status_code, 409)
+        self.assertEqual(self.state(), before)
+
+    def test_invalid_selection_is_rejected(self):
+        for ids in ([], [self.second.pk, self.second.pk], [True], [999999],
+                    [self.booking.pk, self.second.pk, self.third.pk]):
+            with self.subTest(ids=ids):
+                self.assertEqual(self.api.post(self.split_url, self.preview_body(ids), format='json').status_code, 400)
+
+    def test_source_records_appearing_after_preview_block_without_copying(self):
+        token = self.preview()['preview_token']
+        member = MemberDetail.objects.create(reservation=self.reservation, insurance_data={'full_name': '虛構學員'})
+        evaluation = CourseEvaluation.objects.create(booking=self.second, member=member)
+        before = self.state()
+        self.assertEqual(self.confirm(token).status_code, 409)
+        preview = self.preview()
+        self.assertIn('participant_source_required', {b['code'] for b in preview['blockers']})
+        self.assertIn('document_source_required', {b['code'] for b in preview['blockers']})
+        self.assertEqual(self.state(), before)
+        self.assertEqual(MemberDetail.all_objects.get().pk, member.pk)
+        evaluation.refresh_from_db()
+        self.assertEqual(evaluation.member_id, member.pk)
+        self.assertEqual(evaluation.booking_id, self.second.pk)
+
+    def test_archived_group_member_does_not_become_an_inferred_current_source(self):
+        archived = Reservation.objects.create(group=self.group, is_deleted=True)
+        member = MemberDetail.all_objects.create(reservation=archived, insurance_data={'full_name': '虛構歷史'})
+        before = self.state()
+        preview = self.preview()
+        self.assertIn('participant_source_required', {b['code'] for b in preview['blockers']})
+        self.assertEqual(self.state(), before)
+        self.assertEqual(MemberDetail.all_objects.get(pk=member.pk).reservation_id, archived.pk)
+
+    def test_unknown_or_nonzero_additional_charges_are_blocked(self):
+        for updates in ({'coach_fee': 300}, {'discount_amount': 100}, {'payment_amount': 4100},
+                        {'equipment_rental_fee': 10}, {'addon_fee': 20}):
+            with self.subTest(updates=updates):
+                with transaction.atomic():
+                    Reservation.objects.filter(pk=self.reservation.pk).update(**updates)
+                    before = self.state()
+                    preview = self.preview()
+                    self.assertIn('fee_source_required', {b['code'] for b in preview['blockers']})
+                    self.assertNotIn('preview_token', preview)
+                    self.assertEqual(self.state(), before)
+                    transaction.set_rollback(True)
+        Booking.objects.filter(pk=self.second.pk).update(fee_snapshot=None)
+        self.assertIn('fee_source_required', {b['code'] for b in self.preview()['blockers']})
+
+    def test_fault_after_booking_move_rolls_back_new_group_fees_and_audit(self):
+        token = self.preview()['preview_token']
+        before = self.state()
+        with patch('API.order_group_split.LogEntry.objects.create', side_effect=RuntimeError('injected failure')):
+            with self.assertRaisesMessage(RuntimeError, 'injected failure'):
+                confirm_group_split(**self.service_args(), token=token)
+        self.assertEqual(self.state(), before)
+
+
+class ConcurrentGroupSplitTests(SplitSetup, TransactionTestCase):
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_concurrent_confirmation_token_creates_at_most_one_group(self):
+        token = preview_group_split(**self.service_args(), reservation_id=self.reservation.pk,
+                                    selected_ids=[self.second.pk], coach_id=self.beta.pk)['preview_token']
+        barrier = Barrier(2)
+        results = []
+
+        def worker():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                confirm_group_split(**self.service_args(), token=token)
+                results.append('success')
+            except SplitBlocked as exc:
+                results.append(exc.code)
+            except Exception as exc:
+                results.append(type(exc).__name__)
+            finally:
+                close_old_connections()
+
+        workers = [Thread(target=worker) for _ in range(2)]
+        for thread in workers:
+            thread.start()
+        for thread in workers:
+            thread.join(timeout=20)
+        self.assertCountEqual(results, ['success', 'stale_preview'])
+        self.assertEqual(Reservation.objects.live().filter(group=self.group).count(), 2)
+        self.assertEqual(OrderRevision.objects.filter(group=self.group).count(), 1)
