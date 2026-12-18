@@ -46,11 +46,11 @@ def exact_split_prices(reservation, retained, moved):
     Discount usage, negotiated totals and additional charges require their own
     source-aware allocation, even if a proportional split would conserve the sum.
     """
-    if (reservation.coach_fee or reservation.language_fee or reservation.equipment_rental_fee
+    if (reservation.language_fee or reservation.equipment_rental_fee
             or reservation.addon_fee is not None or reservation.discount_amount
             or reservation.discount_code or reservation.discount_name):
         raise SplitBlocked('fee_source_required', '指定費、語言費、裝備、加購或折扣尚需逐堂帳務及薪資來源核對')
-    if reservation.total_fee != reservation.course_fee or reservation.payment_amount != reservation.course_fee:
+    if reservation.total_fee != reservation.course_fee + reservation.coach_fee or reservation.payment_amount != reservation.total_fee:
         raise SplitBlocked('fee_source_required', '現有總額與原課程費不同，需原議價或帳務來源核對')
 
     def subtotal(rows):
@@ -59,16 +59,19 @@ def exact_split_prices(reservation, retained, moved):
             snapshot = row.fee_snapshot
             if (not isinstance(snapshot, dict) or type(snapshot.get('course')) is not int
                     or snapshot['course'] < 0 or snapshot.get('coach_fee_known') is False
-                    or any(snapshot.get(key) for key in ('coach', 'language', 'equipment', 'addon', 'discount'))):
+                    or any(snapshot.get(key) for key in ('language', 'equipment', 'addon', 'discount'))
+                    or type(snapshot.get('coach', 0)) is not int or snapshot.get('coach', 0) < 0):
                 raise SplitBlocked('fee_source_required', '缺少可核對的逐堂計價紀錄')
-            amounts.append(snapshot['course'])
-        return sum(amounts)
+            amounts.append((snapshot['course'], snapshot.get('coach', 0)))
+        return sum(course for course, _ in amounts), sum(coach for _, coach in amounts)
 
     amounts = [subtotal(rows) for rows in (retained, moved)]
-    if sum(amounts) != reservation.course_fee:
+    if sum(course for course, _ in amounts) != reservation.course_fee or sum(coach for _, coach in amounts) != reservation.coach_fee:
         raise SplitBlocked('fee_source_required', '逐堂計價總額與原組費用不符')
+    if all(coach for _, coach in amounts):
+        raise SplitBlocked('fee_source_required', '指定費分布在兩組，會重複計算指定薪資，缺少單次發放歸屬')
     return [
         {**{field: getattr(reservation, field) for field in FEE_FIELDS},
-         'course_fee': amount, 'total_fee': amount, 'payment_amount': amount}
-        for amount in amounts
+         'course_fee': course, 'coach_fee': coach, 'total_fee': course + coach, 'payment_amount': course + coach}
+        for course, coach in amounts
     ]

@@ -48,8 +48,10 @@ def members_for_booking(booking):
 def evidence_members():
     """Original records still associated with live lessons, plus legacy places."""
     linked = live_origins().filter(original_member_id=OuterRef('pk'))
+    mapped = live_origins().filter(logical_member_id=OuterRef('pk'))
     return MemberDetail.all_objects.filter(
-        Q(MemberDetail.live_filter()) | Exists(linked), is_active=True, is_deleted=False,
+        (Q(MemberDetail.live_filter()) & ~Exists(mapped)) | Exists(linked),
+        is_active=True, is_deleted=False,
     )
 
 
@@ -91,3 +93,23 @@ def evidence_bookings(member):
     return Booking.objects.live().filter(
         Q(pk__in=links.values('booking_id')) | (Q(reservation_id=member.reservation_id) & ~Exists(mapped)),
     ).exclude(reservation__status__in=('cancelled', 'deleted')).select_related('reservation')
+
+
+def conflicting_origin_slots(reservation, bookings, slots, coach_id):
+    """A split must preserve one coach for each original group on its lesson day."""
+    if not reservation.pk:
+        return set()
+    current = live_origins().filter(revision__group_id=reservation.group.pk)
+    ids = {getattr(booking, 'pk', None) for booking in bookings} - {None}
+    mapped = {}
+    for booking_id, origin_id in current.filter(booking_id__in=ids).values_list('booking_id', 'original_reservation_id'):
+        mapped.setdefault(booking_id, set()).add(origin_id)
+    # Amendment previews use proposed lessons without IDs. Conservatively use
+    # the source reservation's complete set of original groups for those slots.
+    fallback = set(current.filter(booking__reservation_id=reservation.pk).values_list('original_reservation_id', flat=True))
+    others = current.filter(booking__date__in={slot[0] for slot in slots}, booking__is_scheduled=True).exclude(
+        booking__reservation_id=reservation.pk,
+    ).exclude(booking_id__in=ids).exclude(booking__reservation__preferred_coach_id=coach_id)
+    occupied = set(others.values_list('original_reservation_id', 'booking__date'))
+    return {slot for booking, slot in zip(bookings, slots)
+            if any((origin, slot[0]) in occupied for origin in mapped.get(getattr(booking, 'pk', None), fallback))}

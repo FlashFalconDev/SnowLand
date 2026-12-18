@@ -716,6 +716,7 @@ class ManualAssignmentReason:
     SCHEDULE_CONFLICT = 'schedule_conflict'
     STAFF_LINK_HOLD = 'staff_link_hold'
     MISSING_BOOKINGS = 'missing_bookings'
+    SAME_ORIGIN_DAY = 'same_origin_day'
 
 
 @dataclass
@@ -883,6 +884,10 @@ def check_manual_assignment(reservation, bookings, coaches, busy, *, slots):
             add(reason.REJECTED)
         if on_leave[coach_id]:
             add(reason.ON_LEAVE, on_leave[coach_id])
+        from .lesson_member_origins import conflicting_origin_slots
+        origin_conflicts = conflicting_origin_slots(reservation, bookings, slots, coach_id)
+        if origin_conflicts:
+            add(reason.SAME_ORIGIN_DAY, origin_conflicts)
         busy_slots = [slot for pk, slot in busy.get(coach_id, ()) if pk is not None and pk != reservation.pk]
         held_slots = [slot for pk, slot in busy.get(coach_id, ()) if pk is None]
         for slot in slots:

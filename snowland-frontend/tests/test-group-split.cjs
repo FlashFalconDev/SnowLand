@@ -39,7 +39,7 @@ const callsToApi = {
       can_confirm: !blocked, preview_token: blocked ? undefined : 'signed-token', restore_available: false,
     }
   },
-  async confirmGroupSplit(orderId, token) { calls.push(['confirm', orderId, token]) },
+  async confirmGroupSplit(orderId, token) { calls.push(['confirm', orderId, token]); return { data: { source_reservation_id: 91, new_reservation_id: 92, restored_original_group: false } } },
 }
 const source = fs.readFileSync(path.join(__dirname, '../src/admin/components/GroupSplitDialog.tsx'), 'utf8')
 const compiled = ts.transpileModule(source, {

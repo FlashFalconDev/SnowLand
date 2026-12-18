@@ -102,7 +102,8 @@ def _merge_member_rows(group, reservation_ids, *, lock=False):
     member_id = OuterRef('pk')
     member_type = ContentType.objects.get_for_model(MemberDetail)
     with_history = MemberDetail.all_objects.filter(pk__in=possible_placeholders).filter(
-        Exists(ParticipantInvitation.all_objects.filter(member_id=member_id))
+        Exists(LessonMemberOrigin.objects.filter(logical_member_id=member_id))
+        | Exists(ParticipantInvitation.all_objects.filter(member_id=member_id))
         | Exists(InsuranceIdentityCorrection.objects.filter(member_id=member_id))
         | Exists(InsuranceLedgerEntry.objects.filter(Q(member_id=member_id) | Q(member_record_id=member_id)))
         | Exists(MemberCourseDocumentRevision.all_objects.filter(member_id=member_id))

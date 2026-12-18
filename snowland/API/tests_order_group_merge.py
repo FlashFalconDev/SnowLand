@@ -335,6 +335,71 @@ class OrderGroupMergeTests(TestCase):
         self.assertEqual(forms[target_members[0].pk]['course_dates'], [str(target_booking.date)])
         self.assertEqual(forms[source_members[0].pk]['reservation_id'], self.target.pk)
 
+    def test_reconciled_split_restores_exact_archived_origin_then_remerges(self):
+        from booking.lesson_member_origins import members_for_booking, evidence_dates
+        from API.order_group_split import preview_group_split, confirm_group_split
+        source_members, target_members = self.reconciled_rosters()
+        actor = User.objects.get(username='hq')
+        account = InsurancePrepaidAccount.objects.create(client=self.tenant, currency='TWD', balance=90)
+        ledger = InsuranceLedgerEntry.objects.create(account=account, sequence=1, kind='deduction', amount=10,
+            balance_after=90, member=source_members[0], member_record_id=source_members[0].pk, order_id=self.group.pk, actor=actor)
+        signature = MemberWaiverSignature.objects.create(member=source_members[0], signer=actor, signer_name='Synthetic learner',
+            signer_role='self', signed_at=timezone.now(), document_version='synthetic-v1', document_snapshot='Synthetic',
+            media_consent='decline', strokes=[])
+        original_ledger = InsuranceLedgerEntry.objects.filter(pk=ledger.pk).values().get()
+        original_signature = MemberWaiverSignature.objects.filter(pk=signature.pk).values().get()
+        source_booking = self.source.bookings.get()
+        target_booking = self.target.bookings.get()
+        Booking.objects.filter(pk=source_booking.pk).update(fee_snapshot={'course': 4000, 'coach': 0})
+        Booking.objects.filter(pk=target_booking.pk).update(fee_snapshot={'course': 5000, 'coach': 300})
+        self.confirm_reconciliation(self.reconcile_preview().data['data'])
+        args = dict(tenant=self.tenant, user=User.objects.get(username='hq'), order_id=self.group.pk)
+        preview = preview_group_split(**args, reservation_id=self.target.pk, selected_ids=[source_booking.pk])
+        self.assertTrue(preview['can_confirm'], preview)
+        self.assertTrue(preview['restore_available'])
+        self.assertEqual(preview['restore_reservation_id'], self.source.pk)
+        result = confirm_group_split(**args, token=preview['preview_token'])
+        self.assertEqual(result['new_reservation_id'], self.source.pk)
+        self.source.refresh_from_db()
+        self.assertFalse(self.source.is_deleted)
+        source_booking.refresh_from_db()
+        self.assertEqual(set(members_for_booking(source_booking)), set(source_members))
+        self.assertEqual(evidence_dates(source_members[0]), [source_booking.date])
+        self.assertEqual(evidence_dates(target_members[0]), [target_booking.date])
+        self.assertEqual(self.totals(), (9300, 2))
+        self.confirm_reconciliation(self.reconcile_preview().data['data'])
+        source_booking.refresh_from_db()
+        self.assertEqual(set(members_for_booking(source_booking)), set(source_members))
+        self.assertEqual(self.totals(), (9300, 2))
+        self.assertEqual(InsuranceLedgerEntry.objects.filter(pk=ledger.pk).values().get(), original_ledger)
+        self.assertEqual(MemberWaiverSignature.objects.filter(pk=signature.pk).values().get(), original_signature)
+        self.assertEqual(InsuranceLedgerEntry.objects.count(), 1)
+        self.assertEqual(MemberWaiverSignature.objects.count(), 1)
+
+    def test_split_keeps_original_evaluation_and_document_history_and_merge_guard(self):
+        from booking.lesson_member_origins import members_for_booking
+        from API.order_group_split import preview_group_split, confirm_group_split
+        source_members, _ = self.reconciled_rosters()
+        source_booking = self.source.bookings.get()
+        target_booking = self.target.bookings.get()
+        Booking.objects.filter(pk=source_booking.pk).update(fee_snapshot={'course': 4000, 'coach': 0})
+        Booking.objects.filter(pk=target_booking.pk).update(fee_snapshot={'course': 5000, 'coach': 300})
+        self.confirm_reconciliation(self.reconcile_preview().data['data'])
+        revision = OrderRevision.objects.get(group=self.group)
+        document = MemberCourseDocumentRevision.objects.create(member=source_members[0], revision=revision,
+            snapshot={'media_consent': 'decline', 'original_date': str(source_booking.date)})
+        evaluation = CourseEvaluation.objects.create(booking=source_booking, member=source_members[0], self_assessment={'synthetic': True})
+        args = dict(tenant=self.tenant, user=User.objects.get(username='hq'), order_id=self.group.pk)
+        preview = preview_group_split(**args, reservation_id=self.target.pk, selected_ids=[source_booking.pk])
+        self.assertTrue(preview['can_confirm'], preview)
+        result = confirm_group_split(**args, token=preview['preview_token'])
+        self.assertTrue(result['restored_original_group'])
+        source_booking.refresh_from_db()
+        self.assertEqual(set(members_for_booking(source_booking)), set(source_members))
+        self.assertTrue(CourseEvaluation.objects.live().filter(pk=evaluation.pk, member=source_members[0], booking=source_booking).exists())
+        self.assertTrue(MemberCourseDocumentRevision.all_objects.filter(pk=document.pk, member=source_members[0], revision=revision).exists())
+        self.assertEqual(self.reconcile_preview().status_code, 409)
+
     def test_reconciliation_rejects_duplicate_wrong_and_stale_pairs(self):
         from API.order_group_merge import MergeBlocked
         source, target = self.reconciled_rosters()

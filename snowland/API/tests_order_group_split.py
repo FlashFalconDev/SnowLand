@@ -130,8 +130,22 @@ class GroupSplitTests(SplitSetup, TestCase):
         self.assertFalse(preview['can_confirm'])
         self.assertNotIn('preview_token', preview)
         keep = self.preview(self.preview_body(coach_id=self.alpha.pk))
-        self.assertIn('same_day_source_required', {b['code'] for b in keep['blockers']})
-        self.assertFalse(keep['can_confirm'])
+        self.assertTrue(keep['can_confirm'], keep)
+        with transaction.atomic():
+            confirmed = self.confirm(keep['preview_token'])
+            self.assertEqual(confirmed.status_code, 200, confirmed.data)
+            from booking.scheduler import check_manual_assignment
+            self.second.refresh_from_db()
+            row = self.second
+            slots = [(row.date, row.start_time, row.end_time)]
+            checked, = check_manual_assignment(row.reservation, [row], [self.beta], {}, slots=slots)
+            self.assertIn('same_origin_day', checked.reason_codes)
+            manual = self.api.put(self.url, {'action': 'save', 'reservation_updates': [
+                {'reservation_id': row.reservation_id, 'coach_id': self.beta.pk},
+            ]}, format='json')
+            self.assertEqual(manual.status_code, 400, manual.data)
+            self.assertIn('same_origin_day', manual.data['reason_codes'])
+            transaction.set_rollback(True)
         # Selecting both lessons on the same date may be committed.
         self.assertTrue(self.preview(self.preview_body([self.second.pk, self.third.pk]))['can_confirm'])
 
@@ -307,6 +321,61 @@ class GroupSplitTests(SplitSetup, TestCase):
         Booking.objects.filter(pk=self.second.pk).update(fee_snapshot=None)
         self.assertIn('fee_source_required', {b['code'] for b in self.preview()['blockers']})
 
+    def test_split_profile_roster_keeps_original_documents_and_can_reconcile(self):
+        from booking.lesson_member_origins import members_for_booking, evidence_dates, evidence_members
+        from booking.models import LearnerProfile, LessonMemberOrigin
+        from API.order_group_merge import reconciliation_preview, merge_reservations
+        members = []
+        for _ in range(2):
+            profile = LearnerProfile.objects.create(client=self.tenant, owner=self.actor, name='Synthetic same name')
+            members.append(MemberDetail.objects.create(reservation=self.reservation, user=self.actor, learner=profile,
+                insurance_completed_at=timezone.now(), waiver_completed_at=timezone.now()))
+        member_state = list(MemberDetail.all_objects.filter(pk__in=[row.pk for row in members]).order_by('pk').values())
+        preview = self.preview()
+        self.assertTrue(preview['can_confirm'], preview)
+        result = self.confirm(preview['preview_token'])
+        self.assertEqual(result.status_code, 200, result.data)
+        new_id = result.data['data']['new_reservation_id']
+        self.second.refresh_from_db()
+        self.assertEqual(set(members_for_booking(self.second)), set(members))
+        self.assertEqual(evidence_dates(members[0]), sorted([self.booking.date, self.second.date, self.third.date]))
+        self.assertEqual(list(MemberDetail.all_objects.filter(pk__in=[row.pk for row in members]).order_by('pk').values()), member_state)
+        self.assertEqual(set(evidence_members().filter(reservation__group=self.group)), set(members))
+        kwargs = dict(tenant=self.tenant, user=self.actor, group_id=self.group.pk, source_id=new_id, target_id=self.reservation.pk)
+        plan = reconciliation_preview(**kwargs)
+        pairs = [{key: row[key] for key in ('source_member_id', 'target_member_id')} for row in plan['pairs']]
+        merge_reservations(**kwargs, reconciliation={'token': plan['token'], 'pairs': pairs})
+        self.second.refresh_from_db()
+        self.assertEqual(self.second.reservation_id, self.reservation.pk)
+        self.assertEqual(set(members_for_booking(self.second)), set(members))
+        self.assertEqual(LessonMemberOrigin.objects.count(), 12)
+
+    def test_verified_designation_and_referral_preserve_actual_payroll(self):
+        from Coach.models import CoachPayRule
+        from Coach.payroll import calculate_payroll_statement
+        Coach.objects.filter(pk=self.alpha.pk).update(user=self.actor)
+        CoachPayRule.objects.create(coach=self.alpha, course_type=self.kind, discipline='snowboard',
+                                    hourly_rate=100, specified_fee=75, referral_percent=10)
+        ReservationGroup.objects.filter(pk=self.group.pk).update(referral_user=self.actor)
+        Reservation.objects.filter(pk=self.reservation.pk).update(is_preferred_coach=True,
+            coach_fee=300, payment_amount=4500, total_fee=4500)
+        Booking.objects.filter(pk=self.booking.pk).update(fee_snapshot={'course': 1000, 'coach': 300})
+        Payment.objects.filter(pk=self.payment.pk).update(status='paid')
+        preview = self.preview(self.preview_body(coach_id=self.alpha.pk))
+        self.assertTrue(preview['can_confirm'], preview)
+        self.assertEqual(preview['retained']['fees']['coach_fee'], 300)
+        self.assertEqual(preview['moved']['fees']['coach_fee'], 0)
+        response = self.confirm(preview['preview_token'])
+        self.assertEqual(response.status_code, 200, response.data)
+        Reservation.objects.filter(group=self.group).update(status='completed')
+        self.alpha.refresh_from_db()
+        statement = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+            period_start=self.booking.date, period_end=self.third.date)
+        self.assertEqual(statement.specified_fees, 75)
+        self.assertEqual(statement.referral_commission, 420)
+        self.assertEqual(statement.course_pay, 1200)
+        self.assertEqual(PayrollLine.objects.filter(statement=statement, line_type='specified').count(), 1)
+
     def test_fault_after_booking_move_rolls_back_new_group_fees_and_audit(self):
         token = self.preview()['preview_token']
         before = self.state()
@@ -342,6 +411,34 @@ class ConcurrentGroupSplitTests(SplitSetup, TransactionTestCase):
             thread.start()
         for thread in workers:
             thread.join(timeout=20)
+        self.assertCountEqual(results, ['success', 'stale_preview'])
+        self.assertEqual(Reservation.objects.live().filter(group=self.group).count(), 2)
+        self.assertEqual(OrderRevision.objects.filter(group=self.group).count(), 1)
+
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_independent_previews_of_same_booking_only_one_commits(self):
+        first = self.preview()['preview_token']
+        second_actor = User.objects.create_superuser('independent-hq', 'independent@example.test', 'synthetic')
+        second = preview_group_split(tenant=self.tenant, user=second_actor, order_id=self.group.pk,
+                                     reservation_id=self.reservation.pk, selected_ids=[self.second.pk], coach_id=self.beta.pk)['preview_token']
+        self.assertNotEqual(first, second)
+        barrier = Barrier(2)
+        results = []
+        def worker(actor, token):
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                confirm_group_split(tenant=self.tenant, user=actor, order_id=self.group.pk, token=token)
+                results.append('success')
+            except SplitBlocked as exc:
+                results.append(exc.code)
+            finally:
+                close_old_connections()
+        workers = [Thread(target=worker, args=(actor, token)) for actor, token in ((self.actor, first), (second_actor, second))]
+        for thread in workers:
+            thread.start()
+        for thread in workers:
+            thread.join(timeout=30)
         self.assertCountEqual(results, ['success', 'stale_preview'])
         self.assertEqual(Reservation.objects.live().filter(group=self.group).count(), 2)
         self.assertEqual(OrderRevision.objects.filter(group=self.group).count(), 1)

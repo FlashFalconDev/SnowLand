@@ -8,7 +8,7 @@ interface Props {
   reservation: OrderReservation
   label: string
   onClose: () => void
-  onConfirmed: () => void
+  onConfirmed: (result: { source_reservation_id: number; new_reservation_id: number; restored_original_group: boolean }) => void
 }
 
 const paymentLabels = { unpaid: '未付款', pending: '待確認付款', paid: '已付款', expired: '已過期', refunded: '已退款' }
@@ -65,8 +65,8 @@ export default function GroupSplitDialog({ orderId, reservation, label, onClose,
     inFlight.current = true
     setBusy(true)
     try {
-      await confirmGroupSplit(orderId, preview.preview_token)
-      onConfirmed()
+      const result = await confirmGroupSplit(orderId, preview.preview_token)
+      onConfirmed(result.data)
     } catch (err) {
       clearPreview()
       setError((err as { response?: { data?: { msg?: string } } })?.response?.data?.msg
@@ -116,9 +116,9 @@ export default function GroupSplitDialog({ orderId, reservation, label, onClose,
         <button type="button" disabled={!valid || busy} onClick={requestPreview} className={`${button} mt-3`}>{busy ? '處理中…' : '預覽拆組'}</button>
         {preview && <div className="mt-4 space-y-3" aria-live="polite">
           <div className="rounded-lg border border-gray-200 p-3 text-sm dark:border-gray-700">
-            <p>拆組前　{preview.before.lessons.length} 堂／{preview.number_of_people} 人／{preview.before.coach_name || '未排定'}／應收 {preview.before.fees?.payment_amount.toLocaleString() ?? '待核對'}</p>
+            <p>拆組前　預約 #{reservation.id}／{preview.before.lessons.length} 堂／{preview.number_of_people} 人／{preview.before.coach_name || '未排定'}／應收 {preview.before.fees?.payment_amount.toLocaleString() ?? '待核對'}</p>
             <div className="mt-3 grid gap-3 sm:grid-cols-2">
-              {([{ title: '原組保留', group: preview.retained }, { title: '新獨立組', group: preview.moved }]).map(({ title, group }) =>
+              {([{ title: '原組保留', group: preview.retained }, { title: preview.restore_available ? `還原原組 #${preview.restore_reservation_id}` : '新獨立組', group: preview.moved }]).map(({ title, group }) =>
                 <div key={title} className="rounded-lg bg-gray-50 p-3 dark:bg-gray-700">
                   <h3 className="font-semibold">{title}（{group.lessons.length} 堂）</h3>
                   <p className="mt-1">教練　{group.coach_name || '未排定／無法指派'}</p>
@@ -132,14 +132,18 @@ export default function GroupSplitDialog({ orderId, reservation, label, onClose,
             <p>訂單應收　{preview.order_totals.payment_amount.toLocaleString()}</p>
             {preview.payments.map(payment => <p key={payment.id}>{paymentLabels[payment.status]}／付款期限 {payment.expires_at ? new Date(payment.expires_at).toLocaleString() : '未設定'}</p>)}
             <p className="mt-2">堂次 ID、時段、模板及付款紀錄維持原值。確認時會重新核對教練及所有拆組條件。</p>
-            {!preview.restore_available && <p className="mt-1">目前沒有經核實的歷史來源還原功能。</p>}
+            <p className="mt-1">{preview.restore_available ? `已核實完整原組 #${preview.restore_reservation_id}，將還原該組。` : '本次依明確堂次建立新組，逐堂保留原始來源。'}</p>
+            {!!preview.origins?.length && <details className="mt-2">
+              <summary>核對逐堂學員與原始來源（{preview.origins.length} 筆）</summary>
+              <ul className="mt-2 space-y-1 text-xs">{preview.origins.map(row => <li key={`${row.booking_id}-${row.original_member_id}`}>堂次 #{row.booking_id}／原組 #{row.original_reservation_id}／原始學員 #{row.original_member_id}／現行名額 #{row.logical_member_id}</li>)}</ul>
+            </details>}
           </div>
           {preview.blockers.length > 0 && <ul role="alert" className="list-disc space-y-1 rounded-lg bg-amber-50 p-3 pl-7 text-sm text-amber-900 dark:bg-amber-900/30 dark:text-amber-100">
             {preview.blockers.map(item => <li key={item.code}>{item.message}</li>)}
           </ul>}
           {preview.can_confirm && <label className="flex min-h-11 items-center gap-2 text-sm">
             <input type="checkbox" checked={acknowledged} disabled={busy} onChange={event => setAcknowledged(event.target.checked)} />
-            已核對新舊組、教練與付款影響，確認建立新獨立組
+            已核對新舊組、教練、學員來源與付款影響，確認{preview.restore_available ? '還原原組' : '建立新獨立組'}
           </label>}
         </div>}
         {error && <p role="alert" className="mt-3 rounded-lg bg-red-50 p-3 text-sm text-red-800 dark:bg-red-900/30 dark:text-red-100">{error}</p>}

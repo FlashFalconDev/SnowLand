@@ -10,7 +10,7 @@ import json
 
 from booking.insurance_identity import insurance_id_ready, normalize_id_number
 from booking.insurance_eligibility import insurance_operation_block, member_insurance_eligibility
-from booking.lesson_member_origins import origins_for_booking
+from booking.lesson_member_origins import live_origins, origins_for_booking
 from booking.models import (
     Booking, InsuranceIdentityCorrection, LearnerProfile, LessonMemberOrigin, MemberCourseDocumentRevision,
     MemberDetail, MemberWaiverSignature, OrderRevision,
@@ -57,11 +57,14 @@ def _document_key(member, tenant):
 
 
 @sensitive_variables()
-def _match_kind(left_profile, right_profile, left_document, right_document):
+def _match_kind(left_profile, right_profile, left_document, right_document, left_origins=(), right_origins=()):
     if left_profile and right_profile:
         return EVIDENCE_KIND if left_profile.pk == right_profile.pk else None
     if left_document and left_document == right_document:
         return DOCUMENT_EVIDENCE_KIND
+    if not left_document or not right_document or left_document == right_document:
+        if set(left_origins) & set(right_origins):
+            return 'current_place'
     return None
 
 
@@ -89,7 +92,20 @@ def _roster(reservation, rows, profiles, tenant):
     for member in rows:
         profile = _verified_profile(member, profiles, tenant.pk)
         document = _document_key(member, tenant)
-        if not profile and not document:
+        origins = list(live_origins().filter(logical_member=member, booking__reservation=reservation)
+                       .select_related('original_member'))
+        # A split-created logical place has no copied form. Its permanent
+        # original records supply identity evidence; unlinked old places do not.
+        split_ids = set(LessonMemberOrigin.objects.filter(logical_member=member,
+            revision__group_id=reservation.group_id, revision__reason__startswith='依目前堂次拆組／代班',
+        ).values_list('original_member_id', flat=True))
+        original_ids = {row.original_member_id for row in origins if
+                        row.evidence_kind == 'current_place' or row.original_member_id in split_ids}
+        if not profile and not document and original_ids:
+            documents = [_document_key(row.original_member, tenant) for row in origins if row.original_member_id in original_ids]
+            if documents and documents[0] and all(value == documents[0] for value in documents):
+                document = documents[0]
+        if not profile and not document and not original_ids:
             raise MergeBlocked('學員尚無可核實的同租戶學員檔案或原始身分證據，請先核對身分')
         if profile and profile.pk in used_profiles:
             raise MergeBlocked('同一學員檔案佔用多個名額，請先人工核對')
@@ -99,7 +115,7 @@ def _roster(reservation, rows, profiles, tenant):
             used_profiles.add(profile.pk)
         if document:
             used_documents.add(document[:2])
-        result[member.pk] = (profile, document)
+        result[member.pk] = (profile, document, original_ids)
     return result
 
 
@@ -150,6 +166,10 @@ def _lesson_origin_rows(group, reservation, bookings, logical_members, target_id
                 logical_profile = _verified_profile(logical, {logical.learner_id: logical.learner}, group.client_id)
                 if (_identity_conflict(original, logical) or not _match_kind(
                     original_profile, logical_profile, _document_key(original, group.client), _document_key(logical, group.client),
+                    {original.pk}, {original.pk} if not logical_profile and not _document_key(logical, group.client) and (
+                        row.evidence_kind == 'current_place' or LessonMemberOrigin.objects.filter(logical_member=logical,
+                            original_member=original, revision__group=group, revision__reason__startswith='依目前堂次拆組／代班').exists()
+                    ) else (),
                 )):
                     raise MergeBlocked('既有原始學員與現行學員身分有衝突，需先人工核對')
                 logical_id, kind = target_ids[row.logical_member_id]
@@ -212,10 +232,10 @@ def plan_reconciliation(group, source, target, member_rows, *, lock=False):
     matched_targets = set()
     for member in source_members:
         candidates = []
-        left_profile, left_document = left[member.pk]
+        left_profile, left_document, left_origins = left[member.pk]
         for counterpart in target_members:
-            right_profile, right_document = right[counterpart.pk]
-            kind = _match_kind(left_profile, right_profile, left_document, right_document)
+            right_profile, right_document, right_origins = right[counterpart.pk]
+            kind = _match_kind(left_profile, right_profile, left_document, right_document, left_origins, right_origins)
             if kind:
                 candidates.append((counterpart, kind))
         if len(candidates) != 1:
@@ -243,7 +263,7 @@ def plan_reconciliation(group, source, target, member_rows, *, lock=False):
         'groups': [{
             'reservation_id': reservation.pk,
             'dates': sorted({str(row.date) for row in bookings if row.reservation_id == reservation.pk}),
-            'members': [{'id': member.pk, 'name': profiles[member.learner_id].name if member.learner_id else member.insurance_data['full_name'],
+            'members': [{'id': member.pk, 'name': profiles[member.learner_id].name if member.learner_id else member.display_name,
                          'insurance_status': member.insurance_processing_status,
                          'insurance_completed': bool(member.insurance_completed_at),
                          'waiver_completed': bool(member.waiver_completed_at)}

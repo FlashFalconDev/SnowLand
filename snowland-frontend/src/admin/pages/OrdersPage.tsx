@@ -1789,9 +1789,9 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
       )}
       {singleReschedule.dialog}
       {groupSplit && <GroupSplitDialog orderId={order.id} reservation={groupSplit.reservation} label={groupSplit.label}
-        onClose={() => setGroupSplit(null)} onConfirmed={() => {
+        onClose={() => setGroupSplit(null)} onConfirmed={result => {
           setGroupSplit(null)
-          notify.success('已拆組。請手動重新開啟訂單查看新組。')
+          notify.success(`已拆組：原組 #${result.source_reservation_id}，${result.restored_original_group ? '還原原組' : '新組'} #${result.new_reservation_id}。請手動重新開啟訂單。`)
           onClose()
         }} />}
       {groupMerge && <GroupMergeDialog sourceLabel={groupMerge.label} targets={groupMerge.targets} busy={confirmGroupMerge.isPending || previewMemberReconcile.isPending || confirmMemberReconcile.isPending}

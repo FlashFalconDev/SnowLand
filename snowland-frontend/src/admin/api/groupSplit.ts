@@ -21,6 +21,8 @@ export type GroupSplitPreview = {
   can_confirm: boolean
   preview_token?: string
   restore_available: boolean
+  restore_reservation_id: number | null
+  origins: { booking_id: number; logical_member_id: number; original_member_id: number; original_reservation_id: number }[]
 }
 
 export async function previewGroupSplit(orderId: number, reservationId: number, bookingIds: number[], coachId: number | null) {
@@ -33,5 +35,5 @@ export async function previewGroupSplit(orderId: number, reservationId: number, 
 export async function confirmGroupSplit(orderId: number, previewToken: string) {
   return await adminApi.post(`/orders/${orderId}/group-split/`, {
     action: 'confirm', confirmed: true, preview_token: previewToken,
-  })
+  }) as unknown as { data: { source_reservation_id: number; new_reservation_id: number; restored_original_group: boolean } }
 }
