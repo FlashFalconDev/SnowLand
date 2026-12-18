@@ -165,11 +165,11 @@ function SiteHeader({
     <>
       <div className="fixed top-0 left-0 z-50 w-full">
       {showAnnouncement && (
-        <div role="region" aria-label={t('網站公告')} className="relative flex min-h-10 items-center justify-center bg-[#303030] py-2 pl-3 pr-12 text-center text-xs leading-4 text-white">
-          <div className="flex flex-col items-center gap-1 sm:flex-row sm:flex-wrap sm:justify-center sm:gap-x-4">
+        <div role="region" aria-label={t('網站公告')} className="relative flex min-h-11 items-center justify-center bg-[#303030] py-2 pl-3 pr-12 text-center text-xs leading-4 text-white">
+          <div className="site-announcement-messages w-full min-w-0">
             {announcements.map(message => <p key={message}>{t(message)}</p>)}
           </div>
-          <button type="button" onClick={dismissAnnouncement} aria-label={t('關閉公告')} className="absolute right-0 top-1/2 flex min-h-11 min-w-11 -translate-y-1/2 items-center justify-center focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-4">
+          <button type="button" onClick={dismissAnnouncement} aria-label={t('關閉公告')} className="absolute right-0 top-1/2 flex min-h-11 min-w-11 -translate-y-1/2 items-center justify-center focus-visible:outline focus-visible:outline-2 focus-visible:outline-white focus-visible:-outline-offset-4">
             <span aria-hidden="true" className="text-xl leading-none">×</span>
           </button>
         </div>
