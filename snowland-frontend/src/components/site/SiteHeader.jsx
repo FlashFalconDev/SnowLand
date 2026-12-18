@@ -1,5 +1,5 @@
 import { useClientInfo } from '../../hooks/useClient';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link as RouterLink, useLocation } from 'react-router-dom';
 import SiteLink from './SiteLink';
 import { AnimatePresence, motion } from 'framer-motion';
@@ -98,6 +98,21 @@ function SiteHeader({
   });
   const announcements = announcementMessages.filter(message => message.trim());
   const showAnnouncement = isPublicSnowland && !announcementDismissed && announcements.length > 0;
+  const announcementRef = useRef(null);
+  useLayoutEffect(() => {
+    const announcement = announcementRef.current;
+    if (!announcement) return;
+
+    const root = document.documentElement;
+    const updateHeight = () => root.style.setProperty('--site-announcement-height', `${announcement.getBoundingClientRect().height}px`);
+    updateHeight();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(updateHeight);
+    observer?.observe(announcement);
+    return () => {
+      observer?.disconnect();
+      root.style.removeProperty('--site-announcement-height');
+    };
+  }, [showAnnouncement]);
   const dismissAnnouncement = () => {
     setAnnouncementDismissed(true);
     try { window.sessionStorage.setItem(announcementStorageKey, '1'); } catch { /* keep the current view closed */ }
@@ -163,9 +178,9 @@ function SiteHeader({
 
   return (
     <>
-      <div className="fixed top-0 left-0 z-50 w-full">
+      <div className={`fixed top-0 left-0 z-50 w-full${showAnnouncement ? ' site-header-with-announcement' : ''}`}>
       {showAnnouncement && (
-        <div role="region" aria-label={t('網站公告')} className="relative flex min-h-11 items-center justify-center bg-[#303030] py-2 pl-3 pr-12 text-center text-xs leading-4 text-white">
+        <div ref={announcementRef} role="region" aria-label={t('網站公告')} className="relative flex min-h-11 items-center justify-center bg-[#303030] py-2 pl-3 pr-12 text-center text-xs leading-4 text-white">
           <div className="site-announcement-messages w-full min-w-0">
             {announcements.map(message => <p key={message}>{t(message)}</p>)}
           </div>

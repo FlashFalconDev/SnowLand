@@ -117,6 +117,19 @@ html:has(.admin-shell), body:has(.admin-shell), #root:has(.admin-shell) {
   }
 }
 
+/* Preserve the mobile page and anchor spacing when the fixed announcement wraps. */
+@media (max-width: 767px) {
+  .site-header-with-announcement ~ main.pt-28 {
+    padding-top: calc(7rem + var(--site-announcement-height, 0px));
+  }
+  .site-header-with-announcement ~ main.pt-32 {
+    padding-top: calc(8rem + var(--site-announcement-height, 0px));
+  }
+  html:has(.site-header-with-announcement) {
+    scroll-padding-top: var(--site-announcement-height, 0px);
+  }
+}
+
 .faq-content p + p { margin-top: 0.75rem; }
 .faq-content ul { margin: 0; padding-left: 1.25rem; list-style: disc; }
 .faq-content li + li { margin-top: 0.4rem; }
