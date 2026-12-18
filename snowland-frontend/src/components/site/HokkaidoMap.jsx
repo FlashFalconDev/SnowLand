@@ -183,10 +183,10 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
   return (
     <div
       ref={mapRef}
-      className="relative w-full overflow-hidden rounded-sm border-0 bg-transparent"
+      className="relative w-full rounded-sm border-0 bg-transparent"
     >
       <div
-        className="relative aspect-[16/9] w-full bg-transparent"
+        className="relative aspect-[16/9] w-full overflow-hidden rounded-sm bg-transparent"
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
@@ -316,42 +316,42 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
           </svg>
         )}
 
-        {activeResort && (
-          <div
-            className={`hidden md:block absolute bottom-6 right-6 z-20 w-72 rounded-sm border border-white/70 bg-white/90 p-4 text-[#1f2937] shadow-[0_16px_30px_rgba(15,23,42,0.18)] backdrop-blur transition-all duration-300 ease-out ${
-              isCardVisible ? "opacity-100 translate-y-0" : "opacity-0 translate-y-2"
-            }`}
-            ref={cardRef}
-          >
-            {activeResort.region && (
-              <div className="text-xs font-semibold tracking-[0.3em] uppercase text-[#94a3b8]">
-                {t(activeResort.region)}
-              </div>
-            )}
-            <div className="mt-2 text-lg font-semibold font-display">
-              {activeResort.nameChinese}
-            </div>
-            <div className="text-sm text-[#64748b]">{activeResort.nameEnglish}</div>
-            <div className="mt-3 flex flex-wrap gap-2">
-              {activeResort.tags.map((tag) => (
-                <span
-                  key={tag}
-                  className="rounded-full bg-[#e2e8f0] px-3 py-1 text-xs font-semibold text-[#475569]"
-                >
-                  {t(tag)}
-                </span>
-              ))}
-            </div>
-            <SiteLink
-              to={activeRoute}
-              className="mt-4 inline-flex w-full items-center justify-center rounded-full border border-[#1f2937] px-4 py-2 text-sm font-semibold text-[#1f2937] transition-colors duration-200 hover:bg-[#1f2937] hover:text-white"
-            >{t("查看雪場資訊")}</SiteLink>
-          </div>
-        )}
       </div>
       {activeResort && (
         <div
-          className={`md:hidden w-full border-t border-[#e2e8f0] bg-white/90 p-4 text-[#1f2937] transition-all duration-300 ease-out ${
+          className={`hidden md:block absolute bottom-6 right-6 z-20 w-72 rounded-sm border border-white/70 bg-white/90 p-4 text-[#1f2937] shadow-[0_16px_30px_rgba(15,23,42,0.18)] backdrop-blur transition-all duration-300 ease-out ${
+            isCardVisible ? "opacity-100 translate-y-0" : "opacity-0 translate-y-2"
+          }`}
+          ref={cardRef}
+        >
+          {activeResort.region && (
+            <div className="text-xs font-semibold tracking-[0.3em] uppercase text-[#94a3b8]">
+              {t(activeResort.region)}
+            </div>
+          )}
+          <div className="mt-2 text-lg font-semibold font-display">
+            {activeResort.nameChinese}
+          </div>
+          <div className="text-sm text-[#64748b]">{activeResort.nameEnglish}</div>
+          <div className="mt-3 flex flex-wrap gap-2">
+            {activeResort.tags.map((tag) => (
+              <span
+                key={tag}
+                className="rounded-full bg-[#e2e8f0] px-3 py-1 text-xs font-semibold text-[#475569]"
+              >
+                {t(tag)}
+              </span>
+            ))}
+          </div>
+          <SiteLink
+            to={activeRoute}
+            className="mt-4 inline-flex w-full items-center justify-center rounded-full border border-[#1f2937] px-4 py-2 text-sm font-semibold text-[#1f2937] transition-colors duration-200 hover:bg-[#1f2937] hover:text-white"
+          >{t("查看雪場資訊")}</SiteLink>
+        </div>
+      )}
+      {activeResort && (
+        <div
+          className={`md:hidden w-full rounded-sm border-t border-[#e2e8f0] bg-white/90 p-4 text-[#1f2937] shadow-[0_16px_30px_rgba(15,23,42,0.18)] transition-all duration-300 ease-out ${
             isCardVisible ? "opacity-100 translate-y-0" : "opacity-0 translate-y-2"
           }`}
         >

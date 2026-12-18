@@ -15,6 +15,12 @@ for(const language of ['en','ja']){
  assert.ok(html.includes(language==='en'?'Zoom in on map':'地図を拡大'))
  assert.ok(html.includes(language==='en'?'Northern Hokkaido':'道北'))
  assert.ok(html.includes('QA自訂雪場')&&html.includes('QA自訂標籤'))
+ const doc=new (req('jsdom').JSDOM)(html).window.document;
+ const viewport=doc.querySelector('[class*="aspect-[16/9]"]');
+ assert.ok(viewport.classList.contains('overflow-hidden'));
+ const cards=[...doc.querySelectorAll('div')].filter(node=>node.classList.contains('shadow-[0_16px_30px_rgba(15,23,42,0.18)]'));
+ assert.equal(cards.length,2,'Both responsive cards have the same shadow');
+ for(const card of cards){assert.ok(!card.closest('.overflow-hidden'),'Card shadow must be outside the clipped zoom viewport')}
  const locale=require('./helpers/site-locale-harness.cjs')(React,language)
  for(const tag of knownTags){const translated=locale.translateSiteText(language,tag);assert.notEqual(translated,tag,language+' catalog tag '+tag);assert.ok(html.includes(translated))}
  const zoom=all(tree,n=>n.type==='button'&&n.props['aria-label']===(language==='en'?'Zoom in on map':'地図を拡大'))[0]
