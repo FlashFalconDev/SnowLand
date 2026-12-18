@@ -35,6 +35,22 @@ assert.ok(list.includes('href="/guides/articles/501"'));assert.ok(list.includes(
 assert.ok(render('src/pages/site/GuidesCollectionPage.jsx',{query:'category='+encodeURIComponent('親子滑雪')}).includes('QA新文章'))
 const detail=render('src/pages/site/GuideArticlePage.jsx')
 assert.ok(detail.includes('QA完整內文'));assert.ok(detail.includes('QA新文章'));assert.ok(detail.includes('親子滑雪'));assert.ok(detail.includes('返回文章列表'))
+assert.ok(!detail.includes('guide-article-toc'));
+const legacyWithHeadings=render('src/pages/site/GuideArticlePage.jsx',{items:[{...row,metadata:{...row.metadata,blocks:[
+ {type:'heading',text:'\u96ea\u5834',level:2}, {type:'paragraph',text:'body'},
+ {type:'heading',text:'\u96ea\u5834',level:3}, {type:'heading',text:'\u4ea4\u901a',level:4,id:'\u820a\u9328\u9ede'},
+ {type:'heading',text:'  '}
+]}}]});
+const legacyDoc=new (req('jsdom').JSDOM)(legacyWithHeadings).window.document;
+const legacyLinks=[...legacyDoc.querySelectorAll('#guide-article-toc a')];
+assert.equal(legacyLinks.length,3);
+assert.equal(new Set(legacyLinks.map(link=>link.hash)).size,3);
+for(const link of legacyLinks){
+ const target=legacyDoc.getElementById(decodeURIComponent(link.hash.slice(1)));
+ assert.ok(target);assert.equal(target.textContent,link.textContent);
+ assert.ok(target.classList.contains('scroll-mt-24'));
+}
+assert.equal(legacyDoc.getElementById('\u820a\u9328\u9ede').tagName,'H4');
 const rich=render('src/pages/site/GuideArticlePage.jsx',{items:[{...row,metadata:{...row.metadata,blocks:[],article:{html:'<h2>原標題</h2><p>原完整正文</p><table><tr><td>原表格</td></tr></table><iframe src="https://www.youtube.com/embed/ouVZgVr3HJ4" title="影片" loading="lazy"></iframe><img src="/qa.jpg" loading="lazy">'}}}]})
 assert.ok(rich.includes('<table tabindex="0">'));assert.ok(rich.includes('原完整正文'));assert.ok(rich.includes('youtube.com/embed/ouVZgVr3HJ4'));assert.ok(rich.includes('imported-guide'))
 assert.ok(rich.includes('表格可左右滑動'))

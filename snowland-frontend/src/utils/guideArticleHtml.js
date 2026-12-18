@@ -31,3 +31,25 @@ export function prepareGuideArticleHtml(original = '') {
     });
   return {html,toc};
 }
+
+/** Reuse editor block IDs when present; older headings use deterministic section IDs. */
+export function prepareGuideArticleBlocks(blocks = []) {
+  const headings = blocks.flatMap((block, index) => {
+    if (block?.type !== 'heading' || typeof block.text !== 'string' || !block.text.trim()) return [];
+    const label = block.text.trim();
+    const level = block.level === 3 || block.level === 4 ? block.level : 2;
+    const id = typeof block.id === 'string' ? block.id.trim() : '';
+    return [{index, id, label, level}];
+  });
+  const reserved = new Set(['guide-article-toc', ...headings.map(section => section.id)]);
+  const used = new Set(['guide-article-toc']);
+  let counter = 0;
+  return headings.map(section => {
+    let {id} = section;
+    if (!id || used.has(id)) {
+      do { id = `guide-section-${++counter}`; } while (reserved.has(id));
+    }
+    used.add(id);
+    return {...section, id};
+  });
+}
