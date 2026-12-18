@@ -350,6 +350,30 @@ class GroupSplitTests(SplitSetup, TestCase):
         self.assertEqual(set(members_for_booking(self.second)), set(members))
         self.assertEqual(LessonMemberOrigin.objects.count(), 12)
 
+    def test_locked_jpy_rate_and_received_settlement_survive_split(self):
+        from Resorts.models import PaymentAccount, PaymentCurrencySettings
+        from booking.currency import initialize_order_currency, received_settlement_summary, settlement_summary
+        config = PaymentCurrencySettings.objects.create(client=self.tenant, jpy_enabled=True, jpy_per_twd='4.5')
+        PaymentAccount.objects.create(client=self.tenant, name='Synthetic JPY', currency='JPY', bank_name='QA bank',
+            bank_branch='QA branch', account_number='QA-ONLY', account_holder='QA holder')
+        initialize_order_currency(self.group, 'JPY', expected_rate='4.5')
+        before_currency = self.group.currency_snapshot.copy()
+        before_due = settlement_summary(self.group)
+        receipt = {**before_due, 'confirmed_at': timezone.now().isoformat()}
+        Payment.objects.filter(pk=self.payment.pk).update(status='paid', DataJSON={'settlement': receipt})
+        before_payment = Payment.objects.filter(pk=self.payment.pk).values().get()
+        config.jpy_per_twd = '9'
+        config.save(update_fields=['jpy_per_twd'])
+        preview = self.preview()
+        self.assertTrue(preview['can_confirm'], preview)
+        self.assertEqual(self.confirm(preview['preview_token']).status_code, 200)
+        self.group.refresh_from_db()
+        self.assertEqual(self.group.currency_snapshot, before_currency)
+        self.assertEqual(settlement_summary(self.group), before_due)
+        self.assertEqual(received_settlement_summary(self.group), before_due)
+        self.assertEqual(before_due['amount'], 18900)
+        self.assertEqual(Payment.objects.filter(pk=self.payment.pk).values().get(), before_payment)
+
     def test_verified_designation_and_referral_preserve_actual_payroll(self):
         from Coach.models import CoachPayRule
         from Coach.payroll import calculate_payroll_statement
