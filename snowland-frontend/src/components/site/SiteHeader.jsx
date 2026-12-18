@@ -175,12 +175,12 @@ function SiteHeader({
         </div>
       )}
       <MotionHeader
-        initial={{ opacity: 0, y: -20 }}
+        initial={isPublicSnowland ? false : { opacity: 0, y: -20 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.8, ease: "easeOut" }}
         className={`relative w-full box-border flex justify-between items-center transition-all duration-300 motion-reduce:transition-none ${
           isNavCompact
-            ? "bg-white/95 text-[#1f2937] shadow-md backdrop-blur px-4 md:px-8 py-3"
+            ? `bg-white/95 text-[#1f2937] shadow-md backdrop-blur px-4 md:px-8 ${isPublicSnowland ? "py-2" : "py-3"}`
             : useDarkText
               ? "bg-transparent text-[#1f2937] px-4 sm:px-6 md:px-8 py-6"
               : "bg-transparent text-white px-4 sm:px-6 md:px-8 py-6"
@@ -189,13 +189,13 @@ function SiteHeader({
         <SiteLink
           to="/"
           ref={homeLinkRef}
-          className={`shrink-0 transition-all duration-300 ${isNavCompact ? `${isPublicSnowland ? "w-24 sm:w-28" : "w-28"} md:w-32` : `${isPublicSnowland ? "w-24 sm:w-32" : "w-28 sm:w-32"} md:w-40 lg:w-48`}`}
+          className={`shrink-0 transition-all duration-300 motion-reduce:transition-none ${isNavCompact ? `${isPublicSnowland ? "w-24 sm:w-28" : "w-28"} md:w-32` : `${isPublicSnowland ? "w-24 sm:w-32" : "w-28 sm:w-32"} md:w-40 lg:w-48`}`}
           aria-label={`${siteName} home`}
         >
           {clientInfo?.logo_url || !clientCode || clientCode === 'snowland' ? <img loading="eager" decoding="async"
             src={clientInfo?.logo_url || (isNavCompact || forceLogoColor ? logoColor : logo)}
             alt={siteName}
-            className={`w-full h-auto ${isNavCompact || forceLogoColor ? "opacity-100" : "drop-shadow-md opacity-90"} transition-opacity duration-300`}
+            className={`w-full h-auto ${isNavCompact || forceLogoColor ? "opacity-100" : "drop-shadow-md opacity-90"} transition-opacity duration-300 motion-reduce:transition-none`}
           /> : <span className="font-semibold">{clientName}</span>}
         </SiteLink>
 
