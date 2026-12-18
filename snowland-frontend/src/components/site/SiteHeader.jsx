@@ -83,6 +83,7 @@ function SiteHeader({
     {label:'預約流程',to:'/course/how-to-book'},
   ];
   const pathParts = location.pathname.replace(/\/+$/, '').split('/');
+  const isPublicSnowland = clientCode === "snowland" && !["booking", "membership", "history", "payment", "privacy", "terms", "cancellation-policy", "console"].includes(pathParts[2]);
   const isHome = location.pathname === "/" || (pathParts.length === 2 && pathParts[0] === '');
   const trackCompactState = forceTransparent || isHome;
   const isNavCompact = forceCompact || (trackCompactState ? isScrollCompact : true);
@@ -157,7 +158,7 @@ function SiteHeader({
       >
         <SiteLink
           to="/"
-          className={`shrink-0 transition-all duration-300 ${isNavCompact ? "w-28 md:w-32" : "w-28 sm:w-32 md:w-40 lg:w-48"}`}
+          className={`shrink-0 transition-all duration-300 ${isNavCompact ? `${isPublicSnowland ? "w-24 sm:w-28" : "w-28"} md:w-32` : `${isPublicSnowland ? "w-24 sm:w-32" : "w-28 sm:w-32"} md:w-40 lg:w-48`}`}
           aria-label={`${siteName} home`}
         >
           {clientInfo?.logo_url || !clientCode || clientCode === 'snowland' ? <img loading="eager" decoding="async"
@@ -167,9 +168,9 @@ function SiteHeader({
           /> : <span className="font-semibold">{clientName}</span>}
         </SiteLink>
 
-        <nav className={`hidden xl:flex ${isNavCompact?'flex-row items-center gap-4':'flex-col items-end gap-3'}`}>
-            <div className={`relative flex items-center justify-end gap-3 ${isNavCompact?'self-center':'self-end'}`}>
-              <SiteLanguageSelect darkText={useDarkText}/>
+        <nav className={`hidden xl:flex ${isPublicSnowland ? "flex-col items-end gap-1" : isNavCompact ? "flex-row items-center gap-4" : "flex-col items-end gap-3"}`}>
+            <div className={`relative flex items-center justify-end gap-3 ${!isPublicSnowland && isNavCompact ? "self-center" : "self-end"}`}>
+              <SiteLanguageSelect darkText={useDarkText} inline={isPublicSnowland}/>
               {memberAuthenticated && (
                 <div className="flex items-center gap-3">
                   <SiteLink
@@ -336,7 +337,8 @@ function SiteHeader({
           </div>
         </nav>
 
-        <div className="xl:hidden flex shrink-0 items-center gap-2 sm:gap-3">
+        <div className={`xl:hidden flex shrink-0 items-center ${isPublicSnowland ? "gap-1" : "gap-2"} sm:gap-3`}>
+          {isPublicSnowland && !memberAuthenticated && <SiteLanguageSelect darkText={useDarkText} inline/>}
           {memberAuthenticated && (
             <div className="flex items-center gap-2 sm:gap-3">
               <SiteLink
