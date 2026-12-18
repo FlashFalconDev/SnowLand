@@ -351,7 +351,7 @@ function CoachPage() {
   const cashVideoSlideRefs = useRef([]);
   const cashCoachStackSectionRef = useRef(null);
   const cashReviewPreviewRefs = useRef({});
-  const [cashVideoActiveIndex, setCashVideoActiveIndex] = useState(0);
+  const [cashVideoScrollEdges, setCashVideoScrollEdges] = useState({ atStart: true, atEnd: true });
   const [cashVideoScrollProgress, setCashVideoScrollProgress] = useState(0);
   const [selectedCashReview, setSelectedCashReview] = useState(null);
   const [selectedCashReviewPhoto, setSelectedCashReviewPhoto] = useState(null);
@@ -609,27 +609,18 @@ function CoachPage() {
 
     const updateCarouselState = () => {
       rafId = 0;
-      const slides = cashVideoSlideRefs.current;
       const maxScrollLeft = Math.max(node.scrollWidth - node.clientWidth, 0);
       const nextProgress = maxScrollLeft > 0 ? node.scrollLeft / maxScrollLeft : 1;
-      const centerPoint = node.scrollLeft + node.clientWidth / 2;
-      let nextIndex = 0;
-
-      slides.forEach((slide, index) => {
-        if (!slide) return;
-        const slideStart = slide.offsetLeft;
-        const slideEnd = slideStart + slide.offsetWidth;
-        if (centerPoint >= slideStart && centerPoint < slideEnd) {
-          nextIndex = index;
-        }
-      });
-
+      const atStart = node.scrollLeft <= 1;
+      const atEnd = node.scrollLeft >= maxScrollLeft - 1;
       const clampedProgress = Math.min(1, Math.max(0, nextProgress));
 
       setCashVideoScrollProgress((current) =>
         Math.abs(current - clampedProgress) < 0.002 ? current : clampedProgress
       );
-      setCashVideoActiveIndex((current) => (current === nextIndex ? current : nextIndex));
+      setCashVideoScrollEdges((current) =>
+        current.atStart === atStart && current.atEnd === atEnd ? current : { atStart, atEnd }
+      );
     };
 
     const requestUpdate = () => {
@@ -654,22 +645,22 @@ function CoachPage() {
     const node = cashVideoCarouselRef.current;
     if (!node) return;
 
-    const nextIndex = Math.max(
-      0,
-      Math.min(cashVideoActiveIndex + direction, cashVideoSlides.length - 1)
-    );
-    const slide = cashVideoSlideRefs.current[nextIndex];
-    if (!slide) return;
     const maxScrollLeft = Math.max(node.scrollWidth - node.clientWidth, 0);
-    const targetProgress = maxScrollLeft > 0 ? slide.offsetLeft / maxScrollLeft : 1;
-    const clampedProgress = Math.min(1, Math.max(0, targetProgress));
+    const currentLeft = node.scrollLeft;
+    const viewportLeft = node.getBoundingClientRect().left + node.clientLeft;
+    const positions = cashVideoSlideRefs.current.filter(Boolean).map((slide) => {
+      const left = slide.getBoundingClientRect().left - viewportLeft + currentLeft;
+      return Math.min(maxScrollLeft, Math.max(0, left));
+    });
+    // Choose the next reachable snap position in the requested direction.
+    const targetLeft = direction < 0
+      ? positions.reverse().find((left) => left < currentLeft - 1) ?? 0
+      : positions.find((left) => left > currentLeft + 1) ?? maxScrollLeft;
 
     node.scrollTo({
-      left: slide.offsetLeft,
+      left: targetLeft,
       behavior: prefersReducedMotion() ? "auto" : "smooth",
     });
-    setCashVideoActiveIndex(nextIndex);
-    setCashVideoScrollProgress(clampedProgress);
   };
 
   const groupTeachingQuoteBlocks = (lines) => {
@@ -1289,7 +1280,7 @@ function CoachPage() {
                   <button
                     type="button"
                     onClick={() => scrollCashVideoCarousel(-1)}
-                    disabled={cashVideoActiveIndex === 0}
+                    disabled={cashVideoScrollEdges.atStart}
                     aria-label={t("上一部影片")}
                     className="inline-flex min-h-11 min-w-11 items-center justify-center text-[#1f2937] transition-colors hover:text-[#2b5f8f] disabled:cursor-not-allowed disabled:text-[#cbd5e1]"
                   >
@@ -1309,7 +1300,7 @@ function CoachPage() {
                   <button
                     type="button"
                     onClick={() => scrollCashVideoCarousel(1)}
-                    disabled={cashVideoActiveIndex === cashVideoSlides.length - 1}
+                    disabled={cashVideoScrollEdges.atEnd}
                     aria-label={t("下一部影片")}
                     className="inline-flex min-h-11 min-w-11 items-center justify-center text-[#1f2937] transition-colors hover:text-[#2b5f8f] disabled:cursor-not-allowed disabled:text-[#cbd5e1]"
                   >
