@@ -1,5 +1,5 @@
 import { useClientInfo } from '../../hooks/useClient';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link as RouterLink, useLocation } from 'react-router-dom';
 import SiteLink from './SiteLink';
 import { AnimatePresence, motion } from 'framer-motion';
@@ -44,6 +44,13 @@ function MemberAvatarIcon({ src }) {
   );
 }
 
+// Public announcement copy supplied with the approved 2026–27 site design.
+const announcementMessages = [
+  'SnowLand 2026–27 雪季課程預約中，歡迎查看課程資訊',
+  '北海道官方許可中文滑雪學校',
+];
+const announcementStorageKey = 'snowland.announcement.2627.dismissed';
+
 function SiteHeader({
   forceTransparent = false,
   forceDarkText = false,
@@ -52,6 +59,7 @@ function SiteHeader({
   memberAvatarSrc = "",
   hideBookingCta = false,
   forceCompact = false,
+  priceCurrencyControl = null,
 }) {
   const {clientCode,clientInfo,clientName}=useClientInfo();
   const siteName = clientCode ? clientName : 'SnowLand';
@@ -83,6 +91,34 @@ function SiteHeader({
     {label:'預約流程',to:'/course/how-to-book'},
   ];
   const pathParts = location.pathname.replace(/\/+$/, '').split('/');
+  const isPublicSnowland = clientCode === "snowland" && !["booking", "membership", "history", "payment", "privacy", "terms", "cancellation-policy", "console"].includes(pathParts[2]);
+  const homeLinkRef = useRef(null);
+  const [announcementDismissed, setAnnouncementDismissed] = useState(() => {
+    try { return window.sessionStorage.getItem(announcementStorageKey) === '1'; }
+    catch { return false; }
+  });
+  const announcements = announcementMessages.filter(message => message.trim());
+  const showAnnouncement = isPublicSnowland && !announcementDismissed && announcements.length > 0;
+  const announcementRef = useRef(null);
+  useLayoutEffect(() => {
+    const announcement = announcementRef.current;
+    if (!announcement) return;
+
+    const root = document.documentElement;
+    const updateHeight = () => root.style.setProperty('--site-announcement-height', `${announcement.getBoundingClientRect().height}px`);
+    updateHeight();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(updateHeight);
+    observer?.observe(announcement);
+    return () => {
+      observer?.disconnect();
+      root.style.removeProperty('--site-announcement-height');
+    };
+  }, [showAnnouncement]);
+  const dismissAnnouncement = () => {
+    setAnnouncementDismissed(true);
+    try { window.sessionStorage.setItem(announcementStorageKey, '1'); } catch { /* keep the current view closed */ }
+    homeLinkRef.current?.focus();
+  };
   const isHome = location.pathname === "/" || (pathParts.length === 2 && pathParts[0] === '');
   const trackCompactState = forceTransparent || isHome;
   const isNavCompact = forceCompact || (trackCompactState ? isScrollCompact : true);
@@ -143,13 +179,24 @@ function SiteHeader({
 
   return (
     <>
+      <div className={`fixed top-0 left-0 z-50 w-full${showAnnouncement ? ' site-header-with-announcement' : ''}`}>
+      {showAnnouncement && (
+        <div ref={announcementRef} role="region" aria-label={t('網站公告')} className="relative flex min-h-11 items-center justify-center bg-[#303030] py-2 pl-3 pr-12 text-center text-xs leading-4 text-white">
+          <div className="site-announcement-messages w-full min-w-0">
+            {announcements.map(message => <p key={message}>{t(message)}</p>)}
+          </div>
+          <button type="button" onClick={dismissAnnouncement} aria-label={t('關閉公告')} className="absolute right-0 top-1/2 flex min-h-11 min-w-11 -translate-y-1/2 items-center justify-center focus-visible:outline focus-visible:outline-2 focus-visible:outline-white focus-visible:-outline-offset-4">
+            <span aria-hidden="true" className="text-xl leading-none">×</span>
+          </button>
+        </div>
+      )}
       <MotionHeader
-        initial={{ opacity: 0, y: -20 }}
+        initial={isPublicSnowland ? false : { opacity: 0, y: -20 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.8, ease: "easeOut" }}
-        className={`fixed top-0 left-0 w-full box-border z-50 flex justify-between items-center transition-all duration-300 ${
+        className={`relative w-full box-border flex justify-between items-center transition-all duration-300 motion-reduce:transition-none ${
           isNavCompact
-            ? "bg-white/95 text-[#1f2937] shadow-md backdrop-blur px-4 md:px-8 py-3"
+            ? `bg-white/95 text-[#1f2937] shadow-md backdrop-blur px-4 md:px-8 ${isPublicSnowland ? "py-2" : "py-3"}`
             : useDarkText
               ? "bg-transparent text-[#1f2937] px-4 sm:px-6 md:px-8 py-6"
               : "bg-transparent text-white px-4 sm:px-6 md:px-8 py-6"
@@ -157,19 +204,21 @@ function SiteHeader({
       >
         <SiteLink
           to="/"
-          className={`shrink-0 transition-all duration-300 ${isNavCompact ? "w-28 md:w-32" : "w-28 sm:w-32 md:w-40 lg:w-48"}`}
+          ref={homeLinkRef}
+          className={`shrink-0 transition-all duration-300 motion-reduce:transition-none ${isNavCompact ? `${isPublicSnowland ? "w-24 sm:w-28" : "w-28"} md:w-32` : `${isPublicSnowland ? "w-24 sm:w-32" : "w-28 sm:w-32"} md:w-40 lg:w-48`}`}
           aria-label={`${siteName} home`}
         >
           {clientInfo?.logo_url || !clientCode || clientCode === 'snowland' ? <img loading="eager" decoding="async"
             src={clientInfo?.logo_url || (isNavCompact || forceLogoColor ? logoColor : logo)}
             alt={siteName}
-            className={`w-full h-auto ${isNavCompact || forceLogoColor ? "opacity-100" : "drop-shadow-md opacity-90"} transition-opacity duration-300`}
+            className={`w-full h-auto ${isNavCompact || forceLogoColor ? "opacity-100" : "drop-shadow-md opacity-90"} transition-opacity duration-300 motion-reduce:transition-none`}
           /> : <span className="font-semibold">{clientName}</span>}
         </SiteLink>
 
-        <nav className={`hidden xl:flex ${isNavCompact?'flex-row items-center gap-4':'flex-col items-end gap-3'}`}>
-            <div className={`relative flex items-center justify-end gap-3 ${isNavCompact?'self-center':'self-end'}`}>
-              <SiteLanguageSelect darkText={useDarkText}/>
+        <nav className={`hidden xl:flex ${isPublicSnowland ? "flex-col items-end gap-1" : isNavCompact ? "flex-row items-center gap-4" : "flex-col items-end gap-3"}`}>
+            <div className={`relative flex items-center justify-end gap-3 ${!isPublicSnowland && isNavCompact ? "self-center" : "self-end"}`}>
+              <SiteLanguageSelect darkText={useDarkText} inline={isPublicSnowland}/>
+              {isPublicSnowland && priceCurrencyControl}
               {memberAuthenticated && (
                 <div className="flex items-center gap-3">
                   <SiteLink
@@ -336,7 +385,8 @@ function SiteHeader({
           </div>
         </nav>
 
-        <div className="xl:hidden flex shrink-0 items-center gap-2 sm:gap-3">
+        <div className={`xl:hidden flex shrink-0 items-center ${isPublicSnowland ? "gap-1" : "gap-2"} sm:gap-3`}>
+          {isPublicSnowland && !memberAuthenticated && <SiteLanguageSelect darkText={useDarkText} inline/>}
           {memberAuthenticated && (
             <div className="flex items-center gap-2 sm:gap-3">
               <SiteLink
@@ -380,6 +430,7 @@ function SiteHeader({
           </button>
         </div>
       </MotionHeader>
+      </div>
       <AnimatePresence>
         {isMobileMenuOpen && (
           <>
@@ -457,6 +508,10 @@ function SiteHeader({
                   LANGUAGE
                 </p>
                 <div className="mt-4"><SiteLanguageSelect/></div>
+                {isPublicSnowland && priceCurrencyControl && <div className="mt-4 space-y-2 text-[#1f2937]">
+                  <p className="text-xs font-semibold">{t('課程參考幣別')}</p>
+                  {priceCurrencyControl}
+                </div>}
               </div>
               <div className="mt-8 flex flex-col items-start gap-3">
                 {!memberAuthenticated && (

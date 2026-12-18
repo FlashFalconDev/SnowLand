@@ -5,7 +5,7 @@ const defaults=JSON.parse(fs.readFileSync(path.join(__dirname,'../../snowland/Cl
 function findAll(node,p,result=[]){if(!node||typeof node!=='object')return result;if(p(node))result.push(node);for(const c of React.Children.toArray(node.props?.children))findAll(c,p,result);return result}
 function setup(extra={}){
  const state=[];let index=0,retries=0
- const react={...React,createContext:defaultValue=>({defaultValue}),useContext:context=>context.defaultValue,useEffect(){},useRef:()=>({current:null}),useState:initial=>{const i=index++;if(!(i in state))state[i]=typeof initial==='function'?initial():initial;return[state[i],v=>state[i]=typeof v==='function'?v(state[i]):v]}}
+ const react={...React,createContext:defaultValue=>({defaultValue}),useContext:context=>context.defaultValue,useEffect(){},useLayoutEffect(){},useRef:()=>({current:null}),useState:initial=>{const i=index++;if(!(i in state))state[i]=typeof initial==='function'?initial():initial;return[state[i],v=>state[i]=typeof v==='function'?v(state[i]):v]}}
  const actualModules={}
  function loadLocaleModule(name){
    if(actualModules[name])return actualModules[name]
