@@ -5268,6 +5268,121 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
             create_holds(link, [(slot, resort) for slot, resort, _ in slots], request.user)
         return Response(serializer.data, status=201, headers=self.get_success_headers(serializer.data))
 
+    def _auto_yield_input(self, request):
+        from dataclasses import replace
+
+        from booking.api_views import infer_cart_item_service_type, normalize_ability_level
+        from booking.capacity import cart_booking_slots, checkout_closure_conflicts, coach_leave_dates, held_coach_slots
+        from booking.scheduler import get_feasible_coaches, is_conflict
+        from booking.staff_auto_yield import request_slots
+
+        if not self._can_manage_holds() or not staff_booking_link_hold_enabled(request.tenant):
+            raise PermissionDenied('僅可保留名額的總部管理員可使用指定教練讓位')
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        campus = serializer.validated_data['campus']
+        if _campus_ids(request) and campus.id not in _campus_ids(request):
+            raise PermissionDenied('不能為其他校區建立訂課連結')
+        if self._hold_choice(serializer) is not True:
+            raise ValidationError({'msg': '讓位後須保留指定時段，請先勾選保留名額'})
+        if not serializer.validated_data.get('is_active', True):
+            raise ValidationError({'msg': '請啟用代客連結後再預覽讓位'})
+        snapshot, price = self._price_cart(StaffBookingLink(client=request.tenant), serializer)
+        try:
+            slots = cart_booking_slots(request.tenant, snapshot)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValidationError({'msg': '課程日期或時段資料不正確，請重新選課'}) from exc
+        requests = request_slots(slots)
+        if not requests or any(slot.end_time <= slot.start_time or slot.template.shared_class_enabled
+                               or infer_cart_item_service_type(slot.template.course_type, [slot.template.name]) == 'photo'
+                               for slot, _, _ in slots):
+            raise ValidationError({'msg': '讓位預覽須至少指定一位私人雪課教練'})
+        resorts = {resort.name: resort for resort in campus.resorts.filter(client=request.tenant)}
+        template_by_id = {slot.template.pk: slot.template for slot, _, _ in slots}
+        for item in snapshot:
+            coach_id = item.get('coach')
+            if not coach_id or coach_id == 'any':
+                continue
+            try:
+                coach_id = int(coach_id)
+                resort = resorts[item['resort']]
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValidationError({'msg': '所選教練或雪場無效'}) from exc
+            if not resort.auto_scheduling_enabled:
+                raise ValidationError({'msg': '所選雪場未開放自動排課'})
+            ability_values = [normalize_ability_level(value) for value, count in item.get('abilityLevelCounts', {}).items() if count]
+            if not ability_values:
+                ability_values = [normalize_ability_level(item.get('abilityLevel') or 'no_exp')]
+            for course in item['courses']:
+                template = template_by_id[course['courseTemplateId']]
+                for level in ability_values:
+                    if not get_feasible_coaches(item.get('language') or 'zh', resort, template.course_type_id,
+                                                level, course_template=template, coach_ids=[coach_id]):
+                        raise ValidationError({'msg': '指定教練不符合這組課程的雪場、語言或授課資格'})
+        global_blocks = []
+        # Preview reports held coach slots, leave and closures without locking or changing rows.
+        days = {slot.date for slot, _, _ in slots}
+        for coach_id, held in held_coach_slots(client_id=request.tenant.pk, dates=days):
+            if coach_id in requests and is_conflict(*held, requests[coach_id]):
+                global_blocks.append('指定時段已由另一代客連結保留')
+        if any(coach_leave_dates(coach_id, {day for day, _, _ in periods})
+               for coach_id, periods in requests.items()):
+            global_blocks.append('指定教練在所選日期請假')
+        global_blocks.extend(reason.message_zh for reason in checkout_closure_conflicts(
+            request.tenant, [replace(slot, resort_id=resorts[name].pk) for slot, name, _ in slots],
+        ))
+        details = {
+            'campus': campus.pk,
+            'title': serializer.validated_data['title'],
+            'expires_at': serializer.validated_data['expires_at'].isoformat(),
+            'cart': snapshot, 'total': price['total'],
+        }
+        return serializer, campus, slots, requests, details, list(dict.fromkeys(global_blocks))
+
+    @action(detail=False, methods=['post'], url_path='preview-auto-yield')
+    @transaction.atomic
+    def preview_auto_yield(self, request, *args, **kwargs):
+        from booking.staff_auto_yield import (
+            PREVIEW_SECONDS, preview_conflicts, sign_yield_preview, yield_signature,
+        )
+
+        _, campus, _, requests, details, blocks = self._auto_yield_input(request)
+        groups = preview_conflicts(request.tenant, campus, requests)
+        token = sign_yield_preview(yield_signature(request.tenant, request.user, details, groups)) if (
+            groups and all(group['can_yield'] for group in groups) and not blocks
+        ) else None
+        return Response({'groups': groups, 'blocks': blocks, 'preview_token': token, 'expires_in': PREVIEW_SECONDS})
+
+    @action(detail=False, methods=['post'], url_path='confirm-auto-yield')
+    @transaction.atomic
+    def confirm_auto_yield(self, request, *args, **kwargs):
+        from booking.staff_auto_yield import (
+            YieldConflict, lock_affected_orders, move_groups_to_staff, preview_conflicts,
+            require_yield_preview, yield_signature,
+        )
+
+        if request.data.get('confirmed') is not True or not isinstance(request.data.get('preview_token'), str):
+            raise ValidationError({'msg': '請先預覽並明確確認讓位'})
+        Client.objects.select_for_update().get(pk=request.tenant.pk)
+        _, campus, slots, requests, _, _ = self._auto_yield_input(request)
+        locked = lock_affected_orders(request.tenant, campus, requests, slots)
+        serializer, campus, slots, requests, details, blocks = self._auto_yield_input(request)
+        groups = preview_conflicts(request.tenant, campus, requests)
+        if not groups or blocks or not all(group['can_yield'] for group in groups):
+            raise YieldConflict()
+        if {group['reservation_id'] for group in groups} != locked:
+            raise YieldConflict()
+        require_yield_preview(request.data['preview_token'], yield_signature(request.tenant, request.user, details, groups))
+        link = serializer.save(
+            client=request.tenant, created_by=request.user,
+            cart_snapshot=details['cart'], quoted_total=details['total'],
+        )
+        move_groups_to_staff(locked, actor=request.user, link=link)
+        if hold_conflicts(request.tenant, slots):
+            raise YieldConflict('讓位後仍有時段或名額衝突，整批變更已回復。')
+        create_holds(link, [(slot, name) for slot, name, _ in slots], request.user)
+        return Response(self.get_serializer(link).data, status=201)
+
     def _edit_serializer(self, request, link, *, partial=True):
         serializer = self.get_serializer(link, data=request.data, partial=partial)
         if not serializer.context['staff_link_edit_enabled']:
