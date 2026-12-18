@@ -5,6 +5,8 @@ import SiteLink from '../../components/site/SiteLink';
 import HokkaidoMap from '../../components/site/HokkaidoMap';
 import SiteFooter from '../../components/site/SiteFooter';
 import SiteHeader from '../../components/site/SiteHeader';
+import ResortWeather from '../../components/site/ResortWeather';
+import { PublicCurrencyNotice, PublicCurrencySelect, usePublicPricePreview } from '../../components/site/PublicPricePreview';
 import { useSiteLink } from '../../hooks/useSiteBasePath';
 import { siteContentToResort, useCoursePricing, useSiteContent } from '../../hooks/useSiteContent';
 
@@ -58,11 +60,8 @@ function ResortCoursePage() {
   const resortTabUrl = useSiteLink(`/course/${resort}`);
   const pricePlan = pricing?.plans?.[priceTab] ?? null;
   const showHalfDay = pricing?.columns?.includes('half') ?? false;
-  const formatPrice = (value) => {
-    if (value === null || value === undefined || value === '') return '—';
-    if (typeof value === 'number') return `${pricing?.currency ?? 'NT$'}${value.toLocaleString('en-US')}`;
-    return String(value);
-  };
+  const pricePreview = usePublicPricePreview(resort, pricingLoading || pricingError ? null : pricing, priceTab);
+  const { formatPrice } = pricePreview;
   const priceTableRows = (pricePlan?.rows ?? []).map((row) => ({
     label: row.label,
     full: formatPrice(row.full),
@@ -1165,7 +1164,7 @@ function ResortCoursePage() {
 
   return (
     <div className="min-h-screen bg-[#0b1d2a] text-white flex flex-col">
-      <SiteHeader forceTransparent forceDarkText={isPriceLanding} forceLogoColor={isPriceLanding} />
+      <SiteHeader forceTransparent forceDarkText={isPriceLanding} forceLogoColor={isPriceLanding} priceCurrencyControl={resortMeta && <PublicCurrencySelect preview={pricePreview} />} />
       <main className="flex-1 w-full">
         {!isPriceLanding && (
           <section ref={heroSectionRef} className={`relative overflow-hidden text-[#1f2937] ${heroImage ? "bg-[#f3f0ea]" : "bg-gradient-to-br from-[#17384f] via-[#285a72] to-[#102838]"}`}>
@@ -1333,6 +1332,8 @@ function ResortCoursePage() {
           </section>
         )}
 
+        {!isPriceLanding && resortMeta && <ResortWeather resortSlug={resortMeta.slug} />}
+
         <section
           ref={tabSectionRef}
           className={`bg-white text-[#1f2937] border-t border-[#e2e8f0] ${
@@ -1430,6 +1431,7 @@ function ResortCoursePage() {
                               {pricePlan?.period || t('請至預約流程即時計價')}
                             </span>
                           </p>
+                          <PublicCurrencyNotice preview={pricePreview} />
                         </div>
 
                         <div
@@ -1500,14 +1502,14 @@ function ResortCoursePage() {
                                   {row.label}
                                 </div>
                                 <div
-                                  className="px-4 py-3 text-center text-base"
+                                  className="px-2 py-3 text-center text-base md:px-4"
                                   style={{ color: priceTextColor }}
                                 >
                                   {row.full}
                                 </div>
                                 {showHalfDay && (
                                   <div
-                                    className="px-4 py-3 text-center text-base"
+                                    className="px-2 py-3 text-center text-base md:px-4"
                                     style={{ color: priceTextColor }}
                                   >
                                     {row.half}

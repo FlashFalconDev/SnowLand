@@ -59,6 +59,7 @@ function SiteHeader({
   memberAvatarSrc = "",
   hideBookingCta = false,
   forceCompact = false,
+  priceCurrencyControl = null,
 }) {
   const {clientCode,clientInfo,clientName}=useClientInfo();
   const siteName = clientCode ? clientName : 'SnowLand';
@@ -217,6 +218,7 @@ function SiteHeader({
         <nav className={`hidden xl:flex ${isPublicSnowland ? "flex-col items-end gap-1" : isNavCompact ? "flex-row items-center gap-4" : "flex-col items-end gap-3"}`}>
             <div className={`relative flex items-center justify-end gap-3 ${!isPublicSnowland && isNavCompact ? "self-center" : "self-end"}`}>
               <SiteLanguageSelect darkText={useDarkText} inline={isPublicSnowland}/>
+              {isPublicSnowland && priceCurrencyControl}
               {memberAuthenticated && (
                 <div className="flex items-center gap-3">
                   <SiteLink
@@ -506,6 +508,10 @@ function SiteHeader({
                   LANGUAGE
                 </p>
                 <div className="mt-4"><SiteLanguageSelect/></div>
+                {isPublicSnowland && priceCurrencyControl && <div className="mt-4 space-y-2 text-[#1f2937]">
+                  <p className="text-xs font-semibold">{t('課程參考幣別')}</p>
+                  {priceCurrencyControl}
+                </div>}
               </div>
               <div className="mt-8 flex flex-col items-start gap-3">
                 {!memberAuthenticated && (

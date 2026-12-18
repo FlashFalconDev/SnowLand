@@ -4,6 +4,7 @@ import { Link as RouterLink } from 'react-router-dom';
 import SiteLink from '../../components/site/SiteLink';
 import SiteFooter from '../../components/site/SiteFooter';
 import SiteHeader from '../../components/site/SiteHeader';
+import { PublicCurrencyNotice, PublicCurrencySelect, usePublicPricePreview } from '../../components/site/PublicPricePreview';
 import resortNavigation from '../../data/site/resortNavigation';
 import { useCoursePricing } from '../../hooks/useSiteContent';
 
@@ -170,8 +171,8 @@ function OffPisteGuidePage() {
   const priceDividerColor = priceTab === "discount" ? "#f0cfac" : "#dbe2f0";
   const pricePlan = pricing?.plans?.[priceTab];
   const showHalfDay = pricing?.columns?.includes('half') ?? false;
-  const formatPrice = value => value === null || value === undefined || value === '' ? '—'
-    : typeof value === 'number' ? `${pricing?.currency ?? 'NT$'}${value.toLocaleString('en-US')}` : String(value);
+  const pricePreview = usePublicPricePreview('off-piste-guide', pricingLoading || pricingError ? null : pricing, priceTab);
+  const { formatPrice } = pricePreview;
   const priceTableRows = (pricePlan?.rows ?? []).map(row => ({
     label: row.label,
     full: formatPrice(row.full),
@@ -257,7 +258,7 @@ function OffPisteGuidePage() {
 
   return (
     <div className="min-h-screen bg-[#0b1d2a] text-white flex flex-col">
-      <SiteHeader forceTransparent />
+      <SiteHeader forceTransparent priceCurrencyControl={<PublicCurrencySelect preview={pricePreview} />} />
       <main className="flex-1 w-full">
         <section
           id="top"
@@ -593,6 +594,7 @@ function OffPisteGuidePage() {
                       {pricePlan?.period || t('請至預約流程即時計價')}
                     </span>
                   </p>
+                  <PublicCurrencyNotice preview={pricePreview} />
                 </div>
                 <div
                   className="mt-6 bg-white"
@@ -631,10 +633,10 @@ function OffPisteGuidePage() {
                         <div className="px-4 py-3 text-center text-sm font-medium font-display">
                           {row.label}
                         </div>
-                        <div className="px-4 py-3 text-center text-base text-[#1f2937]">
+                        <div className="px-2 py-3 text-center text-base text-[#1f2937] md:px-4">
                           {row.full}
                         </div>
-                        {showHalfDay && <div className="px-4 py-3 text-center text-base text-[#1f2937]">{row.half}</div>}
+                        {showHalfDay && <div className="px-2 py-3 text-center text-base text-[#1f2937] md:px-4">{row.half}</div>}
                       </div>
                     ))}
                   </div>
