@@ -107,6 +107,7 @@ class CapacityRecheckTests(TestCase):
         }, format='json')
 
     def notify(self, group, **kwargs):
+        kwargs.setdefault('trade_no', f'QA-CAPACITY-{group.pk}')
         return tests_tenant_gateway.TenantGatewayTests.notify(
             self, school='snowland', order=group.pk, **kwargs,
         )
@@ -581,7 +582,7 @@ class CapacityRecheckTests(TestCase):
         other = self.create_booking().reservation.group
         Payment.objects.create(reservation_group=other, status='paid')
         self.assertEqual(self.notify(group, signature='BAD').status_code, 400)
-        self.assertEqual(self.notify(group, amount=999).status_code, 409)
+        self.assertEqual(self.notify(group, amount=999, trade_no='QA-CAPACITY-MISMATCH').status_code, 409)
         payment.refresh_from_db()
         self.assertEqual(payment.status, 'unpaid')
         self.assertEqual(self.notify(group).status_code, 200)
