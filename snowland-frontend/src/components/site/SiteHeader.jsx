@@ -1,5 +1,5 @@
 import { useClientInfo } from '../../hooks/useClient';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link as RouterLink, useLocation } from 'react-router-dom';
 import SiteLink from './SiteLink';
 import { AnimatePresence, motion } from 'framer-motion';
@@ -44,6 +44,13 @@ function MemberAvatarIcon({ src }) {
   );
 }
 
+// Public announcement copy supplied with the approved 2026–27 site design.
+const announcementMessages = [
+  'SnowLand 2026–27 雪季課程預約中，歡迎查看課程資訊',
+  '北海道官方許可中文滑雪學校',
+];
+const announcementStorageKey = 'snowland.announcement.2627.dismissed';
+
 function SiteHeader({
   forceTransparent = false,
   forceDarkText = false,
@@ -84,6 +91,18 @@ function SiteHeader({
   ];
   const pathParts = location.pathname.replace(/\/+$/, '').split('/');
   const isPublicSnowland = clientCode === "snowland" && !["booking", "membership", "history", "payment", "privacy", "terms", "cancellation-policy", "console"].includes(pathParts[2]);
+  const homeLinkRef = useRef(null);
+  const [announcementDismissed, setAnnouncementDismissed] = useState(() => {
+    try { return window.sessionStorage.getItem(announcementStorageKey) === '1'; }
+    catch { return false; }
+  });
+  const announcements = announcementMessages.filter(message => message.trim());
+  const showAnnouncement = isPublicSnowland && !announcementDismissed && announcements.length > 0;
+  const dismissAnnouncement = () => {
+    setAnnouncementDismissed(true);
+    try { window.sessionStorage.setItem(announcementStorageKey, '1'); } catch { /* keep the current view closed */ }
+    homeLinkRef.current?.focus();
+  };
   const isHome = location.pathname === "/" || (pathParts.length === 2 && pathParts[0] === '');
   const trackCompactState = forceTransparent || isHome;
   const isNavCompact = forceCompact || (trackCompactState ? isScrollCompact : true);
@@ -144,11 +163,22 @@ function SiteHeader({
 
   return (
     <>
+      <div className="fixed top-0 left-0 z-50 w-full">
+      {showAnnouncement && (
+        <div role="region" aria-label={t('網站公告')} className="relative flex min-h-10 items-center justify-center bg-[#303030] py-2 pl-3 pr-12 text-center text-xs leading-4 text-white">
+          <div className="flex flex-col items-center gap-1 sm:flex-row sm:flex-wrap sm:justify-center sm:gap-x-4">
+            {announcements.map(message => <p key={message}>{t(message)}</p>)}
+          </div>
+          <button type="button" onClick={dismissAnnouncement} aria-label={t('關閉公告')} className="absolute right-0 top-1/2 flex min-h-11 min-w-11 -translate-y-1/2 items-center justify-center focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-4">
+            <span aria-hidden="true" className="text-xl leading-none">×</span>
+          </button>
+        </div>
+      )}
       <MotionHeader
         initial={{ opacity: 0, y: -20 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.8, ease: "easeOut" }}
-        className={`fixed top-0 left-0 w-full box-border z-50 flex justify-between items-center transition-all duration-300 ${
+        className={`relative w-full box-border flex justify-between items-center transition-all duration-300 motion-reduce:transition-none ${
           isNavCompact
             ? "bg-white/95 text-[#1f2937] shadow-md backdrop-blur px-4 md:px-8 py-3"
             : useDarkText
@@ -158,6 +188,7 @@ function SiteHeader({
       >
         <SiteLink
           to="/"
+          ref={homeLinkRef}
           className={`shrink-0 transition-all duration-300 ${isNavCompact ? `${isPublicSnowland ? "w-24 sm:w-28" : "w-28"} md:w-32` : `${isPublicSnowland ? "w-24 sm:w-32" : "w-28 sm:w-32"} md:w-40 lg:w-48`}`}
           aria-label={`${siteName} home`}
         >
@@ -382,6 +413,7 @@ function SiteHeader({
           </button>
         </div>
       </MotionHeader>
+      </div>
       <AnimatePresence>
         {isMobileMenuOpen && (
           <>

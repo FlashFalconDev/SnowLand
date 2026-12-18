@@ -29,6 +29,10 @@ export function resolveSiteLocale(preference: unknown, languages: readonly unkno
 // Only product-owned UI copy belongs here. Do not translate personal information,
 // course/CMS names or signed/legal documents through a text replacement service.
 const messages: Record<string, { en: string; ja: string }> = {
+  '網站公告': { en: 'Site announcements', ja: 'サイトのお知らせ' },
+  '關閉公告': { en: 'Close announcements', ja: 'お知らせを閉じる' },
+  'SnowLand 2026–27 雪季課程預約中，歡迎查看課程資訊': { en: 'SnowLand 2026–27 winter lesson bookings are open. Explore our lesson information.', ja: 'SnowLand 2026–27冬シーズンのレッスン予約受付中。レッスン情報をご覧ください。' },
+  '北海道官方許可中文滑雪學校': { en: 'Officially licensed Chinese-language ski school in Hokkaido', ja: '北海道公認の中国語スキースクール' },
   '教練招募申請': { en: 'Instructor application', ja: 'インストラクター応募' },
   '返回成為教練': { en: 'Back to instructor recruitment', ja: 'インストラクター募集に戻る' },
   '招募表單暫時無法載入。': { en: 'The application form is temporarily unavailable.', ja: '応募フォームを読み込めません。' },
