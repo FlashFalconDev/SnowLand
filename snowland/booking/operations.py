@@ -128,9 +128,9 @@ def confirm_course_completion(group_id, reservation_id, *, tenant, actor, as_coa
     sync_pending_assessment_coach(reservation)
     reservation.status = 'completed'
     reservation.save(update_fields=['status'])
-    members = list(reservation.members.live())
+    from .lesson_member_origins import members_for_booking
     for booking in bookings:
-        for member in members:
+        for member in members_for_booking(booking):
             CourseEvaluation.objects.get_or_create(
                 booking=booking, member=member, defaults={'coach': reservation.preferred_coach},
             )

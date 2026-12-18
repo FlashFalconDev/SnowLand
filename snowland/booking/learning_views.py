@@ -116,7 +116,8 @@ class MemberCourseAlbumsAPI(PrivateLearningAPI):
         ).order_by('-date', 'start_time', 'pk')
         albums = []
         for booking in bookings:
-            own = [place for place in booking.reservation.members.live() if (place.guardian_id or place.user_id) == request.user.pk]
+            from .lesson_member_origins import members_for_booking
+            own = [place for place in members_for_booking(booking) if (place.guardian_id or place.user_id) == request.user.pk]
             ids = {place.pk for place in own}
             albums.append({
                 'id': booking.pk, 'date': str(booking.date), 'start_time': str(booking.start_time)[:5],
@@ -141,8 +142,9 @@ class MemberCourseAlbumsAPI(PrivateLearningAPI):
             return Response({'error': str(exc)}, status=400)
         asset = get_object_or_404(CourseAlbumAsset.objects.select_for_update(), pk=asset_id,
                                   booking__in=member_album_bookings(tenant, request.user))
-        place = get_object_or_404(MemberDetail.objects.live().select_for_update().filter(owned_places(request.user)),
-                                   pk=member_id, reservation_id=asset.booking.reservation_id)
+        from .lesson_member_origins import members_for_booking
+        place = get_object_or_404(members_for_booking(asset.booking).select_for_update().filter(owned_places(request.user)),
+                                   pk=member_id)
         if request.data['tagged']:
             asset.tagged_members.add(place)
         else:

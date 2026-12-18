@@ -925,6 +925,28 @@ class OrderRevision(SoftDeleteModel):
         ]
 
 
+class LessonMemberOrigin(models.Model):
+    """A versioned link from a logical course place to its original lesson evidence.
+
+    Booking IDs survive a reservation transfer. Historical links are retained when
+    the same booking is transferred again. No personal form data is copied here.
+    """
+
+    revision = models.ForeignKey(OrderRevision, on_delete=models.PROTECT, related_name='lesson_member_origins')
+    booking = models.ForeignKey(Booking, on_delete=models.PROTECT, related_name='member_origins')
+    logical_member = models.ForeignKey(MemberDetail, on_delete=models.PROTECT, related_name='logical_lesson_origins')
+    original_member = models.ForeignKey(MemberDetail, on_delete=models.PROTECT, related_name='original_lesson_origins')
+    original_reservation = models.ForeignKey(Reservation, on_delete=models.PROTECT, related_name='original_lesson_members')
+    evidence_kind = models.CharField(max_length=32)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['revision', 'booking', 'logical_member'], name='sl_origin_revision_lesson_seat'),
+            models.UniqueConstraint(fields=['revision', 'booking', 'original_member'], name='sl_origin_revision_lesson_original'),
+        ]
+        indexes = [models.Index(fields=['booking', 'revision'], name='sl_origin_lesson_revision')]
+
+
 class OrderAmendment(SoftDeleteModel):
     soft_delete_parents = ('group', 'revision', 'revision__group',)
     NEGOTIATED_RESORT_DIFFERENCE = 'resort_negotiated_difference'
@@ -1108,6 +1130,15 @@ class CourseEvaluation(SoftDeleteModel):
     completed_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    @classmethod
+    def live_filter(cls, relation=''):
+        from .lesson_member_origins import live_origins
+
+        prefix = f'{relation}__' if relation else ''
+        linked = live_origins().filter(booking_id=models.OuterRef(f'{prefix}booking_id'),
+                                       original_member_id=models.OuterRef(f'{prefix}member_id'))
+        return super().live_filter(relation) | (models.Q(**{f'{prefix}is_deleted': False}) & models.Exists(linked))
 
     class Meta(SoftDeleteModel.Meta):
         unique_together = ('booking', 'member')

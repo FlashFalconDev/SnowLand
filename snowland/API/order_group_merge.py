@@ -18,7 +18,7 @@ from collections import defaultdict
 from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
-from django.db.models import CharField, Exists, OuterRef, Q
+from django.db.models import CharField, Count, Exists, OuterRef, Q
 from django.db.models.functions import Cast
 from django.utils import timezone
 from rest_framework.authentication import SessionAuthentication
@@ -29,12 +29,13 @@ from Client.models import Client
 from Coach.models import Coach
 from booking.insurance_ledger_models import InsuranceLedgerEntry
 from booking.models import (
-    Booking, CourseAlbumAsset, CourseEvaluation, InsuranceIdentityCorrection, MemberCourseDocumentRevision,
+    Booking, CourseAlbumAsset, CourseEvaluation, InsuranceIdentityCorrection, LessonMemberOrigin, MemberCourseDocumentRevision,
     MemberDetail, MemberWaiverSignature, ParticipantInvitation, Reservation, ReservationGroup,
 )
 from booking.scheduler import ability_level_index
 
 from .admin_views import IsTenantManager, _require_admin_permission
+from .admin_permissions import user_has_admin_permission
 
 INACTIVE_STATUSES = ('cancelled', 'deleted', 'completed')
 # 這些狀態還沒排定教練；即使帶 preferred_coach（例如客人指定），堂次也不能標成已排定。
@@ -50,6 +51,10 @@ class MergeBlocked(Exception):
     def __init__(self, msg, status=400, extra=None):
         super().__init__(msg)
         self.msg, self.status, self.extra = msg, status, extra or {}
+
+
+class MemberReconcileRequired(MergeBlocked):
+    pass
 
 
 def _label(group, reservation):
@@ -114,7 +119,7 @@ def _redundant_placeholders(source, target, by_reservation, placeholders):
     # 目標已退出的學員原地留底，不佔名額。來源已退出的歷史仍須保留或擋下。
     target_has_data = any(member.is_active and member.pk not in placeholders for member in target_rows)
     if source_has_data and target_has_data:
-        raise MergeBlocked('兩組課程都有學員資料，請先在其中一組整理學員後再併組（避免已投保或已簽聲明書的資料被隱藏）')
+        raise MemberReconcileRequired('兩組課程都有學員資料，須人工核對學員與每堂來源後才能併組')
     # 優先留有資料那組的名額。兩組都空白時優先留目標，缺額才從另一組補。
     rows = source_rows + target_rows if source_has_data else target_rows + source_rows
     occupied = sum(member.is_active for member in rows if member.pk not in placeholders)
@@ -132,7 +137,7 @@ def _course_no(group, reservation):
     return f'課程 #{ids.index(reservation.pk) + 1}' if reservation.pk in ids else f'課程 #{reservation.pk}'
 
 
-def _pair_rules(group, source, target, mode=MODE_MERGE, *, member_rows=None):
+def _pair_rules(group, source, target, mode=MODE_MERGE, *, member_rows=None, reconciliation=None):
     """確認配對是否符合規則，回傳併組後多出的空白名額。"""
     if source.pk == target.pk:
         raise MergeBlocked('來源與目標不能是同一組課程')
@@ -150,7 +155,18 @@ def _pair_rules(group, source, target, mode=MODE_MERGE, *, member_rows=None):
         _same_coach_rules(source, target)
     else:
         _merge_only_rules(source, target)
-        redundant = _redundant_placeholders(source, target, *member_rows)
+        try:
+            redundant = _redundant_placeholders(source, target, *member_rows)
+        except MemberReconcileRequired:
+            if reconciliation is None:
+                raise
+            # The matching plan must validate every seat before proceeding.
+            reconciliation()
+        else:
+            if reconciliation is not None:
+                raise MergeBlocked('此配對適用原有空白名額併組流程')
+            if LessonMemberOrigin.objects.filter(booking__reservation__in=(source, target), booking__is_deleted=False).exists():
+                raise MergeBlocked('課程已包含逐堂學員來源，需人工核對後才能再次併組')
     from booking.scheduler import bookings_overlap
     if bookings_overlap(list(target.bookings.live()) + list(source.bookings.live())):
         raise MergeBlocked('兩組課程的上課時段重疊，' + ('無法由同一位教練上課' if mode == MODE_SAME_COACH else '併組後無法排課'), 409)
@@ -205,6 +221,13 @@ def _state_rules(group, source, target, mode=MODE_MERGE):
         raise MergeBlocked(f'課程已開始或已上過，不能{_action(mode)}', 409)
     if CourseEvaluation.objects.live().filter(booking__reservation__in=(source, target)).exists():
         raise MergeBlocked(f'課程已有評量紀錄，不能{_action(mode)}', 409)
+    if mode == MODE_MERGE:
+        from booking.lesson_member_origins import live_origins
+        originals = live_origins().filter(booking_id=OuterRef('booking_id'), original_member_id=OuterRef('member_id'))
+        if CourseEvaluation.all_objects.filter(
+            Exists(originals), is_deleted=False, booking__reservation__in=(source, target),
+        ).exists():
+            raise MergeBlocked('課程已有原始學員評量紀錄，不能併組', 409)
 
 
 def _is_scheduled(target):
@@ -259,12 +282,24 @@ def _order_total(group):
     return sum(r.payment_amount for r in group.reservations.live().exclude(status__in=('cancelled', 'deleted')))
 
 
-def merge_reservations(*, tenant, user, group_id, source_id, target_id, campus_ids=None):
+def merge_reservations(*, tenant, user, group_id, source_id, target_id, campus_ids=None, reconciliation=None):
     """回傳結果 dict；不符合就丟 MergeBlocked（整個 transaction 回復）。"""
     with transaction.atomic():
+        if reconciliation is not None and not all(user_has_admin_permission(user, key, tenant)
+                                                  for key in ('order_edit', 'insurance_records')):
+            raise MergeBlocked('沒有核對學員資料的權限', 403)
         group, source, target = _lock_pair(tenant, group_id, source_id, target_id, campus_ids)
         member_rows = _merge_member_rows(group, (source.pk, target.pk), lock=True)
-        redundant = _pair_rules(group, source, target, member_rows=member_rows)
+        plan = None
+
+        def confirm_members():
+            nonlocal plan
+            from .group_member_reconcile import plan_reconciliation, verify_confirmation
+            plan = plan_reconciliation(group, source, target, member_rows, lock=True)
+            verify_confirmation(plan, user, reconciliation['token'], reconciliation['pairs'])
+
+        redundant = _pair_rules(group, source, target, member_rows=member_rows,
+                                reconciliation=confirm_members if reconciliation is not None else None)
         _state_rules(group, source, target)
         source_bookings = list(source.bookings.live().order_by('date', 'start_time'))
         if not source_bookings:
@@ -294,7 +329,8 @@ def merge_reservations(*, tenant, user, group_id, source_id, target_id, campus_i
         MemberDetail.all_objects.filter(pk__in=redundant).update(
             is_deleted=True, deleted_at=timezone.now(), deleted_by=user if getattr(user, 'is_authenticated', False) else None,
         )
-        MemberDetail.all_objects.filter(reservation=source, is_deleted=False).update(reservation=target)
+        if plan is None:
+            MemberDetail.all_objects.filter(reservation=source, is_deleted=False).update(reservation=target)
         _move_discount_usages(source, target)
         templates = {b.course_template_id: b.course_template for b in
                      Booking.objects.live().filter(reservation=target).select_related('course_template')
@@ -337,8 +373,11 @@ def merge_reservations(*, tenant, user, group_id, source_id, target_id, campus_i
             target.refresh_from_db()
             sync_pending_assessment_coach(target)
         from booking.operations import record_order_revision
-        record_order_revision(group, user=user, change_type='modify', previous_total=before_total,
-                              reason=f'{REVISION_REASON}：{source_no} 併入 {target_no}（{moved} 堂）')
+        revision = record_order_revision(group, user=user, change_type='modify', previous_total=before_total,
+                                         reason=f'{REVISION_REASON}：{source_no} 併入 {target_no}（{moved} 堂）')
+        if plan is not None:
+            from .group_member_reconcile import record_origins
+            record_origins(plan, revision)
         LogEntry.objects.create(
             user=user, content_type=ContentType.objects.get_for_model(Reservation), object_id=str(target.pk),
             object_repr=f'訂單 {group.order_number} 預約 {target.pk}', action_flag=CHANGE,
@@ -409,6 +448,75 @@ def _blocked_reason(group, source, target, mode, member_rows):
     return ''
 
 
+def reconciliation_preview(*, tenant, user, group_id, source_id, target_id, campus_ids=None):
+    from .group_member_reconcile import plan_reconciliation, preview_token
+
+    if not all(user_has_admin_permission(user, key, tenant) for key in ('order_edit', 'insurance_records')):
+        raise MergeBlocked('沒有核對學員資料的權限', 403)
+    with transaction.atomic():
+        group, source, target = _lock_pair(tenant, group_id, source_id, target_id, campus_ids)
+        member_rows = _merge_member_rows(group, (source.pk, target.pk), lock=True)
+        plan = None
+
+        def prepare_members():
+            nonlocal plan
+            plan = plan_reconciliation(group, source, target, member_rows, lock=True)
+
+        _pair_rules(group, source, target, member_rows=member_rows, reconciliation=prepare_members)
+        _state_rules(group, source, target)
+        if ability_level_index(source.max_ability_level) > ability_level_index(target.max_ability_level):
+            target.max_ability_level = source.max_ability_level
+        if _is_scheduled(target) and source.rejected_coaches.filter(pk=target.preferred_coach_id).exists():
+            raise MergeBlocked('來源曾拒接此教練，不能併組', 409)
+        _check_coach(group, source, target, list(source.bookings.live()))
+        return {'groups': plan['groups'], 'pairs': plan['pairs'], 'token': preview_token(plan, user)}
+
+
+def reconciliation_origins(*, tenant, group_id, reservation_id, campus_ids=None):
+    from booking.lesson_member_origins import current_origins
+
+    reservations = Reservation.objects.live().filter(group_id=group_id, group__client=tenant, pk=reservation_id)
+    if campus_ids is not None:
+        reservations = reservations.filter(group__campus_id__in=campus_ids)
+    reservation = reservations.first()
+    if reservation is None:
+        raise MergeBlocked('找不到這組課程', 404)
+    origins = list(current_origins().filter(
+        revision__group_id=group_id, booking__reservation=reservation, booking__is_deleted=False,
+        original_member__reservation__group_id=group_id,
+    ).select_related('booking', 'revision', 'original_member').order_by('booking__date', 'booking_id', 'logical_member_id'))
+    member_ids = {row.original_member_id for row in origins}
+    ledger_counts = dict(InsuranceLedgerEntry.objects.filter(account__client=tenant, member_record_id__in=member_ids)
+                         .values('member_record_id').annotate(count=Count('pk')).values_list('member_record_id', 'count'))
+    signatures = dict(MemberWaiverSignature.objects.filter(member_id__in=member_ids)
+                      .values('member_id').annotate(count=Count('pk')).values_list('member_id', 'count'))
+    history = dict(MemberCourseDocumentRevision.all_objects.filter(member_id__in=member_ids)
+                   .values('member_id').annotate(count=Count('pk')).values_list('member_id', 'count'))
+    evaluations = {(booking_id, member_id): count for booking_id, member_id, count in CourseEvaluation.all_objects.filter(
+        booking_id__in={row.booking_id for row in origins}, member_id__in=member_ids, is_deleted=False,
+    ).values('booking_id', 'member_id').annotate(count=Count('pk')).values_list('booking_id', 'member_id', 'count')}
+    rows = []
+    for origin in origins:
+        member = origin.original_member
+        rows.append({
+            'booking_id': origin.booking_id, 'date': str(origin.booking.date),
+            'logical_member_id': origin.logical_member_id, 'original_member_id': member.pk,
+            'original_reservation_id': origin.original_reservation_id, 'version': origin.revision.version,
+            'actor_id': origin.revision.created_by_id,
+            'evidence_kind': origin.evidence_kind, 'archived': member.is_deleted or not member.is_active,
+            'insurance_status': member.insurance_processing_status,
+            'insurance_completed': bool(member.insurance_completed_at),
+            'insurance_premium_amount': member.insurance_premium_amount,
+            'insurance_premium_currency': member.insurance_premium_currency,
+            'waiver_completed': bool(member.waiver_completed_at), 'waiver_resign_required': member.waiver_resign_required,
+            'ledger_count': ledger_counts.get(member.pk, 0),
+            'signature_count': signatures.get(member.pk, 0),
+            'document_history_count': history.get(member.pk, 0),
+            'evaluation_count': evaluations.get((origin.booking_id, member.pk), 0),
+        })
+    return rows
+
+
 def merge_candidates(*, tenant, group_id, source_id, campus_ids=None):
     """唯讀：來源可併入的各目標與不能併的原因（用同一套規則）。"""
     groups = ReservationGroup.objects.live().filter(client=tenant, pk=group_id)
@@ -450,9 +558,26 @@ def order_group_merge(request, client_code, order_id):
         return denied
     try:
         if request.method == 'GET':
+            origins = request.query_params.get('origins')
+            if origins is not None:
+                denied = _require_admin_permission(request, 'insurance_records')
+                if denied:
+                    return denied
+                if not origins.isdigit():
+                    return Response({'code': 400, 'msg': '請指定課程'}, status=400)
+                rows = reconciliation_origins(tenant=request.tenant, group_id=order_id, reservation_id=int(origins),
+                                              campus_ids=_scope(request))
+                return Response({'code': 200, 'data': {'origins': rows}})
             source = request.query_params.get('source', '')
             if not source.isdigit():
                 return Response({'code': 400, 'msg': '請指定來源課程'}, status=400)
+            reconcile_target = request.query_params.get('reconcile_target')
+            if reconcile_target is not None:
+                if not reconcile_target.isdigit():
+                    return Response({'code': 400, 'msg': '請指定目標課程'}, status=400)
+                data = reconciliation_preview(tenant=request.tenant, user=request.user, group_id=order_id,
+                                              source_id=int(source), target_id=int(reconcile_target), campus_ids=_scope(request))
+                return Response({'code': 200, 'data': data})
             rows = merge_candidates(tenant=request.tenant, group_id=order_id, source_id=int(source),
                                     campus_ids=_scope(request))
             return Response({'code': 200, 'data': {'targets': rows}})
