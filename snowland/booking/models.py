@@ -812,6 +812,36 @@ class Payment(SoftDeleteModel):
         ]
 
 
+
+class NewebpayReceipt(models.Model):
+    """An authenticated NewebPay receipt, independent of the order's payment status."""
+
+    client = models.ForeignKey('Client.Client', on_delete=models.CASCADE)
+    environment = models.CharField(max_length=10)
+    merchant_id = models.CharField(max_length=64)
+    trade_no = models.CharField(max_length=64)
+    merchant_order_no = models.CharField(max_length=20)
+    reservation_group = models.ForeignKey(
+        ReservationGroup, null=True, on_delete=models.SET_NULL, related_name='newebpay_receipts',
+    )
+    amount_twd = models.PositiveBigIntegerField()
+    gateway_paid_at = models.CharField(max_length=40, blank=True)
+    received_at = models.DateTimeField(auto_now_add=True)
+    applied_payment = models.OneToOneField(
+        Payment, null=True, on_delete=models.SET_NULL, related_name='newebpay_receipt',
+    )
+    prior_transfer_report = models.JSONField(null=True)
+    reconciliation_reason = models.CharField(max_length=80, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['client', 'environment', 'merchant_id', 'trade_no'],
+                name='booking_unique_newebpay_trade',
+            ),
+        ]
+
+
 def referral_code_default():
     return uuid.uuid4().hex[:10].upper()
 
