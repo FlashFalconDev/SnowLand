@@ -12,7 +12,9 @@ CURRENT_PLACE = 'current_place'
 
 
 def plan_split_origins(group, source, bookings, moved):
-    members = list(MemberDetail.all_objects.filter(reservation=source, is_deleted=False).order_by('pk'))
+    members = list(MemberDetail.all_objects.filter(
+        reservation=source, is_deleted=False, lesson_source__isnull=True,
+    ).order_by('pk'))
     if members and (len(members) != source.number_of_people or any(not row.is_active for row in members)):
         raise SplitBlocked('participant_source_required', '原組學員名額與現況不一致，請先核對')
     for member in members:
@@ -79,7 +81,9 @@ def plan_split_origins(group, source, bookings, moved):
         if archived and not Booking.all_objects.filter(reservation=archived, is_deleted=False).exists():
             all_ids = set(LessonMemberOrigin.objects.filter(original_reservation=archived, revision__group=group)
                           .values_list('booking_id', flat=True))
-            roster = list(MemberDetail.all_objects.filter(reservation=archived, is_deleted=False).order_by('pk'))
+            roster = list(MemberDetail.all_objects.filter(
+                reservation=archived, is_deleted=False, lesson_source__isnull=True,
+            ).order_by('pk'))
             mapping = {logical: {row[2] for row in moved_rows if row[1] == logical} for logical in member_ids}
             if (all_ids == moved_ids and len(roster) == source.number_of_people and all(row.is_active for row in roster)
                     and all(len(ids) == 1 for ids in mapping.values())

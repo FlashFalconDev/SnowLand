@@ -3409,13 +3409,21 @@ class MemberCenterAPI(APIView):
         ))))
         student_counts = {}
         student_numbers = {}
+        roster_reservation_ids = {member.reservation_id for member in member_details}
+        roster_reservation_ids.update(
+            origin.booking.reservation_id for member in member_details for origin in member.live_lesson_origins
+        )
         # Number seats across the whole course, not just the current viewer's visible learners.
         for member_id, reservation_id in MemberDetail.all_objects.filter(
-            is_deleted=False, is_active=True,
-            reservation_id__in={member.reservation_id for member in member_details},
+            is_deleted=False, is_active=True, lesson_source__isnull=True,
+            reservation_id__in=roster_reservation_ids,
         ).order_by('reservation_id', 'id').values_list('id', 'reservation_id'):
             student_counts[reservation_id] = student_counts.get(reservation_id, 0) + 1
             student_numbers[member_id] = student_counts[reservation_id]
+        for member in member_details:
+            if member.lesson_source_id and member.live_lesson_origins:
+                logical_id = member.live_lesson_origins[0].logical_member_id
+                student_numbers[member.pk] = student_numbers.get(logical_id)
         from .waiver_signatures import current_signature_strokes
         signature_strokes = current_signature_strokes(member_details)
         experience_enabled = bool(member_details) and experience_assessment_enabled(tenant)

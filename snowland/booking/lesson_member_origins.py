@@ -5,6 +5,10 @@ from django.db.models import Exists, F, OuterRef, Prefetch, Q, Subquery
 from .models import Booking, LessonMemberOrigin, MemberDetail
 
 
+def has_reconciled_lessons(reservation):
+    return LessonMemberOrigin.objects.filter(booking__reservation=reservation).exists()
+
+
 def current_origins():
     # Select a whole version per booking, never mix the seats of two operations.
     latest = LessonMemberOrigin.objects.filter(booking_id=OuterRef('booking_id')).order_by('-revision__version')
@@ -50,7 +54,7 @@ def evidence_members():
     linked = live_origins().filter(original_member_id=OuterRef('pk'))
     mapped = live_origins().filter(logical_member_id=OuterRef('pk'))
     return MemberDetail.all_objects.filter(
-        (Q(MemberDetail.live_filter()) & ~Exists(mapped)) | Exists(linked),
+        (Q(MemberDetail.live_filter(), lesson_source__isnull=True) & ~Exists(mapped)) | Exists(linked),
         is_active=True, is_deleted=False,
     )
 

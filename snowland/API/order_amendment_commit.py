@@ -7,12 +7,13 @@ from django.db import IntegrityError, transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied
 
 from Client.models import Client
 from Client.tenant_settings import order_refund_charge_enabled
 from Coach.models import Coach, CoachLeaveRequest
 from Coursekit.models import CourseTemplate
-from booking.models import Booking, MemberDetail, OrderAmendment, Reservation, ReservationGroup
+from booking.models import Booking, LearnerProfile, MemberDetail, OrderAmendment, Reservation, ReservationGroup
 from booking.capacity import lock_booking_resources
 from booking.amendment_workflow import active_refunds, can_rehearse
 from booking.course_documents import capture_course_documents, save_course_documents
@@ -21,6 +22,7 @@ from booking.operations import (
     resolve_payment_account, sync_group_payment_window, sync_pending_assessment_coach,
 )
 from .manual_notifications import NotificationConflict
+from .reconciled_lesson_additions import can_review_sources, create_added_lesson_origins
 from .order_amendments import (
     AmendmentQuoteInput, amendment_digest, amendment_state, booking_schedule_changed,
     check_amendment_capacity, quote_order_amendment,
@@ -171,6 +173,9 @@ def confirm_order_amendment(request,group_id,data,scope):
     Client.objects.select_for_update().get(pk=request.tenant.pk)
     group=get_object_or_404(ReservationGroup.objects.live().select_for_update().select_related('client','user','campus'),
         pk=group_id,client=request.tenant,pk__in=scope.values('pk'))
+    if any(course.get('source_origin_ids') for change in data['changes'] for course in change['courses']):
+        if not can_review_sources(request.user, group):
+            raise PermissionDenied('沒有核對新增堂次學員來源的權限')
     review = data['resort_operations_reviewed']
     fingerprint=amendment_digest({'actor':request.user.pk,'changes':data['changes'],'reason':data['reason'],'reschedule':data['reschedule'],
                                   **({'resort_operations_reviewed': True} if review else {})})
@@ -184,7 +189,10 @@ def confirm_order_amendment(request,group_id,data,scope):
         raise NotificationConflict('已有差額退款處理中，請先完成或駁回再修改訂單')
     reservations={row.pk:row for row in Reservation.objects.live().select_for_update().filter(group=group).select_related('group','resort','course_type','course_template').order_by('pk')}
     bookings = list(Booking.objects.live().select_for_update().filter(reservation__group=group).order_by('pk'))
-    list(MemberDetail.objects.live().select_for_update().filter(reservation__group=group).order_by('pk'))
+    members = list(MemberDetail.all_objects.select_for_update().filter(reservation__group=group).order_by('pk'))
+    list(LearnerProfile.objects.select_for_update().filter(
+        pk__in={member.learner_id for member in members if member.learner_id},
+    ).order_by('pk'))
     original = _load_quote_token(group,data,request.user)
     changed_ids = {change['reservation_id'] for change in data['changes']}
     coach_ids = {row.preferred_coach_id for row in reservations.values() if row.pk in changed_ids and row.preferred_coach_id}
@@ -271,7 +279,7 @@ def confirm_order_amendment(request,group_id,data,scope):
         assignment=_move_assignment(item,busy) if item['resort_change'] else _assignment(reservation,item,busy,levels)
         plans.append((reservation,item,old,active,keep,levels,assignment))
     if not group.revisions.exists():record_order_revision(group,user=request.user,change_type='create',reason='首次修改前原單留底')
-    participants={};to_schedule=[];protected_prices={}
+    participants={};to_schedule=[];protected_prices={};added_lesson_sources=[];reconciled_to_schedule=[]
     for reservation,item,old,active,keep,levels,(coach,next_status,scheduled) in plans:
         archived=[member.pk for member in active if member.pk not in keep]
         MemberDetail.objects.live().filter(pk__in=archived).update(is_active=False,archived_at=timezone.now())
@@ -286,7 +294,8 @@ def confirm_order_amendment(request,group_id,data,scope):
             from booking.api_views import ABILITY_LEVEL_KEYS
             reservation.ability_level_counts=levels;reservation.max_ability_level=max(levels,key=ABILITY_LEVEL_KEYS.index)
         needs_reschedule=data['reschedule'] and reservation.status=='created' and not reservation.scheduling_locked
-        if needs_reschedule:to_schedule.append(reservation)
+        if needs_reschedule:
+            (reconciled_to_schedule if item.get('reconciled_addition') else to_schedule).append(reservation)
         preserve_same_resort_price = item['price_mode'] == 'preserve' and not item['resort_change']
         if not item['resort_change'] and item['price_mode'] != 'standard':
             protected_prices[reservation.pk] = {
@@ -353,11 +362,17 @@ def confirm_order_amendment(request,group_id,data,scope):
             booking.course_template_id=course['template_id'];booking.course_name=course['template_name'];booking.is_scheduled=scheduled
             booking.fee_snapshot = course['fee_snapshot']
             booking.save()
+            if item.get('reconciled_addition') and previous_slot is None:
+                added_lesson_sources.append((booking, course['source_origin_ids']))
             if previous_slot is not None:
                 reset_rescheduled_assessment(booking, previous_slot)
     # The scheduler reads these prices before allocating them across any split reservations.
     for reservation_id,prices in protected_prices.items():
         Reservation.objects.filter(pk=reservation_id).update(**prices)
+    if reconciled_to_schedule:
+        from booking.scheduler import assign_coachs
+        ok,_=assign_coachs(reservations_to_assign=reconciled_to_schedule, fallback=False)
+        if not ok:raise NotificationConflict('新增堂次無法留在原組排入同一位教練，已恢復原訂單；請調整後重新預覽')
     if to_schedule:
         from booking.scheduler import assign_coachs
         ok,_=assign_coachs(reservations_to_assign=to_schedule)
@@ -379,6 +394,12 @@ def confirm_order_amendment(request,group_id,data,scope):
         }
     revision=record_order_revision(group,user=request.user,change_type='modify',reason=data['reason'],
                                    previous_total=quote['previous_total'],adjustment_details=adjustment_details)
+    for booking, source_ids in added_lesson_sources:
+        create_added_lesson_origins(revision, booking, source_ids)
+    if added_lesson_sources:
+        from booking.operations import schedule_group_notifications
+        for event in ('pre_course', 'missing_documents', 'line_group'):
+            schedule_group_notifications(group, event, rearm_booking_ids={booking.pk for booking, _ in added_lesson_sources})
     group.amendments.filter(pk__in=[row.pk for row in pending]).update(status='superseded',updated_at=timezone.now())
     try:
         with transaction.atomic():

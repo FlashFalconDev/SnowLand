@@ -1,5 +1,6 @@
 from django import forms
 from django.contrib import admin
+from django.db import transaction
 from django.db.models import FileField
 
 from .evaluation_display_names import set_evaluation_display_name
@@ -7,7 +8,7 @@ from .insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, INSURANCE_INTAKE_STARTED, changes_insurance_fields,
     insurance_course_dates, insurance_cutoff_date, insurance_intake_closed, preserve_insurance_intake,
 )
-from .lesson_member_origins import evidence_dates
+from .lesson_member_origins import evidence_dates, has_reconciled_lessons
 from .media_files import PrivateCourseMediaStorage
 from .models import (
     InsuranceLedgerEntry, InsurancePrepaidAccount, InsuranceReconciliation, Reservation, ReservationGroup,
@@ -89,6 +90,24 @@ class ReservationInline(admin.TabularInline):
 
     def get_queryset(self, request):
         return super().get_queryset(request).live()
+
+
+class BookingAdminForm(forms.ModelForm):
+    def clean_reservation(self):
+        reservation = self.cleaned_data['reservation']
+        if not self.instance.pk or self.instance.reservation_id != reservation.pk:
+            from Client.models import Client
+            # The admin change form already runs in an atomic transaction.
+            with transaction.atomic():
+                Client.objects.select_for_update().get(pk=reservation.group.client_id)
+                ReservationGroup.objects.select_for_update().get(pk=reservation.group_id)
+                if has_reconciled_lessons(reservation):
+                    raise forms.ValidationError('已核對學員的組別須使用訂單「修改課程／人數與差額」逐一核對來源後新增堂次')
+        return reservation
+
+
+class BookingAdmin(ArchivedOrderAdmin):
+    form = BookingAdminForm
 
 
 class PlatformArchiveAdmin(ArchivedOrderAdmin):
@@ -189,6 +208,8 @@ for scope in SCOPES:
             admin_class = PaymentArchiveAdmin
         elif scope.model._meta.model_name == 'memberdetail':
             admin_class = MemberDetailAdmin
+        elif scope.model._meta.model_name == 'booking':
+            admin_class = BookingAdmin
         admin.site.register(scope.model, admin_class)
 
 

@@ -591,7 +591,7 @@ def notification_template_matches_group(template, group):
 
 
 @transaction.atomic
-def schedule_group_notifications(group, event):
+def schedule_group_notifications(group, event, *, rearm_booking_ids=()):
     # Serialize scheduling for the same order so concurrent callers cannot add duplicate recipients.
     group = ReservationGroup.objects.live().select_for_update().select_related('client', 'user').get(pk=group.pk)
     if group.is_test:
@@ -620,7 +620,7 @@ def schedule_group_notifications(group, event):
             recipient_by_channel.get(template.channel, ''): {'first_course': first_course, 'payload': {}},
         }
         if event in COURSE_RECIPIENT_EVENTS:
-            recipients = course_notification_recipients(group, template)
+            recipients = course_notification_recipients(group, template, rearm_booking_ids=rearm_booking_ids)
             NotificationDelivery.objects.filter(template=template, group=group, status='scheduled').exclude(
                 recipient__in=recipients,
             ).update(status='cancelled')
@@ -636,7 +636,12 @@ def schedule_group_notifications(group, event):
                 template=template, group=group, recipient=recipient,
             ).exclude(status='cancelled').order_by('-id').first()
             payload = dict(context['payload'])
-            if delivery and delivery.status == 'sent' and event == 'missing_documents' and template.repeat_interval_days:
+            if delivery and delivery.status == 'sent' and context.get('rearm_course'):
+                # A newly added date can require fresh course documents or a
+                # new pre-course reminder even after an earlier reminder was sent.
+                # Preserve the sent delivery and the shared class-group invitation.
+                delivery = None
+            elif delivery and delivery.status == 'sent' and event == 'missing_documents' and template.repeat_interval_days:
                 next_reminder = (delivery.sent_at or delivery.scheduled_at) + timedelta(days=template.repeat_interval_days)
                 if next_reminder <= timezone.now():
                     payload['repeat_of'] = delivery.pk

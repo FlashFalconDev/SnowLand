@@ -86,7 +86,9 @@ def _has_placeholder_fields(member, organizer_id):
 
 def _merge_member_rows(group, reservation_ids, *, lock=False):
     # 包含已退出留底的學員。確認時先取得列鎖，再查表單及歷史。
-    rows = MemberDetail.all_objects.filter(reservation_id__in=reservation_ids, is_deleted=False).order_by('pk')
+    rows = MemberDetail.all_objects.filter(
+        reservation_id__in=reservation_ids, is_deleted=False, lesson_source__isnull=True,
+    ).order_by('pk')
     if lock:
         rows = rows.select_for_update()
     by_reservation = defaultdict(list)
@@ -489,7 +491,7 @@ def reconciliation_origins(*, tenant, group_id, reservation_id, campus_ids=None)
     origins = list(current_origins().filter(
         revision__group_id=group_id, booking__reservation=reservation, booking__is_deleted=False,
         original_member__reservation__group_id=group_id,
-    ).select_related('booking', 'revision', 'original_member').order_by('booking__date', 'booking_id', 'logical_member_id'))
+    ).select_related('booking', 'revision', 'original_member__lesson_source__booking').order_by('booking__date', 'booking_id', 'logical_member_id'))
     member_ids = {row.original_member_id for row in origins}
     ledger_counts = dict(InsuranceLedgerEntry.objects.filter(account__client=tenant).annotate(
         source_member_id=Coalesce('member_record_id', 'member_id', output_field=BigIntegerField()),
@@ -505,12 +507,19 @@ def reconciliation_origins(*, tenant, group_id, reservation_id, campus_ids=None)
     document = get_current_waiver(tenant)
     for origin in origins:
         member = origin.original_member
+        selected_source = member.lesson_source
         rows.append({
             'booking_id': origin.booking_id, 'date': str(origin.booking.date),
             'logical_member_id': origin.logical_member_id, 'original_member_id': member.pk,
             'original_reservation_id': origin.original_reservation_id, 'version': origin.revision.version,
             'actor_id': origin.revision.created_by_id,
             'evidence_kind': origin.evidence_kind, 'archived': member.is_deleted or not member.is_active,
+            **({'selected_source': {
+                'origin_id': selected_source.pk, 'booking_id': selected_source.booking_id,
+                'date': str(selected_source.booking.date),
+                'reservation_id': selected_source.original_reservation_id,
+                'member_id': selected_source.original_member_id,
+            }} if selected_source else {}),
             'insurance_status': member.insurance_processing_status,
             'insurance_completed': bool(member.insurance_completed_at),
             'insurance_requires_update': bool(insurance_questions_need_update(member, document) or (
