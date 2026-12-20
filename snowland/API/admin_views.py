@@ -68,6 +68,7 @@ from booking.insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, insurance_cutoff_date, insurance_intake_closed,
     preserve_insurance_intake, with_insurance_history,
 )
+from booking.lesson_member_origins import current_origins, evidence_members, live_origins, members_for_booking, prefetch_member_origins
 from booking.models import (
     ReservationGroup, Reservation, Booking, MemberDetail, Payment, SharedCourseClass,
     CancellationRequest, CourseEvaluation, NotificationTemplate, NotificationDelivery,
@@ -2187,12 +2188,12 @@ class OrderAdminViewSet(ModelViewSet):
         from .order_amendments import amendment_editor_options, negotiated_difference_block_reason
 
         group = self.get_object()
-        options = amendment_editor_options(group)
+        options = amendment_editor_options(group, request.user)
         if can_negotiate_resort_difference(request.user, request.tenant):
             options['negotiated_difference_available'] = not negotiated_difference_block_reason(
                 group, group.latest_live_payment(),
             )
-        return Response({'code':200,'data':options})
+        return Response({'code':200,'data':options}, headers={'Cache-Control': 'no-store'})
 
     @action(detail=True,methods=['post'],url_path='amendment-confirm')
     def amendment_confirm(self,request,*args,**kwargs):
@@ -3731,27 +3732,41 @@ class CourseEvaluationAdminViewSet(PayrollCsrfMixin, ModelViewSet):
     def display_name(self, request, member_id, *args, **kwargs):
         member_id = IntegerField(min_value=1, max_value=2**63 - 1).run_validation(member_id)
         target = get_object_or_404(
-            MemberDetail.objects.live().filter(reservation__group__client=request.tenant)
+            MemberDetail.all_objects.filter(
+                is_active=True, is_deleted=False, reservation__group__client=request.tenant,
+            )
             .values('reservation_id', 'reservation__group_id'),
             pk=member_id,
         )
         group = get_object_or_404(
             ReservationGroup.objects.live().select_for_update(), pk=target['reservation__group_id'], client=request.tenant,
         )
-        reservation = get_object_or_404(
-            Reservation.objects.live().exclude(status__in=('cancelled', 'deleted')).select_for_update(),
-            pk=target['reservation_id'], group=group,
-        )
+        # The original seat can still belong to an archived reservation after
+        # reconciliation. Scope its write to reservations with current lessons
+        # for that exact seat, retaining the legacy path for unmapped courses.
+        linked = live_origins().filter(original_member_id=member_id)
+        mapped = current_origins().filter(booking__reservation_id=OuterRef('pk'), booking__is_deleted=False)
+        reservation_ids = list(Reservation.objects.live().exclude(status__in=('cancelled', 'deleted')).filter(
+            Q(pk__in=linked.values('booking__reservation_id'))
+            | (Q(pk=target['reservation_id']) & ~Exists(mapped)),
+            group=group,
+        ).select_for_update().order_by('pk').values_list('pk', flat=True))
+        if not reservation_ids:
+            raise NotFound('找不到這筆課程名額')
         if getattr(self, 'coach_scoped', False):
             assigned = coach_course_reservations(request.tenant, request.user).filter(
-                pk=reservation.pk, status__in=(*COURSE_COMPLETION_STATUSES, 'completed'),
+                pk__in=reservation_ids,
+                status__in=(*COURSE_COMPLETION_STATUSES, 'completed'),
             ).exists()
             if not assigned:
                 raise PermissionDenied('只能編輯目前指派給自己的課程名額')
         elif (not request.can_view_all_campuses or request.selected_campus_id is not None):
             if group.campus_id not in _campus_ids(request):
                 raise NotFound('找不到這筆課程名額')
-        member = get_object_or_404(reservation.members.live().select_for_update(), pk=member_id)
+        member = get_object_or_404(MemberDetail.all_objects.select_for_update(),
+            pk=member_id, reservation_id=target['reservation_id'], reservation__group=group,
+            is_active=True, is_deleted=False,
+        )
 
         field = 'evaluation_display_name'
         if not isinstance(request.data, dict) or set(request.data) != {field}:
@@ -3972,7 +3987,7 @@ class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
                 targets.extend(
                     (course, reservation, booking, member)
                     for booking, session in zip(bookings, sessions) if session['can_save_draft']
-                    for member in reservation.members.all()
+                    for member in members_for_booking(booking)
                 )
         if targets:
             evaluations = CourseEvaluation.objects.filter(
@@ -4012,7 +4027,7 @@ class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
         group = get_object_or_404(ReservationGroup.objects.live().select_for_update(), pk=booking.reservation.group_id, client=request.tenant)
         reservation = get_object_or_404(scope.select_for_update(), pk=booking.reservation_id, group=group)
         booking = get_object_or_404(reservation.bookings.live(), pk=booking_id)
-        member = get_object_or_404(reservation.members.live(), pk=member_id, is_active=True)
+        member = get_object_or_404(members_for_booking(booking), pk=member_id, is_active=True)
         now = timezone.localtime(timezone=TAIPEI)
         paid = reservation.status == 'completed' or group.payments.live().filter(status='paid').exists()
         draft_reason = evaluation_draft_block_reason(reservation, booking, paid, now)
@@ -4085,11 +4100,12 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         return queryset
 
     def get_queryset(self):
-        qs = exclude_test_orders(MemberDetail.objects.live(), 'reservation__group').filter(
+        qs = exclude_test_orders(evidence_members(), 'reservation__group').filter(
             reservation__group__client=self.request.tenant,
         ).select_related(
             'user', 'guardian', 'learner', 'reservation__group__campus', 'reservation__group__client'
-        ).prefetch_related('reservation__bookings')
+        )
+        qs = prefetch_member_origins(qs)
         if self.action in ('list', 'retrieve'):
             qs = with_insurance_history(qs)
         qs = self._campus_scoped(qs)
@@ -4145,8 +4161,10 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
     @staticmethod
     def _live_course_bookings():
         """Bookings that count as course days, matching insurance_course_dates()."""
-        return Booking.objects.filter(
-            reservation_id=OuterRef('reservation_id'), is_deleted=False,
+        mapped = current_origins().filter(booking__reservation_id=OuterRef('reservation_id'), booking__is_deleted=False)
+        matched = live_origins().filter(booking_id=OuterRef('pk'), original_member_id=OuterRef(OuterRef('pk')))
+        return Booking.objects.live().filter(
+            (Q(reservation_id=OuterRef('reservation_id')) & ~Exists(mapped)) | Exists(matched),
         ).exclude(reservation__status__in=('cancelled', 'deleted'))
 
     @classmethod
@@ -4338,12 +4356,13 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             }
             dates[order_id].add(day)
             booked[reservation_id] = (order_id, people)
-        members = list(with_insurance_history(exclude_test_orders(MemberDetail.objects.live(), 'reservation__group').filter(
+        linked = live_origins().filter(booking__in=sessions, original_member_id=OuterRef('pk'))
+        members = list(prefetch_member_origins(with_insurance_history(exclude_test_orders(evidence_members(), 'reservation__group').filter(
+            Q(reservation_id__in=sessions.values('reservation_id')) | Exists(linked),
             reservation__group__client=self.request.tenant,
-            reservation_id__in=sessions.values('reservation_id'),
         )).select_related(
             'user', 'guardian', 'reservation__group__campus', 'reservation__group__client',
-        ).prefetch_related('reservation__bookings').defer('waiver_document_snapshot').order_by('id'))
+        ).defer('waiver_document_snapshot').order_by('id')))
         # Evaluate only the fields the counts need, sharing the list's permission
         # and waiver caches, instead of serializing every member in full.
         evaluator = self.get_serializer_class()(context=context)
@@ -4422,7 +4441,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             raise PermissionDenied('沒有更正保險證件的權限')
         member = self.get_object()
         get_object_or_404(ReservationGroup.objects.live().select_for_update(), pk=member.reservation.group_id, client=client)
-        member = get_object_or_404(MemberDetail.objects.live().select_for_update(), pk=member.pk)
+        member = get_object_or_404(evidence_members().select_for_update(), pk=member.pk)
         serializer = InsuranceIdentityCorrectionInputSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         corrected = serializer.validated_data
@@ -4515,7 +4534,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             client = Client.objects.select_for_update().get(pk=request.tenant.pk)
             get_object_or_404(ReservationGroup.objects.live().select_for_update(), pk=member.reservation.group_id, client=client)
             get_object_or_404(self.get_queryset(), pk=member.pk)
-            member = get_object_or_404(MemberDetail.objects.live().select_for_update(), pk=member.pk)
+            member = get_object_or_404(evidence_members().select_for_update(), pk=member.pk)
             previous_status = member.insurance_processing_status
             next_status = data['status']
             if 'ineligible' in (previous_status, next_status):
@@ -4586,7 +4605,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         Client.objects.select_for_update().get(pk=request.tenant.pk)
         member = self.get_object()
         ReservationGroup.objects.live().select_for_update().get(pk=member.reservation.group_id)
-        member = get_object_or_404(MemberDetail.objects.live().select_for_update(), pk=member.pk)
+        member = get_object_or_404(evidence_members().select_for_update(), pk=member.pk)
         field = request.data.get('field')
         if field not in ('insurance', 'waiver'):
             return Response({'code': 400, 'msg': '完成項目不正確'}, status=400)

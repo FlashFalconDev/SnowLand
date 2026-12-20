@@ -2,6 +2,54 @@
   "version": 1,
   "features": [
     {
+      "id": "order-group-member-reconciliation",
+      "name": "訂單併組學員核對與逐堂來源",
+      "routes": {
+        "console": "/{client_code}/console/orders",
+        "api": "/api/admin/{client_code}/orders/{id}/group-merge/",
+        "amendmentOptions": "/api/admin/{client_code}/orders/{id}/amendment-options/",
+        "amendmentQuote": "/api/admin/{client_code}/orders/{id}/amendment-quote/",
+        "amendmentConfirm": "/api/admin/{client_code}/orders/{id}/amendment-confirm/"
+      },
+      "permission": "同租戶、同訂單及授權校區，須有 order_edit 與 insurance_records。",
+      "checks": [
+        {
+          "id": "group-member-reconciliation-api",
+          "command": "cd snowland; python manage.py test API.tests_order_group_merge API.tests_insurance_identity API.tests_admin_list_paging API.tests_customer_journey booking.tests_participant_notifications --settings=snowland.test_settings",
+          "expected": "僅接受可信同一學員的逐一配對，保留原堂次學員與歷史；課類、評量、過期預覽、越權及配對衝突一律拒絕。付款、堂次、總額、投保及通知保持原狀。"
+        },
+        {
+          "id": "group-member-reconciliation-concurrency",
+          "command": "cd snowland; python manage.py test API.tests_order_group_merge.GroupMemberReconciliationLockTests API.tests_reconciled_lesson_amendment.ReconciledLessonAmendmentLockTests --settings=snowland.test_settings_mysql",
+          "expected": "隔離 MySQL 上兩筆同時確認同一併組預覽，只有一筆建立來源版本；同識別碼同時加課只新增一堂及一份差額。SQLite 會跳過實際列鎖測試。"
+        },
+        {
+          "id": "group-member-reconciliation-console",
+          "command": "cd snowland-frontend; node tests/test-group-merge.cjs",
+          "steps": [
+            "以合成同單跨日的兩組可信學員開啟訂單抽屜，再按併入同組及核對學員。",
+            "確認兩組日期及每位學員的原始狀態，逐一勾選配對，明確送出。",
+            "在併組後的課程按逐堂來源，核對原組、堂次、原學員名額、版本及各堂紀錄。桌機、手機均執行。"
+          ],
+          "expected": "核對前禁止送出，失敗時保留原單並由操作員重新預覽；成功後逐堂顯示原始紀錄及其個別狀態。"
+        },
+        {
+          "id": "reconciled-lesson-amendment",
+          "commands": [
+            "cd snowland; python manage.py test API.tests_reconciled_lesson_amendment --settings=snowland.test_settings",
+            "cd snowland-frontend; node tests/test-order-amendment-dialog.cjs"
+          ],
+          "viewports": ["1280x800", "390x844"],
+          "steps": [
+            "使用已核對兩堂、兩位同名學員的合成訂單，從原組開啟修改課程與試算差額。",
+            "追加第三堂，逐位選擇已核實的日期、原組與學員來源，再預覽、核對及儲存。",
+            "在逐堂來源、會員課前資料、保險紀錄及完課評量核對三堂的個別學員與文件狀態。"
+          ],
+          "expected": "新增堂次須有逐位且同組的有效來源及未過期預覽；越權、重複、矛盾或缺漏拒絕。舊堂文件、價格及付款歷程保留；新堂獨立評估投保、簽署與提醒，重送及交易失敗不重複寫入或發送。"
+        }
+      ]
+    },
+    {
       "id": "coach-vehicle-lesson-resorts",
       "name": "教練十天排車雪場與教練名單",
       "routes": {

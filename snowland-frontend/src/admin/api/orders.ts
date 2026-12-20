@@ -489,6 +489,27 @@ export type GroupMergeMode = 'merge' | 'same_coach'
 export interface GroupMergeTarget {
   id: number; label: string; eligible: boolean; reason: string; coach: string
   same_coach_eligible?: boolean; same_coach_reason?: string
+  reconcile_required?: boolean
+}
+export interface GroupMemberPair {
+  source_member_id: number; target_member_id: number
+}
+export interface GroupMemberReview {
+  id: number; name: string; insurance_status: string; insurance_completed: boolean; waiver_completed: boolean
+}
+export interface GroupMemberReconcilePreview {
+  token: string
+  groups: { reservation_id: number; dates: string[]; members: GroupMemberReview[] }[]
+  pairs: (GroupMemberPair & { evidence_kind: string })[]
+}
+export interface GroupMemberOrigin {
+  selected_source?: { origin_id: number; booking_id: number; date: string; reservation_id: number; member_id: number }
+  booking_id: number; date: string; logical_member_id: number; original_member_id: number
+  original_reservation_id: number; version: number; evidence_kind: string; actor_id: number | null; archived: boolean
+  insurance_status: string; insurance_completed: boolean; insurance_premium_amount: string | null
+  insurance_requires_update: boolean
+  insurance_premium_currency: string; waiver_completed: boolean; waiver_resign_required: boolean
+  ledger_count: number; signature_count: number; document_history_count: number; evaluation_count: number
 }
 export interface GroupMergeResult {
   order_id: number; source_reservation_id: number; target_reservation_id: number
@@ -507,6 +528,22 @@ export async function mergeOrderGroups(orderId: number, sourceReservationId: num
   }) as unknown as ActionResp & { data: GroupMergeResult }
 }
 
+export async function previewGroupMemberReconciliation(orderId: number, sourceId: number, targetId: number) {
+  const res = await adminApi.get(`/orders/${orderId}/group-merge/`, { params: { source: sourceId, reconcile_target: targetId } }) as unknown as { data: GroupMemberReconcilePreview }
+  return res.data
+}
+
+export async function confirmGroupMemberReconciliation(orderId: number, sourceId: number, targetId: number, token: string, pairs: GroupMemberPair[]) {
+  return await adminApi.post(`/orders/${orderId}/group-merge/`, {
+    source_reservation_id: sourceId, target_reservation_id: targetId, mode: 'reconcile', preview_token: token, pairs,
+  }) as unknown as ActionResp & { data: GroupMergeResult }
+}
+
+export async function fetchGroupMemberOrigins(orderId: number, reservationId: number) {
+  const res = await adminApi.get(`/orders/${orderId}/group-merge/`, { params: { origins: reservationId } }) as unknown as { data: { origins: GroupMemberOrigin[] } }
+  return res.data.origins
+}
+
 export async function rejectOrderTransferReport(orderId: number, paymentId: number) {
   return await adminApi.post(`/orders/${orderId}/payments/${paymentId}/reject-transfer-report/`) as unknown as ActionResp
 }
@@ -515,6 +552,7 @@ import type { ForeignPaymentCurrency, PaymentCurrency } from '../../utils/settle
 
 export interface OrderAmendmentCourse {
   booking_id: number | null; template_id: number; date: string; start_time: string; end_time: string
+  source_origin_ids?: number[]
 }
 export interface OriginalCoachFeeInput {
   amount: number
@@ -543,6 +581,7 @@ export interface OrderAmendmentItem {
   ability_level_counts?: Record<string, number>
   courses: OrderAmendmentCourse[]
   removed_booking_ids?: number[]
+  lesson_source_token?: string
 }
 export interface OrderAmendmentResortChange {
   previous_id: number; previous_name: string; new_id: number; new_name: string; reprice: boolean
@@ -618,6 +657,14 @@ export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmend
   resort_options: (OrderAmendmentResortSettings & { id: number; name: string })[]
   resort_blocked_reason: string
   members: { id: number; name: string }[]
+  lesson_sources?: {
+    logical_member_id: number; name: string
+    options: {
+      id: number; date: string; booking_id: number; original_reservation_id: number
+      original_member_id: number; name: string; masked_number: string; evidence_kind: string
+    }[]
+  }[]
+  lesson_source_error?: string
 }
 type OrderAmendmentOptions = { items: OrderAmendmentEditorItem[]; negotiated_difference_available?: boolean }
 export async function fetchOrderAmendmentOptions(orderId: number): Promise<OrderAmendmentOptions> {

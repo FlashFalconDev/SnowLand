@@ -80,6 +80,7 @@ vm.runInContext(ts.transpileModule('exports.statusRow=()=>('+statusRow.getText(a
 ctx.editing=false
 ctx.reservationStatusPill={label:'人工排定',cls:''}
 ctx.schedulingLock={isPending:false}
+ctx.canViewGroupMemberOrigins=false
 for (const [locked,label] of [[false,'加鎖，禁止自動重排'],[true,'解除額外鎖定']]) {
  ctx.r={status:'manually_assigned',scheduling_locked:locked}
  const html=renderToStaticMarkup(ctx.exports.statusRow())

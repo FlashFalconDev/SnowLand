@@ -22,6 +22,7 @@ from booking.course_documents import INSURANCE_RECHECK_STATUSES
 from booking.operations import order_snapshot, outstanding_amendments
 from .admin_permissions import can_negotiate_resort_difference
 from .manual_notifications import NotificationConflict
+from .reconciled_lesson_additions import source_options, validate_lesson_additions
 from .order_amendment_resorts import (
     check_destination_slots, choose_move_coach, has_location_addons, move_block_reason,
     move_resorts, move_templates, payment_resort_review, vehicle_review,
@@ -48,6 +49,7 @@ class AmendmentCourseInput(StrictInput):
     date=serializers.DateField()
     start_time=serializers.TimeField()
     end_time=serializers.TimeField()
+    source_origin_ids=serializers.ListField(child=WholeNumber(min_value=1),required=False)
 
 
 class NegotiatedDifferenceInput(StrictInput):
@@ -101,6 +103,7 @@ class AmendmentItemInput(StrictInput):
     retained_member_ids=serializers.ListField(child=WholeNumber(min_value=1),required=False,allow_empty=True)
     ability_level_counts=serializers.DictField(child=WholeNumber(min_value=0),required=False)
     removed_booking_ids=serializers.ListField(child=WholeNumber(min_value=1),required=False,max_length=100)
+    lesson_source_token=serializers.CharField(required=False,max_length=4000)
     courses=AmendmentCourseInput(many=True,allow_empty=False,max_length=100)
 
 
@@ -367,7 +370,7 @@ def _coach_availability(reservation, courses, change, course_coach_id, *, langua
             'candidates': [{'id': coach.pk, 'name': coach.name} for coach in candidates]}
 
 
-def _quote_item(group,reservation,change, *, imported=False):
+def _quote_item(group,reservation,change, *, imported=False, reconciled_addition=False):
     from booking.api_views import compute_addon_fees_authoritative, representative_course_template, resolve_equipment_assistance_time_slot
     from booking.scheduler import coach_matches_course_template
     if reservation.status in {'completed','cancelled','deleted'} or reservation.shared_course_class_id:
@@ -728,7 +731,7 @@ def _quote_item(group,reservation,change, *, imported=False):
                       + (equipment_fee - reservation.equipment_rental_fee) - (discount - old_discount))
     if price_mode!='preserve' and (new_amount < 0 or (not preserve_agreed_price and discount > subtotal)):
         _fail('原折抵金額超過修改後總價，請先核對並調整折抵金額')
-    changed_documents=moving or dates_changed or any(course['date']!=existing[course['booking_id']].date or course['template_id']!=(existing[course['booking_id']].course_template_id or reservation.course_template_id) for course in courses)
+    changed_documents=not reconciled_addition and (moving or dates_changed or any(course['date']!=existing[course['booking_id']].date or course['template_id']!=(existing[course['booking_id']].course_template_id or reservation.course_template_id) for course in courses))
     retained=change.get('retained_member_ids')
     reviewed_members=[member for member in reservation.members.live().all() if retained is None or member.pk in retained] if changed_documents else []
     return {'reservation_id':reservation.pk,'number_of_people':people,'language':language,'equipment':equipment,
@@ -737,6 +740,7 @@ def _quote_item(group,reservation,change, *, imported=False):
         'representative_template_id': representative.pk, 'course_type_id': course_type.pk,
         'coach_availability': availability,
         'course_documents_changed':changed_documents,'course_fee':course_fee,'coach_fee':coach_fee,'addon_fee':addon_fee,
+        **({'reconciled_addition': True} if reconciled_addition else {}),
         'language_fee':language_fee,'equipment_fee':equipment_fee,'discount_amount':discount,'previous_amount':reservation.payment_amount,
         'new_amount':new_amount,'price_basis_changed':moving or dates_changed or not same_price_basis or (coach_changed and not preserve_agreed_price),
         'price_mode':price_mode,'coach_fee_change':coach_fee_change,'addon_already_included':addon_already_included,
@@ -787,7 +791,7 @@ def _editor_resort_settings(group, reservation, resort, templates):
     }
 
 
-def amendment_editor_options(group):
+def amendment_editor_options(group, actor=None):
     result=[]
     imported = _was_imported(group)
     now=timezone.localtime()
@@ -830,6 +834,7 @@ def amendment_editor_options(group):
             'discount_amount':reservation.discount_amount,'ability_level_counts':reservation.ability_level_counts or {reservation.max_ability_level or 'no_exp':reservation.number_of_people},
             'members':[{'id':member.pk,'name':member.display_name} for member in reservation.members.live().all()],
             'courses': courses,
+            **source_options(group, reservation, actor),
             **_editor_resort_settings(group, reservation, reservation.resort, templates)})
     return {'items':result}
 
@@ -837,10 +842,26 @@ def amendment_editor_options(group):
 def amendment_state(group):
     # Evaluation-only display changes must not invalidate an order amendment preview.
     member_fields = [field.attname for field in MemberDetail._meta.concrete_fields if field.name != 'evaluation_display_name']
+    from booking.lesson_member_origins import current_origins
+    from booking.models import LearnerProfile
+    origins = list(current_origins().filter(
+        booking__reservation__group=group, booking__is_deleted=False,
+    ).order_by('pk').values('pk', 'booking_id', 'logical_member_id', 'original_member_id',
+                            'original_reservation_id', 'revision_id', 'revision__version',
+                            'revision__is_deleted', 'evidence_kind'))
+    source_members = MemberDetail.all_objects.filter(reservation__group=group).order_by('pk')
+    source_state = {
+        'origins': origins,
+        'members': list(source_members.values(*member_fields)),
+        'profiles': list(LearnerProfile.objects.filter(
+            pk__in=source_members.values('learner_id'),
+        ).order_by('pk').values()),
+    } if origins else {}
     return amendment_digest({'order':order_snapshot(group),
         'members':list(MemberDetail.objects.live().filter(reservation__group=group).order_by('pk').values(*member_fields)),
         'payments':list(group.payments.live().order_by('pk').values('pk','status','updated_at')),
-        'amendments':list(group.amendments.order_by('pk').values('pk','status','balance_amount','updated_at'))})
+        'amendments':list(group.amendments.order_by('pk').values('pk','status','balance_amount','updated_at')),
+        **({'lesson_sources': source_state} if origins else {})})
 
 
 def amendment_closure_warnings(group, items):
@@ -957,7 +978,12 @@ def quote_order_amendment(group,data,actor):
                 != {key: value for key, value in original_levels.items() if value}):
             _fail(_RESORT_NEGOTIATED_CONFLICT)
     imported = _was_imported(group)
-    items=[_quote_item(group,reservations[change['reservation_id']],change,imported=imported) for change in data['changes']]
+    items=[]
+    for change in data['changes']:
+        reservation = reservations[change['reservation_id']]
+        reconciled_addition = validate_lesson_additions(group, reservation, change, actor)
+        items.append(_quote_item(group, reservation, change, imported=imported,
+                                 reconciled_addition=reconciled_addition))
     from booking.models import OrderLoyalty
     locked_discount = OrderLoyalty.objects.filter(group=group).values_list('discount_floor', flat=True).first() or 0
     revised_discounts = {item['reservation_id']: item['discount_amount'] for item in items}

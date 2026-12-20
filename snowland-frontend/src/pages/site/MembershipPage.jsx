@@ -682,7 +682,7 @@ function Forms({ forms, orders, participantCourses, waiverDocument, insuranceNot
   const previousForms = forms.filter(form => form.insurance_data?.full_name);
   const formsByReservation = new Map();
   for (const form of forms) {
-    if (reservationId && form.reservation_id !== reservationId) continue;
+    if (reservationId && form.reservation_id !== reservationId && form.original_reservation_id !== reservationId) continue;
     if (!formsByReservation.has(form.reservation_id)) formsByReservation.set(form.reservation_id, []);
     formsByReservation.get(form.reservation_id).push(form);
   }
@@ -729,6 +729,7 @@ function Forms({ forms, orders, participantCourses, waiverDocument, insuranceNot
               {rosterOrder && course.participants?.length > 0 && <ParticipantRoster order={rosterOrder} reservation={course} onSaved={onSaved} />}
               {rosterOrder && course.missing_students > 0 && <MissingStudents reservation={course} onSaved={onSaved} />}
               {courseForms.map(form => <div key={form.id}>
+                {form.lesson_origin_linked && !!form.course_dates?.length && <p className="mb-2 text-sm font-medium text-[#475569]">{form.course_dates.map(formatDate).join('、')}</p>}
                 <LinkCourseLearner form={form} account={account} onSaved={onSaved} />
                 <PreCourseForm form={form} waiverDocument={waiverDocument} insuranceNotice={insuranceNotice} skillOptions={skillOptions} onSaved={onSaved} previousForms={previousForms.filter(item => item.order_id !== form.order_id)} />
               </div>)}
