@@ -16,6 +16,7 @@ export default function GroupMemberOriginsDialog({ rows, onClose }: { rows: Grou
         {rows.map(row => <li key={`${row.booking_id}-${row.logical_member_id}`} className="rounded-lg border border-gray-200 p-3 text-sm dark:border-gray-700">
           <p className="font-medium">{row.date} · 堂次 #{row.booking_id} · 名額 #{row.logical_member_id}</p>
           <p className="mt-1">原組 #{row.original_reservation_id} · 原始學員 #{row.original_member_id} · 核對版本 {row.version} · {row.evidence_kind === 'insurance_document' ? '原始證件與生日' : '學員檔案'}{row.archived ? '（已封存）' : ''}</p>
+          {row.selected_source && <p className="mt-1">新增堂次核對來源：{row.selected_source.date} · 原組 #{row.selected_source.reservation_id} · 原始學員 #{row.selected_source.member_id}</p>}
           <p className="mt-1 text-xs leading-5 text-gray-600 dark:text-gray-300">
             {statusLabels[row.insurance_status] || row.insurance_status} · 投保資料{row.insurance_requires_update ? '須核對' : row.insurance_completed ? '已完成' : '待補'} · 聲明{row.waiver_resign_required ? '須重簽' : row.waiver_completed ? '已完成' : '待補'}<br />
             保費 {row.insurance_premium_amount ?? '未記錄'} {row.insurance_premium_currency} · 帳本 {row.ledger_count} 筆 · 簽署 {row.signature_count} 筆 · 歷程 {row.document_history_count} 筆 · 評量 {row.evaluation_count} 筆

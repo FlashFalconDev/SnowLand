@@ -44,6 +44,13 @@ def _document_key(member, tenant):
             or not (member.insurance_completed_at or member.insurance_processing_status == 'insured')
             or insurance_operation_block(member_insurance_eligibility(member)[0])):
         return None
+    return _document_identity_key(data)
+
+
+@sensitive_variables()
+def _document_identity_key(data):
+    if not insurance_id_ready(data):
+        return None
     birth_date = data.get('birth_date')
     name = data.get('full_name')
     try:
@@ -54,6 +61,32 @@ def _document_key(member, tenant):
     if not isinstance(name, str) or not name.strip():
         return None
     return data['id_type'], normalize_id_number(data['id_number']), birth_date, name.strip().casefold()
+
+
+@sensitive_variables()
+def verified_origin_identity(member, group):
+    """A new lesson may have a verified identity before its own documents are completed."""
+    profile = _verified_profile(member, {member.learner_id: member.learner}, group.client_id)
+    document = _document_key(member, group.client)
+    if profile or document or not member.lesson_source_id:
+        return profile, document
+    expected = _document_identity_key(member.insurance_data)
+    if not expected:
+        return None, None
+    visited = {member.pk}
+    while member.lesson_source_id:
+        source = member.lesson_source
+        original = source.original_member
+        if (source.revision.group_id != group.pk or source.revision.is_deleted or original.reservation.group_id != group.pk
+                or original.reservation_id != source.original_reservation_id or original.is_deleted
+                or not original.is_active or original.pk in visited
+                or _document_identity_key(original.insurance_data) != expected):
+            raise MergeBlocked('新增堂次的原始身分證據已變更或有矛盾，請先核對')
+        if _document_key(original, group.client) == expected:
+            return None, expected
+        visited.add(original.pk)
+        member = original
+    return None, None
 
 
 @sensitive_variables()
@@ -146,10 +179,10 @@ def _lesson_origin_rows(group, reservation, bookings, logical_members, target_id
                         or row.original_member.is_deleted or not row.original_member.is_active):
                     raise MergeBlocked('既有堂次來源不足或已封存，無法安全再次併組')
                 original, logical = row.original_member, row.logical_member
-                original_profile = _verified_profile(original, {original.learner_id: original.learner}, group.client_id)
+                original_profile, original_document = verified_origin_identity(original, group)
                 logical_profile = _verified_profile(logical, {logical.learner_id: logical.learner}, group.client_id)
                 if (_identity_conflict(original, logical) or not _match_kind(
-                    original_profile, logical_profile, _document_key(original, group.client), _document_key(logical, group.client),
+                    original_profile, logical_profile, original_document, _document_key(logical, group.client),
                 )):
                     raise MergeBlocked('既有原始學員與現行學員身分有衝突，需先人工核對')
                 logical_id, kind = target_ids[row.logical_member_id]

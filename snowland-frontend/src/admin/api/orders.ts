@@ -503,6 +503,7 @@ export interface GroupMemberReconcilePreview {
   pairs: (GroupMemberPair & { evidence_kind: string })[]
 }
 export interface GroupMemberOrigin {
+  selected_source?: { origin_id: number; booking_id: number; date: string; reservation_id: number; member_id: number }
   booking_id: number; date: string; logical_member_id: number; original_member_id: number
   original_reservation_id: number; version: number; evidence_kind: string; actor_id: number | null; archived: boolean
   insurance_status: string; insurance_completed: boolean; insurance_premium_amount: string | null
@@ -551,6 +552,7 @@ import type { ForeignPaymentCurrency, PaymentCurrency } from '../../utils/settle
 
 export interface OrderAmendmentCourse {
   booking_id: number | null; template_id: number; date: string; start_time: string; end_time: string
+  source_origin_ids?: number[]
 }
 export interface OriginalCoachFeeInput {
   amount: number
@@ -579,6 +581,7 @@ export interface OrderAmendmentItem {
   ability_level_counts?: Record<string, number>
   courses: OrderAmendmentCourse[]
   removed_booking_ids?: number[]
+  lesson_source_token?: string
 }
 export interface OrderAmendmentResortChange {
   previous_id: number; previous_name: string; new_id: number; new_name: string; reprice: boolean
@@ -654,6 +657,14 @@ export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmend
   resort_options: (OrderAmendmentResortSettings & { id: number; name: string })[]
   resort_blocked_reason: string
   members: { id: number; name: string }[]
+  lesson_sources?: {
+    logical_member_id: number; name: string
+    options: {
+      id: number; date: string; booking_id: number; original_reservation_id: number
+      original_member_id: number; name: string; masked_number: string; evidence_kind: string
+    }[]
+  }[]
+  lesson_source_error?: string
 }
 type OrderAmendmentOptions = { items: OrderAmendmentEditorItem[]; negotiated_difference_available?: boolean }
 export async function fetchOrderAmendmentOptions(orderId: number): Promise<OrderAmendmentOptions> {
