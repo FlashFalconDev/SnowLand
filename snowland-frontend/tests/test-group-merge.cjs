@@ -17,6 +17,9 @@ function load(file, imports = {}) {
 }
 
 const logic = load('groupMerge.ts')
+assert.equal(logic.groupMemberEvidenceLabel('current_place'), '同一原始名額（逐堂來源）')
+assert.equal(logic.groupMemberEvidenceLabel('learner_profile'), '學員檔案')
+assert.equal(logic.groupMemberEvidenceLabel('unknown'), '未辨識的來源證據')
 const targets = [
   { id: 2, label: '第 2 組課程', eligible: true, reason: '', coach: '', same_coach_eligible: false, same_coach_reason: '兩組都還沒排定教練' },
   { id: 3, label: '第 3 組課程', eligible: false, reason: '兩組課程的人數不同，不能併組', coach: 'A', same_coach_eligible: true, same_coach_reason: '' },

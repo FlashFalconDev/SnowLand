@@ -47,6 +47,11 @@ class ReconciledLessonAmendmentTests(TestCase):
         self.payment.save(update_fields=['status'])
         self.original = {}
         self.bookings = [self.target.bookings.get(), self.source.bookings.get()]
+        # Seed known original per-lesson charges before merging. A split must
+        # never guess missing old prices.
+        for booking, reservation in zip(self.bookings, (self.target, self.source)):
+            booking.fee_snapshot = {'course': reservation.course_fee, 'coach': reservation.coach_fee}
+            booking.save(update_fields=['fee_snapshot'])
         for label, reservation, booking in [('target', self.target, self.bookings[0]), ('source', self.source, self.bookings[1])]:
             for index, (id_type, number) in enumerate((NATIONAL, NEW_RESIDENT)):
                 user = User.objects.create_user(f'qa267-{label}-{index}', email=f'qa267-{label}-{index}@example.test')
@@ -417,6 +422,145 @@ class ReconciledLessonAmendmentTests(TestCase):
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(self.group.reservations.live().count(), 1)
         self.assertEqual(self.target.bookings.live().count(), 3)
+
+    def test_added_lesson_can_split_and_remerge_with_independent_evidence(self):
+        self.check_added_lesson_split_remerge(paid=True)
+
+    def test_unpaid_added_lesson_can_split_and_remerge_with_original_deadline(self):
+        self.check_added_lesson_split_remerge(paid=False)
+
+    def check_added_lesson_split_remerge(self, *, paid):
+        from booking.lesson_member_origins import evidence_members, origins_for_booking
+        from booking.models import OrderAmendmentEvent
+        from Coach.models import CoachPayRule
+        from Coach.payroll import discipline_for
+
+        self.payment.status = 'paid' if paid else 'unpaid'
+        self.payment.expires_at = timezone.now() + timedelta(days=1)
+        self.payment.save(update_fields=['status', 'expires_at'])
+        reminder = NotificationTemplate.objects.create(client=self.tenant, name='QA missing',
+            event='missing_documents', channel='in_app', body='QA only', days_before=1)
+        draft = self.prepare_addition()
+        old = self.snapshot()
+        preview = self.preview(draft)
+        self.assertEqual(preview.status_code, 200, preview.data)
+        result = self.confirm(draft, preview, reschedule=True)
+        self.assertEqual(result.status_code, 201, result.data)
+        self.assertEqual(result.data['data']['status'], 'topup_due' if paid else 'included_in_order')
+        new_booking = self.target.bookings.live().get(date=self.new_date)
+        added = list(members_for_booking(new_booking).order_by('pk'))
+        self.assertEqual({member.lesson_source_id for member in added}, {row.pk for row in self.selected})
+        self.assertEqual(len(added), 2)
+        after_add = self.snapshot()
+        self.assertEqual(after_add['payments'], old['payments'])
+        self.assertEqual(after_add['signatures'], old['signatures'])
+        self.assertEqual([row for row in after_add['members'] if row['id'] in {m.pk for m in self.original.values()}], old['members'])
+        self.target.refresh_from_db()
+        self.assertIsNotNone(self.target.preferred_coach_id)
+        original_coach = self.target.preferred_coach_id
+        CoachPayRule.objects.create(coach_id=original_coach, course_type=self.kind,
+            discipline=discipline_for(new_booking), hourly_rate=100, specified_fee=75)
+        amount = self.target.payment_amount
+        split_url = f'/api/admin/snowland/orders/{self.group.pk}/group-split/'
+        split_body = {'action': 'preview', 'reservation_id': self.target.pk,
+            'booking_ids': [new_booking.pk], 'coach_id': original_coach}
+        if paid:
+            blocked = self.api.post(split_url, split_body, format='json')
+            self.assertIn('financial_source_required', {row['code'] for row in blocked.data['data']['blockers']})
+            amendment = OrderAmendment.objects.get(group=self.group)
+            owner = APIClient(); owner.force_authenticate(self.owner)
+            payload = {'amendment_id': amendment.pk, 'request_key': str(uuid4()),
+                'expected_updated_at': amendment.updated_at.isoformat(), 'action': 'report_topup', 'reference': '12345'}
+            reported = owner.post(f'/booking/snowland/api/member-amendments/{self.group.pk}/', payload, format='json')
+            self.assertEqual(reported.status_code, 200, reported.data)
+            amendment.refresh_from_db()
+            payload = {'amendment_id': amendment.pk, 'request_key': str(uuid4()),
+                'expected_updated_at': amendment.updated_at.isoformat(), 'action': 'confirm_topup',
+                'confirmed': True, 'note': 'QA receipt confirmed'}
+            settled = self.api.post(self.quote_url.replace('amendment-quote/', 'amendment-balances/'), payload, format='json')
+            self.assertEqual(settled.status_code, 200, settled.data)
+            amendment.refresh_from_db()
+            self.assertEqual(amendment.status, 'settled')
+        after_add = self.snapshot()
+        events = list(OrderAmendmentEvent.objects.order_by('pk').values())
+        preview = self.api.post(split_url, split_body, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        self.assertTrue(preview.data['data']['can_confirm'], preview.data)
+        result = self.api.post(split_url, {'action': 'confirm', 'confirmed': True,
+            'preview_token': preview.data['data']['preview_token']}, format='json')
+        self.assertEqual(result.status_code, 200, result.data)
+        split = Reservation.objects.get(pk=result.data['data']['new_reservation_id'])
+        self.target.refresh_from_db()
+        self.assertEqual(self.target.payment_amount + split.payment_amount, amount)
+        self.assertEqual(split.preferred_coach_id, original_coach)
+
+        def check_evidence():
+            self.assertEqual(set(members_for_booking(new_booking)), set(added))
+            expected = {member.pk for member in self.original.values()} | {member.pk for member in added}
+            self.assertEqual(set(evidence_members().filter(reservation__group=self.group).values_list('pk', flat=True)), expected)
+            listing = self.api.get('/api/admin/snowland/insurance-records/', {'status': 'all', 'page_size': 100})
+            self.assertEqual(listing.status_code, 200, listing.data)
+            self.assertEqual({row['id'] for row in listing.data['data']['list']}, expected)
+            for label, lesson in zip(('target', 'source'), self.bookings):
+                lesson.refresh_from_db()
+                self.assertEqual(len(list(origins_for_booking(lesson))), 2)
+                self.assertEqual(set(members_for_booking(lesson)), {self.original[label, 0], self.original[label, 1]})
+                for index in range(2):
+                    self.assertEqual(evidence_dates(self.original[label, index]), [lesson.date])
+            dated = self.api.get('/api/admin/snowland/insurance-records/',
+                {'status': 'all', 'page_size': 100, 'course_date': str(self.new_date)})
+            self.assertEqual(dated.status_code, 200, dated.data)
+            self.assertEqual({row['id'] for row in dated.data['data']['list']}, {member.pk for member in added})
+            for member in added:
+                member.refresh_from_db()
+                self.assertEqual(evidence_dates(member), [self.new_date])
+                self.assertEqual(member.insurance_processing_status, 'pending')
+                self.assertIsNone(member.waiver_completed_at)
+                self.assertIsNone(member.insurance_completed_at)
+                recipients = course_notification_recipients(self.group, reminder)
+                if paid:
+                    self.assertEqual(recipients[str(member.user_id)]['first_course'], self.new_date)
+                    center = self.forms(member)
+                    self.assertEqual(next(row for row in center['pre_course_forms'] if row['id'] == member.pk)['course_dates'], [str(self.new_date)])
+                else:
+                    self.assertEqual(recipients, {})
+                record = self.api.get(f'/api/admin/snowland/insurance-records/{member.pk}/')
+                self.assertEqual(record.status_code, 200, record.data)
+                self.assertEqual([str(day) for day in record.data['course_dates']], [str(self.new_date)])
+            for key in ('payments', 'signatures', 'document_revisions', 'ledger', 'amendments', 'deliveries'):
+                self.assertEqual(self.snapshot()[key], after_add[key], key)
+            self.assertEqual(list(MemberDetail.all_objects.filter(pk__in=expected).order_by('pk').values()),
+                [row for row in after_add['members'] if row['id'] in expected])
+            self.assertEqual(list(OrderAmendmentEvent.objects.order_by('pk').values()), events)
+
+        new_booking.refresh_from_db()
+        check_evidence()
+        preview = self.api.get(self.merge_url, {'source': split.pk, 'reconcile_target': self.target.pk})
+        self.assertEqual(preview.status_code, 200, preview.data)
+        plan = preview.data['data']
+        pairs = [{key: pair[key] for key in ('source_member_id', 'target_member_id')} for pair in plan['pairs']]
+        result = self.api.post(self.merge_url, {'mode': 'reconcile', 'source_reservation_id': split.pk, 'target_reservation_id': self.target.pk,
+            'preview_token': plan['token'], 'pairs': pairs}, format='json')
+        self.assertEqual(result.status_code, 200, result.data)
+        self.target.refresh_from_db()
+        new_booking.refresh_from_db()
+        self.assertEqual(self.target.payment_amount, amount)
+        self.assertEqual(new_booking.reservation_id, self.target.pk)
+        self.assertEqual(self.target.members.live().count(), 2)
+        check_evidence()
+        if paid:
+            # Advance only the simulated clock to exercise the real completion
+            # endpoint with the same bookings and scheduled coach.
+            completion_user = User.objects.create_user('qa-integrated-completion')
+            Coach.objects.filter(pk=original_coach).update(user=completion_user)
+            TenantStaffMembership.objects.create(client=self.tenant, user=completion_user, is_coach=True, role='coach')
+            coach_api = APIClient(); coach_api.force_authenticate(completion_user)
+            after_course = timezone.now() + timedelta(days=(self.new_date - timezone.localdate()).days + 2)
+            with patch('django.utils.timezone.now', return_value=after_course):
+                result = coach_api.patch(self.endpoint+'course-completion/', {'reservation_id': self.target.pk}, format='json')
+            self.assertEqual(result.status_code, 200, result.data)
+            self.assertEqual(set(CourseEvaluation.objects.live().values_list('booking_id', 'member_id', 'coach_id')),
+                {(lesson.pk, member.pk, original_coach) for lesson in [*self.bookings, new_booking] for member in members_for_booking(lesson)})
 
     def test_new_date_evaluates_age_without_carrying_old_ineligible_status(self):
         new_date = max(booking.date for booking in self.bookings) + timedelta(days=1)
