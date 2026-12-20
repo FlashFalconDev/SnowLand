@@ -335,6 +335,45 @@ class OrderGroupMergeTests(TestCase):
         self.assertEqual(forms[target_members[0].pk]['course_dates'], [str(target_booking.date)])
         self.assertEqual(forms[source_members[0].pk]['reservation_id'], self.target.pk)
 
+    def test_reconciled_evaluation_display_name_uses_the_original_seat(self):
+        from Coach.models import Coach
+        from Control.models import TenantStaffMembership
+        from rest_framework.test import APIClient
+
+        source, target = self.reconciled_rosters()
+        MemberDetail.all_objects.filter(pk__in=[member.pk for member in source + target]).update(
+            insurance_data={'full_name': 'QA Same Name'},
+        )
+        preview = self.reconcile_preview()
+        self.assertEqual(preview.status_code, 200, preview.data)
+        self.confirm_reconciliation(preview.data['data'])
+        coach_user = User.objects.create_user('reconcile-evaluation-coach')
+        coach = Coach.objects.create(client=self.tenant, user=coach_user)
+        TenantStaffMembership.objects.create(client=self.tenant, user=coach_user, is_coach=True, role='coach')
+        coach_api = APIClient()
+        coach_api.force_authenticate(coach_user)
+        Reservation.objects.filter(pk=self.target.pk).update(preferred_coach=coach, status='completed')
+        source_booking = LessonMemberOrigin.objects.get(original_member=source[0]).booking
+        evaluation = CourseEvaluation.objects.create(booking=source_booking, member=source[0], coach=coach)
+        url = '/api/admin/snowland/coach/evaluations/'
+        self.assertEqual(coach_api.get(url).data['data']['list'][0]['member'], source[0].pk)
+
+        before = list(MemberDetail.all_objects.order_by('pk').values())
+        origins = list(LessonMemberOrigin.objects.order_by('pk').values())
+        rename = {'evaluation_display_name': 'QA Original Nickname'}
+        response = coach_api.patch(f'{url}display-name/{source[0].pk}/', rename, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(coach_api.get(f'{url}{evaluation.pk}/').data['member_name'], rename['evaluation_display_name'])
+        for row in before:
+            if row['id'] == source[0].pk:
+                row.update(rename)
+        self.assertEqual(list(MemberDetail.all_objects.order_by('pk').values()), before)
+        self.assertEqual(list(LessonMemberOrigin.objects.order_by('pk').values()), origins)
+
+        # Removing the original seat's only current lesson invalidates its write scope.
+        Booking.all_objects.filter(pk=source_booking.pk).update(is_deleted=True)
+        self.assertEqual(coach_api.patch(f'{url}display-name/{source[0].pk}/', rename, format='json').status_code, 404)
+
     def test_reconciliation_rejects_duplicate_wrong_and_stale_pairs(self):
         from API.order_group_merge import MergeBlocked
         source, target = self.reconciled_rosters()
