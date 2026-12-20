@@ -3738,27 +3738,41 @@ class CourseEvaluationAdminViewSet(PayrollCsrfMixin, ModelViewSet):
     def display_name(self, request, member_id, *args, **kwargs):
         member_id = IntegerField(min_value=1, max_value=2**63 - 1).run_validation(member_id)
         target = get_object_or_404(
-            MemberDetail.objects.live().filter(reservation__group__client=request.tenant)
+            MemberDetail.all_objects.filter(
+                is_active=True, is_deleted=False, reservation__group__client=request.tenant,
+            )
             .values('reservation_id', 'reservation__group_id'),
             pk=member_id,
         )
         group = get_object_or_404(
             ReservationGroup.objects.live().select_for_update(), pk=target['reservation__group_id'], client=request.tenant,
         )
-        reservation = get_object_or_404(
-            Reservation.objects.live().exclude(status__in=('cancelled', 'deleted')).select_for_update(),
-            pk=target['reservation_id'], group=group,
-        )
+        # The original seat can still belong to an archived reservation after
+        # reconciliation. Scope its write to reservations with current lessons
+        # for that exact seat, retaining the legacy path for unmapped courses.
+        linked = live_origins().filter(original_member_id=member_id)
+        mapped = current_origins().filter(booking__reservation_id=OuterRef('pk'), booking__is_deleted=False)
+        reservation_ids = list(Reservation.objects.live().exclude(status__in=('cancelled', 'deleted')).filter(
+            Q(pk__in=linked.values('booking__reservation_id'))
+            | (Q(pk=target['reservation_id']) & ~Exists(mapped)),
+            group=group,
+        ).select_for_update().order_by('pk').values_list('pk', flat=True))
+        if not reservation_ids:
+            raise NotFound('找不到這筆課程名額')
         if getattr(self, 'coach_scoped', False):
             assigned = coach_course_reservations(request.tenant, request.user).filter(
-                pk=reservation.pk, status__in=(*COURSE_COMPLETION_STATUSES, 'completed'),
+                pk__in=reservation_ids,
+                status__in=(*COURSE_COMPLETION_STATUSES, 'completed'),
             ).exists()
             if not assigned:
                 raise PermissionDenied('只能編輯目前指派給自己的課程名額')
         elif (not request.can_view_all_campuses or request.selected_campus_id is not None):
             if group.campus_id not in _campus_ids(request):
                 raise NotFound('找不到這筆課程名額')
-        member = get_object_or_404(reservation.members.live().select_for_update(), pk=member_id)
+        member = get_object_or_404(MemberDetail.all_objects.select_for_update(),
+            pk=member_id, reservation_id=target['reservation_id'], reservation__group=group,
+            is_active=True, is_deleted=False,
+        )
 
         field = 'evaluation_display_name'
         if not isinstance(request.data, dict) or set(request.data) != {field}:
