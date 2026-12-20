@@ -95,10 +95,7 @@ def evidence_bookings(member):
     ).exclude(reservation__status__in=('cancelled', 'deleted')).select_related('reservation')
 
 
-def conflicting_origin_slots(reservation, bookings, slots, coach_id, *, released_reservations=()):
-    """A split must preserve one coach for each original group on its lesson day."""
-    if not reservation.pk:
-        return set()
+def _booking_origins(reservation, bookings):
     current = live_origins().filter(revision__group_id=reservation.group.pk)
     ids = {getattr(booking, 'pk', None) for booking in bookings} - {None}
     mapped = {}
@@ -107,12 +104,27 @@ def conflicting_origin_slots(reservation, bookings, slots, coach_id, *, released
     # Amendment previews use proposed lessons without IDs. Conservatively use
     # the source reservation's complete set of original groups for those slots.
     fallback = set(current.filter(booking__reservation_id=reservation.pk).values_list('original_reservation_id', flat=True))
+    return [mapped.get(getattr(booking, 'pk', None), fallback) for booking in bookings]
+
+
+def origin_day_keys(reservation, bookings):
+    """The same provenance used by the fixed-coach guard, for a tentative solution."""
+    return {(origin, booking.date) for booking, origins in zip(bookings, _booking_origins(reservation, bookings))
+            for origin in origins}
+
+
+def conflicting_origin_slots(reservation, bookings, slots, coach_id, *, released_reservations=()):
+    """A split must preserve one coach for each original group on its lesson day."""
+    if not reservation.pk:
+        return set()
+    current = live_origins().filter(revision__group_id=reservation.group.pk)
+    ids = {getattr(booking, 'pk', None) for booking in bookings} - {None}
     others = current.filter(booking__date__in={slot[0] for slot in slots}, booking__is_scheduled=True).exclude(
         booking__reservation_id=reservation.pk,
     ).exclude(booking__reservation_id__in=released_reservations).exclude(booking_id__in=ids).exclude(booking__reservation__preferred_coach_id=coach_id)
     occupied = set(others.values_list('original_reservation_id', 'booking__date'))
-    return {slot for booking, slot in zip(bookings, slots)
-            if any((origin, slot[0]) in occupied for origin in mapped.get(getattr(booking, 'pk', None), fallback))}
+    return {slot for origins, slot in zip(_booking_origins(reservation, bookings), slots)
+            if any((origin, slot[0]) in occupied for origin in origins)}
 
 
 def has_origin_day_coach_conflict(group):
