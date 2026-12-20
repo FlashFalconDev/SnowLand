@@ -15,10 +15,12 @@ from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, PayrollLine
 from Control.models import TenantStaffMembership
 from Coursekit.models import CourseTemplate
 from booking.group_split import SplitBlocked
+from booking.lesson_member_origins import has_origin_day_coach_conflict, live_origins
 from booking.models import (
     Booking, CourseEvaluation, MemberDetail, NotificationDelivery, NotificationTemplate,
     OrderRevision, Payment, Reservation, ReservationGroup,
 )
+from booking.scheduler import assign_coachs
 
 
 class SplitSetup:
@@ -426,6 +428,179 @@ class GroupSplitTests(SplitSetup, TestCase):
             with self.assertRaisesMessage(RuntimeError, 'injected failure'):
                 confirm_group_split(**self.service_args(), token=token)
         self.assertEqual(self.state(), before)
+
+
+class GlobalSplitAssignmentTests(TestCase):
+    coach = fixtures.OrderAssignmentScopeTests.coach
+
+    def setUp(self):
+        fixtures.OrderAssignmentScopeTests.setUp(self)
+        self.alpha, self.beta = self.coach(), self.coach()
+        self.afternoon_template = CourseTemplate.objects.create(
+            course_type=self.kind, name='QA afternoon', duration_hours=4,
+        )
+        self.afternoon_template.resorts.add(self.resort)
+        self.afternoon = self.prepare_lessons(self.reservation, self.booking, self.afternoon_template)
+        self.booking_ids = [self.booking.pk, self.afternoon.pk]
+
+    def prepare_lessons(self, reservation, morning, afternoon_template):
+        Booking.objects.filter(pk=morning.pk).update(
+            start_time=time(8), end_time=time(12), is_scheduled=False,
+            fee_snapshot={'course': 1000, 'coach': 0},
+        )
+        Reservation.objects.filter(pk=reservation.pk).update(
+            number_of_people=1, course_fee=3000, total_fee=3000, payment_amount=3000,
+        )
+        return Booking.objects.create(
+            reservation=reservation, date=morning.date, start_time=time(12), end_time=time(16),
+            course_template=afternoon_template,
+            is_scheduled=False, fee_snapshot={'course': 2000, 'coach': 0},
+        )
+
+    def rows(self, ids=None):
+        return list(Booking.objects.live().filter(pk__in=ids or self.booking_ids).order_by('pk').values_list(
+            'reservation__preferred_coach_id', 'reservation__status', 'is_scheduled',
+        ))
+
+    def split(self, source, morning, afternoon):
+        args = {'tenant': self.tenant, 'user': User.objects.get(username='hq'), 'order_id': self.group.pk}
+        preview = preview_group_split(**args, reservation_id=source.pk, selected_ids=[afternoon.pk])
+        self.assertTrue(preview['can_confirm'], preview['blockers'])
+        audit = confirm_group_split(**args, token=preview['preview_token'])
+        afternoon.refresh_from_db()
+        self.assertEqual(afternoon.reservation_id, audit['new_reservation_id'])
+        self.assertNotEqual(afternoon.reservation_id, source.pk)
+        self.assertEqual(list(live_origins().filter(booking_id__in=[morning.pk, afternoon.pk]).order_by('booking_id')
+                              .values_list('booking_id', 'original_reservation_id')),
+                         [(morning.pk, source.pk), (afternoon.pk, source.pk)])
+        self.assertEqual(self.rows([morning.pk, afternoon.pk]), [(None, 'created', False)] * 2)
+
+    def test_disjoint_same_day_candidates_restore_both_split_lessons(self):
+        self.template.allowed_coaches.set([self.alpha])
+        self.afternoon_template.allowed_coaches.set([self.beta])
+        self.split(self.reservation, self.booking, self.afternoon)
+        before = self.rows()
+        success, report = assign_coachs()
+        self.assertFalse(success, report)
+        self.assertEqual(self.rows(), before)
+        self.assertFalse(has_origin_day_coach_conflict(self.group))
+
+    def test_common_candidate_can_be_found_after_backtracking(self):
+        common = self.coach()
+        self.template.allowed_coaches.set([self.alpha, common])
+        self.afternoon_template.allowed_coaches.set([self.beta, common])
+        self.split(self.reservation, self.booking, self.afternoon)
+        success, report = assign_coachs()
+        self.assertTrue(success, report)
+        self.assertEqual(self.rows(), [(common.pk, 'auto_assigned', True)] * 2)
+        self.assertFalse(has_origin_day_coach_conflict(self.group))
+
+    def test_existing_manual_coach_constrains_same_day_auto_assignment(self):
+        self.split(self.reservation, self.booking, self.afternoon)
+        response = self.api.put(self.url, {'action': 'save', 'reservation_updates': [
+            {'reservation_id': self.reservation.pk, 'coach_id': self.alpha.pk},
+        ]}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        success, report = assign_coachs()
+        self.assertTrue(success, report)
+        self.assertEqual(self.rows(), [(self.alpha.pk, 'manually_assigned', True),
+                                       (self.alpha.pk, 'auto_assigned', True)])
+
+    def test_existing_designated_coach_is_preserved_when_sibling_cannot_use_coach(self):
+        self.template.allowed_coaches.set([self.alpha])
+        self.afternoon_template.allowed_coaches.set([self.beta])
+        self.split(self.reservation, self.booking, self.afternoon)
+        Reservation.objects.filter(pk=self.reservation.pk).update(
+            preferred_coach=self.alpha, is_preferred_coach=True, status='auto_assigned',
+        )
+        Booking.objects.filter(pk=self.booking.pk).update(is_scheduled=True)
+        before = self.rows()
+        success, report = assign_coachs()
+        self.assertFalse(success, report)
+        self.assertEqual(self.rows(), before)
+        self.reservation.refresh_from_db()
+        self.assertTrue(self.reservation.is_preferred_coach)
+        self.assertFalse(has_origin_day_coach_conflict(self.group))
+
+    def test_common_coach_on_leave_cannot_be_used(self):
+        common = self.coach()
+        self.template.allowed_coaches.set([self.alpha, common])
+        self.afternoon_template.allowed_coaches.set([self.beta, common])
+        self.split(self.reservation, self.booking, self.afternoon)
+        CoachLeaveRequest.objects.create(coach=common, start_date=self.booking.date, end_date=self.booking.date,
+                                         status='approved')
+        before = self.rows()
+        success, report = assign_coachs()
+        self.assertFalse(success, report)
+        self.assertEqual(self.rows(), before)
+
+    def test_common_coach_with_occupied_slot_cannot_be_used(self):
+        common = self.coach()
+        self.template.allowed_coaches.set([self.alpha, common])
+        self.afternoon_template.allowed_coaches.set([self.beta, common])
+        self.split(self.reservation, self.booking, self.afternoon)
+        other_group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        occupied = Reservation.objects.create(group=other_group, resort=self.resort, course_type=self.kind,
+                                              course_template=self.afternoon_template, preferred_coach=common,
+                                              status='manually_assigned', max_ability_level='no_exp')
+        lesson = Booking.objects.create(reservation=occupied, date=self.booking.date, start_time=time(12), end_time=time(16),
+                                        course_template=self.afternoon_template, is_scheduled=True)
+        before = self.rows()
+        success, report = assign_coachs()
+        self.assertFalse(success, report)
+        self.assertEqual(self.rows(), before)
+        self.assertEqual(self.rows([lesson.pk]), [(common.pk, 'manually_assigned', True)])
+
+    def test_distinct_original_groups_in_same_order_can_use_different_coaches(self):
+        self.template.allowed_coaches.set([self.alpha])
+        self.afternoon_template.allowed_coaches.set([self.alpha])
+        other_template = CourseTemplate.objects.create(course_type=self.kind, name='QA other group', duration_hours=4)
+        other_template.resorts.add(self.resort)
+        other_template.allowed_coaches.set([self.beta])
+        other = Reservation.objects.create(group=self.group, resort=self.resort, course_type=self.kind,
+                                           course_template=other_template, max_ability_level='no_exp')
+        morning = Booking.objects.create(reservation=other, date=self.booking.date, start_time=time(8), end_time=time(12),
+                                         course_template=other_template)
+        afternoon = self.prepare_lessons(other, morning, other_template)
+        self.split(self.reservation, self.booking, self.afternoon)
+        self.split(other, morning, afternoon)
+        success, report = assign_coachs()
+        self.assertTrue(success, report)
+        self.assertEqual(self.rows(), [(self.alpha.pk, 'auto_assigned', True)] * 2)
+        self.assertEqual(self.rows([morning.pk, afternoon.pk]), [(self.beta.pk, 'auto_assigned', True)] * 2)
+        self.assertFalse(has_origin_day_coach_conflict(self.group))
+
+    def test_same_origin_different_days_can_use_different_coaches(self):
+        self.template.allowed_coaches.set([self.alpha])
+        self.afternoon_template.allowed_coaches.set([self.beta])
+        Booking.objects.filter(pk=self.afternoon.pk).update(date=self.booking.date + timedelta(days=1))
+        self.split(self.reservation, self.booking, self.afternoon)
+        success, report = assign_coachs()
+        self.assertTrue(success, report)
+        self.assertEqual(self.rows(), [(self.alpha.pk, 'auto_assigned', True), (self.beta.pk, 'auto_assigned', True)])
+
+
+class GlobalManualSplitAssignmentTests(SplitSetup, TestCase):
+    def test_global_assignment_preserves_cross_day_manual_substitution(self):
+        preview = self.preview()
+        self.assertTrue(preview['can_confirm'], preview)
+        response = self.confirm(preview['preview_token'])
+        self.assertEqual(response.status_code, 200, response.data)
+        other = Reservation.objects.create(group=self.group, resort=self.resort, course_type=self.kind,
+                                           course_template=self.template, max_ability_level='no_exp')
+        extra = Booking.objects.create(reservation=other, date=self.booking.date, start_time=time(9), end_time=time(13),
+                                        course_template=self.template, is_scheduled=False)
+        success, report = assign_coachs()
+        self.assertTrue(success, report)
+        self.assertEqual(list(Booking.objects.live().filter(pk__in=[self.booking.pk, self.second.pk, self.third.pk])
+                              .order_by('date').values_list('reservation__preferred_coach_id', 'reservation__status', 'is_scheduled')),
+                         [(self.alpha.pk, 'manually_assigned', True), (self.beta.pk, 'manually_assigned', True),
+                          (self.alpha.pk, 'manually_assigned', True)])
+        extra.refresh_from_db()
+        self.assertTrue(extra.is_scheduled)
+        self.assertEqual(extra.reservation.preferred_coach_id, self.beta.pk)
+        self.assertEqual(extra.reservation.status, 'auto_assigned')
+        self.assertFalse(has_origin_day_coach_conflict(self.group))
 
 
 class ConcurrentGroupSplitTests(SplitSetup, TransactionTestCase):
