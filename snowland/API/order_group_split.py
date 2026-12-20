@@ -29,7 +29,7 @@ from booking.lesson_member_origins import current_origins
 from .group_split_origins import plan_split_origins, save_split_origins
 from .admin_permissions import user_has_admin_permission
 from booking.models import (
-    Booking, CancellationRequest, CourseAlbumAsset, CourseEvaluation, MemberCourseDocumentRevision, MemberDetail, MemberWaiverSignature, OrderAmendment, OrderDiscountUsage, OrderRevision,
+    Booking, CancellationRequest, CourseAlbumAsset, CourseEvaluation, LessonMemberOrigin, MemberCourseDocumentRevision, MemberDetail, MemberWaiverSignature, OrderAmendment, OrderDiscountUsage, OrderRevision,
     Reservation, ReservationGroup,
 )
 from booking.operations import record_order_revision
@@ -84,6 +84,41 @@ def _order_totals(group):
     return totals
 
 
+def _has_unverified_amendments(group, source):
+    # A completed source-reviewed addition is an order-level charge. Its
+    # original amendment stays intact; exact_split_prices still has to prove
+    # the full current charge can be partitioned without repricing.
+    reviewed = LessonMemberOrigin.objects.filter(
+        revision__group=group, revision__is_deleted=False,
+        booking__reservation=source, booking__is_deleted=False,
+        original_member__lesson_source__isnull=False,
+        original_member__is_deleted=False, original_member__is_active=True,
+    )
+    for amendment in OrderAmendment.all_objects.filter(group=group).select_related('revision'):
+        if (amendment.is_deleted or amendment.revision.is_deleted or amendment.difference_amount < 0
+                or amendment.status not in ('included_in_order', 'no_difference', 'settled')):
+            return True
+        added = set(reviewed.filter(revision=amendment.revision).values_list('booking_id', flat=True))
+        if not added or amendment.is_resort_negotiated or amendment.before_snapshot.get('original_coach_fee_backfills'):
+            return True
+        # Keep the exception scoped to an addition in this reservation. A
+        # combined amendment affecting other groups retains the original guard.
+        before = {row['id']: row for row in amendment.before_snapshot.get('reservations', [])}
+        after = {row['id']: row for row in amendment.revision.snapshot.get('reservations', [])}
+        if before.keys() != after.keys() or source.pk not in before:
+            return True
+        if any(before[pk] != after[pk] for pk in before if pk != source.pk):
+            return True
+        old_lessons = {row['id']: row for row in before[source.pk]['bookings']}
+        new_lessons = {row['id']: row for row in after[source.pk]['bookings']}
+        if set(new_lessons) - set(old_lessons) != added or not old_lessons.keys() <= new_lessons.keys():
+            return True
+        fields = ('course_template_id', 'date', 'start_time', 'end_time')
+        if any(old_lessons[pk].get(field) != new_lessons[pk].get(field) for pk in old_lessons for field in fields):
+            return True
+    return False
+
+
 def _state_blockers(group, source, bookings):
     if source.status not in (*ACTIVE_STATUSES, *UNSCHEDULED_STATUSES) or source.pk in _started_reservation_ids(group):
         yield 'inactive_course', '已取消、已完成、已填表單或已開始的課程不能拆組'
@@ -109,7 +144,7 @@ def _state_blockers(group, source, bookings):
         yield 'payroll_source_required', '已有薪資或介紹人，需核對薪資計算歸屬'
     if (source.need_equipment or source.equipment_assistance_time_slot_id or source.equipment_assistance_time_label
             or OrderDiscountUsage.objects.filter(reservation=source).exists()
-            or OrderAmendment.all_objects.filter(group=group).exists()
+            or _has_unverified_amendments(group, source)
             or CancellationRequest.all_objects.filter(group=group).exists()):
         yield 'financial_source_required', '已有裝備協助、折扣使用、改單差額或取消帳務，需核對帳務歸屬'
     if (group.payments.live().filter(status__in=('expired', 'refunded')).exists()
@@ -236,6 +271,7 @@ def _fingerprint(group, source, preview):
         'bookings': list(Booking.objects.live().filter(reservation__group=group).order_by('pk').values()),
         'rejected_coaches': list(source.rejected_coaches.order_by('pk').values_list('pk', flat=True)),
         'payments': list(group.payments.live().order_by('pk').values()),
+        'amendments': list(OrderAmendment.all_objects.filter(group=group).order_by('pk').values()),
         'members': list(MemberDetail.all_objects.filter(reservation__group=group).order_by('pk').values()),
         'origins': list(current_origins().filter(revision__group=group).order_by('pk').values()),
         'signatures': list(MemberWaiverSignature.objects.filter(member__reservation__group=group).order_by('pk').values()),

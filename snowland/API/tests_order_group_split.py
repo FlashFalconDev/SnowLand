@@ -86,6 +86,19 @@ class SplitSetup:
 
 
 class GroupSplitTests(SplitSetup, TestCase):
+    def test_ordinary_amendment_still_requires_financial_source_review(self):
+        from uuid import uuid4
+        from booking.models import OrderAmendment
+        from booking.operations import record_order_revision
+
+        revision = record_order_revision(self.group, user=self.actor, reason='QA ordinary amendment')
+        OrderAmendment.objects.create(group=self.group, revision=revision, request_key=uuid4(),
+            request_fingerprint='qa', reason='QA ordinary amendment', previous_total=4200,
+            new_total=4200, difference_amount=0, balance_amount=0, status='no_difference')
+        preview = self.preview()
+        self.assertFalse(preview['can_confirm'])
+        self.assertIn('financial_source_required', {row['code'] for row in preview['blockers']})
+
     def test_three_days_middle_only_substituted_and_original_slots_and_payment_kept(self):
         for payment_status in ('paid', 'pending', 'unpaid'):
             with self.subTest(payment=payment_status):
