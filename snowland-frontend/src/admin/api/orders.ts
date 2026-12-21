@@ -733,6 +733,7 @@ export interface AmendmentBalanceAction {
   currency?:PaymentCurrency;expected_amount?:number
   amendment_id: number; expected_updated_at: string; request_key: string
   action: 'confirm_topup' | 'reject_topup' | 'confirm_refund' | 'waive_topup'; note: string; confirmed?: boolean
+  send_customer_email?: boolean
 }
 export async function fetchAmendmentBalances(orderId:number):Promise<{items:AmendmentBalance[]}> {
   const result=await adminApi.get(`/orders/${orderId}/amendment-balances/`) as unknown as {data:{items:AmendmentBalance[]}}
@@ -744,7 +745,7 @@ export async function processAmendmentBalance(orderId:number,payload:AmendmentBa
 
 export type AmendmentRefundAction = 'request_refund' | 'approve_refund' | 'reject_refund' | 'record_refund'
 export type AmendmentWorkflowAction = AmendmentRefundAction | 'mark_topup_notified' | 'record_topup'
-type AmendmentWorkflowInput = Omit<AmendmentBalanceAction, 'action' | 'currency' | 'expected_amount'> & {
+type AmendmentWorkflowInput = Omit<AmendmentBalanceAction, 'action' | 'currency' | 'expected_amount' | 'send_customer_email'> & {
   action: AmendmentWorkflowAction
   currency: PaymentCurrency
   expected_amount: number
