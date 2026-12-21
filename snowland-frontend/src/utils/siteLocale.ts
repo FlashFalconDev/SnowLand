@@ -946,6 +946,7 @@ const messages: Record<string, { en: string; ja: string }> = {
   '下一頁': { en: 'Next', ja: '次へ' },
   '學員姓名（保險用）': { en: 'Student’s full name (for insurance)', ja: '受講者氏名（保険用）' },
   '被保險人姓名（與證件一致）': { en: 'Insured person’s full name (as shown on ID)', ja: '被保険者氏名（身分証明書と一致）' },
+  '被保險人中文姓名（與證件一致）': { en: 'Insured person’s full name (as shown on ID)', ja: '被保険者氏名（身分証明書と一致）' },
   '身分證／護照號碼': { en: 'ID / passport number', ja: '身分証・パスポート番号' },
   '身分證字號': { en: 'Taiwan national ID number', ja: '台湾の国民身分証番号' },
   '身分證統一編號': { en: 'Taiwan national ID number', ja: '台湾の国民身分証統一番号' },

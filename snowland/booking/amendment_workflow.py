@@ -2,7 +2,9 @@
 from urllib.parse import urlencode
 
 from django.core import signing
-from django.db.models import OuterRef, Subquery
+from django.db.models import BigIntegerField, Case, Exists, F, OuterRef, Subquery, When
+from django.db.models.fields.json import KeyTextTransform
+from django.db.models.functions import Cast
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 
@@ -12,7 +14,7 @@ from API.order_amendments import StrictInput, WholeNumber
 from Client.tenant_settings import order_refund_charge_enabled
 from Control.tenant_memberships import staff_profile
 from .currency import PAYMENT_CURRENCY_CODES, foreign_currency, order_settlement, received_settlement_summary
-from .models import OrderAmendment, OrderAmendmentEvent, OrderLoyalty
+from .models import CancellationRequest, OrderAmendment, OrderAmendmentEvent, OrderLoyalty, Payment, Reservation
 from .payment_access import PAYMENT_LINK_MAX_AGE
 
 
@@ -101,6 +103,30 @@ def workflow_filter(value):
     if value == 'refund':
         return rows.filter(status__in=REFUND_STATUSES)
     return rows.none()
+
+
+def filter_unreported_topups(groups):
+    """Paid orders with a live, positive, not-yet-reported amendment balance."""
+    latest_payment = Payment.objects.live().filter(reservation_group_id=OuterRef('pk')).order_by('-created_at', '-pk')
+    # Use the frozen native-currency balance when present, as cash_amount does.
+    topups = workflow_filter('topup').filter(group_id=OuterRef('pk'), status='topup_due').alias(
+        cash_balance=Case(
+            When(currency_snapshot__has_key='balance_amount',
+                 then=Cast(KeyTextTransform('balance_amount', 'currency_snapshot'), BigIntegerField())),
+            default=F('balance_amount'),
+            output_field=BigIntegerField(),
+        ),
+    ).filter(cash_balance__gt=0)
+    active_reservations = Reservation.objects.live().filter(group_id=OuterRef('pk')).exclude(
+        status__in=('cancelled', 'deleted'),
+    )
+    cancellations = CancellationRequest.objects.live().filter(group_id=OuterRef('pk'), status__in=CANCELLATION_STATUSES)
+    # MySQL can return duplicate groups when these predicates are combined with lesson filters.
+    return groups.alias(
+        latest_payment_status=Subquery(latest_payment.values('status')[:1]),
+    ).filter(
+        Exists(topups), Exists(active_reservations), ~Exists(cancellations), latest_payment_status='paid',
+    ).distinct()
 
 
 def can_rehearse(group, payment):

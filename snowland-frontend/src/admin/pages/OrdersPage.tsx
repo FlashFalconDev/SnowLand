@@ -362,7 +362,7 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
   const balanceFilter = showBalanceFilters ? searchParams.get('balance_status') || '' : ''
   const [searchInput, setSearchInput] = useState(querySearch)
   const [statusFilter, setStatusFilter] = useState('')
-  const [paymentFilter, setPaymentFilter] = useState('')
+  const paymentFilter = searchParams.get('payment_status') || ''
   const [includeTest, setIncludeTest] = useState(() => searchParams.get('include_test') === '1')
   const [manualOnly, setManualOnly] = useState(false)
   const [selectedIds, setSelectedIds] = useState<number[]>([])
@@ -466,10 +466,17 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
             <option value="">全部訂單狀態</option>
             {Object.entries(STATUS_LABEL).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
           </select>
-          <select value={paymentFilter} onChange={(e) => setPaymentFilter(e.target.value)}
-            className="px-3 py-2 bg-gray-50 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 rounded-lg text-sm dark:text-white focus:outline-none focus:ring-2 focus:ring-[#8b5cf6]/30">
+          <select aria-label="付款狀態" value={paymentFilter} onChange={event => {
+            const next = new URLSearchParams(searchParams)
+            if (event.target.value) next.set('payment_status', event.target.value)
+            else next.delete('payment_status')
+            setPage(1)
+            setSearchParams(next)
+          }}
+            className="min-h-11 px-3 py-2 bg-gray-50 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 rounded-lg text-sm dark:text-white focus:outline-none focus:ring-2 focus:ring-[#8b5cf6]/30">
             <option value="">全部付款狀態</option>
             {Object.entries(PAYMENT_LABEL).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
+            <option value="topup_due">待補差額</option>
           </select>
           {showBalanceFilters && <select aria-label="差額進度" value={balanceFilter} onChange={event => {
             const next = new URLSearchParams(searchParams)
