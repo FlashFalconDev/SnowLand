@@ -3,8 +3,33 @@ import adminApi from './axios'
 export type ChatSenderType = 'customer' | 'ai' | 'agent' | 'system'
 export type HandoffStatus = 'requested' | 'assigned' | 'resolved' | 'cancelled'
 
+export type LineMessageType = '' | 'image' | 'sticker' | 'video'
+
+export interface LineProfile {
+  display_name: string
+  avatar_url: string
+}
+
+/** Only plain https images on LINE's profile CDN are ever rendered. */
+export function safeLineAvatarUrl(value: unknown): string {
+  if (typeof value !== 'string' || !value || value.length > 500) return ''
+  if (/[\s"'<>\\`]/.test(value)) return ''
+  try {
+    const url = new URL(value)
+    const host = url.hostname.toLowerCase()
+    const onLineCdn = host === 'line-scdn.net' || host.endsWith('.line-scdn.net')
+    if (url.protocol !== 'https:' || url.username || url.password || url.port || url.hash || !onLineCdn) {
+      return ''
+    }
+    return value
+  } catch {
+    return ''
+  }
+}
+
 export interface ChatSupportMessage {
   id: number
+  line_message_type?: LineMessageType
   direction: 'inbound' | 'outbound' | 'system'
   sender_type: ChatSenderType
   content: string
@@ -33,6 +58,7 @@ export interface ChatSupportSession {
   ai_enabled: boolean
   updated_at: string
   last_message: string
+  line_profile?: LineProfile
   last_message_at: string | null
   last_sender_type: ChatSenderType | ''
   handoff: ChatSupportHandoff | null
@@ -114,5 +140,10 @@ export async function resolveChatSession(
   const res = (await adminApi.post(`/chat-support/${id}/resolve/`, {
     resume_ai: resumeAi,
   })) as unknown as DetailResponse
+  return res.data
+}
+
+export async function refreshChatLineProfile(id: string): Promise<ChatSupportSession> {
+  const res = (await adminApi.post(`/chat-support/${id}/refresh-profile/`)) as unknown as DetailResponse
   return res.data
 }

@@ -2,6 +2,7 @@ import uuid
 
 from django.db import transaction
 from django.db.models import OuterRef, Q, Subquery
+from django.db.models.fields.json import KeyTextTransform
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status
@@ -13,12 +14,21 @@ from API.admin_views import IsTenantManager
 
 from .channel_binding import line_credentials
 from .flow import next_field
-from .line import LineAPIError, LineConfigurationError, LineMessagingClient
+from .line import (
+    LINE_USER_ID_RE,
+    LineAPIError,
+    LineConfigurationError,
+    LineMessagingClient,
+    safe_profile_name,
+    safe_profile_picture,
+)
+from .line_webhook import HINT_MESSAGE_TYPES, save_line_profile
 from .models import (
     ChatBookingDraft,
     ChatBookingHandoff,
     ChatBookingMessage,
     ChatBookingSession,
+    LineUserProfile,
 )
 
 
@@ -53,8 +63,43 @@ def _handoff_payload(handoff):
     }
 
 
+MESSAGE_TYPE_HINTS = {
+    "image": "［圖片］",
+    "sticker": "［貼圖］",
+    "video": "［影片］",
+}
+
+
+def _message_type(metadata):
+    value = (metadata or {}).get("line_message_type")
+    return value if value in HINT_MESSAGE_TYPES else ""
+
+
+def _profile_payload(profile):
+    """Re-validate on the way out so a bad stored value is never rendered."""
+    if not profile or profile.status != LineUserProfile.STATUS_OK:
+        return {"display_name": "", "avatar_url": ""}
+    return {
+        "display_name": safe_profile_name(profile.display_name),
+        "avatar_url": safe_profile_picture(profile.picture_url),
+    }
+
+
+def _profiles_for(client, sessions):
+    ids = {s.external_user_id for s in sessions if s.external_user_id}
+    if not ids:
+        return {}
+    return {
+        (p.line_channel_id, p.external_user_id): p
+        for p in LineUserProfile.objects.filter(
+            client=client, external_user_id__in=ids
+        )
+    }
+
+
 def _message_payload(message, hidden=()):
     return {
+        "line_message_type": _message_type(message.metadata),
         "id": message.id,
         "direction": message.direction,
         "sender_type": message.sender_type,
@@ -64,7 +109,7 @@ def _message_payload(message, hidden=()):
     }
 
 
-def _session_payload(session, *, include_messages=False):
+def _session_payload(session, *, include_messages=False, profiles=None):
     draft = getattr(session, "draft", None)
     group_ids, hidden = visible_draft_orders(draft)
     handoff = _handoff_for(session)
@@ -82,7 +127,14 @@ def _session_payload(session, *, include_messages=False):
         "current_step": session.current_step,
         "ai_enabled": session.ai_enabled,
         "updated_at": session.updated_at,
-        "last_message": redact_order_text(getattr(session, "last_message_content", "") or "", hidden),
+        "last_message": redact_order_text(
+            getattr(session, "last_message_content", "")
+            or MESSAGE_TYPE_HINTS.get(getattr(session, "last_message_type", "") or "", ""),
+            hidden,
+        ),
+        "line_profile": _profile_payload(
+            (profiles or {}).get((session.line_channel_id, session.external_user_id))
+        ),
         "last_message_at": getattr(session, "last_message_at", None),
         "last_sender_type": getattr(session, "last_sender_type", "") or "",
         "handoff": _handoff_payload(handoff),
@@ -157,6 +209,11 @@ class ChatSupportViewSet(ViewSet):
                 last_message_content=Subquery(latest_messages.values("content")[:1]),
                 last_message_at=Subquery(latest_messages.values("created_at")[:1]),
                 last_sender_type=Subquery(latest_messages.values("sender_type")[:1]),
+                last_message_type=Subquery(
+                    latest_messages.annotate(
+                        _t=KeyTextTransform("line_message_type", "metadata")
+                    ).values("_t")[:1]
+                ),
             )
         )
 
@@ -210,11 +267,16 @@ class ChatSupportViewSet(ViewSet):
         total = queryset.count()
         start = (page - 1) * page_size
         sessions = queryset.order_by("-updated_at", "-created_at")[start:start + page_size]
+        sessions = list(sessions)
+        profiles = _profiles_for(request.tenant, sessions)
         return Response({
             "code": 200,
             "msg": "success",
             "data": {
-                "list": [_session_payload(session) for session in sessions],
+                "list": [
+                    _session_payload(session, profiles=profiles)
+                    for session in sessions
+                ],
                 "total": total,
                 "page": page,
                 "page_size": page_size,
@@ -226,8 +288,15 @@ class ChatSupportViewSet(ViewSet):
         return Response({
             "code": 200,
             "msg": "success",
-            "data": _session_payload(session, include_messages=True),
+            "data": self._detail(request, session),
         })
+
+    def _detail(self, request, session):
+        return _session_payload(
+            session,
+            include_messages=True,
+            profiles=_profiles_for(request.tenant, [session]),
+        )
 
     @action(detail=True, methods=["post"])
     def claim(self, request, pk=None, *args, **kwargs):
@@ -277,7 +346,7 @@ class ChatSupportViewSet(ViewSet):
         return Response({
             "code": 200,
             "msg": "已接手對話，AI 已暫停",
-            "data": _session_payload(session, include_messages=True),
+            "data": self._detail(request, session),
         })
 
     @action(detail=True, methods=["post"])
@@ -372,6 +441,41 @@ class ChatSupportViewSet(ViewSet):
             "data": {"message": _message_payload(message), "replayed": False},
         })
 
+    @action(detail=True, methods=["post"], url_path="refresh-profile")
+    def refresh_profile(self, request, pk=None, *args, **kwargs):
+        """Explicit, operator-triggered, read-only LINE profile lookup."""
+        session = self._session(request, pk)
+        if not LINE_USER_ID_RE.fullmatch(session.external_user_id or ""):
+            return Response(
+                {"code": 409, "msg": "此對話沒有可查詢的 LINE user ID"},
+                status=status.HTTP_409_CONFLICT,
+            )
+        try:
+            binding, _, access_token = line_credentials(session.client)
+            if session.line_channel_id != (binding.bot_id if binding else "") or (
+                binding and not binding.webhook_verified_at
+            ):
+                raise LineConfigurationError("這個對話不屬於目前已驗證的 LINE 頻道")
+            if not (access_token or "").strip():
+                raise LineConfigurationError("LINE 頻道尚未設定 Access Token")
+        except LineConfigurationError as exc:
+            return Response(
+                {"code": 503, "msg": str(exc)},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        profile = save_line_profile(
+            session.client,
+            session.line_channel_id,
+            session.external_user_id,
+            LineMessagingClient(access_token=access_token),
+        )
+        ok = profile is not None
+        return Response({
+            "code": 200 if ok else 502,
+            "msg": "已更新 LINE 名稱與頭像" if ok else "暫時無法讀取 LINE 資料，已顯示預設",
+            "data": self._detail(request, session),
+        }, status=status.HTTP_200_OK if ok else status.HTTP_502_BAD_GATEWAY)
+
     @action(detail=True, methods=["post"])
     def resolve(self, request, pk=None, *args, **kwargs):
         resume_ai = request.data.get("resume_ai", False)
@@ -440,5 +544,5 @@ class ChatSupportViewSet(ViewSet):
         return Response({
             "code": 200,
             "msg": "已結案並恢復 AI" if resume_ai else "已結案並維持人工模式",
-            "data": _session_payload(session, include_messages=True),
+            "data": self._detail(request, session),
         })
