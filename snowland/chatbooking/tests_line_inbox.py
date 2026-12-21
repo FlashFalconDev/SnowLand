@@ -8,6 +8,7 @@ import hmac
 import json
 import os
 import threading
+import time
 from datetime import timedelta
 from unittest import skipUnless
 from unittest.mock import Mock, patch
@@ -427,24 +428,6 @@ class BoundChannelTests(WebhookMixin, TestCase):
             sorted([old_bot, new_bot]),
         )
 
-    def test_profile_is_scoped_by_tenant_account_and_user(self):
-        self.line_profile.side_effect = [
-            ("同名客人", GOOD_PIC + "-1"),
-            ("同名客人", GOOD_PIC + "-2"),
-        ]
-        self.send("tenant-a", [make_event(user=UID_A, event_id="e1", message_id="a1")])
-        self.send("tenant-b", [make_event(user=UID_A, event_id="e2", message_id="b1")])
-        profiles = LineUserProfile.objects.order_by("client__internal_code")
-        self.assertEqual(profiles.count(), 2)
-        self.assertEqual(
-            [p.picture_url for p in profiles], [GOOD_PIC + "-1", GOOD_PIC + "-2"]
-        )
-        self.assertEqual(
-            [p.line_channel_id for p in profiles], ["U" + "1" * 32, "U" + "2" * 32]
-        )
-        # Same display name never merges conversations.
-        self.assertEqual(ChatBookingSession.objects.count(), 2)
-
 
 @override_settings(**SETTINGS)
 class ProfileIntakeTests(WebhookMixin, TestCase):
@@ -453,31 +436,36 @@ class ProfileIntakeTests(WebhookMixin, TestCase):
         self.url = "/booking/snowland-test/api/chat/line/webhook/"
         self.start_patches()
 
-    def test_profile_saved_after_message_and_only_once(self):
-        self.line_profile.return_value = ("  雪友 A\u202e ", GOOD_PIC)
-        self.post([make_event(user=UID_A, event_id="e1", message_id="m1")])
-        profile = LineUserProfile.objects.get()
-        self.assertEqual(profile.display_name, "雪友 A")
-        self.assertEqual(profile.picture_url, GOOD_PIC)
-        self.assertEqual(profile.line_channel_id, "")
-        self.post([make_event(user=UID_A, event_id="e2", message_id="m2")])
-        self.line_profile.assert_called_once_with(UID_A)
+    def test_webhook_never_calls_line_profile(self):
+        self.line_profile.side_effect = AssertionError("webhook must not look up profiles")
+        for index, kind in enumerate(("text", "image", "sticker", "video")):
+            response = self.post(
+                [make_event(kind, user=UID_A, event_id=f"e{index}", message_id=f"m{index}")]
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["processed"], 1)
+        self.line_profile.assert_not_called()
+        self.assertEqual(LineUserProfile.objects.count(), 0)
+        self.assertEqual(ChatBookingMessage.objects.filter(sender_type="customer").count(), 4)
 
-    def test_lookup_failure_does_not_block_intake_and_is_not_retried(self):
-        self.line_profile.side_effect = LineAPIError("down")
-        response = self.post([make_event(user=UID_A, event_id="e1", message_id="m1")])
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["processed"], 1)
-        self.assertEqual(self.line_reply.call_count, 1)
-        self.assertEqual(LineUserProfile.objects.get().status, "failed")
-        self.post([make_event(user=UID_A, event_id="e2", message_id="m2")])
-        self.assertEqual(self.line_profile.call_count, 1)
+    def test_profile_is_scoped_by_tenant_account_and_user(self):
+        from chatbooking.line_webhook import save_line_profile
 
-    def test_unexpected_lookup_error_is_contained(self):
-        self.line_profile.side_effect = ValueError("weird")
-        response = self.post([make_event("image", user=UID_A, event_id="e1", message_id="m1")])
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(ChatBookingMessage.objects.filter(sender_type="customer").count(), 1)
+        other = Client.objects.create(name="T2", internal_code="snowland-other")
+        line = LineMessagingClient(access_token="t" * 24)
+        self.line_profile.side_effect = [
+            ("同名客人", GOOD_PIC + "-1"),
+            ("同名客人", GOOD_PIC + "-2"),
+            ("同名客人", GOOD_PIC + "-3"),
+        ]
+        save_line_profile(self.tenant, "U" + "1" * 32, UID_A, line)
+        save_line_profile(other, "U" + "1" * 32, UID_A, line)
+        save_line_profile(self.tenant, "U" + "2" * 32, UID_A, line)
+        self.assertEqual(LineUserProfile.objects.count(), 3)
+        self.assertEqual(
+            sorted(LineUserProfile.objects.values_list("picture_url", flat=True)),
+            [GOOD_PIC + "-1", GOOD_PIC + "-2", GOOD_PIC + "-3"],
+        )
 
     def test_non_line_user_id_never_triggers_a_lookup(self):
         self.post([make_event(user="../../etc?x=1", event_id="e1", message_id="m1")])
@@ -808,3 +796,117 @@ class FileDbConcurrencyTests(WebhookMixin, TransactionTestCase):
         self.assertEqual(
             ChatBookingMessage.objects.filter(sender_type="customer").count(), 2
         )
+
+
+@override_settings(**SETTINGS)
+@skipUnless(connection.vendor == "mysql", "needs a real MySQL connection")
+class MySQLConcurrencyTests(WebhookMixin, TransactionTestCase):
+    """Real overlap on MySQL/InnoDB row locks, with no retry of any delivery.
+
+    The first worker to reach the duplicate check holds the tenant row lock and
+    is paused there. The main thread then polls ``information_schema.innodb_trx``
+    until every other worker is observed in ``LOCK WAIT``; only then is the
+    leader released. So overlap is observed, not assumed.
+    """
+
+    def setUp(self):
+        self.tenant = Client.objects.create(name="T", internal_code="snowland-test")
+        self.url = "/booking/snowland-test/api/chat/line/webhook/"
+        self.start_patches()
+
+    def run_overlapped(self, jobs):
+        """jobs: list of (event, channel_id). Returns (outcomes, waiters_seen)."""
+        real_find = line_webhook._find_inbound_message
+        state_lock = threading.Lock()
+        state = {"leader": None}
+        leader_in = threading.Event()
+        release = threading.Event()
+
+        def find_then_hold(*args, **kwargs):
+            result = real_find(*args, **kwargs)
+            with state_lock:
+                if state["leader"] is None:
+                    state["leader"] = threading.get_ident()
+            if state["leader"] == threading.get_ident() and not leader_in.is_set():
+                leader_in.set()
+                release.wait(30)
+            return result
+
+        outcomes = [None] * len(jobs)
+
+        def worker(index, event, channel_id):
+            try:
+                line_client = LineMessagingClient(access_token="t" * 24)
+                outcomes[index] = line_webhook.process_line_event(
+                    self.tenant, event, line_client, channel_id=channel_id
+                )
+            except Exception as exc:  # noqa: BLE001 - recorded, never retried
+                outcomes[index] = f"error:{type(exc).__name__}:{exc}"
+            finally:
+                connections.close_all()
+
+        waiters_seen = 0
+        with patch.object(line_webhook, "_find_inbound_message", find_then_hold):
+            threads = [
+                threading.Thread(target=worker, args=(i, e, c))
+                for i, (e, c) in enumerate(jobs)
+            ]
+            for thread in threads:
+                thread.start()
+            self.assertTrue(leader_in.wait(20), "no worker reached the lock")
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT COUNT(*) FROM information_schema.innodb_trx "
+                        "WHERE trx_state = 'LOCK WAIT'"
+                    )
+                    waiters_seen = cursor.fetchone()[0]
+                if waiters_seen >= len(jobs) - 1:
+                    break
+                time.sleep(0.05)
+            release.set()
+            for thread in threads:
+                thread.join(30)
+        return outcomes, waiters_seen
+
+    def customer_messages(self):
+        return ChatBookingMessage.objects.filter(sender_type="customer")
+
+    def test_same_message_distinct_events_one_message_one_side_effect(self):
+        jobs = [(make_event(event_id=f"e-{i}"), "") for i in range(3)]
+        outcomes, waiters = self.run_overlapped(jobs)
+        self.assertEqual(waiters, 2, "workers did not truly overlap")
+        self.assertEqual(sorted(outcomes), ["duplicate", "duplicate", "processed"])
+        self.assertEqual(ChatBookingSession.objects.count(), 1)
+        self.assertEqual(self.customer_messages().count(), 1)
+        self.assertEqual(self.ai.call_count, 1)
+        self.assertEqual(self.line_reply.call_count, 1)
+        self.assertEqual(self.line_push.call_count, 0)
+
+    def test_same_message_id_different_senders_both_land(self):
+        jobs = [
+            (make_event(user="U-one", event_id="e-1", message_id="same"), ""),
+            (make_event(user="U-two", event_id="e-2", message_id="same"), ""),
+        ]
+        outcomes, waiters = self.run_overlapped(jobs)
+        self.assertEqual(waiters, 1, "workers did not truly overlap")
+        self.assertEqual(outcomes, ["processed", "processed"])
+        self.assertEqual(ChatBookingSession.objects.count(), 2)
+        self.assertEqual(self.customer_messages().count(), 2)
+        self.assertEqual(self.ai.call_count, 2)
+
+    def test_same_message_id_different_official_accounts_both_land(self):
+        jobs = [
+            (make_event(event_id="e-1", message_id="same"), "U" + "1" * 32),
+            (make_event(event_id="e-2", message_id="same"), "U" + "2" * 32),
+        ]
+        outcomes, waiters = self.run_overlapped(jobs)
+        self.assertEqual(waiters, 1, "workers did not truly overlap")
+        self.assertEqual(outcomes, ["processed", "processed"])
+        self.assertEqual(
+            sorted(ChatBookingSession.objects.values_list("line_channel_id", flat=True)),
+            ["U" + "1" * 32, "U" + "2" * 32],
+        )
+        self.assertEqual(self.customer_messages().count(), 2)
+        self.assertEqual(self.ai.call_count, 2)

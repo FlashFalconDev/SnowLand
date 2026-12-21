@@ -648,8 +648,8 @@ def process_line_event(client, event, line_client, *, channel_id=""):
 def save_line_profile(client, channel_id, external_user_id, line_client):
     """Fetch and store one LINE profile. Never raises; never retries.
 
-    A failed lookup is recorded so it is not attempted again automatically;
-    only an explicit back-office refresh asks LINE again.
+    Only called from the explicit back-office refresh. The webhook never calls
+    it, so LINE profile latency or failure cannot delay a webhook ACK.
     """
     if not LINE_USER_ID_RE.fullmatch(external_user_id or ""):
         return None
@@ -688,19 +688,6 @@ def save_line_profile(client, channel_id, external_user_id, line_client):
     except Exception:
         logger.exception("chatbooking.line.profile_store_failed")
         return None
-
-
-def _ensure_line_profile(client, channel_id, event, line_client):
-    """After a message is safely stored, look up a missing profile once."""
-    try:
-        user_id = str((event.get("source") or {}).get("userId") or "").strip()
-        if not user_id or LineUserProfile.objects.filter(
-            client=client, line_channel_id=channel_id, external_user_id=user_id
-        ).exists():
-            return
-        save_line_profile(client, channel_id, user_id, line_client)
-    except Exception:
-        logger.exception("chatbooking.line.profile_ensure_failed")
 
 
 class LineWebhookAPI(APIView):
@@ -778,13 +765,6 @@ class LineWebhookAPI(APIView):
             try:
                 outcome = process_line_event(client, event, line_client, channel_id=binding.bot_id if binding else "")
                 counts[outcome] += 1
-                if outcome == "processed" and _supported_message_type(event):
-                    _ensure_line_profile(
-                        client,
-                        binding.bot_id if binding else "",
-                        event,
-                        line_client,
-                    )
             except LineConfigurationError:
                 configuration_failed = True
                 counts["failed"] += 1
