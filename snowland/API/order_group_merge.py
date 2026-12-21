@@ -172,7 +172,13 @@ def _same_coach_rules(source, target):
 def _merge_only_rules(source, target):
     if source.number_of_people != target.number_of_people:
         raise MergeBlocked('兩組課程的人數不同，不能併組（併成一組會讓其中一天的人數錯誤）。若只想讓兩組由同一位教練上課，請改用「只統一教練」')
-    if not source.course_type_id or source.course_type_id != target.course_type_id:
+    if not source.course_type_id and not target.course_type_id:
+        raise MergeBlocked('來源與目標課程皆未設定課程類型，不能併組')
+    if not source.course_type_id:
+        raise MergeBlocked('來源課程未設定課程類型，不能併組')
+    if not target.course_type_id:
+        raise MergeBlocked('目標課程未設定課程類型，不能併組')
+    if source.course_type_id != target.course_type_id:
         raise MergeBlocked('兩組課程的課程類型不同，不能併組')
     if source.language != target.language:
         raise MergeBlocked('兩組課程的語言不同，不能併組')

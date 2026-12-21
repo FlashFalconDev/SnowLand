@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { GroupMergeTarget } from '../api/orders'
+import type { GroupMergeTarget, OrderReservation } from '../api/orders'
 import { useAdminDialog } from '../hooks/useAdminDialog'
 import {
   GROUP_MERGE_CONFIRM_LINES, SAME_COACH_CONFIRM_LINES, eligibleGroupMergeTargets, groupMergeTargetOk, groupMergeTargetReason,
@@ -8,6 +8,8 @@ import {
 
 interface Props {
   sourceLabel: string
+  sourceId: number
+  reservations: OrderReservation[]
   targets: GroupMergeTarget[]
   busy: boolean
   error: string
@@ -17,8 +19,27 @@ interface Props {
   onClose: () => void
 }
 
+function CourseSummary({ reservation }: { reservation?: OrderReservation }) {
+  if (!reservation) return <span className="block text-xs text-gray-500">未取得課程明細，請重新載入訂單。</span>
+  const category = reservation.course_category_name || '未設定'
+  const type = reservation.course_type_id == null
+    ? (reservation.course_type || '未設定')
+    : `${reservation.course_type || '未命名'}（類型 ID ${reservation.course_type_id}）`
+  return <span className="mt-1 block space-y-1 break-words text-xs text-gray-600 dark:text-gray-300">
+    <span className="block">課程大類：{category}{reservation.course_category_id != null ? `（ID ${reservation.course_category_id}）` : ''}</span>
+    <span className="block">課程類型：{type}{reservation.course_type_id == null && reservation.course_type ? '（未取得類型 ID）' : ''}</span>
+    <span className="block">各堂模板：</span>
+    {reservation.bookings.length === 0 && <span className="block">未記錄堂次</span>}
+    {reservation.bookings.map(booking => <span className="block" key={booking.id}>
+      {booking.date} {booking.start_time.slice(0, 5)}–{booking.end_time.slice(0, 5)} · {booking.course_template_id != null
+        ? `${booking.course_template_name || '未取得模板名稱'}（模板 ID ${booking.course_template_id}）`
+        : `每堂模板未記錄${reservation.course_template ? `（組別模板：${reservation.course_template}）` : ''}`}
+    </span>)}
+  </span>
+}
+
 /** 併入同組：選目標 → 看後果 → 手動確認。不自動送出、不自動重試。 */
-export default function GroupMergeDialog({ sourceLabel, targets, busy, error, onConfirm, onClearError, onClose }: Props) {
+export default function GroupMergeDialog({ sourceLabel, sourceId, reservations, targets, busy, error, onConfirm, onClearError, onClose }: Props) {
   const dialog = useAdminDialog(true, busy, onClose)
   const [targetId, setTargetId] = useState<number | null>(null)
   const [mode, setMode] = useState<GroupMergeChoice>('merge')
@@ -43,14 +64,20 @@ export default function GroupMergeDialog({ sourceLabel, targets, busy, error, on
             ? '選擇要併入的目標課程（只列同訂單內的課程）。'
             : '人數不同的課程不能併成一組，但可以讓來源改由目標的教練上課；兩組各自保留。請選要沿用教練的目標課程。'}
         </p>
+        {mode === 'merge' && <div className="mt-3 rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm dark:border-blue-800 dark:bg-blue-900/20">
+          <span className="font-medium">來源：{sourceLabel}</span>
+          <CourseSummary reservation={reservations.find(row => row.id === sourceId)} />
+          <p className="mt-2 text-xs text-gray-600 dark:text-gray-300">兩組都需設定課程類型，且類型 ID 必須一致。不同日期、全天或半天模板可在其他條件符合時併組。</p>
+        </div>}
         <ul className="mt-3 space-y-2">
           {targets.map(target => (
             <li key={target.id} className="rounded-lg border border-gray-200 p-3 text-sm dark:border-gray-700">
               <label className="flex items-start gap-2">
                 <input type="radio" name="group-merge-target" disabled={!groupMergeTargetOk(target, mode) || busy}
                   checked={targetId === target.id} onChange={() => setTargetId(target.id)} className="mt-1" />
-                <span>
+                <span className="min-w-0">
                   {target.label}{target.coach ? `（教練：${target.coach}）` : '（未排教練）'}
+                  {mode === 'merge' && <CourseSummary reservation={reservations.find(row => row.id === target.id)} />}
                   {!groupMergeTargetOk(target, mode) && <span className="block text-xs text-red-700 dark:text-red-300">{mode === 'merge' ? '不能併入' : '不能統一教練'}：{groupMergeTargetReason(target, mode)}</span>}
                 </span>
               </label>

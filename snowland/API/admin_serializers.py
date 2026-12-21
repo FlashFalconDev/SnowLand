@@ -2015,13 +2015,14 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         import_assignments = None
         scope = _hidden_backfill_scope(self.context, obj)
         for r in sorted(_live_order_reservations(obj), key=lambda reservation: reservation.pk):
-            bookings = list(r.bookings.live().all())
+            bookings = list(r.bookings.live().select_related('course_template'))
             from .fee_backfill_mask import is_backfilled
             hide_split = is_backfilled(scope, r.pk, [booking.pk for booking in bookings])
             item = {
                 'id': r.id,
                 'resort': r.resort.display_name if r.resort else '',
                 'course_type': r.course_type.name if r.course_type else '',
+                'course_type_id': r.course_type_id,
                 **_order_course_category_fields(r, obj.client_id),
                 'course_template_id': r.course_template_id,
                 'course_template': r.course_template.name if r.course_template else '',
@@ -2053,6 +2054,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                     {
                         'id': b.id,
                         'course_template_id': b.course_template_id,
+                        'course_template_name': b.course_template.name if b.course_template else None,
                         'date': b.date,
                         'start_time': b.start_time,
                         'end_time': b.end_time,
