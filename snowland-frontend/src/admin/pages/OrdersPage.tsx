@@ -1758,7 +1758,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
           onConfirm={(reason, acknowledgedReasons) => testStatusMutation.mutate({ reason, acknowledgedReasons })} />
       )}
       {singleReschedule.dialog}
-      {groupMerge && <GroupMergeDialog sourceLabel={groupMerge.label} targets={groupMerge.targets} busy={confirmGroupMerge.isPending}
+      {groupMerge && <GroupMergeDialog sourceLabel={groupMerge.label} sourceId={groupMerge.sourceId} reservations={order.reservations} targets={groupMerge.targets} busy={confirmGroupMerge.isPending}
         error={groupMerge.error} onClose={() => setGroupMerge(null)}
         onClearError={() => setGroupMerge(current => current && { ...current, error: '' })}
         onConfirm={(targetId, mode) => confirmGroupMerge.mutate({ sourceId: groupMerge.sourceId, targetId, mode })} />}

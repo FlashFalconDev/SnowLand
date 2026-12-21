@@ -16,6 +16,7 @@ export type ManualPaymentPostingDateMode = 'optional' | 'required' | 'disabled'
 export interface OrderBooking {
   id: number
   course_template_id?: number | null
+  course_template_name?: string | null
   date: string
   start_time: string
   end_time: string
@@ -40,9 +41,11 @@ export interface OrderReservation {
   id: number
   resort: string
   course_type: string
+  course_type_id?: number | null
   course_category_id: number | null
   course_category_name: string | null
   course_template_id?: number | null
+  course_template?: string
   ability_level: string
   preferred_coach_id: number | null
   preferred_coach: string | null
