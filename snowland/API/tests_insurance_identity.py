@@ -135,6 +135,15 @@ class InsuranceIdentityApiTests(InsuranceIdentityFixtures, TestCase):
         self.assertEqual(finished.status_code, 200, finished.data)
         self.assertTrue(finished.data['insurance_completed'])
 
+    def test_member_can_save_and_edit_english_only_insured_name(self):
+        for name in ('Alex Example', 'Jamie Example'):
+            saved = self.site.post(MEMBER_URL, self.member_payload({'full_name': name}), format='json')
+            self.assertEqual(saved.status_code, 200, saved.data)
+            self.member.refresh_from_db()
+            self.assertEqual(self.member.insurance_data['full_name'], name)
+            form = self.site.get(MEMBER_URL).data['pre_course_forms'][0]
+            self.assertEqual(form['insurance_data']['full_name'], name)
+
     def test_member_can_save_blank_then_normalized_documents(self):
         draft = self.site.post(MEMBER_URL, self.member_payload(), format='json')
         self.assertEqual(draft.status_code, 200)
