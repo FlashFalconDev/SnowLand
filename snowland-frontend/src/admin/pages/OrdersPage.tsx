@@ -1804,7 +1804,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
           notify.success(`已拆組：原組 #${result.source_reservation_id}，${result.restored_original_group ? '還原原組' : '新組'} #${result.new_reservation_id}。請手動重新開啟訂單。`)
           onClose()
         }} />}
-      {groupMerge && <GroupMergeDialog sourceLabel={groupMerge.label} targets={groupMerge.targets} busy={confirmGroupMerge.isPending || previewMemberReconcile.isPending || confirmMemberReconcile.isPending}
+      {groupMerge && <GroupMergeDialog sourceLabel={groupMerge.label} sourceId={groupMerge.sourceId} reservations={order.reservations} targets={groupMerge.targets} busy={confirmGroupMerge.isPending || previewMemberReconcile.isPending || confirmMemberReconcile.isPending}
         error={groupMerge.error} onClose={() => setGroupMerge(null)}
         onClearError={() => setGroupMerge(current => current && { ...current, preview: undefined, error: '' })}
         reconcilePreview={groupMerge.preview}
