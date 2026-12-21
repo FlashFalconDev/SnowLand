@@ -210,7 +210,7 @@ class Command(BaseCommand):
                 subject = '課前聲明書待完成提醒'
                 body = '您的課前聲明書尚未完成。請登入會員專區，在課前資料頁閱讀並簽署聲明書。'
             else:
-                subject = self._render(delivery.template.subject, delivery)
+                subject = self._render(delivery.template.subject, delivery, part='subject')
                 body = self._render(delivery.template.body, delivery)
             body = body_with_group_qr(body, delivery)
             if notification_qr_name(delivery):
@@ -269,7 +269,7 @@ class Command(BaseCommand):
                 # A shared contact email can represent several bound accounts; each gets their own greeting.
                 member_delivery = copy(delivery)
                 member_delivery.payload = {**(delivery.payload or {}), 'audience': 'participant'}
-                member_subject = Command._render(delivery.template.subject, member_delivery)
+                member_subject = Command._render(delivery.template.subject, member_delivery, part='subject')
                 member_body = Command._render(delivery.template.body, member_delivery)
                 member_body = body_with_group_qr(member_body, member_delivery)
             NotificationDelivery.objects.create(template=delivery.template, group=delivery.group,
@@ -307,7 +307,8 @@ class Command(BaseCommand):
         return True
 
     @staticmethod
-    def _render(text, delivery):
+    def _render(text, delivery, part='body'):
+        from booking import payment_confirmation_fields as managed
         from booking.payment_access import payment_url_for_group
 
         payment_url = ''
@@ -329,6 +330,14 @@ class Command(BaseCommand):
             'payment_url': payment_url,
         }
         rendered = str(text or '')
+        if managed.applies(delivery.template):
+            # Only school-managed payment_confirmed Email: these two fields follow the template's own flags.
+            rendered = managed.render_fields(rendered, delivery, part=part)
+            if part == 'body':
+                rows = managed.managed_rows(delivery, delivery.template.subject, delivery.template.body)
+                if rows:
+                    rendered = '\n'.join(rows) + '\n\n' + rendered
+            values.pop('order_number'), values.pop('customer_name')
         for key, value in values.items():
             rendered = rendered.replace('{' + key + '}', str(value))
         return rendered

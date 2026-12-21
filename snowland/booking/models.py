@@ -1118,6 +1118,8 @@ class NotificationTemplate(models.Model):
     days_before = models.IntegerField(default=0, help_text='課前幾天；事件立即發送請填 0')
     repeat_interval_days = models.PositiveSmallIntegerField(default=0, validators=[MaxValueValidator(365)], help_text='資料未完成時每隔幾天提醒；0 為只提醒一次')
     course_templates = models.ManyToManyField('Coursekit.CourseTemplate', blank=True, related_name='notification_templates')
+    show_order_number = models.BooleanField(default=False, help_text='只用於付款完成 Email：顯示訂單號碼')
+    show_customer_name = models.BooleanField(default=False, help_text='只用於付款完成 Email：確認是收件人本人時顯示姓名')
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
