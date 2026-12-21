@@ -8,6 +8,7 @@ from django.utils import timezone
 from rest_framework import serializers
 
 from Client.email_policy import bcc_for
+from Client.email_signature import customer_email_signature
 from Client.email_settings import EmailSettingsError
 from Client.models import Client
 from Client.outbound_email import record_email_failure, uses_local_email_backend
@@ -64,7 +65,10 @@ def prepare_email(request, group, data):
         if template.client_id != request.tenant.pk or not delivery or delivery.payload.get('email_fingerprint') != fingerprint:
             raise NotificationConflict('此寄信識別碼已使用，請重新開啟寄信視窗')
         return delivery.pk
-    body = f"{data['message']}\n\n──────────────────────────\n{request.tenant.name}\n此郵件為系統自動發送，請勿直接回覆。\n"
+    prefix = f"{data['message']}\n\n──────────────────────────\n"
+    suffix = "\n此郵件為系統自動發送，請勿直接回覆。\n"
+    signature = customer_email_signature(request.tenant)
+    body = f"{prefix}{signature}{suffix}"
     try:
         with transaction.atomic():
             template = NotificationTemplate.objects.create(client=request.tenant, campus=group.campus,
@@ -72,10 +76,13 @@ def prepare_email(request, group, data):
                 subject=data['subject'], body=body, is_active=False)
     except IntegrityError:
         raise NotificationConflict('此寄信識別碼已使用，請重新開啟寄信視窗')
+    payload = {'email_fingerprint': fingerprint, 'created_by': request.user.pk,
+               'intended_account_ids': sync_accounts(group, recipient), 'local_test': mail_mode()['local_test']}
+    if signature != request.tenant.name and payload['intended_account_ids']:
+        # The email signature does not change the separately rendered member inbox.
+        payload['in_app_mirror_body'] = f"{prefix}{request.tenant.name}{suffix}"
     return NotificationDelivery.objects.create(template=template, group=group, recipient=recipient,
-        scheduled_at=timezone.now(), status='sending', payload={'email_fingerprint': fingerprint,
-            'created_by': request.user.pk, 'intended_account_ids': sync_accounts(group, recipient),
-            'local_test': mail_mode()['local_test']}).pk
+        scheduled_at=timezone.now(), status='sending', payload=payload).pk
 
 
 def result_for(delivery, *, duplicate=False):
@@ -141,7 +148,8 @@ def deliver_order_email(delivery_id):
         for user_id in current.intersection(delivery.payload.get('intended_account_ids', [])):
             NotificationDelivery.objects.create(template=delivery.template, group=delivery.group, recipient=str(user_id),
                 status='sent', scheduled_at=now, sent_at=now, payload={'in_app_mirror_of': delivery.pk,
-                    'in_app_subject': delivery.template.subject, 'in_app_body': delivery.template.body, 'in_app_group_url': '',
+                    'in_app_subject': delivery.template.subject,
+                    'in_app_body': delivery.payload.get('in_app_mirror_body', delivery.template.body), 'in_app_group_url': '',
                     'insurance_reminder_reservation_id': delivery.payload.get('insurance_reminder_reservation_id'),
                     'local_test': delivery.payload.get('local_test', False)})
     return result_for(delivery)

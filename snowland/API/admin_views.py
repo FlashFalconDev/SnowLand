@@ -2157,9 +2157,19 @@ class OrderAdminViewSet(ModelViewSet):
         serializer=BalanceActionInput(data=request.data);serializer.is_valid(raise_exception=True)
         row,duplicate,event=process_balance(group,request.user,serializer.validated_data,staff=True,scope=self.get_queryset())
         from booking.amendment_notifications import deliver_amendment_notice
-        deliver_amendment_notice(row,event)
+        receipt = deliver_amendment_notice(row,event)
         message = ('已確認折讓／免補，原付款保留。' if event.action == 'waive_topup'
                    else '差額核對已留底；系統沒有執行轉帳。')
+        if event.action == 'confirm_refund':
+            message += {
+                'skipped': '依本次選擇未寄送 Email。',
+                'sent': '本機郵件測試通過。' if receipt['local_test'] else '郵件服務已接受回執。',
+                'failed': 'Email 發送未確認，請核對發送紀錄，勿重複退款。',
+                'not_configured': '會員未設定有效 Email，未寄送回執。',
+                'queued': 'Email 等待發送。',
+                'sending': 'Email 結果待確認，勿重複退款。',
+                'cancelled': '舊回執已停止寄送。',
+            }.get(receipt['email'], '')
         return Response({'code':200,'data':balance_data(row,staff=True,include_negotiation=include_negotiation),'duplicate':duplicate,'msg':message})
 
     @action(detail=True, methods=['get', 'post'], url_path='amendment-workflow')
