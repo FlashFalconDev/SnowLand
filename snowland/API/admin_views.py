@@ -3143,7 +3143,8 @@ class OrderAdminViewSet(ModelViewSet):
                     if coach is None:
                         reasons = {ManualAssignmentReason.TENANT_MISMATCH: slots}
                     else:
-                        candidate, = check_manual_assignment(reservation, bookings, [coach], busy, slots=slots)
+                        candidate, = check_manual_assignment(reservation, bookings, [coach], busy, slots=slots,
+                                                            origin_released_reservations=released)
                         reasons = candidate.reason_slots
                     if reasons:
                         return Response(manual_assignment_failure(reservation, reasons), status=400)
@@ -3167,6 +3168,11 @@ class OrderAdminViewSet(ModelViewSet):
                 r.save(update_fields=['preferred_coach', 'is_preferred_coach', 'status', 'assignment_unpublished_until'])
                 sync_pending_assessment_coach(r)
 
+            from booking.lesson_member_origins import has_origin_day_coach_conflict
+            if (coach_changes or booking_changes) and has_origin_day_coach_conflict(instance):
+                transaction.set_rollback(True)
+                return Response({'code': 400, 'msg': '同一原組同日堂次須由同一位教練授課，原訂單未變更',
+                                 'reason_codes': ['same_origin_day']}, status=400)
             save_payment_status()
             from booking.operations import record_order_revision, sync_group_payment_window
             if coach_changes:

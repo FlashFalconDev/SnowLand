@@ -38,6 +38,7 @@ import BulkRescheduleDialog from '../components/BulkRescheduleDialog'
 import GroupMergeDialog from '../components/GroupMergeDialog'
 import GroupMemberOriginsDialog from '../components/GroupMemberOriginsDialog'
 import { previewGroupMemberReconciliation, confirmGroupMemberReconciliation, fetchGroupMemberOrigins, type GroupMemberPair, type GroupMemberReconcilePreview, type GroupMemberOrigin } from '../api/orders'
+import GroupSplitDialog from '../components/GroupSplitDialog'
 import { groupMergeErrorMessage, type GroupMergeChoice } from '../groupMerge'
 import { BULK_RESCHEDULE_LIMIT, filtersFromList, hasBulkReschedulable, mergeRetryResult, retrySelection, selectOrderPage, toggleOrderSelection } from '../bulkReschedule'
 
@@ -860,6 +861,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
   })
   const [groupMerge, setGroupMerge] = useState<{ sourceId: number; label: string; targets: GroupMergeTarget[]; error: string; preview?: GroupMemberReconcilePreview } | null>(null)
   const [groupMemberOrigins, setGroupMemberOrigins] = useState<GroupMemberOrigin[] | null>(null)
+  const [groupSplit, setGroupSplit] = useState<{ reservation: Order['reservations'][number]; label: string } | null>(null)
   const openGroupMerge = useMutation({
     mutationFn: ({ reservationId }: { reservationId: number; label: string }) => fetchGroupMergeTargets(order.id, reservationId),
     onSuccess: (targets, { reservationId, label }) => setGroupMerge({ sourceId: reservationId, label, targets, error: '' }),
@@ -1495,6 +1497,12 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
                 {canViewGroupMemberOrigins && !editing && <button type="button" disabled={openMemberOrigins.isPending}
                   onClick={() => openMemberOrigins.mutate(r.id)} className="min-h-11 rounded-lg border border-gray-300 px-3 text-xs text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-700">逐堂來源</button>}
               </div>
+              {canEdit && !editing && r.bookings.length > 1 && !r.shared_course_class_id && !['completed', 'cancelled', 'deleted'].includes(r.status) && (
+                <button type="button" onClick={() => setGroupSplit({ reservation: r, label: `課程 #${idx + 1}` })}
+                  className="mb-3 min-h-11 rounded-lg border border-gray-300 px-3 text-xs text-gray-700 hover:bg-gray-100 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-700">
+                  拆組／代班
+                </button>
+              )}
               {r.shared_course_class_id && <p className="mb-3 rounded-lg border border-violet-200 bg-violet-50 p-3 text-sm leading-6 text-violet-900 dark:border-violet-700 dark:bg-violet-900/20 dark:text-violet-100">
                 跨訂單團體班（{r.shared_class_status === 'ready' ? '已成班' : r.shared_class_status === 'collecting' ? '湊班中' : '已取消'}）：時段與教練需整班調整，不能只修改這張訂單。{r.shared_class_status === 'collecting' ? '成班後才能確認付款。' : '付款狀態可依這張訂單單獨編輯。'}
               </p>}
@@ -1780,6 +1788,12 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
           onConfirm={(reason, acknowledgedReasons) => testStatusMutation.mutate({ reason, acknowledgedReasons })} />
       )}
       {singleReschedule.dialog}
+      {groupSplit && <GroupSplitDialog orderId={order.id} reservation={groupSplit.reservation} label={groupSplit.label}
+        onClose={() => setGroupSplit(null)} onConfirmed={result => {
+          setGroupSplit(null)
+          notify.success(`已拆組：原組 #${result.source_reservation_id}，${result.restored_original_group ? '還原原組' : '新組'} #${result.new_reservation_id}。請手動重新開啟訂單。`)
+          onClose()
+        }} />}
       {groupMerge && <GroupMergeDialog sourceLabel={groupMerge.label} targets={groupMerge.targets} busy={confirmGroupMerge.isPending || previewMemberReconcile.isPending || confirmMemberReconcile.isPending}
         error={groupMerge.error} onClose={() => setGroupMerge(null)}
         onClearError={() => setGroupMerge(current => current && { ...current, preview: undefined, error: '' })}

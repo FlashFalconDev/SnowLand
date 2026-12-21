@@ -377,6 +377,9 @@ def confirm_order_amendment(request,group_id,data,scope):
         from booking.scheduler import assign_coachs
         ok,_=assign_coachs(reservations_to_assign=to_schedule)
         if not ok:raise NotificationConflict('新條件無法排入教練，已恢復原訂單；請調整後重新預覽')
+    from booking.lesson_member_origins import has_origin_day_coach_conflict
+    if has_origin_day_coach_conflict(group):
+        raise NotificationConflict('同一原組同日堂次須由同一位教練授課，原訂單未變更')
     for reservation in group.reservations.live().filter(pk__in=changed_ids):
         sync_pending_assessment_coach(reservation)
     group=ReservationGroup.objects.live().get(pk=group.pk)
