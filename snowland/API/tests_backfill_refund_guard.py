@@ -8,7 +8,7 @@ from API import tests_order_amendment_confirm as fixtures
 from API import tests_order_amendments as quote_fixtures
 from API.order_amendment_commit import amendment_summary
 from Resorts.models import ResortFee
-from booking.models import OrderAmendment, Payment
+from booking.models import MemberCourseDocumentRevision, OrderAmendment, Payment, Reservation, ReservationGroup
 from booking.operations import record_order_revision
 
 UNCONFIRMABLE = {'import_fingerprint': 'qa-no-receipt'}
@@ -190,24 +190,66 @@ class BackfillRefundGuardTests(TestCase):
         self.assertEqual(amendment_summary(row)['original_coach_fee_backfills'][0]['amount'], 1100)
         self.assertEqual(amendment_summary(row, include_fee_backfill=False)['original_coach_fee_backfills'], [])
 
-    def test_revision_snapshots_hide_backfill_split_without_order_payments(self):
+    def test_order_history_uses_the_viewers_payment_permission(self):
+        draft = self.backfill_draft(self.next_coach)
+        earlier = record_order_revision(self.group, reason='QA一般修改')
+        quote = self.preview(draft)
+        response = self.confirm(draft, quote)
+        row = self.group.amendments.get(pk=response.data['data']['id'])
+        later = record_order_revision(self.group, reason='QA補登後一般修改')
+        normal = ReservationGroup.objects.create(client=self.tenant, campus=self.campus_a, user=self.manager)
+        Reservation.objects.create(group=normal, course_fee=3800, coach_fee=600)
+        normal_revision = record_order_revision(normal, reason='QA另一張訂單修改')
+
+        for can_view in (False, True):
+            grants = ['order_view', 'order_payments'] if can_view else ['order_view']
+            api = self.actor('assistant', grants)
+            detail = api.get(self.order_url).data['data']
+            orders = api.get(self.order_url.rsplit('/', 2)[0] + '/').data['data']['list']
+            listed = next(order for order in orders if order['id'] == self.group.pk)
+            history = api.get(self.order_url + 'revisions/').data['data']['list']
+            self.assertEqual(detail['total_fee'], quote['previous_total'])
+            self.assertEqual(listed['total_fee'], detail['total_fee'])
+            for revisions in (detail['revisions'], listed['revisions'], history):
+                reasons = {revision['id']: revision['reason'] for revision in revisions}
+                self.assertEqual(reasons, {
+                    earlier.pk: earlier.reason,
+                    row.revision_id: 'QA客人指定教練' if can_view else '補登原指定費',
+                    later.pk: later.reason,
+                })
+            for revisions in (detail['revisions'], history):
+                for revision in revisions:
+                    with self.subTest(can_view=can_view, revision=revision['version']):
+                        saved = self.group.revisions.get(pk=revision['id']).snapshot['reservations'][0]
+                        item = revision['snapshot']['reservations'][0]
+                        self.assertEqual(item['payable'], saved['payable'])
+                        if can_view:
+                            self.assertEqual(item, saved)
+                        else:
+                            self.assertEqual((item['course_fee'], item['coach_fee']), (None, None))
+                            self.assertFalse(set(SPLIT_KEYS) & item['bookings'][0]['fee_snapshot'].keys())
+            normal_order = next(order for order in orders if order['id'] == normal.pk)
+            self.assertEqual(normal_order['total_fee'], 4400)
+            self.assertEqual(normal_order['revisions'][0]['reason'], normal_revision.reason)
+            normal_detail = api.get(self.order_url.rsplit('/', 2)[0] + f'/{normal.pk}/').data['data']
+            self.assertEqual(normal_detail['revisions'][0]['snapshot'], normal_revision.snapshot)
+
+        row.refresh_from_db()
+        self.assertEqual((row.reason, row.revision.reason), ('QA客人指定教練', 'QA客人指定教練'))
+        self.assertEqual(row.before_snapshot['original_coach_fee_backfills'][0]['reason'], '核對 QA 原收據')
+
+    def test_course_document_history_uses_the_same_operation_summary(self):
         row = self.backfill_only_row()
-        editor = self.actor('assistant', ['order_view', 'order_edit'])
-
-        def lessons(api):
-            items = api.get(self.order_url + 'revisions/').data['data']['list']
-            snapshot = next(item for item in items if item['id'] == row.revision_id)['snapshot']
-            return snapshot['reservations'][0]
-
-        full = lessons(self.api)
-        self.assertEqual(full['bookings'][0]['fee_snapshot']['original_coach_fee_shift'], 1100)
-        hidden = lessons(editor)
-        self.assertIsNone(hidden['course_fee'])
-        self.assertIsNone(hidden['coach_fee'])
-        self.assertFalse(set(SPLIT_KEYS) & set(hidden['bookings'][0]['fee_snapshot']))
-        detail = editor.get(self.order_url).data['data']['revisions']
-        snap = next(item for item in detail if item['id'] == row.revision_id)['snapshot']
-        self.assertIsNone(snap['reservations'][0]['coach_fee'])
+        archive = MemberCourseDocumentRevision.objects.create(member=self.member, revision=row.revision)
+        url = f'/api/admin/snowland/insurance-records/{self.member.pk}/'
+        grants = ['insurance_records', 'order_view']
+        viewer = self.actor('assistant', grants)
+        accountant = self.actor('assistant', [*grants, 'order_payments'])
+        for api, reason in ((viewer, '補登原指定費'), (accountant, 'QA客人指定教練')):
+            response = api.get(url)
+            self.assertEqual(response.status_code, 200)
+            history, = response.data['document_history']
+            self.assertEqual((history['id'], history['reason']), (archive.pk, reason))
 
     def test_order_detail_hides_backfilled_reservation_split_without_order_payments(self):
         self.backfilled_refund_row()  # reprice leaves the reservation row split changed by the backfill
@@ -218,13 +260,15 @@ class BackfillRefundGuardTests(TestCase):
         self.assertEqual(hidden['payment_amount'], full['payment_amount'])
 
     def test_merged_snapshot_hides_split_by_booking_id(self):
-        from API.fee_backfill_mask import mask_snapshot
-        scope = (1, {10}, {55})
+        from API.fee_backfill_mask import BackfillScope, mask_snapshot
+        scope = BackfillScope({1}, {10}, {55})
+        unrelated = {'id': 100, 'course_fee': 7, 'coach_fee': 8, 'bookings': [{'id': 56}]}
         snapshot = {'reservations': [{'id': 99, 'course_fee': 5, 'coach_fee': 6, 'bookings': [
-            {'id': 55, 'fee_snapshot': {'course': 1, 'coach': 2, 'original_coach_fee_shift': 3, 'addon': 4}}]}]}
-        item = mask_snapshot(snapshot, 1, scope)['reservations'][0]
+            {'id': 55, 'fee_snapshot': {'course': 1, 'coach': 2, 'original_coach_fee_shift': 3, 'addon': 4}}]}, unrelated]}
+        item, other = mask_snapshot(snapshot, scope)['reservations']
         self.assertEqual((item['course_fee'], item['coach_fee']), (None, None))
         self.assertEqual(item['bookings'][0]['fee_snapshot'], {'addon': 4})
+        self.assertEqual(other, unrelated)
 
     def test_quote_masks_whole_order_when_backfilled_lesson_is_merged_away(self):
         # The backfilled lesson moved into another course group, so the preview no longer lists it.
