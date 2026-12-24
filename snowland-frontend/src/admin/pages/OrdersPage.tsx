@@ -39,6 +39,7 @@ import GroupMergeDialog from '../components/GroupMergeDialog'
 import GroupMemberOriginsDialog from '../components/GroupMemberOriginsDialog'
 import { previewGroupMemberReconciliation, confirmGroupMemberReconciliation, fetchGroupMemberOrigins, type GroupMemberPair, type GroupMemberReconcilePreview, type GroupMemberOrigin } from '../api/orders'
 import GroupSplitDialog from '../components/GroupSplitDialog'
+import OrderRevisionReason from '../components/OrderRevisionReason'
 import { groupMergeErrorMessage, type GroupMergeChoice } from '../groupMerge'
 import { BULK_RESCHEDULE_LIMIT, filtersFromList, hasBulkReschedulable, mergeRetryResult, retrySelection, selectOrderPage, toggleOrderSelection } from '../bulkReschedule'
 
@@ -1424,7 +1425,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
             </div>
             <div className="mt-3 space-y-2">{order.revisions?.map(revision => <details key={revision.id} className="rounded-lg border border-gray-100 text-xs dark:border-gray-700">
               <summary className="min-h-11 cursor-pointer px-3 py-3 text-gray-900 dark:text-gray-100">
-                <span className="ml-1 break-words">第 {revision.version} 版 · {revision.adjustment_details?.kind === 'waive_topup' ? '確認折讓／免補' : revision.adjustment_details?.kind === 'partial_cancel' ? '部分取消' : revision.snapshot?.test_override_reasons?.length ? '覆寫標記測試訂單' : (REVISION_LABEL[revision.change_type] || revision.change_type)}{revision.reason ? ` · ${revision.change_type === 'cancel' ? (CANCELLATION_REASON_LABEL[revision.reason] || revision.reason) : revision.reason}` : ''}</span>
+                <span className="ml-1 break-words">第 {revision.version} 版 · {revision.adjustment_details?.kind === 'waive_topup' ? '確認折讓／免補' : revision.adjustment_details?.kind === 'partial_cancel' ? '部分取消' : revision.snapshot?.test_override_reasons?.length ? '覆寫標記測試訂單' : (REVISION_LABEL[revision.change_type] || revision.change_type)}{revision.reason && <> · <OrderRevisionReason reason={revision.change_type === 'cancel' ? (CANCELLATION_REASON_LABEL[revision.reason] || revision.reason) : revision.reason} /></>}</span>
                 <b className={`ml-2 inline-block ${revision.difference_amount > 0 ? 'text-red-600 dark:text-red-400' : revision.difference_amount < 0 ? 'text-emerald-600 dark:text-emerald-400' : ''}`}>{revision.difference_amount ? `${revision.difference_amount > 0 ? '+' : ''}NT$ ${revision.difference_amount.toLocaleString()}` : '無差額'}</b>
                 {revision.created_by_name && <span className="mt-1 block text-gray-500 dark:text-gray-400">{revision.created_by_name} · {new Date(revision.created_at).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' })}</span>}
                 {revision.adjustment_details && revision.adjustment_details.kind !== 'resort_negotiated_difference' && <span className="mt-1 block">{revision.adjustment_details.approved_by} · {new Date(revision.adjustment_details.approved_at).toLocaleString('zh-TW', {timeZone: 'Asia/Taipei'})}</span>}
