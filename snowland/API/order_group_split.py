@@ -27,7 +27,7 @@ from booking.group_split import (
 from booking.insurance_ledger_models import InsuranceLedgerEntry
 from booking.lesson_member_origins import current_origins
 from .group_split_origins import plan_split_origins, save_split_origins
-from .order_group_merge import RESTORE_BLOCKED
+from .order_group_merge import RESTORE_BLOCKED, restore_paused
 from .admin_permissions import user_has_admin_permission
 from booking.models import (
     Booking, CancellationRequest, CourseAlbumAsset, CourseEvaluation, LessonMemberOrigin, MemberCourseDocumentRevision, MemberDetail, MemberWaiverSignature, OrderAmendment, OrderDiscountUsage, OrderRevision,
@@ -441,7 +441,8 @@ def order_group_split(request, client_code, order_id):
     body = request.data if isinstance(request.data, dict) else {}
     kwargs = dict(tenant=request.tenant, user=request.user, order_id=order_id, campus_ids=campus_ids)
     try:
-        raise SplitBlocked('compat_restore', RESTORE_BLOCKED, 409)
+        if restore_paused():
+            raise SplitBlocked('compat_restore', RESTORE_BLOCKED, 409)
         if body.get('action') == 'preview' and type(body.get('reservation_id')) is int:
             data = preview_group_split(**kwargs, reservation_id=body['reservation_id'],
                                        selected_ids=body.get('booking_ids'), coach_id=body.get('coach_id'))

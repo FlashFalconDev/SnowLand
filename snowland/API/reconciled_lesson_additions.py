@@ -10,7 +10,7 @@ from booking.models import LearnerProfile, LessonMemberOrigin, MemberDetail
 
 from .admin_permissions import user_has_admin_permission
 from .group_member_reconcile import _identity_conflict, _match_kind, _roster, verified_origin_identity
-from .order_group_merge import RESTORE_BLOCKED, MergeBlocked
+from .order_group_merge import RESTORE_BLOCKED, MergeBlocked, restore_paused
 from .manual_notifications import NotificationConflict
 
 
@@ -65,7 +65,8 @@ def verified_sources(group, reservation):
 def source_options(group, reservation, actor):
     if not has_reconciled_lessons(reservation):
         return {}
-    return {'lesson_sources': [], 'lesson_source_error': RESTORE_BLOCKED}
+    if restore_paused():
+        return {'lesson_sources': [], 'lesson_source_error': RESTORE_BLOCKED}
     if not can_review_sources(actor, group):
         return {'lesson_sources': [], 'lesson_source_error': '新增堂次須具有保險與聲明書紀錄權限'}
     state = source_selection_state(group, reservation, actor)
@@ -99,7 +100,8 @@ def validate_lesson_additions(group, reservation, change, actor):
         if any('source_origin_ids' in course for course in added):
             raise ValidationError('此組課程沒有已核對的逐堂來源')
         return False
-    raise ValidationError(RESTORE_BLOCKED)
+    if restore_paused():
+        raise ValidationError(RESTORE_BLOCKED)
     if not can_review_sources(actor, group):
         raise PermissionDenied('沒有核對新增堂次學員來源的權限')
     try:

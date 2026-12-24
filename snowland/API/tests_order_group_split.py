@@ -85,6 +85,7 @@ class SplitSetup:
         return {'tenant': self.tenant, 'user': self.actor, 'order_id': self.group.pk}
 
 
+@patch('API.order_group_merge.COMPAT_RESTORE_PAUSED', False)
 class GroupSplitTests(SplitSetup, TestCase):
     def test_ordinary_amendment_still_requires_financial_source_review(self):
         from uuid import uuid4
@@ -593,6 +594,7 @@ class GlobalSplitAssignmentTests(TestCase):
         self.assertEqual(self.rows(), [(self.alpha.pk, 'auto_assigned', True), (self.beta.pk, 'auto_assigned', True)])
 
 
+@patch('API.order_group_merge.COMPAT_RESTORE_PAUSED', False)
 class GlobalManualSplitAssignmentTests(SplitSetup, TestCase):
     def test_global_assignment_preserves_cross_day_manual_substitution(self):
         preview = self.preview()

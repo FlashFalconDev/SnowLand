@@ -25,6 +25,7 @@ from booking.models import (
 from booking.participants import ensure_reservation_members
 
 
+@patch('API.order_group_merge.COMPAT_RESTORE_PAUSED', False)
 class OrderGroupMergeTests(TestCase):
     coach = fixtures.OrderAssignmentScopeTests.coach
 
@@ -246,6 +247,7 @@ class OrderGroupMergeTests(TestCase):
             target_members.append(MemberDetail.objects.create(reservation=self.target, user=owner, learner=profile))
         return source_members, target_members
 
+    @patch('API.order_group_merge.COMPAT_RESTORE_PAUSED', False)
     def reconcile_preview(self):
         return self.api.get(self.merge_url, {'source': self.source.pk, 'reconcile_target': self.target.pk})
 
