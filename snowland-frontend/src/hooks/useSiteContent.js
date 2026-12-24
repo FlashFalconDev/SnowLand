@@ -4,6 +4,7 @@ import { useSiteLocale } from '../contexts/SiteLocale';
 
 export function useSiteContent(locationKey, options = {}) {
   const {locale} = useSiteLocale();
+  const uniqueTracking = locationKey === 'site.tracking' && options.uniqueTracking === true;
   const [items, setItems] = useState([]);
   const [isLoading, setIsLoading] = useState(Boolean(locationKey));
   const [error, setError] = useState(null);
@@ -18,6 +19,7 @@ export function useSiteContent(locationKey, options = {}) {
     }
 
     let active = true;
+    const requestedAt = Date.now();
     setIsLoading(true);
     setError(null);
     fetchSiteContent({
@@ -25,12 +27,24 @@ export function useSiteContent(locationKey, options = {}) {
       locale,
       limit: options.limit ?? 500,
       ...(options.contentType ? { content_type: options.contentType } : {}),
+      ...(uniqueTracking ? {gtm_preview: 'unique-v1'} : {}),
       ...(options.includeEnded ? { include_ended: true } : {}),
       ...(options.contentId ? { content_id: options.contentId } : {}),
       ...(locationKey === 'guides.articles' && !options.contentId ? {view:'cards'} : {}),
     })
       .then((result) => {
-        if (active) setItems(Array.isArray(result) ? result : []);
+        if (active) {
+          if (locationKey === 'site.tracking' && (!Array.isArray(result) || result.length > 1)) {
+            setItems([]);
+            setError(new Error('Invalid tracking settings response'));
+          } else if (uniqueTracking && result.length === 1 && (
+            result[0]?.gtm_preview_proof?.locale !== locale ||
+            !(Date.parse(result[0].gtm_preview_proof.checked_at) >= requestedAt)
+          )) {
+            setItems([]);
+            setError(new Error('Stale or unrecognized SnowLand preview response'));
+          } else setItems(Array.isArray(result) ? result : []);
+        }
       })
       .catch((requestError) => {
         if (active) {
@@ -45,7 +59,7 @@ export function useSiteContent(locationKey, options = {}) {
     return () => {
       active = false;
     };
-  }, [locationKey, options.contentType, options.includeEnded, options.limit, options.contentId, locale, reloadKey]);
+  }, [locationKey, options.contentType, options.includeEnded, options.limit, options.contentId, locale, reloadKey, uniqueTracking]);
 
   return { items, isLoading, error, refetch: () => setReloadKey(value => value + 1) };
 }

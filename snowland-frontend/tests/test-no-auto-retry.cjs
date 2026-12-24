@@ -72,7 +72,7 @@ const allowedNavigations = {
   'src/components/auth/GoogleLoginButton.tsx': 1, // 登入成功後前往原頁
   'src/hooks/useAuth.ts': 1, // 確認登出後前往首頁
   'src/pages/AuthCallbackPage.tsx': 2, // 登入回呼完成後前往原頁／無租戶回根目錄
-  'src/utils/siteTracking.js': 1, // 追蹤已載入時，使用者點往非公開頁改整頁前往該頁以卸載追蹤程式
+  'src/utils/siteTracking.js': 2, // 追蹤程式已載入時，使用者點往排除頁改整頁前往該頁以卸載：直接 SDK 一處、GTM 容器一處
 }
 
 const networkCall = /\b(refetch\w*|invalidateQueries|resetQueries|fetch\w*|preview\w*|load\w*|adminApi\.\w+|api\.\w+|axios(\.\w+)?|reload)\s*\(/
@@ -103,6 +103,12 @@ for (const { file, text } of files) {
   }
   for (const m of text.matchAll(/\b(axios-retry|retry-axios|fetch-retry)\b/g)) flag(file, text, m.index, `${m[1]} is forbidden`)
   for (const m of text.matchAll(/addEventListener\(\s*['"](focus|visibilitychange|online|pageshow)['"]/g)) {
+    // One BFCache handler in the tracking runtime may reconcile local consent.
+    // Its body is checked too, so it cannot grow into a refetch or a reload.
+    if (file === 'src/utils/siteTracking.js' && text.startsWith("addEventListener('pageshow', onPageShow, true)", m.index)) {
+      const body = text.match(/const onPageShow = event => \{([\s\S]*?)\r?\n    \};/)?.[1].replace(/\/\/.*$/gm, '')
+      if (body && !/fetch|axios|reload|location|configure|syncPreview|loadContainer|createElement|appendChild/i.test(body)) continue
+    }
     flag(file, text, m.index, `re-fetching on window ${m[1]} is automatic refetch; use a manual 重新整理 button`)
   }
 

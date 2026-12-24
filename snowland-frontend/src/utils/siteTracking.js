@@ -3,13 +3,77 @@ const VERSION = 1;
 const MAX_AGE = 90 * 24 * 60 * 60 * 1000;
 const PUBLIC_SECTIONS = new Set(['course', 'coach', 'about', 'faq', 'news', 'guides', 'photography', 'specialoffers', 'Gallery', 'privacy-policy', 'membership-terms', 'cancellation-policy']);
 const BUTTONS = new Set(['booking_start', 'view_courses', 'contact_open', 'membership_open']);
+const GTM_ID = 'GTM-53Z559DD';
+// The two Google tags inside the container; used only for Google's opt-out flag.
+const CONTAINER_GA_IDS = ['G-B8J08SQ1ML', 'G-NSVLG84B9X'];
+const DENIED = {analytics_storage: 'denied', ad_storage: 'denied', ad_user_data: 'denied', ad_personalization: 'denied'};
 
-export function trackingConfig(item) {
+export function trackingConfig(item, preview = false) {
   const m = item?.metadata;
+  // A separate fingerprint requires a fresh Google choice. Existing vendor
+  // settings take precedence, including enabled settings that fail validation.
+  if (preview && m?.enabled !== true) {
+    const live = preview === 'live';
+    const fingerprint = `${VERSION}:${live ? 'gtm' : 'preview'}:${GTM_ID}`;
+    // Public setting rows have a stable ID/revision and explicit availability.
+    // Localized presentation text is irrelevant to tracking identity.
+    if (!item || item.status !== 'active' || item.location_key !== 'site.tracking' || item.content_type !== 'setting' ||
+      !Number.isSafeInteger(item.id) || item.id < 1 || typeof item.updated_at !== 'string' || !Number.isFinite(Date.parse(item.updated_at)) ||
+      (item.start_at !== null && typeof item.start_at !== 'string') || (item.end_at !== null && typeof item.end_at !== 'string') ||
+      !m || Array.isArray(m) || m.enabled !== false || typeof m.auto_events_disabled !== 'boolean' ||
+      typeof m.ga4_id !== 'string' || (m.ga4_id !== '' && !/^G-[A-Z0-9]{4,20}$/.test(m.ga4_id)) ||
+      typeof m.meta_pixel_id !== 'string' || (m.meta_pixel_id !== '' && !/^[0-9]{5,25}$/.test(m.meta_pixel_id)) ||
+      Object.keys(m).some(name => !['enabled', 'auto_events_disabled', 'ga4_id', 'meta_pixel_id'].includes(name))) return null;
+    const starts = item.start_at === null ? null : Date.parse(item.start_at);
+    const ends = item.end_at === null ? null : Date.parse(item.end_at);
+    const now = Date.now();
+    const proof = item.gtm_preview_proof;
+    const checked = typeof proof?.checked_at === 'string' ? Date.parse(proof.checked_at) : NaN;
+    if (proof?.source !== 'snowland-site-tracking-unique-v1' || proof.tenant !== 'snowland' ||
+      proof.cardinality !== 1 || !['zh-Hant', 'en', 'ja'].includes(proof.locale) ||
+      !Number.isFinite(checked) || checked < now - 60000 || checked > now + 5000 ||
+      ['id', 'updated_at', 'start_at', 'end_at'].some(key => proof[key] !== item[key]) ||
+      (starts !== null && checked < starts) || (ends !== null && checked >= ends)) return null;
+    if ((starts !== null && (!Number.isFinite(starts) || starts > now)) ||
+      (ends !== null && (!Number.isFinite(ends) || ends <= now))) return null;
+    const settingIdentity = JSON.stringify([item.id, item.updated_at, starts, ends, m.auto_events_disabled, m.ga4_id, m.meta_pixel_id]);
+    // The live container also runs Meta, so it offers (and requires) both choices.
+    return {gtmPreview: true, fingerprint, settingIdentity, validUntil: ends, ...(live ? {live, meta: 'container'} : {})};
+  }
   if (item?.status !== 'active' || m?.enabled !== true || m.auto_events_disabled !== true) return null;
   const ga4 = typeof m.ga4_id === 'string' && /^G-[A-Z0-9]{4,20}$/.test(m.ga4_id) ? m.ga4_id : '';
   const meta = typeof m.meta_pixel_id === 'string' && /^[0-9]{5,25}$/.test(m.meta_pixel_id) ? m.meta_pixel_id : '';
   return ga4 || meta ? {ga4, meta, fingerprint: `${VERSION}:${ga4}:${meta}`} : null;
+}
+
+// The root entry redirects to this exact landing page. No second load at /,
+// no wildcard paths, aliases, query strings, fragments, or other hostnames.
+export function gtmPreviewPage(location, basePath) {
+  return basePath === '/snowland' && location.href === 'https://snowland.tw/snowland/';
+}
+
+// An opaque, fixed data document: no inherited URL/base, credentials, parent
+// DOM, or messages. This preview document never contains a remote loader.
+function previewDocument() {
+  const fakeLoader = `document.documentElement.dataset.loaded = '${GTM_ID}';`;
+  const fakeSource = `data:text/javascript,${encodeURIComponent(fakeLoader)}`;
+  const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' data:; base-uri 'none'; form-action 'none'">
+    <script>(() => {
+    if (self.origin !== 'null' || document.referrer || !document.baseURI.startsWith('data:')) return;
+    window.dataLayer = [];
+    function gtag(){dataLayer.push(Array.from(arguments));}
+    gtag('consent','default',{analytics_storage:'denied',ad_storage:'denied',ad_user_data:'denied',ad_personalization:'denied'});
+    gtag('consent','update',{analytics_storage:'granted',ad_storage:'denied',ad_user_data:'denied',ad_personalization:'denied'});
+    dataLayer.push({event:'gtm.js',container:'${GTM_ID}'});
+    dataLayer.push({event:'snowland_intro_view',page_category:'home'});
+    const loader = document.createElement('script');
+    loader.async = true;
+    loader.src = ${JSON.stringify(fakeSource)};
+    loader.onerror = () => { document.documentElement.dataset.loaded = 'failed'; loader.remove(); };
+    document.head.appendChild(loader);
+    })();</script></head><body></body></html>`;
+  return `data:text/html,${encodeURIComponent(html)}`;
 }
 
 export function publicTrackingPage(href, basePath, origin) {
@@ -32,10 +96,203 @@ export function trackingButton(to) {
 export function createTrackingRuntime(win) {
   let config = null, basePath = '', choice = null, started = false, halted = false, lastPage = '', cleanup = () => {};
   let ownGtag = null, ownFbq = null, notice = () => {}, refreshHint = () => {}, refreshNeeded = false;
-  const key = () => `snowland:tracking:${basePath}`;
+  let previewFrame = null, previewAttempted = false, previewPending = false, previewPageHidden = false;
+  let previewCleanup = null, previewChoiceChanged = () => {}, previewReceipt = null;
+  // A real container cannot be unloaded: once loaded it stays loaded for the document.
+  let containerLoaded = false, containerHalted = false, containerGtag = null;
+  const key = () => `snowland:tracking${config?.live ? '-gtm' : config?.gtmPreview ? '-preview' : ''}:${basePath}`;
+  // Back/forward inside one document cannot be intercepted, so the container may
+  // only enter a document that has never shown any page but the landing page.
+  const entry = win.performance?.getEntriesByType?.('navigation')?.[0]?.name;
+  let leftLanding = Boolean(entry) && entry !== `${win.location.origin}/` && !gtmPreviewPage({href: entry}, '/snowland');
+  const noteRoute = () => { if (!gtmPreviewPage(win.location, '/snowland')) leftLanding = true; };
+  // The preview needs Google consent; the live container needs Google AND Meta.
+  const granted = value => value?.analytics === true && (!config?.live || value.marketing === true);
   const privacySignal = () => win.navigator.globalPrivacyControl === true || win.navigator.doNotTrack === '1';
   const local = () => /^(localhost|127\.0\.0\.1|\[::1\])$|\.localhost$/.test(win.location.hostname) || win.location.protocol !== 'https:';
   const page = () => publicTrackingPage(win.location.href, basePath, win.location.origin);
+  const competingTracking = () => started || win.gtag || win.dataLayer || win.fbq || win._fbq || win.google_tag_manager;
+  function removePreviewFrame() {
+    const frame = previewFrame;
+    previewFrame = null;
+    frame?.remove();
+  }
+  function haltContainer() {
+    if (!containerLoaded || containerHalted) return;
+    containerHalted = true; halted = true;
+    for (const id of CONTAINER_GA_IDS) win[`ga-disable-${id}`] = true;
+    try { containerGtag?.('consent', 'update', DENIED); } catch { /* Vendor failures must not block the page. */ }
+    try { win.fbq?.('consent', 'revoke'); } catch { /* The refresh prompt is the real removal. */ }
+    needRefresh();
+  }
+  function stopPreview() {
+    removePreviewFrame();
+    haltContainer();
+  }
+  const containerAllowed = () => Boolean(config?.live && granted(choice) && choice.expires > Date.now() &&
+    (config.validUntil === null || config.validUntil > Date.now()) && !privacySignal() && gtmPreviewPage(win.location, basePath));
+  function loadContainer() {
+    const base = basePath;
+    try {
+      // Installed for the life of the document: leaving the landing page is a full
+      // navigation, so the container never sees another route or its DOM.
+      for (const method of ['pushState', 'replaceState']) {
+        const original = win.history[method];
+        win.history[method] = function(state, unused, url) {
+          if (url != null) {
+            const target = new URL(url, win.location.href);
+            if (!gtmPreviewPage(target, base)) {
+              win.location[method === 'replaceState' ? 'replace' : 'assign'](target.href);
+              return;
+            }
+          }
+          return original.call(win.history, state, unused, url);
+        };
+      }
+      const layer = win.dataLayer = [];
+      containerGtag = function() { layer.push(arguments); };
+      containerGtag('consent', 'default', DENIED);
+      containerGtag('consent', 'update', {...DENIED, analytics_storage: 'granted'});
+      layer.push({'gtm.start': Date.now(), event: 'gtm.js'});
+      containerLoaded = true;
+      const node = win.document.createElement('script');
+      node.async = true; node.referrerPolicy = 'no-referrer';
+      node.src = `https://www.googletagmanager.com/gtm.js?id=${GTM_ID}`;
+      node.onerror = () => { haltContainer(); notice('追蹤服務無法載入，已停止追蹤；不影響網站使用。'); };
+      win.document.head.appendChild(node);
+    } catch {
+      haltContainer();
+      notice('追蹤服務無法載入，已停止追蹤；不影響網站使用。');
+    }
+  }
+  function disposePreview() {
+    stopPreview();
+    previewPending = false;
+    previewPageHidden = false;
+    previewCleanup?.();
+    previewCleanup = null;
+    previewChoiceChanged = () => {};
+    if (config?.gtmPreview) { previewAttempted = true; config = null; choice = null; }
+  }
+  function readChoice() {
+    let stored = null;
+    try {
+      const raw = win.localStorage.getItem(key());
+      if (config.gtmPreview && basePath === '/snowland') previewReceipt = raw;
+      const value = JSON.parse(raw || 'null');
+      const sameSetting = !config.gtmPreview || value?.settingIdentity === config.settingIdentity;
+      if (value?.fingerprint === config.fingerprint && value.expires > Date.now() && value.expires <= Date.now() + MAX_AGE && typeof value.analytics === 'boolean' && typeof value.marketing === 'boolean' && (!config.gtmPreview || config.live || !value.marketing) && sameSetting) stored = value;
+    } catch { notice('無法讀取隱私偏好，追蹤保持關閉。'); }
+    return privacySignal() ? {analytics: false, marketing: false} : stored;
+  }
+  function updatePreviewChoice(next, force = false) {
+    const changed = choice?.analytics !== next?.analytics || choice?.marketing !== next?.marketing || choice?.expires !== next?.expires;
+    choice = next;
+    if (changed || force) previewChoiceChanged(next);
+  }
+  function bindPreview() {
+    if (previewCleanup) return true;
+    let active = true;
+    const originalPush = win.history.pushState, originalReplace = win.history.replaceState;
+    function guard(original) {
+      return function(state, unused, url) {
+        if (active && url != null && !gtmPreviewPage(new URL(url, win.location.href), basePath)) { previewAttempted = true; removePreviewFrame(); }
+        return original.call(win.history, state, unused, url);
+      };
+    }
+    const push = guard(originalPush), replace = guard(originalReplace);
+    const onNavigation = () => { if (active && !gtmPreviewPage(win.location, basePath)) { previewAttempted = true; stopPreview(); } };
+    const onPageHide = event => {
+      if (!active) return;
+      // A live document that is really unloading takes the container with it.
+      if (!event.persisted) { if (!containerLoaded) disposePreview(); return; }
+      // A cached React tree will not necessarily configure again on restore.
+      // Keep its preference binding, but retire the frame and consume the attempt.
+      previewPageHidden = true;
+      previewAttempted = true;
+      removePreviewFrame();
+    };
+    const onPageShow = event => {
+      if (!active || !event.persisted) return;
+      previewPageHidden = false;
+      previewAttempted = true;
+      removePreviewFrame();
+      // Reconcile local storage only; never refetch or initialize on BFCache restore.
+      if (config?.gtmPreview) updatePreviewChoice(readChoice(), true);
+      if (containerLoaded && !containerAllowed()) haltContainer();
+    };
+    const onStorage = event => {
+      if (!active || !config?.gtmPreview || (event.key !== key() && event.key !== null)) return;
+      try { if (event.storageArea && event.storageArea !== win.localStorage) return; }
+      catch { stopPreview(); return; }
+      const previousReceipt = previewReceipt;
+      const next = readChoice();
+      // Read the current receipt, not a queued event's stale value. A new
+      // explicit grant from another tab can start a new consent period.
+      if (!previewPageHidden && granted(next) && !granted(choice) && event.key === key() && gtmPreviewPage(win.location, basePath) &&
+        previousReceipt !== previewReceipt && event.newValue === previewReceipt) {
+        previewAttempted = false;
+      }
+      updatePreviewChoice(next);
+      syncPreview();
+    };
+    previewCleanup = () => {
+      active = false;
+      if (win.history.pushState === push) win.history.pushState = originalPush;
+      if (win.history.replaceState === replace) win.history.replaceState = originalReplace;
+      win.removeEventListener('popstate', onNavigation, true);
+      win.removeEventListener('hashchange', onNavigation, true);
+      win.removeEventListener('pagehide', onPageHide, true);
+      win.removeEventListener('pageshow', onPageShow, true);
+      win.removeEventListener('storage', onStorage);
+    };
+    try {
+      win.history.pushState = push;
+      win.history.replaceState = replace;
+      win.addEventListener('popstate', onNavigation, true);
+      win.addEventListener('hashchange', onNavigation, true);
+      win.addEventListener('pagehide', onPageHide, true);
+      win.addEventListener('pageshow', onPageShow, true);
+      win.addEventListener('storage', onStorage);
+      return true;
+    } catch {
+      disposePreview();
+      previewAttempted = true;
+      notice('追蹤服務無法載入，已停止追蹤；不影響網站使用。');
+      return false;
+    }
+  }
+  function syncPreview() {
+    if (!config?.gtmPreview) return;
+    updatePreviewChoice(readChoice());
+    if (containerLoaded) { if (!containerAllowed()) haltContainer(); return; }
+    const eligible = granted(choice) &&
+      choice.expires > Date.now() && (config.validUntil === null || config.validUntil > Date.now()) &&
+      !previewPageHidden && !privacySignal() && !competingTracking() &&
+      gtmPreviewPage(win.location, basePath) && (!config.live || (!leftLanding && referrerSafe()));
+    if (!eligible) {
+      if (privacySignal() || previewPageHidden || (config.validUntil !== null && config.validUntil <= Date.now())) previewAttempted = true;
+      stopPreview(); return;
+    }
+    if (previewPending || previewFrame || previewAttempted) return;
+    if (!bindPreview()) return;
+    previewAttempted = true;
+    if (config.live) { loadContainer(); return; }
+    try {
+      const frame = win.document.createElement('iframe');
+      frame.hidden = true;
+      frame.title = 'SnowLand GTM isolated test';
+      frame.setAttribute('sandbox', 'allow-scripts');
+      frame.referrerPolicy = 'no-referrer';
+      frame.src = previewDocument();
+      previewFrame = frame;
+      frame.onerror = () => { if (previewFrame === frame) stopPreview(); };
+      win.document.body.appendChild(frame);
+    } catch {
+      stopPreview();
+      notice('追蹤服務無法載入，已停止追蹤；不影響網站使用。');
+    }
+  }
   const referrerSafe = () => {
     if (!win.document.referrer) return true;
     try {
@@ -131,29 +388,69 @@ export function createTrackingRuntime(win) {
     catch { stop(); notice('追蹤服務無法執行，已停止追蹤；不影響網站使用。'); }
   }
   return {
-    configure(next, base, onNotice = () => {}, onRefreshNeeded = () => {}) {
+    configure(next, base, onNotice = () => {}, onRefreshNeeded = () => {}, {pendingPreview = false, onPreviewChoice = () => {}} = {}) {
       notice = onNotice; refreshHint = onRefreshNeeded;
+      noteRoute();
       if (refreshNeeded) refreshHint();
+      if (pendingPreview && !next && (!config || (config.gtmPreview && base === basePath)) &&
+        base === '/snowland' && win.location.origin === 'https://snowland.tw') {
+        basePath = base;
+        previewChoiceChanged = onPreviewChoice;
+        previewPending = true;
+        // Observe page departure even before the first settings response.
+        if (!competingTracking() && !bindPreview()) return null;
+        // Only the finite, networkless test document can remain alive under the
+        // last confirmed setting. No new document may start during a refetch.
+        syncPreview();
+        return choice;
+      }
       if (started && (next?.fingerprint !== config?.fingerprint || base !== basePath)) { stop(); needRefresh(); }
-      config = next; basePath = base; choice = null;
+      const samePreview = config?.gtmPreview && next?.gtmPreview && next.fingerprint === config.fingerprint &&
+        next.settingIdentity === config.settingIdentity && base === basePath;
+      const wasHidden = previewPageHidden;
+      if (!samePreview) disposePreview();
+      config = next; basePath = base;
+      if (!samePreview) choice = null;
       if (!config) return null;
-      try {
-        const stored = JSON.parse(win.localStorage.getItem(key()) || 'null');
-        if (stored?.fingerprint === config.fingerprint && stored.expires > Date.now() && stored.expires <= Date.now() + MAX_AGE && typeof stored.analytics === 'boolean' && typeof stored.marketing === 'boolean') choice = stored;
-      } catch { notice('無法讀取隱私偏好，追蹤保持關閉。'); }
-      if (privacySignal()) choice = {analytics: false, marketing: false};
-      safely(start); return choice;
+      if (config.gtmPreview) {
+        previewPending = false;
+        previewPageHidden = wasHidden;
+        previewChoiceChanged = onPreviewChoice;
+        if (basePath === '/snowland' && win.location.origin === 'https://snowland.tw' && !competingTracking() && !bindPreview()) return null;
+        syncPreview(); return choice;
+      }
+      choice = readChoice();
+      if (!wasHidden) safely(start); return choice;
     },
-    save(next) {
+    save(next, expected) {
       if (!config) return false;
-      const selected = {analytics: !privacySignal() && next.analytics === true && Boolean(config.ga4), marketing: !privacySignal() && next.marketing === true && Boolean(config.meta)};
-      try { win.localStorage.setItem(key(), JSON.stringify({...selected, fingerprint: config.fingerprint, expires: Date.now() + MAX_AGE})); }
-      catch { notice('無法儲存隱私偏好，追蹤保持關閉。'); return false; }
+      if (expected && (expected.fingerprint !== config.fingerprint || expected.base !== basePath ||
+        (expected.settingIdentity !== config.settingIdentity && next.analytics === true))) return false;
+      if (config.gtmPreview && granted(next) && (previewPending || previewPageHidden)) {
+        syncPreview();
+        // Saving an unchanged valid grant is harmless; a pending response can
+        // never create, extend or renew consent. Withdrawal remains available.
+        return !previewPageHidden && granted(choice);
+      }
+      const selected = {analytics: !privacySignal() && next.analytics === true && Boolean(config.ga4 || config.gtmPreview), marketing: !privacySignal() && next.marketing === true && Boolean(config.meta)};
+      const stored = {...selected, fingerprint: config.fingerprint, expires: Date.now() + MAX_AGE,
+        ...(config.gtmPreview ? {settingIdentity: config.settingIdentity} : {})};
+      try { win.localStorage.setItem(key(), JSON.stringify(stored)); }
+      catch { if (config.gtmPreview) stopPreview(); notice('無法儲存隱私偏好，追蹤保持關閉。'); return false; }
+      if (config.gtmPreview) {
+        if (granted(selected) && !granted(choice)) previewAttempted = false;
+        choice = stored;
+        syncPreview();
+        previewChoiceChanged(choice);
+        return true;
+      }
       choice = selected;
       if (started) { stop(); needRefresh(); } else safely(start);
       return true;
     },
-    page: () => safely(sendPage),
+    page: () => { noteRoute(); if (config?.gtmPreview) syncPreview(); else safely(sendPage); },
+    disposePreview,
+    containerStopped: () => containerHalted,
     button(name) {
       if (!started || halted || privacySignal() || !page() || !BUTTONS.has(name)) return;
       safely(() => {

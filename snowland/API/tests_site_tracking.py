@@ -1,5 +1,7 @@
 from django.contrib.auth.models import User
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from rest_framework.test import APIClient
 
 from Client.models import Client, SiteContent
@@ -113,3 +115,58 @@ class SiteTrackingTests(TestCase):
         public = self.api.get('/booking/snowland/api/site-content/', {'location_key': 'site.tracking'}).data
         self.assertEqual(len(public), 1)
         self.assertTrue(public[0]['metadata']['enabled'])
+
+
+class PublicSiteTrackingPreviewTests(TestCase):
+    """Regression for duplicate public settings hidden by limit=1."""
+
+    def setUp(self):
+        self.tenant = Client.objects.create(name='QA tracking', internal_code='snowland')
+        self.api = APIClient()
+        self.url = '/booking/snowland/api/site-content/'
+        self.query = {
+            'location_key': 'site.tracking', 'content_type': 'setting',
+            'locale': 'zh-Hant', 'limit': '1', 'gtm_preview': 'unique-v1',
+        }
+
+    def setting(self, **kwargs):
+        return SiteContent.objects.create(
+            client=self.tenant, location_key='site.tracking', content_type='setting',
+            status='active', metadata={'enabled': False, 'auto_events_disabled': True,
+                                       'ga4_id': '', 'meta_pixel_id': ''}, **kwargs,
+        )
+
+    def test_preview_reads_at_most_two_before_pagination(self):
+        self.assertEqual(self.api.get(self.url, self.query).data, [])
+        first = self.setting(is_pinned=True)
+        response = self.api.get(self.url, self.query)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Cache-Control'], 'no-store')
+        proof = response.data[0]['gtm_preview_proof']
+        self.assertEqual(proof['id'], first.pk)
+        self.assertEqual(proof['cardinality'], 1)
+        self.assertEqual(proof['tenant'], 'snowland')
+        second = self.setting()
+        ordinary = {key: value for key, value in self.query.items() if key != 'gtm_preview'}
+        for pinned in (first, second):
+            SiteContent.objects.filter(pk__in=(first.pk, second.pk)).update(is_pinned=False)
+            SiteContent.objects.filter(pk=pinned.pk).update(is_pinned=True)
+            self.assertEqual(self.api.get(self.url, ordinary).data[0]['id'], pinned.pk)
+            with CaptureQueriesContext(connection) as queries:
+                response = self.api.get(self.url, self.query)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.data, [])
+            reads = [query['sql'] for query in queries.captured_queries
+                     if 'client_sitecontent' in query['sql'].lower()
+                     and query['sql'].lstrip().upper().startswith('SELECT')]
+            self.assertEqual(len(reads), 1, reads)
+            self.assertIn('LIMIT 2', reads[0].upper())
+
+    def test_preview_scope_rejects_fallback_and_distorting_filters(self):
+        self.setting()
+        Client.objects.create(name='QA neighbor', internal_code='qa-neighbor')
+        for url in ('/booking/api/site-content/', '/booking/qa-neighbor/api/site-content/'):
+            self.assertEqual(self.api.get(url, self.query).status_code, 400)
+        for extra in ({'content_id': '1'}, {'include_ended': '1'}, {'limit': '2'},
+                      {'locale': 'unknown'}, {'gtm_preview': 'unknown'}, {'limit': ['1', '1']}):
+            self.assertEqual(self.api.get(self.url, {**self.query, **extra}).status_code, 400)
