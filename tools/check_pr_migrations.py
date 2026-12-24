@@ -11,6 +11,18 @@ import sys
 
 
 MIGRATION_PATH = re.compile(r"snowland/[^/]+/migrations/(?!__init__\.py$)[^/]+\.py")
+# The 139 and D0 branches each recorded 0061 and 0062 under different names.
+# Only accept these exact previously published migration files.
+BOOKING_HISTORICAL_NUMBER_OVERLAPS = {
+    61: {
+        "0061_insurance_extra_day.py": "d310b63b8558cfaa4c9dd4850197b58c000a58bc",
+        "0061_lesson_member_origin.py": "405c4604592db132f145b3e1f03b47b91af03b5a",
+    },
+    62: {
+        "0062_memberdetail_lesson_source.py": "3e2d8384e735ab0fbf4570af1fe63b7c15d6065d",
+        "0062_reservation_billing_resort.py": "0820c65a53494ee1eb64df834d1104f2a6def1d7",
+    },
+}
 TIER_3 = {
     "DeleteModel", "RemoveField", "RenameField", "RenameModel", "RunPython", "RunSQL",
 }
@@ -99,8 +111,17 @@ def check_graph(paths, new_paths, app, cwd):
         except (SyntaxError, ValueError, StopIteration) as error:
             warnings.append(f"{path} 的相依性無法解析（{error or '找不到 Migration 類別'}）")
     for number, duplicates in sorted(numbered.items()):
-        if len(duplicates) > 1 and new_paths.intersection(duplicates):
-            errors.append(f"{app} 的 migration 編號 {number:04d} 重複：{', '.join(duplicates)}")
+        if len(duplicates) < 2 or not new_paths.intersection(duplicates):
+            continue
+        expected = BOOKING_HISTORICAL_NUMBER_OVERLAPS.get(number) if app == "booking" else None
+        if expected and expected.keys() == {PurePosixPath(path).name for path in duplicates}:
+            actual = {
+                PurePosixPath(path).name: git("rev-parse", f"HEAD:{path}", cwd=cwd).decode().strip()
+                for path in duplicates
+            }
+            if actual == expected:
+                continue
+        errors.append(f"{app} 的 migration 編號 {number:04d} 重複：{', '.join(duplicates)}")
     if warnings:
         warnings.append(f"{app} 的 migration leaf 待人工核對")
     elif len(leaves) != 1:
