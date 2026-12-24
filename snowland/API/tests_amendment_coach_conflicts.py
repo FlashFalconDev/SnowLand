@@ -9,6 +9,7 @@ from django.utils import timezone
 from API import tests_order_amendment_resorts as fixtures
 from API.order_amendment_coach_conflicts import logger
 from Coach.models import CoachLeaveRequest
+from Coursekit.models import CourseTemplate
 from Resorts.models import ResortFee
 from booking.models import MemberDetail, StaffBookingLink, StaffLinkCapacityHold
 
@@ -134,19 +135,24 @@ class AmendmentCoachConflictTests(TestCase):
         self.assert_block_log(logs, 'confirm', coach, expected)
         self.assert_unchanged()
 
-    def test_overlap_retains_validation_status_and_identifies_the_later_lesson(self):
+    def test_overlap_retains_validation_status_and_identifies_later_lessons(self):
         coach = self.coach(self.resort_a)
         draft = self.draft(resort_id=self.resort_a.pk, is_preferred_coach=True, preferred_coach_id=coach.pk)
         courses = draft['changes'][0]['courses']
-        courses.append({**courses[0], 'booking_id': None, 'start_time': '10:00', 'end_time': '13:00'})
+        longer = CourseTemplate.objects.create(
+            course_type=self.template.course_type, name='QA 長堂次', duration_hours=8, max_capacity=4,
+        )
+        for start, end in [('09:00', '12:00'), ('12:00', '15:00')]:
+            courses.append({**courses[0], 'booking_id': None, 'start_time': start, 'end_time': end})
+        courses[0].update(template_id=longer.pk, start_time='08:00', end_time='16:00')
         with self.assertLogs(LOGGER, 'WARNING') as logs:
             response = self.api.post(self.url, draft, format='json')
         self.assertEqual(response.status_code, 400, response.data)
         self.assertEqual(response.data['changes'], '同一組的上課時段不可重疊')
         expected = [{
-            'lesson_number': 2, 'date': str(self.day), 'start_time': '10:00:00',
-            'end_time': '13:00:00', 'reason_codes': ['overlapping_lessons'],
-        }]
+            'lesson_number': number, 'date': str(self.day), 'start_time': start,
+            'end_time': end, 'reason_codes': ['overlapping_lessons'],
+        } for number, start, end in [(2, '09:00:00', '12:00:00'), (3, '12:00:00', '15:00:00')]]
         self.assertEqual(response.data['coach_conflicts'], expected)
         self.assert_block_log(logs, 'preview', coach, expected)
         self.assert_unchanged()

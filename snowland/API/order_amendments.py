@@ -546,10 +546,12 @@ def _quote_item(group,reservation,change, *, imported=False):
     )
     if dates_changed or moving:
         ordered = sorted(enumerate(map(course_slot, courses), 1), key=lambda entry: entry[1])
-        overlaps = [
-            (number, slot) for (_, left), (number, slot) in zip(ordered, ordered[1:])
-            if left[0] == slot[0] and left[2] > slot[1]
-        ]
+        latest_end = {}
+        overlaps = []
+        for number, (day, start, end) in ordered:
+            if latest_end.get(day, start) > start:
+                overlaps.append((number, (day, start, end)))
+            latest_end[day] = max(end, latest_end.get(day, end))
         if overlaps:
             message = '同一組的上課時段不可重疊'
             if specified:
