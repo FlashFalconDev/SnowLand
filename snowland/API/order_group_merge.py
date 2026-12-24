@@ -561,6 +561,9 @@ def merge_candidates(*, tenant, group_id, source_id, campus_ids=None, can_reconc
     return rows
 
 
+RESTORE_BLOCKED = '系統暫時還原，整理學員、按堂拆組與已核對課程加堂暫停使用'
+
+
 def _scope(request):
     if getattr(request, 'selected_campus_id', None) is None and (
             request.user.is_superuser or getattr(request, 'can_view_all_campuses', False)):
@@ -593,14 +596,14 @@ def order_group_merge(request, client_code, order_id):
                 return Response({'code': 400, 'msg': '請指定來源課程'}, status=400)
             reconcile_target = request.query_params.get('reconcile_target')
             if reconcile_target is not None:
+                raise MergeBlocked(RESTORE_BLOCKED, 409)
                 if not reconcile_target.isdigit():
                     return Response({'code': 400, 'msg': '請指定目標課程'}, status=400)
                 data = reconciliation_preview(tenant=request.tenant, user=request.user, group_id=order_id,
                                               source_id=int(source), target_id=int(reconcile_target), campus_ids=_scope(request))
                 return Response({'code': 200, 'data': data}, headers={'Cache-Control': 'no-store'})
             rows = merge_candidates(tenant=request.tenant, group_id=order_id, source_id=int(source),
-                                    campus_ids=_scope(request), can_reconcile=user_has_admin_permission(
-                                        request.user, 'insurance_records', request.tenant))
+                                    campus_ids=_scope(request), can_reconcile=False)
             return Response({'code': 200, 'data': {'targets': rows}})
         SessionAuthentication().enforce_csrf(request)
         body = request.data if isinstance(request.data, dict) else {}
@@ -613,6 +616,7 @@ def order_group_merge(request, client_code, order_id):
         run = same_coach_reservations if mode == MODE_SAME_COACH else merge_reservations
         kwargs = {}
         if mode == 'reconcile':
+            raise MergeBlocked(RESTORE_BLOCKED, 409)
             if not isinstance(body.get('preview_token'), str) or not isinstance(body.get('pairs'), list):
                 raise MergeBlocked('請重新預覽並逐一確認學員配對')
             kwargs['reconciliation'] = {'token': body['preview_token'], 'pairs': body['pairs']}
