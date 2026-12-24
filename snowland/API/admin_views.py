@@ -5474,6 +5474,12 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
     serializer_class = BookingScheduleAdminSerializer
     permission_classes = [IsTenantManager]
 
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        profile = staff_profile(self.request.user, getattr(self.request, 'tenant', None))
+        context['campus_order_viewer'] = bool(profile and profile.role in ('campus_manager', 'campus_principal'))
+        return context
+
     def _visible_date_bounds(self):
         start, end = _query_date_bounds(self.request)
         profile = staff_profile(self.request.user, getattr(self.request, 'tenant', None))
@@ -5520,7 +5526,13 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
         qs = _with_current_schedule_payment(qs, 'reservation__group_id', unpaid_scope=unassigned_courses)
         profile = staff_profile(self.request.user, tenant)
         if not (profile and profile.role in ('campus_manager', 'campus_principal')):
-            qs = qs.annotate(is_unpaid=Q(_schedule_payment_status='unpaid'))
+            qs = qs.annotate(is_unpaid=Q(_schedule_payment_status='unpaid')).prefetch_related(
+                Prefetch(
+                    'reservation__group__payments',
+                    queryset=Payment.objects.live().only('reservation_group_id', 'DataJSON').order_by('-created_at', '-pk')[:1],
+                    to_attr='payments_by_recency',
+                ),
+            )
         if _campus_ids(self.request) and (
             not self.request.can_view_all_campuses or self.request.selected_campus_id is not None
         ):

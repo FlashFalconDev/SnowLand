@@ -1591,6 +1591,8 @@ const messages: Record<string, { en: string; ja: string }> = {
   '教練費': { en: 'Instructor fee', ja: 'インストラクター料金' },
   '器材租借費': { en: 'Equipment rental fee', ja: '用具レンタル料金' },
   '裝備協助時段': { en: 'Equipment assistance time', ja: '装備サポートの時間帯' },
+  '裝備方式：{option}': { en: 'Equipment: {option}', ja: '用具の手配：{option}' },
+  '裝備協助時段：{slot}': { en: 'Equipment assistance time: {slot}', ja: '装備サポートの時間帯：{slot}' },
   '語言服務費': { en: 'Language service fee', ja: '言語対応料金' },
   '優惠折扣': { en: 'Discount', ja: '割引' },
   '總金額': { en: 'Total amount', ja: '合計金額' },
