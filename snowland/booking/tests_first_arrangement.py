@@ -82,6 +82,27 @@ class FirstArrangementTests(dispatch.DispatchBase):
         self.run_entries()
         self.assertEqual(len(mail.outbox), 1)
 
+    def test_interrupted_send_is_not_repeated_by_the_other_entry(self):
+        for first, second in (ENTRIES, ENTRIES[::-1]):
+            with self.subTest(first=first):
+                NotificationDelivery.all_objects.all().delete()
+                NotificationTemplate.objects.all().delete()
+                ReservationGroup.objects.filter(pk=self.group.pk).update(first_arranged_at=None)
+                self.arrange()
+                with patch('django.core.mail.EmailMessage.send', side_effect=KeyboardInterrupt) as smtp:
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.run_entries((first,))
+                    self.run_entries((second,))
+                    self.assertEqual(smtp.call_count, 1)
+                self.assertEqual(self.rows().get().status, 'sending')
+
+    def test_neither_entry_mails_the_notice_of_an_expired_payment(self):
+        self.arrange()
+        self.group.payments.update(status='expired')
+        for command in ENTRIES:
+            self.run_entries((command,))
+        self.assertEqual(len(mail.outbox), 0)
+
     def test_older_untracked_order_is_never_mailed_automatically(self):
         self.arrange(tracked=False)
         self.group.refresh_from_db()

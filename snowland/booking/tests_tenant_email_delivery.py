@@ -171,7 +171,7 @@ class TenantEmailDeliveryTests(SenderAssertions, TestCase):
         self.assertNotIn(contact.message, message.body)
 
     @patch(SMTP_SEND, autospec=True)
-    def test_job_keeps_expiry_and_order_state_when_mail_fails(self, send):
+    def test_job_expiry_cancels_the_order_notice_instead_of_mailing_it(self, send):
         # This is the same expiry function used by the #134 scheduled command.
         now = timezone.now()
         self.reservation.status = 'auto_assigned'
@@ -186,22 +186,17 @@ class TenantEmailDeliveryTests(SenderAssertions, TestCase):
             self.assertTrue(schedule_group_notifications(self.group, event))
         from booking.email_dispatch import NOT_BEFORE_ENV
 
-        send.side_effect = RuntimeError('SMTP sensitive diagnostic')
         start = (now - timedelta(hours=1)).isoformat()
         with patch.dict('os.environ', {NOT_BEFORE_ENV: start}):
-            with self.assertLogs('Client.outbound_email', 'WARNING') as logs:
-                call_command('process_snowland_jobs', stdout=StringIO())
+            call_command('process_snowland_jobs', stdout=StringIO())
         payment.refresh_from_db()
         self.reservation.refresh_from_db()
         self.assertEqual(payment.status, 'expired')
         self.assertEqual(self.reservation.status, 'cancelled')
+        # The job just expired and cancelled this order, so neither notice is mailed any more.
         result = dict(NotificationDelivery.objects.values_list('template__event', 'status'))
-        self.assertEqual(result, {'order_created': 'failed', 'payment_confirmed': 'scheduled'})
-        self.assertEqual(NotificationDelivery.objects.get(template__event='order_created').error_message,
-                         'smtp_unavailable')
-        send.assert_called_once()
-        self.assert_transport(send)
-        self.assertNotIn('SMTP sensitive diagnostic', ' '.join(logs.output))
+        self.assertEqual(result, {'order_created': 'cancelled', 'payment_confirmed': 'scheduled'})
+        send.assert_not_called()
 
     @patch(SMTP_SEND, autospec=True, side_effect=TimeoutError('private SMTP diagnostic'))
     def test_cancellation_request_stays_saved_with_failed_admin_notice(self, send):
