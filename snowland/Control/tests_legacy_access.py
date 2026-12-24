@@ -1,6 +1,9 @@
+from unittest.mock import patch
+
 from django.contrib.auth.models import User
 from django.http import JsonResponse
-from django.test import TestCase,RequestFactory
+from django.test import RequestFactory, TestCase, override_settings
+from django.urls import reverse
 from rest_framework.test import APIClient
 from Control.legacy_access import platform_only
 
@@ -27,6 +30,66 @@ class LegacyControlAccessTests(TestCase):
         request=RequestFactory().get('/control/api/manager/member_list/');request.user=self.user
         response=platform_only(lambda req:JsonResponse({'ok':True}))(request)
         self.assertEqual(response.status_code,200)
+
+
+class LegacyTemporaryPageTests(TestCase):
+    item_template = 'Control/tmp/Item/food/item_info_form.html'
+
+    @classmethod
+    def setUpTestData(cls):
+        from Client.models import Client
+        from Control.models import TenantStaffMembership
+
+        cls.platform_user = User.objects.create_user('platform', is_superuser=True)
+        cls.school_user = User.objects.create_user('school-staff', is_staff=True)
+        school = Client.objects.create(name='School', internal_code='school')
+        TenantStaffMembership.objects.create(user=cls.school_user, client=school, is_manager=True)
+
+    def setUp(self):
+        self.item_url = reverse('control:tmp_page', args=('Item', 'item_info_form.html'))
+
+    @override_settings(TEMPLATES=[{
+        'BACKEND': 'django.template.backends.django.DjangoTemplates',
+        'OPTIONS': {
+            'loaders': [('django.template.loaders.locmem.Loader', {
+                'Control/tmp/Item/food/item_info_form.html': '<h1>Item form</h1>',
+            })],
+        },
+    }])
+    def test_platform_user_can_render_item_page(self):
+        self.client.force_login(self.platform_user)
+
+        response = self.client.get(self.item_url, {'item_type': 'food'})
+
+        self.assertContains(response, '<h1>Item form</h1>')
+        self.assertTemplateUsed(response, self.item_template)
+
+    def test_anonymous_and_tenant_users_are_rejected_before_rendering(self):
+        with patch('Control.views.render') as render_page:
+            anonymous = self.client.get(self.item_url, {'item_type': 'food'})
+            self.assertEqual(anonymous.status_code, 401)
+
+            self.client.force_login(self.school_user)
+            staff = self.client.get(self.item_url, {'item_type': 'food'})
+            self.assertEqual(staff.status_code, 403)
+            render_page.assert_not_called()
+
+    def test_unknown_or_incomplete_selection_returns_404_before_rendering(self):
+        self.client.force_login(self.platform_user)
+
+        test_cases = (
+            ('Item', 'item_info_form.html', {}),
+            ('Item', 'item_info_form.html', {'item_type': 'unknown'}),
+            ('Item', 'other.html', {'item_type': 'food'}),
+            ('coach', 'other.html', {}),
+            ('other', 'item_info_form.html', {}),
+        )
+        with patch('Control.views.render') as render_page:
+            for page, page_name, params in test_cases:
+                with self.subTest(page=page, page_name=page_name, params=params):
+                    url = reverse('control:tmp_page', args=(page, page_name))
+                    self.assertEqual(self.client.get(url, params).status_code, 404)
+            render_page.assert_not_called()
 
 
 class LegacyPaymentStatusTests(TestCase):
