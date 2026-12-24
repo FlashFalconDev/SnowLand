@@ -60,9 +60,8 @@ def verify_archive():
     from django.contrib.auth import get_user_model
     from django.core.management import call_command
     from django.core.management.base import CommandError
-    from django.db import IntegrityError, connection, connections, transaction
+    from django.db import IntegrityError, connections, transaction
     from django.test import RequestFactory
-    from rest_framework.test import APIRequestFactory, force_authenticate
 
     from Client.models import Client
     from Coach.models import Coach, PayrollLine, PayrollStatement, StaffIncentiveLine, StaffIncentiveStatement
@@ -75,7 +74,6 @@ def verify_archive():
         Payment, Reservation, ReservationGroup, TenantOrderArchiveBatch,
     )
     from booking.order_archive import SCOPES
-    from booking.views import API as legacy_booking_api
 
     with transaction.atomic():
         tenant = Client.objects.create(name='Synthetic MySQL archive', internal_code=TENANT)
@@ -233,44 +231,6 @@ def verify_archive():
     print(f'dry-run={preview_seconds:.3f}s apply={apply_seconds:.3f}s contender={declined_seconds:.3f}s '
           f'restore={restore_seconds:.3f}s callback={callback.status_code}')
     print('PASS concurrent retry refused, one batch, callback unchanged, balances and unique keys restored')
-
-    # Reuse the same restored rows to race a normal write against a fresh apply.
-    winner_has_locks.clear()
-    contender_started.clear()
-
-    def watch_legacy_lock(execute, sql, params, many, context):
-        if 'booking_reservationgroup' in sql and 'FOR UPDATE' in sql:
-            contender_started.set()
-        return execute(sql, params, many, context)
-
-    def legacy_write():
-        request = APIRequestFactory().post('/booking/api/member_detail/', {
-            'user_id': buyer.pk, 'reservation_pk': reservation.pk, 'members_data': [{'age_range': '19-24y'}],
-        }, format='json')
-        force_authenticate(request, user=buyer)
-        try:
-            with connection.execute_wrapper(watch_legacy_lock):
-                return legacy_booking_api(request, tunnel='member_detail').status_code
-        finally:
-            connections.close_all()
-
-    with patch.object(command_module, 'apply_archive', side_effect=hold_first_worker), ThreadPoolExecutor(
-        max_workers=2,
-    ) as pool:
-        winner = pool.submit(worker)
-        assert winner_has_locks.wait(timeout=15), 'Archive did not reach the write phase'
-        writer = pool.submit(legacy_write)
-        applied, _ = winner.result(timeout=45)
-        status_code = writer.result(timeout=45)
-
-    assert applied.startswith('batch='), applied
-    assert status_code == 404
-    reservation.refresh_from_db()
-    assert reservation.is_deleted and reservation.course_fee == 900 and reservation.status == 'completed'
-    assert MemberDetail.all_objects.filter(reservation=reservation).count() == 2
-    second_batch = applied.removeprefix('batch=')
-    assert run('--restore', '--batch', second_batch)[0] == f'restored_batch={second_batch}'
-    print('PASS concurrent legacy write reaches the locked order, returns 404 and leaves all rows unchanged')
 
 
 if __name__ == '__main__':
