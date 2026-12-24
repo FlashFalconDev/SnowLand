@@ -16,7 +16,7 @@ from django.db.models.deletion import ProtectedError
 from django.db.models.signals import post_delete
 from django.http import HttpResponse
 from django.test import RequestFactory, TestCase
-from django.urls import reverse
+from django.urls import Resolver404, resolve, reverse
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -532,23 +532,12 @@ class OrderArchiveTests(TestCase):
         albums = api.get('/booking/archive-fixture/api/course-albums/')
         self.assertEqual(albums.data['albums'], [])
 
-    def test_legacy_member_detail_route_keeps_archived_rows_unchanged(self):
-        live_group = ReservationGroup.objects.create(client=self.other, user=self.owner)
-        live_reservation = Reservation.objects.create(group=live_group)
-        self.client.force_login(self.owner)
-        path = '/booking/api/member_detail/'
-        payload = {'user_id': self.owner.pk, 'members_data': [{'age_range': '19-24y'}]}
-        live = self.client.post(path, {**payload, 'reservation_pk': live_reservation.pk},
-                                content_type='application/json')
-        self.assertEqual(live.status_code, 200)
-        self.apply()
-        archived = self.client.post(path, {**payload, 'reservation_pk': self.reservation.pk},
-                                    content_type='application/json')
-        self.assertEqual(archived.status_code, 404)
-        self.reservation.refresh_from_db()
-        self.assertEqual(self.reservation.status, 'completed')
-        self.assertEqual(self.reservation.course_fee, 900)
-        self.assertEqual(MemberDetail.all_objects.filter(reservation=self.reservation).count(), 2)
+    def test_legacy_member_detail_route_is_unregistered(self):
+        with self.assertRaises(Resolver404):
+            resolve('/booking/api/member_detail/')
+
+        history_path = reverse('booking:API', kwargs={'tunnel': 'history_reservations'})
+        self.assertEqual(resolve(history_path).kwargs, {'tunnel': 'history_reservations'})
 
     def test_order_list_export_and_vehicle_desk_show_only_active_records(self):
         self.group.order_number = 'QA-ARCHIVED-ORDER'
