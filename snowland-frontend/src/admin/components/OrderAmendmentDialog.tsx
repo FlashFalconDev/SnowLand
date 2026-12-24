@@ -133,7 +133,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
   const [quote,setQuote]=useState<OrderAmendmentQuote|null>(null),[result,setResult]=useState<OrderAmendmentResult|null>(null)
   const [reason,setReason]=useState(''),[reviewed,setReviewed]=useState(false),[reschedule,setReschedule]=useState(false)
   const [pending,setPending]=useState(false),[error,setError]=useState(''),[uncertain,setUncertain]=useState(false)
-  const [operationsReviewed,setOperationsReviewed]=useState(false)
+  const [operationsReviewed,setOperationsReviewed]=useState(false),[notifyCustomer,setNotifyCustomer]=useState(false)
   const [cancellingGroup, setCancellingGroup] = useState(false)
   const [cancellationQuote, setCancellationQuote] = useState<PartialCancellationQuote | null>(null)
   const [refund, setRefund] = useState('')
@@ -281,7 +281,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
   useEffect(()=>{if(result)dialog.current?.focus()},[result])
   useEffect(()=>{if(quote||result)content.current?.scrollTo?.({top:0})},[quote,result])
   const invalidateQuote=()=>{setQuote(null);setReviewed(false);setOperationsReviewed(false);setError('');key.current=crypto.randomUUID()}
-  const choose=(id:number)=>{const row=data?.items.find(value=>value.reservation_id===id);if(!row)return;setSelected(id);setDraft(initialDraft(row));setNegotiation(null);setOriginalFee({ amount: '', reason: '' });invalidateQuote()}
+  const choose=(id:number)=>{const row=data?.items.find(value=>value.reservation_id===id);if(!row)return;setSelected(id);setDraft(initialDraft(row));setNotifyCustomer(false);setNegotiation(null);setOriginalFee({ amount: '', reason: '' });invalidateQuote()}
   const edit=(patch:Partial<OrderAmendmentItem>)=>{setDraft(value=>value?{...value,replacement_coach_id:undefined,...patch}:value);invalidateQuote()}
   const editNegotiation=(next:typeof negotiation)=>{setNegotiation(next);invalidateQuote()}
   const choosePriceMode=(mode:'preserve'|'reprice'|'negotiate')=>{
@@ -354,7 +354,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     if(!draft||!quote?.quote_token||negotiationInvalid||originalFeeInvalid||quote.items?.some(row=>row.coach_availability?.blocked)||!reviewed||!reason.trim()||busy.current||(requiresOperationsReview&&!operationsReviewed))return
     busy.current=true;setPending(true);setError('')
     try{
-      const saved=await confirmOrderAmendment(orderId,{changes:[withFeeInputs(draft)],quote_token:quote.quote_token,request_key:key.current,reason:reason.trim(),confirmed:true,reschedule,resort_operations_reviewed:operationsReviewed})
+      const saved=await confirmOrderAmendment(orderId,{changes:[withFeeInputs(draft)],quote_token:quote.quote_token,request_key:key.current,reason:reason.trim(),confirmed:true,reschedule,resort_operations_reviewed:operationsReviewed,notify_customer:notifyCustomer})
       setResult(saved)
       setUncertain(false)
       const updated = saved.order
@@ -390,7 +390,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     try {
       setResult(await confirmPartialCancellation(orderId, {
         reservation_id: item.reservation_id, refund_amount: cancellationQuote.refund_amount,
-        quote_token: cancellationQuote.quote_token, reason: reason.trim(), request_key: key.current,
+        quote_token: cancellationQuote.quote_token, reason: reason.trim(), request_key: key.current, notify_customer: notifyCustomer,
       }))
       setUncertain(false)
       for (const query of ['orders', 'bookings', 'group-candidates', 'dashboard']) {
@@ -424,7 +424,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
         </section>:<>
           <label className="block text-sm font-medium">要修改哪一組課程？<select className={field} value={selected||''} disabled={pending||uncertain||cancellingGroup||!data?.items.some(row=>!row.blocked_reason)} onChange={event=>choose(Number(event.target.value))}><option value="">請選擇課程</option>{data?.items.map((row, index)=><option key={row.reservation_id} value={row.reservation_id} disabled={!!row.blocked_reason}>課程 #{index + 1} · {row.resort}／{row.course_type} · {row.number_of_people}人{row.blocked_reason?`（${row.blocked_reason}）`:''}</option>)}</select></label>
           {item && !cancellingGroup && <button type="button" className={button} disabled={pending || uncertain} onClick={() => {
-            setCancellingGroup(true); setReason(''); setReviewed(false)
+            setCancellingGroup(true); setNotifyCustomer(false); setReason(''); setReviewed(false)
             key.current = crypto.randomUUID()
             return previewCancellation()
           }}>取消此組，保留其他課程</button>}
@@ -447,6 +447,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
               onChange={event => { setRefund(event.target.value); setReviewed(false) }} /></label>
             <label className="block">取消及退費原因（必填）<textarea className={field} maxLength={1000} value={reason} disabled={pending || uncertain}
               onChange={event => { setReason(event.target.value); setReviewed(false) }} /></label>
+            <label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" checked={notifyCustomer} disabled={pending||uncertain} onChange={event=>setNotifyCustomer(event.target.checked)}/>通知客人（勾選才會寄 Email 給客人；站內通知照舊保留）</label>
             <label className="flex min-h-11 items-center gap-3"><input type="checkbox" checked={reviewed} disabled={!canConfirmCancellation || pending || uncertain}
               onChange={event => setReviewed(event.target.checked)} />已核對取消組、保留課程與待退差額</label>
           </section>}
@@ -581,6 +582,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
               </label>}
             {!target&&<label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" checked={reschedule} onChange={event=>{setReschedule(event.target.checked);setReviewed(false)}}/>沒有保留教練時，嘗試依新條件自動排課</label>}
             <label className="block text-sm">修改原因（必填）<textarea className={field} maxLength={1000} value={reason} onChange={event=>{setReason(event.target.value);setReviewed(false)}}/></label>
+            <label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" checked={notifyCustomer} disabled={pending||uncertain} onChange={event=>setNotifyCustomer(event.target.checked)}/>通知客人（勾選才會寄 Email 給客人；站內通知照舊保留）</label>
           </fieldset>}
           {!!quote?.closure_warnings?.length && <div role="status" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-100">
             <p className="font-semibold">新時段已暫停前台接單，仍可保存行政修改。</p>
@@ -642,7 +644,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
       <footer className="flex flex-wrap justify-end gap-2 border-t border-gray-200 p-4 dark:border-gray-700"><button className={button} disabled={pending||uncertain} onClick={onClose}>{result?'完成':'關閉'}</button>
         {!result && (cancellingGroup ? <>
           <button className={button} disabled={pending || uncertain} onClick={() => {
-            setCancellingGroup(false); setCancellationQuote(null); setError(''); setReviewed(false); setReason('')
+            setCancellingGroup(false); setNotifyCustomer(false); setCancellationQuote(null); setError(''); setReviewed(false); setReason('')
           }}>返回修改課程</button>
           <button className={button} disabled={pending || uncertain || (cancellationQuote !== null && !refundFits)}
             onClick={() => previewCancellation(cancellationQuote ? refundAmount ?? undefined : undefined)}>{pending ? '處理中…' : '重新試算退費'}</button>

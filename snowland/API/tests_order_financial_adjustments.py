@@ -179,6 +179,48 @@ class OrderFinancialAdjustmentsTests(TestCase):
         self.assertEqual(result.status_code, 409, result.data)
         self.assertIn('人工核對逐組應收', str(result.data))
 
+    def test_partial_cancellation_mail_only_when_customer_notice_is_checked(self):
+        from unittest.mock import patch
+        from booking.amendment_notifications import dispatch_pending_amendment_notices
+        from booking.models import NotificationDelivery, NotificationTemplate
+        self.manager.email = 'qa-partial-notice@example.test'
+        self.manager.save(update_fields=['email'])
+        self.add_group()
+        template = NotificationTemplate.objects.create(
+            client=self.tenant, event='pre_course', channel='email', name='課前提醒',
+            subject='課前提醒', body='課前提醒', days_before=1, is_active=True,
+        )
+        expired = NotificationDelivery.objects.create(
+            template=template, group=self.group, status='scheduled',
+            recipient='qa-old-recipient@example.test', scheduled_at=timezone.now(),
+        )
+        with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
+            payload = self.confirmation(self.preview())  # no notify_customer: default is off
+            data = self.confirm(payload)
+            self.assertEqual(data['notification']['email'], 'not_requested')
+            self.assertEqual(data['notification']['in_app'], 'sent')
+            expired.refresh_from_db()
+            self.assertEqual(expired.status, 'cancelled')
+            self.assertFalse(NotificationDelivery.objects.filter(template__channel='email').exclude(status='cancelled').exists())
+            self.assertEqual(dispatch_pending_amendment_notices(), (0, 0))
+            replay = self.confirm({**payload, 'notify_customer': True}, expected=200)
+            self.assertTrue(replay['duplicate'])
+            self.assertFalse(NotificationDelivery.objects.filter(template__channel='email').exclude(status='cancelled').exists())
+            transport.assert_not_called()
+
+    def test_partial_cancellation_checked_sends_one_mail_and_replay_does_not_resend(self):
+        from unittest.mock import patch
+        from booking.models import NotificationDelivery
+        self.manager.email = 'qa-partial-notice@example.test'
+        self.manager.save(update_fields=['email'])
+        self.add_group()
+        with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
+            payload = self.confirmation(self.preview(), notify_customer=True)
+            self.assertEqual(self.confirm(payload)['notification']['email'], 'sent')
+            self.confirm({**payload, 'notify_customer': False}, expected=200)
+            self.assertEqual(NotificationDelivery.objects.filter(template__channel='email', status='sent').count(), 1)
+            self.assertEqual(transport.call_count, 1)
+
     def test_partial_cancellation_releases_only_target_capacity_and_preserves_payment(self):
         remaining = self.add_group()
         coach = Coach.objects.create(client=self.tenant, name='QA 課程教練')

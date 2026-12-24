@@ -265,6 +265,7 @@ class TenantAmendmentDeliveryTests(SenderAssertions, TestCase):
     @patch(SMTP_SEND, autospec=True, side_effect=TimeoutError('private SMTP diagnostic'))
     def test_amendment_commit_survives_failed_tenant_email(self, send):
         draft = amendment_fixtures.OrderAmendmentConfirmTests.body(self)
+        draft['notify_customer'] = True  # mail is sent only when the admin ticks 通知客人
         response = self.api.post(self.url_confirm, draft, format='json')
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(response.data['data']['notification']['email'], 'failed')
