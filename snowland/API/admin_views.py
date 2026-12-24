@@ -2039,7 +2039,11 @@ class ManualPaymentStatusChange:
             from booking.loyalty import sync_order_loyalty
             sync_order_loyalty(instance, confirmed_base=settlement_summary(instance)['base_amount'])
             from booking.operations import schedule_group_notifications
-            schedule_group_notifications(instance, 'payment_confirmed')
+            schedule_group_notifications(
+                instance, 'payment_confirmed', payment_was_already_confirmed=was_paid,
+                payment_confirmed_at=datetime.fromisoformat(receipt['confirmed_at'])
+                if receipt and not was_paid else None,
+            )
         return current
 
 

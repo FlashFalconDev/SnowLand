@@ -676,7 +676,9 @@ class OrderArchiveTests(TestCase):
         self.assertContains(api.get(url), self.owner.username)
 
     def test_jobs_skip_archived_deliveries_evaluations_and_payroll(self):
+        from booking.email_dispatch import NOT_BEFORE_ENV
         from booking.management.commands.process_snowland_jobs import Command as JobsCommand
+        from booking.operations import payment_confirmation_timestamp
 
         overdue = timezone.now() - timedelta(days=2)
         PayrollStatement.objects.filter(pk=self.payroll.pk).update(
@@ -696,11 +698,15 @@ class OrderArchiveTests(TestCase):
             member = MemberDetail.objects.create(reservation=reservation, user=self.owner)
             template = NotificationTemplate.objects.create(client=self.tenant, name='Live fixture',
                                                           channel='email', event='payment_confirmed')
-            live = NotificationDelivery.objects.create(template=template, group=group,
-                                                       recipient='archive-fixture@example.test', scheduled_at=overdue)
-            self.assertEqual(JobsCommand()._deliver_due(self.delivery.pk, timezone.now(), dry_run=False), (0, 0))
-            output = StringIO()
-            call_command('process_snowland_jobs', stdout=output)
+            Payment.objects.create(reservation_group=group, user=self.owner, status='paid')
+            live = NotificationDelivery.objects.create(
+                template=template, group=group, recipient='archive-fixture@example.test', scheduled_at=overdue,
+                payload={'payment_confirmed_at_us': payment_confirmation_timestamp(overdue)},
+            )
+            with patch.dict('os.environ', {NOT_BEFORE_ENV: (overdue - timedelta(days=1)).isoformat()}):
+                self.assertEqual(JobsCommand()._deliver_due(self.delivery.pk, timezone.now(), dry_run=False), (0, 0))
+                output = StringIO()
+                call_command('process_snowland_jobs', stdout=output)
         self.assertIn('evaluations=1', output.getvalue())
         send.assert_called_once()
         self.assertTrue(CourseEvaluation.objects.filter(booking=booking, member=member).exists())

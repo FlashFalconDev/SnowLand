@@ -1,4 +1,4 @@
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone as datetime_timezone
 from decimal import Decimal, ROUND_HALF_UP
 from urllib.parse import urlsplit
 
@@ -590,8 +590,15 @@ def notification_template_matches_group(template, group):
     ).filter(course_template__in=template.course_templates.all()).exists()
 
 
+def payment_confirmation_timestamp(confirmed_at):
+    """Encode the confirmed event as UTC microseconds for exact database comparisons."""
+    return (confirmed_at - datetime(1970, 1, 1, tzinfo=datetime_timezone.utc)) // timedelta(microseconds=1)
+
+
 @transaction.atomic
-def schedule_group_notifications(group, event, *, rearm_booking_ids=()):
+def schedule_group_notifications(
+    group, event, *, rearm_booking_ids=(), payment_was_already_confirmed=False, payment_confirmed_at=None,
+):
     # Serialize scheduling for the same order so concurrent callers cannot add duplicate recipients.
     group = ReservationGroup.objects.live().select_for_update().select_related('client', 'user').get(pk=group.pk)
     if group.is_test:
@@ -610,9 +617,25 @@ def schedule_group_notifications(group, event, *, rearm_booking_ids=()):
     email = contact.get('email') or booking_contact.get('email') or (group.user.email if group.user_id else '')
     recipient_by_channel = {'email': email, 'line': contact.get('messenger_id', ''), 'in_app': str(group.user_id or '')}
     deliveries = []
+    # The order's first arrangement is recorded once, under the order lock taken above.
+    first_arranged_at_us = None
+    if event == 'order_created' and group.arrangement_tracked and group.first_arranged_at is None:
+        group.first_arranged_at = timezone.now()
+        group.save(update_fields=['first_arranged_at'])
+        first_arranged_at_us = payment_confirmation_timestamp(group.first_arranged_at)
     for template in templates.distinct():
         if not notification_template_matches_group(template, group):
             continue
+        payment_email = event == 'payment_confirmed' and template.channel == 'email'
+        if payment_email and payment_was_already_confirmed:
+            continue  # An already-paid save is not a new confirmation.
+        confirmed_at_us = None
+        if payment_email and payment_confirmed_at is not None:
+            confirmed_at_us = payment_confirmation_timestamp(payment_confirmed_at)
+            if NotificationDelivery.all_objects.filter(
+                template=template, group=group, payload__payment_confirmed_at_us=confirmed_at_us,
+            ).exists():
+                continue  # The same confirmation is never moved or re-created for another address.
         scheduled_at = timezone.now()
         if template.days_before and first_course and event not in {'order_created', 'shared_class_ready', 'payment_confirmed'}:
             scheduled_at = timezone.make_aware(datetime.combine(first_course - timedelta(days=template.days_before), time.min))
@@ -632,10 +655,24 @@ def schedule_group_notifications(group, event, *, rearm_booking_ids=()):
             recipient_date = context['first_course']
             if template.days_before and recipient_date and event not in {'order_created', 'shared_class_ready', 'payment_confirmed'}:
                 scheduled_at = timezone.make_aware(datetime.combine(recipient_date - timedelta(days=template.days_before), time.min))
-            delivery = NotificationDelivery.objects.filter(
+            previous_deliveries = NotificationDelivery.objects.filter(
                 template=template, group=group, recipient=recipient,
-            ).exclude(status='cancelled').order_by('-id').first()
+            ).exclude(status='cancelled')
             payload = dict(context['payload'])
+            if confirmed_at_us is not None:
+                previous_deliveries = previous_deliveries.none()
+                payload['payment_confirmed_at_us'] = confirmed_at_us
+                scheduled_at = payment_confirmed_at
+            if first_arranged_at_us is not None and template.channel == 'email':
+                payload['first_arranged_at_us'] = first_arranged_at_us
+            delivery = previous_deliveries.order_by('-id').first()
+            if event == 'order_created' and delivery and 'first_arranged_at_us' in (delivery.payload or {}):
+                continue  # Saving or rebuilding again never moves or rewrites the first notice.
+            if (
+                payment_email and payment_confirmed_at is None and delivery
+                and 'payment_confirmed_at_us' in (delivery.payload or {})
+            ):
+                continue
             if delivery and delivery.status == 'sent' and context.get('rearm_course'):
                 # A newly added date can require fresh course documents or a
                 # new pre-course reminder even after an earlier reminder was sent.
