@@ -5,7 +5,7 @@ from unittest import skipUnless
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
-from django.db import connection, connections
+from django.db import connection, connections, transaction
 from django.test import TestCase, TransactionTestCase
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
@@ -14,6 +14,7 @@ from rest_framework.test import APIClient
 from Client.models import ModuleInfo, ModuleSetting
 from booking.models import MemberLoyaltyAccount, NotificationDelivery, NotificationTemplate, OrderLoyalty
 from booking.models import OrderRevision, Payment
+from booking.operations import record_order_revision
 
 from . import tests_bank_reconcile as base
 
@@ -519,6 +520,115 @@ class BankReconcileApplyTests(TestCase):
                               {'payment_id': payment.pk, 'entry_id': entry_id}, format='json')
         self.assertEqual(response.status_code, 404)
         self.assertEqual(self.values(payment)[0], 'paid')
+
+    # ------------------------------------------------------------ stacked applies, reverted newest first
+
+    def redate(self, payment, day):
+        """Apply another bank row (same amount and tail) that only overwrites the posted date of a paid payment."""
+        row, match = self.first(self.preview([self.row(day=f'2026/12/{day}')]))
+        item = apply_item(row, match, changes=[{'field': 'bank_posted_date', 'new': f'2026-12-{day}'}],
+                          confirm=True, overwrite=True)
+        outcome = self.apply(item)['results'][0]
+        self.assertEqual(outcome['status'], 'applied', outcome)
+        return outcome['entry_id']
+
+    def can_revert(self):
+        return {item['entry_id']: item['can_revert'] for item in self.hq.get(RECENT_URL).data['data']['entries']}
+
+    def assert_reverts(self, payment, entry_id):
+        self.assertTrue(self.can_revert()[entry_id])
+        response = self.revert(payment.pk, entry_id)
+        self.assertEqual(response.status_code, 200, response.data)
+
+    def assert_blocked(self, payment, entry_id):
+        before = self.values(payment)
+        self.assertFalse(self.can_revert()[entry_id])
+        self.assertEqual(self.revert(payment.pk, entry_id).status_code, 409)
+        self.assertEqual(self.values(payment), before)
+
+    def test_stacked_status_and_date_applies_revert_newest_first(self):
+        _, payment, first = self.applied()
+        second = self.redate(payment, 11)
+        self.assert_reverts(payment, second)
+        self.assertEqual(self.values(payment), ('paid', '45678', BANK_DAY))
+        self.assert_reverts(payment, first)
+        self.assertEqual(self.values(payment), ('pending', '45678', None))
+
+    def test_stacked_date_only_applies_revert_newest_first(self):
+        _, payment, first = self.applied(status='paid')
+        second = self.redate(payment, 11)
+        self.assert_reverts(payment, second)
+        self.assert_reverts(payment, first)
+        self.assertEqual(self.values(payment), ('paid', '45678', None))
+
+    def test_three_stacked_applies_and_a_reapply_revert_newest_first(self):
+        _, payment, first = self.applied()
+        second = self.redate(payment, 11)
+        third = self.redate(payment, 12)
+        self.assert_reverts(payment, third)
+        fourth = self.redate(payment, 13)
+        for entry_id in (fourth, second, first):
+            self.assert_reverts(payment, entry_id)
+        self.assertEqual(self.values(payment), ('pending', '45678', None))
+
+    def test_stacked_applies_cannot_revert_oldest_first(self):
+        _, payment, first = self.applied()
+        second = self.redate(payment, 11)
+        self.assert_blocked(payment, first)
+        self.assert_reverts(payment, second)
+
+    def test_other_changes_between_or_after_stacked_applies_still_block_the_oldest(self):
+        def touch_payment(group, payment):
+            Payment.objects.get(pk=payment.pk).save(update_fields=['updated_at'])
+
+        def manual_save(group, payment):
+            payment.refresh_from_db()
+            response = self.hq.patch(f'/api/admin/snowland/orders/{group.pk}/', {
+                'action': 'save', 'payment_status': 'paid',
+                'bank_posted_date': payment.bank_posted_date.isoformat() if payment.bank_posted_date else '2026-12-10',
+            }, format='json')
+            self.assertEqual(response.status_code, 200, response.data)
+
+        def edit_order(group, payment):
+            record_order_revision(group, user=User.objects.get(username='bank-hq'), change_type='modify',
+                                  reason='手動改單')
+
+        def notify(group, payment):
+            template = NotificationTemplate.objects.create(
+                client=self.tenant, event='payment_confirmed', channel='email', name=f'付款確認{group.pk}',
+            )
+            NotificationDelivery.objects.create(
+                group=group, template=template, recipient='demo@example.test', scheduled_at=timezone.now(),
+            )
+
+        def loyalty(group, payment):
+            user = User.objects.create_user(f'loyalty-{group.pk}')
+            account = MemberLoyaltyAccount.objects.create(user=user, client=self.tenant)
+            OrderLoyalty.objects.create(group=group, account=account, policy_revision=1, rules={})
+
+        def settlement(group, payment):
+            payment.refresh_from_db()
+            Payment.objects.filter(pk=payment.pk).update(DataJSON={**payment.DataJSON, 'settlement': {'amount': 1}})
+
+        # Status applies guard all of these; date-only applies only ever guarded payment and order writes.
+        everything = (touch_payment, manual_save, edit_order, notify, loyalty, settlement)
+        for status, changes in (('pending', everything), ('paid', (touch_payment, manual_save, edit_order))):
+            for change in changes:
+                for moment in ('between_applies', 'after_second_apply', 'after_second_revert'):
+                    with self.subTest(status=status, change=change.__name__, moment=moment):
+                        savepoint = transaction.savepoint()
+                        group, payment, first = self.applied(status=status)
+                        if moment == 'between_applies':
+                            change(group, payment)
+                        second = self.redate(payment, 11)
+                        if moment == 'after_second_apply':
+                            change(group, payment)
+                        if self.can_revert()[second]:
+                            self.assert_reverts(payment, second)
+                        if moment == 'after_second_revert':
+                            change(group, payment)
+                        self.assert_blocked(payment, first)
+                        transaction.savepoint_rollback(savepoint)
 
     # ------------------------------------------------------------ recent list
 
