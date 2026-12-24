@@ -14,6 +14,7 @@ from booking.scheduler import assign_coachs
 from datetime import datetime, timedelta
 from snowland.settings import RUN_HOST, PAYMENT_HOST
 import json
+import re
 from django.db import transaction
 from Coach.models import CoachCourseLevel, CoachResort, Coach, CoachLeaveRequest
 from Resorts.models import Resorts # 1. 匯入 Resorts model
@@ -258,6 +259,31 @@ def legacy_checkout_slots(courses, *, split_reservations=False):
             for slot in dict.fromkeys(reservation_slots)
         )
     return slots
+
+
+def _parse_primary_key(value):
+    """只接受正整數或其十進位字串；其他型別交給 ORM 可能被轉成別筆主鍵。"""
+    if isinstance(value, str) and re.fullmatch(r'[1-9][0-9]{0,18}', value):
+        value = int(value)
+    if type(value) is int and 0 < value < 2 ** 63:
+        return value
+    return None
+
+
+def _can_edit_order_members(request, group):
+    """訂單本人，或在學校後台有權編輯這張訂單的人員。"""
+    if group.user_id == request.user.id:
+        return True
+    if not group.client:
+        return False
+    from API.admin_views import IsTenantManager, OrderAdminViewSet
+    console = OrderAdminViewSet(
+        request=request, action='update', permission_key='order_edit',
+        kwargs={'client_code': group.client.internal_code},
+    )
+    return (IsTenantManager().has_permission(request, console)
+            and not console._is_campus_order_viewer()
+            and console._order_scope().filter(pk=group.pk).exists())
 
 
 @api_view(['GET', 'POST'])
@@ -636,17 +662,21 @@ def API(request, tunnel, Client_Info=None, client_code=None):
 
     elif tunnel == 'member_detail': #!!!待確認是否還需要
         if request.method == 'POST':
+            body = request.data
+            if not isinstance(body, dict):
+                return JsonResponse({"message": "請求格式錯誤"}, status=400)
+            reservation_pk = _parse_primary_key(body.get("reservation_pk"))
+            if reservation_pk is None:
+                return JsonResponse({"message": "reservation_pk 格式錯誤"}, status=400)
             with transaction.atomic():
-                body = request.data
-                user_id = body.get("user_id")
-                reservation_pk = body.get("reservation_pk")
                 members_data = body.get("members_data", [])
-                user = get_object_or_404(User, pk=user_id)
                 # Archive locks the order before its reservations. Recheck both in that order.
                 group_ids = Reservation.objects.live().filter(pk=reservation_pk).values('group_id')
                 group = get_object_or_404(ReservationGroup.objects.live().select_for_update(), pk__in=group_ids)
                 resv = get_object_or_404(Reservation.objects.live().select_for_update(),
                                          pk=reservation_pk, group=group)
+                if not _can_edit_order_members(request, group):
+                    raise Http404  # 與不存在的訂單同樣回應，不透露他人訂單
 
                 # 先刪除與 resv 關聯的所有 MemberDetail 對象
                 MemberDetail.objects.live().filter(reservation=resv).delete()
@@ -659,7 +689,7 @@ def API(request, tunnel, Client_Info=None, client_code=None):
 
                     # 創建 MemberDetail 對象
                     member_obj = MemberDetail.objects.create(
-                        user=user,
+                        user=group.user,  # 不信任前端傳來的 user_id
                         reservation=resv,
                         filled_by='user',
                         age_range=age_range,
