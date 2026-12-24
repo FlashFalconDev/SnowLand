@@ -1,9 +1,8 @@
 """SnowLand insurance eligibility for the current course, independent of intake cutoff."""
 from datetime import date
 
-from .insurance_cutoff import (
-    STARTED_STATUSES, insurance_course_dates, insurance_history_exists, insurance_was_submitted,
-)
+from .insurance_cutoff import STARTED_STATUSES, insurance_history_exists, insurance_was_submitted
+from .lesson_member_origins import evidence_dates
 from .insurance_identity import insurance_id_ready
 
 
@@ -72,7 +71,7 @@ def member_insurance_eligibility(member, *, data=None, dates=None):
     if member.reservation.group.client.internal_code != 'snowland':
         return None, None
     if dates is None:
-        dates = insurance_course_dates(member.reservation)
+        dates = evidence_dates(member)
     reference_date = min(dates, default=None)
     return evaluate_insurance_eligibility(
         (member.insurance_data or {}) if data is None else data,

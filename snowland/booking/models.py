@@ -483,7 +483,7 @@ class LearnerProfile(models.Model):
 
 class ActiveMemberDetailManager(SoftDeleteManager):
     def get_queryset(self):
-        return super().get_queryset().filter(is_active=True)
+        return super().get_queryset().filter(is_active=True, lesson_source__isnull=True)
 
 
 class MemberDetail(SoftDeleteModel):
@@ -504,6 +504,12 @@ class MemberDetail(SoftDeleteModel):
 
     user = models.ForeignKey(User, on_delete=models.CASCADE, blank=True, null=True)
     learner = models.ForeignKey(LearnerProfile, on_delete=models.SET_NULL, null=True, blank=True, related_name='course_places')
+    # Added lessons in reconciled reservations have independent document records.
+    # Only the original logical places count towards the reservation's roster.
+    lesson_source = models.ForeignKey(
+        'LessonMemberOrigin', on_delete=models.PROTECT, null=True, blank=True, editable=False,
+        related_name='additional_lesson_members',
+    )
     # 與哪個 Reservation 關聯？（若整筆預約有多個學員，就一對多）
     reservation = models.ForeignKey(
         "Reservation",  # 你的 Reservation 模型所在app的命名空間
@@ -1011,6 +1017,28 @@ class OrderRevision(SoftDeleteModel):
         ]
 
 
+class LessonMemberOrigin(models.Model):
+    """A versioned link from a logical course place to its original lesson evidence.
+
+    Booking IDs survive a reservation transfer. Historical links are retained when
+    the same booking is transferred again. No personal form data is copied here.
+    """
+
+    revision = models.ForeignKey(OrderRevision, on_delete=models.PROTECT, related_name='lesson_member_origins')
+    booking = models.ForeignKey(Booking, on_delete=models.PROTECT, related_name='member_origins')
+    logical_member = models.ForeignKey(MemberDetail, on_delete=models.PROTECT, related_name='logical_lesson_origins')
+    original_member = models.ForeignKey(MemberDetail, on_delete=models.PROTECT, related_name='original_lesson_origins')
+    original_reservation = models.ForeignKey(Reservation, on_delete=models.PROTECT, related_name='original_lesson_members')
+    evidence_kind = models.CharField(max_length=32)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['revision', 'booking', 'logical_member'], name='sl_origin_revision_lesson_seat'),
+            models.UniqueConstraint(fields=['revision', 'booking', 'original_member'], name='sl_origin_revision_lesson_original'),
+        ]
+        indexes = [models.Index(fields=['booking', 'revision'], name='sl_origin_lesson_revision')]
+
+
 class OrderAmendment(SoftDeleteModel):
     soft_delete_parents = ('group', 'revision', 'revision__group',)
     NEGOTIATED_RESORT_DIFFERENCE = 'resort_negotiated_difference'
@@ -1226,6 +1254,15 @@ class CourseEvaluation(SoftDeleteModel):
     completed_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    @classmethod
+    def live_filter(cls, relation=''):
+        from .lesson_member_origins import live_origins
+
+        prefix = f'{relation}__' if relation else ''
+        linked = live_origins().filter(booking_id=models.OuterRef(f'{prefix}booking_id'),
+                                       original_member_id=models.OuterRef(f'{prefix}member_id'))
+        return super().live_filter(relation) | (models.Q(**{f'{prefix}is_deleted': False}) & models.Exists(linked))
 
     class Meta(SoftDeleteModel.Meta):
         unique_together = ('booking', 'member')

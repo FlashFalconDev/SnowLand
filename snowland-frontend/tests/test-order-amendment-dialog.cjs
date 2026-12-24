@@ -70,6 +70,27 @@ async function main(){
   days.button('移除這堂課').props.onClick()
   assert.equal(days.state[1].removed_booking_ids[0],9)
   assert.equal(days.button('移除這堂課').props.disabled,true,'At least one lesson must remain')
+  const sourceItem = {...item, number_of_people:2, ability_level_counts:{no_exp:2}, courses:[course],
+    members:[{id:4,name:'同名學員'},{id:5,name:'同名學員'}], lesson_source_token:'source-review',
+    lesson_sources:[
+      {logical_member_id:4,name:'同名學員',options:[{id:11, date:'2027-01-20', booking_id:9, original_reservation_id:1, original_member_id:4, name:'同名學員', masked_number:'••••••01'}]},
+      {logical_member_id:5,name:'同名學員',options:[{id:12, date:'2027-01-21', booking_id:10, original_reservation_id:2, original_member_id:6, name:'同名學員', masked_number:'••••••02'}]},
+    ]}
+  const sourceUi = harness([1,{...draft,number_of_people:2,retained_member_ids:[4,5],courses:[course]},null,null,'',false,false,false,'',false],[sourceItem])
+  sourceUi.button('新增一堂課').props.onClick()
+  sourceUi.find(sourceUi.render(), node=>node.type==='input'&&node.props.type==='date'&&node.props.value==='').props.onChange({target:{value:'2027-01-22'}})
+  assert.equal(sourceUi.button('預覽差額').props.disabled,true)
+  assert.match(localRequire('react-dom/server').renderToStaticMarkup(sourceUi.render()),/尚待核對 2 位學員/)
+  const sourceSelect = id=>sourceUi.find(sourceUi.render(), node=>node.type==='input'&&node.props.type==='radio'&&node.props.value===id)
+  sourceSelect(11).props.onChange()
+  assert.equal(sourceUi.button('預覽差額').props.disabled,true)
+  assert.match(localRequire('react-dom/server').renderToStaticMarkup(sourceUi.render()),/尚待核對 1 位學員/)
+  sourceSelect(12).props.onChange()
+  assert.equal(sourceUi.button('預覽差額').props.disabled,false)
+  await sourceUi.button('預覽差額').props.onClick()
+  assert.deepEqual(Array.from(sourceUi.calls[0][2][0].courses[1].source_origin_ids),[11,12])
+  assert.equal(sourceUi.calls[0][2][0].lesson_source_token,'source-review')
+  assert.match(localRequire('react-dom/server').renderToStaticMarkup(sourceUi.render()),/原組 #2.*學員 #6 同名學員 ••••••02/)
   const paymentsHref='/qa/console/orders/payments?search=QA-42&include_test=1'
   const paymentsLink=/<a [^>]*href="\/qa\/console\/orders\/payments\?search=QA-42&amp;include_test=1"[^>]*>前往對帳與差額<\/a>/
   let ui=harness(states,[item],paymentsHref)

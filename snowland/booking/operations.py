@@ -128,9 +128,9 @@ def confirm_course_completion(group_id, reservation_id, *, tenant, actor, as_coa
     sync_pending_assessment_coach(reservation)
     reservation.status = 'completed'
     reservation.save(update_fields=['status'])
-    members = list(reservation.members.live())
+    from .lesson_member_origins import members_for_booking
     for booking in bookings:
-        for member in members:
+        for member in members_for_booking(booking):
             CourseEvaluation.objects.get_or_create(
                 booking=booking, member=member, defaults={'coach': reservation.preferred_coach},
             )
@@ -758,7 +758,8 @@ def payment_confirmation_timestamp(confirmed_at):
 
 @transaction.atomic
 def schedule_group_notifications(
-    group, event, *, allow_new_customer_email=True, payment_was_already_confirmed=False, payment_confirmed_at=None,
+    group, event, *, rearm_booking_ids=(), allow_new_customer_email=True,
+    payment_was_already_confirmed=False, payment_confirmed_at=None,
 ):
     # Serialize scheduling for the same order so concurrent callers cannot add duplicate recipients.
     group = ReservationGroup.objects.live().select_for_update().get(pk=group.pk)
@@ -808,7 +809,7 @@ def schedule_group_notifications(
             recipient_by_channel.get(template.channel, ''): {'first_course': first_course, 'payload': {}},
         }
         if event in COURSE_RECIPIENT_EVENTS:
-            recipients = course_notification_recipients(group, template)
+            recipients = course_notification_recipients(group, template, rearm_booking_ids=rearm_booking_ids)
             NotificationDelivery.objects.filter(template=template, group=group, status='scheduled').exclude(
                 recipient__in=recipients,
             ).update(status='cancelled')
@@ -839,7 +840,12 @@ def schedule_group_notifications(
                 and 'payment_confirmed_at_us' in (delivery.payload or {})
             ):
                 continue
-            if delivery and delivery.status == 'sent' and event == 'missing_documents' and template.repeat_interval_days:
+            if delivery and delivery.status == 'sent' and context.get('rearm_course'):
+                # A newly added date can require fresh course documents or a
+                # new pre-course reminder even after an earlier reminder was sent.
+                # Preserve the sent delivery and the shared class-group invitation.
+                delivery = None
+            elif delivery and delivery.status == 'sent' and event == 'missing_documents' and template.repeat_interval_days:
                 next_reminder = (delivery.sent_at or delivery.scheduled_at) + timedelta(days=template.repeat_interval_days)
                 if next_reminder <= timezone.now():
                     payload['repeat_of'] = delivery.pk

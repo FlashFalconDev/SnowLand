@@ -2549,7 +2549,8 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
         return self._insurance_access()['can_process']
 
     def get_course_dates(self, obj):
-        return insurance_course_dates(obj.reservation)
+        from booking.lesson_member_origins import evidence_dates
+        return evidence_dates(obj)
 
     def get_insurance_cutoff_error(self, obj):
         if not hasattr(self, '_insurance_cutoff'):
@@ -2804,7 +2805,8 @@ class CourseEvaluationAdminSerializer(serializers.ModelSerializer):
                 getattr(request, 'selected_campus_id', None) is not None):
             if booking.reservation.group.campus_id not in getattr(request, 'campus_ids', []):
                 raise serializers.ValidationError({'booking': '只能填寫目前管理校區的課程評量'})
-        if not member or member.reservation_id != booking.reservation_id:
+        from booking.lesson_member_origins import members_for_booking
+        if not member or not members_for_booking(booking).filter(pk=member.pk).exists():
             raise serializers.ValidationError({'member': '學員不屬於這堂課'})
         if coach and coach.client_id != getattr(tenant, 'id', None):
             raise serializers.ValidationError({'coach': '不能選擇其他公司的教練'})
