@@ -39,7 +39,7 @@ from booking.capacity import Slot, occupied_count
 from booking.currency import received_settlement_summary
 from booking.models import (
     Booking, BookingClosure, NotificationDelivery, NotificationTemplate, OrderAmendment, OrderAmendmentEvent, OrderImportBatch, OrderLoyalty,
-    OrderRevision, Payment, Reservation, ReservationGroup, StaffBookingLink,
+    OrderRevision, Payment, PaymentRecipientIdentityVersion, Reservation, ReservationGroup, StaffBookingLink,
 )
 from booking import order_archive
 from booking.order_import.parser import (
@@ -2162,10 +2162,15 @@ class OrderImportTests(ImportFixtures, TestCase):
         create = staging.create_order
 
         def write_order(tenant, actor, batch, order, fingerprint, **options):
-            group = create(tenant, actor, batch, order, fingerprint, **options)
+            result = create(tenant, actor, batch, order, fingerprint, **options)
+            group, _, _ = result
+            payment = group.payments.get()
+            payment.DataJSON = {**payment.DataJSON, 'contact': {'email': 'billing@example.test'}}
+            payment.save(update_fields=['DataJSON'])
+            self.assertTrue(PaymentRecipientIdentityVersion.objects.filter(group=group).exists())
             if order.key == '0001':
                 raise ValueError('test rollback')
-            return group
+            return result
 
         self.template.max_capacity = 10
         self.template.save(update_fields=['max_capacity'])
@@ -2175,6 +2180,22 @@ class OrderImportTests(ImportFixtures, TestCase):
         self.assertEqual([item['status'] for item in result['commit_results']], ['created'])
         self.assertEqual(result['order_results'][0]['code'], 'write_failed')
         self.assertEqual(Payment.objects.get().DataJSON['source_order_number'], '0002')
+        self.assertEqual(list(PaymentRecipientIdentityVersion.objects.values_list('group_id', flat=True)),
+                         [Payment.objects.get().reservation_group_id])
+
+    def test_hard_deleting_a_live_import_does_not_recreate_its_recipient_version(self):
+        self.commit(self.preview(self.row()))
+        group = ReservationGroup.objects.get()
+        payment = group.payments.get()
+        payment.DataJSON = {**payment.DataJSON, 'contact': {'email': 'billing@example.test'}}
+        payment.save(update_fields=['DataJSON'])
+        order_id = group.pk
+        self.assertTrue(PaymentRecipientIdentityVersion.objects.filter(group_id=order_id).exists())
+
+        ReservationGroup.objects.filter(pk=order_id).delete()
+
+        self.assertFalse(Payment.all_objects.filter(reservation_group_id=order_id).exists())
+        self.assertFalse(PaymentRecipientIdentityVersion.objects.filter(group_id=order_id).exists())
 
 
 class ImportStagingTests(ImportFixtures, TestCase):

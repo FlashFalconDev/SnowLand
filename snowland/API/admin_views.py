@@ -2128,6 +2128,92 @@ class OrderAdminViewSet(ModelViewSet):
             'gateway_ready': bool(credentials),
         }})
 
+    def _covers_every_course(self, group):
+        """True only when the actor's existing scope covers every live course line of this order.
+
+        Existing authority is order_edit plus campus/resort/course visibility (no finer per-course grant exists).
+        A partly covered multi-course order, or one with no course line to check, is refused.
+        """
+        tenant = self.request.tenant
+        lines = list(group.reservations.live().exclude(status__in=('cancelled', 'deleted')))
+        if not lines:
+            return False
+        resort_ids = set(_visible_course_resorts_for_request(self.request, tenant).values_list('pk', flat=True))
+        template_ids = set(_visible_course_templates_for_request(self.request, tenant).values_list('pk', flat=True))
+        for line in lines:
+            if line.resort_id is None or line.resort_id not in resort_ids:
+                return False
+            if line.course_template_id is not None and line.course_template_id not in template_ids:
+                return False
+        return True
+
+    @action(detail=True, methods=['get', 'put', 'delete'], url_path='payment-recipient-name')
+    def payment_recipient_name(self, request, *args, **kwargs):
+        """Staff confirm, per order, that the shown name is the person who actually receives the payment Email."""
+        from django.middleware.csrf import get_token
+        from rest_framework.authentication import SessionAuthentication
+        from booking import payment_confirmation_fields as managed
+        from booking.models import PaymentRecipientNameConfirmation
+        from Client.email_policy import bcc_for
+
+        def data(group):
+            state = managed.confirmation_state(group)
+            row = state['confirmation']
+            return {
+                'name': state['name'], 'address': state['address'],
+                'address_source': managed.ADDRESS_SOURCES.get(state['address_source'], ''),
+                'can_confirm': bool(state['name'] and state['address'] and not state['other_person']),
+                'version': state['version'],
+                'confirmed': state['valid'],
+                'needs_reconfirm': bool(row and not state['valid']),
+                'confirmed_at': row.confirmed_at if state['valid'] else None,
+                'confirmed_by': (row.confirmed_by.get_full_name() or row.confirmed_by.get_username()) if state['valid'] and row.confirmed_by_id else '',
+                'copy_recipients_present': bool(bcc_for(group.client_id, managed.EVENT, state['address'])),
+            }
+
+        denied = Response({'code': 403, 'msg': '您的權限未涵蓋本訂單的所有課程，無法查看或確認收件人姓名。'}, status=403)
+        reading = request.method == 'GET'
+        if reading:
+            get_token(request._request)
+        else:
+            SessionAuthentication().enforce_csrf(request)
+        with transaction.atomic():
+            group = self.get_object()
+            # Serialize staff confirmation with payment writes that can change the recipient.
+            orders = ReservationGroup.objects.live().select_for_update()
+            if not reading:
+                # Membership merge takes the tenant lock before acquiring account and order locks.
+                Client.objects.select_for_update().get(pk=request.tenant.pk)
+                orders = orders.select_related('user')
+            group = get_object_or_404(
+                orders, pk=group.pk, client=request.tenant,
+            )
+            if not self._covers_every_course(group):
+                return denied
+            if reading:
+                return Response({'code': 200, 'data': data(group)}, headers={'Cache-Control': 'no-store'})
+            if request.method == 'DELETE':
+                PaymentRecipientNameConfirmation.objects.filter(group=group).delete()
+                return Response({'code': 200, 'data': data(group), 'msg': '已撤銷收件人姓名確認。'})
+            body = request.data if isinstance(request.data, dict) else {}
+            if set(body) != {'name', 'address', 'version', 'confirm'} or body.get('confirm') is not True:
+                raise ValidationError('請勾選確認後再送出')
+            state = managed.confirmation_state(group)
+            if not state['name'] or not state['address']:
+                return Response({'code': 409, 'msg': '本單沒有可確認的姓名或有效收件地址。'}, status=409)
+            if (body.get('name') != state['name'] or str(body.get('address') or '').strip().casefold() != state['address']
+                    or body.get('version') != state['version']):
+                return Response({'code': 409, 'msg': '收件人資料已變動，請重新整理並重新確認。', 'data': data(group)}, status=409)
+            if state['other_person']:
+                return Response({'code': 409, 'msg': '收件地址來自與訂單帳號不同姓名的聯絡人，無法確認帳號姓名就是收件本人。', 'data': data(group)}, status=409)
+            managed.ensure_identity_row(group)
+            PaymentRecipientNameConfirmation.objects.update_or_create(group=group, defaults={
+                'confirmed_name': state['name'], 'confirmed_address': state['address'],
+                'confirmed_address_source': state['address_source'],
+                'confirmed_user': group.user, 'confirmed_by': request.user, 'confirmed_at': timezone.now(),
+                'invalidated_at': None})
+            return Response({'code': 200, 'data': data(group), 'msg': '已確認，之後符合條件的付款完成 Email 才會顯示此姓名。'})
+
     @action(detail=True,methods=['post'],url_path='amendment-quote')
     def amendment_quote(self,request,*args,**kwargs):
         from rest_framework.authentication import SessionAuthentication

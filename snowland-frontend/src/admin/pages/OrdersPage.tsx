@@ -32,6 +32,7 @@ import OrderReferrerPanel from '../components/OrderReferrerPanel'
 import OrderCoachAvailability from '../components/OrderCoachAvailability'
 import DesignatedCoachCheck from '../components/DesignatedCoachCheck'
 import { OrderCardPaymentPanel } from '../components/NewebpaySettingsPanel'
+import { PaymentRecipientNamePanel } from '../components/PaymentRecipientNamePanel'
 import { settlementAmount } from '../../components/booking/SettlementSummary'
 import { formatPaymentValue, quoteJpyPreview } from '../../utils/settlementPreview'
 import { useAdminDialog } from '../hooks/useAdminDialog'
@@ -1696,6 +1697,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
                 <span className="font-medium text-gray-900 dark:text-white">總金額</span>
                 <span className="text-lg font-bold" style={{ color: PRIMARY }}>NT$ {(order.total_fee || 0).toLocaleString()}</span>
               </div>
+              {canEdit && !order.is_test && !editing && <PaymentRecipientNamePanel key={`${currentClientCode()}:${order.id}`} orderId={order.id} />}
               {canEdit && !order.is_test && !editing && paymentStatus === 'unpaid' && <OrderCardPaymentPanel key={`${currentClientCode()}:${order.id}`} orderId={order.id} />}
               {canReconcile && !editing && !sharedPaymentHeld && order.user === null && ['unpaid', 'pending'].includes(paymentStatus) && (
                 <div className="border-t border-gray-200 pt-3 dark:border-gray-600">
