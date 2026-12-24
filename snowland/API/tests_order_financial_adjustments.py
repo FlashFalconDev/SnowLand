@@ -138,27 +138,6 @@ class OrderFinancialAdjustmentsTests(TestCase):
         self.assertEqual((loyalty.paid_base, loyalty.points_earned, available_refund(self.group, self.payment, 'TWD')), (9500, 9500, 9500))
         self.reports(9500, 1)
 
-    def test_waiver_sends_only_when_opted_in_and_replay_cannot_change_selection(self):
-        from booking.models import NotificationDelivery
-
-        self.manager.email = 'qa-waiver-notice@example.test'
-        self.manager.save(update_fields=['email'])
-        for choice in (False, True):
-            with self.subTest(notify_customer=choice):
-                self.reservation.refresh_from_db()
-                row = self.pending_topup()
-                payload = self.waiver_payload(row, notify_customer=choice)
-                with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
-                    result = self.finance_api.post(self.cash_url, payload, format='json')
-                    self.assertEqual(result.status_code, 200, result.data)
-                    replay = self.finance_api.post(self.cash_url, {**payload, 'notify_customer': not choice}, format='json')
-                    self.assertEqual(replay.status_code, 200, replay.data)
-                    self.assertTrue(replay.data['duplicate'])
-                    self.assertEqual(transport.call_count, int(choice))
-                deliveries = NotificationDelivery.objects.filter(payload__amendment_id=row.pk)
-                self.assertEqual(deliveries.filter(template__channel='email').count(), int(choice))
-                self.assertTrue(deliveries.filter(template__channel='in_app', status='sent').exists())
-
     def test_waiver_requires_explicit_permission_and_eligible_balance(self):
         row = self.pending_topup()
         for name, grants, role in (

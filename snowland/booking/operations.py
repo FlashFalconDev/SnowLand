@@ -711,6 +711,46 @@ def notification_template_matches_group(template, group):
     ).filter(course_template__in=template.course_templates.all()).exists()
 
 
+def pending_pre_course_email_schedule(group):
+    """Resolve due dates for existing, still applicable scheduled Email reminders."""
+    from .notification_recipients import channel_recipient, course_notification_recipients
+
+    if group.is_test:
+        return {}
+    deliveries = NotificationDelivery.objects.filter(
+        group=group, status='scheduled', template__event='pre_course',
+        template__channel='email', template__days_before__gt=0,
+    ).select_related('template')
+    recipients_by_template = {}
+    schedule = {}
+    for delivery in deliveries:
+        if (delivery.payload or {}).get('repeat_of'):
+            continue
+        if delivery.template_id not in recipients_by_template:
+            recipients_by_template[delivery.template_id] = course_notification_recipients(group, delivery.template)
+        context = recipients_by_template[delivery.template_id].get(channel_recipient('email', delivery.recipient))
+        if context and context['first_course']:
+            try:
+                reminder_date = context['first_course'] - timedelta(days=delivery.template.days_before)
+                schedule[delivery.pk] = timezone.make_aware(datetime.combine(reminder_date, time.min))
+            except OverflowError:
+                continue
+    return schedule
+
+
+def advance_existing_pre_course_emails(group, previous_schedule):
+    # The amendment holds the order lock. Only advance existing future due dates changed by this edit.
+    if not previous_schedule:
+        return
+    now = timezone.now()
+    for delivery_id, scheduled_at in pending_pre_course_email_schedule(group).items():
+        previous_at = previous_schedule.get(delivery_id)
+        if previous_at and now < scheduled_at < previous_at:
+            NotificationDelivery.objects.filter(
+                pk=delivery_id, group=group, status='scheduled', scheduled_at__gt=scheduled_at,
+            ).update(scheduled_at=scheduled_at)
+
+
 @transaction.atomic
 def schedule_group_notifications(group, event, *, allow_new_customer_email=True):
     # Serialize scheduling for the same order so concurrent callers cannot add duplicate recipients.

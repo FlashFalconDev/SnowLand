@@ -103,5 +103,5 @@ def waive_topup(row, payment, actor, data, fingerprint):
         payload={'note': data['note'], 'adjustment_details': details, 'revision': revision.version},
     )
     from .amendment_notifications import prepare_amendment_notice
-    prepare_amendment_notice(row, actor, event, notify_email=data.get('notify_customer', False))
+    prepare_amendment_notice(row, actor, event)
     return event
