@@ -3273,6 +3273,20 @@ def member_visible_coach_name(reservation, bookings, today):
     return '安排中'
 
 
+def _member_equipment_assistance(reservation, course_bookings):
+    slot = reservation.equipment_assistance_time_slot
+    label = reservation.get_equipment_assistance_time_display()
+    if slot and slot.start_time and slot.end_time:
+        label = f'{slot.start_time:%H:%M}–{slot.end_time:%H:%M}'
+    if not label:
+        return None
+
+    day_type = slot.day_type if slot else ''
+    offset = timedelta(days=1 if day_type == 'previous_day' else 0)
+    dates = sorted({(booking.date - offset).isoformat() for booking in course_bookings}) if slot else []
+    return {'label': label, 'day_type': day_type, 'dates': dates}
+
+
 class MemberCenterAPI(APIView):
     def get(self, request, client_code=None):
         if not request.user.is_authenticated:
@@ -3312,7 +3326,9 @@ class MemberCenterAPI(APIView):
         shared_student_counts = {}
         for group in groups:
             reservations = []
-            for reservation in group.reservations.live().exclude(status='deleted'):
+            for reservation in group.reservations.live().exclude(status='deleted').select_related(
+                'equipment_assistance_time_slot',
+            ):
                 shared_summary = None
                 shared = reservation.shared_course_class
                 if shared and shared.client_id == tenant.pk and reservation.status != 'cancelled':
@@ -3337,12 +3353,17 @@ class MemberCenterAPI(APIView):
                     'end_time': str(booking.end_time)[:5],
                     'is_scheduled': booking.is_scheduled,
                 } for booking in course_bookings]
+                equipment_label = reservation.get_equipment_display() if (reservation.equipment or '').strip() else ''
                 reservations.append({
                     'id': reservation.id,
                     'resort': reservation.resort.display_name if reservation.resort else '未指定',
                     'course_type': reservation.course_type.name if reservation.course_type else '',
                     'service_type': reservation.course_type.category.service_type if reservation.course_type else 'ski',
                     'course_template': reservation.course_template.name if reservation.course_template else '',
+                    'equipment_label': equipment_label,
+                    'equipment_assistance': (
+                        _member_equipment_assistance(reservation, course_bookings) if equipment_label else None
+                    ),
                     'coach': member_visible_coach_name(reservation, course_bookings, today),
                     'is_shared_class': reservation.shared_course_class_id is not None,
                     'is_preferred_coach': reservation.is_preferred_coach and reservation.shared_course_class_id is None,

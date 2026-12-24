@@ -104,6 +104,29 @@ class ScheduleOrderDaysTests(TestCase):
         self.assertEqual(len(rows), 2)
         self.assert_order_days(rows, [14])
 
+    def test_schedule_orderer_matches_order_list_name_priority(self):
+        self.add_booking(14)
+        self.group.user = User.objects.create_user('qa-orderer', first_name='測試會員')
+        self.group.booking_contact = {'name': ' 測試聯絡人 '}
+        payment = self.group.latest_live_payment()
+        payment.DataJSON = {'contact': {'name': ' 舊單聯絡人 '}}
+        payment.save(update_fields=['DataJSON'])
+
+        for contact, name, expected in (
+            ({'name': ' 測試聯絡人 '}, '測試訂單', '測試聯絡人'),
+            ({}, '測試訂單', '舊單聯絡人'),
+            ({'name': ' '}, ' 測試訂單 ', '測試訂單'),
+            ({'name': ' '}, '', '測試會員'),
+        ):
+            with self.subTest(expected=expected):
+                self.group.booking_contact = contact
+                self.group.name = name
+                self.group.save(update_fields=['user', 'name', 'booking_contact'])
+                row, = self.get_items()
+                self.assertEqual(row['orderer_name'], expected)
+                self.assertEqual(row['user_name'], '測試會員')
+                self.assertEqual(row['order_number'], self.group.order_number)
+
     def test_small_window_keeps_order_indexes_including_unscheduled_siblings(self):
         self.add_booking(14, self.add_reservation(status='created', preferred_coach=None), is_scheduled=False)
         for day in (15, 16, 17, 18):

@@ -1849,6 +1849,20 @@ class CampusManagerOrderSerializer(serializers.ModelSerializer):
         return sessions
 
 
+def _order_display_name(order, account_name):
+    contact = order.booking_contact if isinstance(order.booking_contact, dict) else {}
+    # Use the historical payment contact when it was loaded with the order.
+    if not contact and hasattr(order, 'payments_by_recency'):
+        payment = order.latest_live_payment()
+        payload = payment.DataJSON if payment and isinstance(payment.DataJSON, dict) else {}
+        legacy = payload.get('contact', {})
+        contact = legacy if isinstance(legacy, dict) else {}
+    for value in (contact.get('name'), order.name, account_name):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return '訪客'
+
+
 class OrderAdminSerializer(serializers.ModelSerializer):
     """訂單 = ReservationGroup 為主，附帶旗下的 Reservation 與 Booking"""
     settlement = serializers.SerializerMethodField()
@@ -1974,18 +1988,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         return (obj.user.get_full_name() or obj.user.username) if obj.user else (obj.name or '訪客')
 
     def get_display_name(self, obj):
-        # 列表用：順序與詳情「聯絡人姓名」一致。舊單 booking_contact 為空時才讀已預載的付款聯絡人；
-        # 沒有預載（payments_by_recency）就不讀，避免多查 DB。
-        contact = obj.booking_contact if isinstance(obj.booking_contact, dict) else {}
-        if not contact and hasattr(obj, 'payments_by_recency'):
-            payment = obj.latest_live_payment()
-            payload = payment.DataJSON if payment and isinstance(payment.DataJSON, dict) else {}
-            legacy = payload.get('contact', {})
-            contact = legacy if isinstance(legacy, dict) else {}
-        for value in (contact.get('name'), obj.name):
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-        return self.get_user_name(obj).strip() or '訪客'
+        return _order_display_name(obj, self.get_user_name(obj))
 
     def get_user_email(self, obj):
         if obj.user:
@@ -3172,6 +3175,7 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
     order_number = serializers.CharField(source='reservation.group.order_number', read_only=True, default='')
     sn = serializers.SerializerMethodField()
     user_name = serializers.SerializerMethodField()
+    orderer_name = serializers.SerializerMethodField()
     resort = serializers.CharField(source='reservation.resort.display_name', read_only=True, default='')
     campus_name = serializers.CharField(source='reservation.group.campus.name', read_only=True, default='')
     campus_is_active = serializers.BooleanField(source='reservation.group.campus.is_active', read_only=True, default=True)
@@ -3187,7 +3191,7 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
             'id', 'reservation_id', 'group_id', 'order_number', 'sn', 'date', 'start_time', 'end_time',
             'course_name', 'coach_name', 'coach_id', 'ability_level', 'is_preferred_coach', 'user_name', 'resort', 'campus_name', 'campus_is_active',
             'number_of_people', 'is_scheduled', 'preferred_coach_unassigned', 'is_unpaid', 'status', 'event_type',
-            'service_type', 'equipment', 'discipline',
+            'service_type', 'equipment', 'discipline', 'orderer_name',
         ]
         read_only_fields = fields
 
@@ -3232,6 +3236,10 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
             return (user.get_full_name() or user.username) if user else (obj.reservation.group.name or '')
         except Exception:
             return ''
+
+    def get_orderer_name(self, obj):
+        group = obj.reservation.group if obj.reservation else None
+        return _order_display_name(group, self.get_user_name(obj)) if group else ''
 
     def get_status(self, obj):
         if obj.reservation and obj.reservation.status == 'completed':

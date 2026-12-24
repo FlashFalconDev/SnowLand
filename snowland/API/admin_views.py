@@ -5727,6 +5727,12 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
             'reservation__course_type__category',
             'reservation__course_template',
             'course_template__course_type__category',
+        ).prefetch_related(
+            Prefetch(
+                'reservation__group__payments',
+                queryset=Payment.objects.live().only('reservation_group_id', 'DataJSON').order_by('-created_at', '-pk')[:1],
+                to_attr='payments_by_recency',
+            ),
         ).annotate(
             preferred_coach_unassigned=needs_assignment & ~has_no_coach & ~photo,
         ).distinct().order_by('date', 'start_time')
