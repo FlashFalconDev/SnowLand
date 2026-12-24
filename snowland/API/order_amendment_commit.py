@@ -404,10 +404,13 @@ def confirm_order_amendment(request,group_id,data,scope):
                                    previous_total=quote['previous_total'],adjustment_details=adjustment_details)
     for booking, source_ids in added_lesson_sources:
         create_added_lesson_origins(revision, booking, source_ids)
+    notify_customer = data.get('notify_customer', False)
     if added_lesson_sources:
         from booking.operations import schedule_group_notifications
+        added_booking_ids = {booking.pk for booking, _ in added_lesson_sources}
         for event in ('pre_course', 'missing_documents', 'line_group'):
-            schedule_group_notifications(group, event, rearm_booking_ids={booking.pk for booking, _ in added_lesson_sources})
+            schedule_group_notifications(group, event, rearm_booking_ids=added_booking_ids,
+                                         allow_new_customer_email=notify_customer)
     group.amendments.filter(pk__in=[row.pk for row in pending]).update(status='superseded',updated_at=timezone.now())
     try:
         with transaction.atomic():
@@ -419,5 +422,5 @@ def confirm_order_amendment(request,group_id,data,scope):
     save_course_documents(document_archives,revision,request.user)
     advance_existing_pre_course_emails(group, previous_reminder_schedule)
     from booking.amendment_notifications import prepare_amendment_notice
-    prepare_amendment_notice(amendment,request.user,notify_email=data.get('notify_customer',False))
+    prepare_amendment_notice(amendment,request.user,notify_email=notify_customer)
     return amendment,False
