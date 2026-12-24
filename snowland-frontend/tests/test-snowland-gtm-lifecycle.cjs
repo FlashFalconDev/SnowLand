@@ -14,10 +14,12 @@ const { BrowserRouter, Routes, Route, useParams, useNavigate } = router
 const src = path.resolve(__dirname, '../src')
 const landing = 'https://snowland.tw/snowland/'
 const key = 'snowland:tracking-preview:/snowland'
+const liveKey = 'snowland:tracking-gtm:/snowland'
 const frameSelector = 'iframe[title="SnowLand GTM isolated test"]'
 const disabledSetting = { id: 42, status: 'active', location_key: 'site.tracking', content_type: 'setting', updated_at: '2026-12-22T00:00:00Z', start_at: null, end_at: null, metadata: { enabled: false, auto_events_disabled: true, ga4_id: '', meta_pixel_id: '' } }
 const legacy = { ...disabledSetting, metadata: { enabled: true, auto_events_disabled: true, ga4_id: 'G-QA12345678', meta_pixel_id: '1234567890' } }
 const syntheticGrant = () => ({ analytics: true, marketing: false, fingerprint: '1:preview:GTM-53Z559DD', settingIdentity: JSON.stringify([disabledSetting.id, disabledSetting.updated_at, null, null, true, '', '']), expires: Date.now() + 100000 })
+const liveGrant = () => ({ ...syntheticGrant(), marketing: true, fingerprint: '1:gtm:GTM-53Z559DD' })
 
 class NoNetwork extends ResourceLoader {
   fetch(url) {
@@ -42,8 +44,9 @@ async function fixture({ url = landing, mode = true, initial = null, strict = fa
   global.IS_REACT_ACT_ENVIRONMENT = true
   Object.defineProperty(win.navigator, 'languages', { value: ['zh-TW'], configurable: true })
   if (gpc) Object.defineProperty(win.navigator, 'globalPrivacyControl', { value: true, configurable: true })
-  if (initial) win.localStorage.setItem(key, JSON.stringify(initial))
-  const requests = [], resourceAttempts = [], frames = [], modules = new Map()
+  if (initial) win.localStorage.setItem(mode === 'live' ? liveKey : key, JSON.stringify({ ...initial, expires: initial.expires + skew }))
+  const requests = [], unexpectedFetches = [], resourceAttempts = [], frames = [], modules = new Map()
+  win.fetch = (...args) => { unexpectedFetches.push(args); return Promise.resolve({ ok: true }) }
   let failFrame = false
   const append = document.body.appendChild.bind(document.body)
   document.body.appendChild = node => {
@@ -78,7 +81,7 @@ async function fixture({ url = landing, mode = true, initial = null, strict = fa
     if (modules.has(filename)) return modules.get(filename)
     const mod = { exports: {} }; modules.set(filename, mod.exports)
     vm.runInNewContext(ts.transpileModule(fs.readFileSync(filename, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true, target: ts.ScriptTarget.ES2020 } }).outputText, {
-      module: mod, exports: mod.exports, window: win, document, navigator: win.navigator, localStorage: win.localStorage, URL, Date: ClientDate, encodeURIComponent, AbortController, fetch, console, __SNOWLAND_GTM_PREVIEW__: mode === true, __SNOWLAND_GTM_LIVE__: mode === 'live',
+      module: mod, exports: mod.exports, window: win, document, navigator: win.navigator, localStorage: win.localStorage, URL, Date: ClientDate, performance: win.performance, encodeURIComponent, AbortController, fetch, console, __SNOWLAND_GTM_PREVIEW__: mode === true, __SNOWLAND_GTM_LIVE__: mode === 'live',
       require(name) {
         if (name === 'react' || name === 'react/jsx-runtime') return require(name)
         if (name === 'react-router-dom') return router
@@ -139,7 +142,7 @@ async function fixture({ url = landing, mode = true, initial = null, strict = fa
     await act(async () => win.dispatchEvent(new win.StorageEvent('storage', { key, newValue: eventValue, storageArea: win.localStorage })))
   }
   return {
-    win, document, requests, frames, resourceAttempts, runtime, loads, navigations,
+    win, document, requests, unexpectedFetches, frames, resourceAttempts, runtime, loads, navigations,
     frame: () => document.querySelector(frameSelector), resolve, reject, click, open, approve, deny, storage,
     failNextFrame: () => { failFrame = true },
     transition: (type, persisted = true) => act(async () => win.dispatchEvent(new win.PageTransitionEvent(type, { persisted }))),
@@ -385,29 +388,72 @@ async function main() {
     for (const [index, wanted] of [analytics, marketing].entries()) if (boxes(app)[index].checked !== wanted) await act(async () => boxes(app)[index].click())
     await app.click('儲存選擇')
   }
-  await check('live: both consents required, one script across locale switches, withdrawal asks for refresh', async app => {
+  await check('live: saving partial consent requests one fresh document and cannot load in place', async app => {
     await app.resolve(); assert.equal(boxes(app).length, 2); assert.deepEqual(app.loads, [])
-    await choose(app, true, false); assert.deepEqual(app.loads, [])
-    await choose(app, false, true); assert.deepEqual(app.loads, [])
-    await choose(app, true, true); assert.deepEqual(app.loads, [gtm])
-    await app.language('en'); await app.resolve(); await app.language('zh-Hant'); await app.resolve()
+    await choose(app, true, false)
+    assert.equal(JSON.parse(app.win.localStorage.getItem(liveKey + ':withdrawal')).marketing, false)
+    assert.deepEqual(app.loads, []); assert.equal(app.navigations.length, 1)
+  }, { mode: 'live' })
+  await check('live: saving both consents requests one fresh document and cannot load in place', async app => {
+    await app.resolve(); await choose(app, true, true)
+    assert.equal(JSON.parse(app.win.localStorage.getItem(liveKey)).marketing, true)
+    assert.deepEqual(app.loads, []); assert.equal(app.navigations.length, 1)
+    await app.refetch(); await app.resolve(); assert.deepEqual(app.loads, [])
+  }, { mode: 'live' })
+  await check('live: a startup grant loads once across locale switches and withdrawal replaces the page', async app => {
+    await app.resolve(); assert.deepEqual(app.loads, [gtm])
+    await app.language('en'); await app.resolve(); await app.click('Privacy settings')
+    assert.match(app.document.body.textContent, /Saving a change reloads the home page/)
+    await app.language('zh-Hant'); await app.resolve()
     assert.deepEqual(app.loads, [gtm]); assert.equal(app.frames.length, 0)
     await app.deny(); assert.match(app.document.body.textContent, /已載入的程式無法卸載/)
-    await choose(app, true, true); assert.deepEqual(app.loads, [gtm]); assert.match(app.document.body.textContent, /已載入的程式無法卸載/)
-  }, { mode: 'live' })
+    assert.equal(app.navigations.length, 1)
+    assert.equal(JSON.parse(app.win.localStorage.getItem(liveKey + ':withdrawal')).analytics, false)
+  }, { mode: 'live', initial: liveGrant() })
+  await check('live: BFCache reconciliation makes no request or navigation and stops a revoked grant', async app => {
+    await app.resolve(); assert.deepEqual(app.loads, [gtm])
+    const requestCount = app.requests.length
+    await app.transition('pagehide')
+    app.win.localStorage.removeItem(liveKey)
+    await app.transition('pageshow')
+    assert.match(app.document.body.textContent, /已載入的程式無法卸載/)
+    assert.equal(app.requests.length, requestCount)
+    assert.deepEqual(app.unexpectedFetches, [], 'a BFCache helper must not make an automatic request')
+    assert.deepEqual(app.navigations, [])
+    assert.deepEqual(app.loads, [gtm])
+  }, { mode: 'live', initial: liveGrant() })
+  await check('live: a settings response after BFCache restore cannot start the container', async app => {
+    await app.transition('pagehide'); await app.transition('pageshow'); await app.resolve()
+    assert.deepEqual(app.loads, []); assert.deepEqual(app.navigations, [])
+  }, { mode: 'live', initial: liveGrant() })
+  await check('live: ordinary same-document anchors are intercepted before container click listeners', async app => {
+    await app.resolve(); assert.deepEqual(app.loads, [gtm])
+    let scrolled = false, observedHref
+    const section = app.document.createElement('section')
+    section.id = 'qa-fragment'; section.scrollIntoView = () => { scrolled = true }
+    const anchor = app.document.createElement('a')
+    anchor.href = '#qa-fragment'; anchor.target = '_SELF'
+    app.document.body.append(section, anchor)
+    app.win.addEventListener('click', event => { observedHref = event.target.href }, true)
+    await act(async () => anchor.click())
+    assert.equal(app.win.location.href, landing)
+    assert.equal(scrolled, true)
+    assert.equal(observedHref, undefined)
+  }, { mode: 'live', initial: liveGrant() })
   await check('live: SPA navigation to a sensitive page requests a full load before the router moves', async app => {
-    await app.resolve(); await choose(app, true, true); assert.deepEqual(app.loads, [gtm])
+    await app.resolve(); assert.deepEqual(app.loads, [gtm])
     await app.navigate('/snowland/membership/orders?order=QA_ORDER')
     assert.equal(app.win.location.href, landing); assert.equal(app.navigations.length, 1)
-  }, { mode: 'live' })
+  }, { mode: 'live', initial: liveGrant() })
   await check('live: after visiting another page the same document stays without the container', async app => {
-    await app.resolve(); await app.navigate('/snowland/booking'); await app.navigate('/snowland/')
-    await choose(app, true, true); assert.deepEqual(app.loads, [])
-  }, { mode: 'live' })
+    await app.navigate('/snowland/booking'); await app.navigate('/snowland/'); await app.resolve()
+    assert.deepEqual(app.loads, [])
+  }, { mode: 'live', initial: liveGrant() })
   await check('live: settings failure after loading stops and prompts; default build never loads', async app => {
-    await app.resolve(); await choose(app, true, true); await app.refetch(); await app.reject()
+    await app.resolve(); await app.refetch(); await app.reject()
     assert.match(app.document.body.textContent, /已載入的程式無法卸載/); assert.deepEqual(app.loads, [gtm])
-  }, { mode: 'live' })
+    assert.deepEqual(app.navigations, [])
+  }, { mode: 'live', initial: liveGrant() })
   await check('default build ignores a valid setting plus a matching stored live consent', async app => {
     app.win.localStorage.setItem('snowland:tracking-gtm:/snowland', JSON.stringify({ ...syntheticGrant(), marketing: true, fingerprint: '1:gtm:GTM-53Z559DD' }))
     assert.equal(app.requests[0].params.gtm_preview, undefined)
@@ -416,8 +462,8 @@ async function main() {
   }, { mode: false })
   for (const skew of [30000, -30000, 3600000, -3600000]) {
     await check(`live: a visitor clock off by ${skew} ms keeps the valid setting`, async app => {
-      await app.resolve(); assert.equal(boxes(app).length, 2); await choose(app, true, true); assert.deepEqual(app.loads, [gtm])
-    }, { mode: 'live', skew })
+      await app.resolve(); await app.open(); assert.ok(boxes(app).every(box => box.checked)); assert.deepEqual(app.loads, [gtm])
+    }, { mode: 'live', skew, initial: liveGrant() })
     await check(`live: a visitor clock off by ${skew} ms keeps the existing GA4/Meta preferences`, async app => {
       await app.resolve(undefined, [legacy]); assert.equal(boxes(app).length, 2); assert.deepEqual(app.loads, [])
     }, { mode: 'live', skew })

@@ -3,7 +3,7 @@ const root=path.resolve(__dirname,'..'),req=Module.createRequire(path.join(root,
 const compiled=ts.transpileModule(fs.readFileSync(path.join(root,'src/components/site/SiteTracking.jsx'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.React,esModuleInterop:true,target:ts.ScriptTarget.ES2020}}).outputText
 function nodes(node,p,out=[]){if(!node||typeof node!=='object')return out;if(p(node))out.push(node);for(const child of React.Children.toArray(node.props?.children))nodes(child,p,out);return out}
 function app(language,{signal=false,saveOk=true,notice='',config=true,refresh=false,publicPage=true}={}){
- const states=[true,{analytics:false,marketing:false},notice,refresh],calls=[],reloads=[];let cursor=0
+ const states=[true,{analytics:false,marketing:false},undefined,notice,refresh],calls=[],reloads=[];let cursor=0
  const hooks={...React,useContext:()=>'/snowland',useMemo:fn=>fn(),useEffect:()=>{},useState:initial=>{const index=cursor++;return[states[index]??initial,value=>states[index]=typeof value==='function'?value(states[index]):value]}}
  const locale=require('./helpers/site-locale-harness.cjs')(React,language),context={exports:{},window:{location:{href:'http://127.0.0.1:3000/snowland/',origin:'http://127.0.0.1:3000',reload:()=>reloads.push('reload')}},require:name=>{
   if(name==='react')return hooks

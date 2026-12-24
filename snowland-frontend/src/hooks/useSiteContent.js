@@ -20,6 +20,7 @@ export function useSiteContent(locationKey, options = {}) {
 
     let active = true;
     const requestedAt = Date.now();
+    const requestedMono = uniqueTracking ? performance.now() : null;
     // Echoed by the server, so a replayed response is told apart without
     // comparing the visitor's clock with the server's.
     const nonce = `${requestedAt.toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
@@ -45,7 +46,8 @@ export function useSiteContent(locationKey, options = {}) {
             // row itself still serves existing GA4/Meta settings.
             setItems(result.map(row => {
               const {gtm_preview_proof: proof, ...rest} = row ?? {};
-              return proof?.locale === locale && proof.nonce === nonce ? {...row, gtm_preview_requested_at: requestedAt} : rest;
+              return proof?.locale === locale && proof.nonce === nonce
+                ? {...row, gtm_preview_requested_at: requestedAt, gtm_preview_requested_mono: requestedMono} : rest;
             }));
           } else setItems(Array.isArray(result) ? result : []);
         }
