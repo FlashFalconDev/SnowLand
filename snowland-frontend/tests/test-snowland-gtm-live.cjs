@@ -152,6 +152,22 @@ check('stored live consent loads on a fresh document; other receipts do not carr
   const d = browser({ stored }); d.win.navigator.globalPrivacyControl = true; d.configure(); d.save(both); assert.equal(d.scripts.length, 0)
 })
 
+check('GPC and DNT report an explicit denial on each landing without loading the container', () => {
+  for (const signal of [{ globalPrivacyControl: true }, { doNotTrack: '1' }]) {
+    const b = browser({ stored: recorded() })
+    Object.assign(b.win.navigator, signal)
+    assert.deepEqual({ ...b.configure() }, none)
+    assert.equal(b.save(none), true)
+    assert.deepEqual(b.navigations, [])
+    assert.deepEqual(b.scripts, [])
+
+    const fresh = browser({ stored: b.stored })
+    Object.assign(fresh.win.navigator, signal)
+    assert.deepEqual({ ...fresh.configure() }, none)
+    assert.deepEqual(fresh.scripts, [])
+  }
+})
+
 check('sensitive pages, other hosts, tenants and unsafe referrers are excluded', () => {
   for (const url of ['https://snowland.tw/', 'https://www.snowland.tw/snowland/', landing + '?order=QA', landing + '#QA', ...['membership', 'login', 'booking', 'payment', 'contact', 'console/orders', 'about'].map(item => landing + item)]) {
     const b = browser({ href: url, stored: recorded() }); b.configure(); assert.equal(b.scripts.length, 0, url)
@@ -205,6 +221,20 @@ check('withdrawal blocks vendor callbacks before storage, then navigates once', 
   b.save(both); b.runtime.page(); b.configure()
   assert.equal(b.scripts.length, 1); assert.equal(b.navigations.length, 1)
   const half = loaded(); half.save({ analytics: true, marketing: false }); assertStopped(half)
+})
+
+check('withdrawal persists across navigation without crypto.randomUUID', () => {
+  const b = loaded()
+  delete b.win.crypto.randomUUID
+  assert.equal(b.save(none), true)
+  assertStopped(b)
+  assert.deepEqual(b.navigations, [['reload', landing]])
+
+  const fresh = browser({ stored: b.stored })
+  const choice = fresh.configure()
+  assert.equal(choice?.analytics, false)
+  assert.equal(choice?.marketing, false)
+  assert.deepEqual(fresh.scripts, [])
 })
 
 check('withdrawal storage failure stays blocked and never navigates', () => {

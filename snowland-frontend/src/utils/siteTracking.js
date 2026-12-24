@@ -188,7 +188,8 @@ export function createTrackingRuntime(win, liveBuild = false) {
     let snapshot;
     try { snapshot = readLive(); } catch { /* Fail closed below. */ }
     const consentElapsed = matchesInitial(snapshot) && win.performance.now() >= consentDeadlineMono;
-    const next = consentElapsed ? null : validChoice(snapshot?.value);
+    const next = privacySignal() ? {analytics: false, marketing: false}
+      : (consentElapsed ? null : validChoice(snapshot?.value));
     if (containerLayer && (!matchesInitial(snapshot) || !granted(next) || remaining() <= 0 ||
       !gtmPreviewPage(win.location, basePath))) haltContainer();
     const changed = liveWithdrawal !== snapshot?.withdrawal;
@@ -524,7 +525,8 @@ export function createTrackingRuntime(win, liveBuild = false) {
           return false;
         }
       } else {
-        win.localStorage.setItem(WITHDRAWAL_KEY, JSON.stringify({...stored, revision: win.crypto.randomUUID()}));
+        const revision = `${Date.now()}-${Math.random()}`;
+        win.localStorage.setItem(WITHDRAWAL_KEY, JSON.stringify({...stored, revision}));
       }
     } catch {
       notice('無法儲存隱私偏好，追蹤保持關閉。');
