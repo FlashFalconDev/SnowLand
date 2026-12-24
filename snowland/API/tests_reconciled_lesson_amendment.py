@@ -401,6 +401,38 @@ class ReconciledLessonAmendmentTests(TestCase):
         self.assertContains(response, '逐一核對來源後新增堂次')
         self.assertEqual(self.snapshot(), before)
 
+    def test_django_admin_cannot_move_lesson_out_of_reconciled_group(self):
+        self.prepare_addition()
+        other = Reservation.objects.create(group=self.group, resort=self.resort, course_type=self.kind,
+                                           course_template=self.template, number_of_people=2)
+        before = self.snapshot()
+        admin = DjangoClient()
+        admin.force_login(User.objects.create_superuser('qa139-admin', email='qa139@example.test'))
+        from django.urls import reverse
+        booking = self.bookings[0]
+        response = admin.post(reverse('admin:booking_booking_change', args=[booking.pk]), {
+            'reservation': other.pk, 'date': str(booking.date), 'start_time': '09:00', 'end_time': '13:00',
+            'course_template': self.template.pk, 'course_type': 'QA', 'course_name': 'QA',
+            'fee_snapshot': '{}', '_save': 'Save',
+        })
+        self.assertContains(response, '不能在此移出堂次')
+        self.assertEqual(self.snapshot(), before)
+
+    def test_ordinary_headcount_change_is_blocked_for_reconciled_group(self):
+        draft = self.prepare_addition()
+        change = draft['changes'][0]
+        change['courses'] = [{key: value for key, value in course.items() if key != 'source_origin_ids'}
+                             for course in change['courses'] if course['booking_id']]
+        del change['lesson_source_token']
+        change.update(number_of_people=3, ability_level_counts={'no_exp': 3})
+        preview = self.preview(draft)
+        self.assertEqual(preview.status_code, 200, preview.data)
+        before = self.snapshot()
+        response = self.confirm(draft, preview)
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertIn('不能在此變更人數', str(response.data))
+        self.assertEqual(self.snapshot(), before)
+
     def test_unpaid_order_preserves_existing_payment_deadline(self):
         self.payment.status = 'unpaid'
         self.payment.expires_at = timezone.now() + timedelta(days=1)

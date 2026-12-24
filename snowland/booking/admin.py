@@ -99,8 +99,12 @@ class BookingAdminForm(forms.ModelForm):
             from Client.models import Client
             # The admin change form already runs in an atomic transaction.
             with transaction.atomic():
-                Client.objects.select_for_update().get(pk=reservation.group.client_id)
-                ReservationGroup.objects.select_for_update().get(pk=reservation.group_id)
+                previous = self.instance.reservation if self.instance.pk else None
+                groups = [row.group for row in (previous, reservation) if row]
+                list(Client.objects.select_for_update().filter(pk__in={g.client_id for g in groups}).order_by('pk'))
+                list(ReservationGroup.objects.select_for_update().filter(pk__in={g.pk for g in groups}).order_by('pk'))
+                if previous and has_reconciled_lessons(previous):
+                    raise forms.ValidationError('已核對學員的組別不能在此移出堂次，請由行政人工核對逐堂學員來源後處理')
                 if has_reconciled_lessons(reservation):
                     raise forms.ValidationError('已核對學員的組別須使用訂單「修改課程／人數與差額」逐一核對來源後新增堂次')
         return reservation
