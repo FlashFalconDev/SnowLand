@@ -9,6 +9,14 @@ def has_reconciled_lessons(reservation):
     return LessonMemberOrigin.objects.filter(booking__reservation=reservation).exists()
 
 
+def has_member_origins(reservation, group_ids):
+    """這筆預約帶有逐堂來源，或任一訂單是已核對組。"""
+    return LessonMemberOrigin.objects.filter(
+        Q(booking__reservation=reservation) | Q(original_reservation=reservation)
+        | Q(booking__reservation__group_id__in=group_ids) | Q(revision__group_id__in=group_ids)
+    ).exists()
+
+
 def current_origins():
     # Select a whole version per booking, never mix the seats of two operations.
     latest = LessonMemberOrigin.objects.filter(booking_id=OuterRef('booking_id')).order_by('-revision__version')
