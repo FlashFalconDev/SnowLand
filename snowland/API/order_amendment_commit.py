@@ -15,6 +15,7 @@ from Coach.models import Coach, CoachLeaveRequest
 from Coursekit.models import CourseTemplate
 from booking.models import Booking, LearnerProfile, MemberDetail, OrderAmendment, Reservation, ReservationGroup
 from booking.capacity import lock_booking_resources
+from booking.lesson_member_origins import has_reconciled_lessons
 from booking.amendment_workflow import active_refunds, can_rehearse
 from booking.course_documents import capture_course_documents, save_course_documents
 from booking.operations import (
@@ -88,6 +89,10 @@ def _participants(reservation,item):
     from booking.api_views import ABILITY_LEVEL_KEYS, normalize_student_level_counts
     active=list(MemberDetail.objects.live().select_for_update().filter(reservation=reservation).order_by('pk'))
     provided=item['retained_member_ids']
+    # 逐堂學員來源無法由一般修改同步；人數或名單有變動就留給行政人工核對。
+    if (item['number_of_people']!=reservation.number_of_people
+            or (provided is not None and set(provided)!={member.pk for member in active})) and has_reconciled_lessons(reservation):
+        raise NotificationConflict('已核對學員的組別不能在此變更人數或學員名單，請由行政人工核對逐堂學員來源後處理；原訂單未變更')
     if provided is None:
         if item['number_of_people']<len(active):
             raise serializers.ValidationError({'retained_member_ids':'減少人數時請明確選擇保留哪些學員，不會自動刪除任何人'})
