@@ -595,6 +595,7 @@ export interface OrderAmendmentConfirmation {
   confirmed: boolean
   reschedule?: boolean
   resort_operations_reviewed?: boolean
+  notify_customer?: boolean
 }
 interface OrderAmendmentTemplateCategory {
   course_category_id?: number | null
@@ -658,7 +659,7 @@ export async function previewPartialCancellation(orderId: number, payload: Parti
 }
 
 export async function confirmPartialCancellation(orderId: number, payload: PartialCancellationInput & {
-  quote_token: string; request_key: string; reason: string
+  quote_token: string; request_key: string; reason: string; notify_customer?: boolean
 }): Promise<OrderAmendmentResult> {
   const result = await adminApi.post(`/orders/${orderId}/partial-cancellation-confirm/`, payload) as unknown as { data: OrderAmendmentResult }
   return result.data
