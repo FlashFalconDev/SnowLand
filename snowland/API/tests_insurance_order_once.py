@@ -1187,6 +1187,52 @@ class ExtraInsuranceDayTests(OrderInsuranceFixtures):
         self.assertEqual({row[-1] for row in table[1:]}, {f'{self.day(offset)}（{note}）' if note else str(self.day(offset))})
         self.assertEqual(len(table), 3)
 
+    def test_calendar_and_reopened_detail_follow_same_transferred_learner_and_booking(self):
+        source = self.member.reservation
+        destination = self.later.reservation
+        booking = Booking.objects.get(reservation=source)
+        learner = self.learner('QA 合成轉組')
+        self.member.learner = learner
+        self.member.save(update_fields=['learner'])
+        self.assertNotIn(self.member.pk, {item['id'] for item in self.rows(course_date=str(self.day(2)))['list']})
+
+        # Establish the state after a transfer, retaining both original IDs.
+        Booking.objects.filter(pk=booking.pk).update(reservation=destination)
+        MemberDetail.objects.filter(pk=self.member.pk).update(reservation=destination)
+        booking.refresh_from_db()
+        self.member.refresh_from_db()
+        self.assertEqual((booking.reservation_id, self.member.reservation_id), (destination.pk, destination.pk))
+        self.assertEqual((booking.date, self.member.learner_id), (self.day(0), learner.pk))
+
+        expected_dates = [str(self.day(0)), str(self.day(2))]
+        detail = self.api.get(f'{ADMIN_URL}{self.member.pk}/')
+        self.assertEqual(detail.status_code, 200, detail.data)
+        self.assertEqual(detail.json()['id'], self.member.pk)
+        self.assertEqual(detail.json()['course_dates'], expected_dates)
+        for day in expected_dates:
+            with self.subTest(day=day):
+                matches = [item for item in self.rows(course_date=day)['list'] if item['id'] == self.member.pk]
+                self.assertEqual(len(matches), 1)
+                self.assertEqual(matches[0]['course_dates'], detail.json()['course_dates'])
+
+    def test_extra_day_excludes_an_uncancelled_group_with_no_live_sessions_beside_a_live_group(self):
+        empty_group = self.course(3)
+        member = self.place(empty_group, self.learner('QA 合成空堂組'))
+        gap = str(self.day(1))
+        self.toggle()
+        self.assertIn(member.pk, {item['id'] for item in self.rows(course_date=gap)['list']})
+        Booking.objects.filter(reservation=empty_group).update(is_deleted=True)
+        empty_group.refresh_from_db()
+        self.assertNotIn(empty_group.status, ('cancelled', 'deleted'))
+
+        detail = self.api.get(f'{ADMIN_URL}{member.pk}/')
+        self.assertEqual(detail.status_code, 200, detail.data)
+        self.assertEqual(detail.json()['course_dates'], [])
+        self.assertEqual(detail.json()['order_extra_days'], [])
+        eligible = {item['id'] for item in self.rows(course_date=gap)['list']}
+        self.assertIn(self.later.pk, eligible)
+        self.assertNotIn(member.pk, eligible, '同單別組有有效堂次，本組無有效堂次仍不可列入加保日')
+
     def test_the_operations_detail_lists_extra_days(self):
         self.assertEqual(self.detail_days(), [])
         self.toggle()

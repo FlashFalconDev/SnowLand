@@ -4225,15 +4225,15 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             qs = self._with_course_date_order(qs)
             course_date = self._course_date_param(self.request)
             if isinstance(course_date, date):
-                # An extra day lists the order's members, but not those of a cancelled course group
-                # while the order still has a live one.
+                # An extra day lists the order's members, but not those of a course group without a
+                # live session (cancelled or emptied) while the order still has a live one.
                 # Only a group that still has a live session counts; with none, the order is listed as before.
                 live_group = Exists(Reservation.objects.filter(group_id=OuterRef('reservation__group_id'))
                                     .exclude(status__in=('cancelled', 'deleted')).filter(
                                         Exists(Booking.objects.filter(reservation_id=OuterRef('pk'), is_deleted=False))))
                 qs = qs.annotate(on_course_date=Exists(
                     self._live_course_bookings().filter(date=course_date)
-                ) | (~(Q(reservation__status__in=('cancelled', 'deleted')) & live_group)
+                ) | ((Exists(self._live_course_bookings()) | ~live_group)
                      & Exists(InsuranceExtraDay.objects.filter(
                          group_id=OuterRef('reservation__group_id'), date=course_date, removed_at__isnull=True,
                      ))))
@@ -4368,9 +4368,11 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             Exists(Booking.objects.filter(reservation_id=OuterRef('pk'), is_deleted=False)),
         ).values_list('group_id', flat=True))
         for row in rows:
-            cancelled = row['member'].reservation.status in ('cancelled', 'deleted')
-            hidden = cancelled and row['order_id'] in live_groups
-            days = set(row['course_dates']) | (set() if hidden else extra_days.get(row['order_id'], set()))
+            own = set(row['course_dates'])
+            # Same rule as record_extra_days(): a group with no class day of its own gets none
+            # while another group of the order still has one.
+            hidden = not own and row['order_id'] in live_groups
+            days = own | (set() if hidden else extra_days.get(row['order_id'], set()))
             qualification = row['insurance_qualification'] or {}
             needs_insurance = (qualification.get('status') != 'ineligible'
                                and qualification.get('reason') != 'needs_manual_review')

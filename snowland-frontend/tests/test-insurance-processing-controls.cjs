@@ -70,6 +70,17 @@ async function main(){
   await confirmed.save()
   assert.equal(confirmed.calls[0][1].premium_amount,null)
   assert.equal(confirmed.calls[0][1].confirm_insured,true)
+  const [savedId, savedReport] = confirmed.calls[0]
+  assert.equal(savedId, row.id)
+  const reopened = render(null, false, true, {
+    id: savedId,
+    insurance_processing_status: savedReport.status,
+    insurance_processing_updated_at: '2027-01-01T00:00:00Z',
+  })
+  assert.match(reopened.html, /<option value="insured" selected="">已投保完成/)
+  assert.match(reopened.html, /適用上課日：2027-01-05、2027-01-08/)
+  assert.doesNotMatch(reopened.html, /我已在保險公司完成投保，本次僅記錄結果/)
+  assert.deepEqual(reopened.calls, [])
   const marking=render(['ineligible','99','TWD',false],true,true,{
     insurance_eligibility:{can_mark:true,can_restore:false},
     insurance_premium_amount:'15.50', insurance_premium_currency:'JPY',
