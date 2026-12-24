@@ -48,6 +48,9 @@ export default function HomepagePresentation({containerRef,y,opacity}) {
   const heroResult=useSiteContent('homepage.hero'),introResult=useSiteContent('homepage.intro');
   const hero=heroResult.items[0],intro=introResult.items[0];
   const [showAboutMore,setShowAboutMore]=useState(false);
+  const scrollButton = typeof __SNOWLAND_GTM_LIVE__ !== 'undefined' && __SNOWLAND_GTM_LIVE__ &&
+    window.location.href === 'https://snowland.tw/snowland/';
+  const AboutJump = scrollButton ? 'button' : 'a';
   const videoId=hero?.metadata?.youtube_id;
   const videoSrc=hero?.metadata?.media_type==='youtube' && /^[A-Za-z0-9_-]{11}$/.test(videoId || '') ? `https://www.youtube.com/embed/${videoId}?autoplay=1&mute=1&controls=0&loop=1&playlist=${videoId}&playsinline=1&showinfo=0&rel=0&iv_load_policy=3&disablekb=1&modestbranding=1&autohide=1&enablejsapi=1` : '';
   const extraParagraphs=Array.isArray(intro?.metadata?.extra_paragraphs) ? intro.metadata.extra_paragraphs.filter(text=>typeof text==='string') : [];
@@ -127,12 +130,12 @@ export default function HomepagePresentation({containerRef,y,opacity}) {
           </motion.div>}
         </motion.div>
 
-        <a
-          href="#about-snowland"
+        <AboutJump
+          {...(scrollButton ? {type: 'button', onClick: () => document.getElementById('about-snowland')?.scrollIntoView()} : {href: '#about-snowland'})}
           aria-label={t('向下捲動')}
           className="absolute bottom-10 left-1/2 -translate-x-1/2 z-20 text-white/80 hover:text-white transition-colors"
         >
-          <div className="w-11 h-11 flex items-center justify-center">
+          <span className="w-11 h-11 flex items-center justify-center">
             <svg
               className="w-4 h-4"
               viewBox="0 0 24 24"
@@ -144,8 +147,8 @@ export default function HomepagePresentation({containerRef,y,opacity}) {
             >
               <path d="M6 9l6 6 6-6" />
             </svg>
-          </div>
-        </a>
+          </span>
+        </AboutJump>
       </div>
     </> : <ContentState result={heroResult} label="首頁主視覺" />}
     </div>

@@ -31,6 +31,7 @@ from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from collections import deque
 from datetime import datetime, time as dt_time, timedelta
 import logging
+import re
 from pathlib import Path
 from traceback import extract_tb
 from uuid import UUID
@@ -73,6 +74,7 @@ from .insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, INSURANCE_ONLY_FIELDS, changes_insurance_fields, insurance_cutoff_date,
     insurance_intake_closed, preserve_insurance_intake, record_insurance_processing, with_insurance_history,
 )
+from .lesson_member_origins import evidence_bookings, evidence_dates, evidence_members, live_origins, prefetch_member_origins
 from .participant_forms import GUARDIAN_AGE_LIMIT, insurance_details_complete, participant_age, signer_details_complete
 from .insurance_order_sync import (
     FORM_VERSION_KEY, PENDING_KEY, STALE_FORM, form_version, lock_order, selected_places, sync_order_insurance,
@@ -1043,10 +1045,32 @@ class SiteContentListAPI(APIView):
     permission_classes = []
 
     def get(self, request, client_code=None):
+        unique_preview = 'gtm_preview' in request.GET
+        if unique_preview:
+            required = {
+                'gtm_preview': 'unique-v1', 'location_key': 'site.tracking',
+                'content_type': 'setting', 'limit': '1',
+                'locale': request.GET.get('locale'),
+                'gtm_nonce': request.GET.get('gtm_nonce'),
+            }
+            if (client_code != 'snowland' or not re.fullmatch(r'[A-Za-z0-9-]{8,64}', required['gtm_nonce'] or '') or required['locale'] not in ('zh-Hant', 'en', 'ja')
+                    or set(request.GET) != set(required)
+                    or any(request.GET.getlist(key) != [value] for key, value in required.items())):
+                response = Response({'error': 'Invalid SnowLand preview scope'}, status=status.HTTP_400_BAD_REQUEST)
+                response['Cache-Control'] = 'no-store'
+                return response
         try:
             client = resolve_tenant_client(client_code)
         except TenantResolutionError as exc:
-            return Response({'error': str(exc)}, status=status.HTTP_404_NOT_FOUND)
+            response = Response({'error': str(exc)}, status=status.HTTP_404_NOT_FOUND)
+            if unique_preview:
+                response['Cache-Control'] = 'no-store'
+            return response
+
+        if unique_preview and client.internal_code != 'snowland':
+            response = Response({'error': 'Invalid SnowLand preview tenant'}, status=status.HTTP_404_NOT_FOUND)
+            response['Cache-Control'] = 'no-store'
+            return response
 
         qs = SiteContent.objects.filter(client=client).exclude(
             location_key__in=(RUBRIC_LOCATION, COACH_SUMMARY_LOCATION, INSURANCE_NOTICE_LOCATION_KEY),
@@ -1093,15 +1117,24 @@ class SiteContentListAPI(APIView):
                 Q(end_at__isnull=True) | Q(end_at__gte=now),
             )
 
-        qs = qs.order_by('content_type', 'location_key', '-is_pinned', 'display_order', '-created_at')
-
-        limit = request.GET.get('limit')
-        if limit:
-            try:
-                maximum = 500 if location_key == 'guides.articles' else 100
-                qs = qs[:max(1, min(int(limit), maximum))]
-            except (TypeError, ValueError):
-                pass
+        if unique_preview:
+            # One bounded read of the effective tenant scope, before public pagination.
+            # Never choose a winner by pinning, order or a separate count query.
+            qs = list(qs.order_by()[:2])
+            if len(qs) != 1 or (
+                qs[0].location_key != 'site.tracking' or qs[0].content_type != 'setting'
+                or qs[0].status != 'active' or (qs[0].end_at and qs[0].end_at <= now)
+            ):
+                qs = []
+        else:
+            qs = qs.order_by('content_type', 'location_key', '-is_pinned', 'display_order', '-created_at')
+            limit = request.GET.get('limit')
+            if limit:
+                try:
+                    maximum = 500 if location_key == 'guides.articles' else 100
+                    qs = qs[:max(1, min(int(limit), maximum))]
+                except (TypeError, ValueError):
+                    pass
 
         data = [
             {
@@ -1155,6 +1188,14 @@ class SiteContentListAPI(APIView):
                                 for link in article['relatedLinks']]
                         row['metadata'] = {**row['metadata'],'article':updated_article}
 
+        if unique_preview and data:
+            row = data[0]
+            row['gtm_preview_proof'] = {
+                'source': 'snowland-site-tracking-unique-v1',
+                'tenant': 'snowland', 'cardinality': 1, 'locale': locale,
+                'checked_at': now.isoformat(), 'nonce': request.GET['gtm_nonce'],
+                **{key: row[key] for key in ('id', 'updated_at', 'start_at', 'end_at')},
+            }
         response = Response(data, status=status.HTTP_200_OK)
         if locale:
             response['Cache-Control'] = 'no-store'
@@ -3442,23 +3483,32 @@ class MemberCenterAPI(APIView):
                 'reservations': reservations,
             })
 
-        member_details = list(with_insurance_history(MemberDetail.objects.live().filter(
+        member_details = list(prefetch_member_origins(with_insurance_history(evidence_members().filter(
             Q(user=request.user) | Q(guardian=request.user),
             reservation__group__client=tenant,
         ).select_related(
             'reservation__group', 'reservation__resort', 'reservation__course_type__category',
             'reservation__course_template', 'reservation__preferred_coach', 'user',
-        ).prefetch_related('reservation__bookings').order_by(
+        ).order_by(
             '-reservation__group__created_at', 'reservation_id', 'id',
-        )))
+        ))))
         student_counts = {}
         student_numbers = {}
+        roster_reservation_ids = {member.reservation_id for member in member_details}
+        roster_reservation_ids.update(
+            origin.booking.reservation_id for member in member_details for origin in member.live_lesson_origins
+        )
         # Number seats across the whole course, not just the current viewer's visible learners.
-        for member_id, reservation_id in MemberDetail.objects.live().filter(
-            reservation_id__in={member.reservation_id for member in member_details},
+        for member_id, reservation_id in MemberDetail.all_objects.filter(
+            is_deleted=False, is_active=True, lesson_source__isnull=True,
+            reservation_id__in=roster_reservation_ids,
         ).order_by('reservation_id', 'id').values_list('id', 'reservation_id'):
             student_counts[reservation_id] = student_counts.get(reservation_id, 0) + 1
             student_numbers[member_id] = student_counts[reservation_id]
+        for member in member_details:
+            if member.lesson_source_id and member.live_lesson_origins:
+                logical_id = member.live_lesson_origins[0].logical_member_id
+                student_numbers[member.pk] = student_numbers.get(logical_id)
         from .waiver_signatures import current_signature_strokes
         signature_strokes = current_signature_strokes(member_details)
         experience_enabled = bool(member_details) and experience_assessment_enabled(tenant)
@@ -3468,12 +3518,17 @@ class MemberCenterAPI(APIView):
         ).values_list('member_record_id', flat=True)) if snowland_insurance else set()
         cutoff = insurance_cutoff_date(tenant) if member_details else None
         eligibility_by_member = {member.pk: member_insurance_eligibility(member) for member in member_details}
+        current_reservation_ids = {member.pk: sorted({row.booking.reservation_id for row in member.live_lesson_origins})
+                                   for member in member_details}
         pre_course_forms = [{
             'id': member.id,
             'insurance_cutoff_error': INSURANCE_CUTOFF_MESSAGE if insurance_intake_closed(member, cutoff) else '',
-            'reservation_id': member.reservation_id,
+            'reservation_id': current_reservation_ids[member.pk][0] if len(current_reservation_ids[member.pk]) == 1 else member.reservation_id,
+            'course_dates': [str(day) for day in evidence_dates(member)],
+            'original_reservation_id': member.reservation_id,
+            'lesson_origin_linked': bool(current_reservation_ids[member.pk]),
             'learner_id': member.learner_id,
-            'can_link_learner': member.reservation.status not in {'completed', 'cancelled', 'deleted'},
+            'can_link_learner': not current_reservation_ids[member.pk] and member.reservation.status not in {'completed', 'cancelled', 'deleted'},
             'student_number': student_numbers[member.id],
             'order_id': member.reservation.group_id,
             'order_number': member.reservation.group.order_number,
@@ -3534,14 +3589,19 @@ class MemberCenterAPI(APIView):
         } for member in member_details]
 
         participant_courses = {}
+        participant_seen = set()
         for member in member_details:
             reservation = member.reservation
+            if current_reservation_ids[member.pk] and len(current_reservation_ids[member.pk]) == 1:
+                reservation = Reservation.objects.live().get(pk=current_reservation_ids[member.pk][0])
             group = reservation.group
             if group.user_id == request.user.pk or reservation.status == 'deleted':
                 continue
             if reservation.pk not in participant_courses:
                 payment = group.payments.live().order_by('-created_at', '-pk').first()
-                course_bookings = sorted(reservation.bookings.live().all(), key=lambda item: (item.date, item.start_time, item.pk))
+                course_bookings = (list(evidence_bookings(member).order_by('date', 'start_time', 'pk'))
+                                   if current_reservation_ids[member.pk] else sorted(
+                                       reservation.bookings.live().all(), key=lambda item: (item.date, item.start_time, item.pk)))
                 participant_courses[reservation.pk] = {
                     'id': reservation.pk,
                     'resort': reservation.resort.display_name if reservation.resort else '雪場安排中',
@@ -3559,8 +3619,24 @@ class MemberCenterAPI(APIView):
                         'start_time': str(booking.start_time)[:5], 'end_time': str(booking.end_time)[:5],
                     } for booking in course_bookings],
                 }
-            participant_courses[reservation.pk]['student_names'].append(member.display_name)
-            participant_courses[reservation.pk]['student_count'] += 1
+            participant = participant_courses[reservation.pk]
+            if current_reservation_ids[member.pk]:
+                known = {row['id'] for row in participant['bookings']}
+                participant['bookings'].extend({
+                    'id': booking.pk, 'date': str(booking.date),
+                    'start_time': str(booking.start_time)[:5], 'end_time': str(booking.end_time)[:5],
+                } for booking in evidence_bookings(member) if booking.pk not in known)
+                participant['bookings'].sort(key=lambda row: (row['date'], row['start_time'], row['id']))
+                # Each pair is one logical place, although it keeps separate forms.
+                keys = {(reservation.pk, row.logical_member_id) for row in member.live_lesson_origins
+                        if row.booking.reservation_id == reservation.pk}
+                if keys - participant_seen:
+                    participant['student_names'].append(member.display_name)
+                    participant['student_count'] += len(keys - participant_seen)
+                    participant_seen.update(keys)
+            else:
+                participant['student_names'].append(member.display_name)
+                participant['student_count'] += 1
 
         evaluations = CourseEvaluation.objects.filter(
             Q(member__user=request.user) | Q(member__guardian=request.user),
@@ -3688,7 +3764,7 @@ class MemberCenterAPI(APIView):
 
         if action == 'update_pre_course_form':
             Client.objects.select_for_update().get(pk=tenant.pk)
-            places = MemberDetail.objects.live().filter(
+            places = evidence_members().filter(
                 Q(user=request.user) | Q(guardian=request.user),
                 id=request.data.get('member_id'),
                 reservation__group__client=tenant,
@@ -4164,7 +4240,7 @@ class ParticipantInvitationAPI(APIView):
 
 
 def member_notification_queryset(tenant, user):
-    member_groups = MemberDetail.objects.live().filter(
+    member_groups = evidence_members().filter(
         Q(user=user) | Q(guardian=user), reservation__group__client=tenant,
     ).exclude(reservation__status='deleted').values('reservation__group_id')
     return NotificationDelivery.objects.filter(
@@ -4214,6 +4290,16 @@ class MemberNotificationsAPI(APIView):
                         )
                     notice_active = visible_course.exists()
                     action_path = f'/membership/pre-course-forms?reservation={reminder_reservation}' if notice_active else ''
+                    if not notice_active:
+                        links = live_origins().filter(original_reservation_id=reminder_reservation, revision__group=group)
+                        if group.user_id != request.user.pk:
+                            links = links.filter(Q(original_member__user=request.user) | Q(original_member__guardian=request.user))
+                        linked_courses = set(links.values_list('booking__reservation_id', flat=True))
+                        if linked_courses:
+                            notice_active = True
+                            action_path = '/membership/pre-course-forms'
+                            if len(linked_courses) == 1:
+                                action_path += f'?reservation={next(iter(linked_courses))}'
                 if payload.get('amendment_notice'):
                     from .amendment_notifications import amendment_delivery_is_current
                     notice_active=amendment_delivery_is_current(delivery)

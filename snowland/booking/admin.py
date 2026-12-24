@@ -6,11 +6,14 @@ from django.db.models import FileField
 from django.forms.models import BaseInlineFormSet
 
 from .evaluation_display_names import set_evaluation_display_name
+from .lesson_member_origins import has_member_origins, has_reconciled_lessons
 from .media_files import PrivateCourseMediaStorage
 from .models import (
     InsuranceLedgerEntry, InsurancePrepaidAccount, InsuranceReconciliation, Reservation, ReservationGroup,
 )
 from .order_archive import SCOPES
+
+STALE_MESSAGE = '此預約或堂次剛被其他操作變更，請重新整理頁面後再試'
 
 
 class ArchiveVisibilityFilter(admin.SimpleListFilter):
@@ -158,27 +161,6 @@ def _saved_field_names(model, form):
     ]
 
 
-class ReservationAdmin(ArchivedOrderAdmin):
-    form = RenderedValueGuardForm
-
-    def get_readonly_fields(self, request, obj=None):
-        # Billing resort decides revenue and the payment account; only the correction flow may write it.
-        return [*super().get_readonly_fields(request, obj), 'billing_resort', 'billing_resort_fixed']
-
-    def save_model(self, request, obj, form, change):
-        if not change:
-            return super().save_model(request, obj, form, change)
-        names = _saved_field_names(type(obj), form)
-        if not names:
-            return
-        # Only what was edited is written; the agreed receivable is recalculated
-        # only when a fee component or discount itself was edited.
-        if RESERVATION_FEE_FIELDS & set(names):
-            obj.save(update_fields=sorted({*names, 'total_fee', 'payment_amount'}))
-        else:
-            obj.save(update_fields=names, recalculate_fees=False)
-
-
 class ReservationInlineFormSet(BaseInlineFormSet):
     def save_existing(self, form, instance, commit=True):
         instance = form.save(commit=False)
@@ -198,6 +180,74 @@ class ReservationInline(admin.TabularInline):
 
     def get_queryset(self, request):
         return super().get_queryset(request).live()
+
+
+def lock_reservations(reservations, extra_groups=()):
+    """依併組的順序（客戶→訂單→預約）加鎖並重讀；預約與表單載入時不同就擋下。"""
+    from Client.models import Client
+    groups = [row.group for row in reservations] + list(extra_groups)
+    list(Client.objects.select_for_update().filter(pk__in={g.client_id for g in groups}).order_by('pk'))
+    rows = Reservation.all_objects.filter(pk__in={row.pk for row in reservations})
+    group_ids = {g.pk for g in groups} | set(rows.values_list('group_id', flat=True))
+    list(ReservationGroup.objects.select_for_update().filter(pk__in=group_ids).order_by('pk'))
+    current = {row.pk: (row.group_id, row.is_deleted) for row in rows.select_for_update().order_by('pk')}
+    if any(current.get(row.pk) != (row.group_id, row.is_deleted) for row in reservations):
+        raise forms.ValidationError(STALE_MESSAGE)
+
+
+class BookingAdminForm(forms.ModelForm):
+    def clean_reservation(self):
+        reservation = self.cleaned_data['reservation']
+        previous = self.instance.reservation if self.instance.pk else None
+        # 後台新增／修改頁本身是一個交易，鎖會留到存檔完成。
+        lock_reservations([row for row in (previous, reservation) if row])
+        # 併組不改預約的組別，而是把堂次改掛到另一筆預約，所以堂次也要重讀。
+        if previous and not type(self.instance).all_objects.filter(
+                pk=self.instance.pk, reservation_id=previous.pk).exists():
+            raise forms.ValidationError(STALE_MESSAGE)
+        if not previous or previous.pk != reservation.pk:
+            if previous and has_reconciled_lessons(previous):
+                raise forms.ValidationError('已核對學員的組別不能在此移出堂次，請由行政人工核對逐堂學員來源後處理')
+            if has_reconciled_lessons(reservation):
+                raise forms.ValidationError('已核對學員的組別須使用訂單「修改課程／人數與差額」逐一核對來源後新增堂次')
+        return reservation
+
+
+class ReservationAdminForm(RenderedValueGuardForm):
+    def clean_group(self):
+        group = self.cleaned_data['group']
+        if not self.instance.pk:
+            return group
+        lock_reservations([self.instance], [group])
+        if group.pk != self.instance.group_id and has_member_origins(
+                self.instance, {group.pk, self.instance.group_id}):
+            raise forms.ValidationError('有逐堂學員來源或已核對學員的組別不能在此變更所屬分組，請由行政人工核對逐堂學員來源後處理')
+        return group
+
+
+class ReservationAdmin(ArchivedOrderAdmin):
+    form = ReservationAdminForm
+
+    def get_readonly_fields(self, request, obj=None):
+        # Billing resort decides revenue and the payment account; only the correction flow may write it.
+        return [*super().get_readonly_fields(request, obj), 'billing_resort', 'billing_resort_fixed']
+
+    def save_model(self, request, obj, form, change):
+        if not change:
+            return super().save_model(request, obj, form, change)
+        names = _saved_field_names(type(obj), form)
+        if not names:
+            return
+        # Only what was edited is written; the agreed receivable is recalculated
+        # only when a fee component or discount itself was edited.
+        if RESERVATION_FEE_FIELDS & set(names):
+            obj.save(update_fields=sorted({*names, 'total_fee', 'payment_amount'}))
+        else:
+            obj.save(update_fields=names, recalculate_fees=False)
+
+
+class BookingAdmin(ArchivedOrderAdmin):
+    form = BookingAdminForm
 
 
 class PlatformArchiveAdmin(ArchivedOrderAdmin):
@@ -311,6 +361,10 @@ for scope in SCOPES:
             admin_class = ReservationAdmin
         elif scope.model._meta.model_name == 'memberdetail':
             admin_class = MemberDetailAdmin
+        elif scope.model._meta.model_name == 'booking':
+            admin_class = BookingAdmin
+        elif scope.model._meta.model_name == 'reservation':
+            admin_class = ReservationAdmin
         admin.site.register(scope.model, admin_class)
 
 

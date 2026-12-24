@@ -19,8 +19,9 @@ def ensure_reservation_members(reservation):
             filled_by='user', age_range='',
         ))
     if reservation.status == 'completed':
+        from .lesson_member_origins import members_for_booking
         for booking in reservation.bookings.live().all():
-            for member in members:
+            for member in members_for_booking(booking):
                 CourseEvaluation.objects.get_or_create(
                     booking=booking, member=member,
                     defaults={'coach': reservation.preferred_coach},

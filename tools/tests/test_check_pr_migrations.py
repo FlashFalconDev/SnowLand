@@ -108,6 +108,39 @@ class CheckPRMigrationsTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("編號 0001 重複", output)
 
+    def test_sync_accepts_unchanged_published_pair_with_one_leaf(self):
+        production = self.migration("0002_production", "0001_initial")
+        self.commit("production migration")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.git("checkout", "-qb", "bot", "HEAD^")
+        testing = self.migration("0002_testing", "0001_initial")
+        self.commit("testing migration")
+        self.git("update-ref", "refs/remotes/origin/bot", "HEAD")
+        self.git("checkout", "-qb", "candidate")
+        self.git(
+            "-c", "user.name=Migration Tests", "-c", "user.email=migrations@example.invalid",
+            "merge", "--no-ff", "--no-commit", "main",
+        )
+        self.commit("sync without graph merge")
+        status, output = self.check(self.body(production), base="bot")
+        self.assertEqual(status, 1)
+        self.assertIn("目前有 2 個", output)
+
+        merge = self.migration(
+            "0003_merge", dependencies="[('booking', '0002_production'), ('booking', '0002_testing')]",
+        )
+        self.commit("join migration histories")
+        self.assertEqual(self.check(self.body(production, merge), base="bot")[0], 0)
+        self.assertEqual(self.check(self.body(testing, merge), base="main")[0], 0)
+        self.git("update-ref", "refs/remotes/origin/bot", "HEAD")
+        self.assertEqual(self.check(self.body(testing, merge), base="main")[0], 0)
+
+        self.migration("0002_production", "0001_initial", operation="migrations.RunPython()")
+        self.commit("edit published migration")
+        status, output = self.check(self.body(production, merge), base="bot")
+        self.assertEqual(status, 1)
+        self.assertIn("編號 0002 重複", output)
+
     def test_rejects_fork_and_accepts_merge(self):
         self.git("checkout", "-qb", "candidate")
         left = self.migration("0002_left", "0001_initial")

@@ -16,6 +16,7 @@ from booking.group_qr_notifications import (
     GroupQRImageError, body_with_group_qr, notification_qr_name, send_inline_group_qr,
 )
 from booking.models import Booking, CourseEvaluation, NotificationDelivery, NotificationTemplate, Payment, ReservationGroup
+from booking.lesson_member_origins import members_for_booking
 from booking.operations import notification_template_matches_group, schedule_group_notifications
 from booking.order_recovery import recovered_courses_await_assignment
 from booking.order_testing import exclude_test_orders
@@ -56,7 +57,7 @@ class Command(BaseCommand):
         for group in completed_groups:
             for reservation in group.reservations.live().filter(status='completed'):
                 for booking in reservation.bookings.live().all():
-                    for member in reservation.members.live().all():
+                    for member in members_for_booking(booking):
                         if not CourseEvaluation.objects.filter(booking=booking, member=member).exists():
                             evaluation_count += 1
                             if not dry_run:

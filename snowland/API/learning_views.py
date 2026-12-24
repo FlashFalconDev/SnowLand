@@ -22,6 +22,7 @@ from booking.learning_portal import (
 )
 from booking.media_files import save_album_upload
 from booking.models import Booking, CourseAlbumAsset, CourseEvaluation, MemberDetail, Reservation
+from booking.lesson_member_origins import members_for_booking
 from booking.schedule_publication import visible_assignments
 from Client.tenant_settings import course_album_coach_delete_enabled
 from .admin_views import (
@@ -58,7 +59,7 @@ def manager_album_bookings(request):
 
 
 def album_response(request, booking, can_delete):
-    places = list(booking.reservation.members.live().select_related('learner', 'user').order_by('pk'))
+    places = list(members_for_booking(booking).select_related('learner', 'user').order_by('pk'))
     ids = {row.pk for row in places}
     return Response({'code': 200, 'data': {
         'photo_limit_bytes': settings.COURSE_MEDIA_MAX_PHOTO_BYTES,
@@ -158,7 +159,7 @@ class CoachCourseAlbumAPI(PayrollCsrfMixin, APIView):
         except ValueError as exc:
             return Response({'msg': str(exc)}, status=400)
         asset = get_object_or_404(booking.album_assets, pk=asset_id)
-        place = get_object_or_404(booking.reservation.members.live().select_for_update(), pk=member_id)
+        place = get_object_or_404(members_for_booking(booking).select_for_update(), pk=member_id)
         if request.data['tagged']:
             asset.tagged_members.add(place)
         else:

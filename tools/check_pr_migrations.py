@@ -76,6 +76,31 @@ def tier_hint(tree):
     return "確認是否符合 Tier 1，需核對實際 DDL 與舊版相容性"
 
 
+def migration_blobs(ref, paths, cwd):
+    entries = git("ls-tree", "-r", "-z", ref, "--", *paths, cwd=cwd).decode("utf-8")
+    blobs = {}
+    for entry in entries.split("\0"):
+        if entry:
+            metadata, path = entry.split("\t", 1)
+            blobs[path] = metadata.split()[2]
+    return blobs
+
+
+def is_published_pair(paths, cwd):
+    """A sync can retain two immutable migrations with the same numeric prefix."""
+    if len(paths) != 2:
+        return False
+    try:
+        production = migration_blobs("refs/remotes/origin/main", paths, cwd)
+        testing = migration_blobs("refs/remotes/origin/bot", paths, cwd)
+    except subprocess.CalledProcessError:
+        return False
+    if not production or not testing or production.keys() | testing.keys() != set(paths):
+        return False
+    current = migration_blobs("HEAD", paths, cwd)
+    return all(current.get(path) == blob for branch in (production, testing) for path, blob in branch.items())
+
+
 def check_graph(paths, new_paths, app, cwd):
     errors = []
     warnings = []
@@ -99,7 +124,11 @@ def check_graph(paths, new_paths, app, cwd):
         except (SyntaxError, ValueError, StopIteration) as error:
             warnings.append(f"{path} 的相依性無法解析（{error or '找不到 Migration 類別'}）")
     for number, duplicates in sorted(numbered.items()):
-        if len(duplicates) > 1 and new_paths.intersection(duplicates):
+        if (
+            len(duplicates) > 1
+            and new_paths.intersection(duplicates)
+            and not is_published_pair(duplicates, cwd)
+        ):
             errors.append(f"{app} 的 migration 編號 {number:04d} 重複：{', '.join(duplicates)}")
     if warnings:
         warnings.append(f"{app} 的 migration leaf 待人工核對")
