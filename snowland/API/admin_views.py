@@ -2128,7 +2128,17 @@ class OrderAdminViewSet(ModelViewSet):
         group=self.get_object()
         serializer=AmendmentQuoteInput(data=request.data)
         serializer.is_valid(raise_exception=True)
-        result=quote_order_amendment(group,serializer.validated_data,request.user)
+        from .order_amendment_coach_conflicts import AmendmentCoachConflict, log_blocked_coaches
+        try:
+            result=quote_order_amendment(group,serializer.validated_data,request.user)
+        except AmendmentCoachConflict as error:
+            log_blocked_coaches(phase='preview', actor_id=request.user.pk, order_id=group.pk, blocked=[error.blocked_coach])
+            raise
+        blocked = [
+            {'coach_id': availability['conflict_coach_id'], 'lessons': availability['coach_conflicts']}
+            for item in result['items'] if (availability := item['coach_availability']) and availability.get('coach_conflicts')
+        ]
+        log_blocked_coaches(phase='preview', actor_id=request.user.pk, order_id=group.pk, blocked=blocked)
         result['closure_warnings'] = amendment_closure_warnings(group, result['items'])
         from .fee_backfill_mask import can_view_fee_backfill, mask_quote
         if not can_view_fee_backfill(request.user, request.tenant):
@@ -2213,7 +2223,12 @@ class OrderAdminViewSet(ModelViewSet):
         SessionAuthentication().enforce_csrf(request)
         require_amendment_fee_permissions(request, request.data)
         serializer=AmendmentConfirmInput(data=request.data);serializer.is_valid(raise_exception=True)
-        row,duplicate=confirm_order_amendment(request,kwargs['pk'],serializer.validated_data,self.get_queryset())
+        from .order_amendment_coach_conflicts import AmendmentCoachConflict, log_blocked_coaches
+        try:
+            row,duplicate=confirm_order_amendment(request,kwargs['pk'],serializer.validated_data,self.get_queryset())
+        except AmendmentCoachConflict as error:
+            log_blocked_coaches(phase='confirm', actor_id=request.user.pk, order_id=kwargs['pk'], blocked=[error.blocked_coach])
+            raise
         from booking.amendment_notifications import deliver_amendment_notice
         deliver_amendment_notice(row)
         from .fee_backfill_mask import can_view_fee_backfill
@@ -5474,6 +5489,12 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
     serializer_class = BookingScheduleAdminSerializer
     permission_classes = [IsTenantManager]
 
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        profile = staff_profile(self.request.user, getattr(self.request, 'tenant', None))
+        context['campus_order_viewer'] = bool(profile and profile.role in ('campus_manager', 'campus_principal'))
+        return context
+
     def _visible_date_bounds(self):
         start, end = _query_date_bounds(self.request)
         profile = staff_profile(self.request.user, getattr(self.request, 'tenant', None))
@@ -5520,7 +5541,13 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
         qs = _with_current_schedule_payment(qs, 'reservation__group_id', unpaid_scope=unassigned_courses)
         profile = staff_profile(self.request.user, tenant)
         if not (profile and profile.role in ('campus_manager', 'campus_principal')):
-            qs = qs.annotate(is_unpaid=Q(_schedule_payment_status='unpaid'))
+            qs = qs.annotate(is_unpaid=Q(_schedule_payment_status='unpaid')).prefetch_related(
+                Prefetch(
+                    'reservation__group__payments',
+                    queryset=Payment.objects.live().only('reservation_group_id', 'DataJSON').order_by('-created_at', '-pk')[:1],
+                    to_attr='payments_by_recency',
+                ),
+            )
         if _campus_ids(self.request) and (
             not self.request.can_view_all_campuses or self.request.selected_campus_id is not None
         ):

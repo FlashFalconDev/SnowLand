@@ -47,6 +47,7 @@ from booking.insurance_identity import (
     insurance_id_ready, insurance_id_valid, mask_id_number, normalize_id_number,
 )
 from .admin_permissions import can_correct_insurance_id, user_has_admin_permission
+from .fee_backfill_mask import backfill_scope, can_view_fee_backfill, is_backfilled, mask_snapshot, revision_reason
 from .order_scheduling import (
     deferred_import_designation, designated_coach_assignment, designated_restore_eligible,
     import_manual_assignments, is_unassigned_designation,
@@ -1770,6 +1771,10 @@ def _order_course_category_fields(reservation, tenant_id):
     return {'course_category_id': None, 'course_category_name': None}
 
 
+def _campus_order_student_alias(order):
+    return (order.user.first_name if order.user else order.name) or '學員'
+
+
 class CampusManagerOrderSerializer(serializers.ModelSerializer):
     """校區主管與校長僅取得排課必需的訂單資訊。"""
     sn = serializers.SerializerMethodField()
@@ -1802,9 +1807,7 @@ class CampusManagerOrderSerializer(serializers.ModelSerializer):
         return f'{obj.created_at:%Y%m%d}-{obj.id:04d}' if obj.created_at else f'00000000-{obj.id:04d}'
 
     def get_student_alias(self, obj):
-        if obj.user:
-            return obj.user.first_name or '學員'
-        return obj.name or '學員'
+        return _campus_order_student_alias(obj)
 
     def get_number_of_people(self, obj):
         visible_reservation_ids = {reservation.id for reservation, _ in self._visible_bookings(obj)}
@@ -1847,6 +1850,20 @@ class CampusManagerOrderSerializer(serializers.ModelSerializer):
                 'age_ranges': [member.get_age_range_display() for member in members],
             })
         return sessions
+
+
+def _order_display_name(order, account_name):
+    contact = order.booking_contact if isinstance(order.booking_contact, dict) else {}
+    # Use the historical payment contact when it was loaded with the order.
+    if not contact and hasattr(order, 'payments_by_recency'):
+        payment = order.latest_live_payment()
+        payload = payment.DataJSON if payment and isinstance(payment.DataJSON, dict) else {}
+        legacy = payload.get('contact', {})
+        contact = legacy if isinstance(legacy, dict) else {}
+    for value in (contact.get('name'), order.name, account_name):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return '訪客'
 
 
 class OrderAdminSerializer(serializers.ModelSerializer):
@@ -1926,6 +1943,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
     def get_revisions(self, obj):
         is_detail = self.context.get('order_detail') or getattr(self.context.get('view'), 'action', '') == 'retrieve'
         include_negotiation = can_view_resort_negotiation(self.context)
+        scope = _hidden_backfill_scope(self.context, obj)
         revisions = obj.revisions.all()
         if not is_detail:
             revisions = revisions[:20]
@@ -1935,14 +1953,14 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                 'version': revision.version,
                 'change_type': revision.change_type,
                 'difference_amount': revision.difference_amount,
-                'reason': revision.reason,
+                'reason': revision_reason(revision, scope),
                 'created_at': revision.created_at,
                 **({'created_by_name': revision.snapshot.get('test_actor_name', '')}
                    if revision.change_type in ('mark_test', 'unmark_test') else {}),
                 **({'adjustment_details': details}
                    if (details := console_adjustment_details(revision, include_negotiation)) is not None else {}),
                 **({'snapshot': console_revision_snapshot(
-                    revision, include_negotiation, _hidden_backfill_scope(self.context, obj))} if is_detail else {}),
+                    revision, include_negotiation, scope)} if is_detail else {}),
             }
             for revision in revisions
         ]
@@ -1974,18 +1992,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         return (obj.user.get_full_name() or obj.user.username) if obj.user else (obj.name or '訪客')
 
     def get_display_name(self, obj):
-        # 列表用：順序與詳情「聯絡人姓名」一致。舊單 booking_contact 為空時才讀已預載的付款聯絡人；
-        # 沒有預載（payments_by_recency）就不讀，避免多查 DB。
-        contact = obj.booking_contact if isinstance(obj.booking_contact, dict) else {}
-        if not contact and hasattr(obj, 'payments_by_recency'):
-            payment = obj.latest_live_payment()
-            payload = payment.DataJSON if payment and isinstance(payment.DataJSON, dict) else {}
-            legacy = payload.get('contact', {})
-            contact = legacy if isinstance(legacy, dict) else {}
-        for value in (contact.get('name'), obj.name):
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-        return self.get_user_name(obj).strip() or '訪客'
+        return _order_display_name(obj, self.get_user_name(obj))
 
     def get_user_email(self, obj):
         if obj.user:
@@ -2016,7 +2023,6 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         scope = _hidden_backfill_scope(self.context, obj)
         for r in sorted(_live_order_reservations(obj), key=lambda reservation: reservation.pk):
             bookings = list(r.bookings.live().all())
-            from .fee_backfill_mask import is_backfilled
             hide_split = is_backfilled(scope, r.pk, [booking.pk for booking in bookings])
             item = {
                 'id': r.id,
@@ -2169,14 +2175,11 @@ IMPORT_AUDIT_FIELDS = frozenset({'import_predecessor_ids', 'import_source_order_
 
 def _hidden_backfill_scope(context, group):
     """The group's fee backfills, for viewers without order_payments; computed once per serializer."""
-    from .fee_backfill_mask import backfill_scope, can_view_fee_backfill
-
-    request = context.get('request')
-    if request and can_view_fee_backfill(request.user, getattr(request, 'tenant', None)):
-        return None
     cache = context.setdefault('_backfill_scope', {})
     if group.pk not in cache:
-        cache[group.pk] = backfill_scope(group)
+        request = context.get('request')
+        can_view_split = request and can_view_fee_backfill(request.user, getattr(request, 'tenant', None))
+        cache[group.pk] = None if can_view_split else backfill_scope(group)
     return cache[group.pk]
 
 
@@ -2198,11 +2201,9 @@ def console_adjustment_details(revision, include_negotiation):
 
 
 def console_revision_snapshot(revision, include_negotiation=False, backfill_scope=None):
-    from .fee_backfill_mask import mask_snapshot
-
     snapshot = mask_snapshot(
         {key: value for key, value in revision.snapshot.items() if key not in IMPORT_AUDIT_FIELDS},
-        revision.version, backfill_scope,
+        backfill_scope,
     )
     if console_adjustment_details(revision, include_negotiation) is None:
         snapshot.pop('adjustment_details', None)
@@ -2211,11 +2212,15 @@ def console_revision_snapshot(revision, include_negotiation=False, backfill_scop
 
 class OrderRevisionAdminSerializer(serializers.ModelSerializer):
     snapshot = serializers.SerializerMethodField()
+    reason = serializers.SerializerMethodField()
 
     def get_snapshot(self, obj):
         return console_revision_snapshot(
             obj, can_view_resort_negotiation(self.context), _hidden_backfill_scope(self.context, obj.group),
         )
+
+    def get_reason(self, obj):
+        return revision_reason(obj, _hidden_backfill_scope(self.context, obj.group))
 
     created_by_name = serializers.CharField(source='created_by.username', read_only=True, default='')
 
@@ -2608,11 +2613,12 @@ class InsuranceRecordDetailAdminSerializer(InsuranceRecordAdminSerializer):
     def get_document_history(self, obj):
         history = []
         mask = self.context['request'].tenant.internal_code == 'snowland'
-        for row in obj.course_document_revisions.select_related('revision').order_by('-pk'):
+        for row in obj.course_document_revisions.select_related('revision__group').order_by('-pk'):
             snapshot = row.snapshot
             if mask and 'insurance_data' in snapshot:
                 snapshot = {**snapshot, 'insurance_data': masked_insurance_data(snapshot['insurance_data'])}
-            history.append({'id': row.pk, 'created_at': row.created_at, 'reason': row.revision.reason,
+            scope = _hidden_backfill_scope(self.context, row.revision.group)
+            history.append({'id': row.pk, 'created_at': row.created_at, 'reason': revision_reason(row.revision, scope),
                             'version': row.revision.version, 'snapshot': snapshot})
         return history
 
@@ -3143,6 +3149,7 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
     order_number = serializers.CharField(source='reservation.group.order_number', read_only=True, default='')
     sn = serializers.SerializerMethodField()
     user_name = serializers.SerializerMethodField()
+    orderer_name = serializers.SerializerMethodField()
     resort = serializers.CharField(source='reservation.resort.display_name', read_only=True, default='')
     campus_name = serializers.CharField(source='reservation.group.campus.name', read_only=True, default='')
     campus_is_active = serializers.BooleanField(source='reservation.group.campus.is_active', read_only=True, default=True)
@@ -3158,7 +3165,7 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
             'id', 'reservation_id', 'group_id', 'order_number', 'sn', 'date', 'start_time', 'end_time',
             'course_name', 'coach_name', 'coach_id', 'ability_level', 'is_preferred_coach', 'user_name', 'resort', 'campus_name', 'campus_is_active',
             'number_of_people', 'is_scheduled', 'preferred_coach_unassigned', 'is_unpaid', 'status', 'event_type',
-            'service_type', 'equipment', 'discipline',
+            'service_type', 'equipment', 'discipline', 'orderer_name',
         ]
         read_only_fields = fields
 
@@ -3203,6 +3210,14 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
             return (user.get_full_name() or user.username) if user else (obj.reservation.group.name or '')
         except Exception:
             return ''
+
+    def get_orderer_name(self, obj):
+        group = obj.reservation.group if obj.reservation else None
+        if not group:
+            return ''
+        if self.context.get('campus_order_viewer'):
+            return _campus_order_student_alias(group)
+        return _order_display_name(group, self.get_user_name(obj))
 
     def get_status(self, obj):
         if obj.reservation and obj.reservation.status == 'completed':

@@ -57,9 +57,11 @@ export default function CoachScheduleTable({ coaches, leaves, bookings, days, co
                       : booking.is_preferred_coach ? 'bg-orange-100 text-orange-900 dark:bg-orange-900/40 dark:text-orange-200' : 'bg-violet-100 text-violet-900 dark:bg-violet-900/40 dark:text-violet-200'
                     const orderDay = getOrderDayBadge(booking)
                     const disciplineLabel = booking.discipline && booking.event_type === 'course' ? DISCIPLINE_LABEL[toDiscipline(booking.discipline)] : ''
-                    const orderNumber = booking.sn || booking.order_number
+                    const ordererName = booking.event_type === 'course' ? booking.orderer_name : undefined
+                    const orderNumber = booking.event_type === 'course' ? booking.sn || booking.order_number : undefined
                     return <button type="button" key={booking.id} onClick={() => onOpenOrder(booking)}
-                      aria-label={`${day.dateStr} ${row.name} ${booking.start_time.slice(0,5)} ${label}${disciplineLabel ? ` ${disciplineLabel}` : ''}${booking.is_unpaid ? ' 未付款' : ''}${orderDay ? ` ${orderDay.label}` : ''} 查看訂單`}
+                      aria-label={`${day.dateStr} ${row.name} ${booking.start_time.slice(0,5)} ${label}${disciplineLabel ? ` ${disciplineLabel}` : ''}${booking.is_unpaid ? ' 未付款' : ''}${orderDay ? ` ${orderDay.label}` : ''}${ordererName ? ` ${ordererName}` : ''} 查看訂單`}
+                      title={orderNumber}
                       className={`block min-h-11 w-full break-words rounded-lg p-2 text-left text-xs leading-5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-500 ${colors}`}
                       style={{ borderLeft: orderDay ? `3px solid ${orderDay.color}` : undefined }}>
                       <span className="flex flex-wrap items-center gap-x-1 gap-y-0.5 font-semibold">
@@ -70,7 +72,7 @@ export default function CoachScheduleTable({ coaches, leaves, bookings, days, co
                       <span className="block">{booking.resort} · {booking.number_of_people} 人</span>
                       {booking.is_unpaid && <span className="block font-semibold">未付款</span>}
                       {orderDay && <span className={`mt-1 inline-block ${ORDER_DAY_BADGE_CLASS}`}>{orderDay.label}</span>}
-                      {orderDay && orderNumber && <span className="block truncate" title={orderNumber}>{orderNumber}</span>}
+                      {ordererName && <span className="block max-w-36 truncate">{ordererName}</span>}
                     </button>
                   })}
                   {!onLeave && dayBookings.length === 0 && <p className="py-2 text-xs text-gray-400 dark:text-gray-500">— 未排課</p>}
