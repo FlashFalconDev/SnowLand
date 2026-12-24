@@ -228,6 +228,9 @@ class Command(BaseCommand):
 
     def _transmit(self, delivery, now):
         """Render and send one delivery that already passed every check, then record sent or failed."""
+        from booking import payment_confirmation_fields as managed
+        if managed.applies(delivery.template):
+            return 0, 0  # Only the worker that won the payment claim may bring it to SMTP.
         try:
             # Tenant templates can mention insurance even when the only outstanding
             # document for this recipient is an exempt learner's waiver.
@@ -235,7 +238,7 @@ class Command(BaseCommand):
                 subject = '課前聲明書待完成提醒'
                 body = '您的課前聲明書尚未完成。請登入會員專區，在課前資料頁閱讀並簽署聲明書。'
             else:
-                subject = self._render(delivery.template.subject, delivery)
+                subject = self._render(delivery.template.subject, delivery, part='subject')
                 body = self._render(delivery.template.body, delivery)
             body = body_with_group_qr(body, delivery)
             if notification_qr_name(delivery):
@@ -278,10 +281,76 @@ class Command(BaseCommand):
             delivery.save(update_fields=['status', 'error_message'])
             return 0, 1
 
+    def _transmit_payment_email(self, claimed, now):
+        from Client.email_policy import bcc_from_policy
+        from booking.email_dispatch import INELIGIBLE_ERROR
+        from booking import payment_confirmation_fields as managed
+
+        claim = NotificationDelivery.all_objects.filter(pk=claimed.pk, status='sending', is_deleted=False)
+        try:
+            delivery = managed.payment_email_snapshot(claimed.pk, 'sending')
+            if delivery is None:
+                return 0, 0
+            reason = managed.payment_email_ineligible(delivery)
+            if (delivery.group_id != claimed.group_id or delivery.template_id != claimed.template_id
+                    or delivery.recipient != claimed.recipient or delivery.scheduled_at != claimed.scheduled_at
+                    or (delivery.payload or {}).get('payment_confirmed_at_us')
+                    != (claimed.payload or {}).get('payment_confirmed_at_us')
+                    or reason or delivery.group.client_id != claimed.group.client_id):
+                cancelled = claim.update(status='cancelled', error_message=f'{INELIGIBLE_ERROR}:{reason}' if reason else '')
+                if reason in {'order_gone', 'order_cancelled', 'payment_not_paid'}:
+                    self.skipped += cancelled
+                return 0, 0
+            bcc = bcc_from_policy(getattr(delivery.group.client, 'email_policy', None), managed.EVENT, delivery.recipient)
+            delivery._confirmed_customer_name = managed.name_for_handoff(delivery, bcc)
+            subject = self._render(delivery.template.subject, delivery, part='subject')
+            body = self._render(delivery.template.body, delivery)
+            message = EmailMessage(subject or 'SnowLand 通知', body, to=[delivery.recipient], bcc=bcc)
+        except Exception as exc:
+            return self._payment_email_failed(claim, claimed, exc)
+
+        # All pre-send work has completed. A concurrent cancellation can win the
+        # database update even when the mail server accepts this message.
+        try:
+            if send_tenant_email(message, client_id=delivery.group.client_id, track_outcome=True) != 1:
+                raise EmailSettingsError('smtp_not_accepted')
+        except EmailSettingsError as exc:
+            if exc.code != 'smtp_result_unknown':
+                return self._payment_email_failed(claim, claimed, exc)
+            record_email_failure(claimed.group.client_id, managed.EVENT, exc)
+            return 0, 1
+        except Exception as exc:
+            record_email_failure(claimed.group.client_id, managed.EVENT, exc)
+            return 0, 1
+
+        payload = dict(delivery.payload or {})
+        if bcc:
+            payload['bcc'] = bcc
+        else:
+            payload.pop('bcc', None)
+        try:
+            updated = claim.update(status='sent', sent_at=now, error_message='', payload=payload)
+        except Exception as exc:
+            # The committed claim remains in place even when acceptance cannot be recorded.
+            record_email_failure(claimed.group.client_id, managed.EVENT, exc)
+            return 0, 1
+        if updated:
+            delivery.payload = payload
+            try:
+                self._sync_email_in_app(delivery, subject, body, now)
+            except Exception as exc:
+                record_email_failure(claimed.group.client_id, 'payment_confirmed_in_app', exc)
+        return 1, 0
+
+    @staticmethod
+    def _payment_email_failed(claim, delivery, exc):
+        code = record_email_failure(delivery.group.client_id, 'payment_confirmed', exc)
+        return 0, claim.update(status='failed', error_message=code)
+
     @staticmethod
     @transaction.atomic
     def _sync_email_in_app(delivery, subject, body, now):
-        # The caller holds the source delivery lock. Keep a separate read state for each account.
+        # The source delivery has been recorded as sent. Keep a separate read state for each account.
         for user_id in email_notification_account_ids(delivery):
             recipient = str(user_id)
             if NotificationDelivery.objects.filter(template=delivery.template, group=delivery.group,
@@ -290,11 +359,21 @@ class Command(BaseCommand):
             member_subject, member_body = subject, body
             participant = user_id != delivery.group.user_id
             payload = delivery.payload or {}
-            if participant and payload.get('audience') != 'participant' and not payload.get('waiver_only'):
+            from booking import payment_confirmation_fields as managed
+            if managed.applies(delivery.template):
+                # In-app copies never carry the confirmed name (it was confirmed for the Email recipient only).
+                member_delivery = copy(delivery)
+                member_delivery._suppress_customer_name = True
+                if participant:
+                    member_delivery.payload = {**payload, 'audience': 'participant'}
+                member_subject = Command._render(delivery.template.subject, member_delivery, part='subject')
+                member_body = Command._render(delivery.template.body, member_delivery)
+                member_body = body_with_group_qr(member_body, member_delivery)
+            elif participant and payload.get('audience') != 'participant' and not payload.get('waiver_only'):
                 # A shared contact email can represent several bound accounts; each gets their own greeting.
                 member_delivery = copy(delivery)
                 member_delivery.payload = {**(delivery.payload or {}), 'audience': 'participant'}
-                member_subject = Command._render(delivery.template.subject, member_delivery)
+                member_subject = Command._render(delivery.template.subject, member_delivery, part='subject')
                 member_body = Command._render(delivery.template.body, member_delivery)
                 member_body = body_with_group_qr(member_body, member_delivery)
             NotificationDelivery.objects.create(template=delivery.template, group=delivery.group,
@@ -332,7 +411,8 @@ class Command(BaseCommand):
         return True
 
     @staticmethod
-    def _render(text, delivery):
+    def _render(text, delivery, part='body'):
+        from booking import payment_confirmation_fields as managed
         from booking.payment_access import payment_url_for_group
 
         payment_url = ''
@@ -354,6 +434,17 @@ class Command(BaseCommand):
             'payment_url': payment_url,
         }
         rendered = str(text or '')
+        if managed.applies(delivery.template):
+            # Only school-managed payment_confirmed Email: these two fields follow the template's own flags.
+            rendered = managed.render_fields(rendered, delivery, part=part)
+            if part == 'body':
+                rows = managed.managed_rows(delivery, delivery.template.subject, delivery.template.body)
+                if rows:
+                    rendered = '\n'.join(rows) + '\n\n' + rendered
+            values.pop('order_number'), values.pop('customer_name')
+        elif delivery.template.event == managed.EVENT and delivery.template.channel == 'in_app':
+            rendered = managed.remove_customer_name(rendered)
+            values.pop('customer_name')
         for key, value in values.items():
             rendered = rendered.replace('{' + key + '}', str(value))
         return rendered

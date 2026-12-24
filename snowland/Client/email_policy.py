@@ -197,24 +197,28 @@ def bcc_for(client_id, event, to_email=''):
         return []
     try:
         row = ClientEmailPolicy.objects.filter(client_id=client_id).first()
-        if not row or not isinstance(row.copy_emails, list):
-            return []
-        events = row.copy_events if isinstance(row.copy_events, dict) else {}
-        if events.get(event, True) is False:
-            return []
-        recipients = {str(a).strip().lower() for a in (to_email if isinstance(to_email, (list, tuple)) else [to_email])}
-        result = []
-        for item in row.copy_emails[:MAX_ADDRESSES]:
-            try:
-                addresses = clean_addresses([item], 'copy_emails')
-            except PolicyError:
-                continue  # 壞地址略過，不影響客人的信
-            for address in addresses:
-                if address not in recipients and address not in result:
-                    result.append(address)
-        return result
+        return bcc_from_policy(row, event, to_email)
     except Exception:
         return []
+
+
+def bcc_from_policy(row, event, to_email):
+    if not row or not isinstance(row.copy_emails, list):
+        return []
+    events = row.copy_events if isinstance(row.copy_events, dict) else {}
+    if events.get(event, True) is False:
+        return []
+    recipients = {str(a).strip().lower() for a in (to_email if isinstance(to_email, (list, tuple)) else [to_email])}
+    result = []
+    for item in row.copy_emails[:MAX_ADDRESSES]:
+        try:
+            addresses = clean_addresses([item], 'copy_emails')
+        except PolicyError:
+            continue
+        for address in addresses:
+            if address not in recipients and address not in result:
+                result.append(address)
+    return result
 
 
 def parse_management_emails(value):

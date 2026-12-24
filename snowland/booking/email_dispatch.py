@@ -2,7 +2,7 @@
 import os
 from datetime import datetime
 
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Exists, OuterRef, Q
 
 from booking.management.commands.process_snowland_jobs import Command as JobCommand
@@ -32,9 +32,9 @@ def configured_not_before():
 class EmailOnlySender(JobCommand):
     """Reuses the existing send logic, narrowed to scheduled Email rows in a time window.
 
-    It never retries failed rows, and never creates reminders or touches orders. Each row is claimed
-    in a short locked transaction (re-checked, then marked ``sending`` and committed) and only then
-    sent with no lock held, so a row is sent at most once. A row left in ``sending`` (crash, timeout)
+    It never retries failed rows, and never creates reminders or touches orders. A payment email is
+    claimed with a conditional update and receives a fresh, unlocked snapshot before SMTP.
+    A row left in ``sending`` (crash, unknown result)
     is never sent again automatically; use ``stuck_count`` to list how many there are.
     """
     window_start = None  # inclusive lower bound on scheduled_at
@@ -101,7 +101,7 @@ class EmailOnlySender(JobCommand):
                         pk=delivery_id, status='scheduled', scheduled_at__gte=self.window_end).exists():
                     self.reclassified += 1  # re-scheduled to/after --before since the scan
                 return None
-            if delivery.template.channel != 'email':
+            if delivery.template.channel != 'email' or delivery.template.event == 'payment_confirmed':
                 return None
             if self.recheck is not None and not self.recheck(delivery):
                 self.reclassified += 1
@@ -132,6 +132,39 @@ class EmailOnlySender(JobCommand):
             delivery.save(update_fields=['status'])
             return delivery
 
+    def _claim_payment(self, delivery_id, now, dry_run):
+        from booking import payment_confirmation_fields as managed
+
+        delivery = self.candidate_queryset(now).filter(
+            pk=delivery_id, template__event=managed.EVENT, template__is_active=True,
+        ).select_related('group', 'template').first()
+        if delivery is None:
+            if self.window_end is not None and NotificationDelivery.objects.filter(
+                    pk=delivery_id, status='scheduled', scheduled_at__gte=self.window_end).exists():
+                self.reclassified += 1
+            return None
+        if self.recheck is not None and not self.recheck(delivery):
+            self.reclassified += 1
+            return None
+        if dry_run:
+            current = managed.payment_email_snapshot(delivery_id, 'scheduled')
+            if current is not None and not managed.payment_email_ineligible(current):
+                self.would_send += 1
+            elif current is not None:
+                self.skipped += 1
+            return None
+
+        # A direct UPDATE of one row owns the claim. Its commit must precede
+        # the final read and SMTP, even if a caller tries to nest the send.
+        if not connection.in_atomic_block and not transaction.get_autocommit():
+            raise transaction.TransactionManagementError('Payment email requires autocommit.')
+        with transaction.atomic(durable=True):
+            claimed = NotificationDelivery.all_objects.filter(
+                pk=delivery_id, status='scheduled', is_deleted=False, group_id=delivery.group_id,
+                template_id=delivery.template_id, scheduled_at=delivery.scheduled_at, recipient=delivery.recipient,
+            ).update(status='sending')
+        return delivery if claimed else None
+
     _bookkeeping_only = False
 
     def _transmit(self, delivery, now):
@@ -141,10 +174,17 @@ class EmailOnlySender(JobCommand):
         return super()._transmit(delivery, now)
 
     def _deliver_due(self, delivery_id, now, dry_run):
+        payment_email = NotificationDelivery.objects.filter(
+            pk=delivery_id, template__channel='email', template__event='payment_confirmed',
+        ).exists()
+        if payment_email:
+            delivery = self._claim_payment(delivery_id, now, dry_run)
+            return self._transmit_payment_email(delivery, now) if delivery is not None else (0, 0)
+
         delivery = self._claim(delivery_id, now, dry_run)
         if delivery is None:
             return 0, 0
-        return self._transmit(delivery, now)  # no transaction or order lock is held during SMTP
+        return self._transmit(delivery, now)  # The claim is committed before opening the transport.
 
     def run(self, now, *, dry_run=False, limit=200):
         """Return (sent_or_would_send, failed, skipped). Fails closed when no window start is set."""
