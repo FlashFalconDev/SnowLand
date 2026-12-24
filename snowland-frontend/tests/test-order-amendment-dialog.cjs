@@ -115,13 +115,25 @@ async function main(){
   upgrade.find(upgrade.render(), node => node.type === 'input' && node.props.value === '14:30').props.onChange({target: {value: '15:30'}})
   assert.equal(upgrade.state[1].courses[0].end_time, '15:30')
 
-  const clash = {message: '原教練與其他課程衝突', blocked: true, candidates: [{id: 22, name: '可排教練'}]}
+  const conflictDetails = [{lesson_number: 2, date: '2027-01-20', start_time: '09:00:00', end_time: '12:00:00',
+    reason_codes: ['other_booking', 'staff_link_hold']}]
+  const clash = {message: '原教練與其他課程衝突', blocked: true, candidates: [{id: 22, name: '可排教練'}],
+    coach_conflicts: conflictDetails}
   const quoteWithCoach = coach_availability => ({...quote, items: [{...quote.items[0], coach_availability}]})
   upgrade.setQuote(quoteWithCoach(clash))
   await upgrade.button('預覽差額').props.onClick()
   upgrade.state[4] = 'QA改全天'
   upgrade.state[5] = true
-  assert.match(renderMarkup(upgrade.render()), /原教練與其他課程衝突.*可排候補教練.*可排教練/)
+  const clashMarkup = renderMarkup(upgrade.render())
+  assert.match(clashMarkup, /原教練與其他課程衝突[\s\S]*可排候補教練.*可排教練/)
+  assert.match(clashMarkup, /第 2 堂｜2027-01-20 09:00–12:00｜教練已有其他課程、代客保留時段/)
+  const confirmClash = harness(states)
+  confirmClash.setFailure({response: {status: 409, data: {
+    detail: '時段已被占用', coach_conflicts: conflictDetails,
+  }}})
+  await confirmClash.button('確認保存修改').props.onClick()
+  assert.match(renderMarkup(confirmClash.render()), /第 2 堂｜2027-01-20 09:00–12:00｜教練已有其他課程、代客保留時段/)
+  assert.equal(confirmClash.button('確認保存修改').props.disabled, true)
   assert.equal(upgrade.button('確認保存修改').props.disabled, true)
   await upgrade.button('確認保存修改').props.onClick()
   assert.equal(upgrade.calls.length, 1)
