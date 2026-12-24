@@ -13,7 +13,7 @@ from Client.models import Client
 from Control.models import TenantStaffMembership
 from Resorts.models import Campus
 from booking.Newebpay import sha256_hash
-from booking.models import NewebpayMerchant, Payment
+from booking.models import NewebpayMerchant, NotificationDelivery, NotificationTemplate, Payment
 
 
 @override_settings(SNOWLAND_NEWEBPAY_SANDBOX_ENABLED=True)
@@ -113,13 +113,25 @@ class NewebpaySettingsTests(TestCase):
             pad(json.dumps({'Status': 'SUCCESS', 'Result': result}).encode(), 32)
         ).hex()
         signed = {'MerchantID': result['MerchantID'], 'TradeInfo': info, 'TradeSha': sha256_hash(info, key, iv)}
+        email = NotificationTemplate.objects.create(
+            client=self.tenant, event='payment_confirmed', channel='email', name='QA payment email',
+        )
+        site = NotificationTemplate.objects.create(
+            client=self.tenant, event='payment_confirmed', channel='in_app', name='QA payment site notice',
+        )
+        notices = NotificationDelivery.objects.filter(group=self.group, template__in=(email, site))
         route = '/call_back/NewebPay/?client_code=qa-pay&merchant_revision='
         self.assertEqual(self.client.post(route + str(NewebpayMerchant.objects.latest('pk').pk), signed).status_code, 400)
         self.payment.refresh_from_db()
         self.assertEqual(self.payment.status, 'unpaid')
-        self.assertEqual(self.client.post(route + str(merchant.pk), signed).status_code, 200)
+        self.assertFalse(notices.exists())
+        first = self.client.post(route + str(merchant.pk), signed)
+        self.assertEqual((first.status_code, first.content), (200, b'OK'))
         self.payment.refresh_from_db()
         self.assertEqual(self.payment.status, 'paid')
+        replay = self.client.post(route + str(merchant.pk), signed)
+        self.assertEqual((replay.status_code, replay.content), (200, b'OK'))
+        self.assertFalse(notices.exists())
 
     def test_unauthorized_users_cannot_configure_or_enable_an_order(self):
         self.set_shop()

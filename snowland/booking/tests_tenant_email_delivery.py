@@ -178,20 +178,28 @@ class TenantEmailDeliveryTests(SenderAssertions, TestCase):
         self.reservation.save(update_fields=['status'])
         payment = Payment.objects.create(reservation_group=self.group, user=self.user,
                                          status='unpaid', expires_at=now - timedelta(seconds=5))
+        self.group.arrangement_tracked = True
+        self.group.save(update_fields=['arrangement_tracked'])
         for event in ('order_created', 'payment_confirmed'):
             NotificationTemplate.objects.create(client=self.client_tenant, name=event, event=event,
                                                channel='email', subject='QA', body='QA')
             self.assertTrue(schedule_group_notifications(self.group, event))
-        send.side_effect = [RuntimeError('SMTP sensitive diagnostic'), 0]
-        with self.assertLogs('Client.outbound_email', 'WARNING') as logs:
-            call_command('process_snowland_jobs', stdout=StringIO())
+        from booking.email_dispatch import NOT_BEFORE_ENV
+
+        send.side_effect = RuntimeError('SMTP sensitive diagnostic')
+        start = (now - timedelta(hours=1)).isoformat()
+        with patch.dict('os.environ', {NOT_BEFORE_ENV: start}):
+            with self.assertLogs('Client.outbound_email', 'WARNING') as logs:
+                call_command('process_snowland_jobs', stdout=StringIO())
         payment.refresh_from_db()
         self.reservation.refresh_from_db()
         self.assertEqual(payment.status, 'expired')
         self.assertEqual(self.reservation.status, 'cancelled')
-        self.assertEqual(set(NotificationDelivery.objects.values_list('status', 'error_message')), {
-            ('failed', 'smtp_unavailable'), ('failed', 'smtp_not_accepted'),
-        })
+        result = dict(NotificationDelivery.objects.values_list('template__event', 'status'))
+        self.assertEqual(result, {'order_created': 'failed', 'payment_confirmed': 'scheduled'})
+        self.assertEqual(NotificationDelivery.objects.get(template__event='order_created').error_message,
+                         'smtp_unavailable')
+        send.assert_called_once()
         self.assert_transport(send)
         self.assertNotIn('SMTP sensitive diagnostic', ' '.join(logs.output))
 
@@ -212,12 +220,18 @@ class TenantEmailDeliveryTests(SenderAssertions, TestCase):
     def test_legacy_job_without_order_tenant_records_failure_before_network(self, send):
         template = NotificationTemplate.objects.create(client=self.client_tenant, name='QA', event='order_created',
                                                         channel='email', subject='QA', body='QA')
+        from booking.email_dispatch import NOT_BEFORE_ENV
+        from booking.tests_email_dispatch import first_arrangement
+
+        start = (timezone.now() - timedelta(hours=1)).isoformat()
+        payload = first_arrangement(self.group)
         self.group.client = None
         self.group.save(update_fields=['client'])
-        delivery = NotificationDelivery.objects.create(template=template, group=self.group,
+        delivery = NotificationDelivery.objects.create(template=template, group=self.group, payload=payload,
             scheduled_at=timezone.now(), recipient=self.user.email, status='scheduled')
-        with self.assertLogs('Client.outbound_email', 'WARNING') as logs:
-            call_command('process_snowland_jobs', stdout=StringIO())
+        with patch.dict('os.environ', {NOT_BEFORE_ENV: start}):
+            with self.assertLogs('Client.outbound_email', 'WARNING') as logs:
+                call_command('process_snowland_jobs', stdout=StringIO())
         delivery.refresh_from_db()
         self.assertEqual((delivery.status, delivery.error_message), ('failed', 'tenant_missing'))
         self.assertIn('type=order_created reason=tenant_missing', logs.output[0])

@@ -119,7 +119,13 @@ class Command(BaseCommand):
                 status='failed', template__event='shared_class_ready',
                 error_message__startswith='SNOWLAND_PUBLIC_PAYMENT_URL',
             )
-        return delivery_status
+        from booking.email_dispatch import (
+            automatic_order_created_filter, automatic_payment_confirmation_filter, configured_not_before,
+        )
+
+        start = configured_not_before()
+        return (delivery_status & automatic_payment_confirmation_filter(start)
+                & automatic_order_created_filter(start))
 
     @transaction.atomic
     def _deliver_due(self, delivery_id, now, dry_run):
@@ -134,6 +140,16 @@ class Command(BaseCommand):
         ).first()
         if delivery is None:
             return 0, 0
+        from booking.email_dispatch import EmailOnlySender, INELIGIBLE_ERROR
+
+        if delivery.template.channel == 'email' and delivery.template.event == 'payment_confirmed':
+            reason = EmailOnlySender.ineligible_reason(delivery)
+            if reason:
+                if not dry_run:
+                    delivery.status = 'cancelled'
+                    delivery.error_message = f'{INELIGIBLE_ERROR}:{reason}'
+                    delivery.save(update_fields=['status', 'error_message'])
+                return 0, 0
         return self._send_delivery(delivery, now, dry_run)
 
     def _send_delivery(self, delivery, now, dry_run):

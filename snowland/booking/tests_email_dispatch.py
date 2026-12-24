@@ -1,19 +1,30 @@
 import json
 import os
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import time, timedelta
 from io import StringIO
+from threading import Barrier
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from django.core import mail
 from django.core.management import call_command
-from django.test import TestCase, override_settings
+from django.db import connections
+from django.test import TestCase, TransactionTestCase, override_settings, skipUnlessDBFeature
 from django.utils import timezone
 
 from booking import tests_participant_notifications as fixtures
 from booking.models import Booking, NotificationDelivery, NotificationTemplate, Payment, Reservation, ReservationGroup
-from booking.email_dispatch import NOT_BEFORE_ENV, EmailOnlySender
+from booking.email_dispatch import NOT_BEFORE_ENV, AutomaticEmailSender, EmailOnlySender
+from booking.operations import payment_confirmation_timestamp
+
+
+def first_arrangement(group):
+    """Mark the order as first arranged now, and return the payload that binds a notice to it."""
+    arranged = timezone.now()
+    ReservationGroup.objects.filter(pk=group.pk).update(arrangement_tracked=True, first_arranged_at=arranged)
+    return {'first_arranged_at_us': payment_confirmation_timestamp(arranged)}
 
 
 @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
@@ -25,8 +36,9 @@ class DispatchBase(TestCase):
         template.days_before = 0
         template.is_active = active
         template.save()
+        payload = first_arrangement(self.group) if event == 'order_created' else {}
         return NotificationDelivery.objects.create(
-            template=template, group=self.group, recipient=self.owner.email,
+            template=template, group=self.group, recipient=self.owner.email, payload=payload,
             scheduled_at=timezone.now() - timedelta(days=age_days, minutes=1), status=status,
         )
 
@@ -63,6 +75,179 @@ class EmailDispatchTests(DispatchBase):
         old.refresh_from_db()
         self.assertEqual((old.status, len(mail.outbox)), ('scheduled', 0))
 
+    def test_rescheduled_old_order_emails_stay_queued(self):
+        from booking.operations import schedule_group_notifications
+
+        start = timezone.now() - timedelta(hours=1)
+        cases = (
+            ('order_created', 3, {}),
+            ('payment_confirmed', 0, {'old_context': True}),
+        )
+        for event, days_before, payload in cases:
+            with self.subTest(event=event):
+                row = self.make(event, age_days=2)
+                before = start - timedelta(seconds=1)
+                NotificationDelivery.objects.filter(pk=row.pk).update(created_at=before, payload=payload)
+                row.template.days_before = days_before
+                row.template.save(update_fields=['days_before'])
+
+                schedule_group_notifications(self.group, event)
+                row.refresh_from_db()
+                self.assertGreater(row.scheduled_at, start)
+                self.send(start=start.isoformat())
+                row.refresh_from_db()
+                self.assertEqual(row.status, 'scheduled')
+                self.assertIsNone(row.sent_at)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_recreated_email_matches_old_event_across_recipient_and_template(self):
+        from booking.operations import schedule_group_notifications
+
+        start = timezone.now() - timedelta(hours=1)
+        old = self.make('order_created', age_days=2)
+        NotificationDelivery.all_objects.filter(pk=old.pk).update(
+            created_at=start - timedelta(seconds=1), is_deleted=True,
+        )
+        old.template.is_active = False
+        old.template.save(update_fields=['is_active'])
+        self.group.booking_contact = {'email': 'updated@example.test'}
+        self.group.save(update_fields=['booking_contact'])
+        fixtures.ParticipantNotificationTests.template(self, 'order_created')
+        recreated, = schedule_group_notifications(self.group, 'order_created')
+        self.assertEqual(recreated.recipient, 'updated@example.test')
+        self.assertGreater(recreated.created_at, start)
+        payment_notice = self.make('payment_confirmed')
+        NotificationDelivery.objects.filter(pk=payment_notice.pk).update(payload={
+            'payment_confirmed_at_us': payment_confirmation_timestamp(start),
+        })
+
+        self.send(start=start.isoformat())
+
+        recreated.refresh_from_db()
+        payment_notice.refresh_from_db()
+        self.assertEqual(recreated.status, 'scheduled')
+        self.assertEqual(payment_notice.status, 'sent')
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_new_row_can_be_sent_at_exact_cutoff_in_another_zone(self):
+        start = timezone.now() - timedelta(hours=1)
+        row = self.make()
+        NotificationDelivery.objects.filter(pk=row.pk).update(created_at=start, scheduled_at=start)
+
+        self.send(start=start.astimezone(ZoneInfo('Asia/Taipei')).isoformat())
+
+        row.refresh_from_db()
+        self.assertEqual(row.status, 'sent')
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_recent_payment_event_timestamp_cannot_be_replaced_by_a_new_schedule(self):
+        from booking.operations import payment_confirmation_timestamp
+
+        start = timezone.now() - timedelta(hours=1)
+        overdue = self.make('payment_confirmed')
+        exact = self.make('payment_confirmed')
+        NotificationDelivery.objects.filter(pk=overdue.pk).update(payload={
+            'payment_confirmed_at_us': payment_confirmation_timestamp(start - timedelta(microseconds=1)),
+        })
+        NotificationDelivery.objects.filter(pk=exact.pk).update(payload={
+            'payment_confirmed_at_us': payment_confirmation_timestamp(start),
+        })
+
+        self.send(start=start.astimezone(ZoneInfo('Asia/Taipei')).isoformat())
+
+        overdue.refresh_from_db()
+        exact.refresh_from_db()
+        self.assertEqual((overdue.status, exact.status), ('scheduled', 'sent'))
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_old_paid_order_without_confirmation_event_is_blocked_by_both_senders(self):
+        from booking.management.commands.process_snowland_jobs import Command as JobCommand
+        from booking.operations import schedule_group_notifications
+
+        now = timezone.now()
+        start = now - timedelta(hours=1)
+        old = start - timedelta(days=1)
+        ReservationGroup.objects.filter(pk=self.group.pk).update(created_at=old, original_ordered_at=old)
+        Payment.objects.filter(pk=self.payment.pk).update(created_at=old, updated_at=now)
+        fixtures.ParticipantNotificationTests.template(self, 'payment_confirmed')
+        self.group.booking_contact = {'email': 'new-address@example.test'}
+        self.group.save(update_fields=['booking_contact'])
+        rebuilt, = schedule_group_notifications(self.group, 'payment_confirmed')
+        self.assertEqual(rebuilt.recipient, 'new-address@example.test')
+        self.assertNotIn('payment_confirmed_at_us', rebuilt.payload)
+        self.assertGreaterEqual(rebuilt.created_at, start)
+        check_time = timezone.now()
+        with patch.dict(os.environ, {NOT_BEFORE_ENV: start.isoformat()}):
+            job = JobCommand()
+            self.assertFalse(NotificationDelivery.objects.filter(job._due_status(), pk=rebuilt.pk).exists())
+            self.assertEqual(job._deliver_due(rebuilt.pk, check_time, False), (0, 0))
+        self.send(start=start.isoformat())
+        rebuilt.refresh_from_db()
+        self.assertEqual((rebuilt.status, len(mail.outbox)), ('scheduled', 0))
+
+    def test_first_order_notice_can_be_created_after_support_on_an_older_order(self):
+        start = timezone.now() - timedelta(hours=1)
+        ReservationGroup.objects.filter(pk=self.group.pk).update(created_at=start - timedelta(days=1))
+        notice = self.make('order_created')
+        self.send(start=start.isoformat())
+        notice.refresh_from_db()
+        self.assertEqual((notice.status, len(mail.outbox)), ('sent', 1))
+
+    def test_new_confirmation_is_sent_once_across_jobs_and_address_changes(self):
+        from booking.management.commands.process_snowland_jobs import Command as JobCommand
+        from booking.operations import schedule_group_notifications
+
+        start = timezone.now() - timedelta(hours=1)
+        event_at = timezone.now()
+        template = fixtures.ParticipantNotificationTests.template(self, 'payment_confirmed')
+        email, = schedule_group_notifications(self.group, 'payment_confirmed', payment_confirmed_at=event_at)
+        self.group.booking_contact = {'email': 'changed@example.test'}
+        self.group.save(update_fields=['booking_contact'])
+        self.assertEqual(schedule_group_notifications(
+            self.group, 'payment_confirmed', payment_confirmed_at=event_at,
+        ), [])
+        self.assertEqual(NotificationDelivery.objects.filter(group=self.group, template=template).count(), 1)
+        with patch.dict(os.environ, {NOT_BEFORE_ENV: start.isoformat()}):
+            job = JobCommand()
+            self.assertTrue(NotificationDelivery.objects.filter(job._due_status(), pk=email.pk).exists())
+            self.send(start=start.isoformat())
+            self.assertEqual(job._deliver_due(email.pk, timezone.now(), False), (0, 0))
+        email.refresh_from_db()
+        self.assertEqual((email.status, email.recipient, len(mail.outbox)), ('sent', self.owner.email, 1))
+
+    def test_ordinary_reminder_keeps_the_existing_schedule_cutoff(self):
+        start = timezone.now() - timedelta(hours=1)
+        row = self.make('pre_course')
+        NotificationDelivery.objects.filter(pk=row.pk).update(
+            created_at=start - timedelta(days=1), recipient=self.adult.email,
+        )
+
+        self.send(start=start.isoformat())
+
+        row.refresh_from_db()
+        self.assertEqual(row.status, 'sent')
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_locked_claim_rechecks_for_old_event_after_candidate_scan(self):
+        start = timezone.now() - timedelta(hours=1)
+        row = self.make()
+        original_deliver = EmailOnlySender._deliver_due
+
+        def add_old_history(sender, delivery_id, now, dry_run):
+            old = NotificationDelivery.all_objects.create(
+                group=self.group, template=row.template, recipient='historical@example.test',
+                scheduled_at=start - timedelta(days=1), status='cancelled',
+            )
+            NotificationDelivery.all_objects.filter(pk=old.pk).update(created_at=old.scheduled_at)
+            return original_deliver(sender, delivery_id, now, dry_run)
+
+        with patch.object(EmailOnlySender, '_deliver_due', add_old_history):
+            self.send(start=start.isoformat())
+
+        row.refresh_from_db()
+        self.assertEqual(row.status, 'scheduled')
+        self.assertEqual(len(mail.outbox), 0)
+
     def test_failed_not_retried_and_non_email_or_inactive_template_ignored(self):
         failed = self.make(status='failed')
         line = self.make(channel='line')
@@ -95,6 +280,9 @@ class EmailDispatchTests(DispatchBase):
         self.payment.save()
         self.make('order_created')
         paid_notice = self.make('payment_confirmed')
+        NotificationDelivery.objects.filter(pk=paid_notice.pk).update(payload={
+            'payment_confirmed_at_us': payment_confirmation_timestamp(timezone.now()),
+        })
         self.send()
         self.payment.refresh_from_db(); self.reservation.refresh_from_db()
         self.assertEqual(self.payment.status, 'unpaid')
@@ -210,6 +398,8 @@ class BacklogCommandTests(DispatchBase):
     def delivery_for(self, group, event='order_created'):
         d = self.make(event, age_days=30)
         NotificationDelivery.objects.filter(pk=d.pk).update(group=group)
+        if event == 'order_created':
+            first_arrangement(group)
         return d
 
     def test_default_dry_run_prints_counts_only_and_changes_nothing(self):
@@ -478,6 +668,46 @@ class BacklogCommandTests(DispatchBase):
         from django.core.management.base import CommandError
         with self.assertRaises(CommandError):
             self.backlog('--action=cancel')
+
+
+@skipUnlessDBFeature('has_select_for_update')
+class PaymentEmailClaimConcurrencyTests(TransactionTestCase):
+    setUp = fixtures.ParticipantNotificationTests.setUp
+    make = DispatchBase.make
+
+    def test_workers_that_scan_together_only_transmit_new_payment_once(self):
+        start = timezone.now() - timedelta(hours=1)
+        event_at = timezone.now() - timedelta(minutes=2)
+        old = self.make('payment_confirmed', age_days=2)
+        NotificationDelivery.objects.filter(pk=old.pk).update(created_at=old.scheduled_at)
+        row = NotificationDelivery.objects.create(
+            group=self.group, template=old.template, recipient=self.owner.email,
+            scheduled_at=event_at, payload={'payment_confirmed_at_us': payment_confirmation_timestamp(event_at)},
+        )
+        scanned = Barrier(2, timeout=10)
+
+        def scan_and_claim():
+            try:
+                sender = AutomaticEmailSender()
+                sender.window_start = start
+                now = timezone.now()
+                ids = list(sender.candidate_queryset(now).values_list('pk', flat=True))
+                scanned.wait()
+                return ids, sender._deliver_due(row.pk, now, dry_run=False)
+            finally:
+                connections.close_all()
+
+        with patch(
+            'booking.management.commands.process_snowland_jobs.send_tenant_email', return_value=1,
+        ) as transmit, ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: scan_and_claim(), range(2)))
+
+        self.assertEqual([ids for ids, _ in results], [[row.pk], [row.pk]])
+        self.assertCountEqual([result for _, result in results], [(1, 0), (0, 0)])
+        transmit.assert_called_once()
+        row.refresh_from_db()
+        old.refresh_from_db()
+        self.assertEqual((row.status, old.status), ('sent', 'scheduled'))
 
 
 class EmailCronFilesTests(TestCase):
