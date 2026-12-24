@@ -134,6 +134,9 @@ class ReservationGroup(SoftDeleteModel):
     currency_snapshot = models.JSONField(default=dict, blank=True, editable=False, verbose_name='成立時收款幣別與匯率')
     created_at = models.DateTimeField(auto_now_add=True, verbose_name='建立時間')
     original_ordered_at = models.DateTimeField(null=True, blank=True, verbose_name='原始訂購日期')
+    # Only checkout sets arrangement_tracked, so older orders can never claim a "first" arrangement.
+    arrangement_tracked = models.BooleanField(default=False, db_default=False, editable=False)
+    first_arranged_at = models.DateTimeField(null=True, blank=True, editable=False, verbose_name='首次安排時間')
 
     @property
     def effective_ordered_at(self):

@@ -2973,6 +2973,7 @@ class CreateReservationAPI(APIView):
             referral_user=staff_link.created_by if staff_link else None,
             source_ip=contact_info.get('source_ip'),
             source_country=contact_info.get('source_country', ''),
+            arrangement_tracked=True,
         )
 
         return group
