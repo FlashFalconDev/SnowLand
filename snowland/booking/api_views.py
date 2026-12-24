@@ -31,6 +31,7 @@ from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from collections import deque
 from datetime import datetime, time as dt_time, timedelta
 import logging
+import re
 from pathlib import Path
 from traceback import extract_tb
 from uuid import UUID
@@ -1027,8 +1028,9 @@ class SiteContentListAPI(APIView):
                 'gtm_preview': 'unique-v1', 'location_key': 'site.tracking',
                 'content_type': 'setting', 'limit': '1',
                 'locale': request.GET.get('locale'),
+                'gtm_nonce': request.GET.get('gtm_nonce'),
             }
-            if (client_code != 'snowland' or required['locale'] not in ('zh-Hant', 'en', 'ja')
+            if (client_code != 'snowland' or not re.fullmatch(r'[A-Za-z0-9-]{8,64}', required['gtm_nonce'] or '') or required['locale'] not in ('zh-Hant', 'en', 'ja')
                     or set(request.GET) != set(required)
                     or any(request.GET.getlist(key) != [value] for key, value in required.items())):
                 response = Response({'error': 'Invalid SnowLand preview scope'}, status=status.HTTP_400_BAD_REQUEST)
@@ -1168,7 +1170,7 @@ class SiteContentListAPI(APIView):
             row['gtm_preview_proof'] = {
                 'source': 'snowland-site-tracking-unique-v1',
                 'tenant': 'snowland', 'cardinality': 1, 'locale': locale,
-                'checked_at': now.isoformat(),
+                'checked_at': now.isoformat(), 'nonce': request.GET['gtm_nonce'],
                 **{key: row[key] for key in ('id', 'updated_at', 'start_at', 'end_at')},
             }
         response = Response(data, status=status.HTTP_200_OK)

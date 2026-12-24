@@ -10,7 +10,8 @@ vm.runInContext(ts.transpileModule(source, { compilerOptions: { module: ts.Modul
 const { trackingConfig, gtmPreviewPage, createTrackingRuntime } = context.exports
 const row = { id: 42, status: 'active', location_key: 'site.tracking', content_type: 'setting', updated_at: '2026-12-22T00:00:00Z', start_at: null, end_at: null, metadata: { enabled: false, auto_events_disabled: true, ga4_id: '', meta_pixel_id: '' } }
 const proof = { source: 'snowland-site-tracking-unique-v1', tenant: 'snowland', cardinality: 1, locale: 'zh-Hant', checked_at: new Date().toISOString(), id: row.id, updated_at: row.updated_at, start_at: row.start_at, end_at: row.end_at }
-const config = trackingConfig({ ...row, gtm_preview_proof: proof }, true)
+const proven = { ...row, gtm_preview_proof: proof, gtm_preview_requested_at: Date.now() }
+const config = trackingConfig(proven, true)
 const legacy = { status: 'active', metadata: { enabled: true, auto_events_disabled: true, ga4_id: 'G-QA12345678', meta_pixel_id: '1234567890' } }
 const consent = { analytics: true, marketing: false }
 const landing = 'https://snowland.tw/snowland/'
@@ -47,9 +48,10 @@ check('default off, separate fingerprint, existing enabled settings take precede
   assert.equal(trackingConfig(), null)
   assert.equal(trackingConfig(undefined, true), null)
   assert.equal(trackingConfig(row, true), null)
-  for (const invalid of [{source: 'unknown'}, {tenant: 'other'}, {cardinality: 2}, {id: 43}, {updated_at: 'old'}, {checked_at: '2000-01-01T00:00:00Z'}]) {
-    assert.equal(trackingConfig({ ...row, gtm_preview_proof: {...proof, ...invalid} }, true), null)
+  for (const invalid of [{source: 'unknown'}, {tenant: 'other'}, {cardinality: 2}, {id: 43}, {updated_at: 'old'}, {checked_at: 'not-a-date'}]) {
+    assert.equal(trackingConfig({ ...proven, gtm_preview_proof: {...proof, ...invalid} }, true), null)
   }
+  for (const requested of [undefined, Date.now() - 61000]) assert.equal(trackingConfig({ ...proven, gtm_preview_requested_at: requested }, true), null)
   assert.equal(config.gtmPreview, true)
   assert.equal(config.ga4, undefined)
   assert.match(config.fingerprint, /GTM-53Z559DD/)

@@ -27,18 +27,24 @@ export function trackingConfig(item, preview = false) {
     const starts = item.start_at === null ? null : Date.parse(item.start_at);
     const ends = item.end_at === null ? null : Date.parse(item.end_at);
     const now = Date.now();
+    // The visitor's clock is never compared with the server's: the hook matched
+    // this response to its own request, and only server-side intervals are used.
+    const requested = item.gtm_preview_requested_at;
     const proof = item.gtm_preview_proof;
     const checked = typeof proof?.checked_at === 'string' ? Date.parse(proof.checked_at) : NaN;
     if (proof?.source !== 'snowland-site-tracking-unique-v1' || proof.tenant !== 'snowland' ||
       proof.cardinality !== 1 || !['zh-Hant', 'en', 'ja'].includes(proof.locale) ||
-      !Number.isFinite(checked) || checked < now - 60000 || checked > now + 5000 ||
+      !Number.isFinite(checked) || !(now - requested <= 60000) ||
       ['id', 'updated_at', 'start_at', 'end_at'].some(key => proof[key] !== item[key]) ||
       (starts !== null && checked < starts) || (ends !== null && checked >= ends)) return null;
-    if ((starts !== null && (!Number.isFinite(starts) || starts > now)) ||
-      (ends !== null && (!Number.isFinite(ends) || ends <= now))) return null;
+    if ((starts !== null && !Number.isFinite(starts)) || (ends !== null && !Number.isFinite(ends))) return null;
+    // Remaining lifetime by the server's clock, counted on the visitor's from
+    // before the server answered, so it can only end early.
+    const validUntil = ends === null ? null : requested + (ends - checked);
+    if (validUntil !== null && validUntil <= now) return null;
     const settingIdentity = JSON.stringify([item.id, item.updated_at, starts, ends, m.auto_events_disabled, m.ga4_id, m.meta_pixel_id]);
     // The live container also runs Meta, so it offers (and requires) both choices.
-    return {gtmPreview: true, fingerprint, settingIdentity, validUntil: ends, ...(live ? {live, meta: 'container'} : {})};
+    return {gtmPreview: true, fingerprint, settingIdentity, validUntil, ...(live ? {live, meta: 'container'} : {})};
   }
   if (item?.status !== 'active' || m?.enabled !== true || m.auto_events_disabled !== true) return null;
   const ga4 = typeof m.ga4_id === 'string' && /^G-[A-Z0-9]{4,20}$/.test(m.ga4_id) ? m.ga4_id : '';
@@ -100,6 +106,8 @@ export function createTrackingRuntime(win) {
   let previewCleanup = null, previewChoiceChanged = () => {}, previewReceipt = null;
   // A real container cannot be unloaded: once loaded it stays loaded for the document.
   let containerLoaded = false, containerHalted = false, containerGtag = null;
+  // The consent period the container started under; withdrawing ends it for good.
+  let containerPeriod, containerRan = false, containerLayer = null;
   const key = () => `snowland:tracking${config?.live ? '-gtm' : config?.gtmPreview ? '-preview' : ''}:${basePath}`;
   // Back/forward inside one document cannot be intercepted, so the container may
   // only enter a document that has never shown any page but the landing page.
@@ -122,15 +130,64 @@ export function createTrackingRuntime(win) {
     containerHalted = true; halted = true;
     for (const id of CONTAINER_GA_IDS) win[`ga-disable-${id}`] = true;
     try { containerGtag?.('consent', 'update', DENIED); } catch { /* Vendor failures must not block the page. */ }
-    try { win.fbq?.('consent', 'revoke'); } catch { /* The refresh prompt is the real removal. */ }
+    // Not executed yet: take back the page view trigger still waiting in the queue.
+    if (!containerRan) {
+      const at = containerLayer?.findIndex(item => item?.event === 'gtm.js') ?? -1;
+      if (at >= 0) containerLayer.splice(at, 1);
+    }
+    silenceMeta();
     needRefresh();
+  }
+  // The container may create or call fbq after the withdrawal. The published
+  // Meta snippet keeps an existing fbq, so occupy the name with one that drops
+  // every call, including anything already queued.
+  function silenceMeta() {
+    try { win.fbq?.('consent', 'revoke'); } catch { /* The refresh prompt is the real removal. */ }
+    try { if (win.fbq?.queue) win.fbq.queue.length = 0; } catch { /* Replaced below. */ }
+    const sink = function() {};
+    Object.assign(sink, {queue: [], push: sink, loaded: true, version: '2.0', disablePushState: true});
+    for (const name of ['fbq', '_fbq']) {
+      try { Object.defineProperty(win, name, {configurable: false, enumerable: true, get: () => sink, set: () => {}}); }
+      catch { try { win[name] = sink; } catch { /* Nothing else can be done in this document. */ } }
+    }
   }
   function stopPreview() {
     removePreviewFrame();
     haltContainer();
   }
   const containerAllowed = () => Boolean(config?.live && granted(choice) && choice.expires > Date.now() &&
-    (config.validUntil === null || config.validUntil > Date.now()) && !privacySignal() && gtmPreviewPage(win.location, basePath));
+    (config.validUntil === null || config.validUntil > Date.now()) && choice.period === containerPeriod &&
+    !privacySignal() && gtmPreviewPage(win.location, basePath));
+  // A one-shot timer for the earlier of the two deadlines. It only rereads this
+  // browser's storage: no request and no reload. It re-arms when consent was
+  // renewed or the deadline is beyond the longest delay a timer accepts.
+  function watchDeadline() {
+    if (containerHalted) return;
+    updatePreviewChoice(readChoice());
+    if (!containerAllowed()) { haltContainer(); return; }
+    const deadline = Math.min(choice.expires, config.validUntil ?? Infinity);
+    win.setTimeout(watchDeadline, Math.min(deadline - Date.now(), 2147483647));
+  }
+  // A URL differing only by fragment stays in this document, where the container
+  // could read it, and assign() would not replace the document either. So the
+  // address is left unchanged and the page only scrolls there.
+  const sameDocumentAnchor = target => target.href.includes('#') && target.href.split('#')[0] === win.location.href.split('#')[0];
+  function reveal(target) {
+    try {
+      const id = decodeURIComponent(target.hash.slice(1));
+      if (id) win.document.getElementById(id)?.scrollIntoView();
+      else win.scrollTo(0, 0);
+    } catch { /* A malformed anchor only loses the scroll. */ }
+  }
+  function onContainerClick(event) {
+    if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    const link = event.target?.closest?.('a[href]');
+    if (!link || (link.target && link.target !== '_self')) return;
+    const target = new URL(link.href, win.location.href);
+    if (!sameDocumentAnchor(target)) return;
+    event.preventDefault();
+    reveal(target);
+  }
   function loadContainer() {
     const base = basePath;
     try {
@@ -141,6 +198,7 @@ export function createTrackingRuntime(win) {
         win.history[method] = function(state, unused, url) {
           if (url != null) {
             const target = new URL(url, win.location.href);
+            if (target.href !== win.location.href && sameDocumentAnchor(target)) { reveal(target); return; }
             if (!gtmPreviewPage(target, base)) {
               win.location[method === 'replaceState' ? 'replace' : 'assign'](target.href);
               return;
@@ -149,7 +207,10 @@ export function createTrackingRuntime(win) {
           return original.call(win.history, state, unused, url);
         };
       }
-      const layer = win.dataLayer = [];
+      // After the page's own handlers, so links they already cancel are left alone.
+      win.addEventListener('click', onContainerClick);
+      const layer = containerLayer = win.dataLayer = [];
+      containerPeriod = choice.period;
       containerGtag = function() { layer.push(arguments); };
       containerGtag('consent', 'default', DENIED);
       containerGtag('consent', 'update', {...DENIED, analytics_storage: 'granted'});
@@ -158,6 +219,7 @@ export function createTrackingRuntime(win) {
       const node = win.document.createElement('script');
       node.async = true; node.referrerPolicy = 'no-referrer';
       node.src = `https://www.googletagmanager.com/gtm.js?id=${GTM_ID}`;
+      node.onload = () => { containerRan = true; };
       node.onerror = () => { haltContainer(); notice('追蹤服務無法載入，已停止追蹤；不影響網站使用。'); };
       win.document.head.appendChild(node);
     } catch {
@@ -277,7 +339,7 @@ export function createTrackingRuntime(win) {
     if (previewPending || previewFrame || previewAttempted) return;
     if (!bindPreview()) return;
     previewAttempted = true;
-    if (config.live) { loadContainer(); return; }
+    if (config.live) { loadContainer(); watchDeadline(); return; }
     try {
       const frame = win.document.createElement('iframe');
       frame.hidden = true;
@@ -433,8 +495,12 @@ export function createTrackingRuntime(win) {
         return !previewPageHidden && granted(choice);
       }
       const selected = {analytics: !privacySignal() && next.analytics === true && Boolean(config.ga4 || config.gtmPreview), marketing: !privacySignal() && next.marketing === true && Boolean(config.meta)};
+      // Re-saving an unchanged grant keeps its period; a grant after anything
+      // else starts a new one, which a tab that missed the withdrawal can tell.
+      const previous = config.live ? readChoice() : null;
+      const period = granted(previous) && previous.period ? previous.period : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
       const stored = {...selected, fingerprint: config.fingerprint, expires: Date.now() + MAX_AGE,
-        ...(config.gtmPreview ? {settingIdentity: config.settingIdentity} : {})};
+        ...(config.gtmPreview ? {settingIdentity: config.settingIdentity} : {}), ...(config.live ? {period} : {})};
       try { win.localStorage.setItem(key(), JSON.stringify(stored)); }
       catch { if (config.gtmPreview) stopPreview(); notice('無法儲存隱私偏好，追蹤保持關閉。'); return false; }
       if (config.gtmPreview) {

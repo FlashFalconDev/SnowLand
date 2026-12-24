@@ -75,6 +75,18 @@ const allowedNavigations = {
   'src/utils/siteTracking.js': 2, // 追蹤程式已載入時，使用者點往排除頁改整頁前往該頁以卸載：直接 SDK 一處、GTM 容器一處
 }
 
+// 追蹤程式的例外不只看總數：整頁導向與唯一的 pageshow 處理都要逐字符合（忽略縮排與註解）。
+const squash = text => text.replace(/\/\/.*$/gm, '').replace(/\s+/g, ' ').trim()
+const trackingNavigations = [
+  // GTM 容器：只在離開首頁時前往使用者點的網址。
+  "if (!gtmPreviewPage(target, base)) { win.location[method === 'replaceState' ? 'replace' : 'assign'](target.href); return; }",
+  // 直接 SDK：只在前往非公開頁時先停止追蹤再前往。
+  "if (url != null && !publicTrackingPage(url, basePath, win.location.origin)) { stop(); cleanup(); win.location[method === 'replaceState' ? 'replace' : 'assign'](new URL(url, win.location.href).href); return; }",
+]
+// BFCache 還原只重讀本機同意，不抓資料、不重新載入。
+const trackingPageShow = "const onPageShow = event => { if (!active || !event.persisted) return; previewPageHidden = false; previewAttempted = true; removePreviewFrame(); if (config?.gtmPreview) updatePreviewChoice(readChoice(), true); if (containerLoaded && !containerAllowed()) haltContainer(); };"
+const occurrences = (text, part) => text.split(part).length - 1
+
 const networkCall = /\b(refetch\w*|invalidateQueries|resetQueries|fetch\w*|preview\w*|load\w*|adminApi\.\w+|api\.\w+|axios(\.\w+)?|reload)\s*\(/
 
 function callText(text, start) {
@@ -104,11 +116,9 @@ for (const { file, text } of files) {
   for (const m of text.matchAll(/\b(axios-retry|retry-axios|fetch-retry)\b/g)) flag(file, text, m.index, `${m[1]} is forbidden`)
   for (const m of text.matchAll(/addEventListener\(\s*['"](focus|visibilitychange|online|pageshow)['"]/g)) {
     // One BFCache handler in the tracking runtime may reconcile local consent.
-    // Its body is checked too, so it cannot grow into a refetch or a reload.
-    if (file === 'src/utils/siteTracking.js' && text.startsWith("addEventListener('pageshow', onPageShow, true)", m.index)) {
-      const body = text.match(/const onPageShow = event => \{([\s\S]*?)\r?\n    \};/)?.[1].replace(/\/\/.*$/gm, '')
-      if (body && !/fetch|axios|reload|location|configure|syncPreview|loadContainer|createElement|appendChild/i.test(body)) continue
-    }
+    if (file === 'src/utils/siteTracking.js' && text.startsWith("addEventListener('pageshow', onPageShow, true)", m.index) &&
+      occurrences(text, "addEventListener('pageshow'") === 1 && occurrences(text, 'const onPageShow') === 1 &&
+      occurrences(squash(text), trackingPageShow) === 1) continue
     flag(file, text, m.index, `re-fetching on window ${m[1]} is automatic refetch; use a manual 重新整理 button`)
   }
 
@@ -149,6 +159,12 @@ for (const { file, text } of files) {
   const navigations = [...text.matchAll(/\blocation\.(?:assign|replace)\s*\(|\blocation\s*\[|(?<!\b(?:const|let|var)\s+)\blocation(?:\.(?:href|search|pathname))?(?:\s+=|=(?!\{))(?![=>])/g)]
   if (navigations.length > (allowedNavigations[file] || 0)) {
     flag(file, text, navigations[0].index, `full-page navigation not allow-listed (${navigations.length} found); it must not be used to refresh`)
+  }
+
+  if (file === 'src/utils/siteTracking.js') {
+    for (const expected of trackingNavigations) {
+      if (occurrences(squash(text), expected) !== 1) flag(file, text, 0, `reviewed navigation changed or moved: ${expected}`)
+    }
   }
 
   // axios 攔截器不得在錯誤時重送原請求。

@@ -7,7 +7,10 @@ const vm = require('node:vm')
 const ts = require('typescript')
 
 const compile = file => ts.transpileModule(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true } }).outputText
-const context = vm.createContext({ exports: {}, URL, Date, encodeURIComponent })
+// The runtime sees a movable clock, so expiry can be reached without waiting.
+let offset = 0
+class Clock extends Date { static now() { return Date.now() + offset } }
+const context = vm.createContext({ exports: {}, URL, Date: Clock, encodeURIComponent })
 vm.runInContext(compile('src/utils/siteTracking.js'), context)
 const { trackingConfig, createTrackingRuntime } = context.exports
 
@@ -17,7 +20,7 @@ const gtmSrc = 'https://www.googletagmanager.com/gtm.js?id=GTM-53Z559DD'
 const row = { id: 42, status: 'active', location_key: 'site.tracking', content_type: 'setting', updated_at: '2026-12-22T00:00:00Z', start_at: null, end_at: null, metadata: { enabled: false, auto_events_disabled: true, ga4_id: '', meta_pixel_id: '' } }
 const proven = (over = {}) => {
   const item = { ...row, ...over }
-  return { ...item, gtm_preview_proof: { source: 'snowland-site-tracking-unique-v1', tenant: 'snowland', cardinality: 1, locale: 'zh-Hant', checked_at: new Date().toISOString(), id: item.id, updated_at: item.updated_at, start_at: item.start_at, end_at: item.end_at } }
+  return { ...item, gtm_preview_requested_at: Date.now(), gtm_preview_proof: { source: 'snowland-site-tracking-unique-v1', tenant: 'snowland', cardinality: 1, locale: 'zh-Hant', checked_at: new Date().toISOString(), id: item.id, updated_at: item.updated_at, start_at: item.start_at, end_at: item.end_at } }
 }
 const config = trackingConfig(proven(), 'live')
 const legacy = trackingConfig(proven({ metadata: { enabled: true, auto_events_disabled: true, ga4_id: 'G-QA12345678', meta_pixel_id: '1234567890' } }), 'live')
@@ -26,9 +29,12 @@ const none = { analytics: false, marketing: false }
 
 function browser({ href = landing, referrer = '', stored = new Map() } = {}) {
   const scripts = [], events = new Map(), navigations = [], hints = [], pushed = []
+  const timers = [], scrolled = []
   const win = {
+    setTimeout: (run, ms) => timers.push({ run, ms }),
+    scrollTo: () => scrolled.push('top'),
     navigator: {}, location: new URL(href),
-    document: { referrer, head: { appendChild: node => scripts.push(node) }, body: { appendChild: () => assert.fail('live mode must not create a preview frame') }, createElement: () => ({}) },
+    document: { referrer, head: { appendChild: node => scripts.push(node) }, body: { appendChild: () => assert.fail('live mode must not create a preview frame') }, createElement: () => ({}), getElementById: id => ({ scrollIntoView: () => scrolled.push(id) }) },
     localStorage: { getItem: name => stored.get(name) ?? null, setItem: (name, value) => stored.set(name, value) },
     history: {
       pushState(state, unused, url) { pushed.push(url); win.location = fake(new URL(url, win.location.href)) },
@@ -46,9 +52,27 @@ function browser({ href = landing, referrer = '', stored = new Map() } = {}) {
   const runtime = createTrackingRuntime(win)
   const configure = (value = config, base = '/snowland') => runtime.configure(value, base, () => {}, () => hints.push(1))
   const commands = () => Array.from(win.dataLayer || [], item => item.event ? item : Array.from(item))
-  return { win, stored, scripts, events, navigations, hints, pushed, runtime, configure, commands, go: url => { win.location = fake(new URL(url)) } }
+  return { win, stored, timers, scrolled, scripts, events, navigations, hints, pushed, runtime, configure, commands, go: url => { win.location = fake(new URL(url)) } }
 }
 const loaded = () => { const b = browser(); b.configure(); b.runtime.save(both); assert.equal(b.scripts.length, 1); return b }
+// What the published Meta base snippet and then fbevents.js do, whether they run
+// from a custom HTML tag or a template. Returns everything that would be sent.
+function runMeta(win, { arrive = true } = {}) {
+  const sent = []
+  if (!win.fbq) {
+    const stub = function () { stub.callMethod ? stub.callMethod.apply(stub, arguments) : stub.queue.push(arguments) }
+    stub.queue = []; win.fbq = stub; win._fbq = stub
+  }
+  win.fbq('init', '1234567890'); win.fbq('track', 'PageView')
+  const deliver = () => {
+    const fbq = win.fbq
+    let revoked = false
+    fbq.callMethod = (...args) => { if (args[0] === 'consent') revoked = args[1] === 'revoke'; else if (args[0] === 'track' && !revoked) sent.push(args) }
+    for (const args of (fbq.queue || []).splice(0)) fbq.callMethod(...args)
+    return sent
+  }
+  return arrive ? deliver() : deliver
+}
 function assertStopped(b) {
   assert.equal(b.runtime.containerStopped(), true)
   assert.equal(b.win['ga-disable-G-B8J08SQ1ML'], true); assert.equal(b.win['ga-disable-G-NSVLG84B9X'], true)
@@ -58,7 +82,7 @@ function assertStopped(b) {
 }
 
 let passed = 0
-function check(name, run) { run(); passed++; console.log('PASS ' + name) }
+function check(name, run) { if (process.argv[2] && !name.includes(process.argv[2])) return; run(); passed++; console.log('PASS ' + name) }
 
 check('build switch: off by default, on only when the command names the exact container', () => {
   const load = (env, mode = 'production') => {
@@ -163,6 +187,69 @@ check('existing GA4/Meta settings take precedence: the container is never added 
   const b = browser(); b.configure(legacy); b.runtime.save(both)
   assert.equal(b.scripts.length, 2); assert.ok(b.scripts.every(script => !script.src.includes('gtm.js')))
   b.configure(config); b.runtime.save(both); assert.equal(b.scripts.length, 2, 'no container after direct SDKs started')
+})
+
+check('withdrawal before the container initialises Meta still sends no PageView', () => {
+  assert.equal(runMeta(loaded().win).length, 1, 'control: the harness does send while consented')
+  const early = loaded(); early.runtime.save(none)
+  assert.deepEqual(runMeta(early.win), [])
+  assert.equal(early.commands().filter(item => item.event === 'gtm.js').length, 0, 'an unstarted container gets no page view trigger')
+  // A tag that assigns window.fbq without looking first cannot replace the sink.
+  const sink = early.win.fbq
+  early.win.fbq = () => assert.fail('replaced'); early.win._fbq = early.win.fbq
+  assert.equal(early.win.fbq, sink); assert.equal(early.win._fbq, sink)
+  // Snippet already ran and queued, fbevents.js still downloading.
+  const queued = loaded(); const arrive = runMeta(queued.win, { arrive: false }); queued.runtime.save(none)
+  assert.deepEqual(arrive(), [])
+})
+
+check('a fragment never reaches the address of the document holding the container', () => {
+  for (const method of ['pushState', 'replaceState']) {
+    for (const target of ['#order=QA', '/snowland/#order=QA', landing + '#']) {
+      const b = loaded()
+      b.win.history[method]({}, '', target)
+      b.runtime.save(none); b.win.history[method]({}, '', target)
+      assert.deepEqual(b.pushed, [], target); assert.deepEqual(b.navigations, [], 'assign/replace would keep this document: ' + target)
+      assert.equal(b.win.location.href, landing)
+    }
+  }
+  const b = loaded()
+  const click = (href, over = {}) => {
+    let prevented = false
+    b.events.get('click')({ button: 0, preventDefault: () => { prevented = true }, target: { closest: () => ({ href, target: '' }) }, ...over })
+    return prevented
+  }
+  assert.equal(click(landing + '#about-snowland'), true); assert.deepEqual(b.scrolled, ['about-snowland'])
+  assert.equal(click(landing + '#'), true); assert.equal(b.scrolled.at(-1), 'top')
+  assert.equal(click(landing + 'course#pricing'), false, 'other pages are ordinary navigations')
+  assert.equal(click(landing + '#faq', { ctrlKey: true }), false, 'a new tab is a new document')
+})
+
+check('withdraw then re-consent in another tab still retires the running container', () => {
+  for (const notify of [b => b.events.get('storage')({ key, newValue: b.stored.get(key) }), b => b.events.get('pageshow')({ persisted: true })]) {
+    const b = loaded(), other = browser({ stored: b.stored })
+    other.configure(); other.runtime.save(none); other.runtime.save(both)
+    notify(b); assertStopped(b)
+  }
+  const kept = loaded(), other = browser({ stored: kept.stored })
+  other.configure(); other.runtime.save(both)
+  kept.events.get('storage')({ key, newValue: kept.stored.get(key) })
+  assert.equal(kept.runtime.containerStopped(), false, 'saving an unchanged grant is not a withdrawal')
+})
+
+check('an idle page stops when consent or the setting expires, using one-shot timers only', () => {
+  const day = 86400000
+  const fire = b => { const timer = b.timers.shift(); assert.ok(timer, 'a deadline timer is armed'); assert.ok(timer.ms > 0 && timer.ms <= 2147483647); timer.run() }
+  try {
+    const b = loaded(); assert.equal(b.timers.length, 1)
+    offset = 30 * day; fire(b); assert.equal(b.runtime.containerStopped(), false); assert.equal(b.timers.length, 1)
+    offset = 91 * day; fire(b); assertStopped(b); assert.equal(b.timers.length, 0, 'nothing is re-armed after stopping')
+
+    offset = 0
+    const ending = browser(); ending.configure(trackingConfig(proven({ end_at: new Date(Date.now() + 600000).toISOString() }), 'live')); ending.runtime.save(both)
+    assert.equal(ending.scripts.length, 1); assert.ok(ending.timers[0].ms <= 600000)
+    offset = 660000; fire(ending); assertStopped(ending)
+  } finally { offset = 0 }
 })
 
 console.log(`${passed} live loader contract groups passed (captured scripts only)`)

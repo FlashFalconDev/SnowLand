@@ -26,7 +26,9 @@ class NoNetwork extends ResourceLoader {
   }
 }
 
-async function fixture({ url = landing, mode = true, initial = null, strict = false, gpc = false } = {}) {
+async function fixture({ url = landing, mode = true, initial = null, strict = false, gpc = false, skew = 0 } = {}) {
+  // The visitor's clock; the synthetic server keeps the real one.
+  class ClientDate extends Date { static now() { return Date.now() + skew } }
   const navigations = [], loads = []
   const virtualConsole = new VirtualConsole()
   // jsdom cannot navigate; its report is the evidence of a requested full load.
@@ -76,7 +78,7 @@ async function fixture({ url = landing, mode = true, initial = null, strict = fa
     if (modules.has(filename)) return modules.get(filename)
     const mod = { exports: {} }; modules.set(filename, mod.exports)
     vm.runInNewContext(ts.transpileModule(fs.readFileSync(filename, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true, target: ts.ScriptTarget.ES2020 } }).outputText, {
-      module: mod, exports: mod.exports, window: win, document, navigator: win.navigator, localStorage: win.localStorage, URL, Date, encodeURIComponent, AbortController, fetch, console, __SNOWLAND_GTM_PREVIEW__: mode === true, __SNOWLAND_GTM_LIVE__: mode === 'live',
+      module: mod, exports: mod.exports, window: win, document, navigator: win.navigator, localStorage: win.localStorage, URL, Date: ClientDate, encodeURIComponent, AbortController, fetch, console, __SNOWLAND_GTM_PREVIEW__: mode === true, __SNOWLAND_GTM_LIVE__: mode === 'live',
       require(name) {
         if (name === 'react' || name === 'react/jsx-runtime') return require(name)
         if (name === 'react-router-dom') return router
@@ -114,7 +116,7 @@ async function fixture({ url = landing, mode = true, initial = null, strict = fa
     if (request.params.gtm_preview && Array.isArray(items)) items = items.map(row => ({
       ...row, gtm_preview_proof: {
         source: 'snowland-site-tracking-unique-v1', tenant: 'snowland', cardinality: 1,
-        locale: request.params.locale, checked_at: new Date().toISOString(),
+        locale: request.params.locale, checked_at: new Date().toISOString(), nonce: request.params.gtm_nonce,
         id: row.id, updated_at: row.updated_at, start_at: row.start_at, end_at: row.end_at,
       },
     }))
@@ -406,10 +408,37 @@ async function main() {
     await app.resolve(); await choose(app, true, true); await app.refetch(); await app.reject()
     assert.match(app.document.body.textContent, /已載入的程式無法卸載/); assert.deepEqual(app.loads, [gtm])
   }, { mode: 'live' })
-  await check('default build ignores a stored live consent', async app => {
-    app.win.localStorage.setItem('snowland:tracking-gtm:/snowland', JSON.stringify({ analytics: true, marketing: true, fingerprint: '1:gtm:GTM-53Z559DD', expires: Date.now() + 100000 }))
-    await app.resolve(undefined, []); assert.equal(app.frame(), null); assert.equal(app.document.querySelector('aside'), null)
+  await check('default build ignores a valid setting plus a matching stored live consent', async app => {
+    app.win.localStorage.setItem('snowland:tracking-gtm:/snowland', JSON.stringify({ ...syntheticGrant(), marketing: true, fingerprint: '1:gtm:GTM-53Z559DD' }))
+    assert.equal(app.requests[0].params.gtm_preview, undefined)
+    await app.resolve(undefined, [disabledSetting]); assert.deepEqual(app.loads, []); assert.deepEqual(app.resourceAttempts, [])
+    assert.equal(app.frame(), null); assert.equal(app.document.querySelector('aside'), null)
   }, { mode: false })
+  for (const skew of [30000, -30000, 3600000, -3600000]) {
+    await check(`live: a visitor clock off by ${skew} ms keeps the valid setting`, async app => {
+      await app.resolve(); assert.equal(boxes(app).length, 2); await choose(app, true, true); assert.deepEqual(app.loads, [gtm])
+    }, { mode: 'live', skew })
+    await check(`live: a visitor clock off by ${skew} ms keeps the existing GA4/Meta preferences`, async app => {
+      await app.resolve(undefined, [legacy]); assert.equal(boxes(app).length, 2); assert.deepEqual(app.loads, [])
+    }, { mode: 'live', skew })
+    await check(`live: a visitor clock off by ${skew} ms never accepts an ended setting`, async app => {
+      await app.resolve(undefined, [{ ...disabledSetting, end_at: new Date(Date.now() - 1000).toISOString() }])
+      assert.equal(app.document.querySelector('aside'), null); assert.deepEqual(app.loads, [])
+    }, { mode: 'live', skew })
+    await check(`live: a visitor clock off by ${skew} ms accepts a setting that ends later`, async app => {
+      await app.resolve(undefined, [{ ...disabledSetting, end_at: new Date(Date.now() + 600000).toISOString() }])
+      assert.equal(boxes(app).length, 2)
+    }, { mode: 'live', skew })
+  }
+  await check('live: a replayed response without this request token never enables the container but keeps GA4/Meta', async app => {
+    const replay = async item => {
+      const request = app.requests.at(-1)
+      await act(async () => request.resolve([{ ...item, gtm_preview_proof: { source: 'snowland-site-tracking-unique-v1', tenant: 'snowland', cardinality: 1, locale: request.params.locale, checked_at: new Date().toISOString(), nonce: 'earlier-request', id: item.id, updated_at: item.updated_at, start_at: null, end_at: null } }]))
+    }
+    await replay(disabledSetting); assert.equal(app.document.querySelector('aside'), null)
+    await app.refetch(); assert.notEqual(app.requests.at(-1).params.gtm_nonce, app.requests[0].params.gtm_nonce)
+    await replay(legacy); assert.equal(boxes(app).length, 2)
+  }, { mode: 'live' })
   console.log(`${passed} real React lifecycle groups passed (jsdom, strict synthetic transport)`)
 }
 main().catch(error => { console.error(error); process.exitCode = 1 })

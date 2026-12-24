@@ -1,7 +1,10 @@
+from datetime import timedelta
+
 from django.contrib.auth.models import User
 from django.db import connection
 from django.test import TestCase
 from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from Client.models import Client, SiteContent
@@ -127,6 +130,7 @@ class PublicSiteTrackingPreviewTests(TestCase):
         self.query = {
             'location_key': 'site.tracking', 'content_type': 'setting',
             'locale': 'zh-Hant', 'limit': '1', 'gtm_preview': 'unique-v1',
+            'gtm_nonce': 'qa-token-0001',
         }
 
     def setting(self, **kwargs):
@@ -161,6 +165,36 @@ class PublicSiteTrackingPreviewTests(TestCase):
                      and query['sql'].lstrip().upper().startswith('SELECT')]
             self.assertEqual(len(reads), 1, reads)
             self.assertIn('LIMIT 2', reads[0].upper())
+
+    def test_successful_preview_excludes_other_tenant_and_unpublished_rows(self):
+        other = Client.objects.create(name='QA neighbor', internal_code='qa-neighbor')
+        foreign = SiteContent.objects.create(
+            client=other, location_key='site.tracking', content_type='setting',
+            status='active', is_pinned=True, metadata={'enabled': False},
+        )
+        now = timezone.now()
+        draft = self.setting(is_pinned=True)
+        archived = self.setting(is_pinned=True)
+        ended = self.setting(is_pinned=True, end_at=now - timedelta(minutes=1))
+        future = self.setting(is_pinned=True, start_at=now + timedelta(days=1))
+        SiteContent.objects.filter(pk=draft.pk).update(status='draft')
+        SiteContent.objects.filter(pk=archived.pk).update(status='archived')
+        own = self.setting()
+        response = self.api.get(self.url, self.query)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([row['id'] for row in response.data], [own.pk])
+        self.assertEqual(response.data[0]['gtm_preview_proof']['id'], own.pk)
+        for hidden in (foreign, draft, archived, ended, future):
+            self.assertNotEqual(response.data[0]['id'], hidden.pk)
+
+    def test_preview_echoes_the_request_token_and_rejects_a_malformed_one(self):
+        self.setting()
+        response = self.api.get(self.url, {**self.query, 'gtm_nonce': 'qa-token-0002'})
+        self.assertEqual(response.data[0]['gtm_preview_proof']['nonce'], 'qa-token-0002')
+        for bad in ('', 'short', 'x' * 65, 'qa token 0001', 'qa-token-0001\n', ['qa-token-0001'] * 2):
+            self.assertEqual(self.api.get(self.url, {**self.query, 'gtm_nonce': bad}).status_code, 400, bad)
+        without = {key: value for key, value in self.query.items() if key != 'gtm_nonce'}
+        self.assertEqual(self.api.get(self.url, without).status_code, 400)
 
     def test_preview_scope_rejects_fallback_and_distorting_filters(self):
         self.setting()
