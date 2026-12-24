@@ -31,6 +31,7 @@ from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from collections import deque
 from datetime import datetime, time as dt_time, timedelta
 import logging
+import re
 from pathlib import Path
 from traceback import extract_tb
 from uuid import UUID
@@ -1021,10 +1022,32 @@ class SiteContentListAPI(APIView):
     permission_classes = []
 
     def get(self, request, client_code=None):
+        unique_preview = 'gtm_preview' in request.GET
+        if unique_preview:
+            required = {
+                'gtm_preview': 'unique-v1', 'location_key': 'site.tracking',
+                'content_type': 'setting', 'limit': '1',
+                'locale': request.GET.get('locale'),
+                'gtm_nonce': request.GET.get('gtm_nonce'),
+            }
+            if (client_code != 'snowland' or not re.fullmatch(r'[A-Za-z0-9-]{8,64}', required['gtm_nonce'] or '') or required['locale'] not in ('zh-Hant', 'en', 'ja')
+                    or set(request.GET) != set(required)
+                    or any(request.GET.getlist(key) != [value] for key, value in required.items())):
+                response = Response({'error': 'Invalid SnowLand preview scope'}, status=status.HTTP_400_BAD_REQUEST)
+                response['Cache-Control'] = 'no-store'
+                return response
         try:
             client = resolve_tenant_client(client_code)
         except TenantResolutionError as exc:
-            return Response({'error': str(exc)}, status=status.HTTP_404_NOT_FOUND)
+            response = Response({'error': str(exc)}, status=status.HTTP_404_NOT_FOUND)
+            if unique_preview:
+                response['Cache-Control'] = 'no-store'
+            return response
+
+        if unique_preview and client.internal_code != 'snowland':
+            response = Response({'error': 'Invalid SnowLand preview tenant'}, status=status.HTTP_404_NOT_FOUND)
+            response['Cache-Control'] = 'no-store'
+            return response
 
         qs = SiteContent.objects.filter(client=client).exclude(
             location_key__in=(RUBRIC_LOCATION, COACH_SUMMARY_LOCATION, INSURANCE_NOTICE_LOCATION_KEY),
@@ -1071,15 +1094,24 @@ class SiteContentListAPI(APIView):
                 Q(end_at__isnull=True) | Q(end_at__gte=now),
             )
 
-        qs = qs.order_by('content_type', 'location_key', '-is_pinned', 'display_order', '-created_at')
-
-        limit = request.GET.get('limit')
-        if limit:
-            try:
-                maximum = 500 if location_key == 'guides.articles' else 100
-                qs = qs[:max(1, min(int(limit), maximum))]
-            except (TypeError, ValueError):
-                pass
+        if unique_preview:
+            # One bounded read of the effective tenant scope, before public pagination.
+            # Never choose a winner by pinning, order or a separate count query.
+            qs = list(qs.order_by()[:2])
+            if len(qs) != 1 or (
+                qs[0].location_key != 'site.tracking' or qs[0].content_type != 'setting'
+                or qs[0].status != 'active' or (qs[0].end_at and qs[0].end_at <= now)
+            ):
+                qs = []
+        else:
+            qs = qs.order_by('content_type', 'location_key', '-is_pinned', 'display_order', '-created_at')
+            limit = request.GET.get('limit')
+            if limit:
+                try:
+                    maximum = 500 if location_key == 'guides.articles' else 100
+                    qs = qs[:max(1, min(int(limit), maximum))]
+                except (TypeError, ValueError):
+                    pass
 
         data = [
             {
@@ -1133,6 +1165,14 @@ class SiteContentListAPI(APIView):
                                 for link in article['relatedLinks']]
                         row['metadata'] = {**row['metadata'],'article':updated_article}
 
+        if unique_preview and data:
+            row = data[0]
+            row['gtm_preview_proof'] = {
+                'source': 'snowland-site-tracking-unique-v1',
+                'tenant': 'snowland', 'cardinality': 1, 'locale': locale,
+                'checked_at': now.isoformat(), 'nonce': request.GET['gtm_nonce'],
+                **{key: row[key] for key in ('id', 'updated_at', 'start_at', 'end_at')},
+            }
         response = Response(data, status=status.HTTP_200_OK)
         if locale:
             response['Cache-Control'] = 'no-store'
