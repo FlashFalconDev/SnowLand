@@ -3,6 +3,8 @@
 The supplement moves money between the course and designation fee; the order total does not change.
 Responses are masked after signing, so the signed quote digest still covers the real amounts.
 """
+from typing import NamedTuple
+
 from .admin_permissions import user_has_admin_permission
 
 SPLIT_KEYS = ('course', 'coach', 'original_coach_fee_shift')
@@ -10,6 +12,13 @@ SPLIT_KEYS = ('course', 'coach', 'original_coach_fee_shift')
 ITEM_SPLIT_KEYS = ('previous_fees', 'kept_coach_shift', 'previous_known_coach_fee', 'known_coach_fee',
                    'course_fee', 'coach_fee', 'coach_fee_change', 'original_coach_fee')
 MERGED_ROW = ('course_coach', '課程費＋指定費（含攝影）')
+BACKFILL_REASON = '補登原指定費'
+
+
+class BackfillScope(NamedTuple):
+    revision_ids: set[int]
+    reservation_ids: set[int]
+    booking_ids: set[int]
 
 
 def can_view_fee_backfill(user, tenant):
@@ -17,21 +26,27 @@ def can_view_fee_backfill(user, tenant):
 
 
 def backfill_scope(group):
-    """(first revision version, reservation ids, booking ids) of the group's backfills, or None."""
-    version, reservation_ids, booking_ids = None, set(), set()
-    for row in group.amendments.filter(
+    """Find the revisions that recorded a backfill and the reservations and lessons it affected."""
+    revision_ids, reservation_ids, booking_ids = set(), set(), set()
+    for revision_id, snapshot in group.amendments.filter(
         before_snapshot__has_key='original_coach_fee_backfills',
-    ).select_related('revision'):
-        version = row.revision.version if version is None else min(version, row.revision.version)
-        for entry in row.before_snapshot['original_coach_fee_backfills']:
+    ).values_list('revision_id', 'before_snapshot'):
+        revision_ids.add(revision_id)
+        for entry in snapshot['original_coach_fee_backfills']:
             reservation_ids.add(entry.get('reservation_id'))
             booking_ids.update(lesson.get('booking_id') for lesson in entry.get('lessons', []))
-    return None if version is None else (version, reservation_ids, booking_ids)
+    return BackfillScope(revision_ids, reservation_ids - {None}, booking_ids - {None}) if revision_ids else None
 
 
 def is_backfilled(scope, reservation_id, booking_ids=()):
     # Booking ids follow a backfilled lesson into a merged or split reservation.
-    return bool(scope) and (reservation_id in scope[1] or not scope[2].isdisjoint(booking_ids))
+    return bool(scope) and (reservation_id in scope.reservation_ids or not scope.booking_ids.isdisjoint(booking_ids))
+
+
+def revision_reason(revision, scope):
+    if scope and revision.pk in scope.revision_ids:
+        return BACKFILL_REASON
+    return revision.reason
 
 
 def hide_lesson_split(fee_snapshot):
@@ -76,8 +91,8 @@ def merge_breakdown_split(breakdown):
     return breakdown
 
 
-def mask_snapshot(snapshot, version, scope):
-    if not scope or version < scope[0] or 'reservations' not in snapshot:
+def mask_snapshot(snapshot, scope):
+    if not scope or 'reservations' not in snapshot:
         return snapshot
     reservations = []
     for item in snapshot['reservations']:
