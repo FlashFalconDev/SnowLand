@@ -1233,6 +1233,24 @@ class ExtraInsuranceDayTests(OrderInsuranceFixtures):
         self.assertIn(self.later.pk, eligible)
         self.assertNotIn(member.pk, eligible, '同單別組有有效堂次，本組無有效堂次仍不可列入加保日')
 
+    def test_an_archived_group_does_not_count_as_the_orders_live_group(self):
+        # The only group with a session left is archived itself, beside an emptied one:
+        # the order has no class day, so the detail and the list both keep the extra day.
+        empty_group = self.course(3)
+        member = self.place(empty_group, self.learner('QA 合成空堂組二'))
+        gap = str(self.day(1))
+        self.toggle()
+        Booking.objects.filter(reservation__group=self.group).exclude(
+            reservation_id=self.later.reservation_id).update(is_deleted=True)
+        Booking.objects.filter(reservation=empty_group).update(is_deleted=True)
+        Reservation.all_objects.filter(pk=self.later.reservation_id).update(is_deleted=True)
+
+        detail = self.api.get(f'{ADMIN_URL}{member.pk}/')
+        self.assertTrue(detail.json()['order_extra_days'], detail.data)
+        listed = self.rows(course_date=gap)
+        self.assertIn(member.pk, {item['id'] for item in listed['list']})
+        self.assertGreater(listed['calendar'][gap]['total'], 0)
+
     def test_the_operations_detail_lists_extra_days(self):
         self.assertEqual(self.detail_days(), [])
         self.toggle()

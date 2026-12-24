@@ -4228,9 +4228,10 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                 # An extra day lists the order's members, but not those of a course group without a
                 # live session (cancelled or emptied) while the order still has a live one.
                 # Only a group that still has a live session counts; with none, the order is listed as before.
-                live_group = Exists(Reservation.objects.filter(group_id=OuterRef('reservation__group_id'))
-                                    .exclude(status__in=('cancelled', 'deleted')).filter(
-                                        Exists(Booking.objects.filter(reservation_id=OuterRef('pk'), is_deleted=False))))
+                # Same live-session definition as order_class_dates(), so an archived group never counts.
+                live_group = Exists(Booking.objects.live().filter(
+                    reservation__group_id=OuterRef('reservation__group_id'),
+                ).exclude(reservation__status__in=('cancelled', 'deleted')))
                 qs = qs.annotate(on_course_date=Exists(
                     self._live_course_bookings().filter(date=course_date)
                 ) | ((Exists(self._live_course_bookings()) | ~live_group)
@@ -4363,10 +4364,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             group_id__in={row['order_id'] for row in rows}, removed_at__isnull=True,
         ).values_list('group_id', 'date'):
             extra_days.setdefault(group_id, set()).add(str(day))
-        live_groups = set(Reservation.objects.filter(group_id__in=extra_days).exclude(
-            status__in=('cancelled', 'deleted')).filter(
-            Exists(Booking.objects.filter(reservation_id=OuterRef('pk'), is_deleted=False)),
-        ).values_list('group_id', flat=True))
+        live_groups = set(order_class_dates(extra_days))
         for row in rows:
             own = set(row['course_dates'])
             # Same rule as record_extra_days(): a group with no class day of its own gets none
