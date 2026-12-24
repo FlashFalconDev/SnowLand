@@ -4604,7 +4604,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             Q(reservation_id__in=sessions.values('reservation_id')) | Exists(linked),
             reservation__group__client=self.request.tenant,
         )).select_related(
-            'user', 'guardian', 'reservation__group__campus', 'reservation__group__client',
+            'user', 'guardian', 'learner', 'reservation__group__campus', 'reservation__group__client',
         ).defer('waiver_document_snapshot').order_by('id')))
         # Evaluate only the fields the counts need, sharing the list's permission
         # and waiver caches, instead of serializing every member in full.

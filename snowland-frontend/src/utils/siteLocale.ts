@@ -29,6 +29,16 @@ export function resolveSiteLocale(preference: unknown, languages: readonly unkno
 // Only product-owned UI copy belongs here. Do not translate personal information,
 // course/CMS names or signed/legal documents through a text replacement service.
 const messages: Record<string, { en: string; ja: string }> = {
+  '按堂拆組／代班': { en: 'Split lessons or changed instructor', ja: 'レッスンのグループ分割・担当変更' },
+  '按堂拆組：原組保留 {retained} 堂，{moved} 堂移到新組': {
+    en: 'Split lessons: kept {retained} in the current group and moved {moved} to a new group',
+    ja: 'グループ分割：現グループに {retained} コマを残し、新しいグループに {moved} コマを移動',
+  },
+  '按堂拆組：現有組別保留 {retained} 堂，{moved} 堂移回併組前的組別': {
+    en: 'Split lessons: kept {retained} in the current group and moved {moved} back to their previous group',
+    ja: 'グループ分割：現グループに {retained} コマを残し、統合前のグループに {moved} コマを戻しました',
+  },
+  '已調整移出堂次的教練': { en: 'Changed the instructor for the moved lessons', ja: '移動したレッスンの担当講師を変更' },
   '同一張訂單的其他課程': { en: 'Other courses in this order', ja: '同じ注文の他のレッスン' },
   '保險資料填齊後才會套用。已投保、已送件、有保費紀錄或已填資料不同的名額不會覆寫，由行政處理。聲明書仍須各自簽署。': { en: 'Details are copied only once the insurance information is complete. Places that are insured, submitted, charged or already hold different details are not overwritten; our staff will follow up. Each waiver must still be signed separately.', ja: '保険情報がすべて入力されてから反映します。加入済み・申請済み・保険料の記録がある枠、または異なる情報が入力済みの枠は上書きせず、担当者が対応します。同意書は枠ごとに署名が必要です。' },
   '同一學員檔案會自動帶入：{places}': { en: 'Filled automatically for the same learner profile: {places}', ja: '同じ受講者プロフィールには自動で反映します：{places}' },

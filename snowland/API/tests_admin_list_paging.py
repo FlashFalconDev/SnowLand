@@ -257,6 +257,22 @@ class InsuranceListPagingTests(TestCase):
             data = self.get(**params)
         return len(queries.captured_queries), data
 
+    def test_query_count_does_not_grow_with_bound_learner_rows(self):
+        self.sign_in_insurance_staff()
+        learner = LearnerProfile.objects.create(client=self.tenant, owner=self.superuser, name='QA Learner')
+        day = timezone.localdate() + timedelta(days=30)
+        self.add_members(3, day=day, learner=learner, user=self.superuser)
+        self.get()  # warm process-level caches
+        small, small_data = self.query_count(page_size=100)
+        self.assertEqual(len(small_data['list']), 3)
+
+        self.add_members(20, day=day, learner=learner, user=self.superuser)
+        large, large_data = self.query_count(page_size=100)
+        self.assertEqual(len(large_data['list']), 23)
+        # Multiple groups with the same bound learner count as one person.
+        self.assertEqual(large_data['order_summaries'][0]['order_pending_count'], 1)
+        self.assertEqual(small, large)
+
     def test_query_count_does_not_grow_with_rows(self):
         self.sign_in_insurance_staff()
         self.add_members(5)
