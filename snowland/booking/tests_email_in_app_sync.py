@@ -1,3 +1,4 @@
+from datetime import timedelta
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
@@ -7,6 +8,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from booking import tests_participant_notifications as fixtures
+from booking.email_dispatch import NOT_BEFORE_ENV
 from booking.management.commands.process_snowland_jobs import Command
 from booking.models import NotificationDelivery
 from booking.operations import schedule_group_notifications
@@ -80,7 +82,10 @@ class EmailInAppSyncTests(TestCase):
         self.payment.DataJSON = {'contact': {'email': 'qa-contact@example.test'}}
         self.payment.save(update_fields=['DataJSON'])
         template = self.template(event='payment_confirmed')
-        schedule_group_notifications(self.group, 'payment_confirmed'); self.jobs()
+        schedule_group_notifications(self.group, 'payment_confirmed')
+        cutover = (timezone.now() - timedelta(hours=1)).isoformat()
+        with patch.dict('os.environ', {NOT_BEFORE_ENV: cutover}):
+            self.jobs()
         self.assertEqual(mail.outbox[0].to, ['qa-contact@example.test'])
         self.assertEqual(self.api(self.owner).get(self.url).data['count'], 1)
         self.assertEqual(self.api(self.parent).get(self.url).data['count'], 0)

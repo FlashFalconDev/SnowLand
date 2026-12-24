@@ -34,6 +34,7 @@ from .amendment_balances import group_balances
 from .api_views import get_booked_slots, member_notification_queryset, notification_unread_count
 from .call_back import call_back
 from .discount_usage import rebuild_discount_usage, record_checkout_discount_usage
+from .email_dispatch import NOT_BEFORE_ENV
 from .models import (
     Booking, CancellationRequest, CourseAlbumAsset, CourseEvaluation, CourseMedia, MemberCourseDocumentRevision,
     MemberDetail, MemberLoyaltyAccount, MemberLoyaltyEntry, MemberWaiverSignature, NotificationDelivery,
@@ -677,9 +678,13 @@ class OrderArchiveTests(TestCase):
         NotificationDelivery.objects.filter(pk=self.manual.pk).update(
             template=manual_template, status='sent', sent_at=overdue,
         )
-        with patch('booking.management.commands.process_snowland_jobs.send_tenant_email', return_value=1) as send:
+        with (
+            patch.dict('os.environ', {NOT_BEFORE_ENV: (overdue - timedelta(hours=1)).isoformat()}),
+            patch('booking.management.commands.process_snowland_jobs.send_tenant_email', return_value=1) as send,
+        ):
             self.apply()
             group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus, user=self.owner)
+            Payment.objects.create(reservation_group=group, user=self.owner, status='paid')
             reservation = Reservation.objects.create(group=group, status='completed')
             booking = Booking.objects.create(reservation=reservation, date=self.day, start_time=time(9), end_time=time(11))
             member = MemberDetail.objects.create(reservation=reservation, user=self.owner)
