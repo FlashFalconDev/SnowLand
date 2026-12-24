@@ -34,8 +34,17 @@ class BalanceActionInput(StrictInput):
     bank=RefundAccountInput(required=False)
     note=serializers.CharField(max_length=1000,required=False)
     confirmed=serializers.BooleanField(required=False)
+    send_customer_email=serializers.BooleanField(required=False)
     currency=serializers.ChoiceField(choices=PAYMENT_CURRENCY_CODES,required=False)
     expected_amount=WholeNumber(min_value=0,max_value=9007199254740991,required=False)
+
+    def validate(self, data):
+        # Omitted HTML form fields also retain the legacy send behavior.
+        if 'send_customer_email' not in self.initial_data:
+            data.pop('send_customer_email', None)
+        elif data['action'] != 'confirm_refund':
+            raise serializers.ValidationError({'send_customer_email': '僅差額退款核對可選擇是否寄送回執'})
+        return data
 
 
 def balance_data(row, *, staff=False, include_negotiation=False):
@@ -96,7 +105,10 @@ def process_balance(group, actor, data, *, staff=False, scope=None, workflow=Fal
     elif group.is_test:
         raise NotificationConflict('測試訂單不能進行正式差額核對')
     row=get_object_or_404(OrderAmendment.objects.select_for_update().select_related('revision'),group=group,pk=data['amendment_id'])
-    fingerprint=amendment_digest({'group':group.pk,'actor':actor.pk,'staff':staff,'data':data})
+    fingerprint_data = dict(data)
+    if action == 'confirm_refund' and fingerprint_data.get('send_customer_email') is True:
+        fingerprint_data.pop('send_customer_email')  # Explicit send equals the historical omitted flag.
+    fingerprint=amendment_digest({'group':group.pk,'actor':actor.pk,'staff':staff,'data':fingerprint_data})
     previous_event=OrderAmendmentEvent.all_objects.filter(request_key=data['request_key']).first()
     if previous_event:
         if previous_event.is_deleted or previous_event.amendment_id!=row.pk or previous_event.request_fingerprint!=fingerprint:
@@ -170,7 +182,7 @@ def process_balance(group, actor, data, *, staff=False, scope=None, workflow=Fal
     if row.status == 'settled':
         from .loyalty import sync_order_loyalty
         sync_order_loyalty(group)
-    payload={key:data[key] for key in ('reference', 'bank', 'note', 'external_reference') if key in data}
+    payload={key:data[key] for key in ('reference', 'bank', 'note', 'external_reference', 'send_customer_email') if key in data}
     if settlement or workflow:
         currency, amount = cash_amount(row)
         payload['settlement']={'currency':currency,'amount':abs(amount),'rate':settlement.get('rate', '1.00000000'),

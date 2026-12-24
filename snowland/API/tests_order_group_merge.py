@@ -160,6 +160,57 @@ class OrderGroupMergeTests(TestCase):
         self.assertFalse(row['eligible'])
         self.assertIn('人數', row['reason'])
 
+    def test_same_name_same_category_different_type_and_missing_types_block(self):
+        other_kind = CourseType.objects.create(category=self.kind.category, name=self.kind.name)
+        other_template = CourseTemplate.objects.create(course_type=other_kind, name=self.template.name, duration_hours=4)
+        Reservation.objects.filter(pk=self.source.pk).update(course_template=other_template)
+        Booking.objects.filter(reservation=self.source).update(course_template=other_template)
+        cases = [
+            (other_kind.pk, self.kind.pk, '兩組課程的課程類型不同'),
+            (None, self.kind.pk, '來源課程未設定課程類型'),
+            (self.kind.pk, None, '目標課程未設定課程類型'),
+            (None, None, '來源與目標課程皆未設定課程類型'),
+        ]
+        for source_type, target_type, reason in cases:
+            with self.subTest(source_type=source_type, target_type=target_type):
+                Reservation.objects.filter(pk=self.source.pk).update(course_type_id=source_type)
+                Reservation.objects.filter(pk=self.target.pk).update(course_type_id=target_type)
+                before = list(self.group.reservations.order_by('pk').values())
+                bookings = list(Booking.objects.filter(reservation__group=self.group).order_by('pk').values())
+                candidate = self.candidate()
+                response = self.merge()
+                self.assertFalse(candidate['eligible'])
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertEqual(candidate['reason'], reason + '，不能併組')
+                self.assertEqual(candidate['reason'], response.data['msg'])
+                self.assertEqual(list(self.group.reservations.order_by('pk').values()), before)
+                self.assertEqual(list(Booking.objects.filter(reservation__group=self.group).order_by('pk').values()), bookings)
+                self.assertFalse(self.group.revisions.exists())
+
+    def test_order_details_and_merge_preserve_different_daily_templates(self):
+        full_day = CourseTemplate.objects.create(course_type=self.kind, name='QA全天', duration_hours=8)
+        Reservation.objects.filter(pk=self.source.pk).update(course_template=full_day)
+        Booking.objects.filter(reservation=self.source).update(course_template=full_day, end_time=time(17))
+        Booking.objects.create(reservation=self.target, course_template=full_day,
+                               date=timezone.localdate() + timedelta(days=4), start_time=time(9), end_time=time(17))
+        details = self.api.get(self.url)
+        self.assertEqual(details.status_code, 200, details.data)
+        rows = {row['id']: row for row in details.data['data']['reservations']}
+        for reservation, templates in ((self.source, [full_day]), (self.target, [self.template, full_day])):
+            row = rows[reservation.pk]
+            self.assertEqual(row['course_type_id'], self.kind.pk)
+            self.assertEqual(row['course_category_id'], self.kind.category_id)
+            self.assertCountEqual([booking['course_template_name'] for booking in row['bookings']],
+                                  [template.name for template in templates])
+        before = list(Booking.objects.filter(reservation__group=self.group).order_by('pk').values_list(
+            'pk', 'course_template_id', 'date', 'start_time', 'end_time'))
+        totals = self.totals()
+        self.assertTrue(self.candidate()['eligible'])
+        self.assertEqual(self.merge().status_code, 200)
+        self.assertEqual(self.totals(), totals)
+        self.assertEqual(list(self.target.bookings.live().order_by('pk').values_list(
+            'pk', 'course_template_id', 'date', 'start_time', 'end_time')), before)
+
     # ---- 第 1 輪審查修正 ----
     def test_overlapping_lessons_are_blocked_without_coach(self):
         Booking.objects.filter(reservation=self.source).update(date=self.target.bookings.get().date)

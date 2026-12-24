@@ -38,6 +38,18 @@ async function main(){
   const blocked=harness([],[{...item,blocked_reason:'此課程已結束或取消，不能直接修改'}])
   assert.match(localRequire('react-dom/server').renderToStaticMarkup(blocked.render()),/目前沒有可直接修改的課程/,'Explain the blocked reason visibly, not only inside an unselectable option')
   assert.equal(blocked.find(blocked.render(),node=>node.type==='select').props.disabled,true)
+  const discount = harness([1, {...draft, discount_amount:0}])
+  const discountInput = () => discount.find(discount.render(), node => node.type==='input' && node.props.inputMode==='numeric')
+  assert.equal(discountInput().props.value, '')
+  discountInput().props.onChange({target:{value:'01360'}})
+  assert.equal(discountInput().props.value, '1360')
+  assert.equal(discount.state[1].discount_amount, 1360)
+  discountInput().props.onChange({target:{value:'13.60'}})
+  assert.equal(discount.state[1].discount_amount, 1360)
+  discountInput().props.onChange({target:{value:''}})
+  assert.equal(discount.state[1].discount_amount, 0)
+  assert.equal(discountInput().props.value, '')
+
   const states=[1,draft,quote,null,'QA原因',true,false,false,'',false]
   const course={booking_id:9,template_id:5,date:'2027-01-20',start_time:'09:00',end_time:'12:00',can_remove:true}
   const days=harness([1,{...draft,courses:[course]},null,null,'',false,false,false,'',false],[{...item,courses:[course]}])

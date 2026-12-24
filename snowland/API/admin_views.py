@@ -2157,9 +2157,19 @@ class OrderAdminViewSet(ModelViewSet):
         serializer=BalanceActionInput(data=request.data);serializer.is_valid(raise_exception=True)
         row,duplicate,event=process_balance(group,request.user,serializer.validated_data,staff=True,scope=self.get_queryset())
         from booking.amendment_notifications import deliver_amendment_notice
-        deliver_amendment_notice(row,event)
+        receipt = deliver_amendment_notice(row,event)
         message = ('已確認折讓／免補，原付款保留。' if event.action == 'waive_topup'
                    else '差額核對已留底；系統沒有執行轉帳。')
+        if event.action == 'confirm_refund':
+            message += {
+                'skipped': '依本次選擇未寄送 Email。',
+                'sent': '本機郵件測試通過。' if receipt['local_test'] else '郵件服務已接受回執。',
+                'failed': 'Email 發送未確認，請核對發送紀錄，勿重複退款。',
+                'not_configured': '會員未設定有效 Email，未寄送回執。',
+                'queued': 'Email 等待發送。',
+                'sending': 'Email 結果待確認，勿重複退款。',
+                'cancelled': '舊回執已停止寄送。',
+            }.get(receipt['email'], '')
         return Response({'code':200,'data':balance_data(row,staff=True,include_negotiation=include_negotiation),'duplicate':duplicate,'msg':message})
 
     @action(detail=True, methods=['get', 'post'], url_path='amendment-workflow')
@@ -2413,7 +2423,11 @@ class OrderAdminViewSet(ModelViewSet):
 
         payment_filter = (params.get('payment_status') or '').strip()
         if payment_filter and not self._is_campus_order_viewer():
-            qs = qs.filter(payments__is_deleted=False, payments__status=payment_filter).distinct()
+            if payment_filter == 'topup_due':
+                from booking.amendment_workflow import filter_unreported_topups
+                qs = filter_unreported_topups(qs)
+            else:
+                qs = qs.filter(payments__is_deleted=False, payments__status=payment_filter).distinct()
 
         balance_filter = params.get('balance_status')
         if (balance_filter and self.action == 'list' and params.get('workflow') == 'payments'
@@ -4211,15 +4225,16 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             qs = self._with_course_date_order(qs)
             course_date = self._course_date_param(self.request)
             if isinstance(course_date, date):
-                # An extra day lists the order's members, but not those of a cancelled course group
-                # while the order still has a live one.
+                # An extra day lists the order's members, but not those of a course group without a
+                # live session (cancelled or emptied) while the order still has a live one.
                 # Only a group that still has a live session counts; with none, the order is listed as before.
-                live_group = Exists(Reservation.objects.filter(group_id=OuterRef('reservation__group_id'))
-                                    .exclude(status__in=('cancelled', 'deleted')).filter(
-                                        Exists(Booking.objects.filter(reservation_id=OuterRef('pk'), is_deleted=False))))
+                # Same live-session definition as order_class_dates(), so an archived group never counts.
+                live_group = Exists(Booking.objects.live().filter(
+                    reservation__group_id=OuterRef('reservation__group_id'),
+                ).exclude(reservation__status__in=('cancelled', 'deleted')))
                 qs = qs.annotate(on_course_date=Exists(
                     self._live_course_bookings().filter(date=course_date)
-                ) | (~(Q(reservation__status__in=('cancelled', 'deleted')) & live_group)
+                ) | ((Exists(self._live_course_bookings()) | ~live_group)
                      & Exists(InsuranceExtraDay.objects.filter(
                          group_id=OuterRef('reservation__group_id'), date=course_date, removed_at__isnull=True,
                      ))))
@@ -4349,14 +4364,13 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             group_id__in={row['order_id'] for row in rows}, removed_at__isnull=True,
         ).values_list('group_id', 'date'):
             extra_days.setdefault(group_id, set()).add(str(day))
-        live_groups = set(Reservation.objects.filter(group_id__in=extra_days).exclude(
-            status__in=('cancelled', 'deleted')).filter(
-            Exists(Booking.objects.filter(reservation_id=OuterRef('pk'), is_deleted=False)),
-        ).values_list('group_id', flat=True))
+        live_groups = set(order_class_dates(extra_days))
         for row in rows:
-            cancelled = row['member'].reservation.status in ('cancelled', 'deleted')
-            hidden = cancelled and row['order_id'] in live_groups
-            days = set(row['course_dates']) | (set() if hidden else extra_days.get(row['order_id'], set()))
+            own = set(row['course_dates'])
+            # Same rule as record_extra_days(): a group with no class day of its own gets none
+            # while another group of the order still has one.
+            hidden = not own and row['order_id'] in live_groups
+            days = own | (set() if hidden else extra_days.get(row['order_id'], set()))
             qualification = row['insurance_qualification'] or {}
             needs_insurance = (qualification.get('status') != 'ineligible'
                                and qualification.get('reason') != 'needs_manual_review')
