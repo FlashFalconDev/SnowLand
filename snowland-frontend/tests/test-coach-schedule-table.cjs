@@ -40,7 +40,7 @@ console.log('PASS actual coach schedule table: stable IDs, duplicate names, empt
 
 const dates = ['2026-12-14', '2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18']
 const baseCourse = {
-  ...booking, date: dates[2], event_type: 'course', user_name: '測試學員A', resort: '測試雪場甲',
+  ...booking, date: dates[2], event_type: 'course', user_name: '測試學員A', orderer_name: '測試訂購人', resort: '測試雪場甲',
   sn: '20261214-0008', order_day_index: 3, order_day_count: 5, order_dates: dates,
   order_dates_consecutive: true, order_same_resort: true, order_resort_name: '測試雪場甲',
 }
@@ -97,7 +97,9 @@ for (const [course, label, compactLabel, summary] of cases) {
   }
   const coachHtml = renderSchedule('week', 'coaches', course)
   assert.ok(coachHtml.includes(`>${label}</span>`), `Coach table: ${label}`)
-  assert.ok(coachHtml.includes(`>${course.sn}</span>`))
+  assert.ok(coachHtml.includes(`>${course.orderer_name}</span>`))
+  assert.ok(coachHtml.includes(`title="${course.sn}"`))
+  assert.ok(!coachHtml.includes(`>${course.sn}<`))
   const monthHtml = renderSchedule('month', 'calendar', course)
   assert.ok(monthHtml.includes(`>${compactLabel}</span>`), `Month: ${compactLabel}`)
   const orderBorder = weekHtml.match(/border-left:3px solid #[a-f0-9]{6}/)?.[0]
@@ -120,10 +122,18 @@ const pendingPreference = {
 }
 const pendingTable = renderSchedule('week', 'coaches', pendingPreference)
 assert.match(pendingTable, /scope="row"[^>]*>未排教練[\s\S]*指定教練未排定[\s\S]*未付款/)
-assert.equal((pendingTable.match(/aria-label="2026-12-16 未排教練 09:00 指定教練未排定 未付款 查看訂單"/g) || []).length, 1)
+assert.equal((pendingTable.match(/aria-label="2026-12-16 未排教練 09:00 指定教練未排定 未付款 測試訂購人 查看訂單"/g) || []).length, 1)
 const pendingCalendar = renderSchedule('week', 'calendar', pendingPreference)
 assert.match(pendingCalendar, /指定教練未排定/)
 assert.match(pendingCalendar, />未付款</)
+const singleDayCoachHtml = renderSchedule('week', 'coaches', oneDay)
+assert.ok(singleDayCoachHtml.includes(`>${oneDay.orderer_name}</span>`))
+assert.ok(singleDayCoachHtml.includes(`title="${oneDay.sn}"`))
+for (const type of ['equipment_assistance', 'photo']) {
+  const serviceCoachHtml = renderSchedule('week', 'coaches', { ...oneDay, event_type: type })
+  assert.ok(!serviceCoachHtml.includes(`>${oneDay.orderer_name}</span>`))
+  assert.ok(!serviceCoachHtml.includes(`title="${oneDay.sn}"`))
+}
 
 for (const [mode, layout] of [['week', 'calendar'], ['month', 'calendar'], ['week', 'coaches']]) {
   const oneDayHtml = renderSchedule(mode, layout, oneDay)
@@ -167,7 +177,7 @@ console.log('PASS coach schedule table discipline badge: shown for courses, hidd
 // 透過 SchedulingPage 教練檢視整合渲染：課程顯示板型，且按鈕 aria-label 帶板型。
 {
   const viaPage = renderSchedule('week', 'coaches', { ...oneDay, event_type: 'course', discipline: 'ski' })
-  assert.ok(viaPage.includes('title="雙板"') && viaPage.includes('雙板 查看訂單'), 'SchedulingPage coach view shows discipline')
+  assert.ok(viaPage.includes('title="雙板"') && viaPage.includes(`雙板 ${oneDay.orderer_name} 查看訂單`), 'SchedulingPage coach view shows discipline')
   assert.doesNotMatch(renderSchedule('week', 'coaches', { ...oneDay, event_type: 'course', discipline: undefined }), /title="(單板|雙板|未分類)"/)
 }
 console.log('PASS SchedulingPage coach view discipline badge')
