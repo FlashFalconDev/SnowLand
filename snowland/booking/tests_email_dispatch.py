@@ -676,6 +676,8 @@ class PaymentEmailClaimConcurrencyTests(TransactionTestCase):
     make = DispatchBase.make
 
     def test_workers_that_scan_together_only_transmit_new_payment_once(self):
+        from booking.management.commands.process_snowland_jobs import Command as JobCommand
+
         start = timezone.now() - timedelta(hours=1)
         event_at = timezone.now() - timedelta(minutes=2)
         old = self.make('payment_confirmed', age_days=2)
@@ -686,21 +688,28 @@ class PaymentEmailClaimConcurrencyTests(TransactionTestCase):
         )
         scanned = Barrier(2, timeout=10)
 
-        def scan_and_claim():
+        def scan_and_claim(full_job):
             try:
-                sender = AutomaticEmailSender()
-                sender.window_start = start
                 now = timezone.now()
-                ids = list(sender.candidate_queryset(now).values_list('pk', flat=True))
+                if full_job:
+                    sender = JobCommand()
+                    candidates = NotificationDelivery.objects.filter(sender._due_status(), scheduled_at__lte=now)
+                else:
+                    sender = AutomaticEmailSender()
+                    sender.window_start = start
+                    candidates = sender.candidate_queryset(now)
+                ids = list(candidates.values_list('pk', flat=True))
                 scanned.wait()
                 return ids, sender._deliver_due(row.pk, now, dry_run=False)
             finally:
                 connections.close_all()
 
-        with patch(
-            'booking.management.commands.process_snowland_jobs.send_tenant_email', return_value=1,
-        ) as transmit, ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(lambda _: scan_and_claim(), range(2)))
+        with (
+            patch.dict(os.environ, {NOT_BEFORE_ENV: start.isoformat()}),
+            patch('django.core.mail.backends.locmem.EmailBackend.send_messages', return_value=1) as transmit,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            results = list(pool.map(scan_and_claim, (True, False)))
 
         self.assertEqual([ids for ids, _ in results], [[row.pk], [row.pk]])
         self.assertCountEqual([result for _, result in results], [(1, 0), (0, 0)])

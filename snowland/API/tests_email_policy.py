@@ -14,8 +14,10 @@ from Client.email_policy import (
 )
 from Client.models import Client, ClientEmailPolicy
 from Control.models import TenantStaffMembership
+from booking.email_dispatch import NOT_BEFORE_ENV
 from booking.management.commands.process_snowland_jobs import Command
-from booking.models import NotificationDelivery, NotificationTemplate
+from booking.models import NotificationDelivery, NotificationTemplate, Payment
+from booking.operations import payment_confirmation_timestamp
 from booking.order_management_notices import prepare_management_notice
 from booking.password_reset_email import build_password_reset_message, default_texts, preview_password_reset
 
@@ -272,10 +274,15 @@ class CopyRecipientTests(TestCase):
             scheduled_at=timezone.now() - timedelta(minutes=1), status='scheduled', payload=payload)
 
     def send_job(self, delivery):
-        with patch('booking.management.commands.process_snowland_jobs.send_tenant_email', return_value=1) as send, \
-                patch.object(Command, '_event_is_applicable', return_value=True), \
-                patch.object(Command, '_sync_email_in_app'):
-            result = Command()._send_delivery(delivery, timezone.now(), False)
+        now = timezone.now()
+        window_start = (now - timedelta(hours=1)).isoformat()
+        with (
+            patch.dict('os.environ', {NOT_BEFORE_ENV: window_start}),
+            patch('booking.management.commands.process_snowland_jobs.send_tenant_email', return_value=1) as send,
+            patch.object(Command, '_event_is_applicable', return_value=True),
+            patch.object(Command, '_sync_email_in_app'),
+        ):
+            result = Command()._deliver_due(delivery.pk, now, dry_run=False)
         return result, send
 
     def test_bcc_for_only_three_events_and_excludes_recipient(self):
@@ -299,8 +306,19 @@ class CopyRecipientTests(TestCase):
         self.assertEqual(bcc_for(self.tenant.pk, 'order_created', 'x@example.com'), ['good@example.com'])
 
     def test_order_created_and_payment_confirmed_jobs_use_bcc_and_record_it(self):
-        for event in ('order_created', 'payment_confirmed'):
-            delivery = self.delivery(event)
+        event_at = timezone.now() - timedelta(minutes=1)
+        self.group.arrangement_tracked = True
+        self.group.first_arranged_at = event_at
+        self.group.save(update_fields=['arrangement_tracked', 'first_arranged_at'])
+        Payment.objects.create(
+            reservation_group=self.group, user=self.user, payment_method='credit_card', status='paid',
+        )
+        event_us = payment_confirmation_timestamp(event_at)
+        for event, timestamp_field in (
+            ('order_created', 'first_arranged_at_us'),
+            ('payment_confirmed', 'payment_confirmed_at_us'),
+        ):
+            delivery = self.delivery(event, **{timestamp_field: event_us})
             result, send = self.send_job(delivery)
             self.assertEqual(result, (1, 0), event)
             message = send.call_args.args[0]
