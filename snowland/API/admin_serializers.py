@@ -2277,7 +2277,7 @@ class NotificationTemplateAdminSerializer(TenantRelationValidationMixin, seriali
 
     class Meta:
         model = NotificationTemplate
-        fields = ['id', 'campus', 'name', 'event', 'channel', 'subject', 'body', 'days_before', 'repeat_interval_days', 'course_template_ids', 'is_active', 'delivery_count', 'created_at', 'updated_at']
+        fields = ['id', 'campus', 'name', 'event', 'channel', 'subject', 'body', 'days_before', 'repeat_interval_days', 'course_template_ids', 'show_order_number', 'show_customer_name', 'is_active', 'delivery_count', 'created_at', 'updated_at']
         read_only_fields = ['id', 'delivery_count', 'created_at', 'updated_at']
 
     def validate_campus(self, value):
@@ -2301,6 +2301,13 @@ class NotificationTemplateAdminSerializer(TenantRelationValidationMixin, seriali
             raise serializers.ValidationError({'repeat_interval_days': '只有資料未完成通知可設定重複提醒'})
         if event in {'order_created', 'shared_class_ready', 'payment_confirmed'}:
             attrs['days_before'] = 0
+        channel = attrs.get('channel', self.instance.channel if self.instance else '')
+        applicable = event == 'payment_confirmed' and channel == 'email'
+        for flag in ('show_order_number', 'show_customer_name'):
+            if attrs.get(flag) is True and not applicable:
+                raise serializers.ValidationError({flag: '只有付款完成的 Email 範本可以設定這個欄位'})
+            if not applicable and (flag in attrs or (self.instance and getattr(self.instance, flag))):
+                attrs[flag] = False  # leaving payment_confirmed Email clears stale choices
         if event == 'shared_class_ready' and attrs.get('is_active', self.instance.is_active if self.instance else True):
             body = attrs.get('body', self.instance.body if self.instance else '')
             channel = attrs.get('channel', self.instance.channel if self.instance else '')

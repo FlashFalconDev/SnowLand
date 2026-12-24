@@ -7,7 +7,7 @@ interface DetailResponse<T> { data: T }
 
 export interface NotificationTemplate {
   id: number; campus: number | null; name: string; event: string; channel: string
-  subject: string; body: string; days_before: number; repeat_interval_days: number; course_template_ids: number[]; is_active: boolean; delivery_count: number
+  subject: string; body: string; days_before: number; repeat_interval_days: number; course_template_ids: number[]; show_order_number?: boolean; show_customer_name?: boolean; is_active: boolean; delivery_count: number
 }
 
 export interface NotificationDelivery {
