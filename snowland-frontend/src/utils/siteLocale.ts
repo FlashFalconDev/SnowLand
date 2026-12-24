@@ -29,16 +29,6 @@ export function resolveSiteLocale(preference: unknown, languages: readonly unkno
 // Only product-owned UI copy belongs here. Do not translate personal information,
 // course/CMS names or signed/legal documents through a text replacement service.
 const messages: Record<string, { en: string; ja: string }> = {
-  '按堂拆組／代班': { en: 'Split lessons or changed instructor', ja: 'レッスンのグループ分割・担当変更' },
-  '按堂拆組：原組保留 {retained} 堂，{moved} 堂移到新組': {
-    en: 'Split lessons: kept {retained} in the current group and moved {moved} to a new group',
-    ja: 'グループ分割：現グループに {retained} コマを残し、新しいグループに {moved} コマを移動',
-  },
-  '按堂拆組：現有組別保留 {retained} 堂，{moved} 堂移回併組前的組別': {
-    en: 'Split lessons: kept {retained} in the current group and moved {moved} back to their previous group',
-    ja: 'グループ分割：現グループに {retained} コマを残し、統合前のグループに {moved} コマを戻しました',
-  },
-  '已調整移出堂次的教練': { en: 'Changed the instructor for the moved lessons', ja: '移動したレッスンの担当講師を変更' },
   '預覽會列出可安全套用的變更及須人工核對的原因。勾選並送出時，系統會重新核對。請在「最近套用紀錄」查看還原資格。': {
     en: 'The preview shows which changes can be applied safely and why others need manual review. The system checks your selection again when you apply it. See Recent Applications for undo eligibility.',
     ja: 'プレビューで、安全に適用できる変更と手動確認が必要な理由を確認できます。適用時に選択した項目を再確認します。取り消しの可否は「最近の適用履歴」で確認できます。',
