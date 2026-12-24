@@ -2225,7 +2225,17 @@ class OrderAdminViewSet(ModelViewSet):
         group=self.get_object()
         serializer=AmendmentQuoteInput(data=request.data)
         serializer.is_valid(raise_exception=True)
-        result=quote_order_amendment(group,serializer.validated_data,request.user)
+        from .order_amendment_coach_conflicts import AmendmentCoachConflict, log_blocked_coaches
+        try:
+            result=quote_order_amendment(group,serializer.validated_data,request.user)
+        except AmendmentCoachConflict as error:
+            log_blocked_coaches(phase='preview', actor_id=request.user.pk, order_id=group.pk, blocked=[error.blocked_coach])
+            raise
+        blocked = [
+            {'coach_id': availability['conflict_coach_id'], 'lessons': availability['coach_conflicts']}
+            for item in result['items'] if (availability := item['coach_availability']) and availability.get('coach_conflicts')
+        ]
+        log_blocked_coaches(phase='preview', actor_id=request.user.pk, order_id=group.pk, blocked=blocked)
         result['closure_warnings'] = amendment_closure_warnings(group, result['items'])
         from .fee_backfill_mask import can_view_fee_backfill, mask_quote
         if not can_view_fee_backfill(request.user, request.tenant):
@@ -2333,7 +2343,12 @@ class OrderAdminViewSet(ModelViewSet):
         SessionAuthentication().enforce_csrf(request)
         require_amendment_fee_permissions(request, request.data)
         serializer=AmendmentConfirmInput(data=request.data);serializer.is_valid(raise_exception=True)
-        row,duplicate=confirm_order_amendment(request,kwargs['pk'],serializer.validated_data,self.get_queryset())
+        from .order_amendment_coach_conflicts import AmendmentCoachConflict, log_blocked_coaches
+        try:
+            row,duplicate=confirm_order_amendment(request,kwargs['pk'],serializer.validated_data,self.get_queryset())
+        except AmendmentCoachConflict as error:
+            log_blocked_coaches(phase='confirm', actor_id=request.user.pk, order_id=kwargs['pk'], blocked=[error.blocked_coach])
+            raise
         from booking.amendment_notifications import deliver_amendment_notice
         deliver_amendment_notice(row)
         from .fee_backfill_mask import can_view_fee_backfill

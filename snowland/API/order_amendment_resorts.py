@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
+from Coach.models import CoachLeaveRequest
 from Coach.vehicle_models import VehiclePolicy, VehicleTrip
 from Coach.vehicle_payroll import JAPAN_TIME
 from Coursekit.models import CourseTemplate
@@ -16,6 +17,7 @@ from booking.closures import active_booking_closures
 from booking.models import Booking, CourseEvaluation, Payment
 from booking.operations import outstanding_amendments, resolve_payment_account
 from .manual_notifications import NotificationConflict
+from .order_amendment_coach_conflicts import AmendmentCoachConflict, coach_interval_conflicts, course_slot
 
 
 def move_block_reason(group):
@@ -107,7 +109,18 @@ def choose_move_coach(group, reservation, resort, templates, courses, *, specifi
     for coach in candidates:
         if can_assign_all_bookings(proposed, coach.pk, busy):
             return coach
-    raise NotificationConflict('目標雪場沒有符合全部堂次的可排教練，請核對教練資格、休假與時段占用')
+    message = '目標雪場沒有符合全部堂次的可排教練，請核對教練資格、休假與時段占用'
+    if specified_coach and candidates:
+        slots = [course_slot(course) for course in courses]
+        days = [slot[0] for slot in slots]
+        leave_periods = list(CoachLeaveRequest.objects.filter(
+            coach=specified_coach, status='approved', start_date__lte=max(days), end_date__gte=min(days),
+        ).values_list('start_date', 'end_date'))
+        on_leave = {slot for slot in slots if any(start <= slot[0] <= end for start, end in leave_periods)}
+        details = coach_interval_conflicts(reservation, courses, occupancy.get(specified_coach.pk, ()), on_leave=on_leave)
+        if details:
+            raise AmendmentCoachConflict(message, specified_coach.pk, details)
+    raise NotificationConflict(message)
 
 
 def vehicle_review(group, reservation, resort, bookings, courses, *, will_be_scheduled):

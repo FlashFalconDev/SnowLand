@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 import AmendmentNoticeStatus from '../../components/AmendmentNoticeStatus'
-import { confirmOrderAmendment, fetchOrderAmendmentOptionPrices, fetchOrderAmendmentOptions, type OrderAmendmentOptionPrices, type OrderAmendmentPriceField, previewOrderAmendment, type Order, type OrdersPage, type OrderAmendmentCourse, type OrderAmendmentEditorItem, type OrderAmendmentItem, type OrderAmendmentQuote, type OrderAmendmentResortChange, type OrderAmendmentResult, type PreservedAmendmentBalance } from '../api/orders'
+import { confirmOrderAmendment, fetchOrderAmendmentOptionPrices, fetchOrderAmendmentOptions, type OrderAmendmentOptionPrices, type OrderAmendmentPriceField, previewOrderAmendment, type Order, type OrdersPage, type OrderAmendmentCoachConflict, type OrderAmendmentCourse, type OrderAmendmentEditorItem, type OrderAmendmentItem, type OrderAmendmentQuote, type OrderAmendmentResortChange, type OrderAmendmentResult, type PreservedAmendmentBalance } from '../api/orders'
 import AmendmentPriceBreakdown, { signedMoney } from './AmendmentPriceBreakdown'
 import { confirmPartialCancellation, previewPartialCancellation, type PartialCancellationQuote } from '../api/orders'
 
@@ -58,8 +58,27 @@ function selectTemplate(
   return { ...next, start_time: start, end_time: end }
 }
 
+const coachConflictLabels: Record<string, string> = {
+  other_booking: '教練已有其他課程',
+  same_order_booking: '同訂單其他組已占用',
+  staff_link_hold: '代客保留時段',
+  on_leave: '教練已有核准假別',
+  overlapping_lessons: '同組課程時段重疊',
+}
+
+function coachConflictMessage(message: string, details: OrderAmendmentCoachConflict[] = []): string {
+  const timeLabel = (time: string) => time.replace(/^(\d{2}:\d{2}):00$/, '$1')
+  return [message, ...details.map(lesson => {
+    const reasons = lesson.reason_codes.map(code => coachConflictLabels[code] ?? '時段衝突').join('、')
+    return `第 ${lesson.lesson_number} 堂｜${lesson.date} ${timeLabel(lesson.start_time)}–${timeLabel(lesson.end_time)}｜${reasons}`
+  })].join('\n')
+}
+
 function errorMessage(e:any):string {
   const body=e?.response?.data
+  if (Array.isArray(body?.coach_conflicts)) {
+    return coachConflictMessage(body.detail ?? body.changes ?? '指定教練無法接課', body.coach_conflicts)
+  }
   if(body?.changes && typeof body.changes === 'object') {
     const messages = (value: unknown): string[] => value && typeof value === 'object'
       ? Object.values(value).flatMap(messages)
@@ -606,7 +625,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
             {quote.settlement&&<p className="text-xs leading-6">台幣計價基準：原 {money(quote.previous_total)} → 新 {money(quote.new_total)}；沿用訂單匯率1 TWD＝{quote.settlement.rate} {quote.settlement.currency}。差額以原幣收退。</p>}
             {keepsOriginalPrice&&!quote.negotiated_difference&&<p className="text-sm font-semibold">沿用原應收，本次價差 NT$0</p>}
             {coachAvailability && <div role={coachAvailability.blocked ? 'alert' : 'status'} className="space-y-2 rounded-lg border border-amber-400 p-3 text-sm">
-              <p>{coachAvailability.message}</p>
+              <p className="whitespace-pre-wrap">{coachConflictMessage(coachAvailability.message, coachAvailability.coach_conflicts)}</p>
               {coachAvailability.candidates.length > 0 && <label className="block">可排候補教練
                 <select className={field} value="" disabled={pending || uncertain} onChange={event => chooseReplacement(Number(event.target.value))}>
                   <option value="">請選擇候補教練</option>
