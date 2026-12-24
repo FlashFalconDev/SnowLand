@@ -2383,7 +2383,11 @@ class OrderAdminViewSet(ModelViewSet):
 
         payment_filter = (params.get('payment_status') or '').strip()
         if payment_filter and not self._is_campus_order_viewer():
-            qs = qs.filter(payments__is_deleted=False, payments__status=payment_filter).distinct()
+            if payment_filter == 'topup_due':
+                from booking.amendment_workflow import filter_unreported_topups
+                qs = filter_unreported_topups(qs)
+            else:
+                qs = qs.filter(payments__is_deleted=False, payments__status=payment_filter).distinct()
 
         balance_filter = params.get('balance_status')
         if (balance_filter and self.action == 'list' and params.get('workflow') == 'payments'

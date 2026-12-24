@@ -523,6 +523,25 @@ def normalize_student_level_counts(item, people_count):
     return counts
 
 
+def validate_unique_cart_lessons(courses):
+    seen = set()
+    for course in courses:
+        start, end = course.get('timeSlotStart'), course.get('timeSlotEnd')
+        if start and end:
+            slot = (parse_booking_time(start), parse_booking_time(end))
+        elif course.get('timeSlotId'):
+            slot = (int(course['timeSlotId']),)
+        else:
+            continue
+        date = course['date']
+        if isinstance(date, str):
+            date = datetime.strptime(date, '%Y-%m-%d').date()
+        lesson = (int(course['courseTemplateId']), date, slot)
+        if lesson in seen:
+            raise ValueError(f'同組已有相同課程（{date}），請移除同日期、同時段的重複堂次。')
+        seen.add(lesson)
+
+
 def compute_cart_item_pricing_authoritative(item):
     courses = item.get('courses') or []
     if not courses:
@@ -547,6 +566,7 @@ def compute_cart_item_pricing_authoritative(item):
     template_names = []
     duration_hours_total = 0
     group_course_template = select_cart_group_course_template(courses, course_type, resort)
+    validate_unique_cart_lessons(courses)
     for course in courses:
         course_fees.append(compute_course_price_authoritative(
             template_id=course.get('courseTemplateId'),
