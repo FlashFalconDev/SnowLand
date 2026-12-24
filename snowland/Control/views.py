@@ -1,6 +1,7 @@
 from django.shortcuts import render, redirect
 from django.conf import settings
-from django.http import JsonResponse
+from django.http import Http404, JsonResponse
+from django.template import TemplateDoesNotExist
 from django.contrib.auth.hashers import check_password
 from django.contrib.auth.models import User
 from django.utils import timezone
@@ -66,12 +67,24 @@ def rate_color(before,after):
     else:
         return rate_str,'color-tag-red'
 
+TMP_PAGE_TEMPLATES = {
+    ('coach', None, 'apply_leave.html'): 'Control/tmp/coach/apply_leave.html',
+    ('coach', None, 'leave_management.html'): 'Control/tmp/coach/leave_management.html',
+    **{
+        ('Item', item_type, page_name): f'Control/tmp/Item/{item_type}/{page_name}'
+        for item_type in ('food', 'drink', 'retail', 'event', 'booking', 'ingredient')
+        for page_name in ('item_info_form.html', 'item_info_image.html')
+    },
+}
+
+
 def tmp_page(request, page, page_name):
-    print(f'tmp_page: {page}, {page_name}')
-    if page == 'Item':
-        item_type = request.GET.get('item_type')
-        return render(request, f'Control/tmp/{page}/{item_type}/{page_name}', {'RUN_HOST': RUN_HOST})
-    elif page == 'coach' and page_name == 'apply_leave.html':
+    item_type = request.GET.get('item_type') if page == 'Item' else None
+    template_name = TMP_PAGE_TEMPLATES.get((page, item_type, page_name))
+    if template_name is None:
+        raise Http404
+
+    if page == 'coach' and page_name == 'apply_leave.html':
         # 處理申請請假頁面
         try:
             # 檢查用戶是否登入
@@ -99,7 +112,6 @@ def tmp_page(request, page, page_name):
                 'today': timezone.now().date(),
                 'leave_requests': leave_requests,
             }
-            return render(request, f'Control/tmp/{page}/{page_name}', context)
             
         except (User.DoesNotExist, Coach.DoesNotExist):
             # 如果不是教練，顯示錯誤信息並重定向
@@ -173,9 +185,13 @@ def tmp_page(request, page, page_name):
             'status_choices': CoachLeaveRequest.STATUS_CHOICES,
             'RUN_HOST': RUN_HOST,
         }
-        return render(request, f'Control/tmp/{page}/{page_name}', context)
     else:
-        return render(request, f'Control/tmp/{page}/{page_name}', {'RUN_HOST': RUN_HOST})
+        context = {'RUN_HOST': RUN_HOST}
+
+    try:
+        return render(request, template_name, context)
+    except TemplateDoesNotExist as exc:
+        raise Http404 from exc
 
 def login(request):
     print('login')
