@@ -1,5 +1,4 @@
 """Atomic, versioned order changes and separate outstanding-balance records. No money transfer."""
-from collections import defaultdict
 from types import SimpleNamespace
 
 from django.core import signing
@@ -21,6 +20,9 @@ from booking.operations import (
     advance_existing_pre_course_emails, pending_pre_course_email_schedule,
 )
 from .manual_notifications import NotificationConflict
+from .order_amendment_coach_conflicts import (
+    AmendmentCoachConflict, coach_interval_conflicts, course_slot, lesson_conflict,
+)
 from .order_amendments import (
     AmendmentQuoteInput, amendment_digest, amendment_state, booking_schedule_changed,
     check_amendment_capacity, quote_order_amendment,
@@ -76,8 +78,13 @@ def _verify_quote(group,data,actor,original):
     for item in quote['items']:
         if item.get('fee_review_blocker'):
             raise NotificationConflict(item['fee_review_blocker'])
-        if item['coach_availability'] and item['coach_availability']['blocked']:
-            raise NotificationConflict(item['coach_availability']['message'])
+        availability = item['coach_availability']
+        if availability and availability['blocked']:
+            if availability.get('coach_conflicts'):
+                raise AmendmentCoachConflict(
+                    availability['message'], availability['conflict_coach_id'], availability['coach_conflicts'],
+                )
+            raise NotificationConflict(availability['message'])
     if original.get('quote')!=amendment_digest(quote):
         raise NotificationConflict('訂單、學員、付款或價格已變更，請重新預覽後確認')
     return quote
@@ -140,29 +147,45 @@ def _assignment(reservation,item,busy,levels):
         if coach_id not in {candidate.pk for candidate in feasible}:
             raise NotificationConflict('原教練不符合新語言、程度或模板條件，請重新選擇教練')
     course_slots=[SimpleNamespace(reservation=reservation,date=course['date'],start_time=course['start_time'],end_time=course['end_time']) for course in item['courses']]
-    for course in course_slots:
+    occupied = busy[coach_id]
+    for number, (course, row) in enumerate(zip(course_slots, item['courses']), 1):
+        interval = course_slot(row)
         if CoachLeaveRequest.objects.filter(coach_id=coach_id,status='approved',start_date__lte=course.date,end_date__gte=course.date).exists():
-            raise NotificationConflict('教練在新日期已請假，原訂單未變更')
-        if not can_assign_all_bookings([course],coach_id,busy):raise NotificationConflict('新時段與教練其他課程或同組課程衝突，原訂單未變更')
-        busy[coach_id].append((course.date,course.start_time,course.end_time))
+            message = '教練在新日期已請假，原訂單未變更'
+            if item['is_preferred_coach']:
+                raise AmendmentCoachConflict(message, coach_id, [lesson_conflict(number, interval, ['on_leave'])])
+            raise NotificationConflict(message)
+        if not can_assign_all_bookings([course], coach_id, {coach_id: [slot for _, slot in occupied]}):
+            message = '新時段與教練其他課程或同組課程衝突，原訂單未變更'
+            if item['is_preferred_coach']:
+                details = coach_interval_conflicts(reservation, [row], occupied, first_lesson=number)
+                if details:
+                    raise AmendmentCoachConflict(message, coach_id, details)
+            raise NotificationConflict(message)
+        occupied.append((reservation.pk, interval))
     status=reservation.status
     if removes_specification or reservation.preferred_coach_id!=coach_id or item['is_preferred_coach']:
         status='pending_coach_confirmation' if coach.availability_status=='passive' else 'manually_assigned'
     return coach,status,True
 
 
-def _move_assignment(item, busy):
+def _move_assignment(reservation, item, busy):
     from booking.scheduler import is_conflict
 
     coach_id = item['resort_change']['coach_id']
     if not coach_id:
         return None, 'created', False
     coach = Coach.objects.get(pk=coach_id)
-    for course in item['courses']:
-        interval = (course['date'], course['start_time'], course['end_time'])
-        if is_conflict(*interval, busy[coach_id]):
-            raise NotificationConflict('新時段與教練其他課程衝突，原訂單未變更')
-        busy[coach_id].append(interval)
+    occupied = busy[coach_id]
+    for number, course in enumerate(item['courses'], 1):
+        interval = course_slot(course)
+        if is_conflict(*interval, [slot for _, slot in occupied]):
+            message = '新時段與教練其他課程衝突，原訂單未變更'
+            if item['is_preferred_coach']:
+                details = coach_interval_conflicts(reservation, [course], occupied, first_lesson=number)
+                raise AmendmentCoachConflict(message, coach_id, details)
+            raise NotificationConflict(message)
+        occupied.append((reservation.pk, interval))
     status = 'pending_coach_confirmation' if coach.availability_status == 'passive' else 'manually_assigned'
     return coach, status, True
 
@@ -228,13 +251,10 @@ def confirm_order_amendment(request,group_id,data,scope):
         check_amendment_capacity(group,reservations,quote['items'])
 
     from booking.scheduler import manual_assignment_occupancy
-    occupancy=manual_assignment_occupancy(
+    busy=manual_assignment_occupancy(
         coach_ids, {course['date'] for item in quote['items'] for course in item['courses']},
         released_reservations=changed_ids, hold_client_id=group.client_id,
     )
-    busy=defaultdict(list)
-    for coach_id, slots in occupancy.items():
-        busy[coach_id]=[slot for _, slot in slots]
     before=order_snapshot(group);plans=[];document_archives=[]
     previous_reminder_schedule = pending_pre_course_email_schedule(group)
     backfills = [item['original_coach_fee'] for item in quote['items'] if 'original_coach_fee' in item]
@@ -260,7 +280,7 @@ def confirm_order_amendment(request,group_id,data,scope):
                   'resort_id':reservation.resort_id,
                   'template_id':row.course_template_id or reservation.course_template_id} for row in bookings],
                 [{**course, 'resort_id':item['resort_id']} for course in item['courses']]))
-        assignment=_move_assignment(item,busy) if item['resort_change'] else _assignment(reservation,item,busy,levels)
+        assignment=_move_assignment(reservation,item,busy) if item['resort_change'] else _assignment(reservation,item,busy,levels)
         plans.append((reservation,item,old,active,keep,levels,assignment))
     if not group.revisions.exists():record_order_revision(group,user=request.user,change_type='create',reason='首次修改前原單留底')
     participants={};to_schedule=[];protected_prices={}

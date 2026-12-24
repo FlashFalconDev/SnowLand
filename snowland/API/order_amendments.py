@@ -25,6 +25,9 @@ from booking.operations import order_snapshot, outstanding_amendments
 from .admin_permissions import can_negotiate_resort_difference
 from .manual_notifications import NotificationConflict
 from .order_amendment_breakdown import price_breakdown
+from .order_amendment_coach_conflicts import (
+    AmendmentCoachConflict, coach_interval_conflicts, course_slot, lesson_conflict,
+)
 from .order_amendment_resorts import (
     check_destination_slots, choose_move_coach, has_location_addons, move_block_reason,
     move_resorts, move_templates, payment_resort_review, vehicle_review,
@@ -343,7 +346,7 @@ def _same_resort_templates(reservation, current_templates):
     ).distinct()
 
 
-def _coach_availability(reservation, courses, change, course_coach_id, *, language, people):
+def _coach_availability(reservation, courses, change, course_coach_id, *, language, people, specified):
     from booking.api_views import ABILITY_LEVEL_KEYS, normalize_student_level_counts
     from booking.scheduler import ManualAssignmentReason, check_manual_assignment, manual_assignment_occupancy
 
@@ -366,7 +369,7 @@ def _coach_availability(reservation, courses, change, course_coach_id, *, langua
         Q(pk=course_coach_id) | Q(availability_status='unavailable'),
     ).distinct()
     coaches = ([original] if original else []) + ([] if reservation.scheduling_locked else list(alternates))
-    slots = [(course['date'], course['start_time'], course['end_time']) for course in courses]
+    slots = [course_slot(course) for course in courses]
     busy = manual_assignment_occupancy(
         {coach.pk for coach in coaches}, {slot[0] for slot in slots},
         released_reservations=[reservation.pk], hold_client_id=reservation.group.client_id,
@@ -381,9 +384,23 @@ def _coach_availability(reservation, courses, change, course_coach_id, *, langua
         return {'message': f'保留教練 {original.name}', 'blocked': False, 'candidates': [],
                 'retained_coach_id': original.pk}
 
+    conflict_details = {}
+    if specified:
+        requested_id = replacement if replacement and not reservation.scheduling_locked else course_coach_id
+        requested = next((candidate for candidate in checks if candidate.coach.pk == requested_id), None)
+        if requested and set(requested.reason_codes) & {
+            ManualAssignmentReason.ON_LEAVE, ManualAssignmentReason.SCHEDULE_CONFLICT, ManualAssignmentReason.STAFF_LINK_HOLD,
+        }:
+            details = coach_interval_conflicts(
+                reservation, courses, busy.get(requested_id, ()),
+                on_leave=requested.reason_slots.get(ManualAssignmentReason.ON_LEAVE, ()),
+            )
+            if details:
+                conflict_details = {'conflict_coach_id': requested_id, 'coach_conflicts': details}
+
     if reservation.scheduling_locked:
         return {'message': '此課程已鎖定排課。原教練須可排，更換教練前請先解鎖。',
-                'blocked': True, 'candidates': []}
+                'blocked': True, 'candidates': [], **conflict_details}
 
     candidates = [candidate.coach for candidate in checks
                   if not candidate.reason_codes and candidate.coach.pk != course_coach_id]
@@ -402,7 +419,7 @@ def _coach_availability(reservation, courses, change, course_coach_id, *, langua
     else:
         message = '原教練不符合新課程條件，請選擇候補教練或調整時段'
     return {'message': message, 'blocked': True,
-            'candidates': [{'id': coach.pk, 'name': coach.name} for coach in candidates]}
+            'candidates': [{'id': coach.pk, 'name': coach.name} for coach in candidates], **conflict_details}
 
 
 def _quote_item(group,reservation,change, *, imported=False):
@@ -528,9 +545,19 @@ def _quote_item(group,reservation,change, *, imported=False):
         for row in courses if (old := existing.get(row['booking_id'])) is not None
     )
     if dates_changed or moving:
-        ordered=sorted((course['date'],course['start_time'],course['end_time']) for course in courses)
-        if any(left[0]==right[0] and left[2]>right[1] for left,right in zip(ordered,ordered[1:])):
-            _fail('同一組的上課時段不可重疊')
+        ordered = sorted(enumerate(map(course_slot, courses), 1), key=lambda entry: entry[1])
+        overlaps = [
+            (number, slot) for (_, left), (number, slot) in zip(ordered, ordered[1:])
+            if left[0] == slot[0] and left[2] > slot[1]
+        ]
+        if overlaps:
+            message = '同一組的上課時段不可重疊'
+            if specified:
+                raise AmendmentCoachConflict(message, coach_id, [
+                    lesson_conflict(number, slot, ['overlapping_lessons'])
+                    for number, slot in sorted(overlaps)
+                ], validation_error=True)
+            _fail(message)
     replacement = change.get('replacement_coach_id')
     if replacement and (moving or not schedule_changed):
         _fail('請先修改同一雪場的堂次時段或模板，再選擇候補教練')
@@ -542,7 +569,9 @@ def _quote_item(group,reservation,change, *, imported=False):
         raise NotificationConflict('此課程已鎖定排課，更換教練前請先解鎖')
     availability = None
     if schedule_changed and not moving:
-        availability = _coach_availability(reservation, courses, change, requested_coach_id, language=language, people=people)
+        availability = _coach_availability(
+            reservation, courses, change, requested_coach_id, language=language, people=people, specified=specified,
+        )
         if availability.get('selected_coach_id'):
             specified, coach_id, coach = False, None, None
             coach_changed = reservation.is_preferred_coach
