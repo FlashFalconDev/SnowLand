@@ -285,6 +285,21 @@ function SharedClassSummary({ summary }) {
   </section>;
 }
 
+function OrderEquipmentDetails({ reservation, t }) {
+  if (!reservation.equipment_label) return null;
+
+  const assistance = reservation.equipment_assistance;
+  const dayLabel = assistance?.day_type === 'previous_day' ? t('課程前一日')
+    : assistance?.day_type === 'same_day' ? t('課程當日') : '';
+  const dates = assistance?.dates?.map(formatDate).join(', ');
+  return <div className="mt-2 space-y-1 text-sm text-[#64748b]">
+    <p>{t('裝備方式：{option}', { option: t(reservation.equipment_label) })}</p>
+    {assistance?.label && <p>{t('裝備協助時段：{slot}', {
+      slot: [dayLabel, dates, assistance.label].filter(Boolean).join(' · '),
+    })}</p>}
+  </div>;
+}
+
 function Orders({ data, onQuickRebook, onRefresh }) {
   const { t } = useSiteLocale();
   const location = useLocation();
@@ -305,6 +320,7 @@ function Orders({ data, onQuickRebook, onRefresh }) {
     {selected.reservations.map((reservation) => <div key={reservation.id} className="rounded-sm border border-[#dbe3ec] bg-white p-5">
       <h3 className="font-semibold">{reservation.resort}｜{reservation.course_template || reservation.course_type}{reservation.status === 'cancelled' && t('（已取消）')}</h3>
       <p className="mt-2 text-sm text-[#64748b]">{reservation.service_type === 'photo' ? t("攝影師") : t("授課教練")}：{memberCoachLabel(reservation, t)}　{reservation.service_type === 'photo' ? t("預約數量") : t("學員")}：{t(reservation.service_type==='photo'?'{count} 組':'{count} 人',{count:reservation.people})}</p>
+      <OrderEquipmentDetails reservation={reservation} t={t} />
       <SharedClassSummary summary={reservation.shared_class_summary} />
       <div className="mt-4 space-y-2">{reservation.bookings.map((booking) => <p key={booking.id} className="rounded-sm bg-[#f8fafc] px-4 py-3 text-sm text-[#475569]">{formatDate(booking.date)}　{booking.start_time}–{booking.end_time}　{booking.course_name}</p>)}</div>
       {!['cancelled', 'deleted'].includes(reservation.status) && <SiteLink to={`/membership/pre-course-forms?reservation=${reservation.id}`} className="mt-4 inline-flex min-h-11 items-center rounded-full bg-[#2b5f8f] px-5 py-2.5 text-sm font-semibold text-white">{t("填寫學員與課前資料")}</SiteLink>}
