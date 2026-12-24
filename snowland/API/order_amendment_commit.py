@@ -21,6 +21,7 @@ from booking.course_documents import capture_course_documents, save_course_docum
 from booking.operations import (
     order_snapshot, outstanding_amendments, record_order_revision, reset_rescheduled_assessment,
     resolve_payment_account, sync_group_payment_window, sync_pending_assessment_coach,
+    advance_existing_pre_course_emails, pending_pre_course_email_schedule,
 )
 from .manual_notifications import NotificationConflict
 from .reconciled_lesson_additions import can_review_sources, create_added_lesson_origins
@@ -37,6 +38,7 @@ class AmendmentConfirmInput(AmendmentQuoteInput):
     confirmed=serializers.BooleanField()
     reschedule=serializers.BooleanField(default=False)
     resort_operations_reviewed=serializers.BooleanField(default=False)
+    notify_customer=serializers.BooleanField(default=False)
 
     def validate_confirmed(self,value):
         if not value:raise serializers.ValidationError('請核對原價、新價、差額及學員後確認修改')
@@ -258,6 +260,7 @@ def confirm_order_amendment(request,group_id,data,scope):
     for coach_id, slots in occupancy.items():
         busy[coach_id]=[slot for _, slot in slots]
     before=order_snapshot(group);plans=[];document_archives=[]
+    previous_reminder_schedule = pending_pre_course_email_schedule(group)
     backfills = [item['original_coach_fee'] for item in quote['items'] if 'original_coach_fee' in item]
     if backfills:
         before['original_coach_fee_backfills'] = [
@@ -414,6 +417,7 @@ def confirm_order_amendment(request,group_id,data,scope):
                 bank_snapshot=bank_snapshot,currency_snapshot=settlement)
     except IntegrityError:raise NotificationConflict('修改識別碼已使用，原訂單未重複修改，請重新載入確認')
     save_course_documents(document_archives,revision,request.user)
+    advance_existing_pre_course_emails(group, previous_reminder_schedule)
     from booking.amendment_notifications import prepare_amendment_notice
-    prepare_amendment_notice(amendment,request.user)
+    prepare_amendment_notice(amendment,request.user,notify_email=data.get('notify_customer',False))
     return amendment,False
