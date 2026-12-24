@@ -161,27 +161,6 @@ def _saved_field_names(model, form):
     ]
 
 
-class ReservationAdmin(ArchivedOrderAdmin):
-    form = RenderedValueGuardForm
-
-    def get_readonly_fields(self, request, obj=None):
-        # Billing resort decides revenue and the payment account; only the correction flow may write it.
-        return [*super().get_readonly_fields(request, obj), 'billing_resort', 'billing_resort_fixed']
-
-    def save_model(self, request, obj, form, change):
-        if not change:
-            return super().save_model(request, obj, form, change)
-        names = _saved_field_names(type(obj), form)
-        if not names:
-            return
-        # Only what was edited is written; the agreed receivable is recalculated
-        # only when a fee component or discount itself was edited.
-        if RESERVATION_FEE_FIELDS & set(names):
-            obj.save(update_fields=sorted({*names, 'total_fee', 'payment_amount'}))
-        else:
-            obj.save(update_fields=names, recalculate_fees=False)
-
-
 class ReservationInlineFormSet(BaseInlineFormSet):
     def save_existing(self, form, instance, commit=True):
         instance = form.save(commit=False)
@@ -234,7 +213,7 @@ class BookingAdminForm(forms.ModelForm):
         return reservation
 
 
-class ReservationAdminForm(forms.ModelForm):
+class ReservationAdminForm(RenderedValueGuardForm):
     def clean_group(self):
         group = self.cleaned_data['group']
         if not self.instance.pk:
@@ -248,6 +227,23 @@ class ReservationAdminForm(forms.ModelForm):
 
 class ReservationAdmin(ArchivedOrderAdmin):
     form = ReservationAdminForm
+
+    def get_readonly_fields(self, request, obj=None):
+        # Billing resort decides revenue and the payment account; only the correction flow may write it.
+        return [*super().get_readonly_fields(request, obj), 'billing_resort', 'billing_resort_fixed']
+
+    def save_model(self, request, obj, form, change):
+        if not change:
+            return super().save_model(request, obj, form, change)
+        names = _saved_field_names(type(obj), form)
+        if not names:
+            return
+        # Only what was edited is written; the agreed receivable is recalculated
+        # only when a fee component or discount itself was edited.
+        if RESERVATION_FEE_FIELDS & set(names):
+            obj.save(update_fields=sorted({*names, 'total_fee', 'payment_amount'}))
+        else:
+            obj.save(update_fields=names, recalculate_fees=False)
 
 
 class BookingAdmin(ArchivedOrderAdmin):
