@@ -12,6 +12,7 @@ from booking.models import Booking, LessonMemberOrigin, MemberDetail, Reservatio
 from booking.scheduler import assign_coachs
 
 
+@patch('API.order_group_merge.COMPAT_RESTORE_PAUSED', False)
 class ConsoleOriginDayTests(TestCase):
     coach = split_fixtures.GlobalSplitAssignmentTests.coach
     prepare_lessons = split_fixtures.GlobalSplitAssignmentTests.prepare_lessons
@@ -248,6 +249,7 @@ class ConsoleOriginDayTests(TestCase):
         self.assertEqual(self.rows([morning.pk, afternoon.pk]), [(self.beta.pk, 'auto_assigned', True)] * 2)
 
 
+@patch('API.order_group_merge.COMPAT_RESTORE_PAUSED', False)
 class ConsoleManualSubstitutionTests(split_fixtures.SplitSetup, TestCase):
     def test_console_preserves_cross_day_manual_alpha_beta_alpha(self):
         preview = self.preview()

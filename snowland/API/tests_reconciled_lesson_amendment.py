@@ -30,6 +30,7 @@ from booking.operations import schedule_group_notifications
 from booking.tests_pricing_modes import add_pool_coaches
 
 
+@patch('API.order_group_merge.COMPAT_RESTORE_PAUSED', False)
 class ReconciledLessonAmendmentTests(TestCase):
     Fixtures = tests_order_group_merge.OrderGroupMergeTests
     coach = Fixtures.coach
@@ -824,6 +825,7 @@ class ReconciledLessonAmendmentTests(TestCase):
         self.assertEqual(CourseEvaluation.objects.live().count(), 6)
 
 
+@patch('API.order_group_merge.COMPAT_RESTORE_PAUSED', False)
 class ReconciledLessonAmendmentLockTests(TransactionTestCase):
     @skipUnlessDBFeature('has_select_for_update')
     def test_concurrent_same_request_key_commits_one_added_lesson(self):
