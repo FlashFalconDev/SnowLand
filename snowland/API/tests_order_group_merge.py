@@ -6,10 +6,13 @@ from threading import Barrier
 import time as system_time
 
 from django.contrib.admin.models import CHANGE, LogEntry
+from django.contrib.admin.widgets import AdminSplitDateTime
 from django.contrib.auth.models import User
 from django.contrib.contenttypes.models import ContentType
 from django.db import close_old_connections, transaction
-from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
+from django.forms import FileInput, JSONField
+from django.test import Client as DjangoClient, TestCase, TransactionTestCase, skipUnlessDBFeature
+from django.urls import reverse
 from django.utils import timezone
 
 from API import tests_order_assignment_scope as fixtures
@@ -258,6 +261,92 @@ class OrderGroupMergeTests(TestCase):
             source_id=self.source.pk, target_id=self.target.pk,
             reconciliation={'token': preview['token'], 'pairs': pairs},
         )
+
+    def admin_post_during_merge(self, url, data):
+        """併組剛好在後台表單讀完資料、取得客戶鎖之前完成。"""
+        from django.db.models.query import QuerySet
+        self.reconciled_rosters()
+        preview = self.reconcile_preview().data['data']
+        admin = DjangoClient()
+        admin.force_login(User.objects.create_superuser('qa139-race', email='qa139-race@example.test'))
+        original, merged = QuerySet.select_for_update, []
+
+        def lock(queryset, *args, **kwargs):
+            if queryset.model is Client and not merged:
+                merged.append(True)
+                self.confirm_reconciliation(preview)
+            return original(queryset, *args, **kwargs)
+
+        with patch.object(QuerySet, 'select_for_update', lock):
+            response = admin.post(url, {**data, '_save': 'Save'})
+        self.assertTrue(merged)
+        return response
+
+    def test_django_admin_rereads_lesson_after_concurrent_reconciliation(self):
+        booking = self.source.bookings.get()
+        other = self.make_reservation(days=9, fee=1)
+        for reservation in (other, self.source):  # 移到別組，以及沒改預約的一般存檔
+            with self.subTest(reservation=reservation.pk), transaction.atomic():
+                response = self.admin_post_during_merge(reverse('admin:booking_booking_change', args=[booking.pk]), {
+                    'reservation': reservation.pk, 'date': str(booking.date), 'start_time': '09:00',
+                    'end_time': '13:00', 'course_template': self.template.pk, 'course_type': 'QA',
+                    'course_name': 'QA', 'fee_snapshot': '{}'})
+                self.assertContains(response, '剛被其他操作變更')
+                self.assertEqual(Booking.objects.get(pk=booking.pk).reservation_id, self.target.pk)
+                transaction.set_rollback(True)
+
+    def test_django_admin_rereads_reservation_group_after_concurrent_reconciliation(self):
+        other = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        response = self.admin_post_during_merge(
+            reverse('admin:booking_reservation_change', args=[self.source.pk]),
+            self.admin_reservation_data(self.source, other))
+        # 來源已被併組封存，Django 改以唯讀頁呈現，錯誤只留在表單物件上。
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('剛被其他操作變更', str(response.context['adminform'].form.errors))
+        self.assertTrue(Reservation.all_objects.get(pk=self.source.pk).is_deleted)
+        self.assertEqual(Reservation.all_objects.get(pk=self.source.pk).group_id, self.group.pk)
+
+    def admin_reservation_data(self, reservation, group):
+        """以後台表單目前的初始值組出送出內容，只換掉所屬分組。"""
+        admin = DjangoClient()
+        admin.force_login(User.objects.get_or_create(
+            username='qa139-form', defaults={'is_staff': True, 'is_superuser': True})[0])
+        response = admin.get(reverse('admin:booking_reservation_change', args=[reservation.pk]))
+        form = response.context['adminform'].form
+        data = {}
+        for bound in form:
+            value, widget = bound.value(), bound.field.widget
+            if isinstance(widget, AdminSplitDateTime):
+                value = widget.decompress(value)
+                data.update({f'{bound.name}_{i}': str(part) for i, part in enumerate(value) if part is not None})
+            elif isinstance(bound.field, JSONField):
+                data[bound.name] = value
+            elif value is not None and value is not False and not isinstance(widget, FileInput):
+                data[bound.name] = value
+        data['group'] = group.pk
+        return data
+
+    def test_django_admin_group_change_is_blocked_only_with_lesson_origins(self):
+        admin = DjangoClient()
+        admin.force_login(User.objects.create_superuser('qa139-group', email='qa139-group@example.test'))
+        other = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        plain = self.make_reservation(days=9, fee=1, group=ReservationGroup.objects.create(
+            client=self.tenant, campus=self.campus))
+        url = reverse('admin:booking_reservation_change', args=[plain.pk])
+        response = admin.post(url, {**self.admin_reservation_data(plain, other), '_save': 'Save'})
+        self.assertEqual(response.status_code, 302, response.context and response.context['adminform'].form.errors)
+        self.assertEqual(Reservation.objects.get(pk=plain.pk).group_id, other.pk)
+
+        self.reconciled_rosters()
+        self.confirm_reconciliation(self.reconcile_preview().data['data'])
+        # 移出已核對組，以及把一般預約移進已核對組。
+        for reservation, group in ((self.target, other), (plain, self.group)):
+            with self.subTest(reservation=reservation.pk):
+                before = Reservation.objects.get(pk=reservation.pk).group_id
+                url = reverse('admin:booking_reservation_change', args=[reservation.pk])
+                response = admin.post(url, {**self.admin_reservation_data(reservation, group), '_save': 'Save'})
+                self.assertContains(response, '不能在此變更所屬分組')
+                self.assertEqual(Reservation.objects.get(pk=reservation.pk).group_id, before)
 
     def test_reconciliation_preserves_original_per_lesson_records(self):
         from booking.lesson_member_origins import members_for_booking, origins_for_booking

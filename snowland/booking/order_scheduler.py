@@ -22,7 +22,7 @@ from . import scheduler
 from .assessment import UNSUBMITTED_COACH_DRAFT
 from .capacity import coach_occupancy_bookings, held_coach_slots
 from .lesson_member_origins import conflicting_origin_slots, live_origins, origin_day_keys
-from .models import Booking, CourseEvaluation, MemberDetail, OrderDiscountUsage, Reservation, ReservationGroup
+from .models import Booking, CourseEvaluation, LessonMemberOrigin, MemberDetail, OrderDiscountUsage, Reservation, ReservationGroup
 from .operations import record_order_revision
 from .season_fairness import load_season_fairness
 from .schedule_publication import TAIPEI, initial_publication_deadline, photo_lessons, with_course_history
@@ -112,6 +112,9 @@ def _daily_parts(reservation, bookings, indivisible):
 def _new_parts(reservations, bookings, check):
     check()
     indivisible = set(with_course_history(_reservations(bookings)).values_list('pk', flat=True))
+    # 已核對的逐堂學員來源綁在原組的名額上，自動拆組不會同步；整筆排不進就留給行政。
+    indivisible |= set(LessonMemberOrigin.objects.filter(booking__reservation_id__in=bookings)
+                       .values_list('booking__reservation_id', flat=True))
     parts = []
     for reservation in reservations:
         for lessons in _daily_parts(reservation, bookings[reservation.pk], indivisible):
