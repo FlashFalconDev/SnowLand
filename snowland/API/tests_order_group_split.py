@@ -618,6 +618,7 @@ class GlobalManualSplitAssignmentTests(SplitSetup, TestCase):
         self.assertFalse(has_origin_day_coach_conflict(self.group))
 
 
+@patch('API.order_group_merge.COMPAT_RESTORE_PAUSED', False)
 class ConcurrentGroupSplitTests(SplitSetup, TransactionTestCase):
     @skipUnlessDBFeature('has_select_for_update')
     def test_concurrent_confirmation_token_creates_at_most_one_group(self):
