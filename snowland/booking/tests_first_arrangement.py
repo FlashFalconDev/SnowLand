@@ -99,9 +99,32 @@ class FirstArrangementTests(dispatch.DispatchBase):
     def test_neither_entry_mails_the_notice_of_an_expired_payment(self):
         self.arrange()
         self.group.payments.update(status='expired')
+        row = self.rows().get()
         for command in ENTRIES:
-            self.run_entries((command,))
+            with self.subTest(command=command):
+                # Each entry meets a still-scheduled row, so neither can pass on the other's cancellation.
+                NotificationDelivery.all_objects.filter(pk=row.pk).update(status='scheduled', error_message='')
+                self.run_entries((command,))
+                row.refresh_from_db()
+                self.assertEqual((row.status, row.error_message), ('cancelled', 'order_not_eligible:payment_closed'))
         self.assertEqual(len(mail.outbox), 0)
+
+    def test_template_switched_to_email_after_routing_is_left_for_the_next_run(self):
+        from booking.management.commands.process_snowland_jobs import Command as JobCommand
+
+        self.arrange()
+        row = self.rows().get()
+        NotificationTemplate.objects.filter(pk=row.template_id).update(channel='in_app')
+        real = JobCommand._deliver_locked
+
+        def switch_then_deliver(job, *args):
+            NotificationTemplate.objects.filter(pk=row.template_id).update(channel='email')
+            return real(job, *args)
+
+        with patch.object(JobCommand, '_deliver_locked', switch_then_deliver):
+            self.run_entries(('process_snowland_jobs',))
+        row.refresh_from_db()
+        self.assertEqual((row.status, len(mail.outbox)), ('scheduled', 0))
 
     def test_older_untracked_order_is_never_mailed_automatically(self):
         self.arrange(tracked=False)

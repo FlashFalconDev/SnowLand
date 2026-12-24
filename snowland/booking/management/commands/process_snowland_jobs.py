@@ -157,6 +157,8 @@ class Command(BaseCommand):
         ).first()
         if delivery is None:
             return 0, 0
+        if delivery.template.channel == 'email' and delivery.template.event in ('order_created', 'payment_confirmed'):
+            return 0, 0  # The template became order or payment mail after routing; the next run claims it.
         return self._send_delivery(delivery, now, dry_run)
 
     def _send_delivery(self, delivery, now, dry_run):
