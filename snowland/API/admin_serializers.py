@@ -47,6 +47,7 @@ from booking.insurance_identity import (
     insurance_id_ready, insurance_id_valid, mask_id_number, normalize_id_number,
 )
 from .admin_permissions import can_correct_insurance_id, user_has_admin_permission
+from .fee_backfill_mask import backfill_scope, can_view_fee_backfill, is_backfilled, mask_snapshot, revision_reason
 from .order_scheduling import (
     deferred_import_designation, designated_coach_assignment, designated_restore_eligible,
     import_manual_assignments, is_unassigned_designation,
@@ -1926,6 +1927,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
     def get_revisions(self, obj):
         is_detail = self.context.get('order_detail') or getattr(self.context.get('view'), 'action', '') == 'retrieve'
         include_negotiation = can_view_resort_negotiation(self.context)
+        scope = _hidden_backfill_scope(self.context, obj)
         revisions = obj.revisions.all()
         if not is_detail:
             revisions = revisions[:20]
@@ -1935,14 +1937,14 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                 'version': revision.version,
                 'change_type': revision.change_type,
                 'difference_amount': revision.difference_amount,
-                'reason': revision.reason,
+                'reason': revision_reason(revision, scope),
                 'created_at': revision.created_at,
                 **({'created_by_name': revision.snapshot.get('test_actor_name', '')}
                    if revision.change_type in ('mark_test', 'unmark_test') else {}),
                 **({'adjustment_details': details}
                    if (details := console_adjustment_details(revision, include_negotiation)) is not None else {}),
                 **({'snapshot': console_revision_snapshot(
-                    revision, include_negotiation, _hidden_backfill_scope(self.context, obj))} if is_detail else {}),
+                    revision, include_negotiation, scope)} if is_detail else {}),
             }
             for revision in revisions
         ]
@@ -2016,7 +2018,6 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         scope = _hidden_backfill_scope(self.context, obj)
         for r in sorted(_live_order_reservations(obj), key=lambda reservation: reservation.pk):
             bookings = list(r.bookings.live().all())
-            from .fee_backfill_mask import is_backfilled
             hide_split = is_backfilled(scope, r.pk, [booking.pk for booking in bookings])
             item = {
                 'id': r.id,
@@ -2169,14 +2170,11 @@ IMPORT_AUDIT_FIELDS = frozenset({'import_predecessor_ids', 'import_source_order_
 
 def _hidden_backfill_scope(context, group):
     """The group's fee backfills, for viewers without order_payments; computed once per serializer."""
-    from .fee_backfill_mask import backfill_scope, can_view_fee_backfill
-
-    request = context.get('request')
-    if request and can_view_fee_backfill(request.user, getattr(request, 'tenant', None)):
-        return None
     cache = context.setdefault('_backfill_scope', {})
     if group.pk not in cache:
-        cache[group.pk] = backfill_scope(group)
+        request = context.get('request')
+        can_view_split = request and can_view_fee_backfill(request.user, getattr(request, 'tenant', None))
+        cache[group.pk] = None if can_view_split else backfill_scope(group)
     return cache[group.pk]
 
 
@@ -2198,11 +2196,9 @@ def console_adjustment_details(revision, include_negotiation):
 
 
 def console_revision_snapshot(revision, include_negotiation=False, backfill_scope=None):
-    from .fee_backfill_mask import mask_snapshot
-
     snapshot = mask_snapshot(
         {key: value for key, value in revision.snapshot.items() if key not in IMPORT_AUDIT_FIELDS},
-        revision.version, backfill_scope,
+        backfill_scope,
     )
     if console_adjustment_details(revision, include_negotiation) is None:
         snapshot.pop('adjustment_details', None)
@@ -2211,11 +2207,15 @@ def console_revision_snapshot(revision, include_negotiation=False, backfill_scop
 
 class OrderRevisionAdminSerializer(serializers.ModelSerializer):
     snapshot = serializers.SerializerMethodField()
+    reason = serializers.SerializerMethodField()
 
     def get_snapshot(self, obj):
         return console_revision_snapshot(
             obj, can_view_resort_negotiation(self.context), _hidden_backfill_scope(self.context, obj.group),
         )
+
+    def get_reason(self, obj):
+        return revision_reason(obj, _hidden_backfill_scope(self.context, obj.group))
 
     created_by_name = serializers.CharField(source='created_by.username', read_only=True, default='')
 
@@ -2608,11 +2608,12 @@ class InsuranceRecordDetailAdminSerializer(InsuranceRecordAdminSerializer):
     def get_document_history(self, obj):
         history = []
         mask = self.context['request'].tenant.internal_code == 'snowland'
-        for row in obj.course_document_revisions.select_related('revision').order_by('-pk'):
+        for row in obj.course_document_revisions.select_related('revision__group').order_by('-pk'):
             snapshot = row.snapshot
             if mask and 'insurance_data' in snapshot:
                 snapshot = {**snapshot, 'insurance_data': masked_insurance_data(snapshot['insurance_data'])}
-            history.append({'id': row.pk, 'created_at': row.created_at, 'reason': row.revision.reason,
+            scope = _hidden_backfill_scope(self.context, row.revision.group)
+            history.append({'id': row.pk, 'created_at': row.created_at, 'reason': revision_reason(row.revision, scope),
                             'version': row.revision.version, 'snapshot': snapshot})
         return history
 
