@@ -14,6 +14,7 @@ from booking.scheduler import assign_coachs
 from datetime import datetime, timedelta
 from snowland.settings import RUN_HOST, PAYMENT_HOST
 import json
+import re
 from django.db import transaction
 from Coach.models import CoachCourseLevel, CoachResort, Coach, CoachLeaveRequest
 from Resorts.models import Resorts # 1. 匯入 Resorts model
@@ -258,6 +259,15 @@ def legacy_checkout_slots(courses, *, split_reservations=False):
             for slot in dict.fromkeys(reservation_slots)
         )
     return slots
+
+
+def _parse_primary_key(value):
+    """只接受正整數或其十進位字串；其他型別交給 ORM 可能被轉成別筆主鍵。"""
+    if isinstance(value, str) and re.fullmatch(r'[1-9][0-9]{0,18}', value):
+        value = int(value)
+    if type(value) is int and 0 < value < 2 ** 63:
+        return value
+    return None
 
 
 def _can_edit_order_members(request, group):
@@ -652,9 +662,13 @@ def API(request, tunnel, Client_Info=None, client_code=None):
 
     elif tunnel == 'member_detail': #!!!待確認是否還需要
         if request.method == 'POST':
+            body = request.data
+            if not isinstance(body, dict):
+                return JsonResponse({"message": "請求格式錯誤"}, status=400)
+            reservation_pk = _parse_primary_key(body.get("reservation_pk"))
+            if reservation_pk is None:
+                return JsonResponse({"message": "reservation_pk 格式錯誤"}, status=400)
             with transaction.atomic():
-                body = request.data
-                reservation_pk = body.get("reservation_pk")
                 members_data = body.get("members_data", [])
                 # Archive locks the order before its reservations. Recheck both in that order.
                 group_ids = Reservation.objects.live().filter(pk=reservation_pk).values('group_id')

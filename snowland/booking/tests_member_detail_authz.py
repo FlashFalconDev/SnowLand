@@ -40,12 +40,14 @@ class MemberDetailAuthorizationTests(TestCase):
                    'members_data': [{'age_range': '19-24y'}], **extra}
         return self.client.post('/booking/api/member_detail/', payload, content_type='application/json')
 
+    def snapshot(self):
+        return [list(model.all_objects.order_by('pk').values())
+                for model in (ReservationGroup, Reservation, MemberDetail)]
+
     def assertDenied(self, user, status=404):
+        before = self.snapshot()
         self.assertEqual(self.post(user).status_code, status)
-        self.assertEqual(list(MemberDetail.all_objects.values_list('pk', 'age_range', 'deleted_at')),
-                         [(self.member.pk, '7-12y', None)])
-        self.reservation.refresh_from_db()
-        self.assertNotEqual(self.reservation.status, 'form_filled')
+        self.assertEqual(self.snapshot(), before)
 
     def assertSaved(self, user, **extra):
         response = self.post(user, **extra)
@@ -89,3 +91,50 @@ class MemberDetailAuthorizationTests(TestCase):
 
     def test_campus_scoped_staff_can_save_own_campus(self):
         self.assertSaved(self.staff('north', campus=self.campus, role='assistant'))
+
+    def test_owner_of_order_without_school_can_save(self):
+        ReservationGroup.objects.filter(pk=self.group.pk).update(client=None, campus=None)
+        self.assertSaved(self.owner)
+
+    def test_order_without_customer_is_editable_by_scoped_staff_only(self):
+        ReservationGroup.objects.filter(pk=self.group.pk).update(user=None)
+        self.assertDenied(self.owner)
+        self.assertDenied(self.stranger)
+        self.assertEqual(self.post(self.staff('a-hq')).status_code, 200)
+        self.assertEqual(list(MemberDetail.objects.live().values_list('user_id', 'age_range')),
+                         [(None, '19-24y')])
+
+    def test_order_without_customer_or_school_is_rejected(self):
+        ReservationGroup.objects.filter(pk=self.group.pk).update(user=None, client=None)
+        self.assertDenied(self.owner)
+
+    def test_numeric_string_key_is_accepted(self):
+        self.assertSaved(self.owner, reservation_pk=str(self.reservation.pk))
+
+    def test_form_encoded_numeric_key_is_accepted(self):
+        self.client.force_login(self.owner)
+        response = self.client.post('/booking/api/member_detail/', {'reservation_pk': self.reservation.pk})
+        self.assertEqual(response.status_code, 200, response.content)
+
+    def test_malformed_key_is_rejected_without_changes(self):
+        # Key 1 exists, so a coerced True / 1.5 would reach a real order.
+        Reservation.all_objects.get_or_create(pk=1, defaults={'group': self.group, 'number_of_people': 1})
+        MemberDetail.objects.create(reservation_id=1, user=self.owner, age_range='7-12y')
+        self.client.force_login(self.owner)
+        before = self.snapshot()
+        for key in (True, False, 1.0, 1.5, ' 1', '1 ', '1\n', '+1', '01', '1.0', '0_1', '\uff11', '\u0661',
+                    '', 'abc', None, 0, -1, 2 ** 63, str(2 ** 63), '9' * 5000, [1], {'pk': 1}):
+            with self.subTest(key=repr(key)[:30]):
+                response = self.post(None, reservation_pk=key)
+                self.assertEqual(response.status_code, 400, response.content)
+                self.assertEqual(self.snapshot(), before)
+
+    def test_non_object_body_is_rejected_without_changes(self):
+        self.client.force_login(self.owner)
+        before = self.snapshot()
+        for body in ('[]', '[1]', '"1"', '1', '1.5', 'true', 'null', '{'):
+            with self.subTest(body=body):
+                response = self.client.post('/booking/api/member_detail/', body,
+                                            content_type='application/json')
+                self.assertEqual(response.status_code, 400, response.content)
+                self.assertEqual(self.snapshot(), before)
