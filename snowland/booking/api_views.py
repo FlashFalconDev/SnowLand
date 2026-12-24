@@ -3276,7 +3276,7 @@ def member_visible_coach_name(reservation, bookings, today):
 def _member_equipment_assistance(reservation, course_bookings):
     slot = reservation.equipment_assistance_time_slot
     label = reservation.get_equipment_assistance_time_display()
-    if slot and slot.start_time and slot.end_time:
+    if not reservation.equipment_assistance_time_label and slot and slot.start_time and slot.end_time:
         label = f'{slot.start_time:%H:%M}–{slot.end_time:%H:%M}'
     if not label:
         return None

@@ -67,7 +67,7 @@ class MemberOrderHistoryTests(TestCase):
         )
         self.reservation.equipment = 'purchaseAssistanceTime'
         self.reservation.equipment_assistance_time_slot = slot
-        self.reservation.equipment_assistance_time_label = '測試歷史時段'
+        self.reservation.equipment_assistance_time_label = '16:00–16:30（測試集合處）'
         self.reservation.save()
         for lesson_date, hour in ((date(2027, 1, 1), 9), (date(2027, 1, 1), 12), (date(2027, 1, 3), 9)):
             Booking.objects.create(
@@ -77,16 +77,24 @@ class MemberOrderHistoryTests(TestCase):
         row, = self.read_order()['reservations']
         self.assertEqual(row['equipment_label'], '加購協助時間')
         self.assertEqual(row['equipment_assistance'], {
-            'label': '16:00–16:30', 'day_type': 'previous_day', 'dates': ['2026-12-31', '2027-01-02'],
+            'label': '16:00–16:30（測試集合處）', 'day_type': 'previous_day', 'dates': ['2026-12-31', '2027-01-02'],
         })
+        slot.start_time = time(18)
+        slot.end_time = time(18, 30)
+        slot.save(update_fields=['start_time', 'end_time'])
+        row, = self.read_order()['reservations']
+        self.assertEqual(row['equipment_assistance']['label'], '16:00–16:30（測試集合處）')
+        self.reservation.equipment_assistance_time_label = ''
+        self.reservation.save(update_fields=['equipment_assistance_time_label'])
         slot.day_type = 'same_day'
         slot.save(update_fields=['day_type'])
         row, = self.read_order()['reservations']
         self.assertEqual(row['equipment_assistance'], {
-            'label': '16:00–16:30', 'day_type': 'same_day', 'dates': ['2027-01-01', '2027-01-03'],
+            'label': '18:00–18:30', 'day_type': 'same_day', 'dates': ['2027-01-01', '2027-01-03'],
         })
         self.reservation.equipment_assistance_time_slot = None
-        self.reservation.save(update_fields=['equipment_assistance_time_slot'])
+        self.reservation.equipment_assistance_time_label = '測試歷史時段'
+        self.reservation.save(update_fields=['equipment_assistance_time_slot', 'equipment_assistance_time_label'])
         row, = self.read_order()['reservations']
         self.assertEqual(row['equipment_assistance'], {
             'label': '測試歷史時段', 'day_type': '', 'dates': [],

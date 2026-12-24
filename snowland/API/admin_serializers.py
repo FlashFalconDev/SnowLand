@@ -1770,6 +1770,10 @@ def _order_course_category_fields(reservation, tenant_id):
     return {'course_category_id': None, 'course_category_name': None}
 
 
+def _campus_order_student_alias(order):
+    return (order.user.first_name if order.user else order.name) or '學員'
+
+
 class CampusManagerOrderSerializer(serializers.ModelSerializer):
     """校區主管與校長僅取得排課必需的訂單資訊。"""
     sn = serializers.SerializerMethodField()
@@ -1802,9 +1806,7 @@ class CampusManagerOrderSerializer(serializers.ModelSerializer):
         return f'{obj.created_at:%Y%m%d}-{obj.id:04d}' if obj.created_at else f'00000000-{obj.id:04d}'
 
     def get_student_alias(self, obj):
-        if obj.user:
-            return obj.user.first_name or '學員'
-        return obj.name or '學員'
+        return _campus_order_student_alias(obj)
 
     def get_number_of_people(self, obj):
         visible_reservation_ids = {reservation.id for reservation, _ in self._visible_bookings(obj)}
@@ -3239,7 +3241,11 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
 
     def get_orderer_name(self, obj):
         group = obj.reservation.group if obj.reservation else None
-        return _order_display_name(group, self.get_user_name(obj)) if group else ''
+        if not group:
+            return ''
+        if self.context.get('campus_order_viewer'):
+            return _campus_order_student_alias(group)
+        return _order_display_name(group, self.get_user_name(obj))
 
     def get_status(self, obj):
         if obj.reservation and obj.reservation.status == 'completed':
