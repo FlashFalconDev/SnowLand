@@ -748,6 +748,119 @@ class OrderImportTests(ImportFixtures, TestCase):
         repeating = self.preview(first, second, {**second})
         self.assertIn('duplicate_lesson', [item['code'] for item in repeating['row_results'] if item['row_number'] == 5])
 
+    def test_same_group_same_slot_with_different_coach_is_blocked_with_row_numbers(self):
+        coach = self.coach()
+        first = self.row(**{FEE: 900, RECEIVED: 1900})
+        second = self.row(**{COACH: coach.pk})
+        preview = self.preview(first, second)
+        errors = [item for item in preview['row_results'] if item['code'] == 'duplicate_lesson']
+        self.assertEqual([item['row_number'] for item in errors], [4])
+        message = errors[0]['message_zh']
+        for expected in ('第 3 列', '第 4 列', self.day.isoformat(), '09:00', '12:00', '堂次備註'):
+            self.assertIn(expected, message)
+        self.assertEqual(preview['summary']['committable'], 0)
+        self.assertEqual(self.commit(preview)['status'], 'previewed')
+        self.assertFalse(ReservationGroup.objects.exists())
+
+    def test_server_rechecks_duplicate_slot_when_confirming(self):
+        from booking.order_import.validation import Validator
+        from booking.order_import.parser import InputRow
+        coach = self.coach()
+        rows = [InputRow(number, tuple(self.row(**changes).get(header) for header in HEADERS))
+                for number, changes in ((3, {FEE: 900, RECEIVED: 1900}), (4, {COACH: coach.pk}))]
+        _, issues, _ = Validator(self.tenant).validate('0001', rows)
+        self.assertIn('duplicate_lesson', [item['code'] for item in issues])
+
+    def test_legitimate_same_slot_layouts_are_not_blocked(self):
+        coach = self.coach()
+        other = self.coach('另一位教練')
+        cases = {
+            'different learners and coaches': (
+                self.row(**{FEE: 900, RECEIVED: 1900, COACH: coach.pk}),
+                self.row(**{NAMES: '學員三、學員四', COACH: other.pk}),
+            ),
+            'same day other slot': (
+                self.row(**{FEE: 900, RECEIVED: 1900}),
+                self.row(**{START: time(13), END: time(16)}),
+            ),
+            'other day': (
+                self.row(**{FEE: 900, RECEIVED: 1900}),
+                self.row(**{DAY: self.day + timedelta(days=1)}),
+            ),
+            'other order number': (self.row(), self.row(**{KEY: '0002'})),
+        }
+        for name, rows in cases.items():
+            with self.subTest(name):
+                preview = self.preview(*rows)
+                self.assertNotIn('duplicate_lesson', [item['code'] for item in preview['row_results']])
+
+    def dup_rows(self, preview):
+        return {item['row_number']: item['message_zh'] for item in preview['row_results'] if item['code'] == 'duplicate_lesson'}
+
+    def test_duplicate_slot_decision_table(self):
+        """同單、同雪場、課程、日期、時段兩列：1 組別標記優先；2 學員都有填比名單；3 任一留空比雙方指定教練。"""
+        A, B, A_REORDERED = '學員一、學員二', '學員三、學員四', '學員二、學員一'
+        c1, c2 = self.coach(), self.coach('另一位教練')
+        N, L = NOTE, LESSON_NOTE
+        # (名稱, 第一列變更, 第二列變更, 是否擋下)
+        table = [
+            # 判準 1：標記
+            ('1 兩列堂次備註不同、其餘全同', {L: '第一組'}, {L: '第二組'}, False),
+            ('1 兩列備註不同、其餘全同', {N: '第一組'}, {N: '第二組'}, False),
+            ('1 一列堂次備註、一列備註，內容不同', {L: '第一組'}, {N: '第二組'}, False),
+            ('1 標記不同優先於學員相同、教練相同', {L: '甲'}, {L: '乙', COACH: c1.pk}, False),
+            ('1 標記不同優先於學員留空', {L: '甲', NAMES: None}, {L: '乙', NAMES: None}, False),
+            ('1 兩列標記相同、學員相同', {L: '同組'}, {L: '同組'}, True),
+            ('1 兩列標記相同、學員不同 → 回到判準 2 放行', {L: '同組'}, {L: '同組', NAMES: B}, False),
+            ('1 只有第二列有標記、其餘全同', {}, {L: '普通備註'}, True),
+            ('1 只有第一列有標記、其餘全同', {L: '普通備註'}, {}, True),
+            ('1 只有一列有標記、教練不同、學員相同', {L: '普通備註', COACH: c1.pk}, {COACH: c2.pk}, True),
+            # 判準 2：兩列學員都有填
+            ('2 名單不同', {}, {NAMES: B}, False),
+            ('2 名單不同、教練相同', {COACH: c1.pk}, {NAMES: B, COACH: c1.pk}, False),
+            ('2 名單部分重疊仍不同', {}, {NAMES: '學員一、學員三'}, False),
+            ('2 名單相同、順序對調', {}, {NAMES: A_REORDERED}, True),
+            ('2 同名學員 1 位與 2 位、教練不同 → 人數不同視為不同組', {NAMES: '王小明、王小明', COACH: c1.pk},
+             {NAMES: '王小明', PEOPLE: 1, ABILITY: '等級 0:1', COACH: c2.pk}, False),
+            ('2 同名學員 1 位與 2 位、教練相同 → 仍是不同組', {NAMES: '王小明、王小明'},
+             {NAMES: '王小明', PEOPLE: 1, ABILITY: '等級 0:1'}, False),
+            ('2 同名學員各 2 位、教練不同 → 同組', {NAMES: '王小明、王小明', COACH: c1.pk},
+             {NAMES: '王小明、王小明', COACH: c2.pk}, True),
+            ('2 名單相同、教練不同', {COACH: c1.pk}, {COACH: c2.pk}, True),
+            ('2 名單相同、一列指定一列未指定教練', {COACH: c1.pk}, {}, True),
+            # 判準 3：任一列學員留空
+            ('3 兩列留空、教練不同', {NAMES: None, COACH: c1.pk}, {NAMES: None, COACH: c2.pk}, False),
+            ('3 兩列留空、教練相同', {NAMES: None, COACH: c1.pk}, {NAMES: None, COACH: c1.pk}, True),
+            ('3 兩列留空、都未指定教練', {NAMES: None}, {NAMES: None}, True),
+            ('3 兩列留空、只有一列指定教練', {NAMES: None, COACH: c1.pk}, {NAMES: None}, True),
+            ('3 第一列留空、第二列有填、教練不同', {NAMES: None, COACH: c1.pk}, {COACH: c2.pk}, False),
+            ('3 第二列留空、第一列有填、教練不同', {COACH: c1.pk}, {NAMES: None, COACH: c2.pk}, False),
+            ('3 一列留空、教練相同', {NAMES: None, COACH: c1.pk}, {COACH: c1.pk}, True),
+            ('3 一列留空、都未指定教練', {NAMES: None}, {}, True),
+            ('3 一列留空、只有一列指定教練', {}, {NAMES: None, COACH: c2.pk}, True),
+        ]
+        for name, first, second, blocked in table:
+            with self.subTest(name):
+                base = {NOTE: None, LESSON_NOTE: None}
+                rows = (self.row(**{**base, FEE: 900, RECEIVED: 1900, **first}), self.row(**{**base, **second}))
+                preview = self.preview(*rows)
+                self.assertEqual(list(self.dup_rows(preview)), [4] if blocked else [])
+                if blocked:
+                    self.assertEqual(preview['summary']['committable'], 0)
+                    self.assertEqual(self.commit(preview)['status'], 'previewed')
+
+    def test_duplicate_message_points_to_the_real_duplicate_rows(self):
+        rows = (
+            self.row(**{FEE: 900, RECEIVED: 2900}),
+            self.row(**{NAMES: '學員三、學員四'}),
+            self.row(**{NAMES: '學員四、學員三'}),
+        )
+        found = self.dup_rows(self.preview(*rows))
+        self.assertEqual(list(found), [5])
+        self.assertIn('第 4 列', found[5])
+        self.assertIn('第 5 列', found[5])
+        self.assertNotIn('第 3 列', found[5])
+
     def test_optional_columns_create_consistent_paid_order(self):
         first = self.row(**{
             LESSON_NOTE: '上午組', EQUIPMENT: '課程時間內協助', BANK_LAST_FIVE: 123.0,
