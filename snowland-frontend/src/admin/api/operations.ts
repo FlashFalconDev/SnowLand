@@ -298,7 +298,10 @@ export const insuranceRecordParams = (query: InsuranceRecordQuery) => ({
   page_size: INSURANCE_PAGE_SIZE,
 })
 export async function fetchInsuranceRecords(query: InsuranceRecordQuery) {
-  const { data } = await adminApi.get('/insurance-records/', { params: insuranceRecordParams(query) }) as unknown as DetailResponse<{
+  const { data } = await adminApi.get('/insurance-records/', {
+    params: insuranceRecordParams(query),
+    timeout: 30_000,
+  }) as unknown as DetailResponse<{
     list: InsuranceRecord[]; insurance_eligibility_enabled?: boolean; total?: number; page?: number; total_pages?: number
     base_total?: number; calendar?: Record<string, InsuranceDayCounts>
     order_summaries?: InsuranceOrderSummary[]; can_manage_extra_days?: boolean; listed_order_ids?: number[]; day_order_ids?: number[]
