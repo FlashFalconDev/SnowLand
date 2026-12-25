@@ -285,6 +285,21 @@ function SharedClassSummary({ summary }) {
   </section>;
 }
 
+const DAY_WORDS = {
+  previous_day: '(?:課程)?前一[日天]|(?:受講日の?)?前日|(?:the )?day before(?: the lesson)?',
+  same_day: '(?:課程)?當[日天]|(?:受講日の?)?当日|(?:the )?lesson day',
+};
+
+// 名稱整段只有「日別＋時刻區間」時，才省略另外附加的日別標籤。名稱本身一律原文顯示。
+function isDayAndTimeOnly(label, dayType) {
+  if (!DAY_WORDS[dayType]) return false;
+  const wrap = (part) => `(?:(?:${part})|\\((?:${part})\\)|（(?:${part})）)`;
+  const day = wrap(DAY_WORDS[dayType]);
+  const range = wrap('\\d{1,2}[:：]\\d{2}\\s*(?:[-–—~～〜至到]|to)\\s*\\d{1,2}[:：]\\d{2}');
+  const gap = '[\\s·・:：,，、｜|/–—-]*';
+  return new RegExp(`^\\s*(?:${day}${gap}${range}|${range}${gap}${day})\\s*$`, 'i').test(label);
+}
+
 function OrderEquipmentDetails({ reservation, t }) {
   if (!reservation.equipment_label) return null;
 
@@ -292,18 +307,10 @@ function OrderEquipmentDetails({ reservation, t }) {
   const dayLabel = assistance?.day_type === 'previous_day' ? t('課程前一日')
     : assistance?.day_type === 'same_day' ? t('課程當日') : '';
   const dates = assistance?.dates?.map(formatDate).join(', ');
-  // 時段名稱常自帶「課程前一日／當日」，同一行已標日別時不再重複。
-  // 只移除獨立的日別（整個名稱、開頭接時間、結尾接在時間後）；備註句子裡的字樣要保留。
-  const dayWord = { previous_day: '(?:課程)?前一[日天]', same_day: '(?:課程)?當[日天]' }[assistance?.day_type];
-  const slotName = dayWord
-    ? assistance.label
-      ?.replace(new RegExp(`^\\s*${dayWord}[\\s·:：,，、｜|/–—-]*(?=$|\\d{1,2}[:：]\\d{2})`), '')
-      .replace(new RegExp(`(\\d{1,2}[:：]\\d{2})\\s*[·｜|/]?\\s*${dayWord}\\s*$`), '$1')
-    : assistance?.label;
   return <div className="mt-2 space-y-1 text-sm text-[#64748b]">
     <p>{t('裝備方式：{option}', { option: t(reservation.equipment_label) })}</p>
     {assistance?.label && <p>{t('裝備協助時段：{slot}', {
-      slot: [dayLabel, dates, slotName].filter(Boolean).join(' · '),
+      slot: [isDayAndTimeOnly(assistance.label, assistance.day_type) ? '' : dayLabel, dates, assistance.label].filter(Boolean).join(' · '),
     })}</p>}
   </div>;
 }

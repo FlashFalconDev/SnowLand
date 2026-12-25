@@ -70,16 +70,22 @@ for (const [name, check] of [
     assert.match(html, /裝備方式：加購協助時間/)
     assert.match(html, /裝備協助時段：課程前一日 · 2026\/11\/05 · 16:00–16:30/)
     assert.doesNotMatch(renderDetail(order), /裝備方式|裝備協助時段/)
-    for (const label of ['課程前一日', '課程前一日 16:00–16:30', '前一日：16:00–16:30', '16:00–16:30 · 課程前一日']) {
-      const line = renderDetail(withSlotLabel(label)).match(/裝備協助時段：[^<]*/)[0]
-      assert.equal(line, `裝備協助時段：課程前一日 · 2026/11/05${label === '課程前一日' ? '' : ' · 16:00–16:30'}`)
+    const cases = {
+      previous_day: ['課程前一日', ['課程前一日 16:00–16:30', '16:00–16:30 — 課程前一日', '前一日：16:00-16:30',
+        '16:00~16:30（課程前一日）', '受講日前日 16:00〜16:30', '16:00–16:30 · The day before the lesson']],
+      same_day: ['課程當日', ['課程當日 08:00–08:30', '08:00–08:30 · 課程當日', '受講日当日：08:00〜08:30', 'Lesson day, 08:00 to 08:30']],
     }
-    for (const [dayType, day] of [['previous_day', '課程前一日'], ['same_day', '課程當日']]) {
-      for (const label of [`16:00–16:30，改期截止為${day}`, `16:00–16:30，改期截止：${day}`, `${day}起不可改期`]) {
-        const html = renderDetail(withSlotLabel(label, dayType))
-        assert.ok(html.includes(`裝備協助時段：${day} · 2026/11/05 · ${label}<`), `keeps note: ${label}`)
+    for (const [dayType, [day, dayAndTime]] of Object.entries(cases)) {
+      const line = label => renderDetail(withSlotLabel(label, dayType)).match(/裝備協助時段：[^<]*/)[0]
+      for (const label of dayAndTime) assert.equal(line(label), `裝備協助時段：2026/11/05 · ${label}`)
+      for (const label of [day, `${day} 16:00`, `16:00–16:30，改期截止為${day}`, `16:00–16:30，改期截止：${day}`,
+        `${day}起不可改期`, `${day} 17:00 前可改期`, `改期期限 16:00 ${day}`, `${day} 16:00–16:30 櫃台集合`,
+        `請於 ${day} 16:00–16:30`]) {
+        assert.equal(line(label), `裝備協助時段：${day} · 2026/11/05 · ${label}`)
       }
     }
+    const otherDay = renderDetail(withSlotLabel('課程當日 16:00–16:30'))
+    assert.ok(otherDay.includes('裝備協助時段：課程前一日 · 2026/11/05 · 課程當日 16:00–16:30<'), 'mismatched day keeps both')
   }],
   ['summary and detail use the same member-visible coach label', () => {
     const renderDetail = reservation => renderToStaticMarkup(React.createElement(context.Orders, {
@@ -178,10 +184,11 @@ for (const [language, button, days, equipment, slot] of [
     const equipmentDetail = renderDetail(equipmentOrder)
     assert.ok(equipmentDetail.includes(equipment))
     assert.ok(equipmentDetail.includes(slot + ' · 2026/11/05 · 16:00–16:30'))
-    const prefixed = renderDetail(withSlotLabel('課程前一日 16:00–16:30'))
-    assert.ok(prefixed.includes(slot + ' · 2026/11/05 · 16:00–16:30') && !prefixed.includes('課程前一日'), `${language}: no duplicated day label`)
+    const dayAndTime = '課程前一日 16:00–16:30'
+    const prefixed = renderDetail(withSlotLabel(dayAndTime))
+    assert.ok(prefixed.includes('2026/11/05 · ' + dayAndTime) && !prefixed.includes(slot), `${language}: no extra day label`)
     const noted = '16:00–16:30，改期截止為課程前一日'
-    assert.ok(renderDetail(withSlotLabel(noted)).includes(noted), `${language}: note is kept`)
+    assert.ok(renderDetail(withSlotLabel(noted)).includes(slot + ' · 2026/11/05 · ' + noted), `${language}: note keeps both`)
     const shared=renderToStaticMarkup(React.createElement(context.SharedClassSummary,{summary:{status:'ready',registered_students:3,minimum_students:2,other_students:1,ability_level_label:'Lv2'}}))
     assert.ok(!shared.includes('已報名')&&!shared.includes('同班其他學員'))
     assert.ok(shared.includes('Lv2'))
