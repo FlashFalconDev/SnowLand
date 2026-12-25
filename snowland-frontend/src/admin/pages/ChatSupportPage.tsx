@@ -6,6 +6,7 @@ import {
   CheckCheck,
   CircleUserRound,
   Headphones,
+  Image as ImageIcon,
   Loader2,
   MessageCircle,
   RefreshCw,
@@ -22,7 +23,10 @@ import {
   fetchChatSessions,
   replyToChatSession,
   resolveChatSession,
+  refreshChatLineProfile,
+  safeLineAvatarUrl,
   type ChatQueue,
+  type LineMessageType,
   type ChatSenderType,
   type ChatSupportMessage,
   type ChatSupportSession,
@@ -59,7 +63,45 @@ function formatDateTime(value?: string | null) {
   })
 }
 
+const MESSAGE_TYPE_HINT: Record<Exclude<LineMessageType, ''>, string> = {
+  image: '客人傳送了圖片',
+  sticker: '客人傳送了貼圖',
+  video: '客人傳送了影片',
+}
+
+function LineAvatar({ session, size }: { session: ChatSupportSession; size: number }) {
+  const [failed, setFailed] = useState(false)
+  const url = safeLineAvatarUrl(session.line_profile?.avatar_url)
+  useEffect(() => setFailed(false), [url])
+  const box = { width: size, height: size }
+  if (!url || failed) {
+    return (
+      <div
+        data-testid="line-avatar-default"
+        style={box}
+        className="flex shrink-0 items-center justify-center rounded-full bg-violet-100 text-violet-700 dark:bg-violet-900/40 dark:text-violet-300"
+      >
+        <CircleUserRound size={Math.round(size * 0.55)} />
+      </div>
+    )
+  }
+  return (
+    <img
+      data-testid="line-avatar"
+      src={url}
+      alt=""
+      style={box}
+      referrerPolicy="no-referrer"
+      loading="lazy"
+      onError={() => setFailed(true)}
+      className="shrink-0 rounded-full object-cover"
+    />
+  )
+}
+
 function displayCustomer(session: ChatSupportSession) {
+  const lineName = session.line_profile?.display_name?.trim()
+  if (lineName) return lineName
   if (session.contact_name) return session.contact_name
   if (session.contact_phone) return `電話末碼 ${session.contact_phone.slice(-3)}`
   return `LINE ${session.external_user_id.slice(-8)}`
@@ -92,6 +134,9 @@ function getErrorMessage(error: unknown) {
 }
 
 function MessageBubble({ message }: { message: ChatSupportMessage }) {
+  const hint = message.line_message_type
+    ? MESSAGE_TYPE_HINT[message.line_message_type as Exclude<LineMessageType, ''>]
+    : ''
   if (message.sender_type === 'system') {
     return (
       <div className="flex justify-center py-1">
@@ -128,7 +173,13 @@ function MessageBubble({ message }: { message: ChatSupportMessage }) {
                 : 'rounded-tr-md bg-violet-100 text-violet-950 dark:bg-violet-900/50 dark:text-violet-100'
           }`}
         >
-          {message.content}
+          {hint ? (
+            <span data-testid="line-type-hint" className="inline-flex items-center gap-1.5 text-gray-500 dark:text-gray-400">
+              <ImageIcon size={14} />
+              {hint}
+              <span className="text-xs text-gray-400">（內容不在後台保存）</span>
+            </span>
+          ) : message.content}
         </div>
       </div>
     </div>
@@ -203,6 +254,18 @@ export default function ChatSupportPage() {
       await refresh()
     },
     onError: (error) => notify.error(getErrorMessage(error)),
+  })
+
+  const profileMutation = useMutation({
+    mutationFn: () => refreshChatLineProfile(selectedId as string),
+    onSuccess: async () => {
+      notify.success('已更新 LINE 名稱與頭像')
+      await refresh()
+    },
+    onError: async (error) => {
+      notify.error(getErrorMessage(error))
+      await refresh()
+    },
   })
 
   const resolveMutation = useMutation({
@@ -326,12 +389,15 @@ export default function ChatSupportPage() {
                     }`}
                   >
                     <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="truncate text-sm font-semibold text-gray-900 dark:text-white">
-                          {displayCustomer(session)}
-                        </div>
-                        <div className="mt-0.5 truncate text-xs text-gray-400">
-                          {formatDateTime(session.last_message_at || session.updated_at)}
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <LineAvatar session={session} size={36} />
+                        <div className="min-w-0">
+                          <div className="truncate text-sm font-semibold text-gray-900 dark:text-white">
+                            {displayCustomer(session)}
+                          </div>
+                          <div className="mt-0.5 truncate text-xs text-gray-400">
+                            {formatDateTime(session.last_message_at || session.updated_at)}
+                          </div>
                         </div>
                       </div>
                       <span className={`shrink-0 rounded-full px-2 py-1 text-[10px] font-semibold ${statusInfo.cls}`}>
@@ -377,9 +443,7 @@ export default function ChatSupportPage() {
               <header className="border-b border-gray-200 bg-white px-5 py-4 dark:border-gray-700 dark:bg-gray-900">
                 <div className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
                   <div className="flex min-w-0 items-center gap-3">
-                    <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-violet-100 text-violet-700 dark:bg-violet-900/40 dark:text-violet-300">
-                      <CircleUserRound size={24} />
-                    </div>
+                    <LineAvatar session={selected} size={44} />
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
                         <h2 className="truncate font-semibold text-gray-900 dark:text-white">
@@ -403,6 +467,15 @@ export default function ChatSupportPage() {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => profileMutation.mutate()}
+                      disabled={profileMutation.isPending}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-200"
+                    >
+                      <RefreshCw size={14} className={profileMutation.isPending ? 'animate-spin' : ''} />
+                      更新 LINE 資料
+                    </button>
                     {selected.handoff?.assigned_to_name && (
                       <span className="mr-1 text-xs text-gray-500">
                         負責：{selected.handoff.assigned_to_name}
