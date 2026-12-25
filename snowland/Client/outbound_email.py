@@ -132,12 +132,35 @@ def _use_sender_message_id_domain(message):
 
 
 @sensitive_variables()
-def send_tenant_email(message, *, client_id, timeout=15, candidate=None):
+def send_tenant_email(message, *, client_id, timeout=15, candidate=None, track_outcome=False):
     try:
-        message.connection, message.from_email = _transport(client_id, timeout, candidate)
+        connection, from_email = _transport(client_id, timeout, candidate)
+
+        message.connection, message.from_email = connection, from_email
         _use_sender_message_id_domain(message)
-        if message.send() != 1:
+        if track_outcome:
+            # Opening the transport can fail before any message was offered.
+            try:
+                connection.open()
+                try:
+                    delivered = message.send()
+                except smtplib.SMTPRecipientsRefused:
+                    raise EmailSettingsError('smtp_not_accepted') from None
+                except (smtplib.SMTPSenderRefused, smtplib.SMTPDataError) as exc:
+                    if 400 <= exc.smtp_code < 600:
+                        raise EmailSettingsError('smtp_not_accepted') from None
+                    raise EmailSettingsError('smtp_result_unknown') from None
+                except Exception:
+                    # A lost reply cannot tell us whether the server accepted DATA.
+                    raise EmailSettingsError('smtp_result_unknown') from None
+            finally:
+                with suppress(Exception):
+                    connection.close()
+        else:
+            delivered = message.send()
+        if delivered != 1:
             raise EmailSettingsError('smtp_not_accepted')
+        return 1
     except EmailSettingsError as exc:
         code = exc.code
     except smtplib.SMTPAuthenticationError:
@@ -146,6 +169,4 @@ def send_tenant_email(message, *, client_id, timeout=15, candidate=None):
         code = 'smtp_timeout'
     except Exception:
         code = 'smtp_unavailable'
-    else:
-        return 1
     raise EmailSettingsError(code) from None

@@ -1,14 +1,17 @@
 import json
 import os
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import time, timedelta
 from io import StringIO
+from threading import Barrier
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from django.core import mail
 from django.core.management import call_command
-from django.test import TestCase, override_settings
+from django.db import connections
+from django.test import TestCase, TransactionTestCase, override_settings, skipUnlessDBFeature
 from django.utils import timezone
 
 from booking import tests_participant_notifications as fixtures
@@ -478,6 +481,55 @@ class BacklogCommandTests(DispatchBase):
         from django.core.management.base import CommandError
         with self.assertRaises(CommandError):
             self.backlog('--action=cancel')
+
+
+@skipUnlessDBFeature('has_select_for_update')
+class PaymentEmailClaimConcurrencyTests(TransactionTestCase):
+    setUp = fixtures.ParticipantNotificationTests.setUp
+    make = DispatchBase.make
+
+    def test_workers_that_scan_together_only_transmit_new_payment_once(self):
+        from booking.management.commands.process_snowland_jobs import Command as JobCommand
+
+        start = timezone.now() - timedelta(hours=1)
+        event_at = timezone.now() - timedelta(minutes=2)
+        old = self.make('payment_confirmed', age_days=2)
+        NotificationDelivery.objects.filter(pk=old.pk).update(created_at=old.scheduled_at)
+        row = NotificationDelivery.objects.create(
+            group=self.group, template=old.template, recipient=self.owner.email,
+            scheduled_at=event_at,
+        )
+        scanned = Barrier(2, timeout=10)
+
+        def scan_and_claim(full_job):
+            try:
+                now = timezone.now()
+                if full_job:
+                    sender = JobCommand()
+                    candidates = NotificationDelivery.objects.filter(sender._due_status(), scheduled_at__lte=now)
+                else:
+                    sender = EmailOnlySender()
+                    sender.window_start = start
+                    candidates = sender.candidate_queryset(now)
+                ids = list(candidates.values_list('pk', flat=True))
+                scanned.wait()
+                return ids, sender._deliver_due(row.pk, now, dry_run=False)
+            finally:
+                connections.close_all()
+
+        with (
+            patch.dict(os.environ, {NOT_BEFORE_ENV: start.isoformat()}),
+            patch('django.core.mail.backends.locmem.EmailBackend.send_messages', return_value=1) as transmit,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            results = list(pool.map(scan_and_claim, (True, False)))
+
+        self.assertEqual([ids for ids, _ in results], [[row.pk], [row.pk]])
+        self.assertCountEqual([result for _, result in results], [(1, 0), (0, 0)])
+        transmit.assert_called_once()
+        row.refresh_from_db()
+        old.refresh_from_db()
+        self.assertEqual((row.status, old.status), ('sent', 'scheduled'))
 
 
 class EmailCronFilesTests(TestCase):
