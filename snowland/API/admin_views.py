@@ -4230,27 +4230,13 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         if self.action in ('list', 'retrieve'):
             qs = with_insurance_history(qs)
         qs = self._campus_scoped(qs)
-        status_filter = self.request.query_params.get('status')
-        from booking.legal_documents import get_current_waiver
-        from booking.pre_course_questions import section_questions
-        document = get_current_waiver(self.request.tenant)
-        current_version = document['version']
-        stale_signature = Q(waiver_resign_required=True) | (Q(waiver_signature__isnull=False) & ~Q(waiver_signature='') & ~Q(waiver_document_version=current_version))
-        insurance_questions = section_questions(document, 'insurance')
-        stale_insurance = Q(pk__in=[])
-        if any(question['required'] for question in insurance_questions):
-            same_schema = Q(pre_course_answers__insurance__questions=insurance_questions)
-            stale_insurance = ~Q(pre_course_answers__insurance__has_key='questions') | ~same_schema
-        if self.action == 'list' and self.request.tenant.internal_code == 'snowland':
-            # The SnowLand list filters after reading the JSON checksum.
-            status_filter = None
-        if status_filter == 'missing':
-            qs = qs.filter(Q(insurance_completed_at__isnull=True) | Q(waiver_completed_at__isnull=True) | stale_signature | stale_insurance)
-        elif status_filter == 'completed':
-            qs = qs.filter(insurance_completed_at__isnull=False, waiver_completed_at__isnull=False).exclude(stale_signature | stale_insurance)
-        if self.action == 'list' and self.request.tenant.internal_code != 'snowland':
-            if self.request.query_params.get('include_ineligible') != '1':
-                qs = qs.exclude(insurance_processing_status='ineligible')
+        params = self.request.query_params
+        snowland_list = self.action == 'list' and self.request.tenant.internal_code == 'snowland'
+        # The paginated SnowLand list evaluates completion with its shared waiver context.
+        if not snowland_list or params.get('export') == 'csv':
+            qs = self._filter_document_completion(qs, None if snowland_list else params.get('status'))
+        if self.action == 'list' and not snowland_list and params.get('include_ineligible') != '1':
+            qs = qs.exclude(insurance_processing_status='ineligible')
         # The list applies processing_status, search and course_date after the
         # status summary so it can report the unfiltered total and calendar.
         if self.action == 'list':
@@ -4274,6 +4260,24 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                 'id',
             )
         return qs.order_by('id')
+
+    def _filter_document_completion(self, qs, status_filter):
+        from booking.legal_documents import get_current_waiver
+        from booking.pre_course_questions import section_questions
+
+        document = get_current_waiver(self.request.tenant)
+        current_version = document['version']
+        stale_signature = Q(waiver_resign_required=True) | (Q(waiver_signature__isnull=False) & ~Q(waiver_signature='') & ~Q(waiver_document_version=current_version))
+        insurance_questions = section_questions(document, 'insurance')
+        stale_insurance = Q(pk__in=[])
+        if any(question['required'] for question in insurance_questions):
+            same_schema = Q(pre_course_answers__insurance__questions=insurance_questions)
+            stale_insurance = ~Q(pre_course_answers__insurance__has_key='questions') | ~same_schema
+        if status_filter == 'missing':
+            return qs.filter(Q(insurance_completed_at__isnull=True) | Q(waiver_completed_at__isnull=True) | stale_signature | stale_insurance)
+        if status_filter == 'completed':
+            return qs.filter(insurance_completed_at__isnull=False, waiver_completed_at__isnull=False).exclude(stale_signature | stale_insurance)
+        return qs
 
     INSURANCE_PAGE_SIZE = 20
     PAGING_REQUIRED_MSG = '系統已更新，請重新整理頁面'
@@ -4412,10 +4416,15 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             # most course days from that tab's calendar.
             return Response({'code': 400, 'msg': self.PAGING_REQUIRED_MSG, 'error': 'paging_required'},
                             status=status.HTTP_400_BAD_REQUEST)
-        context = {**self.get_serializer_context(), 'insurance_access': insurance_record_access(request), 'waiver_documents': {}}
+        snowland = request.tenant.internal_code == 'snowland'
+        context = {
+            **self.get_serializer_context(),
+            'insurance_access': insurance_record_access(request),
+            'waiver_documents': {},
+            'reuse_insurance_list_evidence': snowland and params.get('export') != 'csv',
+        }
         status_rows, filtered_rows, rows = self._filtered_summaries(request, context)
         course_date = self._course_date_param(request)
-        snowland = request.tenant.internal_code == 'snowland'
         if params.get('export') == 'csv':
             return self._export_summary(rows, snowland=snowland)
 

@@ -2504,7 +2504,11 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
     def get_insurance_qualification(self, obj):
         from booking.insurance_eligibility import member_insurance_eligibility
 
-        return member_insurance_eligibility(obj)[0]
+        if not self.context.get('reuse_insurance_list_evidence'):
+            return member_insurance_eligibility(obj)[0]
+        if not hasattr(obj, '_insurance_list_qualification'):
+            obj._insurance_list_qualification = member_insurance_eligibility(obj, dates=self.get_course_dates(obj))[0]
+        return obj._insurance_list_qualification
 
     def get_insurance_id_needs_review(self, obj):
         return self.context['request'].tenant.internal_code == 'snowland' and not insurance_id_ready(obj.insurance_data)
@@ -2531,12 +2535,19 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
 
     def get_course_dates(self, obj):
         from booking.lesson_member_origins import evidence_dates
-        return evidence_dates(obj)
+
+        if not self.context.get('reuse_insurance_list_evidence'):
+            return evidence_dates(obj)
+        # The order summary uses its own fresh model instances after reading live sessions.
+        if not hasattr(obj, '_insurance_list_dates'):
+            obj._insurance_list_dates = evidence_dates(obj)
+        return obj._insurance_list_dates
 
     def get_insurance_cutoff_error(self, obj):
         if not hasattr(self, '_insurance_cutoff'):
             self._insurance_cutoff = insurance_cutoff_date(obj.reservation.group.client)
-        if insurance_intake_closed(obj, self._insurance_cutoff):
+        dates = self.get_course_dates(obj) if self.context.get('reuse_insurance_list_evidence') else None
+        if insurance_intake_closed(obj, self._insurance_cutoff, dates=dates):
             return INSURANCE_CUTOFF_MESSAGE
         return ''
 

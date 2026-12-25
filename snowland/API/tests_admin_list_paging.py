@@ -4,6 +4,7 @@ Regression for the 2026-12-10 incident: the insurance list loaded every record
 and looked permissions up per row, blocking the single gunicorn worker.
 """
 from datetime import date, timedelta
+from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.db import connection
@@ -13,6 +14,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from API import tests_campus_scope as fixtures
+from API.admin_views import InsuranceRecordAdminViewSet
 from Client.models import ClientMemberProfile
 from Control.models import TenantStaffMembership
 from booking.models import Booking, LearnerProfile, MemberDetail, Reservation, ReservationGroup
@@ -74,6 +76,24 @@ class InsuranceListPagingTests(TestCase):
         self.assertEqual((last['page'], len(last['list'])), (3, 5))
         capped = self.get(page_size=1000)
         self.assertEqual((capped['page_size'], len(capped['list'])), (100, 25))
+
+    def test_order_counts_use_member_evidence_read_after_the_page(self):
+        first = self.add_members(1, day=timezone.localdate() + timedelta(days=4))[0]
+        Reservation.objects.filter(pk=first.reservation_id).update(number_of_people=2)
+        summarize = InsuranceRecordAdminViewSet._add_order_summaries
+
+        def add_learner_before_order_summary(view, rows, context, **kwargs):
+            MemberDetail.objects.create(reservation_id=first.reservation_id)
+            return summarize(view, rows, context, **kwargs)
+
+        with patch.object(InsuranceRecordAdminViewSet, '_add_order_summaries', add_learner_before_order_summary):
+            data = self.get()
+
+        self.assertEqual([row['id'] for row in data['list']], [first.pk])
+        order = next(row for row in data['order_summaries'] if row['order_id'] == self.group.pk)
+        self.assertEqual(order['order_learner_count'], 2)
+        self.assertEqual(order['order_unbuilt_count'], 0)
+        self.assertEqual(order['order_pending_count'], 2)
 
     def test_search_processing_status_and_course_date_filter_on_the_server(self):
         self.add_members(3, prefix='QA 雪友')
