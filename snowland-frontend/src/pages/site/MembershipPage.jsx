@@ -285,6 +285,21 @@ function SharedClassSummary({ summary }) {
   </section>;
 }
 
+const DAY_WORDS = {
+  previous_day: '(?:課程)?前一[日天]|(?:受講日の?)?前日|(?:the )?day before(?: the lesson)?',
+  same_day: '(?:課程)?當[日天]|(?:受講日の?)?当日|(?:the )?lesson day',
+};
+
+// 名稱整段只有「日別＋時刻區間」時，才省略另外附加的日別標籤。名稱本身一律原文顯示。
+function isDayAndTimeOnly(label, dayType) {
+  if (!DAY_WORDS[dayType]) return false;
+  const wrap = (part) => `(?:(?:${part})|\\((?:${part})\\)|（(?:${part})）)`;
+  const day = wrap(DAY_WORDS[dayType]);
+  const range = wrap('\\d{1,2}[:：]\\d{2}\\s*(?:[-–—~～〜至到]|to)\\s*\\d{1,2}[:：]\\d{2}');
+  const gap = '[\\s·・:：,，、｜|/–—-]*';
+  return new RegExp(`^\\s*(?:${day}${gap}${range}|${range}${gap}${day})\\s*$`, 'i').test(label);
+}
+
 function OrderEquipmentDetails({ reservation, t }) {
   if (!reservation.equipment_label) return null;
 
@@ -295,7 +310,7 @@ function OrderEquipmentDetails({ reservation, t }) {
   return <div className="mt-2 space-y-1 text-sm text-[#64748b]">
     <p>{t('裝備方式：{option}', { option: t(reservation.equipment_label) })}</p>
     {assistance?.label && <p>{t('裝備協助時段：{slot}', {
-      slot: [dayLabel, dates, assistance.label].filter(Boolean).join(' · '),
+      slot: [isDayAndTimeOnly(assistance.label, assistance.day_type) ? '' : dayLabel, dates, assistance.label].filter(Boolean).join(' · '),
     })}</p>}
   </div>;
 }
