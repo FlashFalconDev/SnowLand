@@ -26,9 +26,12 @@ def hold_slots_match(holds, slots, old_snapshot, new_snapshot):
 
 
 def hold_conflicts(tenant, slots, *, exclude_staff_link_id=None):
+    from Client.tenant_settings import staff_link_coach_yield_enabled
+
+    # Same eligibility as the link menu and checkout. Holding does not move anything.
     return checkout_booking_conflicts(
         tenant, slots, exclude_staff_link_id=exclude_staff_link_id, check_capacity=True, validate_sessions=True,
-        include_support=True,
+        include_support=True, coach_yield=True if staff_link_coach_yield_enabled(tenant) else None,
     )
 
 

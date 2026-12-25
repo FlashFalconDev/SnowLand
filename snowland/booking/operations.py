@@ -413,7 +413,8 @@ def order_snapshot(group):
 
 def record_order_revision(
     group, user=None, change_type='modify', reason='', previous_total=None, *, test_override_reasons=(),
-    import_metadata=None, adjustment_details=None, displaced_reservation_ids=(), completed_reservation_id=None,
+    import_metadata=None, adjustment_details=None, displaced_reservation_ids=(), completed_reservation_id=None, staff_assignments=None,
+    takeover_reservation_ids=(),
 ):
     if group.is_deleted:
         raise ValueError('封存訂單不能新增版本')
@@ -422,8 +423,14 @@ def record_order_revision(
         snapshot.update(import_metadata)
     if displaced_reservation_ids:
         snapshot['displaced_reservation_ids'] = sorted(displaced_reservation_ids)
+    if takeover_reservation_ids:
+        # Displaced reservations whose coach this order took; they lapse when this order is paid.
+        snapshot['takeover_reservation_ids'] = sorted(takeover_reservation_ids)
     if adjustment_details:
         snapshot['adjustment_details'] = adjustment_details
+    if staff_assignments:
+        # Positive evidence that staff placed an active coach directly; a plain save never carries it.
+        snapshot['staff_assignments'] = {str(key): value for key, value in staff_assignments.items()}
     if completed_reservation_id is not None:
         snapshot['completed_reservation_id'] = completed_reservation_id
     current_total = sum(item['payable'] for item in snapshot['reservations'] if item.get('status') not in {'deleted', 'cancelled'})
@@ -448,6 +455,14 @@ def record_order_revision(
         reason=reason,
         created_by=user if getattr(user, 'is_authenticated', False) else None,
     )
+
+
+def staff_assignment_evidence(reservations):
+    """{reservation id: coach id} for rows staff just placed with an active coach (no confirmation pending)."""
+    return {
+        reservation.pk: reservation.preferred_coach_id for reservation in reservations
+        if reservation.preferred_coach_id and reservation.status == 'manually_assigned'
+    }
 
 
 def outstanding_amendments(group):

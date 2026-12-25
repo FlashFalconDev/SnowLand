@@ -140,6 +140,8 @@ class ModuleSettingAdmin(PlatformOnlyAdmin):
                 '加入 "test_order_financial_override_enabled": false 可停用總部管理員覆寫已有帳務的測試標記。預設開啟。'
                 '"booking_closures_enabled": false 暫停套用租戶的停收規則，仍可在後台管理。預設開啟。'
                 '"staff_booking_link_hold_enabled": false 關閉建立新的代客訂課名額保留。預設開啟。'
+                '"staff_link_coach_yield_enabled": true 讓代客訂課連結的指定教練可挪出符合條件的人工排課，'
+                '被挪的課回員工待排。只接受 JSON true，預設關閉；一般客人自行結帳不受影響。'
                 '後台學習評量的 booking 設定可用 "evaluation_date_filters_enabled": false 還原原清單。'
                 '"evaluation_default_date_field" 可填 "ordered"（下單日期，預設）或 "lesson"（上課日期）。'
                 '"evaluation_default_date_range_days" 可填 1 至 366 的整數，預設 30 天（含今天）。'

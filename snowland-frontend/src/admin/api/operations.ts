@@ -279,7 +279,7 @@ export const fetchEvaluations = async (params: Partial<EvaluationDateFilters> & 
 export const fetchCoachEvaluations = () => list<Evaluation>('/coach/evaluations/')
 export async function fetchStaffBookingLinks() {
   const { data } = await adminApi.get('/staff-booking-links/') as unknown as DetailResponse<{
-    list: StaffBookingLink[]; can_create_hold: boolean; can_release_hold: boolean
+    list: StaffBookingLink[]; can_create_hold: boolean; can_release_hold: boolean; coach_yield_enabled?: boolean
   }>
   return data
 }
