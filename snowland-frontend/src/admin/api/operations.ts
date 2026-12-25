@@ -395,7 +395,33 @@ export async function payrollReviewAction(id: number, action: 'publish' | 'withd
   return (response as unknown as DetailResponse<PayrollStatement>).data
 }
 
-export async function createStaffBookingLink(data: { campus: number; title: string; expires_at: string; cart_snapshot: CartItem[]; hold_capacity?: boolean }) {
+type StaffBookingLinkCreate = { campus: number; title: string; expires_at: string; cart_snapshot: CartItem[]; hold_capacity?: boolean }
+
+export interface StaffAutoYieldPreview {
+  preview_token: string | null
+  expires_in: number
+  blocks: string[]
+  groups: {
+    reservation_id?: number
+    order_number?: string
+    course_group?: number
+    can_yield: boolean
+    reason: string
+    lessons?: { id: number; date: string; start: string; end: string }[]
+  }[]
+}
+
+export async function previewStaffAutoYield(data: StaffBookingLinkCreate) {
+  return await adminApi.post('/staff-booking-links/preview-auto-yield/', data) as unknown as StaffAutoYieldPreview
+}
+
+export async function confirmStaffAutoYield(data: StaffBookingLinkCreate, token: string) {
+  return await adminApi.post('/staff-booking-links/confirm-auto-yield/', {
+    ...data, preview_token: token, confirmed: true,
+  }) as unknown as StaffBookingLink
+}
+
+export async function createStaffBookingLink(data: StaffBookingLinkCreate) {
   return await adminApi.post('/staff-booking-links/', data) as unknown as StaffBookingLink
 }
 
