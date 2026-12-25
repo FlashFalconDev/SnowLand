@@ -17,6 +17,23 @@ assert.ok(attributes.html.includes('title=\'文字 id="not-an-id"\''))
 assert.doesNotThrow(()=>encodeURIComponent(prepare('<h2 id="&#xD800;">安全錨點</h2>').toc[0].id))
 console.log('PASS original article TOC: preserved markup and anchors, duplicate IDs, entity labels and quoted attributes')
 
+const blocks = [
+  {type:'heading',text:'\u96ea\u5834',level:2},
+  {type:'paragraph',text:'body'},
+  {type:'heading',text:'\u96ea\u5834',level:3,id:'guide-section-1'},
+  {type:'heading',text:'\u4ea4\u901a',level:4,id:'guide-section-1'},
+  {type:'heading',text:'  '},
+  null,
+  {type:'heading',text:'\u4f4f\u5bbf',id:'\u820a\u9328\u9ede'},
+];
+const before = JSON.stringify(blocks);
+const blockToc = context.exports.prepareGuideArticleBlocks(blocks);
+assert.deepEqual(Array.from(blockToc, section=>section.id), ['guide-section-2','guide-section-1','guide-section-3','\u820a\u9328\u9ede']);
+assert.deepEqual(Array.from(blockToc, section=>section.level), [2,3,4,2]);
+assert.equal(JSON.stringify(blockToc), JSON.stringify(context.exports.prepareGuideArticleBlocks(blocks)));
+assert.equal(JSON.stringify(blocks),before);
+assert.equal(context.exports.prepareGuideArticleBlocks([{type:'paragraph',text:'body'}]).length,0);
+
 const requests=[]
 const hookContext=vm.createContext({exports:{},URL,require:name=>name==='react'?{useState:initial=>[typeof initial==='function'?initial():initial,()=>{}],useEffect:effect=>effect()}:name.includes('SiteLocale')?{useSiteLocale:()=>({locale:'zh-Hant'})}:{fetchSiteContent:params=>{requests.push(params);return Promise.resolve([])}}})
 vm.runInContext(compile('src/hooks/useSiteContent.js'),hookContext)
