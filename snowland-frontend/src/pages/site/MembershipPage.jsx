@@ -292,10 +292,15 @@ function OrderEquipmentDetails({ reservation, t }) {
   const dayLabel = assistance?.day_type === 'previous_day' ? t('課程前一日')
     : assistance?.day_type === 'same_day' ? t('課程當日') : '';
   const dates = assistance?.dates?.map(formatDate).join(', ');
+  // 時段名稱常自帶「課程前一日／當日」，同一行已標日別時不再重複。
+  const dayWord = { previous_day: '(?:課程)?前一[日天]', same_day: '(?:課程)?當[日天]' }[assistance?.day_type];
+  const slotName = dayWord
+    ? assistance.label?.replace(new RegExp(`^\\s*${dayWord}[\\s·:：,，、｜|/–—-]*|[\\s·:：,，、｜|/–—-]*${dayWord}\\s*$`, 'g'), '')
+    : assistance?.label;
   return <div className="mt-2 space-y-1 text-sm text-[#64748b]">
     <p>{t('裝備方式：{option}', { option: t(reservation.equipment_label) })}</p>
     {assistance?.label && <p>{t('裝備協助時段：{slot}', {
-      slot: [dayLabel, dates, assistance.label].filter(Boolean).join(' · '),
+      slot: [dayLabel, dates, slotName].filter(Boolean).join(' · '),
     })}</p>}
   </div>;
 }

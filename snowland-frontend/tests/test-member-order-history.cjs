@@ -46,6 +46,8 @@ const equipmentOrder = { ...order, reservations: [cancelled, {
   equipment_assistance: { label: '16:00–16:30', day_type: 'previous_day', dates: ['2026-11-05'] },
 }] }
 const renderDetail = item => renderToStaticMarkup(React.createElement(context.Orders, { data: { orders: [item] } }))
+const withSlotLabel = label => ({ ...equipmentOrder, reservations: [cancelled, { ...equipmentOrder.reservations[1],
+  equipment_assistance: { ...equipmentOrder.reservations[1].equipment_assistance, label } }] })
 let failed = 0
 for (const [name, check] of [
   ['summary prefers active course over earlier cancelled history', () => {
@@ -68,6 +70,10 @@ for (const [name, check] of [
     assert.match(html, /裝備方式：加購協助時間/)
     assert.match(html, /裝備協助時段：課程前一日 · 2026\/11\/05 · 16:00–16:30/)
     assert.doesNotMatch(renderDetail(order), /裝備方式|裝備協助時段/)
+    for (const label of ['課程前一日', '課程前一日 16:00–16:30', '前一日：16:00–16:30', '16:00–16:30 · 課程前一日']) {
+      const line = renderDetail(withSlotLabel(label)).match(/裝備協助時段：[^<]*/)[0]
+      assert.equal(line, `裝備協助時段：課程前一日 · 2026/11/05${label === '課程前一日' ? '' : ' · 16:00–16:30'}`)
+    }
   }],
   ['summary and detail use the same member-visible coach label', () => {
     const renderDetail = reservation => renderToStaticMarkup(React.createElement(context.Orders, {
@@ -166,6 +172,8 @@ for (const [language, button, days, equipment, slot] of [
     const equipmentDetail = renderDetail(equipmentOrder)
     assert.ok(equipmentDetail.includes(equipment))
     assert.ok(equipmentDetail.includes(slot + ' · 2026/11/05 · 16:00–16:30'))
+    const prefixed = renderDetail(withSlotLabel('課程前一日 16:00–16:30'))
+    assert.ok(prefixed.includes(slot + ' · 2026/11/05 · 16:00–16:30') && !prefixed.includes('課程前一日'), `${language}: no duplicated day label`)
     const shared=renderToStaticMarkup(React.createElement(context.SharedClassSummary,{summary:{status:'ready',registered_students:3,minimum_students:2,other_students:1,ability_level_label:'Lv2'}}))
     assert.ok(!shared.includes('已報名')&&!shared.includes('同班其他學員'))
     assert.ok(shared.includes('Lv2'))
