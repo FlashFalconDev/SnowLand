@@ -134,6 +134,9 @@ class ReservationGroup(SoftDeleteModel):
     currency_snapshot = models.JSONField(default=dict, blank=True, editable=False, verbose_name='成立時收款幣別與匯率')
     created_at = models.DateTimeField(auto_now_add=True, verbose_name='建立時間')
     original_ordered_at = models.DateTimeField(null=True, blank=True, verbose_name='原始訂購日期')
+    # Only checkout sets arrangement_tracked, so older orders can never claim a "first" arrangement.
+    arrangement_tracked = models.BooleanField(default=False, db_default=False, editable=False)
+    first_arranged_at = models.DateTimeField(null=True, blank=True, editable=False, verbose_name='首次安排時間')
 
     @property
     def effective_ordered_at(self):
@@ -300,6 +303,15 @@ class Reservation(SoftDeleteModel):
         blank=True,
         verbose_name='雪場'
     )
+    # 帳算在哪個雪場：完課後更正實際授課雪場時，首次更正寫入原雪場；營收依雪場統計時
+    # 以它為準，空值退回 resort（未更正過的訂單行為不變）。
+    billing_resort = models.ForeignKey(
+        Resorts, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+        verbose_name='帳算雪場',
+    )
+
+    # 首次更正後為 True：此時帳算雪場以 billing_resort 為準（空值＝原單沒填雪場，不歸任何雪場）。
+    billing_resort_fixed = models.BooleanField(default=False, db_default=False, verbose_name='帳算雪場已固定')
 
     def get_resort_display(self):
         # 現在只需要簡單地返回關聯名稱
@@ -658,6 +670,21 @@ class InsuranceIdentityCorrection(models.Model):
     changes = models.JSONField()
 
 
+class InsuranceExtraDay(models.Model):
+    """A day without a class that an insurance officer also insures. Removed rows stay as history."""
+
+    # No database constraints: a rollback to the previous release can still delete orders and users.
+    group = models.ForeignKey(ReservationGroup, on_delete=models.CASCADE, db_constraint=False,
+                              related_name='insurance_extra_days')
+    date = models.DateField()
+    created_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL,
+                                   db_constraint=False, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+    removed_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL,
+                                   db_constraint=False, related_name='+')
+    removed_at = models.DateTimeField(null=True, blank=True)
+
+
 class MemberCourseDocumentRevision(SoftDeleteModel):
     objects = SoftDeleteManager()
     soft_delete_parents = (
@@ -787,6 +814,35 @@ class Payment(SoftDeleteModel):
         indexes = [
             models.Index(fields=['reservation_group', 'is_deleted', 'status'], name='sl_payment_group_live_status'),
             models.Index(fields=['is_deleted', 'status', 'expires_at'], name='sl_payment_live_expiry'),
+        ]
+
+
+class NewebpayReceipt(models.Model):
+    """An authenticated NewebPay receipt, independent of the order's payment status."""
+
+    client = models.ForeignKey('Client.Client', on_delete=models.CASCADE)
+    environment = models.CharField(max_length=10)
+    merchant_id = models.CharField(max_length=64)
+    trade_no = models.CharField(max_length=64)
+    merchant_order_no = models.CharField(max_length=20)
+    reservation_group = models.ForeignKey(
+        ReservationGroup, null=True, on_delete=models.SET_NULL, related_name='newebpay_receipts',
+    )
+    amount_twd = models.PositiveBigIntegerField()
+    gateway_paid_at = models.CharField(max_length=40, blank=True)
+    received_at = models.DateTimeField(auto_now_add=True)
+    applied_payment = models.OneToOneField(
+        Payment, null=True, on_delete=models.SET_NULL, related_name='newebpay_receipt',
+    )
+    prior_transfer_report = models.JSONField(null=True)
+    reconciliation_reason = models.CharField(max_length=80, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['client', 'environment', 'merchant_id', 'trade_no'],
+                name='booking_unique_newebpay_trade',
+            ),
         ]
 
 
