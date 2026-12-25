@@ -4315,29 +4315,13 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         if self.action in ('list', 'retrieve'):
             qs = with_insurance_history(qs)
         qs = self._campus_scoped(qs)
-        status_filter = self.request.query_params.get('status')
-        from booking.legal_documents import get_current_waiver
-        from booking.pre_course_questions import section_questions
-        document = get_current_waiver(self.request.tenant)
-        current_version = document['version']
-        stale_signature = Q(waiver_resign_required=True) | (Q(waiver_signature__isnull=False) & ~Q(waiver_signature='') & ~Q(waiver_document_version=current_version))
-        insurance_questions = section_questions(document, 'insurance')
-        # A cross-course copy left for staff keeps the record in the to-do list.
-        sync_pending = Q(pre_course_answers__has_key=PENDING_KEY)
-        stale_insurance = Q(pk__in=[])
-        if any(question['required'] for question in insurance_questions):
-            same_schema = Q(pre_course_answers__insurance__questions=insurance_questions)
-            stale_insurance = ~Q(pre_course_answers__insurance__has_key='questions') | ~same_schema
-        if self.action == 'list' and self.request.tenant.internal_code == 'snowland':
-            # The SnowLand list filters after reading the JSON checksum.
-            status_filter = None
-        if status_filter == 'missing':
-            qs = qs.filter(Q(insurance_completed_at__isnull=True) | Q(waiver_completed_at__isnull=True) | stale_signature | stale_insurance | sync_pending)
-        elif status_filter == 'completed':
-            qs = qs.filter(insurance_completed_at__isnull=False, waiver_completed_at__isnull=False).exclude(stale_signature | stale_insurance).exclude(sync_pending)
-        if self.action == 'list' and self.request.tenant.internal_code != 'snowland':
-            if self.request.query_params.get('include_ineligible') != '1':
-                qs = qs.exclude(insurance_processing_status='ineligible')
+        params = self.request.query_params
+        snowland_list = self.action == 'list' and self.request.tenant.internal_code == 'snowland'
+        # The paginated SnowLand list evaluates completion with its shared waiver context.
+        if not snowland_list or params.get('export') == 'csv':
+            qs = self._filter_document_completion(qs, None if snowland_list else params.get('status'))
+        if self.action == 'list' and not snowland_list and params.get('include_ineligible') != '1':
+            qs = qs.exclude(insurance_processing_status='ineligible')
         # The list applies processing_status, search and course_date after the
         # status summary so it can report the unfiltered total and calendar.
         if self.action == 'list':
@@ -4371,6 +4355,26 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                 'id',
             )
         return qs.order_by('id')
+
+    def _filter_document_completion(self, qs, status_filter):
+        from booking.legal_documents import get_current_waiver
+        from booking.pre_course_questions import section_questions
+
+        document = get_current_waiver(self.request.tenant)
+        current_version = document['version']
+        stale_signature = Q(waiver_resign_required=True) | (Q(waiver_signature__isnull=False) & ~Q(waiver_signature='') & ~Q(waiver_document_version=current_version))
+        insurance_questions = section_questions(document, 'insurance')
+        # A cross-course copy left for staff keeps the record in the to-do list.
+        sync_pending = Q(pre_course_answers__has_key=PENDING_KEY)
+        stale_insurance = Q(pk__in=[])
+        if any(question['required'] for question in insurance_questions):
+            same_schema = Q(pre_course_answers__insurance__questions=insurance_questions)
+            stale_insurance = ~Q(pre_course_answers__insurance__has_key='questions') | ~same_schema
+        if status_filter == 'missing':
+            return qs.filter(Q(insurance_completed_at__isnull=True) | Q(waiver_completed_at__isnull=True) | stale_signature | stale_insurance | sync_pending)
+        if status_filter == 'completed':
+            return qs.filter(insurance_completed_at__isnull=False, waiver_completed_at__isnull=False).exclude(stale_signature | stale_insurance).exclude(sync_pending)
+        return qs
 
     INSURANCE_PAGE_SIZE = 20
     PAGING_REQUIRED_MSG = '系統已更新，請重新整理頁面'
@@ -4413,6 +4417,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
     @staticmethod
     def _insurance_summary(evaluator, member):
         """Fields needed to filter, count and export one row, without the page payload."""
+        dates = evaluator.get_course_dates(member)
         return {
             'member': member,
             'order_id': member.reservation.group_id,
@@ -4420,8 +4425,9 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             'sn': evaluator.get_sn(member),
             'order_number': member.reservation.group.order_number,
             'campus_name': member.reservation.group.campus.name if member.reservation.group.campus_id else '',
-            'course_dates': [str(day) for day in evaluator.get_course_dates(member)],
-            'insurance_qualification': evaluator.get_insurance_qualification(member),
+            'course_dates': [str(day) for day in dates],
+            'evidence_dates': dates,
+            'insurance_qualification': evaluator.get_insurance_qualification(member, dates=dates),
             'insurance_processing_status': member.insurance_processing_status,
             'insurance_completed_at': member.insurance_completed_at,
             'insurance_id_needs_review': evaluator.get_insurance_id_needs_review(member),
@@ -4439,15 +4445,15 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
     def _filtered_summaries(self, request, context):
         """Apply every list filter once on lightweight summaries.
 
-        Returns (status_rows, filtered_rows, dated_rows): status_rows follow the
-        status/include_ineligible scope, filtered_rows add processing_status and
-        search, dated_rows add course_date.
+        Return the unfiltered scoped rows for whole-order counts, then the
+        status, search/processing and course-date stages for the list response.
         """
         from booking.insurance_eligibility import insurance_exempt
 
         params = request.query_params
         evaluator = self.get_serializer_class()(context=context)
-        rows = [self._insurance_summary(evaluator, member) for member in self.get_queryset()]
+        scoped_rows = [self._insurance_summary(evaluator, member) for member in self.get_queryset()]
+        rows = scoped_rows
         status_filter = params.get('status')
         if request.tenant.internal_code == 'snowland':
             if params.get('include_ineligible') != '1':
@@ -4479,7 +4485,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         elif course_date:
             # get_queryset() marked the day's members in SQL (on_course_date).
             rows = [row for row in rows if row['member'].on_course_date]
-        return status_rows, filtered_rows, rows
+        return scoped_rows, status_rows, filtered_rows, rows
 
     @classmethod
     def _insurance_calendar(cls, rows):
@@ -4527,7 +4533,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             return Response({'code': 400, 'msg': self.PAGING_REQUIRED_MSG, 'error': 'paging_required'},
                             status=status.HTTP_400_BAD_REQUEST)
         context = {**self.get_serializer_context(), 'insurance_access': insurance_record_access(request), 'waiver_documents': {}}
-        status_rows, filtered_rows, rows = self._filtered_summaries(request, context)
+        scoped_rows, status_rows, filtered_rows, rows = self._filtered_summaries(request, context)
         course_date = self._course_date_param(request)
         snowland = request.tenant.internal_code == 'snowland'
         if params.get('export') == 'csv':
@@ -4552,7 +4558,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         serializer = self.get_serializer_class()(page_members, many=True, context=context)
         enabled, _ = insurance_eligibility_settings(request.tenant)
         data = serializer.data
-        order_summaries = self._add_order_summaries(data, context)
+        order_summaries = self._add_order_summaries(data, context, scoped_rows=scoped_rows if snowland else None)
         return Response({'code': 200, 'msg': 'OK', 'data': {
             'list': data,
             'total': total,
@@ -4574,7 +4580,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         # Insurance staff and headquarters only; the tenant opt-in for administrators does not apply here.
         return can_change_insurance_eligibility(self.request.user, self.request.tenant, False)
 
-    def _add_order_summaries(self, rows, context):
+    def _add_order_summaries(self, rows, context, *, scoped_rows=None):
         """Read-only whole-order summaries for every authorized order with a live session.
 
         Orders without learner rows are included. List filters do not change the numbers.
@@ -4586,10 +4592,13 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             reservation__group__client=self.request.tenant,
         )).exclude(reservation__status__in=['cancelled', 'deleted'])
         orders, dates, booked = {}, defaultdict(set), {}
-        for order_id, reservation_id, people, day, created_at, order_number, campus_name in sessions.values_list(
+        session_ids = set()
+        for session_id, order_id, reservation_id, people, day, created_at, order_number, campus_name in sessions.values_list(
+            'pk',
             'reservation__group_id', 'reservation_id', 'reservation__number_of_people', 'date',
             'reservation__group__created_at', 'reservation__group__order_number', 'reservation__group__campus__name',
         ):
+            session_ids.add(session_id)
             orders[order_id] = {
                 'order_id': order_id, 'sn': insurance_order_sn(order_id, created_at),
                 'order_number': order_number, 'campus_name': campus_name or '',
@@ -4599,13 +4608,25 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         # An order that lost every class day keeps its extra days visible for staff to check.
         for order_id, summary in self._recorded_extra_day_orders().items():
             orders.setdefault(order_id, summary)
-        linked = live_origins().filter(booking__in=sessions, original_member_id=OuterRef('pk'))
-        members = list(prefetch_member_origins(with_insurance_history(exclude_test_orders(evidence_members(), 'reservation__group').filter(
-            Q(reservation_id__in=sessions.values('reservation_id')) | Exists(linked),
-            reservation__group__client=self.request.tenant,
-        )).select_related(
-            'user', 'guardian', 'learner', 'reservation__group__campus', 'reservation__group__client',
-        ).defer('waiver_document_snapshot').order_by('id')))
+        member_summaries = {}
+        if scoped_rows is None:
+            linked = live_origins().filter(booking__in=sessions, original_member_id=OuterRef('pk'))
+            members = list(prefetch_member_origins(with_insurance_history(exclude_test_orders(evidence_members(), 'reservation__group').filter(
+                Q(reservation_id__in=sessions.values('reservation_id')) | Exists(linked),
+                reservation__group__client=self.request.tenant,
+            )).select_related(
+                'user', 'guardian', 'learner', 'reservation__group__campus', 'reservation__group__client',
+            ).defer('waiver_document_snapshot').order_by('id')))
+        else:
+            # The SnowLand list already loaded the evidence in the same tenant/campus scope.
+            # Match whole-order membership against live sessions before applying any list filters.
+            for summary in scoped_rows:
+                member = summary['member']
+                if member.reservation_id in booked or any(
+                    origin.booking_id in session_ids for origin in member.live_lesson_origins
+                ):
+                    member_summaries[member.pk] = summary
+            members = [summary['member'] for summary in member_summaries.values()]
         # Evaluate only the fields the counts need, sharing the list's permission
         # and waiver caches, instead of serializing every member in full.
         evaluator = self.get_serializer_class()(context=context)
@@ -4616,7 +4637,8 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         }
         pending, closed = defaultdict(set), defaultdict(set)
         for member in members:
-            qualification = evaluator.get_insurance_qualification(member)
+            summary = member_summaries.get(member.pk)
+            qualification = summary['insurance_qualification'] if summary else evaluator.get_insurance_qualification(member)
             collectable = (not insurance_operation_block(qualification) if qualification
                            else member.insurance_processing_status != 'ineligible')
             if collectable and (
@@ -4624,7 +4646,10 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                 or evaluator.get_insurance_requires_update(member)
             ):
                 # Same intake cutoff that disables the reminder and completion buttons.
-                counts = closed if evaluator.get_insurance_cutoff_error(member) else pending
+                if evaluator.get_insurance_cutoff_error(member, dates=summary['evidence_dates'] if summary else None):
+                    counts = closed
+                else:
+                    counts = pending
                 counts[member.reservation.group_id].add(person[member.pk])
         built = Counter(member.reservation_id for member in members)
         learners, unbuilt = Counter(), Counter()
