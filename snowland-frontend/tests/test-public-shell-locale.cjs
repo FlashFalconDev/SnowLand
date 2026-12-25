@@ -13,6 +13,11 @@ function setup(page,language,count=3){
   if(name.includes('/api/booking'))return{fetchSiteContent:()=>Promise.resolve([])};
   if(name==='react-router-dom')return{Link:p=>React.createElement('a',{href:p.to},p.children)};
   if(name.endsWith('SiteLink'))return p=>React.createElement('a',{...p,href:'/snowland'+p.to},p.children);
+  if(name.endsWith('CoachCard')){
+   const cardCtx={exports:{},require:ctx.require};
+   vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(root,'src/components/site/CoachCard.jsx'),'utf8'),{compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS,esModuleInterop:true}}).outputText,cardCtx);
+   return cardCtx.exports;
+  }
   if(/SiteHeader|SiteFooter|CoachLoadNotice/.test(name))return()=>null;
   throw Error(name);
  }};
