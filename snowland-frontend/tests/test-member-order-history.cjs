@@ -46,8 +46,8 @@ const equipmentOrder = { ...order, reservations: [cancelled, {
   equipment_assistance: { label: '16:00–16:30', day_type: 'previous_day', dates: ['2026-11-05'] },
 }] }
 const renderDetail = item => renderToStaticMarkup(React.createElement(context.Orders, { data: { orders: [item] } }))
-const withSlotLabel = label => ({ ...equipmentOrder, reservations: [cancelled, { ...equipmentOrder.reservations[1],
-  equipment_assistance: { ...equipmentOrder.reservations[1].equipment_assistance, label } }] })
+const withSlotLabel = (label, day_type = 'previous_day') => ({ ...equipmentOrder, reservations: [cancelled, { ...equipmentOrder.reservations[1],
+  equipment_assistance: { ...equipmentOrder.reservations[1].equipment_assistance, label, day_type } }] })
 let failed = 0
 for (const [name, check] of [
   ['summary prefers active course over earlier cancelled history', () => {
@@ -73,6 +73,12 @@ for (const [name, check] of [
     for (const label of ['課程前一日', '課程前一日 16:00–16:30', '前一日：16:00–16:30', '16:00–16:30 · 課程前一日']) {
       const line = renderDetail(withSlotLabel(label)).match(/裝備協助時段：[^<]*/)[0]
       assert.equal(line, `裝備協助時段：課程前一日 · 2026/11/05${label === '課程前一日' ? '' : ' · 16:00–16:30'}`)
+    }
+    for (const [dayType, day] of [['previous_day', '課程前一日'], ['same_day', '課程當日']]) {
+      for (const label of [`16:00–16:30，改期截止為${day}`, `16:00–16:30，改期截止：${day}`, `${day}起不可改期`]) {
+        const html = renderDetail(withSlotLabel(label, dayType))
+        assert.ok(html.includes(`裝備協助時段：${day} · 2026/11/05 · ${label}<`), `keeps note: ${label}`)
+      }
     }
   }],
   ['summary and detail use the same member-visible coach label', () => {
@@ -174,6 +180,8 @@ for (const [language, button, days, equipment, slot] of [
     assert.ok(equipmentDetail.includes(slot + ' · 2026/11/05 · 16:00–16:30'))
     const prefixed = renderDetail(withSlotLabel('課程前一日 16:00–16:30'))
     assert.ok(prefixed.includes(slot + ' · 2026/11/05 · 16:00–16:30') && !prefixed.includes('課程前一日'), `${language}: no duplicated day label`)
+    const noted = '16:00–16:30，改期截止為課程前一日'
+    assert.ok(renderDetail(withSlotLabel(noted)).includes(noted), `${language}: note is kept`)
     const shared=renderToStaticMarkup(React.createElement(context.SharedClassSummary,{summary:{status:'ready',registered_students:3,minimum_students:2,other_students:1,ability_level_label:'Lv2'}}))
     assert.ok(!shared.includes('已報名')&&!shared.includes('同班其他學員'))
     assert.ok(shared.includes('Lv2'))
