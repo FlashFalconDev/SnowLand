@@ -821,6 +821,11 @@ class CampusScopeApiTests(TestCase):
         self.assertFalse(resorts.data['data']['list'][0]['can_manage'])
         self.assertEqual(client.get('/api/admin/snowland/course-categories/').status_code, 200)
         self.assertEqual(client.get('/api/admin/snowland/course-types/').status_code, 200)
+        category = CourseCategory.objects.create(client=self.tenant, name='教練選單')
+        course_type = CourseType.objects.create(category=category, name='單板')
+        self.assertEqual(client.patch(f'/api/admin/snowland/course-types/{course_type.id}/', {
+            'admin_display_order': 1,
+        }, format='json').status_code, 403)
         self.assertEqual(client.post('/api/admin/snowland/resorts/', {'name': '不應新增'}, format='json').status_code, 403)
 
     def test_resort_template_options_are_readable_without_course_management_and_campus_scoped(self):
@@ -2239,7 +2244,7 @@ class CampusScopeApiTests(TestCase):
 
     def test_course_structure_shares_names_but_hides_other_campus_templates(self):
         category = CourseCategory.objects.create(client=self.tenant, name='共用大類')
-        course_type = CourseType.objects.create(category=category, name='共用類型')
+        course_type = CourseType.objects.create(category=category, name='共用類型', admin_display_order=2)
         category.available_resorts.add(self.resort_a, self.resort_b)
         course_type.available_resorts.add(self.resort_a, self.resort_b)
         own = CourseTemplate.objects.create(course_type=course_type, name='A 專用模板', duration_hours=2)
@@ -2258,6 +2263,7 @@ class CampusScopeApiTests(TestCase):
         self.assertEqual(row['name'], '共用大類')
         self.assertEqual(row['available_resorts'], [self.resort_a.id])
         self.assertEqual(row['types'][0]['available_resorts'], [self.resort_a.id])
+        self.assertEqual(row['types'][0]['admin_display_order'], 2)
         self.assertEqual([item['id'] for item in row['types'][0]['templates']], [own.id])
         self.assertNotIn('B 專用模板', str(listed.data))
         type_detail = manager.get(f'{types_url}{course_type.id}/')
@@ -2273,12 +2279,13 @@ class CampusScopeApiTests(TestCase):
             'category': category.id, 'name': '越權類型',
         }, format='json').status_code, 403)
         self.assertEqual(manager.patch(f'{types_url}{course_type.id}/', {
-            'name': '越權修改',
+            'name': '越權修改', 'admin_display_order': 1,
         }, format='json').status_code, 403)
         self.assertEqual(manager.delete(f'{types_url}{course_type.id}/').status_code, 403)
         category.refresh_from_db()
         course_type.refresh_from_db()
         self.assertEqual((category.name, course_type.name), ('共用大類', '共用類型'))
+        self.assertEqual(course_type.admin_display_order, 2)
 
         headquarters = self.authenticated(self.superuser)
         selected = headquarters.get(categories_url, HTTP_X_CAMPUS_ID=str(self.campus_a.id))
@@ -2286,6 +2293,88 @@ class CampusScopeApiTests(TestCase):
         all_campuses = headquarters.get(categories_url)
         self.assertEqual([item['id'] for item in all_campuses.data['data']['list'][0]['types'][0]['templates']],
                          [own.id, other.id])
+
+    def test_course_type_admin_display_order_saves_validates_and_clears(self):
+        self.profile.role = 'hq_admin'
+        self.profile.admin_permissions = ['course_types']
+        self.profile.save(update_fields=['role', 'admin_permissions'])
+        client = self.authenticated(self.manager)
+        category = CourseCategory.objects.create(client=self.tenant, name='單板')
+        course_type = CourseType.objects.create(category=category, name='初學', display_order=-2)
+        url = f'/api/admin/snowland/course-types/{course_type.id}/'
+        self.assertIsNone(client.get(url).data['admin_display_order'])
+
+        for value in (4, 2147483647):
+            saved = client.patch(url, {'admin_display_order': value}, format='json')
+            self.assertEqual(saved.status_code, 200, saved.data)
+            self.assertEqual(client.get(url).data['admin_display_order'], value)
+        original_client = client.patch(url, {'name': '進階'}, format='json')
+        self.assertEqual(original_client.status_code, 200, original_client.data)
+        self.assertEqual(original_client.data['admin_display_order'], 2147483647)
+
+        for invalid in (0, -1, 1.5, 1.0, True, '', '1', 2147483648):
+            with self.subTest(invalid=invalid):
+                rejected = client.patch(url, {'name': '不可儲存', 'admin_display_order': invalid}, format='json')
+                self.assertEqual(rejected.status_code, 400, rejected.data)
+                self.assertIn('admin_display_order', rejected.data)
+        course_type.refresh_from_db()
+        self.assertEqual((course_type.name, course_type.admin_display_order), ('進階', 2147483647))
+
+        cleared = client.patch(url, {'admin_display_order': None}, format='json')
+        self.assertEqual(cleared.status_code, 200, cleared.data)
+        course_type.refresh_from_db()
+        self.assertIsNone(course_type.admin_display_order)
+        self.assertEqual(course_type.display_order, -2)
+
+    def test_course_type_admin_display_order_preserves_consumer_order_and_tenant_scope(self):
+        category = CourseCategory.objects.create(client=self.tenant, name='單板')
+        ski_category = CourseCategory.objects.create(client=self.tenant, name='雙板')
+        other_category = CourseCategory.objects.create(client=self.other_tenant, name='單板')
+        ski_type = CourseType.objects.create(category=ski_category, name='初學', admin_display_order=1)
+        other_type = CourseType.objects.create(category=other_category, name='初學', admin_display_order=1)
+        pricing = CoursePricing.objects.create(
+            resort=self.resort_a, base_price_off_peak=1000, peak_season_surcharge=0,
+            additional_person_fee=0, max_capacity=6,
+        )
+        types = []
+        for index, shared_order in enumerate((5, 0, 0, 8)):
+            course_type = CourseType.objects.create(category=category, name=f'類型 {index}', display_order=shared_order)
+            template = CourseTemplate.objects.create(course_type=course_type, name='預約模板', duration_hours=3)
+            template.resorts.add(self.resort_a)
+            pricing.templates.add(template)
+            types.append(course_type)
+
+        headquarters = self.authenticated(self.superuser)
+        admin_url = '/api/admin/snowland/course-types/'
+        for course_type, order in zip(types, (2, 4, 2, 1)):
+            saved = headquarters.patch(f'{admin_url}{course_type.id}/', {'admin_display_order': order}, format='json')
+            self.assertEqual(saved.status_code, 200, saved.data)
+        expected = [types[index].id for index in (1, 2, 0, 3)]
+
+        categories = headquarters.get('/api/admin/snowland/course-categories/').data['data']['list']
+        by_category = {row['id']: row['types'] for row in categories}
+        self.assertEqual([row['id'] for row in by_category[category.id]], expected)
+        self.assertEqual([row['admin_display_order'] for row in by_category[category.id]], [4, 2, 2, 1])
+        self.assertEqual([(row['id'], row['admin_display_order']) for row in by_category[ski_category.id]], [(ski_type.id, 1)])
+        self.assertNotIn(other_category.id, by_category)
+        self.assertEqual(headquarters.patch(f'{admin_url}{other_type.id}/', {
+            'admin_display_order': 7,
+        }, format='json').status_code, 404)
+        other_type.refresh_from_db()
+        self.assertEqual(other_type.admin_display_order, 1)
+
+        # The coach editor may read this list without course editing permission.
+        self.profile.admin_permissions = ['coaches']
+        self.profile.save(update_fields=['admin_permissions'])
+        coach_choices = self.authenticated(self.manager).get(admin_url)
+        self.assertEqual(coach_choices.status_code, 200, coach_choices.data)
+        self.assertEqual([row['id'] for row in coach_choices.data['data']['list'] if row['category'] == category.id], expected)
+        public = APIClient().get('/booking/snowland/api/course-types/', {
+            'category_id': category.id, 'resort': self.resort_a.name,
+        })
+        self.assertEqual(public.status_code, 200, public.data)
+        self.assertEqual([row['id'] for row in public.data], expected)
+        self.assertTrue(all('admin_display_order' not in row for row in public.data))
 
     def test_headquarters_course_structure_cannot_attach_another_company(self):
         category = CourseCategory.objects.create(client=self.tenant, name='本公司課程')

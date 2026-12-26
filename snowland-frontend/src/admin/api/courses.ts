@@ -47,6 +47,7 @@ export interface CourseType {
   category: number
   name: string
   display_order: number
+  admin_display_order?: number | null
   available_resorts: number[]
   available_resort_names: string[]
   templates: CourseTemplate[]
@@ -132,7 +133,7 @@ export async function createType(payload: { category: number; name: string; disp
   const res = (await adminApi.post('/course-types/', payload)) as unknown as DetailResp<CourseType>
   return res.data
 }
-export async function updateType(id: number, payload: any) {
+export async function updateType(id: number, payload: Partial<Pick<CourseType, 'category' | 'name' | 'display_order' | 'admin_display_order' | 'available_resorts'>>) {
   const res = (await adminApi.patch(`/course-types/${id}/`, payload)) as unknown as DetailResp<CourseType>
   return res.data
 }
