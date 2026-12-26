@@ -103,6 +103,8 @@ def prepare_amendment_notice(row,actor,event=None,notify_email=None):
         'subject':subject,'body':body,'is_active':False})
     NotificationDelivery.objects.get_or_create(template=template,group=row.group,recipient=str(owner.pk),defaults={
         'status':'sent','scheduled_at':now,'sent_at':now,'payload':payload})
+    if event and event.action == 'confirm_refund' and event.payload.get('send_customer_email') is False:
+        return
     recipient=channel_recipient('email',owner.email) if notify_email is not False else None
     if recipient:
         delivery_id=prepare_email(SimpleNamespace(tenant=row.group.client,user=actor),row.group,{
@@ -133,7 +135,8 @@ def notice_receipt(row,event=None):
     from API.order_email_notifications import mail_mode
     site=NotificationDelivery.objects.filter(template__manual_key=_key(row,event,'in_app'),group=row.group).first()
     email=NotificationDelivery.objects.filter(template__manual_key=_key(row,event),group=row.group).first()
-    status=email.status if email else 'not_requested' if site and site.payload.get('email_requested') is False else 'not_configured'
+    skipped = event and event.action == 'confirm_refund' and event.payload.get('send_customer_email') is False
+    status=email.status if email else 'skipped' if skipped else 'not_requested' if site and site.payload.get('email_requested') is False else 'not_configured'
     if email and status=='sending' and not email.payload.get('email_claimed'):status='queued'
     return {'in_app':site.status if site else 'not_available','email':status,**mail_mode()}
 

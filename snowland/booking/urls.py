@@ -1,5 +1,5 @@
 from .client_info import client_info
-from django.urls import path
+from django.urls import path, re_path
 from . import views
 from .payment_email import PaymentEmailAPI
 from .class_group_qr import ClassGroupQRAPI
@@ -126,5 +126,5 @@ urlpatterns = [
     # 單獨驗證真正登入身分，不經舊版以 Email／jwt 字串查人的裝飾器。
     path('api/payment_gmail/', PaymentEmailAPI.as_view(), name='api_payment_email_legacy'),
     path('api/calculate_price/', views.calculate_price_api, name='calculate_price_legacy'),
-    path('api/<str:tunnel>/', views.API, name='API'),  # 保留舊的萬用路由
+    re_path(r'^api/(?!member_detail/)(?P<tunnel>[^/]+)/$', views.API, name='API'),
 ]

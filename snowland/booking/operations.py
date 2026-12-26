@@ -633,7 +633,7 @@ def advance_existing_pre_course_emails(group, previous_schedule):
 @transaction.atomic
 def schedule_group_notifications(group, event, *, rearm_booking_ids=(), allow_new_customer_email=True):
     # Serialize scheduling for the same order so concurrent callers cannot add duplicate recipients.
-    group = ReservationGroup.objects.live().select_for_update().select_related('client', 'user').get(pk=group.pk)
+    group = ReservationGroup.objects.live().select_for_update().get(pk=group.pk)
     if group.is_test:
         return []
     from .notification_recipients import COURSE_RECIPIENT_EVENTS, course_notification_recipients
@@ -646,8 +646,12 @@ def schedule_group_notifications(group, event, *, rearm_booking_ids=(), allow_ne
     payment = group.payments.live().order_by('-created_at').first()
     payment_data = payment.DataJSON if payment and isinstance(payment.DataJSON, dict) else {}
     contact = payment_data.get('contact') if isinstance(payment_data.get('contact'), dict) else {}
-    booking_contact = group.booking_contact if isinstance(group.booking_contact, dict) else {}
-    email = contact.get('email') or booking_contact.get('email') or (group.user.email if group.user_id else '')
+    if event == 'payment_confirmed':
+        from .payment_confirmation_fields import computed_address
+        email = computed_address(group)[0]
+    else:
+        booking_contact = group.booking_contact if isinstance(group.booking_contact, dict) else {}
+        email = contact.get('email') or booking_contact.get('email') or (group.user.email if group.user_id else '')
     recipient_by_channel = {'email': email, 'line': contact.get('messenger_id', ''), 'in_app': str(group.user_id or '')}
     deliveries = []
     for template in templates.distinct():

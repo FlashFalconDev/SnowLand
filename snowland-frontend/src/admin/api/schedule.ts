@@ -26,6 +26,7 @@ export interface ScheduleBooking {
   preferred_coach_unassigned?: boolean
   is_unpaid?: boolean
   user_name: string
+  orderer_name?: string
   resort: string
   campus_name: string
   campus_is_active: boolean

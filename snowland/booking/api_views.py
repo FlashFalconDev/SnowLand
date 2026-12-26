@@ -31,6 +31,7 @@ from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from collections import deque
 from datetime import datetime, time as dt_time, timedelta
 import logging
+import re
 from pathlib import Path
 from traceback import extract_tb
 from uuid import UUID
@@ -522,6 +523,25 @@ def normalize_student_level_counts(item, people_count):
     return counts
 
 
+def validate_unique_cart_lessons(courses):
+    seen = set()
+    for course in courses:
+        start, end = course.get('timeSlotStart'), course.get('timeSlotEnd')
+        if start and end:
+            slot = (parse_booking_time(start), parse_booking_time(end))
+        elif course.get('timeSlotId'):
+            slot = (int(course['timeSlotId']),)
+        else:
+            continue
+        date = course['date']
+        if isinstance(date, str):
+            date = datetime.strptime(date, '%Y-%m-%d').date()
+        lesson = (int(course['courseTemplateId']), date, slot)
+        if lesson in seen:
+            raise ValueError(f'同組已有相同課程（{date}），請移除同日期、同時段的重複堂次。')
+        seen.add(lesson)
+
+
 def compute_cart_item_pricing_authoritative(item):
     courses = item.get('courses') or []
     if not courses:
@@ -546,6 +566,7 @@ def compute_cart_item_pricing_authoritative(item):
     template_names = []
     duration_hours_total = 0
     group_course_template = select_cart_group_course_template(courses, course_type, resort)
+    validate_unique_cart_lessons(courses)
     for course in courses:
         course_fees.append(compute_course_price_authoritative(
             template_id=course.get('courseTemplateId'),
@@ -1021,10 +1042,32 @@ class SiteContentListAPI(APIView):
     permission_classes = []
 
     def get(self, request, client_code=None):
+        unique_preview = 'gtm_preview' in request.GET
+        if unique_preview:
+            required = {
+                'gtm_preview': 'unique-v1', 'location_key': 'site.tracking',
+                'content_type': 'setting', 'limit': '1',
+                'locale': request.GET.get('locale'),
+                'gtm_nonce': request.GET.get('gtm_nonce'),
+            }
+            if (client_code != 'snowland' or not re.fullmatch(r'[A-Za-z0-9-]{8,64}', required['gtm_nonce'] or '') or required['locale'] not in ('zh-Hant', 'en', 'ja')
+                    or set(request.GET) != set(required)
+                    or any(request.GET.getlist(key) != [value] for key, value in required.items())):
+                response = Response({'error': 'Invalid SnowLand preview scope'}, status=status.HTTP_400_BAD_REQUEST)
+                response['Cache-Control'] = 'no-store'
+                return response
         try:
             client = resolve_tenant_client(client_code)
         except TenantResolutionError as exc:
-            return Response({'error': str(exc)}, status=status.HTTP_404_NOT_FOUND)
+            response = Response({'error': str(exc)}, status=status.HTTP_404_NOT_FOUND)
+            if unique_preview:
+                response['Cache-Control'] = 'no-store'
+            return response
+
+        if unique_preview and client.internal_code != 'snowland':
+            response = Response({'error': 'Invalid SnowLand preview tenant'}, status=status.HTTP_404_NOT_FOUND)
+            response['Cache-Control'] = 'no-store'
+            return response
 
         qs = SiteContent.objects.filter(client=client).exclude(
             location_key__in=(RUBRIC_LOCATION, COACH_SUMMARY_LOCATION, INSURANCE_NOTICE_LOCATION_KEY),
@@ -1071,15 +1114,24 @@ class SiteContentListAPI(APIView):
                 Q(end_at__isnull=True) | Q(end_at__gte=now),
             )
 
-        qs = qs.order_by('content_type', 'location_key', '-is_pinned', 'display_order', '-created_at')
-
-        limit = request.GET.get('limit')
-        if limit:
-            try:
-                maximum = 500 if location_key == 'guides.articles' else 100
-                qs = qs[:max(1, min(int(limit), maximum))]
-            except (TypeError, ValueError):
-                pass
+        if unique_preview:
+            # One bounded read of the effective tenant scope, before public pagination.
+            # Never choose a winner by pinning, order or a separate count query.
+            qs = list(qs.order_by()[:2])
+            if len(qs) != 1 or (
+                qs[0].location_key != 'site.tracking' or qs[0].content_type != 'setting'
+                or qs[0].status != 'active' or (qs[0].end_at and qs[0].end_at <= now)
+            ):
+                qs = []
+        else:
+            qs = qs.order_by('content_type', 'location_key', '-is_pinned', 'display_order', '-created_at')
+            limit = request.GET.get('limit')
+            if limit:
+                try:
+                    maximum = 500 if location_key == 'guides.articles' else 100
+                    qs = qs[:max(1, min(int(limit), maximum))]
+                except (TypeError, ValueError):
+                    pass
 
         data = [
             {
@@ -1133,6 +1185,14 @@ class SiteContentListAPI(APIView):
                                 for link in article['relatedLinks']]
                         row['metadata'] = {**row['metadata'],'article':updated_article}
 
+        if unique_preview and data:
+            row = data[0]
+            row['gtm_preview_proof'] = {
+                'source': 'snowland-site-tracking-unique-v1',
+                'tenant': 'snowland', 'cardinality': 1, 'locale': locale,
+                'checked_at': now.isoformat(), 'nonce': request.GET['gtm_nonce'],
+                **{key: row[key] for key in ('id', 'updated_at', 'start_at', 'end_at')},
+            }
         response = Response(data, status=status.HTTP_200_OK)
         if locale:
             response['Cache-Control'] = 'no-store'
@@ -3250,6 +3310,20 @@ def member_visible_coach_name(reservation, bookings, today):
     return '安排中'
 
 
+def _member_equipment_assistance(reservation, course_bookings):
+    slot = reservation.equipment_assistance_time_slot
+    label = reservation.get_equipment_assistance_time_display()
+    if not reservation.equipment_assistance_time_label and slot and slot.start_time and slot.end_time:
+        label = f'{slot.start_time:%H:%M}–{slot.end_time:%H:%M}'
+    if not label:
+        return None
+
+    day_type = slot.day_type if slot else ''
+    offset = timedelta(days=1 if day_type == 'previous_day' else 0)
+    dates = sorted({(booking.date - offset).isoformat() for booking in course_bookings}) if slot else []
+    return {'label': label, 'day_type': day_type, 'dates': dates}
+
+
 class MemberCenterAPI(APIView):
     def get(self, request, client_code=None):
         if not request.user.is_authenticated:
@@ -3289,7 +3363,9 @@ class MemberCenterAPI(APIView):
         shared_student_counts = {}
         for group in groups:
             reservations = []
-            for reservation in group.reservations.live().exclude(status='deleted'):
+            for reservation in group.reservations.live().exclude(status='deleted').select_related(
+                'equipment_assistance_time_slot',
+            ):
                 shared_summary = None
                 shared = reservation.shared_course_class
                 if shared and shared.client_id == tenant.pk and reservation.status != 'cancelled':
@@ -3314,12 +3390,17 @@ class MemberCenterAPI(APIView):
                     'end_time': str(booking.end_time)[:5],
                     'is_scheduled': booking.is_scheduled,
                 } for booking in course_bookings]
+                equipment_label = reservation.get_equipment_display() if (reservation.equipment or '').strip() else ''
                 reservations.append({
                     'id': reservation.id,
                     'resort': reservation.resort.display_name if reservation.resort else '未指定',
                     'course_type': reservation.course_type.name if reservation.course_type else '',
                     'service_type': reservation.course_type.category.service_type if reservation.course_type else 'ski',
                     'course_template': reservation.course_template.name if reservation.course_template else '',
+                    'equipment_label': equipment_label,
+                    'equipment_assistance': (
+                        _member_equipment_assistance(reservation, course_bookings) if equipment_label else None
+                    ),
                     'coach': member_visible_coach_name(reservation, course_bookings, today),
                     'is_shared_class': reservation.shared_course_class_id is not None,
                     'is_preferred_coach': reservation.is_preferred_coach and reservation.shared_course_class_id is None,

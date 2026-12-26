@@ -220,10 +220,10 @@ class ReconciledLessonAmendmentTests(TestCase):
     def preview(self, draft):
         return self.api.post(self.quote_url, draft, format='json')
 
-    def confirm(self, draft, preview, *, key=None, reschedule=False):
+    def confirm(self, draft, preview, *, key=None, reschedule=False, notify_customer=False):
         payload = {**draft, 'quote_token': preview.data['data']['quote_token'],
                    'request_key': str(key or uuid4()), 'reason': 'QA add session', 'confirmed': True,
-                   'reschedule': reschedule}
+                   'reschedule': reschedule, 'notify_customer': notify_customer}
         with patch('booking.amendment_notifications.deliver_amendment_notice'):
             return self.api.post(self.confirm_url, payload, format='json')
 
@@ -622,6 +622,33 @@ class ReconciledLessonAmendmentTests(TestCase):
             old.refresh_from_db()
             self.assertEqual(old.insurance_processing_status, 'ineligible')
 
+    def test_unchecked_addition_does_not_queue_or_rearm_customer_email(self):
+        draft = self.prepare_addition()
+        self.group.line_group_url = 'https://example.test/qa-class'
+        self.group.save(update_fields=['line_group_url'])
+        self.payment.DataJSON = {'contact': {'messenger_id': 'qa-owner-line'}}
+        self.payment.save(update_fields=['DataJSON'])
+        for event in ('pre_course', 'missing_documents', 'line_group'):
+            NotificationTemplate.objects.create(client=self.tenant, name=f'QA {event}',
+                event=event, channel='email', body='QA reminder', days_before=1)
+        line_template = NotificationTemplate.objects.create(client=self.tenant, name='QA LINE invitation',
+            event='line_group', channel='line', body='QA invitation')
+        yesterday = timezone.now() - timedelta(days=1)
+        old_reminder = NotificationDelivery.objects.create(group=self.group,
+            template=NotificationTemplate.objects.get(client=self.tenant, event='missing_documents', channel='email'),
+            recipient=self.selected[0].original_member.user.email,
+            status='sent', scheduled_at=yesterday, sent_at=yesterday)
+
+        preview = self.preview(draft)
+        self.assertEqual(preview.status_code, 200, preview.data)
+        response = self.confirm(draft, preview, notify_customer=False)
+        self.assertEqual(response.status_code, 201, response.data)
+
+        emails = NotificationDelivery.objects.filter(group=self.group, template__channel='email')
+        self.assertCountEqual(list(emails.values_list('pk', 'status')), [(old_reminder.pk, 'sent')])
+        self.assertTrue(NotificationDelivery.objects.filter(group=self.group, template=line_template,
+            recipient='qa-owner-line', status='scheduled').exists())
+
     def test_new_missing_document_reminder_rearms_after_old_notification_sent(self):
         draft = self.prepare_addition()
         self.assertFalse(group_documents_missing(self.group))
@@ -634,7 +661,7 @@ class ReconciledLessonAmendmentTests(TestCase):
         before = NotificationDelivery.objects.filter(pk=original.pk).values().get()
         preview = self.preview(draft)
         self.assertEqual(preview.status_code, 200, preview.data)
-        response = self.confirm(draft, preview)
+        response = self.confirm(draft, preview, notify_customer=True)
         self.assertEqual(response.status_code, 201, response.data)
         self.assertTrue(group_documents_missing(self.group))
         fresh = NotificationDelivery.objects.filter(template=template, status='scheduled')

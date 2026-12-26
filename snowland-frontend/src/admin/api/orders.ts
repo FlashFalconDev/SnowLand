@@ -593,6 +593,14 @@ export interface OrderAmendmentResortChange {
     trips: { id: number; resort_id: number | null; status: string; purpose: string; start: string; end: string }[]
   }
 }
+export interface OrderAmendmentCoachConflict {
+  lesson_number: number
+  date: string
+  start_time: string
+  end_time: string
+  reason_codes: string[]
+}
+
 export interface OrderAmendmentQuote {
   settlement?: AmendmentSettlement
   preserved_balances?: PreservedAmendmentBalance[]
@@ -609,7 +617,7 @@ export interface OrderAmendmentQuote {
     course_fee: number; coach_fee: number; language_fee: number; equipment_fee: number; discount_amount: number
     addon_fee: number | null; addon_already_included?: boolean
     resort_change: OrderAmendmentResortChange | null
-    coach_availability?: { message: string; blocked: boolean; candidates: { id: number; name: string }[]; selected_coach_id?: number } | null
+    coach_availability?: { message: string; blocked: boolean; candidates: { id: number; name: string }[]; selected_coach_id?: number; coach_conflicts?: OrderAmendmentCoachConflict[] } | null
     previous_amount: number; new_amount: number; price_basis_changed: boolean
     price_mode: 'standard' | 'preserve' | 'coach_fee' | 'addon_fees'
     coach_fee_change: { previous_fee: number; new_fee: number; difference_amount: number } | null
@@ -733,6 +741,7 @@ export interface AmendmentBalanceAction {
   currency?:PaymentCurrency;expected_amount?:number
   amendment_id: number; expected_updated_at: string; request_key: string
   action: 'confirm_topup' | 'reject_topup' | 'confirm_refund' | 'waive_topup'; note: string; confirmed?: boolean
+  send_customer_email?: boolean
 }
 export async function fetchAmendmentBalances(orderId:number):Promise<{items:AmendmentBalance[]}> {
   const result=await adminApi.get(`/orders/${orderId}/amendment-balances/`) as unknown as {data:{items:AmendmentBalance[]}}
@@ -744,7 +753,7 @@ export async function processAmendmentBalance(orderId:number,payload:AmendmentBa
 
 export type AmendmentRefundAction = 'request_refund' | 'approve_refund' | 'reject_refund' | 'record_refund'
 export type AmendmentWorkflowAction = AmendmentRefundAction | 'mark_topup_notified' | 'record_topup'
-type AmendmentWorkflowInput = Omit<AmendmentBalanceAction, 'action' | 'currency' | 'expected_amount'> & {
+type AmendmentWorkflowInput = Omit<AmendmentBalanceAction, 'action' | 'currency' | 'expected_amount' | 'send_customer_email'> & {
   action: AmendmentWorkflowAction
   currency: PaymentCurrency
   expected_amount: number

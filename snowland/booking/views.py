@@ -14,7 +14,6 @@ from booking.scheduler import assign_coachs
 from datetime import datetime, timedelta
 from snowland.settings import RUN_HOST, PAYMENT_HOST
 import json
-import re
 from django.db import transaction
 from Coach.models import CoachCourseLevel, CoachResort, Coach, CoachLeaveRequest
 from Resorts.models import Resorts # 1. 匯入 Resorts model
@@ -259,31 +258,6 @@ def legacy_checkout_slots(courses, *, split_reservations=False):
             for slot in dict.fromkeys(reservation_slots)
         )
     return slots
-
-
-def _parse_primary_key(value):
-    """只接受正整數或其十進位字串；其他型別交給 ORM 可能被轉成別筆主鍵。"""
-    if isinstance(value, str) and re.fullmatch(r'[1-9][0-9]{0,18}', value):
-        value = int(value)
-    if type(value) is int and 0 < value < 2 ** 63:
-        return value
-    return None
-
-
-def _can_edit_order_members(request, group):
-    """訂單本人，或在學校後台有權編輯這張訂單的人員。"""
-    if group.user_id == request.user.id:
-        return True
-    if not group.client:
-        return False
-    from API.admin_views import IsTenantManager, OrderAdminViewSet
-    console = OrderAdminViewSet(
-        request=request, action='update', permission_key='order_edit',
-        kwargs={'client_code': group.client.internal_code},
-    )
-    return (IsTenantManager().has_permission(request, console)
-            and not console._is_campus_order_viewer()
-            and console._order_scope().filter(pk=group.pk).exists())
 
 
 @api_view(['GET', 'POST'])
@@ -660,134 +634,6 @@ def API(request, tunnel, Client_Info=None, client_code=None):
                     }, status=409)
                 return JsonResponse({"message": "預約失敗，系統錯誤請聯繫客服人員", "error": str(e)}, status=500)
 
-    elif tunnel == 'member_detail': #!!!待確認是否還需要
-        if request.method == 'POST':
-            body = request.data
-            if not isinstance(body, dict):
-                return JsonResponse({"message": "請求格式錯誤"}, status=400)
-            reservation_pk = _parse_primary_key(body.get("reservation_pk"))
-            if reservation_pk is None:
-                return JsonResponse({"message": "reservation_pk 格式錯誤"}, status=400)
-            with transaction.atomic():
-                members_data = body.get("members_data", [])
-                # Archive locks the order before its reservations. Recheck both in that order.
-                group_ids = Reservation.objects.live().filter(pk=reservation_pk).values('group_id')
-                group = get_object_or_404(ReservationGroup.objects.live().select_for_update(), pk__in=group_ids)
-                resv = get_object_or_404(Reservation.objects.live().select_for_update(),
-                                         pk=reservation_pk, group=group)
-                if not _can_edit_order_members(request, group):
-                    raise Http404  # 與不存在的訂單同樣回應，不透露他人訂單
-
-                # 先刪除與 resv 關聯的所有 MemberDetail 對象
-                MemberDetail.objects.live().filter(reservation=resv).delete()
-
-                created_list = []
-                for md in members_data:
-                    age_range = md.get("age_range", "19-24y")
-                    snowboard_skills = md.get("snowboard_skills", [])
-                    ski_skills = md.get("ski_skills", [])
-
-                    # 創建 MemberDetail 對象
-                    member_obj = MemberDetail.objects.create(
-                        user=group.user,  # 不信任前端傳來的 user_id
-                        reservation=resv,
-                        filled_by='user',
-                        age_range=age_range,
-                        snowboard_skills=snowboard_skills,  # MultiSelectField可以接受list
-                        ski_skills=ski_skills
-                    )
-                    created_list.append(member_obj.id)
-
-                # # 更新 resv 的 member_count
-                # resv.number_of_people = len(created_list)
-
-                # 计算总课程费用
-                season = "off"  # 或 "peak"，根据实际情况设置
-                total_course_fee = 0
-                bookings = Booking.objects.live().filter(reservation=resv)
-                # 使用集合来跟踪已经计算过的日期和课程类型组合
-                calculated_courses = set()
-                for booking in bookings:
-                    # 创建一个唯一的标识符用于日期和课程类型组合
-                    course_key = (booking.date, booking.course_type)
-                    if course_key not in calculated_courses:
-                        # 使用新的價格計算邏輯
-                        booking_date = datetime.strptime(booking.date, '%Y-%m-%d').date()
-                        season_type = SeasonSetting.get_season_type_for_date(booking_date)
-                        try:
-                            # 使用新的CoursePricing模型
-                            from Coursekit.models import CoursePricing
-                            pricing_strategy = CoursePricing.objects.filter(
-                                templates=booking.course_type,
-                                resort=resv.resort,
-                                is_active=True
-                            ).first()
-                            if pricing_strategy:
-                                is_peak_season = (season_type == 'peak')
-                                course_fee = pricing_strategy.calculate_price(resv.number_of_people, is_peak_season)
-                            else:
-                                raise Exception("找不到定價策略")
-                        except Exception as e:
-                            # 如果找不到定價策略，嘗試使用CoursePricing模型
-                            try:
-                                from Coursekit.models import CoursePricing
-                                pricing = CoursePricing.objects.filter(
-                                    templates=booking.course_type,
-                                    resort=resv.resort,
-                                    is_active=True
-                                ).first()
-                                if pricing:
-                                    is_peak_season = (season_type == 'peak')
-                                    course_fee = pricing.calculate_price(resv.number_of_people, is_peak_season)
-                                else:
-                                    raise Exception(f"找不到對應的價格設定: 課程='{booking.course_type.name}', 雪場='{resv.resort.name}'")
-                            except Exception as e:
-                                raise Exception(f"找不到對應的價格設定: 課程='{booking.course_type.name}', 人數={resv.number_of_people}, 季節='{season_type}': {str(e)}")
-                        total_course_fee += course_fee
-                        # 将此组合添加到集合中，避免重复计算
-                        calculated_courses.add(course_key)
-
-                resv.course_fee = total_course_fee  # 假设 Reservation 模型有 course_fee 字段
-
-                # 计算设备租赁费
-                number_of_courses = 0
-                calculated_courses = set()  # 用于跟踪已计算的课程组合
-                for booking in bookings:
-                    # 创建一个唯一的标识符用于日期和课程类型组合
-                    course_key = (booking.date, booking.course_type)
-                    if course_key not in calculated_courses:
-                        number_of_courses += 1
-                        # 将此组合添加到集合中，避免重复计算
-                        calculated_courses.add(course_key)
-
-                # 使用雪場綁定的裝備費用
-                if resv.resort:
-                    from Resorts.models import ResortFee
-                    resv.equipment_rental_fee = ResortFee.get_equipment_fee(resv.resort, resv.number_of_people) * number_of_courses
-                else:
-                    # 如果沒有雪場信息，使用預設費用（保持向後兼容）
-                    if 1 <= resv.number_of_people <= 3:
-                        resv.equipment_rental_fee = 1000 * number_of_courses
-                    elif 4 <= resv.number_of_people <= 6:
-                        resv.equipment_rental_fee = 2000 * number_of_courses
-                    else:
-                        resv.equipment_rental_fee = 0
-
-                resv.status = 'form_filled'
-                resv.save()
-
-                price_list = {
-                    "equipment_rental_fee": resv.equipment_rental_fee,
-                    "language_fee": resv.language_fee,
-                    "coach_fee": resv.coach_fee,
-                    "course_fee": resv.course_fee,
-                    "total_fee": resv.total_fee
-                }
-                # 返回成功信息
-                return JsonResponse({
-                    "message": "Members created",
-                    "price_list": price_list
-                }, status=200)
     elif tunnel == 'process_payment':
         from .legacy_payment import process_legacy_payment
         return process_legacy_payment(request)

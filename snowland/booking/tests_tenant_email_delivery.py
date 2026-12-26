@@ -19,7 +19,8 @@ from Client.email_settings import prepare_test, record_test_success, save_config
 from Client.contact_inbox import send_contact_notification
 from Client.models import Client, ClientOutboundEmailSettings, ContactInboxSettings, ContactMessage
 from booking import tests_group_qr_notifications as qr_fixtures
-from booking.models import NotificationDelivery, NotificationTemplate, Payment
+from booking.email_dispatch import INELIGIBLE_ERROR, NOT_BEFORE_ENV
+from booking.models import NotificationDelivery, NotificationTemplate, Payment, Reservation, ReservationGroup
 from booking.operations import request_cancellation, schedule_group_notifications
 
 SMTP_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
@@ -182,8 +183,16 @@ class TenantEmailDeliveryTests(SenderAssertions, TestCase):
             NotificationTemplate.objects.create(client=self.client_tenant, name=event, event=event,
                                                channel='email', subject='QA', body='QA')
             self.assertTrue(schedule_group_notifications(self.group, event))
+        paid_group = ReservationGroup.objects.create(client=self.client_tenant, user=self.user)
+        Reservation.objects.create(group=paid_group, status='auto_assigned')
+        Payment.objects.create(reservation_group=paid_group, user=self.user, status='paid')
+        self.assertTrue(schedule_group_notifications(paid_group, 'payment_confirmed'))
         send.side_effect = [RuntimeError('SMTP sensitive diagnostic'), 0]
-        with self.assertLogs('Client.outbound_email', 'WARNING') as logs:
+        with (
+            patch.dict('os.environ', {NOT_BEFORE_ENV: (now - timedelta(hours=1)).isoformat()}),
+            patch('Client.outbound_email.TenantSMTPBackend.open', return_value=False),
+            self.assertLogs('Client.outbound_email', 'WARNING') as logs,
+        ):
             call_command('process_snowland_jobs', stdout=StringIO())
         payment.refresh_from_db()
         self.reservation.refresh_from_db()
@@ -191,7 +200,9 @@ class TenantEmailDeliveryTests(SenderAssertions, TestCase):
         self.assertEqual(self.reservation.status, 'cancelled')
         self.assertEqual(set(NotificationDelivery.objects.values_list('status', 'error_message')), {
             ('failed', 'smtp_unavailable'), ('failed', 'smtp_not_accepted'),
+            ('cancelled', f'{INELIGIBLE_ERROR}:order_cancelled'),
         })
+        self.assertEqual(send.call_count, 2)
         self.assert_transport(send)
         self.assertNotIn('SMTP sensitive diagnostic', ' '.join(logs.output))
 

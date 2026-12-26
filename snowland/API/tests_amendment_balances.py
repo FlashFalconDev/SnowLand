@@ -1,10 +1,12 @@
 import uuid
 from unittest.mock import patch
 from django.contrib.auth.models import User
-from django.test import TestCase
+from django.core import mail
+from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 from API import tests_order_amendment_confirm as fixtures
-from booking.models import OrderAmendment, OrderAmendmentEvent
+from booking.models import NotificationDelivery, OrderAmendment, OrderAmendmentEvent
+from Client.models import ClientEmailPolicy
 
 
 class AmendmentBalanceTests(TestCase):
@@ -118,6 +120,124 @@ class AmendmentBalanceTests(TestCase):
         other=self.api.post(self.staff_url,self.payload('confirm_refund',confirmed=True,note='QA第二次點擊'),format='json')
         self.assertEqual(other.status_code,409)
         self.assertEqual(self.row.events.filter(action='confirm_refund').count(),1)
+
+    def refund_mail_fixture(self):
+        self.tenant.name = '雪域創遊'
+        self.tenant.save(update_fields=['name'])
+        self.manager.email = 'qa-refund@example.test'
+        self.manager.save(update_fields=['email'])
+        self._to_refund_account_due()
+        mail.outbox.clear()
+        ClientEmailPolicy.objects.create(client=self.tenant, copy_emails=['qa-copy@example.test'])
+
+    @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend', DEFAULT_FROM_EMAIL='qa-sender@example.test')
+    def test_explicit_no_mail_preserves_refund_and_inbox_and_blocks_flip(self):
+        self.refund_mail_fixture()
+        body = self.payload('confirm_refund', confirmed=True, note='QA退款確認', send_customer_email=False)
+        first = self.api.post(self.staff_url, body, format='json')
+        self.assertEqual(first.status_code, 200, first.data)
+        self.assertEqual(first.data['data']['notification'], {'in_app':'sent','email':'skipped','local_test':True})
+        self.assertIn('未寄送', first.data['msg'])
+        self.row.refresh_from_db(); self.payment.refresh_from_db()
+        self.assertEqual((self.row.status, self.payment.status), ('settled', 'paid'))
+        event = self.row.events.get(action='confirm_refund')
+        self.assertIs(event.payload['send_customer_email'], False)
+        receipts = NotificationDelivery.objects.filter(payload__amendment_event_id=event.pk)
+        self.assertEqual(list(receipts.values_list('template__channel','status')), [('in_app','sent')])
+        again = self.api.post(self.staff_url, body, format='json')
+        self.assertEqual(again.status_code, 200, again.data)
+        self.assertTrue(again.data['duplicate'])
+        self.assertEqual(self.api.post(self.staff_url, {**body,'send_customer_email':True}, format='json').status_code,409)
+        self.assertEqual(self.api.get(self.staff_url).data['data']['items'][0]['notification']['email'],'skipped')
+        self.assertEqual(self.row.events.filter(action='confirm_refund').count(),1)
+        self.assertEqual(len(mail.outbox),0)
+
+    @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend', DEFAULT_FROM_EMAIL='qa-sender@example.test')
+    def test_explicit_send_and_omitted_flag_replay_use_one_receipt_with_bcc(self):
+        self.refund_mail_fixture()
+        legacy = self.payload('confirm_refund', confirmed=True, note='QA退款確認')
+        body = {**legacy,'send_customer_email':True}
+        first = self.api.post(self.staff_url, body, format='json')
+        self.assertEqual(first.status_code,200,first.data)
+        self.assertEqual(first.data['data']['notification']['email'],'sent')
+        self.assertEqual(first.data['data']['notification']['in_app'],'sent')
+        message, = mail.outbox
+        self.assertEqual(message.to,['qa-refund@example.test'])
+        self.assertEqual(message.bcc,['qa-copy@example.test'])
+        self.assertEqual(message.message()['From'],'qa-sender@example.test')
+        self.assertIsNone(message.message()['Reply-To'])
+        self.assertTrue(message.body.endswith('\nSnowLand ski school\n此郵件為系統自動發送，請勿直接回覆。\n'))
+        for repeated in (body, legacy):
+            response = self.api.post(self.staff_url,repeated,format='json')
+            self.assertEqual(response.status_code,200,response.data)
+            self.assertTrue(response.data['duplicate'])
+        self.assertEqual(self.api.post(self.staff_url,{**body,'send_customer_email':False},format='json').status_code,409)
+        self.assertEqual(len(mail.outbox),1)
+        self.assertEqual(self.row.events.filter(action='confirm_refund').count(),1)
+
+    @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
+    def test_legacy_omission_still_sends_and_mail_failure_does_not_undo_refund(self):
+        self.refund_mail_fixture()
+        body = self.payload('confirm_refund', confirmed=True, note='QA退款確認')
+        with patch('booking.scheduler.send_gmail', side_effect=RuntimeError('QA synthetic failure')) as send:
+            first = self.api.post(self.staff_url,body,format='json')
+            self.assertEqual(first.status_code,200,first.data)
+            self.assertEqual(first.data['data']['notification']['email'],'failed')
+            self.assertIn('勿重複退款',first.data['msg'])
+            self.assertEqual(first.data['data']['notification']['in_app'],'sent')
+            again = self.api.post(self.staff_url,body,format='json')
+            self.assertEqual(again.status_code,200,again.data)
+            self.assertTrue(again.data['duplicate'])
+            send.assert_called_once()
+        self.row.refresh_from_db(); self.payment.refresh_from_db()
+        self.assertEqual((self.row.status,self.payment.status),('settled','paid'))
+        self.assertEqual(self.row.events.filter(action='confirm_refund').count(),1)
+
+    @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
+    def test_legacy_omission_sends_with_valid_recipient(self):
+        self.refund_mail_fixture()
+        body = self.payload('confirm_refund',confirmed=True,note='QA舊端')
+        result = self.api.post(self.staff_url,body,format='json')
+        self.assertEqual(result.status_code,200,result.data)
+        self.assertEqual(result.data['data']['notification']['email'],'sent')
+        self.assertEqual(len(mail.outbox),1)
+        self.assertNotIn('send_customer_email',self.row.events.get(action='confirm_refund').payload)
+
+    @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
+    def test_mail_flag_only_allowed_for_refund_and_unauthorized_cannot_notify(self):
+        self.refund_mail_fixture()
+        count = NotificationDelivery.objects.count()
+        body = self.payload('confirm_refund',confirmed=True,note='QA未授權',send_customer_email=True)
+        self.assertEqual(self.member_api.post(self.member_url,body,format='json').status_code,403)
+        self.assertEqual(APIClient().post(self.staff_url,body,format='json').status_code,403)
+        for action in ('confirm_topup','reject_topup','refund_account','report_topup','waive_topup'):
+            result = self.api.post(self.staff_url,{**body,'action':action},format='json')
+            self.assertEqual(result.status_code,400,result.data)
+        self.assertEqual(self.api.post(self.staff_url,{**body,'send_customer_email':'bad'},format='json').status_code,400)
+        self.assertEqual(NotificationDelivery.objects.count(),count)
+        self.assertFalse(self.row.events.filter(action='confirm_refund').exists())
+        self.assertEqual(len(mail.outbox),0)
+
+    @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
+    def test_send_with_missing_recipient_preserves_inbox(self):
+        self.refund_mail_fixture()
+        self.manager.email = ''; self.manager.save(update_fields=['email'])
+        body = self.payload('confirm_refund',confirmed=True,note='QA退款確認',send_customer_email=True)
+        result = self.api.post(self.staff_url,body,format='json')
+        self.assertEqual(result.status_code,200,result.data)
+        self.assertEqual(result.data['data']['notification']['email'],'not_configured')
+        self.assertEqual(result.data['data']['notification']['in_app'],'sent')
+        self.assertEqual(len(mail.outbox),0)
+
+    @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
+    def test_send_respects_disabled_bcc_policy(self):
+        self.refund_mail_fixture()
+        ClientEmailPolicy.objects.filter(client=self.tenant).update(copy_events={'amendment_notice':False})
+        body = self.payload('confirm_refund',confirmed=True,note='QA退款確認',send_customer_email=True)
+        result = self.api.post(self.staff_url,body,format='json')
+        self.assertEqual(result.status_code,200,result.data)
+        message, = mail.outbox
+        self.assertEqual(message.bcc,[])
 
     def test_partial_cancel_refund_account_due_requires_order_refunds_permission(self):
         self._to_refund_account_due()

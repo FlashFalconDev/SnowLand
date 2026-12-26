@@ -104,6 +104,29 @@ class ScheduleOrderDaysTests(TestCase):
         self.assertEqual(len(rows), 2)
         self.assert_order_days(rows, [14])
 
+    def test_schedule_orderer_matches_order_list_name_priority(self):
+        self.add_booking(14)
+        self.group.user = User.objects.create_user('qa-orderer', first_name='測試會員')
+        self.group.booking_contact = {'name': ' 測試聯絡人 '}
+        payment = self.group.latest_live_payment()
+        payment.DataJSON = {'contact': {'name': ' 舊單聯絡人 '}}
+        payment.save(update_fields=['DataJSON'])
+
+        for contact, name, expected in (
+            ({'name': ' 測試聯絡人 '}, '測試訂單', '測試聯絡人'),
+            ({}, '測試訂單', '舊單聯絡人'),
+            ({'name': ' '}, ' 測試訂單 ', '測試訂單'),
+            ({'name': ' '}, '', '測試會員'),
+        ):
+            with self.subTest(expected=expected):
+                self.group.booking_contact = contact
+                self.group.name = name
+                self.group.save(update_fields=['user', 'name', 'booking_contact'])
+                row, = self.get_items()
+                self.assertEqual(row['orderer_name'], expected)
+                self.assertEqual(row['user_name'], '測試會員')
+                self.assertEqual(row['order_number'], self.group.order_number)
+
     def test_small_window_keeps_order_indexes_including_unscheduled_siblings(self):
         self.add_booking(14, self.add_reservation(status='created', preferred_coach=None), is_scheduled=False)
         for day in (15, 16, 17, 18):
@@ -180,6 +203,9 @@ class ScheduleOrderDaysTests(TestCase):
             self.add_booking(19, unrelated)
         for day in (14, 15, 16, 17, 18):
             self.add_booking(day)
+        self.group.user = User.objects.create_user('qa-campus-orderer', first_name='測試會員', last_name='測試姓氏')
+        self.group.booking_contact = {'name': '訂單私人聯絡人'}
+        self.group.save(update_fields=['user', 'booking_contact'])
 
         manager = User.objects.create_user('schedule-test-manager')
         profile = manager.userprofile
@@ -195,6 +221,11 @@ class ScheduleOrderDaysTests(TestCase):
         self.assertEqual({row['group_id'] for row in rows}, {self.group.pk})
         self.assertEqual([row['order_day_index'] for row in rows], [3, 4, 5])
         self.assert_order_days(rows, range(14, 19))
+        self.assertEqual({row['orderer_name'] for row in rows}, {'測試會員'})
+
+        profile.role = 'campus_principal'
+        profile.save(update_fields=['role'])
+        self.assertEqual({row['orderer_name'] for row in self.get_items()}, {'測試會員'})
 
     def test_summary_uses_one_query_for_multiple_groups(self):
         other_group = self.create_order(self.tenant, self.campus)

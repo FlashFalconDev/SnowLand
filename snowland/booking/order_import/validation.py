@@ -307,6 +307,21 @@ def learner_names(value, people):
     return names
 
 
+def same_group(first, second):
+    """兩列（學員集合、教練 pk、組別標記）是否算同一組；無法證明不同組就算同組。
+
+    1. 組別標記（堂次備註或備註任一欄）兩列都有且內容不同 → 不同組。只有一列有 → 不算依據。
+    2. 兩列學員都有填：名單（不計順序，但人數一併比：同名 1 位與 2 位視為不同）不同 → 不同組，相同 → 同組（教練不同也一樣）。
+    3. 任一列學員留空：兩列都指定教練且不同 → 不同組，否則同組。
+    """
+    (names_a, coach_a, mark_a), (names_b, coach_b, mark_b) = first, second
+    if mark_a and mark_b and mark_a != mark_b:
+        return False
+    if names_a and names_b:
+        return names_a == names_b
+    return not (coach_a and coach_b and coach_a != coach_b)
+
+
 def group_rows(rows):
     groups = {}
     issues = []
@@ -902,15 +917,22 @@ class Validator:
 
             if not any(value is None for value in (resort, template, course_day, start, end, people, abilities, fee)):
                 slot = Slot(template, course_day, start, end)
-                lesson_key = (resort.pk, slot, coach.pk if coach else None)
-                labels = seen_lessons.setdefault(lesson_key, set())
-                if labels and (not lesson_note or lesson_note in labels):
+                # 同組判準（對齊 PR #246 代客連結：同課程模板＋日期＋時段算同堂）：
+                # 同雪場同堂次的兩列，只有「能證明是不同組」才放行——兩列都標了不同組別（堂次備註或備註任一欄）、
+                # 兩列學員都填且名單不同（不論順序），或任一列學員留空但兩列都指定了不同教練。其餘一律視為同組重複。
+                mine = (tuple(sorted(names)), coach.pk if coach else None, lesson_note or note)
+                earlier_rows = seen_lessons.setdefault((resort.pk, slot), [])
+                duplicate_of = next((number for number, other in earlier_rows if same_group(mine, other)), None)
+                earlier_rows.append((row.number, mine))
+                if duplicate_of is not None:
                     issues.append(row_issue(
                         'error', 'duplicate_lesson',
-                        '同一張訂單已有相同雪場、課程和時段的堂次。若是不同組，請在堂次備註填不同組別；若是重複列，請刪除。',
+                        f'第 {duplicate_of} 列與第 {row.number} 列重複：同一張訂單、同一組學員在 {course_day:%Y-%m-%d}（週{"一二三四五六日"[course_day.weekday()]}）'
+                        f'{start:%H:%M}–{end:%H:%M} 有相同的「{course_label(template)}」。'
+                        '系統不會自動刪除或合併。若是重複列，請刪除其中一列後重傳；'
+                        '若是不同組，請在兩列的「堂次備註」填不同組別，或改填各組自己的學員姓名。',
                         RESORT, TEMPLATE, DAY, START, END, COACH, LESSON_NOTE,
                     ))
-                labels.add(lesson_note or (order_fields[NOTE] if not index else None))
                 lessons.append(Lesson(
                     row.number, resort, slot, people, abilities, names, language, coach, fee, original, discount,
                     discount_note, equipment_option, lesson_note, coach_fee, addon_fee, designated=bool(specified_coach),
