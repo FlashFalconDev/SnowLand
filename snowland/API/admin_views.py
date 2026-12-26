@@ -30,6 +30,7 @@ from django.utils import timezone
 from django.views.decorators.debug import sensitive_variables
 from django.shortcuts import get_object_or_404
 from calendar import monthrange
+from contextlib import nullcontext
 from datetime import timedelta, datetime, date, time
 from collections import Counter, defaultdict
 from zoneinfo import ZoneInfo
@@ -110,6 +111,7 @@ from booking.coach_pre_course_summary import (
 )
 
 from .finance_visibility import with_archived_lines
+from .insurance_list_timing import InsuranceListTiming, RESPONSE_HEADER as INSURANCE_TIMING_HEADER, ROUTE as INSURANCE_LIST_ROUTE
 from .admin_serializers import (
     BookingClosureAdminSerializer,
     SiteContentAdminSerializer,
@@ -4199,6 +4201,18 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
     serializer_class = InsuranceRecordAdminSerializer
     permission_classes = [IsTenantManager]
     permission_key = 'insurance_records'
+    _list_timing = None
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        if self._list_timing is not None:
+            timing_id = self._list_timing.emit(response.status_code)
+            if timing_id is not None:
+                response[INSURANCE_TIMING_HEADER] = timing_id
+        return response
+
+    def _measure_list_phase(self, phase):
+        return self._list_timing.measure(phase) if self._list_timing is not None else nullcontext()
 
     def initial(self, request, *args, **kwargs):
         super().initial(request, *args, **kwargs)
@@ -4348,7 +4362,10 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
 
         params = request.query_params
         evaluator = self.get_serializer_class()(context=context)
-        rows = [self._insurance_summary(evaluator, member) for member in self.get_queryset()]
+        # QuerySet.__iter__ executes the existing query and prefetches before yielding rows.
+        with self._measure_list_phase('list_query_ms'):
+            members = iter(self.get_queryset())
+        rows = [self._insurance_summary(evaluator, member) for member in members]
         status_filter = params.get('status')
         if request.tenant.internal_code == 'snowland':
             if params.get('include_ineligible') != '1':
@@ -4412,6 +4429,9 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             # most course days from that tab's calendar.
             return Response({'code': 400, 'msg': self.PAGING_REQUIRED_MSG, 'error': 'paging_required'},
                             status=status.HTTP_400_BAD_REQUEST)
+        if (request.method == 'GET' and request.path_info == INSURANCE_LIST_ROUTE
+                and request.tenant.internal_code == 'snowland' and params.get('export') != 'csv'):
+            self._list_timing = InsuranceListTiming()
         context = {**self.get_serializer_context(), 'insurance_access': insurance_record_access(request), 'waiver_documents': {}}
         status_rows, filtered_rows, rows = self._filtered_summaries(request, context)
         course_date = self._course_date_param(request)
@@ -4437,8 +4457,10 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         page_members = [row['member'] for row in rows[start:start + page_size]]
         serializer = self.get_serializer_class()(page_members, many=True, context=context)
         enabled, _ = insurance_eligibility_settings(request.tenant)
-        data = serializer.data
-        order_summaries = self._add_order_summaries(data, context)
+        with self._measure_list_phase('page_serializer_ms'):
+            data = serializer.data
+        with self._measure_list_phase('order_summary_ms'):
+            order_summaries = self._add_order_summaries(data, context)
         return Response({'code': 200, 'msg': 'OK', 'data': {
             'list': data,
             'total': total,
