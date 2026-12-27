@@ -4,14 +4,15 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from django.contrib.auth.models import User
-from django.test import TestCase
+from django.core import mail
+from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
 from API import tests_order_amendment_confirm as fixtures
 from Client.models import ModuleInfo, ModuleSetting
 from Control.models import TenantStaffMembership
 from booking.amendment_workflow import PAYMENT_LINK_MAX_AGE, available_refund
-from booking.models import OrderAmendmentEvent, Payment
+from booking.models import NotificationDelivery, OrderAmendmentEvent, Payment
 
 
 class AmendmentWorkflowTests(TestCase):
@@ -181,9 +182,12 @@ class AmendmentWorkflowTests(TestCase):
         self.assertEqual((self.payment.status, self.payment.bank_posted_date), ('paid', date(2026, 11, 4)))
         self.assertEqual(Payment.objects.filter(reservation_group=self.group).count(), 1)
 
+    @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
     def test_refund_requires_full_amount_review_and_idempotent_external_result(self):
         self.feature(True)
         row = self.refund()
+        receipts_before = NotificationDelivery.objects.count()
+        messages_before = len(mail.outbox)
         requester = self.actor('assistant', ['order_payments', 'order_amendment_refund_request'])
         reviewer = self.actor('hq_admin', ['order_payments', 'order_amendment_refund_review'])
         for value in (0, -1, 1000, 2001):
@@ -197,6 +201,7 @@ class AmendmentWorkflowTests(TestCase):
         self.post(row, 'approve_refund', api=reviewer)
         self.post(row, 'record_refund', api=reviewer, confirmed=True, expected=400)
         body = self.payload(row, 'record_refund', confirmed=True, external_reference='QA-R1')
+        self.assertEqual(reviewer.post(self.workflow_url, {**body, 'send_customer_email': True}, format='json').status_code, 400)
         first = reviewer.post(self.workflow_url, body, format='json')
         self.assertEqual(first.status_code, 200, first.data)
         self.assertTrue(reviewer.post(self.workflow_url, body, format='json').data['duplicate'])
@@ -206,6 +211,8 @@ class AmendmentWorkflowTests(TestCase):
         self.assertEqual(event.payload['settlement']['amount'], 2000)
         self.assertEqual(event.payload['settlement']['currency'], 'TWD')
         self.assertEqual(row.events.count(), 5)
+        self.assertEqual(NotificationDelivery.objects.count(), receipts_before)
+        self.assertEqual(len(mail.outbox), messages_before)
 
     def test_refund_uses_actual_cash_and_blocks_cancellation_and_legacy_bypass(self):
         self.feature(True)

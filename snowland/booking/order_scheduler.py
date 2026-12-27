@@ -21,7 +21,8 @@ from Coach.models import Coach
 from . import scheduler
 from .assessment import UNSUBMITTED_COACH_DRAFT
 from .capacity import coach_occupancy_bookings, held_coach_slots
-from .models import Booking, CourseEvaluation, MemberDetail, OrderDiscountUsage, Reservation, ReservationGroup
+from .lesson_member_origins import conflicting_origin_slots, live_origins, origin_day_keys
+from .models import Booking, CourseEvaluation, LessonMemberOrigin, MemberDetail, OrderDiscountUsage, Reservation, ReservationGroup
 from .operations import record_order_revision
 from .season_fairness import load_season_fairness
 from .schedule_publication import TAIPEI, initial_publication_deadline, photo_lessons, with_course_history
@@ -111,6 +112,9 @@ def _daily_parts(reservation, bookings, indivisible):
 def _new_parts(reservations, bookings, check):
     check()
     indivisible = set(with_course_history(_reservations(bookings)).values_list('pk', flat=True))
+    # 已核對的逐堂學員來源綁在原組的名額上，自動拆組不會同步；整筆排不進就留給行政。
+    indivisible |= set(LessonMemberOrigin.objects.filter(booking__reservation_id__in=bookings)
+                       .values_list('booking__reservation_id', flat=True))
     parts = []
     for reservation in reservations:
         for lessons in _daily_parts(reservation, bookings[reservation.pk], indivisible):
@@ -214,11 +218,20 @@ def _solve(parts, tenant_id, check, fixed=None):
     換教練次數、雪場是否同、是否待確認教練、整季公平（#210）、每週負荷。
     """
     busy = _occupancy(parts, tenant_id, check)
+    released_ids = {part.reservation.pk for part in parts}
+    origin_ids = set(live_origins().filter(booking__reservation_id__in=released_ids)
+                     .values_list('booking__reservation_id', flat=True))
+    origin_days = [origin_day_keys(part.reservation, part.bookings) if part.reservation.pk in origin_ids else set()
+                   for part in parts]
     choices = []
-    for part in parts:
+    for index, part in enumerate(parts):
         available = []
         for coach in part.coaches:
             check()
+            if origin_days[index] and conflicting_origin_slots(
+                part.reservation, part.bookings, part.slots, coach.pk, released_reservations=released_ids,
+            ):
+                continue
             if not _has_conflict(part, coach.pk, busy):
                 available.append(coach)
         if not available:
@@ -304,6 +317,9 @@ def _solve(parts, tenant_id, check, fixed=None):
         ))
         for coach in ranked:
             check()
+            if origin_days[index] and any(origin_days[index] & origin_days[other] and chosen.pk != coach.pk
+                                          for other, chosen in assignments.items()):
+                continue
             if _has_conflict(part, coach.pk, busy) or breaks_continuity(index, coach):
                 continue
             switches_here = counted_switches(index, coach)
@@ -355,6 +371,9 @@ def _recheck(parts, solution, tenant_id, check, *, nowait=False):
         return False
     current_bookings = {b.pk: b for lessons in bookings.values() for b in lessons}
     busy = _occupancy(parts, tenant_id, check)
+    origin_ids = set(live_origins().filter(booking__reservation_id__in=reservation_ids)
+                     .values_list('booking__reservation_id', flat=True))
+    origin_coaches = {}
     for index, part in enumerate(parts):
         check()
         original = part.reservation
@@ -367,6 +386,12 @@ def _recheck(parts, solution, tenant_id, check, *, nowait=False):
         if part.slots != [(b.date, b.start_time, b.end_time) for b in refreshed]:
             return False
         coach_id = solution[index].pk
+        if row.pk in origin_ids:
+            if conflicting_origin_slots(row, refreshed, part.slots, coach_id, released_reservations=reservation_ids):
+                return False
+            for key in origin_day_keys(row, refreshed):
+                if origin_coaches.setdefault(key, coach_id) != coach_id:
+                    return False
         if _has_conflict(part, coach_id, busy):
             return False
         if coach_id not in {coach.pk for coach in _candidate_coaches(row, refreshed, check, selected_id=coach_id)}:

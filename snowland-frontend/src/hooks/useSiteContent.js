@@ -4,6 +4,7 @@ import { useSiteLocale } from '../contexts/SiteLocale';
 
 export function useSiteContent(locationKey, options = {}) {
   const {locale} = useSiteLocale();
+  const uniqueTracking = locationKey === 'site.tracking' && options.uniqueTracking === true;
   const [items, setItems] = useState([]);
   const [isLoading, setIsLoading] = useState(Boolean(locationKey));
   const [error, setError] = useState(null);
@@ -18,6 +19,11 @@ export function useSiteContent(locationKey, options = {}) {
     }
 
     let active = true;
+    const requestedAt = Date.now();
+    const requestedMono = uniqueTracking ? performance.now() : null;
+    // Echoed by the server, so a replayed response is told apart without
+    // comparing the visitor's clock with the server's.
+    const nonce = `${requestedAt.toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
     setIsLoading(true);
     setError(null);
     fetchSiteContent({
@@ -25,12 +31,26 @@ export function useSiteContent(locationKey, options = {}) {
       locale,
       limit: options.limit ?? 500,
       ...(options.contentType ? { content_type: options.contentType } : {}),
+      ...(uniqueTracking ? {gtm_preview: 'unique-v1', gtm_nonce: nonce} : {}),
       ...(options.includeEnded ? { include_ended: true } : {}),
       ...(options.contentId ? { content_id: options.contentId } : {}),
       ...(locationKey === 'guides.articles' && !options.contentId ? {view:'cards'} : {}),
     })
       .then((result) => {
-        if (active) setItems(Array.isArray(result) ? result : []);
+        if (active) {
+          if (locationKey === 'site.tracking' && (!Array.isArray(result) || result.length > 1)) {
+            setItems([]);
+            setError(new Error('Invalid tracking settings response'));
+          } else if (uniqueTracking) {
+            // An unmatched proof is dropped, which keeps the container off. The
+            // row itself still serves existing GA4/Meta settings.
+            setItems(result.map(row => {
+              const {gtm_preview_proof: proof, ...rest} = row ?? {};
+              return proof?.locale === locale && proof.nonce === nonce
+                ? {...row, gtm_preview_requested_at: requestedAt, gtm_preview_requested_mono: requestedMono} : rest;
+            }));
+          } else setItems(Array.isArray(result) ? result : []);
+        }
       })
       .catch((requestError) => {
         if (active) {
@@ -45,7 +65,7 @@ export function useSiteContent(locationKey, options = {}) {
     return () => {
       active = false;
     };
-  }, [locationKey, options.contentType, options.includeEnded, options.limit, options.contentId, locale, reloadKey]);
+  }, [locationKey, options.contentType, options.includeEnded, options.limit, options.contentId, locale, reloadKey, uniqueTracking]);
 
   return { items, isLoading, error, refetch: () => setReloadKey(value => value + 1) };
 }

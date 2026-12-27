@@ -13,7 +13,7 @@ from Coach.models import Coach
 from Control.models import TenantStaffMembership
 from Coursekit.models import CourseCategory, CoursePricing, CourseTemplate, CourseType, DiscountCode
 from Resorts.models import Campus, EquipmentAssistanceTimeSlot, ResortFee, Resorts
-from booking.models import ReservationGroup, StaffBookingLink
+from booking.models import Booking, Reservation, ReservationGroup, StaffBookingLink
 from booking.tests_policy_support import checkout_policy_acknowledgement
 
 
@@ -110,6 +110,66 @@ class StaffLinkFixture:
 
 
 class StaffBookingLinkEditTests(StaffLinkFixture, TestCase):
+    def test_preview_rejects_a_duplicate_lesson_instead_of_charging_twice(self):
+        self.pricing.base_price_off_peak = 21700
+        self.pricing.save(update_fields=['base_price_off_peak'])
+        lesson = {**self.cart[0]['courses'][0], 'price': 21700}
+        original_group = {**self.cart[0], 'courses': [lesson], 'totalPrice': 21700}
+        StaffBookingLink.objects.filter(pk=self.link.pk).update(cart_snapshot=[original_group])
+        duplicate_group = {**original_group, 'courses': [
+            lesson, {**lesson, 'segmentId': 'appended-segment', 'timeSlotStart': '09:00:00'},
+        ]}
+
+        preview = self.api_for(self.author).post(
+            self.admin_url + 'preview/', {'cart_snapshot': [duplicate_group]}, format='json',
+        )
+
+        self.assertEqual(preview.status_code, 400, preview.data)
+        self.assertIn('同組已有相同課程', str(preview.data['cart_snapshot']))
+
+        saved = self.edit(cart=[duplicate_group])
+        self.assertEqual(saved.status_code, 400, saved.data)
+        current = self.api_for(self.author).get(self.admin_url)
+        self.assertEqual(current.data['cart_snapshot'], [original_group])
+        self.assertEqual(current.data['snapshot_version'], 0)
+
+    def test_preview_accepts_same_slot_in_another_group_and_same_day_in_another_slot(self):
+        lesson = self.cart[0]['courses'][0]
+        afternoon = {**lesson, 'timeSlotStart': '13:00', 'timeSlotEnd': '17:00'}
+        cart = [
+            {**self.cart[0], 'courses': [lesson, afternoon]},
+            {**self.cart[0], 'id': 'second-group'},
+        ]
+
+        preview = self.api_for(self.author).post(
+            self.admin_url + 'preview/', {'cart_snapshot': cart}, format='json',
+        )
+
+        self.assertEqual(preview.status_code, 200, preview.data)
+        self.assertEqual([group['new']['lessons'] for group in preview.data['groups']], [2, 1])
+        self.assertEqual(preview.data['subtotal'], 30000)
+
+    def test_existing_order_with_duplicate_lessons_is_still_readable(self):
+        order = ReservationGroup.objects.create(client=self.tenant, campus=self.campus, user=self.member)
+        reservation = Reservation.objects.create(
+            group=order, resort=self.resort, course_type=self.kind, course_template=self.template,
+        )
+        lesson = self.cart[0]['courses'][0]
+        bookings = [
+            Booking.objects.create(
+                reservation=reservation, course_template=self.template, date=lesson['date'],
+                start_time=lesson['timeSlotStart'], end_time=lesson['timeSlotEnd'],
+            )
+            for _ in range(2)
+        ]
+        admin = get_user_model().objects.create_superuser('qa-order-admin')
+
+        response = self.api_for(admin).get(f'/api/admin/snowland/orders/{order.pk}/')
+
+        self.assertEqual(response.status_code, 200, response.data)
+        lessons = response.data['data']['reservations'][0]['bookings']
+        self.assertCountEqual([lesson['id'] for lesson in lessons], [booking.pk for booking in bookings])
+
     def test_console_hides_link_for_archived_order_but_allows_live_sibling(self):
         api = self.api_for(self.author)
         order = ReservationGroup.objects.create(

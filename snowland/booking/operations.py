@@ -128,9 +128,9 @@ def confirm_course_completion(group_id, reservation_id, *, tenant, actor, as_coa
     sync_pending_assessment_coach(reservation)
     reservation.status = 'completed'
     reservation.save(update_fields=['status'])
-    members = list(reservation.members.live())
+    from .lesson_member_origins import members_for_booking
     for booking in bookings:
-        for member in members:
+        for member in members_for_booking(booking):
             CourseEvaluation.objects.get_or_create(
                 booking=booking, member=member, defaults={'coach': reservation.preferred_coach},
             )
@@ -590,10 +590,50 @@ def notification_template_matches_group(template, group):
     ).filter(course_template__in=template.course_templates.all()).exists()
 
 
+def pending_pre_course_email_schedule(group):
+    """Resolve due dates for existing, still applicable scheduled Email reminders."""
+    from .notification_recipients import channel_recipient, course_notification_recipients
+
+    if group.is_test:
+        return {}
+    deliveries = NotificationDelivery.objects.filter(
+        group=group, status='scheduled', template__event='pre_course',
+        template__channel='email', template__days_before__gt=0,
+    ).select_related('template')
+    recipients_by_template = {}
+    schedule = {}
+    for delivery in deliveries:
+        if (delivery.payload or {}).get('repeat_of'):
+            continue
+        if delivery.template_id not in recipients_by_template:
+            recipients_by_template[delivery.template_id] = course_notification_recipients(group, delivery.template)
+        context = recipients_by_template[delivery.template_id].get(channel_recipient('email', delivery.recipient))
+        if context and context['first_course']:
+            try:
+                reminder_date = context['first_course'] - timedelta(days=delivery.template.days_before)
+                schedule[delivery.pk] = timezone.make_aware(datetime.combine(reminder_date, time.min))
+            except OverflowError:
+                continue
+    return schedule
+
+
+def advance_existing_pre_course_emails(group, previous_schedule):
+    # The amendment holds the order lock. Only advance existing future due dates changed by this edit.
+    if not previous_schedule:
+        return
+    now = timezone.now()
+    for delivery_id, scheduled_at in pending_pre_course_email_schedule(group).items():
+        previous_at = previous_schedule.get(delivery_id)
+        if previous_at and now < scheduled_at < previous_at:
+            NotificationDelivery.objects.filter(
+                pk=delivery_id, group=group, status='scheduled', scheduled_at__gt=scheduled_at,
+            ).update(scheduled_at=scheduled_at)
+
+
 @transaction.atomic
-def schedule_group_notifications(group, event):
+def schedule_group_notifications(group, event, *, rearm_booking_ids=(), allow_new_customer_email=True):
     # Serialize scheduling for the same order so concurrent callers cannot add duplicate recipients.
-    group = ReservationGroup.objects.live().select_for_update().select_related('client', 'user').get(pk=group.pk)
+    group = ReservationGroup.objects.live().select_for_update().get(pk=group.pk)
     if group.is_test:
         return []
     from .notification_recipients import COURSE_RECIPIENT_EVENTS, course_notification_recipients
@@ -606,8 +646,12 @@ def schedule_group_notifications(group, event):
     payment = group.payments.live().order_by('-created_at').first()
     payment_data = payment.DataJSON if payment and isinstance(payment.DataJSON, dict) else {}
     contact = payment_data.get('contact') if isinstance(payment_data.get('contact'), dict) else {}
-    booking_contact = group.booking_contact if isinstance(group.booking_contact, dict) else {}
-    email = contact.get('email') or booking_contact.get('email') or (group.user.email if group.user_id else '')
+    if event == 'payment_confirmed':
+        from .payment_confirmation_fields import computed_address
+        email = computed_address(group)[0]
+    else:
+        booking_contact = group.booking_contact if isinstance(group.booking_contact, dict) else {}
+        email = contact.get('email') or booking_contact.get('email') or (group.user.email if group.user_id else '')
     recipient_by_channel = {'email': email, 'line': contact.get('messenger_id', ''), 'in_app': str(group.user_id or '')}
     deliveries = []
     for template in templates.distinct():
@@ -620,10 +664,11 @@ def schedule_group_notifications(group, event):
             recipient_by_channel.get(template.channel, ''): {'first_course': first_course, 'payload': {}},
         }
         if event in COURSE_RECIPIENT_EVENTS:
-            recipients = course_notification_recipients(group, template)
+            recipients = course_notification_recipients(group, template, rearm_booking_ids=rearm_booking_ids)
             NotificationDelivery.objects.filter(template=template, group=group, status='scheduled').exclude(
                 recipient__in=recipients,
             ).update(status='cancelled')
+        allow_new_delivery = allow_new_customer_email or template.channel != 'email'
         initial_scheduled_at = scheduled_at
         for recipient, context in recipients.items():
             if not recipient:
@@ -636,7 +681,12 @@ def schedule_group_notifications(group, event):
                 template=template, group=group, recipient=recipient,
             ).exclude(status='cancelled').order_by('-id').first()
             payload = dict(context['payload'])
-            if delivery and delivery.status == 'sent' and event == 'missing_documents' and template.repeat_interval_days:
+            if delivery and delivery.status == 'sent' and context.get('rearm_course'):
+                # A newly added date can require fresh course documents or a
+                # new pre-course reminder even after an earlier reminder was sent.
+                # Preserve the sent delivery and the shared class-group invitation.
+                delivery = None
+            elif delivery and delivery.status == 'sent' and event == 'missing_documents' and template.repeat_interval_days:
                 next_reminder = (delivery.sent_at or delivery.scheduled_at) + timedelta(days=template.repeat_interval_days)
                 if next_reminder <= timezone.now():
                     payload['repeat_of'] = delivery.pk
@@ -653,15 +703,19 @@ def schedule_group_notifications(group, event):
                 if previous:
                     scheduled_at = max(scheduled_at, (previous.sent_at or previous.scheduled_at) + timedelta(days=template.repeat_interval_days))
             if delivery is None:
+                if not allow_new_delivery:
+                    continue
                 delivery = NotificationDelivery.objects.create(
                     template=template, group=group, recipient=recipient, scheduled_at=scheduled_at, payload=payload,
                 )
                 deliveries.append(delivery)
-            elif delivery.status == 'scheduled' and (
-                (template.days_before and recipient_date and delivery.scheduled_at != scheduled_at)
-                or delivery.payload != payload
-            ):
-                delivery.scheduled_at = scheduled_at
-                delivery.payload = payload
-                delivery.save(update_fields=['scheduled_at', 'payload'])
+            elif delivery.status == 'scheduled':
+                if not allow_new_delivery:
+                    # A silent edit may clean up reminders, but cannot make them due earlier.
+                    scheduled_at = max(scheduled_at, delivery.scheduled_at)
+                if ((template.days_before and recipient_date and delivery.scheduled_at != scheduled_at)
+                        or delivery.payload != payload):
+                    delivery.scheduled_at = scheduled_at
+                    delivery.payload = payload
+                    delivery.save(update_fields=['scheduled_at', 'payload'])
     return deliveries

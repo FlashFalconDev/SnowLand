@@ -29,6 +29,7 @@ export interface BankMatch {
   order_created_date: string
   first_lesson_date: string | null
   changes: BankChange[]
+  blocked_reasons?: { code: string; detail: string }[]
   flags: BankFlag[]
   flag_labels: string[]
   /** A non-reverted apply of this exact bank row (date + amount + row number) already exists on the payment. */

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 import AmendmentNoticeStatus from '../../components/AmendmentNoticeStatus'
-import { confirmOrderAmendment, fetchOrderAmendmentOptions, previewOrderAmendment, type Order, type OrdersPage, type OrderAmendmentCourse, type OrderAmendmentEditorItem, type OrderAmendmentItem, type OrderAmendmentQuote, type OrderAmendmentResortChange, type OrderAmendmentResult, type PreservedAmendmentBalance } from '../api/orders'
+import { confirmOrderAmendment, fetchOrderAmendmentOptions, previewOrderAmendment, type Order, type OrdersPage, type OrderAmendmentCoachConflict, type OrderAmendmentCourse, type OrderAmendmentEditorItem, type OrderAmendmentItem, type OrderAmendmentQuote, type OrderAmendmentResortChange, type OrderAmendmentResult, type PreservedAmendmentBalance } from '../api/orders'
 import { confirmPartialCancellation, previewPartialCancellation, type PartialCancellationQuote } from '../api/orders'
 
 const field='mt-1 min-h-11 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 disabled:opacity-50 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100'
@@ -57,8 +57,27 @@ function selectTemplate(
   return { ...next, start_time: start, end_time: end }
 }
 
+const coachConflictLabels: Record<string, string> = {
+  other_booking: '教練已有其他課程',
+  same_order_booking: '同訂單其他組已占用',
+  staff_link_hold: '代客保留時段',
+  on_leave: '教練已有核准假別',
+  overlapping_lessons: '同組課程時段重疊',
+}
+
+function coachConflictMessage(message: string, details: OrderAmendmentCoachConflict[] = []): string {
+  const timeLabel = (time: string) => time.replace(/^(\d{2}:\d{2}):00$/, '$1')
+  return [message, ...details.map(lesson => {
+    const reasons = lesson.reason_codes.map(code => coachConflictLabels[code] ?? '時段衝突').join('、')
+    return `第 ${lesson.lesson_number} 堂｜${lesson.date} ${timeLabel(lesson.start_time)}–${timeLabel(lesson.end_time)}｜${reasons}`
+  })].join('\n')
+}
+
 function errorMessage(e:any):string {
   const body=e?.response?.data
+  if (Array.isArray(body?.coach_conflicts)) {
+    return coachConflictMessage(body.detail ?? body.changes ?? '指定教練無法接課', body.coach_conflicts)
+  }
   if(body?.changes && typeof body.changes === 'object') {
     const messages = (value: unknown): string[] => value && typeof value === 'object'
       ? Object.values(value).flatMap(messages)
@@ -130,7 +149,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
   const [quote,setQuote]=useState<OrderAmendmentQuote|null>(null),[result,setResult]=useState<OrderAmendmentResult|null>(null)
   const [reason,setReason]=useState(''),[reviewed,setReviewed]=useState(false),[reschedule,setReschedule]=useState(false)
   const [pending,setPending]=useState(false),[error,setError]=useState(''),[uncertain,setUncertain]=useState(false)
-  const [operationsReviewed,setOperationsReviewed]=useState(false)
+  const [operationsReviewed,setOperationsReviewed]=useState(false),[notifyCustomer,setNotifyCustomer]=useState(false)
   const [cancellingGroup, setCancellingGroup] = useState(false)
   const [cancellationQuote, setCancellationQuote] = useState<PartialCancellationQuote | null>(null)
   const [refund, setRefund] = useState('')
@@ -138,6 +157,10 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
   const [originalFee, setOriginalFee] = useState({ amount: '', reason: '' })
   const key=useRef(crypto.randomUUID()),busy=useRef(false),dialog=useRef<HTMLDivElement>(null),qc=useQueryClient()
   const item=data?.items.find(row=>row.reservation_id===selected)
+  const reconciledAddition = item?.lesson_sources !== undefined && Boolean(draft?.courses.some(course => course.booking_id === null))
+  const sourceSelectionIncomplete = reconciledAddition && Boolean(!item?.lesson_source_token || item?.lesson_source_error || draft?.courses.some(course =>
+    course.booking_id === null && item?.lesson_sources?.some(member =>
+      !member.options.some(source => course.source_origin_ids?.includes(source.id)))))
   const resortBlockedReason = item?.resort_blocked_reason
   const resortPaymentBlocked = !item?.resort_options?.length && (
     resortBlockedReason === '請先核對付款、退款或結清原有差額，再更換雪場' ||
@@ -195,7 +218,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
   useEffect(()=>{const focus=document.activeElement as HTMLElement|null,overflow=document.body.style.overflow;document.body.style.overflow='hidden';dialog.current?.focus();return()=>{document.body.style.overflow=overflow;focus?.focus()}},[])
   useEffect(()=>{if(result)dialog.current?.focus()},[result])
   const invalidateQuote=()=>{setQuote(null);setReviewed(false);setOperationsReviewed(false);setError('');key.current=crypto.randomUUID()}
-  const choose=(id:number)=>{const row=data?.items.find(value=>value.reservation_id===id);if(!row)return;setSelected(id);setDraft(initialDraft(row));setNegotiation(null);setOriginalFee({ amount: '', reason: '' });invalidateQuote()}
+  const choose=(id:number)=>{const row=data?.items.find(value=>value.reservation_id===id);if(!row)return;setSelected(id);setDraft(initialDraft(row));setNotifyCustomer(false);setNegotiation(null);setOriginalFee({ amount: '', reason: '' });invalidateQuote()}
   const edit=(patch:Partial<OrderAmendmentItem>)=>{setDraft(value=>value?{...value,replacement_coach_id:undefined,...patch}:value);invalidateQuote()}
   const editNegotiation=(next:typeof negotiation)=>{setNegotiation(next);invalidateQuote()}
   const choosePriceMode=(mode:'preserve'|'reprice'|'negotiate')=>{
@@ -243,7 +266,8 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
   const addCourse=()=>{
     if(!draft)return
     const last=draft.courses[draft.courses.length-1]
-    edit({courses:[...draft.courses,{booking_id:null,template_id:last?.template_id||0,date:'',start_time:last?.start_time||'',end_time:last?.end_time||''}]})
+    edit({lesson_source_token:item?.lesson_source_token,
+      courses:[...draft.courses,{booking_id:null,template_id:last?.template_id||0,date:'',start_time:last?.start_time||'',end_time:last?.end_time||''}]})
   }
   const removeCourse=(index:number)=>{
     if(!draft||draft.courses.length<2)return
@@ -253,6 +277,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
   const preview=async(nextDraft = draft)=>{
     if(!nextDraft||busy.current||preserveConflict||negotiationInvalid||originalFeeInvalid)return
     if(nextDraft.courses.some(course=>!course.template_id||!course.date||!course.start_time||!course.end_time)){setError('請填完每堂課的模板、日期和時間。');return}
+    if(sourceSelectionIncomplete){setError('請逐一核對每堂新增課程的學員來源。');return}
     const counts=Object.values(nextDraft.ability_level_counts||{}).reduce((a,b)=>a+b,0)
     if(counts!==nextDraft.number_of_people){setError('各程度人數加總必須等於新的人數。');return}
     if((nextDraft.retained_member_ids?.length||0)>(nextDraft.number_of_people||0)){setError('請取消勾選退出學員，保留人數不能超過新的人數。');return}
@@ -268,7 +293,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     if(!draft||!quote?.quote_token||negotiationInvalid||originalFeeInvalid||quote.items?.some(row=>row.coach_availability?.blocked)||!reviewed||!reason.trim()||busy.current||(requiresOperationsReview&&!operationsReviewed))return
     busy.current=true;setPending(true);setError('')
     try{
-      const saved=await confirmOrderAmendment(orderId,{changes:[withFeeInputs(draft)],quote_token:quote.quote_token,request_key:key.current,reason:reason.trim(),confirmed:true,reschedule,resort_operations_reviewed:operationsReviewed})
+      const saved=await confirmOrderAmendment(orderId,{changes:[withFeeInputs(draft)],quote_token:quote.quote_token,request_key:key.current,reason:reason.trim(),confirmed:true,reschedule,resort_operations_reviewed:operationsReviewed,notify_customer:notifyCustomer})
       setResult(saved)
       setUncertain(false)
       const updated = saved.order
@@ -304,7 +329,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     try {
       setResult(await confirmPartialCancellation(orderId, {
         reservation_id: item.reservation_id, refund_amount: cancellationQuote.refund_amount,
-        quote_token: cancellationQuote.quote_token, reason: reason.trim(), request_key: key.current,
+        quote_token: cancellationQuote.quote_token, reason: reason.trim(), request_key: key.current, notify_customer: notifyCustomer,
       }))
       setUncertain(false)
       for (const query of ['orders', 'bookings', 'group-candidates', 'dashboard']) {
@@ -337,7 +362,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
         </section>:<>
           <label className="block text-sm font-medium">要修改哪一組課程？<select className={field} value={selected||''} disabled={pending||uncertain||cancellingGroup||!data?.items.some(row=>!row.blocked_reason)} onChange={event=>choose(Number(event.target.value))}><option value="">請選擇課程</option>{data?.items.map((row, index)=><option key={row.reservation_id} value={row.reservation_id} disabled={!!row.blocked_reason}>課程 #{index + 1} · {row.resort}／{row.course_type} · {row.number_of_people}人{row.blocked_reason?`（${row.blocked_reason}）`:''}</option>)}</select></label>
           {item && !cancellingGroup && <button type="button" className={button} disabled={pending || uncertain} onClick={() => {
-            setCancellingGroup(true); setReason(''); setReviewed(false)
+            setCancellingGroup(true); setNotifyCustomer(false); setReason(''); setReviewed(false)
             key.current = crypto.randomUUID()
             return previewCancellation()
           }}>取消此組，保留其他課程</button>}
@@ -360,6 +385,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
               onChange={event => { setRefund(event.target.value); setReviewed(false) }} /></label>
             <label className="block">取消及退費原因（必填）<textarea className={field} maxLength={1000} value={reason} disabled={pending || uncertain}
               onChange={event => { setReason(event.target.value); setReviewed(false) }} /></label>
+            <label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" checked={notifyCustomer} disabled={pending||uncertain} onChange={event=>setNotifyCustomer(event.target.checked)}/>通知客人（勾選才會寄 Email 給客人；站內通知照舊保留）</label>
             <label className="flex min-h-11 items-center gap-3"><input type="checkbox" checked={reviewed} disabled={!canConfirmCancellation || pending || uncertain}
               onChange={event => setReviewed(event.target.checked)} />已核對取消組、保留課程與待退差額</label>
           </section>}
@@ -458,6 +484,31 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
                     }/>
                   </label>
                 )}</div>
+                {course.booking_id === null && item.lesson_sources !== undefined && <fieldset className="space-y-3 rounded-lg border border-violet-300 p-3 text-sm dark:border-violet-700">
+                  <legend className="font-semibold">核對本堂學員來源</legend>
+                  <p>每位學員選擇一筆已核實的原始堂次。新堂須另行完成保險資料及聲明書，原堂文件留存。</p>
+                  {item.lesson_source_error ? <p role="alert">{item.lesson_source_error}</p> : <>
+                    <p role="status">尚待核對 {item.lesson_sources.filter(member => !member.options.some(source =>
+                      course.source_origin_ids?.includes(source.id))).length} 位學員</p>
+                    {item.lesson_sources.map(member => {
+                      const selectedSource = member.options.find(source => course.source_origin_ids?.includes(source.id))
+                      return <fieldset key={member.logical_member_id} className="space-y-2 rounded-lg border border-gray-200 p-2 dark:border-gray-600">
+                        <legend className="font-medium">{member.name}（學員 #{member.logical_member_id}）· {selectedSource ? '已核對' : '尚未核對'}</legend>
+                        {member.options.map(source => <label key={source.id} className="flex min-h-11 items-center gap-3 rounded-md bg-white p-2 dark:bg-gray-800">
+                          <input type="radio" name={`lesson-source-${index}-${member.logical_member_id}`} value={source.id}
+                            checked={selectedSource?.id === source.id} onChange={() => {
+                              const ids = (course.source_origin_ids ?? []).filter(id => !member.options.some(row => row.id === id))
+                              edit({courses: draft.courses.map((row, i) => i === index ? {...row, source_origin_ids: [...ids, source.id]} : row)})
+                            }}/>
+                          <span className="min-w-0">
+                            {source.date} · 原組 #{source.original_reservation_id}
+                            <span className="block text-xs">學員 #{source.original_member_id} {source.name} {source.masked_number}</span>
+                          </span>
+                        </label>)}
+                      </fieldset>
+                    })}
+                  </>}
+                </fieldset>}
                 <button type="button" className={button} disabled={draft.courses.length < 2 || (!!original && !original.can_remove)} onClick={() => removeCourse(index)}>移除這堂課</button>
               </section>
             })}
@@ -488,8 +539,9 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
                 <input type="checkbox" checked={draft.reprice_coach_fee??false} onChange={event=>edit({reprice_coach_fee:event.target.checked})}/>
                 <span>另計指定教練費差額 <span className="block text-xs text-gray-500 dark:text-gray-400">用原指定費與新指定費相減。只改時間與教練時沿用其餘原價。</span></span>
               </label>}
-            {!target&&<label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" checked={reschedule} onChange={event=>{setReschedule(event.target.checked);setReviewed(false)}}/>沒有保留教練時，嘗試依新條件自動排課</label>}
+            {!target&&<label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" checked={reschedule} onChange={event=>{setReschedule(event.target.checked);setReviewed(false)}}/>{reconciledAddition?'沒有保留教練時，嘗試將全部堂次排給原組同一位教練':'沒有保留教練時，嘗試依新條件自動排課'}</label>}
             <label className="block text-sm">修改原因（必填）<textarea className={field} maxLength={1000} value={reason} onChange={event=>{setReason(event.target.value);setReviewed(false)}}/></label>
+            <label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" checked={notifyCustomer} disabled={pending||uncertain} onChange={event=>setNotifyCustomer(event.target.checked)}/>通知客人（勾選才會寄 Email 給客人；站內通知照舊保留）</label>
           </fieldset>}
           {!!quote?.closure_warnings?.length && <div role="status" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-100">
             <p className="font-semibold">新時段已暫停前台接單，仍可保存行政修改。</p>
@@ -513,7 +565,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
             {quote.settlement&&<p className="text-xs leading-6">台幣計價基準：原 {money(quote.previous_total)} → 新 {money(quote.new_total)}；沿用訂單匯率1 TWD＝{quote.settlement.rate} {quote.settlement.currency}。差額以原幣收退。</p>}
             {keepsOriginalPrice&&!quote.negotiated_difference&&<p className="text-sm font-semibold">沿用原應收，本次價差 NT$0</p>}
             {coachAvailability && <div role={coachAvailability.blocked ? 'alert' : 'status'} className="space-y-2 rounded-lg border border-amber-400 p-3 text-sm">
-              <p>{coachAvailability.message}</p>
+              <p className="whitespace-pre-wrap">{coachConflictMessage(coachAvailability.message, coachAvailability.coach_conflicts)}</p>
               {coachAvailability.candidates.length > 0 && <label className="block">可排候補教練
                 <select className={field} value="" disabled={pending || uncertain} onChange={event => chooseReplacement(Number(event.target.value))}>
                   <option value="">請選擇候補教練</option>
@@ -551,13 +603,13 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
       <footer className="flex flex-wrap justify-end gap-2 border-t border-gray-200 p-4 dark:border-gray-700"><button className={button} disabled={pending||uncertain} onClick={onClose}>{result?'完成':'關閉'}</button>
         {!result && (cancellingGroup ? <>
           <button className={button} disabled={pending || uncertain} onClick={() => {
-            setCancellingGroup(false); setCancellationQuote(null); setError(''); setReviewed(false); setReason('')
+            setCancellingGroup(false); setNotifyCustomer(false); setCancellationQuote(null); setError(''); setReviewed(false); setReason('')
           }}>返回修改課程</button>
           <button className={button} disabled={pending || uncertain || (cancellationQuote !== null && !refundFits)}
             onClick={() => previewCancellation(cancellationQuote ? refundAmount ?? undefined : undefined)}>{pending ? '處理中…' : '重新試算退費'}</button>
           <button className={`${button} border-red-600 bg-red-600 text-white`} disabled={pending || !canConfirmCancellation || !reviewed || !reason.trim()}
             onClick={saveCancellation}>{uncertain ? '以相同識別碼查詢／重試' : '確認只取消此組'}</button>
-        </> : <><button className={button} disabled={pending||!draft||uncertain||preserveConflict||negotiationInvalid||originalFeeInvalid||designatedWithoutCoach(draft)} onClick={()=>preview()}>{pending?'處理中…':'預覽差額'}</button><button className={`${button} border-violet-600 bg-violet-600 text-white`} disabled={pending||!quote?.quote_token||negotiationInvalid||originalFeeInvalid||coachAvailability?.blocked||!reviewed||!reason.trim()||(requiresOperationsReview&&!operationsReviewed)} onClick={confirm}>{uncertain?'以相同識別碼查詢／重試':'確認保存修改'}</button></>)}
+        </> : <><button className={button} disabled={pending||!draft||uncertain||sourceSelectionIncomplete||preserveConflict||negotiationInvalid||originalFeeInvalid||designatedWithoutCoach(draft)} onClick={()=>preview()}>{pending?'處理中…':'預覽差額'}</button><button className={`${button} border-violet-600 bg-violet-600 text-white`} disabled={pending||!quote?.quote_token||sourceSelectionIncomplete||negotiationInvalid||originalFeeInvalid||coachAvailability?.blocked||!reviewed||!reason.trim()||(requiresOperationsReview&&!operationsReviewed)} onClick={confirm}>{uncertain?'以相同識別碼查詢／重試':'確認保存修改'}</button></>)}
       </footer>
     </div>
   </div>

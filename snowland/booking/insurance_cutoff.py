@@ -8,6 +8,7 @@ from Client.tenant_settings import insurance_cutoff_days
 
 from .insurance_identity import identity_deductions
 from .models import MemberCourseDocumentRevision
+from .lesson_member_origins import evidence_dates, live_origins
 
 
 INSURANCE_CUTOFF_MESSAGE = '已超過加保截止時間，無法新增保險。'
@@ -46,7 +47,11 @@ def preserve_insurance_intake(member, answers):
 
 
 def _course_insurance_history(member_id):
-    return MemberCourseDocumentRevision.objects.live().filter(
+    from django.db.models import Q
+
+    linked = live_origins().filter(original_member_id=OuterRef('member_id'))
+    return MemberCourseDocumentRevision.all_objects.filter(
+        Q(MemberCourseDocumentRevision.live_filter()) | Q(is_deleted=False, revision__is_deleted=False) & Exists(linked),
         member_id=member_id, snapshot__insurance_processing_status__in=STARTED_STATUSES,
     )
 
@@ -71,7 +76,7 @@ def insurance_intake_closed(member, cutoff, *, dates=None):
     if _has_current_intake_evidence(member):
         return False
     if dates is None:
-        dates = insurance_course_dates(member.reservation)
+        dates = evidence_dates(member)
     if not dates or min(dates) > cutoff:
         return False
     return not insurance_history_exists(member)

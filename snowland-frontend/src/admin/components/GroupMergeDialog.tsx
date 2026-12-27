@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import type { GroupMergeTarget } from '../api/orders'
+import type { GroupMergeTarget, GroupMemberPair, GroupMemberReconcilePreview } from '../api/orders'
+import GroupMemberReconcilePanel from './GroupMemberReconcilePanel'
 import { useAdminDialog } from '../hooks/useAdminDialog'
 import {
   GROUP_MERGE_CONFIRM_LINES, SAME_COACH_CONFIRM_LINES, eligibleGroupMergeTargets, groupMergeTargetOk, groupMergeTargetReason,
@@ -12,13 +13,16 @@ interface Props {
   busy: boolean
   error: string
   onConfirm: (targetId: number, mode: GroupMergeChoice) => void
+  reconcilePreview?: GroupMemberReconcilePreview
+  onPreviewReconcile?: (targetId: number) => void
+  onConfirmReconcile?: (preview: GroupMemberReconcilePreview, pairs: GroupMemberPair[]) => void
   /** 切換模式時通知外層清掉上一個模式留下的錯誤訊息。 */
   onClearError: () => void
   onClose: () => void
 }
 
 /** 併入同組：選目標 → 看後果 → 手動確認。不自動送出、不自動重試。 */
-export default function GroupMergeDialog({ sourceLabel, targets, busy, error, onConfirm, onClearError, onClose }: Props) {
+export default function GroupMergeDialog({ sourceLabel, targets, busy, error, onConfirm, onClearError, onClose, reconcilePreview, onPreviewReconcile, onConfirmReconcile }: Props) {
   const dialog = useAdminDialog(true, busy, onClose)
   const [targetId, setTargetId] = useState<number | null>(null)
   const [mode, setMode] = useState<GroupMergeChoice>('merge')
@@ -32,7 +36,7 @@ export default function GroupMergeDialog({ sourceLabel, targets, busy, error, on
     <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/40 p-4">
       <section ref={node => { dialog.current = node }} role="dialog" aria-modal="true" aria-labelledby="group-merge-title"
         aria-busy={busy} tabIndex={-1}
-        className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-xl bg-white p-5 shadow-xl dark:bg-gray-800 dark:text-gray-100">
+        className={`max-h-[90vh] w-full ${reconcilePreview ? 'max-w-2xl' : 'max-w-lg'} overflow-y-auto rounded-xl bg-white p-5 shadow-xl dark:bg-gray-800 dark:text-gray-100`}>
         <h2 id="group-merge-title" className="text-base font-semibold">{mode === 'merge' ? '併入同組' : '只統一教練'}：{sourceLabel}</h2>
         <div className="mt-3 flex gap-2">
           {modeButton('merge', '併入同組')}
@@ -48,16 +52,20 @@ export default function GroupMergeDialog({ sourceLabel, targets, busy, error, on
             <li key={target.id} className="rounded-lg border border-gray-200 p-3 text-sm dark:border-gray-700">
               <label className="flex items-start gap-2">
                 <input type="radio" name="group-merge-target" disabled={!groupMergeTargetOk(target, mode) || busy}
-                  checked={targetId === target.id} onChange={() => setTargetId(target.id)} className="mt-1" />
+                  checked={targetId === target.id} onChange={() => { setTargetId(target.id); onClearError() }} className="mt-1" />
                 <span>
                   {target.label}{target.coach ? `（教練：${target.coach}）` : '（未排教練）'}
                   {!groupMergeTargetOk(target, mode) && <span className="block text-xs text-red-700 dark:text-red-300">{mode === 'merge' ? '不能併入' : '不能統一教練'}：{groupMergeTargetReason(target, mode)}</span>}
                 </span>
               </label>
+              {mode === 'merge' && target.reconcile_required && onPreviewReconcile && <button type="button" disabled={busy}
+                onClick={() => { setTargetId(null); onPreviewReconcile(target.id) }} className="mt-2 min-h-11 rounded-lg border border-blue-600 px-3 font-medium text-blue-700 disabled:opacity-50 dark:text-blue-200">核對學員</button>}
             </li>
           ))}
         </ul>
-        {eligible.length === 0 && <p className="mt-3 text-sm text-amber-800 dark:text-amber-200">{mode === 'merge' ? '這張訂單沒有可併入的課程。' : '這張訂單沒有可統一教練的課程。'}</p>}
+        {eligible.length === 0 && !targets.some(target => mode === 'merge' && target.reconcile_required) && <p className="mt-3 text-sm text-amber-800 dark:text-amber-200">{mode === 'merge' ? '這張訂單沒有可併入的課程。' : '這張訂單沒有可統一教練的課程。'}</p>}
+        {mode === 'merge' && reconcilePreview && onPreviewReconcile && onConfirmReconcile && <GroupMemberReconcilePanel key={reconcilePreview.token} preview={reconcilePreview} busy={busy}
+          onPreview={() => onPreviewReconcile(reconcilePreview.groups[1].reservation_id)} onConfirm={pairs => onConfirmReconcile(reconcilePreview, pairs)} />}
         {targetId !== null && <ul className="mt-3 list-disc space-y-1 pl-5 text-xs leading-5 text-gray-700 dark:text-gray-200">
           {(mode === 'merge' ? GROUP_MERGE_CONFIRM_LINES : SAME_COACH_CONFIRM_LINES).map(line => <li key={line}>{line}</li>)}
         </ul>}

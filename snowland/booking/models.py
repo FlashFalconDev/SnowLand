@@ -1,4 +1,4 @@
-from django.db import models
+from django.db import models, transaction
 from django.core.validators import MaxValueValidator
 from multiselectfield import MultiSelectField
 from django.dispatch import receiver
@@ -148,6 +148,7 @@ class ReservationGroup(SoftDeleteModel):
             return next(iter(self.payments_by_recency), None)
         return self.payments.live().order_by('-created_at', '-pk').first()
 
+    @transaction.atomic
     def save(self, *args, **kwargs):
         super().save(*args, **kwargs)
         if not self.order_number:
@@ -466,7 +467,7 @@ class LearnerProfile(models.Model):
 
 class ActiveMemberDetailManager(SoftDeleteManager):
     def get_queryset(self):
-        return super().get_queryset().filter(is_active=True)
+        return super().get_queryset().filter(is_active=True, lesson_source__isnull=True)
 
 
 class MemberDetail(SoftDeleteModel):
@@ -487,6 +488,12 @@ class MemberDetail(SoftDeleteModel):
 
     user = models.ForeignKey(User, on_delete=models.CASCADE, blank=True, null=True)
     learner = models.ForeignKey(LearnerProfile, on_delete=models.SET_NULL, null=True, blank=True, related_name='course_places')
+    # Added lessons in reconciled reservations have independent document records.
+    # Only the original logical places count towards the reservation's roster.
+    lesson_source = models.ForeignKey(
+        'LessonMemberOrigin', on_delete=models.PROTECT, null=True, blank=True, editable=False,
+        related_name='additional_lesson_members',
+    )
     # 與哪個 Reservation 關聯？（若整筆預約有多個學員，就一對多）
     reservation = models.ForeignKey(
         "Reservation",  # 你的 Reservation 模型所在app的命名空間
@@ -772,6 +779,30 @@ class Payment(SoftDeleteModel):
     created_at = models.DateTimeField(auto_now_add=True, verbose_name='建立時間')
     updated_at = models.DateTimeField(auto_now=True, verbose_name='更新時間')
 
+    def save(self, *args, **kwargs):
+        from django.db import router
+        from booking.payment_confirmation_fields import recipient_identity, withdraw_if_changed
+
+        update_fields = kwargs.get('update_fields')
+        if update_fields is not None and not {'DataJSON', 'is_deleted', 'reservation_group', 'reservation_group_id'}.intersection(update_fields):
+            return super().save(*args, **kwargs)
+        using = kwargs.get('using') or router.db_for_write(type(self), instance=self)
+        with transaction.atomic(using=using):
+            previous_group_id = (
+                type(self).all_objects.using(using).filter(pk=self.pk)
+                .values_list('reservation_group_id', flat=True).first()
+                if self.pk else None
+            )
+            groups = list(ReservationGroup.all_objects.using(using).select_for_update().filter(
+                pk__in={self.reservation_group_id, previous_group_id},
+            ).order_by('pk'))
+            before = {group.pk: recipient_identity(group) for group in groups}
+            result = super().save(*args, **kwargs)
+            for group in groups:
+                if recipient_identity(group) != before[group.pk]:
+                    withdraw_if_changed(group=group.pk)
+            return result
+
     def __str__(self):
         return f"付款單#{self.pk} - 預約{self.reservation_group} - 狀態: {self.get_status_display()}"
 
@@ -925,6 +956,28 @@ class OrderRevision(SoftDeleteModel):
         ]
 
 
+class LessonMemberOrigin(models.Model):
+    """A versioned link from a logical course place to its original lesson evidence.
+
+    Booking IDs survive a reservation transfer. Historical links are retained when
+    the same booking is transferred again. No personal form data is copied here.
+    """
+
+    revision = models.ForeignKey(OrderRevision, on_delete=models.PROTECT, related_name='lesson_member_origins')
+    booking = models.ForeignKey(Booking, on_delete=models.PROTECT, related_name='member_origins')
+    logical_member = models.ForeignKey(MemberDetail, on_delete=models.PROTECT, related_name='logical_lesson_origins')
+    original_member = models.ForeignKey(MemberDetail, on_delete=models.PROTECT, related_name='original_lesson_origins')
+    original_reservation = models.ForeignKey(Reservation, on_delete=models.PROTECT, related_name='original_lesson_members')
+    evidence_kind = models.CharField(max_length=32)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['revision', 'booking', 'logical_member'], name='sl_origin_revision_lesson_seat'),
+            models.UniqueConstraint(fields=['revision', 'booking', 'original_member'], name='sl_origin_revision_lesson_original'),
+        ]
+        indexes = [models.Index(fields=['booking', 'revision'], name='sl_origin_lesson_revision')]
+
+
 class OrderAmendment(SoftDeleteModel):
     soft_delete_parents = ('group', 'revision', 'revision__group',)
     NEGOTIATED_RESORT_DIFFERENCE = 'resort_negotiated_difference'
@@ -1060,9 +1113,41 @@ class NotificationTemplate(models.Model):
     days_before = models.IntegerField(default=0, help_text='課前幾天；事件立即發送請填 0')
     repeat_interval_days = models.PositiveSmallIntegerField(default=0, validators=[MaxValueValidator(365)], help_text='資料未完成時每隔幾天提醒；0 為只提醒一次')
     course_templates = models.ManyToManyField('Coursekit.CourseTemplate', blank=True, related_name='notification_templates')
+    show_order_number = models.BooleanField(default=False, db_default=False, help_text='只用於付款完成 Email：顯示訂單號碼')
+    show_customer_name = models.BooleanField(default=False, db_default=False, help_text='只用於付款完成 Email：確認是收件人本人時顯示姓名')
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+
+class PaymentRecipientNameConfirmation(models.Model):
+    """School staff's explicit, per-order confirmation that a name belongs to the actual payment Email recipient.
+
+    Nothing creates this row automatically. It only counts while the name and address it recorded still match
+    the order's current candidate name and computed recipient address; deleting it withdraws the confirmation.
+    """
+    group = models.OneToOneField(ReservationGroup, on_delete=models.CASCADE, related_name='payment_recipient_name_confirmation')
+    confirmed_name = models.CharField(max_length=150)
+    confirmed_address = models.CharField(max_length=254)
+    # Where that address came from (payment contact / booking contact / order account): a different basis is a different recipient claim.
+    confirmed_address_source = models.CharField(max_length=20, blank=True, default='')
+    # The order account the staff actually checked: a different account on the same address/name never inherits it.
+    confirmed_user = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    confirmed_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    confirmed_at = models.DateTimeField(default=timezone.now)
+    # Set the first time anything it covers is seen to differ; changing the data back never revives it, only a new confirmation.
+    invalidated_at = models.DateTimeField(null=True, blank=True)
+
+
+class PaymentRecipientIdentityVersion(models.Model):
+    """Counter bumped by every write that can change who receives an order's payment Email.
+
+    The back-office screen carries it; a confirmation is accepted only against the same value. Unlike comparing name
+    and address, it also catches an account swapped for a look-alike and a change that was written and written back.
+    """
+    # Account writes bump the version without taking the order row after locking the account.
+    group = models.OneToOneField(ReservationGroup, on_delete=models.CASCADE, related_name='+', db_constraint=False)
+    epoch = models.BigIntegerField(default=0)
 
 
 class NotificationDelivery(SoftDeleteModel):
@@ -1108,6 +1193,15 @@ class CourseEvaluation(SoftDeleteModel):
     completed_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    @classmethod
+    def live_filter(cls, relation=''):
+        from .lesson_member_origins import live_origins
+
+        prefix = f'{relation}__' if relation else ''
+        linked = live_origins().filter(booking_id=models.OuterRef(f'{prefix}booking_id'),
+                                       original_member_id=models.OuterRef(f'{prefix}member_id'))
+        return super().live_filter(relation) | (models.Q(**{f'{prefix}is_deleted': False}) & models.Exists(linked))
 
     class Meta(SoftDeleteModel.Meta):
         unique_together = ('booking', 'member')

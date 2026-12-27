@@ -16,8 +16,9 @@ class AmendmentNotificationTests(TestCase):
         fixtures.OrderAmendmentConfirmTests.setUp(self)
         self.manager.email='qa-notice@example.test';self.manager.save(update_fields=['email'])
 
-    def confirm(self):
+    def confirm(self,notify=True):
         body=fixtures.OrderAmendmentConfirmTests.body(self)
+        body['notify_customer']=notify
         response=self.api.post(self.url_confirm,body,format='json')
         self.assertEqual(response.status_code,201,getattr(response,'data',None))
         return body,response,OrderAmendment.objects.get()
@@ -56,6 +57,44 @@ class AmendmentNotificationTests(TestCase):
         self.assertEqual(response.data['data']['notification']['email'],'not_configured')
         self.assertEqual(NotificationDelivery.objects.count(),1)
         transport.assert_not_called()
+
+    @patch('booking.scheduler.send_gmail',return_value='ok')
+    def test_default_and_unchecked_send_no_mail_and_leave_no_dispatchable_row(self,transport):
+        body=fixtures.OrderAmendmentConfirmTests.body(self)
+        self.assertNotIn('notify_customer',body)  # parameter omitted == do not notify
+        response=self.api.post(self.url_confirm,body,format='json')
+        self.assertEqual(response.status_code,201,getattr(response,'data',None))
+        self.assertEqual(response.data['data']['notification']['email'],'not_requested')
+        self.assertEqual(response.data['data']['notification']['in_app'],'sent')
+        self.assertEqual(NotificationDelivery.objects.filter(template__channel='in_app',status='sent').count(),1)
+        self.assertFalse(NotificationDelivery.objects.filter(template__channel='email').exists())
+        self.assertEqual(dispatch_pending_amendment_notices(),(0,0))
+        transport.assert_not_called()
+
+    @patch('booking.scheduler.send_gmail',return_value='ok')
+    def test_explicit_false_sends_no_mail(self,transport):
+        _,response,_=self.confirm(notify=False)
+        self.assertEqual(response.data['data']['notification']['email'],'not_requested')
+        self.assertFalse(NotificationDelivery.objects.filter(template__channel='email').exists())
+        self.assertEqual(dispatch_pending_amendment_notices(),(0,0))
+        transport.assert_not_called()
+
+    @patch('booking.scheduler.send_gmail',return_value='ok')
+    def test_replay_cannot_change_first_choice(self,transport):
+        body,_,_=self.confirm(notify=False)
+        replay=self.api.post(self.url_confirm,{**body,'notify_customer':True},format='json')
+        self.assertEqual(replay.status_code,200,getattr(replay,'data',None))
+        self.assertFalse(NotificationDelivery.objects.filter(template__channel='email').exists())
+        self.assertEqual(dispatch_pending_amendment_notices(),(0,0))
+        transport.assert_not_called()
+
+    @patch('booking.scheduler.send_gmail',return_value='ok')
+    def test_replay_with_false_after_checked_does_not_send_again_or_conflict(self,transport):
+        body,_,_=self.confirm(notify=True)
+        replay=self.api.post(self.url_confirm,{**body,'notify_customer':False},format='json')
+        self.assertEqual(replay.status_code,200,getattr(replay,'data',None))
+        self.assertEqual(NotificationDelivery.objects.filter(template__channel='email',status='sent').count(),1)
+        self.assertEqual(transport.call_count,1)
 
     def queued(self):
         with patch('booking.amendment_notifications.deliver_amendment_notice'):

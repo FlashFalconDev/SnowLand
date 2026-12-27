@@ -56,7 +56,7 @@ assert.equal(padDisabled(),false,'全部滿足後按鈕可按')
 
 // 改姓名會取消同意：畫面必須明確告知
 assert.ok(!renderToStaticMarkup(render()).includes('已取消同意，請重新勾選'))
-input('被保險人姓名（與證件一致）').props.onChange({target:{value:'新名字'}})
+input('被保險人中文姓名（與證件一致）').props.onChange({target:{value:'新名字'}})
 const html=renderToStaticMarkup(render())
 assert.ok(html.includes('已取消同意，請重新勾選'),'重置同意時要明確顯示提示')
 assert.ok(missingText().includes('勾選'),'重置後清單列出勾選同意')

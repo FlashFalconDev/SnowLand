@@ -13,6 +13,12 @@ export default defineConfig(({ mode }) => {
   const apiTarget = process.env.VITE_API_TARGET || env.VITE_API_TARGET || 'http://127.0.0.1:8999'
   return {
     plugins: [react()],
+    define: {
+      // This build mode runs only an isolated synthetic loader. Normal builds are off.
+      __SNOWLAND_GTM_PREVIEW__: mode === 'snowland-gtm-preview',
+      // Live GTM is off unless the build command itself names the container.
+      __SNOWLAND_GTM_LIVE__: mode !== 'snowland-gtm-preview' && process.env.SNOWLAND_GTM_CONTAINER === 'GTM-53Z559DD',
+    },
     // 優先讀取前端設定；沒有前端設定檔時相容舊版根目錄設定。
     envDir,
     resolve: {
