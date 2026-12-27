@@ -1481,8 +1481,18 @@ class CourseTemplateAdminSerializer(serializers.ModelSerializer):
         return attrs
 
 
+class CourseTypeDisplayOrderField(serializers.IntegerField):
+    def to_internal_value(self, data):
+        if type(data) is not int:
+            self.fail('invalid')
+        return super().to_internal_value(data)
+
+
 class CourseTypeAdminSerializer(TenantRelationValidationMixin, serializers.ModelSerializer):
     templates = CourseTemplateAdminSerializer(many=True, read_only=True)  # related_name='templates'
+    admin_display_order = CourseTypeDisplayOrderField(
+        min_value=1, max_value=2147483647, required=False, allow_null=True,
+    )
     available_resorts = serializers.PrimaryKeyRelatedField(
         many=True, queryset=Resorts.objects.all(), required=False
     )
@@ -1491,7 +1501,7 @@ class CourseTypeAdminSerializer(TenantRelationValidationMixin, serializers.Model
     class Meta:
         model = CourseType
         fields = [
-            'id', 'category', 'name', 'display_order',
+            'id', 'category', 'name', 'display_order', 'admin_display_order',
             'available_resorts', 'available_resort_names', 'templates',
         ]
         read_only_fields = ['id']
@@ -1504,6 +1514,18 @@ class CourseTypeAdminSerializer(TenantRelationValidationMixin, serializers.Model
         if not category or category.client_id != getattr(self._tenant(), 'id', None):
             raise serializers.ValidationError({'category': '不能選擇其他公司的課程大類'})
         return self._validate_tenant_relations(attrs, ['available_resorts'])
+
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        available_resorts = validated_data.pop('available_resorts', None)
+        for field, value in validated_data.items():
+            setattr(instance, field, value)
+        # Preserve fields omitted by older clients, including during concurrent edits.
+        if validated_data:
+            instance.save(update_fields=validated_data.keys())
+        if available_resorts is not None:
+            instance.available_resorts.set(available_resorts)
+        return instance
 
 
 class CourseCategoryAdminSerializer(TenantRelationValidationMixin, serializers.ModelSerializer):
