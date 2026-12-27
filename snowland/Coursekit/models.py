@@ -57,6 +57,7 @@ class CourseType(models.Model):
     category = models.ForeignKey(CourseCategory, on_delete=models.CASCADE, related_name='types', verbose_name="所屬課程大類")
     name = models.CharField(max_length=100, verbose_name="課程類型名稱", help_text="例如：初學者課程")
     display_order = models.IntegerField(default=0, verbose_name="顯示順序", help_text="數字越小，排序越前面")
+    admin_display_order = models.IntegerField(null=True, blank=True, editable=False, validators=[MinValueValidator(1)])
     
     # 多對多關係：這個課程類型可以在哪些雪場開設（只能選 category 下的雪場）
     available_resorts = models.ManyToManyField(

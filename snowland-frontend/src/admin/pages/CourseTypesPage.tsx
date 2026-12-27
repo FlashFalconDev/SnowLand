@@ -19,6 +19,7 @@ import { useNotification } from '../context'
 import PromptModal, { type PromptField } from '../components/PromptModal'
 
 const PRIMARY = '#8b5cf6'
+const MAX_TYPE_DISPLAY_ORDER = 2147483647
 const serviceTypeOptions = [
   { value: 'ski', label: '滑雪課程' },
   { value: 'photo', label: '攝影服務' },
@@ -175,13 +176,31 @@ export default function CourseTypesPage() {
     })
   }
 
-  const handleEditType = (id: number, currentName: string) => {
+  const handleEditType = (id: number, currentName: string, displayOrder: number | null | undefined) => {
     setModal({
       title: '編輯課程類型',
-      fields: [{ name: 'name', label: '類型名稱', required: true, defaultValue: currentName }],
+      fields: [
+        { name: 'name', label: '類型名稱', required: true, defaultValue: currentName },
+        {
+          name: 'admin_display_order',
+          label: '顯示序號（選填）',
+          defaultValue: displayOrder == null ? '' : String(displayOrder),
+          helper: '此頁數字越小越前，留空使用原排序。',
+        },
+      ],
+      validate: vals => {
+        const value = vals.admin_display_order.trim()
+        if (value && (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > MAX_TYPE_DISPLAY_ORDER)) {
+          return '顯示序號須為 1 到 2,147,483,647 的整數。'
+        }
+      },
       onSubmit: async (vals) => {
         try {
-          await updateType(id, { name: vals.name.trim() })
+          const nextOrder = vals.admin_display_order.trim() ? Number(vals.admin_display_order) : null
+          await updateType(id, {
+            name: vals.name.trim(),
+            ...(nextOrder !== (displayOrder ?? null) && { admin_display_order: nextOrder }),
+          })
           notify.success('已更新')
           refresh()
           setModal(null)
@@ -359,7 +378,10 @@ export default function CourseTypesPage() {
     [categories, serviceFilter],
   )
   const selectedCategory = visibleCategories.find((cat) => cat.id === selectedCategoryId) || visibleCategories[0] || null
-  const selectedTypes = selectedCategory?.types || []
+  const categoryTypes = selectedCategory?.types
+  const selectedTypes = useMemo(() => [...(categoryTypes || [])].sort(
+    (a, b) => (a.admin_display_order ?? Number.MAX_SAFE_INTEGER) - (b.admin_display_order ?? Number.MAX_SAFE_INTEGER),
+  ), [categoryTypes])
   const selectedType = selectedTypes.find((type) => type.id === selectedTypeId) || selectedTypes[0] || null
   const selectedTemplates = useMemo(
     () => [...(selectedType?.templates || [])].sort(
@@ -372,9 +394,8 @@ export default function CourseTypesPage() {
   const selectedTemplate = selectedTemplates.find((tmpl) => tmpl.id === selectedTemplateId) || null
 
   const selectCategory = (category: CourseCategory) => {
-    const firstType = (category.types || [])[0] || null
     setSelectedCategoryId(category.id)
-    setSelectedTypeId(firstType?.id || null)
+    setSelectedTypeId(null)
     setSelectedTemplateId(null)
   }
 
@@ -544,13 +565,14 @@ export default function CourseTypesPage() {
                     >
                       <div className="font-semibold text-sm">{type.name}</div>
                       <div className={`mt-1 text-xs ${active ? 'text-white/80' : 'text-gray-500 dark:text-gray-400'}`}>
-                        {(type.templates || []).length} 個課程模板
+                        {type.admin_display_order != null && <span className="mr-2">顯示序號 {type.admin_display_order}</span>}
+                        <span>{(type.templates || []).length} 個課程模板</span>
                       </div>
                     </button>
-                    {canManageCompanyStructure && <div className="flex flex-col opacity-0 group-hover:opacity-100 transition-opacity">
+                    {canManageCompanyStructure && <div className="flex flex-col transition-opacity [@media(hover:hover)]:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100">
                       <button
-                        onClick={() => handleEditType(type.id, type.name)}
-                        className="p-1.5 text-gray-400 hover:text-gray-700 dark:hover:text-gray-300 rounded"
+                        onClick={() => handleEditType(type.id, type.name, type.admin_display_order)}
+                        className="flex min-h-11 min-w-11 items-center justify-center rounded p-1.5 text-gray-400 hover:text-gray-700 dark:hover:text-gray-300 [@media(hover:hover)]:min-h-0 [@media(hover:hover)]:min-w-0"
                         title="編輯類型"
                       >
                         <Edit size={12} />
