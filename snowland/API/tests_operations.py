@@ -930,6 +930,79 @@ class OperationsTests(TestCase):
         self.assertEqual(len(deliveries), 1)
         self.assertEqual(deliveries[0].recipient, 'student@example.com')
 
+    def test_saving_already_paid_does_not_recreate_payment_email(self):
+        email = NotificationTemplate.objects.create(
+            client=self.client_tenant, name='付款 Email', event='payment_confirmed', channel='email',
+        )
+        in_app = NotificationTemplate.objects.create(
+            client=self.client_tenant, name='付款站內通知', event='payment_confirmed', channel='in_app',
+        )
+        payment = Payment.objects.create(reservation_group=self.group, user=self.user, status='paid')
+        api = APIClient()
+        api.force_authenticate(User.objects.create_superuser('payment-notice-admin', 'admin@example.test'))
+        url = f'/api/admin/snowland/orders/{self.group.pk}/'
+        payload = {'action': 'save', 'payment_status': 'paid'}
+        deliveries = NotificationDelivery.objects.filter(group=self.group)
+
+        response = api.put(url, payload, format='json')
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertFalse(deliveries.filter(template=email).exists())
+        self.assertTrue(deliveries.filter(template=in_app).exists())
+        payment.refresh_from_db()
+        self.assertNotIn('settlement_confirmations', payment.DataJSON or {})
+
+        Payment.objects.filter(pk=payment.pk).update(status='pending')
+        response = api.put(url, payload, format='json')
+
+        self.assertEqual(response.status_code, 200, response.data)
+        from booking.operations import payment_confirmation_timestamp
+
+        payment.refresh_from_db()
+        confirmation, = payment.DataJSON['settlement_confirmations']
+        scheduled = deliveries.get(template=email, status='scheduled')
+        self.assertEqual(scheduled.payload['payment_confirmed_at_us'],
+                         payment_confirmation_timestamp(datetime.fromisoformat(confirmation['confirmed_at'])))
+
+    @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
+    def test_new_payment_on_order_with_historical_payment_email_is_sent(self):
+        from booking.email_dispatch import NOT_BEFORE_ENV
+
+        cutover = timezone.now() - timedelta(hours=1)
+        old_at = cutover - timedelta(days=2)
+        template = NotificationTemplate.objects.create(
+            client=self.client_tenant, name='付款 Email', event='payment_confirmed', channel='email',
+        )
+        previous = Payment.objects.create(reservation_group=self.group, user=self.user, status='paid')
+        Payment.objects.filter(pk=previous.pk).update(created_at=old_at)
+        old = NotificationDelivery.objects.create(
+            group=self.group, template=template, recipient=self.user.email, scheduled_at=old_at,
+        )
+        NotificationDelivery.objects.filter(pk=old.pk).update(created_at=old_at)
+        new_payment = Payment.objects.create(reservation_group=self.group, user=self.user, status='pending')
+        api = APIClient()
+        api.force_authenticate(User.objects.create_superuser('new-payment-notice-admin', 'admin@example.test'))
+        url = f'/api/admin/snowland/orders/{self.group.pk}/'
+        payload = {'action': 'save', 'payment_status': 'paid'}
+
+        for _ in range(2):
+            response = api.put(url, payload, format='json')
+            self.assertEqual(response.status_code, 200, response.data)
+
+        with patch.dict('os.environ', {NOT_BEFORE_ENV: cutover.isoformat()}):
+            call_command('send_due_notification_emails')
+            call_command('send_due_notification_emails')
+
+        old.refresh_from_db()
+        new_payment.refresh_from_db()
+        self.assertEqual(new_payment.status, 'paid')
+        self.assertEqual((old.status, old.scheduled_at, old.sent_at), ('scheduled', old_at, None))
+        new = NotificationDelivery.objects.filter(
+            group=self.group, template=template, recipient=self.user.email,
+        ).exclude(pk=old.pk).get()
+        self.assertEqual(new.status, 'sent')
+        self.assertEqual(len(mail.outbox), 1)
+
     def test_order_and_payment_confirmations_ignore_course_advance_days(self):
         Payment.objects.create(
             reservation_group=self.group, user=self.user,

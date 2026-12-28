@@ -308,8 +308,16 @@ class CopyRecipientTests(TestCase):
         Payment.objects.create(
             reservation_group=self.group, user=self.user, payment_method='credit_card', status='paid',
         )
+        from booking.operations import payment_confirmation_timestamp
+        from booking.tests_email_dispatch import first_arrangement
+
         for event in ('order_created', 'payment_confirmed'):
             delivery = self.delivery(event)
+            if event == 'order_created':
+                delivery.payload = first_arrangement(self.group)
+            else:
+                delivery.payload = {'payment_confirmed_at_us': payment_confirmation_timestamp(delivery.scheduled_at)}
+            delivery.save(update_fields=['payload'])
             result, send = self.send_job(delivery)
             self.assertEqual(result, (1, 0), event)
             message = send.call_args.args[0]
