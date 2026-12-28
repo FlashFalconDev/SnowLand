@@ -937,7 +937,77 @@ class PaymentConfirmationUpgradeTests(TransactionTestCase):
         return executor.migrate([('booking', target)])
 
     def tearDown(self):
-        self.migrate('0071_payment_recipient_confirmation')
+        executor = MigrationExecutor(connection)
+        executor.migrate(executor.loader.graph.leaf_nodes())
+
+    def test_d0_upgrade_from_0071_preserves_existing_payment_data(self):
+        self.migrate('0060_reservation_requires_support_confirmation')
+        old_apps = self.migrate('0071_payment_recipient_confirmation').apps
+        template = old_apps.get_model('booking', 'NotificationTemplate').objects.create(
+            client_id=self.tenant.pk, event='payment_confirmed', channel='email',
+            subject='Existing payment confirmation', body='Payment confirmed.',
+            show_order_number=True, show_customer_name=True,
+        )
+        confirmation = old_apps.get_model('booking', 'PaymentRecipientNameConfirmation').objects.create(
+            group_id=self.group.pk, confirmed_user_id=self.owner.pk,
+            confirmed_name='Existing recipient', confirmed_address='owner@example.test',
+        )
+        version = old_apps.get_model('booking', 'PaymentRecipientIdentityVersion').objects.create(
+            group_id=self.group.pk, epoch=9,
+        )
+
+        target = ('booking', '0072_merge_d0_and_payment_confirmation')
+        executor = MigrationExecutor(connection)
+        self.assertEqual(executor.loader.graph.leaf_nodes('booking'), [target])
+        self.assertEqual(
+            [(migration.app_label, migration.name, backwards)
+             for migration, backwards in executor.migration_plan([target])],
+            [('booking', name, False) for name in (
+                '0061_insurance_extra_day',
+                '0062_reservation_billing_resort',
+                '0063_newebpay_receipt',
+                '0064_reservationgroup_first_arrangement',
+                '0067_merge_bot_schema_and_lesson_origin',
+                '0072_merge_d0_and_payment_confirmation',
+            )],
+        )
+        new_apps = executor.migrate([target]).apps
+        self.assertEqual(MigrationExecutor(connection).migration_plan([target]), [])
+        updated = NotificationTemplate.objects.get(pk=template.pk)
+        self.assertEqual((updated.subject, updated.body), (template.subject, template.body))
+        self.assertTrue(updated.show_order_number)
+        self.assertTrue(updated.show_customer_name)
+        confirmed = PaymentRecipientNameConfirmation.objects.get(pk=confirmation.pk)
+        self.assertEqual(confirmed.confirmed_name, confirmation.confirmed_name)
+        self.assertEqual(confirmed.confirmed_address, confirmation.confirmed_address)
+        self.assertEqual(
+            new_apps.get_model('booking', 'PaymentRecipientIdentityVersion')
+            .objects.get(pk=version.pk).epoch, 9,
+        )
+        self.group.refresh_from_db()
+        self.reservation.refresh_from_db()
+        self.assertFalse(self.group.arrangement_tracked)
+        self.assertIsNone(self.group.first_arranged_at)
+        self.assertFalse(self.reservation.billing_resort_fixed)
+        self.assertIsNone(self.reservation.billing_resort_id)
+        old_group = old_apps.get_model('booking', 'ReservationGroup').objects.create(client_id=self.tenant.pk)
+        old_reservation = old_apps.get_model('booking', 'Reservation').objects.create(group_id=old_group.pk)
+        self.assertFalse(new_apps.get_model('booking', 'Reservation').objects.get(pk=old_reservation.pk).billing_resort_fixed)
+        call_command('makemigrations', check=True, dry_run=True, stdout=StringIO())
+
+    def test_d0_and_payment_confirmation_upgrade_from_139(self):
+        self.migrate('0060_reservation_requires_support_confirmation')
+        old_apps = self.migrate('0062_memberdetail_lesson_source').apps
+        template = old_apps.get_model('booking', 'NotificationTemplate').objects.create(
+            client_id=self.tenant.pk, event='payment_confirmed', channel='email',
+            subject='Existing 139 template', body='Order {order_number}',
+        )
+        self.migrate('0072_merge_d0_and_payment_confirmation')
+        current = NotificationTemplate.objects.get(pk=template.pk)
+        self.assertTrue(current.show_order_number)
+        self.assertFalse(current.show_customer_name)
+        self.group.refresh_from_db()
+        self.assertFalse(self.group.arrangement_tracked)
 
     def test_upgrade_only_opens_what_was_explicitly_placed_and_toggles_cleanly_afterwards(self):
         explicit = self.make(subject='付款完成', body='訂單編號：{order_number}\n感謝您的付款。')
