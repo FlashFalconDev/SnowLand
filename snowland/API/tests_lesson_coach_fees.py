@@ -147,7 +147,7 @@ class LessonCoachFeeTests(TestCase):
         self.assertEqual(self.api.patch(f'/api/admin/snowland/course-templates/{other.pk}/lesson-coach-fee/',
                                         {'mode': 'waive'}, format='json').status_code, 404)
 
-    def test_staff_price_uses_approved_lesson_override_only(self):
+    def test_staff_link_prices_match_saved_quote_and_lessons(self):
         item = self.cart()
         item['courses'][1]['coachFeeOverride'] = {'mode': 'waive', 'reason': 'QA 代客免收'}
         self.assertEqual(compute_cart_item_pricing_authoritative(item)['coach_fee'], 1600)
@@ -181,6 +181,41 @@ class LessonCoachFeeTests(TestCase):
         fees = list(reservation.bookings.order_by('date').values_list('fee_snapshot', flat=True))
         self.assertEqual([fee['coach'] for fee in fees], [800, 0])
         self.assertEqual(fees[1][SNAPSHOT_KEY]['source'], 'staff_link')
+
+    def test_legacy_staff_links_keep_standard_checkout_prices(self):
+        for index, preset in enumerate((False, True)):
+            with self.subTest(preset_cart=preset):
+                item = self.cart()
+                for offset, lesson in enumerate(item['courses']):
+                    lesson['date'] = str(self.day + timedelta(days=7 * index + offset))
+                link = StaffBookingLink.objects.create(
+                    client=self.tenant, campus=self.campus_a, created_by=self.superuser,
+                    expires_at=timezone.now() + timedelta(days=1), cart_snapshot=[item] if preset else [],
+                )
+                requested_cart = {'cart': [item]}
+                preview_url = '/booking/snowland/api/discount-preview/'
+                ordinary = self.api.post(preview_url, requested_cart, format='json')
+                self.assertEqual(ordinary.status_code, 200, ordinary.data)
+                selection = {**requested_cart, 'staff_link': str(link.token)}
+                preview = self.api.post(preview_url, selection, format='json')
+                self.assertEqual(preview.status_code, 200, preview.data)
+                self.assertEqual(preview.data['subtotal'], ordinary.data['subtotal'])
+
+                checkout = self.api.post('/booking/snowland/api/create-reservation/', {
+                    **selection, **checkout_policy_acknowledgement(),
+                    'contact': {'name': 'QA', 'email': 'guest@example.test', 'phone': '0900000000',
+                                'messengerType': 'LINE', 'messengerId': 'qa-only'},
+                }, format='json')
+                self.assertEqual(checkout.status_code, 200, checkout.data)
+                order = ReservationGroup.objects.get(pk=checkout.data['reservation_group_ids'][0])
+                self.assertEqual(order.campus, self.campus_a)
+                reservation = order.reservations.get()
+                self.assertEqual(reservation.payment_amount, ordinary.data['subtotal'])
+                self.assertEqual(reservation.coach_fee, 1600)
+                self.assertEqual(
+                    [row['coach'] for row in reservation.bookings.order_by('date').values_list('fee_snapshot', flat=True)],
+                    [800, 800],
+                )
 
     def test_no_name_rules_and_independent_photo_template_waiver(self):
         self.template.minimum_coach_price_level = 'Lv2'
