@@ -27,6 +27,7 @@ export default defineConfig(({ mode }) => {
       },
     },
     server: {
+      host: '127.0.0.1',
       port: 3000,
       strictPort: true,
       proxy: {
@@ -43,9 +44,9 @@ export default defineConfig(({ mode }) => {
           changeOrigin: true,
         },
       },
-      // 允許 ngrok 域名做 host check
-      host: true,
-      allowedHosts: ['.ngrok.io'],
+    },
+    preview: {
+      host: '127.0.0.1',
     },
   }
 })
