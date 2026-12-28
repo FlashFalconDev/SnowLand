@@ -706,7 +706,9 @@ def schedule_group_notifications(
             ).exclude(status='cancelled')
             payload = dict(context['payload'])
             if confirmed_at_us is not None:
-                previous_deliveries = previous_deliveries.none()
+                if previous_deliveries.filter(payload__has_key='payment_confirmed_at_us').exists():
+                    continue  # Keep the first confirmation for this template and recipient.
+                previous_deliveries = previous_deliveries.none()  # Legacy rows cannot prove a confirmation.
                 payload['payment_confirmed_at_us'] = confirmed_at_us
                 scheduled_at = payment_confirmed_at
             if first_arranged_at_us is not None and template.channel == 'email':
