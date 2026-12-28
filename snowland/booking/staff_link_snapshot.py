@@ -11,11 +11,15 @@ CART_FIELDS = {
 COURSE_FIELDS = {
     'segmentId', 'date', 'courseTypeId', 'courseTypeName',
     'courseTemplateId', 'courseTemplateName', 'sharedClassEnabled',
-    'durationHours', 'timeSlotId', 'timeSlotStart', 'timeSlotEnd', 'price',
+    'durationHours', 'timeSlotId', 'timeSlotStart', 'timeSlotEnd', 'price', 'coachFee',
 }
 
 
-def public_staff_cart_snapshot(snapshot):
+from .lesson_coach_fees import STAFF_FEE_KEY
+
+
+def public_staff_cart_snapshot(snapshot, *, include_staff_fee=False):
+    course_fields = COURSE_FIELDS | {STAFF_FEE_KEY} if include_staff_fee else COURSE_FIELDS
     result = []
     for item in snapshot if isinstance(snapshot, list) else []:
         if not isinstance(item, dict):
@@ -24,7 +28,7 @@ def public_staff_cart_snapshot(snapshot):
         result.append({
             **{key: value for key, value in item.items() if key in CART_FIELDS},
             'courses': [
-                {key: value for key, value in course.items() if key in COURSE_FIELDS}
+                {key: value for key, value in course.items() if key in course_fields}
                 for course in courses if isinstance(course, dict)
             ] if isinstance(courses, list) else [],
         })
@@ -36,14 +40,16 @@ def staff_cart_price_preview(link, snapshot):
 
     # An unnamed recipient may be a returning member. Count only automatic
     # discounts available without a member, code, or new-customer status.
-    summary = calculate_cart_discount_summary(snapshot, link.client, assume_returning_customer=True)
+    summary = calculate_cart_discount_summary(snapshot, link.client, assume_returning_customer=True, trusted_staff=True)
     priced_snapshot = [
         {
             **item,
             'serviceType': pricing['service_type'],
             'courses': [
-                {**course, 'price': price}
-                for course, price in zip(item['courses'], pricing['course_fees'])
+                {**{key: value for key, value in course.items() if key != 'coachFee'}, 'price': price,
+                 **({'coachFee': pricing['lesson_coach_fees'][index]['coach']}
+                    if pricing['lesson_coach_fees'] is not None else {})}
+                for index, (course, price) in enumerate(zip(item['courses'], pricing['course_fees']))
             ],
             'courseFee': pricing['course_fee'],
             'coachFee': pricing['coach_fee'],
@@ -118,6 +124,10 @@ def _price_groups(old_snapshot, new_snapshot, item_pricing):
                 'lessons': pricing['course_count'],
                 'course_fee': pricing['course_fee'],
                 'coach_fee': pricing['coach_fee'],
+                **({'lesson_coach_fees': [
+                    {'date': course['date'], 'start': course.get('timeSlotStart'), 'amount': fee['coach']}
+                    for course, fee in zip(item['courses'], pricing['lesson_coach_fees'])
+                ]} if pricing['lesson_coach_fees'] is not None else {}),
                 'language_fee': pricing['language_fee'],
                 'equipment_fee': pricing['equipment_fee'],
                 'subtotal': pricing['subtotal'],
@@ -164,3 +174,42 @@ def staff_cart_is_current(link):
         pricing_options__resort__client_id=link.client_id,pricing_options__resort__name__in=resorts,
     ).values_list('id','pricing_options__resort__name'))
     return required.issubset(available)
+
+
+def has_staff_fee_overrides(snapshot):
+    return any(STAFF_FEE_KEY in course
+               for item in public_staff_cart_snapshot(snapshot, include_staff_fee=True) for course in item['courses'])
+
+
+def staff_fee_draft(snapshot):
+    draft = public_staff_cart_snapshot(snapshot, include_staff_fee=True)
+    for item in draft:
+        for course in item['courses']:
+            if decision := course.get(STAFF_FEE_KEY):
+                course[STAFF_FEE_KEY] = {'mode': decision['mode'], 'reason': decision['reason']}
+    return draft
+
+
+def approved_staff_fee_snapshot(link, snapshot, actor_id):
+    from .lesson_coach_fees import fee_decision
+
+    def lesson_key(item, course):
+        return (item.get('id'), item.get('campusId'), item.get('resort'), item.get('coach'),
+                course.get('courseTemplateId'), course.get('date'), course.get('timeSlotId'),
+                course.get('timeSlotStart'), course.get('timeSlotEnd'))
+
+    old = {
+        lesson_key(item, course): course[STAFF_FEE_KEY]
+        for item in public_staff_cart_snapshot(link.cart_snapshot, include_staff_fee=True)
+        for course in item['courses'] if STAFF_FEE_KEY in course
+    }
+    approved = staff_fee_draft(snapshot)
+    for item in approved:
+        for course in item['courses']:
+            if decision := course.get(STAFF_FEE_KEY):
+                previous = old.get(lesson_key(item, course))
+                if previous and all(previous.get(key) == value for key, value in decision.items()):
+                    course[STAFF_FEE_KEY] = previous
+                else:
+                    course[STAFF_FEE_KEY] = fee_decision(**decision, source='staff_link', actor_id=actor_id)
+    return approved

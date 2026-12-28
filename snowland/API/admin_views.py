@@ -359,6 +359,11 @@ def _is_headquarters(request):
     return bool(getattr(request, 'can_view_all_campuses', False) and profile and profile.role == 'hq_admin')
 
 
+def _may_adjust_lesson_coach_fee(request):
+    from .admin_permissions import can_negotiate_resort_difference
+    return _is_headquarters(request) and can_negotiate_resort_difference(request.user, request.tenant)
+
+
 def _require_headquarters(request):
     if not _is_headquarters(request):
         raise PermissionDenied('只有總部管理員可以變更校區架構')
@@ -1649,6 +1654,39 @@ class CourseTemplateAdminViewSet(ModelViewSet):
     permission_classes = [IsTenantManager]
     permission_key = 'course_types'
 
+    @action(detail=True, methods=['get', 'patch'], url_path='lesson-coach-fee')
+    @transaction.atomic
+    def lesson_coach_fee(self, request, *args, **kwargs):
+        from Client.models import ModuleSetting
+        from booking.lesson_coach_fees import POLICY_KEY, policy_for, template_waives
+
+        tenant = request.tenant
+        if request.method == 'PATCH':
+            Client.objects.select_for_update().get(pk=tenant.pk)
+        template = self.get_object()
+        policy = policy_for(tenant)
+        enabled = bool(policy is not None and _may_adjust_lesson_coach_fee(request)
+                       and _course_templates_for_request(request, tenant).filter(pk=template.pk).exists())
+        if request.method == 'PATCH':
+            if not enabled:
+                raise PermissionDenied('此課程模板不可調整指定費預設')
+            if not isinstance(request.data, dict) or set(request.data) != {'mode'} or request.data['mode'] not in ('inherit', 'waive'):
+                raise ValidationError({'mode': '請選擇沿用或免收'})
+            module_setting = ModuleSetting.objects.select_for_update().get(
+                client=tenant, module__module_sid='booking', module__is_active=True, is_active=True,
+            )
+            templates = policy.get('templates', {})
+            templates = dict(templates) if isinstance(templates, dict) else {}
+            if request.data['mode'] == 'waive':
+                templates[str(template.pk)] = 'waive'
+            else:
+                templates.pop(str(template.pk), None)
+            policy = {**policy, 'templates': templates}
+            module_setting.settings = {**module_setting.settings, POLICY_KEY: policy}
+            module_setting.save(update_fields=['settings'])
+        return Response({'enabled': enabled, 'mode': 'waive' if enabled and template_waives(policy, template.pk)
+                         else 'inherit'}, headers={'Cache-Control': 'no-store'})
+
     @action(detail=False, methods=['get'], url_path='editor-options')
     def editor_options(self, request, client_code=None):
         tenant = request.tenant
@@ -2215,11 +2253,23 @@ class OrderAdminViewSet(ModelViewSet):
                 'invalidated_at': None})
             return Response({'code': 200, 'data': data(group), 'msg': '已確認，之後符合條件的付款完成 Email 才會顯示此姓名。'})
 
+    def _covers_lesson_fee_templates(self, group, changes):
+        tenant = self.request.tenant
+        visible = _visible_course_templates_for_request(self.request, tenant)
+        template_ids = {course['template_id'] for change in changes for course in change['courses']}
+        live = Booking.objects.live().filter(reservation__group=group).exclude(
+            reservation__status__in=('cancelled', 'deleted'),
+        )
+        return (self._covers_every_course(group)
+                and not live.exclude(course_template_id__in=visible.values('pk')).filter(course_template__isnull=False).exists()
+                and visible.filter(pk__in=template_ids).count() == len(template_ids))
+
     @action(detail=True,methods=['post'],url_path='amendment-quote')
     def amendment_quote(self,request,*args,**kwargs):
         from rest_framework.authentication import SessionAuthentication
         from .order_amendments import (
-            AmendmentQuoteInput, amendment_closure_warnings, quote_order_amendment, require_amendment_fee_permissions,
+            AmendmentQuoteInput, amendment_closure_warnings, has_lesson_fee_input, quote_order_amendment,
+            require_amendment_fee_permissions,
         )
         SessionAuthentication().enforce_csrf(request)
         require_amendment_fee_permissions(request, request.data)
@@ -2227,6 +2277,9 @@ class OrderAdminViewSet(ModelViewSet):
         serializer=AmendmentQuoteInput(data=request.data)
         serializer.is_valid(raise_exception=True)
         from .order_amendment_coach_conflicts import AmendmentCoachConflict, log_blocked_coaches
+        changes = serializer.validated_data['changes']
+        if has_lesson_fee_input(changes) and not self._covers_lesson_fee_templates(group, changes):
+            raise PermissionDenied('訂單堂次超出可調整的校區或模板範圍')
         try:
             result=quote_order_amendment(group,serializer.validated_data,request.user)
         except AmendmentCoachConflict as error:
@@ -2306,7 +2359,10 @@ class OrderAdminViewSet(ModelViewSet):
         from .order_amendments import amendment_editor_options, negotiated_difference_block_reason
 
         group = self.get_object()
-        options = amendment_editor_options(group, request.user)
+        from booking.lesson_coach_fees import policy_for
+        can_override = _may_adjust_lesson_coach_fee(request) and self._covers_lesson_fee_templates(group, [])
+        options = amendment_editor_options(group, request.user, show_lesson_fees=can_override)
+        options['lesson_coach_fee_enabled'] = bool(can_override and policy_for(group.client) is not None)
         if can_negotiate_resort_difference(request.user, request.tenant):
             options['negotiated_difference_available'] = not negotiated_difference_block_reason(
                 group, group.latest_live_payment(),
@@ -2346,7 +2402,10 @@ class OrderAdminViewSet(ModelViewSet):
         serializer=AmendmentConfirmInput(data=request.data);serializer.is_valid(raise_exception=True)
         from .order_amendment_coach_conflicts import AmendmentCoachConflict, log_blocked_coaches
         try:
-            row,duplicate=confirm_order_amendment(request,kwargs['pk'],serializer.validated_data,self.get_queryset())
+            row,duplicate=confirm_order_amendment(
+                request, kwargs['pk'], serializer.validated_data, self.get_queryset(),
+                lesson_fee_scope=self._covers_lesson_fee_templates,
+            )
         except AmendmentCoachConflict as error:
             log_blocked_coaches(phase='confirm', actor_id=request.user.pk, order_id=kwargs['pk'], blocked=[error.blocked_coach])
             raise
@@ -5404,6 +5463,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         return {
             **super().get_serializer_context(),
             'staff_link_edit_enabled': staff_booking_link_edit_enabled(self.request.tenant),
+            'can_adjust_lesson_fee': _may_adjust_lesson_coach_fee(self.request),
         }
 
     def _can_manage_holds(self):
@@ -5437,6 +5497,11 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         # Price on the server, same as edits, so the stored 原小計 and the
         # quoted total match what checkout will charge from the start.
         snapshot, preview = self._price_cart(StaffBookingLink(client=request.tenant), serializer)
+        from booking.staff_link_snapshot import has_staff_fee_overrides
+        if has_staff_fee_overrides(snapshot) and request.data.get('expected_quote') != {
+            'subtotal': preview['subtotal'], 'total': preview['total'],
+        }:
+            return Response({'msg': '請重新試算並確認逐堂指定費'}, status=409)
         slots = []
         if choice and staff_booking_link_hold_enabled(request.tenant) and serializer.validated_data.get('is_active', True):
             slots = self._hold_slots(serializer.validated_data['cart_snapshot'])
@@ -5474,7 +5539,10 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         self._check_cart_coaches(link.client, campus, snapshot)
         try:
             require_open_booking_resorts((item['resort'] for item in snapshot), client=link.client)
-            return staff_cart_price_preview(link, snapshot)
+            from booking.staff_link_snapshot import approved_staff_fee_snapshot
+            return staff_cart_price_preview(
+                link, approved_staff_fee_snapshot(link, snapshot, self.request.user.pk),
+            )
         except (PriceCalculationError, ValueError, KeyError, TypeError) as exc:
             raise ValidationError({'cart_snapshot': f'無法試算所選課程：{exc}'}) from exc
 
@@ -5496,6 +5564,13 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
                 )
             except CoachEligibilityError as exc:
                 raise ValidationError({'cart_snapshot': str(exc), 'reason_codes': exc.reason_codes}) from exc
+
+    @action(detail=False, methods=['post'], url_path='preview-new')
+    def preview_new(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        _, preview = self._price_cart(StaffBookingLink(client=request.tenant), serializer)
+        return Response(preview)
 
     @action(detail=True, methods=['post'], url_path='preview')
     @transaction.atomic
@@ -5519,7 +5594,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         preview = None
         if 'cart_snapshot' in serializer.validated_data:
             snapshot, preview = self._price_cart(link, serializer)
-            if snapshot != public_staff_cart_snapshot(link.cart_snapshot):
+            if snapshot != public_staff_cart_snapshot(link.cart_snapshot, include_staff_fee=True):
                 if not self._version_matches(request, link):
                     return Response({'msg': '連結已更新，請重新開啟修改'}, status=409)
                 changes['snapshot_version'] = link.snapshot_version + 1
@@ -5581,8 +5656,10 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
 
     def list(self, request, *args, **kwargs):
         response = wrap_list(self.get_queryset(), self.get_serializer_class(), request, self.get_serializer_context())
+        from booking.lesson_coach_fees import policy_for
         can_manage = self._can_manage_holds()
         response.data['data'].update({
+            'can_adjust_lesson_fee': _may_adjust_lesson_coach_fee(request) and policy_for(request.tenant) is not None,
             'can_create_hold': can_manage and staff_booking_link_hold_enabled(request.tenant),
             'can_release_hold': can_manage,
         })

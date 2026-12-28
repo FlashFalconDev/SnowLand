@@ -53,6 +53,13 @@ def exact_split_prices(reservation, retained, moved):
     if reservation.total_fee != reservation.course_fee + reservation.coach_fee or reservation.payment_amount != reservation.total_fee:
         raise SplitBlocked('fee_source_required', '現有總額與原課程費不同，需原議價或帳務來源核對')
 
+    from .lesson_coach_fees import imported_order, recorded_lesson_fees, snapshot_has_decision
+    bookings = [*retained, *moved]
+    if any(snapshot_has_decision(row.fee_snapshot) for row in bookings) and recorded_lesson_fees(
+        reservation, bookings, imported=imported_order(reservation.group),
+    ) is None:
+        raise SplitBlocked('fee_source_required', '缺少可核對的原堂指定費或課程費，請先核對原單')
+
     def subtotal(rows):
         amounts = []
         for row in rows:
