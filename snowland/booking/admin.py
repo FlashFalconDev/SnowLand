@@ -1,3 +1,5 @@
+import hashlib
+
 from django import forms
 from django.contrib import admin
 from django.db.models import FileField
@@ -172,13 +174,41 @@ class PaymentArchiveAdmin(ArchivedOrderAdmin):
     form = PaymentAdminForm
 
 
+STATE_FIELDS = (
+    'user_id', 'guardian_id', 'learner_id',
+    'waiver_signature', 'waiver_document_version', 'waiver_document_snapshot', 'waiver_completed_at',
+    'waiver_resign_required', 'media_consent',
+)
+STALE_ADMIN_FORM = '這筆學員資料的學員綁定或聲明書在你開啟頁面後已被更新，請重新整理頁面後再修改'
+
+
+def member_state_version(member):
+    """Opaque token of the binding and the current waiver that this form can overwrite."""
+    raw = '|'.join(str(getattr(member, name)) for name in STATE_FIELDS)
+    return hashlib.sha256(raw.encode()).hexdigest()[:32]
+
+
 class MemberDetailAdminForm(forms.ModelForm):
+    # The version the page was opened with. It travels with the form, so a page left open
+    # cannot write an old binding or waiver over a newer one.
+    loaded_state_version = forms.CharField(widget=forms.HiddenInput, required=False)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.instance.pk:
+            self.fields['loaded_state_version'].initial = member_state_version(self.instance)
+
     def clean(self):
         data = super().clean()
+        saved = self.instance
+        if saved.pk:
+            # Lock the row for the rest of the admin transaction, then compare with what is stored now.
+            saved = self._meta.model.all_objects.select_for_update().get(pk=saved.pk)
+            if data.get('loaded_state_version') != member_state_version(saved):
+                raise forms.ValidationError(STALE_ADMIN_FORM)
         reservation = data.get('reservation')
         if not reservation or not reservation.group.client_id:
             return data
-        saved = self.instance
         answers = data.get('pre_course_answers')
         old_answers = saved.pre_course_answers
         new_answers = isinstance(answers, dict) and answers.get('insurance', {}) != (
@@ -203,20 +233,26 @@ class MemberDetailAdminForm(forms.ModelForm):
 
 class MemberDetailAdmin(ArchivedOrderAdmin):
     form = MemberDetailAdminForm
+    # Insurance records change only through the member form and the console, which validate and lock them.
+    # pre_course_answers is one JSON column, so its other sections are read-only here too.
     readonly_fields = [
         *ArchivedOrderAdmin.readonly_fields,
-        'insurance_premium_amount', 'insurance_premium_currency',
-        'insurance_processing_status', 'insurance_premium_ledger_key',
+        'insurance_data', 'pre_course_answers', 'insurance_completed_at',
+        'insurance_processing_status', 'insurance_processing_updated_at', 'insurance_processing_updated_by',
+        'insurance_premium_amount', 'insurance_premium_currency', 'insurance_premium_ledger_key',
     ]
 
     def save_model(self, request, obj, form, change):
-        if change:
-            saved = self.model.all_objects.select_for_update().only(
-                'user', 'guardian', 'learner', 'evaluation_display_name',
-            ).get(pk=obj.pk)
-            obj.evaluation_display_name = saved.evaluation_display_name
-        super().save_model(request, obj, form, change)
-        if change and (saved.user_id, saved.guardian_id, saved.learner_id) != (obj.user_id, obj.guardian_id, obj.learner_id):
+        if not change:
+            super().save_model(request, obj, form, change)
+            return
+        saved = self.model.all_objects.select_for_update().only(
+            'user', 'guardian', 'learner', 'evaluation_display_name',
+        ).get(pk=obj.pk)
+        obj.evaluation_display_name = saved.evaluation_display_name
+        # Write only what the form can edit, so an insurance write made during this request survives.
+        obj.save(update_fields=[field.name for field in obj._meta.concrete_fields if field.name in form.fields])
+        if (saved.user_id, saved.guardian_id, saved.learner_id) != (obj.user_id, obj.guardian_id, obj.learner_id):
             set_evaluation_display_name(obj, None, actor=request.user)
 
 

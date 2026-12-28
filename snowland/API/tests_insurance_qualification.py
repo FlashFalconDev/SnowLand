@@ -162,8 +162,8 @@ class InsuranceQualificationApiTests(InsuranceIdentityFixtures, TestCase):
             response = self.admin.get(ADMIN_URL, {'export': 'csv', 'include_ineligible': include})
             self.assertEqual(response.status_code, 200)
             result = list(csv.reader(StringIO(response.content.decode('utf-8-sig'))))
-            self.assertEqual(result[0], ['學員', '訂單編號', '校區', '課程日期', '投保進度', '投保資格'])
-            return {item[0]: item[-1] for item in result[1:] if item[0].startswith('QA ')}
+            self.assertEqual(result[0], ['學員', '訂單編號', '校區', '課程日期', '投保進度', '投保資格', '加保日'])
+            return {item[0]: item[5] for item in result[1:] if item[0].startswith('QA ')}
 
         visible = {'QA eligible': '符合', 'QA review': '待核對', 'QA historical': '資格需人工核對（已有投保紀錄）'}
         excluded = {'QA underage': '不投保：未滿 15 歲', 'QA nonresident': '不投保：非台灣居民', 'QA manual': '不投保：人工標記'}
