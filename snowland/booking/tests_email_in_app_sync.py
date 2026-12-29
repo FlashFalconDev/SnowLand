@@ -82,11 +82,14 @@ class EmailInAppSyncTests(TestCase):
         self.payment.DataJSON = {'contact': {'email': 'qa-contact@example.test'}}
         self.payment.save(update_fields=['DataJSON'])
         template = self.template(event='payment_confirmed')
-        schedule_group_notifications(self.group, 'payment_confirmed')
-        cutover = (timezone.now() - timedelta(hours=1)).isoformat()
-        with patch.dict('os.environ', {NOT_BEFORE_ENV: cutover}):
+        event_at = timezone.now()
+        start = event_at - timedelta(hours=1)
+        schedule_group_notifications(self.group, 'payment_confirmed', payment_confirmed_at=event_at)
+        with patch.dict('os.environ', {NOT_BEFORE_ENV: start.isoformat()}):
             self.jobs()
-        self.assertEqual(mail.outbox[0].to, ['qa-contact@example.test'])
+            self.jobs()
+        notice, = mail.outbox
+        self.assertEqual(notice.to, ['qa-contact@example.test'])
         self.assertEqual(self.api(self.owner).get(self.url).data['count'], 1)
         self.assertEqual(self.api(self.parent).get(self.url).data['count'], 0)
         self.assertEqual(template.deliveries.filter(payload__has_key='in_app_mirror_of').count(), 1)
