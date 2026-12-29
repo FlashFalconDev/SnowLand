@@ -73,16 +73,17 @@ async function checkConsole() {
       }),
       useScopedCampuses: () => ({ campuses: [], selectedCampus: '' }),
       useQuery: () => ({ data: { list: [row, unavailable], can_create_hold: canManage, can_release_hold: canManage } }),
-      useState: value => stateIndex++ === 1 ? [conflicts, value => { conflicts = value }] : [value, () => {}],
+      useMemo: factory => factory(),
+      useState: value => stateIndex++ === 2 ? [conflicts, value => { conflicts = value }] : [value, () => {}],
       useEffect() {},
       useMutation: options => {
         const index = mutationIndex++
-        if (index === 2) saveError = options.onError
+        if (index === 3) saveError = options.onError
         return {
-          data: index === 1 ? previewData : undefined,
+          data: index === 2 ? previewData : undefined,
           mutate: async (...args) => {
             const result = await options.mutationFn(...args)
-            if (index === 1) previewData = result
+            if (index === 2) previewData = result
           },
           reset() {},
         }

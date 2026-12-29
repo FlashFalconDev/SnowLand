@@ -165,3 +165,14 @@ export async function updateSession(id: number, payload: any) {
 export async function deleteSession(id: number) {
   await adminApi.delete(`/course-sessions/${id}/`)
 }
+
+
+type LessonCoachFeeDefault = { enabled: boolean; mode: 'inherit' | 'waive' }
+
+export async function fetchLessonCoachFeeDefault(id: number): Promise<LessonCoachFeeDefault> {
+  return await adminApi.get(`/course-templates/${id}/lesson-coach-fee/`) as unknown as LessonCoachFeeDefault
+}
+
+export async function saveLessonCoachFeeDefault(id: number, mode: LessonCoachFeeDefault['mode']): Promise<LessonCoachFeeDefault> {
+  return await adminApi.patch(`/course-templates/${id}/lesson-coach-fee/`, { mode }) as unknown as LessonCoachFeeDefault
+}
