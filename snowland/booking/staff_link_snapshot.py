@@ -15,7 +15,7 @@ COURSE_FIELDS = {
 }
 
 
-from .lesson_coach_fees import STAFF_FEE_KEY
+from .lesson_coach_fees import STAFF_FEE_KEY, policy_for
 
 
 def public_staff_cart_snapshot(snapshot, *, include_staff_fee=False):
@@ -139,6 +139,16 @@ def _price_groups(old_snapshot, new_snapshot, item_pricing):
     return groups
 
 
+def has_lesson_fee_snapshot(snapshot):
+    if not isinstance(snapshot, list):
+        return False
+    return any(
+        'coachFee' in course or STAFF_FEE_KEY in course
+        for item in snapshot if isinstance(item, dict) and isinstance(item.get('courses'), list)
+        for course in item['courses'] if isinstance(course, dict)
+    )
+
+
 def staff_cart_is_current(link):
     """Recheck current assignments; do not offer a withdrawn preselected course."""
     from Coursekit.models import CourseTemplate
@@ -149,6 +159,8 @@ def staff_cart_is_current(link):
     if snapshot==[]:
         return True
     if not isinstance(snapshot,list):
+        return False
+    if has_lesson_fee_snapshot(snapshot) and policy_for(link.client) is None:
         return False
     required=set();resorts=set()
     for item in snapshot:

@@ -5563,6 +5563,11 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
             hold_ids = list(holds.values_list('pk', flat=True))
             link.capacity_holds.filter(pk__in=hold_ids).update(expires_at=serializer.validated_data['expires_at'])
         serializer.save(**changes)
+        if not active:
+            LogEntry.objects.create(
+                user=request.user, content_type=ContentType.objects.get_for_model(link), object_id=str(link.pk),
+                object_repr=f'代客訂課連結 #{link.pk}', action_flag=CHANGE, change_message='停用代客訂課連結',
+            )
         if new_slots:
             create_holds(link, [(slot, resort) for slot, resort, _ in new_slots], request.user)
         return Response({**serializer.data, 'price_preview': preview})

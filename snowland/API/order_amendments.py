@@ -1148,25 +1148,28 @@ def settle_amendment(group, quote, payment, pending):
 
 
 def _check_backfilled_refund(group, items, settlement, difference):
-    """A refund on an order with a supplemented designation fee is capped by a receipt we can confirm."""
-    from booking.amendment_workflow import available_refund
+    """An order with protected fee history needs a confirmed receipt for pending refunds."""
+    from booking.amendment_workflow import available_refund, cash_amount
+    from booking.lesson_coach_fees import order_has_lesson_fee_history
     from booking.models import OrderAmendment
+
     payment = group.latest_live_payment()
     if not payment or payment.status != 'paid':
         return
-    lesson_adjustment = any(item.get('lesson_coach_fee_adjusted') for item in items)
-    if not (lesson_adjustment or any('original_coach_fee' in item for item in items)
-            or OrderAmendment.has_fee_backfill(group)):
-        return
-    from booking.amendment_workflow import cash_amount
     currency, refund = (settlement['currency'], -settlement['difference_amount']) if settlement else ('TWD', -difference)
     # The new row absorbs the open balances, so the refund it will owe is this change plus every open one.
     for row in outstanding_amendments(group):
         row_currency, amount = cash_amount(row)
         if row_currency == currency and type(amount) is int:
             refund -= amount
-    # Conservative on purpose: an order already over its receipt is blocked from every change that would store a
-    # still-excess pending refund, even a price rise that shrinks it. Staff fix the receipt record or the pending refund first.
+    if refund <= 0:
+        return
+    lesson_adjustment = (any(item.get('lesson_coach_fee_adjusted') for item in items)
+                         or order_has_lesson_fee_history(group))
+    if not (lesson_adjustment or any('original_coach_fee' in item for item in items)
+            or OrderAmendment.has_fee_backfill(group)):
+        return
+    # This includes open refunds absorbed by the new adjustment, even when today's change is a price increase.
     if refund > available_refund(group, payment, currency, require_receipt=True):
         if lesson_adjustment:
             _fail('逐堂調整後待退款不可超過可確認的實收餘額，請先核對原收款及已結清差額。')

@@ -14,7 +14,7 @@ import {
   fetchInsuranceRecords, INSURANCE_PAGE_SIZE, exportInsuranceRecords, fetchInsuranceRecord, completeInsuranceRecord, fetchCoachEvaluations, saveInsuranceProcessing, type InsuranceProcessingStatus, type InsuranceRecord, type InsuranceRecordDetail, type PreCourseFormSnapshot,
   correctInsuranceDocument, fetchInsuranceDocumentNumber,
   fetchCourseUploadLimits, uploadCourseFile,
-  previewNewStaffBookingLink, previewStaffBookingLink, updateStaffBookingLink, releaseStaffBookingLinkHold, type StaffBookingLink,
+  previewNewStaffBookingLink, previewStaffBookingLink, updateStaffBookingLink, deactivateStaffBookingLink, releaseStaffBookingLinkHold, type StaffBookingLink,
   confirmCoachCourseCompletion, fetchCoachCourseCompletion, saveEvaluationDisplayName, savePendingEvaluation,
   updateEvaluation, type Evaluation, type EvaluationDateFilters, type EvaluationPage, type PendingEvaluation,
 } from '../api/operations'
@@ -822,6 +822,14 @@ function BookingLinksPanel() {
       }))}
     </fieldset>
   )
+  const deactivate = useMutation({
+    mutationFn: deactivateStaffBookingLink,
+    onSuccess: () => {
+      invalidateAfterHoldChange(qc, linksKey)
+      notify.success('已停用訂課連結')
+    },
+    onError: error => showLinkError(error, '停用連結失敗'),
+  })
   const amount = (value: number) => `NT$ ${value.toLocaleString()}`
   const difference = (value: number) => `${value > 0 ? '+' : ''}${value.toLocaleString()}`
   const copy = async (url: string) => {
@@ -901,7 +909,8 @@ function BookingLinksPanel() {
       <div className="space-y-3">
         {rows.map(row => <div key={row.id} className="flex flex-col gap-3 rounded-lg border border-gray-100 p-4 dark:border-gray-700 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <b>{row.title}</b><p className="text-xs text-gray-500 dark:text-gray-400">{row.is_available ? '可使用' : '已失效'} · 到期 {new Date(row.expires_at).toLocaleString()}</p>
+            <b>{row.title}</b><p className="text-xs text-gray-500 dark:text-gray-400">{!row.is_active ? '已停用' : row.is_available ? '可使用' : '不可使用'} · 到期 {new Date(row.expires_at).toLocaleString()}</p>
+            {row.has_lesson_fee_snapshot && <p className="text-xs text-gray-500 dark:text-gray-400">含逐堂指定費快照</p>}
             {!!row.cart_snapshot?.length && <ul className="mt-1 space-y-0.5 text-sm text-gray-700 dark:text-gray-200">{row.cart_snapshot.map(cartGroupLine)}</ul>}
             {!!row.capacity_holds?.length && <details className="mt-2 text-sm">
               <summary className="cursor-pointer font-semibold text-violet-700 dark:text-violet-300">
@@ -917,6 +926,9 @@ function BookingLinksPanel() {
           <div className="flex flex-wrap gap-2">
             {row.can_edit && <a href={editHref(`${row.id}:${row.snapshot_version}`)} onClick={() => startEdit(row)} className="rounded-lg border border-violet-200 px-3 py-2 text-sm font-semibold text-violet-600">修改</a>}
             <button disabled={!row.is_available} onClick={() => copy(row.url)} className="rounded-lg border border-violet-200 px-3 py-2 text-sm font-semibold text-violet-600 disabled:opacity-40">複製連結</button>
+            {row.can_edit && <button type="button" disabled={deactivate.isPending} onClick={() => {
+              if (window.confirm('確定停用這個連結？客人將無法再使用，連結及快照會保留。')) deactivate.mutate(row.id)
+            }} className="min-h-11 rounded-lg border border-amber-300 px-3 py-2 text-sm font-semibold text-amber-800 dark:text-amber-200">停用連結</button>}
             {data?.can_release_hold && !!row.capacity_holds?.length && <button type="button" disabled={release.isPending} onClick={() => {
               if (window.confirm('確定釋放這個連結保留的名額？釋放後，其他客人可以預訂這些時段。')) release.mutate(row.id)
             }} className="min-h-11 rounded-lg border border-amber-300 px-3 py-2 text-sm font-semibold text-amber-800 disabled:opacity-40 dark:text-amber-200">釋放保留</button>}

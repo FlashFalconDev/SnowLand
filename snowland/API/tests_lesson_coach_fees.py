@@ -1,6 +1,7 @@
 from datetime import timedelta
 from uuid import uuid4
 
+from django.contrib.admin.models import LogEntry
 from django.test import TestCase
 from django.utils import timezone
 
@@ -255,6 +256,98 @@ class LessonCoachFeeTests(TestCase):
         self.assertFalse(group.payments.filter(status='paid').exists())
         link.refresh_from_db()
         self.assertIsNotNone(link.used_at)
+
+    def test_policy_pause_blocks_staff_snapshots_until_reissued_or_retired(self):
+        from booking.staff_link_snapshot import has_lesson_fee_snapshot
+
+        url = '/api/admin/snowland/staff-booking-links/'
+        links = []
+        for offset, mode in ((0, None), (7, 'waive'), (14, None)):
+            if offset == 14:
+                self.setting.settings = {}
+                self.setting.save(update_fields=['settings'])
+            item = self.cart()
+            for course in item['courses']:
+                course['date'] = str(timezone.datetime.fromisoformat(course['date']).date() + timedelta(days=offset))
+            if mode:
+                item['courses'][1]['coachFeeOverride'] = {'mode': mode, 'reason': 'QA'}
+            body = {'campus': self.campus_a.pk, 'title': 'QA',
+                    'expires_at': (timezone.now() + timedelta(days=1)).isoformat(), 'cart_snapshot': [item]}
+            preview = self.api.post(url + 'preview-new/', body, format='json')
+            self.assertEqual(preview.status_code, 200, preview.data)
+            body['expected_quote'] = {key: preview.data[key] for key in ('subtotal', 'total')}
+            response = self.api.post(url, body, format='json')
+            self.assertEqual(response.status_code, 201, response.data)
+            row = StaffBookingLink.objects.get(pk=response.data['id'])
+            self.assertEqual(response.data['has_lesson_fee_snapshot'], offset != 14)
+            links.append(row)
+
+        control = links[-1]
+        self.assertFalse(has_lesson_fee_snapshot(control.cart_snapshot))
+        self.assertEqual(self.api.get(f'/booking/snowland/api/staff-booking-link/{control.token}/').status_code, 200)
+        for row in links[:-1]:
+            with self.subTest(row=row.pk):
+                old = (row.cart_snapshot, row.snapshot_version, row.quoted_total)
+                public = f'/booking/snowland/api/staff-booking-link/{row.token}/'
+                edit = f'{url}{row.pk}/'
+                self.assertEqual(self.api.get(public).status_code, 404)
+                self.assertEqual(self.api.patch(
+                    edit, {'is_active': False}, format='json', HTTP_X_CAMPUS_ID=str(self.campus_b.pk),
+                ).status_code, 404)
+                self.assertEqual(self.api.patch(
+                    f'/api/admin/other/staff-booking-links/{row.pk}/', {'is_active': False}, format='json',
+                ).status_code, 404)
+                result = self.api.patch(edit, {'is_active': False}, format='json')
+                self.assertEqual(result.status_code, 200, result.data)
+                row.refresh_from_db()
+                self.assertFalse(row.is_active)
+                self.assertEqual((row.cart_snapshot, row.snapshot_version, row.quoted_total), old)
+                self.assertTrue(LogEntry.objects.filter(object_id=str(row.pk), change_message='停用代客訂課連結').exists())
+
+        self.setting.settings = {POLICY_KEY: {'enabled': True}}
+        self.setting.save(update_fields=['settings'])
+        for row in links[:-1]:
+            self.assertEqual(self.api.get(f'/booking/snowland/api/staff-booking-link/{row.token}/').status_code, 404)
+
+    def test_refund_quote_uses_order_fee_history_across_reservations_after_pause(self):
+        draft = self.confirmed_draft()
+        first_quote = self.api.post(self.url, draft, format='json')
+        self.assertEqual(first_quote.status_code, 200, first_quote.data)
+        created = self.api.post(self.url.replace('amendment-quote/', 'amendment-confirm/'), {
+            **draft, 'quote_token': first_quote.data['data']['quote_token'], 'request_key': str(uuid4()),
+            'reason': 'QA quoted waiver', 'confirmed': True,
+        }, format='json')
+        self.assertEqual(created.status_code, 201, created.data)
+        payment = Payment.objects.create(reservation_group=self.group, user=self.manager, status='paid',
+                                         DataJSON={'amount': 30300})
+        sibling = Reservation.objects.create(
+            group=self.group, resort=self.resort_a, course_type=self.template.course_type,
+            course_template=self.template, number_of_people=1, course_fee=10000,
+        )
+        booking = Booking.objects.create(
+            reservation=sibling, course_template=self.template, date=self.day + timedelta(days=5),
+            start_time=self.booking.start_time, end_time=self.booking.end_time,
+            fee_snapshot={'course': 10000, 'coach': 0},
+        )
+        self.setting.settings = {}
+        self.setting.save(update_fields=['settings'])
+        existing_versions = self.group.revisions.count()
+        later = amendment.OrderAmendmentQuoteTests.draft(
+            self, reservation_id=sibling.pk, number_of_people=1, equipment=sibling.equipment, discount_amount=2000,
+            courses=[{'booking_id': booking.pk, 'template_id': self.template.pk, 'date': str(booking.date),
+                      'start_time': '09:00', 'end_time': '12:00'}],
+        )
+        blocked = self.api.post(self.url, later, format='json')
+        self.assertEqual(blocked.status_code, 400, blocked.data)
+        self.assertIn('待退款不可超過', str(blocked.data))
+        self.assertEqual(self.group.revisions.count(), existing_versions)
+        self.assertEqual(Payment.objects.get(pk=payment.pk).DataJSON, {'amount': 30300})
+        payment.DataJSON['settlement'] = {
+            **settlement_summary(self.group, base_amount=30300), 'confirmed_at': timezone.now().isoformat(),
+        }
+        payment.save(update_fields=['DataJSON'])
+        accepted = self.api.post(self.url, later, format='json')
+        self.assertEqual(accepted.status_code, 200, accepted.data)
 
     def test_legacy_staff_links_keep_standard_checkout_prices(self):
         for index, preset in enumerate((False, True)):

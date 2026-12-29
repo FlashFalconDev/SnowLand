@@ -44,6 +44,13 @@ def snapshot_has_decision(snapshot):
     return isinstance(snapshot, dict) and SNAPSHOT_KEY in snapshot
 
 
+def order_has_lesson_fee_history(group):
+    from .models import Booking
+
+    return (group.amendments.filter(before_snapshot__lesson_coach_fee_adjustment=True).exists()
+            or Booking.all_objects.filter(reservation__group=group, fee_snapshot__has_key=SNAPSHOT_KEY).exists())
+
+
 def recorded_lesson_fees(reservation, bookings, *, imported):
     # Only stored, reconciled lesson amounts can fund an automatic adjustment.
     fees = {row.pk: row.fee_snapshot for row in bookings}
