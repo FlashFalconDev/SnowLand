@@ -1069,8 +1069,9 @@ class OrderAmendment(SoftDeleteModel):
 
     @property
     def requires_confirmed_receipt(self):
-        """Negotiated or backfilled orders refund only up to a receipt the system can confirm."""
-        return self.is_resort_negotiated or self.has_fee_backfill(self.group)
+        """These adjustments refund only up to a receipt the system can confirm."""
+        return (self.is_resort_negotiated or self.has_fee_backfill(self.group)
+                or self.before_snapshot.get('lesson_coach_fee_adjustment') is True)
 
     @property
     def is_resort_negotiated(self):

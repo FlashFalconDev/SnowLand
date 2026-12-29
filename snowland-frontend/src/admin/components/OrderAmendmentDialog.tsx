@@ -245,11 +245,14 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
   const validOriginalFee = originalFeeAmount !== null && originalFeeAmount <= 2147483647 && Boolean(originalFee.reason.trim())
   const originalFeeInvalid = (enteringOriginalFee && !validOriginalFee)
     || Boolean(originalFeeUnknown && draft?.reprice_coach_fee && !validOriginalFee)
+  const hasLessonFeeOverride = draft?.courses.some(course => course.coach_fee_override != null)
+  const missingLessonFeeReason = draft?.courses.some(course =>
+    course.coach_fee_override && !course.coach_fee_override.reason?.trim())
   const quotedOriginalFee = quote?.items[0]?.original_coach_fee
   const feeReviewBlocker = quote?.items[0]?.fee_review_blocker
   // A tag prices one change on the saved order. With any other edit in the draft it is only an estimate.
   const unchanged = (...except: ('coach' | 'equipment' | 'course')[]) => Boolean(item && draft && !target && !enteringOriginalFee
-    && draft.number_of_people === item.number_of_people && draft.language === item.language
+    && !hasLessonFeeOverride && draft.number_of_people === item.number_of_people && draft.language === item.language
     && draft.discount_amount === item.discount_amount && !draft.removed_booking_ids?.length
     && draft.retained_member_ids?.length === item.members.length
     && levels.every(level => (draft.ability_level_counts?.[level] ?? 0) === (item.ability_level_counts?.[level] ?? 0))
@@ -533,6 +536,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
               const originalCategory = original?.course_category_name ?? originalTemplate?.course_category_name
               const originalLabel = originalName && originalHours != null
                 ? templateLabel(originalName, originalHours, originalCategory) : ''
+              const quotedLessonFee = quote?.items[0]?.courses?.find(row => row.booking_id === course.booking_id)?.fee_snapshot?.coach
               const originalOptionUnavailable = original?.template_id && course.template_id === original.template_id
                 && !settings.templates.some(template => template.id === original.template_id)
               const groups = templateGroups(settings.templates, originalType, original?.template_id)
@@ -571,6 +575,48 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
                     }/>
                   </label>
                 )}</div>
+                {!target && original && data?.lesson_coach_fee_enabled && (
+                   <fieldset className="space-y-2 rounded-lg border border-gray-200 p-3 text-sm dark:border-gray-600">
+                     <legend className="font-semibold">第 {index + 1} 堂指定費</legend>
+                     <p>目前指定費 {original.recorded_coach_fee == null ? '未記錄，請核對原單' : money(original.recorded_coach_fee)}</p>
+                     {quotedLessonFee != null && <p>本次試算指定費 {money(quotedLessonFee)}</p>}
+                    {original.coach_fee_decision && <p>已存設定：{original.coach_fee_decision.mode === 'waive' ? '免收' : '按規則收'}</p>}
+                     {original.can_remove && original.recorded_coach_fee != null && (
+                       <>
+                         <label className="block">收費方式
+                           <select className={field} value={course.coach_fee_override?.mode ?? 'inherit'}
+                             onChange={event => {
+                               const mode = event.target.value as 'inherit' | 'charge' | 'waive'
+                               setReschedule(false)
+                               edit({
+                                 reprice_coach_fee: false,
+                                 courses: draft.courses.map((row, i) => i === index ? {
+                                   ...row, coach_fee_override: mode === 'inherit' ? undefined : {
+                                     mode, reason: row.coach_fee_override?.reason ?? '',
+                                   },
+                                 } : row),
+                               })
+                             }}>
+                             <option value="inherit">沿用</option>
+                             <option value="charge">按規則收</option>
+                             <option value="waive">免收</option>
+                           </select>
+                         </label>
+                         {course.coach_fee_override && <label className="block">逐堂調整原因
+                           <input className={field} maxLength={1000} required
+                             value={course.coach_fee_override.reason ?? ''} onChange={event => {
+                               const decision = course.coach_fee_override
+                               if (!decision) return
+                               const reason = event.target.value
+                               edit({courses: draft.courses.map((row, i) => i === index ? {
+                                 ...row, coach_fee_override: {...decision, reason},
+                               } : row)})
+                             }}/>
+                         </label>}
+                       </>
+                     )}
+                   </fieldset>
+                 )}
                 {course.booking_id === null && item.lesson_sources !== undefined && <fieldset className="space-y-3 rounded-lg border border-violet-300 p-3 text-sm dark:border-violet-700">
                   <legend className="font-semibold">核對本堂學員來源</legend>
                   <p>每位學員選擇一筆已核實的原始堂次。新堂須另行完成保險資料及聲明書，原堂文件留存。</p>
@@ -622,12 +668,12 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
                 {originalFeeInvalid && <p role="alert">請填寫有效的台幣整數金額及原單依據。</p>}
               </> : <p>請由具「修改與排課」及「對帳與差額」權限的行政核對原單。</p>}
             </section>}
-            {!target && coachChanged && (!originalFeeUnknown || (canBackfillFee && validOriginalFee) || draft.reprice_coach_fee) &&
+            {!target && !hasLessonFeeOverride && coachChanged && (!originalFeeUnknown || (canBackfillFee && validOriginalFee) || draft.reprice_coach_fee) &&
               <label className="flex min-h-11 items-center gap-3 text-sm">
                 <input type="checkbox" checked={draft.reprice_coach_fee??false} onChange={event=>{edit({reprice_coach_fee:event.target.checked});if(event.target.checked)startReprice()}}/>
                 <span>另計指定教練費差額 {repriceTag}<span className="block text-xs text-gray-500 dark:text-gray-400">用原指定費與新指定費相減。只改時間與教練時沿用其餘原價。</span></span>
               </label>}
-            {!target&&<label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" checked={reschedule} onChange={event=>{setReschedule(event.target.checked);setReviewed(false)}}/>{reconciledAddition?'沒有保留教練時，嘗試將全部堂次排給原組同一位教練':'沒有保留教練時，嘗試依新條件自動排課'}</label>}
+            {!target&&!hasLessonFeeOverride&&<label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" checked={reschedule} onChange={event=>{setReschedule(event.target.checked);setReviewed(false)}}/>{reconciledAddition?'沒有保留教練時，嘗試將全部堂次排給原組同一位教練':'沒有保留教練時，嘗試依新條件自動排課'}</label>}
             <label className="block text-sm">修改原因（必填）<textarea className={field} maxLength={1000} value={reason} onChange={event=>{setReason(event.target.value);setReviewed(false)}}/></label>
             <label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" checked={notifyCustomer} disabled={pending||uncertain} onChange={event=>setNotifyCustomer(event.target.checked)}/>通知客人（勾選才會寄 Email 給客人；站內通知照舊保留）</label>
           </fieldset>}
@@ -697,7 +743,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
             onClick={() => previewCancellation(cancellationQuote ? refundAmount ?? undefined : undefined)}>{pending ? '處理中…' : '重新試算退費'}</button>
           <button className={`${button} border-red-600 bg-red-600 text-white`} disabled={pending || !canConfirmCancellation || !reviewed || !reason.trim()}
             onClick={saveCancellation}>{uncertain ? '以相同識別碼查詢／重試' : '確認只取消此組'}</button>
-        </> : <><button className={button} disabled={pending||!draft||uncertain||sourceSelectionIncomplete||preserveConflict||negotiationInvalid||originalFeeInvalid||designatedWithoutCoach(draft)} onClick={()=>preview()}>{pending?'處理中…':'預覽差額'}</button><button className={`${button} border-violet-600 bg-violet-600 text-white`} disabled={pending||!quote?.quote_token||sourceSelectionIncomplete||negotiationInvalid||originalFeeInvalid||coachAvailability?.blocked||!reviewed||!reason.trim()||(requiresOperationsReview&&!operationsReviewed)} onClick={confirm}>{uncertain?'以相同識別碼查詢／重試':'確認保存修改'}</button></>)}
+        </> : <><button className={button} disabled={pending||!draft||uncertain||sourceSelectionIncomplete||preserveConflict||negotiationInvalid||originalFeeInvalid||missingLessonFeeReason||designatedWithoutCoach(draft)} onClick={()=>preview()}>{pending?'處理中…':'預覽差額'}</button><button className={`${button} border-violet-600 bg-violet-600 text-white`} disabled={pending||!quote?.quote_token||sourceSelectionIncomplete||negotiationInvalid||originalFeeInvalid||coachAvailability?.blocked||!reviewed||!reason.trim()||(requiresOperationsReview&&!operationsReviewed)} onClick={confirm}>{uncertain?'以相同識別碼查詢／重試':'確認保存修改'}</button></>)}
       </footer>
     </div>
   </div>

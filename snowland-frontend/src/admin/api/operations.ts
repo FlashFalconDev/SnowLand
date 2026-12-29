@@ -111,6 +111,7 @@ export interface StaffBookingGroupPrice {
   lessons: number
   course_fee: number | null
   coach_fee: number | null
+  lesson_coach_fees?: { date: string; start?: string; amount: number }[]
   language_fee: number | null
   equipment_fee: number | null
   subtotal: number | null
@@ -274,7 +275,7 @@ export const fetchEvaluations = async (params: Partial<EvaluationDateFilters> & 
 export const fetchCoachEvaluations = () => list<Evaluation>('/coach/evaluations/')
 export async function fetchStaffBookingLinks() {
   const { data } = await adminApi.get('/staff-booking-links/') as unknown as DetailResponse<{
-    list: StaffBookingLink[]; can_create_hold: boolean; can_release_hold: boolean
+    list: StaffBookingLink[]; can_create_hold: boolean; can_release_hold: boolean; can_adjust_lesson_fee?: boolean
   }>
   return data
 }
@@ -383,7 +384,16 @@ export async function payrollReviewAction(id: number, action: 'publish' | 'withd
   return (response as unknown as DetailResponse<PayrollStatement>).data
 }
 
-export async function createStaffBookingLink(data: { campus: number; title: string; expires_at: string; cart_snapshot: CartItem[]; hold_capacity?: boolean }) {
+type NewStaffBookingLink = {
+  campus: number; title: string; expires_at: string; cart_snapshot: CartItem[]; hold_capacity?: boolean
+  expected_quote?: { subtotal: number; total: number }
+}
+
+export async function previewNewStaffBookingLink(data: NewStaffBookingLink): Promise<StaffBookingPricePreview> {
+  return await adminApi.post('/staff-booking-links/preview-new/', data) as unknown as StaffBookingPricePreview
+}
+
+export async function createStaffBookingLink(data: NewStaffBookingLink) {
   return await adminApi.post('/staff-booking-links/', data) as unknown as StaffBookingLink
 }
 

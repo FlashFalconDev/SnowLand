@@ -14,7 +14,7 @@ import {
   fetchInsuranceRecords, INSURANCE_PAGE_SIZE, exportInsuranceRecords, fetchInsuranceRecord, completeInsuranceRecord, fetchCoachEvaluations, saveInsuranceProcessing, type InsuranceProcessingStatus, type InsuranceRecord, type InsuranceRecordDetail, type PreCourseFormSnapshot,
   correctInsuranceDocument, fetchInsuranceDocumentNumber,
   fetchCourseUploadLimits, uploadCourseFile,
-  previewStaffBookingLink, updateStaffBookingLink, releaseStaffBookingLinkHold, type StaffBookingLink,
+  previewNewStaffBookingLink, previewStaffBookingLink, updateStaffBookingLink, releaseStaffBookingLinkHold, type StaffBookingLink,
   confirmCoachCourseCompletion, fetchCoachCourseCompletion, saveEvaluationDisplayName, savePendingEvaluation,
   updateEvaluation, type Evaluation, type EvaluationDateFilters, type EvaluationPage, type PendingEvaluation,
 } from '../api/operations'
@@ -664,6 +664,22 @@ function BookingLinksPanel() {
   const prepareUrl = `/${clientCode}/booking?staff_prepare=1`
   const useCart = editKey ? getStaffBookingDraftStore(clientCode, editKey) : useBookingStore
   const { cart, clearCart } = useCart()
+  type FeeOverride = NonNullable<StaffBookingLink['cart_snapshot'][number]['courses'][number]['coachFeeOverride']>
+  const [feeOverrides, setFeeOverrides] = useState<Record<string, FeeOverride | null>>({})
+  const feeKey = (group: StaffBookingLink['cart_snapshot'][number], course: typeof group.courses[number]) =>
+    JSON.stringify([clientCode, editKey, group.id, group.campusId, group.resort, group.coach,
+      course.courseTemplateId, course.date, course.timeSlotId, course.timeSlotStart, course.timeSlotEnd])
+  const pricedCart = useMemo(() => !Object.keys(feeOverrides).length ? cart : cart.map(group => ({
+    ...group,
+    courses: group.courses.map(course => {
+      const key = feeKey(group, course)
+      const decision = key in feeOverrides ? feeOverrides[key] : course.coachFeeOverride
+      return {...course, coachFeeOverride: decision ?? undefined}
+    }),
+  })), [cart, feeOverrides, clientCode, editKey])
+  const hasFees = pricedCart.some(group => group.courses.some(course => course.coachFeeOverride))
+  const missingFeeReason = pricedCart.some(group =>
+    group.courses.some(course => course.coachFeeOverride && !course.coachFeeOverride.reason.trim()))
   const { campuses, selectedCampus } = useScopedCampuses()
   const activeCampuses = campuses.filter(campus => campus.is_active)
   const linksKey = ['admin', 'staff-booking-links']
@@ -701,35 +717,45 @@ function BookingLinksPanel() {
       <li key={index}>{slot.template_name} · {slot.message_zh}</li>,
     )}</ul>
   </div>
-  const create = useMutation({
-    mutationFn: () => {
-      const expires = new Date(form.expires_at)
-      if (Number.isNaN(expires.getTime())) throw new Error('請選擇連結到期時間')
-      return createStaffBookingLink({
+  const newLinkData = () => {
+    const expires = new Date(form.expires_at)
+    if (Number.isNaN(expires.getTime())) throw new Error('請選擇連結到期時間')
+    return {
       campus: Number(form.campus), title: form.title, expires_at: expires.toISOString(),
-      cart_snapshot: cart, hold_capacity: holdChoice,
-      })
-    },
+      cart_snapshot: pricedCart, hold_capacity: holdChoice,
+    }
+  }
+  const previewNew = useMutation({
+    mutationFn: async () => ({cart: pricedCart, price: await previewNewStaffBookingLink(newLinkData())}),
+    onError: error => showLinkError(error, '試算失敗'),
+  })
+  const newQuote = previewNew.data?.cart === pricedCart ? previewNew.data.price : undefined
+  const create = useMutation({
+    mutationFn: () => createStaffBookingLink({
+      ...newLinkData(),
+      expected_quote: newQuote ? {subtotal: newQuote.subtotal, total: newQuote.total} : undefined,
+    }),
     onMutate: () => setConflicts([]),
     onSuccess: () => {
       invalidateAfterHoldChange(qc, linksKey)
       clearCart()
+      setFeeOverrides({})
       setHoldCapacity(true)
       setForm(current => ({ ...current, title: '' }))
       notify.success('已建立含課程明細的訂課連結')
     },
     onError: error => showLinkError(error, '建立連結失敗'),
   })
-  const editPayload = { cart_snapshot: cart, snapshot_version: editing?.snapshot_version ?? 0 }
+  const editPayload = { cart_snapshot: pricedCart, snapshot_version: editing?.snapshot_version ?? 0 }
   const showEditError = (error: unknown) => {
     showLinkError(error, '修改連結失敗')
     qc.invalidateQueries({ queryKey: linksKey })
   }
   const preview = useMutation({
-    mutationFn: async () => ({ cart, price: await previewStaffBookingLink(editing!.id, editPayload) }),
+    mutationFn: async () => ({ cart: pricedCart, price: await previewStaffBookingLink(editing!.id, editPayload) }),
     onError: showEditError,
   })
-  const quote = preview.data?.cart === cart ? preview.data.price : undefined
+  const quote = preview.data?.cart === pricedCart ? preview.data.price : undefined
   const update = useMutation({
     mutationFn: () => updateStaffBookingLink(editing!.id, { ...editPayload, hold_capacity: holdChoice }, quote!),
     onMutate: () => setConflicts([]),
@@ -767,6 +793,34 @@ function BookingLinksPanel() {
     <DisciplineBadge discipline={disciplineFromText(group.courseCategory)} />
     <span>{group.resortName} · {(group.courses || []).map(course => `${course.courseTemplateName} ${course.date}`).join('、')} · {group.peopleCount} 人</span>
   </li>
+  const feeEditor = data?.can_adjust_lesson_fee && pricedCart.length > 0 && (
+    <fieldset className="my-4 space-y-2 rounded-lg border border-gray-200 p-3 dark:border-gray-600">
+      <legend className="px-1 text-sm font-semibold">逐堂指定費</legend>
+      {pricedCart.flatMap(group => group.courses.map(course => {
+        const key = feeKey(group, course)
+        const decision = course.coachFeeOverride
+        return <div key={key} className="grid gap-2 sm:grid-cols-2">
+          <Field label={`${course.courseTemplateName} ${course.date} ${course.timeSlotStart ?? ''}`}>
+            <select className={inputClass} value={decision?.mode ?? 'inherit'} onChange={event => {
+              const mode = event.target.value
+              setFeeOverrides(previous => ({...previous, [key]: mode === 'charge' || mode === 'waive'
+                ? {mode, reason: decision?.reason ?? ''} : null}))
+            }}>
+              <option value="inherit">沿用</option>
+              <option value="charge">按規則收</option>
+              <option value="waive">免收</option>
+            </select>
+          </Field>
+          {decision && <Field label="逐堂調整原因">
+            <input className={inputClass} maxLength={1000} value={decision.reason} onChange={event => {
+              const reason = event.target.value
+              setFeeOverrides(previous => ({...previous, [key]: {...decision, reason}}))
+            }}/>
+          </Field>}
+        </div>
+      }))}
+    </fieldset>
+  )
   const amount = (value: number) => `NT$ ${value.toLocaleString()}`
   const difference = (value: number) => `${value > 0 ? '+' : ''}${value.toLocaleString()}`
   const copy = async (url: string) => {
@@ -794,6 +848,7 @@ function BookingLinksPanel() {
           {cart.map(cartGroupLine)}
         </ul>
         {cart.length > 0 && !validEditCart && <p role="alert" className="mt-2 text-sm text-red-600">請選擇原校區且有課程的組別。</p>}
+        {feeEditor}
         {holdOption}
         {conflictList}
         {quote && <div role="status" className="mt-4 rounded-lg bg-gray-50 p-4 text-sm dark:bg-gray-900">
@@ -806,7 +861,7 @@ function BookingLinksPanel() {
         </div>}
         <div className="mt-4 flex flex-wrap items-center gap-2">
           <a href={editHref(editKey)} className="rounded-lg border border-violet-200 px-3 py-2 text-sm font-semibold text-violet-600">回選課畫面</a>
-          <button type="button" disabled={!validEditCart || preview.isPending || update.isPending} onClick={() => preview.mutate()} className="rounded-lg border border-violet-200 px-3 py-2 text-sm font-semibold text-violet-600 disabled:opacity-40">{preview.isPending ? '試算中…' : '試算金額'}</button>
+          <button type="button" disabled={!validEditCart || missingFeeReason || preview.isPending || update.isPending} onClick={() => preview.mutate()} className="rounded-lg border border-violet-200 px-3 py-2 text-sm font-semibold text-violet-600 disabled:opacity-40">{preview.isPending ? '試算中…' : '試算金額'}</button>
           <button type="button" disabled={!validEditCart || !quote || preview.isPending || update.isPending} onClick={() => update.mutate()} className="rounded-lg px-4 py-2 text-sm font-semibold text-white disabled:opacity-40" style={{ backgroundColor: PRIMARY }}>{update.isPending ? '儲存中…' : '儲存修改'}</button>
           <Link to={consoleUrl} onClick={clearCart} className="px-3 py-2 text-sm underline">取消修改</Link>
         </div>
@@ -822,12 +877,22 @@ function BookingLinksPanel() {
         {cart.length ? <><b>已選 {cart.length} 組課程</b><ul className="mt-2 space-y-1">{cart.map(cartGroupLine)}</ul></> : '尚未選課。按「先幫客人選課」，完成後回到此頁建立連結。'}
       </div>
       {cart.length > 0 && !cartCampusMatches && <p role="alert" className="mb-3 text-sm text-red-600">同一連結只能包含同一校區且有課程的組別，請回選課畫面調整。</p>}
+      {feeEditor}
       <div className="grid items-end gap-3 md:grid-cols-4">
         <Field label="訂單歸屬校區"><select className={inputClass} value={form.campus} onChange={e => setForm({ ...form, campus: e.target.value })}><option value="">請選校區</option>{activeCampuses.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
         <Field label="用途／客人名稱"><input className={inputClass} placeholder="例如：王小姐三日課" value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} /></Field>
         <Field label="連結失效時間"><input className={inputClass} type="datetime-local" value={form.expires_at} onChange={e => setForm({ ...form, expires_at: e.target.value })} /></Field>
-        <button disabled={!cartCampusMatches || Number(form.campus) !== selectedCartCampus || !form.title || create.isPending} onClick={() => create.mutate()} className="flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold text-white disabled:opacity-40" style={{ backgroundColor: PRIMARY }}><Plus size={16} />建立連結</button>
+        <button disabled={!cartCampusMatches || Number(form.campus) !== selectedCartCampus || !form.title || create.isPending || missingFeeReason || (hasFees && !newQuote)} onClick={() => create.mutate()} className="flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold text-white disabled:opacity-40" style={{ backgroundColor: PRIMARY }}><Plus size={16} />建立連結</button>
       </div>
+      {data?.can_adjust_lesson_fee && hasFees && <div className="mt-3 space-y-2">
+        <button type="button" className="min-h-11 rounded-lg border border-violet-300 px-4 text-sm font-semibold"
+          disabled={!cartCampusMatches || Number(form.campus) !== selectedCartCampus || !form.title || missingFeeReason || previewNew.isPending}
+          onClick={() => previewNew.mutate()}>試算逐堂指定費</button>
+        {newQuote && <div role="status" className="text-sm">
+          <StaffPriceGroups groups={newQuote.groups ?? []}/>
+          <p>整單試算 {amount(newQuote.total)}</p>
+        </div>}
+      </div>}
       {holdOption}
       {conflictList}
     </section>}
