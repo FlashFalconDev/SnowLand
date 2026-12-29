@@ -14,6 +14,8 @@ from django.core.exceptions import ValidationError
 from django.db import close_old_connections, connection, connections, models, transaction
 from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
+
+from booking.admin import member_state_version
 from rest_framework.exceptions import ValidationError as ApiValidationError
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -307,6 +309,7 @@ class InsuranceLedgerTests(LedgerFixtures, TestCase):
             'insurance_premium_currency': 'TWD',
             'insurance_processing_status': 'ineligible',
             'insurance_premium_ledger_key': str(uuid4()),
+            'loaded_state_version': member_state_version(self.member),
             '_save': 'Save',
         })
         self.assertEqual(response.status_code, 302)
