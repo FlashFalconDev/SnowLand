@@ -120,22 +120,23 @@ class Command(BaseCommand):
                 status='failed', template__event='shared_class_ready',
                 error_message__startswith='SNOWLAND_PUBLIC_PAYMENT_URL',
             )
-        from booking.email_dispatch import configured_not_before
+        from booking.email_dispatch import (
+            automatic_order_created_filter, automatic_payment_confirmation_filter, configured_not_before,
+        )
 
-        payment_email = Q(template__channel='email', template__event='payment_confirmed')
         start = configured_not_before()
-        eligible = ~payment_email
-        if start is not None:
-            eligible |= payment_email & Q(template__is_active=True, scheduled_at__gte=start)
-        return delivery_status & eligible
+        return (delivery_status & automatic_payment_confirmation_filter(start)
+                & automatic_order_created_filter(start))
 
     def _deliver_due(self, delivery_id, now, dry_run):
+        # Order and payment mail goes through the claim-then-send sender: it commits
+        # ``sending`` before SMTP, so an interrupted run is never sent again by either job.
         if NotificationDelivery.objects.filter(
-            pk=delivery_id, template__channel='email', template__event='payment_confirmed',
+            pk=delivery_id, template__channel='email', template__event__in=('order_created', 'payment_confirmed'),
         ).exists():
-            from booking.email_dispatch import EmailOnlySender, configured_not_before
+            from booking.email_dispatch import AutomaticEmailSender, configured_not_before
 
-            sender = EmailOnlySender(stdout=self.stdout, stderr=self.stderr)
+            sender = AutomaticEmailSender(stdout=self.stdout, stderr=self.stderr)
             sender.window_start = configured_not_before()
             if sender.window_start is None:
                 return 0, 0
@@ -157,6 +158,8 @@ class Command(BaseCommand):
         ).first()
         if delivery is None:
             return 0, 0
+        if delivery.template.channel == 'email' and delivery.template.event in ('order_created', 'payment_confirmed'):
+            return 0, 0  # The template became order or payment mail after routing; the next run claims it.
         return self._send_delivery(delivery, now, dry_run)
 
     def _send_delivery(self, delivery, now, dry_run):

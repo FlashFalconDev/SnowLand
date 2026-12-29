@@ -3,10 +3,11 @@ import os
 from datetime import datetime
 
 from django.db import connection, transaction
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 
 from booking.management.commands.process_snowland_jobs import Command as JobCommand
 from booking.models import NotificationDelivery, ReservationGroup
+from booking.operations import payment_confirmation_timestamp
 
 NOT_BEFORE_ENV = 'SNOWLAND_EMAIL_SEND_NOT_BEFORE'
 INELIGIBLE_ERROR = 'order_not_eligible'
@@ -196,3 +197,45 @@ class EmailOnlySender(JobCommand):
             sent += delivery_sent
             failed += delivery_failed
         return sent + self.would_send, failed, self.skipped
+
+
+def automatic_payment_confirmation_filter(window_start):
+    """Keep payment mail with no proven confirmation event out of automatic delivery."""
+    payment_email = Q(template__channel='email', template__event='payment_confirmed')
+    if window_start is None:
+        return ~payment_email
+    return ~payment_email | (
+        payment_email & Q(
+            created_at__gte=window_start, scheduled_at__gte=window_start, template__is_active=True,
+            payload__payment_confirmed_at_us__gte=payment_confirmation_timestamp(window_start),
+        )
+    )
+
+
+def automatic_order_created_filter(window_start):
+    """Only the notice bound to the order's first arrangement is sent automatically."""
+    order_email = Q(template__channel='email', template__event='order_created')
+    if window_start is None:
+        return ~order_email
+    historical_order_email = NotificationDelivery.all_objects.filter(
+        group_id=OuterRef('group_id'),
+        template__event='order_created',
+        template__channel='email',
+        created_at__lt=window_start,
+    )
+    return ~order_email | (
+        order_email & Q(
+            created_at__gte=window_start, scheduled_at__gte=window_start,
+            template__is_active=True, payload__has_key='first_arranged_at_us',
+            group__arrangement_tracked=True, group__first_arranged_at__gte=window_start,
+        ) & ~Q(Exists(historical_order_email))
+    )
+
+
+class AutomaticEmailSender(EmailOnlySender):
+    def _due_status(self):
+        return (
+            super()._due_status()
+            & automatic_payment_confirmation_filter(self.window_start)
+            & automatic_order_created_filter(self.window_start)
+        )

@@ -28,8 +28,10 @@ from booking.models import NotificationDelivery, NotificationTemplate, Payment, 
 from booking.operations import schedule_group_notifications
 
 
-def schedule_payment_confirmation(group):
-    return schedule_group_notifications(group, 'payment_confirmed')
+def schedule_payment_confirmation(group, confirmed_at=None):
+    return schedule_group_notifications(
+        group, 'payment_confirmed', payment_confirmed_at=confirmed_at or timezone.now(),
+    )
 
 
 def run_sender(command):
@@ -331,12 +333,14 @@ class PaymentConfirmationRenderTests(TestCase):
     def test_both_senders_render_the_same_and_rescheduling_never_resends(self):
         self.name_owner()
         template = self.make(order=True, name=True)
-        schedule_payment_confirmation(self.group)
-        self.assertEqual(schedule_payment_confirmation(self.group), [])
+        event_at = timezone.now()
+        schedule_payment_confirmation(self.group, event_at)
+        self.assertEqual(schedule_payment_confirmation(self.group, event_at), [])
         run_sender('send_due_notification_emails')
         run_sender('send_due_notification_emails')
         self.run_jobs()
-        schedule_payment_confirmation(self.group); self.run_jobs()
+        self.assertEqual(schedule_group_notifications(self.group, 'payment_confirmed'), [])
+        self.run_jobs()
         self.assertEqual(len(mail.outbox), 1)
         body = mail.outbox[0].body
         self.assertIn('姓名：王小明', body)
@@ -1337,7 +1341,7 @@ class PaymentConfirmationMidSendTests(TestCase):
         native = self.make(channel='in_app', subject='Payment {customer_name}',
                            body='Dear {customer_name}\nOrder {order_number}')
         ClientEmailPolicy.objects.create(client=self.tenant, copy_emails=['copy@example.test'])
-        native_row, = schedule_payment_confirmation(self.group)
+        native_row, = schedule_group_notifications(self.group, 'payment_confirmed')
         self.assertEqual(native_row.template_id, native.pk)
         self.sender_jobs()
         native_row.refresh_from_db()
