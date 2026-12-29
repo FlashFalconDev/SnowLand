@@ -14,7 +14,7 @@ from API.tests_insurance_ledger import authenticated, premium_data
 from Client.models import Client, ModuleInfo, ModuleSetting
 from Control.models import TenantStaffMembership, TenantStaffPosition
 from Resorts.models import Campus
-from booking.admin import MemberDetailAdminForm
+from booking.admin import MemberDetailAdminForm, member_state_version
 from booking.insurance_cutoff import insurance_cutoff_date
 from booking.insurance_identity import insurance_id_valid
 from booking.insurance_ledger import append_entry
@@ -145,6 +145,7 @@ class InsuranceIdentityApiTests(InsuranceIdentityFixtures, TestCase):
             'reservation': self.member.reservation_id,
             'insurance_data': document_data(NATIONAL),
             'pre_course_answers': {'insurance_intake_started': True},
+            'loaded_state_version': member_state_version(self.member),
         })
         self.assertFalse(form.is_valid())
         self.assertIn('加保截止', str(form.non_field_errors()))
