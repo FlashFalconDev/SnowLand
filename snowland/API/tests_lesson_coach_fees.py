@@ -1,6 +1,7 @@
 from datetime import timedelta
 from uuid import uuid4
 
+from django.contrib.admin.models import LogEntry
 from django.test import TestCase
 from django.utils import timezone
 
@@ -255,6 +256,185 @@ class LessonCoachFeeTests(TestCase):
         self.assertFalse(group.payments.filter(status='paid').exists())
         link.refresh_from_db()
         self.assertIsNotNone(link.used_at)
+
+    def test_policy_pause_blocks_staff_snapshots_until_reissued_or_retired(self):
+        from booking.staff_link_snapshot import has_lesson_fee_snapshot
+
+        url = '/api/admin/snowland/staff-booking-links/'
+        links = []
+        for offset, mode in ((0, None), (7, 'waive'), (14, None)):
+            if offset == 14:
+                self.setting.settings = {}
+                self.setting.save(update_fields=['settings'])
+            item = self.cart()
+            for course in item['courses']:
+                course['date'] = str(timezone.datetime.fromisoformat(course['date']).date() + timedelta(days=offset))
+            if mode:
+                item['courses'][1]['coachFeeOverride'] = {'mode': mode, 'reason': 'QA'}
+            body = {'campus': self.campus_a.pk, 'title': 'QA',
+                    'expires_at': (timezone.now() + timedelta(days=1)).isoformat(), 'cart_snapshot': [item]}
+            preview = self.api.post(url + 'preview-new/', body, format='json')
+            self.assertEqual(preview.status_code, 200, preview.data)
+            body['expected_quote'] = {key: preview.data[key] for key in ('subtotal', 'total')}
+            response = self.api.post(url, body, format='json')
+            self.assertEqual(response.status_code, 201, response.data)
+            row = StaffBookingLink.objects.get(pk=response.data['id'])
+            self.assertEqual(response.data['has_lesson_fee_snapshot'], offset != 14)
+            links.append(row)
+
+        control = links[-1]
+        self.assertFalse(has_lesson_fee_snapshot(control.cart_snapshot))
+        self.assertEqual(self.api.get(f'/booking/snowland/api/staff-booking-link/{control.token}/').status_code, 200)
+        for row in links[:-1]:
+            with self.subTest(row=row.pk):
+                old = (row.cart_snapshot, row.snapshot_version, row.quoted_total)
+                public = f'/booking/snowland/api/staff-booking-link/{row.token}/'
+                edit = f'{url}{row.pk}/'
+                self.assertEqual(self.api.get(public).status_code, 404)
+                self.assertEqual(self.api.patch(
+                    edit, {'is_active': False}, format='json', HTTP_X_CAMPUS_ID=str(self.campus_b.pk),
+                ).status_code, 404)
+                self.assertEqual(self.api.patch(
+                    f'/api/admin/other/staff-booking-links/{row.pk}/', {'is_active': False}, format='json',
+                ).status_code, 404)
+                result = self.api.patch(edit, {'is_active': False}, format='json')
+                self.assertEqual(result.status_code, 200, result.data)
+                row.refresh_from_db()
+                self.assertFalse(row.is_active)
+                self.assertEqual((row.cart_snapshot, row.snapshot_version, row.quoted_total), old)
+                self.assertTrue(LogEntry.objects.filter(object_id=str(row.pk), change_message='停用代客訂課連結').exists())
+
+        self.setting.settings = {POLICY_KEY: {'enabled': True}}
+        self.setting.save(update_fields=['settings'])
+        for row in links[:-1]:
+            self.assertEqual(self.api.get(f'/booking/snowland/api/staff-booking-link/{row.token}/').status_code, 404)
+
+    def test_refund_quote_uses_order_fee_history_across_reservations_after_pause(self):
+        draft = self.confirmed_draft()
+        first_quote = self.api.post(self.url, draft, format='json')
+        self.assertEqual(first_quote.status_code, 200, first_quote.data)
+        created = self.api.post(self.url.replace('amendment-quote/', 'amendment-confirm/'), {
+            **draft, 'quote_token': first_quote.data['data']['quote_token'], 'request_key': str(uuid4()),
+            'reason': 'QA quoted waiver', 'confirmed': True,
+        }, format='json')
+        self.assertEqual(created.status_code, 201, created.data)
+        payment = Payment.objects.create(reservation_group=self.group, user=self.manager, status='paid',
+                                         DataJSON={'amount': 30300})
+        sibling = Reservation.objects.create(
+            group=self.group, resort=self.resort_a, course_type=self.template.course_type,
+            course_template=self.template, number_of_people=1, course_fee=10000,
+        )
+        booking = Booking.objects.create(
+            reservation=sibling, course_template=self.template, date=self.day + timedelta(days=5),
+            start_time=self.booking.start_time, end_time=self.booking.end_time,
+            fee_snapshot={'course': 10000, 'coach': 0},
+        )
+        self.setting.settings = {}
+        self.setting.save(update_fields=['settings'])
+        existing_versions = self.group.revisions.count()
+        later = amendment.OrderAmendmentQuoteTests.draft(
+            self, reservation_id=sibling.pk, number_of_people=1, equipment=sibling.equipment, discount_amount=2000,
+            courses=[{'booking_id': booking.pk, 'template_id': self.template.pk, 'date': str(booking.date),
+                      'start_time': '09:00', 'end_time': '12:00'}],
+        )
+        blocked = self.api.post(self.url, later, format='json')
+        self.assertEqual(blocked.status_code, 400, blocked.data)
+        self.assertIn('待退款不可超過', str(blocked.data))
+        self.assertEqual(self.group.revisions.count(), existing_versions)
+        self.assertEqual(Payment.objects.get(pk=payment.pk).DataJSON, {'amount': 30300})
+        payment.DataJSON['settlement'] = {
+            **settlement_summary(self.group, base_amount=30300), 'confirmed_at': timezone.now().isoformat(),
+        }
+        payment.save(update_fields=['DataJSON'])
+        accepted = self.api.post(self.url, later, format='json')
+        self.assertEqual(accepted.status_code, 200, accepted.data)
+
+    def test_checkout_snapshot_still_caps_refunds_after_legacy_repricing(self):
+        from booking.lesson_coach_fees import fee_decision, order_has_lesson_fee_history
+        from booking.operations import record_order_revision
+
+        draft = self.confirmed_draft()
+        draft['changes'][0]['courses'][1].pop('coach_fee_override')
+        self.group.currency_snapshot = {'currency': 'JPY', 'rate': '4.5'}
+        self.group.save(update_fields=['currency_snapshot'])
+        self.reservation.coach_fee = 800
+        self.reservation.save()
+        self.second.fee_snapshot = {
+            'course': 10000, 'coach': 0, 'coach_fee_known': True,
+            SNAPSHOT_KEY: fee_decision('waive', source='staff_link', actor_id=self.superuser.pk, reason='QA'),
+        }
+        self.second.save(update_fields=['fee_snapshot'])
+        original = record_order_revision(self.group, change_type='create')
+
+        # Model the stored result of an earlier C2 repricing, which does not retain the lesson decision.
+        self.second.fee_snapshot = {'course': 10000, 'coach': 800}
+        self.second.save(update_fields=['fee_snapshot'])
+        self.reservation.coach_fee = 1600
+        self.reservation.discount_amount = 1300
+        self.reservation.save()
+        record_order_revision(self.group)
+        self.assertFalse(self.group.amendments.exists())
+        self.assertTrue(order_has_lesson_fee_history(self.group))
+        self.assertEqual(self.group.revisions.get(pk=original.pk).snapshot, original.snapshot)
+        self.setting.settings = {}
+        self.setting.save(update_fields=['settings'])
+
+        payment = Payment.objects.create(reservation_group=self.group, user=self.manager, status='paid',
+                                         DataJSON={'amount': 20300})
+        draft['changes'][0]['discount_amount'] = 2300
+        before_versions = list(self.group.revisions.values_list('pk', 'snapshot'))
+        before_payments = list(self.group.payments.values_list('pk', 'DataJSON'))
+        blocked = self.api.post(self.url, draft, format='json')
+        self.assertEqual(blocked.status_code, 400, blocked.data)
+        self.assertIn('待退款不可超過', str(blocked.data))
+        self.assertEqual(list(self.group.revisions.values_list('pk', 'snapshot')), before_versions)
+        self.assertEqual(list(self.group.payments.values_list('pk', 'DataJSON')), before_payments)
+        self.assertFalse(self.group.amendments.exists())
+
+        receipt = {**settlement_summary(self.group, base_amount=20300), 'confirmed_at': timezone.now().isoformat()}
+        payment.DataJSON['settlement'] = receipt
+        payment.save(update_fields=['DataJSON'])
+        allowed = self.api.post(self.url, draft, format='json')
+        self.assertEqual(allowed.status_code, 200, allowed.data)
+        self.assertEqual(allowed.data['data']['settlement']['balance_amount'], -4500)
+        self.assertEqual(list(self.group.revisions.values_list('pk', 'snapshot')), before_versions)
+
+    def test_history_ignores_missing_product_fields_and_other_orders(self):
+        from copy import deepcopy
+
+        from booking.lesson_coach_fees import fee_decision, order_has_lesson_fee_history
+        from booking.models import OrderRevision
+
+        complete_fee = {'course': 10000, 'coach': 0, 'coach_fee_known': True,
+                        SNAPSHOT_KEY: fee_decision('waive', source='template')}
+
+        def snapshot(group, fee):
+            return {'order_number': group.order_number, 'reservations': [
+                {'id': self.reservation.pk, 'bookings': [{'id': self.booking.pk, 'fee_snapshot': fee}]},
+            ]}
+
+        sibling = ReservationGroup.objects.create(client=self.tenant, campus=self.campus_a)
+        outsider = ReservationGroup.objects.create(client=self.other_tenant)
+        for group in (sibling, outsider):
+            OrderRevision.objects.create(group=group, version=1, snapshot=snapshot(group, complete_fee))
+        self.assertFalse(order_has_lesson_fee_history(self.group))
+
+        incomplete = [
+            None, {'reservations': [{'bookings': []}]},
+            snapshot(sibling, complete_fee),
+            snapshot(self.group, None),
+            snapshot(self.group, {**complete_fee, SNAPSHOT_KEY: None}),
+            snapshot(self.group, {**complete_fee, 'coach_fee_known': False}),
+            snapshot(self.group, {**complete_fee, 'coach': None}),
+            snapshot(self.group, {**complete_fee, SNAPSHOT_KEY: {'mode': 'waive', 'source': 'template'}}),
+        ]
+        unrelated = deepcopy(snapshot(self.group, complete_fee))
+        unrelated['reservations'][0]['other_bookings'] = unrelated['reservations'][0].pop('bookings')
+        incomplete.append(unrelated)
+        for version, row in enumerate(incomplete, 1):
+            OrderRevision.objects.create(group=self.group, version=version, snapshot={} if row is None else row)
+        with self.assertNumQueries(3):
+            self.assertFalse(order_has_lesson_fee_history(self.group))
 
     def test_legacy_staff_links_keep_standard_checkout_prices(self):
         for index, preset in enumerate((False, True)):

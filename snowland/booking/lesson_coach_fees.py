@@ -44,6 +44,45 @@ def snapshot_has_decision(snapshot):
     return isinstance(snapshot, dict) and SNAPSHOT_KEY in snapshot
 
 
+def _snapshot_rows(rows):
+    if not isinstance(rows, list):
+        return ()
+    return (row for row in rows if isinstance(row, dict) and type(row.get('id')) is int and row['id'] > 0)
+
+
+def _revision_has_lesson_fee(reservations):
+    for reservation in _snapshot_rows(reservations):
+        for booking in _snapshot_rows(reservation.get('bookings')):
+            fee = booking.get('fee_snapshot')
+            if not isinstance(fee, dict) or fee.get('coach_fee_known') is not True:
+                continue
+            decision = fee.get(SNAPSHOT_KEY)
+            amount = fee.get('coach')
+            if (isinstance(decision, dict)
+                    and type(decision.get('version')) is int and decision['version'] == 1
+                    and decision.get('source') in ('staff_link', 'template', 'rule', 'amendment')
+                    and decision.get('mode') in ('charge', 'waive')
+                    and type(amount) is int and amount >= 0
+                    and (decision['mode'] != 'waive' or amount == 0)):
+                return True
+    return False
+
+
+def order_has_lesson_fee_history(group):
+    from .models import Booking
+
+    if (group.amendments.filter(before_snapshot__lesson_coach_fee_adjustment=True).exists()
+            or Booking.all_objects.filter(reservation__group=group, fee_snapshot__has_key=SNAPSHOT_KEY).exists()):
+        return True
+    if not group.order_number:
+        return False
+    # A legacy repricing can overwrite lesson rows. The order's own product revisions
+    # can still prove a decision existed, but their amounts cannot prove cash receipt.
+    reservations = (group.revisions.filter(snapshot__order_number=group.order_number)
+                    .order_by('version').values_list('snapshot__reservations', flat=True))
+    return any(_revision_has_lesson_fee(rows) for rows in reservations.iterator(chunk_size=32))
+
+
 def recorded_lesson_fees(reservation, bookings, *, imported):
     # Only stored, reconciled lesson amounts can fund an automatic adjustment.
     fees = {row.pk: row.fee_snapshot for row in bookings}

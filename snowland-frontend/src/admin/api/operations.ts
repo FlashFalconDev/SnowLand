@@ -101,6 +101,7 @@ export interface StaffBookingLink {
   token: string
   is_active: boolean; is_available: boolean; created_by_name: string
   can_edit: boolean; cart_snapshot: CartItem[]; snapshot_version: number
+  has_lesson_fee_snapshot?: boolean
   capacity_holds: {
     id: number; template_name: string; resort_name: string; date: string
     start_time: string; end_time: string; expires_at: string
@@ -410,6 +411,10 @@ export async function previewNewStaffBookingLink(data: NewStaffBookingLink): Pro
 
 export async function createStaffBookingLink(data: NewStaffBookingLink) {
   return await adminApi.post('/staff-booking-links/', data) as unknown as StaffBookingLink
+}
+
+export async function deactivateStaffBookingLink(id: number) {
+  return await adminApi.patch(`/staff-booking-links/${id}/`, { is_active: false }) as unknown as StaffBookingLink
 }
 
 export async function releaseStaffBookingLinkHold(id: number) {

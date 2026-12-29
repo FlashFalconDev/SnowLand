@@ -41,7 +41,7 @@ const panelFile = readTsx('admin/pages/OperationsHubPage.tsx')
 const panel = panelFile.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'BookingLinksPanel')
 const cart = [{ id: 'g1', campusId: 1, peopleCount: 2, resortName: '測試雪場', courseCategory: '單板 Snowboard', courses: [{ courseTemplateName: '半天課', date: '2026-12-01' }] }]
 const hold = { id: 1, template_name: '半天課', resort_name: '測試雪場', date: '2026-12-01', start_time: '09:00', end_time: '13:00', expires_at: '2026-11-30T10:00:00Z' }
-const row = { id: 1, token: 'draft-token', title: '半天課連結', can_edit: true, is_available: true, campus: 1, snapshot_version: 3, cart_snapshot: cart, capacity_holds: [hold], expires_at: hold.expires_at }
+const row = { id: 1, token: 'draft-token', title: '半天課連結', can_edit: true, is_active: true, is_available: true, has_lesson_fee_snapshot: true, campus: 1, snapshot_version: 3, cart_snapshot: cart, capacity_holds: [hold], expires_at: hold.expires_at }
 const unavailable = { ...row, id: 2, title: '已使用連結', can_edit: false, is_available: false, capacity_holds: [] }
 const price = { groups: [
   { id: 'g1', resort_name: '測試雪場', course_category: '單板 Snowboard',
@@ -56,6 +56,7 @@ async function checkConsole() {
   let previewData
   let saved
   let released
+  let deactivated
   let confirmed = false
   let conflicts = []
   let saveError
@@ -97,6 +98,7 @@ async function checkConsole() {
       },
       updateStaffBookingLink: async (id, data, quote) => { saved = { id, data, quote } },
       releaseStaffBookingLinkHold: async id => { released = id },
+      deactivateStaffBookingLink: async id => { deactivated = id },
       window: { confirm: () => confirmed },
       Link: ({ children }) => React.createElement('a', {}, children),
       Field: ({ children }) => React.createElement('label', {}, children),
@@ -118,10 +120,17 @@ async function checkConsole() {
   // 連結清單每列顯示課程摘要與單板／雙板標籤。
   assert.match(renderToStaticMarkup(list), /title="單板"[^>]*>單板<\/span><span>測試雪場 · 半天課 2026-12-01 · 2 人/)
   assert.equal(findElement(list, element => element.props.type === 'checkbox').props.checked, true)
+  assert.match(renderToStaticMarkup(list), /含逐堂指定費快照/)
+  assert.equal((renderToStaticMarkup(list).match(/>停用連結<\/button>/g) || []).length, 1)
+  const deactivate = label(list, '停用連結')
+  deactivate.props.onClick()
+  assert.equal(deactivated, undefined)
   const release = label(list, '釋放保留')
   await release.props.onClick()
   assert.equal(released, undefined)
   confirmed = true
+  deactivate.props.onClick()
+  assert.equal(deactivated, row.id)
   await release.props.onClick()
   assert.equal(released, row.id)
   const scoped = render(undefined, false)

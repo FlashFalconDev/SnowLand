@@ -3055,19 +3055,24 @@ class StaffBookingLinkAdminSerializer(serializers.ModelSerializer):
     url = serializers.SerializerMethodField()
     is_available = serializers.BooleanField(read_only=True)
     can_edit = serializers.SerializerMethodField()
+    has_lesson_fee_snapshot = serializers.SerializerMethodField()
     hold_capacity = serializers.BooleanField(required=False, write_only=True)
     capacity_holds = serializers.SerializerMethodField()
 
     class Meta:
         model = StaffBookingLink
         fields = ['id', 'token', 'campus', 'title', 'cart_snapshot', 'snapshot_version', 'quoted_total',
-                  'expires_at', 'used_by', 'used_at', 'is_active', 'is_available', 'can_edit',
+                  'expires_at', 'used_by', 'used_at', 'is_active', 'is_available', 'can_edit', 'has_lesson_fee_snapshot',
                   'created_by_name', 'url', 'created_at', 'hold_capacity', 'capacity_holds']
         read_only_fields = ['id', 'token', 'snapshot_version', 'quoted_total', 'used_by', 'used_at',
                             'created_by_name', 'url', 'created_at']
 
     def get_can_edit(self, obj):
         return self.context.get('staff_link_edit_enabled', False) and obj.is_open
+
+    def get_has_lesson_fee_snapshot(self, obj):
+        from booking.staff_link_snapshot import has_lesson_fee_snapshot
+        return has_lesson_fee_snapshot(obj.cart_snapshot)
 
     def get_capacity_holds(self, obj):
         from booking.capacity import active_staff_link_holds
@@ -3119,6 +3124,9 @@ class StaffBookingLinkAdminSerializer(serializers.ModelSerializer):
         return value
 
     def validate(self, attrs):
+        # Retiring a link only closes access. Stale cart contents must remain available for audit.
+        if self.instance is not None and self.partial and attrs == {'is_active': False}:
+            return attrs
         snapshot = attrs.get('cart_snapshot', self.instance.cart_snapshot if self.instance else [])
         if not snapshot:
             if self.instance is None or 'cart_snapshot' in attrs:
