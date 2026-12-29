@@ -6,7 +6,7 @@ const item={reservation_id:1,resort:'QA',course_type:'QA課程',number_of_people
 const quote={quote_token:'signed',previous_total:9500,new_total:11500,difference_amount:2000,items:[{waiver_resign_count:2,insurance_recheck_count:1}]}
 const draft={reservation_id:1,number_of_people:2,ability_level_counts:{no_exp:2},retained_member_ids:[4],courses:[]}
 function harness(initial,items=[item],paymentsHref,{canNegotiate=false,eligible=false}={}){
-  const state=[...initial],refs=[],calls=[];let si=0,ri=0,fail,nextQuote=quote
+  const state=[...initial],refs=[],calls=[],seenQueries=[];let si=0,ri=0,fail,nextQuote=quote
   const api={fetchOrderAmendmentOptions:async()=>({items:[item]}),previewOrderAmendment:async(...args)=>{calls.push(['preview',...args]);return nextQuote},confirmOrderAmendment:async(...args)=>{calls.push(['confirm',...args]);if(fail)throw fail;return {version:2,new_total:11500,balance_amount:2000,notice:'尚未收退款'}}}
   api.previewPartialCancellation = async (id, input) => {
     calls.push(['partial-quote', id, input])
@@ -23,15 +23,16 @@ function harness(initial,items=[item],paymentsHref,{canNegotiate=false,eligible=
     if (name==='react-router-dom') return {Link:({to,...props})=>React.createElement('a',{...props,href:to})}
     if (name.includes('settlementPreview')) return require('./helpers/settlement-harness.cjs')
     if (name.includes('AmendmentNoticeStatus')) return {default:()=>null}
+    if (name.includes('AmendmentPriceBreakdown')) return {default:()=>null,signedMoney:amount=>`${amount>0?'+':''}${amount}`}
     if (name==='react') return hooks
-    if (name==='@tanstack/react-query') return {useQuery:()=>({data:{items,negotiated_difference_available:eligible},isLoading:false}),useQueryClient:()=>({invalidateQueries(){}})}
+    if (name==='@tanstack/react-query') return {useQuery:()=>({data:{items,negotiated_difference_available:eligible},isLoading:false}),useQueries:({queries})=>{seenQueries.length=0;seenQueries.push(...queries);return []},useQueryClient:()=>({invalidateQueries(){}})}
     return api
   }})
   vm.runInContext(compiled,context)
   function render(){si=0;ri=0;return context.exports.default({orderId:42,onClose(){},paymentsHref,canNegotiate})}
   function find(node,predicate){if(!node||typeof node!=='object')return null;if(predicate(node))return node;for(const child of React.Children.toArray(node.props?.children)){const found=find(child,predicate);if(found)return found}return null}
   const button=name=>find(render(),node=>node.type==='button'&&node.props.children===name)
-  return {state,calls,refs,render,find,button,setFailure(value){fail=value},setQuote(value){nextQuote=value}}
+  return {state,calls,refs,seenQueries,render,find,button,setFailure(value){fail=value},setQuote(value){nextQuote=value}}
 }
 async function main(){
   const blocked=harness([],[{...item,blocked_reason:'此課程已結束或取消，不能直接修改'}])
@@ -43,6 +44,14 @@ async function main(){
   days.button('新增一堂課').props.onClick()
   assert.equal(days.state[1].courses[1].booking_id,null)
   assert.equal(days.state[1].courses[1].date,'')
+  // A lesson added in the editor has no booking id yet. Opening its template menu must not ask the server for prices
+  // (it answers 400 and every loaded price tag would turn into "依試算").
+  const selects=[]
+  ;(function walk(node){if(!node||typeof node!=='object')return;if(node.type==='select'&&node.props.onFocus)selects.push(node);for(const child of React.Children.toArray(node.props?.children))walk(child)})(days.render())
+  const templateSelects=selects.filter(node=>node.props.value===''||node.props.value===9||node.props.value===5)
+  for(const node of templateSelects){node.props.onFocus();node.props.onMouseDown()}
+  days.render()
+  assert.ok(days.seenQueries.every(query=>!/\|templates\|$/.test(query.queryKey.at(-1))),'No price request for a lesson without a booking id: '+JSON.stringify(days.seenQueries.map(query=>query.queryKey.at(-1))))
   await days.button('預覽差額').props.onClick()
   assert.equal(days.calls.length,0)
   assert.match(days.state[8],/請填完每堂課/)
