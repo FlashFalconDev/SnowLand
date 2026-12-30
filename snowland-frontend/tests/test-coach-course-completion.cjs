@@ -28,6 +28,9 @@ const cancelled = { ...ready, reservation_id: 3, order_number: 'QA-cancelled', s
 }], evaluations: [], blocked_reason: '此課程已取消，無法確認完課' }
 const completed = { ...ready, reservation_id: 4, order_number: 'QA-completed', evaluations: [], completed: true }
 const started = { ...ready, reservation_id: 5, order_number: 'QA-started', blocked_reason: waitingForEnd }
+const incomplete = { ...ready, reservation_id: 6, order_number: 'QA-incomplete', sessions: [{
+  ...session, completion_missing: ['當次教學內容', '本堂私有照片'],
+}] }
 
 function harness(rows, pending = false, patchError) {
   const requests = []
@@ -104,7 +107,7 @@ function find(node, predicate) {
 }
 
 async function main() {
-  const clock = harness([ready, future, cancelled, completed, started])
+  const clock = harness([ready, future, cancelled, completed, started, incomplete])
   const { context, requests, queryOptions } = clock
   const panel = context.CoachCourseCompletionPanel({ client: 'snowland', booking: null, date: '',
     evaluationsUrl: '/snowland/console/my/evaluations' })
@@ -124,6 +127,8 @@ async function main() {
   assert.equal(button(cancelled).props.disabled, true)
   assert.equal(button(completed), undefined)
   assert.equal(button(started).props.disabled, true)
+  assert.equal(button(incomplete).props.disabled, true)
+  assert.match(renderToStaticMarkup(renderedRow(incomplete)), /2026-12-01 09:00 缺少當次教學內容、本堂私有照片/)
   assert.equal(find(renderedRow(future), node => node.type === context.EvaluationCard), undefined)
   const lessonEntrances = course => find(renderedRow(course), node => node.type === 'details')
   const startEntrance = lessonEntrances(started)

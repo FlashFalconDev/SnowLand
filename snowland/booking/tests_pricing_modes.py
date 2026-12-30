@@ -497,6 +497,8 @@ class PricingModeApiTests(TestCase):
         # Move the isolated test lesson into the past to represent time passing.
         completed_date = date.today() - timedelta(days=1)
         reservation.bookings.update(date=completed_date)
+        from booking.completion_test_fixtures import seed_completion_evidence
+        seed_completion_evidence(reservation)
         completed = admin.post(f'/api/admin/snowland/orders/{group.id}/complete-course/', {
             'reservation_id': reservation.id,
         }, format='json')

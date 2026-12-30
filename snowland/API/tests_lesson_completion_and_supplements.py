@@ -1,0 +1,261 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import time, timedelta
+from threading import Barrier
+from unittest.mock import patch
+
+from django.contrib.auth.models import User
+from django.db import close_old_connections
+from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from Client.models import Client
+from Coach.models import Coach, CoachPayRule, PayrollCourseSupplement, PayrollLine, PayrollStatement
+from Coach.payroll import calculate_payroll_statement
+from Coach.payroll_supplements import verify_course_supplement
+from Control.models import TenantStaffMembership
+from Coursekit.models import CourseCategory, CourseTemplate, CourseType
+from Resorts.models import Campus, Resorts
+from booking.completion_test_fixtures import seed_completion_evidence
+from booking.models import (
+    Booking, CourseAlbumAsset, CourseEvaluation, CourseMedia, MemberDetail, OrderRevision, Payment,
+    Reservation, ReservationGroup, SharedCourseClass,
+)
+from booking.schedule_publication import TAIPEI
+
+
+class LessonWorkflowFixture:
+    def setUp(self):
+        super().setUp()
+        self.tenant = Client.objects.create(internal_code='snowland', name='QA SnowLand')
+        self.foreign_tenant = Client.objects.create(internal_code='qa-other', name='QA Other')
+        self.campus = Campus.objects.create(client=self.tenant, name='QA East', code='east')
+        self.other_campus = Campus.objects.create(client=self.tenant, name='QA West', code='west')
+        self.coach_user, self.coach_api = self.staff('qa-coach', 'coach', is_coach=True)
+        self.coach = Coach.objects.create(client=self.tenant, user=self.coach_user, name='QA Coach')
+        self.coach.campuses.add(self.campus)
+        self.admin_user, self.admin = self.staff('qa-admin', 'hq_admin', ['evaluations', 'order_edit', 'order_view'])
+        self.finance_user, self.finance = self.staff('qa-finance', 'hq_admin', ['payroll_statements'])
+        self.other_finance_user, self.other_finance = self.staff('qa-other-finance', 'hq_admin', ['payroll_statements'], campus=self.other_campus)
+        self.foreign_finance_user, self.foreign_finance = self.staff('qa-foreign-finance', 'hq_admin', ['payroll_statements'], tenant=self.foreign_tenant)
+        self.assistant_user, self.assistant = self.staff('qa-assistant', 'assistant', ['evaluations', 'order_edit'])
+        today = timezone.localdate(timezone=TAIPEI)
+        self.learner = User.objects.create_user('qa-learner')
+        self.group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus, user=self.learner)
+        self.reservation = Reservation.objects.create(group=self.group, preferred_coach=self.coach, status='manually_assigned')
+        self.first = Booking.objects.create(reservation=self.reservation, date=today - timedelta(days=2),
+            start_time=time(9), end_time=time(13), course_name='QA 雙板', is_scheduled=True)
+        self.second = Booking.objects.create(reservation=self.reservation, date=today - timedelta(days=1),
+            start_time=time(9), end_time=time(13), course_name='QA 雙板', is_scheduled=True)
+        self.member = MemberDetail.objects.create(reservation=self.reservation, user=self.learner)
+        Payment.objects.create(reservation_group=self.group, user=self.learner, status='paid')
+        self.complete_url = '/api/admin/snowland/coach/evaluations/course-completion/'
+        self.admin_complete_url = f'/api/admin/snowland/orders/{self.group.pk}/complete-course/'
+
+    def staff(self, username, role, permissions=None, *, campus=None, is_coach=False, tenant=None):
+        user = User.objects.create_user(username)
+        profile = TenantStaffMembership.objects.create(user=user, client=tenant or self.tenant, role=role,
+            is_coach=is_coach, is_manager=not is_coach, admin_permissions=permissions, all_campuses=tenant is not None)
+        if tenant is None:
+            profile.campuses.add(campus or self.campus)
+        api = APIClient()
+        api.force_authenticate(user)
+        return user, api
+
+    def content_url(self, booking, coach=True):
+        prefix = 'coach/' if coach else ''
+        return f'/api/admin/snowland/{prefix}evaluations/lesson-content/{booking.pk}/'
+
+    def submit_assessment(self, booking):
+        url = f'/api/admin/snowland/coach/evaluations/lesson-assessment/{booking.pk}/{self.member.pk}/'
+        return self.coach_api.patch(url, {'completed_at': timezone.now().isoformat(), 'learning_progress': {'QA': '煞車已完成'},
+            'coach_notes': ''}, format='json')
+
+    def album_photo(self, booking):
+        return CourseAlbumAsset.objects.create(booking=booking, media_type='photo', file=f'course-albums/qa-{booking.pk}.webp')
+
+    def finish(self):
+        return self.coach_api.patch(self.complete_url, {'reservation_id': self.reservation.pk}, format='json')
+
+    def seal_ready_course(self):
+        for booking in (self.first, self.second):
+            Booking.objects.filter(pk=booking.pk).update(teaching_content=f'QA teaching {booking.pk}')
+            self.assertEqual(self.submit_assessment(booking).status_code, 200)
+            self.album_photo(booking)
+        response = self.finish()
+        self.assertEqual(response.status_code, 200, response.data)
+
+    def statement(self, status):
+        return PayrollStatement.objects.create(coach=self.coach, campus=self.campus, period_start=self.first.date,
+            period_end=self.second.date, status=status, total_amount=300, settlement_snapshot={'original': 300})
+
+    def supplement(self, statement, **overrides):
+        return {'booking_id': self.first.pk, 'amount': 450, 'note': 'QA 財務已核對', 'verified': True, **overrides}
+
+    def supplement_url(self, statement, tenant='snowland'):
+        return f'/api/admin/{tenant}/payroll-statements/{statement.pk}/course-supplements/'
+
+
+class LessonCompletionEvidenceTests(LessonWorkflowFixture, TestCase):
+    def test_two_lessons_need_own_evidence_and_share_content_without_review_comments(self):
+        end = self.second.date + timedelta(days=1)
+        CoachPayRule.objects.create(coach=self.coach, discipline='ski', hourly_rate=450)
+        payroll = {'coach': self.coach, 'campus': self.campus, 'period_start': self.first.date, 'period_end': end}
+        self.assertEqual(calculate_payroll_statement(**payroll).course_pay, 0)
+        self.assertEqual(self.coach_api.patch(self.content_url(self.first), {'teaching_content': '  QA 前刃  '}, format='json').status_code, 200)
+        self.assertEqual(self.admin.patch(self.content_url(self.second, coach=False), {'teaching_content': 'QA 後刃'}, format='json').status_code, 200)
+        self.assertEqual(self.submit_assessment(self.first).status_code, 200)
+        self.album_photo(self.first)
+        CourseAlbumAsset.objects.create(booking=self.second, media_type='video', file='course-albums/qa.mp4')
+        result = self.finish()
+        self.assertEqual(result.status_code, 400)
+        self.assertIn(f'{self.second.date} 09:00 缺少學員評量、本堂私有照片', result.data['msg'])
+        self.assertEqual(self.admin.post(self.admin_complete_url, {'reservation_id': self.reservation.pk}, format='json').status_code, 400)
+        self.assertEqual(self.submit_assessment(self.second).status_code, 200)
+        evaluation = CourseEvaluation.objects.get(booking=self.second, member=self.member)
+        photo = CourseMedia.objects.create(evaluation=evaluation, media_type='photo', is_public=True, file='course-records/qa.webp')
+        self.assertEqual(self.finish().status_code, 400)
+        photo.is_public = False
+        photo.save(update_fields=['is_public'])
+        CourseAlbumAsset.objects.filter(booking=self.second, media_type='video').delete()
+        self.assertEqual(self.finish().status_code, 200)
+        progress = OrderRevision.objects.get(group=self.group).snapshot['completed_lessons']
+        self.assertEqual([row['teaching_content'] for row in progress], ['QA 前刃', 'QA 後刃'])
+        self.assertEqual(progress[1]['photo'], {'source': 'assessment', 'id': photo.pk})
+        self.assertEqual(progress[1]['assessment_ids'], [evaluation.pk])
+        detail = self.admin.get(self.admin_complete_url.removesuffix('complete-course/'))
+        self.assertNotIn('completed_lessons', detail.data['data']['revisions'][0]['snapshot'])
+        self.assertEqual(self.coach_api.patch(self.content_url(self.first), {'teaching_content': '修改封存'}, format='json').status_code, 400)
+        self.assertEqual(self.finish().status_code, 200)
+        self.assertEqual(OrderRevision.objects.filter(group=self.group).count(), 1)
+        self.assertEqual(calculate_payroll_statement(**payroll).course_pay, 3600)
+        self.assertEqual(CourseEvaluation.objects.filter(booking__in=[self.first, self.second], coach_notes='').count(), 2)
+
+    def test_a_lesson_without_applicable_members_can_use_its_own_teaching_record(self):
+        self.member.is_active = False
+        self.member.save(update_fields=['is_active'])
+        for booking in (self.first, self.second):
+            saved = self.coach_api.patch(self.content_url(booking), {'teaching_content': 'QA 共用堂次紀錄'}, format='json')
+            self.assertEqual(saved.status_code, 200, saved.data)
+            self.album_photo(booking)
+        self.assertEqual(self.finish().status_code, 200)
+        evidence = OrderRevision.objects.get(group=self.group).snapshot['completed_lessons']
+        self.assertEqual([row['assessment_ids'] for row in evidence], [[], []])
+
+    def test_scope_and_start_time_and_cancellation_are_preserved(self):
+        payload = {'teaching_content': 'QA 請勿跨角色存取'}
+        self.assertEqual(self.assistant.patch(self.content_url(self.first, coach=False), payload, format='json').status_code, 403)
+        self.assertFalse(self.assistant.get(self.content_url(self.first, coach=False)).data['data']['can_edit'])
+        self.assertEqual(self.admin.patch(self.content_url(self.first, coach=False), payload, format='json',
+            HTTP_X_CAMPUS_ID=str(self.other_campus.pk)).status_code, 403)
+        outsider, api = self.staff('qa-outside-coach', 'coach', is_coach=True)
+        Coach.objects.create(client=self.tenant, user=outsider, name='QA 備用教練')
+        self.assertEqual(api.patch(self.content_url(self.first), payload, format='json').status_code, 404)
+        future = timezone.localdate(timezone=TAIPEI) + timedelta(days=1)
+        Booking.objects.filter(pk=self.first.pk).update(date=future)
+        self.assertEqual(self.coach_api.patch(self.content_url(self.first), payload, format='json').status_code, 400)
+        self.assertEqual(self.finish().status_code, 400)
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='cancelled')
+        self.assertEqual(self.coach_api.patch(self.content_url(self.second), payload, format='json').status_code, 400)
+
+
+class CourseSupplementTests(LessonWorkflowFixture, TestCase):
+    def test_finance_scope_replay_conflict_and_locked_history(self):
+        locked = self.statement('paid')
+        original = PayrollStatement.objects.filter(pk=locked.pk).values().get()
+        self.seal_ready_course()
+        url = self.supplement_url(locked)
+        payload = self.supplement(locked)
+        self.assertEqual(self.admin.post(url, payload, format='json').status_code, 403)
+        self.assertEqual(self.other_finance.post(url, payload, format='json').status_code, 404)
+        self.assertEqual(self.foreign_finance.post(url, payload, format='json').status_code, 403)
+        self.assertEqual(self.foreign_finance.post(self.supplement_url(locked, tenant='qa-other'), payload, format='json').status_code, 404)
+        self.assertEqual(self.finance.post(url, {**payload, 'verified': False}, format='json').status_code, 400)
+        self.assertEqual([row['id'] for row in self.finance.get(url).data['data']['bookings']], [self.first.pk, self.second.pk])
+        first = self.finance.post(url, payload, format='json')
+        replay = self.finance.post(url, payload, format='json')
+        self.assertEqual((first.status_code, replay.status_code), (201, 200))
+        self.assertEqual(first.data['data']['id'], replay.data['data']['id'])
+        self.assertEqual(self.finance.post(url, {**payload, 'amount': 999}, format='json').status_code, 409)
+        row = PayrollCourseSupplement.objects.get()
+        self.assertEqual((row.source_statement_id, row.booking_id, row.verified_by_id, row.amount),
+            (locked.pk, self.first.pk, self.finance_user.pk, 450))
+        self.assertTrue(row.verified_at)
+        self.assertEqual(PayrollStatement.objects.filter(pk=locked.pk).values().get(), original)
+        self.assertFalse(PayrollLine.objects.exists())
+
+    def test_failed_insert_rolls_back_before_retry_and_already_paid_work_is_denied(self):
+        locked = self.statement('confirmed')
+        self.seal_ready_course()
+        PayrollLine.objects.create(statement=locked, booking=self.second, description='QA already paid work', line_type='course')
+        self.assertEqual(self.finance.post(self.supplement_url(locked), self.supplement(locked, booking_id=self.second.pk), format='json').status_code, 409)
+        original_create = PayrollCourseSupplement.objects.create
+
+        def fail_after_insert(**values):
+            original_create(**values)
+            raise RuntimeError('QA insert transaction failed')
+
+        with patch.object(PayrollCourseSupplement.objects, 'create', side_effect=fail_after_insert):
+            with self.assertRaisesRegex(RuntimeError, 'QA insert'):
+                verify_course_supplement(source_statement=locked, booking_id=self.first.pk, amount=450,
+                    note='QA 財務已核對', actor=self.finance_user)
+        self.assertFalse(PayrollCourseSupplement.objects.exists())
+        self.assertEqual(self.finance.post(self.supplement_url(locked), self.supplement(locked), format='json').status_code, 201)
+        self.assertEqual(PayrollCourseSupplement.objects.count(), 1)
+
+    def test_open_period_and_unsealed_lesson_are_not_supplements(self):
+        statement = self.statement('draft')
+        self.assertEqual(self.finance.post(self.supplement_url(statement), self.supplement(statement), format='json').status_code, 400)
+        PayrollStatement.objects.filter(pk=statement.pk).update(status='confirmed')
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+        self.assertEqual(self.finance.post(self.supplement_url(statement), self.supplement(statement), format='json').status_code, 400)
+
+    def test_shared_class_bookings_have_one_payroll_identity(self):
+        locked = self.statement('paid')
+        category = CourseCategory.objects.create(client=self.tenant, name='QA 類別')
+        course_type = CourseType.objects.create(category=category, name='QA 共班')
+        template = CourseTemplate.objects.create(course_type=course_type, name='QA 共班範本', duration_hours=2)
+        resort = Resorts.objects.create(client=self.tenant, name='qa-resort')
+        shared = SharedCourseClass.objects.create(client=self.tenant, campus=self.campus, template=template,
+            resort=resort, date=self.first.date, start_time=time(14), end_time=time(16), status='ready', ability_level='no_exp')
+        bookings = []
+        for _ in range(2):
+            group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+            reservation = Reservation.objects.create(group=group, preferred_coach=self.coach,
+                status='manually_assigned', shared_course_class=shared)
+            bookings.append(Booking.objects.create(reservation=reservation, date=shared.date,
+                start_time=shared.start_time, end_time=shared.end_time, is_scheduled=True))
+            Payment.objects.create(reservation_group=group, status='paid')
+            seed_completion_evidence(reservation)
+            response = self.coach_api.patch(self.complete_url, {'reservation_id': reservation.pk}, format='json')
+            self.assertEqual(response.status_code, 200, response.data)
+        replies = [self.finance.post(self.supplement_url(locked), self.supplement(locked, booking_id=booking.pk), format='json')
+                   for booking in bookings]
+        self.assertEqual([reply.status_code for reply in replies], [201, 200])
+        self.assertEqual(replies[0].data['data']['id'], replies[1].data['data']['id'])
+        self.assertEqual(PayrollCourseSupplement.objects.get().work_key, f'class:{shared.pk}')
+
+
+class CourseSupplementConcurrencyTests(LessonWorkflowFixture, TransactionTestCase):
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_simultaneous_matching_requests_share_one_record(self):
+        locked = self.statement('paid')
+        self.seal_ready_course()
+        barrier = Barrier(2)
+
+        def submit():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                row, created = verify_course_supplement(source_statement=locked, booking_id=self.first.pk,
+                    amount=450, note='QA 財務已核對', actor=self.finance_user)
+                return row.pk, created
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(submit) for _ in range(2)]
+            receipts = [future.result(timeout=30) for future in futures]
+        self.assertEqual(receipts[0][0], receipts[1][0])
+        self.assertCountEqual([created for _, created in receipts], [True, False])
+        self.assertEqual(PayrollCourseSupplement.objects.count(), 1)

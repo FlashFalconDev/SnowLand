@@ -40,6 +40,8 @@ import PayrollReviewActions from '../components/PayrollReviewActions'
 import PayrollDocumentSettingsPanel from '../components/PayrollDocumentSettingsPanel'
 import PayrollDocumentPanel from '../components/PayrollDocumentPanel'
 import PayrollSettlementPanel from '../components/PayrollSettlementPanel'
+import PayrollCourseSupplements from '../components/PayrollCourseSupplements'
+import { LessonTeachingContent, ScopedLessonTeachingContent } from '../components/LessonTeachingContent'
 import { WaiverSignaturePreview } from '@/components/site/WaiverSignaturePad'
 import { fetchAssessmentRubric, type RubricConfig, type SkillEntries } from '../api/assessment'
 import AssessmentSettings from '../components/AssessmentSettings'
@@ -257,6 +259,8 @@ function PayrollPanel() {
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"><h2 className="font-semibold text-gray-900 dark:text-white">{detail.coach_name} · {detail.period_start}～{detail.period_end}</h2><button onClick={() => setDetailId(null)} className="self-end rounded-lg px-3 py-2 text-sm text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-700 sm:self-auto">關閉</button></div>
       <p className="mt-2 text-sm font-medium text-gray-900 dark:text-white">狀態：{({ draft: '草稿（可修改）', review: '待教練確認（已鎖定）', confirmed: '已確認（已鎖定）', paid: '已發放（已鎖定）' } as Record<string, string>)[detail.status] || detail.status}</p>
       <PayrollSettlementPanel key={`settlement-${detail.id}-${detail.total_amount}-${detail.settlement_snapshot?.reviewed_at}`} statement={detail}/>
+      {currentClientCode() === 'snowland' && ['confirmed', 'paid'].includes(detail.status) &&
+        <PayrollCourseSupplements key={detail.id} statementId={detail.id} />}
       <PayrollReviewActions key={`${detail.id}-${detail.review_token}-${detail.status}-${detail.settlement_snapshot?.reviewed_at}`} statement={detail} />
       <PayrollDocumentPanel key={`document-${detail.id}-${detail.document_digest}-${detail.signed_at}`} statement={detail} />
       <p className="my-2 text-xs text-gray-500 dark:text-gray-400">計薪合計 {teachingHours(detail.lines)} 小時（不等於實際排課時數）。以下為扣款前台幣計薪明細；實領請看「稅金與發放幣別」。介紹費以折扣後課程費計算。系統項目請調整規則後重新計算，草稿的手動項目可編輯或刪除。</p>
@@ -359,9 +363,11 @@ function EvaluationsPanel({ coachView = false }: { coachView?: boolean }) {
       albumUrl={dateFilters ? `${evaluationsUrl}?booking=${row.booking}` : undefined} />)}</div>
   return <section className={cardClass}>
     <h2 className="font-semibold text-gray-900 dark:text-white">{booking ? '這堂課的學員評量' : '學員進度與課程紀錄'}</h2>
-    <p className="mb-4 mt-1 text-xs text-gray-500 dark:text-gray-400">{coachView ? '到上課時間後，可逐堂點「開始課程」填寫評量並儲存私人草稿。整組課程結束後，可送出評量和確認完課。私人草稿只有教練端與授權後台可查看。' : '評量依角色開放填寫；行政可查看內容並補上照片／影片，不更改教學紀錄。'}</p>
+    <p className="mb-4 mt-1 text-xs text-gray-500 dark:text-gray-400">{coachView ? '到上課時間後，可逐堂點「開始課程」填寫教學內容和評量草稿。整組課程結束後，請送出評量並補齊各堂缺件，再確認完課。' : '教學內容、評量及附件依照現有角色授權開放。'}</p>
     {booking && <Link to={evaluationsUrl} className="mb-3 inline-flex min-h-11 items-center text-sm font-semibold text-violet-700 hover:underline dark:text-violet-300">查看全部評量</Link>}
     {booking && /^\d+$/.test(booking) && <CoachCourseAlbum key={booking} bookingId={Number(booking)} coachView={coachView} />}
+    {!coachView && client === 'snowland' && booking && /^\d+$/.test(booking) &&
+      <ScopedLessonTeachingContent key={booking} booking={Number(booking)} client={client} coachView={false} />}
     {dateFilters && <EvaluationFilterForm
       key={JSON.stringify([client, campus, dateFilters, filters?.search])}
       dateFilters={dateFilters} search={filters?.search || ''}
@@ -417,6 +423,7 @@ function CoachCourseCompletionPanel({ client, booking, date, rubric, evaluations
       notify.success(response.msg)
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['coach', 'course-completion', client] }),
+        qc.invalidateQueries({ queryKey: ['lesson-content', client] }),
         qc.invalidateQueries({ queryKey: ['coach', 'evaluations'] }),
         qc.invalidateQueries({ queryKey: ['admin', 'orders'] }),
         qc.invalidateQueries({ queryKey: ['admin', 'evaluations'] }),
@@ -447,18 +454,25 @@ function CoachCourseCompletionPanel({ client, booking, date, rubric, evaluations
           {course.blocked_reason && <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">{course.blocked_reason}</p>}
           {course.completed && <p className="mt-2 text-sm text-emerald-800 dark:text-emerald-200">已確認完課</p>}
         </div>
-        {!course.completed && <button type="button" disabled={confirm.isPending || Boolean(course.blocked_reason)}
+        {!course.completed && <button type="button" disabled={confirm.isPending || Boolean(course.blocked_reason)
+          || course.sessions.some(session => session.completion_missing?.length)}
           onClick={() => confirm.mutate(course.reservation_id)}
           className="min-h-11 rounded-lg bg-violet-600 px-3 py-2 text-sm font-semibold text-white disabled:opacity-40">
           {confirm.isPending && confirm.variables === course.reservation_id ? '處理中…' : '確認已授課完成'}
         </button>}
       </div>
+      {course.sessions.some(session => session.completion_missing?.length) && <ul aria-label="各堂完課缺件" className="space-y-1 text-sm text-amber-800 dark:text-amber-300">
+        {course.sessions.filter(session => session.completion_missing?.length).map(session => (
+          <li key={session.id}>{session.date} {session.start_time.slice(0, 5)} 缺少{session.completion_missing?.join('、')}</li>
+        ))}
+      </ul>}
       {course.sessions.filter(session => booking ? String(session.id) === booking : !date || session.date === date).map(session => {
         const timeslot = `${session.date} ${session.start_time.slice(0, 5)}–${session.end_time.slice(0, 5)}`
         if (course.completed || !session.can_save_draft) return (
-          <p key={session.id} className="text-sm text-gray-600 dark:text-gray-300">
-            {timeslot}{!course.completed && session.draft_blocked_reason && ` · ${session.draft_blocked_reason}`}
-          </p>
+          <div key={session.id} className="space-y-2">
+            <p className="text-sm text-gray-600 dark:text-gray-300">{timeslot}{!course.completed && session.draft_blocked_reason && ` · ${session.draft_blocked_reason}`}</p>
+            {course.completed && client === 'snowland' && booking && <ScopedLessonTeachingContent booking={session.id} client={client} coachView readOnly />}
+          </div>
         )
         const evaluations = course.evaluations.filter(row => row.booking === session.id)
         const hasDraft = evaluations.some(row => row.is_coach_draft)
@@ -472,6 +486,8 @@ function CoachCourseCompletionPanel({ client, booking, date, rubric, evaluations
           </summary>
           <div className="space-y-3 p-3 pt-1">
             {!allSubmitted && <p className="text-sm text-gray-600 dark:text-gray-300">請記下本堂教學內容，評語可以留白。課後請準備本堂的私有照片，影片選填。</p>}
+            {session.teaching_content !== undefined &&
+              <LessonTeachingContent client={client} booking={session.id} coachView initial={session.teaching_content} />}
             {session.has_private_photo !== undefined && <div className="flex flex-wrap items-center gap-x-3 text-sm">
               <p className={session.has_private_photo ? 'text-emerald-700 dark:text-emerald-300' : 'text-amber-800 dark:text-amber-300'}>
                 {session.has_private_photo ? '本堂已有私有照片。' : '本堂尚缺至少一張私有照片。'}

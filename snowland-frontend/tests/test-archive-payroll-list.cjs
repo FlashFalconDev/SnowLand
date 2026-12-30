@@ -38,6 +38,8 @@ function render(statements) {
     Field: ({ children }) => children, Empty: ({ text }) => text,
     PayrollSettlementPanel: emptyComponent, PayrollReviewActions: emptyComponent,
     PayrollDocumentPanel: emptyComponent, teachingHours: () => 0,
+    currentClientCode: () => 'snowland',
+    PayrollCourseSupplements: () => React.createElement('div', { 'aria-label': '原期補計核對' }),
     cardClass: '', inputClass: '', PRIMARY: '#000',
   }
   vm.runInNewContext(outputText, context)
@@ -48,6 +50,8 @@ const live = render([statement])
 assert.match(live, /共 1 張/)
 assert.match(live, /aria-label="薪資明細"/)
 assert.match(live, /刪除這張草稿薪資單/)
+assert.doesNotMatch(live, /原期補計核對/)
+assert.match(render([{...statement, status: 'paid'}]), /原期補計核對/)
 const archived = render([])
 assert.match(archived, /共 0 張/)
 assert.match(archived, /尚無薪資單/)

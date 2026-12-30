@@ -102,15 +102,17 @@ def ended_sessions(now=None):
     return Q(date__lt=now.date()) | Q(date=now.date(), end_time__lte=now.time())
 
 
-def has_private_lesson_photo(booking):
-    if CourseAlbumAsset.objects.filter(booking=booking, media_type='photo').exclude(file='').exists():
-        return True
+def private_lesson_photo(booking):
+    album_id = CourseAlbumAsset.objects.filter(booking=booking, media_type='photo').exclude(file='').order_by('pk').values_list('pk', flat=True).first()
+    if album_id is not None:
+        return {'source': 'album', 'id': album_id}
     assessments = CourseEvaluation.objects.live().filter(
         booking=booking, member__in=members_for_booking(booking).filter(is_active=True),
     )
-    return CourseMedia.objects.filter(
+    media_id = CourseMedia.objects.filter(
         evaluation__in=assessments, media_type='photo', is_public=False,
-    ).exclude(file='').exists()
+    ).exclude(file='').order_by('pk').values_list('pk', flat=True).first()
+    return {'source': 'assessment', 'id': media_id} if media_id is not None else None
 
 
 def coach_history(reservation):

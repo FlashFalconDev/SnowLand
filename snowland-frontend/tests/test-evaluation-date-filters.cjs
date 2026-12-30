@@ -51,7 +51,7 @@ function harness({ coachView = false, booking = null } = {}) {
     useSearchParams: () => [new URLSearchParams(booking ? {booking} : {})],
     Link: ({to, children}) => React.createElement('a', {href: to}, children),
     learningProgressFromText: () => ({}), learningProgressToText: () => '',
-    CoachCourseAlbum: () => null, EvaluationLearnerLink: () => null,
+    CoachCourseAlbum: () => null, EvaluationLearnerLink: () => null, ScopedLessonTeachingContent: () => null,
     Empty: ({text}) => React.createElement('p', null, text), fetchAssessmentRubric: async () => ({}),
   })
   vm.runInContext(compile(source('api/operations.ts'), 'operations.ts'), context)
