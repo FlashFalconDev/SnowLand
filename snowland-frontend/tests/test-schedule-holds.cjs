@@ -111,7 +111,7 @@ const group = filters => holds.groupHoldsByDate(all, { ...none, ...filters }, ma
   assert.deepEqual(calls, [['admin', 'staff-booking-links'], ['admin', 'bookings']])
   const ops = parse('src/admin/pages/OperationsHubPage.tsx')
   const hubSource = ops.source
-  for (const name of ['create', 'update', 'release']) {
+  for (const name of ['create', 'update', 'release', 'confirmYield']) {
     const start = hubSource.indexOf(`const ${name} = useMutation(`)
     assert.ok(start > 0, name)
     const body = hubSource.slice(start, hubSource.indexOf('onError', start))

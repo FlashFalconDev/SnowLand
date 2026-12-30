@@ -1515,6 +1515,7 @@ class CoachListAPI(APIView):
 
         # 判斷用戶權限（管理員可看所有教練）
         is_manager = False
+        user_profile = None
         if hasattr(request, 'user') and request.user.is_authenticated:
             user_profile = staff_profile(request.user, tenant)
             if user_profile:
@@ -1554,6 +1555,18 @@ class CoachListAPI(APIView):
         if blocking_reason:
             return Response({'coach_list': [], 'courses': [], 'unavailable_reason_zh': blocking_reason.message_zh})
         busy = availability.coach_busy({coach.pk for coach in coaches}) if availability else {}
+        yield_preview = False
+        if (request.GET.get('staff_prepare') == '1' and not request.GET.get('staff_link')
+                and campus_id and request.user.is_authenticated):
+            from API.admin_permissions import user_has_admin_permission
+            from Client.tenant_settings import staff_booking_link_hold_enabled
+
+            yield_preview = (
+                (request.user.is_superuser or (user_profile and user_profile.role == 'hq_admin' and user_profile.all_campuses))
+                and staff_booking_link_hold_enabled(tenant)
+                and all(user_has_admin_permission(request.user, key, tenant)
+                        for key in ('booking_links', 'scheduling', 'order_edit'))
+            )
 
         # 組裝教練資料
         coach_list = []
@@ -1583,7 +1596,9 @@ class CoachListAPI(APIView):
                     slot, check_capacity=False, coach_id=coach.pk, coach_busy=busy.get(coach.pk, ()),
                 )
             ]
-            if conflicts:
+            may_preview = bool(yield_preview and conflicts and not slot_reasons
+                               and all(reason.code == 'coach_occupied' for reason in conflicts))
+            if conflicts and not may_preview:
                 unavailable_reason = (
                     '所選時段有教練已被占用，目前沒有可用教練，請改選其他日期或時段。'
                     if slot_reasons else '部分教練在所選時段已被占用，請改選教練或時段。'
@@ -1627,6 +1642,8 @@ class CoachListAPI(APIView):
                 'certifications': certifications,
                 'certification_text': ' / '.join([item['text'] for item in certifications]),
             }
+            if may_preview:
+                coach_data['staff_yield_review'] = True
             coach_list.append(coach_data)
 
         return Response({

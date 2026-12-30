@@ -1041,6 +1041,7 @@ export default function BookingFlowPage() {
         courseDates: selectedDates.join(','),
         timeSlot: selectedTimeSlot,
         staff_link: staffHoldToken,
+        staff_prepare: staffPrepareMode && !staffEditKey ? '1' : undefined,
         campus_id: selectedCampusId || undefined,
         language: selectedLanguage || undefined,
       }).then((data) => {
@@ -1065,7 +1066,7 @@ export default function BookingFlowPage() {
   }, [
     serviceType, selectedResort, selectedCourseType, selectedAbilityLevel,
     selectedCourseTemplate, selectedCourseDateKeys, selectedTimeSlot,
-    step2Index, staffHoldToken, selectedCampusId, selectedLanguage,
+    step2Index, staffHoldToken, staffPrepareMode, staffEditKey, selectedCampusId, selectedLanguage,
   ])
 
   // 載入課程模板（當課程類型+雪場選好）
@@ -3453,6 +3454,11 @@ function Step2SkiConfiguration({
                         </span>
                       )}
                     </div>
+                    {coach.staff_yield_review && (
+                      <p className="mt-2 rounded-sm bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                        此教練已有排課。回後台可先預覽受影響課組。
+                      </p>
+                    )}
                     {coach.requires_confirmation && (
                       <p className="mt-2 rounded-sm border border-[#fed7aa] bg-[#fff7ed] px-3 py-2 text-xs leading-5 text-[#9a3412]">
                         {t("指定此教練需經客服確認後才成立，可能依實際行程調整。")}
