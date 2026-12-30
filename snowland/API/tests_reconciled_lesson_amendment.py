@@ -872,3 +872,4 @@ class ReconciledLessonAmendmentLockTests(TransactionTestCase):
         self.assertEqual(LessonMemberOrigin.objects.count(), 6)
         self.assertEqual(MemberDetail.all_objects.filter(lesson_source__isnull=False).count(), 2)
         self.assertEqual(OrderAmendment.objects.filter(group=fixture.group).count(), 1)
+        print(f'[221 MySQL] {self.id()} assertions passed')

@@ -2,11 +2,13 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import time, timedelta
 from tempfile import TemporaryDirectory
 from threading import Barrier
+from unittest import skipUnless
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
-from django.db import close_old_connections
+from django.db import close_old_connections, connection
+from django.db.migrations.recorder import MigrationRecorder
 from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -24,6 +26,22 @@ from booking.models import (
     Reservation, ReservationGroup, SharedCourseClass,
 )
 from booking.schedule_publication import TAIPEI
+
+
+class CompletionMigrationTests(TestCase):
+    @skipUnless(connection.vendor == 'mysql', 'requires the MySQL test runner to apply migrations')
+    def test_mysql_applies_completion_and_supplement_migrations(self):
+        applied = MigrationRecorder(connection).applied_migrations()
+        self.assertIn(('booking', '0068_booking_teaching_content'), applied)
+        self.assertIn(('Coach', '0030_payroll_course_supplement'), applied)
+        with connection.cursor() as cursor:
+            booking_columns = connection.introspection.get_table_description(cursor, Booking._meta.db_table)
+            supplement_constraints = connection.introspection.get_constraints(cursor, PayrollCourseSupplement._meta.db_table)
+        self.assertIn('teaching_content', {column.name for column in booking_columns})
+        unique_source = supplement_constraints['uniq_payroll_supplement_work']
+        self.assertTrue(unique_source['unique'])
+        self.assertEqual(unique_source['columns'], ['source_statement_id', 'work_key'])
+        print(f'[221 MySQL] {self.id()} 0068_booking_teaching_content and 0030_payroll_course_supplement applied')
 
 
 class LessonWorkflowFixture:
@@ -321,3 +339,4 @@ class CourseSupplementConcurrencyTests(LessonWorkflowFixture, TransactionTestCas
         self.assertEqual(receipts[0][0], receipts[1][0])
         self.assertCountEqual([created for _, created in receipts], [True, False])
         self.assertEqual(PayrollCourseSupplement.objects.count(), 1)
+        print(f'[221 MySQL] {self.id()} assertions passed')

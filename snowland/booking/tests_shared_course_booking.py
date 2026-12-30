@@ -1337,7 +1337,8 @@ class SharedCheckoutConcurrencyTests(TransactionTestCase):
 
     @skipUnlessDBFeature('has_select_for_update')
     def test_two_members_compete_for_the_last_class_seat(self):
-        self.assertEqual(self.book(people=5).status_code, 200)
+        initial = self.book(people=5)
+        self.assertEqual(initial.status_code, 200, initial.data)
         start = Barrier(2)
         other = User.objects.create_user('second-shared-capacity-member')
 
@@ -1353,3 +1354,4 @@ class SharedCheckoutConcurrencyTests(TransactionTestCase):
         with ThreadPoolExecutor(max_workers=2) as pool:
             self.assertEqual(sorted(pool.map(checkout, [self.member, other])), [200, 400])
         self.assertEqual(SharedCourseClass.objects.get().registered_students, 6)
+        print(f'[221 MySQL] {self.id()} assertions passed')
