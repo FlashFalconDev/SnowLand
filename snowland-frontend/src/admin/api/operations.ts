@@ -70,6 +70,8 @@ export interface CoachCourseCompletion {
   sessions: {
     id: number; date: string; start_time: string; end_time: string
     can_save_draft: boolean; draft_blocked_reason: string
+    has_private_photo?: boolean
+    teaching_content?: string; completion_missing?: string[]
   }[]
   completed: boolean
   blocked_reason: string
@@ -85,6 +87,30 @@ export const fetchCoachCourseCompletion = async (booking: string | null) => (
 export const confirmCoachCourseCompletion = async (reservationId: number) => (
   await adminApi.patch(coachCourseCompletionPath, { reservation_id: reservationId }) as unknown as { msg: string }
 )
+
+interface LessonContent { teaching_content: string; can_edit: boolean }
+const lessonContentPath = (booking: number, coachView: boolean) => `${coachView ? '/coach' : ''}/evaluations/lesson-content/${booking}/`
+
+export async function fetchLessonContent(booking: number, coachView: boolean) {
+  return (await adminApi.get(lessonContentPath(booking, coachView)) as unknown as DetailResponse<LessonContent>).data
+}
+
+export async function saveLessonContent(booking: number, coachView: boolean, teachingContent: string) {
+  return (await adminApi.patch(lessonContentPath(booking, coachView), { teaching_content: teachingContent }) as unknown as DetailResponse<LessonContent>).data
+}
+
+interface PayrollCourseSupplements {
+  bookings: { id: number; date: string; start_time: string; name: string }[]
+  records: { id: number; booking_id: number; amount: number; note: string; verified_by_id: number; verified_at: string }[]
+}
+
+export async function fetchCourseSupplements(statement: number) {
+  return (await adminApi.get(`/payroll-statements/${statement}/course-supplements/`) as unknown as DetailResponse<PayrollCourseSupplements>).data
+}
+
+export async function verifyCourseSupplement(statement: number, data: { booking_id: number; amount: number; note: string; verified: boolean }) {
+  return (await adminApi.post(`/payroll-statements/${statement}/course-supplements/`, data) as unknown as DetailResponse<{ id: number }>).data
+}
 
 export interface PayrollDocument { title: string; body: string; coach_name: string; campus_name: string; period_start: string; period_end: string; currency: string; total_amount: number; settlement?: Partial<PayrollSettlement>; lines: { line_type: string; description: string; quantity: string; unit_amount: string; total_amount: number }[] }
 export interface PayrollDocumentSettings { title: string; body: string; is_active: boolean }

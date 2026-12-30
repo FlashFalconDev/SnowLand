@@ -9,13 +9,15 @@ from django.db.models import Prefetch, Q
 from django.utils import timezone
 from django.shortcuts import get_object_or_404
 
+from Client.models import Client
 from Resorts.models import Campus, OperatingPolicy, PaymentAccount, Resorts
 
+from .lesson_completion import LESSON_COMPLETION_KEY, lesson_completion_evidence
 from .models import (
     Booking, CancellationRequest, CourseEvaluation, NotificationDelivery, OrderAmendment, OrderLoyalty, OrderRevision, Payment,
     Reservation, ReservationGroup, SharedCourseClass,
 )
-from .schedule_publication import visible_assignments
+from .schedule_publication import TAIPEI, visible_assignments
 
 
 UNREJECTED_TRANSFER_REPORT = Q(
@@ -111,6 +113,9 @@ def reset_rescheduled_assessment(booking, previous_slot):
 
 @transaction.atomic
 def confirm_course_completion(group_id, reservation_id, *, tenant, actor, as_coach=False):
+    enforce_evidence = tenant.internal_code == 'snowland'
+    if enforce_evidence:
+        Client.objects.select_for_update().get(pk=tenant.pk)
     group = get_object_or_404(ReservationGroup.objects.live().select_for_update(), pk=group_id, client=tenant)
     reservations = coach_course_reservations(tenant, actor) if as_coach else Reservation.objects.live()
     reservation = reservations.select_for_update().filter(group=group, pk=reservation_id).first()
@@ -119,11 +124,21 @@ def confirm_course_completion(group_id, reservation_id, *, tenant, actor, as_coa
     if reservation.status == 'completed':
         return '此課程已確認完成'
 
-    bookings = list(reservation.bookings.live())
+    bookings = list(reservation.bookings.live().select_for_update().order_by('date', 'start_time', 'pk'))
     paid = group.payments.live().filter(status='paid').exists()
-    reason = course_completion_block_reason(reservation, bookings, paid, timezone.localtime())
+    reason = course_completion_block_reason(reservation, bookings, paid, timezone.localtime(timezone=TAIPEI))
     if reason:
         raise CourseCompletionError(reason)
+    completion_records = []
+    if enforce_evidence:
+        incomplete = []
+        for booking in bookings:
+            missing, evidence = lesson_completion_evidence(booking)
+            if missing:
+                incomplete.append(f'{booking.date} {booking.start_time:%H:%M} 缺少{"、".join(missing)}')
+            completion_records.append(evidence)
+        if incomplete:
+            raise CourseCompletionError('；'.join(incomplete))
 
     sync_pending_assessment_coach(reservation)
     reservation.status = 'completed'
@@ -137,6 +152,7 @@ def confirm_course_completion(group_id, reservation_id, *, tenant, actor, as_coa
     record_order_revision(
         group, user=actor, reason='教練確認課程完成' if as_coach else '後台確認課程完成',
         completed_reservation_id=reservation.pk,
+        completed_lessons=completion_records if enforce_evidence else None,
     )
     from .loyalty import sync_order_loyalty
     sync_order_loyalty(group)
@@ -414,6 +430,7 @@ def order_snapshot(group):
 def record_order_revision(
     group, user=None, change_type='modify', reason='', previous_total=None, *, test_override_reasons=(),
     import_metadata=None, adjustment_details=None, displaced_reservation_ids=(), completed_reservation_id=None,
+    completed_lessons=None,
 ):
     if group.is_deleted:
         raise ValueError('封存訂單不能新增版本')
@@ -426,6 +443,8 @@ def record_order_revision(
         snapshot['adjustment_details'] = adjustment_details
     if completed_reservation_id is not None:
         snapshot['completed_reservation_id'] = completed_reservation_id
+    if completed_lessons is not None:
+        snapshot[LESSON_COMPLETION_KEY] = completed_lessons
     current_total = sum(item['payable'] for item in snapshot['reservations'] if item.get('status') not in {'deleted', 'cancelled'})
     if change_type in ('mark_test', 'unmark_test'):
         snapshot['is_test'] = group.is_test

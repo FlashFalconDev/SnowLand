@@ -1326,3 +1326,4 @@ class GroupMemberReconciliationLockTests(TransactionTestCase):
             self.assertCountEqual([result.result(timeout=30) for result in results], ['success', 'blocked'])
         self.assertEqual(OrderRevision.objects.filter(group=fixture.group).count(), 1)
         self.assertEqual(LessonMemberOrigin.objects.count(), 4)
+        print(f'[221 MySQL] {self.id()} assertions passed')

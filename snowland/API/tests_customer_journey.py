@@ -372,6 +372,8 @@ class CustomerJourneyTests(TestCase):
 
         finish = timezone.make_aware(datetime.combine(self.day + timedelta(days=1), time(14)))
         with patch('django.utils.timezone.localtime', return_value=finish), patch('django.utils.timezone.localdate', return_value=finish.date()):
+            from booking.completion_test_fixtures import seed_completion_evidence
+            seed_completion_evidence(reservation)
             completed = self.hq.post(f'/api/admin/snowland/orders/{group.pk}/complete-course/', {'reservation_id': reservation.pk}, format='json')
             self.assertEqual(completed.status_code, 200, completed.data)
             self.assertEqual(CourseEvaluation.objects.filter(booking__reservation=reservation).count(), 2)

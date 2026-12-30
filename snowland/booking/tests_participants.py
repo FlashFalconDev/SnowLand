@@ -122,6 +122,8 @@ class MemberEnrollmentTests(TestCase):
         }, format='json')
         self.assertEqual(paid.status_code, 200, paid.data)
         reservation.bookings.update(date=timezone.localdate() - timedelta(days=1))
+        from booking.completion_test_fixtures import seed_completion_evidence
+        seed_completion_evidence(reservation)
         completed = admin.post(f'/api/admin/snowland/orders/{reservation.group_id}/complete-course/', {
             'reservation_id': reservation.id,
         }, format='json')

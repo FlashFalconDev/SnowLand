@@ -40,6 +40,7 @@ from booking.assessment import (
 from booking.coach_pre_course_summary import COACH_SUMMARY_LOCATION, summary_settings, validate_summary_fields
 from booking.legal_documents import INSURANCE_NOTICE_LOCATION_KEY, WAIVER_LOCATION_KEY, versioned_insurance_notice_metadata, versioned_waiver_metadata
 from booking.marketing_source import display_marketing_source
+from booking.lesson_completion import LESSON_COMPLETION_KEY
 from booking.operations import UNREJECTED_TRANSFER_REPORT, evaluation_end_block_reason, evaluation_start_block_reason
 from booking.schedule_publication import TAIPEI
 from booking.insurance_identity import (
@@ -2226,7 +2227,7 @@ def console_adjustment_details(revision, include_negotiation):
 
 def console_revision_snapshot(revision, include_negotiation=False, backfill_scope=None):
     snapshot = mask_snapshot(
-        {key: value for key, value in revision.snapshot.items() if key not in IMPORT_AUDIT_FIELDS},
+        {key: value for key, value in revision.snapshot.items() if key != LESSON_COMPLETION_KEY and key not in IMPORT_AUDIT_FIELDS},
         backfill_scope,
     )
     if console_adjustment_details(revision, include_negotiation) is None:

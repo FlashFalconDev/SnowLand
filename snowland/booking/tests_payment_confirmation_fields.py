@@ -940,7 +940,9 @@ class PaymentConfirmationUpgradeTests(TransactionTestCase):
         executor.migrate([('booking', target)])
 
     def tearDown(self):
-        self.migrate('0066_paymentrecipientnameconfirmation')
+        # Only this test uses historical migrations. Later tests use the current model schema.
+        executor = MigrationExecutor(connection)
+        executor.migrate(executor.loader.graph.leaf_nodes())
 
     def test_upgrade_only_opens_what_was_explicitly_placed_and_toggles_cleanly_afterwards(self):
         explicit = self.make(subject='付款完成', body='訂單編號：{order_number}\n感謝您的付款。')
@@ -978,6 +980,7 @@ class PaymentConfirmationUpgradeTests(TransactionTestCase):
         # Tick again: back to exactly one.
         NotificationTemplate.objects.filter(pk=explicit.pk).update(show_order_number=True)
         self.assertEqual(self.send_one_existing().body.count(number), 1)
+        print(f'[221 MySQL] {self.id()} assertions passed')
 
     def send_one_existing(self):
         NotificationDelivery.objects.all().delete(); mail.outbox.clear()
@@ -1431,6 +1434,8 @@ class PaymentEmailAutocommitTests(TransactionTestCase):
         delivery.refresh_from_db()
         self.assertEqual(delivery.status, 'sent')
         self.assertEqual(len(mail.outbox), 1)
+        if connection.vendor == 'mysql':
+            print(f'[221 MySQL] {self.id()} assertions passed')
 
 
 @unittest.skipUnless(connection.vendor == 'mysql', 'requires independent MySQL row locks')
@@ -1509,6 +1514,7 @@ class PaymentWriteAndHandoffLockTests(_ShownFormMixin, TransactionTestCase):
         message, = mail.outbox
         self.assertIn(group.order_number, message.body)
         self.assertNotIn('王小明', message.subject + message.body)
+        print(f'[221 MySQL] {self.id()} assertions passed')
 
     @staticmethod
     def limit_lock_wait():
@@ -1592,6 +1598,7 @@ class PaymentWriteAndHandoffLockTests(_ShownFormMixin, TransactionTestCase):
         message, = mail.outbox
         self.assertIn('王小明', message.subject)
         self.assertIn(group.order_number, message.body)
+        print(f'[221 MySQL] {self.id()} assertions passed')
 
     def test_same_school_reports_payment_and_same_order_cancels_during_smtp_io(self):
         from booking.models import Booking
@@ -1670,3 +1677,4 @@ class PaymentWriteAndHandoffLockTests(_ShownFormMixin, TransactionTestCase):
                 message, = mail.outbox
                 self.assertEqual(message.to, [group.user.email])
                 self.assertIn('王小明', message.subject)
+                print(f'[221 MySQL] {self.id()} phase={phase} assertions passed')

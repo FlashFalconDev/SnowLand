@@ -341,3 +341,4 @@ class NewebpayReceiptConcurrencyTests(TransactionTestCase):
         self.assertEqual(group.newebpay_receipts.count(), 1)
         self.assertEqual(payment.status, 'paid')
         self.assertEqual(payment.newebpay_receipt.prior_transfer_report['bank_account'], '01234')
+        print(f'[221 MySQL] {self.id()} assertions passed')

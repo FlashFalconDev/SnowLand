@@ -645,6 +645,7 @@ class ConcurrentGroupSplitTests(SplitSetup, TransactionTestCase):
         self.assertCountEqual(results, ['success', 'stale_preview'])
         self.assertEqual(Reservation.objects.live().filter(group=self.group).count(), 2)
         self.assertEqual(OrderRevision.objects.filter(group=self.group).count(), 1)
+        print(f'[221 MySQL] {self.id()} assertions passed')
 
     @skipUnlessDBFeature('has_select_for_update')
     def test_independent_previews_of_same_booking_only_one_commits(self):
@@ -673,3 +674,4 @@ class ConcurrentGroupSplitTests(SplitSetup, TransactionTestCase):
         self.assertCountEqual(results, ['success', 'stale_preview'])
         self.assertEqual(Reservation.objects.live().filter(group=self.group).count(), 2)
         self.assertEqual(OrderRevision.objects.filter(group=self.group).count(), 1)
+        print(f'[221 MySQL] {self.id()} assertions passed')

@@ -1459,6 +1459,8 @@ class OperationsTests(TestCase):
         schedule = api.get('/api/admin/snowland/bookings/', {'start': str(yesterday), 'end': str(yesterday)})
         self.assertEqual(schedule.status_code, 200)
         self.assertTrue(any(item['id'] == past.id for item in schedule.data['data']['list']))
+        from booking.completion_test_fixtures import seed_completion_evidence
+        seed_completion_evidence(reservation)
         completed = api.post(url, payload, format='json')
         self.assertEqual(completed.status_code, 200, completed.data)
         reservation.refresh_from_db()

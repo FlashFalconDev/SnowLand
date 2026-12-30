@@ -13,7 +13,7 @@ from rest_framework.parsers import MultiPartParser
 from rest_framework.response import Response
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework import status
-from rest_framework.exceptions import MethodNotAllowed, PermissionDenied, ValidationError, NotFound
+from rest_framework.exceptions import APIException, MethodNotAllowed, PermissionDenied, ValidationError, NotFound
 from rest_framework.fields import CharField, IntegerField
 from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.auth import authenticate, login, logout
@@ -70,6 +70,7 @@ from booking.insurance_cutoff import (
     preserve_insurance_intake, record_insurance_processing, with_insurance_history,
 )
 from booking.lesson_member_origins import current_origins, evidence_members, live_origins, members_for_booking, prefetch_member_origins
+from booking.lesson_completion import is_sealed_assessment, lesson_completion_evidence
 from booking.models import (
     ReservationGroup, Reservation, Booking, MemberDetail, Payment, SharedCourseClass,
     CancellationRequest, CourseEvaluation, NotificationTemplate, NotificationDelivery,
@@ -3886,10 +3887,52 @@ def evaluation_is_readonly_assistant(request):
     return bool(not request.user.is_superuser and profile and profile.role == 'assistant')
 
 
+class SealedAssessmentConflict(APIException):
+    status_code = 409
+    default_detail = '這份評量已列入完課封存紀錄，不能撤回、轉移或刪除'
+
+
 class CourseEvaluationAdminViewSet(PayrollCsrfMixin, ModelViewSet):
     serializer_class = CourseEvaluationAdminSerializer
     permission_classes = [IsTenantManager]
     permission_key = 'evaluations'
+
+    @action(detail=False, methods=['get', 'patch'], url_path=r'lesson-content/(?P<booking_id>[0-9]+)')
+    @transaction.atomic
+    def lesson_content(self, request, booking_id, *args, **kwargs):
+        tenant = request.tenant
+        if tenant.internal_code != 'snowland':
+            raise NotFound()
+        booking_id = IntegerField(min_value=1, max_value=2**63 - 1).run_validation(booking_id)
+        if getattr(self, 'coach_scoped', False):
+            reservations = coach_course_reservations(tenant, request.user)
+        else:
+            reservations = Reservation.objects.live().filter(group__client=tenant)
+            if not request.can_view_all_campuses or request.selected_campus_id is not None:
+                reservations = reservations.filter(group__campus_id__in=_campus_ids(request))
+        scope = Booking.objects.live().filter(reservation__in=reservations)
+        booking = get_object_or_404(scope.select_related('reservation__group'), pk=booking_id)
+        if request.method == 'PATCH':
+            if not isinstance(request.data, dict) or not isinstance(request.data.get('teaching_content'), str):
+                raise ValidationError({'teaching_content': '請提供這堂課的教學內容'})
+            text = CharField(allow_blank=True, max_length=4000).run_validation(request.data['teaching_content'])
+            Client.objects.select_for_update().get(pk=tenant.pk)
+            group = get_object_or_404(ReservationGroup.objects.live().select_for_update(), pk=booking.reservation.group_id, client=tenant)
+            reservation = get_object_or_404(reservations.select_for_update(), pk=booking.reservation_id, group=group)
+            booking = get_object_or_404(reservation.bookings.live().select_for_update(), pk=booking_id)
+        else:
+            reservation = booking.reservation
+            group = reservation.group
+        reason = ('課程已確認完成，教學內容已封存' if reservation.status == 'completed' else
+                  evaluation_draft_block_reason(reservation, booking, group.payments.live().filter(status='paid').exists(),
+                    timezone.localtime(timezone=TAIPEI)))
+        can_edit = not reason and not self._is_readonly_assistant()
+        if request.method == 'PATCH':
+            if not can_edit:
+                return Response({'code': 400, 'msg': reason}, status=400)
+            booking.teaching_content = text
+            booking.save(update_fields=['teaching_content'])
+        return Response({'code': 200, 'data': {'teaching_content': booking.teaching_content or '', 'can_edit': can_edit}})
 
     @action(detail=False, methods=['get', 'put'], url_path='rubric')
     @transaction.atomic
@@ -3919,6 +3962,26 @@ class CourseEvaluationAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         # Serialize edits with publishing and read the current snapshot under the same lock.
         Client.objects.select_for_update().get(pk=request.tenant.pk)
         return super().update(request, *args, **kwargs)
+
+    def perform_update(self, serializer):
+        evaluation = serializer.instance
+        attrs = serializer.validated_data
+        withdrawing = 'completed_at' in attrs and attrs['completed_at'] is None
+        moving = (('booking' in attrs and attrs['booking'].pk != evaluation.booking_id)
+                  or ('member' in attrs and attrs['member'].pk != evaluation.member_id))
+        if (withdrawing or moving) and is_sealed_assessment(evaluation):
+            raise SealedAssessmentConflict()
+        super().perform_update(serializer)
+
+    @transaction.atomic
+    def destroy(self, request, *args, **kwargs):
+        Client.objects.select_for_update().get(pk=request.tenant.pk)
+        return super().destroy(request, *args, **kwargs)
+
+    def perform_destroy(self, instance):
+        if is_sealed_assessment(instance):
+            raise SealedAssessmentConflict()
+        super().perform_destroy(instance)
 
     def _is_readonly_assistant(self):
         return not getattr(self, 'coach_scoped', False) and evaluation_is_readonly_assistant(self.request)
@@ -4173,10 +4236,17 @@ class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
             sessions = []
             for booking in bookings:
                 draft_blocked = evaluation_draft_block_reason(reservation, booking, reservation.has_paid, now)
-                sessions.append({
+                session = {
                     'id': booking.pk, 'date': booking.date, 'start_time': booking.start_time, 'end_time': booking.end_time,
                     'can_save_draft': not draft_blocked, 'draft_blocked_reason': draft_blocked,
-                })
+                }
+                if request.tenant.internal_code == 'snowland' and not completed and not draft_blocked:
+                    session['teaching_content'] = booking.teaching_content or ''
+                    if (booking.date, booking.end_time) <= (now.date(), now.time()):
+                        missing, evidence = lesson_completion_evidence(booking)
+                        session['has_private_photo'] = evidence['photo'] is not None
+                        session['completion_missing'] = missing
+                sessions.append(session)
             course = {
                 'reservation_id': reservation.pk,
                 'order_number': reservation.group.order_number or f'訂單 #{reservation.group_id}',
@@ -5193,6 +5263,43 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
     def create(self, request, *args, **kwargs):
         return Response({'code': 405, 'msg': '請使用薪資結算操作'}, status=405)
+
+    @action(detail=True, methods=['get', 'post'], url_path='course-supplements')
+    def course_supplements(self, request, *args, **kwargs):
+        from Coach.payroll_supplements import (
+            DuplicateCourseSupplement, available_supplement_bookings, verify_course_supplement,
+        )
+
+        if request.tenant.internal_code != 'snowland':
+            raise NotFound()
+        statement = self.get_object()
+        if statement.campus.client_id != request.tenant.pk:
+            raise NotFound()
+        if request.method == 'GET':
+            data = {
+                'records': list(statement.course_supplements.order_by('pk').values(
+                    'id', 'booking_id', 'amount', 'note', 'verified_by_id', 'verified_at',
+                )),
+                'bookings': [{'id': row.pk, 'date': row.date, 'start_time': row.start_time, 'name': row.course_name}
+                             for row in available_supplement_bookings(statement)],
+            }
+            return Response({'code': 200, 'data': data})
+        if not isinstance(request.data, dict) or not isinstance(request.data.get('note'), str):
+            raise ValidationError({'note': '請輸入財務核對說明'})
+        if request.data.get('verified') is not True:
+            raise ValidationError({'verified': '請先確認已核對原薪資與本堂補計金額'})
+        booking_id = IntegerField(min_value=1, max_value=2**63 - 1).run_validation(request.data.get('booking_id'))
+        amount = IntegerField(min_value=1, max_value=10000000).run_validation(request.data.get('amount'))
+        note = CharField(max_length=200).run_validation(request.data['note'])
+        try:
+            item, created = verify_course_supplement(source_statement=statement, booking_id=booking_id,
+                amount=amount, note=note, actor=request.user)
+        except DuplicateCourseSupplement as exc:
+            return Response({'code': 409, 'msg': str(exc)}, status=409)
+        except ValueError as exc:
+            return Response({'code': 400, 'msg': str(exc)}, status=400)
+        status = 201 if created else 200
+        return Response({'code': status, 'data': {'id': item.pk}}, status=status)
 
     @action(detail=True, methods=['post'], url_path='settlement')
     def settlement(self, request, *args, **kwargs):

@@ -40,6 +40,8 @@ import PayrollReviewActions from '../components/PayrollReviewActions'
 import PayrollDocumentSettingsPanel from '../components/PayrollDocumentSettingsPanel'
 import PayrollDocumentPanel from '../components/PayrollDocumentPanel'
 import PayrollSettlementPanel from '../components/PayrollSettlementPanel'
+import PayrollCourseSupplements from '../components/PayrollCourseSupplements'
+import { LessonTeachingContent, ScopedLessonTeachingContent } from '../components/LessonTeachingContent'
 import { WaiverSignaturePreview } from '@/components/site/WaiverSignaturePad'
 import { fetchAssessmentRubric, type RubricConfig, type SkillEntries } from '../api/assessment'
 import AssessmentSettings from '../components/AssessmentSettings'
@@ -257,6 +259,8 @@ function PayrollPanel() {
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"><h2 className="font-semibold text-gray-900 dark:text-white">{detail.coach_name} · {detail.period_start}～{detail.period_end}</h2><button onClick={() => setDetailId(null)} className="self-end rounded-lg px-3 py-2 text-sm text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-700 sm:self-auto">關閉</button></div>
       <p className="mt-2 text-sm font-medium text-gray-900 dark:text-white">狀態：{({ draft: '草稿（可修改）', review: '待教練確認（已鎖定）', confirmed: '已確認（已鎖定）', paid: '已發放（已鎖定）' } as Record<string, string>)[detail.status] || detail.status}</p>
       <PayrollSettlementPanel key={`settlement-${detail.id}-${detail.total_amount}-${detail.settlement_snapshot?.reviewed_at}`} statement={detail}/>
+      {currentClientCode() === 'snowland' && ['confirmed', 'paid'].includes(detail.status) &&
+        <PayrollCourseSupplements key={detail.id} statementId={detail.id} />}
       <PayrollReviewActions key={`${detail.id}-${detail.review_token}-${detail.status}-${detail.settlement_snapshot?.reviewed_at}`} statement={detail} />
       <PayrollDocumentPanel key={`document-${detail.id}-${detail.document_digest}-${detail.signed_at}`} statement={detail} />
       <p className="my-2 text-xs text-gray-500 dark:text-gray-400">計薪合計 {teachingHours(detail.lines)} 小時（不等於實際排課時數）。以下為扣款前台幣計薪明細；實領請看「稅金與發放幣別」。介紹費以折扣後課程費計算。系統項目請調整規則後重新計算，草稿的手動項目可編輯或刪除。</p>
@@ -359,9 +363,11 @@ function EvaluationsPanel({ coachView = false }: { coachView?: boolean }) {
       albumUrl={dateFilters ? `${evaluationsUrl}?booking=${row.booking}` : undefined} />)}</div>
   return <section className={cardClass}>
     <h2 className="font-semibold text-gray-900 dark:text-white">{booking ? '這堂課的學員評量' : '學員進度與課程紀錄'}</h2>
-    <p className="mb-4 mt-1 text-xs text-gray-500 dark:text-gray-400">{coachView ? '每堂開始後可以儲存私人草稿。整組課程結束後，可分開送出評量和確認完課。私人草稿只有教練端與授權後台可查看。' : '評量依角色開放填寫；行政可查看內容並補上照片／影片，不更改教學紀錄。'}</p>
+    <p className="mb-4 mt-1 text-xs text-gray-500 dark:text-gray-400">{coachView ? '到上課時間後，可逐堂點「開始課程」填寫教學內容和評量草稿。整組課程結束後，請送出評量並補齊各堂缺件，再確認完課。' : '教學內容、評量及附件依照現有角色授權開放。'}</p>
     {booking && <Link to={evaluationsUrl} className="mb-3 inline-flex min-h-11 items-center text-sm font-semibold text-violet-700 hover:underline dark:text-violet-300">查看全部評量</Link>}
     {booking && /^\d+$/.test(booking) && <CoachCourseAlbum key={booking} bookingId={Number(booking)} coachView={coachView} />}
+    {!coachView && client === 'snowland' && booking && /^\d+$/.test(booking) &&
+      <ScopedLessonTeachingContent key={booking} booking={Number(booking)} client={client} coachView={false} />}
     {dateFilters && <EvaluationFilterForm
       key={JSON.stringify([client, campus, dateFilters, filters?.search])}
       dateFilters={dateFilters} search={filters?.search || ''}
@@ -381,7 +387,7 @@ function EvaluationsPanel({ coachView = false }: { coachView?: boolean }) {
     {rubric.data?.can_edit && <AssessmentSettings config={rubric.data} onSaved={value => qc.setQueryData(rubricKey, value)} reload={rubric.refetch} />}
     {rubric.isError && <p role="alert" className="mb-3 text-sm text-red-700 dark:text-red-300">技術評量設定載入失敗。<button type="button" onClick={() => void rubric.refetch()} className="ml-2 min-h-11 underline">重試</button></p>}
     {coachView && (!booking || /^\d+$/.test(booking)) &&
-      <CoachCourseCompletionPanel client={client} booking={booking} date={evaluationDate} rubric={rubric.data} />}
+      <CoachCourseCompletionPanel client={client} booking={booking} date={evaluationDate} rubric={rubric.data} evaluationsUrl={evaluationsUrl} />}
     {isLoading || isPlaceholderData ? <Loader2 aria-label="載入評量" className="animate-spin" /> : isError ? <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300"><p>評量載入失敗，請重新載入。</p><button type="button" onClick={() => void refetch()} className="mt-3 min-h-11 rounded-lg border border-red-300 px-3 py-2 font-semibold dark:border-red-700">重新載入</button></div> : <>
       {!visibleRows.length ? <Empty text={emptyText} /> : dateFilters ? <div className="space-y-5">{[...dateGroups].map(([date, rows]) =>
         <section key={date}>
@@ -400,8 +406,8 @@ function EvaluationsPanel({ coachView = false }: { coachView?: boolean }) {
   </section>
 }
 
-function CoachCourseCompletionPanel({ client, booking, date, rubric }: {
-  client: string; booking: string | null; date: string; rubric?: RubricConfig
+function CoachCourseCompletionPanel({ client, booking, date, rubric, evaluationsUrl }: {
+  client: string; booking: string | null; date: string; rubric?: RubricConfig; evaluationsUrl: string
 }) {
   const qc = useQueryClient()
   const notify = useNotification()
@@ -417,6 +423,7 @@ function CoachCourseCompletionPanel({ client, booking, date, rubric }: {
       notify.success(response.msg)
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['coach', 'course-completion', client] }),
+        qc.invalidateQueries({ queryKey: ['lesson-content', client] }),
         qc.invalidateQueries({ queryKey: ['coach', 'evaluations'] }),
         qc.invalidateQueries({ queryKey: ['admin', 'orders'] }),
         qc.invalidateQueries({ queryKey: ['admin', 'evaluations'] }),
@@ -444,23 +451,58 @@ function CoachCourseCompletionPanel({ client, booking, date, rubric }: {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <h4 className="break-words font-semibold">{course.order_number}{course.course_name && ` · ${course.course_name}`}</h4>
-          <p className="mt-1 text-sm text-gray-600 dark:text-gray-300">{course.sessions.map(session => `${session.date} ${session.start_time.slice(0, 5)}–${session.end_time.slice(0, 5)}`).join('、')}</p>
           {course.blocked_reason && <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">{course.blocked_reason}</p>}
           {course.completed && <p className="mt-2 text-sm text-emerald-800 dark:text-emerald-200">已確認完課</p>}
         </div>
-        {!course.completed && <button type="button" disabled={confirm.isPending || Boolean(course.blocked_reason)}
+        {!course.completed && <button type="button" disabled={confirm.isPending || Boolean(course.blocked_reason)
+          || course.sessions.some(session => session.completion_missing?.length)}
           onClick={() => confirm.mutate(course.reservation_id)}
           className="min-h-11 rounded-lg bg-violet-600 px-3 py-2 text-sm font-semibold text-white disabled:opacity-40">
           {confirm.isPending && confirm.variables === course.reservation_id ? '處理中…' : '確認已授課完成'}
         </button>}
       </div>
-      {course.sessions.filter(session => !session.can_save_draft && session.draft_blocked_reason
-        && (booking ? String(session.id) === booking : !date || session.date === date)).map(session =>
-        <p key={session.id} className="text-sm text-gray-600 dark:text-gray-300">
-          {session.date} {session.start_time.slice(0, 5)} · {session.draft_blocked_reason}
-        </p>)}
-      {course.evaluations.filter(row => booking ? String(row.booking) === booking : !date || row.course_date === date).map(row =>
-        <EvaluationCard key={`${row.booking}-${row.member}-${Boolean(row.completed_at)}`} row={row} coachView rubric={rubric} pendingCourseCanSubmit={!course.blocked_reason} />)}
+      {course.sessions.some(session => session.completion_missing?.length) && <ul aria-label="各堂完課缺件" className="space-y-1 text-sm text-amber-800 dark:text-amber-300">
+        {course.sessions.filter(session => session.completion_missing?.length).map(session => (
+          <li key={session.id}>{session.date} {session.start_time.slice(0, 5)} 缺少{session.completion_missing?.join('、')}</li>
+        ))}
+      </ul>}
+      {course.sessions.filter(session => booking ? String(session.id) === booking : !date || session.date === date).map(session => {
+        const timeslot = `${session.date} ${session.start_time.slice(0, 5)}–${session.end_time.slice(0, 5)}`
+        if (course.completed || !session.can_save_draft) return (
+          <div key={session.id} className="space-y-2">
+            <p className="text-sm text-gray-600 dark:text-gray-300">{timeslot}{!course.completed && session.draft_blocked_reason && ` · ${session.draft_blocked_reason}`}</p>
+            {course.completed && client === 'snowland' && booking && <ScopedLessonTeachingContent booking={session.id} client={client} coachView readOnly />}
+          </div>
+        )
+        const evaluations = course.evaluations.filter(row => row.booking === session.id)
+        const hasDraft = evaluations.some(row => row.is_coach_draft)
+        const allSubmitted = evaluations.length > 0 && evaluations.every(row => row.completed_at)
+        const action = allSubmitted ? '查看評量' : hasDraft ? '繼續填寫評量' : '開始課程'
+        return <details key={session.id} className="group/lesson rounded-lg border border-gray-200 dark:border-gray-700">
+          <summary className="flex min-h-11 cursor-pointer list-none flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-lg px-3 py-2 text-sm marker:content-none focus-visible:outline-violet-600 [&::-webkit-details-marker]:hidden">
+            <span>{timeslot}</span>
+            <span className="font-semibold text-violet-700 group-open/lesson:hidden dark:text-violet-300">{action}</span>
+            <span className="hidden font-semibold text-violet-700 group-open/lesson:inline dark:text-violet-300">收合本堂評量</span>
+          </summary>
+          <div className="space-y-3 p-3 pt-1">
+            {!allSubmitted && <p className="text-sm text-gray-600 dark:text-gray-300">請記下本堂教學內容，評語可以留白。課後請準備本堂的私有照片，影片選填。</p>}
+            {session.teaching_content !== undefined &&
+              <LessonTeachingContent client={client} booking={session.id} coachView initial={session.teaching_content} />}
+            {session.has_private_photo !== undefined && <div className="flex flex-wrap items-center gap-x-3 text-sm">
+              <p className={session.has_private_photo ? 'text-emerald-700 dark:text-emerald-300' : 'text-amber-800 dark:text-amber-300'}>
+                {session.has_private_photo ? '本堂已有私有照片。' : '本堂尚缺至少一張私有照片。'}
+              </p>
+              {!booking && <Link to={`${evaluationsUrl}?booking=${session.id}`} className="inline-flex min-h-11 items-center font-semibold text-violet-700 hover:underline dark:text-violet-300">開啟本堂相簿</Link>}
+            </div>}
+            {!evaluations.length && <p className="text-sm text-gray-600 dark:text-gray-300">這堂課目前沒有可填寫的學員評量。</p>}
+            {evaluations.map(row => (
+              <EvaluationCard key={`${row.member}-${Boolean(row.completed_at)}`} row={row} coachView rubric={rubric}
+                pendingCourseCanSubmit={!course.blocked_reason}
+                initiallyEditing={evaluations.length === 1 && row.can_edit_assessment && !row.completed_at} />
+            ))}
+          </div>
+        </details>
+      })}
     </section>)}
   </section>
 }
@@ -502,8 +544,9 @@ function EvaluationDisplayNameEditor({ member, name, coachView }: { member: numb
   </form>
 }
 
-function EvaluationCard({ row, coachView = false, rubric, albumUrl, pendingCourseCanSubmit }: {
+function EvaluationCard({ row, coachView = false, rubric, albumUrl, pendingCourseCanSubmit, initiallyEditing = false }: {
   row: Evaluation | PendingEvaluation; coachView?: boolean; rubric?: RubricConfig; albumUrl?: string; pendingCourseCanSubmit?: boolean
+  initiallyEditing?: boolean
 }) {
   const qc = useQueryClient(); const notify = useNotification()
   const canEditAssessment = row.can_edit_assessment === true
@@ -514,7 +557,7 @@ function EvaluationCard({ row, coachView = false, rubric, albumUrl, pendingCours
   const rating = Number(row.self_assessment?.satisfaction_rating)
   const hasRating = Number.isInteger(rating) && rating >= 1 && rating <= 5
   const feedback = typeof row.self_assessment?.satisfaction_feedback === 'string' ? row.self_assessment.satisfaction_feedback : ''
-  const [editing, setEditing] = useState(false)
+  const [editing, setEditing] = useState(initiallyEditing)
   const [notes, setNotes] = useState(row.coach_notes || '')
   const [progress, setProgress] = useState(learningProgressToText(row.learning_progress || {}))
   const [selectedTrails, setSelectedTrails] = useState<string[]>(Array.isArray(row.trail_names) ? row.trail_names : [])
@@ -598,7 +641,7 @@ function EvaluationCard({ row, coachView = false, rubric, albumUrl, pendingCours
     {editing && canOpenEditor && <div className="mt-4 space-y-3">
       {canEditAssessment && <>
       {skillConfig && <SkillReviewFields rubric={skillConfig.rubric} entries={skillEntries} onChange={setSkillEntries} />}
-      <Field label="給學員的教練評語"><textarea className={`${inputClass} min-h-24`} value={notes} onChange={e => setNotes(e.target.value)} placeholder="用簡單、鼓勵的方式說明這堂課的表現" /></Field>
+      <Field label={coachView ? '給學員的教練評語（選填）' : '給學員的教練評語'}><textarea className={`${inputClass} min-h-24`} value={notes} onChange={e => setNotes(e.target.value)} placeholder="用簡單、鼓勵的方式說明這堂課的表現" /></Field>
       <Field label="學習進度（每行一項，例如：煞車：已完成）"><textarea className={`${inputClass} min-h-20`} value={progress} onChange={e => setProgress(e.target.value)} placeholder={'煞車：已完成\n轉彎：持續練習'} /></Field>
       <fieldset className="rounded-lg border border-gray-200 p-3 dark:border-gray-700"><legend className="px-1 text-sm font-medium text-gray-900 dark:text-white">完成雪道（可複選）</legend><p className="mb-2 text-xs text-gray-500 dark:text-gray-400">勾選這堂課實際完成的雪道；名單由「基本設定 → 雪場管理」維護。</p>{trailOptions.length ? <div className="grid gap-2 sm:grid-cols-2">{trailOptions.map(name => <label key={name} className="flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-gray-200 px-3 py-2 text-sm text-gray-900 dark:border-gray-600 dark:text-white"><input type="checkbox" checked={selectedTrails.includes(name)} onChange={event => setSelectedTrails(previous => event.target.checked ? [...previous, name] : previous.filter(value => value !== name))} className="h-4 w-4 shrink-0 accent-violet-600" /><span className="break-words">{name}{!(row.available_trails || []).includes(name) && <span className="ml-1 text-xs text-gray-500 dark:text-gray-400">（原有記錄）</span>}</span></label>)}</div> : <p className="text-sm text-gray-500 dark:text-gray-400">這個雪場尚未設定雪道名單，可先在下方補填。</p>}<div className="mt-3"><Field label="其他完成雪道（選填）"><input className={`${inputClass} min-h-11`} value={extraTrails} onChange={event => setExtraTrails(event.target.value)} placeholder="清單沒有的雪道可在此補填，多條用頓號或逗號分隔" /></Field></div></fieldset>
       {trailError && <p role="alert" className="text-sm text-red-600 dark:text-red-300">{trailError}</p>}
