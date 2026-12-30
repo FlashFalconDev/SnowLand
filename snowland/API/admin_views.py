@@ -13,7 +13,7 @@ from rest_framework.parsers import MultiPartParser
 from rest_framework.response import Response
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework import status
-from rest_framework.exceptions import MethodNotAllowed, PermissionDenied, ValidationError, NotFound
+from rest_framework.exceptions import APIException, MethodNotAllowed, PermissionDenied, ValidationError, NotFound
 from rest_framework.fields import CharField, IntegerField
 from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.auth import authenticate, login, logout
@@ -70,7 +70,7 @@ from booking.insurance_cutoff import (
     preserve_insurance_intake, record_insurance_processing, with_insurance_history,
 )
 from booking.lesson_member_origins import current_origins, evidence_members, live_origins, members_for_booking, prefetch_member_origins
-from booking.lesson_completion import lesson_completion_evidence
+from booking.lesson_completion import is_sealed_assessment, lesson_completion_evidence
 from booking.models import (
     ReservationGroup, Reservation, Booking, MemberDetail, Payment, SharedCourseClass,
     CancellationRequest, CourseEvaluation, NotificationTemplate, NotificationDelivery,
@@ -3887,6 +3887,11 @@ def evaluation_is_readonly_assistant(request):
     return bool(not request.user.is_superuser and profile and profile.role == 'assistant')
 
 
+class SealedAssessmentConflict(APIException):
+    status_code = 409
+    default_detail = '這份評量已列入完課封存紀錄，不能撤回、轉移或刪除'
+
+
 class CourseEvaluationAdminViewSet(PayrollCsrfMixin, ModelViewSet):
     serializer_class = CourseEvaluationAdminSerializer
     permission_classes = [IsTenantManager]
@@ -3958,10 +3963,25 @@ class CourseEvaluationAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         Client.objects.select_for_update().get(pk=request.tenant.pk)
         return super().update(request, *args, **kwargs)
 
+    def perform_update(self, serializer):
+        evaluation = serializer.instance
+        attrs = serializer.validated_data
+        withdrawing = 'completed_at' in attrs and attrs['completed_at'] is None
+        moving = (('booking' in attrs and attrs['booking'].pk != evaluation.booking_id)
+                  or ('member' in attrs and attrs['member'].pk != evaluation.member_id))
+        if (withdrawing or moving) and is_sealed_assessment(evaluation):
+            raise SealedAssessmentConflict()
+        super().perform_update(serializer)
+
     @transaction.atomic
     def destroy(self, request, *args, **kwargs):
         Client.objects.select_for_update().get(pk=request.tenant.pk)
         return super().destroy(request, *args, **kwargs)
+
+    def perform_destroy(self, instance):
+        if is_sealed_assessment(instance):
+            raise SealedAssessmentConflict()
+        super().perform_destroy(instance)
 
     def _is_readonly_assistant(self):
         return not getattr(self, 'coach_scoped', False) and evaluation_is_readonly_assistant(self.request)

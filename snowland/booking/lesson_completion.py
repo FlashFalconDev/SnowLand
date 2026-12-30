@@ -1,9 +1,21 @@
 from .learning_portal import private_lesson_photo
 from .lesson_member_origins import members_for_booking
-from .models import CourseEvaluation
+from .models import CourseEvaluation, OrderRevision
 
 
 LESSON_COMPLETION_KEY = 'completed_lessons'
+
+
+def sealed_lesson_records(booking):
+    snapshots = OrderRevision.objects.filter(
+        group_id=booking.reservation.group_id, snapshot__has_key=LESSON_COMPLETION_KEY,
+    ).values_list('snapshot', flat=True)
+    return (record for snapshot in snapshots for record in snapshot[LESSON_COMPLETION_KEY]
+            if record['booking_id'] == booking.pk)
+
+
+def is_sealed_assessment(evaluation):
+    return any(evaluation.pk in record['assessment_ids'] for record in sealed_lesson_records(evaluation.booking))
 
 
 def lesson_completion_evidence(booking):

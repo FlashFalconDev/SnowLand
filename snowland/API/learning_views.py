@@ -16,6 +16,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from booking.insurance_order_sync import lock_order
+from booking.lesson_completion import sealed_lesson_records
 from booking.learning_portal import (
     CONFIRMED_COURSE_STATES, album_asset_payload, bind_profile, coach_history,
     ended_sessions, place_owner_id, profile_id, profile_options,
@@ -95,6 +96,9 @@ def delete_album_asset(request, bookings, booking_id, *, manager=False):
                 raise Http404
             if not manager and asset.uploaded_by_id != request.user.pk:
                 raise PermissionDenied('只能刪除自己上傳的相簿附件')
+            photo = {'source': 'album', 'id': asset.pk}
+            if any(record['photo'] == photo for record in sealed_lesson_records(booking)):
+                return Response({'msg': '這張照片已列入完課封存紀錄，不能刪除'}, status=409)
             LogEntry.objects.create(**audit, user=request.user, object_repr=f'共用相簿附件 {asset_id}')
             asset.delete()
             # A storage error rolls back the row, tags and audit entry so the same request can retry.

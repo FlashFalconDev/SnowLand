@@ -1,9 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import time, timedelta
+from tempfile import TemporaryDirectory
 from threading import Barrier
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
+from django.core.files.base import ContentFile
 from django.db import close_old_connections
 from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
@@ -123,6 +125,9 @@ class LessonCompletionEvidenceTests(LessonWorkflowFixture, TestCase):
         self.assertEqual([row['teaching_content'] for row in progress], ['QA 前刃', 'QA 後刃'])
         self.assertEqual(progress[1]['photo'], {'source': 'assessment', 'id': photo.pk})
         self.assertEqual(progress[1]['assessment_ids'], [evaluation.pk])
+        evaluation_url = f'/api/admin/snowland/evaluations/{evaluation.pk}/'
+        self.assertEqual(self.admin.delete(evaluation_url).status_code, 409)
+        self.assertTrue(CourseMedia.objects.filter(pk=photo.pk, evaluation=evaluation, is_public=False).exists())
         detail = self.admin.get(self.admin_complete_url.removesuffix('complete-course/'))
         self.assertNotIn('completed_lessons', detail.data['data']['revisions'][0]['snapshot'])
         self.assertEqual(self.coach_api.patch(self.content_url(self.first), {'teaching_content': '修改封存'}, format='json').status_code, 400)
@@ -160,6 +165,63 @@ class LessonCompletionEvidenceTests(LessonWorkflowFixture, TestCase):
 
 
 class CourseSupplementTests(LessonWorkflowFixture, TestCase):
+    def test_sealed_references_survive_rejected_removal_and_finance_replay(self):
+        with TemporaryDirectory() as root, self.settings(PRIVATE_COURSE_MEDIA_ROOT=root):
+            locked = self.statement('paid')
+            original_statement = PayrollStatement.objects.filter(pk=locked.pk).values().get()
+            self.seal_ready_course()
+            revision = OrderRevision.objects.get(group=self.group)
+            album = CourseAlbumAsset.objects.get(booking=self.first)
+            album.uploaded_by = self.coach_user
+            album.save(update_fields=['uploaded_by'])
+            album.file.storage.save(album.file.name, ContentFile(b'QA sealed photo'))
+            evaluation = CourseEvaluation.objects.get(booking=self.first, member=self.member)
+            original_assessment = CourseEvaluation.objects.filter(pk=evaluation.pk).values().get()
+            url = self.supplement_url(locked)
+            payload = self.supplement(locked)
+            first = self.finance.post(url, payload, format='json')
+            self.assertEqual(first.status_code, 201, first.data)
+
+            albums = f'/api/admin/snowland/course-albums/{self.first.pk}/'
+            coach_albums = f'/api/admin/snowland/coach/course-albums/{self.first.pk}/'
+            self.assertEqual(self.assistant.delete(f'{albums}?asset_id={album.pk}').status_code, 403)
+            for api, endpoint in [(self.admin, albums), (self.coach_api, coach_albums)]:
+                denied = api.delete(f'{endpoint}?asset_id={album.pk}')
+                self.assertEqual(denied.status_code, 409, denied.data)
+            self.assertTrue(album.file.storage.exists(album.file.name))
+            self.assertTrue(CourseAlbumAsset.objects.filter(pk=album.pk).exists())
+
+            evaluations = f'/api/admin/snowland/evaluations/{evaluation.pk}/'
+            coach_evaluations = f'/api/admin/snowland/coach/evaluations/{evaluation.pk}/'
+            for api, endpoint in [(self.admin, evaluations), (self.coach_api, coach_evaluations)]:
+                denied = api.patch(endpoint, {'completed_at': None}, format='json')
+                self.assertEqual(denied.status_code, 409, denied.data)
+            self.assertEqual(self.admin.delete(evaluations).status_code, 409)
+            extra_member = MemberDetail.objects.create(reservation=self.reservation, user=self.learner)
+            self.assertEqual(self.admin.patch(evaluations, {'member': extra_member.pk}, format='json').status_code, 409)
+
+            unrelated = CourseEvaluation.objects.create(booking=self.first, member=extra_member, coach=self.coach,
+                coach_notes='QA unrelated', completed_at=timezone.now())
+            unrelated_url = f'/api/admin/snowland/evaluations/{unrelated.pk}/'
+            self.assertEqual(self.admin.patch(unrelated_url, {'completed_at': None}, format='json').status_code, 200)
+            self.assertEqual(self.admin.delete(unrelated_url).status_code, 204)
+            spare = CourseAlbumAsset.objects.create(booking=self.first, media_type='photo', uploaded_by=self.coach_user,
+                file='course-albums/qa-unreferenced.webp')
+            spare.file.storage.save(spare.file.name, ContentFile(b'QA unreferenced photo'))
+            self.assertEqual(self.coach_api.delete(f'{coach_albums}?asset_id={spare.pk}').status_code, 204)
+            self.assertFalse(spare.file.storage.exists(spare.file.name))
+
+            self.assertEqual(self.finish().status_code, 200)
+            self.assertEqual(OrderRevision.objects.filter(group=self.group).count(), 1)
+            self.assertEqual(OrderRevision.objects.get(pk=revision.pk).snapshot, revision.snapshot)
+            self.assertEqual(CourseEvaluation.objects.filter(pk=evaluation.pk).values().get(), original_assessment)
+            replay = self.finance.post(url, payload, format='json')
+            self.assertEqual(replay.status_code, 200, replay.data)
+            self.assertEqual(replay.data['data']['id'], first.data['data']['id'])
+            self.assertEqual(PayrollCourseSupplement.objects.count(), 1)
+            self.assertFalse(PayrollLine.objects.exists())
+            self.assertEqual(PayrollStatement.objects.filter(pk=locked.pk).values().get(), original_statement)
+
     def test_finance_scope_replay_conflict_and_locked_history(self):
         locked = self.statement('paid')
         original = PayrollStatement.objects.filter(pk=locked.pk).values().get()

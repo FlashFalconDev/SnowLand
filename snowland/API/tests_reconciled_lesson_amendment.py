@@ -19,10 +19,11 @@ from Coach.models import Coach
 from Control.models import TenantStaffMembership
 from Coursekit.models import CoursePricing
 from Resorts.models import PaymentAccount
+from booking.completion_test_fixtures import seed_completion_evidence
 from booking.legal_documents import get_current_waiver
 from booking.insurance_ledger_models import InsuranceLedgerEntry, InsurancePrepaidAccount
 from booking.lesson_member_origins import members_for_booking, evidence_dates
-from booking.models import (Booking, CourseEvaluation, LearnerProfile, LessonMemberOrigin, MemberCourseDocumentRevision,
+from booking.models import (Booking, CourseAlbumAsset, CourseEvaluation, LearnerProfile, LessonMemberOrigin, MemberCourseDocumentRevision,
                             MemberDetail, MemberWaiverSignature, NotificationDelivery, NotificationTemplate, OrderAmendment,
                             OrderRevision, Payment, Reservation, ReservationGroup)
 from booking.notification_recipients import course_notification_recipients, group_documents_missing
@@ -124,6 +125,7 @@ class ReconciledLessonAmendmentTests(TestCase):
         draft_rows=[e for row in response.data['data']['list'] for e in row['evaluations']]
         self.assertIn(member.pk,[e['member'] for e in draft_rows])
         self.assertIn(other.pk,[e['member'] for e in draft_rows])
+        seed_completion_evidence(self.target)
         result=self.coach_api.patch(self.endpoint+'course-completion/',{'reservation_id':self.target.pk},format='json')
         self.assertEqual(result.status_code,200,result.data)
         self.assertEqual(CourseEvaluation.objects.live().count(),4)
@@ -589,6 +591,7 @@ class ReconciledLessonAmendmentTests(TestCase):
             coach_api = APIClient(); coach_api.force_authenticate(completion_user)
             after_course = timezone.now() + timedelta(days=(self.new_date - timezone.localdate()).days + 2)
             with patch('django.utils.timezone.now', return_value=after_course):
+                seed_completion_evidence(self.target)
                 result = coach_api.patch(self.endpoint+'course-completion/', {'reservation_id': self.target.pk}, format='json')
             self.assertEqual(result.status_code, 200, result.data)
             self.assertEqual(set(CourseEvaluation.objects.live().values_list('booking_id', 'member_id', 'coach_id')),
@@ -819,6 +822,15 @@ class ReconciledLessonAmendmentTests(TestCase):
         self.assertEqual(self.snapshot(), after)
         self.assertEqual(self.target.bookings.live().count(), 3)
         self.assign(past=True)
+        seed_completion_evidence(self.target)
+        new_booking.refresh_from_db()
+        CourseAlbumAsset.objects.filter(booking=new_booking, media_type='photo').delete()
+        incomplete = self.coach_api.patch(self.endpoint+'course-completion/', {'reservation_id': self.target.pk}, format='json')
+        self.assertEqual(incomplete.status_code, 400, incomplete.data)
+        self.assertEqual(incomplete.data['msg'], f'{new_booking.date} {new_booking.start_time:%H:%M} 缺少本堂私有照片')
+        self.target.refresh_from_db()
+        self.assertNotEqual(self.target.status, 'completed')
+        seed_completion_evidence(self.target)
         result = self.coach_api.patch(self.endpoint+'course-completion/', {'reservation_id': self.target.pk}, format='json')
         self.assertEqual(result.status_code, 200, result.data)
         self.assertEqual(CourseEvaluation.objects.live().count(), 6)
