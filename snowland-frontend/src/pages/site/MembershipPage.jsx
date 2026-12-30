@@ -286,21 +286,24 @@ function SharedClassSummary({ summary }) {
 }
 
 const DAY_WORDS = {
-  previous_day: '(?:課程)?前一[日天]|(?:受講日の?)?前日|(?:the )?day before(?: the lesson)?',
-  same_day: '(?:課程)?當[日天]|(?:受講日の?)?当日|(?:the )?lesson day',
+  'zh-Hant': { previous_day: '(?:課程)?前一[日天]', same_day: '(?:課程)?當[日天]' },
+  en: { previous_day: '(?:the )?day before(?: the lesson)?', same_day: '(?:the )?lesson day' },
+  ja: { previous_day: '(?:受講日の?)?前日', same_day: '(?:受講日の?)?当日' },
 };
 
-// 名稱整段只有「日別＋時刻區間」時，才省略另外附加的日別標籤。名稱本身一律原文顯示。
-function isDayAndTimeOnly(label, dayType) {
-  if (!DAY_WORDS[dayType]) return false;
+// 只有名稱已用目前語系完整標出相同日別與時段，才省略另外附加的日別。
+function isDayAndTimeOnly(label, dayType, locale) {
+  const dayWord = DAY_WORDS[locale]?.[dayType];
+  if (typeof dayWord !== 'string') return false;
   const wrap = (part) => `(?:(?:${part})|\\((?:${part})\\)|（(?:${part})）)`;
-  const day = wrap(DAY_WORDS[dayType]);
+  const day = wrap(dayWord);
   const range = wrap('\\d{1,2}[:：]\\d{2}\\s*(?:[-–—~～〜至到]|to)\\s*\\d{1,2}[:：]\\d{2}');
   const gap = '[\\s·・:：,，、｜|/–—-]*';
   return new RegExp(`^\\s*(?:${day}${gap}${range}|${range}${gap}${day})\\s*$`, 'i').test(label);
 }
 
-function OrderEquipmentDetails({ reservation, t }) {
+function OrderEquipmentDetails({ reservation }) {
+  const { t, locale } = useSiteLocale();
   if (!reservation.equipment_label) return null;
 
   const assistance = reservation.equipment_assistance;
@@ -310,7 +313,7 @@ function OrderEquipmentDetails({ reservation, t }) {
   return <div className="mt-2 space-y-1 text-sm text-[#64748b]">
     <p>{t('裝備方式：{option}', { option: t(reservation.equipment_label) })}</p>
     {assistance?.label && <p>{t('裝備協助時段：{slot}', {
-      slot: [isDayAndTimeOnly(assistance.label, assistance.day_type) ? '' : dayLabel, dates, assistance.label].filter(Boolean).join(' · '),
+      slot: [isDayAndTimeOnly(assistance.label, assistance.day_type, locale) ? '' : dayLabel, dates, assistance.label].filter(Boolean).join(' · '),
     })}</p>}
   </div>;
 }
@@ -335,7 +338,7 @@ function Orders({ data, onQuickRebook, onRefresh }) {
     {selected.reservations.map((reservation) => <div key={reservation.id} className="rounded-sm border border-[#dbe3ec] bg-white p-5">
       <h3 className="font-semibold">{reservation.resort}｜{reservation.course_template || reservation.course_type}{reservation.status === 'cancelled' && t('（已取消）')}</h3>
       <p className="mt-2 text-sm text-[#64748b]">{reservation.service_type === 'photo' ? t("攝影師") : t("授課教練")}：{memberCoachLabel(reservation, t)}　{reservation.service_type === 'photo' ? t("預約數量") : t("學員")}：{t(reservation.service_type==='photo'?'{count} 組':'{count} 人',{count:reservation.people})}</p>
-      <OrderEquipmentDetails reservation={reservation} t={t} />
+      <OrderEquipmentDetails reservation={reservation} />
       <SharedClassSummary summary={reservation.shared_class_summary} />
       <div className="mt-4 space-y-2">{reservation.bookings.map((booking) => <p key={booking.id} className="rounded-sm bg-[#f8fafc] px-4 py-3 text-sm text-[#475569]">{formatDate(booking.date)}　{booking.start_time}–{booking.end_time}　{booking.course_name}</p>)}</div>
       {!['cancelled', 'deleted'].includes(reservation.status) && <SiteLink to={`/membership/pre-course-forms?reservation=${reservation.id}`} className="mt-4 inline-flex min-h-11 items-center rounded-full bg-[#2b5f8f] px-5 py-2.5 text-sm font-semibold text-white">{t("填寫學員與課前資料")}</SiteLink>}
