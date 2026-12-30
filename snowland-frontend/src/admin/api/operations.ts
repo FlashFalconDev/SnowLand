@@ -70,6 +70,7 @@ export interface CoachCourseCompletion {
   sessions: {
     id: number; date: string; start_time: string; end_time: string
     can_save_draft: boolean; draft_blocked_reason: string
+    has_private_photo?: boolean
   }[]
   completed: boolean
   blocked_reason: string

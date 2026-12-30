@@ -70,6 +70,7 @@ from booking.insurance_cutoff import (
     preserve_insurance_intake, record_insurance_processing, with_insurance_history,
 )
 from booking.lesson_member_origins import current_origins, evidence_members, live_origins, members_for_booking, prefetch_member_origins
+from booking.learning_portal import has_private_lesson_photo
 from booking.models import (
     ReservationGroup, Reservation, Booking, MemberDetail, Payment, SharedCourseClass,
     CancellationRequest, CourseEvaluation, NotificationTemplate, NotificationDelivery,
@@ -4173,10 +4174,14 @@ class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
             sessions = []
             for booking in bookings:
                 draft_blocked = evaluation_draft_block_reason(reservation, booking, reservation.has_paid, now)
-                sessions.append({
+                session = {
                     'id': booking.pk, 'date': booking.date, 'start_time': booking.start_time, 'end_time': booking.end_time,
                     'can_save_draft': not draft_blocked, 'draft_blocked_reason': draft_blocked,
-                })
+                }
+                if (request.tenant.internal_code == 'snowland' and not completed and not draft_blocked
+                        and (booking.date, booking.end_time) <= (now.date(), now.time())):
+                    session['has_private_photo'] = has_private_lesson_photo(booking)
+                sessions.append(session)
             course = {
                 'reservation_id': reservation.pk,
                 'order_number': reservation.group.order_number or f'訂單 #{reservation.group_id}',

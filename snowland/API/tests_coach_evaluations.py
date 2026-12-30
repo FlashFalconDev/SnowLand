@@ -24,7 +24,7 @@ from booking.assessment import COACH_DRAFT_KEY
 from booking.insurance_cutoff import insurance_course_dates
 from booking.loyalty import DEFAULT_RULES, start_order_loyalty, sync_order_loyalty
 from booking.models import (
-    Booking, CourseEvaluation, CourseMedia, MemberDetail, NotificationDelivery, NotificationTemplate,
+    Booking, CourseAlbumAsset, CourseEvaluation, CourseMedia, MemberDetail, NotificationDelivery, NotificationTemplate,
     Payment, Reservation, ReservationGroup,
 )
 from booking.order_scheduler import _assign_new
@@ -173,6 +173,37 @@ class CoachCourseCompletionTests(TestCase):
 
     def lesson_url(self, booking, member):
         return f'{self.evaluations_url}lesson-assessment/{booking.pk}/{member.pk}/'
+
+    def test_ended_lesson_photo_status_only_counts_its_own_private_upload(self):
+        reservation, lesson, member = self.course()
+        sibling = Booking.objects.create(reservation=reservation, date=lesson.date, start_time=time(13),
+            end_time=time(15), is_scheduled=True)
+        future = Booking.objects.create(reservation=reservation, date=timezone.localdate() + timedelta(days=1),
+            start_time=time(9), end_time=time(11), is_scheduled=True)
+        evaluation = CourseEvaluation.objects.create(booking=lesson, member=member, coach=self.coach)
+        CourseAlbumAsset.objects.create(booking=sibling, media_type='photo', file='course-albums/qa-sibling.webp')
+        CourseAlbumAsset.objects.create(booking=lesson, media_type='video', file='course-albums/qa-video.mp4')
+        CourseMedia.objects.create(evaluation=evaluation, media_type='photo', url='https://example.test/qa-photo.jpg')
+        media = CourseMedia.objects.create(evaluation=evaluation, media_type='photo', is_public=True,
+            file='course-records/qa-public-photo.webp')
+
+        def get_sessions():
+            course, = self.rows()
+            return {session['id']: session for session in course['sessions']}
+
+        sessions = get_sessions()
+        self.assertIs(sessions[lesson.pk]['has_private_photo'], False)
+        self.assertIs(sessions[sibling.pk]['has_private_photo'], True)
+        self.assertNotIn('has_private_photo', sessions[future.pk])
+
+        media.is_public = False
+        media.save(update_fields=['is_public'])
+        self.assertIs(get_sessions()[lesson.pk]['has_private_photo'], True)
+
+        reservation.status = 'cancelled'
+        reservation.save(update_fields=['status'])
+        course, = self.rows(booking=lesson.pk)
+        self.assertNotIn('has_private_photo', course['sessions'][0])
 
     def display_name_url(self, member, *, admin=False):
         prefix = '/api/admin/snowland/evaluations/' if admin else self.evaluations_url

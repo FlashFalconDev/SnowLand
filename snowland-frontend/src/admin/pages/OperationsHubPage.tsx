@@ -381,7 +381,7 @@ function EvaluationsPanel({ coachView = false }: { coachView?: boolean }) {
     {rubric.data?.can_edit && <AssessmentSettings config={rubric.data} onSaved={value => qc.setQueryData(rubricKey, value)} reload={rubric.refetch} />}
     {rubric.isError && <p role="alert" className="mb-3 text-sm text-red-700 dark:text-red-300">技術評量設定載入失敗。<button type="button" onClick={() => void rubric.refetch()} className="ml-2 min-h-11 underline">重試</button></p>}
     {coachView && (!booking || /^\d+$/.test(booking)) &&
-      <CoachCourseCompletionPanel client={client} booking={booking} date={evaluationDate} rubric={rubric.data} />}
+      <CoachCourseCompletionPanel client={client} booking={booking} date={evaluationDate} rubric={rubric.data} evaluationsUrl={evaluationsUrl} />}
     {isLoading || isPlaceholderData ? <Loader2 aria-label="載入評量" className="animate-spin" /> : isError ? <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300"><p>評量載入失敗，請重新載入。</p><button type="button" onClick={() => void refetch()} className="mt-3 min-h-11 rounded-lg border border-red-300 px-3 py-2 font-semibold dark:border-red-700">重新載入</button></div> : <>
       {!visibleRows.length ? <Empty text={emptyText} /> : dateFilters ? <div className="space-y-5">{[...dateGroups].map(([date, rows]) =>
         <section key={date}>
@@ -400,8 +400,8 @@ function EvaluationsPanel({ coachView = false }: { coachView?: boolean }) {
   </section>
 }
 
-function CoachCourseCompletionPanel({ client, booking, date, rubric }: {
-  client: string; booking: string | null; date: string; rubric?: RubricConfig
+function CoachCourseCompletionPanel({ client, booking, date, rubric, evaluationsUrl }: {
+  client: string; booking: string | null; date: string; rubric?: RubricConfig; evaluationsUrl: string
 }) {
   const qc = useQueryClient()
   const notify = useNotification()
@@ -471,7 +471,13 @@ function CoachCourseCompletionPanel({ client, booking, date, rubric }: {
             <span className="hidden font-semibold text-violet-700 group-open/lesson:inline dark:text-violet-300">收合本堂評量</span>
           </summary>
           <div className="space-y-3 p-3 pt-1">
-            {!allSubmitted && <p className="text-sm text-gray-600 dark:text-gray-300">請記下本堂教學內容，評語可以留白。課後請備妥照片與影片。</p>}
+            {!allSubmitted && <p className="text-sm text-gray-600 dark:text-gray-300">請記下本堂教學內容，評語可以留白。課後請準備本堂的私有照片，影片選填。</p>}
+            {session.has_private_photo !== undefined && <div className="flex flex-wrap items-center gap-x-3 text-sm">
+              <p className={session.has_private_photo ? 'text-emerald-700 dark:text-emerald-300' : 'text-amber-800 dark:text-amber-300'}>
+                {session.has_private_photo ? '本堂已有私有照片。' : '本堂尚缺至少一張私有照片。'}
+              </p>
+              {!booking && <Link to={`${evaluationsUrl}?booking=${session.id}`} className="inline-flex min-h-11 items-center font-semibold text-violet-700 hover:underline dark:text-violet-300">開啟本堂相簿</Link>}
+            </div>}
             {!evaluations.length && <p className="text-sm text-gray-600 dark:text-gray-300">這堂課目前沒有可填寫的學員評量。</p>}
             {evaluations.map(row => (
               <EvaluationCard key={`${row.member}-${Boolean(row.completed_at)}`} row={row} coachView rubric={rubric}

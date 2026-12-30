@@ -174,7 +174,9 @@ export function CoachCourseAlbum({ bookingId, coachView = true }: { bookingId: n
           updateUpload(index, { file, status: 'failed', error: reason.startsWith(prefix) ? reason.slice(prefix.length) : reason })
         }
       }
-      if (!controller.signal.aborted && uploaded > 0) await query.refetch()
+      if (!controller.signal.aborted && uploaded > 0) {
+        await Promise.all([query.refetch(), cache.invalidateQueries({ queryKey: ['coach', 'course-completion', client] })])
+      }
     },
   })
   const tag = useMutation({
@@ -188,6 +190,7 @@ export function CoachCourseAlbum({ bookingId, coachView = true }: { bookingId: n
       cache.setQueryData<Album>(queryKey, album => album && ({
         ...album, assets: album.assets.filter(asset => asset.id !== assetId),
       }))
+      await cache.invalidateQueries({ queryKey: ['coach', 'course-completion', client] })
     },
   })
   async function downloadAsset(asset: Asset) {
