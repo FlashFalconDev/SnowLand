@@ -180,6 +180,7 @@ export interface Order {
   marketing_source_override?: string | null
   marketing_source_options?: string[]
   referral?: OrderReferrer
+  referral_access_notice?: string
   import_lesson_notes?: Record<string, string>
   line_group_url?: string
   line_group_qr_url?: string

@@ -173,6 +173,13 @@ html:has(.admin-shell), body:has(.admin-shell), #root:has(.admin-shell) {
 .imported-guide table td, .imported-guide table th { min-width: 10rem; }
 .imported-guide iframe { display: block; width: 100%; max-width: 100%; height: auto; aspect-ratio: 16 / 9; margin: 1.5rem 0; border: 0; }
 .imported-guide :is(h2,h3,h4) { scroll-margin-top: 6rem; }
+/* The fixed announcement is counted by mobile scroll padding above. */
+@media (min-width: 768px) {
+  html:has(#guide-article-toc) { scroll-padding-top: var(--site-announcement-height, 0px); }
+}
+@media (min-width: 1024px) {
+  aside:has(> #guide-article-toc) { top: calc(6rem + var(--site-announcement-height, 0px)); }
+}
 /* Keep clipping horizontal overflow without creating a false scroll container
    above the article's sticky table of contents. Other screens are unchanged. */
 html:has(.imported-guide, #guide-article-toc), body:has(.imported-guide, #guide-article-toc), #root:has(.imported-guide, #guide-article-toc) {
