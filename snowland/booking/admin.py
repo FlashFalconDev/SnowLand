@@ -15,6 +15,7 @@ from .models import (
     InsuranceLedgerEntry, InsurancePrepaidAccount, InsuranceReconciliation, Reservation, ReservationGroup,
 )
 from .order_archive import SCOPES
+from .scheduler import ASSIGNED_RESERVATION_STATUSES
 
 STALE_MESSAGE = '此預約或堂次剛被其他操作變更，請重新整理頁面後再試'
 
@@ -165,14 +166,19 @@ def _saved_field_names(model, form):
 
 
 class CoachAssignmentForm(RenderedValueGuardForm):
-    def clean_preferred_coach(self):
-        coach = self.cleaned_data['preferred_coach']
-        if coach and self.instance.pk and 'preferred_coach' in self.changed_data:
+    def clean(self):
+        cleaned = super().clean()
+        coach = cleaned.get('preferred_coach')
+        becomes_assigned = (
+            self.instance.status not in ASSIGNED_RESERVATION_STATUSES
+            and cleaned.get('status') in ASSIGNED_RESERVATION_STATUSES
+        )
+        if coach and self.instance.pk and ('preferred_coach' in self.changed_data or becomes_assigned):
             coach = Coach.objects.select_for_update().get(pk=coach.pk)
             dates = self.instance.bookings.live().values_list('date', flat=True)
             if any(not is_employed_on(coach, day) for day in dates):
-                raise forms.ValidationError(OUTSIDE_EMPLOYMENT_MESSAGE)
-        return coach
+                self.add_error('preferred_coach', OUTSIDE_EMPLOYMENT_MESSAGE)
+        return cleaned
 
 
 class ReservationInlineFormSet(BaseInlineFormSet):
@@ -214,11 +220,15 @@ class BookingAdminForm(forms.ModelForm):
         cleaned = super().clean()
         reservation = cleaned.get('reservation')
         day = cleaned.get('date')
-        if reservation and day and reservation.preferred_coach_id and (
-            not self.instance.pk or {'reservation', 'date', 'start_time', 'end_time'}.intersection(self.changed_data)
-        ):
-            coach = Coach.objects.select_for_update().get(pk=reservation.preferred_coach_id)
-            if not is_employed_on(coach, day):
+        changes_assignment = (
+            not self.instance.pk
+            or {'reservation', 'date', 'start_time', 'end_time'}.intersection(self.changed_data)
+            or ('is_scheduled' in self.changed_data and cleaned.get('is_scheduled'))
+        )
+        if reservation and day and changes_assignment:
+            coach_id = Reservation.objects.values_list('preferred_coach_id', flat=True).get(pk=reservation.pk)
+            coach = Coach.objects.select_for_update().filter(pk=coach_id).first() if coach_id else None
+            if coach and not is_employed_on(coach, day):
                 self.add_error('date', OUTSIDE_EMPLOYMENT_MESSAGE)
         return cleaned
 
