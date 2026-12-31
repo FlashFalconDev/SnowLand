@@ -92,11 +92,10 @@ def merge_allocations(source, source_bookings, target, target_bookings):
     store_allocations(bookings, records)
 
 
-def charge_entry(reservation, kind, rank, *, event=None):
-    source = f'{reservation.pk}:{event}' if event else reservation.pk
+def charge_entry(reservation, kind, rank):
     return {
         'kind': kind,
-        'key': f'{reservation.group_id}:{kind}:{source}',
+        'key': f'{reservation.group_id}:{kind}:{reservation.pk}',
         'origin': reservation.pk,
         'rank': rank,
     }
@@ -140,8 +139,9 @@ def seed_allocations(reservation, bookings, *, equipment_booking_id=None):
     return records
 
 
-def store_allocations(bookings, records):
-    if not records or not any(records.values()) and all(row.one_time_charge_allocations is None for row in bookings):
+def store_allocations(bookings, records, *, record_empty=False):
+    if not records or (not record_empty and not any(records.values())
+                       and all(row.one_time_charge_allocations is None for row in bookings)):
         return
     changed = []
     for row in bookings:
@@ -172,87 +172,121 @@ def _redistribute_amount(entries, total):
         allocated = end
 
 
-def _move_amended_charge(members, records):
-    """Keep surviving lessons in a source and move a removed amount to an existing lesson."""
-    retained = [(pk, entry.copy()) for pk, entry in members if pk in records]
-    if not retained:
-        pk = next(iter(records))
-        retained = [(pk, members[0][1].copy())]
-    return retained
+def _amend_specified(reservation, old, records, by_origin, item, order_bookings):
+    coach_id = item['preferred_coach_id'] if item['is_preferred_coach'] else None
+    total = item['coach_fee']
+    if not by_origin and coach_id and total:
+        by_origin[reservation.pk] = []
+
+    known_keys = {}
+    for booking in order_bookings:
+        for entry in booking.one_time_charge_allocations or ():
+            if entry['kind'] == 'specified':
+                known_keys.setdefault((entry['origin'], entry.get('designated_coach')), entry['key'])
+
+    active = []
+    for origin, members in by_origin.items():
+        by_lesson = defaultdict(list)
+        for pk, entry in members:
+            by_lesson[pk].append(entry)
+        surviving = [pk for pk in by_lesson if pk in records]
+        destinations = surviving or [next(iter(records))]
+        if len(by_origin) == 1:
+            destinations.extend(pk for pk in records if pk not in old and pk not in destinations)
+        remembered = {entry['key']: entry for _, entry in members}
+        key = known_keys.get((origin, coach_id))
+        if coach_id and key is None:
+            key = f'{reservation.group_id}:specified:{origin}:{coach_id}'
+        selected = key if total and (surviving or len(by_origin) == 1) else None
+        for pk in destinations:
+            for entry in by_lesson.get(pk, ()):
+                if entry['key'] != selected:
+                    records[pk].append({**entry, 'inactive': True})
+            if selected is None:
+                continue
+            previous = next((entry for entry in by_lesson.get(pk, ()) if entry['key'] == selected), None)
+            basis = previous or next(iter(by_lesson.get(pk, ())), None)
+            if basis is None and not surviving and pk == destinations[0] and members:
+                basis = min((entry for _, entry in members), key=lambda entry: entry['rank'])
+            entry = {
+                'kind': 'specified', 'key': selected, 'origin': origin, 'designated_coach': coach_id,
+                'rank': basis['rank'] if basis else len(old) + len(active),
+                'amount': basis.get('amount', 0) if basis else 0,
+            }
+            records[pk].append(entry)
+            active.append(entry)
+        # Retain the identity on a surviving lesson even if its original anchor was removed.
+        for key, entry in remembered.items():
+            if key != selected and not any(row['key'] == key for pk in destinations for row in records[pk]):
+                records[destinations[0]].append({**entry, 'inactive': True})
+    _redistribute_amount(active, total)
 
 
-def amended_allocations(reservation, old, lessons, item, *, event, previous, has_difference):
-    """A confirmed increase can start a new charge. Edits to its owner reuse the original key."""
-    if all(row.one_time_charge_allocations is None for row in old.values()):
-        return {}
-    before = {row.pk: row.one_time_charge_allocations or [] for row in old.values()}
+def _amend_assistance(reservation, records, by_key, item):
+    total = item['equipment_fee']
+    slot_id = item['equipment_assistance_time_slot_id']
+    bought = item['equipment'] == 'purchaseAssistanceTime' and (total or slot_id)
     details = {
-        'equipment': item['equipment'],
-        'need_equipment': item['equipment'] in ('assistDuringCourse', 'purchaseAssistanceTime'),
-        'equipment_assistance_time_slot_id': item['equipment_assistance_time_slot_id'],
+        'equipment': item['equipment'], 'need_equipment': item['equipment'] in ('assistDuringCourse', 'purchaseAssistanceTime'),
+        'equipment_assistance_time_slot_id': slot_id,
         'equipment_assistance_time_label': item.get('equipment_assistance_time_label', reservation.equipment_assistance_time_label),
     }
-    amounts = {'specified': item['coach_fee'], 'assistance': item['equipment_fee']}
-    if (before.keys() == {row.pk for row in lessons} and amounts == previous['amounts']
-            and details == previous['equipment']):
-        return before
+    services = {}
+    for key, members in by_key.items():
+        original = next(((pk, entry) for pk, entry in members if 'service' in entry), None)
+        if original is not None:
+            services[key] = original
+    selected = {key for key, (_, charge) in services.items() if not charge.get('inactive')} if bought else set()
+    if bought and services and not selected:
+        # A group buys a single assistance service. A merged group may also carry inactive
+        # purchases from other sources, which remain inactive while a paid service still exists.
+        selected.add(min(services, key=lambda key: (services[key][1]['origin'] != reservation.pk, key)))
 
-    records = {row.pk: [] for row in lessons}
-    first_id = lessons[0].pk
-    keys = {kind: defaultdict(list) for kind in CHARGE_KINDS}
-    for pk, entries in before.items():
-        for entry in entries:
-            if entry['kind'] in keys:
-                keys[entry['kind']][entry['key']].append((pk, entry))
-
-    coach_id = item['preferred_coach_id'] if item['is_preferred_coach'] else None
-    returning = bool(coach_id and coach_id != previous['designated_coach'] and any(
-        entry.get('designated_coach') == coach_id
-        for members in keys['specified'].values() for _, entry in members
-    ))
-    for kind, by_key in keys.items():
-        total = amounts[kind]
-        increase = max(0, total - previous['amounts'][kind]) if has_difference else 0
-        if kind == 'specified' and (not coach_id or returning):
-            increase = 0
-        entries = []
-        for members in by_key.values():
-            retained = _move_amended_charge(members, records)
-            if kind == 'assistance':
-                # Only the anchor owns the service and its amount. Keep the other
-                # lessons linked to the same original purchase for later regrouping.
-                original_anchor = next(((pk, entry) for pk, entry in members if 'service' in entry), None)
-                if original_anchor is None:
-                    for pk, entry in retained:
-                        records[pk].append(entry)
-                    continue
-                original_id, original = original_anchor
-                anchor = original_id if original_id in records else retained[0][0]
-                service = original.get('service', details) if details == previous['equipment'] else details
-                charge = {**original, 'service': service}
-                retained = [(pk, {k: v for k, v in entry.items() if k not in ('service', 'amount')})
-                            for pk, entry in retained if pk != anchor]
-                retained.append((anchor, charge))
-                entries.append(charge)
-            else:
-                if len(by_key) == 1:
-                    for row in lessons:
-                        if row.pk not in before:
-                            retained.append((row.pk, {**retained[0][1], 'rank': len(old) + len(retained), 'amount': 0}))
-                entries.extend(entry for _, entry in retained)
+    active = []
+    first_id = next(iter(records))
+    for key, members in by_key.items():
+        retained = [(pk, entry.copy()) for pk, entry in members if pk in records]
+        if key not in services:
             for pk, entry in retained:
-                entry.pop('inactive', None)
-                if not total and (kind == 'specified' or not details['equipment_assistance_time_slot_id']):
-                    entry['inactive'] = True
                 records[pk].append(entry)
-        _redistribute_amount(entries, total - increase)
-        if increase:
-            event_entry = charge_entry(reservation, kind, len(old), event=event)
-            if kind == 'assistance':
-                event_entry['service'] = details
-            else:
-                event_entry['designated_coach'] = coach_id
-            records[first_id].append({**event_entry, 'amount': increase})
+            continue
+        pk, entry = services[key]
+        anchor = pk if pk in records else retained[0][0] if retained else first_id
+        for pk, link in retained:
+            if pk != anchor:
+                records[pk].append(link)
+        charge = {**entry}
+        if key in selected:
+            if (entry['service']['equipment'], entry['service']['equipment_assistance_time_slot_id']) != (item['equipment'], slot_id):
+                charge['service'] = details
+            charge.pop('inactive', None)
+            active.append(charge)
+        else:
+            charge['inactive'] = True
+        records[anchor].append(charge)
+    if bought and not active:
+        charge = charge_entry(reservation, 'assistance', 0)
+        # A purchase by a split group is distinct from the pre-split service, which may now be in a sibling.
+        charge.update(key=f'{reservation.group_id}:assistance:reservation-{reservation.pk}', service=details, amount=total)
+        records[first_id].append(charge)
+    _redistribute_amount(active, total)
+
+
+def amended_allocations(reservation, old, lessons, item, *, order_bookings):
+    """Reconcile the existing charge identities against the confirmed reservation."""
+    if all(row.one_time_charge_allocations is None for row in old.values()):
+        return {}
+    records = {row.pk: [] for row in sorted(lessons, key=lambda row: (row.date, row.start_time, row.pk))}
+    specified = defaultdict(list)
+    assistance = defaultdict(list)
+    for booking in old.values():
+        for entry in booking.one_time_charge_allocations or ():
+            if entry['kind'] == 'specified':
+                specified[entry['origin']].append((booking.pk, entry))
+            elif entry['kind'] == 'assistance':
+                assistance[entry['key']].append((booking.pk, entry))
+    _amend_specified(reservation, old, records, specified, item, order_bookings)
+    _amend_assistance(reservation, records, assistance, item)
     if all(awaiting_split(row) for row in old.values()):
         for entries in records.values():
             entries.append({'kind': AWAITING_SPLIT})

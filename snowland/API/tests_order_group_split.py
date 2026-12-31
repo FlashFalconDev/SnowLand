@@ -134,8 +134,10 @@ class GroupSplitTests(SplitSetup, TestCase):
                     self.assertEqual(after[2:4], before[2:4])
                     self.assertFalse(PayrollLine.objects.exists())
                     for old, new in zip(before[1], after[1]):
-                        self.assertEqual({k: v for k, v in old.items() if k != 'reservation_id'},
-                                         {k: v for k, v in new.items() if k != 'reservation_id'})
+                        moved_fields = {'reservation_id', 'one_time_charge_allocations'}
+                        self.assertEqual({k: v for k, v in old.items() if k not in moved_fields},
+                                         {k: v for k, v in new.items() if k not in moved_fields})
+                        self.assertEqual(new['one_time_charge_allocations'], [])
                     self.assertEqual(OrderRevision.objects.get(group=self.group).difference_amount, 0)
                     self.assertTrue(LogEntry.objects.filter(object_id=str(moved.pk), change_message__contains='拆組').exists())
                     self.assertEqual(self.confirm(preview['preview_token']).status_code, 409)
@@ -691,7 +693,7 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
             transaction.set_rollback(True)
         return result
 
-    def test_adding_a_lesson_records_only_the_increased_fee(self):
+    def test_adding_a_lesson_increases_the_price_without_duplicating_payroll(self):
         for specified, assistance in ((True, False), (False, True)):
             with self.subTest(specified=specified), transaction.atomic():
                 self.set_fees((0, 0, 1000) if specified else (0, 0, 0), designated=specified, assistance=assistance)
@@ -700,30 +702,30 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
                 self.amend(moved, add_lesson=True)
                 moved.refresh_from_db()
                 self.assertEqual(moved.coach_fee - original_fee, 1000 if specified else 0)
-                self.assertEqual(self.pay(self.alpha), (1000, 0) if specified else (0, 500))
+                self.assertEqual(self.pay(self.alpha), (500, 0) if specified else (0, 500))
                 transaction.set_rollback(True)
 
-    def test_merging_back_then_adding_a_lesson_keeps_assistance_and_records_the_increase(self):
+    def test_merging_back_then_adding_a_lesson_keeps_each_existing_award_once(self):
         self.set_fees((1000, 0, 0), designated=True, assistance=True)
         moved = self.split(self.third, equipment=self.booking)
         self.merge(moved, self.reservation)
         self.amend(self.reservation, add_lesson=True)
-        self.assertEqual(self.pay(self.alpha), (1000, 500))
+        self.assertEqual(self.pay(self.alpha), (500, 500))
 
-    def test_selecting_a_different_coach_at_the_same_fee_keeps_the_existing_charge(self):
+    def test_selecting_a_different_coach_at_the_same_fee_preserves_the_original_identity(self):
         self.set_fees((1000, 1000, 0), designated=True)
         moved = self.split(self.second)
         self.second.refresh_from_db()
         records = self.second.one_time_charge_allocations
         self.amend(moved, is_preferred_coach=True, preferred_coach_id=self.beta.pk, reprice_coach_fee=True)
         self.second.refresh_from_db()
-        self.assertEqual(self.second.one_time_charge_allocations, records)
         self.assertEqual(self.pay(self.alpha), (500, 0))
-        self.assertEqual(self.pay(self.beta), (0, 0))
+        self.assertEqual(self.pay(self.beta), (500, 0))
         self.amend(moved, is_preferred_coach=True, preferred_coach_id=self.alpha.pk, reprice_coach_fee=True)
         self.second.refresh_from_db()
-        self.assertEqual(self.second.one_time_charge_allocations, records)
+        self.assertEqual([entry for entry in self.second.one_time_charge_allocations if not entry.get('inactive')], records)
         self.assertEqual(self.pay(self.alpha), (500, 0))
+        self.assertEqual(self.pay(self.beta), (0, 0))
 
     def test_new_assistance_in_split_group_and_manual_assignment_preserve_both_awards(self):
         self.set_fees(assistance=True)
@@ -1002,6 +1004,33 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         second = calculate_payroll_statement(coach=self.beta, campus=self.campus, period_start=later, period_end=later)
         self.assertEqual(second.specified_fees, 0)
 
+    def test_rebuying_published_assistance_does_not_create_another_award(self):
+        from Coach.payroll import calculate_payroll_statement
+
+        self.set_fees(assistance=True)
+        self.split(self.third, equipment=self.booking)
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+        published = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+            period_start=self.booking.date, period_end=self.booking.date)
+        self.assertEqual(published.assistance_pay, 500)
+        PayrollStatement.objects.filter(pk=published.pk).update(status='paid')
+        original_line = published.lines.get(line_type='assistance')
+        original_key = original_line.metadata['charge_key']
+
+        later = self.third.date + timedelta(days=14)
+        Booking.objects.filter(pk=self.booking.pk).update(date=later)
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='manually_assigned')
+        self.amend(self.reservation, equipment='ownWithoutAssistance', equipment_assistance_time_slot_id=None)
+        self.amend(self.reservation, equipment='purchaseAssistanceTime', equipment_assistance_time_slot_id=self.slot.pk)
+        self.booking.refresh_from_db()
+        self.assertEqual([entry['key'] for entry in self.booking.one_time_charge_allocations], [original_key])
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+        following = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+            period_start=later, period_end=later)
+        self.assertEqual(following.assistance_pay, 0)
+        original_line.refresh_from_db()
+        self.assertEqual((original_line.metadata['charge_key'], original_line.total_amount), (original_key, 500))
+
     def test_ambiguous_rules_do_not_affect_another_coachs_page_or_pay(self):
         from Coach.course_summary import summarize_course_payroll
 
@@ -1038,6 +1067,7 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         body['allocation'] = {'equipment_booking_id': self.second.pk}
         preview = self.preview(body)
         self.assertIn('payroll_source_required', {row['code'] for row in preview['blockers']})
+        self.assertIn('把協助改掛在改薪前的堂次就能拆', str(preview['blockers']))
         body['allocation'] = {'equipment_booking_id': self.booking.pk}
         self.assertTrue(self.preview(body)['can_confirm'])
 

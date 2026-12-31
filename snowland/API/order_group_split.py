@@ -439,7 +439,8 @@ def _check_payroll_partition(group, source, retained, moved, finances, new_coach
                 before = _first_award_amount(kind, released.values())
                 rules = [proposed_rules[row.pk] for row in candidates]
                 if any(rule is None for rule in rules) or before != _first_award_amount(kind, rules):
-                    block(f'訂單 {group.order_number} 的{label}薪資在拆組前後不一致。請先核對原堂次與薪資規則後再拆組。')
+                    solution = '若跨薪資規則生效日，把協助改掛在改薪前的堂次就能拆。' if kind == 'assistance' else ''
+                    block(f'訂單 {group.order_number} 的{label}薪資在拆組前後不一致。請先核對原堂次與薪資規則後再拆組。{solution}')
                 basis.append(('released_award', kind, before))
     if group.referral_user_id:
         referrer = Coach.objects.filter(client=group.client, user_id=group.referral_user_id, user__is_active=True).first()
@@ -533,7 +534,7 @@ def confirm_group_split(*, tenant, user, order_id, token, campus_ids=None):
              'moved_booking_ids': moved_ids, 'retained_booking_ids': [b.pk for b in retained],
              'old_coach_id': old_id, 'new_coach_id': new.preferred_coach_id}
     audit_message = json.dumps(audit, ensure_ascii=False)
-    store_allocations(retained + moved, payroll)
+    store_allocations(retained + moved, payroll, record_empty=True)
     metadata = {}
     if any(finances.allocation.values()):
         metadata['split_allocation'] = {key: value for key, value in finances.allocation.items() if key != 'reference'}
