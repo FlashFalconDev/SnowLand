@@ -18,11 +18,12 @@ from rest_framework.response import Response
 
 from Client.models import Client
 from Coach.models import Coach, PayrollLine
-from Coach.payroll import discipline_for, pay_rule_for, payroll_hours, _money
+from Coach.payroll import discipline_for, pay_rule_for, payroll_hours, split_payroll_scopes, _money
 from Coursekit.models import CourseTemplate
 from booking.capacity import lock_booking_resources
 from booking.group_split import (
-    FEE_FIELDS, SplitBlocked, check_split_staffing, exact_split_prices, partition_lessons, shared_dates,
+    FEE_FIELDS, ORIGINAL_COACH_FEE_SHIFT, SplitBlocked, check_split_staffing, partition_lessons,
+    plan_split_finances, shared_dates,
 )
 from booking.insurance_ledger_models import InsuranceLedgerEntry
 from booking.lesson_member_origins import current_origins
@@ -142,11 +143,12 @@ def _state_blockers(group, source, bookings):
     if PayrollLine.all_objects.filter(booking__reservation=source).exists() or PayrollLine.all_objects.filter(
             booking__reservation__group=group, line_type='referral').exists():
         yield 'payroll_source_required', '已有薪資或介紹人，需核對薪資計算歸屬'
-    if (source.need_equipment or source.equipment_assistance_time_slot_id or source.equipment_assistance_time_label
-            or OrderDiscountUsage.objects.filter(reservation=source).exists()
-            or _has_unverified_amendments(group, source)
-            or CancellationRequest.all_objects.filter(group=group).exists()):
-        yield 'financial_source_required', '已有裝備協助、折扣使用、改單差額或取消帳務，需核對帳務歸屬'
+    if OrderDiscountUsage.objects.filter(reservation=source).exists():
+        yield 'discount_usage_required', '已有折扣使用紀錄，請在訂單明細核對折扣歸屬後交財務處理。'
+    if _has_unverified_amendments(group, source):
+        yield 'amendment_source_required', '已有未核實歸屬的改單紀錄，請在訂單明細查歷史版本及「差額回報與核對」。'
+    if CancellationRequest.all_objects.filter(group=group).exists():
+        yield 'cancellation_source_required', '已有取消帳務，請在訂單明細的取消／退款紀錄核對。'
     if (group.payments.live().filter(status__in=('expired', 'refunded')).exists()
             or group.payments.live().filter(status='unpaid', expires_at__lte=timezone.now()).exists()):
         yield 'payment_history', '有過期或退款付款紀錄，需先核對訂單狀態'
@@ -167,7 +169,7 @@ def _coach_candidates(source, moved, coach_ids=None):
     return check_manual_assignment(source, moved, coaches, busy, slots=slots)
 
 
-def _plan(group, source, bookings, selected_ids, requested_coach_id, *, include_candidates, user):
+def _plan(group, source, bookings, selected_ids, requested_coach_id, allocation, *, include_candidates, user):
     retained, moved = partition_lessons(bookings, selected_ids)
     old_id = source.preferred_coach_id
     new_id = requested_coach_id if requested_coach_id is not None else old_id
@@ -193,12 +195,27 @@ def _plan(group, source, bookings, selected_ids, requested_coach_id, *, include_
     if new_id != old_id and sibling_bookings.exclude(pk__in=current_origins().filter(revision__group=group).values('booking_id')).exists():
         blockers['sibling_source_required'] = '同日另有課程且缺少可核實來源'
 
-    prices = None
-    try:
-        prices = exact_split_prices(source, retained, moved)
-    except SplitBlocked as exc:
-        blockers[exc.code] = str(exc)
-    if (source.is_preferred_coach or source.coach_fee) and new_id != old_id:
+    from .order_amendments import _assistance_fee_included, _was_imported
+    imported = _was_imported(group)
+    bundled = all(row.fee_snapshot is None or isinstance(row.fee_snapshot, dict) for row in bookings) and (
+        _assistance_fee_included(source, bookings, imported)
+    )
+    finances = plan_split_finances(source, retained, moved, allocation, imported=imported, bundled_equipment=bundled)
+    prices = finances.prices
+    blockers.update(finances.blockers)
+    if finances.allocation['equipment_booking_id'] and source.equipment_assistance_time_slot_id:
+        from booking.api_views import resolve_equipment_assistance_time_slot
+        row = next(row for row in bookings if row.pk == finances.allocation['equipment_booking_id'])
+        template = row.course_template or source.course_template
+        if template and source.equipment == 'purchaseAssistanceTime':
+            try:
+                resolve_equipment_assistance_time_slot(
+                    source.resort, source.equipment, source.equipment_assistance_time_slot_id,
+                    template.duration_hours, row.start_time, template.pk,
+                )
+            except ValueError:
+                blockers['equipment_time'] = '原裝備協助時段不適用於所選堂次，請改選或在訂單明細核對原時段。'
+    if (source.is_preferred_coach or source.coach_fee or any(finances.allocation['coach_fees'].values())) and new_id != old_id:
         blockers['designated_coach'] = '客人指定教練不可透過拆組更換'
 
     can_substitute = (old_id is not None and source.status in ACTIVE_STATUSES
@@ -229,9 +246,10 @@ def _plan(group, source, bookings, selected_ids, requested_coach_id, *, include_
                                         or source.status == 'pending_coach_confirmation'):
                 blockers['coach_confirmation'] = '此教練需另外確認接課，請先核對付款及通知流程'
 
-    if prices and source.course_template_id and 'invalid_course' not in blockers:
+    payroll, payroll_basis = {}, []
+    if prices and source.course_template_id and 'invalid_course' not in blockers and (new_id == old_id or new_coach):
         try:
-            _check_payroll_partition(group, source, retained, moved, prices)
+            payroll, payroll_basis = _check_payroll_partition(group, source, retained, moved, finances, new_coach)
         except SplitBlocked as exc:
             blockers[exc.code] = str(exc)
     new_status = source.status
@@ -248,6 +266,13 @@ def _plan(group, source, bookings, selected_ids, requested_coach_id, *, include_
         'moved': {'coach_id': new_id, 'coach_name': new_coach.name if new_coach else '', 'status': new_status,
                   'lessons': [_lesson_payload(b, source) for b in moved], 'fees': prices[1] if prices else None},
         'order_totals': _order_totals(group),
+        'allocation_requirements': finances.requirements,
+        'allocation': {key: value for key, value in finances.allocation.items() if key != 'reference'},
+        'original_coach_fees': [
+            sum(((finances.snapshots.get(row.pk, row.fee_snapshot).get('coach') or 0)
+                 + finances.snapshots.get(row.pk, row.fee_snapshot).get(ORIGINAL_COACH_FEE_SHIFT, 0)) for row in rows)
+            for rows in (retained, moved)
+        ] if prices else None,
         'payments': list(group.payments.live().order_by('pk').values('id', 'status', 'expires_at')),
         'blockers': [{'code': code, 'message': message} for code, message in blockers.items()],
         'candidate_coaches': candidates,
@@ -258,14 +283,15 @@ def _plan(group, source, bookings, selected_ids, requested_coach_id, *, include_
                      'original_reservation_id': original_group} for booking, logical, original, original_group, _ in origins['rows']]
                     if origins and 'participant_permission' not in blockers else [],
     }
-    return preview, retained, moved, new_coach, origins
+    return preview, retained, moved, new_coach, origins, finances, payroll, payroll_basis
 
 
-def _fingerprint(group, source, preview):
+def _fingerprint(group, source, preview, payroll_basis):
     # Hash (never send) financial payloads and state. A change to the order,
     # including one outside this reservation, invalidates the confirmation.
     state = {
         'preview': {key: value for key, value in preview.items() if key != 'candidate_coaches'},
+        'payroll_basis': payroll_basis,
         'group': ReservationGroup.objects.filter(pk=group.pk).values().get(),
         'reservations': list(group.reservations.live().order_by('pk').values()),
         'bookings': list(Booking.objects.live().filter(reservation__group=group).order_by('pk').values()),
@@ -285,13 +311,17 @@ def _fingerprint(group, source, preview):
     return salted_hmac(SALT, json.dumps(state, cls=DjangoJSONEncoder, sort_keys=True), algorithm='sha256').hexdigest()
 
 
-def preview_group_split(*, tenant, user, order_id, reservation_id, selected_ids, coach_id=None, campus_ids=None):
+def preview_group_split(*, tenant, user, order_id, reservation_id, selected_ids, coach_id=None, allocation=None, campus_ids=None):
     group, source, bookings = _load(tenant, order_id, reservation_id, campus_ids)
-    preview, _, moved, _, _ = _plan(group, source, bookings, selected_ids, coach_id, include_candidates=True, user=user)
+    preview, _, moved, _, _, finances, _, payroll_basis = _plan(
+        group, source, bookings, selected_ids, coach_id, allocation if allocation is not None else {},
+        include_candidates=True, user=user,
+    )
     if preview['can_confirm']:
         preview['preview_token'] = signing.dumps({
             'tenant': tenant.pk, 'user': user.pk, 'order': order_id, 'reservation': source.pk,
-            'bookings': [b.pk for b in moved], 'coach': coach_id, 'fingerprint': _fingerprint(group, source, preview),
+            'bookings': [b.pk for b in moved], 'coach': coach_id, 'allocation': finances.allocation,
+            'fingerprint': _fingerprint(group, source, preview, payroll_basis),
         }, salt=SALT)
     return preview
 
@@ -305,33 +335,69 @@ def _representative(source, bookings):
     return representative_course_template([b.course_template for b in bookings])
 
 
-def _check_payroll_partition(group, source, retained, moved, prices):
-    """Preserve scheduled hours and the existing once-per-reservation awards."""
+def _check_payroll_partition(group, source, retained, moved, finances, new_coach):
+    """Compare payroll by lesson and preserve each award's original scope across pay periods."""
     def block(message):
         raise SplitBlocked('payroll_source_required', message)
 
-    for bookings in (retained, moved):
+    prices = finances.prices
+    ordered = sorted(retained + moved, key=lambda row: (row.date, row.start_time, row.pk))
+    scopes = split_payroll_scopes([group.pk])
+    basis = []
+    for bookings, coach in zip((retained, moved), (source.preferred_coach, new_coach)):
         proposed = copy(source)
         proposed.course_template = _representative(source, bookings)
         proposed.course_type = proposed.course_template.course_type
+        proposed.preferred_coach = coach
         for booking in bookings:
             candidate = copy(booking)
             candidate.reservation = proposed
-            if payroll_hours(candidate) != payroll_hours(booking):
-                block('拆分後代表課程模板會改變既有薪資時數，需先核對')
+            old_discipline, new_discipline = discipline_for(booking), discipline_for(candidate)
+            if payroll_hours(candidate) != payroll_hours(booking) or old_discipline != new_discipline:
+                block('拆組會改變既有薪資時數或工作類型，請先在薪資規則核對。')
+            awards = scopes.get(booking.pk, {})
+            has_award = bool(source.coach_fee or source.equipment_assistance_time_slot_id or awards)
+            changed = source.preferred_coach_id != proposed.preferred_coach_id
+            try:
+                before = pay_rule_for(booking, old_discipline) if source.preferred_coach_id else None
+                after = pay_rule_for(candidate, new_discipline) if proposed.preferred_coach_id else None
+            except ValueError as exc:
+                block(str(exc))
+            if (before is None) != (after is None) or (
+                before is None and (changed or (has_award and source.preferred_coach_id))
+            ):
+                block('無法證明拆組前後薪資相同，請先核對教練薪資規則。')
+            if before and after:
+                signature = lambda rule: (
+                    rule.hourly_rate, rule.supervisor_allowance, rule.course_type_id,
+                    rule.specified_fee if source.coach_fee or 'specified' in awards else 0,
+                    rule.assistance_hour_factor if source.equipment_assistance_time_slot_id or 'assistance' in awards else 0,
+                )
+                before_values, after_values = signature(before), signature(after)
+                if before_values != after_values or (changed and (has_award or before.supervisor_allowance)):
+                    block('拆組或代班會改變薪資金額或一次性發放，請在教練薪資核對後處理。')
+                basis.append((booking.pk, before.pk, after.pk, before_values, after_values))
 
-    ordered = sorted(retained + moved, key=lambda row: (row.date, row.start_time, row.pk))
-    if source.coach_fee and source.preferred_coach_id:
-        try:
-            rules = [(row, pay_rule_for(row, discipline_for(row), coach=source.preferred_coach)) for row in ordered]
-        except ValueError as exc:
-            block(str(exc))
-        if any(rule is None for _, rule in rules):
-            block('指定費缺少已設定的教練薪資規則，無法確證單次發放')
-        award = next((row for row, rule in rules if rule.specified_fee > 0), None)
-        positive = retained if prices[0]['coach_fee'] else moved
-        if award and award not in positive:
-            block('指定薪資原發放堂次與指定費歸屬不同，需先核對')
+    payroll = {}
+    anchors = {}
+    if source.coach_fee:
+        anchors['specified'] = next(row.pk for rows, fees in zip((retained, moved), prices)
+                                    for row in rows if fees['coach_fee'])
+    if source.equipment_assistance_time_slot_id:
+        anchors['assistance'] = finances.allocation['equipment_booking_id']
+    ids = {row.pk for row in ordered}
+    for kind, anchor in anchors.items():
+        existing = {tuple(scopes.get(pk, {}).get(kind, {}).get('booking_ids', ())) for pk in ids}
+        if len(existing) != 1:
+            block('同組含不同的既有單次薪資歸屬，請在訂單歷史版本與教練薪資核對。')
+        previous_ids = next(iter(existing))
+        if previous_ids:
+            former = scopes[ordered[0].pk][kind]['anchor_id']
+            if kind == 'specified' and former not in ids:
+                anchor = former
+        payroll[kind] = {'anchor_id': anchor, 'booking_ids': list(previous_ids or sorted(ids))}
+        if kind == 'assistance':
+            payroll[kind]['slot_id'] = source.equipment_assistance_time_slot_id
 
     if group.referral_user_id:
         referrer = Coach.objects.filter(client=group.client, user_id=group.referral_user_id, user__is_active=True).first()
@@ -348,6 +414,8 @@ def _check_payroll_partition(group, source, retained, moved, prices):
         after = sum(_money(part['course_fee'] * rule.referral_percent / 100) for part, rule in zip(prices, rules[1:]))
         if before != after:
             block('拆分會改變介紹費金額或四捨五入結果，需先核對')
+        basis.append(('referral', [(rule.pk, rule.referral_percent) for rule in rules], before, after))
+    return payroll, basis
 
 
 @transaction.atomic
@@ -365,30 +433,32 @@ def confirm_group_split(*, tenant, user, order_id, token, campus_ids=None):
         coach_ids={source.preferred_coach_id, payload['coach']} - {None},
     )
     try:
-        preview, retained, moved, new_coach, origins = _plan(
-            group, source, bookings, payload['bookings'], payload['coach'], include_candidates=False, user=user,
+        preview, retained, moved, new_coach, origins, finances, payroll, payroll_basis = _plan(
+            group, source, bookings, payload['bookings'], payload['coach'], payload.get('allocation', {}),
+            include_candidates=False, user=user,
         )
     except SplitBlocked:
         raise SplitBlocked('stale_preview', '堂次已變更，請手動重新預覽')
     if not preview['can_confirm']:
         blocker = preview['blockers'][0]
         raise SplitBlocked(blocker['code'], blocker['message'])
-    if payload['fingerprint'] != _fingerprint(group, source, preview):
+    if payload['fingerprint'] != _fingerprint(group, source, preview, payroll_basis):
         raise SplitBlocked('stale_preview', '訂單或教練已變更，請手動重新預覽')
 
     before_total = preview['order_totals']
+    before_payments = list(group.payments.live().order_by('pk').values())
     retained_template, moved_template = _representative(source, retained), _representative(source, moved)
     old_id = source.preferred_coach_id
     changed = preview['moved']['coach_id'] != old_id
     new_values = dict(
         group=group, resort=source.resort, language=source.language, number_of_people=source.number_of_people,
         course_template=moved_template, course_type=moved_template.course_type,
-        equipment=source.equipment,
         max_ability_level=source.max_ability_level, ability_level_counts=source.ability_level_counts,
         preferred_coach=new_coach, is_preferred_coach=source.is_preferred_coach,
         scheduling_locked=source.scheduling_locked,
         status=preview['moved']['status'],
         assignment_unpublished_until=None if changed else source.assignment_unpublished_until,
+        **finances.equipment[1],
         **preview['moved']['fees'],
     )
     if origins['restore_id']:
@@ -404,25 +474,32 @@ def confirm_group_split(*, tenant, user, order_id, token, campus_ids=None):
         new.save(force_insert=True, recalculate_fees=False)
     new.rejected_coaches.set(source.rejected_coaches.all())
     Reservation.objects.filter(pk=source.pk).update(
-        course_template=retained_template, course_type=retained_template.course_type, **preview['retained']['fees'],
+        course_template=retained_template, course_type=retained_template.course_type,
+        **finances.equipment[0], **preview['retained']['fees'],
     )
     moved_ids = [b.pk for b in moved]
     if Booking.objects.live().filter(reservation=source, pk__in=moved_ids).update(reservation=new) != len(moved_ids):
         raise SplitBlocked('stale_preview', '堂次已變更，拆組已回復')
-    if _order_totals(group) != before_total:
+    for booking_id, snapshot in finances.snapshots.items():
+        Booking.objects.live().filter(reservation__in=(source, new), pk=booking_id).update(fee_snapshot=snapshot)
+    if _order_totals(group) != before_total or list(group.payments.live().order_by('pk').values()) != before_payments:
         raise SplitBlocked('total_mismatch', '拆組前後訂單金額不一致，已回復')
 
     audit = {'restored_original_group': bool(origins['restore_id']), 'source_reservation_id': source.pk, 'new_reservation_id': new.pk,
              'moved_booking_ids': moved_ids, 'retained_booking_ids': [b.pk for b in retained],
              'old_coach_id': old_id, 'new_coach_id': new.preferred_coach_id}
     audit_message = json.dumps(audit, ensure_ascii=False)
+    metadata = {'split_payroll': payroll} if payroll else {}
+    if any(finances.allocation.values()):
+        metadata['split_allocation'] = {key: value for key, value in finances.allocation.items() if key != 'reference'}
     revision = record_order_revision(group, user=user, change_type='modify', previous_total=before_total['payment_amount'],
-                          reason=f'依目前堂次拆組／代班 {audit_message}')
+                          reason=f'依目前堂次拆組／代班 {audit_message}', import_metadata=metadata)
     save_split_origins(origins, source, new, retained, moved, revision)
     LogEntry.objects.create(
         user=user, content_type=ContentType.objects.get_for_model(Reservation), object_id=str(new.pk),
         object_repr=f'訂單 {group.order_number} 預約 {new.pk}', action_flag=CHANGE,
-        change_message=f'依目前堂次拆組／代班 {audit_message}',
+        change_message=f'依目前堂次拆組／代班 {audit_message}'
+                       + (f'，核對依據：{finances.allocation["reference"]}' if finances.allocation['reference'] else ''),
     )
     return audit
 
@@ -442,7 +519,8 @@ def order_group_split(request, client_code, order_id):
     try:
         if body.get('action') == 'preview' and type(body.get('reservation_id')) is int:
             data = preview_group_split(**kwargs, reservation_id=body['reservation_id'],
-                                       selected_ids=body.get('booking_ids'), coach_id=body.get('coach_id'))
+                                       selected_ids=body.get('booking_ids'), coach_id=body.get('coach_id'),
+                                       allocation=body.get('allocation'))
         elif body.get('action') == 'confirm' and body.get('confirmed') is True and isinstance(body.get('preview_token'), str):
             data = confirm_group_split(**kwargs, token=body['preview_token'])
         else:

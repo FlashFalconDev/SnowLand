@@ -4,7 +4,7 @@ from django.db import transaction
 from django.db.models import Exists, F, OuterRef, Q, Subquery
 
 from Client.models import Client
-from booking.models import Booking, Payment, Reservation, ReservationGroup
+from booking.models import Booking, OrderRevision, Payment, Reservation, ReservationGroup
 from booking.order_testing import exclude_test_orders
 
 from .models import Coach, CoachPayRule, PayrollLine, PayrollStatement
@@ -72,11 +72,50 @@ def payroll_course_key(booking):
     return ('class', shared_class_id) if shared_class_id else ('booking', booking.pk)
 
 
-def specified_payroll_fee(booking, rule, used_reservations):
+def split_payroll_scopes(group_ids):
+    scopes = {}
+    revisions = OrderRevision.objects.filter(
+        group_id__in=group_ids, snapshot__has_key='split_payroll',
+    ).order_by('group_id', '-version').values_list('snapshot__split_payroll', flat=True)
+    for allocation in revisions:
+        for kind, scope in allocation.items():
+            for booking_id in scope['booking_ids']:
+                scopes.setdefault(booking_id, {}).setdefault(kind, scope)
+    return scopes
+
+
+def _award_keys(bookings):
+    scopes = split_payroll_scopes({row.reservation.group_id for row in bookings})
+    anchor_ids = {
+        scope['anchor_id'] for row in bookings for scope in scopes.get(row.pk, {}).values()
+    }
+    anchors = {
+        row.pk: row.reservation for row in Booking.objects.live().filter(pk__in=anchor_ids)
+        .exclude(reservation__status__in=('cancelled', 'deleted')).select_related('reservation')
+    }
+    keys = {}
+    for booking in bookings:
+        for kind, scope in scopes.get(booking.pk, {}).items():
+            anchor = anchors.get(scope['anchor_id'])
+            if not anchor or anchor.is_deleted:
+                continue
+            active = anchor.coach_fee > 0 if kind == 'specified' else (
+                anchor.equipment_assistance_time_slot_id == scope['slot_id']
+            )
+            if active:
+                keys[(booking.pk, kind)] = (
+                    ('split', scope['booking_ids'][0])
+                    if anchor.preferred_coach_id == booking.reservation.preferred_coach_id else None
+                )
+    return keys
+
+
+def specified_payroll_fee(booking, rule, used_reservations, *, awards=None):
     reservation = booking.reservation
-    if reservation.pk in used_reservations or reservation.coach_fee <= 0 or not rule or rule.specified_fee <= 0:
+    key = (awards or {}).get((booking.pk, 'specified'), reservation.pk if reservation.coach_fee > 0 else None)
+    if key is None or key in used_reservations or not rule or rule.specified_fee <= 0:
         return 0
-    used_reservations.add(reservation.pk)
+    used_reservations.add(key)
     return rule.specified_fee
 
 
@@ -178,7 +217,8 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
     ).select_related(
         'reservation__course_type__category', 'reservation__course_template', 'reservation__group',
         'course_template__course_type__category',
-    ).order_by('date', 'start_time'))
+    ).order_by('date', 'start_time', 'pk'))
+    award_keys = _award_keys(bookings)
     for booking in bookings:
         discipline = discipline_for(booking)
         rule = pay_rule_for(booking, discipline)
@@ -226,7 +266,7 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
             )
             totals['course'] += course_total
             used_courses.add(course_key)
-        specified_fee = specified_payroll_fee(booking, rule, used_specified_reservations)
+        specified_fee = specified_payroll_fee(booking, rule, used_specified_reservations, awards=award_keys)
         if specified_fee:
             PayrollLine.objects.create(
                 statement=statement, booking=booking, line_type='specified', description='指定教練費',
@@ -235,14 +275,17 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
             )
             totals['specified'] += specified_fee
 
-        if reservation.id not in used_assistance_reservations and reservation.equipment_assistance_time_slot_id and rule.assistance_hour_factor > 0:
+        assistance_key = award_keys.get(
+            (booking.pk, 'assistance'), reservation.pk if reservation.equipment_assistance_time_slot_id else None,
+        )
+        if assistance_key is not None and assistance_key not in used_assistance_reservations and rule.assistance_hour_factor > 0:
             assistance_pay = _money(rule.hourly_rate * rule.assistance_hour_factor)
             PayrollLine.objects.create(
                 statement=statement, booking=booking, line_type='assistance', description='裝備協助',
                 quantity=rule.assistance_hour_factor, unit_amount=rule.hourly_rate, total_amount=assistance_pay,
             )
             totals['assistance'] += assistance_pay
-            used_assistance_reservations.add(reservation.id)
+            used_assistance_reservations.add(assistance_key)
 
         allowance_scope = (rule.discipline, rule.course_type_id)
         if rule.supervisor_allowance and allowance_scope not in used_allowance_rules:
