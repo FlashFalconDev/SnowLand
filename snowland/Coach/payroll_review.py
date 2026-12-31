@@ -7,6 +7,7 @@ from django.utils import timezone
 
 from Client.models import Client
 from booking.models import Payment
+from booking.one_time_charges import validate_charge_publication
 from .models import PayrollStatement
 from .vehicle_payroll import vehicle_deduction_plan
 
@@ -26,6 +27,7 @@ def publish_statement(statement, deadline, expected_reviewed_at=None):
         raise ValueError('確認截止日不能早於今天，且必須晚於結算結束日')
     if not statement.lines.exists() or statement.total_amount < 0:
         raise ValueError('請先完成薪資計算並核對明細後再送出')
+    validate_charge_publication(statement)
     if not statement.settlement_snapshot:
         raise ValueError('請先保存稅金與發放幣別核對結果；無扣項也須明確確認')
     if statement.settlement_snapshot.get('base_amount') != statement.total_amount:
@@ -79,6 +81,7 @@ def confirm_statement(statement, user, token):
 
 @transaction.atomic
 def withdraw_statement(statement):
+    Client.objects.select_for_update().get(pk=statement.coach.client_id)
     statement = PayrollStatement.objects.live().select_for_update().get(pk=statement.pk)
     if statement.status != 'review':
         raise ValueError('只能撤回尚待確認的薪資單')

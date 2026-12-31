@@ -439,6 +439,7 @@ class Booking(SoftDeleteModel):
     )
 
     fee_snapshot = models.JSONField(null=True, blank=True, verbose_name='堂次計價紀錄')
+    one_time_charge_allocations = models.JSONField(null=True, blank=True, editable=False)
     course_template = models.ForeignKey(
         'Coursekit.CourseTemplate',on_delete=models.SET_NULL,null=True,blank=True,
         related_name='booking_sessions',verbose_name='每堂課程模板',

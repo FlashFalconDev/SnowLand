@@ -5,6 +5,7 @@ from django.db.models import Exists, F, OuterRef, Q, Subquery
 
 from Client.models import Client
 from booking.models import Booking, Payment, Reservation, ReservationGroup
+from booking.one_time_charges import awaiting_split, owned_charges
 from booking.order_testing import exclude_test_orders
 
 from .models import Coach, CoachPayRule, PayrollLine, PayrollStatement
@@ -67,9 +68,42 @@ def pay_rule_for(booking, discipline, *, coach=None):
     return matches[0] if matches else None
 
 
+def lesson_pay_rules(bookings, coach):
+    rules = list(CoachPayRule.objects.filter(coach=coach, is_active=True).order_by(
+        F('effective_from').desc(nulls_last=True), 'pk',
+    ))
+    result = {}
+    for booking in bookings:
+        discipline = discipline_for(booking)
+        course_type = _lesson_course_type(booking)
+        applicable = [rule for rule in rules if rule.discipline == discipline
+                      and (rule.effective_from is None or rule.effective_from <= booking.date)]
+        matches = ([rule for rule in applicable if rule.course_type_id == course_type.pk] if course_type else []) or [
+            rule for rule in applicable if rule.course_type_id is None
+        ]
+        if len(matches) > 1 and matches[0].effective_from == matches[1].effective_from:
+            result[booking.pk] = ValueError(
+                f'{coach.name} 的同一工作類型及適用課程有多筆啟用薪資規則，請先停用不適用的規則再結算',
+            )
+        else:
+            result[booking.pk] = matches[0] if matches else None
+    return result
+
+
 def payroll_course_key(booking):
     shared_class_id = booking.reservation.shared_course_class_id
     return ('class', shared_class_id) if shared_class_id else ('booking', booking.pk)
+
+
+def has_payroll_award(reservation, kind):
+    return reservation.coach_fee > 0 if kind == 'specified' else bool(reservation.equipment_assistance_time_slot_id)
+
+
+def lesson_charge_keys(booking, kind, recorded):
+    if booking.one_time_charge_allocations is not None and not awaiting_split(booking):
+        return recorded.get((booking.pk, kind), ())
+    reservation = booking.reservation
+    return (reservation.pk,) if has_payroll_award(reservation, kind) else ()
 
 
 def specified_payroll_fee(booking, rule, used_reservations):
@@ -178,10 +212,14 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
     ).select_related(
         'reservation__course_type__category', 'reservation__course_template', 'reservation__group',
         'course_template__course_type__category',
-    ).order_by('date', 'start_time'))
+    ).order_by('date', 'start_time', 'pk'))
+    recorded, _ = owned_charges(bookings, coach)
+    rules = lesson_pay_rules(bookings, coach)
     for booking in bookings:
         discipline = discipline_for(booking)
-        rule = pay_rule_for(booking, discipline)
+        rule = rules[booking.pk]
+        if isinstance(rule, ValueError):
+            raise rule
         if not rule:
             raise ValueError(f'{coach.name} 的 {discipline} 課程尚未設定薪資規則（{booking.date}），請先設定時薪再結算')
         if not 0 <= rule.referral_percent <= 100 or rule.assistance_hour_factor < 0:
@@ -209,7 +247,7 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
     used_courses = set()
     for booking in bookings:
         discipline = discipline_for(booking)
-        rule = pay_rule_for(booking, discipline)
+        rule = rules[booking.pk]
         hours = payroll_hours(booking)
         payroll_template = _payroll_template(booking)
         course_total = _money(hours * rule.hourly_rate)
@@ -226,23 +264,29 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
             )
             totals['course'] += course_total
             used_courses.add(course_key)
-        specified_fee = specified_payroll_fee(booking, rule, used_specified_reservations)
-        if specified_fee:
+        for key in lesson_charge_keys(booking, 'specified', recorded):
+            if key in used_specified_reservations or rule.specified_fee <= 0:
+                continue
+            specified_fee = rule.specified_fee
             PayrollLine.objects.create(
                 statement=statement, booking=booking, line_type='specified', description='指定教練費',
                 quantity=1, unit_amount=specified_fee, total_amount=specified_fee,
-                metadata={'discipline': discipline},
+                metadata={'discipline': discipline, **_charge_metadata(booking, key)},
             )
             totals['specified'] += specified_fee
+            used_specified_reservations.add(key)
 
-        if reservation.id not in used_assistance_reservations and reservation.equipment_assistance_time_slot_id and rule.assistance_hour_factor > 0:
+        for assistance_key in lesson_charge_keys(booking, 'assistance', recorded):
+            if assistance_key in used_assistance_reservations or rule.assistance_hour_factor <= 0:
+                continue
             assistance_pay = _money(rule.hourly_rate * rule.assistance_hour_factor)
             PayrollLine.objects.create(
                 statement=statement, booking=booking, line_type='assistance', description='裝備協助',
                 quantity=rule.assistance_hour_factor, unit_amount=rule.hourly_rate, total_amount=assistance_pay,
+                metadata=_charge_metadata(booking, assistance_key),
             )
             totals['assistance'] += assistance_pay
-            used_assistance_reservations.add(reservation.id)
+            used_assistance_reservations.add(assistance_key)
 
         allowance_scope = (rule.discipline, rule.course_type_id)
         if rule.supervisor_allowance and allowance_scope not in used_allowance_rules:
@@ -277,6 +321,12 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
         raise ValueError('既有手動扣款超過重新計算後的薪資，請先核對')
     statement.save()
     return statement
+
+
+def _charge_metadata(booking, key):
+    if isinstance(key, int):
+        return {}
+    return {'charge_key': key, 'charge_order_id': booking.reservation.group_id}
 
 
 @transaction.atomic

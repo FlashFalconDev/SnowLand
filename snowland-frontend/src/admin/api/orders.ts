@@ -676,6 +676,7 @@ interface OrderAmendmentResortSettings {
 export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmendmentResortSettings {
   addon_fee: number | null
   coach_fee_known: boolean
+  equipment_purchase_locked?: boolean
   courses: (OrderAmendmentCourse & OrderAmendmentTemplateCategory & {
     booking_id: number; can_remove: boolean; template_name?: string; template_duration_hours?: number | null
   })[]
@@ -692,7 +693,11 @@ export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmend
   }[]
   lesson_source_error?: string
 }
-type OrderAmendmentOptions = { items: OrderAmendmentEditorItem[]; negotiated_difference_available?: boolean }
+type OrderAmendmentOptions = {
+  items: OrderAmendmentEditorItem[]
+  negotiated_difference_available?: boolean
+  split_purchase_blocked_reason?: string
+}
 /** Server-priced increase for one change at a time. null means only a preview can tell. */
 export interface OrderAmendmentOptionPrices {
   currency: PaymentCurrency

@@ -33,6 +33,7 @@ from booking.models import (
     Booking, CourseAlbumAsset, CourseEvaluation, InsuranceIdentityCorrection, LessonMemberOrigin, MemberCourseDocumentRevision,
     MemberDetail, MemberWaiverSignature, ParticipantInvitation, Reservation, ReservationGroup,
 )
+from booking.one_time_charges import MERGE_REASON, merge_allocations
 from booking.scheduler import ability_level_index
 
 from .admin_views import IsTenantManager, _require_admin_permission
@@ -43,7 +44,7 @@ INACTIVE_STATUSES = ('cancelled', 'deleted', 'completed')
 UNSCHEDULED_STATUSES = ('created', 'auto_assignment_failed', 'manual_assignment_needed')
 SUM_FIELDS = ('course_fee', 'coach_fee', 'language_fee', 'equipment_rental_fee', 'discount_amount',
               'total_fee', 'payment_amount')
-REVISION_REASON = '併入同組'
+REVISION_REASON = MERGE_REASON
 SAME_COACH_REASON = '統一教練'
 MODE_MERGE, MODE_SAME_COACH = 'merge', 'same_coach'
 
@@ -331,7 +332,7 @@ def merge_reservations(*, tenant, user, group_id, source_id, target_id, campus_i
         before_total = _order_total(group)
         before_count = Booking.objects.live().filter(reservation__group=group).count()
         moved = len(source_bookings)
-
+        merge_allocations(source, source_bookings, target, target_bookings)
         Booking.objects.filter(pk__in=[b.pk for b in source_bookings]).update(
             reservation=target, is_scheduled=coach is not None)
         target.bookings.live().update(is_scheduled=coach is not None)
