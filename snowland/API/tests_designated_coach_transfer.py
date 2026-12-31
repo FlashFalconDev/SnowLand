@@ -1,21 +1,22 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import time, timedelta
 from threading import Barrier, Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from django.contrib.auth import get_user_model
-from django.db import connection, connections
+from django.db import OperationalError, connection, connections
 from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, CoachResort
+from Coursekit.models import CourseTemplate, CourseType
 from Resorts.models import Resorts
 from booking.assessment import COACH_DRAFT_KEY
 from booking.capacity import Slot, held_coach_slots
-from booking.designated_coach_transfer import CoachTransferPlanner
+from booking.designated_coach_transfer import CoachTransferPlanner, ReoptimizationTimedOut, _maximum_matching
 from booking.email_dispatch import AutomaticEmailSender, EmailOnlySender
 from booking.loyalty import DEFAULT_RULES
 from booking.models import (
@@ -541,6 +542,137 @@ class DesignatedCoachTransferReviewTests(TransferFixture, TestCase):
         self.assertEqual(roster_counts, [roster_counts[0]] * 3)
 
 
+class DesignatedCoachMatchingTests(TransferFixture, TestCase):
+    def second_course(self, resort):
+        self.template.resorts.add(resort)
+        kind = CourseType.objects.create(category=self.kind.category, name='第二類課程')
+        template = CourseTemplate.objects.create(course_type=kind, name='第二類半天課', duration_hours=4)
+        template.resorts.add(resort)
+        return template
+
+    def unrelated_waiting_orders(self, days):
+        resort = Resorts.objects.create(client=self.tenant, name='Manual', display_name='人工雪場', auto_scheduling_enabled=False)
+        self.campus.resorts.add(resort)
+        second = self.second_course(resort)
+        for index in range(8):
+            coach = Coach.objects.create(client=self.tenant, name=f'人工雪場教練 {index}', languages=['zh'])
+            coach.campuses.add(self.campus)
+            CoachResort.objects.create(coach=coach, resort=resort)
+            for kind in (self.kind, second.course_type):
+                CoachCourseLevel.objects.create(coach=coach, course_type=kind, ability_levels=['no_exp'])
+        for day in days:
+            for template in (self.template, second):
+                for _ in range(6):
+                    group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus, user=self.old_member)
+                    reservation = Reservation.objects.create(
+                        group=group, resort=resort, course_type=template.course_type, course_template=template,
+                        language='zh', max_ability_level='no_exp', status='created',
+                    )
+                    Booking.objects.create(reservation=reservation, course_template=template, date=day,
+                                           start_time=time(9), end_time=time(13))
+
+    def dual_course_holds(self, day):
+        second = self.second_course(self.resort)
+        dual_course_coaches = [self.scheduled_coach] + [self.add_coach(f'雙類別教練 {index}') for index in range(7)]
+        for coach in dual_course_coaches:
+            CoachCourseLevel.objects.create(coach=coach, course_type=second.course_type, ability_levels=['no_exp'])
+        for template in (self.template, second):
+            for _ in range(6):
+                cart = self.cart_for(day)
+                cart[0]['courses'][0]['courseTemplateId'] = template.pk
+                link = StaffBookingLink.objects.create(client=self.tenant, campus=self.campus, created_by=self.hq,
+                                                       expires_at=self.link.expires_at, cart_snapshot=cart)
+                create_holds(link, [(Slot(template, day, time(9), time(13)), self.resort.name)], self.hq)
+
+    def calendar(self, day):
+        url = f'/booking/snowland/api/course-templates/{self.template.pk}/available-dates/'
+        response = self.api_for(self.member).get(url, {
+            'month': day.strftime('%Y-%m'), 'resort': self.resort.name, 'coach_id': self.scheduled_coach.pk,
+        })
+        self.assertEqual(response.status_code, 200, response.data)
+        return response.data['available_dates']
+
+    def assert_calendar_ignores_unrelated_waiting_orders(self, count):
+        Reservation.objects.filter(pk=self.original.pk).update(status='cancelled')
+        month = (self.day.replace(day=1) + timedelta(days=32)).replace(day=1)
+        days = [month + timedelta(days=index + 5) for index in range(count)]
+        self.unrelated_waiting_orders(days)
+        for day in days:
+            self.original_reservation(self.scheduled_coach, days=(day,))
+        with patch('booking.designated_coach_transfer._maximum_matching', wraps=_maximum_matching) as matcher:
+            with CaptureQueriesContext(connection) as queries:
+                self.assertTrue({day.isoformat() for day in days} <= set(self.calendar(month)))
+            matcher.assert_not_called()
+        self.assertLessEqual(len(queries), 30)
+        self.day = days[0]
+        accepted = self.checkout()
+        self.assertEqual(accepted.status_code, 200, accepted.data)
+        self.assertTrue(accepted.data['requires_payment'])
+
+    def test_four_day_calendar_ignores_another_resorts_eight_coach_queue(self):
+        self.assert_calendar_ignores_unrelated_waiting_orders(4)
+
+    def test_eight_day_calendar_ignores_another_resorts_eight_coach_queue(self):
+        self.assert_calendar_ignores_unrelated_waiting_orders(8)
+
+    def test_same_resort_roster_with_eight_dual_course_coaches_and_twelve_holds(self):
+        self.dual_course_holds(self.day)
+        with patch('booking.designated_coach_transfer._maximum_matching', wraps=_maximum_matching) as matcher:
+            with CaptureQueriesContext(connection) as queries:
+                roster = {coach['pk'] for coach in self.roster()}
+        self.assertIn(self.replacement.pk, roster)
+        self.assertNotIn(self.scheduled_coach.pk, roster)
+        self.assertGreater(matcher.call_count, 0)
+        self.assertLessEqual(matcher.call_count, 12)
+        self.assertLessEqual(len(queries), 40)
+
+    def test_transfer_preserves_maximum_when_twelve_waiting_for_eight_cannot_all_fit(self):
+        self.dual_course_holds(self.next_day)
+        original_match = _maximum_matching
+        maxima = []
+
+        def record(choices, check, *, target=None):
+            result = original_match(choices, check, target=target)
+            if len(choices) == 12:
+                maxima.append((target, result))
+            return result
+
+        with patch('booking.designated_coach_transfer._maximum_matching', side_effect=record):
+            self.assertIn(self.scheduled_coach.pk, {coach['pk'] for coach in self.roster()})
+            accepted = self.checkout()
+        self.assertEqual(accepted.status_code, 200, accepted.data)
+        self.assertIn((None, 8), maxima)
+        self.assertIn((8, 8), maxima)
+
+    def test_maximum_matching_uses_augmenting_paths_and_bounds_work_on_shortage(self):
+        check = Mock()
+        self.assertEqual(_maximum_matching([(1, 2), (2, 3), (1, 2)], check), 3)
+        check.reset_mock()
+        self.assertEqual(_maximum_matching([tuple(range(8))] * 12, check), 8)
+        self.assertLessEqual(check.call_count, 12 * (8 * 8 + 1))
+        self.assertEqual(_maximum_matching([tuple(range(7))] * 12, Mock(), target=8), 7)
+
+    def test_calendar_uses_one_transfer_deadline_and_keeps_an_unoccupied_day_visible(self):
+        month = (self.day.replace(day=1) + timedelta(days=32)).replace(day=1)
+        occupied = (month + timedelta(days=5), month + timedelta(days=6))
+        for day in occupied:
+            self.original_reservation(self.scheduled_coach, days=(day,))
+        with patch('booking.designated_coach_transfer._deadline_check') as deadline:
+            deadline.return_value.side_effect = ReoptimizationTimedOut
+            offered = self.calendar(month)
+        deadline.assert_called_once()
+        deadline.return_value.assert_called_once()
+        self.assertTrue({day.isoformat() for day in occupied}.isdisjoint(offered))
+        self.assertIn((month + timedelta(days=7)).isoformat(), offered)
+
+    def test_roster_keeps_a_free_coach_when_transfer_search_times_out(self):
+        with patch('booking.designated_coach_transfer._deadline_check') as deadline:
+            deadline.return_value.side_effect = ReoptimizationTimedOut
+            roster = {coach['pk'] for coach in self.roster()}
+        self.assertIn(self.replacement.pk, roster)
+        self.assertNotIn(self.scheduled_coach.pk, roster)
+
+
 class DesignatedCoachTransferNotificationTests(TransferFixture, TestCase):
     def notification(self, event, *, status='sent', body='', channel='email', payload=None):
         template = NotificationTemplate.objects.create(
@@ -617,6 +749,46 @@ class DesignatedCoachTransferNotificationTests(TransferFixture, TestCase):
         notice.refresh_from_db()
         self.assertNotIn(GROUP_DETAILS_DISCLOSED, notice.payload)
         self.assertEqual(self.checkout().status_code, 200)
+
+    def test_legacy_mirror_with_group_url_blocks_even_after_current_url_was_cleared(self):
+        for event in ('order_created', 'payment_confirmed'):
+            with self.subTest(event=event):
+                source = self.notification(event)
+                mirror = NotificationDelivery.objects.create(
+                    template=source.template, group=source.group, recipient=str(self.old_member.pk),
+                    scheduled_at=source.scheduled_at, sent_at=source.sent_at, status='sent',
+                    payload={'in_app_mirror_of': source.pk, 'in_app_group_url': 'https://line.example/group'},
+                )
+                self.assertFalse(movable_assignments(ignore_private_order_emails=True).filter(pk=self.original.pk).exists())
+                self.assertNotIn(self.scheduled_coach.pk, {coach['pk'] for coach in self.roster()})
+                self.assertEqual(self.checkout().status_code, 409)
+                for empty in ('', None):
+                    NotificationDelivery.objects.filter(pk=mirror.pk).update(payload={
+                        'in_app_mirror_of': source.pk, 'in_app_group_url': empty,
+                    })
+                    self.assertTrue(movable_assignments(ignore_private_order_emails=True).filter(pk=self.original.pk).exists())
+
+    def test_payment_email_lock_error_before_smtp_requeues_then_sends_exactly_once(self):
+        Payment.objects.create(reservation_group=self.original.group, user=self.old_member, status='paid')
+        for error in (1205, 1213):
+            with self.subTest(error=error):
+                notice = self.notification('payment_confirmed', status='scheduled')
+                sender = EmailOnlySender()
+                sender.window_start = notice.scheduled_at - timedelta(minutes=1)
+                sender.only_ids = [notice.pk]
+                transport = 'booking.management.commands.process_snowland_jobs.send_tenant_email'
+                with patch(transport, return_value=1) as send:
+                    with patch.object(sender, '_prepare_payment_email', side_effect=OperationalError(error, 'fixture')):
+                        self.assertEqual(sender.run(timezone.now())[:2], (0, 0))
+                    send.assert_not_called()
+                    notice.refresh_from_db()
+                    self.assertEqual((notice.status, notice.error_message, notice.sent_at), ('scheduled', '', None))
+                    self.assertEqual(sender.run(timezone.now())[:2], (1, 0))
+                    self.assertEqual(sender.run(timezone.now())[:2], (0, 0))
+                    send.assert_called_once()
+                notice.refresh_from_db()
+                self.assertEqual(notice.status, 'sent')
+                self.assertEqual(NotificationDelivery.objects.filter(payload__in_app_mirror_of=notice.pk).count(), 1)
 
 
 class DesignatedCoachTransferConcurrencyTests(TransferFixture, TransactionTestCase):

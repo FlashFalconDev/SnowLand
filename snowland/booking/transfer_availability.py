@@ -177,14 +177,16 @@ class TransferAvailability:
         )
         return [WaitingLessons(intervals, candidates)]
 
-    def waiting_demands(self):
+    def waiting_demands(self, check):
         by_reservation = defaultdict(list)
         today = timezone.localdate()
         for lesson in self.waiting:
+            check()
             if lesson.date >= today:
                 by_reservation[lesson.reservation_id].append(lesson)
         demands = list(self.hold_demands)
         for lessons in by_reservation.values():
+            check()
             row = lessons[0].reservation
             templates = {lesson.course_template_id or row.course_template_id for lesson in lessons}
             if templates and all(template in self.templates and coachless_service(self.templates[template]) for template in templates):

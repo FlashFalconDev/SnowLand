@@ -81,7 +81,10 @@ def movable_assignments(now=None, *, ignore_private_order_emails=False):
         # Email mirrors share their source template, including its event and channel.
         private_order_email = Q(template__channel='email', template__event__in=PRIVATE_ORDER_EMAIL_EVENTS)
         disclosed_group = Q(payload__has_key=GROUP_DETAILS_DISCLOSED, **{f'payload__{GROUP_DETAILS_DISCLOSED}': True})
-        sent_or_attempted = (sent_or_attempted & ~private_order_email) | disclosed_group
+        legacy_group_url = (
+            Q(payload__has_key='in_app_group_url') & ~Q(payload__in_app_group_url='') & ~Q(payload__in_app_group_url=None)
+        )
+        sent_or_attempted = (sent_or_attempted & ~private_order_email) | disclosed_group | legacy_group_url
     published = published.filter(sent_or_attempted)
     return Reservation.objects.live().filter(
         Exists(lessons), ~Exists(unsafe), ~Exists(published),

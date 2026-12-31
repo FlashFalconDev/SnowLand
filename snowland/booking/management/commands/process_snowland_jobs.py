@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 from django.conf import settings
 from django.core.mail import EmailMessage
 from django.core.management.base import BaseCommand
-from django.db import transaction
+from django.db import OperationalError, transaction
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
@@ -290,6 +290,10 @@ class Command(BaseCommand):
         try:
             prepared = self._prepare_payment_email(claimed, claim)
         except Exception as exc:
+            if isinstance(exc, OperationalError) and exc.args and exc.args[0] in (1205, 1213):
+                # The prepare transaction has rolled back and SMTP has not started.
+                claim.update(status='scheduled', error_message='')
+                return 0, 0
             return self._payment_email_failed(claim, claimed, exc)
         if prepared is None:
             return 0, 0

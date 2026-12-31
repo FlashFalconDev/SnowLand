@@ -1,6 +1,6 @@
 """Plan whole-reservation transfers for directly conflicting designated lessons."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from time import monotonic
@@ -24,6 +24,7 @@ from .transfer_availability import TransferAvailability
 
 
 TRANSFER_UNAVAILABLE = '所選教練的時段已變更，請重新選擇教練或時段。'
+TRANSFER_PLAN_SECONDS = 2
 
 
 @dataclass
@@ -62,13 +63,16 @@ def transfer_holds_key(holds):
 
 
 class CoachTransferPlanner:
-    def __init__(self, tenant, *, exclude_staff_link_id=None, for_hold=False, preview=False):
+    def __init__(self, tenant, *, exclude_staff_link_id=None, for_hold=False, preview=False, check=None):
         self.tenant = tenant
         self.exclude_staff_link_id = exclude_staff_link_id
         self.for_hold = for_hold
         self.preview = preview
         self.parts = {}
         self.availability = None
+        self.check = check if check is not None else _deadline_check(monotonic() + TRANSFER_PLAN_SECONDS)
+        self.timed_out = False
+        self.demand_index = None
 
     def load_conflicts(self, coach_ids, dates):
         direct = coach_occupancy_bookings(set(coach_ids) | {0}).filter(date__in=dates).values('reservation_id')
@@ -101,11 +105,6 @@ class CoachTransferPlanner:
             self.reservation_origins[reservation_id].add(origin_id)
             if scheduled:
                 self.scheduled_origins.append((reservation_id, (origin_id, day), coach_id))
-        self.waiting = self.availability.waiting_demands()
-        self.demand_dates = defaultdict(set)
-        for index, demand in enumerate(self.waiting):
-            for day, _, _ in demand.slots:
-                self.demand_dates[day].add(index)
         for row in reservations:
             lessons = bookings[row.pk]
             if not lessons or bookings_overlap(lessons):
@@ -126,6 +125,7 @@ class CoachTransferPlanner:
         try:
             return self._plan(requests, required=required, include_support=include_support)
         except ReoptimizationTimedOut:
+            self.timed_out = True
             return None
 
     def _plan(self, requests, *, required, include_support):
@@ -142,6 +142,9 @@ class CoachTransferPlanner:
                      if is_conflict(day, start, end, wanted[coach_id])}
         if not conflicts:
             return []
+        if self.timed_out:
+            return None
+        self.check()
         automatic_resorts = {name for name, resort in self.availability.resorts.items() if resort.auto_scheduling_enabled}
         selected = set(conflicts.values())
         if any(coach_id in selected and (name not in automatic_resorts or slot.template.shared_class_enabled)
@@ -187,13 +190,13 @@ class CoachTransferPlanner:
         for reservation_id, key, coach_id in self.scheduled_origins:
             if reservation_id not in conflicts:
                 fixed_origins[key].add(coach_id)
-        check = _deadline_check(monotonic() + 2)
-        allowed = self._solution_check(parts, wanted, requests, check, include_support=include_support)
+        allowed = self._solution_check(parts, wanted, requests, include_support=include_support)
         solution = _solve(
-            parts, self.tenant.pk, check, fixed,
+            parts, self.tenant.pk, self.check, fixed,
             prepared=(defaultdict(list, {coach_id: list(slots) for coach_id, slots in self.busy.items()}),
                       origins, fixed_origins), solution_allowed=allowed, first_feasible=self.preview,
         )
+        self.check()
         if solution is None:
             return None
         transfers = [
@@ -203,11 +206,20 @@ class CoachTransferPlanner:
             return None
         return transfers
 
-    def _solution_check(self, parts, wanted, requests, check, *, include_support):
+    def _solution_check(self, parts, wanted, requests, *, include_support):
         incoming = [(coach_id, slot) for coach_id, slots in wanted.items() for slot in slots]
-        affected = {slot for part in parts for slot in part.slots} | {slot for _, slot in incoming}
-        groups = self._connected_demands(affected, check)
-        baselines = [(group, self._coverage(group, self.busy, check)) for group in groups]
+        affected = defaultdict(set)
+        for coach_id, slot in incoming:
+            affected[coach_id].add(slot)
+        for part in parts:
+            if not self.for_hold:
+                affected[part.reservation.preferred_coach_id].update(part.slots)
+            for coach in part.coaches:
+                affected[coach.pk].update(part.slots)
+        windows = self._waiting_windows(affected)
+        before = self._waiting_choices(windows, self.busy)
+        baselines = [(window, _maximum_matching([before[index] for index in window], self.check)) for window in windows]
+        baselines = [(window, size) for window, size in baselines if size]
 
         def allows(solution):
             assignments = {part.reservation.pk: solution[index].pk for index, part in enumerate(parts)}
@@ -229,64 +241,107 @@ class CoachTransferPlanner:
                 after = self.availability.busy(extra=incoming + replacement_slots)
             else:
                 after = self.availability.busy(assignments, extra=incoming)
-            return all(self._coverage(group, after, check, target=baseline) >= baseline for group, baseline in baselines)
+            choices = self._waiting_choices((window for window, _ in baselines), after)
+            return all(_maximum_matching([choices[index] for index in window], self.check, target=baseline) >= baseline
+                       for window, baseline in baselines)
 
         return allows
 
-    def _connected_demands(self, affected, check):
-        """Expand only demand whose lessons overlap a change or compete with each other."""
+    def _waiting_windows(self, affected):
+        """Find simultaneous demand reachable through a shared coach at an overlapping time."""
+        if self.demand_index is None:
+            self.waiting = self.availability.waiting_demands(self.check)
+            self.demand_index = defaultdict(set)
+            for index, demand in enumerate(self.waiting):
+                self.check()
+                for day, _, _ in demand.slots:
+                    for coach_id in demand.coaches:
+                        self.demand_index[coach_id, day].add(index)
+
         seen = set()
 
-        def overlapping(intervals):
-            for index in set().union(*(self.demand_dates[day] for day, _, _ in intervals)) - seen:
-                check()
+        def overlapping(coach_id, intervals):
+            candidates = {index for day, _, _ in intervals for index in self.demand_index.get((coach_id, day), ())}
+            for index in candidates - seen:
+                self.check()
                 if any(is_conflict(*slot, intervals) for slot in self.waiting[index].slots):
                     yield index
 
-        for index in overlapping(affected):
+        seeds = {index for coach_id, intervals in affected.items() for index in overlapping(coach_id, intervals)}
+        windows = set()
+        for index in sorted(seeds):
             if index in seen:
                 continue
             group = [index]
             seen.add(index)
             for member in group:
-                for neighbor in overlapping(self.waiting[member].slots):
-                    seen.add(neighbor)
-                    group.append(neighbor)
-            yield [self.waiting[member] for member in group]
+                demand = self.waiting[member]
+                for coach_id in demand.coaches:
+                    for neighbor in overlapping(coach_id, demand.slots):
+                        seen.add(neighbor)
+                        group.append(neighbor)
+            windows.update(self._simultaneous_demands(group))
+        return windows
 
-    def _coverage(self, demands, busy, check, *, target=None):
-        choices = []
-        for demand in demands:
-            check()
-            candidates = [coach_id for coach_id in demand.coaches if all(
-                not self.availability.on_leave(coach_id, slot[0]) and not is_conflict(*slot, busy[coach_id])
+    def _simultaneous_demands(self, group):
+        events = defaultdict(list)
+        for index in group:
+            for day, start, end in self.waiting[index].slots:
+                self.check()
+                events[day, start].append((index, 1))
+                events[day, end].append((index, -1))
+        active = Counter()
+        for point in sorted(events):
+            self.check()
+            for index, delta in events[point]:
+                active[index] += delta
+                if not active[index]:
+                    del active[index]
+            if active:
+                yield frozenset(active)
+
+    def _waiting_choices(self, windows, busy):
+        choices = {}
+        for index in {index for window in windows for index in window}:
+            demand = self.waiting[index]
+            self.check()
+            choices[index] = [coach_id for coach_id in sorted(demand.coaches) if all(
+                not self.availability.on_leave(coach_id, slot[0]) and not is_conflict(*slot, busy.get(coach_id, ()))
                 for slot in demand.slots
             )]
-            if candidates:
-                choices.append((demand.slots, candidates))
-        choices.sort(key=lambda choice: len(choice[1]))
-        limit = len(choices) if target is None else min(target, len(choices))
-        assigned = defaultdict(list)
-        best = 0
+        return choices
 
-        def search(index, count):
-            nonlocal best
-            check()
-            if best >= limit or count + len(choices) - index <= best:
-                return
-            if index == len(choices):
-                best = count
-                return
-            slots, candidates = choices[index]
-            for coach_id in candidates:
-                if not any(is_conflict(*slot, assigned[coach_id]) for slot in slots):
-                    assigned[coach_id].extend(slots)
-                    search(index + 1, count + 1)
-                    del assigned[coach_id][-len(slots):]
-            search(index + 1, count)
 
-        search(0, 0)
-        return best
+def _maximum_matching(choices, check, *, target=None):
+    """Match simultaneous demands to coaches by finding one augmenting path at a time."""
+    by_coach, by_demand = {}, {}
+
+    def augment(start):
+        queue = [start]
+        via = {}
+        for demand in queue:
+            for coach_id in choices[demand]:
+                check()
+                if coach_id in via:
+                    continue
+                via[coach_id] = demand
+                if coach_id in by_coach:
+                    queue.append(by_coach[coach_id])
+                    continue
+                while coach_id is not None:
+                    demand = via[coach_id]
+                    by_coach[coach_id] = demand
+                    previous = by_demand.get(demand)
+                    by_demand[demand] = coach_id
+                    coach_id = previous
+                return
+
+    for index in sorted(range(len(choices)), key=lambda index: len(choices[index])):
+        if target is not None and len(by_coach) >= target:
+            break
+        check()
+        augment(index)
+    return len(by_coach)
 
 
 def lock_and_plan_transfers(tenant, requests, *, exclude_staff_link_id=None, required=None, for_hold=False):
@@ -310,7 +365,7 @@ def lock_and_plan_transfers(tenant, requests, *, exclude_staff_link_id=None, req
         coach_ids={coach_id for _, _, coach_id in requests if coach_id} | {key[3] for key in source_keys},
     )
     return CoachTransferPlanner(
-        tenant, exclude_staff_link_id=exclude_staff_link_id, for_hold=for_hold,
+        tenant, exclude_staff_link_id=exclude_staff_link_id, for_hold=for_hold, check=planner.check,
     ).plan(requests, required=required if required is not None else keys)
 
 
