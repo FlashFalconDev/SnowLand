@@ -19,7 +19,9 @@ from rest_framework.response import Response
 
 from Client.models import Client
 from Coach.models import Coach, PayrollLine
-from Coach.payroll import discipline_for, has_payroll_award, pay_rule_for, payroll_hours, split_payroll_scopes, _money
+from Coach.payroll import (
+    active_payroll_award_owners, discipline_for, has_payroll_award, pay_rule_for, payroll_hours, split_payroll_scopes, _money,
+)
 from Coursekit.models import CourseTemplate
 from booking.capacity import lock_booking_resources
 from booking.group_split import (
@@ -122,8 +124,17 @@ def _has_unverified_amendments(group, source):
 
 
 def _state_blockers(group, source, bookings):
-    if source.status not in (*ACTIVE_STATUSES, *UNSCHEDULED_STATUSES) or source.pk in _started_reservation_ids(group):
-        yield 'inactive_course', '已取消、已完成、已填表單或已開始的課程不能拆組'
+    inactive = {
+        'cancelled': '課程已取消，不能拆組。',
+        'completed': '課程已完成，不能拆組。',
+        'form_filled': '課程已填表單，不能拆組。',
+    }
+    if source.status in inactive:
+        yield 'inactive_course', inactive[source.status]
+    elif source.status not in (*ACTIVE_STATUSES, *UNSCHEDULED_STATUSES):
+        yield 'inactive_course', '目前課程狀態不能拆組。'
+    if source.pk in _started_reservation_ids(group):
+        yield 'started_course', '已有堂次開始上課，不能拆組。'
     if ((source.status in ACTIVE_STATUSES and (not source.preferred_coach_id or not all(b.is_scheduled for b in bookings)))
             or (source.status in UNSCHEDULED_STATUSES and any(b.is_scheduled for b in bookings))):
         yield 'assignment_state', '原組排課狀態與堂次不一致，請先核對'
@@ -150,9 +161,11 @@ def _state_blockers(group, source, bookings):
         yield 'amendment_source_required', '已有未核實歸屬的改單紀錄，請在訂單明細查歷史版本及「差額回報與核對」。'
     if CancellationRequest.all_objects.filter(group=group).exists():
         yield 'cancellation_source_required', '已有取消帳務，請在訂單明細的取消／退款紀錄核對。'
-    if (group.payments.live().filter(status__in=('expired', 'refunded')).exists()
+    if (group.payments.live().filter(status='expired').exists()
             or group.payments.live().filter(status='unpaid', expires_at__lte=timezone.now()).exists()):
-        yield 'payment_history', '有過期或退款付款紀錄，需先核對訂單狀態'
+        yield 'payment_history', '有過期付款紀錄，請先核對訂單的付款狀態。'
+    if group.payments.live().filter(status='refunded').exists():
+        yield 'refund_history', '有退款付款紀錄，請先核對訂單的退款狀態。'
 
 
 def _coach_candidates(source, moved, coach_ids=None):
@@ -258,6 +271,12 @@ def _plan(group, source, bookings, selected_ids, requested_coach_id, allocation,
     new_status = source.status
     if new_id != old_id and new_coach is not None:
         new_status = 'pending_coach_confirmation' if new_coach.availability_status == 'passive' else 'manually_assigned'
+    correctable = {'equipment_allocation_required', 'addon_allocation_required', 'allocation_reference_required',
+                   'coach_fee_source_required', 'bundled_equipment', 'equipment_time'}
+    requires_inputs = not (blockers.keys() - correctable)
+    if not requires_inputs:
+        for code in ('equipment_allocation_required', 'addon_allocation_required', 'allocation_reference_required'):
+            blockers.pop(code, None)
     equipment_labels = [
         dict(EQUIPMENT_CHOICES).get(service['equipment'], '') for service in finances.equipment
     ] if prices else ['', '']
@@ -274,7 +293,7 @@ def _plan(group, source, bookings, selected_ids, requested_coach_id, allocation,
                   'lessons': [_lesson_payload(b, source) for b in moved], 'fees': prices[1] if prices else None,
                   'equipment_label': equipment_labels[1]},
         'order_totals': _order_totals(group),
-        'allocation_requirements': finances.requirements,
+        'allocation_requirements': finances.requirements if requires_inputs else None,
         'allocation': {key: value for key, value in finances.allocation.items() if key != 'reference'},
         'original_coach_fees': [
             sum(((finances.snapshots.get(row.pk, row.fee_snapshot).get('coach') or 0)
@@ -368,6 +387,7 @@ def _check_payroll_partition(group, source, retained, moved, finances, new_coach
     prices = finances.prices
     ordered = sorted(retained + moved, key=lambda row: (row.date, row.start_time, row.pk))
     scopes, owners = split_payroll_scopes([group.pk])
+    active_owners = active_payroll_award_owners(scopes, owners)
     applicable = {kind for kind in ('specified', 'assistance') if has_payroll_award(source, kind)}
     original_rules, proposed_rules = {}, {}
     basis = []
@@ -412,10 +432,8 @@ def _check_payroll_partition(group, source, retained, moved, finances, new_coach
             not current_key or current_key != restored_key
         ):
             continue  # Restore two independently charged groups and their existing award sources.
-        previous_owner = owners.get((kind, current_key))
-        if previous_owner and previous_owner != source.pk and Reservation.objects.live().filter(
-            pk=previous_owner, group=group, preferred_coach_id__isnull=False,
-        ).exclude(status__in=('cancelled', 'deleted')).exists():
+        previous_owner = active_owners.get((kind, current_key))
+        if previous_owner and previous_owner != source.pk:
             payroll[kind] = {'key': current_key, 'previous_owner': previous_owner, 'eligible': eligible}
             continue
         first_award = next((row.pk for row in ordered if row.pk in original_rules and amount(original_rules[row.pk]) > 0), None)

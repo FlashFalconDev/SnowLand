@@ -62,3 +62,13 @@ class GroupSplitRuleTests(TestCase):
         self.assertEqual([part['addon_fee'] for part in plan.prices], [None, 1200])
         self.assertEqual([part['equipment'] for part in plan.equipment], [None, 'purchaseAssistanceTime'])
         self.assertNotIn('equipment', plan.snapshots[20])
+
+    def test_existing_addon_marker_defaults_to_its_own_lesson(self):
+        self.lessons[1].fee_snapshot['addon'] = 1200
+        self.reservation.addon_fee = 1200
+        self.reservation.total_fee = self.reservation.payment_amount = 6801
+        retained, moved = partition_lessons(self.lessons, [20])
+        plan = plan_split_finances(self.reservation, retained, moved, {})
+        self.assertFalse(plan.blockers)
+        self.assertEqual(plan.requirements['addon']['default_booking_id'], 20)
+        self.assertEqual([part['addon_fee'] for part in plan.prices], [None, 1200])

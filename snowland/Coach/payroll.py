@@ -108,8 +108,7 @@ def carry_merge_payroll(source, target):
     return transfers
 
 
-def _award_keys(bookings):
-    scopes, owners = split_payroll_scopes({row.reservation.group_id for row in bookings})
+def active_payroll_award_owners(scopes, owners):
     if not scopes:
         return {}
     candidates = {}
@@ -120,8 +119,15 @@ def _award_keys(bookings):
         for kind, key in scopes[reservation.pk].items():
             if key is not None and has_payroll_award(reservation, kind):
                 candidates.setdefault((kind, key), []).append(reservation.pk)
-    pay_groups = {identity: owners[identity] if owners[identity] in ids else ids[0]
-                  for identity, ids in candidates.items()}
+    return {identity: owners[identity] if owners[identity] in ids else ids[0]
+            for identity, ids in candidates.items()}
+
+
+def _award_keys(bookings):
+    scopes, owners = split_payroll_scopes({row.reservation.group_id for row in bookings})
+    if not scopes:
+        return {}
+    pay_groups = active_payroll_award_owners(scopes, owners)
     lessons_by_group = {}
     for lesson in Booking.objects.live().filter(reservation_id__in=set(pay_groups.values())).select_related(
         'reservation__preferred_coach', 'reservation__course_type__category', 'course_template__course_type__category',

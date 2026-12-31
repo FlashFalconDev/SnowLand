@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 from django.core import signing
 from django.db import IntegrityError, transaction
+from django.db.models.deletion import ProtectedError
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import serializers
@@ -12,7 +13,7 @@ from Client.models import Client
 from Coach.models import Coach, CoachLeaveRequest
 from Coach.payroll import split_payroll_scopes
 from Coursekit.models import CourseTemplate
-from booking.models import Booking, LearnerProfile, MemberDetail, OrderAmendment, Reservation, ReservationGroup
+from booking.models import Booking, LearnerProfile, LessonMemberOrigin, MemberDetail, OrderAmendment, Reservation, ReservationGroup
 from booking.capacity import lock_booking_resources
 from booking.amendment_workflow import active_refunds
 from booking.lesson_member_origins import has_reconciled_lessons
@@ -380,7 +381,15 @@ def confirm_order_amendment(request,group_id,data,scope):
         reservation.equipment_rental_fee=item['equipment_fee'];reservation.discount_amount=item['discount_amount']
         reservation.save(recalculate_fees=not preserve_same_resort_price)
         if item['removed_booking_ids']:
-            reservation.bookings.live().filter(pk__in=item['removed_booking_ids']).delete()
+            removed_ids = item['removed_booking_ids']
+            removed = reservation.bookings.live().filter(pk__in=removed_ids)
+            traced = LessonMemberOrigin.objects.filter(booking_id__in=removed_ids).values('booking_id')
+            # Versioned learner evidence must continue to point at the original lesson.
+            removed.filter(pk__in=traced).update(is_deleted=True, deleted_at=timezone.now(), deleted_by=request.user)
+            try:
+                removed.exclude(pk__in=traced).delete()
+            except ProtectedError as error:
+                raise NotificationConflict('這堂課仍有受保護的歷史紀錄，無法移除，請先核對。原訂單未變更。') from error
         for course in item['courses']:
             booking = old.get(course['booking_id'])
             previous_slot = (booking.date, booking.start_time, booking.end_time) if booking else None

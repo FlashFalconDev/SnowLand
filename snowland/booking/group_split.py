@@ -90,13 +90,19 @@ def plan_split_finances(reservation, retained, moved, data, *, imported=False, b
     equipment = bool(bundled_equipment or reservation.equipment_assistance_time_slot_id or
                      reservation.equipment_assistance_time_label or equipment_amount)
     first_id = bookings[0].pk
-    default_addon = first_id if addon_amount == 0 else None
+    recorded_addons = [pk for pk, snapshot in snapshots.items() if isinstance(snapshot, dict)
+                       and addon_amount and snapshot.get('addon') == addon_amount]
+    default_addon = recorded_addons[0] if len(recorded_addons) == 1 else (first_id if addon_amount == 0 else None)
     addon_id = data.get('addon_booking_id') or default_addon
-    default_equipment = None
+    default_equipment = default_addon if equipment and bundled_equipment else None
     equipment_id = data.get('equipment_booking_id') or default_equipment
     needs_addon_reference = bool(addon_amount and (not default_addon or addon_id != default_addon))
-    if (equipment_id and not equipment) or (addon_id and addon_amount is None):
+    if (equipment_id and not (equipment or reservation.equipment or reservation.need_equipment)) or (
+        addon_id and addon_amount is None
+    ):
         raise SplitBlocked('invalid_allocation', '原組沒有要指定的收費或裝備服務，請重新預覽', 400)
+    if not equipment:
+        equipment_id = None  # A no-charge preference applies to both groups, even on an older preview client.
     allocation = {
         'equipment_booking_id': equipment_id, 'addon_booking_id': addon_id,
         'coach_fees': coach_fees, 'reference': reference,

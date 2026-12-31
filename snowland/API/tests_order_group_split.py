@@ -6,6 +6,7 @@ from uuid import uuid4
 from django.contrib.admin.models import LogEntry
 from django.contrib.auth.models import User
 from django.db import close_old_connections, transaction
+from django.db.models.deletion import ProtectedError
 from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -544,6 +545,7 @@ class GroupSplitTests(SplitSetup, TestCase):
         self.assertEqual({row['code'] for row in preview['blockers']}, {
             'amendment_source_required', 'discount_usage_required', 'cancellation_source_required',
         })
+        self.assertIsNone(preview['allocation_requirements'])
         self.assertNotIn('preview_token', preview)
 
     def test_backfill_permission_rechecked_on_confirm_and_history_masks_amount(self):
@@ -635,11 +637,11 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assertEqual(result.status_code, 200, result.data)
         return Reservation.objects.get(pk=result.data['data']['new_reservation_id'])
 
-    def amend(self, reservation, *, add_lesson=False, **changes):
+    def amend(self, reservation, *, add_lesson=False, remove=(), expected_status=201, **changes):
         reservation.refresh_from_db()
         lessons = list(reservation.bookings.live().order_by('date', 'start_time'))
         courses = [{'booking_id': row.pk, 'template_id': row.course_template_id or reservation.course_template_id,
-                    'date': str(row.date), 'start_time': '09:00', 'end_time': '13:00'} for row in lessons]
+                    'date': str(row.date), 'start_time': '09:00', 'end_time': '13:00'} for row in lessons if row.pk not in remove]
         change = {
             'reservation_id': reservation.pk, 'number_of_people': reservation.number_of_people, 'language': reservation.language,
             'equipment': reservation.equipment, 'is_preferred_coach': reservation.is_preferred_coach,
@@ -647,6 +649,8 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         }
         if reservation.equipment_assistance_time_slot_id:
             change['equipment_assistance_time_slot_id'] = reservation.equipment_assistance_time_slot_id
+        if remove:
+            change['removed_booking_ids'] = list(remove)
         if add_lesson:
             options = self.api.get(self.url + 'amendment-options/').data['data']['items']
             item = next(row for row in options if row['reservation_id'] == reservation.pk)
@@ -662,7 +666,8 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
             **draft, 'quote_token': preview.data['data']['quote_token'], 'request_key': str(uuid4()),
             'reason': 'QA change', 'confirmed': True, 'notify_customer': False,
         }, format='json')
-        self.assertEqual(result.status_code, 201, result.data)
+        self.assertEqual(result.status_code, expected_status, result.data)
+        return result
 
     def merge(self, source, target):
         from API.order_group_merge import merge_reservations, reconciliation_preview
@@ -752,6 +757,30 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         summary = summarize_course_payroll(bookings, coach=self.alpha)['estimated']['disciplines']['snowboard']
         self.assertEqual(summary['specified_count'], 1)
         self.assertEqual(summary['specified_amount'], self.pay(self.alpha)[0])
+
+    def test_remove_after_split_archives_lesson_and_keeps_original_evidence(self):
+        from booking.lesson_member_origins import live_origins, origins_for_booking
+        self.set_fees((1000, 1000, 1000), designated=True)
+        self.split(self.third)
+        before_sources = list(origins_for_booking(self.booking).values())
+        receipt = self.state()[2]
+        self.assertTrue(before_sources)
+        self.amend(self.reservation, remove=[self.booking.pk])
+        self.assertFalse(Booking.objects.live().filter(pk=self.booking.pk).exists())
+        self.assertTrue(Booking.all_objects.get(pk=self.booking.pk).is_deleted)
+        self.assertEqual(list(origins_for_booking(self.booking).values()), before_sources)
+        self.assertFalse(live_origins().filter(booking=self.booking).exists())
+        self.assertEqual(self.state()[2], receipt)
+
+    def test_protected_removal_rolls_back_finances_and_archived_lesson(self):
+        self.set_fees((1000, 1000, 1000), designated=True)
+        self.split(self.third)
+        before = self.state()
+        with patch('snowland.soft_delete.SoftDeleteQuerySet.delete', side_effect=ProtectedError('QA evidence', [])):
+            result = self.amend(self.reservation, remove=[self.booking.pk], expected_status=409)
+        self.assertIn('原訂單未變更', result.data['msg'])
+        self.assertEqual(self.state(), before)
+        self.assertTrue(Booking.objects.live().filter(pk=self.booking.pk).exists())
 
 
 class GlobalSplitAssignmentTests(TestCase):
