@@ -1069,6 +1069,63 @@ class OrderAmendmentConfirmTests(TestCase):
         self.assertEqual(self.member.course_document_revisions.get().snapshot['insurance_processing_status'], 'insured')
         self.assertEqual(self.api.get(detail_url).data['insurance_qualification']['reason'], 'needs_manual_review')
 
+    def test_rescheduling_an_insured_minor_preserves_the_policy_and_blocks_double_submission(self):
+        from decimal import Decimal
+        from API.tests_insurance_identity import NATIONAL, document_data
+        from API.tests_insurance_ledger import premium_data
+        from Client.models import ModuleInfo, ModuleSetting
+        from booking.insurance_ledger import append_entry
+        from booking.models import InsuranceLedgerEntry, InsurancePrepaidAccount
+
+        module, _ = ModuleInfo.objects.get_or_create(module_sid='booking', defaults={'module_name': 'QA booking'})
+        ModuleSetting.objects.update_or_create(client=self.tenant, module=module, defaults={
+            'settings': {'insurance_ledger_enabled': True, 'insurance_ledger_currency': 'TWD'},
+        })
+        self.member.insurance_data = {
+            **document_data(NATIONAL), 'birth_date': self.day.replace(year=self.day.year - 14, day=1).isoformat(),
+            'insurance_residency': 'resident',
+        }
+        reported_at = timezone.now()
+        self.member.insurance_processing_status = 'insured'
+        self.member.insurance_processing_updated_at = reported_at
+        self.member.insurance_premium_amount = Decimal('300')
+        self.member.insurance_premium_currency = 'TWD'
+        self.member.insurance_premium_ledger_key = uuid.uuid4()
+        self.member.save()
+        account = InsurancePrepaidAccount.objects.create(client=self.tenant, currency='TWD', balance=Decimal('1000'))
+        original = append_entry(
+            account, InsuranceLedgerEntry.Kind.DEDUCTION, Decimal('300'), self.manager,
+            member=self.member, key=self.member.insurance_premium_ledger_key,
+        )
+
+        draft = fixtures.OrderAmendmentQuoteTests.draft(self, number_of_people=1)
+        draft['changes'][0]['courses'][0]['date'] = str(self.day + timedelta(days=1))
+        quote = self.api.post(self.url, draft, format='json')
+        self.assertEqual(quote.status_code, 200, quote.data)
+        confirmed = self.api.post(self.url_confirm, {
+            **draft, 'quote_token': quote.data['data']['quote_token'], 'request_key': str(uuid.uuid4()),
+            'reason': 'QA 改期', 'confirmed': True,
+        }, format='json')
+        self.assertEqual(confirmed.status_code, 201, confirmed.data)
+
+        detail = f'/api/admin/snowland/insurance-records/{self.member.pk}/'
+        response = self.api.get(detail)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['insurance_processing_status'], 'insured')
+        self.assertEqual(response.data['insurance_qualification']['reason'], 'needs_manual_review')
+        for status, amount in (('processing', '300'), ('insured', '350')):
+            with self.subTest(status=status, amount=amount):
+                duplicate = self.api.post(detail + 'processing/', premium_data(
+                    amount, status=status, currency='TWD', confirm_insured=True, expected=reported_at.isoformat(),
+                ), format='json')
+                self.assertEqual(duplicate.status_code, 400, duplicate.data)
+                self.assertIn('人工核對', str(duplicate.data))
+        self.member.refresh_from_db()
+        self.assertEqual(self.member.insurance_processing_updated_at, reported_at)
+        self.assertEqual(self.member.insurance_premium_amount, Decimal('300'))
+        self.assertEqual(self.member.insurance_premium_ledger_key, original.idempotency_key)
+        self.assertEqual(list(account.entries.values_list('pk', flat=True)), [original.pk])
+
     def test_insured_course_moved_to_cutoff_can_continue_recheck_without_new_intake(self):
         from API.tests_insurance_identity import NATIONAL, document_data
         from API.tests_insurance_ledger import premium_data
