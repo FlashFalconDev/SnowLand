@@ -89,10 +89,12 @@ class PayrollCrossPeriodTests(PayrollCrossPeriodSetup, TestCase):
             with self.subTest(day_type=day_type), transaction.atomic():
                 EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type=day_type)
                 CoachPayRule.objects.create(coach=self.coach, discipline='snowboard', effective_from=JANUARY[0],
-                                            hourly_rate=1200, specified_fee=500, assistance_hour_factor='0.5')
+                                            certification_level='january', hourly_rate=1200,
+                                            specified_fee=500, assistance_hour_factor='0.5')
                 if day_type == 'previous_day':
                     CoachPayRule.objects.create(coach=self.coach, discipline='snowboard', effective_from=DECEMBER[1],
-                                                hourly_rate=1100, specified_fee=500, assistance_hour_factor='0.5')
+                                                certification_level='december', hourly_rate=1100,
+                                                specified_fee=500, assistance_hour_factor='0.5')
                 december = self.publish_before_course_completion()
                 self.assert_awards(december, 0)
                 january = self.calculate(JANUARY)
@@ -161,7 +163,8 @@ class PayrollCrossPeriodTests(PayrollCrossPeriodSetup, TestCase):
     def test_new_factor_cannot_create_assistance_pay_for_old_service(self):
         CoachPayRule.objects.filter(coach=self.coach).update(assistance_hour_factor=0)
         CoachPayRule.objects.create(coach=self.coach, discipline='snowboard', effective_from=JANUARY[0],
-                                    hourly_rate=1000, specified_fee=500, assistance_hour_factor='0.5')
+                                    certification_level='january', hourly_rate=1000,
+                                    specified_fee=500, assistance_hour_factor='0.5')
         december = self.publish(self.calculate(DECEMBER))
         self.assertEqual((december.specified_fees, december.assistance_pay), (500, 0))
         january = self.publish(self.calculate(JANUARY))
