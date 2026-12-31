@@ -83,6 +83,14 @@ const group = filters => holds.groupHoldsByDate(all, { ...none, ...filters }, ma
   const withCoach = renderToStaticMarkup(React.createElement(holds.HoldList, { holds: [hold(1, { coaches: [{ id: 5, name: '王教練' }, { id: 6, name: '教練 #6' }] })] }))
   assert.match(withCoach, /教練：王教練、教練 #6/)
   assert.match(withCoach, /保留至 2026\/12\/20.09:30.{0,3}(GMT|UTC)\+8/)
+  const replacementHold = hold(1, { kind: 'coach_transfer', staff_link_id: null, date: '2026-12-21',
+    coaches: [{ id: 6, name: '接手教練乙' }] })
+  const replacementDate = holds.groupHoldsByDate([hold(1), replacementHold], { ...none, coach: '接手教練乙' }, matches)
+  assert.deepEqual(ids(replacementDate, '2026-12-20'), [])
+  assert.deepEqual(ids(replacementDate, '2026-12-21'), [1])
+  const replacementList = renderToStaticMarkup(React.createElement(holds.HoldList, { holds: [replacementHold] }))
+  assert.match(replacementList, /接手保留 · 教練：接手教練乙/)
+  assert.doesNotMatch(replacementList, /連結：|建立者：/)
   assert.doesNotMatch(list + withCoach, /<button|<a |onClick|href=/, 'holds are display only')
   assert.equal(renderToStaticMarkup(React.createElement(holds.HoldList, { holds: [] })), '')
 

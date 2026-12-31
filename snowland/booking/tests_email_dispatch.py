@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from django.core import mail
 from django.core.management import call_command
-from django.db import connections
+from django.db import OperationalError, connections
 from django.test import TestCase, TransactionTestCase, override_settings, skipUnlessDBFeature
 from django.utils import timezone
 
@@ -61,6 +61,26 @@ class EmailDispatchTests(DispatchBase):
         delivery.refresh_from_db()
         self.assertEqual(delivery.status, 'sent')
         self.assertEqual(len([m for m in mail.outbox if m.to == [self.owner.email]]), 1)
+
+    def test_sent_order_email_stays_sent_when_in_app_mirror_deadlocks(self):
+        delivery = self.make('order_created')
+        with (
+            patch.object(AutomaticEmailSender, '_sync_email_in_app', side_effect=OperationalError(1213, 'fixture')) as mirror,
+            self.assertLogs('Client.outbound_email', level='WARNING') as logs,
+        ):
+            self.send()
+        mirror.assert_called_once()
+        self.assertTrue(any('type=order_created_in_app' in entry for entry in logs.output))
+        delivery.refresh_from_db()
+        self.assertEqual((delivery.status, delivery.error_message), ('sent', ''))
+        self.assertIsNotNone(delivery.sent_at)
+        sent_at = delivery.sent_at
+        self.send()
+        self.send()
+        delivery.refresh_from_db()
+        self.assertEqual((delivery.status, delivery.sent_at), ('sent', sent_at))
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertFalse(NotificationDelivery.objects.filter(payload__in_app_mirror_of=delivery.pk).exists())
 
     def test_unset_or_invalid_start_sends_nothing(self):
         delivery = self.make()

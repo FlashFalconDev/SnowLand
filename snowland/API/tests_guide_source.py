@@ -6,10 +6,13 @@ from tempfile import TemporaryDirectory
 
 from django.core.management import call_command, CommandError
 from django.test import SimpleTestCase, TestCase
+from rest_framework.test import APIClient
 
 from Client.article_pages import validate_article_metadata
 from Client.guide_source import convert_reference_article
 from Client.models import Client, SiteContent
+from Client.site_translations import content_text
+from Client.translation_models import SiteTranslation
 
 
 class GuideSourceConversionTests(SimpleTestCase):
@@ -50,6 +53,46 @@ class GuideSourceImportTests(TestCase):
         output = StringIO()
         call_command('initialize_guide_articles',client='snowland',stdout=output,**options)
         return output.getvalue()
+
+    def test_guide_57_insurance_policy_update_requires_matching_translation_source(self):
+        self.run_import(apply=True)
+        article = SiteContent.objects.get(client=self.client_row, location_key='guides.articles', external_id='guide-57')
+        coverage = ('依本次保險方案的保障內容，未滿 15 歲的兒童不包含死亡及失能保險金給付，'
+                    '其餘保障項目及理賠範圍則依保險公司正式保單條款為準。')
+        unsupported = '非台灣居民不提供保險，仍須完成課前資料及聲明書。'
+        self.assertNotIn('未滿 15 歲者無法投保', article.metadata['article']['html'])
+        sources = {}
+
+        def collect(key, _label, value):
+            if key.startswith('article.html.') and coverage in value:
+                sources[key] = value
+            return value
+
+        content_text({'metadata': article.metadata}, collect)
+        self.assertEqual(len(sources), 1)
+        key, source = next(iter(sources.items()))
+        self.assertIn(unsupported, source)
+        stale = source.replace(coverage + unsupported, '未滿 15 歲者無法投保。')
+        translated = {'en': 'QA current English insurance terms', 'ja': 'QA 最新の保険案内'}
+        translations = SiteTranslation.objects.create(client=self.client_row, scope=f'content:{article.pk}', entries={
+            key: {'source': stale, 'values': translated},
+        })
+        url = f'/booking/snowland/api/site-content/?location_key=guides.articles&content_id={article.pk}&limit=1'
+
+        def public_article(locale):
+            result = APIClient().get(f'{url}&locale={locale}')
+            self.assertEqual(result.status_code, 200, result.data)
+            return result.data[0]['metadata']['article']['html']
+
+        for locale, text in translated.items():
+            with self.subTest(locale=locale):
+                self.assertIn(coverage, public_article(locale))
+                self.assertNotIn(text, public_article(locale))
+        translations.entries[key]['source'] = source
+        translations.save(update_fields=['entries'])
+        for locale, text in translated.items():
+            with self.subTest(locale=locale):
+                self.assertIn(text, public_article(locale))
 
     def test_preview_then_apply_preserves_all_original_cards_and_is_idempotent(self):
         before = list(SiteContent.objects.order_by('id').values())
