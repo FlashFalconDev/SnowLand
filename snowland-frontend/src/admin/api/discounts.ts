@@ -6,6 +6,7 @@ import adminApi from './axios'
 export type DiscountType = 'amount' | 'percent'
 export type DiscountScope = 'all' | 'ski' | 'photo' | 'bundle'
 export type AmountApplyMode = 'order' | 'item' | 'course' | 'hour'
+export type LessonDateRange = { start: string; end: string }
 
 export interface DiscountCode {
   id: number
@@ -29,6 +30,7 @@ export interface DiscountCode {
   used_count: number
   start_at: string | null
   end_at: string | null
+  lesson_date_ranges?: LessonDateRange[] | null
   is_active: boolean
   created_at: string
   updated_at: string
@@ -51,6 +53,7 @@ export interface DiscountCodeWriteData {
   usage_limit?: number | null
   start_at?: string | null
   end_at?: string | null
+  lesson_date_ranges?: LessonDateRange[]
   is_active: boolean
 }
 
