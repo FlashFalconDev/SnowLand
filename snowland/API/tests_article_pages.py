@@ -58,6 +58,28 @@ class ArticlePageTests(TestCase):
         self.assertEqual(self.api.patch(self.url, {'status':'draft','metadata':{'article':{}}}, format='json').status_code,200)
         self.assertEqual(self.api.patch(self.url, {'status':'active'}, format='json').status_code,400)
 
+    def test_cannot_publish_unchanged_imported_html_with_missing_image_url(self):
+        metadata = deepcopy(self.original)
+        metadata['article']['html'] = (
+            '<p>裝備清單</p><img src="/photos/helmet.jpg" alt="安全帽">'
+            '<img src="" alt="雪鏡">'
+        )
+        draft = self.api.patch(self.url, {'status': 'draft', 'metadata': metadata}, format='json')
+        self.assertEqual(draft.status_code, 200, draft.data)
+
+        published = self.api.patch(self.url, {'status': 'active'}, format='json')
+        self.assertEqual(published.status_code, 400, published.data)
+        self.assertIn('第 2 張正文圖片', str(published.data['metadata']))
+        self.row.refresh_from_db()
+        self.assertEqual(self.row.status, 'draft')
+        self.assertEqual(self.row.metadata, metadata)
+
+        metadata['article']['html'] = metadata['article']['html'].replace('src=""', 'src="/photos/goggles.jpg"')
+        revised = self.api.patch(self.url, {'metadata': metadata}, format='json')
+        self.assertEqual(revised.status_code, 200, revised.data)
+        published = self.api.patch(self.url, {'status': 'active'}, format='json')
+        self.assertEqual(published.status_code, 200, published.data)
+
     def test_best_hokkaido_tree_runs_seed_can_be_saved_unchanged(self):
         fixtures = Path(__file__).parents[1] / 'Client/fixtures/site_content_defaults.json'
         seed = next(row for row in json.loads(fixtures.read_text(encoding='utf-8'))

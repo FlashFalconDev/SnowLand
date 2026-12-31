@@ -32,12 +32,25 @@ def youtube_embed(value):
         return False
 
 
-class ArticleHTMLValidator(HTMLParser):
+class _PublishedArticleImageValidator(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.image_number = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag != 'img':
+            return
+        self.image_number += 1
+        if not (dict(attrs).get('src') or '').strip():
+            raise ValueError(f'公開前請填寫每張圖片的網址（第 {self.image_number} 張正文圖片）')
+
+
+class ArticleHTMLValidator(_PublishedArticleImageValidator):
     tags = {'p','div','span','h1','h2','h3','h4','h5','h6','ul','ol','li','strong','em','b','i','u','s','a','img','figure','figcaption','br','hr','table','thead','tbody','tfoot','tr','td','th','caption','blockquote','iframe'}
     attributes = {'id','class','style','href','src','alt','title','width','height','loading','decoding','aria-describedby','srcset','sizes','target','rel','colspan','rowspan','scope'}
 
     def __init__(self, published=False):
-        super().__init__(convert_charrefs=True)
+        super().__init__()
         self.published = published
 
     def feed(self, data):
@@ -53,8 +66,8 @@ class ArticleHTMLValidator(HTMLParser):
             if len(dict(attrs)) != len(attrs) or not youtube_embed(dict(attrs).get('src')) or any(name not in {'src','title','loading','allowfullscreen','width','height'} for name, _ in attrs):
                 raise ValueError('影片只支援YouTube嵌入網址，不允許其他嵌入程式')
             return
-        if tag == 'img' and self.published and not (dict(attrs).get('src') or '').strip():
-            raise ValueError('公開前請填寫每張圖片的網址')
+        if self.published:
+            super().handle_starttag(tag, attrs)
         for name, value in attrs:
             if name not in self.attributes:
                 raise ValueError('文章含不安全的屬性，請重新檢查內容')
@@ -87,8 +100,9 @@ def validate_article_metadata(metadata, published, *, previous_metadata=None, da
         raise ValueError('首圖請使用完整http/https網址或站內圖片路徑')
     html = article.get('html', '')
     previous_article = previous_metadata.get('article') if isinstance(previous_metadata, dict) else None
-    if not isinstance(previous_article, dict) or html != previous_article.get('html', ''):
-        parser = ArticleHTMLValidator(published=published)
+    unchanged_html = isinstance(previous_article, dict) and html == previous_article.get('html', '')
+    if not unchanged_html or published:
+        parser = _PublishedArticleImageValidator() if unchanged_html else ArticleHTMLValidator(published=published)
         parser.feed(html)
         parser.close()
     links = article.get('relatedLinks', [])
