@@ -16,7 +16,6 @@ from Client.models import Client, SiteContent
 from Coach.models import Coach, CoachPayRule, PayrollStatement
 from Coursekit.models import CourseCategory, CourseTemplate, CourseType
 from Resorts.models import Campus, EquipmentAssistanceTimeSlot, OperatingPolicy, PaymentAccount, Resorts
-from booking.currency import settlement_summary
 from booking.models import (
     Booking, CancellationRequest, CourseEvaluation, CourseMedia, MemberDetail, NotificationDelivery, NotificationTemplate, Payment,
     Reservation, ReservationGroup, StaffBookingLink,
@@ -1416,9 +1415,6 @@ class OperationsTests(TestCase):
             coach=self.coach, discipline='snowboard', hourly_rate=1000,
             specified_fee=500, referral_percent=10, supervisor_allowance=300,
         )
-        Payment.objects.create(reservation_group=self.group, status='paid', DataJSON={
-            'settlement': {**settlement_summary(self.group), 'confirmed_at': timezone.now().isoformat()},
-        })
         statement = calculate_payroll_statement(
             coach=self.coach, campus=self.campus,
             period_start=self.booking_1.date, period_end=self.booking_2.date,

@@ -118,12 +118,15 @@ class ZeroDesignationAmendmentTests(TestCase):
 
     def test_website_dates(self):
         self.check_fee('website', 'date')
+        self.assert_no_specified_payroll()
 
     def test_website_people(self):
         self.check_fee('website', 'people')
+        self.assert_no_specified_payroll()
 
     def test_website_add(self):
         self.check_fee('website', 'add')
+        self.assert_no_specified_payroll()
 
     def test_import_dates(self):
         self.check_fee('import', 'date')
@@ -233,7 +236,16 @@ class ZeroDesignationAmendmentTests(TestCase):
             period_start=self.booking.date, period_end=self.booking.date + timedelta(days=20),
         )
 
-    def test_payroll_waits_for_topup_then_awards_once(self):
+    def complete_and_calculate(self):
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+        return self.calculate()
+
+    def assert_no_specified_payroll(self):
+        statement = self.complete_and_calculate()
+        self.assertEqual(statement.specified_fees, 0)
+        self.assertFalse(statement.lines.filter(line_type='specified').exists())
+
+    def test_explicit_charge_records_actor_once_and_uses_existing_payroll_rule(self):
         self.order('website')
         draft = self.draft('same')
         draft['changes'][0]['charge_original_zero_coach_fee'] = True
@@ -249,34 +261,16 @@ class ZeroDesignationAmendmentTests(TestCase):
         self.assertEqual(amendment.before_snapshot['zero_coach_fee_charges'], [{
             'reservation_id': self.reservation.pk, 'actor_id': amendment.created_by_id, 'amount': 2000,
         }])
-        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
-        self.assertEqual(self.calculate().specified_fees, 0)
         self.assertEqual(amendment.events.count(), 0)
-        # Guest orders can use the administrative bank reconciliation workflow.
-        module = ModuleInfo.objects.create(module_sid='booking', module_name='QA')
-        ModuleSetting.objects.create(client=self.tenant, module=module, settings={'order_refund_charge_enabled': True})
-        TenantStaffMembership.objects.create(
-            client=self.tenant, user=amendment.created_by, role='hq_admin', is_manager=True,
-            admin_permissions=['order_charge_operate'],
-        )
-        response = self.api.post(self.url + 'amendment-workflow/', {
-            'amendment_id': amendment.pk, 'action': 'record_topup', 'request_key': str(uuid4()),
-            'expected_updated_at': amendment.updated_at.isoformat(), 'currency': 'TWD',
-            'expected_amount': 2000, 'note': 'QA bank match', 'external_reference': 'synthetic receipt',
-            'confirmed': True,
-        }, format='json')
-        self.assertEqual(response.status_code, 200, response.data)
-        statement = self.calculate()
+        statement = self.complete_and_calculate()
         self.assertEqual(statement.specified_fees, 500)
-        self.assertEqual(statement.lines.filter(line_type='specified').count(), 1)
+        self.assertEqual(list(statement.lines.filter(line_type='specified').values_list('total_amount', flat=True)), [500])
 
-    def test_existing_specified_fee_with_verified_receipt(self):
-        self.order('website', fee=1000)
-        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
-        self.assertEqual(self.calculate().specified_fees, 500)
-
-    def test_payment_label_without_cash_does_not_unlock_payroll(self):
+    def test_legacy_paid_label_without_receipt_keeps_specified_payroll(self):
         self.order('website', fee=1000)
         Payment.objects.filter(pk=self.payment.pk).update(DataJSON={})
-        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
-        self.assertEqual(self.calculate().specified_fees, 0)
+        self.payment.refresh_from_db()
+        self.assertEqual((self.payment.status, self.payment.DataJSON), ('paid', {}))
+        statement = self.complete_and_calculate()
+        self.assertEqual(statement.specified_fees, 500)
+        self.assertEqual(list(statement.lines.filter(line_type='specified').values_list('total_amount', flat=True)), [500])

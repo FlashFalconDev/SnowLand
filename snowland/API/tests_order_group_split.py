@@ -411,7 +411,6 @@ class GroupSplitTests(SplitSetup, TestCase):
     def test_verified_designation_and_referral_preserve_actual_payroll(self):
         from Coach.models import CoachPayRule
         from Coach.payroll import calculate_payroll_statement
-        from booking.currency import settlement_summary
         Coach.objects.filter(pk=self.alpha.pk).update(user=self.actor)
         CoachPayRule.objects.create(coach=self.alpha, course_type=self.kind, discipline='snowboard',
                                     hourly_rate=100, specified_fee=75, referral_percent=10)
@@ -419,9 +418,7 @@ class GroupSplitTests(SplitSetup, TestCase):
         Reservation.objects.filter(pk=self.reservation.pk).update(is_preferred_coach=True,
             coach_fee=300, payment_amount=4500, total_fee=4500)
         Booking.objects.filter(pk=self.booking.pk).update(fee_snapshot={'course': 1000, 'coach': 300})
-        Payment.objects.filter(pk=self.payment.pk).update(status='paid', DataJSON={
-            'settlement': {**settlement_summary(self.group), 'confirmed_at': timezone.now().isoformat()},
-        })
+        Payment.objects.filter(pk=self.payment.pk).update(status='paid')
         preview = self.preview(self.preview_body(coach_id=self.alpha.pk))
         self.assertTrue(preview['can_confirm'], preview)
         self.assertEqual(preview['retained']['fees']['coach_fee'], 300)

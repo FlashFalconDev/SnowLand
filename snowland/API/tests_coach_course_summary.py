@@ -11,8 +11,7 @@ from Client.models import Client, ModuleInfo, ModuleSetting
 from Coach.models import Coach, CoachPayRule, PayrollStatement
 from Coach.payroll import calculate_payroll_statement
 from Coursekit.models import CourseCategory, CourseTemplate, CourseType
-from booking.currency import settlement_summary
-from booking.models import Booking, Payment, Reservation, ReservationGroup, SharedCourseClass
+from booking.models import Booking, Reservation, ReservationGroup, SharedCourseClass
 
 
 class CoachCourseSummaryTests(TestCase):
@@ -62,11 +61,6 @@ class CoachCourseSummaryTests(TestCase):
         self.assertEqual(response.status_code, 200, response.data)
         return response.json()['data']
 
-    def record_payment(self, group):
-        Payment.objects.create(reservation_group=group, status='paid', DataJSON={
-            'settlement': {**settlement_summary(group), 'confirmed_at': '2026-12-01T00:00:00Z'},
-        })
-
     def assert_discipline(self, totals, discipline, *, hours, count, amount):
         self.assertEqual(totals['disciplines'][discipline], {
             'hours': hours, 'specified_count': count, 'specified_amount': amount,
@@ -93,10 +87,6 @@ class CoachCourseSummaryTests(TestCase):
         )
         self.add_lesson(date(2026, 12, 21), template=custom, coach_fee=100, status='manually_assigned')
 
-        before_receipt = self.summary(month='2026-12')
-        self.assert_discipline(before_receipt['actual'], 'snowboard', hours=10, count=0, amount=0)
-        self.assert_discipline(before_receipt['estimated'], 'ski', hours=2.75, count=1, amount=800)
-        self.record_payment(self.group)
         summary = self.summary(month='2026-12')
         self.assertEqual(summary['mode'], 'payroll')
         self.assertEqual(summary['actual']['total_hours'], 13)
@@ -130,8 +120,6 @@ class CoachCourseSummaryTests(TestCase):
         for status in ('manually_assigned', 'completed', 'completed'):
             group = ReservationGroup.objects.create(client=self.client_tenant, campus=self.campus, user=self.user)
             self.add_lesson(day, template=self.full_day, shared_class=shared, coach_fee=100, group=group, status=status)
-            self.record_payment(group)
-        self.record_payment(self.group)
         summary = self.summary(month='2026-12')
         self.assert_discipline(summary['actual'], 'snowboard', hours=15, count=3, amount=1200)
         self.assert_discipline(summary['estimated'], 'snowboard', hours=0, count=1, amount=400)
@@ -148,8 +136,6 @@ class CoachCourseSummaryTests(TestCase):
         self.add_lesson(
             date(2026, 12, 9), template=self.full_day, status='manually_assigned', coach_fee=100, group=test_group,
         )
-        self.record_payment(self.group)
-        self.record_payment(test_group)
 
         summary = self.summary(month='2026-12')
         self.assertEqual(summary['actual']['total_hours'], 10)

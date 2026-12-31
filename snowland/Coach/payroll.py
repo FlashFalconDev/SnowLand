@@ -7,7 +7,6 @@ from Client.models import Client
 from booking.models import Booking, Payment, Reservation, ReservationGroup
 from booking.order_testing import exclude_test_orders
 
-from .designation_receipts import collected_designation_ids
 from .models import Coach, CoachPayRule, PayrollLine, PayrollStatement
 
 
@@ -212,7 +211,6 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
     used_specified_reservations = set()
     used_assistance_reservations = set()
     used_courses = set()
-    designation_receipts = {}
     for booking in bookings:
         discipline = discipline_for(booking)
         rule = pay_rule_for(booking, discipline)
@@ -232,12 +230,7 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
             )
             totals['course'] += course_total
             used_courses.add(course_key)
-        specified_fee = 0
-        if reservation.coach_fee > 0 and rule.specified_fee > 0 and reservation.pk not in used_specified_reservations:
-            if reservation.group_id not in designation_receipts:
-                designation_receipts[reservation.group_id] = collected_designation_ids(reservation.group)
-            if reservation.pk in designation_receipts[reservation.group_id]:
-                specified_fee = specified_payroll_fee(booking, rule, used_specified_reservations)
+        specified_fee = specified_payroll_fee(booking, rule, used_specified_reservations)
         if specified_fee:
             PayrollLine.objects.create(
                 statement=statement, booking=booking, line_type='specified', description='指定教練費',

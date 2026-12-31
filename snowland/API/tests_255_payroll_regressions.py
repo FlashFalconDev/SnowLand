@@ -17,7 +17,6 @@ from Control.models import TenantStaffMembership
 from Coursekit.models import CourseCategory, CourseType
 from Resorts.models import Campus, EquipmentAssistanceTimeSlot, Resorts
 from booking.models import Booking, Payment, Reservation, ReservationGroup
-from booking.currency import settlement_summary
 from booking.order_dates import parse_original_ordered_at
 
 
@@ -279,9 +278,6 @@ class Payroll255DurableBatchTests(Payroll255Fixture, TransactionTestCase):
         group.save(update_fields=['referral_user'])
         lesson.reservation.coach_fee = 100
         lesson.reservation.save()
-        group.payments.update(DataJSON={'settlement': {
-            **settlement_summary(group), 'confirmed_at': '2027-01-01T00:00:00Z',
-        }})
         coaches = (self.primary, broken, third)
         originals = [PayrollStatement.objects.get(pk=self.native(coach)['id']) for coach in coaches]
         self.assertEqual((originals[2].specified_fees, originals[2].assistance_pay, originals[2].referral_commission),
