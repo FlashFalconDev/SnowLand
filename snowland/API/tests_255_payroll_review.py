@@ -123,6 +123,112 @@ class Payroll255ReviewCandidates(Payroll255Fixture, TestCase):
         self.assertIn(self.api.get(request, self.params(campus=self.foreign_campus)).status_code, (403, 404))
         self.assertIn(self.api.get(request, self.params(), HTTP_X_CAMPUS_ID=self.other.pk).status_code, (403, 404))
 
+    def test_single_explicit_empty_draft_preserves_scope_and_batch_intent(self):
+        empty = self.coach('qa-r3-single-empty')
+        url = PAYROLL + 'calculate/'
+        selection = {'coach': empty.pk, **self.params()}
+        without_confirmation = self.api.post(url, selection, format='json')
+        self.assertEqual(without_confirmation.status_code, 400)
+        self.assertEqual(without_confirmation.data['msg'], NO_WORK)
+        self.assertEqual(self.api.post(url, {**selection, 'allow_empty_draft': 'true'}, format='json').status_code, 400)
+        for mode, extra in (
+            ('coaches', {'coach_ids': [empty.pk], **self.params()}),
+            ('campus', self.params()),
+            ('drafts', {'statement_ids': [99999999], 'campus': self.campus.pk}),
+        ):
+            batch = {'mode': mode, **extra}
+            self.assertEqual(self.api.post(PAYROLL + 'batch-calculate/',
+                                          {**batch, 'allow_empty_draft': True}, format='json').status_code, 400)
+            rows = self.result_rows(self.batch_response(mode, **extra))
+            self.assertNotIn(empty.pk, [row.get('coach_id') for row in rows if row['status'] == 'calculated'])
+        self.assertFalse(PayrollStatement.all_objects.filter(coach=empty).exists())
+
+        outsider = self.coach('qa-r3-single-foreign', campus=self.foreign_campus)
+        for coach, campus in ((outsider, self.campus), (empty, self.other), (empty, self.foreign_campus)):
+            denied = self.api.post(url, {'coach': coach.pk, **self.params(campus=campus), 'allow_empty_draft': True},
+                                   format='json')
+            self.assertIn(denied.status_code, (400, 403, 404))
+        self.assertFalse(PayrollStatement.all_objects.filter(coach__in=(empty, outsider)).exists())
+
+        confirmed = self.api.post(url, {**selection, 'allow_empty_draft': True}, format='json')
+        self.assertEqual(confirmed.status_code, 200)
+        result = confirmed.data['data']
+        self.assertEqual((result['status'], result['total_amount'], result['lines']), ('draft', 0, []))
+        draft = PayrollStatement.objects.get(pk=result['id'])
+        manual = add_payroll_adjustment(statement=draft, description='合成補發', amount=137)
+        after_adjustment = self.snapshot(draft)
+        retried = self.api.post(url, {**selection, 'allow_empty_draft': True}, format='json')
+        self.assertEqual((retried.status_code, retried.data['data']['id']), (200, draft.pk))
+        self.assertEqual(self.snapshot(draft), after_adjustment)
+        repeated = self.native(empty)
+        self.assertEqual((repeated['id'], repeated['total_amount']), (draft.pk, 137))
+        self.assertTrue(PayrollLine.objects.live().filter(pk=manual.pk, statement=draft).exists())
+
+        locked = self.statement(self.coach('qa-r3-single-locked'), status='paid')
+        original = self.snapshot(locked)
+        self.assertEqual(self.api.post(url, {
+            'coach': locked.coach_id, **self.params(), 'allow_empty_draft': True,
+        }, format='json').status_code, 400)
+        self.assertEqual(self.snapshot(locked), original)
+
+        # A lesson finishing between the preview and opt-in must go through normal confirmation.
+        finished = self.coach('qa-r3-finished-after-preview')
+        self.lesson(finished, day=END)
+        response = self.api.post(url, {'coach': finished.pk, **self.params(), 'allow_empty_draft': True}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(PayrollStatement.all_objects.filter(coach=finished).exists())
+        self.assertEqual(self.native(finished)['total_amount'], 2000)
+
+    def test_preview_separates_unfinished_only_across_years_without_creating_drafts(self):
+        start, end = date(2031, 12, 29), date(2032, 1, 3)
+        dec, jan = date(2031, 12, 31), date(2032, 1, 1)
+        unfinished = self.coach('qa-r3-unfinished')
+        _, shared_a = self.lesson(unfinished, day=dec, status='manually_assigned')
+        _, shared_b = self.lesson(unfinished, day=dec, status='manually_assigned')
+        self.lesson(unfinished, day=jan, status='manually_assigned')
+        template = CourseTemplate.objects.create(course_type=self.course_type, duration_hours=2, name='合成跨年共用課')
+        shared = SharedCourseClass.objects.create(
+            client=self.tenant, campus=self.campus, resort=self.north, template=template,
+            date=dec, start_time=time(9), end_time=time(11), status='ready',
+        )
+        Reservation.objects.filter(pk__in=(shared_a.reservation_id, shared_b.reservation_id)).update(shared_course_class=shared)
+        unfinished.campuses.set([self.other])
+
+        self.lesson(self.primary, day=dec)
+        self.lesson(self.primary, day=jan, status='manually_assigned')
+        referrer = self.coach('qa-r3-commission')
+        group, _ = self.lesson(self.primary, day=jan)
+        group.referral_user = referrer.user
+        group.save(update_fields=['referral_user'])
+        self.lesson(referrer, day=jan, status='manually_assigned')
+        for status in ('draft', 'paid'):
+            coach = self.coach(f'qa-r3-preview-{status}')
+            self.statement(coach, status=status, start=start, end=end)
+            self.lesson(coach, day=jan, status='manually_assigned')
+        outside = self.coach('qa-r3-outside', campus=self.other)
+        self.lesson(outside, campus=self.other, day=jan, status='manually_assigned')
+        foreign = self.coach('qa-r3-foreign', campus=self.foreign_campus)
+        self.lesson(foreign, campus=self.foreign_campus, day=jan, status='manually_assigned')
+        # A malformed cross-tenant assignment must not expose the coach under this tenant either.
+        self.lesson(foreign, day=jan, status='manually_assigned')
+        invalid = self.coach('qa-r3-invalid')
+        self.lesson(invalid, day=jan, status='cancelled')
+        self.lesson(invalid, day=start - timedelta(days=1), status='manually_assigned')
+        test_order, _ = self.lesson(invalid, day=dec, status='manually_assigned')
+        ReservationGroup.objects.filter(pk=test_order.pk).update(is_test=True)
+
+        before = list(PayrollStatement.all_objects.values())
+        result = self.api.get(PAYROLL + 'batch-candidates/', self.params(start=start, end=end))
+        self.assertEqual(result.status_code, 200)
+        preview = result.data['data']
+        eligible = {coach['id'] for coach in preview['list']}
+        self.assertTrue({self.primary.pk, referrer.pk}.issubset(eligible))
+        self.assertEqual(preview.get('unfinished'), [{'id': unfinished.pk, 'name': unfinished.name, 'count': 2}])
+        self.assertEqual(list(PayrollStatement.all_objects.values()), before)
+        batch = self.result_rows(self.batch_response('campus', **self.params(start=start, end=end)))
+        self.assertNotIn(unfinished.pk, [row.get('coach_id') for row in batch])
+        self.assertFalse(PayrollStatement.all_objects.filter(coach=unfinished).exists())
+
     def test_batch_and_single_cannot_expand_staff_campus_or_tenant(self):
         self.assertEqual(self.native(self.primary)['total_amount'], 2000)
         staff, _ = self.staff('qa-review-scoped', ['payroll_statements'], campus=self.other)
