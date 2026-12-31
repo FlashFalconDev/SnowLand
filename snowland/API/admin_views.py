@@ -103,7 +103,9 @@ from booking.capacity import (
     Slot, active_staff_link_holds, booking_slot, snapshot_slot_coaches, lock_booking_resources,
     reschedule_capacity_conflicts, slot_conflict_response,
 )
-from booking.staff_link_holds import create_holds, hold_conflicts, hold_slots_match, private_hold_slots, release_holds
+from booking.staff_link_holds import (
+    create_holds, hold_slots_match, plan_holds, private_hold_slots, release_holds, update_hold_expiration,
+)
 from booking.staff_link_snapshot import public_staff_cart_snapshot
 from booking.marketing_source import display_marketing_source
 from booking.schedule_publication import TAIPEI, visible_assignments
@@ -5545,9 +5547,10 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         # quoted total match what checkout will charge from the start.
         snapshot, preview = self._price_cart(StaffBookingLink(client=request.tenant), serializer)
         slots = []
+        transfers = []
         if choice and staff_booking_link_hold_enabled(request.tenant) and serializer.validated_data.get('is_active', True):
-            slots = self._hold_slots(serializer.validated_data['cart_snapshot'])
-            conflicts = hold_conflicts(request.tenant, slots)
+            slots = self._hold_slots(snapshot)
+            conflicts, transfers = plan_holds(request.tenant, slots)
             if conflicts:
                 return Response(slot_conflict_response(conflicts), status=409)
         link = serializer.save(
@@ -5555,7 +5558,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
             cart_snapshot=snapshot, quoted_total=preview['total'],
         )
         if slots:
-            create_holds(link, [(slot, resort) for slot, resort, _ in slots], request.user)
+            create_holds(link, slots, request.user, transfers=transfers)
         return Response(serializer.data, status=201, headers=self.get_success_headers(serializer.data))
 
     def _edit_serializer(self, request, link, *, partial=True):
@@ -5642,11 +5645,19 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         taking_hold = choice and staff_booking_link_hold_enabled(request.tenant)
         active = serializer.validated_data.get('is_active', True)
         new_slots = self._hold_slots(changes.get('cart_snapshot', link.cart_snapshot)) if taking_hold and active else []
+        transfers = []
         if taking_hold and active:
-            conflicts = hold_conflicts(request.tenant, new_slots, exclude_staff_link_id=link.pk)
+            conflicts, transfers = plan_holds(request.tenant, new_slots, exclude_staff_link_id=link.pk)
             if conflicts:
                 return Response(slot_conflict_response(conflicts), status=409)
-        replace_holds = taking_hold or choice is False or not active
+        transfer_version_changed = 'snapshot_version' in changes or (
+            serializer.validated_data.get('campus') not in (None, link.campus)
+        )
+        replace_holds = taking_hold or choice is False or not active or (
+            transfer_version_changed and link.capacity_holds.filter(
+                released_at__isnull=True, coach_transfer_until__isnull=False,
+            ).exists()
+        )
         holds = active_staff_link_holds(client_id=request.tenant.pk).filter(staff_link=link)
         if not replace_holds and 'cart_snapshot' in changes:
             existing = list(holds.select_related('course_template', 'resort'))
@@ -5657,12 +5668,10 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         if replace_holds:
             release_holds(link)
         elif 'expires_at' in serializer.validated_data:
-            # Use IDs to keep this a single-table UPDATE on MySQL.
-            hold_ids = list(holds.values_list('pk', flat=True))
-            link.capacity_holds.filter(pk__in=hold_ids).update(expires_at=serializer.validated_data['expires_at'])
+            update_hold_expiration(link, holds, serializer.validated_data['expires_at'])
         serializer.save(**changes)
         if new_slots:
-            create_holds(link, [(slot, resort) for slot, resort, _ in new_slots], request.user)
+            create_holds(link, new_slots, request.user, transfers=transfers)
         return Response({**serializer.data, 'price_preview': preview})
 
     @transaction.atomic

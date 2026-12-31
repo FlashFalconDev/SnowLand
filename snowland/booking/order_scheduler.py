@@ -122,7 +122,7 @@ def _new_parts(reservations, bookings, check):
     return parts
 
 
-def _occupancy(parts, tenant_id, check):
+def _occupancy(parts, tenant_id, check, *, exclude_staff_link_id=None):
     check()
     dates = {day for part in parts for day in part.days}
     coach_ids = {coach.pk for part in parts for coach in part.coaches}
@@ -133,7 +133,9 @@ def _occupancy(parts, tenant_id, check):
     for coach_id, day, start, end in occupied.iterator():
         check()
         busy[coach_id].append((day, start, end))
-    for coach_id, slot in held_coach_slots(client_id=tenant_id, dates=dates):
+    for coach_id, slot in held_coach_slots(
+        client_id=tenant_id, dates=dates, exclude_staff_link_id=exclude_staff_link_id,
+    ):
         check()
         if coach_id in coach_ids:
             busy[coach_id].append(slot)
@@ -210,14 +212,14 @@ def _fixed_coach_entries(group_ids, exclude_reservation_ids=()):
     return entries
 
 
-def _solve(parts, tenant_id, check, fixed=None):
+def _solve(parts, tenant_id, check, fixed=None, *, exclude_staff_link_id=None, solution_allowed=None):
     """替各單位挑教練。
 
     硬限制（規則 1A）：每張訂單的教練順序最多換一次、同一天同一位；fixed 是同單已排定、不在這次範圍的堂次
     （若它們本身已經違規就不當限制，以免整張單永遠排不進去）。在符合限制的候選裡，依序比較：
     換教練次數、雪場是否同、是否待確認教練、整季公平（#210）、每週負荷。
     """
-    busy = _occupancy(parts, tenant_id, check)
+    busy = _occupancy(parts, tenant_id, check, exclude_staff_link_id=exclude_staff_link_id)
     released_ids = {part.reservation.pk for part in parts}
     origin_ids = set(live_origins().filter(booking__reservation_id__in=released_ids)
                      .values_list('booking__reservation_id', flat=True))
@@ -305,6 +307,8 @@ def _solve(parts, tenant_id, check, fixed=None):
                 if workload + remaining_cost >= best_score[5]:
                     return
         if depth == len(order):
+            if solution_allowed is not None and not solution_allowed(assignments):
+                return
             best, best_score = assignments.copy(), score
             return
         index = order[depth]

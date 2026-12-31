@@ -1436,6 +1436,8 @@ const messages: Record<string, { en: string; ja: string }> = {
   "系統正在依照日期、時段、雪場與課程條件比對教練。": { en: "Checking instructors for your dates, times, resort and lesson.", ja: "日程・時間帯・スキー場・レッスン条件に合うインストラクターを確認しています。" },
   "需確認": { en: "Confirmation required", ja: "要確認" },
   "指定此教練需經客服確認後才成立，可能依實際行程調整。": { en: "This instructor request needs staff confirmation and may change with availability.", ja: "この指名はスタッフの確認後に確定します。実際の日程により変更される場合があります。" },
+  '結帳時再確認教練時段': { en: 'Instructor availability is checked again at checkout.', ja: 'お申し込み時にインストラクターの空き状況を再確認します。' },
+  '預約處理時間較久。可在不更改內容的情況下再次送出，確認同一筆訂單。': { en: 'Booking is taking longer than expected. Submit the same details again to check the same order.', ja: '予約の処理に時間がかかっています。同じ内容で再送信すると、同じ予約の結果を確認できます。' },
   "正在載入開放課程": { en: "Loading available lessons", ja: "予約可能なレッスンを読み込み中" },
   "系統正在確認這個雪場目前可預約的課程。": { en: "Checking lessons currently available at this resort.", ja: "このスキー場で現在予約できるレッスンを確認しています。" },
   "目前沒有開放預約的課程，請返回選擇其他雪場或課程類型。": { en: "No lessons are available. Go back and choose another resort or lesson type.", ja: "予約可能なレッスンがありません。戻って別のスキー場またはレッスン種別をお選びください。" },
