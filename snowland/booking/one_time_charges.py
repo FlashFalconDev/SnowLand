@@ -82,7 +82,8 @@ def recorded_equipment(bookings):
 
 def amended_allocations(reservation, old, lessons, item, *, event, designated_changed):
     """Refresh verified financial shares and preserve the same identities on ordinary edits."""
-    if all(row.one_time_charge_allocations is None for row in old.values()):
+    coverage = item.get('original_equipment_coverage')
+    if not coverage and all(row.one_time_charge_allocations is None for row in old.values()):
         return {}
     before = {row.pk: row.one_time_charge_allocations or [] for row in old.values()}
     existing_designations = {entry['key']: entry for entries in before.values() for entry in entries
@@ -115,9 +116,13 @@ def amended_allocations(reservation, old, lessons, item, *, event, designated_ch
         'equipment': item['equipment'],
         'need_equipment': item['equipment'] in ('assistDuringCourse', 'purchaseAssistanceTime'),
         'equipment_assistance_time_slot_id': item['equipment_assistance_time_slot_id'],
-        'equipment_assistance_time_label': reservation.equipment_assistance_time_label,
+        'equipment_assistance_time_label': item.get('equipment_assistance_time_label', reservation.equipment_assistance_time_label),
     }
-    if not previous_services:
+    if coverage:
+        anchor = coverage['booking_id']
+        entry = charge_entry(reservation, 'assistance', 0)
+        previous_services = [(anchor, {**entry, 'included_addon': coverage['addon_fee']})]
+    elif not previous_services:
         previous_services = [(lessons[0].pk, charge_entry(reservation, 'assistance', 0, event=event))]
     _, remainder = divmod(item['equipment_fee'], len(previous_services))
     amount_each = item['equipment_fee'] // len(previous_services)
@@ -139,6 +144,8 @@ def amended_allocations(reservation, old, lessons, item, *, event, designated_ch
         if item['equipment'] != service['equipment'] or (
                 item['equipment_assistance_time_slot_id'] != service['equipment_assistance_time_slot_id']):
             service = details
+            if entry.get('included_addon'):
+                entry = charge_entry(reservation, 'assistance', entry['rank'], event=event)
         entry = {**entry, 'service': service,
                  'amount': entry['amount'] if unchanged_amount and 'amount' in entry else amount_each + (index < remainder)}
         records[anchor].append(entry)
