@@ -2546,7 +2546,7 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
     def get_insurance_qualification(self, obj, *, dates=None):
         from booking.insurance_eligibility import member_insurance_eligibility
 
-        return member_insurance_eligibility(obj, dates=dates)[0]
+        return member_insurance_eligibility(obj, dates=dates, cutoff=self._insurance_cutoff_date(obj))[0]
 
     def get_insurance_id_needs_review(self, obj):
         return self.context['request'].tenant.internal_code == 'snowland' and not insurance_id_ready(obj.insurance_data)
@@ -2575,10 +2575,16 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
         from booking.lesson_member_origins import evidence_dates
         return evidence_dates(obj)
 
-    def get_insurance_cutoff_error(self, obj, *, dates=None):
+    def _insurance_cutoff_date(self, obj):
+        cutoff = self.context.get('insurance_cutoff')
+        if cutoff is not None:
+            return cutoff
         if not hasattr(self, '_insurance_cutoff'):
             self._insurance_cutoff = insurance_cutoff_date(obj.reservation.group.client)
-        if insurance_intake_closed(obj, self._insurance_cutoff, dates=dates):
+        return self._insurance_cutoff
+
+    def get_insurance_cutoff_error(self, obj, *, dates=None):
+        if insurance_intake_closed(obj, self._insurance_cutoff_date(obj), dates=dates):
             return INSURANCE_CUTOFF_MESSAGE
         return ''
 

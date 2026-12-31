@@ -4616,7 +4616,8 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             # most course days from that tab's calendar.
             return Response({'code': 400, 'msg': self.PAGING_REQUIRED_MSG, 'error': 'paging_required'},
                             status=status.HTTP_400_BAD_REQUEST)
-        context = {**self.get_serializer_context(), 'insurance_access': insurance_record_access(request), 'waiver_documents': {}}
+        context = {**self.get_serializer_context(), 'insurance_access': insurance_record_access(request),
+                   'waiver_documents': {}, 'insurance_cutoff': insurance_cutoff_date(request.tenant)}
         scoped_rows, status_rows, filtered_rows, rows = self._filtered_summaries(request, context)
         course_date = self._course_date_param(request)
         snowland = request.tenant.internal_code == 'snowland'
@@ -4743,7 +4744,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         # Extra days belong to the whole order, so its dates ignore the viewer's list filters.
         class_dates = order_class_dates(list(orders))
         extra_days = extra_days_by_order(list(orders), class_dates)
-        cutoff = insurance_cutoff_date(self.request.tenant)
+        cutoff = context['insurance_cutoff']
         addable = {order_id: addable_days(class_dates.get(order_id, set()), cutoff) for order_id in orders}
         locked = locked_order_ids([order_id for order_id in orders if addable[order_id] or extra_days.get(order_id)])
         for order_id, summary in orders.items():

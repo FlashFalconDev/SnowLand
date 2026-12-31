@@ -3,11 +3,12 @@ from datetime import date, time, timedelta
 from io import StringIO
 
 from django.test import SimpleTestCase, TestCase
+from django.utils import timezone
 
-from API.tests_insurance_identity import ADMIN_URL, MEMBER_URL, NATIONAL, InsuranceIdentityFixtures, document_data
+from API.tests_insurance_identity import ADMIN_URL, MEMBER_URL, NATIONAL, NEW_RESIDENT, InsuranceIdentityFixtures, document_data
 from API.tests_insurance_ledger import premium_data
 from Client.models import Client, SiteContent
-from booking.insurance_cutoff import insurance_cutoff_date
+from booking.insurance_cutoff import INSURANCE_INTAKE_STARTED, insurance_cutoff_date
 from booking.insurance_eligibility import evaluate_insurance_eligibility
 from booking.insurance_ledger import append_entry
 from booking.models import Booking, InsuranceLedgerEntry, InsurancePrepaidAccount, MemberDetail
@@ -22,9 +23,11 @@ class InsuranceQualificationTests(SimpleTestCase):
             ('2012-02-29', date(2027, 3, 1), 'eligible'),
         ):
             with self.subTest(birth=birth, lesson=lesson):
-                self.assertEqual(evaluate_insurance_eligibility({
-                    **document_data(NATIONAL), 'birth_date': birth,
-                }, lesson, 'pending')['reason'], expected)
+                data = {**document_data(NATIONAL), 'birth_date': birth}
+                self.assertEqual(evaluate_insurance_eligibility(data, lesson, 'pending', cutoff=lesson)['reason'], expected)
+                self.assertEqual(evaluate_insurance_eligibility(
+                    data, lesson, 'pending', cutoff=lesson - timedelta(days=1),
+                )['reason'], 'eligible')
 
     def test_missing_inputs_need_review_and_a_known_exclusion_still_applies(self):
         lesson = date(2026, 12, 7)
@@ -57,6 +60,77 @@ class InsuranceQualificationApiTests(InsuranceIdentityFixtures, TestCase):
 
     def form(self):
         return self.site.get(MEMBER_URL).json()['pre_course_forms'][0]
+
+    def test_only_future_minors_still_inside_intake_appear_in_the_list_and_export(self):
+        for name, offset in (('QA Past Minor', -5), ('QA At Cutoff Minor', 0), ('QA Open Minor', 7)):
+            reservation = self.member.reservation.group.reservations.create()
+            day = insurance_cutoff_date(self.tenant) + timedelta(days=offset)
+            Booking.objects.create(reservation=reservation, date=day, start_time=time(9), end_time=time(12))
+            MemberDetail.objects.create(
+                reservation=reservation, insurance_completed_at=timezone.now(),
+                insurance_data={'full_name': name, 'birth_date': day.replace(year=day.year - 14, day=1).isoformat(),
+                                **document_data(NATIONAL)},
+            )
+
+        records = self.admin.get(ADMIN_URL, {'page_size': 100}).data['data']['list']
+        self.assertEqual([row['member_name'] for row in records if row['member_name'].endswith('Minor')],
+                         ['QA Open Minor'])
+        result = self.admin.get(ADMIN_URL, {'export': 'csv'})
+        export = list(csv.reader(StringIO(result.content.decode('utf-8-sig'))))
+        self.assertEqual([(row[0], row[5]) for row in export[1:] if row[0].endswith('Minor')],
+                         [('QA Open Minor', '符合')])
+
+    def test_minor_with_old_intake_trace_is_not_reminded_after_course_or_cutoff(self):
+        self.owner.email = 'qa-owner@example.test'
+        self.owner.save(update_fields=['email'])
+        self.member.pre_course_answers = {INSURANCE_INTAKE_STARTED: True}
+        self.member.insurance_data = {'full_name': 'QA Minor', 'birth_date': '2020-01-01'}
+        self.member.save(update_fields=['pre_course_answers', 'insurance_data'])
+        past = self.lesson(-5)
+        self.lesson()
+        url = self.detail_url + 'reminder/'
+        self.assertEqual(self.admin.get(url, {'field': 'insurance'}).status_code, 409)
+        self.assertEqual(self.admin.get(url, {'field': 'waiver'}).status_code, 200)
+        self.assertTrue(self.form()['insurance_cutoff_error'])
+        past.date = insurance_cutoff_date(self.tenant)
+        past.save(update_fields=['date'])
+        self.assertEqual(self.admin.get(url, {'field': 'insurance'}).status_code, 409)
+        past.is_deleted = True
+        past.save(update_fields=['is_deleted'])
+        preview = self.admin.get(url, {'field': 'insurance'})
+        self.assertEqual(preview.status_code, 200, preview.data)
+        self.assertEqual(preview.data['data']['recipient_email'], 'qa-owner@example.test')
+        self.assertFalse(self.form()['insurance_completed'])
+
+    def test_a_minor_with_a_resident_certificate_can_complete_the_normal_form(self):
+        day = self.lesson().date
+        fields = {
+            'birth_date': day.replace(year=day.year - 14, day=1).isoformat(),
+            'waiver_signer_role': 'guardian', 'guardian_name': 'QA guardian',
+            'guardian_relationship': 'QA parent', 'guardian_id_number': NATIONAL[1],
+        }
+        partial = self.save(fields)
+        self.assertEqual(partial.status_code, 200, partial.data)
+        self.assertFalse(partial.data['insurance_completed'])
+        saved = self.save({**fields, **document_data(NEW_RESIDENT), 'insurance_residency': 'resident'})
+        self.assertEqual(saved.status_code, 200, saved.data)
+        self.assertEqual(saved.data['insurance_eligibility']['reason'], 'eligible')
+        self.assertTrue(saved.data['insurance_completed'])
+        self.member.refresh_from_db()
+        self.assertEqual(self.member.insurance_processing_status, 'pending')
+
+    def test_a_minor_nonresident_can_save_pre_course_data_without_insurance(self):
+        day = self.lesson().date
+        result = self.save({
+            'birth_date': day.replace(year=day.year - 14, day=1).isoformat(),
+            'insurance_residency': 'non_resident', 'emergency_contact': 'QA contact', 'emergency_phone': 'QA phone',
+            'waiver_signer_role': 'guardian', 'guardian_name': 'QA guardian', 'guardian_relationship': 'QA parent',
+        })
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertEqual(result.data['insurance_eligibility']['reason'], 'non_resident')
+        self.assertEqual(self.form()['insurance_data']['insurance_residency'], 'non_resident')
+        self.member.refresh_from_db()
+        self.assertIsNone(self.member.insurance_completed_at)
 
     def test_reference_date_uses_earliest_live_lesson_including_past_days(self):
         early = self.lesson(-3)
@@ -144,7 +218,7 @@ class InsuranceQualificationApiTests(InsuranceIdentityFixtures, TestCase):
         self.assertEqual(incomplete.status_code, 200, incomplete.data)
         self.assertFalse(self.form()['insurance_completed'])
 
-    def test_csv_and_console_default_skip_both_exclusions_but_keep_reviews_and_history(self):
+    def test_csv_and_console_exclude_nonresidents_and_manual_blocks_but_keep_minors_and_reviews(self):
         lesson = self.lesson()
         minor = lesson.date.replace(year=lesson.date.year - 14).isoformat()
         for name, data, processing in (
@@ -165,8 +239,8 @@ class InsuranceQualificationApiTests(InsuranceIdentityFixtures, TestCase):
             self.assertEqual(result[0], ['學員', '訂單編號', '校區', '課程日期', '投保進度', '投保資格', '加保日'])
             return {item[0]: item[5] for item in result[1:] if item[0].startswith('QA ')}
 
-        visible = {'QA eligible': '符合', 'QA review': '待核對', 'QA historical': '資格需人工核對（已有投保紀錄）'}
-        excluded = {'QA underage': '不投保：未滿 15 歲', 'QA nonresident': '不投保：非台灣居民', 'QA manual': '不投保：人工標記'}
+        visible = {'QA eligible': '符合', 'QA underage': '待核對', 'QA review': '待核對', 'QA historical': '待核對'}
+        excluded = {'QA nonresident': '不投保：非台灣居民', 'QA manual': '不投保：人工標記'}
         self.assertEqual(rows('0'), visible)
         self.assertEqual(rows('1'), {**visible, **excluded})
         filters = {'include_ineligible': '1', 'processing_status': 'ineligible', 'page_size': 100}
