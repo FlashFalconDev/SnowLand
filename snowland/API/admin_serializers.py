@@ -433,6 +433,14 @@ class SiteContentAdminSerializer(serializers.ModelSerializer):
                     attrs.get('image_url',getattr(self.instance,'image_url','')))
             except ValueError as exc:
                 raise serializers.ValidationError({'metadata':str(exc)})
+        if location in ('guides.articles', 'guides.article-pages', 'guides.packing') and location == previous_location:
+            previous_metadata = getattr(self.instance, 'metadata', {}) or {}
+            if 'guide_blocks' in previous_metadata and ('guide_blocks' not in metadata or 'blocks' in metadata):
+                # An older Console writes legacy blocks while passing through rich metadata.
+                metadata = {**metadata, 'guide_blocks': previous_metadata['guide_blocks']}
+                if 'cover_caption' in previous_metadata:
+                    metadata['cover_caption'] = previous_metadata['cover_caption']
+                attrs['metadata'] = metadata
         if location == 'guides.articles':
             from Client.article_pages import validate_guide_article
             try:
@@ -442,7 +450,11 @@ class SiteContentAdminSerializer(serializers.ModelSerializer):
         if location == 'guides.packing' or (location == 'guides.article-pages' and (external_id == 'packing-checklist' or isinstance(metadata, dict) and 'article' in metadata)):
             from Client.article_pages import validate_article_metadata
             try:
-                attrs['metadata'] = validate_article_metadata(metadata, attrs.get('status', getattr(self.instance, 'status', 'draft')) == 'active')
+                attrs['metadata'] = validate_article_metadata(
+                    metadata, attrs.get('status', getattr(self.instance, 'status', 'draft')) == 'active',
+                    previous_metadata=self.instance.metadata if location == previous_location else None,
+                    data=attrs,
+                )
             except ValueError as exc:
                 raise serializers.ValidationError({'metadata': str(exc)})
         if content_type == 'page' and location in ('photography.winter', 'photography.summer'):
