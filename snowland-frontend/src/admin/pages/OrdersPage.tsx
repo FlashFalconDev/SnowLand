@@ -41,6 +41,7 @@ import GroupMergeDialog from '../components/GroupMergeDialog'
 import GroupMemberOriginsDialog from '../components/GroupMemberOriginsDialog'
 import { previewGroupMemberReconciliation, confirmGroupMemberReconciliation, fetchGroupMemberOrigins, type GroupMemberPair, type GroupMemberReconcilePreview, type GroupMemberOrigin } from '../api/orders'
 import GroupSplitDialog from '../components/GroupSplitDialog'
+import SplitCoachSubstitution from '../components/SplitCoachSubstitution'
 import OrderRevisionReason from '../components/OrderRevisionReason'
 import { groupMergeErrorMessage, type GroupMergeChoice } from '../groupMerge'
 import { BULK_RESCHEDULE_LIMIT, filtersFromList, hasBulkReschedulable, mergeRetryResult, retrySelection, selectOrderPage, toggleOrderSelection } from '../bulkReschedule'
@@ -1259,6 +1260,21 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
     },
     onError: (error) => notify.error(getOrderResponseMessage(error) || '更新失敗'),
   })
+  const substitutionMutation = useMutation({
+    mutationFn: ({ reservationId, coachId, expectedCoachId, reason }: {
+      reservationId: number; coachId: number; expectedCoachId: number; reason: string
+    }) => updateOrder(order.id, { action: 'save', reservation_updates: [{
+      reservation_id: reservationId, coach_id: coachId,
+      substitution: { expected_coach_id: expectedCoachId, reason },
+    }] }),
+    onSuccess: (result) => {
+      qc.invalidateQueries({ queryKey: ['admin', 'orders'] })
+      qc.invalidateQueries({ queryKey: ['admin', 'bookings'] })
+      notify.success(result.msg)
+      setEditing(false)
+    },
+    onError: (error) => notify.error(getOrderResponseMessage(error) || '改派未儲存，請重新核對訂單。'),
+  })
   const firstR = order.reservations[0]
   const statusPill = getOrderStatusPill(order.reservations)
   const paymentPill = getPaymentPill(order)
@@ -1479,6 +1495,9 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
             const originalCoachId = importDesignation ? importDesignation.coach_id : r.preferred_coach_id
             const canChangeCourse = canEdit && !['completed', 'cancelled', 'deleted'].includes(r.status) && !r.shared_course_class_id
             const canEditCourse = canChangeCourse && editing
+            const substitution = r.split_coach_substitution
+            const canSubstitute = canEditCourse && substitution?.allowed
+            const designationLabel = substitution?.is_substitute ? '代班教練' : '客人指定'
             const canComplete = canEdit && !editing && order.payment_status === 'paid' &&
               ['auto_assigned', 'manually_assigned', 'form_filled'].includes(r.status) &&
               Boolean(r.preferred_coach_id) && r.bookings.length > 0 &&
@@ -1530,15 +1549,18 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
                 <div className="flex justify-between"><span className="text-gray-500">能力等級</span><span className="text-gray-900 dark:text-white">{formatAbilityLevel(r.ability_level)}</span></div>
                 <div className="flex justify-between items-center">
                   <span className="text-gray-500">教練</span>
-                  {canEditCourse && isStudentSpecifiedCoach ? (
+                  {canEditCourse && (isStudentSpecifiedCoach || canSubstitute) ? (
                     <div className="text-right">
                       <div className="flex flex-wrap items-center justify-end gap-2">
                         <span className="text-gray-900 dark:text-white">{r.preferred_coach || '尚未排定'}</span>
-                        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-900/40 dark:text-amber-200">
-                          客人指定
-                        </span>
+                        {(isStudentSpecifiedCoach || substitution?.is_substitute) &&
+                          <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-900/40 dark:text-amber-200">
+                            {designationLabel}
+                          </span>}
                       </div>
-                      <p className="mt-1 text-[11px] text-gray-500 dark:text-gray-400">此處無法更換客人指定的教練</p>
+                      {!canSubstitute && <p className="mt-1 text-[11px] text-gray-500 dark:text-gray-400">
+                        {substitution?.reason || '此處無法更換客人指定的教練'}
+                      </p>}
                     </div>
                   ) : canEditCourse ? (
                     <select
@@ -1567,18 +1589,23 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
                   ) : (
                     <div className="flex flex-wrap items-center justify-end gap-2">
                       <span className="text-gray-900 dark:text-white">{r.preferred_coach || (isStudentSpecifiedCoach ? '尚未排定' : '不指定')}</span>
-                      {isStudentSpecifiedCoach && (
+                      {(isStudentSpecifiedCoach || substitution?.is_substitute) && (
                         <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-900/40 dark:text-amber-200">
-                          客人指定
+                          {designationLabel}
                         </span>
                       )}
                     </div>
                   )}
                 </div>
-                {canChangeCourse && isStudentSpecifiedCoach && <p className="rounded bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+                {canSubstitute && <SplitCoachSubstitution key={r.preferred_coach_id} reservation={r}
+                  busy={substitutionMutation.isPending || saveMutation.isPending} hasOtherEdits={hasOrderChanges}
+                  onConfirm={(coachId, expectedCoachId, reason) => substitutionMutation.mutate({
+                    reservationId: r.id, coachId, expectedCoachId, reason,
+                  })}/>}
+                {canChangeCourse && isStudentSpecifiedCoach && !substitution && <p className="rounded bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900 dark:bg-amber-950 dark:text-amber-200">
                   {editing && '先結束排課編輯。'}到「修改課程／人數與差額」，將「客人是否指定教練？」改成「不指定」，填寫原因，預覽後儲存。要改派已談妥的教練，儲存後到「修改排課」選人。客人若要指定新教練，可直接在改課視窗改選。
                 </p>}
-                {canEditCourse && !isStudentSpecifiedCoach && <OrderCoachAvailability reservation={r} />}
+                {canEditCourse && (!isStudentSpecifiedCoach || canSubstitute) && <OrderCoachAvailability reservation={r} />}
                 <div className="flex justify-between"><span className="text-gray-500">語言</span><span className="text-gray-900 dark:text-white">{LANGUAGE_LABEL[r.language] || r.language || '未填寫'}</span></div>
                 {r.equipment_assistance_time_label && (
                   <div className="flex justify-between"><span className="text-gray-500">裝備協助時段</span><span className="text-gray-900 dark:text-white">{r.equipment_assistance_time_label}</span></div>
@@ -1776,14 +1803,14 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
               {canEdit && <p className="w-full text-xs leading-6 text-gray-500 dark:text-gray-400">改成「不指定」後，只儲存會移除教練並等待排課，不會在背景立即重排；要立即安排請按「儲存並 AI 排課」。未修改的已排課程會保留。</p>}
               <button
                 onClick={() => { resetOrderEdits(); setEditing(false) }}
-                disabled={saveMutation.isPending}
+                disabled={saveMutation.isPending || substitutionMutation.isPending}
                 className="min-h-11 px-4 py-2 bg-white dark:bg-gray-700 border border-gray-300 dark:border-gray-600 text-sm font-medium text-gray-700 dark:text-gray-300 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-600 disabled:opacity-50"
               >
                 取消
               </button>
               <button
                 onClick={() => saveMutation.mutate('save')}
-                disabled={saveMutation.isPending || !hasOrderChanges || Boolean(invalidBooking) || Boolean(postingDateError) || (requiresJpyReceipt&&!jpyReceiptConfirmed)}
+                disabled={saveMutation.isPending || substitutionMutation.isPending || !hasOrderChanges || Boolean(invalidBooking) || Boolean(postingDateError) || (requiresJpyReceipt&&!jpyReceiptConfirmed)}
                 className="min-h-11 px-4 py-2 bg-white dark:bg-gray-700 border border-[#8b5cf6] text-sm font-medium rounded-lg hover:bg-[#8b5cf6]/5 disabled:opacity-50 flex items-center gap-2"
                 style={{ color: PRIMARY }}
               >
@@ -1792,7 +1819,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
               </button>
               {canEdit && <button
                 onClick={() => saveMutation.mutate('schedule')}
-                disabled={saveMutation.isPending || (!hasOrderChanges && !canScheduleUnassigned) || Boolean(invalidBooking) || Boolean(postingDateError) || (requiresJpyReceipt&&!jpyReceiptConfirmed)}
+                disabled={saveMutation.isPending || substitutionMutation.isPending || (!hasOrderChanges && !canScheduleUnassigned) || Boolean(invalidBooking) || Boolean(postingDateError) || (requiresJpyReceipt&&!jpyReceiptConfirmed)}
                 className="min-h-11 px-4 py-2 text-white text-sm font-medium rounded-lg hover:opacity-90 disabled:opacity-50 flex items-center gap-2"
                 style={{ backgroundColor: PRIMARY }}
               >

@@ -1,4 +1,4 @@
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta
 from random import Random
 from threading import Barrier, Thread
 from unittest.mock import patch
@@ -758,6 +758,218 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         })
         self.assertEqual(prices.status_code, 200, prices.data)
         self.assertEqual(prices.data['data']['coaches'], {})
+
+    def substitute_split_coach(self, reservation, original, replacement, reason='QA 原教練無法接課'):
+        return self.api.put(self.url, {'action': 'save', 'reservation_updates': [{
+            'reservation_id': reservation.pk, 'coach_id': replacement.pk,
+            'substitution': {'expected_coach_id': original.pk, 'reason': reason},
+        }]}, format='json')
+
+    def test_substitute_keeps_already_published_award_and_pays_new_coach_hours_and_assistance(self):
+        from Coach.payroll import calculate_payroll_statement
+        from Coach.payroll_review import publish_statement
+        from booking.operations import record_order_revision
+
+        self.set_fees((1000, 1000, 0), designated=True, assistance=True)
+        moved = self.split(self.second, equipment=self.second)
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+        record_order_revision(self.group, user=self.actor, reason='QA 原組完課',
+                              completed_reservation_id=self.reservation.pk)
+        first = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+            period_start=self.booking.date, period_end=self.third.date)
+        PayrollStatement.objects.filter(pk=first.pk).update(settlement_snapshot={
+            'base_amount': first.total_amount, 'base_net_amount': first.total_amount,
+            'net_amount': first.total_amount, 'rate': '1',
+        })
+        publish_statement(first, self.third.date + timedelta(days=1))
+        self.assertEqual((first.course_pay, first.specified_fees, first.assistance_pay), (8000, 500, 0))
+
+        self.alpha.employment_end = self.booking.date
+        self.alpha.save(update_fields=['employment_end'])
+        CoachPayRule.objects.filter(coach=self.beta).update(hourly_rate=1600)
+        moved.refresh_from_db()
+        self.second.refresh_from_db()
+        price = (moved.coach_fee, moved.equipment_rental_fee, moved.payment_amount)
+        allocations = self.second.one_time_charge_allocations
+        received = list(self.group.payments.values())
+        response = self.substitute_split_coach(moved, self.alpha, self.beta)
+
+        self.assertEqual(response.status_code, 200, response.data)
+        moved.refresh_from_db()
+        self.second.refresh_from_db()
+        self.assertEqual((moved.preferred_coach_id, moved.is_preferred_coach), (self.beta.pk, True))
+        self.assertEqual((moved.coach_fee, moved.equipment_rental_fee, moved.payment_amount), price)
+        self.assertEqual(self.second.one_time_charge_allocations, allocations)
+        self.assertEqual(list(self.group.payments.values()), received)
+        Reservation.objects.filter(pk=moved.pk).update(status='completed')
+        record_order_revision(self.group, user=self.actor, reason='QA 代班完課', completed_reservation_id=moved.pk)
+        second = calculate_payroll_statement(coach=self.beta, campus=self.campus,
+            period_start=self.booking.date, period_end=self.third.date)
+        self.assertEqual((second.course_pay, second.specified_fees, second.assistance_pay), (6400, 0, 800))
+
+    def test_substitute_who_finishes_first_gets_the_original_designation_award(self):
+        from Coach.payroll import calculate_payroll_statement
+        from booking.operations import record_order_revision
+
+        self.set_fees((1000, 1000, 0), designated=True, assistance=True)
+        moved = self.split(self.second, equipment=self.second)
+        self.alpha.availability_status = 'unavailable'
+        self.alpha.save(update_fields=['availability_status'])
+        response = self.substitute_split_coach(moved, self.alpha, self.beta)
+        self.assertEqual(response.status_code, 200, response.data)
+        for reservation in (moved, self.reservation):
+            Reservation.objects.filter(pk=reservation.pk).update(status='completed')
+            record_order_revision(self.group, user=self.actor, reason='QA 完課', completed_reservation_id=reservation.pk)
+
+        first = calculate_payroll_statement(coach=self.beta, campus=self.campus,
+            period_start=self.booking.date, period_end=self.third.date)
+        later = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+            period_start=self.booking.date, period_end=self.third.date)
+        self.assertEqual((first.course_pay, first.specified_fees, first.assistance_pay), (4000, 500, 500))
+        self.assertEqual((later.course_pay, later.specified_fees, later.assistance_pay), (8000, 0, 0))
+
+    def test_substitution_blocks_current_coach_started_lesson_and_scheduling_lock(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        self.alpha.refresh_from_db()
+        before = self.state()
+        response = self.substitute_split_coach(moved, self.alpha, self.beta)
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertIn('原教練仍在職', str(response.data['detail']))
+        self.assertEqual(self.state(), before)
+
+        self.alpha.availability_status = 'unavailable'
+        self.alpha.save(update_fields=['availability_status'])
+        response = self.substitute_split_coach(moved, self.alpha, self.beta, ' ')
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(self.state(), before)
+        Reservation.objects.filter(pk=moved.pk).update(scheduling_locked=True)
+        before = self.state()
+        response = self.substitute_split_coach(moved, self.alpha, self.beta)
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertIn('已鎖定排課', str(response.data['detail']))
+        self.assertEqual(self.state(), before)
+
+        Reservation.objects.filter(pk=moved.pk).update(scheduling_locked=False)
+        Booking.objects.filter(pk=self.second.pk).update(date=timezone.localdate() - timedelta(days=2))
+        before = self.state()
+        response = self.substitute_split_coach(moved, self.alpha, self.beta)
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertIn('已有堂次開始上課', str(response.data['detail']))
+        self.assertEqual(self.state(), before)
+
+    def test_substitution_keeps_normal_qualification_and_conflict_checks(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        self.alpha.availability_status = 'unavailable'
+        self.alpha.save(update_fields=['availability_status'])
+        for reason in ('course_type', 'schedule_conflict', 'campus_mismatch'):
+            with self.subTest(reason=reason), transaction.atomic():
+                if reason == 'course_type':
+                    CoachCourseLevel.objects.filter(coach=self.beta, course_type=self.kind).delete()
+                elif reason == 'campus_mismatch':
+                    self.beta.campuses.remove(self.campus)
+                else:
+                    self.second.refresh_from_db()
+                    competing = Reservation.objects.create(group=self.group, resort=self.resort,
+                        preferred_coach=self.beta, course_type=self.kind, status='manually_assigned')
+                    Booking.objects.create(reservation=competing, date=self.second.date,
+                        start_time=self.second.start_time, end_time=self.second.end_time, is_scheduled=True)
+                before = self.state()
+                response = self.substitute_split_coach(moved, self.alpha, self.beta)
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertIn(reason, response.data['reason_codes'])
+                self.assertEqual(self.state(), before)
+                transaction.set_rollback(True)
+
+    def test_substitution_to_third_coach_preserves_both_audit_versions(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        self.alpha.availability_status = 'unavailable'
+        self.alpha.save(update_fields=['availability_status'])
+        gamma = self.coach()
+        first = self.substitute_split_coach(moved, self.alpha, self.beta, 'QA 原教練停收')
+        self.assertEqual(first.status_code, 200, first.data)
+
+        self.beta.user = User.objects.create_user('qa-substitute-retired', is_active=False)
+        self.beta.save(update_fields=['user'])
+        stale = self.substitute_split_coach(moved, self.alpha, gamma)
+        self.assertEqual(stale.status_code, 409, stale.data)
+        self.assertIn('原授課教練已變更', str(stale.data['detail']))
+        second = self.substitute_split_coach(moved, self.beta, gamma, 'QA 代班帳號已停用')
+        self.assertEqual(second.status_code, 200, second.data)
+        moved.refresh_from_db()
+        self.assertEqual(moved.preferred_coach_id, gamma.pk)
+
+        versions = OrderRevision.objects.filter(group=self.group, snapshot__has_key='coach_substitution').order_by('version')
+        entries = [version.snapshot['coach_substitution'] for version in versions]
+        self.assertEqual([version.created_by_id for version in versions], [self.actor.pk, self.actor.pk])
+        self.assertEqual([(entry['original_designated_coach_id'], entry['previous_coach_id'],
+                           entry['replacement_coach_id'], entry['reason']) for entry in entries], [
+            (self.alpha.pk, self.alpha.pk, self.beta.pk, 'QA 原教練停收'),
+            (self.alpha.pk, self.beta.pk, gamma.pk, 'QA 代班帳號已停用'),
+        ])
+        for entry in entries:
+            self.assertEqual((entry['actor_id'], entry['booking_ids']), (self.actor.pk, [self.second.pk]))
+            self.assertIsNotNone(datetime.fromisoformat(entry['recorded_at']).utcoffset())
+
+    def test_unsplit_order_retains_existing_manual_transfer_and_cannot_use_special_substitution(self):
+        self.set_fees()
+        self.alpha.availability_status = 'unavailable'
+        self.alpha.save(update_fields=['availability_status'])
+        before = self.state()
+        special = self.substitute_split_coach(self.reservation, self.alpha, self.beta)
+        self.assertEqual(special.status_code, 409, special.data)
+        self.assertIn('只有曾經拆組', str(special.data['detail']))
+        self.assertEqual(self.state(), before)
+        existing = self.api.put(self.url, {'action': 'save', 'reservation_updates': [{
+            'reservation_id': self.reservation.pk, 'coach_id': self.beta.pk,
+        }]}, format='json')
+        self.assertEqual(existing.status_code, 200, existing.data)
+        self.reservation.refresh_from_db()
+        self.assertEqual((self.reservation.preferred_coach_id, self.reservation.status, self.reservation.payment_amount),
+                         (self.beta.pk, 'manually_assigned', 30000))
+        self.assertFalse(OrderRevision.objects.filter(group=self.group, snapshot__has_key='coach_substitution').exists())
+
+    def test_substitution_uses_order_edit_permission_and_waits_for_passive_coach(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        self.alpha.user = User.objects.create_user('qa-inactive-original', is_active=False)
+        self.alpha.save(update_fields=['user'])
+        coach_user = User.objects.create_user('qa-passive-substitute')
+        coach_user.userprofile.is_coach = True
+        coach_user.userprofile.save(update_fields=['is_coach'])
+        self.beta.user = coach_user
+        self.beta.availability_status = 'passive'
+        self.beta.save(update_fields=['user', 'availability_status'])
+
+        operator = User.objects.create_user('qa-substitution-editor')
+        membership = TenantStaffMembership.objects.create(client=self.tenant, user=operator, role='assistant',
+            is_manager=True, all_campuses=True, admin_permissions=['order_view'])
+        self.api.force_authenticate(operator)
+        self.assertNotIn('split_coach_substitution', str(self.api.get(self.url).data))
+        denied = self.substitute_split_coach(moved, self.alpha, self.beta)
+        self.assertEqual(denied.status_code, 403, denied.data)
+
+        membership.admin_permissions = ['order_view', 'order_edit']
+        membership.save(update_fields=['admin_permissions'])
+        detail = self.api.get(self.url)
+        self.assertEqual(detail.status_code, 200, detail.data)
+        options = next(row for row in detail.data['data']['reservations'] if row['id'] == moved.pk)
+        self.assertTrue(options['split_coach_substitution']['allowed'])
+        self.assertNotIn(self.alpha.pk, [row['id'] for row in options['available_coaches']])
+        self.assertTrue(next(row for row in options['available_coaches'] if row['id'] == self.beta.pk)['requires_confirmation'])
+
+        response = self.substitute_split_coach(moved, self.alpha, self.beta)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertIn('等待教練接受', response.data['msg'])
+        moved.refresh_from_db()
+        self.assertEqual(moved.status, 'pending_coach_confirmation')
+        self.api.force_authenticate(coach_user)
+        accepted = self.api.post(f'/api/admin/snowland/coach/confirm/{moved.pk}/', {'action': 'accept'}, format='json')
+        self.assertEqual(accepted.status_code, 200, accepted.data)
+        moved.refresh_from_db()
+        self.assertEqual(moved.status, 'manually_assigned')
 
     def test_split_keeps_employment_warning_without_suggesting_designation_removal(self):
         self.set_fees((1000, 1000, 0), designated=True)
