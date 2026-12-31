@@ -15,9 +15,14 @@ for (const language of ['zh-Hant', 'en', 'ja']) {
     [{ ...weather, temperatureC: NaN }, 'missing']]) {
     assert.equal(weatherState('kamui', data, now), state);
     const html = renderToStaticMarkup(React.createElement(Weather, { resortSlug: 'kamui', weather: data }));
+    if (state === 'missing') {
+      assert.equal(html, '');
+      continue;
+    }
     assert.equal(html.includes('-8 °C'), state === 'ready');
     assert.equal(html.includes('Synthetic QA only'), state === 'ready');
     assert.ok(html.includes('role="status"') && !html.includes('<iframe'));
+    assert.equal(html.includes('aria-busy="true"'), state === 'loading');
   }
 }
 

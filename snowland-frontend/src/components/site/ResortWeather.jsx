@@ -22,9 +22,10 @@ export function weatherState(resortSlug, weather, now = Date.now()) {
 export default function ResortWeather({ resortSlug, weather }) {
   const { t, locale } = useSiteLocale();
   const state = weatherState(resortSlug, weather);
+  if (state === 'missing') return null;
+
   const messages = {
     loading: '天氣預報載入中。',
-    missing: '目前沒有可提供的天氣預報。',
     expired: '天氣預報已過期，目前沒有有效資料。',
     failed: '天氣預報暫時無法載入。',
   };
