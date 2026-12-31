@@ -1,6 +1,7 @@
 from copy import deepcopy
 from html import escape
 from html.parser import HTMLParser
+import re
 from Coursekit.models import CourseCategory, CourseTemplate, CourseType
 from .recruitment_models import RecruitmentForm
 from .translation_models import SiteTranslation
@@ -100,6 +101,78 @@ def content_text(row, visit, *, include_body=True):
                     if isinstance(source, str) and source.strip():
                         items[position] = visit(f'{base}.items.{position}', f'清單 {index} · 項目 {position + 1}', source)
 
+    def formatted_runs(values, path, label, legacy_key=None, legacy_lines=True):
+        if not isinstance(values, list) or not values:
+            return
+        if not all(isinstance(run, dict) and isinstance(run.get('text'), str) for run in values):
+            return
+        legacy_source = None
+        if legacy_key:
+            legacy_source = ''.join(run['text'] for run in values)
+            legacy_translation = {'text': legacy_source}
+            legacy_field = text_lines if legacy_lines else field
+            legacy_field(legacy_translation, 'text', legacy_key, label)
+            if len(values) == 1:
+                values[0]['text'] = legacy_translation['text']
+                return
+        changed = False
+        for index, run in enumerate(values, 1):
+            source = run['text']
+            text_lines(run, 'text', f'{path}.{index}', f'{label} · 文字 {index}')
+            changed |= run['text'] != source
+        if legacy_key and not changed and legacy_translation['text'] != legacy_source:
+            # A previous whole-line translation can still be displayed when the source
+            # was only split by adding formatting. Segment translations take precedence.
+            values[:] = [{'text': legacy_translation['text']}]
+
+    def formatted_list(entries, path, label, legacy_base=None):
+        if not isinstance(entries, list):
+            return
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                continue
+            item_key = f'{path}.{index}'
+            old_key = f'{legacy_base}.items.{index}' if legacy_base else None
+            formatted_runs(entry.get('runs'), item_key + '.runs', f'{label} · 項目 {index + 1}', old_key, legacy_lines=False)
+            groups = entry.get('lists')
+            if isinstance(groups, list):
+                for group, nested in enumerate(groups, 1):
+                    if isinstance(nested, dict):
+                        formatted_list(nested.get('entries'), f'{item_key}.lists.{group}', label)
+
+    def formatted_blocks(values):
+        if not isinstance(values, list):
+            return
+        labels = {'heading': '標題', 'paragraph': '段落', 'highlight': '重點段落', 'image': '圖片', 'list': '清單', 'table': '表格'}
+        for index, item in enumerate(values, 1):
+            if not isinstance(item, dict) or not isinstance(item.get('type'), str) or item['type'] not in labels:
+                continue
+            block_id = item.get('id') if isinstance(item.get('id'), str) else str(index)
+            path = f'guide.blocks.{block_id}'
+            match = re.fullmatch(r'legacy-(\d{1,3})', block_id)
+            legacy_base = f'blocks.{int(match[1]) + 1}' if match else None
+            kind = item['type']
+            label = f'{labels[kind]} {index}'
+            if kind == 'image':
+                alt_source = item.get('alt')
+                field(item, 'alt', f'{legacy_base or path}.alt', f'{label} · 替代文字')
+                caption_source = item.get('caption')
+                field(item, 'caption', f'{path}.caption', f'{label} · 圖說')
+                if legacy_base and caption_source and caption_source == alt_source == item.get('caption'):
+                    item['caption'] = item.get('alt')
+            elif kind == 'list':
+                formatted_list(item.get('entries'), path + '.entries', label, legacy_base)
+            elif kind == 'table':
+                rows = item.get('rows')
+                if isinstance(rows, list):
+                    for row_index, cells in enumerate(rows, 1):
+                        if isinstance(cells, list):
+                            for column, cell in enumerate(cells, 1):
+                                formatted_runs(cell, f'{path}.rows.{row_index}.{column}', f'{label} · 第 {row_index} 列第 {column} 欄')
+            else:
+                old_key = 'body' if block_id == 'legacy-body' else f'{legacy_base}.text' if legacy_base else None
+                formatted_runs(item.get('runs'), path + '.runs', label, old_key)
+
     result = deepcopy(row)
     for key, label in CONTENT_FIELDS.items():
         if key == 'body':
@@ -112,7 +185,11 @@ def content_text(row, visit, *, include_body=True):
         return result
 
     if include_body:
-        blocks(metadata.get('blocks'), 'blocks')
+        if metadata.get('blocks_version') == 2:
+            formatted_blocks(metadata.get('blocks', []))
+            field(metadata, 'cover_caption', 'guide.cover_caption', '封面圖說')
+        else:
+            blocks(metadata.get('blocks'), 'blocks')
         if isinstance(metadata.get('answer_html'), str):
             parser = ArticleText(visit, 'faq.answer')
             parser.feed(metadata['answer_html'])

@@ -85,6 +85,14 @@ class ArticleImageUploadTests(TestCase):
         self.assertTrue(put['Key'].startswith(f'article-images/{self.tenant.pk}/'))
         self.assertEqual(response.data['data']['url'], f'https://cdn.example.test/images/{put["Key"]}')
 
+    @override_settings(ARTICLE_IMAGE_BUCKET='', COACH_PHOTO_PUBLIC_BASE_URL='https://existing-cdn.example.test')
+    @patch('API.article_image_storage.boto3.client')
+    def test_bucket_fallback_uses_existing_public_origin_when_article_base_is_empty(self, s3):
+        response = self.api.post(self.upload_url, {'image': self.picture()}, format='multipart')
+        self.assertEqual(response.status_code, 200, response.data)
+        key = s3.return_value.put_object.call_args.kwargs['Key']
+        self.assertEqual(response.data['data']['url'], f'https://existing-cdn.example.test/{key}')
+
     @override_settings(ARTICLE_IMAGE_BUCKET='', COACH_PHOTO_BUCKET='')
     @patch('API.article_image_storage.boto3.client')
     def test_unconfigured_upload_leaves_manual_urls_working(self, s3):

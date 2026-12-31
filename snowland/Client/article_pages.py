@@ -143,7 +143,8 @@ def _guide_v2_blocks_have_text(blocks):
         if not isinstance(block, dict) or not isinstance(block.get('type'), str) or block['type'] not in fields:
             raise ValueError('文章包含不支援的正文區塊')
         kind = block['type']
-        if set(block) - fields[kind] - {'type', 'id'} or not isinstance(block.get('id', ''), str):
+        block_id = block.get('id', '')
+        if set(block) - fields[kind] - {'type', 'id'} or not isinstance(block_id, str) or len(block_id) > 100:
             raise ValueError('文章區塊欄位格式不正確')
         if kind in ('heading', 'paragraph', 'highlight'):
             if kind == 'heading' and (type(block.get('level')) is not int or not 2 <= block['level'] <= 6):

@@ -34,6 +34,10 @@ const word = parseGuidePaste(`<!--StartFragment--><h1 class="MsoNormal">標題</
 assert.equal(word.blocks[0].level, 2)
 assert.deepEqual(plain(word.blocks[2].rows), [[[ { text: '合併儲存格' } ], [ { text: '費用' } ]], [[], [ { text: '1,000', bold: true } ]]])
 assert.ok(!guideBlocksText(word.blocks).includes('不應出現'))
+const titledTable = parseGuidePaste('<table><caption>價目表</caption><tr><td><p>第一段</p>\n  <p>第二段</p></td></tr></table>', '')
+assert.deepEqual(plain(titledTable.blocks.map(block => block.type)), ['paragraph', 'table'])
+assert.equal(titledTable.blocks[0].runs[0].text, '價目表')
+assert.equal(titledTable.blocks[1].rows[0][0][0].text, '第一段\n第二段')
 const wordList = parseGuidePaste(`<p class="MsoHeading2">裝備</p>
 <p style="mso-list:l0 level1 lfo1"><span style="mso-list:Ignore">1. </span>外層</p>
 <p style="mso-list:l0 level2 lfo1"><span style="mso-list:Ignore">• </span>內層</p>
@@ -46,6 +50,7 @@ const wordpress = parseGuidePaste(`<div class="entry-content"><h3>雪場</h3><p>
   <blockquote><p>注意</p></blockquote><figure><img src="https://outside.example/image" onerror="alert(1)"></figure></div>`, '')
 assert.deepEqual(plain(wordpress.blocks.map(block => block.type)), ['heading', 'paragraph', 'highlight'])
 assert.ok(!JSON.stringify(wordpress.blocks).includes('outside.example'))
+assert.equal(wordpress.discardedImages, true)
 
 const sheet = parseGuidePaste('<google-sheets-html-origin><table><tbody><tr><td>品項</td><td>價格</td></tr><tr><td>課程</td><td>0</td></tr></tbody></table></google-sheets-html-origin>', '品項\t價格\n課程\t0')
 assert.deepEqual(plain(sheet.blocks.map(block => block.type)), ['table'])
@@ -57,6 +62,7 @@ assert.deepEqual(plain(excel.blocks[0].rows), [
   [[{ text: '三' }], [{ text: '0' }], []],
 ])
 assert.throws(() => parseGuidePaste('', Array(26).fill('欄').join('\t')), /25 欄/)
+assert.throws(() => parseGuidePaste('', Array(101).fill('一\t二').join('\n')), /100 列/)
 assert.ok(safeGuideUrl('mailto:hello@example.test', true))
 for (const url of ['javascript:alert(1)', '//outside.example', '/\\outside.example', 'https://bad\thost']) assert.ok(!safeGuideUrl(url, true))
 
@@ -64,4 +70,5 @@ const legacy = { blocks: [{ type: 'paragraph', text: '<b>純文字</b>' }, { typ
 assert.equal(readGuideBlocks(legacy)[0].runs[0].text, '<b>純文字</b>')
 assert.equal(readGuideBlocks(legacy)[1].caption, '舊圖說')
 assert.deepEqual(Object.keys(legacy), ['blocks'])
+assert.equal(readGuideBlocks({ ...legacy, article: { html: '<p>原版全文</p>' } }).length, 0)
 console.log('PASS guide article paste: Word, Docs, WordPress, Sheets, Excel, safe links, and legacy blocks')

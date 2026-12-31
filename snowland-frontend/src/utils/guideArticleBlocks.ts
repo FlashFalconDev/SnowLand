@@ -49,13 +49,18 @@ export function firstGuideImage(blocks: GuideBlock[]): string {
 // Read either generation. Conversion is persisted only after an explicit body edit.
 export function readGuideBlocks(metadata: Record<string, unknown>, body = ''): GuideBlock[] {
   if (metadata.blocks_version === GUIDE_BLOCKS_VERSION && Array.isArray(metadata.blocks)) return metadata.blocks
+  // Imported HTML was rendered on its own. Old CMS fields may contain unused copy of its cover or body.
+  if (metadata.article && typeof metadata.article === 'object') return []
   if (!Array.isArray(metadata.blocks)) return body ? [{ type: 'paragraph', id: 'legacy-body', runs: plainRuns(body) }] : []
   return metadata.blocks.flatMap((block, index): GuideBlock[] => {
     if (!block || typeof block !== 'object') return []
     const id = `legacy-${index}`
     if (block.type === 'paragraph') return [{ id, type: 'paragraph', runs: plainRuns(block.text) }]
     if (block.type === 'heading') return [{ id, type: 'heading', level: block.level === 3 ? 3 : 2, runs: plainRuns(block.text) }]
-    if (block.type === 'image') return [{ id, type: 'image', src: String(block.src || ''), alt: String(block.alt || ''), caption: String(block.alt || '') }]
+    if (block.type === 'image') {
+      const alt = typeof block.alt === 'string' ? block.alt : ''
+      return [{ id, type: 'image', src: typeof block.src === 'string' ? block.src : '', alt, caption: alt }]
+    }
     if (block.type === 'list' && Array.isArray(block.items)) {
       return [{ id, type: 'list', ordered: Boolean(block.ordered), entries: block.items.length ? block.items.map((item: unknown) => ({ runs: plainRuns(item) })) : [{ runs: [] }] }]
     }
@@ -79,7 +84,7 @@ export function guideBlocksText(blocks: GuideBlock[]): string {
 const ignoredTags = new Set(['SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'EMBED', 'SVG', 'MATH', 'FORM', 'BUTTON', 'INPUT', 'TEMPLATE', 'NOSCRIPT'])
 type ParseState = { unsafeLinks: boolean }
 
-export function readGuideRuns(nodes: Iterable<Node>, state: ParseState = { unsafeLinks: false }): GuideRun[] {
+export function readGuideRuns(nodes: Iterable<Node>, state: ParseState = { unsafeLinks: false }, clipboard = false): GuideRun[] {
   const runs: GuideRun[] = []
   const append = (text: string, bold?: true, href?: string) => {
     if (!text) return
@@ -88,7 +93,15 @@ export function readGuideRuns(nodes: Iterable<Node>, state: ParseState = { unsaf
     else runs.push({ text, ...(bold && { bold }), ...(href && { href }) })
   }
   const read = (node: Node, bold?: true, href?: string) => {
-    if (node.nodeType === 3) { append(node.textContent || '', bold, href); return }
+    if (node.nodeType === 3) {
+      let text = node.textContent || ''
+      if (clipboard) {
+        text = text.replace(/[\t\r\n ]+/g, ' ')
+        if (!runs.length || /[ \n]$/.test(runs[runs.length - 1].text)) text = text.replace(/^ /, '')
+      }
+      append(text, bold, href)
+      return
+    }
     if (node.nodeType !== 1) return
     const element = node as HTMLElement
     if (ignoredTags.has(element.tagName)) return
@@ -101,18 +114,23 @@ export function readGuideRuns(nodes: Iterable<Node>, state: ParseState = { unsaf
       href = safeGuideUrl(value, true) ? value : undefined
       if (!href) state.unsafeLinks = true
     }
-    if (element.tagName === 'DIV' && runs.length && !runs[runs.length - 1].text.endsWith('\n')) append('\n', bold, href)
+    const previous = runs[runs.length - 1]
+    if ((element.tagName === 'DIV' || clipboard && element.tagName === 'P') && previous && !previous.text.endsWith('\n')) {
+      if (clipboard) previous.text = previous.text.replace(/ +$/, '')
+      append('\n', bold, href)
+    }
     for (const child of element.childNodes) read(child, isBold, href)
   }
   for (const node of nodes) read(node)
-  return runs
+  if (clipboard && runs.length) runs[runs.length - 1].text = runs[runs.length - 1].text.replace(/ +$/, '')
+  return runs.filter(run => run.text)
 }
 
 function readList(element: Element, state: ParseState, depth = 1): GuideList {
   const entries = Array.from(element.children).filter(child => child.tagName === 'LI').map(item => {
     const children = Array.from(item.childNodes)
     const isList = (node: Node) => ['UL', 'OL'].includes((node as Element).tagName)
-    const runs = readGuideRuns(children.filter(node => !isList(node)), state)
+    const runs = readGuideRuns(children.filter(node => !isList(node)), state, true)
     const lists = depth < 8 ? children.filter(isList).map(node => readList(node as Element, state, depth + 1)) : []
     return { runs, ...(lists.length && { lists }) }
   })
@@ -127,7 +145,7 @@ function readWordListItem(element: HTMLElement, state: ParseState) {
   if (!marker) return undefined
   const ordered = /^\s*(?:\d+|[a-z]+)[.)]/i.test(marker.textContent || '')
   marker.remove()
-  return { level: Number(level[1]), ordered, entry: { runs: readGuideRuns(element.childNodes, state) } }
+  return { level: Number(level[1]), ordered, entry: { runs: readGuideRuns(element.childNodes, state, true) } }
 }
 
 function readTable(table: HTMLTableElement, state: ParseState): GuideRun[][][] {
@@ -140,7 +158,7 @@ function readTable(table: HTMLTableElement, state: ParseState): GuideRun[][][] {
       while (rows[index][column]) column++
       const end = column + cell.colSpan
       if (end > GUIDE_TABLE_COLUMNS) throw new Error('表格最多 25 欄，請分成多張表貼上。')
-      rows[index][column] = readGuideRuns(cell.childNodes, state)
+      rows[index][column] = readGuideRuns(cell.childNodes, state, true)
       const last = Math.min(rows.length, index + (cell.rowSpan || rows.length))
       for (let y = index; y < last; y++) {
         for (let x = column; x < end; x++) rows[y][x] ??= []
@@ -172,25 +190,28 @@ function readTsv(text: string): GuideRun[][][] | undefined {
   }
   if (field || rows[rows.length - 1].length) rows[rows.length - 1].push(field)
   else rows.pop()
+  if (rows.length > GUIDE_TABLE_ROWS) throw new Error('表格最多 100 列，請分成多張表貼上。')
   const width = Math.max(0, ...rows.map(row => row.length))
   if (width < 2) return undefined
-  if (rows.length > GUIDE_TABLE_ROWS || width > GUIDE_TABLE_COLUMNS) throw new Error('表格最多 100 列、25 欄，請分成多張表貼上。')
+  if (width > GUIDE_TABLE_COLUMNS) throw new Error('表格最多 25 欄，請分成多張表貼上。')
   return rows.map(row => Array.from({ length: width }, (_, column) => plainRuns(row[column])))
 }
 
 export function parseGuidePaste(html: string, text: string) {
   const blocks: GuideBlock[] = []
   const state = { unsafeLinks: false }
+  let discardedImages = false
   if (html) {
     // Template contents are inert, including images and embedded resources.
     const template = document.createElement('template')
     template.innerHTML = html
+    discardedImages = Boolean(template.content.querySelector('img'))
     const structuralTags = 'p,h1,h2,h3,h4,h5,h6,ul,ol,table,blockquote,div,section,article,header,footer,main'
     const walk = (nodes: Iterable<Node>) => {
       let inline: Node[] = []
       let wordLists: GuideList[] = []
       const paragraph = () => {
-        const runs = readGuideRuns(inline, state)
+        const runs = readGuideRuns(inline, state, true)
         if (guideRunsText(runs).trim()) blocks.push({ ...makeGuideBlock('paragraph'), type: 'paragraph', runs })
         inline = []
       }
@@ -227,18 +248,23 @@ export function parseGuidePaste(html: string, text: string) {
         wordLists = []
         const wordHeading = tag === 'P' ? /\bMsoHeading([1-5])\b/i.exec(element.className) : null
         if (tag === 'TABLE') {
-          const rows = readTable(element as HTMLTableElement, state)
+          const table = element as HTMLTableElement
+          if (table.caption) {
+            const runs = readGuideRuns(table.caption.childNodes, state, true)
+            if (guideRunsText(runs).trim()) blocks.push({ ...makeGuideBlock('paragraph'), type: 'paragraph', runs })
+          }
+          const rows = readTable(table, state)
           if (rows.length) blocks.push({ ...makeGuideBlock('table'), type: 'table', rows })
         } else if (tag === 'OL' || tag === 'UL') {
           blocks.push({ ...makeGuideBlock('list'), type: 'list', ...readList(element, state) })
         } else if (/^H[1-6]$/.test(tag) || wordHeading) {
           const level = wordHeading ? Number(wordHeading[1]) + 1 : Math.max(2, Number(tag[1]))
-          blocks.push({ ...makeGuideBlock('heading'), type: 'heading', level, runs: readGuideRuns(node.childNodes, state) })
+          blocks.push({ ...makeGuideBlock('heading'), type: 'heading', level, runs: readGuideRuns(node.childNodes, state, true) })
         } else if (tag === 'BLOCKQUOTE') {
-          blocks.push({ ...makeGuideBlock('highlight'), type: 'highlight', runs: readGuideRuns(node.childNodes, state) })
+          blocks.push({ ...makeGuideBlock('highlight'), type: 'highlight', runs: readGuideRuns(node.childNodes, state, true) })
         } else if (element.querySelector(structuralTags) || tag !== 'P') walk(node.childNodes)
         else {
-          const runs = readGuideRuns(node.childNodes, state)
+          const runs = readGuideRuns(node.childNodes, state, true)
           if (guideRunsText(runs).trim()) blocks.push({ ...makeGuideBlock('paragraph'), type: 'paragraph', runs })
         }
       }
@@ -251,5 +277,5 @@ export function parseGuidePaste(html: string, text: string) {
     if (rows) blocks.push({ ...makeGuideBlock('table'), type: 'table', rows })
   }
   if (blocks.length > 500) throw new Error('一次最多貼上 500 個正文區塊，請分次貼上。')
-  return { blocks, ...state }
+  return { blocks, discardedImages, ...state }
 }

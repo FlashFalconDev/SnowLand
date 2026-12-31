@@ -111,7 +111,12 @@ export default function GuideBlocksEditor({ blocks, onChange, images }: { blocks
     setNotice('')
     try {
       const pasted = parseGuidePaste(html, text)
-      if (pasted.unsafeLinks) setNotice('已移除不安全的連結網址，連結文字已保留。')
+      const notices = []
+      if (pasted.unsafeLinks) notices.push('已移除不安全的連結網址，連結文字已保留。')
+      if (pasted.discardedImages || Array.from(event.clipboardData.files).some(file => file.type.startsWith('image/'))) {
+        notices.push('剪貼簿內的圖片請用「新增圖片」上傳，或貼上圖片網址。')
+      }
+      setNotice(notices.join(' '))
       const [first] = pasted.blocks
       if (inline && pasted.blocks.length === 1 && first.type === 'paragraph') {
         insertGuideRuns(first.runs)

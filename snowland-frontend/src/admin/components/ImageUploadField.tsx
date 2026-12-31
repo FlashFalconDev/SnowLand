@@ -58,7 +58,7 @@ export default function ImageUploadField({ id, name, value, onChange, upload, up
   return <div className="space-y-2">
     <div className="flex items-center gap-3">
       <div className="flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-gray-100 text-xs text-gray-400 dark:bg-gray-700">
-        {current && !broken ? <img key={current} src={current} alt="照片預覽" className={fieldLabel ? 'h-full w-full object-cover' : 'h-full w-full coach-photo'} onError={() => setBroken(true)} /> : '無預覽'}
+        {current && !broken ? <img key={current} src={current} alt="照片預覽" className="h-full w-full coach-photo" onError={() => setBroken(true)} /> : '無預覽'}
       </div>
       {(upload || uploadUnavailable) && <div className="min-w-0 flex-1">
         <input ref={fileRef} type="file" accept={IMAGE_TYPES.join(',')} aria-label={fieldLabel ? `上傳${fieldLabel}` : '選擇照片檔案'} aria-describedby={uploadUnavailable ? `${id}-upload-status` : undefined} disabled={!upload || progress !== null} onChange={handleFile} className="block w-full text-sm text-gray-700 dark:text-gray-300" />

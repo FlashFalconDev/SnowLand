@@ -41,5 +41,6 @@ def upload_article_image(upload, *, tenant_id):
         raise ArticleImageUnavailable('圖片上傳失敗，請稍後重試，或先貼上圖片網址。') from exc
 
     host = f'{bucket}.s3.{region}.amazonaws.com' if region else f'{bucket}.s3.amazonaws.com'
-    base = settings.ARTICLE_IMAGE_PUBLIC_BASE_URL or f'https://{host}'
+    coach_base = settings.COACH_PHOTO_PUBLIC_BASE_URL if not settings.ARTICLE_IMAGE_BUCKET else ''
+    base = settings.ARTICLE_IMAGE_PUBLIC_BASE_URL or coach_base or f'https://{host}'
     return f'{base.rstrip("/")}/{key}'
