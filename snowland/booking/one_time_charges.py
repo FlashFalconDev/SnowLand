@@ -422,7 +422,13 @@ def owned_charges(bookings, coach, *, include_history=False):
     return owners, history
 
 
-def select_owned_charges(sources, claimed, visible, coach):
+def _charge_candidate_order(candidate):
+    booking, entry = candidate
+    return (getattr(booking, 'charge_completion_version', None) or float('inf'),
+            entry.get('priority', 0), entry['rank'], booking.pk)
+
+
+def select_owned_charges(sources, claimed, visible, coach, *, period_candidates=None):
     from Coach.payroll import lesson_pay_rules
 
     lesson_choices = {}
@@ -432,16 +438,19 @@ def select_owned_charges(sources, claimed, visible, coach):
             continue
         completed = [(row, entry) for row, entry in candidates
                      if row.reservation.status == 'completed' and row.reservation.preferred_coach_id]
-        candidates = sorted(completed or candidates, key=lambda pair: (
-            getattr(pair[0], 'charge_completion_version', None) or float('inf'),
-            pair[1].get('priority', 0), pair[1]['rank'], pair[0].pk,
-        ))
+        candidates = sorted(completed or candidates, key=_charge_candidate_order)
         owner, entry = candidates[0]
         if owner.reservation.preferred_coach_id is None:
             continue
         if owner.reservation.preferred_coach_id != coach.pk:
             continue
-        lesson_choices[key, entry['kind']] = [row for row, _ in candidates if row.reservation_id == owner.reservation_id]
+        # The payroll period can move the line to another lesson in the winning group.
+        # It cannot make a different group the owner of the same charge.
+        if period_candidates is not None:
+            candidates = sorted(period_candidates.get(key, ()), key=_charge_candidate_order)
+        lessons = [row for row, _ in candidates if row.reservation_id == owner.reservation_id]
+        if lessons:
+            lesson_choices[key, entry['kind']] = lessons
     courses = {row.pk: row for (key, kind), rows in lesson_choices.items() if kind == 'specified' for row in rows}
     rules = lesson_pay_rules(courses.values(), coach) if courses else {}
     for (key, kind), rows in lesson_choices.items():
@@ -494,7 +503,8 @@ def validate_charge_publication(statement):
     if claimed.keys() & keys:
         raise ValueError('這筆指定費或裝備協助已由其他薪資單送出，請重新計算草稿。')
 
-    owned = select_owned_charges(payable, claimed, {line.booking_id for line in submitted}, statement.coach)
+    owned = select_owned_charges(sources, claimed, {line.booking_id for line in submitted}, statement.coach,
+                                 period_candidates=payable)
     lessons = {}
     for line in submitted:
         key = line.metadata['charge_key']

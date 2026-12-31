@@ -222,7 +222,7 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
     sources = payroll_sources(bookings)
     claimed = published_charge_records(sources, coach.client_id)
     payable = period_charge_candidates(sources, period_start, period_end)
-    recorded = select_owned_charges(payable, claimed, {row.pk for row in bookings}, coach)
+    recorded = select_owned_charges(sources, claimed, {row.pk for row in bookings}, coach, period_candidates=payable)
     service_anchors = {(row.pk, key): entry['service_booking'] for key, candidates in payable.items()
                        for row, entry in candidates if 'service_booking' in entry}
     cross_month_keys = {key for key, candidates in sources.items()
