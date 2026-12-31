@@ -407,7 +407,12 @@ export type PayrollUnfinishedCoach = { id: number; name: string; count: number }
 
 export async function fetchPayrollCandidates(period: PayrollPeriod) {
   const response = await adminApi.get('/payroll-statements/batch-candidates/', { params: period }) as unknown as
-    DetailResponse<{ list: { id: number; name: string }[]; locked_coach_ids: number[]; unfinished: PayrollUnfinishedCoach[] }>
+    DetailResponse<{
+      list: { id: number; name: string }[]
+      locked_coach_ids: number[]
+      paid_coach_ids?: number[]
+      unfinished: PayrollUnfinishedCoach[]
+    }>
   return response.data
 }
 

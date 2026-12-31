@@ -209,6 +209,7 @@ type PayrollReview = {
   campusName: string
   periods: string[]
   eligibleCount: number
+  alreadyPaid?: boolean
   emptyDraft?: true
   unfinished?: PayrollUnfinishedCoach[]
 }
@@ -369,13 +370,16 @@ function PayrollPanel() {
         return
       }
       const eligibleCount = preview.list.filter(coach => coachIds.includes(coach.id)).length
-      const emptyDraft = !form.all && coachIds.length === 1 && eligibleCount === 0
+      const singleCoach = !form.all && coachIds.length === 1
+      const alreadyPaid = singleCoach && preview.paid_coach_ids?.includes(coachIds[0]) === true
+      const emptyDraft = singleCoach && !alreadyPaid && eligibleCount === 0
         && Array.isArray(preview.locked_coach_ids) && !preview.locked_coach_ids.includes(coachIds[0])
       setReview({
         input: { ...period, mode: 'coaches', coach_ids: coachIds },
         campusName: activeCampuses.find(campus => campus.id === period.campus)?.name ?? '',
         periods: [period.period_start + '～' + period.period_end],
         eligibleCount,
+        alreadyPaid,
         emptyDraft: emptyDraft || undefined,
         unfinished: form.all ? preview.unfinished : undefined,
       })
@@ -467,11 +471,12 @@ function PayrollPanel() {
         <div className="space-y-1 text-sm">
           <p>校區：{review.campusName}</p>
           {review.periods.map(value => <p key={value}>期間：{value}</p>)}
-          {review.emptyDraft ? <p>這位本期沒有可結算項目，仍要開空白草稿嗎？</p> : <>
+          {review.alreadyPaid && <p>這位教練在所選校區與期間的薪資單已發放，將略過。</p>}
+          {!review.alreadyPaid && (review.emptyDraft ? <p>這位本期沒有可結算項目，仍要開空白草稿嗎？</p> : <>
             <p>{review.input.mode === 'drafts' ? '已選草稿' : '本期符合'} {review.eligibleCount} {review.input.mode === 'drafts' ? '張' : '位'}</p>
             {review.input.mode === 'coaches' && review.input.coach_ids.length !== review.eligibleCount &&
               <p>已選 {review.input.coach_ids.length} 位。沒有可結算項目的教練會列為略過。</p>}
-          </>}
+          </>)}
         </div>
         <div className="flex justify-end gap-3">
           <button type="button" className="min-h-11 rounded border px-3" onClick={() => setReview(null)}>取消</button>
@@ -483,8 +488,8 @@ function PayrollPanel() {
       {progress && <p role="status" className="text-sm">已完成 {progress.complete}／{progress.total}</p>}
       {runError && <p role="alert" className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-800 dark:bg-red-950 dark:text-red-300">{runError}</p>}
     </div>}
-    {unfinished.length > 0 && <section className={cardClass} aria-label="僅有未標記完課" aria-live="polite">
-      <h2 className="mb-2 font-semibold">僅有未標記完課</h2>
+    {unfinished.length > 0 && <section className={cardClass} aria-labelledby="payroll-unfinished-title" aria-live="polite">
+      <h2 id="payroll-unfinished-title" className="mb-2 font-semibold">僅有未標記完課，所以沒算進來</h2>
       <ul className="space-y-1 text-sm">
         {unfinished.map(coach => <li key={coach.id}>{coach.name} · 未標記完課 {coach.count} 堂</li>)}
       </ul>

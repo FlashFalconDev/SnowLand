@@ -119,8 +119,9 @@ def payroll_preview(campus, start, end):
     candidates = payroll_candidates(campus, start, end)
     locked = list(PayrollStatement.objects.live().filter(
         campus=campus, coach__client_id=campus.client_id, period_start=start, period_end=end,
-    ).exclude(status='draft').order_by('coach_id').values_list('coach_id', flat=True))
-    included = {coach.pk for coach in candidates} | set(locked)
+    ).exclude(status='draft').order_by('coach_id').values_list('coach_id', 'status'))
+    locked_ids = [coach_id for coach_id, _ in locked]
+    included = {coach.pk for coach in candidates} | set(locked_ids)
     rows = _unfinished_lessons(_period_lessons(campus, start, end)).filter(
         reservation__preferred_coach__client_id=campus.client_id,
     ).exclude(reservation__preferred_coach_id__in=included).order_by(
@@ -136,7 +137,8 @@ def payroll_preview(campus, start, end):
 
     return {
         'list': [{'id': coach.pk, 'name': coach.name} for coach in candidates],
-        'locked_coach_ids': locked,
+        'locked_coach_ids': locked_ids,
+        'paid_coach_ids': [coach_id for coach_id, status in locked if status == 'paid'],
         'unfinished': [{'id': coach_id, 'name': name, 'count': len(lessons)}
                        for (coach_id, name), lessons in outstanding.items()],
     }
