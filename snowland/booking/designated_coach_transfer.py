@@ -27,6 +27,10 @@ TRANSFER_UNAVAILABLE = '所選教練的時段已變更，請重新選擇教練�
 TRANSFER_PLAN_SECONDS = 2
 
 
+class PreviewDayTimedOut(ReoptimizationTimedOut):
+    """A calendar day used its share of the request's transfer budget."""
+
+
 @dataclass
 class CoachTransfer:
     reservation: Reservation
@@ -70,12 +74,19 @@ class CoachTransferPlanner:
         self.preview = preview
         self.parts = {}
         self.availability = None
-        self.check = check if check is not None else _deadline_check(monotonic() + TRANSFER_PLAN_SECONDS)
+        self.deadline = monotonic() + TRANSFER_PLAN_SECONDS
+        self.check = check if check is not None else _deadline_check(self.deadline)
         self.timed_out = False
         self.demand_index = None
+        self.waiting_groups_by_demand = {}
+        self.waiting_window_baselines = {}
         self.whole_demand_baselines = {}
+        self.preview_days = set()
+        self.preview_day_budget = None
+        self.preview_day_spent = defaultdict(float)
 
     def load_conflicts(self, coach_ids, dates):
+        dates = set(dates)
         direct = coach_occupancy_bookings(set(coach_ids) | {0}).filter(date__in=dates).values('reservation_id')
         eligible = movable_assignments(ignore_private_order_emails=True).filter(
             pk__in=direct, group__client=self.tenant, group__is_test=False, group__is_deleted=False,
@@ -91,7 +102,8 @@ class CoachTransferPlanner:
         )
         self.occupancy = defaultdict(list)
         for reservation_id, coach_id, day, start, end in self.availability.occupied:
-            self.occupancy[coach_id].append((reservation_id, day, start, end))
+            if day in dates:
+                self.occupancy[coach_id].append((reservation_id, day, start, end))
         self.busy = self.availability.busy()
         group_ids = {row.group_id for row in reservations} | {0}
         self.fixed = _fixed_coach_entries(group_ids, with_reservation=True)
@@ -120,14 +132,42 @@ class CoachTransferPlanner:
                 if self.availability.coaches[coach_id].availability_status == 'active'
             ]
             self.parts[row.pk] = CoursePart(row, lessons, coaches)
+        if self.preview and len(dates) > 1:
+            days = {day for coach_id in coach_ids for row_id, day, _, _ in self.occupancy[coach_id]
+                    if row_id in self.parts}
+            if len(days) > 1:
+                self.preview_days = days
 
     def plan(self, requests, *, required=None, include_support=False):
         """Return transfers, an empty plan for free slots, or None for an unresolvable clash."""
+        dates = {slot.date for slot, _, _ in requests} if self.preview_days else set()
+        day = next(iter(dates)) if len(dates) == 1 else None
+        request_check = self.check
+        started = None
         try:
+            if day in self.preview_days and not self.timed_out:
+                self._load_waiting_index()
+                if self.preview_day_budget is None:
+                    # Reserve a share for shared work between days as well.
+                    self.preview_day_budget = max(0, self.deadline - monotonic()) / (len(self.preview_days) + 1)
+                started = monotonic()
+
+                def check_day():
+                    request_check()
+                    if self.preview_day_spent[day] + monotonic() - started >= self.preview_day_budget:
+                        raise PreviewDayTimedOut
+
+                self.check = check_day
             return self._plan(requests, required=required, include_support=include_support)
+        except PreviewDayTimedOut:
+            return None
         except ReoptimizationTimedOut:
             self.timed_out = True
             return None
+        finally:
+            if started is not None:
+                self.preview_day_spent[day] += monotonic() - started
+                self.check = request_check
 
     def _plan(self, requests, *, required, include_support):
         wanted = defaultdict(list)
@@ -218,10 +258,17 @@ class CoachTransferPlanner:
             for coach in part.coaches:
                 affected[coach.pk].update(part.slots)
         groups = self._waiting_groups(affected)
-        before = self._waiting_choices({index for group, _ in groups for index in group}, self.busy)
-        baselines = [(group, {
-            window: _maximum_matching([before[index] for index in window], self.check) for window in windows
-        }) for group, windows in groups]
+        before = {}
+        baselines = []
+        for group, windows in groups:
+            if group not in self.waiting_window_baselines:
+                choices = self._waiting_choices(group, self.busy)
+                matching = {window: _maximum_matching([choices[index] for index in window], self.check)
+                            for window in windows}
+                self.waiting_window_baselines[group] = choices, matching
+            choices, matching = self.waiting_window_baselines[group]
+            before.update(choices)
+            baselines.append((group, matching))
 
         def allows(solution):
             assignments = {part.reservation.pk: solution[index].pk for index, part in enumerate(parts)}
@@ -259,22 +306,36 @@ class CoachTransferPlanner:
         # A demand crossing windows must keep its coach across them. Use the
         # best window upper bound and the same request deadline for exact search.
         if group not in self.whole_demand_baselines:
-            upper_bound = min(len(group) - len(window) + size for window, size in windows.items())
+            # Shortages from disjoint demand sets cannot be covered by dropping the same order.
+            counted = set()
+            shortage = 0
+            for window in sorted(windows, key=lambda members: len(members) - windows[members], reverse=True):
+                deficit = len(window) - windows[window]
+                if not deficit:
+                    break
+                self.check()
+                if counted.isdisjoint(window):
+                    counted.update(window)
+                    shortage += deficit
+            upper_bound = len(group) - shortage
             self.whole_demand_baselines[group] = _whole_demand_capacity(windows, before, upper_bound, self.check)
         target = self.whole_demand_baselines[group]
         return not target or _whole_demand_capacity(windows, after, target, self.check) >= target
 
-    def _waiting_groups(self, affected):
-        """Find groups connected by a shared coach at an overlapping time."""
+    def _load_waiting_index(self):
         if self.demand_index is None:
             self.waiting = self.availability.waiting_demands(self.check)
-            self.demand_index = defaultdict(set)
+            index_by_coach_day = defaultdict(set)
             for index, demand in enumerate(self.waiting):
                 self.check()
                 for day, _, _ in demand.slots:
                     for coach_id in demand.coaches:
-                        self.demand_index[coach_id, day].add(index)
+                        index_by_coach_day[coach_id, day].add(index)
+            self.demand_index = index_by_coach_day
 
+    def _waiting_groups(self, affected):
+        """Find groups connected by a shared coach at an overlapping time."""
+        self._load_waiting_index()
         seen = set()
 
         def overlapping(coach_id, intervals):
@@ -289,6 +350,11 @@ class CoachTransferPlanner:
         for index in sorted(seeds):
             if index in seen:
                 continue
+            existing = self.waiting_groups_by_demand.get(index)
+            if existing is not None:
+                seen.update(existing[0])
+                groups.append(existing)
+                continue
             group = [index]
             seen.add(index)
             for member in group:
@@ -299,7 +365,10 @@ class CoachTransferPlanner:
                         group.append(neighbor)
             windows = set(self._simultaneous_demands(group))
             if windows:
-                groups.append((frozenset(group), windows))
+                component = (frozenset(group), windows)
+                for member in group:
+                    self.waiting_groups_by_demand[member] = component
+                groups.append(component)
         return groups
 
     def _simultaneous_demands(self, group):

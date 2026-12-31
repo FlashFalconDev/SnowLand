@@ -64,10 +64,12 @@ class TransferAvailability:
             ), reservation__shared_course_class__isnull=True,
         ).exclude(reservation__status__in=('cancelled', 'deleted')))
         occupying = coach_occupancy_bookings()
-        waiting = live.filter(date__in=dates).exclude(pk__in=occupying.values('pk')).values('reservation_id')
-        self.waiting = list(live.filter(reservation_id__in=waiting).exclude(pk__in=occupying.values('pk'))
+        self.waiting = list(live.filter(date__gte=timezone.localdate()).exclude(pk__in=occupying.values('pk'))
                             .select_related('reservation__group'))
-        dates = set(dates) | {lesson.date for lesson in self.waiting}
+        self.waiting_by_date = defaultdict(list)
+        for lesson in self.waiting:
+            self.waiting_by_date[lesson.date].append(lesson)
+        dates = set(dates) | self.waiting_by_date.keys()
         self.held = defaultdict(list)
         self.holds = list(active_staff_link_holds(client_id=tenant.pk).exclude(
             staff_link_id=exclude_staff_link_id,
@@ -217,7 +219,7 @@ class TransferAvailability:
         available = sum(not self.on_leave(coach, slot.date) and not scheduler.is_conflict(*interval, busy[coach])
                         for coach in self._capacity_pools[pool_key])
         waiting = set()
-        for lesson in self.waiting:
+        for lesson in self.waiting_by_date.get(slot.date, ()):
             row = lesson.reservation
             kind = self.templates.get(lesson.course_template_id or row.course_template_id)
             same_resort = row.resort_id == resort.pk or (row.resort_id is None and (

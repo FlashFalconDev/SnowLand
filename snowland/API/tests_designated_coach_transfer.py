@@ -573,6 +573,30 @@ class DesignatedCoachTransferReviewTests(TransferFixture, TestCase):
 
 
 class DesignatedCoachMatchingTests(TransferFixture, TestCase):
+    def test_middle_day_transfer_keeps_cantonese_coach_for_unassigned_orders_on_other_days(self):
+        Coach.objects.filter(pk=self.replacement.pk).update(languages=['zh', 'en'])
+        cantonese_coach = self.add_coach('英文及粵語教練')
+        Coach.objects.filter(pk=cantonese_coach.pk).update(languages=['en', 'yue'])
+        last_day = self.next_day + timedelta(days=1)
+        self.original.bookings.filter(date=self.day).delete()
+        cart = self.cart_for(self.day, self.next_day, last_day)
+        cart[0]['language'] = 'en'
+        hold = self.take_hold(cart=cart)
+        first_day, self.day = self.day, self.next_day
+        for day in (first_day, last_day):
+            waiting = self.original_reservation(None, days=(day,))
+            Reservation.objects.filter(pk=waiting.pk).update(language='yue', status='manual_assignment_needed')
+            waiting.bookings.update(is_scheduled=False)
+
+        rejected = self.checkout()
+        self.assertEqual(rejected.status_code, 409, rejected.data)
+        self.original.refresh_from_db()
+        self.assertEqual(self.original.preferred_coach_id, self.scheduled_coach.pk)
+        self.assertNotIn(self.scheduled_coach.pk, {coach['pk'] for coach in self.roster()})
+        converted = self.checkout(self.checkout_body(link=hold))
+        self.assertEqual(converted.status_code, 200, converted.data)
+        self.assertTrue(converted.data['requires_payment'])
+
     def second_course(self, resort):
         self.template.resorts.add(resort)
         kind = CourseType.objects.create(category=self.kind.category, name='第二類課程')
@@ -701,6 +725,30 @@ class DesignatedCoachMatchingTests(TransferFixture, TestCase):
             roster = {coach['pk'] for coach in self.roster()}
         self.assertIn(self.replacement.pk, roster)
         self.assertNotIn(self.scheduled_coach.pk, roster)
+
+    def test_calendar_only_skips_the_day_that_exhausts_its_transfer_budget(self):
+        month = (self.day.replace(day=1) + timedelta(days=32)).replace(day=1)
+        days = [month + timedelta(days=offset) for offset in (5, 6, 7)]
+        for day in days:
+            self.original_reservation(self.scheduled_coach, days=(day,))
+        clock = [100.0]
+        solution_check = CoachTransferPlanner._solution_check
+
+        def slow_middle_day(planner, parts, wanted, requests, *, include_support):
+            if requests[0][0].date == days[1]:
+                clock[0] += 0.6  # Exceeds a single day's share of the 2-second request.
+                planner.check()
+            return solution_check(planner, parts, wanted, requests, include_support=include_support)
+
+        with (
+            patch('booking.designated_coach_transfer.monotonic', side_effect=lambda: clock[0]),
+            patch('booking.order_scheduler.monotonic', side_effect=lambda: clock[0]),
+            patch.object(CoachTransferPlanner, '_solution_check', slow_middle_day),
+        ):
+            offered = self.calendar(month)
+        self.assertIn(days[0].isoformat(), offered)
+        self.assertNotIn(days[1].isoformat(), offered)
+        self.assertIn(days[2].isoformat(), offered)
 
     def test_afternoon_transfer_cannot_strand_a_full_day_staff_hold(self):
         Coach.objects.filter(pk=self.scheduled_coach.pk).update(languages=['zh', 'ja'])
