@@ -18,7 +18,7 @@ function setup(page,language,count=3){
    vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(root,'src/components/site/CoachCard.jsx'),'utf8'),{compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS,esModuleInterop:true}}).outputText,cardCtx);
    return cardCtx.exports;
   }
-  if(/SiteHeader|SiteFooter|CoachLoadNotice/.test(name))return()=>null;
+  if(/SiteHeader|SiteFooter|SiteImage|CoachLoadNotice/.test(name))return()=>null;
   throw Error(name);
  }};
  vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(root,'src/pages/site/'+page+'.jsx'),'utf8'),{compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS,esModuleInterop:true}}).outputText,ctx);

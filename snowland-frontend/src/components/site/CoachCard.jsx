@@ -1,5 +1,6 @@
 import React, { forwardRef } from 'react';
 import SiteLink from './SiteLink';
+import SiteImage from './SiteImage';
 
 const CoachCard = forwardRef(function CoachCard({ coach, className = '' }, ref) {
   const specialtyText = coach.certificationText || coach.coachType;
@@ -10,13 +11,16 @@ const CoachCard = forwardRef(function CoachCard({ coach, className = '' }, ref) 
   const content = (
     <>
       <div className="w-full aspect-[5/4] bg-[#f8fafc]">
-        {coach.image ? (
-          <img src={coach.image} alt={coach.alt} className="w-full h-full object-cover object-top" loading="lazy" decoding="async" />
-        ) : (
-          <div className="flex h-full w-full items-center justify-center bg-[#eef3f8] text-3xl font-semibold text-[#94a3b8] font-display">
+        <SiteImage
+          src={coach.image}
+          alt={coach.alt}
+          className="w-full h-full object-cover object-top"
+          loading="lazy"
+          decoding="async"
+          fallback={<div aria-hidden="true" className="flex h-full w-full items-center justify-center bg-[#eef3f8] text-3xl font-semibold text-[#94a3b8] font-display">
             {coach.name?.slice(0, 1)}
-          </div>
-        )}
+          </div>}
+        />
       </div>
       <div className="px-8 py-10">
         <h3 className="text-lg font-semibold text-[#1f2937] font-lora">{coach.name}</h3>
