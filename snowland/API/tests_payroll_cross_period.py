@@ -1,8 +1,12 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, time, timedelta
+from threading import Barrier
+from unittest.mock import patch
 
-from django.db import transaction
-from django.test import TestCase
+from django.db import close_old_connections, transaction
+from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
+from rest_framework.test import APIClient
 
 from API import tests_operations as fixtures
 from Coach.models import CoachPayRule, PayrollStatement
@@ -17,7 +21,7 @@ JANUARY = (date(2027, 1, 1), date(2027, 1, 31))
 AWARDS = ('specified', 'assistance')
 
 
-class PayrollCrossPeriodTests(TestCase):
+class PayrollCrossPeriodSetup:
     def setUp(self):
         fixtures.OperationsTests.setUp(self)
         self.group.referral_user = None
@@ -48,6 +52,17 @@ class PayrollCrossPeriodTests(TestCase):
         self.assertEqual((statement.specified_fees, statement.assistance_pay), (amount, amount))
         self.assertEqual(len(self.awards(statement)), 2 if amount else 0)
 
+    def publish_before_course_completion(self):
+        other = Reservation.objects.create(group=self.group, resort=self.resort, course_type=self.course_type,
+                                           preferred_coach=self.coach, status='completed')
+        Booking.objects.create(reservation=other, date=DECEMBER[1], start_time=time(13), end_time=time(15))
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='manually_assigned')
+        december = self.publish(self.calculate(DECEMBER))
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+        return december
+
+
+class PayrollCrossPeriodTests(PayrollCrossPeriodSetup, TestCase):
     def test_december_awards_recognized_in_all_published_statuses(self):
         for status in ('review', 'confirmed', 'paid'):
             with self.subTest(status=status), transaction.atomic():
@@ -60,19 +75,57 @@ class PayrollCrossPeriodTests(TestCase):
                 transaction.set_rollback(True)
 
     def test_january_can_pay_when_december_was_sent_before_group_completed(self):
-        other = Reservation.objects.create(group=self.group, resort=self.resort, course_type=self.course_type,
-                                           preferred_coach=self.coach, status='completed')
-        Booking.objects.create(reservation=other, date=DECEMBER[1], start_time=time(13), end_time=time(15))
-        Reservation.objects.filter(pk=self.reservation.pk).update(status='manually_assigned')
-        december = self.publish(self.calculate(DECEMBER))
-        self.assert_awards(december, 0)
+        december = self.publish_before_course_completion()
         self.assertEqual(december.course_pay, 2000)
-        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
         january = self.publish(self.calculate(JANUARY))
         self.assert_awards(january, 500)
         self.assertEqual({line['booking_id'] for line in self.awards(january)}, {self.booking_2.pk})
         self.assertEqual({line['metadata'].get('lesson_date') for line in self.awards(january)}, {JANUARY[0].isoformat()})
         self.assert_awards(december, 0)
+
+    def test_late_assistance_uses_original_service_date_and_rate(self):
+        for day_type, expected_date in (('same_day', DECEMBER[1]),
+                                        ('previous_day', DECEMBER[1] - timedelta(days=1))):
+            with self.subTest(day_type=day_type), transaction.atomic():
+                EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type=day_type)
+                CoachPayRule.objects.create(coach=self.coach, discipline='snowboard', effective_from=JANUARY[0],
+                                            hourly_rate=1200, specified_fee=500, assistance_hour_factor='0.5')
+                if day_type == 'previous_day':
+                    CoachPayRule.objects.create(coach=self.coach, discipline='snowboard', effective_from=DECEMBER[1],
+                                                hourly_rate=1100, specified_fee=500, assistance_hour_factor='0.5')
+                december = self.publish_before_course_completion()
+                self.assert_awards(december, 0)
+                january = self.calculate(JANUARY)
+                line = january.lines.get(line_type='assistance')
+                self.assertEqual((line.total_amount, line.unit_amount), (500, 1000))
+                self.assertEqual(line.metadata['service_date'], expected_date.isoformat())
+                self.assertEqual(line.description, f'裝備協助（{expected_date.isoformat()}）')
+                transaction.set_rollback(True)
+
+    def test_zero_hourly_rate_keeps_assistance_line_in_its_service_month_only(self):
+        CoachPayRule.objects.filter(coach=self.coach).update(hourly_rate=0)
+        december = self.calculate(DECEMBER)
+        line = december.lines.get(line_type='assistance')
+        self.assertEqual(line.total_amount, 0)
+        self.assertEqual(line.metadata['service_date'], DECEMBER[1].isoformat())
+        self.assertFalse(self.calculate(JANUARY).lines.filter(line_type='assistance').exists())
+
+    @patch('API.admin_views._coach_visible_window', return_value=(None, None))
+    def test_course_page_excludes_designation_published_for_another_month(self, _visible_window):
+        profile = self.coach_user.userprofile
+        profile.is_coach = True
+        profile.save(update_fields=['is_coach'])
+        api = APIClient()
+        api.force_authenticate(self.coach_user)
+        december = self.publish(self.calculate(DECEMBER))
+        january = self.calculate(JANUARY)
+        for month, statement in (('2026-12', december), ('2027-01', january)):
+            with self.subTest(month=month):
+                response = api.get('/api/admin/snowland/coach/my-courses/summary/', {'month': month})
+                self.assertEqual(response.status_code, 200, response.data)
+                summary = response.data['data']['actual']['disciplines']['snowboard']
+                self.assertEqual(summary['specified_amount'], statement.specified_fees)
+                self.assertEqual(summary['specified_count'], int(statement.specified_fees > 0))
 
     def test_first_published_draft_wins_even_when_it_is_the_later_month(self):
         december = self.calculate(DECEMBER)
@@ -94,14 +147,25 @@ class PayrollCrossPeriodTests(TestCase):
         self.assert_awards(self.calculate(JANUARY), 0)
 
     def test_a_month_that_paid_only_the_designation_does_not_consume_assistance(self):
+        december = self.calculate(DECEMBER)
+        # Simulate an older statement that included the designation but omitted assistance.
+        december.lines.filter(line_type='assistance').delete()
+        december.total_amount -= december.assistance_pay
+        december.assistance_pay = 0
+        december.save(update_fields=['total_amount', 'assistance_pay'])
+        self.publish(december)
+        january = self.publish(self.calculate(JANUARY))
+        self.assertEqual((january.specified_fees, january.assistance_pay), (0, 500))
+        self.assertEqual([row['line_type'] for row in self.awards(january)], ['assistance'])
+
+    def test_new_factor_cannot_create_assistance_pay_for_old_service(self):
         CoachPayRule.objects.filter(coach=self.coach).update(assistance_hour_factor=0)
         CoachPayRule.objects.create(coach=self.coach, discipline='snowboard', effective_from=JANUARY[0],
                                     hourly_rate=1000, specified_fee=500, assistance_hour_factor='0.5')
         december = self.publish(self.calculate(DECEMBER))
         self.assertEqual((december.specified_fees, december.assistance_pay), (500, 0))
         january = self.publish(self.calculate(JANUARY))
-        self.assertEqual((january.specified_fees, january.assistance_pay), (0, 500))
-        self.assertEqual([row['line_type'] for row in self.awards(january)], ['assistance'])
+        self.assert_awards(january, 0)
 
     def test_single_month_keeps_existing_zero_amount_assistance_line(self):
         Booking.objects.filter(pk=self.booking_2.pk).update(date=DECEMBER[1] - timedelta(days=1))
@@ -114,3 +178,36 @@ class PayrollCrossPeriodTests(TestCase):
         self.assertEqual(line.total_amount, 0)
         self.assertEqual(line.description, '裝備協助')
         self.assertEqual(line.metadata, {})
+
+
+class ConcurrentUnsplitPayrollTests(PayrollCrossPeriodSetup, TransactionTestCase):
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_only_one_month_can_publish_both_awards_for_an_unsplit_group(self):
+        december = self.calculate(DECEMBER)
+        january = self.calculate(JANUARY)
+        self.assert_awards(december, 500)
+        self.assert_awards(january, 500)
+        barrier = Barrier(2, timeout=20)
+
+        def publish_draft(pk):
+            close_old_connections()
+            try:
+                draft = PayrollStatement.objects.get(pk=pk)
+                barrier.wait()
+                try:
+                    return self.publish(draft).status
+                except ValueError as error:
+                    return str(error)
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(publish_draft, (december.pk, january.pk), timeout=50))
+        self.assertCountEqual(results, ['review', '這筆指定費或裝備協助已由其他薪資單送出，請重新計算草稿。'])
+        december.refresh_from_db()
+        january.refresh_from_db()
+        self.assertCountEqual([december.status, january.status], ['review', 'draft'])
+        winner, loser = (december, JANUARY) if december.status == 'review' else (january, DECEMBER)
+        self.assert_awards(winner, 500)
+        self.assert_awards(self.publish(self.calculate(loser)), 0)
+        print(f'[card 256 MySQL] {self.id()} assertions passed')
