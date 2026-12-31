@@ -54,8 +54,9 @@ export interface PayrollLine {
   id: number; line_type: string; description: string; quantity: string; unit_amount: string; total_amount: number
   metadata?: Record<string, unknown>
   display_context?: {
-    resort_name: string | null; order_number: string | null; ordered_date: string | null
-    ordered_at: string | null; lesson_date: string | null; service_date: string | null
+    resort_name: string | null; order_number?: string | null; ordered_date?: string | null
+    ordered_at?: string | null; lesson_date: string | null; service_date: string | null
+    referral_completion_date?: string | null
   }
 }
 
@@ -412,22 +413,28 @@ export async function calculatePayroll(data: { coach: number; campus: number; pe
 type PayrollPeriod = { campus: number; period_start: string; period_end: string }
 export type PayrollBatchInput =
   | (PayrollPeriod & { mode: 'coaches'; coach_ids: number[] })
-  | (PayrollPeriod & { mode: 'campus' })
   | { mode: 'drafts'; campus: number; statement_ids: number[] }
 
 export interface PayrollBatchResult {
-  status: 'calculated' | 'skipped_locked' | 'missing_rule' | 'not_accessible' | 'failed'
+  status: 'calculated' | 'skipped_locked' | 'missing_rule' | 'not_accessible' | 'no_work' | 'failed'
   statement_id?: number | null
   statement_status?: string
   coach_id?: number
   coach_name?: string
   period_start?: string
   period_end?: string
+  unfinished_lesson_count?: number
   reason?: string
 }
 
+export async function fetchPayrollCandidates(period: PayrollPeriod) {
+  const response = await adminApi.get('/payroll-statements/batch-candidates/', { params: period }) as unknown as
+    ListResponse<{ id: number; name: string }>
+  return response.data?.list ?? []
+}
+
 export async function calculatePayrollBatch(input: PayrollBatchInput) {
-  const response = await adminApi.post('/payroll-statements/batch-calculate/', input) as unknown as {
+  const response = await adminApi.post('/payroll-statements/batch-calculate/', input, { timeout: 60_000 }) as unknown as {
     data: { results: PayrollBatchResult[]; statements: PayrollStatement[] }
   }
   return response.data

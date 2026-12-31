@@ -1424,8 +1424,9 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
                 options={canEdit ? order.marketing_source_options : undefined} />
               {order.referral && hasAdminPermission(noticeAdmin?.user, 'referral_fees') &&
                 <OrderReferrerPanel key={`referrer-${order.id}`} orderId={order.id} referral={order.referral} />}
-              {!order.referral && order.referral_access_notice && noticeAdmin?.user?.is_manager &&
-                noticeAdmin.user.role === 'hq_admin' && hasAdminPermission(noticeAdmin.user, 'order_view') &&
+              {!order.referral && order.referral_access_notice &&
+                (noticeAdmin?.user?.is_superuser || (noticeAdmin?.user?.is_manager && noticeAdmin.user.role === 'hq_admin')) &&
+                hasAdminPermission(noticeAdmin.user, 'order_view') &&
                 !hasAdminPermission(noticeAdmin.user, 'referral_fees') &&
                 <p role="status" className="mt-3 border-t border-gray-200 pt-3 text-sm text-amber-800 dark:border-gray-600 dark:text-amber-200">
                   {order.referral_access_notice}
