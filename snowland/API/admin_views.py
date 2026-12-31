@@ -103,7 +103,9 @@ from booking.capacity import (
     Slot, active_staff_link_holds, booking_slot, snapshot_slot_coaches, lock_booking_resources,
     reschedule_capacity_conflicts, slot_conflict_response,
 )
-from booking.staff_link_holds import create_holds, hold_conflicts, hold_slots_match, private_hold_slots, release_holds
+from booking.staff_link_holds import (
+    create_holds, hold_slots_match, plan_holds, private_hold_slots, release_holds, update_hold_expiration,
+)
 from booking.staff_link_snapshot import public_staff_cart_snapshot
 from booking.marketing_source import display_marketing_source
 from booking.schedule_publication import TAIPEI, visible_assignments
@@ -5545,9 +5547,10 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         # quoted total match what checkout will charge from the start.
         snapshot, preview = self._price_cart(StaffBookingLink(client=request.tenant), serializer)
         slots = []
+        transfers = []
         if choice and staff_booking_link_hold_enabled(request.tenant) and serializer.validated_data.get('is_active', True):
-            slots = self._hold_slots(serializer.validated_data['cart_snapshot'])
-            conflicts = hold_conflicts(request.tenant, slots)
+            slots = self._hold_slots(snapshot)
+            conflicts, transfers = plan_holds(request.tenant, slots)
             if conflicts:
                 return Response(slot_conflict_response(conflicts), status=409)
         link = serializer.save(
@@ -5555,7 +5558,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
             cart_snapshot=snapshot, quoted_total=preview['total'],
         )
         if slots:
-            create_holds(link, [(slot, resort) for slot, resort, _ in slots], request.user)
+            create_holds(link, slots, request.user, transfers=transfers)
         return Response(serializer.data, status=201, headers=self.get_success_headers(serializer.data))
 
     def _edit_serializer(self, request, link, *, partial=True):
@@ -5642,8 +5645,9 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         taking_hold = choice and staff_booking_link_hold_enabled(request.tenant)
         active = serializer.validated_data.get('is_active', True)
         new_slots = self._hold_slots(changes.get('cart_snapshot', link.cart_snapshot)) if taking_hold and active else []
+        transfers = []
         if taking_hold and active:
-            conflicts = hold_conflicts(request.tenant, new_slots, exclude_staff_link_id=link.pk)
+            conflicts, transfers = plan_holds(request.tenant, new_slots, exclude_staff_link_id=link.pk)
             if conflicts:
                 return Response(slot_conflict_response(conflicts), status=409)
         replace_holds = taking_hold or choice is False or not active
@@ -5657,12 +5661,10 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         if replace_holds:
             release_holds(link)
         elif 'expires_at' in serializer.validated_data:
-            # Use IDs to keep this a single-table UPDATE on MySQL.
-            hold_ids = list(holds.values_list('pk', flat=True))
-            link.capacity_holds.filter(pk__in=hold_ids).update(expires_at=serializer.validated_data['expires_at'])
+            update_hold_expiration(link, holds, serializer.validated_data['expires_at'])
         serializer.save(**changes)
         if new_slots:
-            create_holds(link, [(slot, resort) for slot, resort, _ in new_slots], request.user)
+            create_holds(link, new_slots, request.user, transfers=transfers)
         return Response({**serializer.data, 'price_preview': preview})
 
     @transaction.atomic
@@ -5951,7 +5953,43 @@ def _calendar_holds(request, start_date, end_date):
             'created_by': (creator.get_full_name() or creator.get_username()) if creator else '',
             'coaches': [{'id': pk, 'name': names[pk] or f'教練 #{pk}'} for pk in slot_coaches[hold.pk] if pk in names],
         })
-    return rows
+    from booking.capacity import active_staff_link_coach_holds
+
+    transfers = active_staff_link_coach_holds(client_id=request.tenant.pk)
+    if start_date:
+        transfers = transfers.filter(date__gte=start_date)
+    if end_date:
+        transfers = transfers.filter(date__lte=end_date)
+    transfers = list(transfers.select_related('capacity_hold__staff_link').order_by('date', 'start_time', 'pk'))
+    campus_scope = None if request.can_view_all_campuses and request.selected_campus_id is None else _campus_ids(request)
+    source_campuses = dict(Reservation.objects.filter(
+        pk__in={row.source_reservation_id for row in transfers}, group__client=request.tenant,
+    ).values_list('pk', 'group__campus_id'))
+    resorts = Resorts.objects.filter(client=request.tenant).in_bulk({row.source_resort_id for row in transfers})
+    templates = CourseTemplate.objects.filter(course_type__category__client=request.tenant).in_bulk(
+        {row.source_template_id for row in transfers if row.source_template_id},
+    )
+    names = dict(Coach.objects.filter(
+        client=request.tenant, pk__in={row.coach_id for row in transfers},
+    ).values_list('pk', 'name'))
+    for transfer in transfers:
+        hold = transfer.capacity_hold
+        campus_id = source_campuses.get(transfer.source_reservation_id) or hold.staff_link.campus_id
+        resort = resorts.get(transfer.source_resort_id)
+        if not resort or transfer.coach_id not in names or (campus_scope is not None and campus_id not in campus_scope):
+            continue
+        template = templates.get(transfer.source_template_id)
+        rows.append({
+            'id': transfer.pk, 'kind': 'coach_transfer', 'campus_id': campus_id,
+            'staff_link_id': None, 'link_title': '', 'created_by': '',
+            'date': transfer.date.isoformat(), 'start_time': transfer.start_time.strftime('%H:%M'),
+            'end_time': transfer.end_time.strftime('%H:%M'),
+            'resort': {'id': resort.pk, 'name': resort.display_name},
+            'course_template_id': template.pk if template else None, 'course_name': template.name if template else '',
+            'expires_at': timezone.localtime(hold.expires_at).isoformat(),
+            'coaches': [{'id': transfer.coach_id, 'name': names[transfer.coach_id] or f'教練 #{transfer.coach_id}'}],
+        })
+    return sorted(rows, key=lambda row: (row['date'], row['start_time']))
 
 
 class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):

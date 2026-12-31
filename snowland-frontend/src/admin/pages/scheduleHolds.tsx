@@ -46,9 +46,11 @@ export function HoldList({ holds }: { holds: ScheduleHold[] }) {
   return <div className="border-b border-gray-200 p-3 dark:border-gray-700" data-testid="hold-list">
     <h4 className="mb-2 text-xs font-semibold text-sky-800 dark:text-sky-200">保留中（待建立）· 尚未成為訂單</h4>
     <div className="space-y-2">
-      {holds.map(hold => <div key={hold.id} className="rounded-lg border border-sky-200 bg-sky-50 p-2 text-xs text-sky-900 dark:border-sky-800 dark:bg-sky-900/20 dark:text-sky-100">
-        <p className="font-medium">{hold.start_time}–{hold.end_time} · {hold.resort.name} · {hold.course_name}</p>
-        <p className="mt-1">連結：{hold.link_title || `#${hold.staff_link_id}`} · 建立者：{hold.created_by || '—'}{hold.coaches.length > 0 && ` · 教練：${hold.coaches.map(coach => coach.name).join('、')}`}</p>
+      {holds.map(hold => <div key={`${hold.kind || 'capacity'}-${hold.id}`} className="rounded-lg border border-sky-200 bg-sky-50 p-2 text-xs text-sky-900 dark:border-sky-800 dark:bg-sky-900/20 dark:text-sky-100">
+        <p className="font-medium">{hold.start_time}–{hold.end_time} · {hold.resort.name}{hold.course_name && ` · ${hold.course_name}`}</p>
+        {hold.kind === 'coach_transfer'
+          ? <p className="mt-1">接手保留 · 教練：{hold.coaches.map(coach => coach.name).join('、')}</p>
+          : <p className="mt-1">連結：{hold.link_title || `#${hold.staff_link_id}`} · 建立者：{hold.created_by || '—'}{hold.coaches.length > 0 && ` · 教練：${hold.coaches.map(coach => coach.name).join('、')}`}</p>}
         <p className="mt-1">保留至 {formatHoldExpiry(hold.expires_at)}</p>
       </div>)}
     </div>

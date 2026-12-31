@@ -11,9 +11,12 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import AllowAny
+from rest_framework.authentication import SessionAuthentication
+from rest_framework.exceptions import PermissionDenied
 from rest_framework import status
 from django.shortcuts import get_object_or_404
 from django.http import JsonResponse
+from django.middleware.csrf import get_token
 from django.views.decorators.csrf import csrf_exempt
 from django.utils.decorators import method_decorator
 from django.db import connection, transaction
@@ -25,13 +28,16 @@ from django.contrib.auth.models import User
 from django.contrib.auth.tokens import default_token_generator
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.serializers.json import DjangoJSONEncoder
 from django.core.validators import validate_email
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from collections import deque
 from datetime import datetime, time as dt_time, timedelta
 import logging
+import json
 import re
+from hashlib import sha256
 from pathlib import Path
 from traceback import extract_tb
 from uuid import UUID
@@ -47,7 +53,7 @@ from Coach.models import (
 from Resorts.models import Resorts, ResortFee, EquipmentAssistanceTimeSlot, Campus
 from Coursekit.models import CourseType, CourseTemplate, SeasonSetting, CourseCategory, CourseSession, CoursePricing, DiscountCode
 from .models import (
-    Booking, CourseEvaluation, CourseMedia, MemberDetail, MemberProfile, Payment, Reservation,
+    Booking, CheckoutSubmission, CourseEvaluation, CourseMedia, MemberDetail, MemberProfile, Payment, Reservation,
     ReservationGroup, SharedCourseClass, StaffBookingLink, ParticipantInvitation, NotificationDelivery,
 )
 from Control.views import login_required_control
@@ -63,6 +69,9 @@ from .capacity import (
 )
 from .closures import active_booking_closures
 from .checkout_policies import checkout_policy_payload, accepted_checkout_policies
+from .designated_coach_transfer import (
+    CoachTransferPlanner, TRANSFER_UNAVAILABLE, apply_coach_transfers, lock_and_plan_transfers,
+)
 from .discount_usage import rebuild_discount_usage, record_checkout_discount_usage
 from .media_files import course_media_url, private_file_response
 from .insurance_identity import (
@@ -85,7 +94,7 @@ from .insurance_eligibility import (
 from .participant_invitations import InvitationError, accept_invitation, binding_status, check_invitation, issue_invitation
 from .payment_access import can_access_payment, payment_url_for_group
 from .staff_link_snapshot import public_staff_cart_snapshot
-from .staff_link_holds import release_holds
+from .staff_link_holds import release_holds, transfer_hold_requirement
 from .newebpay_settings import order_card_allowed, order_gateway
 from .password_reset_email import build_password_reset_message
 from .scheduling_metrics import Source as SchedulingSource, collect_scheduling_metrics, measure_scheduling
@@ -210,7 +219,7 @@ def payment_hold_response(message, hold_status):
 
 
 def checkout_slot_conflicts(tenant, cart, *, split_reservations=False, exclude_staff_link_id=None, staff_campus_id=None,
-                            count_support=False):
+                            count_support=False, coach_transfers=()):
     """staff_campus_id: the open staff link's campus. Support coaches count only when every
     cart resort belongs to that campus. count_support: also count support coaches (used to find
     orders that can only be fulfilled by one, which staff must confirm before payment)."""
@@ -224,6 +233,8 @@ def checkout_slot_conflicts(tenant, cart, *, split_reservations=False, exclude_s
         tenant, cart_booking_slots(tenant, cart, split_reservations=split_reservations),
         exclude_staff_link_id=exclude_staff_link_id, validate_sessions=True,
         include_support=include_support,
+        coach_assignments={transfer.reservation.pk: transfer.coach_id for transfer in coach_transfers},
+        check_capacity=True if coach_transfers else None,
     )
 
 
@@ -1031,6 +1042,7 @@ class CheckoutPoliciesAPI(APIView):
             return Response({'error': str(exc)}, status=404)
         except ValueError as exc:
             return Response({'error': str(exc)}, status=503)
+        get_token(request._request)
         response = Response(payload)
         response['Cache-Control'] = 'no-store'
         return response
@@ -1216,6 +1228,7 @@ class PublicSlotAvailability:
         self.people_count = max(1, int(people)) if people.isdecimal() else 1
         token = params.get('staff_link')
         self.staff_link_id = None
+        self.staff_link = None
         # Staff links count support coaches (is_support_coach); public visitors do not.
         self.include_support = False
         if token:
@@ -1233,6 +1246,8 @@ class PublicSlotAvailability:
                     link.is_open and self.resort
                     and self.resort.campuses.filter(pk=link.campus_id).exists(),
                 )
+                if self.include_support:
+                    self.staff_link = link
 
     def support_available(self, slot, reasons):
         """A full private slot where a qualified support coach is free: still not bookable online."""
@@ -1240,13 +1255,20 @@ class PublicSlotAvailability:
             return False
         if any(r.code != 'full' for r in reasons):
             return False
+        return self.free_coaches(slot, include_support=True) >= 1
+
+    def free_coaches(self, slot, *, include_support=False):
+        planner = getattr(self, '_transfer_planner', None)
+        if planner is not None:
+            return planner.availability.free(slot, self.resort, planner.busy, include_support=include_support)
         resort_id = slot.resort_id if slot.resort_id is not None else (self.resort.pk if self.resort else None)
-        cache = self.__dict__.setdefault('_support_pools', {})
-        if (slot.template.pk, resort_id) not in cache:
-            cache[slot.template.pk, resort_id] = PrivateCoachAvailability(
-                slot.template, self.dates, resort_id, exclude_staff_link_id=self.staff_link_id, include_support=True,
+        cache = self.__dict__.setdefault('_coach_pools', {})
+        key = (slot.template.pk, resort_id, include_support)
+        if key not in cache:
+            cache[key] = PrivateCoachAvailability(
+                slot.template, self.dates, resort_id, exclude_staff_link_id=self.staff_link_id, include_support=include_support,
             )
-        return cache[slot.template.pk, resort_id].free(slot.date, slot.start_time, slot.end_time) >= 1
+        return cache[key].free(slot.date, slot.start_time, slot.end_time)
 
     def support_contact(self):
         # Cached: one footer lookup per request, not one per slot.
@@ -1283,6 +1305,13 @@ class PublicSlotAvailability:
         return {(row.date, row.start_time, row.end_time): row for row in classes}
 
     def coach_busy(self, coach_ids):
+        if coach_ids and self.resort and self.resort.auto_scheduling_enabled:
+            self._transfer_planner = CoachTransferPlanner(
+                self.tenant, exclude_staff_link_id=self.staff_link_id, preview=True,
+            )
+            self._transfer_planner.load_conflicts(coach_ids, self.dates)
+            self._pledged_transfer, self._pledged_transfer_active = transfer_hold_requirement(self.staff_link)
+            return self._transfer_planner.availability.coach_busy(coach_ids, self.dates)
         busy = customer_coach_occupancy(
             self.tenant, coach_ids, self.dates, exclude_staff_link_id=self.staff_link_id,
         )
@@ -1291,14 +1320,31 @@ class PublicSlotAvailability:
                 busy.setdefault(coach_id, []).append((day, dt_time.min, dt_time.max))
         return busy
 
+    def can_transfer_for(self, slots, coach_id):
+        if not self.resort or not self.resort.auto_scheduling_enabled or any(
+            slot.template.shared_class_enabled for slot in slots
+        ):
+            return False
+        if not getattr(self, '_pledged_transfer_active', False):
+            return False
+        requests = [(slot, self.resort.name, coach_id) for slot in slots]
+        return bool(self._transfer_planner.plan(requests, required=self._pledged_transfer, include_support=self.include_support))
+
     def reasons(self, slot, *, shared_class=None, coach_id=None, coach_busy=(), free_coaches=None):
-        return slot_unavailable_reasons(
+        if free_coaches is None and not slot.template.shared_class_enabled:
+            free_coaches = self.free_coaches(slot, include_support=self.include_support)
+        reasons = slot_unavailable_reasons(
             slot, closures=self.closures, resort_id=self.resort.pk if self.resort else None,
             exclude_staff_link_id=self.staff_link_id, now=self.now,
             shared_class=shared_class, requested_students=self.people_count,
             coach_id=coach_id, coach_busy=coach_busy, free_coaches=free_coaches,
             include_support=self.include_support,
         )
+        if (coach_id and any(reason.code == 'coach_occupied' for reason in reasons)
+                and all(reason.code in ('coach_occupied', 'full') for reason in reasons)
+                and self.can_transfer_for([slot], coach_id)):
+            return []
+        return reasons
 
 
 def slot_coach_id(params, tenant):
@@ -1442,7 +1488,7 @@ class CoachListAPI(APIView):
         )
         course_template = None
         if course_template_id:
-            course_template = CourseTemplate.objects.select_related('course_type').prefetch_related('allowed_coaches').filter(
+            course_template = CourseTemplate.objects.select_related('course_type__category').prefetch_related('allowed_coaches').filter(
                 id=course_template_id, course_type__category__client=tenant
             ).first()
             if course_template:
@@ -1474,15 +1520,15 @@ class CoachListAPI(APIView):
             resort__id=resort_obj.id
         ).values_list('coach_id', flat=True)
 
-        coach_ids_course = CoachCourseLevel.objects.filter(
-            course_type=course_type
-        ).values_list('coach_id', flat=True)
+        course_levels = list(CoachCourseLevel.objects.filter(
+            course_type=course_type, coach__client=tenant,
+        ).order_by('pk'))
 
         # 交集：同時符合雪場和課程類型
-        coach_ids = set(coach_ids_resort) & set(coach_ids_course)
+        coach_ids = set(coach_ids_resort) & {level.coach_id for level in course_levels}
         allowed_coach_ids = set()
         if course_template:
-            allowed_coach_ids = set(course_template.allowed_coaches.values_list('id', flat=True))
+            allowed_coach_ids = {coach.pk for coach in course_template.allowed_coaches.all()}
 
         # 如果有能力等級要求，再過濾
         if ability_level:
@@ -1508,7 +1554,7 @@ class CoachListAPI(APIView):
 
             coach_ids_ability = [
                 ccl.coach_id
-                for ccl in CoachCourseLevel.objects.filter(course_type=course_type)
+                for ccl in course_levels
                 if coach_can_teach_selected_ability(ccl)
             ]
             coach_ids = coach_ids & set(coach_ids_ability)
@@ -1544,6 +1590,7 @@ class CoachListAPI(APIView):
         ] if requested_session else []
         try:
             availability = PublicSlotAvailability(tenant, request.GET, requested_dates) if slots else None
+            busy = availability.coach_busy({coach.pk for coach in coaches}) if availability else {}
             slot_reasons = [
                 reason for slot in slots if not slot.template.shared_class_enabled
                 for reason in availability.reasons(slot)
@@ -1553,7 +1600,9 @@ class CoachListAPI(APIView):
         blocking_reason = next((reason for reason in slot_reasons if reason.code != 'full'), None)
         if blocking_reason:
             return Response({'coach_list': [], 'courses': [], 'unavailable_reason_zh': blocking_reason.message_zh})
-        busy = availability.coach_busy({coach.pk for coach in coaches}) if availability else {}
+        levels = {}
+        for level in course_levels:
+            levels.setdefault(level.coach_id, level)
 
         # 組裝教練資料
         coach_list = []
@@ -1565,13 +1614,10 @@ class CoachListAPI(APIView):
         }
 
         for coach in coaches:
-            course_level = CoachCourseLevel.objects.filter(
-                coach=coach,
-                course_type=course_type,
-            ).first()
+            course_level = levels.get(coach.pk)
             if course_template:
                 from .scheduler import coach_matches_course_template
-                if not coach_matches_course_template(
+                if course_level is None or not coach_matches_course_template(
                     coach,
                     course_template,
                     coach_course_level=course_level,
@@ -1583,13 +1629,17 @@ class CoachListAPI(APIView):
                     slot, check_capacity=False, coach_id=coach.pk, coach_busy=busy.get(coach.pk, ()),
                 )
             ]
-            if conflicts:
+            uses_transfer = (
+                bool(conflicts) and (course_template is None or course_template.pk == requested_session.template_id)
+                and availability.can_transfer_for(slots, coach.pk)
+            )
+            if conflicts and not uses_transfer:
                 unavailable_reason = (
                     '所選時段有教練已被占用，目前沒有可用教練，請改選其他日期或時段。'
                     if slot_reasons else '部分教練在所選時段已被占用，請改選教練或時段。'
                 )
                 continue
-            if slot_reasons:
+            if slot_reasons and not uses_transfer:
                 continue
             price_level = course_level.price_level if course_level else 'Lv1'
             ability_levels_raw = course_level.ability_levels if course_level else []
@@ -1624,6 +1674,7 @@ class CoachListAPI(APIView):
                     coach.availability_status
                 ),
                 'requires_confirmation': coach.availability_status == 'passive',
+                **({'requires_checkout_confirmation': True} if uses_transfer else {}),
                 'certifications': certifications,
                 'certification_text': ' / '.join([item['text'] for item in certifications]),
             }
@@ -2409,10 +2460,6 @@ class CourseAvailableDatesAPI(APIView):
             return Response({'error': str(exc)}, status=400)
 
         sessions = list(tmpl.sessions.filter(is_active=True).values_list('start_time', 'end_time'))
-        coach_pool = None if tmpl.shared_class_enabled else PrivateCoachAvailability(
-            tmpl, dates, availability.resort.pk if availability.resort else None,
-            exclude_staff_link_id=availability.staff_link_id, include_support=availability.include_support,
-        )
         available_dates = []
         unavailable_dates = {}
         shared_class_dates = {}
@@ -2429,7 +2476,6 @@ class CourseAvailableDatesAPI(APIView):
                     continue
                 slot_reasons = availability.reasons(
                     Slot(tmpl, day, start, end), shared_class=shared_class, coach_id=coach_id, coach_busy=busy,
-                    free_coaches=coach_pool.free(day, start, end) if coach_pool else None,
                 )
                 has_available_slot |= not slot_reasons
                 reasons.extend(slot_reasons)
@@ -2594,18 +2640,55 @@ class CreateReservationAPI(APIView):
     @collect_scheduling_metrics
     @transaction.atomic
     def post(self, request, client_code=None):
+        request_user = get_request_user_or_none(request)
+        if request_user is None:
+            return Response({'code': 401, 'msg': '請先登入會員，再送出訂單'}, status=401)
         try:
-            request_user = get_request_user_or_none(request)
-            if request_user is None:
-                return Response({'code': 401, 'msg': '請先登入會員，再送出訂單'}, status=401)
+            tenant = resolve_tenant_client(client_code)
+            request_id = request.data.get('checkout_request_id')
+            request_id = UUID(str(request_id)) if request_id is not None else None
+        except (TenantResolutionError, ValueError) as exc:
+            return Response({'code': 400, 'msg': str(exc)}, status=400)
+        tenant = Client.objects.select_for_update().get(pk=tenant.pk)
+        if request_id is None:
+            return self._checkout(request, tenant, request_user)
+        if not request_user.is_active:
+            return Response({'msg': '會員帳號已停用，請重新登入'}, status=403)
+
+        content = {key: value for key, value in request.data.items() if key != 'checkout_request_id'}
+        digest = sha256(json.dumps(
+            content, cls=DjangoJSONEncoder, sort_keys=True, separators=(',', ':'), ensure_ascii=False,
+        ).encode()).hexdigest()
+        scope = {'client': tenant, 'user': request_user, 'request_id': request_id}
+        previous = CheckoutSubmission.objects.filter(**scope).first()
+        if previous:
+            if previous.request_digest != digest:
+                return Response({
+                    'code': 'checkout_request_changed', 'message': '這次結帳內容已變更，請確認後重新送出。',
+                }, status=409)
+            group_ids = set(previous.response.get('reservation_group_ids', ()))
+            active_groups = ReservationGroup.objects.live().filter(client=tenant, user=request_user, pk__in=group_ids)
+            active_groups = active_groups.filter(pk__in=Reservation.objects.live().exclude(
+                status__in=('cancelled', 'deleted'),
+            ).values('group_id'))
+            if not group_ids or active_groups.count() != len(group_ids):
+                return Response({
+                    'code': 'checkout_order_unavailable', 'message': '原訂單已失效，請重新確認課程後下單。',
+                }, status=409)
+            return Response(previous.response, status=200)
+        response = self._checkout(request, tenant, request_user)
+        if response.status_code == 200:
+            CheckoutSubmission.objects.create(**scope, request_digest=digest, response=response.data)
+        return response
+
+    def _checkout(self, request, tenant_client, request_user):
+        try:
             contact_info = normalize_contact_info(request)
             cart_data = request.data.get('cart', [])
             staff_link_token = request.data.get('staff_link')
             staff_link = None
             if staff_link_token:
                 # Hold writers and checkout must acquire the tenant before the link.
-                tenant_client = resolve_tenant_client(client_code)
-                tenant_client = Client.objects.select_for_update().get(pk=tenant_client.pk)
                 staff_link = StaffBookingLink.objects.select_for_update().filter(
                     token=staff_link_token, client=tenant_client,
                 ).first()
@@ -2655,12 +2738,8 @@ class CreateReservationAPI(APIView):
                 }, status=status.HTTP_400_BAD_REQUEST)
             contact_info['policy_accepted_at'] = timezone.now().isoformat()
 
-            if not staff_link:
-                tenant_client = resolve_tenant_client(client_code)
             if not module_enabled(tenant_client, 'booking'):
                 return Response({'error':'此學校目前未開放新增預約'},status=503)
-            if not staff_link:
-                tenant_client = Client.objects.select_for_update().get(pk=tenant_client.pk)
             if not User.objects.select_for_update().filter(pk=request_user.pk, is_active=True).exists():
                 return Response({'msg': '會員帳號已停用，請重新登入'}, status=403)
             require_open_booking_resorts((item.get('resort') for item in cart_data), client=tenant_client)
@@ -2675,18 +2754,36 @@ class CreateReservationAPI(APIView):
                 'exclude_staff_link_id': staff_link.pk if staff_link else None,
                 'staff_campus_id': staff_link.campus_id if staff_link else None,
             }
-            conflicts = checkout_slot_conflicts(tenant_client, cart_data, **conflict_scope)
+            strict_channel = getattr(request, 'checkout_consent_channel', None) == 'legacy_chat'
+            transfers = []
+            required = None
+            if not strict_channel:
+                required, held = transfer_hold_requirement(staff_link)
+                if not held:
+                    return self._transfer_conflict()
+                transfers = lock_and_plan_transfers(
+                    tenant_client, cart_booking_slots(tenant_client, cart_data),
+                    exclude_staff_link_id=conflict_scope['exclude_staff_link_id'], required=required,
+                )
+                if required and transfers is None:
+                    return self._transfer_conflict()
+                transfers = transfers or []
+            conflicts = checkout_slot_conflicts(tenant_client, cart_data, **conflict_scope, coach_transfers=transfers)
             support_slots = set()
             if conflicts:
                 # Our own coaches are full but a support coach is free: the order is accepted,
                 # staff must confirm it (assign the coach) before the customer may pay.
                 # LINE chat booking keeps the strict full-slot rejection (no support-coach relaxation).
-                strict_channel = getattr(request, 'checkout_consent_channel', None) == 'legacy_chat'
-                support_slots = None if strict_channel else support_confirmation_slots(
+                support_slots = None if strict_channel or transfers or required else support_confirmation_slots(
                     tenant_client, cart_data, conflicts, **conflict_scope,
                 )
                 if support_slots is None:
                     return Response(slot_conflict_response(conflicts), status=409)
+            if transfers:
+                try:
+                    SessionAuthentication().enforce_csrf(request)
+                except PermissionDenied:
+                    return Response({'code': 403, 'msg': '請重新開啟結帳頁面後再送出'}, status=403)
             support_resort_ids = dict(Resorts.objects.filter(
                 client=tenant_client, name__in={item.get('resort') for item in cart_data},
             ).values_list('name', 'pk')) if support_slots else {}
@@ -2700,6 +2797,8 @@ class CreateReservationAPI(APIView):
                 discount_code=discount_code,
             )
             if discount_code and discount_summary.get('discount_code_error'):
+                if transfers:
+                    transaction.set_rollback(True)
                 return Response({
                     'code': 400,
                     'msg': discount_summary['discount_code_error']
@@ -2769,11 +2868,21 @@ class CreateReservationAPI(APIView):
                             expires_at=payment_expiration_for(class_group),
                         )
 
+            if (transfers or required) and (
+                any(transfer.expires_at <= timezone.now() for transfer in transfers)
+                or not transfer_hold_requirement(staff_link)[1]
+            ):
+                transaction.set_rollback(True)
+                return self._transfer_conflict()
+
             if staff_link:
                 release_holds(staff_link, converted=True)
                 staff_link.used_by = request_user
                 staff_link.used_at = timezone.now()
                 staff_link.save(update_fields=['used_by', 'used_at'])
+
+            if transfers:
+                apply_coach_transfers(transfers)
 
             # 檢查是否需要自動排課
             # 只有當雪場啟用自動排課時才進行（包括指定教練的預約也需要檢查衝突）
@@ -2803,6 +2912,9 @@ class CreateReservationAPI(APIView):
                 )
 
                 if not success:
+                    if transfers or required:
+                        transaction.set_rollback(True)
+                        return self._transfer_conflict()
                     # 自動排課失敗：訂單保留，標記為待人工排課（不刪、不可付款）
                     error_detail = report.get('error', '自動排課失敗')
                     conflict_info = report.get('conflict_details', {})
@@ -2957,6 +3069,10 @@ class CreateReservationAPI(APIView):
                 'code': 500,
                 'msg': f'預約失敗: {str(e)}'
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    @staticmethod
+    def _transfer_conflict():
+        return Response({'code': 'coach_occupied', 'message': TRANSFER_UNAVAILABLE}, status=409)
 
     def _create_order_group(self,user,item,tenant_client,contact_info=None):
         from .models import ReservationGroup
@@ -3278,6 +3394,7 @@ class StaffBookingLinkResolveAPI(APIView):
         link = StaffBookingLink.objects.filter(token=token, client=tenant).select_related('campus', 'created_by').first()
         if not link or not link.is_available:
             return Response({'error': '這個代客訂課連結已失效'}, status=404)
+        get_token(request._request)
         return Response({
             'token': str(link.token), 'title': link.title,
             'campus': {'id': link.campus_id, 'name': link.campus.name},

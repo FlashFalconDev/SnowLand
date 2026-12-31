@@ -128,8 +128,12 @@ class EmailOnlySender(JobCommand):
             if dry_run:
                 self.would_send += 1
                 return None
+            if delivery.template.event == 'order_created' and delivery.group.line_group_url:
+                # Capture substitutions before releasing the order lock. A concurrent edit can clear the link.
+                self._render(delivery.template.subject, delivery, part='subject')
+                self._render(delivery.template.body, delivery)
             delivery.status = 'sending'
-            delivery.save(update_fields=['status'])
+            delivery.save(update_fields=['status', 'payload'])
             return delivery
 
     def _claim_payment(self, delivery_id, now, dry_run):
