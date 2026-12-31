@@ -30,6 +30,7 @@ from booking.group_split import (
 from booking.insurance_ledger_models import InsuranceLedgerEntry
 from booking.lesson_member_origins import current_origins
 from booking.one_time_charges import seed_allocations, split_allocations, store_allocations, unverified_merged_fees
+from booking.split_history import SPLIT_AUDIT_PREFIX
 from .group_split_origins import plan_split_origins, save_split_origins
 from .admin_permissions import user_has_admin_permission
 from booking.models import (
@@ -539,12 +540,12 @@ def confirm_group_split(*, tenant, user, order_id, token, campus_ids=None):
     if any(finances.allocation.values()):
         metadata['split_allocation'] = {key: value for key, value in finances.allocation.items() if key != 'reference'}
     revision = record_order_revision(group, user=user, change_type='modify', previous_total=before_total['payment_amount'],
-                          reason=f'依目前堂次拆組／代班 {audit_message}', import_metadata=metadata)
+                          reason=f'{SPLIT_AUDIT_PREFIX}{audit_message}', import_metadata=metadata)
     save_split_origins(origins, source, new, retained, moved, revision)
     LogEntry.objects.create(
         user=user, content_type=ContentType.objects.get_for_model(Reservation), object_id=str(new.pk),
         object_repr=f'訂單 {group.order_number} 預約 {new.pk}', action_flag=CHANGE,
-        change_message=f'依目前堂次拆組／代班 {audit_message}'
+        change_message=f'{SPLIT_AUDIT_PREFIX}{audit_message}'
                        + (f'，核對依據：{finances.allocation["reference"]}' if finances.allocation['reference'] else ''),
     )
     return audit

@@ -31,7 +31,7 @@ from .order_amendment_coach_conflicts import (
 from .reconciled_lesson_additions import can_review_sources, create_added_lesson_origins
 from .order_amendments import (
     AmendmentQuoteInput, amendment_digest, amendment_state, booking_schedule_changed,
-    check_amendment_capacity, quote_order_amendment,
+    check_amendment_capacity, quote_order_amendment, validate_split_amendment,
 )
 
 
@@ -249,6 +249,7 @@ def confirm_order_amendment(request,group_id,data,scope):
     if active_refunds(group).exists():
         raise NotificationConflict('已有差額退款處理中，請先完成或駁回再修改訂單')
     reservations={row.pk:row for row in Reservation.objects.live().select_for_update().filter(group=group).select_related('group','resort','course_type','course_template').order_by('pk')}
+    validate_split_amendment(group, data['changes'], reservations)
     order_bookings = list(Booking.objects.live().select_for_update().filter(reservation__group=group).order_by('pk'))
     members = list(MemberDetail.all_objects.select_for_update().filter(reservation__group=group).order_by('pk'))
     list(LearnerProfile.objects.select_for_update().filter(

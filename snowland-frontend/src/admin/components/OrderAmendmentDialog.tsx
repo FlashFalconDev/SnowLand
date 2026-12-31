@@ -149,6 +149,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
   orderId:number;onClose:()=>void;paymentsHref?:string;canNegotiate?:boolean
 }) {
   const {data,isLoading,error:loadError,refetch}=useQuery({queryKey:['admin','order-amendment-options',orderId],queryFn:()=>fetchOrderAmendmentOptions(orderId),retry:false,gcTime:0})
+  const splitPurchaseBlock = data?.split_purchase_blocked_reason
   const [selected,setSelected]=useState<number|null>(null),[draft,setDraft]=useState<OrderAmendmentItem|null>(null)
   const [quote,setQuote]=useState<OrderAmendmentQuote|null>(null),[result,setResult]=useState<OrderAmendmentResult|null>(null)
   const [reason,setReason]=useState(''),[reviewed,setReviewed]=useState(false),[reschedule,setReschedule]=useState(false)
@@ -345,8 +346,9 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     setOriginalFee({ amount: '', reason: '' })
     edit({
       resort_id:destination?.id,reprice_resort:false,reprice_coach_fee:false,courses,
-      preferred_coach_id:keepCoach?requestedCoach:null,is_preferred_coach:Boolean(keepCoach),
-      equipment_assistance_time_slot_id:destination?null:item.equipment_assistance_time_slot_id,
+      preferred_coach_id:splitPurchaseBlock?item.preferred_coach_id:keepCoach?requestedCoach:null,
+      is_preferred_coach:splitPurchaseBlock?item.is_preferred_coach:Boolean(keepCoach),
+      equipment_assistance_time_slot_id:destination&&!splitPurchaseBlock?null:item.equipment_assistance_time_slot_id,
       discount_amount:item.discount_amount,
     })
   }
@@ -604,13 +606,14 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
               <button type="button" className={button} disabled={draft.courses.length>=100} onClick={addCourse}>新增一堂課</button>
               {!!draft.removed_booking_ids?.length&&<p role="status" className="text-sm">確認後將移除 {draft.removed_booking_ids.length} 堂原有課程。</p>}
             </div>
-            <div className="grid gap-4 sm:grid-cols-2"><label className="text-sm">裝備服務<select className={field} value={draft.equipment||''} onFocus={()=>openMenu('equipment')} onMouseDown={()=>openMenu('equipment')} onChange={event=>edit({equipment:(event.target.value||null) as OrderAmendmentItem['equipment']})}><option value="">未選擇</option><option value="ownWithoutAssistance">自備裝備、不需協助</option><option value="rentWithoutyourself">自行租借、不需協助</option><option value="assistDuringCourse">課程時間內協助</option><option value="purchaseAssistanceTime">加購裝備協助{item.equipment==='purchaseAssistanceTime'?'':priceTag(optionPrices?.equipment,unchanged('equipment'))}</option></select></label>{draft.equipment==='purchaseAssistanceTime'&&<label className="text-sm">裝備協助時段<select className={field} value={draft.equipment_assistance_time_slot_id||''} onChange={event=>edit({equipment_assistance_time_slot_id:Number(event.target.value)||null})}><option value="">請選擇適用時段</option>{settings.equipment_slots.map(slot=><option key={slot.id} value={slot.id}>{slot.name}</option>)}</select></label>}<label className="text-sm">人工折抵金額<input className={field} type="text" inputMode="numeric" value={draft.discount_amount ? String(draft.discount_amount) : ''} disabled={!!target} onChange={event=>{
+            {splitPurchaseBlock && <p role="status" className="rounded-lg border border-amber-400 p-3 text-sm">{splitPurchaseBlock}</p>}
+            <div className="grid gap-4 sm:grid-cols-2"><label className="text-sm">裝備服務<select className={field} value={draft.equipment||''} disabled={item.equipment_purchase_locked} onFocus={()=>!splitPurchaseBlock&&openMenu('equipment')} onMouseDown={()=>!splitPurchaseBlock&&openMenu('equipment')} onChange={event=>edit({equipment:(event.target.value||null) as OrderAmendmentItem['equipment']})}><option value="">未選擇</option><option value="ownWithoutAssistance">自備裝備、不需協助</option><option value="rentWithoutyourself">自行租借、不需協助</option><option value="assistDuringCourse">課程時間內協助</option><option value="purchaseAssistanceTime" disabled={!!splitPurchaseBlock}>加購裝備協助{item.equipment==='purchaseAssistanceTime'?'':priceTag(optionPrices?.equipment,unchanged('equipment'))}</option></select></label>{draft.equipment==='purchaseAssistanceTime'&&<label className="text-sm">裝備協助時段<select className={field} value={draft.equipment_assistance_time_slot_id||''} disabled={!!splitPurchaseBlock} onChange={event=>edit({equipment_assistance_time_slot_id:Number(event.target.value)||null})}><option value="">請選擇適用時段</option>{settings.equipment_slots.map(slot=><option key={slot.id} value={slot.id}>{slot.name}</option>)}</select></label>}<label className="text-sm">人工折抵金額<input className={field} type="text" inputMode="numeric" value={draft.discount_amount ? String(draft.discount_amount) : ''} disabled={!!target} onChange={event=>{
               const raw = event.target.value
               if (/^\d*$/.test(raw) && Number.isSafeInteger(Number(raw))) edit({discount_amount:Number(raw)})
             }}/></label></div>
             {optionPricesFailed&&<p role="status" className="text-xs">加價金額暫時讀不到，選項改以預覽試算為準。<button type="button" className="ml-2 min-h-11 underline" onClick={()=>refetchPrices()}>重新讀取加價金額</button></p>}
-            <label className="block text-sm">客人是否指定教練？<select className={field} value={designationSelectValue(draft)} onFocus={()=>openMenu('coaches')} onMouseDown={()=>openMenu('coaches')} onChange={event=>edit(designationChange(event.target.value))}>{designatedWithoutCoach(draft)&&<option value="">客人指定（尚未排定教練）— 請選擇教練或改為不指定</option>}<option value="none">不指定（原人工排定教練符合條件時保留）</option>{settings.coaches.filter(coach=>coach.customer_selectable||coach.id===item.preferred_coach_id).map(coach=><option key={coach.id} value={coach.id}>{coach.name}{coach.customer_selectable?'':'（原指定，現已隱藏）'}{item.is_preferred_coach&&coach.id===item.preferred_coach_id?'':priceTag(target?null:optionPrices?.coaches?.[String(coach.id)],coachTagReliable)}</option>)}</select></label>
-            {designatedWithoutCoach(draft)&&<p role="alert" className="text-sm text-amber-700 dark:text-amber-300">這組目前是「客人指定、但還沒有教練」。請選擇指定教練，或改選「不指定」後再預覽差額。</p>}
+            <label className="block text-sm">客人是否指定教練？<select className={field} value={designationSelectValue(draft)} disabled={!!splitPurchaseBlock} onFocus={()=>openMenu('coaches')} onMouseDown={()=>openMenu('coaches')} onChange={event=>edit(designationChange(event.target.value))}>{designatedWithoutCoach(draft)&&<option value="">客人指定（尚未排定教練）— 請選擇教練或改為不指定</option>}<option value="none">不指定（原人工排定教練符合條件時保留）</option>{settings.coaches.filter(coach=>coach.customer_selectable||coach.id===item.preferred_coach_id).map(coach=><option key={coach.id} value={coach.id}>{coach.name}{coach.customer_selectable?'':'（原指定，現已隱藏）'}{item.is_preferred_coach&&coach.id===item.preferred_coach_id?'':priceTag(target?null:optionPrices?.coaches?.[String(coach.id)],coachTagReliable)}</option>)}</select></label>
+            {!splitPurchaseBlock&&designatedWithoutCoach(draft)&&<p role="alert" className="text-sm text-amber-700 dark:text-amber-300">這組目前是「客人指定、但還沒有教練」。請選擇指定教練，或改選「不指定」後再預覽差額。</p>}
             {originalFeeUnknown && <section className="space-y-3 rounded-lg border border-amber-400 p-3 text-sm">
               <h3 className="font-semibold">原指定費未記錄</h3>
               {canBackfillFee ? <>
@@ -658,7 +661,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
             {keepsOriginalPrice&&!quote.negotiated_difference&&<p className="text-sm font-semibold">沿用原應收，本次價差 NT$0</p>}
             {coachAvailability && <div role={coachAvailability.blocked ? 'alert' : 'status'} className="space-y-2 rounded-lg border border-amber-400 p-3 text-sm">
               <p className="whitespace-pre-wrap">{coachConflictMessage(coachAvailability.message, coachAvailability.coach_conflicts)}</p>
-              {coachAvailability.candidates.length > 0 && <label className="block">可排候補教練
+              {coachAvailability.candidates.length > 0 && !(splitPurchaseBlock && item?.is_preferred_coach) && <label className="block">可排候補教練
                 <select className={field} value="" disabled={pending || uncertain} onChange={event => chooseReplacement(Number(event.target.value))}>
                   <option value="">請選擇候補教練</option>
                   {coachAvailability.candidates.map(coach => <option key={coach.id} value={coach.id}>{coach.name}</option>)}

@@ -7,7 +7,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.db.models import Q
 
 from .lesson_member_origins import current_origins
-from .models import Booking
+from .models import Booking, OrderRevision
 
 
 EQUIPMENT_FIELDS = (
@@ -313,6 +313,22 @@ def payroll_sources(bookings=(), *, order_ids=()):
                     and not entry.get('service', {}).get('equipment_assistance_time_slot_id')):
                 continue
             sources[entry['key']].append((row, entry))
+    # Completion revisions distinguish groups that finished before the original lesson.
+    # A single lookup covers all shared charges in this payroll or course-page request.
+    shared_completed = []
+    for members in sources.values():
+        completed = [row for row, _ in members if row.reservation.status == 'completed']
+        if len({row.reservation_id for row in completed}) > 1:
+            shared_completed.extend(completed)
+    if shared_completed:
+        completion_versions = {}
+        for order_id, reservation_id, version in OrderRevision.objects.live().filter(
+            group_id__in={row.reservation.group_id for row in shared_completed},
+            snapshot__has_key='completed_reservation_id',
+        ).order_by('-version').values_list('group_id', 'snapshot__completed_reservation_id', 'version'):
+            completion_versions.setdefault((order_id, reservation_id), version)
+        for row in shared_completed:
+            row.charge_completion_version = completion_versions.get((row.reservation.group_id, row.reservation_id))
     return sources
 
 
@@ -369,14 +385,15 @@ def select_owned_charges(sources, claimed, visible, coach):
     for key, candidates in sources.items():
         if key in claimed:
             continue
-        candidates.sort(key=lambda pair: (pair[1].get('priority', 0), pair[1]['rank'], pair[0].pk))
+        completed = [(row, entry) for row, entry in candidates
+                     if row.reservation.status == 'completed' and row.reservation.preferred_coach_id]
+        candidates = sorted(completed or candidates, key=lambda pair: (
+            getattr(pair[0], 'charge_completion_version', None) or float('inf'),
+            pair[1].get('priority', 0), pair[1]['rank'], pair[0].pk,
+        ))
         owner, entry = candidates[0]
         if owner.reservation.preferred_coach_id is None:
-            assigned = [(row, source) for row, source in candidates
-                        if row.reservation.preferred_coach_id and row.reservation.status == 'completed']
-            if not assigned:
-                continue
-            owner, entry = assigned[0]
+            continue
         if owner.reservation.preferred_coach_id != coach.pk:
             continue
         lesson_choices[key, entry['kind']] = [row for row, _ in candidates if row.reservation_id == owner.reservation_id]

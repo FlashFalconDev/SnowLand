@@ -23,6 +23,7 @@ from booking.closures import active_booking_closures, closed_slot_message, match
 from booking.models import Booking, EQUIPMENT_CHOICES, MemberDetail, OrderAmendment, Payment
 from booking.course_documents import INSURANCE_RECHECK_STATUSES
 from booking.operations import order_snapshot, outstanding_amendments
+from booking.split_history import SPLIT_AMENDMENT_MESSAGE, changes_split_purchase, has_paid_assistance, was_manually_split
 from .admin_permissions import can_negotiate_resort_difference
 from .manual_notifications import NotificationConflict
 from .order_amendment_breakdown import price_breakdown
@@ -155,6 +156,13 @@ def require_amendment_fee_permissions(request, data):
         if any(isinstance(change, dict) and field in change for change in changes):
             if not can_negotiate_resort_difference(request.user, request.tenant):
                 raise PermissionDenied(f'{label}需要「修改與排課」及「對帳與差額」權限')
+
+
+def validate_split_amendment(group, changes, reservations):
+    if any(changes_split_purchase(change, reservations[change['reservation_id']])
+           for change in changes if change['reservation_id'] in reservations
+           ) and _shared(('manual-split', group.pk), lambda: was_manually_split(group)):
+        raise NotificationConflict(SPLIT_AMENDMENT_MESSAGE)
 
 
 def _seconds(start,end):
@@ -898,6 +906,7 @@ def _editor_resort_settings(group, reservation, resort, templates):
 
 def amendment_editor_options(group, actor=None):
     result=[]
+    split = was_manually_split(group)
     imported = _was_imported(group)
     now=timezone.localtime()
     blocked_move = move_block_reason(group)
@@ -934,6 +943,7 @@ def amendment_editor_options(group, actor=None):
             'course_type':reservation.course_type.name if reservation.course_type else '', 'blocked_reason':blocked,
             'number_of_people':reservation.number_of_people,'language':reservation.language,'equipment':reservation.equipment,
             'equipment_assistance_time_slot_id':reservation.equipment_assistance_time_slot_id,
+            **({'equipment_purchase_locked':has_paid_assistance(reservation)} if split else {}),
             'is_preferred_coach':reservation.is_preferred_coach,'preferred_coach_id':reservation.preferred_coach_id if reservation.is_preferred_coach else None,
             'coach_fee_known':_coach_fee_known(bookings, imported),'addon_fee':reservation.addon_fee,
             'discount_amount':reservation.discount_amount,'ability_level_counts':reservation.ability_level_counts or {reservation.max_ability_level or 'no_exp':reservation.number_of_people},
@@ -941,7 +951,7 @@ def amendment_editor_options(group, actor=None):
             'courses': courses,
             **source_options(group, reservation, actor),
             **_editor_resort_settings(group, reservation, reservation.resort, templates)})
-    return {'items':result}
+    return {'items':result, **({'split_purchase_blocked_reason': SPLIT_AMENDMENT_MESSAGE} if split else {})}
 
 
 def amendment_state(group):
@@ -1098,6 +1108,7 @@ def quote_order_amendment(group,data,actor, *, signed=True):
     ids=[change['reservation_id'] for change in data['changes']]
     if len(set(ids))!=len(ids) or any(pk not in reservations for pk in ids):
         _fail('預約必須屬於這張訂單，且不可重複')
+    validate_split_amendment(group, data['changes'], reservations)
     moving = any(change.get('resort_id', reservations[change['reservation_id']].resort_id)
                  != reservations[change['reservation_id']].resort_id for change in data['changes'])
     negotiated = next((change['negotiated_difference'] for change in data['changes']

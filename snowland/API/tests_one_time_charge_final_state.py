@@ -1,6 +1,7 @@
 """Compare charge reconciliation against final-state totals across edit histories."""
 
 from collections import Counter, defaultdict
+from copy import deepcopy
 from datetime import date, time, timedelta
 from random import Random
 from types import SimpleNamespace
@@ -8,10 +9,13 @@ from unittest.mock import patch
 
 from django.test import SimpleTestCase
 
+from API.manual_notifications import NotificationConflict
+from API.order_amendments import validate_split_amendment
 from booking.one_time_charges import (
     amended_allocations, merge_allocations, seed_allocations, select_owned_charges,
     split_allocations, store_allocations,
 )
+from booking.split_history import SPLIT_AMENDMENT_MESSAGE
 
 
 class OrderHistory:
@@ -179,3 +183,78 @@ class OneTimeChargeFinalStateTests(SimpleTestCase):
         self.assertEqual(set(operations), {'add', 'remove', 'designate', 'equipment', 'split', 'merge'})
         print(f'Final-state charge oracle: seed 19432404, 600 histories, {operation_count} actions, '
               f'{len(by_state)} final states, {comparisons} comparisons across different histories')
+
+    @patch('booking.one_time_charges.Booking.all_objects.bulk_update')
+    @patch('booking.one_time_charges.unverified_merged_fees', return_value=())
+    @patch('API.order_amendments.was_manually_split', return_value=True)
+    @patch('Coach.payroll.lesson_pay_rules', side_effect=lambda rows, coach: {
+        row.pk: SimpleNamespace(specified_fee=500) for row in rows
+    })
+    def test_fixed_seed_split_fallback_and_completion_order(self, _pay_rules, _split_evidence, _origins, _update):
+        random = Random(19432405)
+        counts = Counter()
+        for serial in range(600):
+            order = OrderHistory()
+            fixture = serial % 3
+            if fixture == 0:  # No designation at checkout.
+                order.designations = {1: 0, 2: 0}
+            if fixture == 2:  # Two independently purchased groups merged before splitting.
+                order.joined = False
+                order.assistance[2] = True
+                for row in order.rows.values():
+                    row.reservation = order.groups[row.home]
+                for group in order.groups.values():
+                    order.sync(group)
+                order.apply(('merge', 1))
+            order.sync(order.groups[1])
+            order.apply(('split', 1))
+            for _ in range(random.randint(2, 5)):
+                edits = [action for action in order.available() if action[0] not in ('designate', 'equipment')]
+                edits.extend((action, home) for action in ('change_designation', 'change_purchase', 'change_slot')
+                             for home in (1, 2))
+                operation, home, *args = random.choice(edits)
+                group = order.groups[1 if order.joined else home]
+                if operation.startswith('change_'):
+                    before = deepcopy([(row.pk, row.one_time_charge_allocations) for row in order.rows.values()])
+                    purchase_edit = {
+                        'change_designation': {'is_preferred_coach': not group.is_preferred_coach},
+                        'change_purchase': {'equipment': None if group.equipment else 'purchaseAssistanceTime'},
+                        'change_slot': {'equipment_assistance_time_slot_id': 99},
+                    }[operation]
+                    group.resort_id = 1
+                    with self.assertRaisesMessage(NotificationConflict, SPLIT_AMENDMENT_MESSAGE):
+                        validate_split_amendment(SimpleNamespace(pk=1),
+                            [{'reservation_id': group.pk, **purchase_edit}], order.groups)
+                    self.assertEqual(before, [(row.pk, row.one_time_charge_allocations) for row in order.rows.values()])
+                    counts['blocked'] += 1
+                else:
+                    order.apply((operation, home, *args))
+                    counts['allowed'] += 1
+
+            groups = [1] if order.joined else random.sample([1, 2], 2)
+            for group in order.groups.values():
+                group.status = 'manually_assigned'
+            sources = defaultdict(list)
+            for row in order.rows.values():
+                for entry in row.one_time_charge_allocations or ():
+                    if entry['kind'] == 'specified' or 'service' in entry:
+                        sources[entry['key']].append((row, entry))
+            claimed = {}
+            for index, home in enumerate(groups):
+                group = order.groups[home]
+                group.status = 'completed'
+                visible = {row.pk for row in order.lessons(group)}
+                owned = select_owned_charges(sources, claimed, visible, SimpleNamespace(pk=1))
+                actual = Counter({key: sum(len(keys) for (_, kind), keys in owned.items() if kind == key)
+                                  for key in ('specified', 'assistance')})
+                if fixture == 2:
+                    expected = Counter(specified=2, assistance=2) if order.joined else Counter(specified=1, assistance=1)
+                else:
+                    expected = Counter(specified=int(fixture == 1 and index == 0),
+                                       assistance=int(home == 1))
+                self.assertEqual(+actual, +expected, (serial, fixture, home, index, groups))
+                claimed.update((key, None) for keys in owned.values() for key in keys)
+                counts['pay_periods'] += 1
+        self.assertGreater(counts['blocked'], 500)
+        self.assertGreater(counts['allowed'], 500)
+        print(f'Split fallback oracle: seed 19432405, 600 histories, {dict(counts)}, zero differences')
