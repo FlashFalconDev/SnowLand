@@ -8,6 +8,6 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name='booking',
             name='one_time_charge_allocations',
-            field=models.JSONField(blank=True, null=True),
+            field=models.JSONField(blank=True, editable=False, null=True),
         ),
     ]

@@ -913,6 +913,10 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         line = statement.lines.get(line_type='specified')
         self.assertIn('charge_key', line.metadata)
         self.assertEqual(PayrollLineAdminSerializer(line).data['metadata'], {'discipline': 'snowboard'})
+        self.api.force_login(self.actor)
+        form = self.api.get(f'/admin/booking/booking/{self.booking.pk}/change/')
+        self.assertEqual(form.status_code, 200)
+        self.assertNotContains(form, 'one_time_charge_allocations')
 
     def test_published_charge_query_count_is_constant(self):
         from Coach.course_summary import summarize_course_payroll
