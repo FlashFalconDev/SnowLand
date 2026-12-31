@@ -212,6 +212,7 @@ type PayrollReview = {
   alreadyPaid?: boolean
   emptyDraft?: true
   restore?: PayrollRestoreCandidate[]
+  overlappingArchivedDraft?: string[]
   unfinished?: PayrollUnfinishedCoach[]
 }
 
@@ -381,6 +382,11 @@ function PayrollPanel() {
       }
       const eligibleCount = preview.list.filter(coach => coachIds.includes(coach.id)).length
       const restore = preview.restore_candidates?.filter(row => coachIds.includes(row.coach_id))
+      const overlappingArchivedDraft = coachIds.filter(id => preview.overlapping_archived_draft_coach_ids?.includes(id)
+        && !preview.locked_coach_ids.includes(id) && !preview.blocked_archive_coach_ids?.includes(id)
+        && !restore?.some(row => row.coach_id === id))
+        .map(id => campusCoaches.get(id) ?? preview.list.find(row => row.id === id)?.name ?? '')
+        .filter(Boolean)
       const singleCoach = !form.all && coachIds.length === 1
       const alreadyPaid = singleCoach && preview.paid_coach_ids?.includes(coachIds[0]) === true
       const emptyDraft = singleCoach && !alreadyPaid && eligibleCount === 0
@@ -394,6 +400,7 @@ function PayrollPanel() {
         alreadyPaid,
         emptyDraft: emptyDraft || undefined,
         restore,
+        overlappingArchivedDraft,
         unfinished: form.all ? preview.unfinished : undefined,
       })
     } catch (error) {
@@ -492,6 +499,12 @@ function PayrollPanel() {
               <p>已選 {review.input.coach_ids.length} 位。沒有可結算項目的教練會列為略過。</p>}
           </>)}
         </div>
+        {!!review.overlappingArchivedDraft?.length && (
+          <div role="status" className="rounded-md bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+            <p>這位教練有刪過的草稿</p>
+            <p>{review.overlappingArchivedDraft.join('、')}。舊草稿與所選期間部分重疊，確認後會另外開新單。</p>
+          </div>
+        )}
         {!!review.restore?.length && <div className="rounded-md bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
           <p>{review.restore.length} 位的草稿之前刪除過，確認後會還原並重新計算，原本的手動項目會一起回來</p>
           <ul className="mt-1 max-h-36 list-disc overflow-y-auto pl-5">

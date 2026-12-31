@@ -417,6 +417,7 @@ export async function fetchPayrollCandidates(period: PayrollPeriod) {
       paid_coach_ids?: number[]
       restore_candidates?: PayrollRestoreCandidate[]
       blocked_archive_coach_ids?: number[]
+      overlapping_archived_draft_coach_ids?: number[]
       unfinished: PayrollUnfinishedCoach[]
     }>
   return response.data

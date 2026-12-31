@@ -176,6 +176,15 @@ def _confirmed_restore(token, statement, batch, actor):
         return False
 
 
+def _overlapping_archived_draft_coaches(campus, start, end):
+    rows = PayrollStatement.all_objects.filter(
+        campus=campus, coach__client_id=campus.client_id, is_deleted=True, status='draft',
+        period_start__lte=end, period_end__gte=start,
+        published_at__isnull=True, confirmed_at__isnull=True, signed_at__isnull=True,
+    ).exclude(period_start=start, period_end=end)
+    return sorted(set(rows.values_list('coach_id', flat=True)))
+
+
 def payroll_preview(campus, start, end, *, actor):
     archived, batches = _archived_payroll_drafts(campus, start, end)
     eligible = {row.coach_id for row in archived if row.pk in batches}
@@ -209,6 +218,7 @@ def payroll_preview(campus, start, end, *, actor):
             for row in archived if row.pk in batches
         ],
         'blocked_archive_coach_ids': sorted(blocked),
+        'overlapping_archived_draft_coach_ids': _overlapping_archived_draft_coaches(campus, start, end),
         'unfinished': [{'id': coach_id, 'name': name, 'count': len(lessons)}
                        for (coach_id, name), lessons in outstanding.items()],
     }
@@ -312,7 +322,19 @@ def calculate_payroll_item(campus, selection, coach_id, statement_id=None, *, ac
         missing = '尚未設定薪資規則' in reason or '介紹費比例尚未正確設定' in reason
         status = 'missing_rule' if missing else 'failed'
         if restore_batch is not None:
-            reason = '缺少可用的薪資規則，請核對此筆後再試' if missing else CALCULATION_FAILED_REASON
+            # Map known business errors to text free of coach or order identifiers.
+            if reason == '既有手動扣款超過重新計算後的薪資，請先核對':
+                pass
+            elif '課程尚未設定薪資規則（' in reason:
+                reason = '缺少課程薪資規則，請先設定時薪再結算'
+            elif '介紹費比例尚未正確設定（' in reason:
+                reason = '介紹費比例尚未正確設定，請先核對薪資規則'
+            elif reason.endswith('的同一工作類型及適用課程有多筆啟用薪資規則，請先停用不適用的規則再結算'):
+                reason = '同一工作類型及適用課程有多筆啟用薪資規則，請先停用不適用的規則'
+            elif reason.endswith('的薪資規則有不合法的介紹費百分比或裝備協助時數，請先編輯原規則再結算'):
+                reason = '薪資規則的介紹費百分比或裝備協助時數不合法，請先編輯原規則'
+            else:
+                reason = CALCULATION_FAILED_REASON
         return {**result, 'status': status, 'reason': reason}, None
     except Exception:
         logger.exception('Payroll batch item failed (campus=%s, coach=%s, statement=%s)', campus.pk, coach_id, statement_id)

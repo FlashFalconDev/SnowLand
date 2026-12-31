@@ -52,6 +52,31 @@ class PayrollDraftRestoreTests(Payroll255Fixture, TestCase):
             list(statement.lines.order_by('line_type', 'booking_id', 'description').values(*fields)),
         )
 
+    def test_partial_overlap_can_open_new_period_without_restoring_draft(self):
+        draft = PayrollStatement.objects.get(pk=self.native(self.primary)['id'])
+        self.archive(draft)
+        end = END + timedelta(days=1)
+        preview = self.preview(end=end)
+        self.assertEqual(preview['overlapping_archived_draft_coach_ids'], [self.primary.pk])
+        self.assertFalse(preview['restore_candidates'])
+        self.assertFalse(PayrollStatement.objects.live().filter(coach=self.primary).exists())
+        result = self.row(draft, end=end)
+        self.assertEqual(result['status'], 'calculated')
+        self.assertNotEqual(result['statement_id'], draft.pk)
+        draft.refresh_from_db()
+        self.assertTrue(draft.is_deleted)
+
+    def test_restore_shows_business_reason_but_masks_unknown_errors(self):
+        draft = PayrollStatement.objects.get(pk=self.native(self.primary)['id'])
+        batch = self.archive(draft)
+        reason = '既有手動扣款超過重新計算後的薪資，請先核對'
+        with patch('Coach.payroll.calculate_payroll_statement', side_effect=ValueError(reason)):
+            self.assertEqual(self.row(draft, batch)['reason'], reason)
+        with patch('Coach.payroll.calculate_payroll_statement', side_effect=ValueError('QA private SQL details')):
+            self.assertNotIn('QA private SQL details', self.row(draft, batch)['reason'])
+        draft.refresh_from_db()
+        self.assertTrue(draft.is_deleted)
+
     def test_preview_and_unconfirmed_posts_cannot_write(self):
         draft = PayrollStatement.objects.get(pk=self.native(self.primary)['id'])
         manual = add_payroll_adjustment(statement=draft, description='合成手動保留', amount=123)
