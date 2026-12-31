@@ -405,8 +405,8 @@ export async function savePayRule(data: Partial<PayRule>) {
   return (response as unknown as DetailResponse<PayRule>).data
 }
 
-export async function calculatePayroll(data: { coach: number; campus: number; period_start: string; period_end: string }) {
-  const response = await adminApi.post('/payroll-statements/calculate/', data)
+export async function calculatePayroll(data: PayrollPeriod & { coach: number; allow_empty_draft?: true }) {
+  const response = await adminApi.post('/payroll-statements/calculate/', data, { timeout: 60_000 })
   return (response as unknown as DetailResponse<PayrollStatement>).data
 }
 
@@ -427,10 +427,12 @@ export interface PayrollBatchResult {
   reason?: string
 }
 
+export type PayrollUnfinishedCoach = { id: number; name: string; count: number }
+
 export async function fetchPayrollCandidates(period: PayrollPeriod) {
   const response = await adminApi.get('/payroll-statements/batch-candidates/', { params: period }) as unknown as
-    ListResponse<{ id: number; name: string }>
-  return response.data?.list ?? []
+    DetailResponse<{ list: { id: number; name: string }[]; locked_coach_ids: number[]; unfinished: PayrollUnfinishedCoach[] }>
+  return response.data
 }
 
 export async function calculatePayrollBatch(input: PayrollBatchInput) {

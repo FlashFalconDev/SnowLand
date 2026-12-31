@@ -9,7 +9,7 @@ import { fetchCampuses } from '../api/campuses'
 import { fetchAdminMe } from '../api/auth'
 import { hasAdminPermission } from '../permissions'
 import {
-  calculatePayrollBatch, fetchPayrollCandidates, type PayrollBatchInput, type PayrollBatchResult, type PayrollLine, type PayrollStatement,
+  calculatePayroll, calculatePayrollBatch, fetchPayrollCandidates, type PayrollBatchInput, type PayrollBatchResult, type PayrollLine, type PayrollStatement, type PayrollUnfinishedCoach,
   createStaffBookingLink, fetchEvaluations, fetchNotificationDeliveries,
   fetchNotificationTemplates, fetchNotificationCourseOptions, fetchPayrollStatements, fetchPayrollCoaches, fetchStaffBookingLinks, fetchPayRules, saveNotificationTemplate, addPayrollAdjustment, editPayrollAdjustment, removePayrollAdjustment, deletePayrollDraft,
   fetchInsuranceRecords, INSURANCE_PAGE_SIZE, exportInsuranceRecords, fetchInsuranceRecord, completeInsuranceRecord, fetchCoachEvaluations, saveInsuranceProcessing, type InsuranceProcessingStatus, type InsuranceRecord, type InsuranceRecordDetail, type PreCourseFormSnapshot,
@@ -211,6 +211,8 @@ type PayrollReview = {
   campusName: string
   periods: string[]
   eligibleCount: number
+  emptyDraft?: true
+  unfinished?: PayrollUnfinishedCoach[]
 }
 
 function PayrollPanel() {
@@ -234,7 +236,7 @@ function PayrollPanel() {
   const campusCoaches = new Map((form.campus ? coaches.filter(coach =>
     coach.campus_ids.includes(period.campus) || coach.referral_campus_ids?.includes(period.campus)) : [])
     .map(coach => [coach.id, coach.name]))
-  for (const coach of candidates ?? []) campusCoaches.set(coach.id, coach.name)
+  for (const coach of candidates?.list ?? []) campusCoaches.set(coach.id, coach.name)
   const [detailId, setDetailId] = useState<number | null>(null)
   const detailRef = useRef<HTMLElement | null>(null)
   const [manual, setManual] = useState({ description: '', amount: '', lineId: null as number | null })
@@ -244,6 +246,10 @@ function PayrollPanel() {
   const [runError, setRunError] = useState('')
   const [selectedDrafts, setSelectedDrafts] = useState<number[]>([])
   const [batchResults, setBatchResults] = useState<PayrollBatchResult[]>([])
+  const [unfinished, setUnfinished] = useState<PayrollUnfinishedCoach[]>([])
+  const [checkingCandidates, setCheckingCandidates] = useState(false)
+  const pendingPreview = useRef<object | null>(null)
+  useEffect(() => () => { pendingPreview.current = null }, [])
   const [progress, setProgress] = useState<{ complete: number; total: number } | null>(null)
   const progressRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -280,14 +286,25 @@ function PayrollPanel() {
     })
   }
   const run = useMutation({
-    mutationFn: async (input: PayrollBatchInput) => {
+    mutationFn: async ({ input, emptyDraft }: PayrollReview) => {
       const ids = input.mode === 'coaches' ? input.coach_ids : input.statement_ids
       for (let offset = 0; offset < ids.length; offset += payrollBatchSize) {
         const selected = ids.slice(offset, offset + payrollBatchSize)
         const part = input.mode === 'coaches' ? { ...input, coach_ids: selected } : { ...input, statement_ids: selected }
         let response: Awaited<ReturnType<typeof calculatePayrollBatch>>
         try {
-          response = await calculatePayrollBatch(part)
+          if (emptyDraft && part.mode === 'coaches') {
+            const statement = await calculatePayroll({
+              coach: selected[0], campus: part.campus, period_start: part.period_start,
+              period_end: part.period_end, allow_empty_draft: true,
+            })
+            response = { results: [{
+              status: 'calculated', coach_id: statement.coach, coach_name: statement.coach_name,
+              statement_id: statement.id, period_start: statement.period_start, period_end: statement.period_end,
+            }], statements: [statement] }
+          } else {
+            response = await calculatePayrollBatch(part)
+          }
           const idsInResponse = new Set(response?.results?.map(row => input.mode === 'coaches' ? row.coach_id : row.statement_id))
           if (response?.results?.length !== selected.length || !selected.every(id => idsInResponse.has(id))) {
             throw new Error('薪資批次回應不完整')
@@ -320,29 +337,63 @@ function PayrollPanel() {
     setReview(null)
     setRunError('')
     setBatchResults([])
+    setUnfinished(review.unfinished ?? [])
     setProgress({ complete: 0, total: (input.mode === 'coaches' ? input.coach_ids : input.statement_ids).length })
     try {
-      await run.mutateAsync(input)
+      await run.mutateAsync(review)
     } finally {
       running.current = false
     }
   }
-  const reviewCalculation = () => {
-    if (!candidates) return
-    const coachIds = form.all ? candidates.map(coach => coach.id) : form.coaches
-    if (!coachIds.length) {
-      setRunError('本期沒有可結算項目')
-      return
+  const updateCalculationForm = (next: typeof form) => {
+    pendingPreview.current = null
+    setCheckingCandidates(false)
+    setReview(null)
+    setUnfinished([])
+    setRunError('')
+    setForm(next)
+  }
+  const reviewCalculation = async () => {
+    if (pendingPreview.current || running.current || !period.campus || !validPeriod) return
+    const request = {}
+    pendingPreview.current = request
+    setCheckingCandidates(true)
+    setRunError('')
+    try {
+      const preview = await fetchPayrollCandidates(period)
+      if (pendingPreview.current !== request) return
+      const coachIds = form.all ? preview.list.map(coach => coach.id) : form.coaches
+      if (!coachIds.length) {
+        setBatchResults([])
+        setProgress(null)
+        setUnfinished(form.all ? preview.unfinished ?? [] : [])
+        setRunError('本期沒有可結算項目')
+        return
+      }
+      const eligibleCount = preview.list.filter(coach => coachIds.includes(coach.id)).length
+      const emptyDraft = !form.all && coachIds.length === 1 && eligibleCount === 0
+        && Array.isArray(preview.locked_coach_ids) && !preview.locked_coach_ids.includes(coachIds[0])
+      setReview({
+        input: { ...period, mode: 'coaches', coach_ids: coachIds },
+        campusName: activeCampuses.find(campus => campus.id === period.campus)?.name ?? '',
+        periods: [period.period_start + '～' + period.period_end],
+        eligibleCount,
+        emptyDraft: emptyDraft || undefined,
+        unfinished: form.all ? preview.unfinished : undefined,
+      })
+    } catch (error) {
+      if (pendingPreview.current !== request) return
+      const reply = (error as AxiosError<{ msg?: string; detail?: string }>)?.response?.data
+      setRunError(reply?.msg || reply?.detail || '無法核對本期可結算人數，請再試一次。')
+    } finally {
+      if (pendingPreview.current === request) {
+        pendingPreview.current = null
+        setCheckingCandidates(false)
+      }
     }
-    setReview({
-      input: { ...period, mode: 'coaches', coach_ids: coachIds },
-      campusName: activeCampuses.find(campus => campus.id === period.campus)?.name ?? '',
-      periods: [period.period_start + '～' + period.period_end],
-      eligibleCount: candidates.filter(coach => coachIds.includes(coach.id)).length,
-    })
   }
   const reviewDrafts = () => {
-    if (!selectedCampusId) return
+    if (!selectedCampusId || pendingPreview.current) return
     const drafts = statements.filter(row => selectedDrafts.includes(row.id) && row.campus === selectedCampusId)
     if (!drafts.length) return
     setReview({
@@ -394,22 +445,22 @@ function PayrollPanel() {
   )), [statements])
   return <div className="space-y-5">{coachesError && <p role="alert" className="rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-700 dark:border-red-800 dark:bg-red-950 dark:text-red-300">教練清單載入失敗，請重新整理後再操作薪資。</p>}<section className={cardClass}><h2 className="font-semibold text-gray-900 dark:text-white">計算教練薪資</h2><p className="mb-4 mt-1 text-xs text-gray-500 dark:text-gray-400">完成課程才列入；時薪、指定費、介紹費、裝備協助與主管加給會分開計算。</p><div className="grid items-end gap-3 md:grid-cols-5">
     <Field label="校區"><select className={inputClass} value={form.campus} disabled={run.isPending} onChange={e => {
-      setForm({ ...form, campus: e.target.value, coaches: [], all: false }); setSelectedDrafts([]); setRunError('')
+      updateCalculationForm({ ...form, campus: e.target.value, coaches: [], all: false }); setSelectedDrafts([])
     }}><option value="">請選校區</option>{activeCampuses.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
     <div className="space-y-2">
       <Field label="教練"><select multiple size={4} className={inputClass} value={form.coaches.map(String)}
         disabled={!form.campus || coachesError || form.all || run.isPending}
-        onChange={e => setForm({ ...form, coaches: Array.from(e.currentTarget.selectedOptions, option => Number(option.value)) })}>
+        onChange={e => updateCalculationForm({ ...form, coaches: Array.from(e.currentTarget.selectedOptions, option => Number(option.value)) })}>
         {[...campusCoaches].map(([id, name]) => <option key={id} value={id}>{name}</option>)}
       </select></Field>
       <label className="flex items-center gap-2 text-sm"><input type="checkbox" aria-label="本校區全部" checked={form.all}
-        disabled={!form.campus || run.isPending} onChange={e => setForm({ ...form, all: e.target.checked })} />本校區全部</label>
+        disabled={!form.campus || run.isPending} onChange={e => updateCalculationForm({ ...form, all: e.target.checked })} />本校區全部</label>
     </div>
-    <Field label="結算開始日"><input className={inputClass} type="date" value={form.period_start} onChange={e => setForm({ ...form, period_start: e.target.value })} /></Field>
-    <Field label="結算結束日"><input className={inputClass} type="date" value={form.period_end} onChange={e => setForm({ ...form, period_end: e.target.value })} /></Field>
-    <button disabled={(!form.all && !form.coaches.length) || !form.campus || !validPeriod || !candidates || run.isPending}
-      onClick={reviewCalculation} className="rounded-lg px-4 py-2 text-sm font-semibold text-white disabled:opacity-40" style={{ backgroundColor: PRIMARY }}>{run.isPending ? '計算中…' : '開始計算'}</button>
-  </div>{candidatesError && <p role="alert" className="mt-3 text-sm text-red-700">無法核對本期可結算人數，請重新整理後再試。</p>}
+    <Field label="結算開始日"><input className={inputClass} type="date" value={form.period_start} onChange={e => updateCalculationForm({ ...form, period_start: e.target.value })} /></Field>
+    <Field label="結算結束日"><input className={inputClass} type="date" value={form.period_end} onChange={e => updateCalculationForm({ ...form, period_end: e.target.value })} /></Field>
+    <button disabled={(!form.all && !form.coaches.length) || !form.campus || !validPeriod || checkingCandidates || run.isPending}
+      onClick={reviewCalculation} className="rounded-lg px-4 py-2 text-sm font-semibold text-white disabled:opacity-40" style={{ backgroundColor: PRIMARY }}>{run.isPending ? '計算中…' : checkingCandidates ? '核對名單中…' : '開始計算'}</button>
+  </div>{candidatesError && <p role="alert" className="mt-3 text-sm text-red-700">無法核對本期可結算人數，按「開始計算」可再次核對。</p>}
     </section>
     {review && <div className="fixed inset-0 z-[80] grid place-items-center bg-black/50 p-4">
       <section role="dialog" aria-modal="true" aria-labelledby="payroll-confirm-title" ref={reviewDialog} tabIndex={-1}
@@ -418,13 +469,15 @@ function PayrollPanel() {
         <div className="space-y-1 text-sm">
           <p>校區：{review.campusName}</p>
           {review.periods.map(value => <p key={value}>期間：{value}</p>)}
-          <p>{review.input.mode === 'drafts' ? '已選草稿' : '本期符合'} {review.eligibleCount} {review.input.mode === 'drafts' ? '張' : '位'}</p>
-          {review.input.mode === 'coaches' && review.input.coach_ids.length !== review.eligibleCount &&
-            <p>已選 {review.input.coach_ids.length} 位。沒有可結算項目的教練會列為略過。</p>}
+          {review.emptyDraft ? <p>這位本期沒有可結算項目，仍要開空白草稿嗎？</p> : <>
+            <p>{review.input.mode === 'drafts' ? '已選草稿' : '本期符合'} {review.eligibleCount} {review.input.mode === 'drafts' ? '張' : '位'}</p>
+            {review.input.mode === 'coaches' && review.input.coach_ids.length !== review.eligibleCount &&
+              <p>已選 {review.input.coach_ids.length} 位。沒有可結算項目的教練會列為略過。</p>}
+          </>}
         </div>
         <div className="flex justify-end gap-3">
           <button type="button" className="min-h-11 rounded border px-3" onClick={() => setReview(null)}>取消</button>
-          <button type="button" className="min-h-11 rounded bg-violet-700 px-3 text-white" onClick={submit}>確認計算</button>
+          <button type="button" className="min-h-11 rounded bg-violet-700 px-3 text-white" onClick={submit}>{review.emptyDraft ? '確認開空白草稿' : '確認計算'}</button>
         </div>
       </section>
     </div>}
@@ -432,6 +485,12 @@ function PayrollPanel() {
       {progress && <p role="status" className="text-sm">已完成 {progress.complete}／{progress.total}</p>}
       {runError && <p role="alert" className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-800 dark:bg-red-950 dark:text-red-300">{runError}</p>}
     </div>}
+    {unfinished.length > 0 && <section className={cardClass} aria-label="僅有未標記完課" aria-live="polite">
+      <h2 className="mb-2 font-semibold">僅有未標記完課</h2>
+      <ul className="space-y-1 text-sm">
+        {unfinished.map(coach => <li key={coach.id}>{coach.name} · 未標記完課 {coach.count} 堂</li>)}
+      </ul>
+    </section>}
     {batchResults.length > 0 && <section className={cardClass} aria-label="批次計薪結果" aria-live="polite">
       <h2 className="mb-2 font-semibold">批次計薪結果</h2>
       <ul className="divide-y divide-gray-200 text-sm dark:divide-gray-700">
@@ -452,7 +511,7 @@ function PayrollPanel() {
     <section className={cardClass}>
       <div className="mb-2 flex justify-between"><h2 className="font-semibold text-gray-900 dark:text-white">薪資單</h2><span className="text-sm text-gray-500 dark:text-gray-400">共 {statements.length} 張，請逐張核對</span></div>
       {statements.some(row => row.status === 'draft') && <div className="mb-3 flex flex-wrap items-center gap-3">
-        <button type="button" disabled={!selectedDrafts.length || !selectedCampusId || run.isPending}
+        <button type="button" disabled={!selectedDrafts.length || !selectedCampusId || checkingCandidates || run.isPending}
           onClick={reviewDrafts}
           className="rounded-lg border border-violet-300 px-3 py-2 text-sm font-semibold text-violet-700 disabled:opacity-40 dark:text-violet-200">
           更新選取的草稿

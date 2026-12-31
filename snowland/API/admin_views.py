@@ -5418,6 +5418,12 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
     def calculate(self, request, *args, **kwargs):
         from .payroll_batches import calculate_payroll_item
 
+        allow_empty_draft = request.data.get('allow_empty_draft') is True
+        if 'allow_empty_draft' in request.data and (
+            not allow_empty_draft or set(request.data) != {'coach', 'campus', 'period_start', 'period_end', 'allow_empty_draft'}
+        ):
+            raise ValidationError('只能在單一教練的請求中明確確認開立空白草稿')
+
         try:
             coach = Coach.objects.get(pk=request.data.get('coach'), client=request.tenant)
             campus = Campus.objects.get(pk=request.data.get('campus'), client=request.tenant)
@@ -5432,7 +5438,7 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
         result, saved_id = calculate_payroll_item(campus, {
             'mode': 'coaches', 'period_start': period_start, 'period_end': period_end,
-        }, coach.pk)
+        }, coach.pk, allow_empty_draft=allow_empty_draft)
         if saved_id is None:
             return Response({'code': 400, 'msg': result['reason']}, status=400)
         statement = self.get_queryset().get(pk=saved_id)
@@ -5440,7 +5446,7 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
     @action(detail=False, methods=['get'], url_path='batch-candidates')
     def batch_candidates(self, request, *args, **kwargs):
-        from .payroll_batches import PayrollBatchInput, payroll_candidates
+        from .payroll_batches import PayrollBatchInput, payroll_preview
 
         payload = PayrollBatchInput(data={
             'mode': 'campus', 'campus': request.query_params.get('campus'),
@@ -5452,8 +5458,8 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         campus = get_object_or_404(Campus.objects.filter(client=request.tenant), pk=window['campus'])
         if campus.pk not in _campus_ids(request):
             raise PermissionDenied('不能結算其他校區')
-        coaches = payroll_candidates(campus, window['period_start'], window['period_end'])
-        return Response({'code': 200, 'data': {'list': [{'id': coach.pk, 'name': coach.name} for coach in coaches]}})
+        preview = payroll_preview(campus, window['period_start'], window['period_end'])
+        return Response({'code': 200, 'data': preview})
 
     @action(detail=False, methods=['post'], url_path='batch-calculate')
     def batch_calculate(self, request, *args, **kwargs):

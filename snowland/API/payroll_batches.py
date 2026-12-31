@@ -99,14 +99,47 @@ def payroll_candidates(campus, start, end):
             if coach.has_lessons or coach.has_draft or _has_referral_items(coach, orders)]
 
 
-def _count_unfinished(lessons):
+def _unfinished_lessons(lessons):
     paid = Payment.objects.live().filter(reservation_group_id=OuterRef('reservation__group_id'), status='paid')
-    rows = lessons.filter(
+    return lessons.filter(
         Exists(paid), is_scheduled=True, reservation__status__in=COURSE_COMPLETION_STATUSES,
-    ).exclude(reservation__shared_course_class__status='cancelled').values_list(
+    ).exclude(reservation__shared_course_class__status='cancelled')
+
+
+def _lesson_key(shared, booking_id):
+    return ('class', shared) if shared else ('lesson', booking_id)
+
+
+def _count_unfinished(lessons):
+    rows = _unfinished_lessons(lessons).values_list('reservation__shared_course_class_id', 'pk')
+    return len({_lesson_key(shared, pk) for shared, pk in rows})
+
+
+def payroll_preview(campus, start, end):
+    candidates = payroll_candidates(campus, start, end)
+    locked = list(PayrollStatement.objects.live().filter(
+        campus=campus, coach__client_id=campus.client_id, period_start=start, period_end=end,
+    ).exclude(status='draft').order_by('coach_id').values_list('coach_id', flat=True))
+    included = {coach.pk for coach in candidates} | set(locked)
+    rows = _unfinished_lessons(_period_lessons(campus, start, end)).filter(
+        reservation__preferred_coach__client_id=campus.client_id,
+    ).exclude(reservation__preferred_coach_id__in=included).order_by(
+        'reservation__preferred_coach__name', 'reservation__preferred_coach_id',
+    ).values_list(
+        'reservation__preferred_coach_id', 'reservation__preferred_coach__name',
         'reservation__shared_course_class_id', 'pk',
     )
-    return len({('class', shared) if shared else ('lesson', pk) for shared, pk in rows})
+
+    outstanding = {}
+    for coach_id, name, shared, pk in rows:
+        outstanding.setdefault((coach_id, name), set()).add(_lesson_key(shared, pk))
+
+    return {
+        'list': [{'id': coach.pk, 'name': coach.name} for coach in candidates],
+        'locked_coach_ids': locked,
+        'unfinished': [{'id': coach_id, 'name': name, 'count': len(lessons)}
+                       for (coach_id, name), lessons in outstanding.items()],
+    }
 
 
 def _batch_targets(campus, selection):
@@ -123,7 +156,7 @@ def _batch_targets(campus, selection):
     return [(pk, None) for pk in ids]
 
 
-def calculate_payroll_item(campus, selection, coach_id, statement_id=None):
+def calculate_payroll_item(campus, selection, coach_id, statement_id=None, *, allow_empty_draft=False):
     from Coach.payroll import calculate_payroll_statement
 
     draft_selection = selection['mode'] == 'drafts'
@@ -162,8 +195,13 @@ def calculate_payroll_item(campus, selection, coach_id, statement_id=None):
             if existing and statement.status != 'draft':
                 return {**result, 'status': 'skipped_locked', 'statement_status': statement.status,
                         'reason': LOCKED_STATUSES.get(statement.status, '薪資已鎖定，不能重新計算')}, None
-            if not existing and not has_work:
+            if not existing and not has_work and not allow_empty_draft:
                 return {**result, 'status': 'no_work', 'reason': NO_WORK_REASON}, None
+            if allow_empty_draft:
+                if existing:
+                    return {**result, 'status': 'calculated'}, statement.pk
+                if has_work:
+                    return {**result, 'status': 'failed', 'reason': '本期已有可結算項目，請重新確認'}, None
 
             saved = calculate_payroll_statement(
                 coach=coach, campus=campus, period_start=period_start, period_end=period_end,
