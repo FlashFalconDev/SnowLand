@@ -1,4 +1,5 @@
 import { useSiteLink } from '@/hooks/useSiteBasePath'
+import { currentClientCode } from '@/utils/tenant'
 /**
  * 排課管理（接 API）
  */
@@ -10,7 +11,7 @@ import { assignSharedClassCoach, fetchGroupCandidates, fetchScheduleCalendar, fe
 import { fetchAdminMe } from '../api/auth'
 import { fetchOrder, type Order } from '../api/orders'
 import { OrderDetailDrawer, OrderDetailStatusDrawer } from './OrdersPage'
-import CoachScheduleTable, { getUnassignedCoachLabel } from './CoachScheduleTable'
+import { CoachScheduleWithVisibility, getUnassignedCoachLabel } from './CoachScheduleTable'
 import { getOrderDayBadge, getOrderDaysSummary, ORDER_DAY_BADGE_CLASS } from './scheduleOrderDays'
 import { hasAdminPermission } from '../permissions'
 import { unassignedOrdersUrl } from '../orderListFilters'
@@ -158,6 +159,7 @@ export default function SchedulingPage() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const { data: adminMe } = useQuery({ queryKey: ['admin', 'me'], queryFn: fetchAdminMe })
+  const coachVisibilityKey = adminMe?.user ? `admin-coach-schedule-hidden:${currentClientCode()}:${adminMe.user.id}` : undefined
   const isCampusManager = adminMe?.user?.role === 'campus_manager'
   const isCampusOrderViewer = isCampusManager || adminMe?.user?.role === 'campus_principal'
   const canManageSharedClass = Boolean(adminMe?.user?.is_superuser || adminMe?.user?.role === 'hq_admin')
@@ -679,7 +681,9 @@ export default function SchedulingPage() {
             {isLoading ? (
               <div className="flex items-center justify-center py-20"><Loader2 size={32} className="animate-spin" style={{ color: PRIMARY }} /></div>
             ) : (
-              calendarLayout === 'coaches' ? <CoachScheduleTable coaches={scheduleData?.coaches || []} leaves={scheduleData?.leaves || []} bookings={filteredBookings} days={visibleDays} coachFilter={coachFilter} isOutsideWindow={isOutsideManagerWindow} onOpenOrder={openBookingOrder} onSelectDate={selectDate} /> : viewMode === 'month' ? (
+              calendarLayout === 'coaches' ? <CoachScheduleWithVisibility key={coachVisibilityKey} preferenceKey={coachVisibilityKey}
+                coaches={scheduleData?.coaches || []} leaves={scheduleData?.leaves || []} bookings={filteredBookings} periodBookings={bookings}
+                days={visibleDays} coachFilter={coachFilter} isOutsideWindow={isOutsideManagerWindow} onOpenOrder={openBookingOrder} onSelectDate={selectDate} /> : viewMode === 'month' ? (
               <>
                 <ScheduleCountLegend />
                 <div className="grid grid-cols-7 gap-px bg-gray-200 dark:bg-gray-700">

@@ -424,7 +424,8 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
               and coach_matches_booking_templates(coach, resv, bookings, qualified_template=resv.course_template)]
         if not fi:
             # 細化原因，讓前端 / 後台能看出卡在哪
-            reason = ('目前沒有同一位教練可上完這組所有日期；教練可能已請假，或未開放此校區。可嘗試進階排課，分日安排不同教練。' if had_candidates else _diagnose_no_feasible_coach(resv))
+            reason = ('目前沒有同一位教練可上完這組所有日期。請核對教練的到離職日期、休假與開放校區。可嘗試進階排課，分日安排不同教練。'
+                      if had_candidates else _diagnose_no_feasible_coach(resv))
             error_msg = f"預約 {resv.id} 找不到可行教練：{reason}"
             resv.status = 'auto_assignment_failed'
             resv.save(update_fields=['preferred_coach', 'status'])

@@ -49,6 +49,8 @@ export interface Coach {
   user_username?: string
   languages: Language[]
   availability_status: AvailabilityStatus
+  employment_start: string | null
+  employment_end: string | null
   auto_assignment_enabled: boolean
   customer_selectable: boolean
   is_support_coach: boolean
@@ -75,6 +77,8 @@ export interface CoachWriteData {
   user_id?: number | null
   languages: Language[]
   availability_status: AvailabilityStatus
+  employment_start?: string | null
+  employment_end?: string | null
   auto_assignment_enabled: boolean
   customer_selectable: boolean
   is_support_coach: boolean
@@ -107,6 +111,18 @@ interface DetailResponse {
   code: number
   msg: string
   data: Coach
+}
+
+export interface CoachDeparturePreview {
+  lesson_count: number
+  lessons: {
+    date: string
+    start_time: string
+    end_time: string
+    course_name: string
+    resort_name: string
+    order_numbers: string[]
+  }[]
 }
 
 // ============== API Calls ==============
@@ -145,6 +161,13 @@ export async function createCoach(data: CoachWriteData): Promise<Coach> {
 
 export async function updateCoach(id: number, data: CoachWriteData): Promise<Coach> {
   const res = (await adminApi.patch(`/coaches/${id}/`, data)) as unknown as DetailResponse
+  return res.data
+}
+
+export async function previewCoachDeparture(id: number, employmentEnd: string): Promise<CoachDeparturePreview> {
+  const res = (await adminApi.post(`/coaches/${id}/employment-end-preview/`, {
+    employment_end: employmentEnd,
+  })) as unknown as { data: CoachDeparturePreview }
   return res.data
 }
 

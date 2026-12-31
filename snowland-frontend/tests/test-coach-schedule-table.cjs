@@ -33,10 +33,35 @@ assert.ok(hidden.includes('超出可查看期間')); assert.ok(!hidden.includes(
 const filtered = renderToStaticMarkup(coachTable.default({ ...props, coachFilter: '無課教練' }))
 assert.ok(!filtered.includes('單板四小時')); assert.ok(!filtered.includes('休假（已核准）'))
 const empty = renderToStaticMarkup(coachTable.default({ ...props, bookings: [], coaches: [], leaves: [] }))
-assert.ok(empty.includes('目前範圍沒有教練或排課資料'))
+assert.ok(empty.includes('未排教練'))
 const plain = renderToStaticMarkup(coachTable.default({ ...props, bookings: [{ ...booking, is_preferred_coach: false }] }))
 assert.ok(plain.includes('一般課程')); assert.ok(plain.includes('bg-violet-100')); assert.ok(html.includes('bg-orange-100'))
 console.log('PASS actual coach schedule table: stable IDs, duplicate names, empty roster rows, approved leave, designated color, scoped dates and real callbacks')
+
+{
+  let saved
+  const actual = { ...booking, coach_id: 9, coach_name: '已離職有課', event_type: 'course' }
+  const unassigned = { ...actual, id: 22, coach_id: null, coach_name: '', course_name: '待排的課' }
+  const controls = { ...props, bookings: [actual, unassigned], periodBookings: [actual, unassigned],
+    hiddenCoachIds: [2, 9, 999], onHiddenCoachIdsChange: ids => { saved = ids } }
+  const view = coachTable.default(controls)
+  const markup = renderToStaticMarkup(view)
+  assert.match(markup, /已隱藏 2 位，其中 1 位這段期間有課/)
+  assert.doesNotMatch(markup, /已離職有課[^<]*<\/th>|單板四小時/)
+  assert.match(markup, /待排的課/)
+  const allButtons = []
+  function findButtons(node) {
+    if (!node || typeof node !== 'object') return
+    if (node.type === 'button') allButtons.push(node)
+    React.Children.forEach(node.props?.children, findButtons)
+  }
+  findButtons(view)
+  allButtons.find(button => button.props.children === '全部顯示').props.onClick()
+  assert.deepEqual(Array.from(saved), [])
+  const reset = renderToStaticMarkup(coachTable.default({ ...controls, hiddenCoachIds: saved }))
+  assert.match(reset, /已隱藏 0 位，其中 0 位這段期間有課/)
+  assert.match(reset, /單板四小時/)
+}
 
 const dates = ['2026-12-14', '2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18']
 const baseCourse = {
@@ -50,6 +75,7 @@ let stateIndex
 let calendarBookings
 const schedulePage = loadPageModule('SchedulingPage.tsx', {
   '@/hooks/useSiteBasePath': { useSiteLink: value => value },
+  '@/utils/tenant': { currentClientCode: () => 'synthetic' },
   react: {
     useState: initial => [scheduleState[stateIndex++] ?? initial, noop],
     useMemo: factory => factory(),

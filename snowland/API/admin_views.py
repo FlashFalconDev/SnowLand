@@ -12,7 +12,7 @@ from rest_framework.permissions import IsAuthenticated, AllowAny, SAFE_METHODS
 from rest_framework.parsers import MultiPartParser
 from rest_framework.response import Response
 from rest_framework.decorators import action, api_view, permission_classes
-from rest_framework import status
+from rest_framework import serializers, status
 from rest_framework.exceptions import APIException, MethodNotAllowed, PermissionDenied, ValidationError, NotFound
 from rest_framework.fields import CharField, IntegerField
 from django.contrib.admin.models import CHANGE, LogEntry
@@ -570,13 +570,22 @@ def _calendar_approved_leave_ranges(coach_ids, start_date, end_date):
     }) for coach_id, leave_start, leave_end in leaves]
 
 
+def _calendar_employed_coaches(*, tenant, start_date, end_date, campus_ids):
+    coaches = Coach.objects.filter(
+        Q(employment_start__isnull=True) | Q(employment_start__lte=end_date),
+        Q(employment_end__isnull=True) | Q(employment_end__gte=start_date),
+        client=tenant, availability_status__in=['active', 'passive'],
+    )
+    if campus_ids is not None:
+        coaches = coaches.filter(campuses__id__in=campus_ids).distinct()
+    return coaches
+
+
 def _calendar_coach_roster(*, tenant, start_date, end_date, campus_ids=None):
     if not tenant or not start_date or not end_date or end_date < start_date:
         return [], []
-    coaches = Coach.objects.filter(client=tenant, availability_status__in=['active', 'passive'])
-    if campus_ids is not None:
-        coaches = coaches.filter(campuses__id__in=campus_ids)
-    roster = list(coaches.order_by('name', 'pk').values('id', 'name').distinct())
+    coaches = _calendar_employed_coaches(tenant=tenant, start_date=start_date, end_date=end_date, campus_ids=campus_ids)
+    roster = list(coaches.order_by('name', 'pk').values('id', 'name'))
     coach_names = {row['id']: row['name'] for row in roster}
     return roster, [{
         'coach_id': coach_id, 'coach_name': coach_names[coach_id], **dates,
@@ -587,16 +596,11 @@ def _daily_coach_availability_summary(*, tenant, start_date, end_date, campus_id
     if not tenant or not start_date or not end_date:
         return []
 
-    coaches = Coach.objects.filter(
-        client=tenant,
-        availability_status__in=['active', 'passive'],
+    coaches = list(
+        _calendar_employed_coaches(tenant=tenant, start_date=start_date, end_date=end_date, campus_ids=campus_ids)
+        .only('id', 'employment_start', 'employment_end')
     )
-    if campus_ids is not None:
-        coaches = coaches.filter(campuses__id__in=campus_ids).distinct()
-    coaches = coaches.values_list('id', 'name')
-    coach_names = {coach_id: name for coach_id, name in coaches}
-    coach_ids = set(coach_names.keys())
-    total_coaches = len(coach_ids)
+    coach_ids = {coach.pk for coach in coaches}
 
     booked_by_date = defaultdict(set)
     if coach_ids:
@@ -655,13 +659,13 @@ def _daily_coach_availability_summary(*, tenant, start_date, end_date, campus_id
 
     summary = []
     for day in _calendar_date_keys(start_date, end_date):
-        booked_ids = booked_by_date.get(day, set())
-        leave_ids = leave_by_date.get(day, set())
-        unavailable_ids = booked_ids | leave_ids
-        free_ids = coach_ids - unavailable_ids
+        employed_ids = {coach.pk for coach in coaches if is_employed_on(coach, day)}
+        booked_ids = employed_ids & booked_by_date.get(day, set())
+        leave_ids = employed_ids & leave_by_date.get(day, set())
+        free_ids = employed_ids - booked_ids - leave_ids
         summary.append({
             'date': day.isoformat(),
-            'total_coaches': total_coaches,
+            'total_coaches': len(employed_ids),
             'booked_coaches': len(booked_ids),
             'leave_coaches': len(leave_ids),
             'free_coaches': len(free_ids),
@@ -1031,6 +1035,50 @@ class CoachAdminViewSet(ModelViewSet):
         self.perform_create(serializer)
         return Response({'code': 200, 'msg': '教練建立成功', 'data': serializer.data},
                         status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'], url_path='employment-end-preview')
+    def employment_end_preview(self, request, *args, **kwargs):
+        coach = self.get_object()
+        self._require_exclusive_campus(coach)
+        try:
+            employment_end = serializers.DateField().run_validation(request.data.get('employment_end'))
+        except ValidationError as exc:
+            raise ValidationError({'employment_end': exc.detail}) from exc
+
+        now = timezone.localtime()
+        bookings = Booking.objects.live().filter(
+            Q(date__gt=now.date()) | Q(date=now.date(), start_time__gt=now.time()),
+            Q(is_scheduled=True) | Q(reservation__status__in=SCHEDULED_RESERVATION_STATUSES),
+            reservation__group__client=request.tenant, reservation__preferred_coach=coach,
+            date__gt=employment_end,
+        ).exclude(
+            reservation__status__in=['cancelled', 'deleted', 'completed'],
+        ).exclude(reservation__shared_course_class__status='cancelled')
+        campus_ids = _campus_ids(request)
+        if not request.can_view_all_campuses and campus_ids is not None:
+            bookings = bookings.filter(reservation__group__campus_id__in=campus_ids)
+
+        lessons = {}
+        for row in bookings.order_by('date', 'start_time', 'pk').values(
+            'id', 'date', 'start_time', 'end_time', 'course_name',
+            'reservation__course_template__name', 'reservation__resort__display_name',
+            'reservation__group__order_number', 'reservation__shared_course_class_id',
+        ):
+            class_id = row['reservation__shared_course_class_id']
+            key = ('class', class_id, row['date'], row['start_time'], row['end_time']) if class_id else ('booking', row['id'])
+            if key not in lessons:
+                lessons[key] = {
+                    'date': row['date'].isoformat(),
+                    'start_time': row['start_time'].isoformat(timespec='minutes'),
+                    'end_time': row['end_time'].isoformat(timespec='minutes'),
+                    'course_name': row['course_name'] or row['reservation__course_template__name'] or '課程',
+                    'resort_name': row['reservation__resort__display_name'] or '',
+                    'order_numbers': [],
+                }
+            order_number = row['reservation__group__order_number']
+            if order_number and order_number not in lessons[key]['order_numbers']:
+                lessons[key]['order_numbers'].append(order_number)
+        return Response({'code': 200, 'data': {'lesson_count': len(lessons), 'lessons': list(lessons.values())}})
 
     @transaction.atomic
     def update(self, request, *args, **kwargs):
