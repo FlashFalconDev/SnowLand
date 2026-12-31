@@ -3,12 +3,15 @@ from decimal import Decimal
 from booking.order_testing import exclude_test_orders
 
 from .models import CoachPayRule
-from .payroll import discipline_for, pay_rule_for, payroll_course_key, payroll_hours, specified_payroll_fee
+from .payroll import (
+    _award_keys, discipline_for, pay_rule_for, payroll_award_key, payroll_course_key, payroll_hours, specified_payroll_fee,
+)
 
 
 def summarize_course_payroll(bookings, *, coach):
     """Summarize the coach's visible booking queryset without reading or creating a payroll statement."""
-    bookings = exclude_test_orders(bookings, 'reservation__group')
+    bookings = list(exclude_test_orders(bookings, 'reservation__group'))
+    awards = _award_keys(bookings)
     summary = {
         period: {
             'total_hours': Decimal(0),
@@ -38,7 +41,8 @@ def summarize_course_payroll(bookings, *, coach):
             discipline_totals['hours'] += hours
             used_courses.add(course_key)
 
-        if reservation.coach_fee <= 0 or reservation.pk in used_specified_reservations:
+        award = payroll_award_key(booking, 'specified', awards)
+        if award is None or award in used_specified_reservations:
             continue
         rule_key = (discipline, reservation.course_type_id, booking.date)
         if rule_key not in rules:
@@ -50,7 +54,7 @@ def summarize_course_payroll(bookings, *, coach):
         if rule is None:
             unresolved_fees[period].add(reservation.pk)
             continue
-        fee = specified_payroll_fee(booking, rule, used_specified_reservations)
+        fee = specified_payroll_fee(booking, rule, used_specified_reservations, awards=awards)
         if fee:
             discipline_totals['specified_count'] += 1
             discipline_totals['specified_amount'] += fee

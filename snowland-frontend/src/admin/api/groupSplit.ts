@@ -6,6 +6,7 @@ type SplitGroup = {
   coach_name: string
   status: ReservationStatus
   lessons: OrderBooking[]
+  equipment_label?: string
   fees: { payment_amount: number; total_fee: number; equipment_rental_fee: number; addon_fee: number | null } | null
 }
 
@@ -18,7 +19,7 @@ export type GroupSplitAllocation = {
 
 export type GroupSplitRequirements = {
   equipment: { amount: number; default_booking_id: number | null; bundled_addon: boolean } | null
-  addon: { amount: number; default_booking_id: number | null } | null
+  addon: { amount: number; default_booking_id: number | null; requires_reference: boolean } | null
   unknown_coach_booking_ids: number[]
 }
 
@@ -28,7 +29,7 @@ export type GroupSplitPreview = {
   retained: SplitGroup
   moved: SplitGroup
   order_totals: { payment_amount: number; total_fee: number }
-  allocation_requirements: GroupSplitRequirements
+  allocation_requirements: GroupSplitRequirements | null
   allocation: Omit<GroupSplitAllocation, 'reference'>
   original_coach_fees: [number, number] | null
   payments: { id: number; status: PaymentStatus; expires_at: string | null }[]

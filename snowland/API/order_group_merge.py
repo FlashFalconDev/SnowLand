@@ -28,6 +28,7 @@ from rest_framework.response import Response
 
 from Client.models import Client
 from Coach.models import Coach
+from Coach.payroll import carry_merge_payroll
 from booking.insurance_ledger_models import InsuranceLedgerEntry
 from booking.models import (
     Booking, CourseAlbumAsset, CourseEvaluation, InsuranceIdentityCorrection, LessonMemberOrigin, MemberCourseDocumentRevision,
@@ -331,6 +332,7 @@ def merge_reservations(*, tenant, user, group_id, source_id, target_id, campus_i
         before_total = _order_total(group)
         before_count = Booking.objects.live().filter(reservation__group=group).count()
         moved = len(source_bookings)
+        payroll_transfer = carry_merge_payroll(source, target)
 
         Booking.objects.filter(pk__in=[b.pk for b in source_bookings]).update(
             reservation=target, is_scheduled=coach is not None)
@@ -384,7 +386,8 @@ def merge_reservations(*, tenant, user, group_id, source_id, target_id, campus_i
             sync_pending_assessment_coach(target)
         from booking.operations import record_order_revision
         revision = record_order_revision(group, user=user, change_type='modify', previous_total=before_total,
-                                         reason=f'{REVISION_REASON}：{source_no} 併入 {target_no}（{moved} 堂）')
+                                         reason=f'{REVISION_REASON}：{source_no} 併入 {target_no}（{moved} 堂）',
+                                         import_metadata={'split_payroll': payroll_transfer} if payroll_transfer else None)
         if plan is not None:
             from .group_member_reconcile import record_origins
             record_origins(plan, revision)

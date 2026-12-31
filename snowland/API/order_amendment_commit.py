@@ -10,6 +10,7 @@ from rest_framework.exceptions import PermissionDenied
 
 from Client.models import Client
 from Coach.models import Coach, CoachLeaveRequest
+from Coach.payroll import split_payroll_scopes
 from Coursekit.models import CourseTemplate
 from booking.models import Booking, LearnerProfile, MemberDetail, OrderAmendment, Reservation, ReservationGroup
 from booking.capacity import lock_booking_resources
@@ -297,7 +298,18 @@ def confirm_order_amendment(request,group_id,data,scope):
         plans.append((reservation,item,old,active,keep,levels,assignment))
     if not group.revisions.exists():record_order_revision(group,user=request.user,change_type='create',reason='首次修改前原單留底')
     participants={};to_schedule=[];protected_prices={};added_lesson_sources=[];reconciled_to_schedule=[]
+    award_scopes, _ = split_payroll_scopes([group.pk])
+    detached_awards = {}
     for reservation,item,old,active,keep,levels,(coach,next_status,scheduled) in plans:
+        if scopes := award_scopes.get(reservation.pk):
+            detached = []
+            if scopes.get('specified') and item['coach_fee_change'] and item['coach_fee'] > 0:
+                detached.append('specified')
+            if (scopes.get('assistance') and not reservation.equipment_assistance_time_slot_id
+                    and item['equipment_assistance_time_slot_id'] and item['equipment_fee'] > 0):
+                detached.append('assistance')
+            if detached:
+                detached_awards[str(reservation.pk)] = detached
         archived=[member.pk for member in active if member.pk not in keep]
         MemberDetail.objects.live().filter(pk__in=archived).update(is_active=False,archived_at=timezone.now())
         created=[MemberDetail.objects.create(reservation=reservation,user=None,filled_by='user',age_range='').pk
@@ -410,7 +422,8 @@ def confirm_order_amendment(request,group_id,data,scope):
             'actor_id': request.user.pk, 'recorded_at': timezone.now().isoformat(), 'currency': 'TWD',
         }
     revision=record_order_revision(group,user=request.user,change_type='modify',reason=data['reason'],
-                                   previous_total=quote['previous_total'],adjustment_details=adjustment_details)
+                                   previous_total=quote['previous_total'],adjustment_details=adjustment_details,
+                                   import_metadata={'split_payroll_detached': detached_awards} if detached_awards else None)
     for booking, source_ids in added_lesson_sources:
         create_added_lesson_origins(revision, booking, source_ids)
     notify_customer = data.get('notify_customer', False)

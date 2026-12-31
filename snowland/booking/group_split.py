@@ -14,7 +14,6 @@ FEE_FIELDS = (
     'course_fee', 'coach_fee', 'language_fee', 'equipment_rental_fee',
     'addon_fee', 'discount_amount', 'total_fee', 'payment_amount',
 )
-ASSISTANCE_CHOICES = {'assistDuringCourse', 'purchaseAssistanceTime'}
 ORIGINAL_COACH_FEE_SHIFT = 'original_coach_fee_shift'
 
 
@@ -88,16 +87,14 @@ def plan_split_finances(reservation, retained, moved, data, *, imported=False, b
     ]
     coach_fees, reference = _allocation_inputs(data, ids, set(unknown))
     equipment_amount, addon_amount = reservation.equipment_rental_fee, reservation.addon_fee
-    equipment = reservation.equipment in ASSISTANCE_CHOICES or bool(
-        reservation.need_equipment or reservation.equipment_assistance_time_slot_id
-        or reservation.equipment_assistance_time_label or equipment_amount
-    )
+    equipment = bool(bundled_equipment or reservation.equipment_assistance_time_slot_id or
+                     reservation.equipment_assistance_time_label or equipment_amount)
     first_id = bookings[0].pk
-    default_equipment = first_id if equipment and not equipment_amount and not addon_amount and not any(
-        (reservation.language_fee, reservation.coach_fee, reservation.discount_amount)
-    ) else None
+    default_addon = first_id if addon_amount == 0 else None
+    addon_id = data.get('addon_booking_id') or default_addon
+    default_equipment = None
     equipment_id = data.get('equipment_booking_id') or default_equipment
-    addon_id = data.get('addon_booking_id') or (first_id if addon_amount == 0 else None)
+    needs_addon_reference = bool(addon_amount and (not default_addon or addon_id != default_addon))
     if (equipment_id and not equipment) or (addon_id and addon_amount is None):
         raise SplitBlocked('invalid_allocation', '原組沒有要指定的收費或裝備服務，請重新預覽', 400)
     allocation = {
@@ -107,7 +104,8 @@ def plan_split_finances(reservation, retained, moved, data, *, imported=False, b
     requirements = {
         'equipment': {'amount': equipment_amount, 'default_booking_id': default_equipment,
                       'bundled_addon': bundled_equipment} if equipment else None,
-        'addon': {'amount': addon_amount, 'default_booking_id': first_id if addon_amount == 0 else None}
+        'addon': {'amount': addon_amount, 'default_booking_id': default_addon,
+                  'requires_reference': needs_addon_reference}
         if addon_amount is not None else None,
         'unknown_coach_booking_ids': [int(pk) for pk in unknown],
     }
@@ -126,7 +124,7 @@ def plan_split_finances(reservation, retained, moved, data, *, imported=False, b
         blockers['addon_allocation_required'] = '請先核對原加購項目，再於本視窗選擇一次性加購歸屬的堂次。'
     if bundled_equipment and equipment_id and addon_id and equipment_id != addon_id:
         blockers['bundled_equipment'] = '原加購已含裝備協助，請把裝備與加購指定給同一堂。'
-    if addon_amount and not reference:
+    if needs_addon_reference and not reference:
         blockers['allocation_reference_required'] = '請在本視窗填寫核對依據（原加購的內部憑證參考）。'
     if set(unknown) - coach_fees.keys() or (unknown and not reference):
         blockers['coach_fee_source_required'] = '原指定費未記錄，請在本視窗填寫逐堂原指定費與內部憑證參考。未收才填 0。'
@@ -191,7 +189,7 @@ def plan_split_finances(reservation, retained, moved, data, *, imported=False, b
         prices.append({**fees, 'total_fee': total, 'payment_amount': total})
         services.append({
             'equipment': reservation.equipment if not equipment or has_service else None,
-            'need_equipment': reservation.need_equipment if has_service else False,
+            'need_equipment': reservation.need_equipment if not equipment or has_service else False,
             'equipment_assistance_time_slot_id': reservation.equipment_assistance_time_slot_id if has_service else None,
             'equipment_assistance_time_label': reservation.equipment_assistance_time_label if has_service else '',
         })

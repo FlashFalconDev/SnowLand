@@ -14,12 +14,12 @@ from API import tests_order_assignment_scope as fixtures
 from API.order_group_split import confirm_group_split, preview_group_split
 from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, CoachPayRule, PayrollLine, PayrollStatement
 from Control.models import TenantStaffMembership
-from Coursekit.models import CourseTemplate
-from Resorts.models import EquipmentAssistanceTimeSlot
+from Coursekit.models import CoursePricing, CourseTemplate
+from Resorts.models import EquipmentAssistanceTimeSlot, PaymentAccount, ResortFee
 from booking.group_split import SplitBlocked
 from booking.lesson_member_origins import has_origin_day_coach_conflict, live_origins
 from booking.models import (
-    Booking, CancellationRequest, CourseEvaluation, MemberDetail, NotificationDelivery, NotificationTemplate,
+    Booking, CancellationRequest, CourseEvaluation, LearnerProfile, MemberDetail, NotificationDelivery, NotificationTemplate,
     OrderAmendment, OrderDiscountUsage, OrderRevision, Payment, Reservation, ReservationGroup,
 )
 from booking.scheduler import assign_coachs
@@ -35,8 +35,6 @@ class SplitSetup:
         self.alpha.name, self.beta.name = '虛構甲', '虛構乙'
         self.alpha.save(update_fields=['name'])
         self.beta.save(update_fields=['name'])
-        for coach in (self.alpha, self.beta):
-            CoachPayRule.objects.create(coach=coach, course_type=self.kind, discipline='snowboard', hourly_rate=100)
         Reservation.objects.filter(pk=self.reservation.pk).update(
             number_of_people=2, preferred_coach=self.alpha, status='manually_assigned',
             course_fee=4200, total_fee=4200, payment_amount=4200,
@@ -415,7 +413,8 @@ class GroupSplitTests(SplitSetup, TestCase):
     def test_verified_designation_and_referral_preserve_actual_payroll(self):
         from Coach.payroll import calculate_payroll_statement
         Coach.objects.filter(pk=self.alpha.pk).update(user=self.actor)
-        CoachPayRule.objects.filter(coach=self.alpha, course_type=self.kind).update(specified_fee=75, referral_percent=10)
+        CoachPayRule.objects.create(coach=self.alpha, course_type=self.kind, discipline='snowboard',
+                                   hourly_rate=100, specified_fee=75, referral_percent=10)
         ReservationGroup.objects.filter(pk=self.group.pk).update(referral_user=self.actor)
         Reservation.objects.filter(pk=self.reservation.pk).update(is_preferred_coach=True,
             coach_fee=300, payment_amount=4500, total_fee=4500)
@@ -436,27 +435,37 @@ class GroupSplitTests(SplitSetup, TestCase):
         self.assertEqual(statement.course_pay, 1200)
         self.assertEqual(PayrollLine.objects.filter(statement=statement, line_type='specified').count(), 1)
 
-    def test_zero_cost_assistance_defaults_to_earliest_lesson_without_extra_input(self):
-        Reservation.objects.filter(pk=self.reservation.pk).update(equipment='assistDuringCourse', need_equipment=True)
-        body = self.preview_body(ids=[self.booking.pk], coach_id=self.alpha.pk)
-        before = self.state()
-        preview = self.preview(body)
-        self.assertTrue(preview['can_confirm'], preview)
-        self.assertEqual(preview['allocation_requirements']['equipment']['default_booking_id'], self.booking.pk)
-        self.assertEqual(preview['allocation']['equipment_booking_id'], self.booking.pk)
-        self.assertEqual(self.state(), before)
-        result = self.confirm(preview['preview_token'])
-        self.assertEqual(result.status_code, 200, result.data)
-        moved = Reservation.objects.get(pk=result.data['data']['new_reservation_id'])
-        self.reservation.refresh_from_db()
-        self.assertEqual((moved.equipment, moved.need_equipment), ('assistDuringCourse', True))
-        self.assertFalse(self.reservation.need_equipment)
-        self.assertIsNone(self.reservation.equipment)
-        self.assertEqual(self.state()[2:4], before[2:4])
-        self.assertEqual(moved.payment_amount + self.reservation.payment_amount, 4200)
+    def test_regular_substitution_uses_each_coachs_rule_or_no_rule(self):
+        for rates in ((100, 120), (100, None), (None, None)):
+            with self.subTest(rates=rates), transaction.atomic():
+                for coach, rate in zip((self.alpha, self.beta), rates):
+                    if rate is not None:
+                        CoachPayRule.objects.create(coach=coach, course_type=self.kind, discipline='snowboard', hourly_rate=rate)
+                preview = self.preview()
+                self.assertTrue(preview['can_confirm'], preview)
+                self.assertEqual(self.confirm(preview['preview_token']).status_code, 200)
+                transaction.set_rollback(True)
+
+    def test_free_equipment_selection_and_rental_remain_visible_on_both_days(self):
+        for option, needs_equipment in (('assistDuringCourse', True), ('rentWithoutyourself', False)):
+            with self.subTest(option=option), transaction.atomic():
+                Reservation.objects.filter(pk=self.reservation.pk).update(equipment=option, need_equipment=needs_equipment)
+                before = self.state()
+                preview = self.preview(self.preview_body(ids=[self.booking.pk], coach_id=self.alpha.pk))
+                self.assertTrue(preview['can_confirm'], preview)
+                self.assertIsNone(preview['allocation_requirements']['equipment'])
+                self.assertEqual(self.state(), before)
+                result = self.confirm(preview['preview_token'])
+                self.assertEqual(result.status_code, 200, result.data)
+                groups = Reservation.objects.filter(group=self.group)
+                self.assertEqual(set(groups.values_list('equipment', 'need_equipment')), {(option, needs_equipment)})
+                self.assertEqual(self.state()[2:4], before[2:4])
+                self.assertEqual(sum(groups.values_list('payment_amount', flat=True)), 4200)
+                transaction.set_rollback(True)
 
     def test_paid_assistance_addon_and_backfilled_coach_fee_preserve_receipt_and_payroll(self):
         from Coach.payroll import calculate_payroll_statement
+        CoachPayRule.objects.create(coach=self.alpha, course_type=self.kind, discipline='snowboard', hourly_rate=100)
         slot = EquipmentAssistanceTimeSlot.objects.create(resort=self.resort, label='虛構協助')
         Reservation.objects.filter(pk=self.reservation.pk).update(
             equipment='purchaseAssistanceTime', need_equipment=True, equipment_assistance_time_slot=slot,
@@ -500,9 +509,8 @@ class GroupSplitTests(SplitSetup, TestCase):
 
     def test_split_positive_designated_fees_preserve_one_award_and_stale_payroll_is_rejected(self):
         from Coach.payroll import calculate_payroll_statement
-        rule = CoachPayRule.objects.get(coach=self.alpha)
-        rule.specified_fee = 75
-        rule.save(update_fields=['specified_fee'])
+        rule = CoachPayRule.objects.create(coach=self.alpha, course_type=self.kind, discipline='snowboard',
+                                          hourly_rate=100, specified_fee=75)
         Reservation.objects.filter(pk=self.reservation.pk).update(
             coach_fee=300, is_preferred_coach=True, total_fee=4500, payment_amount=4500,
         )
@@ -523,7 +531,7 @@ class GroupSplitTests(SplitSetup, TestCase):
         self.assertEqual(statement.specified_fees, 80)
         self.assertEqual(statement.lines.filter(line_type='specified').count(), 1)
 
-    def test_all_separate_financial_blockers_and_changed_coach_pay_are_reported(self):
+    def test_all_separate_financial_blockers_are_reported(self):
         from booking.operations import record_order_revision
         revision = record_order_revision(self.group, user=self.actor, reason='QA ordinary amendment')
         OrderAmendment.objects.create(
@@ -532,12 +540,37 @@ class GroupSplitTests(SplitSetup, TestCase):
         )
         OrderDiscountUsage.objects.create(reservation=self.reservation, rule_id=7, checkout_key=uuid4())
         CancellationRequest.objects.create(group=self.group, reason='other')
-        CoachPayRule.objects.filter(coach=self.beta).update(hourly_rate=123)
         preview = self.preview()
         self.assertEqual({row['code'] for row in preview['blockers']}, {
-            'amendment_source_required', 'discount_usage_required', 'cancellation_source_required', 'payroll_source_required',
+            'amendment_source_required', 'discount_usage_required', 'cancellation_source_required',
         })
         self.assertNotIn('preview_token', preview)
+
+    def test_backfill_permission_rechecked_on_confirm_and_history_masks_amount(self):
+        staff = User.objects.create_user('qa-split-staff')
+        membership = TenantStaffMembership.objects.create(
+            user=staff, client=self.tenant, role='assistant', is_manager=True,
+            admin_permissions=['order_view', 'order_edit', 'order_payments'],
+        )
+        membership.campuses.add(self.campus)
+        self.api.force_authenticate(staff)
+        Booking.objects.filter(pk=self.second.pk).update(fee_snapshot={'course': 2000, 'coach': 0, 'coach_fee_known': False})
+        body = self.preview_body(coach_id=self.alpha.pk)
+        body['allocation'] = {'coach_fees': {str(self.second.pk): 350}, 'reference': 'QA-ref'}
+        preview = self.preview(body)
+        membership.admin_permissions = ['order_view', 'order_edit']
+        membership.save(update_fields=['admin_permissions'])
+        self.assertEqual(self.api.post(self.split_url, body, format='json').status_code, 403)
+        self.assertEqual(self.confirm(preview['preview_token']).status_code, 403)
+        self.assertFalse(OrderRevision.objects.filter(group=self.group).exists())
+        self.api.force_authenticate(self.actor)
+        self.assertEqual(self.confirm(self.preview(body)['preview_token']).status_code, 200)
+        self.api.force_authenticate(staff)
+        detail = self.api.get(self.url)
+        self.assertEqual(detail.status_code, 200, detail.data)
+        self.assertNotIn('original_coach_fee_shift', str(detail.data))
+        self.assertNotIn('QA-ref', str(detail.data))
+        self.assertNotIn('coach_fees', str(detail.data))
 
     def test_fault_after_booking_move_rolls_back_new_group_fees_and_audit(self):
         token = self.preview()['preview_token']
@@ -546,6 +579,179 @@ class GroupSplitTests(SplitSetup, TestCase):
             with self.assertRaisesMessage(RuntimeError, 'injected failure'):
                 confirm_group_split(**self.service_args(), token=token)
         self.assertEqual(self.state(), before)
+
+
+class SplitAwardLifecycleTests(SplitSetup, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.template.max_capacity = 4
+        self.template.save(update_fields=['max_capacity'])
+        pricing = CoursePricing.objects.create(
+            resort=self.resort, base_price_off_peak=10000, peak_season_surcharge=0,
+            additional_person_fee=1000, max_capacity=4,
+        )
+        pricing.templates.add(self.template)
+        PaymentAccount.objects.create(client=self.tenant, name='QA', bank_name='QA',
+                                      account_number='QA-only', account_holder='QA', is_default=True)
+        for kind, amount in [('coach_general', 1000), ('coach_lv2', 1000), ('coach_director', 1000), ('equipment_1to3', 1200)]:
+            ResortFee.objects.create(resort=self.resort, fee_type=kind, price=amount)
+        self.slot = EquipmentAssistanceTimeSlot.objects.create(resort=self.resort, label='QA assistance')
+        for coach in (self.alpha, self.beta):
+            CoachPayRule.objects.create(coach=coach, course_type=self.kind, discipline='snowboard',
+                                       hourly_rate=1000, specified_fee=500, assistance_hour_factor='0.5')
+        from booking.tests_pricing_modes import add_pool_coaches
+        for coach in add_pool_coaches(self.tenant, self.resort, self.kind):
+            coach.campuses.add(self.campus)
+        self.profiles = [
+            LearnerProfile.objects.create(client=self.tenant, owner=self.actor, name=f'QA learner {index}')
+            for index in range(2)
+        ]
+        self.add_roster(self.reservation)
+
+    def add_roster(self, reservation):
+        for profile in self.profiles:
+            MemberDetail.objects.create(reservation=reservation, user=self.actor, learner=profile,
+                                        insurance_data={'full_name': profile.name})
+
+    def set_fees(self, course_coach=(0, 0, 0), *, designated=False, assistance=False):
+        for row, fee in zip((self.booking, self.second, self.third), course_coach):
+            Booking.objects.filter(pk=row.pk).update(fee_snapshot={'course': 10000, 'coach': fee})
+        total = 30000 + sum(course_coach) + (1200 if assistance else 0)
+        Reservation.objects.filter(pk=self.reservation.pk).update(
+            course_fee=30000, coach_fee=sum(course_coach), is_preferred_coach=designated,
+            equipment='purchaseAssistanceTime' if assistance else None, need_equipment=assistance,
+            equipment_assistance_time_slot=self.slot if assistance else None, equipment_rental_fee=1200 if assistance else 0,
+            total_fee=total, payment_amount=total,
+        )
+        Payment.objects.filter(pk=self.payment.pk).update(status='paid', DataJSON={'amount': total})
+
+    def split(self, booking, *, equipment=None):
+        body = self.preview_body([booking.pk], self.alpha.pk)
+        if equipment:
+            body['allocation'] = {'equipment_booking_id': equipment.pk}
+        preview = self.preview(body)
+        self.assertTrue(preview['can_confirm'], preview)
+        result = self.confirm(preview['preview_token'])
+        self.assertEqual(result.status_code, 200, result.data)
+        return Reservation.objects.get(pk=result.data['data']['new_reservation_id'])
+
+    def amend(self, reservation, *, add_lesson=False, **changes):
+        reservation.refresh_from_db()
+        lessons = list(reservation.bookings.live().order_by('date', 'start_time'))
+        courses = [{'booking_id': row.pk, 'template_id': row.course_template_id or reservation.course_template_id,
+                    'date': str(row.date), 'start_time': '09:00', 'end_time': '13:00'} for row in lessons]
+        change = {
+            'reservation_id': reservation.pk, 'number_of_people': reservation.number_of_people, 'language': reservation.language,
+            'equipment': reservation.equipment, 'is_preferred_coach': reservation.is_preferred_coach,
+            'preferred_coach_id': reservation.preferred_coach_id if reservation.is_preferred_coach else None, 'courses': courses,
+        }
+        if reservation.equipment_assistance_time_slot_id:
+            change['equipment_assistance_time_slot_id'] = reservation.equipment_assistance_time_slot_id
+        if add_lesson:
+            options = self.api.get(self.url + 'amendment-options/').data['data']['items']
+            item = next(row for row in options if row['reservation_id'] == reservation.pk)
+            added = {**courses[0], 'booking_id': None, 'date': str(self.third.date + timedelta(days=3))}
+            if item.get('lesson_sources'):
+                added['source_origin_ids'] = [member['options'][0]['id'] for member in item['lesson_sources']]
+                change['lesson_source_token'] = item['lesson_source_token']
+            courses.append(added)
+        draft = {'changes': [{**change, **changes}]}
+        preview = self.api.post(self.url + 'amendment-quote/', draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        result = self.api.post(self.url + 'amendment-confirm/', {
+            **draft, 'quote_token': preview.data['data']['quote_token'], 'request_key': str(uuid4()),
+            'reason': 'QA change', 'confirmed': True, 'notify_customer': False,
+        }, format='json')
+        self.assertEqual(result.status_code, 201, result.data)
+
+    def merge(self, source, target):
+        from API.order_group_merge import merge_reservations, reconciliation_preview
+        params = dict(tenant=self.tenant, user=self.actor, group_id=self.group.pk,
+                      source_id=source.pk, target_id=target.pk)
+        plan = reconciliation_preview(**params)
+        pairs = [{key: row[key] for key in ('source_member_id', 'target_member_id')} for row in plan['pairs']]
+        merge_reservations(**params, reconciliation={'token': plan['token'], 'pairs': pairs})
+
+    def pay(self, coach):
+        from Coach.payroll import calculate_payroll_statement
+        with transaction.atomic():
+            Reservation.objects.filter(group=self.group).update(status='completed')
+            statement = calculate_payroll_statement(coach=coach, campus=self.campus,
+                period_start=self.booking.date, period_end=self.third.date + timedelta(days=8))
+            result = statement.specified_fees, statement.assistance_pay
+            transaction.set_rollback(True)
+        return result
+
+    def test_adding_a_lesson_keeps_governing_assistance_or_specified_award(self):
+        for specified, assistance in ((True, False), (False, True)):
+            with self.subTest(specified=specified), transaction.atomic():
+                self.set_fees((0, 0, 1000) if specified else (0, 0, 0), designated=specified, assistance=assistance)
+                moved = self.split(self.third, equipment=self.third if assistance else None)
+                self.amend(moved, add_lesson=True)
+                self.assertEqual(self.pay(self.alpha), (500, 0) if specified else (0, 500))
+                transaction.set_rollback(True)
+
+    def test_merging_back_then_adding_a_lesson_keeps_one_award_per_charge(self):
+        self.set_fees((1000, 0, 0), designated=True, assistance=True)
+        moved = self.split(self.third, equipment=self.booking)
+        self.merge(moved, self.reservation)
+        self.amend(self.reservation, add_lesson=True)
+        self.assertEqual(self.pay(self.alpha), (500, 500))
+
+    def test_customer_reprices_designation_after_split_and_pays_new_group_independently(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        self.amend(moved, is_preferred_coach=True, preferred_coach_id=self.beta.pk, reprice_coach_fee=True)
+        self.assertEqual(self.pay(self.alpha), (500, 0))
+        self.assertEqual(self.pay(self.beta), (500, 0))
+
+    def test_new_assistance_in_split_group_and_manual_assignment_preserve_both_awards(self):
+        self.set_fees(assistance=True)
+        moved = self.split(self.second, equipment=self.booking)
+        self.amend(moved, equipment='purchaseAssistanceTime', equipment_assistance_time_slot_id=self.slot.pk)
+        response = self.api.put(self.url, {'action': 'save', 'reservation_updates': [
+            {'reservation_id': moved.pk, 'coach_id': self.beta.pk},
+        ]}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.pay(self.alpha), (0, 500))
+        self.assertEqual(self.pay(self.beta), (0, 500))
+
+    def test_merging_original_independent_charges_and_splitting_back_restores_two_awards(self):
+        self.set_fees((1000, 0, 0), designated=True)
+        other = Reservation.objects.create(group=self.group, resort=self.resort, course_type=self.kind,
+                                           course_template=self.template, max_ability_level='no_exp')
+        Reservation.objects.filter(pk=other.pk).update(
+            number_of_people=2, preferred_coach=self.alpha, is_preferred_coach=True, status='manually_assigned',
+            course_fee=10000, coach_fee=1000, total_fee=11000, payment_amount=11000,
+        )
+        row = Booking.objects.create(reservation=other, date=self.third.date + timedelta(days=1),
+                                     start_time=time(9), end_time=time(13), is_scheduled=True,
+                                     course_template=self.template, fee_snapshot={'course': 10000, 'coach': 1000})
+        self.add_roster(other)
+        self.assertEqual(self.pay(self.alpha), (1000, 0))
+        self.merge(other, self.reservation)
+        self.assertEqual(self.pay(self.alpha), (500, 0))
+        self.assertEqual(self.split(row).pk, other.pk)
+        self.assertEqual(self.pay(self.alpha), (1000, 0))
+
+    def test_award_in_manually_reassigned_owner_group_follows_current_coach(self):
+        self.set_fees((0, 1000, 0))
+        moved = self.split(self.second)
+        result = self.api.put(self.url, {'action': 'save', 'reservation_updates': [
+            {'reservation_id': moved.pk, 'coach_id': self.beta.pk},
+        ]}, format='json')
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertEqual(self.pay(self.alpha), (0, 0))
+        self.assertEqual(self.pay(self.beta), (500, 0))
+
+    def test_coach_summary_agrees_with_single_settlement_award(self):
+        from Coach.course_summary import summarize_course_payroll
+        self.set_fees((1000, 1000, 0), designated=True)
+        self.split(self.second)
+        bookings = Booking.objects.live().filter(reservation__group=self.group, reservation__preferred_coach=self.alpha)
+        summary = summarize_course_payroll(bookings, coach=self.alpha)['estimated']['disciplines']['snowboard']
+        self.assertEqual(summary['specified_count'], 1)
+        self.assertEqual(summary['specified_amount'], self.pay(self.alpha)[0])
 
 
 class GlobalSplitAssignmentTests(TestCase):

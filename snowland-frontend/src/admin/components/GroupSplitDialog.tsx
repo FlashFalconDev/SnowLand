@@ -35,7 +35,8 @@ export default function GroupSplitDialog({ orderId, reservation, label, onClose,
   const equipment = requirements?.equipment
   const addon = requirements?.addon
   const unknownFees = requirements?.unknown_coach_booking_ids ?? []
-  const needsReference = Boolean(addon?.amount) || unknownFees.length > 0
+  const needsReference = Boolean(addon?.requires_reference || (addon?.amount && allocation.addon_booking_id
+    && allocation.addon_booking_id !== addon.default_booking_id)) || unknownFees.length > 0
 
   function clearPreview() {
     setPreview(null)
@@ -197,6 +198,7 @@ export default function GroupSplitDialog({ orderId, reservation, label, onClose,
                   <p className="mt-1">教練　{group.coach_name || '未排定／無法指派'}</p>
                   {group.status === 'pending_coach_confirmation' && <p className="text-amber-800 dark:text-amber-200">待教練確認接課</p>}
                   <p>應收　{group.fees?.payment_amount.toLocaleString() ?? '待逐堂帳務核對'}</p>
+                  {group.equipment_label && <p>裝備　{group.equipment_label}</p>}
                   {group.fees && equipment && group.lessons.some(row => row.id === preview.allocation?.equipment_booking_id)
                     && <p>裝備協助　{group.fees.equipment_rental_fee.toLocaleString()}</p>}
                   {group.fees?.addon_fee != null && <p>一次性加購　{group.fees.addon_fee.toLocaleString()}</p>}
