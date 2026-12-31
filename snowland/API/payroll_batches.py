@@ -5,12 +5,20 @@ from django.db.models import Exists, OuterRef, Q
 from rest_framework import serializers
 
 from Client.models import Client
-from Coach.models import Coach, PayrollStatement
+from Coach.models import Coach, PayrollLine, PayrollStatement
+from booking.models import Booking, Payment
+from booking.operations import COURSE_COMPLETION_STATUSES
+from booking.order_testing import exclude_test_orders
 
 
 logger = logging.getLogger(__name__)
-LOCKED_REASON = '已送交確認、已確認或已發放的薪資單不能重新計算'
 INACCESSIBLE_REASON = '找不到這個校區可結算的紀錄'
+NO_WORK_REASON = '本期沒有可結算項目'
+LOCKED_STATUSES = {
+    'review': '已送出，待教練確認，不能重新計算',
+    'confirmed': '已確認，不能重新計算',
+    'paid': '已發放，不能重新計算',
+}
 
 
 class PayrollBatchInput(serializers.Serializer):
@@ -28,7 +36,7 @@ class PayrollBatchInput(serializers.Serializer):
             'campus': {'period_start', 'period_end'},
             'drafts': {'statement_ids'},
         }[mode]
-        if set(self.initial_data) != {'mode', 'campus', *expected}:
+        if set(self.initial_data) != {'mode', 'campus', *expected} or not expected.issubset(attrs):
             raise serializers.ValidationError('批次選取與結算期間不符合操作方式')
         if mode != 'drafts' and attrs['period_end'] < attrs['period_start']:
             raise serializers.ValidationError('結束日不能早於開始日')
@@ -38,17 +46,67 @@ class PayrollBatchInput(serializers.Serializer):
         return attrs
 
 
-def payroll_coaches_for_period(campus, period_start, period_end):
-    from Coach.payroll import eligible_referral_coaches, referral_orders
-
-    referrals = referral_orders().filter(
-        client_id=campus.client_id, campus=campus, referral_user_id=OuterRef('user_id'),
-        referral_pending=False, referral_completion_date__range=(period_start, period_end),
+def _period_lessons(campus, start, end):
+    return exclude_test_orders(Booking.objects.live(), 'reservation__group').filter(
+        reservation__group__campus=campus, reservation__group__client_id=campus.client_id,
+        date__range=(start, end),
     )
-    referrers = eligible_referral_coaches(campus.client_id).filter(Exists(referrals))
-    return Coach.objects.filter(client_id=campus.client_id).filter(
-        Q(campuses=campus) | Q(pk__in=referrers.values('pk')),
-    ).distinct()
+
+
+def _available_referrals(campus, start, end):
+    from Coach.payroll import referral_orders
+
+    published = PayrollLine.all_objects.filter(
+        is_deleted=False, line_type='referral', statement__is_deleted=False,
+        statement__campus=campus, statement__coach__client_id=campus.client_id,
+        booking__reservation__group_id=OuterRef('pk'),
+    ).exclude(statement__status='draft')
+    return referral_orders().filter(
+        ~Exists(published), client_id=campus.client_id, campus=campus,
+        referral_pending=False, referral_import_review=False, referral_completion_date__range=(start, end),
+    )
+
+
+def _has_referral_items(coach, orders):
+    from Coach.payroll import referral_breakdown
+
+    if not coach.user_id or not coach.user.is_active:
+        return False
+    for order in orders.filter(referral_user_id=coach.user_id).distinct():
+        try:
+            if any(percent > 0 for _, _, percent, _ in referral_breakdown(order, coach)):
+                return True
+        except ValueError:
+            # Include the coach so the calculator can report which rule needs attention.
+            return True
+    return False
+
+
+def payroll_candidates(campus, start, end):
+    lessons = _period_lessons(campus, start, end).filter(
+        reservation__status='completed', reservation__preferred_coach_id=OuterRef('pk'),
+    )
+    drafts = PayrollStatement.objects.live().filter(
+        campus=campus, coach_id=OuterRef('pk'), period_start=start, period_end=end, status='draft',
+    )
+    orders = _available_referrals(campus, start, end)
+    referrers = orders.filter(referral_user_id=OuterRef('user_id'))
+    coaches = Coach.objects.filter(client_id=campus.client_id).select_related('user').annotate(
+        has_lessons=Exists(lessons), has_draft=Exists(drafts),
+        has_referrals=Exists(referrers),
+    ).filter(Q(has_lessons=True) | Q(has_draft=True) | Q(has_referrals=True)).order_by('pk')
+    return [coach for coach in coaches
+            if coach.has_lessons or coach.has_draft or _has_referral_items(coach, orders)]
+
+
+def _count_unfinished(lessons):
+    paid = Payment.objects.live().filter(reservation_group_id=OuterRef('reservation__group_id'), status='paid')
+    rows = lessons.filter(
+        Exists(paid), is_scheduled=True, reservation__status__in=COURSE_COMPLETION_STATUSES,
+    ).exclude(reservation__shared_course_class__status='cancelled').values_list(
+        'reservation__shared_course_class_id', 'pk',
+    )
+    return len({('class', shared) if shared else ('lesson', pk) for shared, pk in rows})
 
 
 def _batch_targets(campus, selection):
@@ -61,12 +119,11 @@ def _batch_targets(campus, selection):
 
     ids = selection.get('coach_ids')
     if ids is None:
-        coaches = payroll_coaches_for_period(campus, selection['period_start'], selection['period_end'])
-        ids = coaches.order_by('pk').values_list('pk', flat=True)
+        ids = [coach.pk for coach in payroll_candidates(campus, selection['period_start'], selection['period_end'])]
     return [(pk, None) for pk in ids]
 
 
-def _batch_result(campus, selection, coach_id, statement_id):
+def calculate_payroll_item(campus, selection, coach_id, statement_id=None):
     from Coach.payroll import calculate_payroll_statement
 
     draft_selection = selection['mode'] == 'drafts'
@@ -89,18 +146,24 @@ def _batch_result(campus, selection, coach_id, statement_id):
                 period_start, period_end = selection['period_start'], selection['period_end']
                 statement = statements.filter(period_start=period_start, period_end=period_end).first()
 
-            coach_allowed = payroll_coaches_for_period(campus, period_start, period_end).filter(pk=coach.pk).exists()
-            if not coach_allowed and not draft_selection:
-                return {**result, 'status': 'not_accessible', 'reason': INACCESSIBLE_REASON}, None
+            existing = statement and not statement.is_deleted
+            lessons = _period_lessons(campus, period_start, period_end).filter(reservation__preferred_coach=coach)
+            if not existing:
+                has_work = lessons.filter(reservation__status='completed').exists() or _has_referral_items(
+                    coach, _available_referrals(campus, period_start, period_end),
+                )
+                if not has_work and not coach.campuses.filter(pk=campus.pk).exists():
+                    return {**result, 'status': 'not_accessible', 'reason': INACCESSIBLE_REASON}, None
 
             result.update(
                 coach_id=coach.pk, coach_name=coach.name, period_start=period_start, period_end=period_end,
-                statement_id=statement.pk if statement else None,
+                statement_id=statement.pk if existing else None, unfinished_lesson_count=_count_unfinished(lessons),
             )
-            if statement and not statement.is_deleted and statement.status != 'draft':
-                return {**result, 'status': 'skipped_locked', 'statement_status': statement.status, 'reason': LOCKED_REASON}, None
-            if not coach_allowed:
-                return {**result, 'status': 'not_accessible', 'reason': INACCESSIBLE_REASON}, None
+            if existing and statement.status != 'draft':
+                return {**result, 'status': 'skipped_locked', 'statement_status': statement.status,
+                        'reason': LOCKED_STATUSES.get(statement.status, '薪資已鎖定，不能重新計算')}, None
+            if not existing and not has_work:
+                return {**result, 'status': 'no_work', 'reason': NO_WORK_REASON}, None
 
             saved = calculate_payroll_statement(
                 coach=coach, campus=campus, period_start=period_start, period_end=period_end,
@@ -108,7 +171,6 @@ def _batch_result(campus, selection, coach_id, statement_id):
             return {**result, 'status': 'calculated', 'statement_id': saved.pk}, saved.pk
     except ValueError as exc:
         reason = str(exc)
-        # The existing calculator reports validation with ValueError; keep rate policy there.
         missing = '尚未設定薪資規則' in reason or '介紹費比例尚未正確設定' in reason
         status = 'missing_rule' if missing else 'failed'
         return {**result, 'status': status, 'reason': reason}, None
@@ -120,7 +182,7 @@ def _batch_result(campus, selection, coach_id, statement_id):
 def calculate_payroll_batch(campus, selection):
     results, saved_ids = [], []
     for coach_id, statement_id in _batch_targets(campus, selection):
-        result, saved_id = _batch_result(campus, selection, coach_id, statement_id)
+        result, saved_id = calculate_payroll_item(campus, selection, coach_id, statement_id)
         results.append(result)
         if saved_id is not None:
             saved_ids.append(saved_id)

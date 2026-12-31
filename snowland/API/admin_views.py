@@ -277,8 +277,12 @@ class IsTenantManager(IsAuthenticated):
             allowed = (*allowed, permission_key)
         if request.method in SAFE_METHODS and allowed:
             allowed = (*allowed, *getattr(view, 'read_permission_keys', ()))
-        if allowed and not set(allowed).intersection(get_user_admin_permissions(request.user, tenant)):
-            return False
+        if allowed:
+            permissions = frozenset(get_user_admin_permissions(request.user, tenant))
+            if not permissions.intersection(allowed):
+                return False
+            request.tenant_admin_permissions = permissions
+        request.tenant_staff_profile = profile
         return _resolve_campus_scope(request, tenant)
 
 
@@ -5412,24 +5416,44 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
     @action(detail=False, methods=['post'])
     def calculate(self, request, *args, **kwargs):
-        from Coach.payroll import calculate_payroll_statement
-        from .payroll_batches import payroll_coaches_for_period
+        from .payroll_batches import calculate_payroll_item
 
         try:
             coach = Coach.objects.get(pk=request.data.get('coach'), client=request.tenant)
             campus = Campus.objects.get(pk=request.data.get('campus'), client=request.tenant)
-            if campus.id not in _campus_ids(request):
+            if campus.pk not in _campus_ids(request):
                 raise PermissionDenied('不能結算其他校區')
             period_start = datetime.strptime(request.data.get('period_start', ''), '%Y-%m-%d').date()
             period_end = datetime.strptime(request.data.get('period_end', ''), '%Y-%m-%d').date()
             if period_end < period_start:
                 raise ValueError('結束日不能早於開始日')
-            if not payroll_coaches_for_period(campus, period_start, period_end).filter(pk=coach.pk).exists():
-                raise ValueError('教練未被指派到此校區，且本期無可結算的介紹訂單')
-            statement = calculate_payroll_statement(coach=coach, campus=campus, period_start=period_start, period_end=period_end)
         except (Coach.DoesNotExist, Campus.DoesNotExist, TypeError, ValueError) as exc:
             return Response({'code': 400, 'msg': str(exc) or '請檢查教練、校區與日期'}, status=400)
+
+        result, saved_id = calculate_payroll_item(campus, {
+            'mode': 'coaches', 'period_start': period_start, 'period_end': period_end,
+        }, coach.pk)
+        if saved_id is None:
+            return Response({'code': 400, 'msg': result['reason']}, status=400)
+        statement = self.get_queryset().get(pk=saved_id)
         return Response({'code': 200, 'msg': '薪資已計算', 'data': self.get_serializer(statement).data})
+
+    @action(detail=False, methods=['get'], url_path='batch-candidates')
+    def batch_candidates(self, request, *args, **kwargs):
+        from .payroll_batches import PayrollBatchInput, payroll_candidates
+
+        payload = PayrollBatchInput(data={
+            'mode': 'campus', 'campus': request.query_params.get('campus'),
+            'period_start': request.query_params.get('period_start'),
+            'period_end': request.query_params.get('period_end'),
+        })
+        payload.is_valid(raise_exception=True)
+        window = payload.validated_data
+        campus = get_object_or_404(Campus.objects.filter(client=request.tenant), pk=window['campus'])
+        if campus.pk not in _campus_ids(request):
+            raise PermissionDenied('不能結算其他校區')
+        coaches = payroll_candidates(campus, window['period_start'], window['period_end'])
+        return Response({'code': 200, 'data': {'list': [{'id': coach.pk, 'name': coach.name} for coach in coaches]}})
 
     @action(detail=False, methods=['post'], url_path='batch-calculate')
     def batch_calculate(self, request, *args, **kwargs):

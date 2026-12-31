@@ -1,10 +1,12 @@
-from datetime import time, timedelta
+from datetime import date, time, timedelta
 
 from django.db.models import Prefetch, prefetch_related_objects
 from django.utils import timezone
+from django.utils.functional import cached_property
 from rest_framework import serializers
 
 from Coach.models import PayrollLine
+from Control.tenant_memberships import staff_profile
 from Resorts.models import EquipmentAssistanceTimeSlot
 from booking.order_dates import BUSINESS_TZ
 
@@ -47,8 +49,23 @@ def _ordered_fields(group, fields):
             fields['ordered_at'] = local.isoformat()
 
 
-def _line_context(line, statement, reservation, slot):
-    fields = dict.fromkeys(('resort_name', 'order_number', 'ordered_date', 'ordered_at', 'lesson_date', 'service_date'))
+def _saved_referral_completion(line):
+    metadata = line.metadata if isinstance(line.metadata, dict) else {}
+    value = metadata.get('referral_completion_date')
+    if not isinstance(value, str):
+        return None
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError:
+        return None
+
+
+def _line_context(line, statement, reservation, slot, can_view_order):
+    fields = dict.fromkeys(('resort_name', 'lesson_date', 'service_date'))
+    if line.line_type == 'referral':
+        fields['referral_completion_date'] = _saved_referral_completion(line)
+        if can_view_order:
+            fields.update(dict.fromkeys(('order_number', 'ordered_date', 'ordered_at')))
     if reservation is None:
         return fields
 
@@ -57,7 +74,7 @@ def _line_context(line, statement, reservation, slot):
     resort = reservation.resort
     if resort and resort.client_id in (None, statement.campus.client_id):
         fields['resort_name'] = resort.display_name or resort.name or None
-    if line.line_type == 'referral':
+    if line.line_type == 'referral' and can_view_order:
         _ordered_fields(reservation.group, fields)
     if line.line_type == 'specified':
         fields['service_date'] = fields['lesson_date']
@@ -77,6 +94,19 @@ class PayrollDisplayListSerializer(serializers.ListSerializer):
 class PayrollConsoleStatementSerializer(PayrollStatementAdminSerializer):
     class Meta(PayrollStatementAdminSerializer.Meta):
         list_serializer_class = PayrollDisplayListSerializer
+
+    @cached_property
+    def can_view_order(self):
+        request = self.context.get('request')
+        if request is None:
+            return False
+        if request.user.is_superuser:
+            profile = staff_profile(request.user, request.tenant)
+            # The order list's IsTenantManager admits platform administrators.
+            return bool(profile and profile.is_manager and profile.role == 'hq_admin')
+        profile = getattr(request, 'tenant_staff_profile', None)
+        return bool(profile and profile.role == 'hq_admin'
+                    and 'order_view' in getattr(request, 'tenant_admin_permissions', ()))
 
     def prepare_display(self, statements):
         lines = PayrollLine.objects.select_related(
@@ -101,7 +131,7 @@ class PayrollConsoleStatementSerializer(PayrollStatementAdminSerializer):
         slots.update(EquipmentAssistanceTimeSlot.objects.select_related('resort').in_bulk(needed - slots.keys()))
         self._projection = {
             statement.pk: {
-                line.pk: _line_context(line, statement, reservation, slots.get(slot_id))
+                line.pk: _line_context(line, statement, reservation, slots.get(slot_id), self.can_view_order)
                 for line, reservation, slot_id in rows[statement.pk]
             }
             for statement in statements

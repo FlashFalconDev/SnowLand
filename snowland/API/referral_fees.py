@@ -42,11 +42,13 @@ def can_manage_referrals(request):
 
 
 def order_detail_fields(request, order_scope, group):
-    if not _referral_headquarters(request):
-        return {}
-    if user_has_admin_permission(request.user, PERMISSION, request.tenant):
+    headquarters = _referral_headquarters(request)
+    if headquarters and user_has_admin_permission(request.user, PERMISSION, request.tenant):
         return {'referral': order_referral_data(order_scope, group)}
-    if user_has_admin_permission(request.user, 'order_view', request.tenant):
+    if (headquarters or request.user.is_superuser) and (
+        user_has_admin_permission(request.user, 'order_view', request.tenant)
+        and not user_has_admin_permission(request.user, PERMISSION, request.tenant)
+    ):
         return {'referral_access_notice': REFERRAL_ACCESS_NOTICE}
     return {}
 
