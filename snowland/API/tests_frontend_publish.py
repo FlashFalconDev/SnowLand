@@ -20,6 +20,9 @@ def html(text='new', identity='SnowLand'):
     return f'<html><head><meta name="application-name" content="{identity}"></head><body>{text}</body></html>'.encode()
 
 
+PHOTO_OBJECTS = ('article-images/1/sample.jpg', 'coach-photos/1/1/sample.jpg')
+
+
 class FrontendPublicationTests(TransactionTestCase):
     endpoint = '/api/admin/flashfalcon/frontend-releases/'
 
@@ -51,6 +54,118 @@ class FrontendPublicationTests(TransactionTestCase):
                       SimpleUploadedFile('app.js', script)],
             'paths': ['index.html', 'assets/app.js'] if paths is None else paths,
         }, format='multipart', **self.csrf)
+
+    def seed_photos(self, body, paths=PHOTO_OBJECTS):
+        for path in paths:
+            image = self.root / path
+            image.parent.mkdir(parents=True, exist_ok=True)
+            image.write_bytes(body)
+
+    def assert_photos(self, body, paths=PHOTO_OBJECTS):
+        for path in paths:
+            image = self.root / path
+            self.assertTrue(image.is_file(), path)
+            self.assertEqual(image.read_bytes(), body, path)
+
+    def assert_backup_excludes_photos(self, job):
+        with self.storage.open(job.backup.archive_name, 'rb') as source, ZipFile(source) as archive:
+            self.assertTrue(set(PHOTO_OBJECTS).isdisjoint(archive.namelist()))
+
+    def test_publish_cleanup_and_backup_exclude_photo_prefixes(self):
+        self.seed_photos(b'original photo')
+        response = self.upload()
+        job = FrontendDeployment.objects.get(pk=response.json()['deployment']['id'])
+        self.assertEqual(job.status, 'succeeded', job.message)
+        self.assert_photos(b'original photo')
+        self.assert_backup_excludes_photos(job)
+        self.assertFalse((self.root / 'old.txt').exists())
+        self.assertEqual((self.root / 'assets/app.js').read_bytes(), b'new javascript')
+
+    def test_manual_restore_keeps_photos_uploaded_after_the_selected_backup(self):
+        first = self.upload()
+        original = FrontendDeployment.objects.get(pk=first.json()['deployment']['id'])
+        self.assertEqual(original.status, 'succeeded', original.message)
+        self.seed_photos(b'uploaded after backup')
+        restored = self.client.post(f'{self.endpoint}{original.backup_id}/restore/', **self.csrf)
+        job = FrontendDeployment.objects.get(pk=restored.json()['deployment']['id'])
+        self.assertEqual(job.status, 'succeeded', job.message)
+        self.assert_photos(b'uploaded after backup')
+        self.assert_backup_excludes_photos(job)
+        self.assertEqual((self.root / 'old.txt').read_bytes(), b'old file')
+        self.assertFalse((self.root / 'assets/app.js').exists())
+
+    def test_manual_restore_rejects_archived_photo_paths_before_writing(self):
+        before = (self.root / 'index.html').read_bytes()
+        for photo in PHOTO_OBJECTS:
+            with self.subTest(photo=photo):
+                self.seed_photos(b'current photo')
+                buffer = BytesIO()
+                with ZipFile(buffer, 'w') as archive:
+                    archive.writestr('index.html', html('old release'))
+                    archive.writestr(photo, b'archived photo')
+                release = publish.save_release(self.platform, self.storage, buffer, 'old-release.zip')
+                restored = self.client.post(f'{self.endpoint}{release.pk}/restore/', **self.csrf)
+                job = FrontendDeployment.objects.get(pk=restored.json()['deployment']['id'])
+                self.assertEqual(job.status, 'failed', job.message)
+                self.assertIn('受保護', job.message)
+                self.assertIsNone(job.backup_id)
+                self.assert_photos(b'current photo')
+                self.assertEqual((self.root / 'index.html').read_bytes(), before)
+
+    def test_failed_publication_does_not_revert_or_delete_photos(self):
+        before = (self.root / 'index.html').read_bytes()
+        self.seed_photos(b'original photo')
+        new_photos = tuple(path.replace('sample.jpg', 'new.jpg') for path in PHOTO_OBJECTS)
+        failed_once = False
+
+        def invalidate(provider):
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                self.seed_photos(b'new photo version')
+                self.seed_photos(b'added after backup', new_photos)
+                raise OSError('publication failure after snapshot')
+
+        with patch.object(publish.LocalPublisher, 'invalidate', invalidate), self.assertLogs(publish.logger, level='ERROR'):
+            response = self.upload()
+        job = FrontendDeployment.objects.get(pk=response.json()['deployment']['id'])
+        self.assertEqual(job.status, 'failed', job.message)
+        self.assert_photos(b'new photo version')
+        self.assert_photos(b'added after backup', new_photos)
+        self.assert_backup_excludes_photos(job)
+        self.assertEqual((self.root / 'index.html').read_bytes(), before)
+        self.assertFalse((self.root / 'assets/app.js').exists())
+
+    def test_failed_publication_without_backup_deletes_only_new_website_files(self):
+        (self.root / 'index.html').unlink()
+        (self.root / 'old.txt').unlink()
+        failed_once = False
+
+        def invalidate(provider):
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                self.seed_photos(b'uploaded during first publication')
+                raise OSError('first publication failed after write')
+
+        with patch.object(publish.LocalPublisher, 'invalidate', invalidate), self.assertLogs(publish.logger, level='ERROR'):
+            response = self.upload()
+        job = FrontendDeployment.objects.get(pk=response.json()['deployment']['id'])
+        self.assertEqual(job.status, 'failed', job.message)
+        self.assertTrue(failed_once)
+        self.assertIsNone(job.backup_id)
+        self.assert_photos(b'uploaded during first publication')
+        self.assertFalse((self.root / 'index.html').exists())
+        self.assertFalse((self.root / 'assets/app.js').exists())
+
+    def test_folder_publish_rejects_photo_paths_before_creating_release(self):
+        for photo in PHOTO_OBJECTS:
+            with self.subTest(photo=photo):
+                response = self.upload(paths=['index.html', photo.upper()])
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertIn('受保護', response.json()['detail'])
+                self.assertFalse(FrontendRelease.objects.exists())
+                self.assertFalse(FrontendDeployment.objects.exists())
 
     def test_folder_publishes_real_files_backs_up_and_restores_real_old_site(self):
         before = (self.root / 'index.html').read_bytes()
@@ -302,6 +417,22 @@ class S3PublicationContractTests(SimpleTestCase):
         self.assertEqual(args.kwargs['ExtraArgs']['ExpectedBucketOwner'], '799381135280')
         self.assertEqual(args.kwargs['ExtraArgs']['CacheControl'], 'no-cache, no-store, must-revalidate')
         self.assertNotIn('ACL', args.kwargs['ExtraArgs'])
+
+    def test_photo_prefixes_are_excluded_from_s3_listing_writes_and_deletes(self):
+        website_objects = {'index.html', 'assets/app.js', 'article-images-old/asset.png'}
+        self.s3.get_paginator.return_value.paginate.return_value = [{
+            'Contents': [{'Key': name} for name in sorted(website_objects | set(PHOTO_OBJECTS))],
+        }]
+        provider = publish.S3Publisher(self.target)
+        self.assertEqual(provider.names(), website_objects)
+        for photo in PHOTO_OBJECTS:
+            with self.subTest(photo=photo):
+                with self.assertRaisesRegex(publish.PublishError, '受保護'):
+                    provider.write(photo, BytesIO(b'archive contents'), {})
+                with self.assertRaisesRegex(publish.PublishError, '受保護'):
+                    provider.delete(photo)
+        self.s3.upload_fileobj.assert_not_called()
+        self.s3.delete_object.assert_not_called()
 
     def test_prefixed_custom_django_static_files_cannot_be_overwritten_or_deleted(self):
         self.target['prefix'] = 'site'
