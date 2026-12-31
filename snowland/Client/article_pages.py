@@ -71,7 +71,7 @@ class ArticleHTMLValidator(HTMLParser):
             raise ValueError('文章含不支援的內容')
 
 
-def validate_article_metadata(metadata, published, *, data=None):
+def validate_article_metadata(metadata, published, *, previous_metadata=None, data=None):
     if not isinstance(metadata, dict) or not isinstance(metadata.get('article'), dict):
         raise ValueError('請先填寫原文章內容')
     article = metadata['article']
@@ -85,8 +85,12 @@ def validate_article_metadata(metadata, published, *, data=None):
         raise ValueError('公開前請填寫文章標題、首圖與內文')
     if not safe_article_url(article.get('heroImage', '')):
         raise ValueError('首圖請使用完整http/https網址或站內圖片路徑')
-    parser = ArticleHTMLValidator(published=published)
-    parser.feed(article.get('html', '')); parser.close()
+    html = article.get('html', '')
+    previous_article = previous_metadata.get('article') if isinstance(previous_metadata, dict) else None
+    if not isinstance(previous_article, dict) or html != previous_article.get('html', ''):
+        parser = ArticleHTMLValidator(published=published)
+        parser.feed(html)
+        parser.close()
     links = article.get('relatedLinks', [])
     if not isinstance(links, list) or len(links) > 100:
         raise ValueError('延伸閱讀連結格式不正確')
@@ -190,7 +194,7 @@ def validate_guide_block_metadata(metadata, published):
 def validate_guide_article(data, instance=None):
     """One CMS record owns a new article's card, category and complete body."""
     value = lambda key, default='': data.get(key, getattr(instance, key, default))
-    original_metadata = getattr(instance, 'metadata', None)
+    original_metadata = instance.metadata if getattr(instance, 'location_key', None) == 'guides.articles' else None
     incoming_metadata = value('metadata', {})
     metadata = dict(incoming_metadata)
     category = metadata.get('category', (value('tags', []) or [''])[0])
@@ -240,7 +244,7 @@ def validate_guide_article(data, instance=None):
                 if not safe_article_url(block.get('src','')):
                     raise ValueError('文章圖片請使用完整http/https網址或站內路徑')
     if 'article' in metadata:
-        validate_article_metadata(metadata, published and mode == 'internal')
+        validate_article_metadata(metadata, published and mode == 'internal', previous_metadata=original_metadata)
         has_text = bool((rich_text or '').strip()) or bool(re.sub(r'<[^>]+>', '', metadata['article'].get('html','')).strip())
     if not safe_article_url(value('image_url')) or not safe_article_url(value('link_url')):
         raise ValueError('封面與文章連結請使用完整http/https網址或站內路徑')

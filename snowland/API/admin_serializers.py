@@ -451,7 +451,9 @@ class SiteContentAdminSerializer(serializers.ModelSerializer):
             from Client.article_pages import validate_article_metadata
             try:
                 attrs['metadata'] = validate_article_metadata(
-                    metadata, attrs.get('status', getattr(self.instance, 'status', 'draft')) == 'active', data=attrs,
+                    metadata, attrs.get('status', getattr(self.instance, 'status', 'draft')) == 'active',
+                    previous_metadata=self.instance.metadata if location == previous_location else None,
+                    data=attrs,
                 )
             except ValueError as exc:
                 raise serializers.ValidationError({'metadata': str(exc)})

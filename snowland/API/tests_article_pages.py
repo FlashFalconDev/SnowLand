@@ -58,6 +58,43 @@ class ArticlePageTests(TestCase):
         self.assertEqual(self.api.patch(self.url, {'status':'draft','metadata':{'article':{}}}, format='json').status_code,200)
         self.assertEqual(self.api.patch(self.url, {'status':'active'}, format='json').status_code,400)
 
+    def test_best_hokkaido_tree_runs_seed_can_be_saved_unchanged(self):
+        fixtures = Path(__file__).parents[1] / 'Client/fixtures/site_content_defaults.json'
+        seed = next(row for row in json.loads(fixtures.read_text(encoding='utf-8'))
+                    if row.get('external_id') == 'best-hokkaido-tree-runs')
+        article = SiteContent.objects.create(client=self.tenant, **seed)
+        url = f'/api/admin/snowland/site-content/{article.pk}/'
+        response = self.api.patch(url, seed, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        article.refresh_from_db()
+        self.assertEqual(article.metadata, seed['metadata'])
+
+    def test_unchanged_imported_html_does_not_block_title_status_and_sort(self):
+        for location in ('guides.article-pages', 'guides.articles'):
+            with self.subTest(location=location):
+                metadata = deepcopy(self.original)
+                metadata.update(category='裝備與技巧', article_mode='internal')
+                metadata['article']['html'] = '<p data-original="retained">原文</p><!-- editorial note -->'
+                article = SiteContent.objects.create(client=self.tenant, content_type='article', location_key=location,
+                                                     title='原標題', status='draft', metadata=metadata)
+                url = f'/api/admin/snowland/site-content/{article.pk}/'
+                response = self.api.patch(url, {
+                    'status': 'active', 'display_order': 12, 'title': '新版標題',
+                }, format='json')
+                self.assertEqual(response.status_code, 200, response.data)
+                metadata['article']['title'] = '新版原文標題'
+                response = self.api.patch(url, {'metadata': metadata}, format='json')
+                self.assertEqual(response.status_code, 200, response.data)
+                changed = deepcopy(metadata)
+                changed['article']['html'] += '<p>新增段落</p>'
+                response = self.api.patch(url, {'metadata': changed, 'display_order': 99}, format='json')
+                self.assertEqual(response.status_code, 400, response.data)
+                article.refresh_from_db()
+                self.assertEqual(article.title, '新版標題')
+                self.assertEqual(article.status, 'active')
+                self.assertEqual(article.display_order, 12)
+                self.assertEqual(article.metadata, metadata)
+
     def test_original_article_extensions_keep_html_and_plain_text_separate(self):
         metadata = {**self.original, 'guide_blocks': [
             {'id': 'extra', 'type': 'paragraph', 'runs': [{'text': '更新的裝備資訊', 'bold': True}]},
