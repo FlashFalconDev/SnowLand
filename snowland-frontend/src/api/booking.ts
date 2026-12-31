@@ -241,6 +241,7 @@ export interface ResolvedStaffBookingLink {
   campus: { id: number; name: string }
   created_by: string
   cart_snapshot: import('@/types/booking').CartItem[]
+  course_names?: import('@/utils/staffLinkCourseName').StaffLinkCourseNames
   snapshot_version: number
   quoted_total: number | null
 }

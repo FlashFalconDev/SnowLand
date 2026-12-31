@@ -13,6 +13,7 @@
 
 import { useState, useEffect, useMemo, useRef } from 'react'
 import { useSiteLocale } from '../contexts/SiteLocale'
+import { staffLinkCourseName } from '../utils/staffLinkCourseName'
 import CheckoutPolicyConsent from '../components/booking/CheckoutPolicyConsent'
 import DateStatusLegend, { dateStatusExplanation } from '../components/booking/DateStatusLegend'
 import { SUPPORT_FULL_CELL, supportFullNotice } from '../utils/supportFullNotice'
@@ -2704,7 +2705,7 @@ export default function BookingFlowPage() {
                   <h2 className="text-xl font-semibold text-[#1f2937]">{t('確認替客人選的課程')}</h2>
                   <p className="text-sm text-[#64748b]">{t(staffEditKey ? '回後台試算金額並儲存，客人會在原連結看到更新後的課程。' : '這裡只準備課程，不會替客人送單或扣款。確認後回後台建立連結，客人登入後再填資料及付款。')}</p>
                   <p className="rounded-sm border border-[#dbe3ec] bg-[#f8fafc] px-4 py-3 text-xs text-[#64748b]">{t('共 {groups} 組預約、{lessons} 堂課。同一組請按「新增同組其他課程」，會以同一位教練排課；「增加新組別課程」會獨立排課。',{groups:cart.length,lessons:cart.reduce((sum, group) => sum + (group.courses?.length || 0), 0)})}</p>
-                  {cart.map(group => <div key={group.id} className="rounded-sm border border-[#e2e8f0] p-4 text-sm text-[#1f2937]"><b>{group.resortName} · {t('{count} 位學員',{count:group.peopleCount})}</b>{group.courses.map(course => <p key={`${course.courseTemplateId}-${course.date}-${course.timeSlotStart}`} className="mt-1 text-[#64748b]">{siteText?.(`template:${course.courseTemplateId}`, 'name', course.courseTemplateName) ?? course.courseTemplateName} · {course.date} {course.timeSlotStart}–{course.timeSlotEnd}</p>)}<p className="mt-2 font-semibold">{t('小計')} {formatCurrency(group.totalPrice)}</p><div className="mt-2 flex flex-wrap gap-x-4">{!group.courses.some(course => course.sharedClassEnabled) && <button type="button" onClick={() => handleAddCourseToGroup(group.id)} className="inline-flex min-h-11 items-center gap-1 text-sm font-semibold text-[#2b5f8f]"><Plus size={13} />{t("新增同組其他課程")}</button>}<button type="button" onClick={() => handleEditCartGroup(group.id)} className="min-h-11 text-sm font-semibold text-[#2b5f8f]">{t('修改這組課程')}</button></div></div>)}
+                  {cart.map(group => <div key={group.id} className="rounded-sm border border-[#e2e8f0] p-4 text-sm text-[#1f2937]"><b>{group.resortName} · {t('{count} 位學員',{count:group.peopleCount})}</b>{group.courses.map(course => <p key={`${course.courseTemplateId}-${course.date}-${course.timeSlotStart}`} className="mt-1 text-[#64748b]">{staffLinkCourseName(course, siteText, t('課程'))} · {course.date} {course.timeSlotStart}–{course.timeSlotEnd}</p>)}<p className="mt-2 font-semibold">{t('小計')} {formatCurrency(group.totalPrice)}</p><div className="mt-2 flex flex-wrap gap-x-4">{!group.courses.some(course => course.sharedClassEnabled) && <button type="button" onClick={() => handleAddCourseToGroup(group.id)} className="inline-flex min-h-11 items-center gap-1 text-sm font-semibold text-[#2b5f8f]"><Plus size={13} />{t("新增同組其他課程")}</button>}<button type="button" onClick={() => handleEditCartGroup(group.id)} className="min-h-11 text-sm font-semibold text-[#2b5f8f]">{t('修改這組課程')}</button></div></div>)}
                   <div className="flex flex-wrap gap-3"><button type="button" onClick={handleAddCartGroup} className="min-h-11 rounded-full border border-[#2b5f8f] px-4 py-2 text-sm font-semibold text-[#2b5f8f]">{t("增加新組別課程")}</button><a href={staffReturnUrl} className="inline-flex min-h-11 items-center rounded-full bg-[#2b5f8f] px-4 py-2 text-sm font-semibold text-white">{t(staffEditKey ? '回後台試算並儲存' : '回後台建立連結')}</a></div>
                 </section>
               ) : currentStep === 3 && (
@@ -2749,6 +2750,7 @@ export default function BookingFlowPage() {
                   setPolicyAcceptance={setPolicyAcceptance}
                   submittedReservation={submittedReservation}
                   staffSelectedCart={staffSelectedCart}
+                  staffCourseNames={staffLinkInfo?.course_names}
                   senderAccount={senderAccount}
                   setSenderAccount={setSenderAccount}
                   onRemoveGroup={handleRemoveCartGroup}
@@ -3885,7 +3887,7 @@ function Step3Confirmation({
   paymentMethod, setPaymentMethod,
   acceptedPolicy, setAcceptedPolicy, setPolicyAcceptance,
   submittedReservation, senderAccount, setSenderAccount,
-  staffSelectedCart,
+  staffSelectedCart, staffCourseNames,
   onRemoveGroup, onRemoveCourse, onEditGroup, onAddGroup, onAddCourseToGroup,
 }: any) {
   const { t, locale, siteText } = useSiteLocale()
@@ -4072,9 +4074,7 @@ function Step3Confirmation({
                             {t('第 {number} 項課程',{number:segmentIndex+1})}
                           </p>
                           <p className="text-sm font-semibold text-[#1f2937]">
-                            {firstCourse?.courseTemplateName
-                              ? (siteText?.(`template:${firstCourse.courseTemplateId}`, 'name', firstCourse.courseTemplateName) ?? firstCourse.courseTemplateName)
-                              : (siteText?.(`type:${firstCourse?.courseTypeId}`, 'name', firstCourse?.courseTypeName) ?? firstCourse?.courseTypeName)}
+                            {staffLinkCourseName(firstCourse, siteText, t('課程'), staffCourseNames)}
                           </p>
                           <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-[#64748b]">
                             <span className="inline-flex items-center gap-1">
