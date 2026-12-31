@@ -11,7 +11,7 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
 from django.http import JsonResponse
 from .models import *
-from booking.scheduler import assign_coachs
+from booking.scheduler import assign_coachs, public_scheduling_conflict_details
 from datetime import datetime, timedelta
 from snowland.settings import RUN_HOST, PAYMENT_HOST
 import json
@@ -644,7 +644,7 @@ def API(request, tunnel, Client_Info=None, client_code=None):
                     return JsonResponse({
                         "success": False,
                         "message": str(e),
-                        "details": report.get("conflict_details", {})
+                        "details": public_scheduling_conflict_details(report)
                     }, status=409)
                 return JsonResponse({"message": "預約失敗，系統錯誤請聯繫客服人員", "error": str(e)}, status=500)
 

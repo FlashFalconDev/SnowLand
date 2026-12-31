@@ -52,6 +52,7 @@ test(`checkout shows the selected language when the instructor cannot teach (sta
     }
     run([
       declaration('COACH_UNAVAILABLE_MESSAGE'), declaration('STAFF_SELECTED_COURSE_MESSAGE'),
+      declaration('formatSessionUnavailableReason'),
       declaration('handleFullSlotResponse'), 'handled = handleFullSlotResponse(error);',
     ].join('\n'), context)
     assert.equal(context.handled, true)
@@ -66,6 +67,7 @@ test(`a rejected quote saves the appropriate warning (staffSelectedCart=${staffS
   const context = {
     cart: [{}], contactInfo: {}, currentStep: 3, discountCode: '', discountPreviewKey: 'selected-cart',
     rewardPoints: '', memberReferralCode: '', referralSourceValue: '', submittedReservation: null, staffSelectedCart,
+    locale: 'zh-Hant', staffLinkToken: staffSelectedCart ? 'qa-link' : '', staffLinkInfo: null,
     console: { error() {} },
     previewDiscounts: () => Promise.reject({ response: { ...response, status: 400 } }),
     setDiscountPreviewResult(value) { context.result = value },
@@ -90,6 +92,49 @@ test(`a rejected quote saves the appropriate warning (staffSelectedCart=${staffS
   }
 })
 }
+
+test('a fixed staff link keeps the full-slot alert and a recheck action on the page', () => {
+  const conflict = { template_id: 7, date: '2027-01-20', start_time: '09:00', end_time: '12:00' }
+  const data = { code: 'slot_full', conflicts: [conflict] }
+  const context = {
+    React, error: { response: { data, status: 409 } }, staffSelectedCart: true,
+    t: value => value, setSlotFull(value) { context.slotFull = value }, showToast() {},
+  }
+  run(`${declaration('STAFF_SELECTED_COURSE_MESSAGE')} ${declaration('handleFullSlotResponse')}
+    handled = handleFullSlotResponse(error);`, context)
+  assert.equal(context.handled, true)
+  assert.equal(context.slotFull, data)
+  const alert = find(flow, node => ts.isJsxExpression(node) && node.expression?.getText(flow).startsWith('hasBlockedSlots && currentStep < 4'))
+  let rechecks = 0
+  Object.assign(context, { currentStep: 3, createdReservationIds: [], hasBlockedSlots: true, blockedSlots: context.slotFull.conflicts,
+    isCheckingSlots: false, refreshBlockedSlots: () => { rechecks++ } })
+  run(`rendered = (${alert.expression.getText(flow)});`, context)
+  assert.equal(context.rendered.props.role, 'alert')
+  const [notice, recheck] = React.Children.toArray(context.rendered.props.children)
+  assert.equal(notice.props.children, staffNotices['zh-TW'])
+  assert.equal(recheck.props.children, '重新檢查時段')
+  recheck.props.onClick()
+  assert.equal(rechecks, 1)
+})
+
+test('a closure returned during checkout is translated with its original date', () => {
+  for (const [language, expected] of Object.entries({
+    en: 'Bookings are paused for this time slot on 2027-01-20.',
+    ja: '2027-01-20のこの時間帯は予約受付を停止しています。',
+  })) {
+    const locale = makeLocale(React, language)
+    const messages = []
+    const context = {
+      error: { response: { status: 409, data: { code: 'slot_closed', message: '2027-01-20 該時段已暫停接單' } } },
+      staffSelectedCart: false, t: (message, values) => locale.translateSiteText(language, message, values),
+      showToast: message => messages.push(message), setSessionReloadKey() {},
+    }
+    run(`${declaration('formatSessionUnavailableReason')} ${declaration('handleFullSlotResponse')}
+      handled = handleFullSlotResponse(error);`, context)
+    assert.equal(context.handled, true)
+    assert.deepEqual(messages, [expected])
+  }
+})
 
 test('a closed group class time button suggests other times in English and Japanese', () => {
   const label = find(flow, node => ts.isJsxExpression(node) &&

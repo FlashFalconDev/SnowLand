@@ -904,6 +904,7 @@ const messages: Record<string, { en: string; ja: string }> = {
   '原因': { en: 'Reason', ja: '理由' },
   '建議調整到以下時段': { en: 'Suggested alternative times', ja: '変更可能な時間帯' },
   '目前沒有可用時段建議。請嘗試選擇其他日期，或聯繫客服進行人工安排。': { en: 'No alternative times are available. Try another date or contact staff for assistance.', ja: '現在、候補の時間帯はありません。別の日付を選ぶか、スタッフにご相談ください。' },
+  '目前沒有同一位教練可上完這組所有日期；教練可能已請假，或未開放此校區。可嘗試進階排課，分日安排不同教練。': { en: 'No single instructor is available for every date in this group. Instructors may be on leave or unavailable at this location. Try flexible scheduling to arrange different instructors on different days.', ja: 'このグループの全日程を担当できるインストラクターがいません。休暇中か、この校区での担当が可能でない場合があります。柔軟な日程調整で、日ごとに異なるインストラクターを手配できます。' },
   '等待課服處理': { en: 'Wait for staff assistance', ja: 'スタッフの対応を待つ' },
   '等待客服處理': { en: 'Wait for customer support assistance', ja: 'カスタマーサポートの対応を待つ' },
   '改選其他日期': { en: 'Choose another date', ja: '別の日付を選ぶ' },
