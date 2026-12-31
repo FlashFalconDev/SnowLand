@@ -543,6 +543,30 @@ class DesignatedCoachTransferReviewTests(TransferFixture, TestCase):
 
 
 class DesignatedCoachMatchingTests(TransferFixture, TestCase):
+    def test_middle_day_transfer_keeps_cantonese_coach_for_unassigned_orders_on_other_days(self):
+        Coach.objects.filter(pk=self.replacement.pk).update(languages=['zh', 'en'])
+        cantonese_coach = self.add_coach('英文及粵語教練')
+        Coach.objects.filter(pk=cantonese_coach.pk).update(languages=['en', 'yue'])
+        last_day = self.next_day + timedelta(days=1)
+        self.original.bookings.filter(date=self.day).delete()
+        cart = self.cart_for(self.day, self.next_day, last_day)
+        cart[0]['language'] = 'en'
+        hold = self.take_hold(cart=cart)
+        first_day, self.day = self.day, self.next_day
+        for day in (first_day, last_day):
+            waiting = self.original_reservation(None, days=(day,))
+            Reservation.objects.filter(pk=waiting.pk).update(language='yue', status='manual_assignment_needed')
+            waiting.bookings.update(is_scheduled=False)
+
+        rejected = self.checkout()
+        self.assertEqual(rejected.status_code, 409, rejected.data)
+        self.original.refresh_from_db()
+        self.assertEqual(self.original.preferred_coach_id, self.scheduled_coach.pk)
+        self.assertNotIn(self.scheduled_coach.pk, {coach['pk'] for coach in self.roster()})
+        converted = self.checkout(self.checkout_body(link=hold))
+        self.assertEqual(converted.status_code, 200, converted.data)
+        self.assertTrue(converted.data['requires_payment'])
+
     def second_course(self, resort):
         self.template.resorts.add(resort)
         kind = CourseType.objects.create(category=self.kind.category, name='第二類課程')
