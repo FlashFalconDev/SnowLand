@@ -1,23 +1,23 @@
 import {useSiteLocale} from '../../contexts/SiteLocale';
 import React from 'react';
-import { Link as RouterLink } from 'react-router-dom';
 import SiteLink from './SiteLink';
 
 function ResortCard({ resort }) {
   const {t} = useSiteLocale();
-  const resortRoute = resort.route || `/course/${resort.slug}`;
+  const { detailRoute } = resort;
+  const Card = detailRoute ? SiteLink : "article";
   const heroImage = resort.heroImage || resort.imagePlaceholder;
 
   return (
-    <SiteLink
-      to={resortRoute}
-      className="group flex h-full flex-col overflow-hidden transition-transform duration-300 hover:-translate-y-1"
+    <Card
+      {...(detailRoute ? { to: detailRoute } : {})}
+      className={`group flex h-full flex-col overflow-hidden ${detailRoute ? "transition-transform duration-300 hover:-translate-y-1" : ""}`}
     >
       <div className="aspect-square bg-[#e2e8f0]">
         <img
           src={heroImage}
           alt={resort.nameEnglish}
-          className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-[1.03]"
+          className={`h-full w-full object-cover ${detailRoute ? "transition-transform duration-500 group-hover:scale-[1.03]" : ""}`}
           loading="lazy"
         />
       </div>
@@ -41,9 +41,9 @@ function ResortCard({ resort }) {
             </span>
           ))}
         </div>
-        <span className="mt-3 inline-flex items-center justify-center rounded-full border border-[#1f2937] px-3 py-1.5 text-xs font-semibold text-[#1f2937] transition-colors duration-200 group-hover:bg-[#1f2937] group-hover:text-white">{t("查看雪場資訊")}</span>
+        {detailRoute && <span className="mt-3 inline-flex items-center justify-center rounded-full border border-[#1f2937] px-3 py-1.5 text-xs font-semibold text-[#1f2937] transition-colors duration-200 group-hover:bg-[#1f2937] group-hover:text-white">{t("查看雪場資訊")}</span>}
       </div>
-    </SiteLink>
+    </Card>
   );
 }
 

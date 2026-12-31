@@ -23,7 +23,8 @@ function ResortCoursePage() {
   const { resort, section } = useParams();
   const navigate = useNavigate();
   const location = useLocation();
-  const { items: resortDetailItems, isLoading: detailLoading, error: detailError } = useSiteContent('course.resort-pages');
+  const resortDetails = useSiteContent('course.resort-pages');
+  const { items: resortDetailItems, isLoading: detailLoading, error: detailError } = resortDetails;
   const { items: resortItems, isLoading: resortsLoading } = useSiteContent('course.resorts');
   const { pricing, isStale: pricingStale, isLoading: pricingLoading, error: pricingError } = useCoursePricing(resort);
   const resortDetailItem = resortDetailItems.find((item) => item.external_id === resort);
@@ -34,8 +35,8 @@ function ResortCoursePage() {
     heroImage: resortDetailItem.image_url || storedResortInfo.heroImage,
     tags: resortDetailItem.tags?.length ? resortDetailItem.tags : storedResortInfo.tags,
   } : null;
-  const skiResorts = resortItems.map(siteContentToResort);
-  const resortNavigation = skiResorts;
+  const skiResorts = resortItems.map(item => siteContentToResort(item, resortDetails));
+  const resortNavigation = skiResorts.filter(item => item.detailRoute);
   const resortMeta = useMemo(
     () => skiResorts.find((item) => item.slug === resort),
     [resort, skiResorts]
@@ -43,8 +44,8 @@ function ResortCoursePage() {
   const resortCount = resortNavigation.length;
   const resortIndex = resortNavigation.findIndex((item) => item.slug === resort);
   const activeResortIndex = resortIndex >= 0 ? resortIndex : 0;
-  const previousResort = resortCount ? resortNavigation[(activeResortIndex - 1 + resortCount) % resortCount] : null;
-  const nextResort = resortCount ? resortNavigation[(activeResortIndex + 1) % resortCount] : null;
+  const previousResort = resortCount > 1 ? resortNavigation[(activeResortIndex - 1 + resortCount) % resortCount] : null;
+  const nextResort = resortCount > 1 ? resortNavigation[(activeResortIndex + 1) % resortCount] : null;
   const [priceTab, setPriceTab] = useState("regular");
   const priceSwipeStartX = useRef(null);
   const heroSectionRef = useRef(null);
@@ -1180,7 +1181,7 @@ function ResortCoursePage() {
           {previousResort && nextResort && (
             <>
               <SiteLink
-                to={previousResort.route}
+                to={previousResort.detailRoute}
                 className={`group absolute bottom-6 left-6 z-20 flex flex-col items-center gap-2 text-white/80 transition-all duration-300 ${
                   isHeroActive
                     ? "opacity-100 translate-x-0"
@@ -1206,7 +1207,7 @@ function ResortCoursePage() {
                 </span>
               </SiteLink>
               <SiteLink
-                to={nextResort.route}
+                to={nextResort.detailRoute}
                 className={`group absolute bottom-6 right-6 z-20 flex flex-col items-center gap-2 text-white/80 transition-all duration-300 ${
                   isHeroActive
                     ? "opacity-100 translate-x-0"

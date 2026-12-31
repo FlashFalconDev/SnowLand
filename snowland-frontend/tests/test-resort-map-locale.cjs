@@ -9,7 +9,7 @@ function load(file,language){const states=[];let cursor=0;const ctx={exports:{},
  }};vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(root,'src/components/site',file),'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2020,jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS,esModuleInterop:true}}).outputText,ctx);return{states,render:props=>{cursor=0;return ctx.exports.default(props)}}}
 const knownTags=new Set()
 for(const file of ['resortLegacyData.js','skiResorts.ts','resortNavigation.js']){const ast=ts.createSourceFile(file,fs.readFileSync(path.join(root,'src/data/site',file),'utf8'),99,true);function walk(n){if(ts.isPropertyAssignment(n)&&n.name.text==='tags'&&ts.isArrayLiteralExpression(n.initializer))for(const value of n.initializer.elements)if(ts.isStringLiteral(value)&&/[\u3400-\u9fff]/.test(value.text))knownTags.add(value.text);ts.forEachChild(n,walk)}walk(ast)}
-const resort={slug:'tomamu',nameChinese:'QA自訂雪場',nameEnglish:'QA Resort',region:'道北',tags:['QA自訂標籤',...knownTags],heroImage:'/vite.svg',route:'/course/tomamu'}
+const resort={slug:'tomamu',nameChinese:'QA自訂雪場',nameEnglish:'QA Resort',region:'道北',tags:['QA自訂標籤',...knownTags],heroImage:'/vite.svg',route:'/course/tomamu',detailRoute:'/course/tomamu'}
 for(const language of ['en','ja']){
  const map=load('HokkaidoMap.jsx',language),props={resorts:[resort]},tree=map.render(props),html=render(tree)
  assert.ok(html.includes(language==='en'?'Zoom in on map':'地図を拡大'))
@@ -29,3 +29,38 @@ for(const language of ['en','ja']){
  assert.ok(render(map.render({resorts:[resortWithoutRegion]})).includes('QA自訂雪場'))
  console.log('PASS resort map/card locale',language,'zoom, marker toggle, canonical target and original custom name/tag')
 }
+
+// Exercise the real navigation gate with the same first-record semantics as the page.
+const hooks = {exports:{},require(name){
+ if (name==='react') return React;
+ if (name==='../api/booking' || name==='../contexts/SiteLocale') return {};
+ throw Error(name);
+}};
+vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(root,'src/hooks/useSiteContent.js'),'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2020,module:ts.ModuleKind.CommonJS}}).outputText,hooks);
+const {siteContentToResort}=hooks.exports;
+const cardItem={external_id:'rusutsu',title:'留壽都',subtitle:'Rusutsu',tags:[],link_url:'/course/incorrect-target'};
+const published={external_id:'rusutsu',status:'active',metadata:{resort:{description:'可見的雪場介紹'}}};
+const cases=[
+ ['published',{items:[published]},'/course/rusutsu'],
+ ['missing',{items:[]},null],
+ ['loading',{items:[published],isLoading:true},null],
+ ['failed',{items:[published],error:new Error('test')},null],
+ ['not active',{items:[{...published,status:'draft'}]},null],
+ ['invalid metadata',{items:[{...published,metadata:{resort:[]}}]},null],
+ ['blank details',{items:[{...published,metadata:{resort:{description:'  '}}}]},null],
+ ['first match unavailable',{items:[{...published,metadata:{}},published]},null],
+];
+for(const [label,details,expected] of cases){
+ const entry=siteContentToResort(cardItem,details);
+ assert.equal(entry.detailRoute,expected,label);
+ const cardMarkup=render(load('ResortCard.jsx','en').render({resort:entry}));
+ const mapMarkup=render(load('HokkaidoMap.jsx','en').render({resorts:[entry]}));
+ const href='/snowland/course/rusutsu';
+ assert.ok(cardMarkup.includes(cardItem.title),label+' keeps the card');
+ assert.ok(mapMarkup.includes(cardItem.title),label+' keeps the marker and information');
+ assert.equal(cardMarkup.includes('href="'+href+'"'),Boolean(expected),label+' card navigation');
+ assert.equal(mapMarkup.split('href="'+href+'"').length-1,expected?2:0,label+' desktop and mobile navigation');
+ assert.ok(!cardMarkup.includes('/course/incorrect-target')&&!mapMarkup.includes('/course/incorrect-target'));
+}
+assert.equal(siteContentToResort({...cardItem,external_id:'tomamu'},{items:[],isLoading:true}).detailRoute,'/course/tomamu');
+console.log('PASS public resort details, shared desktop/mobile link eligibility and standalone Tomamu');

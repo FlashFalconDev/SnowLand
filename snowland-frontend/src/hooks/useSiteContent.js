@@ -8,6 +8,7 @@ export function useSiteContent(locationKey, options = {}) {
   const [items, setItems] = useState([]);
   const [isLoading, setIsLoading] = useState(Boolean(locationKey));
   const [error, setError] = useState(null);
+  const [settledLocale, setSettledLocale] = useState(null);
   const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
@@ -59,7 +60,10 @@ export function useSiteContent(locationKey, options = {}) {
         }
       })
       .finally(() => {
-        if (active) setIsLoading(false);
+        if (active) {
+          setSettledLocale(locale);
+          setIsLoading(false);
+        }
       });
 
     return () => {
@@ -67,7 +71,8 @@ export function useSiteContent(locationKey, options = {}) {
     };
   }, [locationKey, options.contentType, options.includeEnded, options.limit, options.contentId, locale, reloadKey, uniqueTracking]);
 
-  return { items, isLoading, error, refetch: () => setReloadKey(value => value + 1) };
+  const resortDetailsPending = locationKey === 'course.resort-pages' && settledLocale !== locale;
+  return { items, isLoading: isLoading || resortDetailsPending, error, refetch: () => setReloadKey(value => value + 1) };
 }
 
 export function useSummerPhotographyAvailable(enabled = true) {
@@ -114,9 +119,23 @@ export const siteContentToArticle = (item) => ({
   url: item.location_key === 'guides.articles' && guideArticleMode(item) === 'internal' ? guideArticleTarget(item) : item.link_url || item.metadata?.url || '',
 });
 
-export const siteContentToResort = (item) => ({
+function resortDetailRoute(slug, details) {
+  if (slug === 'tomamu') return '/course/tomamu';
+  if (typeof slug !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) || !details || details.isLoading || details.error) return null;
+
+  // Match the same first public record the detail page itself uses.
+  const item = details.items.find(candidate => candidate?.external_id === slug);
+  const resort = item?.metadata?.resort;
+  if (item?.status !== 'active' || !resort || typeof resort !== 'object' || Array.isArray(resort)) return null;
+  const hasContent = [item.summary, resort.description].some(text => typeof text === 'string' && text.trim())
+    || (Array.isArray(resort.tabs) && resort.tabs.some(tab => typeof tab?.slug === 'string' && tab.slug.trim()));
+  return hasContent ? `/course/${slug}` : null;
+}
+
+export const siteContentToResort = (item, details) => ({
   ...(item.metadata ?? {}),
   slug: item.metadata?.slug ?? item.external_id,
+  detailRoute: resortDetailRoute(item.metadata?.slug ?? item.external_id, details),
   nameChinese: item.metadata?.nameChinese ?? item.title,
   nameEnglish: item.metadata?.nameEnglish ?? item.subtitle,
   tags: item.tags ?? item.metadata?.tags ?? [],
