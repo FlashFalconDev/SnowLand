@@ -41,12 +41,23 @@ export interface PayrollStatement {
   referral_commission: number; assistance_pay: number; supervisor_allowance: number
   adjustment: number; total_amount: number; status: string
   includes_archived_lines?: boolean
+  resort_summary?: string[]
   settlement_snapshot?: Partial<PayrollSettlement>
   published_at: string | null; confirmation_deadline: string | null; review_token: string | null
   confirmed_at: string | null; confirmation_method: string
   confirmation_timezone: string
   document_snapshot: Partial<PayrollDocument>; document_digest: string; signature_file_url: string; signer_name: string; signed_at: string | null
-  lines: { id: number; line_type: string; description: string; quantity: string; unit_amount: string; total_amount: number; metadata?: Record<string, unknown> }[]
+  lines: PayrollLine[]
+}
+
+export interface PayrollLine {
+  id: number; line_type: string; description: string; quantity: string; unit_amount: string; total_amount: number
+  metadata?: Record<string, unknown>
+  display_context?: {
+    resort_name: string | null; order_number?: string | null; ordered_date?: string | null
+    ordered_at?: string | null; lesson_date: string | null; service_date: string | null
+    referral_completion_date?: string | null
+  }
 }
 
 export interface Evaluation {
@@ -370,9 +381,41 @@ export async function savePayRule(data: Partial<PayRule>) {
   return (response as unknown as DetailResponse<PayRule>).data
 }
 
-export async function calculatePayroll(data: { coach: number; campus: number; period_start: string; period_end: string }) {
-  const response = await adminApi.post('/payroll-statements/calculate/', data)
+export async function calculatePayroll(data: PayrollPeriod & { coach: number; allow_empty_draft?: true }) {
+  const response = await adminApi.post('/payroll-statements/calculate/', data, { timeout: 60_000 })
   return (response as unknown as DetailResponse<PayrollStatement>).data
+}
+
+type PayrollPeriod = { campus: number; period_start: string; period_end: string }
+export type PayrollBatchInput =
+  | (PayrollPeriod & { mode: 'coaches'; coach_ids: number[] })
+  | { mode: 'drafts'; campus: number; statement_ids: number[] }
+
+export interface PayrollBatchResult {
+  status: 'calculated' | 'skipped_locked' | 'missing_rule' | 'not_accessible' | 'no_work' | 'failed'
+  statement_id?: number | null
+  statement_status?: string
+  coach_id?: number
+  coach_name?: string
+  period_start?: string
+  period_end?: string
+  unfinished_lesson_count?: number
+  reason?: string
+}
+
+export type PayrollUnfinishedCoach = { id: number; name: string; count: number }
+
+export async function fetchPayrollCandidates(period: PayrollPeriod) {
+  const response = await adminApi.get('/payroll-statements/batch-candidates/', { params: period }) as unknown as
+    DetailResponse<{ list: { id: number; name: string }[]; locked_coach_ids: number[]; unfinished: PayrollUnfinishedCoach[] }>
+  return response.data
+}
+
+export async function calculatePayrollBatch(input: PayrollBatchInput) {
+  const response = await adminApi.post('/payroll-statements/batch-calculate/', input, { timeout: 60_000 }) as unknown as {
+    data: { results: PayrollBatchResult[]; statements: PayrollStatement[] }
+  }
+  return response.data
 }
 
 export async function addPayrollAdjustment(id: number, data: { description: string; amount: number }) {
