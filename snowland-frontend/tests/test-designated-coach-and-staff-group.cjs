@@ -48,6 +48,8 @@ const ctx = vm.createContext({
   siteText: undefined, formatCurrency: v => `NT$${v}`, Plus: () => null,
   handleEditCartGroup() {}, handleAddCartGroup() {}, handleAddCourseToGroup: id => added.push(id),
 })
+vm.runInContext(ts.transpileModule(read('utils/staffLinkCourseName.ts'), { compilerOptions }).outputText, ctx)
+ctx.staffLinkCourseName = ctx.exports.staffLinkCourseName
 vm.runInContext(ts.transpileModule(`exports.render=()=>(${staffSection.getText(ast)})`, { compilerOptions }).outputText, ctx)
 const tree = ctx.exports.render()
 const html = renderToStaticMarkup(tree)

@@ -85,7 +85,7 @@ from .insurance_eligibility import (
 )
 from .participant_invitations import InvitationError, accept_invitation, binding_status, check_invitation, issue_invitation
 from .payment_access import can_access_payment, payment_url_for_group
-from .staff_link_snapshot import public_staff_cart_snapshot
+from .staff_link_snapshot import public_staff_cart_snapshot, staff_cart_course_names
 from .lesson_coach_fees import STAFF_FEE_KEY, cart_lesson_fees, policy_for, template_waives
 from .staff_link_holds import release_holds
 from .newebpay_settings import order_card_allowed, order_gateway
@@ -3358,11 +3358,14 @@ class StaffBookingLinkResolveAPI(APIView):
         link = StaffBookingLink.objects.filter(token=token, client=tenant).select_related('campus', 'created_by').first()
         if not link or not link.is_available:
             return Response({'error': '這個代客訂課連結已失效'}, status=404)
+        snapshot = public_staff_cart_snapshot(link.cart_snapshot)
+        course_names = staff_cart_course_names(snapshot, client_id=tenant.pk)
         return Response({
             'token': str(link.token), 'title': link.title,
             'campus': {'id': link.campus_id, 'name': link.campus.name},
             'created_by': link.created_by.get_full_name() or link.created_by.username,
-            'cart_snapshot': public_staff_cart_snapshot(link.cart_snapshot),
+            'cart_snapshot': snapshot,
+            **({'course_names': course_names} if course_names else {}),
             'snapshot_version': link.snapshot_version,
             'quoted_total': link.quoted_total,
         }, headers={'Cache-Control': 'no-store'})
