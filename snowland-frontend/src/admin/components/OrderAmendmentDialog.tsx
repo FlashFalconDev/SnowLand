@@ -677,6 +677,17 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
             <label className="block text-sm">修改原因（必填）<textarea className={field} maxLength={1000} value={reason} onChange={event=>{setReason(event.target.value);setReviewed(false)}}/></label>
             <label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" checked={notifyCustomer} disabled={pending||uncertain} onChange={event=>setNotifyCustomer(event.target.checked)}/>通知客人（勾選才會寄 Email 給客人；站內通知照舊保留）</label>
           </fieldset>}
+          {!!quote?.discount_date_warnings?.length && <div role="status" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-100">
+            <p className="font-semibold">調整後有課程超出折扣碼適用日期</p>
+            <ul className="list-disc pl-5">
+              {quote.discount_date_warnings.map(warning => <li key={warning.reservation_id}>
+                {warning.code_discount_amount != null
+                  ? <>{warning.codes.join('、')} 原折抵 {money(warning.code_discount_amount)}</>
+                  : <><div>受影響的折扣碼 {warning.codes.join('、')}</div>
+                      <div>此課程組原折抵合計（含其他優惠） {money(warning.discount_amount)}</div></>}
+              </li>)}
+            </ul>
+          </div>}
           {!!quote?.closure_warnings?.length && <div role="status" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-100">
             <p className="font-semibold">新時段已暫停前台接單，仍可保存行政修改。</p>
             <ul className="ml-5 list-disc">

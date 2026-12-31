@@ -174,6 +174,9 @@ class LessonCoachFeeTests(TestCase):
         view = self.api.get(f'/booking/snowland/api/staff-booking-link/{link.token}/')
         self.assertEqual(view.status_code, 200, view.data)
         self.assertNotIn('coachFeeOverride', view.data['cart_snapshot'][0]['courses'][1])
+        self.assertNotIn('courseTemplateName', view.data['cart_snapshot'][0]['courses'][1])
+        self.assertEqual(view.data['course_names']['templates'], {self.template.pk: self.template.name})
+        self.assertEqual(view.data['course_names']['types'], {self.template.course_type_id: self.template.course_type.name})
         request = {'staff_link': str(link.token), 'cart': view.data['cart_snapshot']}
         preview = self.api.post('/booking/snowland/api/discount-preview/', request, format='json')
         self.assertEqual(preview.status_code, 200, preview.data)
@@ -185,6 +188,7 @@ class LessonCoachFeeTests(TestCase):
         self.assertEqual(created.status_code, 200, created.data)
         reservation = ReservationGroup.objects.get(pk=created.data['reservation_group_ids'][0]).reservations.get()
         self.assertEqual(reservation.coach_fee, 800)
+        self.assertEqual(reservation.payment_amount, result.data['quoted_total'])
         fees = list(reservation.bookings.order_by('date').values_list('fee_snapshot', flat=True))
         self.assertEqual([fee['coach'] for fee in fees], [800, 0])
         self.assertEqual(fees[1][SNAPSHOT_KEY]['source'], 'staff_link')

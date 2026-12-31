@@ -2,14 +2,18 @@ import {useSiteLocale} from '../../contexts/SiteLocale';
 import React, { useState } from 'react';
 import SiteFooter from '../../components/site/SiteFooter';
 import SiteHeader from '../../components/site/SiteHeader';
+import GuideArticleBlocks, { GuideCover } from '../../components/site/GuideArticleBlocks';
 import { siteContentToArticle, useSiteContent } from '../../hooks/useSiteContent';
+import { storedGuideBlocks } from '../../utils/guideArticleBlocks';
+import { prepareGuideArticleHtml } from '../../utils/guideArticleHtml';
 
 function PackingChecklistPage() {
   const {t} = useSiteLocale();
   const [isTocOpen, setIsTocOpen] = useState(true);
   const { items: articleItems, isLoading, error } = useSiteContent('guides.article-pages');
   const { items: relatedItems } = useSiteContent('guides.articles');
-  const article = articleItems.find((item) => item.external_id === 'packing-checklist')?.metadata?.article;
+  const metadata = articleItems.find((item) => item.external_id === 'packing-checklist')?.metadata;
+  const article = metadata?.article;
   const guidesArticles = relatedItems.map(siteContentToArticle);
   if (!article) {
     return (
@@ -51,44 +55,7 @@ function PackingChecklistPage() {
     const [year, month, day] = parts.map((part) => Number.parseInt(part, 10) || 0);
     return year * 10000 + month * 100 + day;
   };
-  const makeSlug = (text) =>
-    text
-      .trim()
-      .toLowerCase()
-      .replace(/[^\w\u4e00-\u9fa5]+/g, "-")
-      .replace(/^-+|-+$/g, "");
-  const headingRegex = /<h([2-4])>([\s\S]*?)<\/h\1>/g;
-  const tocItems = [];
-  const tocCounters = { 2: 0, 3: 0, 4: 0 };
-  const articleHtml = article.html.replace(headingRegex, (match, level, rawTitle) => {
-    const title = rawTitle.replace(/<[^>]*>/g, "").trim();
-    if (!title) {
-      return match;
-    }
-    const numericLevel = Number(level);
-    if (numericLevel === 2) {
-      tocCounters[2] += 1;
-      tocCounters[3] = 0;
-      tocCounters[4] = 0;
-    } else if (numericLevel === 3) {
-      tocCounters[3] += 1;
-      tocCounters[4] = 0;
-    } else if (numericLevel === 4) {
-      tocCounters[4] += 1;
-    }
-    const numberParts = [tocCounters[2], tocCounters[3], tocCounters[4]].filter((value, index) => {
-      if (index === 0) {
-        return value > 0;
-      }
-      return value > 0;
-    });
-    const numberPrefix = numberParts.join(".");
-    const hasLeadingNumber = /^\d+(\.\d+)*[.、]?\s*/.test(title);
-    const displayTitle = hasLeadingNumber || !numberPrefix ? title : `${numberPrefix} ${title}`;
-    const id = `section-${makeSlug(title)}`;
-    tocItems.push({ id, title, displayTitle, level: numericLevel });
-    return `<h${level} id="${id}">${rawTitle}</h${level}>`;
-  });
+  const { html: articleHtml, toc: tocItems } = prepareGuideArticleHtml(article.html, { legacyToc: true });
 
   if (!article) {
     return (
@@ -101,6 +68,15 @@ function PackingChecklistPage() {
       </div>
     );
   }
+
+  const extraBlocks = storedGuideBlocks(metadata);
+  const originalBody = (
+    <>
+      <p className="text-lg md:text-xl font-medium text-[#374151] leading-relaxed mb-8">{article.lead}</p>
+      <div dangerouslySetInnerHTML={{ __html: articleHtml }} />
+    </>
+  );
+  const bodyClass = 'article-content text-sm md:text-base text-[#475569] leading-relaxed lg:pl-8';
 
   return (
     <div className="min-h-screen bg-[#f7f8fa] text-[#1f2937] flex flex-col">
@@ -128,13 +104,13 @@ function PackingChecklistPage() {
             </p>
           </div>
 
-          <div className="mt-10 rounded-sm overflow-hidden bg-[#e2e8f0]">
+          {metadata.cover_caption ? <div className="mt-10"><GuideCover url={article.heroImage} title={article.title} caption={metadata.cover_caption} /></div> : <div className="mt-10 rounded-sm overflow-hidden bg-[#e2e8f0]">
             <img loading="lazy" decoding="async"
               src={article.heroImage}
               alt={article.title}
               className="w-full h-full object-cover"
             />
-          </div>
+          </div>}
         </section>
 
         <section className="max-w-5xl mx-auto px-6 mt-12">
@@ -164,7 +140,7 @@ function PackingChecklistPage() {
                           item.level === 3 ? "pl-4" : item.level === 4 ? "pl-8" : ""
                         }`}
                       >
-                        {item.displayTitle ?? item.title}
+                        {item.displayTitle}
                       </a>
                     </li>
                   ))}
@@ -173,12 +149,10 @@ function PackingChecklistPage() {
                 </div>
               </aside>
             )}
-            <div className="order-last article-content text-sm md:text-base text-[#475569] leading-relaxed lg:order-none lg:pl-8">
-              <p className="text-lg md:text-xl font-medium text-[#374151] leading-relaxed mb-8">
-                {article.lead}
-              </p>
-              <div dangerouslySetInnerHTML={{ __html: articleHtml }} />
-            </div>
+            {extraBlocks?.length ? <div className="order-last min-w-0 lg:order-none">
+              <div className={bodyClass}>{originalBody}</div>
+              <div className="mt-6 lg:pl-8"><GuideArticleBlocks blocks={extraBlocks} tableLabel={t('表格可左右滑動，查看完整比較內容。')} /></div>
+            </div> : <div className={`order-last ${bodyClass} lg:order-none`}>{originalBody}</div>}
           </div>
         </section>
         {article.relatedLinks && article.relatedLinks.length > 0 && (

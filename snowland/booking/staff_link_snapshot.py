@@ -35,6 +35,35 @@ def public_staff_cart_snapshot(snapshot, *, include_staff_fee=False):
     return result
 
 
+def staff_cart_course_names(snapshot, *, client_id):
+    """Look up omitted names for display without changing the checkout snapshot."""
+    from Coursekit.models import CourseTemplate, CourseType
+
+    def needs_name(course, field):
+        name = course.get(field)
+        return not isinstance(name, str) or not name.strip()
+
+    courses = [course for item in snapshot for course in item['courses']]
+    template_ids = {
+        course['courseTemplateId'] for course in courses
+        if type(course.get('courseTemplateId')) is int and needs_name(course, 'courseTemplateName')
+    }
+    type_ids = {
+        course['courseTypeId'] for course in courses
+        if type(course.get('courseTypeId')) is int and needs_name(course, 'courseTypeName')
+    }
+    names = {}
+    if template_ids:
+        names['templates'] = dict(CourseTemplate.objects.filter(
+            pk__in=template_ids, is_active=True, course_type__category__client_id=client_id,
+        ).values_list('pk', 'name'))
+    if type_ids:
+        names['types'] = dict(CourseType.objects.filter(
+            pk__in=type_ids, category__client_id=client_id,
+        ).values_list('pk', 'name'))
+    return names
+
+
 def staff_cart_price_preview(link, snapshot):
     from .api_views import calculate_cart_discount_summary
 

@@ -80,6 +80,28 @@ class GuideArticleTests(TestCase):
         row.start_at=timezone.now()+timedelta(days=1);row.save()
         self.assertEqual(APIClient().get(url).data,[])
 
+    def test_public_guide_cards_omit_all_body_blocks_but_details_keep_them(self):
+        public = APIClient()
+        url = '/booking/snowland/api/site-content/'
+        metadata = {**self.payload['metadata'], 'guide_blocks': [
+            {'type': 'paragraph', 'runs': [{'text': '新版正文'}]},
+        ]}
+        row = SiteContent.objects.create(client=self.tenant, **{
+            **self.payload, 'body': '純文字正文', 'metadata': metadata,
+        })
+        params = {'location_key': 'guides.articles'}
+        cards = public.get(url, {**params, 'view': 'cards', 'locale': 'zh-Hant'})
+        self.assertEqual(cards.status_code, 200, cards.data)
+        self.assertEqual(cards.data[0]['id'], row.pk)
+        self.assertEqual(cards.data[0]['metadata']['category'], metadata['category'])
+        self.assertNotIn('guide_blocks', cards.data[0]['metadata'])
+        self.assertNotIn('blocks', cards.data[0]['metadata'])
+        self.assertEqual(cards.data[0]['body'], '')
+        detail = public.get(url, {**params, 'content_id': row.pk})
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.data[0]['metadata'], metadata)
+        self.assertEqual(detail.data[0]['body'], '純文字正文')
+
     def test_reviews_only_staff_cannot_create_articles(self):
         user=User.objects.create_user('guide-review-only')
         profile=user.userprofile;profile.is_manager=True;profile.manager_client=self.tenant
@@ -109,3 +131,100 @@ class GuideArticleTests(TestCase):
         self.assertIn('後台修改正文',APIClient().get(public).data[0]['metadata']['article']['html'])
         self.assertEqual(self.api.patch(detail,{'status':'hidden'},format='json').status_code,200)
         self.assertEqual(APIClient().get(public).data,[])
+
+    def test_formatted_blocks_accept_existing_link_allowlist_and_publish(self):
+        metadata = {**self.payload['metadata'], 'cover_caption': '© 測試圖說', 'guide_blocks': [
+            {'id': 'heading', 'type': 'heading', 'level': 3, 'runs': [{'text': '費用'}]},
+            {'id': 'body', 'type': 'paragraph', 'runs': [
+                {'text': url, 'href': url, 'bold': True} for url in
+                ('http://example.test', 'https://example.test', '/guides', '#cost', 'mailto:hello@example.test')
+            ]},
+            {'id': 'table', 'type': 'table', 'rows': [[[{'text': '項目'}], [{'text': '金額'}]], [[{'text': '課程'}], [{'text': '1000'}]]]},
+            {'id': 'important', 'type': 'highlight', 'runs': [{'text': '先預約'}]},
+            {'id': 'photo', 'type': 'image', 'src': '/inside.png', 'alt': '山景', 'caption': '© 測試攝影'}]}
+        response = self.api.post(self.url, {**self.payload, 'metadata': metadata}, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        row = response.data['data']
+        public = APIClient().get(f'/booking/snowland/api/site-content/?location_key=guides.articles&content_id={row["id"]}')
+        expected = {key: value for key, value in metadata.items() if key != 'blocks'}
+        self.assertEqual(public.data[0]['metadata'], expected)
+        self.assertIn('課程\t1000', public.data[0]['body'])
+
+    def test_formatted_blocks_reject_unsafe_styles_links_shapes_and_tags(self):
+        variants = [
+            {'type': 'paragraph', 'runs': [{'text': '連結', 'href': url}]}
+            for url in ('javascript:alert(1)', 'data:text/html,hello', '//example.test', '/\\example.test', 'https://exa\nmple.test')
+        ] + [
+            {'type': 'script', 'runs': [{'text': 'bad'}]},
+            {'type': 'paragraph', 'runs': [{'text': '粗體', 'style': 'color:red'}]},
+            {'type': 'paragraph', 'runs': [{'text': '標記', 'tag': 'script'}]},
+            {'type': 'table', 'rows': [[[], []], [[]]]},
+            {'type': 'image', 'src': 'javascript:alert(1)'},
+        ]
+        for block in variants:
+            metadata = {**self.payload['metadata'], 'guide_blocks': [block]}
+            response = self.api.post(self.url, {**self.payload, 'metadata': metadata, 'status': 'draft'}, format='json')
+            self.assertEqual(response.status_code, 400, response.data)
+        self.assertFalse(SiteContent.objects.exists())
+
+    def test_original_html_allowlist_still_rejects_injections(self):
+        for html in ('<script>alert(1)</script>', '<a href="jav&#x61;script:alert(1)">連結</a>',
+                     '<img src="/image.png" onerror="alert(1)">', '<iframe src="https://www.youtube.com/embed/ouVZgVr3HJ4" srcdoc="bad"></iframe>'):
+            metadata = {**self.payload['metadata'], 'blocks': [], 'article': {'title': '原文', 'heroImage': '/cover.png', 'html': html}}
+            response = self.api.post(self.url, {**self.payload, 'metadata': metadata}, format='json')
+            self.assertEqual(response.status_code, 400, response.data)
+
+    def test_guide_blocks_survive_old_console_save_and_rollback_body(self):
+        blocks = [
+            {'id': 'title', 'type': 'heading', 'level': 2, 'runs': [{'text': '山區指南'}]},
+            {'id': 'text', 'type': 'paragraph', 'runs': [{'text': '場地', 'bold': True, 'href': '/guides'}]},
+            {'id': 'photo', 'type': 'image', 'src': '/snow.png', 'caption': '© 山景'},
+            {'id': 'notice', 'type': 'highlight', 'runs': [{'text': '請先預約'}]},
+            {'id': 'fees', 'type': 'table', 'rows': [[[{'text': '兩人'}], [{'text': 'NT$ 5,000'}]]]},
+        ]
+        created = self.api.post(self.url, {**self.payload, 'metadata': {
+            'article_mode': 'internal', 'category': '親子滑雪', 'date': '2026-10-18',
+            'guide_blocks': blocks, 'cover_caption': '© 封面',
+        }}, format='json')
+        self.assertEqual(created.status_code, 201, created.data)
+        row_id = created.data['data']['id']
+        expected_body = '山區指南\n\n場地\n\n請先預約\n\n兩人\tNT$ 5,000'
+        detail = f'{self.url}{row_id}/'
+        for older_tab in (False, True):
+            with self.subTest(older_tab=older_tab):
+                metadata = {**created.data['data']['metadata'],
+                            'blocks': [{'type': 'paragraph', 'text': '舊前端預覽副本'}]}
+                if older_tab:
+                    metadata.pop('guide_blocks')
+                    metadata.pop('cover_caption')
+                else:
+                    metadata['guide_blocks'] = blocks[:-1]
+                response = self.api.patch(detail, {'metadata': metadata, 'body': '舊前端預覽副本'}, format='json')
+                self.assertEqual(response.status_code, 200, response.data)
+                stored = SiteContent.objects.get(pk=row_id)
+                self.assertEqual(stored.metadata, created.data['data']['metadata'])
+                self.assertNotIn('blocks', stored.metadata)
+                self.assertEqual(stored.body, expected_body)
+        public = APIClient().get(f'/booking/snowland/api/site-content/?location_key=guides.articles&content_id={row_id}')
+        self.assertEqual(public.data[0]['body'], expected_body)
+
+    def test_unchanged_save_preserves_each_legacy_article_format(self):
+        common = {'category': '親子滑雪', 'date': '2026-10-18'}
+        variants = (
+            ('舊區塊', '', {**common, 'blocks': [{'type': 'paragraph', 'text': '舊區塊內文'}]}),
+            ('純文字', '舊純文字內文', common),
+            ('原版 HTML', '備援文字', {**common, 'article': {
+                'title': '原版標題', 'lead': '原版引言', 'heroImage': '/original.png',
+                'date': '2024-01-01', 'html': '<h2>段落</h2><p>原版內文</p>',
+            }, 'blocks': []}),
+        )
+        for title, body, metadata in variants:
+            with self.subTest(title=title):
+                values = {**self.payload, 'title': title, 'body': body, 'metadata': metadata,
+                          'summary': '卡片摘要', 'image_url': '/card.png'}
+                original = SiteContent.objects.create(client=self.tenant, **values)
+                response = self.api.patch(f'{self.url}{original.pk}/', values, format='json')
+                self.assertEqual(response.status_code, 200, response.data)
+                original.refresh_from_db()
+                for field, value in values.items():
+                    self.assertEqual(getattr(original, field), value, field)
