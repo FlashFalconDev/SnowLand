@@ -2,6 +2,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
+const { execFileSync } = require('node:child_process')
 const { createRequire } = require('node:module')
 const { test } = require('node:test')
 
@@ -26,7 +27,9 @@ const none = () => null
 const noOp = () => {}
 
 function compile(file, appendix = '') {
-  const source = fs.readFileSync(path.join(root, 'src', 'admin', file), 'utf8')
+  const revision = process.env.SNOWLAND_255_SOURCE_SHA
+  const source = revision ? execFileSync('git', ['-C', root, 'show', revision + ':snowland-frontend/src/admin/' + file],
+    { encoding: 'utf8' }) : fs.readFileSync(path.join(root, 'src', 'admin', file), 'utf8')
   return ts.transpileModule(source + appendix, {
     fileName: file, compilerOptions: {
       module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.React,
@@ -60,7 +63,7 @@ const statement = (id, coach, status = 'draft', more = {}) => ({
   assistance_pay: 0, supervisor_allowance: 0, lines: [], ...more,
 })
 
-function harness({ actor = grant, statements = [], failBatch = false } = {}) {
+function harness({ actor = grant, statements = [], failBatch = false, coaches = [coachA, coachB, outside], candidates = [coachA, coachB], deferredBatch = false } = {}) {
   const calls = []
   const invalidates = []
   const errors = []
@@ -72,6 +75,7 @@ function harness({ actor = grant, statements = [], failBatch = false } = {}) {
   let index = 0
   let pending = false
   let release
+  const pendingBatches = []
   const copy = value => JSON.parse(JSON.stringify(value))
   const mutation = options => {
     mutationOptions.push(options)
@@ -103,7 +107,8 @@ function harness({ actor = grant, statements = [], failBatch = false } = {}) {
       let data
       if (key[1] === 'me') data = { user: actor }
       if (key[1] === 'payroll') data = statements
-      if (key[1] === 'payroll-coaches') data = [coachA, coachB, outside]
+      if (key[1] === 'payroll-coaches') data = coaches
+      if (key[1] === 'payroll-batch-candidates') data = candidates
       return { data, isPending: false, isError: false, isLoading: false,
         refetch: () => calls.push({ method: 'GET', path: 'query-refetch', key: copy(key) }) }
     },
@@ -114,16 +119,20 @@ function harness({ actor = grant, statements = [], failBatch = false } = {}) {
       calls.push({ method: 'GET', path: url })
       return { data: { list: statements } }
     },
-    post: async (url, payload) => {
-      calls.push({ method: 'POST', path: url, payload: copy(payload) })
+    post: async (url, payload, options) => {
+      calls.push({ method: 'POST', path: url, payload: copy(payload), ...(options ? { options: copy(options) } : {}) })
       if (url === base + 'calculate/') return { data: statement(301, coachA), msg: '合成單人計算成功' }
       assert.equal(url, batch)
+      if (deferredBatch) return new Promise((resolve, reject) => pendingBatches.push({ payload, resolve, reject }))
       await new Promise(resolve => { release = resolve })
-      if (failBatch) throw Object.assign(new Error('合成傳輸中斷'), { response: { data: { msg: '合成傳輸中斷' } } })
-      return { data: { results: [
+      if (failBatch) throw Object.assign(new Error('合成傳輸中斷'), { response: { status: 403, data: { msg: '合成傳輸中斷' } } })
+      const rows = [
         { coach_id: coachA.id, coach_name: coachA.name, statement_id: 301, status: 'calculated' },
-        { coach_id: coachB.id, coach_name: coachB.name, statement_id: 302, status: 'skipped_locked', reason: '合成鎖薪略過' },
-      ] } }
+        { coach_id: coachB.id, coach_name: coachB.name, statement_id: 302, status: 'skipped_locked', statement_status: 'paid', reason: '合成鎖薪略過' },
+      ]
+      const selected = payload.mode === 'drafts' ? rows.filter(row => payload.statement_ids.includes(row.statement_id))
+        : payload.mode === 'coaches' ? rows.filter(row => payload.coach_ids.includes(row.coach_id)) : rows
+      return { data: { results: selected, statements: [] } }
     },
   }
   const hooks = {
@@ -189,7 +198,23 @@ function harness({ actor = grant, statements = [], failBatch = false } = {}) {
     return tree
   }
   return {
-    calls, invalidates, errors, clocks, queryOptions, mutationOptions, ReferrerPanel,
+    calls, invalidates, errors, clocks, queryOptions, mutationOptions, ReferrerPanel, pendingBatches,
+    completeBatch: (index, providedRows) => {
+      const next = pendingBatches[index]
+      assert.ok(next, 'missing queued batch ' + index)
+      const ids = next.payload.coach_ids || next.payload.statement_ids || coaches.map(coach => coach.id)
+      const rows = providedRows || ids.map(id => {
+        const item = statements.find(row => row.id === id || row.coach === id)
+        const coach = coaches.find(candidate => candidate.id === (item?.coach ?? id))
+        return { coach_id: coach.id, coach_name: coach.name, statement_id: item?.id, status: 'calculated' }
+      })
+      next.resolve({ data: { results: rows, statements: [] } })
+    },
+    timeoutBatch: index => {
+      const next = pendingBatches[index]
+      assert.ok(next, 'missing timed-out batch ' + index)
+      next.reject(Object.assign(new Error('simulated timeout'), { code: 'ECONNABORTED' }))
+    },
     release: () => {
       assert.equal(typeof release, 'function', '送出應發出一筆受控請求')
       const resume = release
@@ -238,7 +263,9 @@ const orderFixture = {
   booking_contact: {}, marketing_source: '', total_fee: 0,
 }
 
-test('同一份 fixture 的既有單人按鍵能送一次舊 API', async () => {
+const payloadCalls = h => h.calls.map(({ method, path, payload }) => ({ method, path, payload }))
+
+test('同一份 fixture 的單人入口只送一次計算', async () => {
   const h = harness()
   const first = h.payroll()
   const select = labelControl(first, '教練', ['select'])
@@ -249,10 +276,10 @@ test('同一份 fixture 的既有單人按鍵能送一次舊 API', async () => {
   assert.equal(h.calls.length, 0)
   const run = button(h.payroll(), '開始計算')
   assert.equal(run.props.disabled, false)
-  const request = run.props.onClick()
+  const request = approveIfShown(h, run.props.onClick())
   assert.equal(h.calls.length, 1)
   if (h.calls[0].path === batch) {
-    assert.deepEqual(h.calls[0], { method: 'POST', path: batch,
+    assert.deepEqual(payloadCalls(h)[0], { method: 'POST', path: batch,
       payload: { mode: 'coaches', coach_ids: [coachA.id], campus: campus.id, ...period } })
     h.release()
   } else {
@@ -268,8 +295,8 @@ test('多選只在點開始送出一次，並呈現逐人結果', async () => {
   useCoachSelect(h.payroll(), [coachA.id, coachB.id])
   const run = button(h.payroll(), '開始計算')
   assert.equal(h.calls.length, 0)
-  const action = run.props.onClick()
-  assert.deepEqual(h.calls, [{ method: 'POST', path: batch,
+  const action = approveIfShown(h, run.props.onClick())
+  assert.deepEqual(payloadCalls(h), [{ method: 'POST', path: batch,
     payload: { mode: 'coaches', campus: campus.id, coach_ids: [coachA.id, coachB.id], ...period } }])
   const pending = nodes(h.payroll(), n => n.type === 'button' && propsText(n).includes('計算中'))[0]
   assert.ok(pending?.props.disabled, '請求未結束時須防止重點')
@@ -279,7 +306,7 @@ test('多選只在點開始送出一次，並呈現逐人結果', async () => {
   assert.ok(result, '逐人結果須有可辨識的區域')
   assert.match(propsText(result), /合成教練甲/)
   assert.match(propsText(result), /合成教練乙/)
-  assert.match(propsText(result), /合成鎖薪略過/)
+  assert.match(propsText(result), /薪資已鎖定，略過|已發放，略過/)
   assert.equal(h.calls.length, 1)
   assertNoBackground(h)
 })
@@ -291,9 +318,13 @@ test('本校區全部只是選取，錯誤後不背景重送或重抓', async ()
   if (all.type === 'button') all.props.onClick()
   else all.props.onChange({ target: { checked: true }, currentTarget: { checked: true } })
   assert.equal(h.calls.length, 0)
-  const action = button(h.payroll(), '開始計算').props.onClick()
-  assert.deepEqual(h.calls, [{ method: 'POST', path: batch,
-    payload: { mode: 'campus', campus: campus.id, ...period } }])
+  const action = approveIfShown(h, button(h.payroll(), '開始計算').props.onClick())
+  assert.equal(h.calls[0].path, batch)
+  assert.equal(h.calls[0].payload.campus, campus.id)
+  assert.equal(h.calls[0].payload.period_start, period.period_start)
+  assert.equal(h.calls[0].payload.period_end, period.period_end)
+  if (h.calls[0].payload.mode === 'coaches') assert.deepEqual(h.calls[0].payload.coach_ids, [coachA.id, coachB.id])
+  else assert.equal(h.calls[0].payload.mode, 'campus')
   h.release()
   await action
   assert.match(h.errors.join(' ') + propsText(h.payroll()), /合成傳輸中斷/)
@@ -313,8 +344,8 @@ test('只勾選可編輯草稿，按一次更新，已鎖列維持畫面且不�
   }
   select.props.onChange({ target: { checked: true }, currentTarget: { checked: true } })
   assert.equal(h.calls.length, 0)
-  const action = button(h.payroll(), '更新選取的草稿').props.onClick()
-  assert.deepEqual(h.calls, [{ method: 'POST', path: batch,
+  const action = approveIfShown(h, button(h.payroll(), '更新選取的草稿').props.onClick())
+  assert.deepEqual(payloadCalls(h), [{ method: 'POST', path: batch,
     payload: { mode: 'drafts', campus: campus.id, statement_ids: [301] } }])
   h.release()
   await action
@@ -421,4 +452,206 @@ test('既有已授介紹人含鎖定仍走原面板，其他角色不會顯示�
     assert.ok(!propsText(tree).includes(exactNotice))
     assert.equal(nodes(tree, n => n.type === app.ReferrerPanel).length, 0)
   }
+})
+
+
+const reviewCoaches = Array.from({ length: 11 }, (_, index) => ({
+  id: 801 + index, name: '合成查核教練 ' + (index + 1), campus_ids: [campus.id],
+}))
+const rosterOnly = { id: 909, name: '在冊但本期無項目', campus_ids: [campus.id] }
+
+function reviewFixture() {
+  const statements = reviewCoaches.map((coach, index) => statement(701 + index, coach))
+  return harness({ statements, coaches: [...reviewCoaches, rosterOnly, outside],
+    candidates: reviewCoaches, deferredBatch: true })
+}
+
+function toggle(tree, name) {
+  const option = labelControl(tree, name, ['input'])
+  assert.ok(option, '應能操作 ' + name)
+  option.props.onChange({ target: { checked: true }, currentTarget: { checked: true } })
+}
+
+function beginReview(h, mode) {
+  if (mode === 'campus') toggle(h.payroll(), '本校區全部')
+  else reviewCoaches.forEach((_, index) => toggle(h.payroll(), '選取草稿 ' + (701 + index)))
+  return button(h.payroll(), mode === 'campus' ? '開始計算' : '更新選取的草稿').props.onClick()
+}
+
+function confirmation(tree) {
+  return nodes(tree, n => ['dialog', 'alertdialog'].includes(n.props.role) || n.type === 'dialog')[0]
+}
+
+function approveIfShown(h, original) {
+  const dialog = confirmation(h.payroll())
+  return dialog ? button(dialog, '確認計算').props.onClick() : original
+}
+
+function postSizes(h, mode) {
+  return h.calls.filter(call => call.method === 'POST').map(call =>
+    (mode === 'campus' ? call.payload.coach_ids : call.payload.statement_ids)?.length)
+}
+
+function progress(h, count) {
+  assert.match(propsText(h.payroll()), new RegExp('已完成\\s*' + count + '\\s*[／/]\\s*11'))
+}
+
+function refreshCount(h) {
+  return h.invalidates.filter(row => row.queryKey?.[1] === 'payroll').length
+    + h.calls.filter(call => call.method === 'GET' &&
+      (call.path === base || call.key?.[1] === 'payroll')).length
+}
+
+function noRetryOrPoll(h) {
+  assert.equal(h.clocks.length, 0)
+  assert.ok(h.queryOptions.every(options => !options.refetchInterval))
+  assert.ok(h.mutationOptions.every(options => !options.retry))
+}
+
+const nextTurn = () => new Promise(resolve => setImmediate(resolve))
+
+test('複查 2｜全校區確認在首個操作請求之前，顯示有來源 11 位而非在冊 12 位，取消零請求', () => {
+  const h = reviewFixture()
+  beginReview(h, 'campus')
+  assert.deepEqual(h.calls, [], '開確認前即送了計算請求')
+  const dialog = confirmation(h.payroll())
+  assert.ok(dialog, '應先顯示校區、期間及當期實際人數的確認框')
+  const content = propsText(dialog)
+  for (const text of [campus.name, period.period_start, period.period_end, '11']) assert.ok(content.includes(text), text)
+  assert.doesNotMatch(content, /12\s*位|在冊但本期無項目/)
+  button(dialog, '取消').props.onClick()
+  assert.deepEqual(h.calls, [])
+  assert.equal(refreshCount(h), 0)
+})
+
+for (const mode of ['campus', 'drafts']) {
+  test('複查 4｜' + mode + ' 依序 5/5/1、60 秒、逐批進度', async () => {
+    const h = reviewFixture()
+    const action = approveIfShown(h, beginReview(h, mode))
+    await nextTurn()
+    assert.deepEqual(postSizes(h, mode), [5], '第一批只有五位，第一批未回前不得送第二批')
+    assert.equal(h.calls.find(call => call.method === 'POST').options?.timeout, 60_000)
+    progress(h, 0)
+    h.completeBatch(0)
+    await nextTurn()
+    assert.deepEqual(postSizes(h, mode), [5, 5])
+    progress(h, 5)
+    h.completeBatch(1)
+    await nextTurn()
+    assert.deepEqual(postSizes(h, mode), [5, 5, 1])
+    progress(h, 10)
+    h.completeBatch(2)
+    await action
+    progress(h, 11)
+    const posts = h.calls.filter(call => call.method === 'POST')
+    assert.deepEqual(posts.flatMap(call => call.payload.coach_ids || call.payload.statement_ids),
+      mode === 'campus' ? reviewCoaches.map(coach => coach.id) : reviewCoaches.map((_, i) => 701 + i))
+    assert.ok(posts.every(call => call.options?.timeout === 60_000))
+    assert.equal(refreshCount(h), 0)
+    noRetryOrPoll(h)
+  })
+
+  test('複查 4｜' + mode + ' 第二批無回應，只標該段未確定並重抓一次，第三批永不送', async () => {
+    const h = reviewFixture()
+    const action = approveIfShown(h, beginReview(h, mode))
+    await nextTurn()
+    h.completeBatch(0)
+    await nextTurn()
+    // On the pinned baseline there is only one unchunked POST. Use a second
+    // independent run to prove the actual timeout/refresh defect as well.
+    if (h.pendingBatches.length === 1) {
+      await action
+      const timed = reviewFixture()
+      const attempt = approveIfShown(timed, beginReview(timed, mode))
+      await nextTurn()
+      timed.timeoutBatch(0)
+      await attempt
+      assert.match(propsText(timed.payroll()) + timed.errors.join(' '), /未確定|未收到回應/,
+        '固定版把逾時說成計算失敗，未告知交易結果不明')
+      assert.equal(refreshCount(timed), 1)
+      return
+    }
+    progress(h, 5)
+    h.timeoutBatch(1)
+    await action
+    await nextTurn()
+    assert.deepEqual(postSizes(h, mode), [5, 5])
+    assert.equal(refreshCount(h), 1)
+    progress(h, 5)
+    const text = propsText(h.payroll()) + h.errors.join(' ')
+    assert.match(text, /第\s*6\s*[～至–-]\s*10|第\s*2\s*批/)
+    assert.match(text, /未確定|未收到回應/)
+    assert.ok(text.includes(reviewCoaches[0].name + ' ·') || text.includes('薪資單 #701'))
+    noRetryOrPoll(h)
+  })
+}
+
+test('複查 4｜批次請求獨立設定 60 秒，不沿用 axios 通用時間', async () => {
+  const h = reviewFixture()
+  const action = approveIfShown(h, beginReview(h, 'drafts'))
+  await nextTurn()
+  assert.equal(h.calls.find(call => call.method === 'POST').options?.timeout, 60_000)
+  h.timeoutBatch(0)
+  await action
+})
+
+test('複查 5｜無總部職位的平台超管可看後端提示、校區與教練角色無提示', () => {
+  const data = { ...orderFixture, referral_access_notice: exactNotice }
+  const props = { order: data, onClose: noOp }
+  const platform = harness({ actor: { is_superuser: true, is_manager: false, role: '',
+    permissions: ['order_view'], campuses: [campus] } })
+  assert.match(propsText(platform.drawer(props)), new RegExp(exactNotice))
+  assert.equal(nodes(platform.drawer(props), n => n.type === platform.ReferrerPanel).length, 0)
+  for (const role of ['coach', 'campus_manager', 'campus_principal']) {
+    const restricted = harness({ actor: { ...grant, role } })
+    assert.ok(!propsText(restricted.drawer(props)).includes(exactNotice))
+  }
+})
+
+async function reviewOutcomeRows() {
+  const h = harness({ coaches: reviewCoaches, deferredBatch: true })
+  useCoachSelect(h.payroll(), reviewCoaches.slice(0, 4).map(coach => coach.id))
+  const action = approveIfShown(h, button(h.payroll(), '開始計算').props.onClick())
+  await nextTurn()
+  h.completeBatch(0, [
+    { coach_id: 801, coach_name: reviewCoaches[0].name, status: 'calculated', unfinished_lesson_count: 2 },
+    ...['review', 'confirmed', 'paid'].map((status, index) => ({
+      coach_id: 802 + index, coach_name: reviewCoaches[index + 1].name, status: 'skipped_locked',
+      statement_status: status, reason: '已送交確認、已確認或已發放的薪資單不能重新計算',
+    })),
+  ])
+  await action
+  const result = nodes(h.payroll(), n => n.props['aria-label'] === '批次計薪結果')[0]
+  return nodes(result, n => n.type === 'li').map(propsText)
+}
+
+test('複查 6｜結果逐位列出未完課堂數', async () => {
+  const rows = await reviewOutcomeRows()
+  assert.match(rows[0], /未(?:標記)?完(?:成|課).*2|2\s*堂.*未/)
+})
+
+test('複查 7｜已送出、已確認、已發放逐筆區別', async () => {
+  const rows = await reviewOutcomeRows()
+  for (const [index, description] of ['已送出|待教練確認|已送交確認', '已確認', '已發放'].entries()) {
+    const stripped = rows[index + 1].replace('已送交確認、已確認或已發放的薪資單不能重新計算', '')
+    assert.match(stripped, new RegExp(description), '鎖定原因需指出此筆真實狀態')
+  }
+})
+
+test('複查 8｜介紹明細分別列下單、上課與跨月完課，沒有來源顯示未留存', () => {
+  const lines = ['2032-04-02', null].map((completion, index) => ({
+    id: 107 + index, line_type: 'referral', description: '合成介紹費', total_amount: 100, quantity: 10,
+    unit_amount: 1000, metadata: {}, display_context: {
+      order_number: 'QA-SYNTHETIC', ordered_date: '2032-02-26', lesson_date: '2032-03-31',
+      referral_completion_date: completion,
+    },
+  }))
+  const h = harness({ statements: [statement(301, coachA, 'paid', { lines })] })
+  button(h.payroll(), '查看明細').props.onClick()
+  const panel = nodes(h.payroll(), n => n.props['aria-label'] === '薪資明細')[0]
+  const content = propsText(panel)
+  assert.match(content, /下單[^0-9]*2032-02-26/)
+  assert.match(content, /上課[^0-9]*2032-03-31/)
+  assert.match(content, /完課日期[^0-9]*2032-04-02/)
+  assert.match(content, /完課日期[^未]*未留存/)
 })

@@ -206,6 +206,7 @@ class Payroll255BatchTests(Payroll255Fixture, TestCase):
     def test_current_campus_all_returns_calculated_locked_and_missing_rule(self):
         initial = self.native(self.primary)
         locked_coach = self.coach('qa-locked')
+        self.lesson(locked_coach, day=START)
         locked = self.statement(locked_coach, status='paid')
         lock_before = self.snapshot(locked)
         missing = self.coach('qa-without-rate', rule=False)
