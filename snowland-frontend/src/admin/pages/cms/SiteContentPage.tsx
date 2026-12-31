@@ -34,7 +34,7 @@ import SiteTrackingFields from '../../components/SiteTrackingFields'
 import WaiverDocumentFields from '../../components/WaiverDocumentFields'
 import { fetchCheckoutPolicies } from '../../../api/booking'
 import { GUIDE_CATEGORIES, guideArticleMode } from '../../../hooks/useSiteContent'
-import { firstGuideImage, guideBlocksText, readGuideBlocks } from '../../../utils/guideArticleBlocks'
+import { firstGuideImage, guideBlocksText, readGuideBlocks, serializeGuideBlocks } from '../../../utils/guideArticleBlocks'
 import type { GuideBlock } from '../../../utils/guideArticleBlocks'
 import { toEditorSiteContent, toStoredSiteContent } from '../../utils/articleContent'
 import {
@@ -1553,8 +1553,10 @@ function ContentDrawer({
     const blocks = update(current)
     const image_url = isArticlePage || (previous.image_url && previous.image_url !== firstGuideImage(current))
       ? previous.image_url : firstGuideImage(blocks)
-    const metadata: Record<string, unknown> = { ...previous.metadata, guide_blocks: blocks }
+    const stored = serializeGuideBlocks(blocks)
+    const metadata: Record<string, unknown> = { ...previous.metadata, ...stored }
     delete metadata.blocks
+    if (!stored.guide_interactive_blocks) delete metadata.guide_interactive_blocks
     return { ...previous, image_url, body: guideBlocksText(blocks),
       metadata }
   })

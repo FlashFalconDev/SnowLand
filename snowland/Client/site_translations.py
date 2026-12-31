@@ -140,7 +140,7 @@ def content_text(row, visit, *, include_body=True):
                     if isinstance(nested, dict):
                         formatted_list(nested.get('entries'), f'{item_key}.lists.{group}', label)
 
-    def formatted_blocks(values):
+    def formatted_blocks(values, layouts):
         if not isinstance(values, list):
             return
         labels = {'heading': '標題', 'paragraph': '段落', 'highlight': '重點段落', 'image': '圖片', 'list': '清單', 'table': '表格'}
@@ -170,7 +170,16 @@ def content_text(row, visit, *, include_body=True):
                             for column, cell in enumerate(cells, 1):
                                 formatted_runs(cell, f'{path}.rows.{row_index}.{column}', f'{label} · 第 {row_index} 列第 {column} 欄')
             else:
+                layout = layouts.get(block_id) if isinstance(layouts, dict) else None
+                if isinstance(layout, dict) and layout.get('type') == 'coupon':
+                    runs = item.get('runs')
+                    if isinstance(runs, list) and len(runs) == 3 and isinstance(runs[2], dict):
+                        field(runs[2], 'text', path + '.coupon.description', f'優惠碼 {index} · 說明')
+                    continue
                 old_key = 'body' if block_id == 'legacy-body' else f'{legacy_base}.text' if legacy_base else None
+                if isinstance(layout, dict) and layout.get('type') == 'faq':
+                    old_key = None
+                    label = f'常見問題 {index}'
                 formatted_runs(item.get('runs'), path + '.runs', label, old_key)
 
     result = deepcopy(row)
@@ -186,7 +195,7 @@ def content_text(row, visit, *, include_body=True):
 
     if include_body:
         if 'guide_blocks' in metadata:
-            formatted_blocks(metadata['guide_blocks'])
+            formatted_blocks(metadata['guide_blocks'], metadata.get('guide_interactive_blocks'))
             field(metadata, 'cover_caption', 'guide.cover_caption', '封面圖說')
         else:
             blocks(metadata.get('blocks'), 'blocks')

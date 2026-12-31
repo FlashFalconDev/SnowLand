@@ -1,6 +1,7 @@
 import { createElement, Fragment } from 'react'
 import { guideRunsText, safeGuideUrl } from '../../utils/guideArticleBlocks'
 import type { GuideBlock, GuideList, GuideRun } from '../../utils/guideArticleBlocks'
+import { GuideCoupon, GuideFaq } from './guideArticleBlocksInteractive'
 import './guideArticleBlocks.css'
 
 export function GuideInline({ runs }: { runs: GuideRun[] }) {
@@ -93,6 +94,10 @@ export default function GuideArticleBlocks({ blocks, tableLabel = '文章表格�
             {caption && <figcaption>{caption}</figcaption>}
           </figure> : null
         }
+        case 'faq': return <GuideFaq key={block.id} items={block.items.map(item => ({
+          question: item.question, answer: <GuideInline runs={item.answer} />,
+        }))} />
+        case 'coupon': return <GuideCoupon key={block.id} code={block.code} description={block.description} />
       }
     })}
   </div>
