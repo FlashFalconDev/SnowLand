@@ -1,7 +1,11 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),Module=require('node:module')
 const root=path.resolve(__dirname,'..'),req=Module.createRequire(path.join(root,'package.json')),ts=req('typescript')
 const compile=file=>ts.transpileModule(fs.readFileSync(path.join(root,file),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020,esModuleInterop:true}}).outputText
-const context=vm.createContext({exports:{}});vm.runInContext(compile('src/utils/guideArticleHtml.js'),context)
+const {document, NodeFilter}=new (req('jsdom').JSDOM)().window
+const blockContext=vm.createContext({exports:{},URL})
+vm.runInContext(compile('src/utils/guideArticleBlocks.ts'),blockContext)
+const context=vm.createContext({exports:{},document,NodeFilter,require:()=>blockContext.exports})
+vm.runInContext(compile('src/utils/guideArticleHtml.js'),context)
 const prepare=context.exports.prepareGuideArticleHtml
 const original='<div id="guide-section-1"></div><h2 class="old">第一節 <strong>粗體</strong></h2><h3 id="old-section">第二節 &amp; 內容</h3><h4 id="old-section">重複ID</h4><h2><img src="/qa.svg"></h2>'
 const result=prepare(original)
@@ -13,9 +17,21 @@ assert.ok(result.html.includes('<strong>粗體</strong>'));assert.ok(result.html
 const attributes=prepare('<h2 title=\'文字 id="not-an-id"\'>標題</h2><h3 id="snow&amp;ice">雪與冰</h3>')
 assert.notEqual(attributes.toc[0].id,'not-an-id','title中的id字樣不是屬性')
 assert.equal(attributes.toc[1].id,'snow&ice','目錄錨點必須使用瀏覽器解碼後的ID')
-assert.ok(attributes.html.includes('title=\'文字 id="not-an-id"\''))
+const attributeTemplate=document.createElement('template')
+attributeTemplate.innerHTML=attributes.html
+assert.equal(attributeTemplate.content.querySelector('h2').getAttribute('title'),'文字 id="not-an-id"')
 assert.doesNotThrow(()=>encodeURIComponent(prepare('<h2 id="&#xD800;">安全錨點</h2>').toc[0].id))
 console.log('PASS original article TOC: preserved markup and anchors, duplicate IDs, entity labels and quoted attributes')
+
+for (const marker of ['<!-- editorial note -->', '<!-- editorial note --!>', '<![CDATA[editorial note]]>']) {
+  const original = `<p>原文</p>${marker}<p>後續段落</p>`
+  for (const options of [{}, { sandboxVideo: true }, { legacyToc: true }]) {
+    const { html } = prepare(original, options)
+    assert.ok(!html.includes('editorial note'), '註解及宣告不可傳入顯示用 HTML')
+    assert.ok(html.includes('<p>原文</p>') && html.includes('<p>後續段落</p>'))
+  }
+}
+console.log('PASS original article display: three inert comment and declaration forms removed')
 
 const requests=[]
 const hookContext=vm.createContext({exports:{},URL,require:name=>name==='react'?{useState:initial=>[typeof initial==='function'?initial():initial,()=>{}],useEffect:effect=>effect()}:name.includes('SiteLocale')?{useSiteLocale:()=>({locale:'zh-Hant'})}:{fetchSiteContent:params=>{requests.push(params);return Promise.resolve([])}}})

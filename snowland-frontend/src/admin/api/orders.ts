@@ -62,6 +62,7 @@ export interface OrderReservation {
   number_of_people: number
   status: ReservationStatus
   total_fee: number
+  discount_code?: string
   candidate_status?: 'ok' | 'error'
   available_coaches?: OrderAvailableCoach[] | null
   unavailable_coaches?: OrderUnavailableCoach[] | null
@@ -229,6 +230,7 @@ export interface OrdersQuery extends Partial<OrderListFilters> {
   page?: number
   page_size?: number
   search?: string
+  discount_code?: string
   status?: string
   payment_status?: string
   balance_status?: string
@@ -252,6 +254,7 @@ function orderListParams(query: OrdersQuery) {
   if (query.workflow) params.workflow = query.workflow
   if (query.include_test) params.include_test = '1'
   if (query.search) params.search = query.search
+  if (query.discount_code) params.discount_code = query.discount_code
   if (query.status) params.status = query.status
   if (query.payment_status) params.payment_status = query.payment_status
   if (query.balance_status) params.balance_status = query.balance_status
@@ -405,6 +408,7 @@ export interface BulkRescheduleOrderResult {
 /** 依目前篩選全選時送給後端的條件（與訂單列表同一組）。 */
 export interface BulkRescheduleFilters {
   search?: string
+  discount_code?: string
   status?: string
   payment_status?: string
   manual_non_designated?: '1'
@@ -619,6 +623,9 @@ export interface OrderAmendmentQuote {
   settlement?: AmendmentSettlement
   preserved_balances?: PreservedAmendmentBalance[]
   closure_warnings?: string[]
+  discount_date_warnings?: {
+    reservation_id: number; codes: string[]; discount_amount: number; code_discount_amount?: number | null
+  }[]
   payment_review_required?: boolean
   negotiated_difference?: Pick<NegotiatedResortDetails, 'system_amount' | 'amount'>
   breakdown?: OrderAmendmentBreakdown

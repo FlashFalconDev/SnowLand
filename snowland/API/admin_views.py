@@ -714,6 +714,34 @@ class SiteContentAdminViewSet(ModelViewSet):
         'site_tracking', 'site_structure', 'course_documents', 'checkout_policies',
     )
 
+    @action(detail=False, methods=['get'], url_path='article-image-config')
+    def article_image_config(self, request, *args, **kwargs):
+        if 'site_guides' not in self._content_permissions():
+            raise PermissionDenied('沒有攻略文章的管理權限')
+        from .article_image_storage import UPLOAD_DISABLED, article_image_bucket
+
+        enabled = bool(article_image_bucket())
+        return Response({'code': 200, 'data': {
+            'enabled': enabled,
+            'max_bytes': settings.COACH_PHOTO_MAX_BYTES,
+            'message': '' if enabled else UPLOAD_DISABLED,
+        }})
+
+    @action(detail=False, methods=['post'], url_path='upload-article-image', parser_classes=[MultiPartParser])
+    def upload_article_image(self, request, *args, **kwargs):
+        if 'site_guides' not in self._content_permissions():
+            raise PermissionDenied('沒有攻略文章的管理權限')
+        from .article_image_storage import ArticleImageUnavailable, upload_article_image
+        from .coach_photo_storage import CoachPhotoError
+
+        try:
+            url = upload_article_image(request.FILES.get('image'), tenant_id=request.tenant.pk)
+        except CoachPhotoError as exc:
+            return Response({'code': 400, 'msg': str(exc)}, status=400)
+        except ArticleImageUnavailable as exc:
+            return Response({'code': 503, 'msg': str(exc)}, status=503)
+        return Response({'code': 200, 'data': {'url': url}})
+
     @action(detail=False, methods=['get'], url_path='waiver-current')
     def waiver_current(self, request, *args, **kwargs):
         denied = _require_admin_permission(request, 'course_documents')
@@ -2274,7 +2302,8 @@ class OrderAdminViewSet(ModelViewSet):
     def amendment_quote(self,request,*args,**kwargs):
         from rest_framework.authentication import SessionAuthentication
         from .order_amendments import (
-            AmendmentQuoteInput, amendment_closure_warnings, has_lesson_fee_input, quote_order_amendment,
+            AmendmentQuoteInput, amendment_closure_warnings, amendment_discount_date_warnings,
+            has_lesson_fee_input, quote_order_amendment,
             require_amendment_fee_permissions,
         )
         SessionAuthentication().enforce_csrf(request)
@@ -2297,6 +2326,7 @@ class OrderAdminViewSet(ModelViewSet):
         ]
         log_blocked_coaches(phase='preview', actor_id=request.user.pk, order_id=group.pk, blocked=blocked)
         result['closure_warnings'] = amendment_closure_warnings(group, result['items'])
+        result['discount_date_warnings'] = amendment_discount_date_warnings(group, result['items'])
         from .fee_backfill_mask import can_view_fee_backfill, mask_quote
         if not can_view_fee_backfill(request.user, request.tenant):
             mask_quote(result, group)
@@ -2580,6 +2610,16 @@ class OrderAdminViewSet(ModelViewSet):
                 except ValueError:
                     pass
             qs = qs.filter(search_q)
+
+        discount_code = (params.get('discount_code') or '').strip()
+        if discount_code and self.action == 'list' and not self._is_campus_order_viewer():
+            discounted = Reservation.objects.live().filter(group_id=OuterRef('pk')).filter(
+                Q(discount_code__iexact=discount_code)
+                | Q(discount_code__istartswith=f'{discount_code}, ')
+                | Q(discount_code__iendswith=f', {discount_code}')
+                | Q(discount_code__icontains=f', {discount_code}, ')
+            )
+            qs = qs.filter(Exists(discounted))
 
         status_filter = (params.get('status') or '').strip()
         if status_filter and not self._is_campus_order_viewer():
@@ -3457,7 +3497,7 @@ class OrderAdminViewSet(ModelViewSet):
             )
         return Response({'code': 200, 'msg': '已鎖定自動重排' if locked else '已解除自動重排鎖定'})
 
-    BULK_FILTER_KEYS = ('search', 'status', 'payment_status', 'manual_non_designated', 'include_test',
+    BULK_FILTER_KEYS = ('search', 'status', 'payment_status', 'discount_code', 'manual_non_designated', 'include_test',
                         'date_basis', 'start', 'end', 'unassigned_coach')
 
     def _filtered_order_scope(self, filters):

@@ -70,10 +70,12 @@ export function hasManualNonDesignated(order: Pick<Order, 'reservations'>) {
 /** 依目前訂單列表的篩選條件，組成「全選」要送給後端的條件（與列表查詢同一組）。 */
 export function filtersFromList(list: {
   search: string; status: string; paymentStatus: string; includeTest: boolean; manualOnly: boolean
+  discountCode?: string
   dateBasis: string; start: string; end: string; unassignedCoach: string
 }): BulkRescheduleFilters {
   const filters: BulkRescheduleFilters = {}
   if (list.search) filters.search = list.search
+  if (list.discountCode) filters.discount_code = list.discountCode
   if (list.status) filters.status = list.status
   if (list.paymentStatus) filters.payment_status = list.paymentStatus
   if (list.includeTest) filters.include_test = '1'

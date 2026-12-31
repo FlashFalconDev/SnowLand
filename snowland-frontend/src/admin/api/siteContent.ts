@@ -66,6 +66,36 @@ export type SiteContentWriteData = Omit<SiteContentItem, 'id' | 'computed_status
 interface ListResp<T> { code: number; msg: string; data: { list: T[]; total: number } }
 interface DetailResp<T> { code: number; msg: string; data: T }
 
+export interface ArticleImageConfig {
+  enabled: boolean
+  max_bytes: number
+  message: string
+}
+
+export async function fetchArticleImageConfig(): Promise<ArticleImageConfig> {
+  const result = await adminApi.get('/site-content/article-image-config/') as unknown as DetailResp<ArticleImageConfig>
+  return result.data
+}
+
+export async function uploadArticleImage(image: File, onProgress: (percent: number) => void): Promise<string> {
+  const form = new FormData()
+  form.append('image', image)
+  try {
+    const result = await adminApi.post('/site-content/upload-article-image/', form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 60000,
+      onUploadProgress: event => { if (event.total) onProgress(Math.min(99, Math.round(event.loaded * 100 / event.total))) },
+    }) as unknown as DetailResp<{ url: string }>
+    return result.data.url
+  } catch (failure) {
+    const response = (failure as { response?: { status: number; data?: { msg?: string; detail?: string } } })?.response
+    const message = response?.data?.msg || response?.data?.detail
+    if (typeof message === 'string' && message) throw new Error(message)
+    if (response?.status === 413) throw new Error('圖片檔案太大，請縮小後再上傳。')
+    throw new Error('圖片上傳失敗，請稍後重試，或先貼上圖片網址。')
+  }
+}
+
 export interface PreCourseQuestion {
   key: string
   title: string

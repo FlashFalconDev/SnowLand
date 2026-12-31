@@ -120,7 +120,8 @@ export default function NewYearOfferPage() {
   const copy = getNewYearOfferCopy(locale);
   const ended = useOfferEnded();
   const { items } = useSiteContent('course.resorts');
-  const resorts = items.map(siteContentToResort);
+  const resortDetails = useSiteContent('course.resort-pages');
+  const resorts = items.map(item => siteContentToResort(item, resortDetails));
   const { lessonPeriods, code, discountPercent, timeZone, heroImage, mapImage } = newYearOffer;
   const dateStyle = { timeZone: 'UTC', month: 'numeric', day: 'numeric' };
   const lessonDateFormatter = new Intl.DateTimeFormat(copy.lang, dateStyle);
