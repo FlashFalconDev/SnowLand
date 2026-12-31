@@ -63,6 +63,7 @@ const coachConflictLabels: Record<string, string> = {
   same_order_booking: '同訂單其他組已占用',
   staff_link_hold: '代客保留時段',
   on_leave: '教練已有核准假別',
+  outside_employment: '教練不在職',
   overlapping_lessons: '同組課程時段重疊',
 }
 

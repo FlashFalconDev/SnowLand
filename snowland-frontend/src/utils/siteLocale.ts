@@ -1554,6 +1554,7 @@ const messages: Record<string, { en: string; ja: string }> = {
   '會員紅利／推薦折抵': { en: 'Rewards / referral discount', ja: '特典・紹介割引' },
   '紅利餘額：{count} 點': { en: 'Reward balance: {count} points', ja: '特典残高：{count} ポイント' },
   '請先確認紅利及推薦優惠試算': { en: 'Check your rewards and referral quote before booking.', ja: '予約前に特典・紹介割引の見積もりをご確認ください。' },
+  '這位教練這一天沒有開課，請換一天或換教練。': { en: 'This instructor has no lessons on that date. Please choose another date or instructor.', ja: 'このインストラクターはその日にレッスンを行っていません。別の日付またはインストラクターをお選びください。' },
   '請輸入有效的折抵紅利整數': { en: 'Enter a valid whole number of reward points.', ja: '有効な整数でポイント数を入力してください。' },
   '推薦碼格式不正確': { en: 'Enter a valid referral code.', ja: '有効な紹介コードを入力してください。' },
   '請先登入並確認此學校已開放紅利方案': { en: 'Sign in and check that this school offers rewards.', ja: 'ログインし、このスクールの特典制度をご確認ください。' },

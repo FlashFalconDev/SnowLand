@@ -37,7 +37,7 @@ def course_slot(course):
     return course['date'], course['start_time'], course['end_time']
 
 
-def coach_interval_conflicts(reservation, courses, occupied, *, on_leave=(), first_lesson=1):
+def coach_interval_conflicts(reservation, courses, occupied, *, on_leave=(), outside_employment=(), first_lesson=1):
     """Classify clashes using only the requested lessons and occupancy source IDs."""
     other_ids = {pk for pk, _ in occupied if pk is not None and pk != reservation.pk}
     same_order_ids = set(reservation.group.reservations.filter(pk__in=other_ids).values_list('pk', flat=True))
@@ -59,6 +59,8 @@ def coach_interval_conflicts(reservation, courses, occupied, *, on_leave=(), fir
         reasons = [code for code, busy in by_reason.items() if is_conflict(*slot, busy)]
         if slot in on_leave:
             reasons.append('on_leave')
+        if slot in outside_employment:
+            reasons.append('outside_employment')
         if reasons:
             details.append(lesson_conflict(number, slot, reasons))
         by_reason['overlapping_lessons'].append(slot)

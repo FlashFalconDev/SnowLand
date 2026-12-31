@@ -615,6 +615,7 @@ class CoachAdminSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'name', 'user_id', 'user_email', 'user_name', 'user_username',
             'languages', 'availability_status', 'auto_assignment_enabled', 'customer_selectable', 'is_support_coach', 'schedule_visibility', 'assignment_score',
+            'employment_start', 'employment_end',
             'hour_ratio', 'snowboard_share_pct', 'img',
             'website_enabled', 'website_slug', 'website_sort_order', 'website_card_bio',
             'certifications',
@@ -626,6 +627,10 @@ class CoachAdminSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'created_at']
 
     def validate(self, attrs):
+        start = attrs.get('employment_start', getattr(self.instance, 'employment_start', None))
+        end = attrs.get('employment_end', getattr(self.instance, 'employment_end', None))
+        if start and end and start > end:
+            raise serializers.ValidationError({'employment_end': '離職日不能早於到職日'})
         website_enabled = attrs.get('website_enabled', getattr(self.instance, 'website_enabled', False))
         website_slug = (attrs.get('website_slug', getattr(self.instance, 'website_slug', '')) or '').strip()
         if website_enabled and not website_slug:

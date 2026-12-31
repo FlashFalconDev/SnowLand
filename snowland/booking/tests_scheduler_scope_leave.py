@@ -65,6 +65,13 @@ class SchedulerScopeLeaveTests(TestCase):
         self.assertEqual(self.row.preferred_coach_id, expected.pk)
         self.assertFalse(self.row.bookings.live().filter(is_scheduled=False).exists())
 
+    def test_automatic_assignment_waits_until_coach_is_in_employment(self):
+        coach = self.coach()
+        Coach.objects.filter(pk=coach.pk).update(employment_start=self.booking.date + timedelta(days=1))
+        self.assert_unassigned()
+        Coach.objects.filter(pk=coach.pk).update(employment_start=self.booking.date)
+        self.assign_target(coach)
+
     def test_weekly_minutes_win_over_resort_score_and_include_another_campus(self):
         first, second = self.coach(), self.coach()
         first.coachresort_set.update(assignment_score=0)

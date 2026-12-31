@@ -109,6 +109,41 @@ class OrderAssignmentScopeTests(TestCase):
         self.payment.refresh_from_db()
         self.assertEqual(self.payment.status, 'pending')
 
+    def test_moving_form_filled_lesson_only_adds_the_employment_check(self):
+        coach = self.coach()
+        self.coach()
+        self.reservation.status = 'form_filled'
+        self.reservation.preferred_coach = coach
+        self.reservation.save(update_fields=['status', 'preferred_coach'])
+        self.booking.is_scheduled = True
+        self.booking.save(update_fields=['is_scheduled'])
+        another_group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+        another = Reservation.objects.create(
+            group=another_group, resort=self.resort, course_template=self.template,
+            preferred_coach=coach, status='manually_assigned',
+        )
+        Booking.objects.create(
+            reservation=another, date=self.booking.date, start_time=time(14), end_time=time(18), is_scheduled=True,
+        )
+        updates = {'action': 'save', 'booking_updates': [{
+            'booking_id': self.booking.pk, 'start_time': '10:30', 'end_time': '14:30',
+        }]}
+        saved = self.api.put(self.url, updates, format='json')
+        self.assertEqual(saved.status_code, 200, saved.data)
+        self.booking.refresh_from_db()
+        self.assertEqual((self.booking.start_time, self.booking.end_time), (time(10, 30), time(14, 30)))
+        lesson_day = self.booking.date
+        coach.employment_end = lesson_day - timedelta(days=1)
+        coach.save(update_fields=['employment_end'])
+        updates['booking_updates'][0].update(start_time='11:00', end_time='15:00')
+        denied = self.api.put(self.url, updates, format='json')
+        self.assertEqual(denied.status_code, 409, denied.data)
+        self.assertEqual(denied.data['reason_codes'], ['outside_employment'])
+        self.assertIn(coach.name, denied.data['msg'])
+        self.assertIn(str(lesson_day), denied.data['msg'])
+        self.booking.refresh_from_db()
+        self.assertEqual((self.booking.date, self.booking.start_time), (lesson_day, time(10, 30)))
+
     def test_failed_scheduling_restores_booking_and_does_not_confirm_payment(self):
         original_date = self.booking.date
         with patch('booking.scheduler.assign_coachs', return_value=(False, {})):
