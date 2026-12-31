@@ -19,7 +19,7 @@ from rest_framework.response import Response
 from Client.models import Client
 from Coach.models import Coach, PayrollLine
 from Coach.payroll import (
-    discipline_for, has_payroll_award, pay_rule_for, payroll_hours, _money,
+    discipline_for, has_payroll_award, lesson_pay_rules, pay_rule_for, payroll_hours, _money,
 )
 from Coursekit.models import CourseTemplate
 from booking.capacity import lock_booking_resources
@@ -384,6 +384,13 @@ def _representative(source, bookings):
     return representative_course_template([b.course_template for b in bookings])
 
 
+def _first_award_amount(kind, rules):
+    if kind == 'specified':
+        return next((rule.specified_fee for rule in rules if rule.specified_fee > 0), 0)
+    return next((_money(rule.hourly_rate * rule.assistance_hour_factor) for rule in rules
+                 if rule.assistance_hour_factor > 0), 0)
+
+
 def _check_payroll_partition(group, source, retained, moved, finances, new_coach):
     """Keep the charge identities while allowing regular reassignment to the new coach."""
     def block(message):
@@ -392,6 +399,7 @@ def _check_payroll_partition(group, source, retained, moved, finances, new_coach
     prices = finances.prices
     ordered = sorted(retained + moved, key=lambda row: (row.date, row.start_time, row.pk))
     basis = []
+    proposed_rules = {}
     for bookings, coach in zip((retained, moved), (source.preferred_coach, new_coach)):
         proposed = copy(source)
         proposed.course_template = _representative(source, bookings)
@@ -408,12 +416,31 @@ def _check_payroll_partition(group, source, retained, moved, finances, new_coach
                 rule = pay_rule_for(candidate, discipline_for(candidate))
             except ValueError:
                 rule = None
+            proposed_rules[booking.pk] = rule
             if rule:
                 basis.append((booking.pk, rule.pk, rule.specified_fee, rule.hourly_rate, rule.assistance_hour_factor))
 
     payroll = split_allocations(seed_allocations(
         source, ordered, equipment_booking_id=finances.allocation['equipment_booking_id'],
     ))
+    if (new_coach and source.preferred_coach_id == new_coach.pk and proposed_rules
+            and all(row.one_time_charge_allocations is None for row in ordered)):
+        released = lesson_pay_rules(ordered, new_coach)
+        if all(rule is not None and not isinstance(rule, ValueError) for rule in released.values()):
+            for kind, label in (('specified', '指定費'), ('assistance', '裝備協助')):
+                if not has_payroll_award(source, kind):
+                    continue
+                candidates = [row for row in ordered if any(
+                    entry['kind'] == kind and (kind == 'specified' or 'service' in entry) for entry in payroll[row.pk]
+                )]
+                if kind == 'specified' and candidates:
+                    owner_group = retained if candidates[0] in retained else moved
+                    candidates = [row for row in candidates if row in owner_group]
+                before = _first_award_amount(kind, released.values())
+                rules = [proposed_rules[row.pk] for row in candidates]
+                if any(rule is None for rule in rules) or before != _first_award_amount(kind, rules):
+                    block(f'訂單 {group.order_number} 的{label}薪資在拆組前後不一致。請先核對原堂次與薪資規則後再拆組。')
+                basis.append(('released_award', kind, before))
     if group.referral_user_id:
         referrer = Coach.objects.filter(client=group.client, user_id=group.referral_user_id, user__is_active=True).first()
         if not referrer or group.payments.live().filter(DataJSON__has_key='import_source').exists():
