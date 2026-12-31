@@ -92,6 +92,7 @@ class DesignatedCoachEligibilityTests(TestCase):
         result = self.book_coach(coach)
         self.assertEqual(result.status_code, 409, result.data)
         self.assertEqual(result.data['code'], 'outside_employment')
+        self.assertEqual(result.data['message'], '這位教練這一天沒有開課，請換一天或換教練。')
         self.assertFalse(ReservationGroup.objects.exists())
 
         Coach.objects.filter(pk=coach.pk).update(employment_start=self.day, employment_end=self.day)
@@ -99,6 +100,16 @@ class DesignatedCoachEligibilityTests(TestCase):
         result = self.book_coach(coach)
         self.assertEqual(result.status_code, 200, result.data)
         self.assertEqual(Reservation.objects.get().preferred_coach_id, coach.pk)
+
+    def test_discount_preview_explains_when_the_selected_coach_cannot_teach(self):
+        coach = self.coach('有離職日的教練')
+        Coach.objects.filter(pk=coach.pk).update(employment_end=self.day - timedelta(days=1))
+        payload = deepcopy(self.payload)
+        payload['cart'][0]['coach'] = coach.pk
+        result = self.api.post('/booking/snowland/api/discount-preview/', payload, format='json')
+        self.assertEqual(result.status_code, 400, result.data)
+        self.assertEqual(result.data['code'], 'outside_employment')
+        self.assertEqual(result.data['message'], '這位教練這一天沒有開課，請換一天或換教練。')
 
     def test_staff_link_campus_filters_coach_list(self):
         from .models import StaffBookingLink
@@ -219,7 +230,10 @@ class StaffLinkDesignatedCoachTests(StaffLinkFixture, TestCase):
             'expires_at': (timezone.now() + timedelta(days=2)).isoformat(),
         }, format='json')
         self.assertEqual(response.status_code, 400, response.data)
-        self.assertIn('不在職', str(response.data['cart_snapshot']))
+        message = str(response.data['cart_snapshot'])
+        self.assertIn('不在職', message)
+        self.assertIn(coach.name, message)
+        self.assertIn(self.cart[0]['courses'][0]['date'], message)
         self.assertFalse(StaffBookingLink.objects.filter(client=self.tenant, title='指定教練').exists())
 
     def test_link_cannot_save_a_coach_from_another_campus(self):

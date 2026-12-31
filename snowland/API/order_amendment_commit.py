@@ -9,7 +9,7 @@ from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 
 from Client.models import Client
-from Coach.employment import OUTSIDE_EMPLOYMENT_MESSAGE, is_employed_on
+from Coach.employment import is_employed_on, outside_employment_message
 from Coach.models import Coach, CoachLeaveRequest
 from Coursekit.models import CourseTemplate
 from booking.models import Booking, LearnerProfile, MemberDetail, OrderAmendment, Reservation, ReservationGroup
@@ -166,11 +166,12 @@ def _assignment(reservation, item, busy, levels, previous_bookings):
             and not booking_schedule_changed(row, previous, reservation.course_template_id)
         )
         if not keeps_scheduled_lesson and not is_employed_on(coach, course.date):
+            message = outside_employment_message(coach, [course.date])
             if item['is_preferred_coach']:
                 raise AmendmentCoachConflict(
-                    OUTSIDE_EMPLOYMENT_MESSAGE, coach_id, [lesson_conflict(number, interval, ['outside_employment'])],
+                    message, coach_id, [lesson_conflict(number, interval, ['outside_employment'])],
                 )
-            raise NotificationConflict(OUTSIDE_EMPLOYMENT_MESSAGE)
+            raise NotificationConflict(message)
         if CoachLeaveRequest.objects.filter(coach_id=coach_id,status='approved',start_date__lte=course.date,end_date__gte=course.date).exists():
             message = '教練在新日期已請假，原訂單未變更'
             if item['is_preferred_coach']:
@@ -203,11 +204,12 @@ def _move_assignment(reservation, item, busy):
     for number, course in enumerate(item['courses'], 1):
         interval = course_slot(course)
         if not is_employed_on(coach, interval[0]):
+            message = outside_employment_message(coach, [interval[0]])
             if item['is_preferred_coach']:
                 raise AmendmentCoachConflict(
-                    OUTSIDE_EMPLOYMENT_MESSAGE, coach_id, [lesson_conflict(number, interval, ['outside_employment'])],
+                    message, coach_id, [lesson_conflict(number, interval, ['outside_employment'])],
                 )
-            raise NotificationConflict(OUTSIDE_EMPLOYMENT_MESSAGE)
+            raise NotificationConflict(message)
         if is_conflict(*interval, [slot for _, slot in occupied]):
             message = '新時段與教練其他課程衝突，原訂單未變更'
             if item['is_preferred_coach']:

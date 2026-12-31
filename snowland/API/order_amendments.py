@@ -13,7 +13,7 @@ from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 
-from Coach.employment import OUTSIDE_EMPLOYMENT_MESSAGE, is_employed_on
+from Coach.employment import is_employed_on, outside_employment_message
 from Coach.models import Coach
 from Coursekit.models import CourseCategory, CoursePricing, CourseTemplate, SeasonSetting
 from Resorts.models import EquipmentPricingTier, ResortFee
@@ -389,21 +389,25 @@ def _coach_availability(reservation, courses, change, course_coach_id, *, langua
                 'retained_coach_id': original.pk}
 
     conflict_details = {}
-    if specified:
-        requested_id = replacement if replacement and not reservation.scheduling_locked else course_coach_id
-        requested = next((candidate for candidate in checks if candidate.coach.pk == requested_id), None)
-        if requested and set(requested.reason_codes) & {
-            ManualAssignmentReason.ON_LEAVE, ManualAssignmentReason.SCHEDULE_CONFLICT, ManualAssignmentReason.STAFF_LINK_HOLD,
-        }:
-            details = coach_interval_conflicts(
-                reservation, courses, busy.get(requested_id, ()),
-                on_leave=requested.reason_slots.get(ManualAssignmentReason.ON_LEAVE, ()),
-            )
-            if details:
-                conflict_details = {'conflict_coach_id': requested_id, 'coach_conflicts': details}
+    requested_id = replacement if replacement and not reservation.scheduling_locked else course_coach_id
+    requested = next((candidate for candidate in checks if candidate.coach.pk == requested_id), None)
+    busy_reasons = {
+        ManualAssignmentReason.ON_LEAVE, ManualAssignmentReason.SCHEDULE_CONFLICT, ManualAssignmentReason.STAFF_LINK_HOLD,
+    }
+    outside = requested.reason_slots.get(ManualAssignmentReason.OUTSIDE_EMPLOYMENT, ()) if requested else ()
+    employment_message = outside_employment_message(requested.coach, (slot[0] for slot in outside)) if outside else ''
+    if requested and (outside or (specified and busy_reasons.intersection(requested.reason_codes))):
+        details = coach_interval_conflicts(
+            reservation, courses, busy.get(requested_id, ()),
+            on_leave=requested.reason_slots.get(ManualAssignmentReason.ON_LEAVE, ()),
+            outside_employment=outside,
+        )
+        if details:
+            conflict_details = {'conflict_coach_id': requested_id, 'coach_conflicts': details}
 
     if reservation.scheduling_locked:
-        return {'message': '此課程已鎖定排課。原教練須可排，更換教練前請先解鎖。',
+        locked_message = '此課程已鎖定排課。原教練須可排，更換教練前請先解鎖。'
+        return {'message': employment_message + locked_message,
                 'blocked': True, 'candidates': [], **conflict_details}
 
     candidates = [candidate.coach for candidate in checks
@@ -412,13 +416,13 @@ def _coach_availability(reservation, courses, change, course_coach_id, *, langua
     if chosen:
         return {'message': f'已選候補教練 {chosen.name}（適用此組所有堂次）',
                 'blocked': False, 'candidates': [], 'selected_coach_id': chosen.pk}
-    if not candidates:
+    if employment_message:
+        message = employment_message
+    elif not candidates:
         message = '該時段無教練可排'
     elif replacement:
         message = '所選候補教練已無法接課，請重新選擇'
-    elif original_check and set(original_check.reason_codes) & {
-        ManualAssignmentReason.ON_LEAVE, ManualAssignmentReason.SCHEDULE_CONFLICT, ManualAssignmentReason.STAFF_LINK_HOLD,
-    }:
+    elif original_check and busy_reasons.intersection(original_check.reason_codes):
         message = '原教練與其他課程、休假或保留時段衝突，請選擇候補教練或調整時段'
     else:
         message = '原教練不符合新課程條件，請選擇候補教練或調整時段'
@@ -549,12 +553,15 @@ def _quote_item(group,reservation,change, *, imported=False, reconciled_addition
         for row in courses if (old := existing.get(row['booking_id'])) is not None
     )
     if coach and coach_changed and not schedule_changed and not moving:
-        employment_conflicts = [
-            lesson_conflict(number, course_slot(course), ['outside_employment'])
+        outside = [
+            (number, course_slot(course))
             for number, course in enumerate(courses, 1) if not is_employed_on(coach, course['date'])
         ]
-        if employment_conflicts:
-            raise AmendmentCoachConflict(OUTSIDE_EMPLOYMENT_MESSAGE, coach.pk, employment_conflicts)
+        if outside:
+            raise AmendmentCoachConflict(
+                outside_employment_message(coach, (slot[0] for _, slot in outside)), coach.pk,
+                [lesson_conflict(number, slot, ['outside_employment']) for number, slot in outside],
+            )
     if dates_changed or moving:
         ordered = sorted(enumerate(map(course_slot, courses), 1), key=lambda entry: entry[1])
         latest_end = {}

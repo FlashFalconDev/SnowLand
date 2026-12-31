@@ -14,7 +14,7 @@ from django.utils import timezone
 
 from Client.models import ClientMemberProfile
 from Client.tenant_settings import manual_payment_posting_date_mode
-from Coach.employment import OUTSIDE_EMPLOYMENT_MESSAGE, is_employed_on
+from Coach.employment import is_employed_on, outside_employment_message
 from Coach.models import Coach
 from Coursekit.models import CourseCategory, CoursePricing, CourseTemplate
 from Resorts.models import Campus, Resorts
@@ -825,7 +825,7 @@ class Validator:
                         issues.append(row_issue('warning', 'coach_pending',
                                                 '教練欄填了付款方式，已視為不指定。符合條件的課程會在匯入時自動排課。', COACH))
             if coach and course_day and not is_employed_on(coach, course_day):
-                issues.append(row_issue('error', 'outside_employment', OUTSIDE_EMPLOYMENT_MESSAGE,
+                issues.append(row_issue('error', 'outside_employment', outside_employment_message(coach, [course_day]),
                                         CUSTOMER_COACH if specified_coach else COACH, DAY))
             fee = read(FEE, lambda v: integer(v, 0), required=True)
             fees[row.number] = fee

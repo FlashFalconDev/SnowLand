@@ -46,7 +46,9 @@ from Client.models import Client, SiteContent
 from Client.outbound_email import record_email_failure, send_tenant_email
 from Client.coach_profiles import read_coach_profile
 from Client.coach_reviews import public_coach_reviews
-from Coach.employment import OUTSIDE_EMPLOYMENT_MESSAGE, is_employed_on
+from Coach.employment import (
+    COACH_UNAVAILABLE_MESSAGE, CoachOutsideEmployment, is_employed_on, require_coach_employment,
+)
 from Coach.models import (
     Coach, CoachResort, CoachCourseLevel, CoachLeaveRequest,
     ABILITY_LEVEL_CHOICES, normalize_ability_level, normalize_ability_levels,
@@ -582,11 +584,10 @@ def compute_cart_item_pricing_authoritative(item):
     duration_hours_total = 0
     group_course_template = select_cart_group_course_template(courses, course_type, resort)
     validate_unique_cart_lessons(courses)
-    if coach_instance and any(
-        not is_employed_on(coach_instance, datetime.strptime(course['date'], '%Y-%m-%d').date())
-        for course in courses
-    ):
-        raise ValueError(OUTSIDE_EMPLOYMENT_MESSAGE)
+    if coach_instance:
+        require_coach_employment(
+            coach_instance, (datetime.strptime(course['date'], '%Y-%m-%d').date() for course in courses),
+        )
     for course in courses:
         course_fees.append(compute_course_price_authoritative(
             template_id=course.get('courseTemplateId'),
@@ -1338,7 +1339,7 @@ class PublicSlotAvailability:
 
     def reasons(self, slot, *, shared_class=None, coach=None, coach_busy=(), free_coaches=None):
         if coach and not is_employed_on(coach, slot.date):
-            return [slot_reason(slot, 'closed', OUTSIDE_EMPLOYMENT_MESSAGE)]
+            return [slot_reason(slot, 'closed', COACH_UNAVAILABLE_MESSAGE)]
         coach_id = coach.pk if coach else None
         if free_coaches is None and not slot.template.shared_class_enabled:
             free_coaches = self.free_coaches(slot, include_support=self.include_support)
@@ -1908,7 +1909,7 @@ class CalculatePriceAPI(APIView):
             coach = selected_coach_for_school(coach_id, template.course_type.category.client_id)
             if coach:
                 if not is_employed_on(coach, datetime.strptime(date_str, '%Y-%m-%d').date()):
-                    return Response({'error': OUTSIDE_EMPLOYMENT_MESSAGE}, status=400)
+                    return Response({'code': 'outside_employment', 'message': COACH_UNAVAILABLE_MESSAGE}, status=400)
                 if not coach.customer_selectable or coach.is_support_coach:
                     return Response({'error': '這位教練目前不開放指定，請改選其他教練或「不指定教練」'}, status=400)
                 from .scheduler import coach_matches_course_template, course_template_restriction_label
@@ -2592,6 +2593,8 @@ class DiscountPreviewAPI(APIView):
                 'is_new_customer': summary['is_new_customer'],
             }, status=status.HTTP_200_OK)
 
+        except CoachOutsideEmployment as error:
+            return Response({'code': 'outside_employment', 'message': str(error)}, status=400)
         except (PriceCalculationError, ValueError, TenantResolutionError) as e:
             return Response({
                 'code': 400,
@@ -3066,6 +3069,9 @@ class CreateReservationAPI(APIView):
 
             return Response(response_data, status=status.HTTP_200_OK)
 
+        except CoachOutsideEmployment as error:
+            transaction.set_rollback(True)
+            return Response({'code': 'outside_employment', 'message': str(error)}, status=409)
         except (PriceCalculationError, ValueError, TenantResolutionError) as e:
             transaction.set_rollback(True)
             # 算價失敗 / 前後端對帳不一致 / 租戶解析失敗 → 拒單,且明確告知前端原因
@@ -3262,7 +3268,9 @@ class CreateReservationAPI(APIView):
             require_coach_profile(
                 coach_instance, client_id=group.client_id, campus_id=group.campus_id,
                 language=item.get('language', 'zh') or 'zh',
-                lesson_dates=(datetime.strptime(course['date'], '%Y-%m-%d').date() for course in item['courses']),
+            )
+            require_coach_employment(
+                coach_instance, (datetime.strptime(course['date'], '%Y-%m-%d').date() for course in item['courses']),
             )
         selected_session_start = first_course.get('timeSlotStart')
         if not selected_session_start and first_course.get('timeSlotId'):

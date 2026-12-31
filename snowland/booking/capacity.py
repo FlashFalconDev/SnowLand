@@ -10,7 +10,7 @@ from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from Client.tenant_settings import booking_capacity_recheck_enabled
-from Coach.employment import OUTSIDE_EMPLOYMENT_MESSAGE, is_employed_on
+from Coach.employment import COACH_UNAVAILABLE_MESSAGE, is_employed_on
 from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, CoachResort
 from Coursekit.models import CourseSession, CourseTemplate
 from Resorts.models import Resorts
@@ -381,13 +381,17 @@ def shared_class_unavailable(slot, shared_class, requested):
     if shared_class:
         if shared_class.is_deleted or shared_class.status == 'cancelled':
             return slot_reason(slot, 'closed', '此團體班已取消，請選其他時段')
-        if shared_class.reservations.live().filter(status='completed').exists():
+        blockers = shared_class.reservations.live().exclude(status__in=('cancelled', 'deleted')).aggregate(
+            completed=Count('pk', filter=Q(status='completed')),
+            outside_employment=Count('pk', filter=(
+                Q(preferred_coach__employment_start__gt=slot.date)
+                | Q(preferred_coach__employment_end__lt=slot.date)
+            )),
+        )
+        if blockers['completed']:
             return slot_reason(slot, 'closed', '此團體班已完課，請選其他時段')
-        if shared_class.reservations.live().exclude(status__in=('cancelled', 'deleted')).filter(
-            Q(preferred_coach__employment_start__gt=slot.date)
-            | Q(preferred_coach__employment_end__lt=slot.date)
-        ).exists():
-            return slot_reason(slot, 'closed', '此團體班的教練在上課日期不在職，請選其他時段')
+        if blockers['outside_employment']:
+            return slot_reason(slot, 'closed', COACH_UNAVAILABLE_MESSAGE)
         occupied, capacity = shared_class.registered_students, shared_class.max_capacity
     elif slot.template.shared_class_fixed_dates:
         return slot_reason(slot, 'closed', '此團體班僅開放學校已公布的日期與時段，請重新選課')
@@ -645,7 +649,7 @@ def checkout_booking_conflicts(tenant, requests, *, exclude_staff_link_id=None, 
     leave_dates = {coach_id: coach_leave_dates(coach_id, dates) for coach_id in coach_ids}
     for slot, _, coach_id in requests:
         if coach_id and (coach_id not in coaches or not is_employed_on(coaches[coach_id], slot.date)):
-            conflicts.append(slot_reason(slot, 'outside_employment', OUTSIDE_EMPLOYMENT_MESSAGE))
+            conflicts.append(slot_reason(slot, 'outside_employment', COACH_UNAVAILABLE_MESSAGE))
             continue
         if slot.end_time <= slot.start_time or (
             slot.template.pk in configured_sessions

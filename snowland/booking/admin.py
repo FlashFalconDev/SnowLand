@@ -5,7 +5,7 @@ from django.contrib import admin
 from django.db.models import FileField
 from django.forms.models import BaseInlineFormSet
 
-from Coach.employment import OUTSIDE_EMPLOYMENT_MESSAGE, is_employed_on
+from Coach.employment import is_employed_on, outside_employment_message
 from Coach.models import Coach
 
 from .evaluation_display_names import set_evaluation_display_name
@@ -176,8 +176,9 @@ class CoachAssignmentForm(RenderedValueGuardForm):
         if coach and self.instance.pk and ('preferred_coach' in self.changed_data or becomes_assigned):
             coach = Coach.objects.select_for_update().get(pk=coach.pk)
             dates = self.instance.bookings.live().values_list('date', flat=True)
-            if any(not is_employed_on(coach, day) for day in dates):
-                self.add_error('preferred_coach', OUTSIDE_EMPLOYMENT_MESSAGE)
+            unavailable = [day for day in dates if not is_employed_on(coach, day)]
+            if unavailable:
+                self.add_error('preferred_coach', outside_employment_message(coach, unavailable))
         return cleaned
 
 
@@ -229,7 +230,7 @@ class BookingAdminForm(forms.ModelForm):
             coach_id = Reservation.objects.values_list('preferred_coach_id', flat=True).get(pk=reservation.pk)
             coach = Coach.objects.select_for_update().filter(pk=coach_id).first() if coach_id else None
             if coach and not is_employed_on(coach, day):
-                self.add_error('date', OUTSIDE_EMPLOYMENT_MESSAGE)
+                self.add_error('date', outside_employment_message(coach, [day]))
         return cleaned
 
     def clean_reservation(self):

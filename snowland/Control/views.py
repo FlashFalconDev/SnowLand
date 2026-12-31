@@ -15,7 +15,7 @@ from Control.funcNav import get_nav_list
 from booking.models import ReservationGroup, Reservation, Payment, Booking
 from booking.schedule_publication import visible_assignments
 from booking.order_testing import exclude_test_orders
-from Coach.employment import OUTSIDE_EMPLOYMENT_MESSAGE, is_employed_on
+from Coach.employment import is_employed_on, outside_employment_message
 from Coach.models import Coach, CoachResort, CoachCourseLevel, CoachLeaveRequest
 from Resorts.models import Resorts, ResortFee, EquipmentPricingTier, EquipmentAssistanceTimeSlot
 from Coursekit.models import CourseCategory, CourseType as CoursekitCourseType, CourseTemplate as CoursekitCourseTemplate, CourseSession, CoursePricing, CoursePricingTier, SeasonSetting as CoursekitSeasonSetting
@@ -750,10 +750,13 @@ def all_course_permission(request, Client_Info=None):
                 if not coach:
                     return JsonResponse({'code': 400, 'msg': '教練不屬於這張訂單的學校，未做任何變更'}, status=400)
                 reservation = group.reservations.live().filter(pk=update.get('reservation_id')).first()
-                if reservation and reservation.preferred_coach_id != coach.pk and any(
-                    not is_employed_on(coach, day) for day in reservation.bookings.live().values_list('date', flat=True)
-                ):
-                    return JsonResponse({'code': 400, 'msg': OUTSIDE_EMPLOYMENT_MESSAGE}, status=400)
+                if reservation and reservation.preferred_coach_id != coach.pk:
+                    unavailable = [
+                        day for day in reservation.bookings.live().values_list('date', flat=True)
+                        if not is_employed_on(coach, day)
+                    ]
+                    if unavailable:
+                        return JsonResponse({'code': 400, 'msg': outside_employment_message(coach, unavailable)}, status=400)
 
             # 更新付款狀態
             if payment_status is not None and payment_status != '':

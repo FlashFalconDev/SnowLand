@@ -90,6 +90,27 @@ class AmendmentCoachConflictTests(TestCase):
         self.assertNotIn('QA未公開請假原因', str(quote))
         self.assert_unchanged()
 
+    def test_same_resort_preview_names_coach_and_only_dates_outside_employment(self):
+        coach = self.coach(self.resort_a)
+        coach.employment_end = self.day
+        coach.save(update_fields=['employment_end'])
+        alternate = self.coach(self.resort_a)
+        draft = self.draft(resort_id=self.resort_a.pk, is_preferred_coach=True, preferred_coach_id=coach.pk)
+        courses = draft['changes'][0]['courses']
+        outside = str(self.day + timedelta(days=1))
+        courses.append({**courses[0], 'booking_id': None, 'date': outside})
+        availability = self.preview(draft)['items'][0]['coach_availability']
+        self.assertTrue(availability['blocked'])
+        self.assertIn(coach.name, availability['message'])
+        self.assertIn(outside, availability['message'])
+        self.assertNotIn(str(self.day), availability['message'])
+        self.assertIn('改選教練', availability['message'])
+        self.assertEqual(availability['candidates'], [{'id': alternate.pk, 'name': alternate.name}])
+        self.assertEqual(availability['coach_conflicts'], [{
+            'lesson_number': 2, 'date': outside, 'start_time': '09:00:00',
+            'end_time': '12:00:00', 'reason_codes': ['outside_employment'],
+        }])
+
     def test_cross_resort_preview_and_confirmation_report_new_leave(self):
         coach = self.coach(self.target)
         draft = self.draft(reprice_resort=True, is_preferred_coach=True, preferred_coach_id=coach.pk)

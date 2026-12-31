@@ -62,7 +62,7 @@ from .order_scheduling import (
     manual_assignment_failure, photography_reservations, save_reopened_payment,
 )
 from Coach.course_summary import summarize_course_payroll
-from Coach.employment import OUTSIDE_EMPLOYMENT_MESSAGE, is_employed_on
+from Coach.employment import CoachOutsideEmployment, is_employed_on, outside_employment_message
 from Coach.models import Coach, CoachLeaveRequest, CoachPayRule, PayrollLine, PayrollStatement, StaffIncentiveRule
 from Resorts.models import Resorts, Campus, PaymentAccount, OperatingPolicy
 from Coursekit.models import CourseCategory, CourseType, CourseTemplate, CourseSession, CoursePricing, SeasonSetting, DiscountCode
@@ -3272,7 +3272,7 @@ class OrderAdminViewSet(ModelViewSet):
             by_reservation = {change['reservation'].pk: change['new_coach_id'] for change in coach_changes}
             before_slots = defaultdict(set)
             after_slots = defaultdict(set)
-            coach_requests = []
+            retained_coach_requests = []
             for booking in Booking.objects.live().filter(
                 reservation_id__in={change['booking'].reservation_id for change in booking_changes},
             ).select_related('course_template', 'reservation__course_template'):
@@ -3287,18 +3287,26 @@ class OrderAdminViewSet(ModelViewSet):
                     reservation = booking.reservation
                     keeps_coach = reservation.is_preferred_coach or reservation.status not in BOOKING_EDIT_RESET_STATUSES
                     if coach_id and keeps_coach and booking.reservation_id not in by_reservation:
-                        coach_requests.append((booking, new_interval, coach_id))
+                        retained_coach_requests.append((booking, new_interval, coach_id))
                 after_slots[booking.reservation_id].add(slot)
+            retained_coach_ids = {coach_id for _, _, coach_id in retained_coach_requests}
             lock_booking_resources(
                 template_ids={slot.template.pk for slots in after_slots.values() for slot in slots if slot},
-                coach_ids={coach_id for _, _, coach_id in coach_requests if coach_id},
+                coach_ids=retained_coach_ids,
             )
+            retained_coaches = Coach.objects.filter(client=instance.client).select_for_update().in_bulk(retained_coach_ids)
+            for booking, interval, coach_id in retained_coach_requests:
+                coach = retained_coaches.get(coach_id)
+                if coach and not is_employed_on(coach, interval[0]):
+                    failure = manual_assignment_failure(
+                        booking.reservation, {ManualAssignmentReason.OUTSIDE_EMPLOYMENT: (interval,)}, status=409,
+                    )
+                    failure['msg'] = outside_employment_message(coach, [interval[0]])
+                    return Response(failure, status=409)
             conflicts = reschedule_capacity_conflicts(instance.client, before_slots, after_slots, include_support=True)
             if conflicts:
                 return Response(slot_conflict_response(conflicts), status=409)
-            retained_coaches = Coach.objects.filter(client=instance.client).select_for_update().in_bulk(
-                {coach_id for _, _, coach_id in coach_requests},
-            )
+            coach_requests = [entry for entry in retained_coach_requests if entry[0].reservation.is_preferred_coach]
             busy = manual_assignment_occupancy(
                 {coach_id for _, _, coach_id in coach_requests if coach_id},
                 {interval[0] for _, interval, _ in coach_requests},
@@ -3310,11 +3318,6 @@ class OrderAdminViewSet(ModelViewSet):
                     ManualAssignmentReason.STAFF_LINK_HOLD: [slot for pk, slot in busy[coach_id] if pk is None],
                 }
                 reasons = {reason: (interval,) for reason, occupied in conflicts.items() if is_conflict(*interval, occupied)}
-                coach = retained_coaches.get(coach_id)
-                if coach is None:
-                    reasons[ManualAssignmentReason.TENANT_MISMATCH] = (interval,)
-                elif not is_employed_on(coach, interval[0]):
-                    reasons[ManualAssignmentReason.OUTSIDE_EMPLOYMENT] = (interval,)
                 if reasons:
                     return Response(manual_assignment_failure(booking.reservation, reasons, status=409), status=409)
                 busy[coach_id].append((booking.reservation_id, interval))
@@ -5599,6 +5602,8 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         try:
             require_open_booking_resorts((item['resort'] for item in snapshot), client=link.client)
             return staff_cart_price_preview(link, snapshot)
+        except CoachOutsideEmployment as exc:
+            raise ValidationError({'cart_snapshot': outside_employment_message(exc.coach, exc.lesson_dates)}) from exc
         except (PriceCalculationError, ValueError, KeyError, TypeError) as exc:
             raise ValidationError({'cart_snapshot': f'無法試算所選課程：{exc}'}) from exc
 
@@ -6662,7 +6667,7 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
                     if not coach or coach.availability_status not in ('active', 'passive'):
                         return Response({'code': 409, 'msg': '原教練目前不可接課，請先整班更換教練'}, status=409)
                     if not is_employed_on(coach, new_date):
-                        return Response({'code': 409, 'msg': OUTSIDE_EMPLOYMENT_MESSAGE}, status=409)
+                        return Response({'code': 409, 'msg': outside_employment_message(coach, [new_date])}, status=409)
                     coach_status = coach.availability_status
                     if coach_status == 'passive' and any(
                         reservation.status == 'form_filled' for reservation in reservations
