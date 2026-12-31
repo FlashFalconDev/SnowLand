@@ -3,6 +3,8 @@ const root=path.resolve(__dirname,'..'),req=Module.createRequire(path.join(root,
 const React=req('react'),ts=req('typescript'),{renderToStaticMarkup}=req('react-dom/server')
 const articleContext=vm.createContext({exports:{}})
 vm.runInContext(ts.transpileModule(fs.readFileSync(path.join(root,'src/admin/utils/articleContent.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,articleContext)
+const guideContext=vm.createContext({exports:{}})
+vm.runInContext(ts.transpileModule(fs.readFileSync(path.join(root,'src/utils/guideArticleBlocks.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,guideContext)
 const source=fs.readFileSync(path.join(root,'src/admin/pages/cms/SiteContentPage.tsx'),'utf8')
 const groups=[{id:'homepage',label:'首頁',description:'',locations:[{key:'homepage.reviews',label:'學生評價',hint:'',type:'review'}]},
   {id:'photography',label:'攝影作品',description:'',locations:[{key:'photography.gallery',label:'攝影作品',hint:'',type:'media'}]},
@@ -30,6 +32,9 @@ function harness({rulesError=false}={}){
     if(name==='../../components/PhotographyPageEditor')return{default:function PhotographyPageEditor(){return null}}
     if(name==='../../components/AboutPageEditor')return{default:function AboutPageEditor(){return null}}
     if(name==='../../components/ArticlePageEditor')return{default:function ArticlePageEditor(){return null}}
+    if(name==='../../components/GuideArticleDraftPreview')return{default:function GuideArticleDraftPreview(){return null}}
+    if(name==='../../components/GuideBlocksEditor')return{default:function GuideBlocksEditor(){return null}}
+    if(name==='../../components/GuideImageField')return{default:function GuideImageField(){return null}}
     if(name==='../../components/GuideArticleFields')return{default:function GuideArticleFields(){return null}}
     if(name==='../../components/CourseAreaFields')return{default:function CourseAreaFields(){return null}}
     if(name==='../../components/HomepagePresentationFields')return{default:function HomepagePresentationFields(){return null}}
@@ -38,6 +43,7 @@ function harness({rulesError=false}={}){
     if(name==='../../components/WaiverDocumentFields')return{default:function WaiverDocumentFields(){return null}}
     if(name==='../../../hooks/useSiteContent')return{GUIDE_CATEGORIES:['裝備與技巧'],guideArticleMode:item=>item.metadata?.article_mode||(item.link_url&&!item.body?'external':'internal')}
     if(name==='../../utils/articleContent')return articleContext.exports
+    if(name==='../../../utils/guideArticleBlocks')return guideContext.exports
     throw new Error('Unexpected dependency '+name)
   }})
   vm.runInContext(ts.transpileModule(source,{compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText+'\nexports.Drawer=ContentDrawer;exports.preview=getContentPreviewText;exports.DraftBlock=DraftBlock;exports.normalize=normalizeCmsStructureGroups;',ctx)

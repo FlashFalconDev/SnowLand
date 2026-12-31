@@ -4,8 +4,10 @@ import { useParams } from 'react-router-dom';
 import SiteHeader from '../../components/site/SiteHeader';
 import SiteFooter from '../../components/site/SiteFooter';
 import SiteLink from '../../components/site/SiteLink';
+import GuideArticleBlocks, { GuideCover, LegacyGuideBlocks } from '../../components/site/GuideArticleBlocks';
 import { useSiteContent, guideArticleMode } from '../../hooks/useSiteContent';
 import { prepareGuideArticleHtml } from '../../utils/guideArticleHtml';
+import { GUIDE_BLOCKS_VERSION } from '../../utils/guideArticleBlocks';
 
 export default function GuideArticlePage() {
   const {t} = useSiteLocale();
@@ -15,6 +17,8 @@ export default function GuideArticlePage() {
   const { items, isLoading, error, refetch } = useSiteContent(validId ? 'guides.articles' : null, {contentId:articleId,limit:1});
   const item = items.find(row => String(row.id) === articleId && guideArticleMode(row) === 'internal');
   const blocks = Array.isArray(item?.metadata?.blocks) ? item.metadata.blocks : item?.body ? [{type:'paragraph',text:item.body}] : [];
+  const styledBlocks = item?.metadata?.blocks_version === GUIDE_BLOCKS_VERSION;
+  const coverCaption = typeof item?.metadata?.cover_caption === 'string' ? item.metadata.cover_caption : '';
   const importedArticle = item?.metadata?.article;
   // Dynamically inserted lazy iframes stayed blank after scrolling in Chrome.
   // Load article videos immediately; leave ordinary image loading unchanged.
@@ -24,6 +28,9 @@ export default function GuideArticlePage() {
     try { document.getElementById(decodeURIComponent(window.location.hash.slice(1)))?.scrollIntoView({block:'start'}); } catch { /* Ignore malformed incoming anchors. */ }
   },[importedHtml,articleId]);
   const coverInBody = !!item?.image_url && [...importedHtml.matchAll(/<img\b[^>]*\bsrc="([^"]*)"/gi)].some(match => match[1].replace(/&amp;/g,'&') === item.image_url);
+  const coverInBlocks = blocks.some(block => block?.type === 'image' && block.src === item?.image_url);
+  const richBody = styledBlocks && <GuideArticleBlocks blocks={blocks} coverUrl={item?.image_url} coverCaption={coverCaption}
+    tableLabel={t('表格可左右滑動，查看完整比較內容。')} />;
   const category = item?.metadata?.category || item?.tags?.[0] || '';
   return <div className="min-h-screen bg-[#f7f8fa] text-[#1f2937] flex flex-col">
     <SiteHeader forceTransparent forceDarkText forceLogoColor />
@@ -34,7 +41,9 @@ export default function GuideArticlePage() {
           <p className="text-sm text-[#64748b]">{t(category)}{category && item.metadata?.date ? ' ｜ ' : ''}{item.metadata?.date || ''}</p>
           <h1 className="text-3xl md:text-4xl font-semibold leading-relaxed font-display">{item.title}</h1>
           {item.summary && <p className="text-base leading-8 text-[#64748b]">{item.summary}</p>}
-          {item.image_url && !coverInBody && !blocks.some(block => block?.type === 'image' && block.src === item.image_url) && <img src={item.image_url} alt={item.title} className="w-full h-auto rounded-sm" />}
+          {item.image_url && !coverInBody && !coverInBlocks && (styledBlocks || coverCaption
+            ? <GuideCover url={item.image_url} title={item.title} caption={coverCaption} />
+            : <img src={item.image_url} alt={item.title} className="w-full h-auto rounded-sm" />)}
         </header>
         {importedHtml ? <div className={toc.length ? 'grid gap-8 lg:grid-cols-[230px_minmax(0,1fr)]' : ''}>
           {toc.length > 0 && <aside className="self-start rounded-sm border border-[#e2e8f0] bg-white p-4 lg:sticky lg:top-24">
@@ -45,17 +54,9 @@ export default function GuideArticlePage() {
           <div className="min-w-0">
           {/<table\b/i.test(importedHtml) && <p className="mb-4 text-sm text-[#64748b] md:hidden">{t("表格可左右滑動，查看完整比較內容。")}</p>}
           <div className="article-content imported-guide text-base leading-8 text-[#475569]" dangerouslySetInnerHTML={{__html:importedHtml}} />
+          {richBody && blocks.length > 0 && <div className="mt-6">{richBody}</div>}
           </div>
-        </div> : <div className="space-y-6 text-base leading-8 text-[#475569]">
-          {blocks.map((block,index) => {
-            if (!block || typeof block !== 'object') return null;
-            if (block.type === 'paragraph') return <p key={index} className="whitespace-pre-line">{typeof block.text === 'string' ? block.text : ''}</p>;
-            if (block.type === 'heading') { const Tag = block.level === 3 ? 'h3' : 'h2'; return <Tag key={index} className="text-xl font-semibold text-[#1f2937]">{typeof block.text === 'string' ? block.text : ''}</Tag>; }
-            if (block.type === 'image' && typeof block.src === 'string' && block.src) { const alt = typeof block.alt === 'string' ? block.alt : ''; return <figure key={index}><img src={block.src} alt={alt} loading="lazy" className="w-full h-auto rounded-sm" />{alt && <figcaption className="mt-2 text-sm text-[#64748b]">{alt}</figcaption>}</figure>; }
-            if (block.type === 'list' && Array.isArray(block.items)) { const Tag = block.ordered ? 'ol' : 'ul'; return <Tag key={index} className={`pl-6 space-y-2 ${block.ordered ? 'list-decimal' : 'list-disc'}`}>{block.items.filter(text=>typeof text==='string').map((text,i)=><li key={i}>{text}</li>)}</Tag>; }
-            return null;
-          })}
-        </div>}
+        </div> : styledBlocks ? richBody : <LegacyGuideBlocks blocks={blocks} />}
       </article>}
     </main><SiteFooter />
   </div>;

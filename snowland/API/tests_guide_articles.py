@@ -109,3 +109,43 @@ class GuideArticleTests(TestCase):
         self.assertIn('後台修改正文',APIClient().get(public).data[0]['metadata']['article']['html'])
         self.assertEqual(self.api.patch(detail,{'status':'hidden'},format='json').status_code,200)
         self.assertEqual(APIClient().get(public).data,[])
+
+    def test_formatted_blocks_accept_existing_link_allowlist_and_publish(self):
+        metadata = {**self.payload['metadata'], 'blocks_version': 2, 'cover_caption': '© 測試圖說', 'blocks': [
+            {'id': 'heading', 'type': 'heading', 'level': 3, 'runs': [{'text': '費用'}]},
+            {'id': 'body', 'type': 'paragraph', 'runs': [
+                {'text': url, 'href': url, 'bold': True} for url in
+                ('http://example.test', 'https://example.test', '/guides', '#cost', 'mailto:hello@example.test')
+            ]},
+            {'id': 'table', 'type': 'table', 'rows': [[[{'text': '項目'}], [{'text': '金額'}]], [[{'text': '課程'}], [{'text': '1000'}]]]},
+            {'id': 'important', 'type': 'highlight', 'runs': [{'text': '先預約'}]},
+            {'id': 'photo', 'type': 'image', 'src': '/inside.png', 'alt': '山景', 'caption': '© 測試攝影'}]}
+        response = self.api.post(self.url, {**self.payload, 'metadata': metadata}, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        row = response.data['data']
+        public = APIClient().get(f'/booking/snowland/api/site-content/?location_key=guides.articles&content_id={row["id"]}')
+        self.assertEqual(public.data[0]['metadata'], metadata)
+
+    def test_formatted_blocks_reject_unsafe_styles_links_shapes_and_tags(self):
+        variants = [
+            {'type': 'paragraph', 'runs': [{'text': '連結', 'href': url}]}
+            for url in ('javascript:alert(1)', 'data:text/html,hello', '//example.test', '/\\example.test', 'https://exa\nmple.test')
+        ] + [
+            {'type': 'script', 'runs': [{'text': 'bad'}]},
+            {'type': 'paragraph', 'runs': [{'text': '粗體', 'style': 'color:red'}]},
+            {'type': 'paragraph', 'runs': [{'text': '標記', 'tag': 'script'}]},
+            {'type': 'table', 'rows': [[[], []], [[]]]},
+            {'type': 'image', 'src': 'javascript:alert(1)'},
+        ]
+        for block in variants:
+            metadata = {**self.payload['metadata'], 'blocks_version': 2, 'blocks': [block]}
+            response = self.api.post(self.url, {**self.payload, 'metadata': metadata, 'status': 'draft'}, format='json')
+            self.assertEqual(response.status_code, 400, response.data)
+        self.assertFalse(SiteContent.objects.exists())
+
+    def test_original_html_allowlist_still_rejects_injections(self):
+        for html in ('<script>alert(1)</script>', '<a href="jav&#x61;script:alert(1)">連結</a>',
+                     '<img src="/image.png" onerror="alert(1)">', '<iframe src="https://www.youtube.com/embed/ouVZgVr3HJ4" srcdoc="bad"></iframe>'):
+            metadata = {**self.payload['metadata'], 'blocks': [], 'article': {'title': '原文', 'heroImage': '/cover.png', 'html': html}}
+            response = self.api.post(self.url, {**self.payload, 'metadata': metadata}, format='json')
+            self.assertEqual(response.status_code, 400, response.data)

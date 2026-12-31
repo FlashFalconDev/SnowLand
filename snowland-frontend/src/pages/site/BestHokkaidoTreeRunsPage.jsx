@@ -2,14 +2,17 @@ import {useSiteLocale} from '../../contexts/SiteLocale';
 import React, { useState } from 'react';
 import SiteFooter from '../../components/site/SiteFooter';
 import SiteHeader from '../../components/site/SiteHeader';
+import GuideArticleBlocks, { GuideCover } from '../../components/site/GuideArticleBlocks';
 import { siteContentToArticle, useSiteContent } from '../../hooks/useSiteContent';
+import { GUIDE_BLOCKS_VERSION } from '../../utils/guideArticleBlocks';
 
 function BestHokkaidoTreeRunsPage() {
   const {t} = useSiteLocale();
   const [isTocOpen, setIsTocOpen] = useState(true);
   const { items: articleItems, isLoading, error } = useSiteContent('guides.article-pages');
   const { items: relatedItems } = useSiteContent('guides.articles');
-  const article = articleItems.find((item) => item.external_id === 'best-hokkaido-tree-runs')?.metadata?.article;
+  const metadata = articleItems.find((item) => item.external_id === 'best-hokkaido-tree-runs')?.metadata;
+  const article = metadata?.article;
   const guidesArticles = relatedItems.map(siteContentToArticle);
   if (!article) {
     return (
@@ -102,6 +105,15 @@ function BestHokkaidoTreeRunsPage() {
     );
   }
 
+  const extraBlocks = metadata.blocks_version === GUIDE_BLOCKS_VERSION && metadata.blocks?.length > 0;
+  const originalBody = (
+    <>
+      <p className="text-lg md:text-xl font-medium text-[#374151] leading-relaxed mb-8">{article.lead}</p>
+      <div dangerouslySetInnerHTML={{ __html: articleHtml }} />
+    </>
+  );
+  const bodyClass = 'article-content text-sm md:text-base text-[#475569] leading-relaxed lg:pl-8';
+
   return (
     <div className="min-h-screen bg-[#f7f8fa] text-[#1f2937] flex flex-col">
       <SiteHeader forceTransparent forceDarkText forceLogoColor />
@@ -128,13 +140,13 @@ function BestHokkaidoTreeRunsPage() {
             </p>
           </div>
 
-          <div className="mt-10 rounded-sm overflow-hidden bg-[#e2e8f0]">
+          {metadata.cover_caption ? <div className="mt-10"><GuideCover url={article.heroImage} title={article.title} caption={metadata.cover_caption} /></div> : <div className="mt-10 rounded-sm overflow-hidden bg-[#e2e8f0]">
             <img loading="lazy" decoding="async"
               src={article.heroImage}
               alt={article.title}
               className="w-full h-full object-cover"
             />
-          </div>
+          </div>}
         </section>
 
         <section className="max-w-5xl mx-auto px-6 mt-12">
@@ -173,12 +185,10 @@ function BestHokkaidoTreeRunsPage() {
                 </div>
               </aside>
             )}
-            <div className="order-last article-content text-sm md:text-base text-[#475569] leading-relaxed lg:order-none lg:pl-8">
-              <p className="text-lg md:text-xl font-medium text-[#374151] leading-relaxed mb-8">
-                {article.lead}
-              </p>
-              <div dangerouslySetInnerHTML={{ __html: articleHtml }} />
-            </div>
+            {extraBlocks ? <div className="order-last min-w-0 lg:order-none">
+              <div className={bodyClass}>{originalBody}</div>
+              <div className="mt-6 lg:pl-8"><GuideArticleBlocks blocks={metadata.blocks} tableLabel={t('表格可左右滑動，查看完整比較內容。')} /></div>
+            </div> : <div className={`order-last ${bodyClass} lg:order-none`}>{originalBody}</div>}
           </div>
         </section>
         {article.relatedLinks && article.relatedLinks.length > 0 && (

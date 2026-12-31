@@ -22,7 +22,11 @@ import GalleryFields from '../../components/GalleryFields'
 import PhotographyPageEditor from '../../components/PhotographyPageEditor'
 import AboutPageEditor from '../../components/AboutPageEditor'
 import ArticlePageEditor from '../../components/ArticlePageEditor'
+import GuideArticleDraftPreview from '../../components/GuideArticleDraftPreview'
 import GuideArticleFields from '../../components/GuideArticleFields'
+import GuideBlocksEditor from '../../components/GuideBlocksEditor'
+import GuideImageField from '../../components/GuideImageField'
+import type { GuideImageOptions } from '../../components/GuideImageField'
 import CourseAreaFields from '../../components/CourseAreaFields'
 import HomepagePresentationFields from '../../components/HomepagePresentationFields'
 import SiteFooterFields from '../../components/SiteFooterFields'
@@ -30,15 +34,19 @@ import SiteTrackingFields from '../../components/SiteTrackingFields'
 import WaiverDocumentFields from '../../components/WaiverDocumentFields'
 import { fetchCheckoutPolicies } from '../../../api/booking'
 import { GUIDE_CATEGORIES, guideArticleMode } from '../../../hooks/useSiteContent'
+import { GUIDE_BLOCKS_VERSION, firstGuideImage, guideBlocksText, readGuideBlocks } from '../../../utils/guideArticleBlocks'
+import type { GuideBlock } from '../../../utils/guideArticleBlocks'
 import { toEditorSiteContent, toStoredSiteContent } from '../../utils/articleContent'
 import {
   createSiteContent,
   deleteSiteContent,
+  fetchArticleImageConfig,
   fetchCoachSummarySettings,
   fetchSiteContents,
   fetchCurrentWaiver,
   fetchReviewContentGroups,
   updateSiteContent,
+  uploadArticleImage,
   type CoachSummaryField,
   type CoachSummarySettings,
   type SiteContentItem,
@@ -1517,8 +1525,33 @@ function ContentDrawer({
   },[isWaiver,item,currentWaiver.data])
   const isStructuredPage = isPhotographyPage || isArticlePage || isAboutPage || isHomepagePresentation || isSiteFooter || isTracking || isPreCourseDocument || isCheckoutPolicy || form.location_key === 'course.areas'
   const isGuideListing = form.location_key === 'guides.articles'
+  const isGuideCms = isGuideListing || isArticlePage
   const isOfferPage = ['offers.earlybird','offers.referral','offers.promo'].includes(form.location_key)
   const guideMode = guideArticleMode(form)
+  const [articleUploads, setArticleUploads] = useState(0)
+  const articleImageConfig = useQuery({
+    queryKey: ['admin', 'article-image-config', currentClientCode()],
+    queryFn: fetchArticleImageConfig,
+    enabled: isGuideCms,
+  })
+  const articleImages: GuideImageOptions = {
+    config: articleImageConfig.data,
+    failed: articleImageConfig.isError,
+    upload: async (image, progress) => {
+      setArticleUploads(count => count + 1)
+      try { return await uploadArticleImage(image, progress) }
+      finally { setArticleUploads(count => count - 1) }
+    },
+  }
+  const guideBlocks = isGuideCms ? readGuideBlocks(form.metadata, isArticlePage ? '' : form.body) : []
+  const setGuideBlocks = (update: (blocks: GuideBlock[]) => GuideBlock[]) => setForm(previous => {
+    const current = readGuideBlocks(previous.metadata, isArticlePage ? '' : previous.body)
+    const blocks = update(current)
+    const image_url = isArticlePage || (previous.image_url && previous.image_url !== firstGuideImage(current))
+      ? previous.image_url : firstGuideImage(blocks)
+    return { ...previous, image_url, body: isArticlePage ? previous.body : guideBlocksText(blocks),
+      metadata: { ...previous.metadata, blocks_version: GUIDE_BLOCKS_VERSION, blocks } }
+  })
   const basePricingResortOptions = resortOptions.length && !resortOptions.some(option => option.value === 'off-piste-guide')
     ? [...resortOptions, {value: 'off-piste-guide', label: '野雪嚮導'}]
     : resortOptions
@@ -1551,7 +1584,7 @@ function ContentDrawer({
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault()
-    if (cannotPublishEmptyPricing) return
+    if (cannotPublishEmptyPricing || articleUploads > 0) return
     const normalizedBlocks = normalizeContentBlocks(form.metadata, form.body, form.image_url)
     const metadata = form.location_key === 'course.pricing'
       ? { ...form.metadata, pricing: { columns: ['full', 'half'], ...pricingMetadata } }
@@ -1561,15 +1594,17 @@ function ContentDrawer({
       ...form,
       ...(isArticlePage ? { title: String((form.metadata?.article as Record<string, unknown>)?.title || ''), summary: String((form.metadata?.article as Record<string, unknown>)?.lead || ''), image_url: String((form.metadata?.article as Record<string, unknown>)?.heroImage || '') } : {}),
       external_id: form.location_key === 'course.resort-pages' ? resortPageSlug : form.external_id,
-      body: preserveDocumentBody ? form.body : blocksToPlainText(normalizedBlocks),
-      image_url: isArticlePage ? String((form.metadata?.article as Record<string, unknown>)?.heroImage || '') : form.image_url || getFirstBlockImage(normalizedBlocks),
+      body: preserveDocumentBody || isGuideCms ? form.body : blocksToPlainText(normalizedBlocks),
+      image_url: isArticlePage ? String((form.metadata?.article as Record<string, unknown>)?.heroImage || '')
+        : isGuideCms ? form.image_url || firstGuideImage(guideBlocks)
+        : form.image_url || getFirstBlockImage(normalizedBlocks),
       start_at: fromDateTimeInput(toDateTimeInput(form.start_at)),
       end_at: fromDateTimeInput(toDateTimeInput(form.end_at)),
       display_order: Number(form.display_order) || 0,
       tags: form.tags.map((tag) => tag.trim()).filter(Boolean),
       metadata: isTracking || isCheckoutPolicy || isInsuranceNotice ? metadata : {
         ...(metadata || {}),
-        blocks: normalizedBlocks,
+        ...(!isGuideCms && { blocks: normalizedBlocks }),
         ...(isArticlePage && isGuideListing ? {article:{...(metadata?.article as Record<string,unknown>),date:metadata?.date || ''}} : {}),
       },
     })
@@ -1739,7 +1774,11 @@ function ContentDrawer({
               </FormSection>
             )}
 
-            {isHomepagePresentation || isSiteFooter || isInsuranceNotice || isWaiver || isTracking || isCheckoutPolicy ? null : form.location_key === 'course.areas' ? <CourseAreaFields metadata={form.metadata || {}} options={resortOptions} onChange={metadata=>setForm(prev=>({...prev,metadata}))} /> : form.location_key === 'homepage.courses' ? <p className="rounded-lg bg-gray-50 p-3 text-sm text-gray-600 dark:bg-gray-800 dark:text-gray-300">卡片使用上方的標題、按鈕文字與短文字；圖片、課程連結及順序在下方設定，不需要另外建立正文。</p> : isAboutPage ? <AboutPageEditor key={form.location_key} pageKey={form.location_key === 'about.snowland' ? 'about' : 'join-us'} metadata={form.metadata || {}} onChange={metadata => setForm(prev => ({...prev,metadata}))} /> : isArticlePage ? <ArticlePageEditor key={`${form.location_key}-${item?.id || 'new'}`} metadata={form.metadata || {}} showDate={!isGuideListing} onChange={metadata => setForm(prev => ({...prev,metadata}))} /> : isPhotographyPage ? (
+            {isHomepagePresentation || isSiteFooter || isInsuranceNotice || isWaiver || isTracking || isCheckoutPolicy ? null : form.location_key === 'course.areas' ? <CourseAreaFields metadata={form.metadata || {}} options={resortOptions} onChange={metadata=>setForm(prev=>({...prev,metadata}))} /> : form.location_key === 'homepage.courses' ? <p className="rounded-lg bg-gray-50 p-3 text-sm text-gray-600 dark:bg-gray-800 dark:text-gray-300">卡片使用上方的標題、按鈕文字與短文字；圖片、課程連結及順序在下方設定，不需要另外建立正文。</p> : isAboutPage ? <AboutPageEditor key={form.location_key} pageKey={form.location_key === 'about.snowland' ? 'about' : 'join-us'} metadata={form.metadata || {}} onChange={metadata => setForm(prev => ({...prev,metadata}))} /> : isArticlePage ? <>
+              <ArticlePageEditor key={`${form.location_key}-${item?.id || 'new'}`} metadata={form.metadata} showDate={!isGuideListing}
+                images={articleImages} onChange={metadata => setForm(prev => ({ ...prev, metadata }))} />
+              <FormSection title="新增正文區塊"><GuideBlocksEditor blocks={guideBlocks} onChange={setGuideBlocks} images={articleImages} /></FormSection>
+            </> : isPhotographyPage ? (
               <PhotographyPageEditor key={form.location_key} season={form.location_key.endsWith('winter') ? 'winter' : 'summer'} metadata={form.metadata || {}}
                 onChange={metadata => setForm(prev => ({ ...prev, metadata }))} />
             ) : form.location_key === 'photography.gallery' ? (
@@ -1749,7 +1788,9 @@ function ContentDrawer({
               <CoursePricingEditor metadata={form.metadata || {}} onChange={(metadata) => setForm((prev) => ({ ...prev, metadata }))} />
             ) : form.location_key === 'course.resort-pages' ? (
               <ResortTabsEditor metadata={form.metadata || {}} onChange={(metadata) => setForm((prev) => ({ ...prev, metadata }))} />
-            ) : isGuideListing && guideMode === 'external' ? <p className="text-sm leading-6 text-gray-600 dark:text-gray-300">此文章使用既有網址，不需要重複填寫內文。文章連結請在下方設定。</p> : (
+            ) : isGuideListing ? guideMode === 'external' ? <p className="text-sm leading-6 text-gray-600 dark:text-gray-300">此文章使用既有網址，不需要重複填寫內文。文章連結請在下方設定。</p> : (
+              <FormSection title="3. 正文區塊"><GuideBlocksEditor blocks={guideBlocks} onChange={setGuideBlocks} images={articleImages} /></FormSection>
+            ) : (
               <FormSection title="3. 正文區塊（可圖字交錯）">
                 <ContentBlocksEditor blocks={draftBlocks} onChange={setDraftBlocks} />
               </FormSection>
@@ -1759,7 +1800,14 @@ function ContentDrawer({
             {isGuideListing && <GuideArticleFields metadata={{...form.metadata,category:form.metadata?.category ?? form.tags[0] ?? ''}} mode={guideMode} categories={articleCategories} onChange={metadata=>setForm(prev=>({...prev,metadata}))} />}
             <FormSection title={isStructuredPage || isOfferPage ? '4. 顯示順序' : '4. 連結與顯示順序'}>
               {!isStructuredPage && <div className="grid gap-4 md:grid-cols-2">
-                {form.location_key !== 'photography.gallery' && <TextInput label={isOfferPage ? '後台列表縮圖（官網圖片請在正文中修改）' : '封面圖片（可空白，會抓第一張正文圖片）'} value={form.image_url} placeholder="/homepage/example.jpg" onChange={(value) => setForm((prev) => ({ ...prev, image_url: value }))} />}
+                {isGuideListing ? <div className="space-y-2">
+                  <GuideImageField label="封面圖片" value={form.image_url} options={articleImages}
+                    onChange={image_url => setForm(previous => ({ ...previous, image_url }))} />
+                  {guideMode === 'internal' && <label className="block text-xs text-gray-700 dark:text-gray-200">封面圖說或版權
+                    <input className={inputClass} value={String(form.metadata.cover_caption || '')} maxLength={2000}
+                      onChange={event => setForm(previous => ({ ...previous, metadata: { ...previous.metadata, cover_caption: event.target.value } }))} />
+                  </label>}
+                </div> : form.location_key !== 'photography.gallery' && <TextInput label={isOfferPage ? '後台列表縮圖（官網圖片請在正文中修改）' : '封面圖片（可空白，會抓第一張正文圖片）'} value={form.image_url} placeholder="/homepage/example.jpg" onChange={(value) => setForm((prev) => ({ ...prev, image_url: value }))} />}
                 {!isOfferPage && (!isGuideListing || guideMode === 'external') && <TextInput label={isGuideListing ? '既有文章網址' : '點擊後連結'} value={form.link_url} placeholder={isGuideListing ? 'https://example.com/article' : '/specialoffers/earlybird'} onChange={(value) => setForm((prev) => ({ ...prev, link_url: value }))} />}
               </div>}
               <div className="mt-4 grid gap-4 md:grid-cols-2">
@@ -1837,12 +1885,12 @@ function ContentDrawer({
 
           <div className="border-t border-gray-200 bg-gray-50 p-5 dark:border-gray-800 dark:bg-gray-950 lg:col-span-5 lg:overflow-y-auto lg:border-l lg:border-t-0">
             <div className="mb-3">
-              <div className="text-sm font-semibold text-gray-900 dark:text-white">{isStructuredPage ? '原版型內容檢查' : form.location_key === 'course.pricing' ? '價目草稿預覽' : '草稿預覽'}</div>
+              <div className="text-sm font-semibold text-gray-900 dark:text-white">{isStructuredPage && !isArticlePage ? '原版型內容檢查' : form.location_key === 'course.pricing' ? '價目草稿預覽' : '草稿預覽'}</div>
               <p className="mt-1 text-xs leading-5 text-gray-500 dark:text-gray-400">
-                {isStructuredPage ? '使用既有官網版型，並非新增通用正文區塊。' : form.location_key === 'course.pricing' ? '此處預覽價目資料；官網版型請以正式頁為準，儲存後才會更新。' : '這裡照左邊目前資料即時產生；正式官網需儲存後才會更新。'}
+                {isStructuredPage && !isArticlePage ? '使用既有官網版型，並非新增通用正文區塊。' : form.location_key === 'course.pricing' ? '此處預覽價目資料；官網版型請以正式頁為準，儲存後才會更新。' : '這裡照左邊目前資料即時產生；正式官網需儲存後才會更新。'}
               </p>
             </div>
-            {isStructuredPage ? <div className="rounded-xl border border-gray-200 bg-white p-4 text-sm leading-7 text-gray-700 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200">
+            {isGuideCms && guideMode === 'internal' ? <GuideArticleDraftPreview form={form} /> : isStructuredPage ? <div className="rounded-xl border border-gray-200 bg-white p-4 text-sm leading-7 text-gray-700 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200">
               <p>{isTracking ? '公開且啟用後仍須訪客同意；本機不載入外部追蹤，實際平台收件需在部署環境驗收。' : isHomepagePresentation || isSiteFooter ? '直接修改左側有名稱的欄位，再按「儲存變更」。' : '請在左側展開區塊，或搜尋要修改的文字與方案。'}</p>
               <p>儲存後，可從外層「正式官網預覽」查看完整排版。</p>
               <p>{isPreCourseDocument ? '會員課前表單使用目前公開的文件；草稿不會替換現行文件。' : isSiteFooter ? '留空的社群不會顯示；IG自動同步仍須另外完成官方授權。' : '照片與說明各有對應欄位；實際收費不會在這裡變更。'}</p>
@@ -1852,6 +1900,7 @@ function ContentDrawer({
 
         {saveError && <p role="alert" aria-live="assertive" className="max-h-28 shrink-0 overflow-y-auto border-t border-red-200 bg-red-50 px-6 py-3 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/60 dark:text-red-200">{saveError}</p>}
         <div className="flex justify-end gap-3 border-t border-gray-200 px-6 py-4 dark:border-gray-800">
+          {articleUploads > 0 && <p role="status" className="mr-auto self-center text-xs">圖片上傳中，完成後即可儲存。</p>}
           {cannotPublishEmptyPricing && <p role="alert" className="mr-auto self-center text-xs text-red-600 dark:text-red-400">公開前請至少新增一筆，並填完每筆人數與價格。</p>}
           <button
             type="button"
@@ -1863,7 +1912,7 @@ function ContentDrawer({
           </button>
           <button
             type="submit"
-            disabled={isSaving || cannotPublishEmptyPricing}
+            disabled={isSaving || cannotPublishEmptyPricing || articleUploads > 0}
             className="inline-flex min-h-11 items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
             style={{ backgroundColor: PRIMARY }}
           >

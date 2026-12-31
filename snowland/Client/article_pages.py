@@ -1,6 +1,7 @@
 """Validate editable imported articles without rewriting their original HTML."""
 from html.parser import HTMLParser
 from datetime import datetime
+import json
 import re
 from urllib.parse import urlsplit
 
@@ -72,7 +73,9 @@ def validate_article_metadata(metadata, published):
     for key, limit in limits.items():
         if not isinstance(article.get(key, ''), str) or len(article.get(key, '')) > limit:
             raise ValueError('文章欄位格式或長度不正確')
-    if published and (not article.get('title','').strip() or not article.get('heroImage','').strip() or not article.get('html','').strip()):
+    rich_text = validate_guide_block_metadata(metadata, published)
+    if published and (not article.get('title','').strip() or not article.get('heroImage','').strip()
+                      or not (article.get('html','').strip() or rich_text)):
         raise ValueError('公開前請填寫文章標題、首圖與內文')
     if not safe_article_url(article.get('heroImage', '')):
         raise ValueError('首圖請使用完整http/https網址或站內圖片路徑')
@@ -85,6 +88,100 @@ def validate_article_metadata(metadata, published):
         if not isinstance(link, dict) or not isinstance(link.get('title',''), str) or not safe_article_url(link.get('url',''), link=True):
             raise ValueError('延伸閱讀請填寫有效的名稱與網址')
     return metadata
+
+
+def _guide_runs_text(runs):
+    if not isinstance(runs, list) or len(runs) > 500:
+        raise ValueError('正文文字格式不正確')
+    for run in runs:
+        if (not isinstance(run, dict) or set(run) - {'text', 'bold', 'href'}
+                or not isinstance(run.get('text'), str) or type(run.get('bold', False)) is not bool):
+            raise ValueError('正文只支援文字、粗體與連結')
+        if 'href' in run and (not run['href'] or not safe_article_url(run['href'], link=True)):
+            raise ValueError('連結請使用 http://、https://、站內路徑、#段落或 mailto: 電郵地址')
+    return ''.join(run['text'] for run in runs)
+
+
+def _guide_list_has_text(entries, depth=1):
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 500 or depth > 8:
+        raise ValueError('文章清單格式不正確，最多支援 8 層')
+    has_text = False
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) - {'runs', 'lists'}:
+            raise ValueError('文章清單格式不正確')
+        has_text |= bool(_guide_runs_text(entry.get('runs')).strip())
+        lists = entry.get('lists', [])
+        if not isinstance(lists, list) or len(lists) > 20:
+            raise ValueError('文章清單格式不正確')
+        for nested in lists:
+            if not isinstance(nested, dict) or set(nested) != {'ordered', 'entries'} or type(nested['ordered']) is not bool:
+                raise ValueError('文章清單格式不正確')
+            has_text |= _guide_list_has_text(nested['entries'], depth + 1)
+    return has_text
+
+
+def _guide_table_has_text(rows):
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 100 or not isinstance(rows[0], list):
+        raise ValueError('表格最多 100 列，第一列是表頭')
+    width = len(rows[0])
+    if not 1 <= width <= 25 or any(not isinstance(row, list) or len(row) != width for row in rows):
+        raise ValueError('表格各列需要相同的欄數，最多 25 欄')
+    has_text = False
+    for row in rows:
+        for cell in row:
+            has_text |= bool(_guide_runs_text(cell).strip())
+    return has_text
+
+
+def _guide_v2_blocks_have_text(blocks):
+    fields = {
+        'heading': {'runs', 'level'}, 'paragraph': {'runs'}, 'highlight': {'runs'},
+        'image': {'src', 'alt', 'caption'}, 'list': {'ordered', 'entries'}, 'table': {'rows'},
+    }
+    has_text = False
+    for block in blocks:
+        if not isinstance(block, dict) or not isinstance(block.get('type'), str) or block['type'] not in fields:
+            raise ValueError('文章包含不支援的正文區塊')
+        kind = block['type']
+        if set(block) - fields[kind] - {'type', 'id'} or not isinstance(block.get('id', ''), str):
+            raise ValueError('文章區塊欄位格式不正確')
+        if kind in ('heading', 'paragraph', 'highlight'):
+            if kind == 'heading' and (type(block.get('level')) is not int or not 2 <= block['level'] <= 6):
+                raise ValueError('小標層級只能是 2 到 6')
+            has_text |= bool(_guide_runs_text(block.get('runs')).strip())
+        elif kind == 'list':
+            if type(block.get('ordered')) is not bool:
+                raise ValueError('文章清單格式不正確')
+            has_text |= _guide_list_has_text(block.get('entries'))
+        elif kind == 'table':
+            has_text |= _guide_table_has_text(block.get('rows'))
+        else:
+            if not safe_article_url(block.get('src', '')):
+                raise ValueError('文章圖片請使用完整 http/https 網址或站內路徑')
+            for key in ('alt', 'caption'):
+                if not isinstance(block.get(key, ''), str) or len(block.get(key, '')) > 2000:
+                    raise ValueError('圖片說明及圖說請填寫 2000 字內的文字')
+    if len(json.dumps(blocks, ensure_ascii=False)) > 400000:
+        raise ValueError('文章內容太長，請縮短後再儲存')
+    return has_text
+
+
+def validate_guide_block_metadata(metadata, published):
+    caption = metadata.get('cover_caption', '')
+    if not isinstance(caption, str) or len(caption) > 2000:
+        raise ValueError('封面圖說請填寫 2000 字內的文字')
+    version = metadata.get('blocks_version', 1)
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError('文章正文版本不受支援')
+    if version == 1:
+        return None
+    blocks = metadata.get('blocks', [])
+    if not isinstance(blocks, list) or len(blocks) > 500:
+        raise ValueError('文章正文區塊格式不正確')
+    has_text = _guide_v2_blocks_have_text(blocks)
+    if published and any(block['type'] == 'image' and not block.get('src', '').strip() for block in blocks):
+        raise ValueError('公開前請填寫每張圖片的網址，或移除空白圖片')
+    return has_text
 
 
 def validate_guide_article(data, instance=None):
@@ -107,8 +204,12 @@ def validate_guide_article(data, instance=None):
     if mode not in ('internal', 'external'):
         raise ValueError('請選擇本站文章或連結既有文章')
     metadata['article_mode'] = mode
+    published = value('status', 'draft') == 'active'
     has_text = bool(value('body').strip())
-    if 'blocks' in metadata:
+    rich_text = validate_guide_block_metadata(metadata, published and mode == 'internal')
+    if rich_text is not None:
+        has_text = rich_text
+    elif 'blocks' in metadata:
         blocks = metadata['blocks']
         if not isinstance(blocks, list) or len(blocks) > 500:
             raise ValueError('文章正文區塊格式不正確')
@@ -131,18 +232,18 @@ def validate_guide_article(data, instance=None):
                 if not safe_article_url(block.get('src','')):
                     raise ValueError('文章圖片請使用完整http/https網址或站內路徑')
     if 'article' in metadata:
-        validate_article_metadata(metadata, value('status','draft') == 'active' and mode == 'internal')
-        has_text = bool(re.sub(r'<[^>]+>', '', metadata['article'].get('html','')).strip())
+        validate_article_metadata(metadata, published and mode == 'internal')
+        has_text = bool(rich_text) or bool(re.sub(r'<[^>]+>', '', metadata['article'].get('html','')).strip())
     if not safe_article_url(value('image_url')) or not safe_article_url(value('link_url')):
         raise ValueError('封面與文章連結請使用完整http/https網址或站內路徑')
-    if value('status', 'draft') == 'active':
+    if published:
         if not value('title').strip() or not metadata['category']:
             raise ValueError('公開前請填寫文章標題並選擇分類')
         if mode == 'internal' and not has_text:
             raise ValueError('公開前請至少填寫一段文章內文')
         if mode == 'external' and not value('link_url').strip():
             raise ValueError('請填寫既有文章的連結網址')
-        if mode == 'internal' and any(block.get('type') == 'image' and not block.get('src','').strip() for block in metadata.get('blocks', [])):
+        if mode == 'internal' and rich_text is None and any(block.get('type') == 'image' and not block.get('src','').strip() for block in metadata.get('blocks', [])):
             raise ValueError('公開前請填寫每張圖片的網址，或移除空白圖片')
     return metadata
 

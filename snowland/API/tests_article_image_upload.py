@@ -1,0 +1,111 @@
+from io import BytesIO
+from unittest.mock import patch
+
+from botocore.exceptions import ClientError
+from django.contrib.auth.models import User
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import TestCase, override_settings
+from PIL import Image
+from rest_framework.test import APIClient
+
+from Client.models import Client, SiteContent
+from Control.models import TenantStaffMembership
+
+
+@override_settings(ARTICLE_IMAGE_BUCKET='article-test', COACH_PHOTO_BUCKET='coach-test',
+                   ARTICLE_IMAGE_REGION='ap-northeast-1', ARTICLE_IMAGE_PUBLIC_BASE_URL='',
+                   COACH_PHOTO_MAX_BYTES=5 * 1024 * 1024)
+class ArticleImageUploadTests(TestCase):
+    def setUp(self):
+        self.tenant = Client.objects.create(name='SnowLand', internal_code='snowland')
+        self.other = Client.objects.create(name='Other', internal_code='other')
+        self.api = APIClient()
+        self.login_as_editor('site_guides')
+        self.config_url = '/api/admin/snowland/site-content/article-image-config/'
+        self.upload_url = '/api/admin/snowland/site-content/upload-article-image/'
+
+    def login_as_editor(self, permission):
+        user = User.objects.create_user(f'article-{permission}')
+        TenantStaffMembership.objects.create(user=user, client=self.tenant, is_manager=True,
+                                             role='web_editor', all_campuses=True, admin_permissions=[permission])
+        self.api.force_authenticate(user)
+
+    def picture(self, kind='PNG'):
+        buffer = BytesIO()
+        Image.new('RGB', (12, 12)).save(buffer, kind)
+        return SimpleUploadedFile('wrong-extension.txt', buffer.getvalue(), 'text/plain')
+
+    @patch('API.article_image_storage.boto3.client')
+    def test_images_use_detected_type_and_tenant_key_without_writing_article(self, s3):
+        def check_body(**put):
+            self.assertEqual(put['Body'].tell(), 0)
+
+        s3.return_value.put_object.side_effect = check_body
+        for kind, suffix, content_type in [('PNG', 'png', 'image/png'), ('WEBP', 'webp', 'image/webp'), ('JPEG', 'jpg', 'image/jpeg')]:
+            with self.subTest(kind=kind):
+                response = self.api.post(self.upload_url, {'image': self.picture(kind), 'tenant_id': self.other.pk}, format='multipart')
+                self.assertEqual(response.status_code, 200, response.data)
+                put = s3.return_value.put_object.call_args.kwargs
+                self.assertEqual(put['Bucket'], 'article-test')
+                self.assertEqual(put['ContentType'], content_type)
+                self.assertRegex(put['Key'], rf'^article-images/{self.tenant.pk}/[a-f0-9]{{32}}\.{suffix}$')
+                self.assertEqual(response.data['data']['url'], f'https://article-test.s3.ap-northeast-1.amazonaws.com/{put["Key"]}')
+        self.assertFalse(SiteContent.objects.exists())
+
+    @patch('API.article_image_storage.boto3.client')
+    def test_unrelated_permissions_and_foreign_tenants_cannot_upload(self, s3):
+        self.assertEqual(self.api.get(self.config_url).status_code, 200)
+        foreign = self.api.post(self.upload_url.replace('/snowland/', '/other/'), {'image': self.picture()}, format='multipart')
+        self.assertEqual(foreign.status_code, 403, foreign.data)
+        self.login_as_editor('site_coaches')
+        self.assertEqual(self.api.get(self.config_url).status_code, 403)
+        self.assertEqual(self.api.post(self.upload_url, {'image': self.picture()}, format='multipart').status_code, 403)
+        s3.assert_not_called()
+
+    @patch('API.article_image_storage.boto3.client')
+    def test_rejects_missing_bogus_unsupported_truncated_and_oversize_images(self, s3):
+        invalid = [None, SimpleUploadedFile('fake.png', b'<svg/>', 'image/png'), self.picture('GIF'),
+                   SimpleUploadedFile('truncated.png', self.picture().read()[:60], 'image/png'),
+                   SimpleUploadedFile('huge.jpg', b'0' * (5 * 1024 * 1024 + 1), 'image/jpeg')]
+        for image in invalid:
+            response = self.api.post(self.upload_url, {'image': image} if image else {}, format='multipart')
+            self.assertEqual(response.status_code, 400, response.data)
+            self.assertTrue(response.data['msg'])
+        s3.assert_not_called()
+
+    @override_settings(ARTICLE_IMAGE_BUCKET='', ARTICLE_IMAGE_PUBLIC_BASE_URL='https://cdn.example.test/images/',
+                       COACH_PHOTO_PREFIX='coach-photos', COACH_PHOTO_MAX_BYTES=1024 * 1024)
+    @patch('API.article_image_storage.boto3.client')
+    def test_bucket_fallback_uses_dedicated_key_and_optional_public_base(self, s3):
+        self.assertEqual(self.api.get(self.config_url).data['data']['max_bytes'], 1024 * 1024)
+        response = self.api.post(self.upload_url, {'image': self.picture()}, format='multipart')
+        self.assertEqual(response.status_code, 200, response.data)
+        put = s3.return_value.put_object.call_args.kwargs
+        self.assertEqual(put['Bucket'], 'coach-test')
+        self.assertTrue(put['Key'].startswith(f'article-images/{self.tenant.pk}/'))
+        self.assertEqual(response.data['data']['url'], f'https://cdn.example.test/images/{put["Key"]}')
+
+    @override_settings(ARTICLE_IMAGE_BUCKET='', COACH_PHOTO_BUCKET='')
+    @patch('API.article_image_storage.boto3.client')
+    def test_unconfigured_upload_leaves_manual_urls_working(self, s3):
+        config = self.api.get(self.config_url).data['data']
+        self.assertFalse(config['enabled'])
+        self.assertIn('貼上圖片網址', config['message'])
+        response = self.api.post(self.upload_url, {'image': self.picture()}, format='multipart')
+        self.assertEqual(response.status_code, 503, response.data)
+        self.assertIn('貼上圖片網址', response.data['msg'])
+        s3.assert_not_called()
+        manual = self.api.post('/api/admin/snowland/site-content/', {
+            'location_key': 'guides.articles', 'content_type': 'article', 'image_url': 'https://example.test/cover.png',
+            'metadata': {'blocks_version': 2, 'blocks': [{'id': 'image', 'type': 'image', 'src': '/inside.png'}]},
+        }, format='json')
+        self.assertEqual(manual.status_code, 201, manual.data)
+
+    @patch('API.article_image_storage.boto3.client')
+    def test_storage_failure_explains_how_to_continue(self, s3):
+        s3.return_value.put_object.side_effect = ClientError({'Error': {'Code': 'AccessDenied'}}, 'PutObject')
+        with self.assertLogs('API.article_image_storage', level='ERROR'):
+            response = self.api.post(self.upload_url, {'image': self.picture()}, format='multipart')
+        self.assertEqual(response.status_code, 503, response.data)
+        self.assertIn('貼上圖片網址', response.data['msg'])
+        self.assertNotIn('AccessDenied', response.data['msg'])
