@@ -119,6 +119,7 @@ from booking.coach_pre_course_summary import (
 
 from .finance_visibility import with_archived_lines
 from .insurance_list_timing import InsuranceListTiming, RESPONSE_HEADER as INSURANCE_TIMING_HEADER, ROUTE as INSURANCE_LIST_ROUTE
+from .payroll_display import PayrollConsoleStatementSerializer
 from .admin_serializers import (
     BookingClosureAdminSerializer,
     SiteContentAdminSerializer,
@@ -276,8 +277,12 @@ class IsTenantManager(IsAuthenticated):
             allowed = (*allowed, permission_key)
         if request.method in SAFE_METHODS and allowed:
             allowed = (*allowed, *getattr(view, 'read_permission_keys', ()))
-        if allowed and not set(allowed).intersection(get_user_admin_permissions(request.user, tenant)):
-            return False
+        if allowed:
+            permissions = frozenset(get_user_admin_permissions(request.user, tenant))
+            if not permissions.intersection(allowed):
+                return False
+            request.tenant_admin_permissions = permissions
+        request.tenant_staff_profile = profile
         return _resolve_campus_scope(request, tenant)
 
 
@@ -2731,8 +2736,7 @@ class OrderAdminViewSet(ModelViewSet):
                 and order_source_override_enabled(request.tenant)
             ):
                 detail['marketing_source_options'] = _get_booking_form_options(request.tenant)['referral_source_options']
-        if referral_fees.can_manage_referrals(request):
-            detail['referral'] = referral_fees.order_referral_data(self._order_scope(), instance)
+        detail.update(referral_fees.order_detail_fields(request, self._order_scope(), instance))
         if (not is_campus_viewer and not instance.is_test
                 and user_has_admin_permission(request.user, 'order_payments', request.tenant)):
             detail['older_unrejected_transfer_reports'] = [
@@ -5230,7 +5234,7 @@ class StaffIncentiveRuleAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
 
 class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
-    serializer_class = PayrollStatementAdminSerializer
+    serializer_class = PayrollConsoleStatementSerializer
     permission_classes = [IsTenantManager]
     permission_key = 'payroll_statements'
 
@@ -5270,7 +5274,7 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
     def get_queryset(self):
         statements = with_archived_lines(PayrollStatement.objects.live(), PayrollLine)
-        qs = statements.filter(coach__client=self.request.tenant).select_related('coach', 'campus').prefetch_related('lines')
+        qs = statements.filter(coach__client=self.request.tenant, campus__client=self.request.tenant).select_related('coach', 'campus')
         if _campus_ids(self.request) and (
             not self.request.can_view_all_campuses or self.request.selected_campus_id is not None
         ):
@@ -5352,25 +5356,67 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
     @action(detail=False, methods=['post'])
     def calculate(self, request, *args, **kwargs):
-        from Coach.payroll import calculate_payroll_statement, coach_referral_orders, eligible_referral_coaches
+        from .payroll_batches import calculate_payroll_item
+
+        allow_empty_draft = request.data.get('allow_empty_draft') is True
+        if 'allow_empty_draft' in request.data and (
+            not allow_empty_draft or set(request.data) != {'coach', 'campus', 'period_start', 'period_end', 'allow_empty_draft'}
+        ):
+            raise ValidationError('只能在單一教練的請求中明確確認開立空白草稿')
+
         try:
             coach = Coach.objects.get(pk=request.data.get('coach'), client=request.tenant)
             campus = Campus.objects.get(pk=request.data.get('campus'), client=request.tenant)
-            if campus.id not in _campus_ids(request):
+            if campus.pk not in _campus_ids(request):
                 raise PermissionDenied('不能結算其他校區')
             period_start = datetime.strptime(request.data.get('period_start', ''), '%Y-%m-%d').date()
             period_end = datetime.strptime(request.data.get('period_end', ''), '%Y-%m-%d').date()
             if period_end < period_start:
                 raise ValueError('結束日不能早於開始日')
-            if not coach.campuses.filter(pk=campus.id).exists() and not (
-                eligible_referral_coaches(request.tenant).filter(pk=coach.pk).exists()
-                and coach_referral_orders(coach, campus, period_start, period_end).exists()
-            ):
-                raise ValueError('教練未被指派到此校區，且本期無可結算的介紹訂單')
-            statement = calculate_payroll_statement(coach=coach, campus=campus, period_start=period_start, period_end=period_end)
         except (Coach.DoesNotExist, Campus.DoesNotExist, TypeError, ValueError) as exc:
             return Response({'code': 400, 'msg': str(exc) or '請檢查教練、校區與日期'}, status=400)
+
+        result, saved_id = calculate_payroll_item(campus, {
+            'mode': 'coaches', 'period_start': period_start, 'period_end': period_end,
+        }, coach.pk, allow_empty_draft=allow_empty_draft)
+        if saved_id is None:
+            return Response({'code': 400, 'msg': result['reason']}, status=400)
+        statement = self.get_queryset().get(pk=saved_id)
         return Response({'code': 200, 'msg': '薪資已計算', 'data': self.get_serializer(statement).data})
+
+    @action(detail=False, methods=['get'], url_path='batch-candidates')
+    def batch_candidates(self, request, *args, **kwargs):
+        from .payroll_batches import PayrollBatchInput, payroll_preview
+
+        payload = PayrollBatchInput(data={
+            'mode': 'campus', 'campus': request.query_params.get('campus'),
+            'period_start': request.query_params.get('period_start'),
+            'period_end': request.query_params.get('period_end'),
+        })
+        payload.is_valid(raise_exception=True)
+        window = payload.validated_data
+        campus = get_object_or_404(Campus.objects.filter(client=request.tenant), pk=window['campus'])
+        if campus.pk not in _campus_ids(request):
+            raise PermissionDenied('不能結算其他校區')
+        preview = payroll_preview(campus, window['period_start'], window['period_end'])
+        return Response({'code': 200, 'data': preview})
+
+    @action(detail=False, methods=['post'], url_path='batch-calculate')
+    def batch_calculate(self, request, *args, **kwargs):
+        from .payroll_batches import PayrollBatchInput, calculate_payroll_batch
+
+        payload = PayrollBatchInput(data=request.data)
+        payload.is_valid(raise_exception=True)
+        selection = payload.validated_data
+        campus = get_object_or_404(Campus.objects.filter(client=request.tenant), pk=selection['campus'])
+        if campus.pk not in _campus_ids(request):
+            raise PermissionDenied('不能結算其他校區')
+
+        results, saved_ids = calculate_payroll_batch(campus, selection)
+        statements = self.get_queryset().filter(pk__in=saved_ids)
+        return Response({
+            'code': 200, 'data': {'results': results, 'statements': self.get_serializer(statements, many=True).data},
+        })
 
 
 class CoachPayrollViewSet(PayrollCsrfMixin, ReadOnlyModelViewSet):
