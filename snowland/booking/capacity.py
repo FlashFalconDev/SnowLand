@@ -4,7 +4,6 @@ import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass, asdict, replace
 from datetime import date, datetime, time
-from itertools import chain
 
 from django.db.models import Count, Exists, OuterRef, Q, Subquery
 from django.db.models.functions import Coalesce
@@ -300,40 +299,6 @@ class PrivateCoachAvailability:
         overlapping = {rid for rid, d, s, e in self.unassigned_bookings if d == day and s < end and e > start}
         taken += len(overlapping) + sum(1 for d, s, e in self.unassigned_holds if d == day and s < end and e > start)
         return len(self.pool) - taken
-
-
-def floating_capacity_slots(tenant, intervals, *, exclude_staff_link_id=None):
-    """Template pools with existing reservations or holds that may still need a coach."""
-    slots_by_date = defaultdict(list)
-    for day, start, end in intervals:
-        slots_by_date[day].append((start, end))
-    bookings = exclude_released_payments(Booking.objects.live().filter(
-        date__in=slots_by_date, reservation__group__client=tenant,
-        reservation__shared_course_class__isnull=True,
-    ).exclude(reservation__status__in=('cancelled', 'deleted'))).exclude(
-        pk__in=coach_occupancy_bookings().values('pk'),
-    ).annotate(pool_template=Coalesce('course_template_id', 'reservation__course_template_id'))
-    holds = active_staff_link_holds(client_id=tenant.pk).exclude(
-        staff_link_id=exclude_staff_link_id,
-    ).filter(date__in=slots_by_date)
-    rows = chain(
-        bookings.order_by().values_list('pool_template', 'reservation__resort_id', 'date', 'start_time', 'end_time'),
-        holds.order_by().values_list('course_template_id', 'resort_id', 'date', 'start_time', 'end_time'),
-    )
-    affected = {
-        (template_id, resort_id, day, start, end) for template_id, resort_id, day, start, end in rows
-        if template_id and resort_id and any(
-            other_start < end and other_end > start for other_start, other_end in slots_by_date[day]
-        )
-    }
-    templates = CourseTemplate.objects.filter(
-        course_type__category__client=tenant, shared_class_enabled=False,
-    ).select_related('course_type__category').in_bulk({row[0] for row in affected})
-    result = defaultdict(set)
-    for template_id, resort_id, day, start, end in affected:
-        if template_id in templates:
-            result[templates[template_id], resort_id].add((day, start, end))
-    return result
 
 
 def slot_reason(slot, code, message, *, occupied=None, capacity=None):

@@ -5,25 +5,28 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from django.contrib.auth import get_user_model
-from django.db import connections
+from django.db import connection, connections
 from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, CoachResort
 from Resorts.models import Resorts
+from booking.assessment import COACH_DRAFT_KEY
 from booking.capacity import Slot, held_coach_slots
 from booking.designated_coach_transfer import CoachTransferPlanner
 from booking.email_dispatch import AutomaticEmailSender, EmailOnlySender
 from booking.loyalty import DEFAULT_RULES
 from booking.models import (
-    Booking, CheckoutSubmission, MemberLoyaltyAccount, MemberLoyaltyEntry, MemberLoyaltyPolicy,
+    Booking, CheckoutSubmission, CourseEvaluation, MemberDetail, MemberLoyaltyAccount, MemberLoyaltyEntry, MemberLoyaltyPolicy,
     NotificationDelivery, NotificationTemplate,
     OrderRevision, Payment, Reservation, ReservationGroup, StaffBookingLink, StaffLinkCoachHold,
 )
-from booking.schedule_publication import movable_assignments
+from booking.schedule_publication import GROUP_DETAILS_DISCLOSED, movable_assignments
 from booking.scheduler import manual_assignment_occupancy
 from booking.staff_link_holds import create_holds
+from booking.tasks import auto_cancel_unpaid_reservations
 
 from .tests_staff_link_capacity_holds import StaffHoldFixture
 
@@ -212,7 +215,7 @@ class DesignatedCoachTransferTests(TransferFixture, TestCase):
         self.assertEqual(list(held_coach_slots(client_id=self.tenant.pk)), [])
         self.assertEqual(self.checkout(self.checkout_body(link=link)).status_code, 409)
 
-    def test_hold_expiry_stays_inside_publication_and_replacing_a_version_releases_it(self):
+    def test_hold_expiry_stays_inside_publication_and_hq_can_release_with_an_edit(self):
         cutoff = timezone.now() + timedelta(hours=4)
         Reservation.objects.filter(pk=self.original.pk).update(assignment_unpublished_until=cutoff)
         link = self.take_hold(cart=self.designated_cart())
@@ -225,7 +228,7 @@ class DesignatedCoachTransferTests(TransferFixture, TestCase):
         self.assertEqual(link.capacity_holds.get().expires_at, cutoff)
 
         edited = api.patch(detail, {
-            'snapshot_version': link.snapshot_version, 'cart_snapshot': self.cart_for(self.day),
+            'snapshot_version': link.snapshot_version, 'cart_snapshot': self.cart_for(self.day), 'hold_capacity': False,
         }, format='json')
         self.assertEqual(edited.status_code, 200, edited.data)
         self.assertEqual(list(held_coach_slots(client_id=self.tenant.pk)), [])
@@ -292,7 +295,7 @@ class DesignatedCoachTransferTests(TransferFixture, TestCase):
         self.assertEqual(list(held_coach_slots(client_id=self.tenant.pk)), [])
         self.assertEqual(link.capacity_holds.filter(converted_at__isnull=False).count(), 2)
 
-    def test_claimed_notice_invalidates_a_held_transfer_without_consuming_the_link(self):
+    def test_claimed_payment_notice_without_group_information_preserves_the_held_transfer(self):
         link = self.take_hold(cart=self.designated_cart())
         template = NotificationTemplate.objects.create(
             client=self.tenant, name='付款完成信', event='payment_confirmed', channel='email', body='fixture',
@@ -301,11 +304,12 @@ class DesignatedCoachTransferTests(TransferFixture, TestCase):
             template=template, group=self.original.group, recipient='old@example.test',
             scheduled_at=timezone.now(), status='sending',
         )
-        self.assertEqual(self.checkout(self.checkout_body(link=link)).status_code, 409)
+        response = self.checkout(self.checkout_body(link=link))
+        self.assertEqual(response.status_code, 200, response.data)
         link.refresh_from_db()
         self.original.refresh_from_db()
-        self.assertIsNone(link.used_at)
-        self.assertEqual(self.original.preferred_coach_id, self.scheduled_coach.pk)
+        self.assertIsNotNone(link.used_at)
+        self.assertEqual(self.original.preferred_coach_id, self.replacement.pk)
 
     def test_transfer_with_cookie_auth_requires_csrf_and_staff_resolution_sets_a_cookie(self):
         link = self.take_hold(cart=self.designated_cart())
@@ -322,6 +326,297 @@ class DesignatedCoachTransferTests(TransferFixture, TestCase):
             self.checkout_url, body, format='json', HTTP_X_CSRFTOKEN=client.cookies['csrftoken'].value,
         )
         self.assertEqual(success.status_code, 200, success.data)
+
+
+class DesignatedCoachTransferReviewTests(TransferFixture, TestCase):
+    def assertHeldCheckoutWithoutTransfer(self, link):
+        self.assertIn(self.scheduled_coach.pk, [row['pk'] for row in self.roster(link=link)])
+        slot = self.slots(coach_id=self.scheduled_coach.pk, staff_link=str(link.token))
+        self.assertFalse(slot.get('is_coach_occupied', False), slot)
+        self.assertFalse(slot['is_full'], slot)
+        response = self.checkout(self.checkout_body(link=link))
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.data['requires_payment'])
+        self.original.refresh_from_db()
+        self.assertEqual(self.original.preferred_coach_id, self.scheduled_coach.pk)
+        self.assertFalse(self.original.group.revisions.exists())
+        self.assertEqual(list(held_coach_slots(client_id=self.tenant.pk)), [])
+
+    def test_hold_converts_without_transfer_after_original_payment_expires(self):
+        payment = Payment.objects.create(reservation_group=self.original.group, user=self.old_member, status='unpaid',
+                                         expires_at=timezone.now() + timedelta(hours=2))
+        link = self.take_hold(cart=self.designated_cart())
+        Payment.objects.filter(pk=payment.pk).update(expires_at=timezone.now() - timedelta(minutes=1))
+        auto_cancel_unpaid_reservations()
+        self.assertHeldCheckoutWithoutTransfer(link)
+
+    def test_hold_converts_without_transfer_after_original_is_cancelled(self):
+        link = self.take_hold(cart=self.designated_cart())
+        Reservation.objects.filter(pk=self.original.pk).update(status='cancelled')
+        self.assertHeldCheckoutWithoutTransfer(link)
+
+    def test_hold_converts_without_transfer_after_original_moves_off_the_held_slot(self):
+        link = self.take_hold(cart=self.designated_cart())
+        self.original.bookings.filter(date=self.day).update(date=self.day + timedelta(days=5))
+        self.assertHeldCheckoutWithoutTransfer(link)
+
+    def test_ordinary_hold_on_a_free_coach_still_converts(self):
+        Reservation.objects.filter(pk=self.original.pk).update(status='cancelled')
+        self.assertHeldCheckoutWithoutTransfer(self.take_hold(cart=self.designated_cart()))
+
+    def test_branch_manager_edits_preserve_held_resources_and_cannot_replace_them(self):
+        manager = self.api_for(self.manager('booking-links-manager', self.campus))
+        hq = self.api_for(self.hq)
+        for coach, other in ((self.replacement, self.scheduled_coach), (self.scheduled_coach, self.replacement)):
+            with self.subTest(coach=coach.pk):
+                link = self.take_hold(cart=self.designated_cart(coach))
+                original = list(held_coach_slots(client_id=self.tenant.pk))
+                url = f'{self.list_url}{link.pk}/'
+                for cart in (self.designated_cart(coach, self.day + timedelta(days=9)), self.designated_cart(other)):
+                    response = manager.patch(url, {'cart_snapshot': cart, 'snapshot_version': link.snapshot_version}, format='json')
+                    self.assertEqual(response.status_code, 400, response.data)
+                cart = self.designated_cart(coach)
+                cart[0]['peopleCount'] = 2
+                same_slot = manager.patch(url, {'cart_snapshot': cart, 'snapshot_version': link.snapshot_version}, format='json')
+                self.assertEqual(same_slot.status_code, 200, same_slot.data)
+                self.assertCountEqual(held_coach_slots(client_id=self.tenant.pk), original)
+                self.assertEqual(manager.post(f'{url}release-hold/').status_code, 403)
+                self.assertEqual(hq.post(f'{url}release-hold/').status_code, 200)
+
+    def test_unassigned_english_order_keeps_its_only_qualified_coach(self):
+        Coach.objects.filter(pk=self.replacement.pk).update(languages=['zh', 'en'])
+        waiting = self.original_reservation(None, days=(self.day,))
+        Reservation.objects.filter(pk=waiting.pk).update(language='en', status='manual_assignment_needed')
+        waiting.bookings.update(is_scheduled=False)
+        self.assertNotIn(self.scheduled_coach.pk, [row['pk'] for row in self.roster()])
+        self.assertEqual(self.checkout().status_code, 409)
+        third = self.add_coach('中文接手教練')
+        self.assertIn(self.scheduled_coach.pk, [row['pk'] for row in self.roster()])
+        accepted = self.checkout()
+        self.assertEqual(accepted.status_code, 200, accepted.data)
+        self.original.refresh_from_db()
+        self.assertEqual(self.original.preferred_coach_id, third.pk)
+
+    def test_unnamed_english_hold_keeps_its_only_qualified_coach_and_can_convert(self):
+        Coach.objects.filter(pk=self.replacement.pk).update(languages=['zh', 'en'])
+        cart = self.cart_for(self.day)
+        cart[0]['language'] = 'en'
+        held = self.take_hold(cart=cart)
+        third = self.add_coach('中文接手教練')
+        accepted = self.checkout()
+        self.assertEqual(accepted.status_code, 200, accepted.data)
+        self.original.refresh_from_db()
+        self.assertEqual(self.original.preferred_coach_id, third.pk)
+        converted = self.checkout(self.checkout_body(link=held))
+        self.assertEqual(converted.status_code, 200, converted.data)
+        self.assertTrue(converted.data['requires_payment'])
+
+    def test_waiting_order_keeps_its_only_coach_after_ability_and_rejections(self):
+        third = self.add_coach('不合程度的接手教練')
+        fourth = self.add_coach('被拒絕的接手教練')
+        advanced = CoachCourseLevel._meta.get_field('ability_levels').choices[-1][0]
+        CoachCourseLevel.objects.filter(coach__in=[self.replacement, fourth]).update(ability_levels=[advanced])
+        waiting = self.original_reservation(None, days=(self.day,))
+        Reservation.objects.filter(pk=waiting.pk).update(max_ability_level=advanced, status='manual_assignment_needed')
+        waiting.rejected_coaches.add(fourth)
+        waiting.bookings.update(is_scheduled=False)
+        accepted = self.checkout()
+        self.assertEqual(accepted.status_code, 200, accepted.data)
+        self.original.refresh_from_db()
+        self.assertNotEqual(self.original.preferred_coach_id, self.replacement.pk)
+        self.assertIn(self.original.preferred_coach_id, {third.pk, fourth.pk})
+
+    def test_preexisting_unstaffable_demand_does_not_block_transfer(self):
+        self.add_coach('額外中文教練')
+        waiting = self.original_reservation(None, days=(self.day,))
+        Reservation.objects.filter(pk=waiting.pk).update(language='en', status='manual_assignment_needed')
+        waiting.bookings.update(is_scheduled=False)
+        accepted = self.checkout()
+        self.assertEqual(accepted.status_code, 200, accepted.data)
+
+    def test_ordinary_designation_does_not_apply_transfer_rules_to_waiting_english_holds(self):
+        Reservation.objects.filter(pk=self.original.pk).update(status='cancelled')
+        Coach.objects.filter(pk=self.replacement.pk).update(languages=['zh', 'en'])
+        cart = self.cart_for(self.day)
+        cart[0]['language'] = 'en'
+        self.take_hold(cart=cart)
+        result = self.checkout(self.checkout_body(self.replacement))
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertFalse(self.original.group.revisions.exists())
+
+    def test_publication_cutoff_and_protected_original_states_still_block(self):
+        deadline = self.original.assignment_unpublished_until
+        for changes in (
+            {'status': 'completed'}, {'status': 'form_filled'}, {'status': 'pending_coach_confirmation'},
+            {'assignment_unpublished_until': timezone.now() - timedelta(seconds=1)},
+            {'requires_support_confirmation': True},
+        ):
+            with self.subTest(changes=changes):
+                values = {'status': 'auto_assigned', 'assignment_unpublished_until': deadline, 'requires_support_confirmation': False}
+                Reservation.objects.filter(pk=self.original.pk).update(**(values | changes))
+                self.assertNotIn(self.scheduled_coach.pk, [row['pk'] for row in self.roster()])
+                self.assertEqual(self.checkout().status_code, 409)
+        Reservation.objects.filter(pk=self.original.pk).update(requires_support_confirmation=False)
+        self.original.bookings.filter(date=self.next_day).update(date=timezone.localdate() + timedelta(days=1))
+        self.assertEqual(self.checkout().status_code, 409)
+
+    def test_cancelled_order_cannot_replay_as_payable(self):
+        body = self.checkout_body()
+        first = self.checkout(body)
+        self.assertEqual(first.status_code, 200, first.data)
+        Reservation.objects.filter(group_id__in=first.data['reservation_group_ids']).update(status='cancelled')
+        repeated = self.checkout(body)
+        self.assertEqual(repeated.status_code, 409, repeated.data)
+        self.assertEqual(repeated.data['code'], 'checkout_order_unavailable')
+        self.assertNotIn('payment_url', repeated.data)
+        self.assertEqual(CheckoutSubmission.objects.count(), 1)
+
+    def test_scheduling_failed_response_can_be_replayed(self):
+        Reservation.objects.filter(pk=self.original.pk).update(status='cancelled')
+        body = self.checkout_body()
+        body['cart'] = self.cart_for(self.day)
+        body['cart'][0].pop('totalPrice', None)
+        body['cart'][0]['language'] = 'en'
+        first = self.checkout(body)
+        self.assertEqual(first.status_code, 200, first.data)
+        self.assertTrue(first.data['scheduling_failed'])
+        self.assertEqual(self.checkout(body).data, first.data)
+
+    def test_unsubmitted_draft_follows_the_original_lessons_to_the_new_coach(self):
+        draft = CourseEvaluation.objects.create(
+            booking=self.original.bookings.first(), member=MemberDetail.objects.create(reservation=self.original),
+            coach=self.scheduled_coach, coach_assessment={COACH_DRAFT_KEY: True},
+        )
+        result = self.checkout()
+        self.assertEqual(result.status_code, 200, result.data)
+        draft.refresh_from_db()
+        self.assertEqual(draft.coach_id, self.replacement.pk)
+
+    def test_calendar_lists_replacement_hold_on_a_day_outside_the_parent_hold(self):
+        link = self.take_hold(cart=self.designated_cart())
+        day = self.next_day.isoformat()
+        calendar = '/api/admin/snowland/bookings/'
+        params = {'start': day, 'end': day}
+        api = self.api_for(self.hq)
+        response = api.get(calendar, params)
+        self.assertEqual(response.status_code, 200, response.data)
+        rows = response.data['data']['holds']
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual(rows[0]['kind'], 'coach_transfer')
+        self.assertEqual(rows[0]['coaches'], [{'id': self.replacement.pk, 'name': self.replacement.name}])
+        self.assertEqual(rows[0]['date'], day)
+        self.assertEqual(api.post(f'{self.list_url}{link.pk}/release-hold/').status_code, 200)
+        self.assertEqual(api.get(calendar, params).data['data']['holds'], [])
+
+    def test_calendar_and_roster_query_counts_do_not_grow_with_possible_transfers(self):
+        calendar = f'/booking/snowland/api/course-templates/{self.template.pk}/available-dates/'
+        month = (timezone.localdate().replace(day=1) + timedelta(days=62)).replace(day=1)
+        params = {'month': month.strftime('%Y-%m'), 'resort': self.resort.name, 'coach_id': self.scheduled_coach.pk}
+        api = self.api_for(self.member)
+        calendar_counts = []
+        for days in (0, 7, 28):
+            Reservation.objects.all().update(status='cancelled')
+            for offset in range(days):
+                self.original_reservation(self.scheduled_coach, days=(month + timedelta(days=offset),))
+            with CaptureQueriesContext(connection) as queries:
+                response = api.get(calendar, params)
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertIn(month.isoformat(), response.data['available_dates'])
+            calendar_counts.append(len(queries))
+        self.assertEqual(calendar_counts, [calendar_counts[0]] * 3)
+
+        roster_counts = []
+        movable = [self.scheduled_coach]
+        for count in (1, 5, 10):
+            while len(movable) < count:
+                movable.append(self.add_coach(f'自動排課教練 {len(movable)}'))
+                self.add_coach(f'空檔教練 {len(movable)}')
+            Reservation.objects.all().update(status='cancelled')
+            for coach in movable:
+                self.original_reservation(coach, days=(self.day,))
+            with CaptureQueriesContext(connection) as queries:
+                roster = {row['pk'] for row in self.roster()}
+            self.assertTrue({coach.pk for coach in movable} <= roster)
+            roster_counts.append(len(queries))
+        self.assertEqual(roster_counts, [roster_counts[0]] * 3)
+
+
+class DesignatedCoachTransferNotificationTests(TransferFixture, TestCase):
+    def notification(self, event, *, status='sent', body='', channel='email', payload=None):
+        template = NotificationTemplate.objects.create(
+            client=self.tenant, name=event, event=event, channel=channel, body=body,
+        )
+        now = timezone.now()
+        return NotificationDelivery.objects.create(
+            template=template, group=self.original.group, recipient='old@example.test', status=status,
+            scheduled_at=now, sent_at=now if status == 'sent' else None, payload=payload or {},
+        )
+
+    def test_sent_order_payment_and_mirrored_notices_allow_transfer_without_resending(self):
+        order = self.notification('order_created')
+        paid = self.notification('payment_confirmed')
+        for notice in (order, paid):
+            NotificationDelivery.objects.create(
+                template=notice.template, group=notice.group, recipient=str(self.old_member.pk), scheduled_at=notice.sent_at,
+                sent_at=notice.sent_at, status='sent', payload={'in_app_mirror_of': notice.pk},
+            )
+        self.notification('order_created', status='sending')
+        self.notification('payment_confirmed', status='failed')
+        self.assertFalse(movable_assignments().filter(pk=self.original.pk).exists())
+        self.assertIn(self.scheduled_coach.pk, [row['pk'] for row in self.roster()])
+        before = list(NotificationDelivery.objects.filter(group=self.original.group).order_by('pk').values())
+        result = self.checkout()
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertEqual(before, list(NotificationDelivery.objects.filter(group=self.original.group).order_by('pk').values()))
+
+    def test_manual_course_line_and_current_group_details_still_block(self):
+        for event, channel in (('manual', 'email'), ('pre_course', 'email'), ('order_created', 'line')):
+            with self.subTest(event=event, channel=channel):
+                notice = self.notification(event, channel=channel)
+                self.assertEqual(self.checkout().status_code, 409)
+                notice.delete()
+        for field, value in (('line_group_url', 'https://line.example/group'), ('line_group_qr', 'synthetic.png')):
+            with self.subTest(field=field):
+                ReservationGroup.objects.filter(pk=self.original.group_id).update(**{field: value})
+                self.assertNotIn(self.scheduled_coach.pk, [row['pk'] for row in self.roster()])
+                self.assertEqual(self.checkout().status_code, 409)
+                ReservationGroup.objects.filter(pk=self.original.group_id).update(**{field: ''})
+
+    def test_link_rendered_in_automatic_order_email_still_blocks_after_link_is_removed(self):
+        self.assertSentLinkTreatsOrderAsPublished('order_created')
+
+    def test_link_rendered_in_automatic_payment_email_still_blocks_after_link_is_removed(self):
+        Payment.objects.create(reservation_group=self.original.group, user=self.old_member, status='paid')
+        self.assertSentLinkTreatsOrderAsPublished('payment_confirmed')
+
+    def assertSentLinkTreatsOrderAsPublished(self, event):
+        group_url = 'https://line.example/group'
+        ReservationGroup.objects.filter(pk=self.original.group_id).update(line_group_url=group_url)
+        notice = self.notification(event, status='scheduled', body='群組 {line_group_url}')
+        sender = EmailOnlySender()
+        sender.window_start = notice.scheduled_at - timedelta(minutes=1)
+        sender.only_ids = [notice.pk]
+        with patch('booking.management.commands.process_snowland_jobs.send_tenant_email', return_value=1) as send:
+            self.assertEqual(sender.run(timezone.now())[:2], (1, 0))
+        self.assertIn(group_url, send.call_args.args[0].body)
+        notice.refresh_from_db()
+        self.assertIs(notice.payload[GROUP_DETAILS_DISCLOSED], True)
+        mirror = NotificationDelivery.objects.get(group=notice.group, payload__in_app_mirror_of=notice.pk)
+        self.assertIs(mirror.payload[GROUP_DETAILS_DISCLOSED], True)
+        ReservationGroup.objects.filter(pk=self.original.group_id).update(line_group_url='')
+        self.assertNotIn(self.scheduled_coach.pk, [row['pk'] for row in self.roster()])
+        self.assertEqual(self.checkout().status_code, 409)
+
+    def test_automatic_notice_rendered_without_link_does_not_block(self):
+        notice = self.notification('order_created', status='scheduled', body='群組 {line_group_url}')
+        sender = EmailOnlySender()
+        sender.window_start = notice.scheduled_at - timedelta(minutes=1)
+        sender.only_ids = [notice.pk]
+        with patch('booking.management.commands.process_snowland_jobs.send_tenant_email', return_value=1):
+            self.assertEqual(sender.run(timezone.now())[:2], (1, 0))
+        notice.refresh_from_db()
+        self.assertNotIn(GROUP_DETAILS_DISCLOSED, notice.payload)
+        self.assertEqual(self.checkout().status_code, 200)
 
 
 class DesignatedCoachTransferConcurrencyTests(TransferFixture, TransactionTestCase):
@@ -361,7 +656,8 @@ class DesignatedCoachTransferConcurrencyTests(TransferFixture, TransactionTestCa
         ).count(), 1)
 
     @skipUnlessDBFeature('has_select_for_update')
-    def test_payment_email_claim_between_planning_and_locking_prevents_transfer(self):
+    def test_payment_email_can_send_between_planning_and_locking_without_disrupting_transfer(self):
+        Payment.objects.create(reservation_group=self.original.group, user=self.old_member, status='paid')
         template = NotificationTemplate.objects.create(
             client=self.tenant, name='付款完成信', event='payment_confirmed', channel='email', body='fixture',
         )
@@ -395,12 +691,19 @@ class DesignatedCoachTransferConcurrencyTests(TransferFixture, TransactionTestCa
                 checkout = pool.submit(checkout_in_thread)
                 try:
                     self.assertTrue(first_plan_ready.wait(timeout=15))
-                    self.assertIsNotNone(sender._claim_payment(notice.pk, now, False))
+                    delivery = sender._claim_payment(notice.pk, now, False)
+                    self.assertIsNotNone(delivery)
+                    with patch('booking.management.commands.process_snowland_jobs.send_tenant_email', return_value=1) as send:
+                        self.assertEqual(sender._transmit_payment_email(delivery, now), (1, 0))
+                        send.assert_called_once()
                 finally:
                     claimed.set()
                 result = checkout.result(timeout=20)
 
-        self.assertEqual(result.status_code, 409, result.data)
+        self.assertEqual(result.status_code, 200, result.data)
         self.original.refresh_from_db()
-        self.assertEqual(self.original.preferred_coach_id, self.scheduled_coach.pk)
-        self.assertEqual(ReservationGroup.objects.count(), 1)
+        notice.refresh_from_db()
+        self.assertEqual(self.original.preferred_coach_id, self.replacement.pk)
+        self.assertEqual(notice.status, 'sent')
+        self.assertEqual(NotificationDelivery.objects.filter(group=self.original.group).count(), 2)
+        self.assertEqual(ReservationGroup.objects.count(), 2)

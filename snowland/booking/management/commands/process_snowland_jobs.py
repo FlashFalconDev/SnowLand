@@ -248,6 +248,7 @@ class Command(BaseCommand):
                 bcc = bcc_for(delivery.group.client_id, delivery.template.event, delivery.recipient)
                 if bcc:
                     delivery.payload = {**(delivery.payload or {}), 'bcc': bcc}
+                self._persist_group_disclosure(delivery)
                 delivered = send_inline_group_qr(subject, body, delivery, bcc=bcc)
                 if delivered is None:
                     delivered = send_tenant_email(
@@ -283,32 +284,17 @@ class Command(BaseCommand):
             return 0, 1
 
     def _transmit_payment_email(self, claimed, now):
-        from Client.email_policy import bcc_from_policy
-        from booking.email_dispatch import INELIGIBLE_ERROR
         from booking import payment_confirmation_fields as managed
 
         claim = NotificationDelivery.all_objects.filter(pk=claimed.pk, status='sending', is_deleted=False)
         try:
-            delivery = managed.payment_email_snapshot(claimed.pk, 'sending')
-            if delivery is None:
-                return 0, 0
-            reason = managed.payment_email_ineligible(delivery)
-            if (delivery.group_id != claimed.group_id or delivery.template_id != claimed.template_id
-                    or delivery.recipient != claimed.recipient or delivery.scheduled_at != claimed.scheduled_at
-                    or (delivery.payload or {}).get('payment_confirmed_at_us')
-                    != (claimed.payload or {}).get('payment_confirmed_at_us')
-                    or reason or delivery.group.client_id != claimed.group.client_id):
-                cancelled = claim.update(status='cancelled', error_message=f'{INELIGIBLE_ERROR}:{reason}' if reason else '')
-                if reason in {'order_gone', 'order_cancelled', 'payment_not_paid'}:
-                    self.skipped += cancelled
-                return 0, 0
-            bcc = bcc_from_policy(getattr(delivery.group.client, 'email_policy', None), managed.EVENT, delivery.recipient)
-            delivery._confirmed_customer_name = managed.name_for_handoff(delivery, bcc)
-            subject = self._render(delivery.template.subject, delivery, part='subject')
-            body = self._render(delivery.template.body, delivery)
-            message = EmailMessage(subject or 'SnowLand 通知', body, to=[delivery.recipient], bcc=bcc)
+            prepared = self._prepare_payment_email(claimed, claim)
         except Exception as exc:
             return self._payment_email_failed(claim, claimed, exc)
+        if prepared is None:
+            return 0, 0
+        delivery, subject, body, bcc = prepared
+        message = EmailMessage(subject or 'SnowLand 通知', body, to=[delivery.recipient], bcc=bcc)
 
         # All pre-send work has completed. A concurrent cancellation can win the
         # database update even when the mail server accepts this message.
@@ -343,14 +329,68 @@ class Command(BaseCommand):
                 record_email_failure(claimed.group.client_id, 'payment_confirmed_in_app', exc)
         return 1, 0
 
+    @transaction.atomic
+    def _prepare_payment_email(self, claimed, claim):
+        from Client.email_policy import bcc_from_policy
+        from booking.email_dispatch import INELIGIBLE_ERROR
+        from booking import payment_confirmation_fields as managed
+
+        # Share the order-then-delivery lock order with coach transfer checkout. No SMTP under these locks.
+        ReservationGroup.objects.select_for_update().filter(pk=claimed.group_id).exists()
+        if not claim.select_for_update().exists():
+            return None
+        delivery = managed.payment_email_snapshot(claimed.pk, 'sending')
+        if delivery is None:
+            return None
+        reason = managed.payment_email_ineligible(delivery)
+        if (delivery.group_id != claimed.group_id or delivery.template_id != claimed.template_id
+                or delivery.recipient != claimed.recipient or delivery.scheduled_at != claimed.scheduled_at
+                or (delivery.payload or {}).get('payment_confirmed_at_us')
+                != (claimed.payload or {}).get('payment_confirmed_at_us')
+                or reason or delivery.group.client_id != claimed.group.client_id):
+            cancelled = claim.update(status='cancelled', error_message=f'{INELIGIBLE_ERROR}:{reason}' if reason else '')
+            if reason in {'order_gone', 'order_cancelled', 'payment_not_paid'}:
+                self.skipped += cancelled
+            return None
+        bcc = bcc_from_policy(getattr(delivery.group.client, 'email_policy', None), managed.EVENT, delivery.recipient)
+        delivery._confirmed_customer_name = managed.name_for_handoff(delivery, bcc)
+        subject = self._render(delivery.template.subject, delivery, part='subject')
+        body = self._render(delivery.template.body, delivery)
+        if self._persist_group_disclosure(delivery, queryset=claim):
+            return delivery, subject, body, bcc
+        return None
+
     @staticmethod
     def _payment_email_failed(claim, delivery, exc):
         code = record_email_failure(delivery.group.client_id, 'payment_confirmed', exc)
         return 0, claim.update(status='failed', error_message=code)
 
     @staticmethod
+    def _persist_group_disclosure(delivery, *, queryset=None):
+        from booking.schedule_publication import GROUP_DETAILS_DISCLOSED, PRIVATE_ORDER_EMAIL_EVENTS
+
+        if delivery.template.event in PRIVATE_ORDER_EMAIL_EVENTS and notification_qr_name(delivery):
+            delivery.payload = {**(delivery.payload or {}), GROUP_DETAILS_DISCLOSED: True}
+        if not (delivery.payload or {}).get(GROUP_DETAILS_DISCLOSED):
+            return True
+        if queryset is None:
+            queryset = NotificationDelivery.all_objects.filter(pk=delivery.pk)
+        # Persist before calling the provider, which can accept mail and then lose the response.
+        return queryset.update(payload=delivery.payload)
+
+    @staticmethod
     @transaction.atomic
     def _sync_email_in_app(delivery, subject, body, now):
+        from booking.schedule_publication import GROUP_DETAILS_DISCLOSED, PRIVATE_ORDER_EMAIL_EVENTS
+
+        if delivery.template.event in PRIVATE_ORDER_EMAIL_EVENTS:
+            group = ReservationGroup.objects.select_for_update().filter(pk=delivery.group_id).only(
+                'line_group_url', 'line_group_qr',
+            ).first()
+            if group is None:
+                return
+            delivery.group.line_group_url = group.line_group_url
+            delivery.group.line_group_qr = group.line_group_qr.name
         # The source delivery has been recorded as sent. Keep a separate read state for each account.
         for user_id in email_notification_account_ids(delivery):
             recipient = str(user_id)
@@ -383,6 +423,9 @@ class Command(BaseCommand):
                     'in_app_subject': member_subject or 'SnowLand 通知', 'in_app_body': member_body,
                     'in_app_group_url': delivery.group.line_group_url or '',
                     'in_app_group_qr_name': (delivery.payload or {}).get('in_app_group_qr_name', ''),
+                    **({GROUP_DETAILS_DISCLOSED: True} if delivery.template.event in PRIVATE_ORDER_EMAIL_EVENTS and (
+                        delivery.group.line_group_url or notification_qr_name(delivery) or payload.get(GROUP_DETAILS_DISCLOSED)
+                    ) else {}),
                     **({'audience': 'participant'} if participant else {}),
                 })
 
@@ -415,6 +458,7 @@ class Command(BaseCommand):
     def _render(text, delivery, part='body'):
         from booking import payment_confirmation_fields as managed
         from booking.payment_access import payment_url_for_group
+        from booking.schedule_publication import GROUP_DETAILS_DISCLOSED, PRIVATE_ORDER_EMAIL_EVENTS
 
         payment_url = ''
         if delivery.template.event == 'shared_class_ready':
@@ -447,5 +491,9 @@ class Command(BaseCommand):
             rendered = managed.remove_customer_name(rendered)
             values.pop('customer_name')
         for key, value in values.items():
-            rendered = rendered.replace('{' + key + '}', str(value))
+            token = '{' + key + '}'
+            if (key == 'line_group_url' and value and token in rendered and delivery.template.channel == 'email'
+                    and delivery.template.event in PRIVATE_ORDER_EMAIL_EVENTS):
+                delivery.payload = {**(delivery.payload or {}), GROUP_DETAILS_DISCLOSED: True}
+            rendered = rendered.replace(token, str(value))
         return rendered

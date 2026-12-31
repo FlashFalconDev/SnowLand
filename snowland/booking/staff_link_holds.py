@@ -37,7 +37,7 @@ def hold_conflicts(tenant, slots, *, exclude_staff_link_id=None, transfers=()):
 
 
 def plan_holds(tenant, slots, *, exclude_staff_link_id=None):
-    transfers = lock_and_plan_transfers(tenant, slots, exclude_staff_link_id=exclude_staff_link_id, for_hold=True)
+    transfers = lock_and_plan_transfers(tenant, slots, exclude_staff_link_id=exclude_staff_link_id, for_hold=True) or []
     return hold_conflicts(tenant, slots, exclude_staff_link_id=exclude_staff_link_id, transfers=transfers), transfers
 
 

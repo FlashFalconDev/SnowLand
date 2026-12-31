@@ -12,6 +12,8 @@ from .models import Booking, CourseEvaluation, MemberDetail, NotificationDeliver
 
 TAIPEI = ZoneInfo('Asia/Taipei')
 COACH_PUBLICATION_DAYS = 14
+PRIVATE_ORDER_EMAIL_EVENTS = ('order_created', 'payment_confirmed')
+GROUP_DETAILS_DISCLOSED = 'group_details_disclosed'
 
 
 def visible_assignments(prefix=''):
@@ -64,7 +66,7 @@ def with_course_history(queryset):
     )
 
 
-def movable_assignments(now=None):
+def movable_assignments(now=None, *, ignore_private_order_emails=False):
     now = now or timezone.now()
     cutoff = (now + timedelta(hours=48)).astimezone(TAIPEI)
     lessons = Booking.objects.live().filter(reservation_id=OuterRef('pk'))
@@ -73,9 +75,14 @@ def movable_assignments(now=None):
         | Q(is_scheduled=False) | photo_lessons(),
     )
     # A failed send can have reached the external provider. Include historical rows.
-    published = NotificationDelivery.all_objects.filter(group_id=OuterRef('group_id')).filter(
-        Q(sent_at__isnull=False) | ~Q(status__in=('scheduled', 'cancelled')),
-    )
+    sent_or_attempted = Q(sent_at__isnull=False) | ~Q(status__in=('scheduled', 'cancelled'))
+    published = NotificationDelivery.all_objects.filter(group_id=OuterRef('group_id'))
+    if ignore_private_order_emails:
+        # Email mirrors share their source template, including its event and channel.
+        private_order_email = Q(template__channel='email', template__event__in=PRIVATE_ORDER_EMAIL_EVENTS)
+        disclosed_group = Q(payload__has_key=GROUP_DETAILS_DISCLOSED, **{f'payload__{GROUP_DETAILS_DISCLOSED}': True})
+        sent_or_attempted = (sent_or_attempted & ~private_order_email) | disclosed_group
+    published = published.filter(sent_or_attempted)
     return Reservation.objects.live().filter(
         Exists(lessons), ~Exists(unsafe), ~Exists(published),
         group__client_id__isnull=False, preferred_coach_id__isnull=False,
