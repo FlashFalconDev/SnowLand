@@ -32,9 +32,8 @@ def previous_fee(booking, name):
     return (booking.fee_snapshot.get(name) or 0) if isinstance(booking.fee_snapshot, dict) else 0
 
 
-def seed_allocations(reservation, bookings, *, equipment_booking_id=None, legacy_scopes=None):
+def seed_allocations(reservation, bookings, *, equipment_booking_id=None):
     """Make an initial in-memory representation without touching the receipt."""
-    scopes = legacy_scopes or {}
     bookings = sorted(bookings, key=lambda row: (row.date, row.start_time, row.pk))
     if not bookings:
         return {}
@@ -52,11 +51,10 @@ def seed_allocations(reservation, bookings, *, equipment_booking_id=None, legacy
         amount = previous_fee(row, 'coach')
         if reservation.coach_fee > 0 and (amount > 0 or (
                 rank == 0 and not any(previous_fee(lesson, 'coach') for lesson in bookings))):
-            key = scopes.get('specified')
-            records[row.pk].append({**charge_entry(reservation, 'specified', rank, key=key),
+            records[row.pk].append({**charge_entry(reservation, 'specified', rank),
                                     'amount': amount or reservation.coach_fee})
         if has_equipment:
-            entry = charge_entry(reservation, 'assistance', rank, key=scopes.get('assistance'))
+            entry = charge_entry(reservation, 'assistance', rank)
             if row.pk == equipment_booking_id:
                 entry.update(amount=reservation.equipment_rental_fee, service=equipment_fields(reservation))
             records[row.pk].append(entry)
@@ -148,7 +146,7 @@ def amended_allocations(reservation, old, lessons, item, *, event, designated_ch
     return records
 
 
-def payroll_sources(bookings=(), *, order_ids=(), recovered=()):
+def payroll_sources(bookings=(), *, order_ids=()):
     """Resolve all candidates with one order-wide query, before reading any coach's rates."""
     ids = set(order_ids) | {row.reservation.group_id for row in bookings}
     if not ids:
@@ -160,9 +158,7 @@ def payroll_sources(bookings=(), *, order_ids=(), recovered=()):
         'course_template__course_type__category',
     )
     sources = defaultdict(list)
-    for row in [*rows, *recovered]:
-        if row.reservation.status in ('cancelled', 'deleted'):
-            continue
+    for row in rows:
         for entry in row.one_time_charge_allocations:
             if entry['kind'] == 'assistance' and not entry.get('service', {}).get('equipment_assistance_time_slot_id'):
                 continue
@@ -200,20 +196,9 @@ def published_charge_records(sources, tenant_id, *, exclude_statement=None):
 
 
 def owned_charges(bookings, coach, *, include_history=False):
-    from .legacy_one_time_charges import recover_order_charges
-
-    recovered, unresolved = recover_order_charges(
-        {row.reservation.group_id for row in bookings if row.one_time_charge_allocations is None},
-    )
-    for row in bookings:
-        if row.pk in recovered:
-            row.one_time_charge_allocations = recovered[row.pk].one_time_charge_allocations
     visible = {row.pk: row for row in bookings}
-    sources = payroll_sources(bookings, recovered=recovered.values())
+    sources = payroll_sources(bookings)
     claimed = published_charge_records(sources, coach.client_id)
-    for key, settlement in claimed.items():
-        if settlement is None:
-            unresolved.update(row.reservation_id for row, _ in sources.get(key, ()))
     owners = select_owned_charges(sources, claimed, visible, coach)
     history = defaultdict(list)
     if include_history:
@@ -223,7 +208,7 @@ def owned_charges(bookings, coach, *, include_history=False):
             booking, coach_id, kind, amount = settlement
             if booking in visible and coach_id == coach.pk and visible[booking].reservation.status == 'completed':
                 history[booking, kind].append((key, amount))
-    return owners, history, unresolved
+    return owners, history
 
 
 def select_owned_charges(sources, claimed, visible, coach):
@@ -263,17 +248,13 @@ def select_owned_charges(sources, claimed, visible, coach):
 def validate_charge_publication(statement):
     from Coach.models import PayrollLine
     from Coach.payroll import _money, lesson_pay_rules
-    from .legacy_one_time_charges import recover_order_charges
 
     lines = list(statement.lines.filter(line_type__in=CHARGE_KINDS).select_related('booking__reservation'))
     legacy = [line for line in lines if line.booking_id and not line.metadata.get('charge_key')]
     orders = {line.metadata['charge_order_id'] for line in lines if line.metadata.get('charge_order_id')}
     orders.update(line.booking.reservation.group_id for line in legacy)
-    recovered, unresolved = recover_order_charges(orders)
-    sources = payroll_sources(order_ids=orders, recovered=recovered.values())
+    sources = payroll_sources(order_ids=orders)
     review = '指定費或裝備協助的歸屬已變更，請重新計算草稿。'
-    if any(line.booking.reservation_id in unresolved for line in legacy):
-        raise ValueError(review)
 
     related = defaultdict(list)
     for key, members in sources.items():
@@ -282,7 +263,7 @@ def validate_charge_publication(statement):
     newly_keyed = []
     for line in legacy:
         keys = related[line.booking_id, line.line_type]
-        if not keys and line.booking.one_time_charge_allocations is None and line.booking_id not in recovered:
+        if not keys and line.booking.one_time_charge_allocations is None:
             continue
         if len(keys) != 1:
             raise ValueError(review)

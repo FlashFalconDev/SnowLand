@@ -29,7 +29,6 @@ from booking.group_split import (
 )
 from booking.insurance_ledger_models import InsuranceLedgerEntry
 from booking.lesson_member_origins import current_origins
-from booking.legacy_one_time_charges import UNVERIFIED_EQUIPMENT, recover_order_charges, save_recovered_order_charges
 from booking.one_time_charges import seed_allocations, store_allocations
 from .group_split_origins import plan_split_origins, save_split_origins
 from .admin_permissions import user_has_admin_permission
@@ -212,13 +211,6 @@ def _plan(group, source, bookings, selected_ids, requested_coach_id, allocation,
 
     from .order_amendments import _assistance_fee_included, _was_imported
     imported = _was_imported(group)
-    if any(row.one_time_charge_allocations is None for row in bookings):
-        recovered, unresolved = recover_order_charges([group.pk])
-        if source.pk in unresolved:
-            blockers['equipment_source_required'] = UNVERIFIED_EQUIPMENT
-        for row in bookings:
-            if row.pk in recovered:
-                row.one_time_charge_allocations = recovered[row.pk].one_time_charge_allocations
     bundled = all(row.fee_snapshot is None or isinstance(row.fee_snapshot, dict) for row in bookings) and (
         _assistance_fee_included(source, bookings, imported)
     )
@@ -463,7 +455,6 @@ def confirm_group_split(*, tenant, user, order_id, token, campus_ids=None):
     if payload['fingerprint'] != _fingerprint(group, source, preview, payroll_basis):
         raise SplitBlocked('stale_preview', '訂單或教練已變更，請手動重新預覽')
 
-    save_recovered_order_charges(group.pk)
     before_total = preview['order_totals']
     before_payments = list(group.payments.live().order_by('pk').values())
     retained_template, moved_template = _representative(source, retained), _representative(source, moved)

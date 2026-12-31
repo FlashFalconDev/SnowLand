@@ -798,18 +798,6 @@ def _quote_item(group,reservation,change, *, imported=False, reconciled_addition
                            if 'equipment' in (row.fee_snapshot or {})), None)
             snapshots[0]['equipment'] = marker
     from booking.one_time_charges import recorded_equipment
-    from booking.legacy_one_time_charges import UNVERIFIED_EQUIPMENT, recover_order_charges
-    has_original_equipment = reservation.equipment_rental_fee or reservation.equipment_assistance_time_slot_id
-    if has_original_equipment and any(row.one_time_charge_allocations is None for row in existing.values()):
-        recovered, unresolved = _shared(
-            ('original_equipment_charges', reservation.group_id),
-            lambda: recover_order_charges([reservation.group_id]),
-        )
-        if reservation.pk in unresolved and equipment == reservation.equipment and equipment_fee != reservation.equipment_rental_fee:
-            _fail(UNVERIFIED_EQUIPMENT)
-        for row in existing.values():
-            if row.pk in recovered:
-                row.one_time_charge_allocations = recovered[row.pk].one_time_charge_allocations
     original_equipment = recorded_equipment(existing.values())
     if len(original_equipment) > 1 and equipment == reservation.equipment:
         if not moving and people == reservation.number_of_people:

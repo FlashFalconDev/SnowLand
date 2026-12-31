@@ -16,7 +16,6 @@ from booking.models import Booking, LearnerProfile, LessonMemberOrigin, MemberDe
 from booking.capacity import lock_booking_resources
 from booking.amendment_workflow import active_refunds
 from booking.lesson_member_origins import has_reconciled_lessons
-from booking.legacy_one_time_charges import save_recovered_order_charges
 from booking.one_time_charges import amended_allocations, store_allocations
 from booking.course_documents import capture_course_documents, save_course_documents
 from booking.operations import (
@@ -247,7 +246,6 @@ def confirm_order_amendment(request,group_id,data,scope):
     )
     lock_booking_resources(template_ids=template_ids - {None}, coach_ids=coach_ids)
     quote=_verify_quote(group,data,request.user,original)
-    save_recovered_order_charges(group.pk)
     moves = [item['resort_change'] for item in quote['items'] if item['resort_change']]
     if (quote.get('payment_review_required') or any(move['vehicle']['review_required'] for move in moves)) and not review:
         raise serializers.ValidationError({'resort_operations_reviewed':'請先核對付款連結、排車與集合通知等適用事項'})

@@ -29,8 +29,6 @@ from rest_framework.response import Response
 from Client.models import Client
 from Coach.models import Coach
 from booking.insurance_ledger_models import InsuranceLedgerEntry
-from booking.legacy_one_time_charges import UNVERIFIED_EQUIPMENT, save_recovered_order_charges
-from booking.one_time_charges import seed_allocations, store_allocations
 from booking.models import (
     Booking, CourseAlbumAsset, CourseEvaluation, InsuranceIdentityCorrection, LessonMemberOrigin, MemberCourseDocumentRevision,
     MemberDetail, MemberWaiverSignature, ParticipantInvitation, Reservation, ReservationGroup,
@@ -313,8 +311,6 @@ def merge_reservations(*, tenant, user, group_id, source_id, target_id, campus_i
         redundant = _pair_rules(group, source, target, member_rows=member_rows,
                                 reconciliation=confirm_members if reconciliation is not None else None)
         _state_rules(group, source, target)
-        if {source.pk, target.pk} & save_recovered_order_charges(group.pk):
-            raise MergeBlocked(UNVERIFIED_EQUIPMENT, 409)
         source_bookings = list(source.bookings.live().order_by('date', 'start_time'))
         if not source_bookings:
             raise MergeBlocked('來源課程沒有可移動的堂次')
@@ -335,11 +331,6 @@ def merge_reservations(*, tenant, user, group_id, source_id, target_id, campus_i
         before_total = _order_total(group)
         before_count = Booking.objects.live().filter(reservation__group=group).count()
         moved = len(source_bookings)
-        allocations = {
-            **seed_allocations(source, source_bookings), **seed_allocations(target, target_bookings),
-        }
-        store_allocations(source_bookings + target_bookings, allocations)
-
         Booking.objects.filter(pk__in=[b.pk for b in source_bookings]).update(
             reservation=target, is_scheduled=coach is not None)
         target.bookings.live().update(is_scheduled=coach is not None)
