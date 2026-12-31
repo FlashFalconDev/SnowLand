@@ -305,6 +305,27 @@ class DesignatedCoachTransferTests(TransferFixture, TestCase):
         self.assertEqual(list(held_coach_slots(client_id=self.tenant.pk)), [])
         self.assertEqual(link.capacity_holds.filter(converted_at__isnull=False).count(), 2)
 
+    def test_checkout_reuses_the_order_when_price_preview_is_cleared_before_retry(self):
+        self.assert_checkout_replays({'loyalty_revision': 1, 'loyalty_discount': 0}, {})
+
+    def test_checkout_reuses_the_order_when_price_preview_arrives_before_retry(self):
+        self.assert_checkout_replays({}, {'loyalty_revision': 1, 'loyalty_discount': 0})
+
+    def assert_checkout_replays(self, first_fields, retry_fields):
+        body = self.checkout_body()
+        body['cart'][0]['coach'] = 'any'
+        body.update(currency='TWD', reward_points=0)
+        first = self.checkout({**body, **first_fields})
+        self.assertEqual(first.status_code, 200, first.data)
+        self.assertTrue(first.data['requires_payment'])
+
+        replay = self.checkout({**body, **retry_fields})
+        self.assertEqual(replay.status_code, 200, replay.data)
+        self.assertEqual(replay.data, first.data)
+        self.assertEqual(ReservationGroup.objects.count(), 2)
+        self.assertEqual(Payment.objects.count(), 1)
+        self.assertEqual(CheckoutSubmission.objects.count(), 1)
+
     def test_claimed_payment_notice_without_group_information_preserves_the_held_transfer(self):
         link = self.take_hold(cart=self.designated_cart())
         template = NotificationTemplate.objects.create(
