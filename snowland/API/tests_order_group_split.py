@@ -1,4 +1,4 @@
-from datetime import time, timedelta
+from datetime import date, time, timedelta
 from random import Random
 from threading import Barrier, Thread
 from unittest.mock import patch
@@ -1058,6 +1058,45 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         Reservation.objects.filter(pk=self.reservation.pk).update(preferred_coach=self.beta, status='completed')
         second = calculate_payroll_statement(coach=self.beta, campus=self.campus, period_start=later, period_end=later)
         self.assertEqual(second.specified_fees, 0)
+
+    def test_later_period_can_pay_a_charge_anchored_to_an_earlier_lesson(self):
+        from Coach.payroll import calculate_payroll_statement
+        from Coach.payroll_review import publish_statement
+
+        self.set_fees((1000, 0, 0), designated=True, assistance=True)
+        self.split(self.third, equipment=self.booking)
+        Booking.objects.filter(pk=self.booking.pk).update(date=date(2026, 12, 31))
+        Booking.objects.filter(pk=self.second.pk).update(date=date(2027, 1, 1))
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+        CoachPayRule.objects.create(coach=self.alpha, course_type=self.kind, discipline='snowboard',
+                                    effective_from=date(2027, 1, 1), hourly_rate=1600,
+                                    certification_level='QA next period', specified_fee=500,
+                                    assistance_hour_factor='0.5')
+        def calculate(start, end):
+            return calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+                                               period_start=start, period_end=end)
+
+        def publish(statement):
+            PayrollStatement.objects.filter(pk=statement.pk).update(settlement_snapshot={
+                'base_amount': statement.total_amount, 'base_net_amount': statement.total_amount,
+                'net_amount': statement.total_amount, 'rate': '1',
+            })
+            return publish_statement(statement, max(timezone.localdate(), statement.period_end) + timedelta(days=1))
+
+        earlier = calculate(date(2026, 12, 1), date(2026, 12, 31))
+        later = calculate(date(2027, 1, 1), date(2027, 1, 31))
+        self.assertEqual((later.specified_fees, later.assistance_pay), (500, 500))
+        self.assertEqual(set(later.lines.filter(line_type__in=('specified', 'assistance')).values_list(
+            'booking_id', flat=True,
+        )), {self.second.pk})
+        assistance = later.lines.get(line_type='assistance')
+        self.assertEqual(assistance.metadata['lesson_date'], '2027-01-01')
+        self.assertEqual(assistance.metadata['service_date'], '2026-12-31')
+        self.assertEqual(publish(later).status, 'review')
+        with self.assertRaisesMessage(ValueError, '請重新計算草稿'):
+            publish(earlier)
+        earlier = calculate(date(2026, 12, 1), date(2026, 12, 31))
+        self.assertEqual((earlier.specified_fees, earlier.assistance_pay), (0, 0))
 
     def test_published_assistance_cannot_be_refunded_through_an_amendment(self):
         from Coach.payroll import calculate_payroll_statement

@@ -341,7 +341,7 @@ def published_charge_records(sources, tenant_id, *, exclude_statement=None):
     order_ids = {rows[0][0].reservation.group_id for rows in sources.values()}
     lines = PayrollLine.all_objects.filter(
         Q(booking__reservation__group_id__in=order_ids) | Q(metadata__charge_order_id__in=order_ids),
-        is_deleted=False, statement__is_deleted=False, line_type__in=CHARGE_KINDS,
+        is_deleted=False, statement__is_deleted=False, line_type__in=CHARGE_KINDS, total_amount__gt=0,
         statement__coach__client_id=tenant_id, statement__status__in=('review', 'confirmed', 'paid'),
     ).exclude(statement_id=exclude_statement)
     by_lesson = defaultdict(set)
@@ -359,6 +359,40 @@ def published_charge_records(sources, tenant_id, *, exclude_statement=None):
         for key in keys:
             claimed[key] = (booking, coach, kind, amount) if len(keys) == 1 else None
     return claimed
+
+
+def period_charge_candidates(sources, period_start, period_end):
+    """Use a completed group's lesson in this period when its charge anchor is outside it."""
+    payable = defaultdict(list)
+    fallback = []
+    for key, candidates in sources.items():
+        groups = defaultdict(list)
+        for row, entry in candidates:
+            groups[row.reservation_id].append((row, entry))
+        for members in groups.values():
+            in_period = [(row, entry) for row, entry in members if period_start <= row.date <= period_end]
+            if in_period:
+                payable[key].extend(in_period)
+            else:
+                anchor, entry = min(members, key=lambda pair: (pair[1]['rank'], pair[0].pk))
+                if anchor.reservation.status == 'completed':
+                    fallback.append((key, anchor, entry))
+    if not fallback:
+        return payable
+
+    lessons = defaultdict(list)
+    for row in Booking.objects.live().filter(
+        reservation_id__in={row.reservation_id for _, row, _ in fallback}, date__range=(period_start, period_end),
+        one_time_charge_allocations__isnull=False,
+    ).select_related('reservation__course_type__category', 'reservation__course_template', 'reservation__group',
+                     'course_template__course_type__category').order_by('date', 'start_time', 'pk'):
+        if not awaiting_split(row):
+            lessons[row.reservation_id].append(row)
+    for key, anchor, entry in fallback:
+        if entry['kind'] == 'assistance':
+            entry = {**entry, 'service_booking': anchor}
+        payable[key].extend((row, entry) for row in lessons[anchor.reservation_id])
+    return payable
 
 
 def owned_charges(bookings, coach, *, include_history=False):
@@ -421,10 +455,11 @@ def validate_charge_publication(statement):
     orders = {line.metadata['charge_order_id'] for line in lines if line.metadata.get('charge_order_id')}
     orders.update(line.booking.reservation.group_id for line in legacy)
     sources = payroll_sources(order_ids=orders)
+    payable = period_charge_candidates(sources, statement.period_start, statement.period_end)
     review = '指定費或裝備協助的歸屬已變更，請重新計算草稿。'
 
     related = defaultdict(list)
-    for key, members in sources.items():
+    for key, members in payable.items():
         for row, entry in members:
             related[row.pk, entry['kind']].append(key)
     newly_keyed = []
@@ -448,22 +483,22 @@ def validate_charge_publication(statement):
     if claimed.keys() & keys:
         raise ValueError('這筆指定費或裝備協助已由其他薪資單送出，請重新計算草稿。')
 
-    owned = select_owned_charges(sources, claimed, {line.booking_id for line in submitted}, statement.coach)
+    owned = select_owned_charges(payable, claimed, {line.booking_id for line in submitted}, statement.coach)
     lessons = {}
     for line in submitted:
         key = line.metadata['charge_key']
         if key not in owned.get((line.booking_id, line.line_type), ()):
             raise ValueError(review)
-        lesson = next((row for row, _ in sources[key]
-                       if row.pk == line.booking_id and row.reservation.preferred_coach_id == statement.coach_id
-                       and row.reservation.status == 'completed'
-                       and statement.period_start <= row.date <= statement.period_end), None)
-        if lesson is None:
+        candidate = next(((row, entry) for row, entry in payable[key]
+                          if row.pk == line.booking_id and row.reservation.preferred_coach_id == statement.coach_id
+                          and row.reservation.status == 'completed'), None)
+        if candidate is None:
             raise ValueError(review)
-        lessons[lesson.pk] = lesson
-    rules = lesson_pay_rules(lessons.values(), statement.coach)
+        row, entry = candidate
+        lessons[line.pk] = entry.get('service_booking', row)
+    rules = lesson_pay_rules({row.pk: row for row in lessons.values()}.values(), statement.coach)
     for line in submitted:
-        rule = rules[line.booking_id]
+        rule = rules[lessons[line.pk].pk]
         if rule is None or isinstance(rule, ValueError):
             raise ValueError('指定費或裝備協助的薪資規則待確認，請核對規則並重新計算草稿。')
         expected = rule.specified_fee if line.line_type == 'specified' else _money(rule.hourly_rate * rule.assistance_hour_factor)
