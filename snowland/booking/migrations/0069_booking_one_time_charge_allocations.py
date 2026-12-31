@@ -1,0 +1,13 @@
+from django.db import migrations, models
+
+
+class Migration(migrations.Migration):
+    dependencies = [('booking', '0068_booking_teaching_content')]
+
+    operations = [
+        migrations.AddField(
+            model_name='booking',
+            name='one_time_charge_allocations',
+            field=models.JSONField(blank=True, null=True),
+        ),
+    ]

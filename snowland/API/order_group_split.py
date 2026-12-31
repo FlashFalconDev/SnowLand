@@ -4,7 +4,6 @@ Per-lesson evidence is versioned with the shared reconciliation model.
 """
 from copy import copy
 import json
-from uuid import uuid4
 
 from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.contenttypes.models import ContentType
@@ -20,7 +19,7 @@ from rest_framework.response import Response
 from Client.models import Client
 from Coach.models import Coach, PayrollLine
 from Coach.payroll import (
-    active_payroll_award_owners, discipline_for, has_payroll_award, pay_rule_for, payroll_hours, split_payroll_scopes, _money,
+    discipline_for, has_payroll_award, pay_rule_for, payroll_hours, _money,
 )
 from Coursekit.models import CourseTemplate
 from booking.capacity import lock_booking_resources
@@ -30,6 +29,8 @@ from booking.group_split import (
 )
 from booking.insurance_ledger_models import InsuranceLedgerEntry
 from booking.lesson_member_origins import current_origins
+from booking.legacy_one_time_charges import UNVERIFIED_EQUIPMENT, recover_order_charges, save_recovered_order_charges
+from booking.one_time_charges import seed_allocations, store_allocations
 from .group_split_origins import plan_split_origins, save_split_origins
 from .admin_permissions import user_has_admin_permission
 from booking.models import (
@@ -211,6 +212,13 @@ def _plan(group, source, bookings, selected_ids, requested_coach_id, allocation,
 
     from .order_amendments import _assistance_fee_included, _was_imported
     imported = _was_imported(group)
+    if any(row.one_time_charge_allocations is None for row in bookings):
+        recovered, unresolved = recover_order_charges([group.pk])
+        if source.pk in unresolved:
+            blockers['equipment_source_required'] = UNVERIFIED_EQUIPMENT
+        for row in bookings:
+            if row.pk in recovered:
+                row.one_time_charge_allocations = recovered[row.pk].one_time_charge_allocations
     bundled = all(row.fee_snapshot is None or isinstance(row.fee_snapshot, dict) for row in bookings) and (
         _assistance_fee_included(source, bookings, imported)
     )
@@ -264,7 +272,7 @@ def _plan(group, source, bookings, selected_ids, requested_coach_id, allocation,
     if prices and source.course_template_id and 'invalid_course' not in blockers and (new_id == old_id or new_coach):
         try:
             payroll, payroll_basis = _check_payroll_partition(
-                group, source, retained, moved, finances, new_coach, origins and origins['restore_id'],
+                group, source, retained, moved, finances, new_coach,
             )
         except SplitBlocked as exc:
             blockers[exc.code] = str(exc)
@@ -379,17 +387,13 @@ def _representative(source, bookings):
     return representative_course_template([b.course_template for b in bookings])
 
 
-def _check_payroll_partition(group, source, retained, moved, finances, new_coach, restore_id):
-    """Preserve billing awards and referral rounding without repricing regular substitute lessons."""
+def _check_payroll_partition(group, source, retained, moved, finances, new_coach):
+    """Keep the charge identities while allowing regular reassignment to the new coach."""
     def block(message):
         raise SplitBlocked('payroll_source_required', message)
 
     prices = finances.prices
     ordered = sorted(retained + moved, key=lambda row: (row.date, row.start_time, row.pk))
-    scopes, owners = split_payroll_scopes([group.pk])
-    active_owners = active_payroll_award_owners(scopes, owners)
-    applicable = {kind for kind in ('specified', 'assistance') if has_payroll_award(source, kind)}
-    original_rules, proposed_rules = {}, {}
     basis = []
     for bookings, coach in zip((retained, moved), (source.preferred_coach, new_coach)):
         proposed = copy(source)
@@ -401,51 +405,16 @@ def _check_payroll_partition(group, source, retained, moved, finances, new_coach
             candidate.reservation = proposed
             if payroll_hours(candidate) != payroll_hours(booking):
                 block('拆組會改變既有薪資時數，請先在薪資規則核對。')
-            if not applicable or not source.preferred_coach_id:
+            if not coach or not any(has_payroll_award(source, kind) for kind in ('specified', 'assistance')):
                 continue
             try:
-                before = pay_rule_for(booking, discipline_for(booking))
-                after = pay_rule_for(candidate, discipline_for(candidate))
-            except ValueError as exc:
-                block(str(exc))
-            if not before or not after:
-                block('一次性薪資缺少適用規則，請先核對原指定費或裝備協助。')
-            original_rules[booking.pk], proposed_rules[booking.pk] = before, after
-            basis.append((booking.pk, before.pk, after.pk,
-                          before.specified_fee, after.specified_fee,
-                          _money(before.hourly_rate * before.assistance_hour_factor),
-                          _money(after.hourly_rate * after.assistance_hour_factor)))
+                rule = pay_rule_for(candidate, discipline_for(candidate))
+            except ValueError:
+                rule = None
+            if rule:
+                basis.append((booking.pk, rule.pk, rule.specified_fee, rule.hourly_rate, rule.assistance_hour_factor))
 
-    payroll = {}
-    restored = Reservation.all_objects.filter(pk=restore_id, group=group, is_deleted=True).first() if restore_id else None
-    for kind in sorted(applicable):
-        if kind == 'specified':
-            eligible = [index for index, fee in enumerate(prices) if fee['coach_fee']]
-            amount = lambda rule: rule.specified_fee
-        else:
-            eligible = [index for index, service in enumerate(finances.equipment)
-                        if service['equipment_assistance_time_slot_id']]
-            amount = lambda rule: _money(rule.hourly_rate * rule.assistance_hour_factor)
-        current_key = scopes.get(source.pk, {}).get(kind)
-        restored_key = scopes.get(restore_id, {}).get(kind)
-        if restored and len(eligible) == 2 and has_payroll_award(restored, kind) and (
-            not current_key or current_key != restored_key
-        ):
-            continue  # Restore two independently charged groups and their existing award sources.
-        previous_owner = active_owners.get((kind, current_key))
-        if previous_owner and previous_owner != source.pk:
-            payroll[kind] = {'key': current_key, 'previous_owner': previous_owner, 'eligible': eligible}
-            continue
-        first_award = next((row.pk for row in ordered if row.pk in original_rules and amount(original_rules[row.pk]) > 0), None)
-        partitions = (retained, moved)
-        owner = next((index for index in eligible if any(row.pk == first_award for row in partitions[index])), eligible[0])
-        before = amount(original_rules[first_award]) if first_award else 0
-        after = next((amount(proposed_rules[row.pk]) for row in partitions[owner]
-                      if row.pk in proposed_rules and amount(proposed_rules[row.pk]) > 0), 0)
-        if before != after or ((before or after) and owner == 1 and new_coach != source.preferred_coach):
-            block('拆組會改變原一次性薪資的金額或教練，請核對指定費與裝備協助。')
-        payroll[kind] = {'key': current_key, 'owner': owner, 'eligible': eligible}
-
+    payroll = seed_allocations(source, ordered, equipment_booking_id=finances.allocation['equipment_booking_id'])
     if group.referral_user_id:
         referrer = Coach.objects.filter(client=group.client, user_id=group.referral_user_id, user__is_active=True).first()
         if not referrer or group.payments.live().filter(DataJSON__has_key='import_source').exists():
@@ -494,6 +463,7 @@ def confirm_group_split(*, tenant, user, order_id, token, campus_ids=None):
     if payload['fingerprint'] != _fingerprint(group, source, preview, payroll_basis):
         raise SplitBlocked('stale_preview', '訂單或教練已變更，請手動重新預覽')
 
+    save_recovered_order_charges(group.pk)
     before_total = preview['order_totals']
     before_payments = list(group.payments.live().order_by('pk').values())
     retained_template, moved_template = _representative(source, retained), _representative(source, moved)
@@ -538,14 +508,8 @@ def confirm_group_split(*, tenant, user, order_id, token, campus_ids=None):
              'moved_booking_ids': moved_ids, 'retained_booking_ids': [b.pk for b in retained],
              'old_coach_id': old_id, 'new_coach_id': new.preferred_coach_id}
     audit_message = json.dumps(audit, ensure_ascii=False)
-    group_ids = (source.pk, new.pk)
-    metadata = {'split_payroll': {
-        kind: {
-            'key': entry['key'] or uuid4().hex,
-            'owner_id': entry['previous_owner'] if 'previous_owner' in entry else group_ids[entry['owner']],
-            'reservation_ids': [group_ids[index] for index in entry['eligible']],
-        } for kind, entry in payroll.items()
-    }} if payroll else {}
+    store_allocations(retained + moved, payroll)
+    metadata = {}
     if any(finances.allocation.values()):
         metadata['split_allocation'] = {key: value for key, value in finances.allocation.items() if key != 'reference'}
     revision = record_order_revision(group, user=user, change_type='modify', previous_total=before_total['payment_amount'],

@@ -11,12 +11,13 @@ from rest_framework.exceptions import PermissionDenied
 
 from Client.models import Client
 from Coach.models import Coach, CoachLeaveRequest
-from Coach.payroll import split_payroll_scopes
 from Coursekit.models import CourseTemplate
 from booking.models import Booking, LearnerProfile, LessonMemberOrigin, MemberDetail, OrderAmendment, Reservation, ReservationGroup
 from booking.capacity import lock_booking_resources
 from booking.amendment_workflow import active_refunds
 from booking.lesson_member_origins import has_reconciled_lessons
+from booking.legacy_one_time_charges import save_recovered_order_charges
+from booking.one_time_charges import amended_allocations, store_allocations
 from booking.course_documents import capture_course_documents, save_course_documents
 from booking.operations import (
     order_snapshot, outstanding_amendments, record_order_revision, reset_rescheduled_assessment,
@@ -199,6 +200,15 @@ def _move_assignment(reservation, item, busy):
     return coach, status, True
 
 
+def _store_charge_changes(reservation, old, lessons, item, event, designated_changed):
+    try:
+        records = amended_allocations(reservation, old, lessons, item, event=event,
+                                      designated_changed=designated_changed)
+    except ValueError as error:
+        raise NotificationConflict(f'{error} 原訂單未變更。') from error
+    store_allocations(lessons, records)
+
+
 @transaction.atomic
 def confirm_order_amendment(request,group_id,data,scope):
     Client.objects.select_for_update().get(pk=request.tenant.pk)
@@ -237,6 +247,7 @@ def confirm_order_amendment(request,group_id,data,scope):
     )
     lock_booking_resources(template_ids=template_ids - {None}, coach_ids=coach_ids)
     quote=_verify_quote(group,data,request.user,original)
+    save_recovered_order_charges(group.pk)
     moves = [item['resort_change'] for item in quote['items'] if item['resort_change']]
     if (quote.get('payment_review_required') or any(move['vehicle']['review_required'] for move in moves)) and not review:
         raise serializers.ValidationError({'resort_operations_reviewed':'請先核對付款連結、排車與集合通知等適用事項'})
@@ -299,18 +310,10 @@ def confirm_order_amendment(request,group_id,data,scope):
         plans.append((reservation,item,old,active,keep,levels,assignment))
     if not group.revisions.exists():record_order_revision(group,user=request.user,change_type='create',reason='首次修改前原單留底')
     participants={};to_schedule=[];protected_prices={};added_lesson_sources=[];reconciled_to_schedule=[]
-    award_scopes, _ = split_payroll_scopes([group.pk])
-    detached_awards = {}
     for reservation,item,old,active,keep,levels,(coach,next_status,scheduled) in plans:
-        if scopes := award_scopes.get(reservation.pk):
-            detached = []
-            if scopes.get('specified') and item['coach_fee_change'] and item['coach_fee'] > 0:
-                detached.append('specified')
-            if (scopes.get('assistance') and not reservation.equipment_assistance_time_slot_id
-                    and item['equipment_assistance_time_slot_id'] and item['equipment_fee'] > 0):
-                detached.append('assistance')
-            if detached:
-                detached_awards[str(reservation.pk)] = detached
+        prior_designation = reservation.preferred_coach_id if reservation.is_preferred_coach else None
+        designation_changed = bool(item['is_preferred_coach'] and item['coach_fee'] > 0
+                                   and item['preferred_coach_id'] != prior_designation)
         archived=[member.pk for member in active if member.pk not in keep]
         MemberDetail.objects.live().filter(pk__in=archived).update(is_active=False,archived_at=timezone.now())
         created=[MemberDetail.objects.create(reservation=reservation,user=None,filled_by='user',age_range='').pk
@@ -361,6 +364,7 @@ def confirm_order_amendment(request,group_id,data,scope):
                 snapshot_changed = booking.fee_snapshot != course['fee_snapshot']
                 booking.fee_snapshot = course['fee_snapshot']
                 booking.save(update_fields=['is_scheduled','fee_snapshot'] if snapshot_changed else ['is_scheduled'])
+            _store_charge_changes(reservation, old, list(old.values()), item, data['request_key'], designation_changed)
             continue
         from booking.api_views import resolve_equipment_assistance_time_slot
         reservation.resort_id = item['resort_id']
@@ -390,6 +394,7 @@ def confirm_order_amendment(request,group_id,data,scope):
                 removed.exclude(pk__in=traced).delete()
             except ProtectedError as error:
                 raise NotificationConflict('這堂課仍有受保護的歷史紀錄，無法移除，請先核對。原訂單未變更。') from error
+        saved_lessons = []
         for course in item['courses']:
             booking = old.get(course['booking_id'])
             previous_slot = (booking.date, booking.start_time, booking.end_time) if booking else None
@@ -400,10 +405,12 @@ def confirm_order_amendment(request,group_id,data,scope):
             booking.course_template_id=course['template_id'];booking.course_name=course['template_name'];booking.is_scheduled=scheduled
             booking.fee_snapshot = course['fee_snapshot']
             booking.save()
+            saved_lessons.append(booking)
             if item.get('reconciled_addition') and previous_slot is None:
                 added_lesson_sources.append((booking, course['source_origin_ids']))
             if previous_slot is not None:
                 reset_rescheduled_assessment(booking, previous_slot)
+        _store_charge_changes(reservation, old, saved_lessons, item, data['request_key'], designation_changed)
     # The scheduler reads these prices before allocating them across any split reservations.
     for reservation_id,prices in protected_prices.items():
         Reservation.objects.filter(pk=reservation_id).update(**prices)
@@ -431,8 +438,7 @@ def confirm_order_amendment(request,group_id,data,scope):
             'actor_id': request.user.pk, 'recorded_at': timezone.now().isoformat(), 'currency': 'TWD',
         }
     revision=record_order_revision(group,user=request.user,change_type='modify',reason=data['reason'],
-                                   previous_total=quote['previous_total'],adjustment_details=adjustment_details,
-                                   import_metadata={'split_payroll_detached': detached_awards} if detached_awards else None)
+                                   previous_total=quote['previous_total'],adjustment_details=adjustment_details)
     for booking, source_ids in added_lesson_sources:
         create_added_lesson_origins(revision, booking, source_ids)
     notify_customer = data.get('notify_customer', False)

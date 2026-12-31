@@ -3014,6 +3014,11 @@ class StaffIncentiveRuleAdminSerializer(serializers.ModelSerializer):
 
 
 class PayrollLineAdminSerializer(serializers.ModelSerializer):
+    metadata = serializers.SerializerMethodField()
+
+    def get_metadata(self, line):
+        return {key: value for key, value in line.metadata.items() if key not in ('charge_key', 'charge_order_id')}
+
     class Meta:
         model = PayrollLine
         fields = ['id', 'booking', 'line_type', 'description', 'quantity', 'unit_amount', 'total_amount', 'metadata']

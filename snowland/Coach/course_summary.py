@@ -1,16 +1,18 @@
 from decimal import Decimal
 
 from booking.order_testing import exclude_test_orders
+from booking.one_time_charges import owned_charges
 
 from .models import CoachPayRule
 from .payroll import (
-    _award_keys, discipline_for, pay_rule_for, payroll_award_key, payroll_course_key, payroll_hours, specified_payroll_fee,
+    _award_keys, discipline_for, lesson_charge_keys, lesson_pay_rules, payroll_course_key, payroll_hours,
 )
 
 
 def summarize_course_payroll(bookings, *, coach):
     """Summarize the coach's visible booking queryset without reading or creating a payroll statement."""
     bookings = list(exclude_test_orders(bookings, 'reservation__group'))
+    recorded, history, unresolved = owned_charges(bookings, coach, include_history=True)
     awards = _award_keys(bookings)
     summary = {
         period: {
@@ -25,7 +27,7 @@ def summarize_course_payroll(bookings, *, coach):
     unresolved_fees = {period: set() for period in summary}
     used_courses = set()
     used_specified_reservations = set()
-    rules = {}
+    rules = lesson_pay_rules(bookings, coach)
     # A completed booking takes precedence if another order in the same class is still open.
     for booking in sorted(bookings, key=lambda item: item.reservation.status != 'completed'):
         reservation = booking.reservation
@@ -41,23 +43,24 @@ def summarize_course_payroll(bookings, *, coach):
             discipline_totals['hours'] += hours
             used_courses.add(course_key)
 
-        award = payroll_award_key(booking, 'specified', awards)
-        if award is None or award in used_specified_reservations:
-            continue
-        rule_key = (discipline, reservation.course_type_id, booking.date)
-        if rule_key not in rules:
-            try:
-                rules[rule_key] = pay_rule_for(booking, discipline, coach=coach)
-            except ValueError:  # Ambiguous effective rules prevent a fee from being determined.
-                rules[rule_key] = None
-        rule = rules[rule_key]
-        if rule is None:
+        rule = rules[booking.pk]
+        for key, amount in history.get((booking.pk, 'specified'), ()):
+            used_specified_reservations.add(key)
+            discipline_totals['specified_count'] += 1
+            discipline_totals['specified_amount'] += amount
+        if reservation.pk in unresolved:
             unresolved_fees[period].add(reservation.pk)
             continue
-        fee = specified_payroll_fee(booking, rule, used_specified_reservations, awards=awards)
-        if fee:
-            discipline_totals['specified_count'] += 1
-            discipline_totals['specified_amount'] += fee
+        for award in lesson_charge_keys(booking, 'specified', awards, recorded):
+            if award in used_specified_reservations:
+                continue
+            if rule is None or isinstance(rule, ValueError):
+                unresolved_fees[period].add(award)
+                continue
+            if rule.specified_fee > 0:
+                used_specified_reservations.add(award)
+                discipline_totals['specified_count'] += 1
+                discipline_totals['specified_amount'] += rule.specified_fee
 
     for period, totals in summary.items():
         totals['unresolved_specified_count'] = len(unresolved_fees[period])

@@ -95,7 +95,11 @@ def plan_split_finances(reservation, retained, moved, data, *, imported=False, b
     default_addon = recorded_addons[0] if len(recorded_addons) == 1 else (first_id if addon_amount == 0 else None)
     addon_id = data.get('addon_booking_id') or default_addon
     default_equipment = default_addon if equipment and bundled_equipment else None
+    from .one_time_charges import NO_EQUIPMENT, recorded_equipment
+    known_services = recorded_equipment(bookings)
     equipment_id = data.get('equipment_booking_id') or default_equipment
+    if known_services:
+        equipment_id = None
     needs_addon_reference = bool(addon_amount and (not default_addon or addon_id != default_addon))
     if (equipment_id and not (equipment or reservation.equipment or reservation.need_equipment)) or (
         addon_id and addon_amount is None
@@ -109,7 +113,7 @@ def plan_split_finances(reservation, retained, moved, data, *, imported=False, b
     }
     requirements = {
         'equipment': {'amount': equipment_amount, 'default_booking_id': default_equipment,
-                      'bundled_addon': bundled_equipment} if equipment else None,
+                      'bundled_addon': bundled_equipment} if equipment and not known_services else None,
         'addon': {'amount': addon_amount, 'default_booking_id': default_addon,
                   'requires_reference': needs_addon_reference}
         if addon_amount is not None else None,
@@ -124,7 +128,7 @@ def plan_split_finances(reservation, retained, moved, data, *, imported=False, b
     gross = reservation.course_fee + reservation.coach_fee + reservation.language_fee + equipment_amount + (addon_amount or 0)
     if reservation.total_fee != gross or reservation.payment_amount != max(0, gross - reservation.discount_amount):
         blockers['fee_source_required'] = '原總額或應收和帳務明細不符，請在訂單明細核對原單及歷史版本。'
-    if equipment and not equipment_id:
+    if equipment and not equipment_id and not known_services:
         blockers['equipment_allocation_required'] = '請在本視窗選擇裝備協助與時段歸屬的堂次。'
     if addon_amount is not None and not addon_id:
         blockers['addon_allocation_required'] = '請先核對原加購項目，再於本視窗選擇一次性加購歸屬的堂次。'
@@ -153,7 +157,9 @@ def plan_split_finances(reservation, retained, moved, data, *, imported=False, b
         blockers['language_fee_source_required'] = '逐堂紀錄有語言費，請在訂單明細核對該收費。'
     if subtotals['discount']:
         blockers['discount_source_required'] = '逐堂紀錄有折扣，請在訂單明細核對該折扣。'
-    if subtotals['equipment'] not in (0, equipment_amount):
+    if known_services and sum(item['amount'] for _, item in known_services) != equipment_amount:
+        blockers['equipment_source_required'] = '原裝備收費與各堂裝備紀錄不符，請先在訂單歷程核對。'
+    if not known_services and subtotals['equipment'] not in (0, equipment_amount):
         blockers['equipment_source_required'] = '逐堂裝備費與原組金額不符，請在訂單明細核對原裝備收費。'
     if subtotals['addon'] not in (0, addon_amount) or sum((snapshot.get('addon') or 0) > 0 for snapshot in snapshots.values()) > 1:
         blockers['addon_source_required'] = '加購明細無法確認為同一筆費用，請在訂單明細核對原加購及收款。'
@@ -182,18 +188,22 @@ def plan_split_finances(reservation, retained, moved, data, *, imported=False, b
     prices, services = [], []
     for rows in (retained, moved):
         part_ids = {row.pk for row in rows}
+        selected_services = [entry for lesson_id, entry in known_services if lesson_id in part_ids]
         has_service = equipment_id in part_ids
+        equipment_fee = sum(entry['amount'] for entry in selected_services) if known_services else (
+            equipment_amount if has_service else 0
+        )
         fees = {
             'course_fee': sum(snapshots[pk]['course'] for pk in part_ids),
             'coach_fee': sum(snapshots[pk].get('coach') or 0 for pk in part_ids),
             'language_fee': 0,
-            'equipment_rental_fee': equipment_amount if has_service else 0,
+            'equipment_rental_fee': equipment_fee,
             'addon_fee': addon_amount if addon_id in part_ids else None,
             'discount_amount': 0,
         }
         total = sum(value or 0 for value in fees.values())
         prices.append({**fees, 'total_fee': total, 'payment_amount': total})
-        services.append({
+        services.append((selected_services[0]['service'] if selected_services else NO_EQUIPMENT) if known_services else {
             'equipment': reservation.equipment if not equipment or has_service else None,
             'need_equipment': reservation.need_equipment if not equipment or has_service else False,
             'equipment_assistance_time_slot_id': reservation.equipment_assistance_time_slot_id if has_service else None,
