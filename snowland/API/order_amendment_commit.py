@@ -16,7 +16,7 @@ from booking.models import Booking, LearnerProfile, LessonMemberOrigin, MemberDe
 from booking.capacity import lock_booking_resources
 from booking.amendment_workflow import active_refunds
 from booking.lesson_member_origins import has_reconciled_lessons
-from booking.one_time_charges import amended_allocations, store_allocations
+from booking.one_time_charges import amended_allocations, equipment_fields, store_allocations
 from booking.course_documents import capture_course_documents, save_course_documents
 from booking.operations import (
     order_snapshot, outstanding_amendments, record_order_revision, reset_rescheduled_assessment,
@@ -199,13 +199,10 @@ def _move_assignment(reservation, item, busy):
     return coach, status, True
 
 
-def _store_charge_changes(reservation, old, lessons, item, event, designated_changed):
-    try:
-        records = amended_allocations(reservation, old, lessons, item, event=event,
-                                      designated_changed=designated_changed)
-    except ValueError as error:
-        raise NotificationConflict(f'{error} 原訂單未變更。') from error
-    store_allocations(lessons, records)
+def _store_charge_changes(reservation, old, lessons, item, event, previous, has_difference):
+    store_allocations(lessons, amended_allocations(
+        reservation, old, lessons, item, event=event, previous=previous, has_difference=has_difference,
+    ))
 
 
 @transaction.atomic
@@ -309,9 +306,11 @@ def confirm_order_amendment(request,group_id,data,scope):
     if not group.revisions.exists():record_order_revision(group,user=request.user,change_type='create',reason='首次修改前原單留底')
     participants={};to_schedule=[];protected_prices={};added_lesson_sources=[];reconciled_to_schedule=[]
     for reservation,item,old,active,keep,levels,(coach,next_status,scheduled) in plans:
-        prior_designation = reservation.preferred_coach_id if reservation.is_preferred_coach else None
-        designation_changed = bool(item['is_preferred_coach'] and item['coach_fee'] > 0
-                                   and item['preferred_coach_id'] != prior_designation)
+        previous_charges = {
+            'amounts': {'specified': reservation.coach_fee, 'assistance': reservation.equipment_rental_fee},
+            'equipment': equipment_fields(reservation),
+            'designated_coach': reservation.preferred_coach_id if reservation.is_preferred_coach else None,
+        }
         archived=[member.pk for member in active if member.pk not in keep]
         MemberDetail.objects.live().filter(pk__in=archived).update(is_active=False,archived_at=timezone.now())
         created=[MemberDetail.objects.create(reservation=reservation,user=None,filled_by='user',age_range='').pk
@@ -362,7 +361,8 @@ def confirm_order_amendment(request,group_id,data,scope):
                 snapshot_changed = booking.fee_snapshot != course['fee_snapshot']
                 booking.fee_snapshot = course['fee_snapshot']
                 booking.save(update_fields=['is_scheduled','fee_snapshot'] if snapshot_changed else ['is_scheduled'])
-            _store_charge_changes(reservation, old, list(old.values()), item, data['request_key'], designation_changed)
+            _store_charge_changes(reservation, old, list(old.values()), item, data['request_key'], previous_charges,
+                                  quote['difference_amount'] != 0)
             continue
         from booking.api_views import resolve_equipment_assistance_time_slot
         reservation.resort_id = item['resort_id']
@@ -408,7 +408,8 @@ def confirm_order_amendment(request,group_id,data,scope):
                 added_lesson_sources.append((booking, course['source_origin_ids']))
             if previous_slot is not None:
                 reset_rescheduled_assessment(booking, previous_slot)
-        _store_charge_changes(reservation, old, saved_lessons, item, data['request_key'], designation_changed)
+        _store_charge_changes(reservation, old, saved_lessons, item, data['request_key'], previous_charges,
+                              quote['difference_amount'] != 0)
     # The scheduler reads these prices before allocating them across any split reservations.
     for reservation_id,prices in protected_prices.items():
         Reservation.objects.filter(pk=reservation_id).update(**prices)

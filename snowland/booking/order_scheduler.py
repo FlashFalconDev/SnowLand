@@ -23,6 +23,7 @@ from .assessment import UNSUBMITTED_COACH_DRAFT
 from .capacity import coach_occupancy_bookings, held_coach_slots
 from .lesson_member_origins import conflicting_origin_slots, live_origins, origin_day_keys
 from .models import Booking, CourseEvaluation, LessonMemberOrigin, MemberDetail, OrderDiscountUsage, Reservation, ReservationGroup
+from .one_time_charges import NO_EQUIPMENT, recorded_equipment, split_allocations, store_allocations
 from .operations import record_order_revision
 from .season_fairness import load_season_fairness
 from .schedule_publication import TAIPEI, initial_publication_deadline, photo_lessons, with_course_history
@@ -454,14 +455,14 @@ def _allocate(total, weights):
     return amounts
 
 
-def _split_prices(reservation, segments):
+def _split_prices(reservation, segments, equipment_amounts):
     counts = [len(bookings) for _, bookings in segments]
     prices = {}
     for field, snapshot_key in [('course_fee', 'course'), ('coach_fee', 'coach'), ('language_fee', 'language')]:
         total = getattr(reservation, field)
         snapshots = [sum((b.fee_snapshot or {}).get(snapshot_key) or 0 for b in bookings) for _, bookings in segments]
         prices[field] = snapshots if sum(snapshots) == total else _allocate(total, snapshots if sum(snapshots) else counts)
-    prices['equipment_rental_fee'] = [reservation.equipment_rental_fee] + [0] * (len(segments) - 1)
+    prices['equipment_rental_fee'] = equipment_amounts
     prices['addon_fee'] = [reservation.addon_fee] + [None] * (len(segments) - 1)
     gross = [sum(value or 0 for value in amounts) for amounts in zip(*prices.values())]
     prices['total_fee'] = gross if sum(gross) == reservation.total_fee else _allocate(reservation.total_fee, gross)
@@ -472,9 +473,17 @@ def _split_prices(reservation, segments):
 
 
 def _assign_new(reservation, segments, now, new_order):
-    prices = _split_prices(reservation, segments) if len(segments) > 1 else [{}]
+    splitting = len(segments) > 1
+    lessons = [booking for _, bookings in segments for booking in bookings] if splitting else []
+    equipment = recorded_equipment(lessons)
+    has_recorded_equipment = bool(equipment) and sum(entry['amount'] for _, entry in equipment) == reservation.equipment_rental_fee
+    scope = [{row.pk for row in bookings} for _, bookings in segments]
+    services = [[entry for pk, entry in equipment if pk in ids] for ids in scope] if has_recorded_equipment else None
+    equipment_amounts = ([sum(entry['amount'] for entry in entries) for entries in services] if services else
+                         [reservation.equipment_rental_fee] + [0] * (len(segments) - 1))
+    prices = _split_prices(reservation, segments, equipment_amounts) if splitting else [{}]
     split_ids = []
-    original_fields = _reservation_fields(reservation) if len(segments) > 1 else None
+    original_fields = _reservation_fields(reservation) if splitting else None
     members = list(reservation.members.live()) if original_fields else []
     rejected_ids = list(reservation.rejected_coaches.values_list('pk', flat=True)) if original_fields else []
     discounts = list(OrderDiscountUsage.objects.filter(reservation=reservation).values_list(
@@ -495,6 +504,8 @@ def _assign_new(reservation, segments, now, new_order):
             if index:
                 fields.update(equipment_assistance_time_slot_id=None, equipment_assistance_time_label='')
                 row = Reservation(**original_fields)
+            if services:
+                fields.update(services[index][0]['service'] if services[index] else NO_EQUIPMENT)
         status = scheduler._assignment_status_for_coach(coach)
         fields.update(preferred_coach_id=coach.pk, status=status, assignment_unpublished_until=(
             initial_publication_deadline(row, bookings, coach, now, status=status) if new_order else None
@@ -524,6 +535,11 @@ def _assign_new(reservation, segments, now, new_order):
             if not new_order:
                 drafts.exclude(coach=coach).update(coach=coach)
         Booking.objects.filter(pk__in=booking_ids).update(reservation_id=row.pk, is_scheduled=True)
+    if splitting:
+        store_allocations(lessons, split_allocations({
+            booking.pk: booking.one_time_charge_allocations for booking in lessons
+            if booking.one_time_charge_allocations is not None
+        }))
     return split_ids
 
 

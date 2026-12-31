@@ -5,7 +5,7 @@ from django.db.models import Exists, F, OuterRef, Q, Subquery
 
 from Client.models import Client
 from booking.models import Booking, Payment, Reservation, ReservationGroup
-from booking.one_time_charges import owned_charges
+from booking.one_time_charges import awaiting_split, owned_charges
 from booking.order_testing import exclude_test_orders
 
 from .models import Coach, CoachPayRule, PayrollLine, PayrollStatement
@@ -100,7 +100,7 @@ def has_payroll_award(reservation, kind):
 
 
 def lesson_charge_keys(booking, kind, recorded):
-    if booking.one_time_charge_allocations is not None:
+    if booking.one_time_charge_allocations is not None and not awaiting_split(booking):
         return recorded.get((booking.pk, kind), ())
     reservation = booking.reservation
     return (reservation.pk,) if has_payroll_award(reservation, kind) else ()
@@ -324,7 +324,7 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
 
 
 def _charge_metadata(booking, key):
-    if booking.one_time_charge_allocations is None:
+    if isinstance(key, int):
         return {}
     return {'charge_key': key, 'charge_order_id': booking.reservation.group_id}
 

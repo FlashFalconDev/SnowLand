@@ -29,7 +29,7 @@ from booking.group_split import (
 )
 from booking.insurance_ledger_models import InsuranceLedgerEntry
 from booking.lesson_member_origins import current_origins
-from booking.one_time_charges import seed_allocations, store_allocations
+from booking.one_time_charges import seed_allocations, split_allocations, store_allocations, unverified_merged_fees
 from .group_split_origins import plan_split_origins, save_split_origins
 from .admin_permissions import user_has_admin_permission
 from booking.models import (
@@ -190,6 +190,11 @@ def _plan(group, source, bookings, selected_ids, requested_coach_id, allocation,
     if requested_coach_id is not None and (type(requested_coach_id) is not int or requested_coach_id <= 0):
         raise SplitBlocked('invalid_coach', '教練編號格式錯誤', 400)
     blockers = dict(_state_blockers(group, source, bookings))
+    if missing := unverified_merged_fees(source, bookings):
+        blockers['legacy_merge_charge_source_required'] = (
+            f'訂單 {group.order_number} 的舊併組缺少可核實的{"、".join(missing)}，或拆前只發過一筆薪資。'
+            '請到訂單明細的歷史版本與「差額回報與核對」查原收費及原組別後，再處理拆組。'
+        )
     try:
         check_split_staffing(retained, moved, old_id, new_id)
     except SplitBlocked as exc:
@@ -406,7 +411,9 @@ def _check_payroll_partition(group, source, retained, moved, finances, new_coach
             if rule:
                 basis.append((booking.pk, rule.pk, rule.specified_fee, rule.hourly_rate, rule.assistance_hour_factor))
 
-    payroll = seed_allocations(source, ordered, equipment_booking_id=finances.allocation['equipment_booking_id'])
+    payroll = split_allocations(seed_allocations(
+        source, ordered, equipment_booking_id=finances.allocation['equipment_booking_id'],
+    ))
     if group.referral_user_id:
         referrer = Coach.objects.filter(client=group.client, user_id=group.referral_user_id, user__is_active=True).first()
         if not referrer or group.payments.live().filter(DataJSON__has_key='import_source').exists():

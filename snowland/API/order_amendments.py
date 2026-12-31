@@ -797,13 +797,6 @@ def _quote_item(group,reservation,change, *, imported=False, reconciled_addition
             marker = next((row.fee_snapshot['equipment'] for row in existing.values()
                            if 'equipment' in (row.fee_snapshot or {})), None)
             snapshots[0]['equipment'] = marker
-    from booking.one_time_charges import recorded_equipment
-    original_equipment = recorded_equipment(existing.values())
-    if len(original_equipment) > 1 and equipment == reservation.equipment:
-        if not moving and people == reservation.number_of_people:
-            equipment_fee = reservation.equipment_rental_fee
-        elif price_mode == 'standard':
-            equipment_fee *= len(original_equipment)
     subtotal=course_fee+coach_fee+language_fee+equipment_fee+(addon_fee or 0)
     new_amount=subtotal-discount
     if moving and price_mode == 'preserve':
