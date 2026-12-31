@@ -2633,8 +2633,7 @@ class OrderAdminViewSet(ModelViewSet):
                 and order_source_override_enabled(request.tenant)
             ):
                 detail['marketing_source_options'] = _get_booking_form_options(request.tenant)['referral_source_options']
-        if referral_fees.can_manage_referrals(request):
-            detail['referral'] = referral_fees.order_referral_data(self._order_scope(), instance)
+        detail.update(referral_fees.order_detail_fields(request, self._order_scope(), instance))
         if (not is_campus_viewer and not instance.is_test
                 and user_has_admin_permission(request.user, 'order_payments', request.tenant)):
             detail['older_unrejected_transfer_reports'] = [

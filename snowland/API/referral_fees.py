@@ -29,12 +29,26 @@ STATUSES = {
 }
 LOCKED = '介紹費涉及已送出、已確認或已發放的薪資，請交由財務使用薪資更正流程。'
 REFUND_NOTE = '已有退款紀錄，請財務核對介紹費更正。'
+REFERRAL_ACCESS_NOTICE = '這個帳號沒有開『教練現金介紹費』權限，請到 設定 → 員工與權限 → 職位設定 開啟'
+
+
+def _referral_headquarters(request):
+    profile = staff_profile(request.user, request.tenant)
+    return bool(profile and profile.is_manager and profile.role == 'hq_admin')
 
 
 def can_manage_referrals(request):
-    profile = staff_profile(request.user, request.tenant)
-    return bool(profile and profile.is_manager and profile.role == 'hq_admin'
-                and user_has_admin_permission(request.user, PERMISSION, request.tenant))
+    return _referral_headquarters(request) and user_has_admin_permission(request.user, PERMISSION, request.tenant)
+
+
+def order_detail_fields(request, order_scope, group):
+    if not _referral_headquarters(request):
+        return {}
+    if user_has_admin_permission(request.user, PERMISSION, request.tenant):
+        return {'referral': order_referral_data(order_scope, group)}
+    if user_has_admin_permission(request.user, 'order_view', request.tenant):
+        return {'referral_access_notice': REFERRAL_ACCESS_NOTICE}
+    return {}
 
 
 def candidates(tenant):
