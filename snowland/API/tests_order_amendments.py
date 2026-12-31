@@ -9,7 +9,10 @@ from API import tests_campus_scope as fixtures
 from Coach.models import Coach, CoachCourseLevel, CoachResort
 from Coursekit.models import CourseCategory, CoursePricing, CourseTemplate, CourseType, DiscountCode, SeasonSetting
 from Resorts.models import EquipmentAssistanceTimeSlot, EquipmentPricingTier, ResortFee
-from booking.models import Booking, CancellationRequest, MemberDetail, NotificationDelivery, OrderRevision, Payment, Reservation, ReservationGroup, SharedCourseClass
+from booking.models import (
+    Booking, CancellationRequest, MemberDetail, MemberLoyaltyAccount, NotificationDelivery,
+    OrderLoyalty, OrderRevision, Payment, Reservation, ReservationGroup, SharedCourseClass,
+)
 
 
 from booking.tests_pricing_modes import add_pool_coaches
@@ -104,7 +107,8 @@ class OrderAmendmentQuoteTests(TestCase):
         self.assertEqual(response.status_code, 200, response.data)
         warned = response.data['data']
         self.assertEqual(warned['discount_date_warnings'], [{
-            'reservation_id': self.reservation.pk, 'codes': ['DATE-SKI'], 'discount_amount': 500,
+            'reservation_id': self.reservation.pk, 'codes': ['DATE-SKI'],
+            'discount_amount': 500, 'code_discount_amount': None,
         }])
         self.assertTrue(warned['quote_token'])
         rule.lesson_date_ranges = []
@@ -114,6 +118,44 @@ class OrderAmendmentQuoteTests(TestCase):
         self.assertEqual(warned['difference_amount'], unrestricted['difference_amount'])
         self.booking.refresh_from_db()
         self.assertEqual(self.booking.date, self.day)
+
+    def test_amendment_attributes_only_provable_single_code_amounts(self):
+        DiscountCode.objects.create(
+            client=self.tenant, code='DATE-SKI', discount_value=300,
+            lesson_date_ranges=[{'start': str(self.day), 'end': str(self.day)}],
+        )
+        self.reservation.discount_code = 'DATE-SKI'
+        self.reservation.discount_amount = 300
+        self.reservation.save()
+        draft = self.draft(number_of_people=1, equipment=self.reservation.equipment)
+        draft['changes'][0]['courses'][0]['date'] = str(self.day + timedelta(days=1))
+
+        def assert_warning(total, code_amount):
+            response = self.api.post(self.url, draft, format='json')
+            self.assertEqual(response.status_code, 200, response.data)
+            quote = response.data['data']
+            self.assertEqual(quote['discount_date_warnings'], [{
+                'reservation_id': self.reservation.pk, 'codes': ['DATE-SKI'],
+                'discount_amount': total, 'code_discount_amount': code_amount,
+            }])
+            self.assertEqual(quote['difference_amount'], 0)
+
+        assert_warning(300, 300)
+        self.reservation.discount_name = '優惠, 會員紅利／推薦折抵'
+        self.reservation.discount_amount = 800
+        self.reservation.save()
+        assert_warning(800, None)
+
+        account = MemberLoyaltyAccount.objects.create(client=self.tenant, user=self.manager)
+        OrderLoyalty.objects.create(group=self.group, account=account, policy_revision=1, rules={}, discount_floor=500)
+        assert_warning(800, 300)
+
+        # The order-level floor doesn't say which course group received the reward.
+        other = Reservation.objects.create(group=self.group)
+        assert_warning(800, None)
+        other.delete()
+        OrderRevision.objects.create(group=self.group, version=1, change_type='modify')
+        assert_warning(800, None)
 
     def test_order_discount_filter_matches_stacked_code_exactly_and_detail_keeps_code(self):
         self.reservation.discount_code = 'AUTO, DATE-SKI, OTHER'

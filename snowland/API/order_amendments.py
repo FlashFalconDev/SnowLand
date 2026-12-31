@@ -1084,18 +1084,19 @@ def amendment_closure_warnings(group, items):
 
 def amendment_discount_date_warnings(group, items):
     from django.db.models.functions import Upper
+    from booking.models import OrderLoyalty
 
     discounted = {
-        pk: (code, amount) for pk, code, amount in group.reservations.live().filter(
+        pk: (code, name, amount) for pk, code, name, amount in group.reservations.live().filter(
             pk__in=[item['reservation_id'] for item in items],
-        ).exclude(discount_code='').values_list('pk', 'discount_code', 'discount_amount')
+        ).exclude(discount_code='').values_list('pk', 'discount_code', 'discount_name', 'discount_amount')
     }
     if not discounted:
         return []
 
     codes_by_item = {
         pk: [code.strip() for code in stored_codes.upper().split(', ')]
-        for pk, (stored_codes, _) in discounted.items()
+        for pk, (stored_codes, _, _) in discounted.items()
     }
     codes = {code for item_codes in codes_by_item.values() for code in item_codes}
     rules = dict(DiscountCode.objects.filter(client=group.client, lesson_date_ranges__isnull=False)
@@ -1106,6 +1107,7 @@ def amendment_discount_date_warnings(group, items):
 
     original_dates = dict(Booking.objects.live().filter(reservation_id__in=discounted).values_list('pk', 'date'))
     warnings = []
+    single_code_warnings = []
     for item in items:
         pk = item['reservation_id']
         changed_dates = {
@@ -1114,8 +1116,24 @@ def amendment_discount_date_warnings(group, items):
         affected_codes = [code for code in codes_by_item.get(pk, [])
                           if not lesson_dates_are_eligible(rules.get(code), changed_dates)]
         if affected_codes:
-            _, amount = discounted[pk]
-            warnings.append({'reservation_id': pk, 'codes': affected_codes, 'discount_amount': amount})
+            _, name, amount = discounted[pk]
+            warning = {
+                'reservation_id': pk, 'codes': affected_codes,
+                'discount_amount': amount, 'code_discount_amount': None,
+            }
+            warnings.append(warning)
+            if len(codes_by_item[pk]) == 1:
+                single_code_warnings.append((warning, '會員紅利／推薦折抵' in name))
+
+    # A course group with one code has an attributable amount unless earlier edits may
+    # have combined or changed it. Loyalty is recorded at order level.
+    if single_code_warnings and not group.revisions.live().filter(change_type__in=('add', 'modify', 'reduce')).exists():
+        reward_amount = OrderLoyalty.objects.live().filter(group=group).values_list('discount_floor', flat=True).first() or 0
+        if reward_amount and group.reservations.live().count() != 1:
+            return warnings
+        for warning, has_reward_name in single_code_warnings:
+            if (reward_amount or not has_reward_name) and warning['discount_amount'] >= reward_amount:
+                warning['code_discount_amount'] = warning['discount_amount'] - reward_amount
     return warnings
 
 

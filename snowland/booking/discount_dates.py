@@ -24,5 +24,5 @@ def discount_date_error(ranges, locale):
         return (f'This discount code is valid for lessons on {dates}. '
                 'Please book lessons on eligible dates in a separate order.')
     if locale == 'ja':
-        return f'この割引コードの対象レッスン日は {dates} です。対象日のレッスンは別々の注文に分けてご予約ください。'
+        return f'この割引コードの対象レッスン日は {dates} です。対象日のレッスンは、対象外の日とは別の注文でご予約ください。'
     return f'此折扣碼可用的上課日期為 {dates}。請將優惠日期的課程分開下單。'

@@ -681,7 +681,10 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
             <p className="font-semibold">調整後有課程超出折扣碼適用日期</p>
             <ul className="list-disc pl-5">
               {quote.discount_date_warnings.map(warning => <li key={warning.reservation_id}>
-                {warning.codes.join('、')} · 此課程組原折抵 {money(warning.discount_amount)}
+                {warning.code_discount_amount != null
+                  ? <>{warning.codes.join('、')} 原折抵 {money(warning.code_discount_amount)}</>
+                  : <><div>受影響的折扣碼 {warning.codes.join('、')}</div>
+                      <div>此課程組原折抵合計（含其他優惠） {money(warning.discount_amount)}</div></>}
               </li>)}
             </ul>
           </div>}

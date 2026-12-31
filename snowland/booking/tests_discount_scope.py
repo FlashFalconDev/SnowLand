@@ -1,6 +1,7 @@
 from copy import deepcopy
 from datetime import timedelta
 
+from django.db import connection
 from django.test import TestCase
 from django.utils import timezone
 
@@ -144,7 +145,11 @@ class CheckoutDiscountScopeTests(TestCase):
         allowed = self.preview(self.ski_on(21), self.photo, code='DATE-SKI')
         self.assertEqual(allowed['discount_code_error'], '')
         self.assertEqual(allowed['item_discount_amounts'], [1000, 0])
-        for locale, instruction in [('en', 'separate order'), ('ja', '別々の注文'), ('zh-TW', '分開下單')]:
+        for locale, instruction in [
+            ('en', 'separate order'),
+            ('ja', '対象日のレッスンは、対象外の日とは別の注文でご予約ください'),
+            ('zh-TW', '分開下單'),
+        ]:
             with self.subTest(locale=locale):
                 rejected = self.preview(self.ski_on(20), self.photo, code='DATE-SKI', locale=locale)
                 self.assertIn(instruction, rejected['discount_code_error'])
@@ -166,6 +171,48 @@ class CheckoutDiscountScopeTests(TestCase):
         self.assertFalse(ReservationGroup.objects.exists())
         advanced = self.submit('super-schedule', self.ski_on(21), code=rule.code)
         self.assertEqual(advanced.reservations.get().discount_amount, 1000)
+
+    def test_mysql_full_width_manual_code_reports_each_rejection(self):
+        if connection.vendor != 'mysql':
+            self.skipTest('Requires MySQL width-insensitive collation')
+        rule = self.rule('2627HNY', discount_value=3, lesson_date_ranges=[self.lesson_range(21, 22)])
+        full_width_code = '２６２７ＨＮＹ'
+        self.assertEqual(
+            DiscountCode.objects.get(client=self.client_record, code__iexact=full_width_code).pk, rule.pk,
+        )
+        eligible = self.ski_on(21)
+        expected = self.preview(eligible, code=rule.code)
+        self.assertEqual(expected['discount_total'], 300)
+        self.assertEqual(self.preview(eligible, code=full_width_code), expected)
+
+        ineligible = self.ski_on(23)
+        date_error = self.preview(ineligible, code=rule.code)['discount_code_error']
+        self.assertIn('分開下單', date_error)
+        for endpoint in ('create-reservation', 'super-schedule'):
+            with self.subTest(endpoint=endpoint):
+                response = self.api.post(f'/booking/snowland/api/{endpoint}/', {
+                    **self.payload, 'cart': [ineligible], 'discount_code': full_width_code,
+                }, format='json')
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertEqual(response.data['msg'], date_error)
+        self.assertFalse(ReservationGroup.objects.exists())
+
+        now = timezone.now()
+        for fields, expected_error in [
+            ({}, date_error),
+            ({'is_active': False}, '折扣碼已停用'),
+            ({'start_at': now + timedelta(days=1)}, '折扣尚未開始'),
+            ({'end_at': now - timedelta(days=1)}, '折扣已過期'),
+            ({'usage_limit': 0}, '折扣碼使用次數已滿'),
+            ({'min_order_amount': 999999}, '訂單需滿 NT$ 999999'),
+        ]:
+            with self.subTest(fields=fields):
+                DiscountCode.objects.filter(pk=rule.pk).update(**{
+                    'is_active': True, 'start_at': None, 'end_at': None, 'usage_limit': None,
+                    'min_order_amount': 0, **fields,
+                })
+                preview = self.preview(ineligible, code=full_width_code)
+                self.assertEqual((preview['discount_total'], preview['discount_code_error']), (0, expected_error))
 
     def test_out_of_range_auto_offer_is_skipped_without_blocking_checkout(self):
         self.rule('AUTO-DATES', lesson_date_ranges=[self.lesson_range(20, 20)], is_auto_apply=True)

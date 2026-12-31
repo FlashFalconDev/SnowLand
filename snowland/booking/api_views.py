@@ -833,12 +833,14 @@ def calculate_cart_discount_summary(
     has_qualifying_course_discount = False
 
     rules = deque()
+    manual_rule_id = None
     if manual_code:
         manual_rule = DiscountCode.objects.filter(
             client=tenant_client,
             code__iexact=manual_code,
         ).order_by('-is_active', '-created_at', 'id').first()
         if manual_rule:
+            manual_rule_id = manual_rule.pk
             rules.append(manual_rule)
         else:
             manual_error = '找不到此折扣碼'
@@ -863,7 +865,8 @@ def calculate_cart_discount_summary(
         if defer_bundles and not has_qualifying_course_discount and rule.apply_scope == DiscountCode.APPLY_SCOPE_BUNDLE:
             deferred_bundles.append(rule)
             continue
-        is_manual_rule = manual_code and normalize_discount_code(rule.code) == manual_code
+        # The database can match equivalent spellings that Python compares as different strings.
+        is_manual_rule = rule.pk == manual_rule_id
         if not discount_rule_can_stack(rule, applied_discounts):
             if is_manual_rule:
                 manual_error = '此折扣無法與已套用的優惠併用'

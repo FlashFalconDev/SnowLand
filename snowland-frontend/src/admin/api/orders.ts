@@ -622,7 +622,9 @@ export interface OrderAmendmentQuote {
   settlement?: AmendmentSettlement
   preserved_balances?: PreservedAmendmentBalance[]
   closure_warnings?: string[]
-  discount_date_warnings?: { reservation_id: number; codes: string[]; discount_amount: number }[]
+  discount_date_warnings?: {
+    reservation_id: number; codes: string[]; discount_amount: number; code_discount_amount?: number | null
+  }[]
   payment_review_required?: boolean
   negotiated_difference?: Pick<NegotiatedResortDetails, 'system_amount' | 'amount'>
   breakdown?: OrderAmendmentBreakdown
