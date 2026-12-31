@@ -761,7 +761,7 @@ const getPurchasedEquipmentSlotLabel = (slot: any, courseDateKeys: string[] = []
 
 export default function BookingFlowPage() {
   const [learnerChoices, setLearnerChoices] = useState<LearnerChoices>({})
-  const { t, siteText } = useSiteLocale()
+  const { t, siteText, locale } = useSiteLocale()
   const navigate = useNavigate()
   const {clientCode='snowland'}=useParams<{clientCode:string}>()
   const { user, loading: authLoading } = useAuth()
@@ -907,7 +907,7 @@ export default function BookingFlowPage() {
     if (!detail) return source
     return `${source}：${detail}`
   }, [referrer, referrerDetail])
-  const discountPreviewKey = JSON.stringify([cart, contactInfo, discountCode.trim(), rewardPoints, memberReferralCode, referralSourceValue, priceRetryKey, user?.email])
+  const discountPreviewKey = JSON.stringify([cart, contactInfo, discountCode.trim(), rewardPoints, memberReferralCode, referralSourceValue, priceRetryKey, user?.email, locale])
   const discountPreview = discountPreviewResult?.key === discountPreviewKey
     ? discountPreviewResult.preview
     : null
@@ -1194,6 +1194,7 @@ export default function BookingFlowPage() {
           staff_link_version: staffLinkInfo?.snapshot_version,
           contact: { ...contactInfo, referralSource: referralSourceValue },
           discount_code: discountCode.trim() || undefined,
+          checkout_locale: locale,
           reward_points: Number(rewardPoints || 0),
           member_referral_code: memberReferralCode.trim(),
         })
@@ -1210,7 +1211,7 @@ export default function BookingFlowPage() {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [cart, contactInfo, currentStep, discountCode, discountPreviewKey, memberReferralCode, rewardPoints, referralSourceValue, staffLinkInfo, staffLinkToken, submittedReservation])
+  }, [cart, contactInfo, currentStep, discountCode, discountPreviewKey, locale, memberReferralCode, rewardPoints, referralSourceValue, staffLinkInfo, staffLinkToken, submittedReservation])
 
   useEffect(() => {
     if (!failedCartSignatureRef.current) return
@@ -2130,6 +2131,7 @@ export default function BookingFlowPage() {
         policy_acceptance: policyAcceptance,
         contact: { ...contactInfo, referralSource: referralSourceValue },
         discount_code: discountCode.trim() || undefined,
+        checkout_locale: locale,
         ...loyaltyRequest,
         staff_link: staffLinkToken || undefined,
         staff_link_version: staffLinkInfo?.snapshot_version,
@@ -2916,6 +2918,7 @@ export default function BookingFlowPage() {
               policy_acceptance: policyAcceptance,
               contact: { ...contactInfo, referralSource: referralSourceValue },
               discount_code: discountCode.trim() || undefined,
+              checkout_locale: locale,
               ...loyaltyRequest,
             })
             if (response.code !== 200) {
@@ -4229,13 +4232,16 @@ function Step3Confirmation({
           </div>
 
           {!isPaid && <div>
-            <label className="block text-xs font-semibold text-[#94a3b8] uppercase tracking-wider mb-1">
+            <label htmlFor="checkout-discount-code" className="block text-xs font-semibold text-[#94a3b8] uppercase tracking-wider mb-1">
               {t("折扣碼")}
             </label>
             <input
+              id="checkout-discount-code"
               type="text"
               value={discountCode}
               onChange={(e) => setDiscountCode(e.target.value)}
+              aria-invalid={Boolean(discountPreview?.discount_code_error)}
+              aria-describedby={discountPreview?.discount_code_error ? 'checkout-discount-error' : undefined}
               disabled={isPaid}
               className="w-full px-3 py-2 rounded-sm border border-[#e2e8f0] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#2b5f8f]/30"
             />
@@ -4243,7 +4249,7 @@ function Step3Confirmation({
               <p className="mt-1 text-xs text-[#64748b]">{t("折扣試算中...")}</p>
             )}
             {!isPaid && discountPreview?.discount_code_error && discountCode.trim() && (
-              <p className="mt-1 text-xs text-red-600">{discountPreview.discount_code_error}</p>
+              <p id="checkout-discount-error" role="alert" className="mt-1 text-xs text-red-600">{discountPreview.discount_code_error}</p>
             )}
           </div>}
 
