@@ -21,6 +21,7 @@ from booking.models import (
     NotificationDelivery, NotificationTemplate,
     OrderRevision, Payment, Reservation, ReservationGroup, StaffBookingLink, StaffLinkCoachHold,
 )
+from booking.schedule_publication import movable_assignments
 from booking.scheduler import manual_assignment_occupancy
 from booking.staff_link_holds import create_holds
 
@@ -140,6 +141,15 @@ class DesignatedCoachTransferTests(TransferFixture, TestCase):
                 self.assertEqual(self.checkout().status_code, 409)
         self.assertEqual(ReservationGroup.objects.count(), 1)
         self.assertFalse(OrderRevision.objects.exists())
+
+    def test_full_calendar_replacement_publishes_the_transfer_so_it_cannot_be_moved_again(self):
+        Coach.objects.filter(pk=self.replacement.pk).update(schedule_visibility='full')
+        result = self.checkout()
+        self.assertEqual(result.status_code, 200, result.data)
+        self.original.refresh_from_db()
+        self.assertEqual(self.original.preferred_coach_id, self.replacement.pk)
+        self.assertIsNone(self.original.assignment_unpublished_until)
+        self.assertFalse(movable_assignments().filter(pk=self.original.pk).exists())
 
     def test_alternate_must_cover_each_old_day_and_cannot_overlap_another_resort(self):
         leave = CoachLeaveRequest.objects.create(

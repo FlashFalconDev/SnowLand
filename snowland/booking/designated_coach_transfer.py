@@ -29,7 +29,11 @@ TRANSFER_UNAVAILABLE = '所選教練的時段已變更，請重新選擇教練�
 class CoachTransfer:
     reservation: Reservation
     bookings: list[Booking]
-    coach_id: int
+    coach: Coach
+
+    @property
+    def coach_id(self):
+        return self.coach.pk
 
     @property
     def expires_at(self):
@@ -168,7 +172,7 @@ class CoachTransferPlanner:
         if solution is None:
             return []
         transfers = [
-            CoachTransfer(part.reservation, part.bookings, solution[index].pk) for index, part in enumerate(parts)
+            CoachTransfer(part.reservation, part.bookings, solution[index]) for index, part in enumerate(parts)
         ]
         if required is not None and {key for transfer in transfers for key in transfer.hold_keys()} != required:
             return []
@@ -239,8 +243,11 @@ def apply_coach_transfers(transfers):
     by_group = defaultdict(list)
     for transfer in transfers:
         row = transfer.reservation
-        # A Reservation.save() can recalculate prices. Only the assignment changes.
-        Reservation.objects.filter(pk=row.pk).update(preferred_coach_id=transfer.coach_id)
+        # A Reservation.save() can recalculate prices. Only write assignment fields.
+        updates = {'preferred_coach_id': transfer.coach_id}
+        if transfer.coach.schedule_visibility == 'full':
+            updates['assignment_unpublished_until'] = None
+        Reservation.objects.filter(pk=row.pk).update(**updates)
         by_group[row.group_id].append({
             'reservation_id': row.pk, 'previous_coach_id': row.preferred_coach_id, 'coach_id': transfer.coach_id,
         })
