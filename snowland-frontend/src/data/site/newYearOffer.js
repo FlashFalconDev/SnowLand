@@ -30,7 +30,7 @@ const copyByLocale = {
     booking: '預約滑雪課程',
     contact: '聯絡我們',
     lessonDates: '新年優惠課程日期',
-    lessonTerms: '優惠僅適用於下列上課日期，系統會在訂課時檢查。請將優惠日期的課程分開下單。加課、續課請先聯絡客服。',
+    lessonTerms: '優惠僅適用於下列上課日期。輸入優惠碼時，系統會檢查同筆訂單的每一堂滑雪課。若有課程超出優惠日期，請將優惠日期的課程分開下單。加課、續課請先聯絡客服。',
     qualifyingDate: '優惠日期',
     weekdays: ['日', '一', '二', '三', '四', '五', '六'],
     resortHeading: 'SnowLand 在北海道哪些雪場授課？',
