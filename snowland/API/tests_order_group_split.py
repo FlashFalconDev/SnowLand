@@ -753,6 +753,11 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.merge(moved, self.reservation)
         self.assert_purchase_change_blocked(self.reservation, preferred_coach_id=self.beta.pk)
         self.assertIn('split_purchase_blocked_reason', self.api.get(self.url + 'amendment-options/').data['data'])
+        prices = self.api.get(self.url + 'amendment-option-prices/', {
+            'reservation_id': self.reservation.pk, 'field': 'coaches',
+        })
+        self.assertEqual(prices.status_code, 200, prices.data)
+        self.assertEqual(prices.data['data']['coaches'], {})
 
     def test_split_blocks_assistance_purchase_but_allows_assignment_and_free_options(self):
         self.set_fees(assistance=True)

@@ -158,10 +158,14 @@ def require_amendment_fee_permissions(request, data):
                 raise PermissionDenied(f'{label}需要「修改與排課」及「對帳與差額」權限')
 
 
+def split_purchase_locked(group):
+    return _shared(('manual-split', group.pk), lambda: was_manually_split(group))
+
+
 def validate_split_amendment(group, changes, reservations):
     if any(changes_split_purchase(change, reservations[change['reservation_id']])
            for change in changes if change['reservation_id'] in reservations
-           ) and _shared(('manual-split', group.pk), lambda: was_manually_split(group)):
+           ) and split_purchase_locked(group):
         raise NotificationConflict(SPLIT_AMENDMENT_MESSAGE)
 
 
