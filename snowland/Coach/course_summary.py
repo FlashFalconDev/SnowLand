@@ -2,6 +2,7 @@ from decimal import Decimal
 
 from booking.order_testing import exclude_test_orders
 
+from .designation_receipts import collected_designation_ids
 from .models import CoachPayRule
 from .payroll import discipline_for, pay_rule_for, payroll_course_key, payroll_hours, specified_payroll_fee
 
@@ -23,6 +24,7 @@ def summarize_course_payroll(bookings, *, coach):
     used_courses = set()
     used_specified_reservations = set()
     rules = {}
+    designation_receipts = {}
     # A completed booking takes precedence if another order in the same class is still open.
     for booking in sorted(bookings, key=lambda item: item.reservation.status != 'completed'):
         reservation = booking.reservation
@@ -50,6 +52,11 @@ def summarize_course_payroll(bookings, *, coach):
         if rule is None:
             unresolved_fees[period].add(reservation.pk)
             continue
+        if period == 'actual' and rule.specified_fee > 0:
+            if reservation.group_id not in designation_receipts:
+                designation_receipts[reservation.group_id] = collected_designation_ids(reservation.group)
+            if reservation.pk not in designation_receipts[reservation.group_id]:
+                continue
         fee = specified_payroll_fee(booking, rule, used_specified_reservations)
         if fee:
             discipline_totals['specified_count'] += 1

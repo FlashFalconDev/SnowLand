@@ -434,7 +434,7 @@ class TestOrderTests(TestCase):
             referral_percent=10, specified_fee=150, supervisor_allowance=300)
         draft = self.payroll()
         self.assertEqual((draft.course_pay, draft.specified_fees, draft.referral_commission, draft.supervisor_allowance),
-                         (4000, 150, 900, 300))
+                         (4000, 0, 900, 300))
         self.assertEqual(self.mark().status_code, 200)
         with self.assertRaisesMessage(ValueError, '薪資草稿含測試訂單'):
             publish_statement(draft, timezone.localdate())
@@ -450,7 +450,7 @@ class TestOrderTests(TestCase):
         self.assertEqual(self.mark(False).status_code, 200)
         incentive = staff_calculation()
         self.assertEqual(incentive.earned_amount, 1000)
-        self.assertEqual(self.payroll().total_amount, 5350)
+        self.assertEqual(self.payroll().total_amount, 5200)
         self.group.is_test = True
         self.group.save(update_fields=['is_test'])
         with self.assertRaisesMessage(ValueError, '獎金草稿含測試訂單'):
