@@ -136,3 +136,10 @@ ALB 健康檢查設定為 `/healthz/`，成功碼僅 `200`。路由不要求登�
 1. 部署後先確認新排程只寄新信：`SNOWLAND_EMAIL_SEND_NOT_BEFORE` 已設為上線起始時間（含時區），未設定時 cron 一封都不寄；確認 `send_due_notification_emails` 輸出只涵蓋起始時間之後的信。
 2. 跑 `resolve_email_backlog --client-code <租戶> --action resend --before <ISO>`（不加 `--apply`，同樣可用 `--action cancel`）：只看補寄／取消筆數與 `stuck_sending`，不改資料。
 3. `--apply` 要另行兩步確認：先把 dry-run 數字回報給負責人確認，再由負責人明確同意後才加 `--apply` 執行；取消要附新的 `--record` 檔。
+
+### 首次安排通知換版與退回
+
+- 換版前要鎖定開始時間與既有寄信切點。混版期間暫停兩個自動寄信入口的寄送，避免舊節點改寫標記或搶寄。新版完成切換後，換版前確實在等首次安排的單，由第一次啟動付款期限的安排觸發成立信。已有安排紀錄、原始等候證據缺失或曾補寄的單，不依舊單時間猜測。
+- 從換版起點往前至少十分鐘查待寄信件列，例如 `python manage.py review_cutover_emails --since <ISO-含時區>`。清單只有單號、事件、排程時間及原因。換版後持續查到舊等候批次結束。缺標記的成立或付款信由總部核對付款期限、安排歷程與人工寄送回執後處理。切勿從清單直接批次寄出。
+- 退回前保持兩個寄送入口暫停，使用 `python manage.py review_cutover_emails --rollback` 查整個待寄佇列。已判定不寄的列，以 `--rollback --close-order <單號> --event <事件> --scheduled-at <清單內原值> --reason not_eligible` 逐筆標成取消。已用「寄信」補過且有同單、同收件人的已送紀錄，用 `manual_replacement` 明確結案原列。一般人工信沒有事件分類，承辦要確認該信確實補的是這一封。指令只接受唯一一列，結案不寄信，也不改排程時間。
+- 只退程式，保留 schema。退回或混版若會使舊程式重挑通知，維持暫停送出。等版本一致、兩路都已核、應停的原列已結案，才按原流程恢復。寄送結果不明時先核對回執。
