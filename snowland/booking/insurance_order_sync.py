@@ -181,7 +181,7 @@ def _apply_to(source, target, *, cutoff, snowland, guardian_id_required):
     data = {**(target.insurance_data or {}), **fills}
     if snowland and any(key in fills for key in DOCUMENT_FIELDS):
         data['id_version'] = identity_version(target.insurance_data or {}) + 1
-    eligibility, _ = member_insurance_eligibility(target, data=data, cutoff=cutoff)
+    eligibility, _ = member_insurance_eligibility(target, data=data)
     if eligibility and eligibility['reason'] == 'under_15':
         return 'closed_under_15_intake'
     exempt = bool(insurance_operation_block(eligibility))

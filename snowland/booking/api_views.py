@@ -3517,9 +3517,7 @@ class MemberCenterAPI(APIView):
             member_record_id__in=[member.pk for member in member_details],
         ).values_list('member_record_id', flat=True)) if snowland_insurance else set()
         cutoff = insurance_cutoff_date(tenant) if member_details else None
-        eligibility_by_member = {
-            member.pk: member_insurance_eligibility(member, cutoff=cutoff) for member in member_details
-        }
+        eligibility_by_member = {member.pk: member_insurance_eligibility(member) for member in member_details}
         current_reservation_ids = {member.pk: sorted({row.booking.reservation_id for row in member.live_lesson_origins})
                                    for member in member_details}
         pre_course_forms = [{
@@ -3812,8 +3810,7 @@ class MemberCenterAPI(APIView):
             if not isinstance(insurance_data, dict):
                 return Response({'error': '學員投保資料格式不正確'}, status=400)
             snowland_insurance = tenant.internal_code == 'snowland'
-            cutoff = insurance_cutoff_date(tenant)
-            cutoff_closed = insurance_intake_closed(member, cutoff)
+            cutoff_closed = insurance_intake_closed(member, insurance_cutoff_date(tenant))
             existing_insurance = member.insurance_data or {}
             residency = existing_insurance.get(RESIDENCY_KEY)
             residency_submitted = snowland_insurance and RESIDENCY_KEY in insurance_data
@@ -3917,7 +3914,7 @@ class MemberCenterAPI(APIView):
                 })
                 if guardian_id_number and signer_role == 'guardian':
                     insurance_data['guardian_id_number'] = guardian_id_number
-            eligibility, eligibility_date = member_insurance_eligibility(member, data=insurance_data, cutoff=cutoff)
+            eligibility, eligibility_date = member_insurance_eligibility(member, data=insurance_data)
             exempt = bool(insurance_operation_block(eligibility))
             waiver_agreed = request.data.get('waiver_agreed') is True
             if waiver_agreed:

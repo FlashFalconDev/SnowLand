@@ -5,9 +5,8 @@ from django.core.serializers.json import DjangoJSONEncoder
 from django.utils import timezone
 from Client.tenant_settings import insurance_ledger_settings
 
-from .insurance_cutoff import INSURANCE_COURSE_CHANGE_REVIEW
 from .insurance_ledger import guard_paused_premium
-from .insurance_eligibility import insured_minor_course_change, member_insurance_eligibility
+from .insurance_eligibility import member_insurance_eligibility
 from .models import MemberCourseDocumentRevision
 
 
@@ -38,13 +37,9 @@ def save_course_documents(entries, revision, actor):
         if signed:
             member.waiver_resign_required=True;fields.append('waiver_resign_required')
         if recheck_insurance:
-            previous_date = min((date.fromisoformat(course['date']) for course in snapshot['previous_courses']), default=None)
-            new_dates = [date.fromisoformat(course['date']) for course in snapshot['new_courses']]
-            if insured_minor_course_change(member, previous_date, min(new_dates, default=None)):
-                answers = member.pre_course_answers if isinstance(member.pre_course_answers, dict) else {}
-                member.pre_course_answers = {**answers, INSURANCE_COURSE_CHANGE_REVIEW: True}
-                fields.append('pre_course_answers')
-            eligibility, _ = member_insurance_eligibility(member, dates=new_dates)
+            eligibility, _ = member_insurance_eligibility(member, dates=[
+                date.fromisoformat(course['date']) for course in snapshot['new_courses']
+            ])
             # A rules conflict with existing coverage needs reconciliation before
             # changing the live policy status or premium. The private revision stays available.
             if eligibility and eligibility['reason'] == 'needs_manual_review':

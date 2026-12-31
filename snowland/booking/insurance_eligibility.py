@@ -1,16 +1,15 @@
 """SnowLand insurance eligibility for a learner's effective first lesson."""
 from datetime import date
 
-from .insurance_cutoff import (
-    INSURANCE_COURSE_CHANGE_REVIEW, INSURANCE_EVER_SUBMITTED, STARTED_STATUSES,
-    insurance_cutoff_date, insurance_history_exists, insurance_was_submitted,
-)
+from .insurance_cutoff import STARTED_STATUSES, insurance_history_exists, insurance_was_submitted
 from .lesson_member_origins import evidence_dates
 from .insurance_identity import insurance_id_ready
 
 
 RESIDENCY_KEY = 'insurance_residency'
 RESIDENCY_CHOICES = ('resident', 'non_resident')
+# Confirm the first covered lesson date at release. This boundary does not move with intake.
+MINOR_INSURANCE_FIRST_LESSON_DATE = date(2027, 1, 2)
 LABELS = {
     'eligible': '符合',
     'under_15': '不投保：未滿 15 歲',
@@ -37,22 +36,22 @@ def _under_15_on(birth_date, lesson_date):
     return age < 15
 
 
-def evaluate_insurance_eligibility(data, lesson_date, processing_status, *, cutoff=None, has_history=False):
+def evaluate_insurance_eligibility(data, lesson_date, processing_status, *, has_history=False):
     """Evaluate using the Taipei booking date and the learner's civil birth date."""
     if processing_status == 'ineligible':
         return _result('ineligible', 'manual')
     birth_date = _iso_date(data.get('birth_date'))
 
-    protected = has_history or processing_status in STARTED_STATUSES
+    reason = None
     if data.get(RESIDENCY_KEY) == 'non_resident':
-        if protected:
-            return _result('review', 'needs_manual_review')
-        return _result('ineligible', 'non_resident')
-    if cutoff and lesson_date and birth_date and birth_date <= lesson_date <= cutoff and not protected:
-        # Preserve the prior exclusion for closed intake. A saved form timestamp
-        # by itself does not establish that the learner was submitted for insurance.
+        reason = 'non_resident'
+    elif lesson_date and birth_date and birth_date <= lesson_date < MINOR_INSURANCE_FIRST_LESSON_DATE:
         if _under_15_on(birth_date, lesson_date):
-            return _result('ineligible', 'under_15')
+            reason = 'under_15'
+    if reason:
+        if has_history or processing_status in STARTED_STATUSES:
+            return _result('review', 'needs_manual_review')
+        return _result('ineligible', reason)
     if not birth_date or (lesson_date and birth_date > lesson_date):
         return _result('review', 'missing_birth_date')
     if not lesson_date:
@@ -73,17 +72,7 @@ def insurance_submission_locked(member):
     return insurance_was_submitted(member) or has_protected_insurance(member)
 
 
-def insured_minor_course_change(member, previous_date, new_date):
-    """An existing policy involving the child coverage needs manual review after a date change."""
-    if member.insurance_processing_status != 'insured' or member.reservation.group.client.internal_code != 'snowland':
-        return False
-    birth_date = _iso_date((member.insurance_data or {}).get('birth_date'))
-    if not birth_date or not previous_date or not new_date:
-        return False
-    return any(birth_date <= day and _under_15_on(birth_date, day) for day in (previous_date, new_date))
-
-
-def member_insurance_eligibility(member, *, data=None, dates=None, cutoff=None):
+def member_insurance_eligibility(member, *, data=None, dates=None):
     """Return the eligibility payload and its reference date for SnowLand members."""
     tenant = member.reservation.group.client
     if tenant.internal_code != 'snowland':
@@ -91,14 +80,10 @@ def member_insurance_eligibility(member, *, data=None, dates=None, cutoff=None):
     if dates is None:
         dates = evidence_dates(member)
     reference_date = min(dates, default=None)
-    answers = member.pre_course_answers if isinstance(member.pre_course_answers, dict) else {}
-    if answers.get(INSURANCE_COURSE_CHANGE_REVIEW) is True and member.insurance_processing_status in STARTED_STATUSES:
-        return _result('review', 'needs_manual_review'), reference_date
     return evaluate_insurance_eligibility(
         (member.insurance_data or {}) if data is None else data,
         reference_date, member.insurance_processing_status,
-        cutoff=(cutoff or insurance_cutoff_date(tenant)) if reference_date else None,
-        has_history=answers.get(INSURANCE_EVER_SUBMITTED) is True or has_protected_insurance(member),
+        has_history=has_protected_insurance(member),
     ), reference_date
 
 

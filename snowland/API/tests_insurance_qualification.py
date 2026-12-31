@@ -1,6 +1,7 @@
 import csv
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone as datetime_timezone
 from io import StringIO
+from unittest.mock import patch
 
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
@@ -8,13 +9,18 @@ from django.utils import timezone
 from API.tests_insurance_identity import ADMIN_URL, MEMBER_URL, NATIONAL, NEW_RESIDENT, InsuranceIdentityFixtures, document_data
 from API.tests_insurance_ledger import premium_data
 from Client.models import Client, SiteContent
-from booking.insurance_cutoff import INSURANCE_INTAKE_STARTED, insurance_cutoff_date
-from booking.insurance_eligibility import evaluate_insurance_eligibility
+from booking.insurance_cutoff import INSURANCE_EVER_SUBMITTED, INSURANCE_INTAKE_STARTED, insurance_cutoff_date
+from booking.insurance_eligibility import evaluate_insurance_eligibility, member_insurance_eligibility
 from booking.insurance_ledger import append_entry
 from booking.models import Booking, InsuranceLedgerEntry, InsurancePrepaidAccount, MemberDetail
 
 
+ROLLOUT_DATE = date(2027, 1, 2)
+ROLLOUT_SETTING = 'booking.insurance_eligibility.MINOR_INSURANCE_FIRST_LESSON_DATE'
+
+
 class InsuranceQualificationTests(SimpleTestCase):
+    @patch(ROLLOUT_SETTING, date(2027, 4, 1), create=True)
     def test_fifteenth_birthday_and_leap_day_considered_on_the_lesson_date(self):
         for birth, lesson, expected in (
             ('2011-12-08', date(2026, 12, 7), 'under_15'),
@@ -24,10 +30,9 @@ class InsuranceQualificationTests(SimpleTestCase):
         ):
             with self.subTest(birth=birth, lesson=lesson):
                 data = {**document_data(NATIONAL), 'birth_date': birth}
-                self.assertEqual(evaluate_insurance_eligibility(data, lesson, 'pending', cutoff=lesson)['reason'], expected)
-                self.assertEqual(evaluate_insurance_eligibility(
-                    data, lesson, 'pending', cutoff=lesson - timedelta(days=1),
-                )['reason'], 'eligible')
+                self.assertEqual(evaluate_insurance_eligibility(data, lesson, 'pending')['reason'], expected)
+                with patch(ROLLOUT_SETTING, lesson, create=True):
+                    self.assertEqual(evaluate_insurance_eligibility(data, lesson, 'pending')['reason'], 'eligible')
 
     def test_missing_inputs_need_review_and_a_known_exclusion_still_applies(self):
         lesson = date(2026, 12, 7)
@@ -61,26 +66,125 @@ class InsuranceQualificationApiTests(InsuranceIdentityFixtures, TestCase):
     def form(self):
         return self.site.get(MEMBER_URL).json()['pre_course_forms'][0]
 
-    def test_only_future_minors_still_inside_intake_appear_in_the_list_and_export(self):
-        for name, offset in (('QA Past Minor', -5), ('QA At Cutoff Minor', 0), ('QA Open Minor', 7)):
+    def test_intake_cutoff_uses_the_taipei_calendar_day(self):
+        for hour, minute, expected in ((15, 59, date(2027, 1, 10)), (16, 0, date(2027, 1, 11))):
+            utc = datetime(2027, 1, 9, hour, minute, tzinfo=datetime_timezone.utc)
+            with self.subTest(utc=utc), patch('django.utils.timezone.now', return_value=utc):
+                self.assertEqual(insurance_cutoff_date(self.tenant), expected)
+
+    @patch(ROLLOUT_SETTING, ROLLOUT_DATE, create=True)
+    def test_rollout_uses_the_first_live_lesson_and_does_not_backfill_legacy_rows(self):
+        before = ROLLOUT_DATE - timedelta(days=1)
+        after = ROLLOUT_DATE + timedelta(days=7)
+        cases = (
+            ('QA legacy', (before,), {}, 'pending', 'under_15', False),
+            ('QA legacy saved', (before,), {INSURANCE_INTAKE_STARTED: True}, 'pending', 'under_15', False),
+            ('QA legacy insured', (before,), {}, 'insured', 'needs_manual_review', True),
+            ('QA spans rollout', (before, after), {}, 'pending', 'under_15', False),
+            ('QA starts on rollout', (ROLLOUT_DATE, after), {}, 'pending', 'eligible', True),
+            ('QA starts after rollout', (after,), {}, 'pending', 'eligible', True),
+            ('QA manual block', (after,), {}, 'ineligible', 'manual', False),
+        )
+        members = {}
+        for name, days, answers, status, reason, shown in cases:
             reservation = self.member.reservation.group.reservations.create()
-            day = insurance_cutoff_date(self.tenant) + timedelta(days=offset)
-            Booking.objects.create(reservation=reservation, date=day, start_time=time(9), end_time=time(12))
-            MemberDetail.objects.create(
-                reservation=reservation, insurance_completed_at=timezone.now(),
-                insurance_data={'full_name': name, 'birth_date': day.replace(year=day.year - 14, day=1).isoformat(),
+            for day in days:
+                Booking.objects.create(reservation=reservation, date=day, start_time=time(9), end_time=time(12))
+            members[name] = MemberDetail.objects.create(
+                reservation=reservation, pre_course_answers=answers, insurance_processing_status=status,
+                insurance_completed_at=timezone.now() if answers else None,
+                insurance_data={'full_name': name, 'birth_date': '2013-01-01',
                                 **document_data(NATIONAL)},
             )
+        snapshots = {obj.pk: MemberDetail.objects.filter(pk=obj.pk).values().get() for obj in members.values()}
+        with patch('django.utils.timezone.now', return_value=datetime(2027, 1, 12, tzinfo=datetime_timezone.utc)):
+            default = self.admin.get(ADMIN_URL, {'page_size': 100}).data['data']['list']
+            all_rows = self.admin.get(ADMIN_URL, {'page_size': 100, 'include_ineligible': '1'}).data['data']['list']
+            exported = set(self.export_rows())
+        visible = {row['member_name'] for row in default}
+        reasons = {row['member_name']: row['insurance_qualification']['reason'] for row in all_rows}
+        for name, _, _, _, reason, shown in cases:
+            with self.subTest(name=name):
+                self.assertEqual(reasons[name], reason)
+                self.assertEqual(name in visible, shown)
+                self.assertEqual(name in exported, shown)
+        for pk, original in snapshots.items():
+            self.assertEqual(MemberDetail.objects.filter(pk=pk).values().get(), original)
 
-        records = self.admin.get(ADMIN_URL, {'page_size': 100}).data['data']['list']
-        self.assertEqual([row['member_name'] for row in records if row['member_name'].endswith('Minor')],
-                         ['QA Open Minor'])
-        result = self.admin.get(ADMIN_URL, {'export': 'csv'})
-        export = list(csv.reader(StringIO(result.content.decode('utf-8-sig'))))
-        self.assertEqual([(row[0], row[5]) for row in export[1:] if row[0].endswith('Minor')],
-                         [('QA Open Minor', '符合')])
+    def export_rows(self):
+        response = self.admin.get(ADMIN_URL, {'export': 'csv'})
+        self.assertEqual(response.status_code, 200)
+        rows = list(csv.reader(StringIO(response.content.decode('utf-8-sig'))))
+        return {row[0]: row[1:] for row in rows[1:]}
 
-    def test_minor_with_old_intake_trace_is_not_reminded_after_course_or_cutoff(self):
+    def assert_completed_form_still_processes_at_cutoff(self, age, status):
+        first_lesson = ROLLOUT_DATE + timedelta(days=5)
+        with patch('django.utils.timezone.now', return_value=datetime(2027, 1, 1, tzinfo=datetime_timezone.utc)):
+            self.lesson((first_lesson - insurance_cutoff_date(self.tenant)).days)
+            fields = {'birth_date': first_lesson.replace(year=first_lesson.year - age, day=1).isoformat(),
+                      **document_data(NATIONAL)}
+            if age < 18:
+                fields.update(waiver_signer_role='guardian', guardian_name='QA guardian',
+                              guardian_relationship='QA parent', guardian_id_number=NATIONAL[1])
+            saved = self.save(fields)
+            self.assertEqual(saved.status_code, 200, saved.data)
+            self.assertTrue(saved.data['insurance_completed'])
+            self.assertIn('QA 學員', self.export_rows())
+            if status == 'checking':
+                self.member.refresh_from_db()
+                stamp = self.member.insurance_processing_updated_at
+                response = self.admin.post(self.detail_url + 'processing/', premium_data(
+                    None, status=status, expected=stamp.isoformat() if stamp else None,
+                ), format='json')
+                self.assertEqual(response.status_code, 200, response.data)
+        with patch('django.utils.timezone.now', return_value=datetime(2027, 1, 6, tzinfo=datetime_timezone.utc)):
+            self.assertEqual(insurance_cutoff_date(self.tenant), first_lesson)
+            payload = self.admin.get(ADMIN_URL, {'page_size': 100}).data['data']
+            self.assertEqual([row['id'] for row in payload['list']], [self.member.pk])
+            self.assertEqual(payload['calendar'][str(first_lesson)]['filled'], 1)
+            self.assertEqual(self.export_rows()['QA 學員'][4], '符合')
+            self.assertTrue(self.form()['insurance_completed'])
+            self.assertEqual(self.form()['insurance_cutoff_error'], '')
+            self.member.refresh_from_db()
+            stamp = self.member.insurance_processing_updated_at
+            sent = self.admin.post(self.detail_url + 'processing/', premium_data(
+                None, expected=stamp.isoformat() if stamp else None,
+            ), format='json')
+            self.assertEqual(sent.status_code, 200, sent.data)
+
+    @patch(ROLLOUT_SETTING, ROLLOUT_DATE, create=True)
+    def test_completed_adult_remains_on_roster_and_can_process_at_cutoff(self):
+        self.assert_completed_form_still_processes_at_cutoff(30, 'pending')
+
+    @patch(ROLLOUT_SETTING, ROLLOUT_DATE, create=True)
+    def test_completed_minor_remains_on_roster_and_can_process_at_cutoff(self):
+        self.assert_completed_form_still_processes_at_cutoff(14, 'pending')
+
+    @patch(ROLLOUT_SETTING, ROLLOUT_DATE, create=True)
+    def test_minor_already_checking_remains_on_roster_and_can_process_at_cutoff(self):
+        self.assert_completed_form_still_processes_at_cutoff(14, 'checking')
+
+    @patch(ROLLOUT_SETTING, ROLLOUT_DATE, create=True)
+    @patch('django.utils.timezone.now', return_value=datetime(2027, 1, 8, tzinfo=datetime_timezone.utc))
+    def test_overdue_unfilled_minor_is_listed_as_missing_like_an_adult(self, _now):
+        day = self.lesson(-3).date
+        self.member.insurance_data = {'full_name': 'QA Minor', 'birth_date': '2013-01-01'}
+        self.member.save(update_fields=['insurance_data'])
+        payload = self.admin.get(ADMIN_URL, {'page_size': 100, 'status': 'missing'}).data['data']
+        self.assertEqual([row['id'] for row in payload['list']], [self.member.pk])
+        self.assertEqual(payload['calendar'][str(day)]['missing'], 1)
+        self.assertIn('QA Minor', self.export_rows())
+        self.assertEqual(self.form()['insurance_eligibility']['reason'], 'residency_unknown')
+        self.assertIn('截止', self.form()['insurance_cutoff_error'])
+        reminder = self.admin.get(self.detail_url + 'reminder/', {'field': 'insurance'})
+        self.assertEqual(reminder.status_code, 409, reminder.data)
+        processing = self.admin.post(self.detail_url + 'processing/', premium_data(None), format='json')
+        self.assertEqual(processing.status_code, 400, processing.data)
+        self.assertIn('截止', processing.data['msg'])
+
+    @patch(ROLLOUT_SETTING, ROLLOUT_DATE, create=True)
+    @patch('django.utils.timezone.now', return_value=datetime(2027, 1, 1, tzinfo=datetime_timezone.utc))
+    def test_minor_with_old_intake_trace_is_not_reminded_before_rollout(self, _now):
         self.owner.email = 'qa-owner@example.test'
         self.owner.save(update_fields=['email'])
         self.member.pre_course_answers = {INSURANCE_INTAKE_STARTED: True}
@@ -92,7 +196,7 @@ class InsuranceQualificationApiTests(InsuranceIdentityFixtures, TestCase):
         self.assertEqual(self.admin.get(url, {'field': 'insurance'}).status_code, 409)
         self.assertEqual(self.admin.get(url, {'field': 'waiver'}).status_code, 200)
         self.assertTrue(self.form()['insurance_cutoff_error'])
-        past.date = insurance_cutoff_date(self.tenant)
+        past.date = ROLLOUT_DATE - timedelta(days=1)
         past.save(update_fields=['date'])
         self.assertEqual(self.admin.get(url, {'field': 'insurance'}).status_code, 409)
         past.is_deleted = True
@@ -132,7 +236,9 @@ class InsuranceQualificationApiTests(InsuranceIdentityFixtures, TestCase):
         self.member.refresh_from_db()
         self.assertIsNone(self.member.insurance_completed_at)
 
-    def test_reference_date_uses_earliest_live_lesson_including_past_days(self):
+    @patch(ROLLOUT_SETTING, ROLLOUT_DATE, create=True)
+    @patch('django.utils.timezone.now', return_value=datetime(2027, 1, 2, tzinfo=datetime_timezone.utc))
+    def test_reference_date_uses_earliest_live_lesson_including_past_days(self, _now):
         early = self.lesson(-3)
         later = self.lesson()
         self.lesson(-6, is_deleted=True)
@@ -144,6 +250,47 @@ class InsuranceQualificationApiTests(InsuranceIdentityFixtures, TestCase):
         early.is_deleted = True
         early.save(update_fields=['is_deleted'])
         self.assertEqual(self.form()['insurance_eligibility']['reason'], 'residency_unknown')
+
+    @patch(ROLLOUT_SETTING, ROLLOUT_DATE, create=True)
+    @patch('django.utils.timezone.now', return_value=datetime(2027, 1, 12, tzinfo=datetime_timezone.utc))
+    def test_legacy_minor_returned_from_processing_stays_out_of_roster(self, _now):
+        day, fields = ROLLOUT_DATE - timedelta(days=1), {'birth_date': '2013-01-01', **document_data(NATIONAL)}
+        self.assert_returned_row_excluded(day, fields, 'under_15')
+
+    @patch(ROLLOUT_SETTING, ROLLOUT_DATE, create=True)
+    @patch('django.utils.timezone.now', return_value=datetime(2027, 1, 12, tzinfo=datetime_timezone.utc))
+    def test_nonresident_returned_from_processing_stays_out_of_roster(self, _now):
+        day = ROLLOUT_DATE + timedelta(days=20)
+        self.assert_returned_row_excluded(day, {'insurance_residency': 'non_resident'}, 'non_resident')
+
+    def assert_returned_row_excluded(self, day, fields, reason):
+        lesson = self.lesson()
+        self.member.insurance_data = {'full_name': 'QA Returned', 'birth_date': '1990-01-01', **document_data(NATIONAL)}
+        self.member.insurance_completed_at = timezone.now()
+        self.member.save(update_fields=['insurance_data', 'insurance_completed_at'])
+        stamp = None
+        for status in ('processing', 'checking'):
+            answer = self.admin.post(self.detail_url + 'processing/', premium_data(
+                None, status=status, expected=stamp,
+            ), format='json')
+            self.assertEqual(answer.status_code, 200, answer.data)
+            self.member.refresh_from_db()
+            stamp = self.member.insurance_processing_updated_at.isoformat()
+        self.assertIs(self.member.pre_course_answers[INSURANCE_EVER_SUBMITTED], True)
+        self.member.insurance_data = {'full_name': 'QA Returned', 'birth_date': '1990-01-01', **fields}
+        self.member.save(update_fields=['insurance_data'])
+        lesson.date = day
+        lesson.save(update_fields=['date'])
+        records = self.admin.get(ADMIN_URL, {'page_size': 100}).data['data']['list']
+        self.assertNotIn(self.member.pk, [row['id'] for row in records])
+        self.assertNotIn('QA Returned', self.export_rows())
+        detail = self.admin.get(self.detail_url).data
+        self.assertEqual(detail['insurance_qualification']['reason'], reason)
+        self.assertEqual(detail['insurance_processing_status'], 'checking')
+        changed = self.admin.post(self.detail_url + 'processing/', premium_data(
+            None, status='pending', expected=stamp,
+        ), format='json')
+        self.assertEqual(changed.status_code, 200, changed.data)
 
     def test_residency_save_clears_unlocked_document_and_preserves_the_key_for_old_callers(self):
         self.lesson()
@@ -285,3 +432,5 @@ class InsuranceQualificationApiTests(InsuranceIdentityFixtures, TestCase):
         self.assertNotIn('insurance_eligibility', form)
         self.assertNotIn('insurance_residency', form['insurance_data'])
         self.assertEqual(form['insurance_data']['id_number'], 'QA LEGACY')
+        self.member.refresh_from_db()
+        self.assertEqual(member_insurance_eligibility(self.member), (None, None))

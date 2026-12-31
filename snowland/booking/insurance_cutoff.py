@@ -16,7 +16,6 @@ INSURANCE_ONLY_FIELDS = ('id_type', 'id_number', 'address')
 INSURANCE_INTAKE_STARTED = 'insurance_intake_started'
 # True once a place was submitted or insured; False when tracked processing never reached that.
 INSURANCE_EVER_SUBMITTED = 'insurance_ever_submitted'
-INSURANCE_COURSE_CHANGE_REVIEW = 'insurance_course_change_review'
 STARTED_STATUSES = ('processing', 'insured')
 TAIPEI = ZoneInfo('Asia/Taipei')
 
@@ -46,8 +45,6 @@ def preserve_insurance_intake(member, answers):
     """Carry forward proof before a form or processing change clears the original fields."""
     if _has_current_intake_evidence(member):
         answers = {**(answers if isinstance(answers, dict) else {}), INSURANCE_INTAKE_STARTED: True}
-    if isinstance(member.pre_course_answers, dict) and member.pre_course_answers.get(INSURANCE_COURSE_CHANGE_REVIEW) is True:
-        answers = {**(answers if isinstance(answers, dict) else {}), INSURANCE_COURSE_CHANGE_REVIEW: True}
     stored = _stored_submission(member)
     if member.insurance_processing_status in STARTED_STATUSES:
         stored = True
