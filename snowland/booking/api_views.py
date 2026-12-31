@@ -3639,7 +3639,10 @@ class MemberCenterAPI(APIView):
                                    for member in member_details}
         pre_course_forms = [{
             'id': member.id,
-            'insurance_cutoff_error': INSURANCE_CUTOFF_MESSAGE if insurance_intake_closed(member, cutoff) else '',
+            'insurance_cutoff_error': INSURANCE_CUTOFF_MESSAGE if (
+                (eligibility_by_member[member.pk][0] or {}).get('reason') == 'under_15'
+                or insurance_intake_closed(member, cutoff)
+            ) else '',
             'reservation_id': current_reservation_ids[member.pk][0] if len(current_reservation_ids[member.pk]) == 1 else member.reservation_id,
             'course_dates': [str(day) for day in evidence_dates(member)],
             'original_reservation_id': member.reservation_id,
@@ -4195,7 +4198,8 @@ class MemberCenterAPI(APIView):
                 ))
             member.save(update_fields=update_fields)
             insurance_sync = sync_order_insurance(
-                member, request.user, apply_to, source_complete=insurance_complete,
+                member, request.user, apply_to,
+                source_complete=insurance_complete and (not eligibility or eligibility['reason'] != 'under_15'),
                 guardian_id_required=uses_handwritten_form and snowland_insurance,
             )
             return Response({
