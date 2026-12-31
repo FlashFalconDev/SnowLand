@@ -332,13 +332,23 @@ class DesignatedCoachTransferTests(TransferFixture, TestCase):
         self.assertEqual(link.capacity_holds.filter(converted_at__isnull=False).count(), 2)
 
     def test_checkout_reuses_the_order_after_changing_display_locale(self):
+        self.assert_checkout_replays(
+            {'checkout_locale': 'en', 'loyalty_revision': 1, 'loyalty_discount': 0},
+            {'checkout_locale': 'ja'},
+        )
+
+    def test_checkout_reuses_the_order_when_price_preview_arrives_before_retry(self):
+        self.assert_checkout_replays({}, {'loyalty_revision': 1, 'loyalty_discount': 0})
+
+    def assert_checkout_replays(self, first_fields, retry_fields):
         body = self.checkout_body()
         body['cart'][0]['coach'] = 'any'
-        first = self.checkout({**body, 'checkout_locale': 'en'})
+        body.update(currency='TWD', reward_points=0)
+        first = self.checkout({**body, **first_fields})
         self.assertEqual(first.status_code, 200, first.data)
         self.assertTrue(first.data['requires_payment'])
 
-        replay = self.checkout({**body, 'checkout_locale': 'ja'})
+        replay = self.checkout({**body, **retry_fields})
         self.assertEqual(replay.status_code, 200, replay.data)
         self.assertEqual(replay.data, first.data)
         self.assertEqual(ReservationGroup.objects.count(), 2)
