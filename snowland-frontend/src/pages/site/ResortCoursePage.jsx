@@ -27,7 +27,7 @@ function ResortCoursePage() {
   const { items: resortDetailItems, isLoading: detailLoading, error: detailError } = resortDetails;
   const { items: resortItems, isLoading: resortsLoading } = useSiteContent('course.resorts');
   const { pricing, isStale: pricingStale, isLoading: pricingLoading, error: pricingError } = useCoursePricing(resort);
-  const resortDetailItem = detailLoading || detailError ? null : publishedResortDetail(resortDetailItems, resort);
+  const resortDetailItem = detailError ? null : publishedResortDetail(resortDetailItems, resort);
   const storedResortInfo = resortDetailItem?.metadata?.resort;
   const resortInfo = storedResortInfo ? {
     ...storedResortInfo,
@@ -112,22 +112,17 @@ function ResortCoursePage() {
     [tabItems]
   );
   const [activeTabSlug, setActiveTabSlug] = useState("price");
+  const requestedTab = resortInfo && section && slugToLabel[section] ? section : null;
 
   useEffect(() => {
-    if (tabItems.length === 0) return;
-    if (!section) {
-      setActiveTabSlug("price");
-      return;
-    }
-    const matched = slugToLabel[section] ? section : "price";
-    setActiveTabSlug(matched);
-    if (slugToLabel[section] && tabSectionRef.current) {
+    setActiveTabSlug(requestedTab ?? "price");
+    if (requestedTab && tabSectionRef.current) {
       const timer = setTimeout(() => {
         tabSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }, 100);
       return () => clearTimeout(timer);
     }
-  }, [section, slugToLabel, tabItems]);
+  }, [resort, requestedTab]);
 
   useEffect(() => {
     let frameId = null;

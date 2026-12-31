@@ -78,6 +78,13 @@ for(const name of ['ResortCoursePage','TomamuCoursePage'])for(const language of 
   assert.ok(html.includes('data-dark-text="yes"')&&html.includes('data-color-logo="yes"'),'Direct white pricing page needs readable header');
   assert.ok(renderToStaticMarkup(setup(name,language,{locationState:{viaTabNav:true}}).render()).includes('data-dark-text="no"'),'Hero navigation retains original transparent-header behavior');
   const rental=find(tree,n=>n.type==='button'&&n.props.children?.[0]===(language==='en'?'Equipment rental':'レンタル用品'));assert.ok(rental);rental.props.onClick();assert.equal(app.navigate[0][0],'/snowland/course/kamui/rental');html=renderToStaticMarkup(app.render());assert.ok(html.includes('原CMS租借內容'));
+  const refreshing={normal:true};
+  const retained=setup(name,language,refreshing);
+  find(retained.render(),n=>n.type==='button'&&n.props.children?.[0]===(language==='en'?'Equipment rental':'レンタル用品')).props.onClick();
+  refreshing.loading=true;
+  const whileLoading=renderToStaticMarkup(retained.render());
+  assert.ok(whileLoading.includes('原CMS租借內容'),'A loaded resort and its active tab stay visible during locale refresh');
+  assert.ok(!whileLoading.includes(language==='en'?'Loading resort information':'スキー場情報を読み込み中'));
   assert.ok(renderToStaticMarkup(setup(name,language,{details:[],loading:true}).render()).includes(language==='en'?'Loading resort information':'スキー場情報を読み込み中'));
   for(const cmsHtml of ['', '<p>QA原托兒服務內容</p>']){
    const app2=setup(name,language,{details:[{external_id:'kamui',title:'原雪場',metadata:{resort:{tabs:[{slug:'nursery',title:'雪場托兒',html:cmsHtml}]}}}]});
