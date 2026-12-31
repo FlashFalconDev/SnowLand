@@ -759,6 +759,29 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assertEqual(prices.status_code, 200, prices.data)
         self.assertEqual(prices.data['data']['coaches'], {})
 
+    def test_split_keeps_employment_warning_without_suggesting_designation_removal(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        self.split(self.second)
+        self.alpha.employment_end = self.booking.date - timedelta(days=1)
+        self.alpha.save(update_fields=['employment_end'])
+        Booking.objects.filter(pk=self.booking.pk).update(is_scheduled=False)
+        self.reservation.refresh_from_db()
+        courses = [
+            {'booking_id': booking.pk, 'template_id': booking.course_template_id,
+             'date': str(booking.date), 'start_time': '09:00', 'end_time': '13:00'}
+            for booking in self.reservation.bookings.live().order_by('date')
+        ]
+        preview = self.api.post(self.url + 'amendment-quote/', {'changes': [{
+            'reservation_id': self.reservation.pk, 'courses': courses,
+        }]}, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        availability = preview.data['data']['items'][0]['coach_availability']
+        self.assertTrue(availability['blocked'])
+        self.assertIn(self.alpha.name, availability['message'])
+        self.assertIn(str(self.booking.date), availability['message'])
+        self.assertNotIn('也可改為不指定', availability['message'])
+        self.assertEqual(availability['coach_conflicts'][0]['reason_codes'], ['outside_employment'])
+
     def test_split_blocks_assistance_purchase_but_allows_assignment_and_free_options(self):
         self.set_fees(assistance=True)
         moved = self.split(self.second, equipment=self.booking)

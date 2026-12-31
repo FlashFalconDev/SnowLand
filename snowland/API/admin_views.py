@@ -12,7 +12,7 @@ from rest_framework.permissions import IsAuthenticated, AllowAny, SAFE_METHODS
 from rest_framework.parsers import MultiPartParser
 from rest_framework.response import Response
 from rest_framework.decorators import action, api_view, permission_classes
-from rest_framework import status
+from rest_framework import serializers, status
 from rest_framework.exceptions import APIException, MethodNotAllowed, PermissionDenied, ValidationError, NotFound
 from rest_framework.fields import CharField, IntegerField
 from django.contrib.admin.models import CHANGE, LogEntry
@@ -120,6 +120,7 @@ from booking.coach_pre_course_summary import (
 )
 
 from .finance_visibility import with_archived_lines
+from .payroll_display import PayrollConsoleStatementSerializer
 from .admin_serializers import (
     BookingClosureAdminSerializer,
     SiteContentAdminSerializer,
@@ -277,8 +278,12 @@ class IsTenantManager(IsAuthenticated):
             allowed = (*allowed, permission_key)
         if request.method in SAFE_METHODS and allowed:
             allowed = (*allowed, *getattr(view, 'read_permission_keys', ()))
-        if allowed and not set(allowed).intersection(get_user_admin_permissions(request.user, tenant)):
-            return False
+        if allowed:
+            permissions = frozenset(get_user_admin_permissions(request.user, tenant))
+            if not permissions.intersection(allowed):
+                return False
+            request.tenant_admin_permissions = permissions
+        request.tenant_staff_profile = profile
         return _resolve_campus_scope(request, tenant)
 
 
@@ -570,13 +575,22 @@ def _calendar_approved_leave_ranges(coach_ids, start_date, end_date):
     }) for coach_id, leave_start, leave_end in leaves]
 
 
+def _calendar_employed_coaches(*, tenant, start_date, end_date, campus_ids):
+    coaches = Coach.objects.filter(
+        Q(employment_start__isnull=True) | Q(employment_start__lte=end_date),
+        Q(employment_end__isnull=True) | Q(employment_end__gte=start_date),
+        client=tenant, availability_status__in=['active', 'passive'],
+    )
+    if campus_ids is not None:
+        coaches = coaches.filter(campuses__id__in=campus_ids).distinct()
+    return coaches
+
+
 def _calendar_coach_roster(*, tenant, start_date, end_date, campus_ids=None):
     if not tenant or not start_date or not end_date or end_date < start_date:
         return [], []
-    coaches = Coach.objects.filter(client=tenant, availability_status__in=['active', 'passive'])
-    if campus_ids is not None:
-        coaches = coaches.filter(campuses__id__in=campus_ids)
-    roster = list(coaches.order_by('name', 'pk').values('id', 'name').distinct())
+    coaches = _calendar_employed_coaches(tenant=tenant, start_date=start_date, end_date=end_date, campus_ids=campus_ids)
+    roster = list(coaches.order_by('name', 'pk').values('id', 'name'))
     coach_names = {row['id']: row['name'] for row in roster}
     return roster, [{
         'coach_id': coach_id, 'coach_name': coach_names[coach_id], **dates,
@@ -587,16 +601,11 @@ def _daily_coach_availability_summary(*, tenant, start_date, end_date, campus_id
     if not tenant or not start_date or not end_date:
         return []
 
-    coaches = Coach.objects.filter(
-        client=tenant,
-        availability_status__in=['active', 'passive'],
+    coaches = list(
+        _calendar_employed_coaches(tenant=tenant, start_date=start_date, end_date=end_date, campus_ids=campus_ids)
+        .only('id', 'employment_start', 'employment_end')
     )
-    if campus_ids is not None:
-        coaches = coaches.filter(campuses__id__in=campus_ids).distinct()
-    coaches = coaches.values_list('id', 'name')
-    coach_names = {coach_id: name for coach_id, name in coaches}
-    coach_ids = set(coach_names.keys())
-    total_coaches = len(coach_ids)
+    coach_ids = {coach.pk for coach in coaches}
 
     booked_by_date = defaultdict(set)
     if coach_ids:
@@ -655,13 +664,13 @@ def _daily_coach_availability_summary(*, tenant, start_date, end_date, campus_id
 
     summary = []
     for day in _calendar_date_keys(start_date, end_date):
-        booked_ids = booked_by_date.get(day, set())
-        leave_ids = leave_by_date.get(day, set())
-        unavailable_ids = booked_ids | leave_ids
-        free_ids = coach_ids - unavailable_ids
+        employed_ids = {coach.pk for coach in coaches if is_employed_on(coach, day)}
+        booked_ids = employed_ids & booked_by_date.get(day, set())
+        leave_ids = employed_ids & leave_by_date.get(day, set())
+        free_ids = employed_ids - booked_ids - leave_ids
         summary.append({
             'date': day.isoformat(),
-            'total_coaches': total_coaches,
+            'total_coaches': len(employed_ids),
             'booked_coaches': len(booked_ids),
             'leave_coaches': len(leave_ids),
             'free_coaches': len(free_ids),
@@ -1031,6 +1040,57 @@ class CoachAdminViewSet(ModelViewSet):
         self.perform_create(serializer)
         return Response({'code': 200, 'msg': '教練建立成功', 'data': serializer.data},
                         status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'], url_path='employment-end-preview')
+    def employment_end_preview(self, request, *args, **kwargs):
+        coach = self.get_object()
+        self._require_exclusive_campus(coach)
+        try:
+            employment_end = serializers.DateField().run_validation(request.data.get('employment_end'))
+        except ValidationError as exc:
+            raise ValidationError({'employment_end': exc.detail}) from exc
+
+        now = timezone.localtime()
+        bookings = Booking.objects.live().filter(
+            Q(date__gt=now.date()) | Q(date=now.date(), start_time__gt=now.time()),
+            Q(is_scheduled=True) | Q(reservation__status__in=SCHEDULED_RESERVATION_STATUSES)
+            | Q(reservation__is_preferred_coach=True),
+            reservation__group__client=request.tenant, reservation__preferred_coach=coach,
+            date__gt=employment_end,
+        ).exclude(
+            reservation__status__in=['cancelled', 'deleted', 'completed'],
+        ).exclude(reservation__shared_course_class__status='cancelled')
+        campus_limited = not request.can_view_all_campuses
+        if campus_limited:
+            bookings = bookings.filter(reservation__group__campus_id__in=_campus_ids(request))
+
+        scheduled = {}
+        pending_designated = {}
+        for row in bookings.order_by('date', 'start_time', 'pk').values(
+            'id', 'date', 'start_time', 'end_time', 'course_name', 'is_scheduled', 'reservation__is_preferred_coach',
+            'reservation__course_template__name', 'reservation__resort__display_name',
+            'reservation__group__order_number', 'reservation__shared_course_class_id',
+        ):
+            class_id = row['reservation__shared_course_class_id']
+            key = ('class', class_id, row['date'], row['start_time'], row['end_time']) if class_id else ('booking', row['id'])
+            lessons = pending_designated if row['reservation__is_preferred_coach'] and not row['is_scheduled'] else scheduled
+            if key not in lessons:
+                lessons[key] = {
+                    'date': row['date'].isoformat(),
+                    'start_time': row['start_time'].isoformat(timespec='minutes'),
+                    'end_time': row['end_time'].isoformat(timespec='minutes'),
+                    'course_name': row['course_name'] or row['reservation__course_template__name'] or '課程',
+                    'resort_name': row['reservation__resort__display_name'] or '',
+                    'order_numbers': [],
+                }
+            order_number = row['reservation__group__order_number']
+            if order_number and order_number not in lessons[key]['order_numbers']:
+                lessons[key]['order_numbers'].append(order_number)
+        return Response({'code': 200, 'data': {
+            'lesson_count': len(scheduled), 'lessons': list(scheduled.values()),
+            'pending_designated_count': len(pending_designated), 'pending_designated_lessons': list(pending_designated.values()),
+            'campus_limited': campus_limited,
+        }})
 
     @transaction.atomic
     def update(self, request, *args, **kwargs):
@@ -2636,8 +2696,7 @@ class OrderAdminViewSet(ModelViewSet):
                 and order_source_override_enabled(request.tenant)
             ):
                 detail['marketing_source_options'] = _get_booking_form_options(request.tenant)['referral_source_options']
-        if referral_fees.can_manage_referrals(request):
-            detail['referral'] = referral_fees.order_referral_data(self._order_scope(), instance)
+        detail.update(referral_fees.order_detail_fields(request, self._order_scope(), instance))
         if (not is_campus_viewer and not instance.is_test
                 and user_has_admin_permission(request.user, 'order_payments', request.tenant)):
             detail['older_unrejected_transfer_reports'] = [
@@ -5270,7 +5329,7 @@ class StaffIncentiveRuleAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
 
 class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
-    serializer_class = PayrollStatementAdminSerializer
+    serializer_class = PayrollConsoleStatementSerializer
     permission_classes = [IsTenantManager]
     permission_key = 'payroll_statements'
 
@@ -5347,7 +5406,7 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
     def get_queryset(self):
         statements = with_archived_lines(PayrollStatement.objects.live(), PayrollLine)
-        qs = statements.filter(coach__client=self.request.tenant).select_related('coach', 'campus').prefetch_related('lines')
+        qs = statements.filter(coach__client=self.request.tenant, campus__client=self.request.tenant).select_related('coach', 'campus')
         if _campus_ids(self.request) and (
             not self.request.can_view_all_campuses or self.request.selected_campus_id is not None
         ):
@@ -5429,25 +5488,67 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
     @action(detail=False, methods=['post'])
     def calculate(self, request, *args, **kwargs):
-        from Coach.payroll import calculate_payroll_statement, coach_referral_orders, eligible_referral_coaches
+        from .payroll_batches import calculate_payroll_item
+
+        allow_empty_draft = request.data.get('allow_empty_draft') is True
+        if 'allow_empty_draft' in request.data and (
+            not allow_empty_draft or set(request.data) != {'coach', 'campus', 'period_start', 'period_end', 'allow_empty_draft'}
+        ):
+            raise ValidationError('只能在單一教練的請求中明確確認開立空白草稿')
+
         try:
             coach = Coach.objects.get(pk=request.data.get('coach'), client=request.tenant)
             campus = Campus.objects.get(pk=request.data.get('campus'), client=request.tenant)
-            if campus.id not in _campus_ids(request):
+            if campus.pk not in _campus_ids(request):
                 raise PermissionDenied('不能結算其他校區')
             period_start = datetime.strptime(request.data.get('period_start', ''), '%Y-%m-%d').date()
             period_end = datetime.strptime(request.data.get('period_end', ''), '%Y-%m-%d').date()
             if period_end < period_start:
                 raise ValueError('結束日不能早於開始日')
-            if not coach.campuses.filter(pk=campus.id).exists() and not (
-                eligible_referral_coaches(request.tenant).filter(pk=coach.pk).exists()
-                and coach_referral_orders(coach, campus, period_start, period_end).exists()
-            ):
-                raise ValueError('教練未被指派到此校區，且本期無可結算的介紹訂單')
-            statement = calculate_payroll_statement(coach=coach, campus=campus, period_start=period_start, period_end=period_end)
         except (Coach.DoesNotExist, Campus.DoesNotExist, TypeError, ValueError) as exc:
             return Response({'code': 400, 'msg': str(exc) or '請檢查教練、校區與日期'}, status=400)
+
+        result, saved_id = calculate_payroll_item(campus, {
+            'mode': 'coaches', 'period_start': period_start, 'period_end': period_end,
+        }, coach.pk, allow_empty_draft=allow_empty_draft)
+        if saved_id is None:
+            return Response({'code': 400, 'msg': result['reason']}, status=400)
+        statement = self.get_queryset().get(pk=saved_id)
         return Response({'code': 200, 'msg': '薪資已計算', 'data': self.get_serializer(statement).data})
+
+    @action(detail=False, methods=['get'], url_path='batch-candidates')
+    def batch_candidates(self, request, *args, **kwargs):
+        from .payroll_batches import PayrollBatchInput, payroll_preview
+
+        payload = PayrollBatchInput(data={
+            'mode': 'campus', 'campus': request.query_params.get('campus'),
+            'period_start': request.query_params.get('period_start'),
+            'period_end': request.query_params.get('period_end'),
+        })
+        payload.is_valid(raise_exception=True)
+        window = payload.validated_data
+        campus = get_object_or_404(Campus.objects.filter(client=request.tenant), pk=window['campus'])
+        if campus.pk not in _campus_ids(request):
+            raise PermissionDenied('不能結算其他校區')
+        preview = payroll_preview(campus, window['period_start'], window['period_end'])
+        return Response({'code': 200, 'data': preview})
+
+    @action(detail=False, methods=['post'], url_path='batch-calculate')
+    def batch_calculate(self, request, *args, **kwargs):
+        from .payroll_batches import PayrollBatchInput, calculate_payroll_batch
+
+        payload = PayrollBatchInput(data=request.data)
+        payload.is_valid(raise_exception=True)
+        selection = payload.validated_data
+        campus = get_object_or_404(Campus.objects.filter(client=request.tenant), pk=selection['campus'])
+        if campus.pk not in _campus_ids(request):
+            raise PermissionDenied('不能結算其他校區')
+
+        results, saved_ids = calculate_payroll_batch(campus, selection)
+        statements = self.get_queryset().filter(pk__in=saved_ids)
+        return Response({
+            'code': 200, 'data': {'results': results, 'statements': self.get_serializer(statements, many=True).data},
+        })
 
 
 class CoachPayrollViewSet(PayrollCsrfMixin, ReadOnlyModelViewSet):

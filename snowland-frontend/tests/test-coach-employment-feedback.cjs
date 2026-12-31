@@ -32,18 +32,26 @@ const notices = {
 }
 const response = { data: { code: 'outside_employment', message: notices['zh-TW'] } }
 
-test('checkout shows the selected language when the instructor cannot teach', () => {
-  for (const [language, expected] of Object.entries(notices)) {
+const staffNotices = {
+  'zh-TW': '請聯絡工作人員更新連結中的課程。',
+  en: 'Please contact staff to update the lessons in your booking link.',
+  ja: '予約リンクのレッスンを変更するには、スタッフにご連絡ください。',
+}
+
+for (const [staffSelectedCart, messagesByLocale] of [[false, notices], [true, staffNotices]]) {
+test(`checkout shows the selected language when the instructor cannot teach (staffSelectedCart=${staffSelectedCart})`, () => {
+  for (const [language, expected] of Object.entries(messagesByLocale)) {
     const locale = makeLocale(React, language)
     const messages = []
     const context = {
       error: { response: { ...response, status: 409 } },
+      staffSelectedCart,
       t: message => locale.translateSiteText(language, message),
       showToast: message => messages.push(message),
       setSessionReloadKey() {},
     }
     run([
-      declaration('COACH_UNAVAILABLE_MESSAGE'), declaration('getPriceErrorMessage'),
+      declaration('COACH_UNAVAILABLE_MESSAGE'), declaration('STAFF_SELECTED_COURSE_MESSAGE'),
       declaration('handleFullSlotResponse'), 'handled = handleFullSlotResponse(error);',
     ].join('\n'), context)
     assert.equal(context.handled, true)
@@ -51,33 +59,54 @@ test('checkout shows the selected language when the instructor cannot teach', ()
   }
 })
 
-test('a rejected quote saves the coach availability warning for the current quote', async () => {
+test(`a rejected quote saves the appropriate warning (staffSelectedCart=${staffSelectedCart})`, async () => {
   const effect = find(flow, node => ts.isCallExpression(node) && node.expression.getText(flow) === 'useEffect'
     && node.arguments[0]?.getText(flow).includes('await previewDiscounts'))
   assert.ok(effect)
   const context = {
     cart: [{}], contactInfo: {}, currentStep: 3, discountCode: '', discountPreviewKey: 'selected-cart',
-    rewardPoints: '', memberReferralCode: '', referralSourceValue: '', submittedReservation: null,
+    rewardPoints: '', memberReferralCode: '', referralSourceValue: '', submittedReservation: null, staffSelectedCart,
     console: { error() {} },
     previewDiscounts: () => Promise.reject({ response: { ...response, status: 400 } }),
     setDiscountPreviewResult(value) { context.result = value },
     setIsDiscountPreviewLoading() {},
     window: { setTimeout(handler) { context.preview = handler } },
   }
-  run([declaration('COACH_UNAVAILABLE_MESSAGE'), `(${effect.arguments[0].getText(flow)})();`].join('\n'), context)
+  run([declaration('COACH_UNAVAILABLE_MESSAGE'), declaration('STAFF_SELECTED_COURSE_MESSAGE'), declaration('getPriceErrorMessage'),
+    `(${effect.arguments[0].getText(flow)})();`].join('\n'), context)
   await context.preview()
   assert.equal(context.result?.key, 'selected-cart')
-  assert.equal(context.result?.error, notices['zh-TW'])
+  assert.equal(context.result?.error, messagesByLocale['zh-TW'])
   const alert = find(flow, node => ts.isJsxElement(node)
     && node.openingElement.tagName.getText(flow) === 'p'
     && node.getText(flow).includes('t(currentDiscountPreview.error)'))
   assert.ok(alert)
-  for (const [language, expected] of Object.entries(notices)) {
+  for (const [language, expected] of Object.entries(messagesByLocale)) {
     const locale = makeLocale(React, language)
     const view = { React, currentDiscountPreview: context.result, t: message => locale.translateSiteText(language, message) }
     run(`rendered = (${alert.getText(flow)});`, view)
     assert.equal(view.rendered.props.role, 'alert')
     assert.equal(view.rendered.props.children, expected)
+  }
+})
+}
+
+test('a closed group class time button suggests other times in English and Japanese', () => {
+  const label = find(flow, node => ts.isJsxExpression(node) &&
+    node.expression?.getText(flow).startsWith('formatSessionUnavailableReason(s.unavailable_reason_zh'))
+  assert.ok(label)
+  const source = '此時段目前不開放，請選其他時段'
+  const expectedByLanguage = {
+    'zh-Hant': source,
+    en: 'This time slot is unavailable. Please choose another time.',
+    ja: 'この時間帯は現在予約できません。別の時間帯をお選びください。',
+  }
+  for (const [language, expected] of Object.entries(expectedByLanguage)) {
+    const locale = makeLocale(React, language)
+    const context = { s: { is_closed: true, unavailable_reason_zh: source },
+      t: (message, values) => locale.translateSiteText(language, message, values) }
+    run(`${declaration('formatSessionUnavailableReason')} rendered = ${label.expression.getText(flow)};`, context)
+    assert.equal(context.rendered, expected)
   }
 })
 

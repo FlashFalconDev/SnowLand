@@ -27,24 +27,30 @@ assert.equal(error('09:00', '09:00'), '')
 assert.equal(matches('08:00', '13:00', '09:00'), true, 'Invalid range is explicitly not applied, not a fake empty schedule')
 assert.ok(source.includes('aria-label="上課開始時間從"')); assert.ok(source.includes('aria-label="上課開始時間至"'))
 assert.ok(source.includes('時間區間無效，暫不套用時間篩選'))
-assert.ok(source.includes('bookings={filteredBookings}'), 'Coach matrix must consume the same filtered events as date/day detail')
+assert.ok(source.includes('bookings={coachTableBookings}'), 'Coach matrix uses the events that match its selected and unassigned rows')
 assert.ok(source.includes('filteredBookings.filter((b) => b.date === dateStr)'), 'Day detail and calendar share filtering')
 assert.ok(source.includes('matchesScheduleStartTime(candidate.start_time'), 'Class candidates follow the same start-time constraint')
 assert.ok(source.includes('setTimeFrom(\'\'); setTimeTo(\'\')'), 'Clear restores the complete permitted schedule')
 const initializers = {}
-function walk(node) { if (ts.isVariableDeclaration(node) && ['filteredBookings', 'visibleCandidates', 'getBookingsForDate'].includes(node.name.getText(ast))) initializers[node.name.getText(ast)] = node.initializer.getText(ast); ts.forEachChild(node, walk) }
+function walk(node) { if (ts.isVariableDeclaration(node) && ['bookingsByResortAndTime', 'filteredBookings', 'coachTableBookings', 'visibleCandidates', 'getBookingsForDate'].includes(node.name.getText(ast))) initializers[node.name.getText(ast)] = node.initializer.getText(ast); ts.forEachChild(node, walk) }
 walk(ast)
-ctx.bookings = [{ id: 1, date: '2026-10-21', start_time: '09:00:00', resort: 'A', coach_name: '甲' }, { id: 2, date: '2026-10-21', start_time: '13:00:00', resort: 'A', coach_name: '甲' }, { id: 3, date: '2026-10-22', start_time: '13:00:00', resort: 'B', coach_name: '乙' }]
+ctx.bookings = [{ id: 1, date: '2026-10-21', start_time: '09:00:00', resort: 'A', coach_id: 1, coach_name: '甲' }, { id: 2, date: '2026-10-21', start_time: '13:00:00', resort: 'A', coach_id: 1, coach_name: '甲' }, { id: 3, date: '2026-10-22', start_time: '13:00:00', resort: 'B', coach_id: 2, coach_name: '乙' }]
 ctx.groupCandidates = ctx.bookings.map(row => ({ ...row, resort_name: row.resort }))
 for (const [name, expression] of Object.entries(initializers)) vm.runInContext(ts.transpileModule(`exports.${name}=()=>(${expression})`, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, ctx)
 ctx.resortFilter = 'A'; ctx.coachFilter = '甲'; ctx.timeFrom = '13:00'; ctx.timeTo = '13:00'
+ctx.bookingsByResortAndTime = ctx.exports.bookingsByResortAndTime()
 ctx.filteredBookings = ctx.exports.filteredBookings()
 assert.equal(JSON.stringify(ctx.filteredBookings.map(row => row.id)), '[2]')
 assert.equal(JSON.stringify(ctx.exports.getBookingsForDate()('2026-10-21').map(row => row.id)), '[2]')
 assert.equal(ctx.exports.getBookingsForDate()('2026-10-22').length, 0)
 assert.equal(JSON.stringify(ctx.exports.visibleCandidates().map(row => row.id)), '[2]')
+ctx.bookings.push({ ...ctx.bookings[1], id: 4, coach_id: null, coach_name: '' })
+ctx.bookingsByResortAndTime = ctx.exports.bookingsByResortAndTime()
+assert.equal(JSON.stringify(ctx.exports.coachTableBookings().map(row => row.id)), '[2,4]')
 ctx.timeFrom = ''; ctx.timeTo = ''
+ctx.bookingsByResortAndTime = ctx.exports.bookingsByResortAndTime()
 assert.equal(JSON.stringify(ctx.exports.filteredBookings().map(row => row.id)), '[1,2]', 'Clearing time must retain snowfield and coach filters')
 ctx.timeFrom = '14:00'; ctx.timeTo = '09:00'
+ctx.bookingsByResortAndTime = ctx.exports.bookingsByResortAndTime()
 assert.equal(JSON.stringify(ctx.exports.filteredBookings().map(row => row.id)), '[1,2]', 'Invalid range leaves existing snowfield/coach restrictions intact')
 console.log('PASS actual schedule time filter: inclusive boundaries, partial/empty range, invalid feedback, consistent calendar/table/day/candidate consumers')

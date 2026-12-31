@@ -288,6 +288,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     return priceTag(priced?.amount, others && sameTimes)
   }
   const coachTagReliable = unchanged('coach')
+  const todayInTaipei = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Taipei' }).format(new Date())
   const repriceTag = draft?.is_preferred_coach && draft.preferred_coach_id
     ? priceTag(optionPrices?.coach_reprice?.[String(draft.preferred_coach_id)], coachTagReliable) : ''
   const keepsOriginalPrice=quote?.items.every(row=>row.price_mode==='preserve')
@@ -612,7 +613,25 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
               if (/^\d*$/.test(raw) && Number.isSafeInteger(Number(raw))) edit({discount_amount:Number(raw)})
             }}/></label></div>
             {optionPricesFailed&&<p role="status" className="text-xs">加價金額暫時讀不到，選項改以預覽試算為準。<button type="button" className="ml-2 min-h-11 underline" onClick={()=>refetchPrices()}>重新讀取加價金額</button></p>}
-            <label className="block text-sm">客人是否指定教練？<select className={field} value={designationSelectValue(draft)} disabled={!!splitPurchaseBlock} onFocus={()=>openMenu('coaches')} onMouseDown={()=>openMenu('coaches')} onChange={event=>edit(designationChange(event.target.value))}>{designatedWithoutCoach(draft)&&<option value="">客人指定（尚未排定教練）— 請選擇教練或改為不指定</option>}<option value="none">不指定（原人工排定教練符合條件時保留）</option>{settings.coaches.filter(coach=>coach.customer_selectable||coach.id===item.preferred_coach_id).map(coach=><option key={coach.id} value={coach.id}>{coach.name}{coach.customer_selectable?'':'（原指定，現已隱藏）'}{item.is_preferred_coach&&coach.id===item.preferred_coach_id?'':priceTag(target?null:optionPrices?.coaches?.[String(coach.id)],coachTagReliable)}</option>)}</select></label>
+            <label className="block text-sm">客人是否指定教練？
+              <select className={field} value={designationSelectValue(draft)} disabled={!!splitPurchaseBlock}
+                onFocus={()=>openMenu('coaches')} onMouseDown={()=>openMenu('coaches')}
+                onChange={event=>edit(designationChange(event.target.value))}>
+                {designatedWithoutCoach(draft)&&<option value="">客人指定（尚未排定教練）{!splitPurchaseBlock && '— 請選擇教練或改為不指定'}</option>}
+                <option value="none">不指定（原人工排定教練符合條件時保留）</option>
+                {settings.coaches.filter(coach=>coach.customer_selectable||coach.id===item.preferred_coach_id).map(coach=> {
+                  const departed = coach.employment_end && coach.employment_end < todayInTaipei
+                  const outsideDates = draft.courses.some(({ date }) => date && (
+                    (coach.employment_start && date < coach.employment_start) || (coach.employment_end && date > coach.employment_end)
+                  ))
+                  return <option key={coach.id} value={coach.id}>
+                    {coach.name}{departed ? '（已離職）' : outsideDates ? '（有堂次不在職）' : ''}
+                    {coach.customer_selectable ? '' : '（原指定，現已隱藏）'}
+                    {item.is_preferred_coach&&coach.id===item.preferred_coach_id?'':priceTag(target?null:optionPrices?.coaches?.[String(coach.id)],coachTagReliable)}
+                  </option>
+                })}
+              </select>
+            </label>
             {!splitPurchaseBlock&&designatedWithoutCoach(draft)&&<p role="alert" className="text-sm text-amber-700 dark:text-amber-300">這組目前是「客人指定、但還沒有教練」。請選擇指定教練，或改選「不指定」後再預覽差額。</p>}
             {originalFeeUnknown && <section className="space-y-3 rounded-lg border border-amber-400 p-3 text-sm">
               <h3 className="font-semibold">原指定費未記錄</h3>
