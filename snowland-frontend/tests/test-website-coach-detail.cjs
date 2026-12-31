@@ -56,6 +56,15 @@ const filled=render(map({...row,profile:{sections,videos:[]}}),'ready')
 assert.ok(filled.includes('QA完整段落') && filled.includes('QA無標題但有內文'))
 for(const heading of ['個人經歷','教學理念','QA空的其他段落']) assert.ok(!filled.includes(heading))
 assert.doesNotMatch(filled,/<h[23][^>]*>\s*<\/h[23]>/)
+const withoutPhoto=map({...row,profile:{sections:[{title:'自我介紹',lines:['QA完整段落'],media:[
+ {src:'',alt:'QA相簿圖說'},{alt:'QA未設定網址圖說'},{src:' '},{src:'//example.test/file.jpg',alt:'QA捨棄非允許來源'},
+]}],reviews:[{name:'QA',photos:[{src:'',alt:'QA不改評論照片'}]}]}});
+assert.deepEqual(Array.from(withoutPhoto.sections[0].media,photo=>photo.alt),['QA相簿圖說','QA未設定網址圖說']);
+assert.equal(withoutPhoto.reviews[0].photos.length,0);
+const withoutPhotoHtml=render(withoutPhoto,'ready');
+assert.ok(withoutPhotoHtml.includes('aria-label="QA相簿圖說"'));
+assert.ok(withoutPhotoHtml.includes('aria-label="QA未設定網址圖說"'));
+assert.ok(!withoutPhotoHtml.includes('src=""'));
 for(const language of ['en','ja']){
  const loaded=render(map({...row,profile:{sections:[{title:'教學理念',lines:['QA原始指導理念']},{title:'QA自訂段落',lines:['QA原始段落']}],videos:[],reviews:[]}}),'ready',language)
  assert.ok(loaded.includes(language==='en'?'Teaching philosophy':'指導方針'))
