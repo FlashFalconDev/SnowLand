@@ -451,7 +451,7 @@ function LegacyContentLayout({ pageKey, page, guidesArticles, recruitmentEnabled
               <SiteImage as={motion.img}
                 src={j("join_050")}
                 alt={j("join_051")}
-                fallbackLabel={t("照片準備中")}
+                fallback={<div aria-hidden="true" className="h-full w-full bg-[#17384f]" />}
                 className="h-full w-full object-cover object-[center_25%] scale-[1.08] md:scale-[1.12] will-change-transform"
                 style={prefersReducedMotion ? undefined : { y: joinUsHeroY }}
               />
@@ -808,7 +808,7 @@ function LegacyContentLayout({ pageKey, page, guidesArticles, recruitmentEnabled
                 <SiteImage loading="lazy" decoding="async"
                   src={j("join_086")}
                   alt={j("join_087")}
-                  fallbackLabel={t("照片準備中")}
+                  fallback={<div aria-hidden="true" className="h-full w-full bg-[#17384f]" />}
                   className="h-full w-full scale-[1.12] object-cover object-[100%_center]"
                 />
               </div>

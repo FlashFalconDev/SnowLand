@@ -27,6 +27,11 @@ for(const [locale,text] of [['en','Submit your application'],['ja','応募フォ
 }
 const html=render(source,page),hash=crypto.createHash('sha256').update(html).digest('hex')
 if(process.argv.includes('--baseline')){console.log(hash);process.exit(0)}
+const backgroundFallback=render(source,{...page,layout:{...page.layout,values:{...values,join_050:'',join_086:''}}})
+assert.equal((backgroundFallback.match(/aria-hidden="true" class="h-full w-full bg-\[#17384f\]"/g)??[]).length,2)
+assert.ok(!backgroundFallback.includes('照片準備中'))
+const galleryFallback=render(source,{...page,layout:{...page.layout,values:{...values,join_063:''}}})
+assert.ok(galleryFallback.includes('照片準備中'))
 const text=schema.sections.flatMap(s=>s.fields).find(f=>f.kind==='text')
 assert.ok(render(source,{...page,layout:{...page.layout,values:{...values,[text.key]:'QA招募原稿同步'}}}).includes('QA招募原稿同步'),'招募原稿不可繼續寫死，後台修改必須進入原頁')
 // Deliberate fixes: CTA, carousel hit areas, and previously hidden mobile copy.
