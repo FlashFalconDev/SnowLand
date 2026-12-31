@@ -386,6 +386,103 @@ class OrderAmendmentConfirmTests(TestCase):
                           self.reservation.addon_fee), ('purchaseAssistanceTime', True, 350, 1200))
         self.assertEqual(self.reservation.payment_amount, before + 350)
 
+    def imported_assistance_coverage_draft(self):
+        EquipmentPricingTier.objects.create(resort=self.resort_a, min_people=1, max_people=2, price=1200)
+        slot = EquipmentAssistanceTimeSlot.objects.create(resort=self.resort_a, label='QA 原服務', lesson_duration='half_day')
+        self.reservation.addon_fee = 1200
+        self.reservation.save()
+        self.payment.DataJSON = {'amount': self.reservation.payment_amount, 'import_fingerprint': 'qa-original-bundle'}
+        self.payment.save(update_fields=['DataJSON'])
+        draft = fixtures.OrderAmendmentQuoteTests.draft(self, number_of_people=1, equipment='purchaseAssistanceTime')
+        change = draft['changes'][0]
+        change['equipment_assistance_time_slot_id'] = slot.pk
+        change['original_equipment_coverage'] = {'booking_id': self.booking.pk, 'slot_id': slot.pk,
+            'reference': 'QA-原收據', 'reason': '原加購含這一段協助'}
+        return draft
+
+    def test_verified_imported_assistance_marks_one_service_without_rebilling(self):
+        draft = self.imported_assistance_coverage_draft()
+        mark = draft['changes'][0]['original_equipment_coverage']
+        payments = list(Payment.all_objects.filter(reservation_group=self.group).values())
+        original = self.reservation.payment_amount
+        response = self.api.post(self.url, draft, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        quote = response.data['data']
+        self.assertEqual((quote['difference_amount'], quote['items'][0]['addon_fee'],
+                          quote['items'][0]['equipment_fee']), (0, 1200, 0))
+        self.assertFalse(self.group.amendments.exists())
+        body = self.confirm_body(draft, quote)
+        response = self.api.post(self.url_confirm, body, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        amendment = self.group.amendments.get()
+        recorded, = amendment.before_snapshot['original_equipment_coverages']
+        self.assertEqual((recorded['reference'], recorded['reason'], recorded['actor_id']),
+                         (mark['reference'], mark['reason'], self.superuser.pk))
+        self.assertEqual(amendment.status, 'no_difference')
+        self.assertEqual(list(Payment.all_objects.filter(reservation_group=self.group).values()), payments)
+        self.reservation.refresh_from_db()
+        self.assertEqual((self.reservation.payment_amount, self.reservation.addon_fee,
+                          self.reservation.equipment_rental_fee), (original, 1200, 0))
+        self.booking.refresh_from_db()
+        charge, = [entry for entry in self.booking.one_time_charge_allocations if entry['kind'] == 'assistance']
+        self.assertEqual((charge['amount'], charge['included_addon']), (0, 1200))
+        self.assertEqual(self.api.post(self.url_confirm, body, format='json').status_code, 200)
+        self.assertEqual(self.group.amendments.count(), 1)
+
+    def test_imported_assistance_requires_permission_evidence_and_confirm_rechecks(self):
+        from Control.models import TenantStaffMembership
+
+        draft = self.imported_assistance_coverage_draft()
+        change = draft['changes'][0]
+        mark = change['original_equipment_coverage']
+        for delta in ({'reference': ' '}, {'reason': ''}, {'booking_id': self.booking.pk + 999},
+                      {'slot_id': mark['slot_id'] + 999}):
+            with self.subTest(delta=delta):
+                forged = {**change, 'original_equipment_coverage': {**mark, **delta}}
+                self.assertEqual(self.api.post(self.url, {'changes': [forged]}, format='json').status_code, 400)
+        operator = User.objects.create_user('qa-bundle-order-only')
+        membership = TenantStaffMembership.objects.create(client=self.tenant, user=operator, role='assistant',
+            is_manager=True, all_campuses=False, admin_permissions=['order_view', 'order_edit'])
+        membership.campuses.add(self.campus_a)
+        api = APIClient()
+        api.force_authenticate(operator)
+        self.assertEqual(api.post(self.url, draft, format='json').status_code, 403)
+        options = api.get(self.url.replace('amendment-quote/', 'amendment-options/'))
+        self.assertEqual(options.status_code, 200, options.data)
+        self.assertNotIn('original_equipment_coverage', str(options.data))
+        membership.admin_permissions = ['order_view', 'order_edit', 'order_payments']
+        membership.save(update_fields=['admin_permissions'])
+        preview = api.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        body = self.confirm_body(draft, preview.data['data'])
+        membership.admin_permissions = ['order_view', 'order_edit']
+        membership.save(update_fields=['admin_permissions'])
+        self.assertEqual(api.post(self.url_confirm, body, format='json').status_code, 403)
+        self.assertFalse(self.group.amendments.exists())
+
+    def test_imported_assistance_does_not_hide_previously_charged_and_discounted_equipment(self):
+        draft = self.imported_assistance_coverage_draft()
+        self.reservation.equipment_rental_fee = 1200
+        self.reservation.discount_amount = 1200
+        self.reservation.save()
+        before = self.reservation.payment_amount
+        response = self.api.post(self.url, draft, format='json')
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('差額回報與核對', str(response.data))
+        self.reservation.refresh_from_db()
+        self.assertEqual((self.reservation.payment_amount, self.reservation.discount_amount), (before, 1200))
+        self.assertFalse(self.group.amendments.exists())
+
+    def test_imported_assistance_confirm_rechecks_the_original_import_evidence(self):
+        draft = self.imported_assistance_coverage_draft()
+        preview = self.api.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        body = self.confirm_body(draft, preview.data['data'])
+        Payment.objects.filter(pk=self.payment.pk).update(DataJSON={'amount': self.reservation.payment_amount})
+        rejected = self.api.post(self.url_confirm, body, format='json')
+        self.assertEqual(rejected.status_code, 400, rejected.data)
+        self.assertFalse(self.group.amendments.exists())
+
     def test_negotiated_legacy_refund_checks_settled_balance_and_whole_cancellation_requires_review(self):
         draft = self.negotiated_refund_draft(-3000)
         order_url = self.url.removesuffix('amendment-quote/')

@@ -707,6 +707,24 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.amend(self.reservation, add_lesson=True)
         self.assertEqual(self.pay(self.alpha), (500, 500))
 
+    def test_verified_bundle_stays_with_its_lesson_and_pays_assistance_once(self):
+        self.set_fees()
+        Reservation.objects.filter(pk=self.reservation.pk).update(addon_fee=1200, total_fee=31200, payment_amount=31200)
+        Payment.objects.filter(pk=self.payment.pk).update(DataJSON={'import_fingerprint': 'qa-bundle', 'amount': 31200})
+        Booking.objects.filter(reservation=self.reservation).update(
+            fee_snapshot={'course': 10000, 'coach': 0, 'coach_fee_known': True},
+        )
+        self.amend(self.reservation, equipment='purchaseAssistanceTime', equipment_assistance_time_slot_id=self.slot.pk,
+                   original_equipment_coverage={'booking_id': self.second.pk, 'slot_id': self.slot.pk,
+                                                'reference': 'QA fixture', 'reason': 'QA original coverage'})
+        self.assertEqual(self.pay(self.alpha), (0, 500))
+        moved = self.split(self.second)
+        self.reservation.refresh_from_db()
+        self.assertEqual((moved.addon_fee, moved.equipment_rental_fee, moved.equipment_assistance_time_slot_id),
+                         (1200, 0, self.slot.pk))
+        self.assertEqual((self.reservation.addon_fee, self.reservation.equipment_assistance_time_slot_id), (None, None))
+        self.assertEqual(self.pay(self.alpha), (0, 500))
+
     def test_customer_reprices_designation_after_split_and_pays_new_group_independently(self):
         self.set_fees((1000, 1000, 0), designated=True)
         moved = self.split(self.second)
