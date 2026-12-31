@@ -22,7 +22,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.conf import settings
 from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
-from django.db.models import Case, Count, Exists, F, Max, OuterRef, Prefetch, Q, Subquery, Sum, Value, When
+from django.db.models import Case, Count, DateField, Exists, F, Max, OuterRef, Prefetch, Q, Subquery, Sum, Value, When
 from django.db.models import CharField as ModelCharField
 from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Cast, Coalesce, Concat, Lower, Replace
@@ -4414,10 +4414,24 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         # whose days are all past follow, most recent first; rows without any
         # live course day go last.  Ties break on id.
         today = timezone.localdate()
-        days = cls._live_course_bookings()
+        mapped = current_origins().filter(booking__reservation_id=OuterRef('reservation_id'), booking__is_deleted=False)
+        legacy = Booking.objects.live().filter(reservation_id=OuterRef('reservation_id')).filter(
+            ~Exists(mapped),
+        ).exclude(reservation__status__in=('cancelled', 'deleted'))
+        linked = live_origins().filter(original_member_id=OuterRef('pk'))
+
+        def boundary(bookings, origins, order):
+            # Start each branch from its own relationship. Duplicate dates
+            # cannot change either of the two date extrema.
+            days = bookings.order_by().annotate(sort_day=F('date')).values('sort_day').union(
+                origins.order_by().annotate(sort_day=F('booking__date')).values('sort_day'),
+                all=True,
+            )
+            return Subquery(days.order_by(order)[:1], output_field=DateField())
+
         return qs.annotate(
-            next_course_date=Subquery(days.filter(date__gte=today).order_by('date').values('date')[:1]),
-            last_course_date=Subquery(days.filter(date__lt=today).order_by('-date').values('date')[:1]),
+            next_course_date=boundary(legacy.filter(date__gte=today), linked.filter(booking__date__gte=today), 'sort_day'),
+            last_course_date=boundary(legacy.filter(date__lt=today), linked.filter(booking__date__lt=today), '-sort_day'),
         )
 
     @classmethod

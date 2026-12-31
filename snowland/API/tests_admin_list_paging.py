@@ -15,7 +15,7 @@ from rest_framework.test import APIClient
 from API import tests_campus_scope as fixtures
 from Client.models import ClientMemberProfile
 from Control.models import TenantStaffMembership
-from booking.models import Booking, LearnerProfile, MemberDetail, Reservation, ReservationGroup
+from booking.models import Booking, LearnerProfile, LessonMemberOrigin, MemberDetail, OrderRevision, Reservation, ReservationGroup
 
 
 INSURANCE_URL = '/api/admin/snowland/insurance-records/'
@@ -91,6 +91,36 @@ class InsuranceListPagingTests(TestCase):
         dated = self.get(course_date='2026-12-21')
         self.assertEqual({row['id'] for row in dated['list']}, {member.pk for member in insured})
         self.assertEqual(self.get(course_date='2026-12-22')['total'], 0)
+
+    def test_date_order_uses_both_legacy_and_linked_course_days(self):
+        today = timezone.localdate()
+        first = self.add_member('QA both sources first', [today + timedelta(days=1)])
+        second = self.add_member('QA both sources second', [today + timedelta(days=2)])
+        moved_day = today + timedelta(days=3)
+        target = Reservation.objects.create(group=self.group)
+        moved = Booking.objects.create(reservation=target, date=moved_day, start_time='09:00', end_time='13:00')
+        logical = MemberDetail.objects.create(reservation=target)
+        revision = OrderRevision.objects.create(group=self.group, version=1)
+        LessonMemberOrigin.objects.create(
+            revision=revision, booking=moved, original_member=first, original_reservation=first.reservation,
+            logical_member=logical, evidence_kind='insurance_document',
+        )
+
+        data = self.get(search='QA both sources')
+        self.assertEqual([item['id'] for item in data['list']], [first.pk, second.pk])
+        self.assertEqual(data['list'][0]['course_dates'], [moved_day])
+        for day in (today + timedelta(days=1), moved_day):
+            with self.subTest(day=day):
+                data = self.get(search='QA both sources', course_date=day.isoformat())
+                self.assertEqual([item['id'] for item in data['list']], [first.pk])
+
+        # Swap the two dates around the comparator to make each source decisive.
+        legacy_day = today + timedelta(days=1)
+        Booking.objects.filter(reservation=first.reservation).update(date=moved_day)
+        Booking.objects.filter(pk=moved.pk).update(date=legacy_day)
+        data = self.get(search='QA both sources')
+        self.assertEqual([item['id'] for item in data['list']], [first.pk, second.pk])
+        self.assertEqual(data['list'][0]['course_dates'], [legacy_day])
 
     def test_list_orders_by_nearest_course_date_then_id(self):
         today = timezone.localdate()
