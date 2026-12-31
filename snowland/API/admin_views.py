@@ -119,6 +119,7 @@ from booking.coach_pre_course_summary import (
 )
 
 from .finance_visibility import with_archived_lines
+from .payroll_display import PayrollConsoleStatementSerializer
 from .admin_serializers import (
     BookingClosureAdminSerializer,
     SiteContentAdminSerializer,
@@ -5253,7 +5254,7 @@ class StaffIncentiveRuleAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
 
 class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
-    serializer_class = PayrollStatementAdminSerializer
+    serializer_class = PayrollConsoleStatementSerializer
     permission_classes = [IsTenantManager]
     permission_key = 'payroll_statements'
 
@@ -5330,7 +5331,7 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
     def get_queryset(self):
         statements = with_archived_lines(PayrollStatement.objects.live(), PayrollLine)
-        qs = statements.filter(coach__client=self.request.tenant).select_related('coach', 'campus').prefetch_related('lines')
+        qs = statements.filter(coach__client=self.request.tenant, campus__client=self.request.tenant).select_related('coach', 'campus')
         if _campus_ids(self.request) and (
             not self.request.can_view_all_campuses or self.request.selected_campus_id is not None
         ):

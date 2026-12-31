@@ -41,12 +41,22 @@ export interface PayrollStatement {
   referral_commission: number; assistance_pay: number; supervisor_allowance: number
   adjustment: number; total_amount: number; status: string
   includes_archived_lines?: boolean
+  resort_summary?: string[]
   settlement_snapshot?: Partial<PayrollSettlement>
   published_at: string | null; confirmation_deadline: string | null; review_token: string | null
   confirmed_at: string | null; confirmation_method: string
   confirmation_timezone: string
   document_snapshot: Partial<PayrollDocument>; document_digest: string; signature_file_url: string; signer_name: string; signed_at: string | null
-  lines: { id: number; line_type: string; description: string; quantity: string; unit_amount: string; total_amount: number; metadata?: Record<string, unknown> }[]
+  lines: PayrollLine[]
+}
+
+export interface PayrollLine {
+  id: number; line_type: string; description: string; quantity: string; unit_amount: string; total_amount: number
+  metadata?: Record<string, unknown>
+  display_context?: {
+    resort_name: string | null; order_number: string | null; ordered_date: string | null
+    ordered_at: string | null; lesson_date: string | null; service_date: string | null
+  }
 }
 
 export interface Evaluation {
