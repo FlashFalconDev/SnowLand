@@ -176,16 +176,19 @@ async function checkConsole() {
 
 async function checkCustomerRefresh() {
   const file = readTsx('pages/BookingFlowPage.tsx')
-  let conflict, load, submit
+  let conflict, load, submit, checkoutPayload
   const walk = node => {
     if (ts.isIfStatement(node) && node.expression.getText(file).includes("'staff_link_updated'")) conflict = node
     if (ts.isCallExpression(node) && node.expression.getText(file) === 'useEffect' &&
         node.arguments[0]?.getText(file).includes('resolveStaffBookingLink')) load = node
     if (ts.isCallExpression(node) && node.expression.getText(file) === 'createReservation') submit = node
+    if (ts.isVariableDeclaration(node) && node.name.getText(file) === 'data' &&
+        node.initializer?.getText(file).includes('staff_link_version:')) checkoutPayload = node.initializer
     ts.forEachChild(node, walk)
   }
   walk(file)
-  assert.match(submit.getText(file), /staff_link_version: staffLinkInfo\?\.snapshot_version/)
+  assert.match(checkoutPayload.getText(file), /staff_link_version: staffLinkInfo\?\.snapshot_version/)
+  assert.match(submit.getText(file), /\.\.\.data, checkout_request_id: requestId/)
   let status, learnerChoices, pricePreview, revision = 0, loadedCart
   const token = 'synthetic-staff-link'
   const globals = {

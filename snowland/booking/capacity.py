@@ -14,7 +14,7 @@ from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, CoachResort
 from Coursekit.models import CourseSession, CourseTemplate
 from Resorts.models import Resorts
 from .closures import active_booking_closures, closed_slot_message, matching_booking_closure
-from .models import Booking, Payment, Reservation, StaffLinkCapacityHold
+from .models import Booking, Payment, Reservation, StaffLinkCapacityHold, StaffLinkCoachHold
 from .operations import PAYMENT_RECONCILIATION, PAYMENT_WINDOW_STATUSES
 from .staff_link_snapshot import public_staff_cart_snapshot
 from .tenant_scope import selected_coach_for_school
@@ -69,6 +69,12 @@ def active_staff_link_holds(*, client_id):
         course_template__is_active=True, course_template__shared_class_enabled=False,
         course_template__course_type__category__client_id=client_id, resort__client_id=client_id,
     ).filter(Exists(campus_resorts), Exists(template_resorts))
+
+
+def active_staff_link_coach_holds(*, client_id):
+    return StaffLinkCoachHold.objects.filter(
+        capacity_hold_id__in=active_staff_link_holds(client_id=client_id).values('pk'),
+    )
 
 
 def private_template_bookings(template, resort_id, *, course_type_wide=False):
@@ -205,7 +211,8 @@ class PrivateCoachAvailability:
     """Free qualified coaches per interval: pool minus busy coaches and coachless bookings or holds."""
 
     def __init__(self, template, dates, resort_id, *, exclude_group_id=None, paid_only=False,
-                 exclude_staff_link_id=None, exclude_reservation_ids=(), include_support=False):
+                 exclude_staff_link_id=None, exclude_reservation_ids=(), include_support=False,
+                 coach_assignments=None, extra_coach_slots=()):
         self.pool = private_coach_pool(template, resort_id, include_support=include_support)
         if self.pool is None:
             return
@@ -227,15 +234,20 @@ class PrivateCoachAvailability:
         # has to stay inside the same pool, so they cannot be treated as free.
         occupying = settled(coach_occupancy_bookings())
         occupying_pks = []
-        for pk, coach_id, day, start, end in occupying.values_list(
-            'pk', 'reservation__preferred_coach_id', 'date', 'start_time', 'end_time',
+        coach_assignments = coach_assignments or {}
+        for pk, reservation_id, coach_id, day, start, end in occupying.values_list(
+            'pk', 'reservation_id', 'reservation__preferred_coach_id', 'date', 'start_time', 'end_time',
         ):
             occupying_pks.append(pk)
+            coach_id = coach_assignments.get(reservation_id, coach_id)
             if coach_id in self.pool:
                 self.busy[coach_id].append((day, start, end))
         for coach_id, interval in held_coach_slots(
             client_id=client_id, dates=dates, exclude_staff_link_id=exclude_staff_link_id,
         ):
+            if coach_id in self.pool:
+                self.busy[coach_id].append(interval)
+        for coach_id, interval in extra_coach_slots:
             if coach_id in self.pool:
                 self.busy[coach_id].append(interval)
         self.leave = defaultdict(set)
@@ -311,7 +323,7 @@ def slot_unavailable_reasons(
     slot, *, requested=1, exclude_group_id=None, paid_only=False, exclude_staff_link_id=None,
     exclude_reservation_ids=(), closures=(), resort_id=None, check_capacity=True,
     now=None, coach_id=None, coach_busy=(), shared_class=None, requested_students=None, free_coaches=None,
-    include_support=False,
+    include_support=False, coach_assignments=None,
 ):
     if resort_id is not None and slot.resort_id is None:
         slot = replace(slot, resort_id=resort_id)
@@ -343,7 +355,7 @@ def slot_unavailable_reasons(
                 free_coaches = PrivateCoachAvailability(
                     slot.template, [slot.date], slot.resort_id, exclude_group_id=exclude_group_id, paid_only=paid_only,
                     exclude_staff_link_id=exclude_staff_link_id, exclude_reservation_ids=exclude_reservation_ids,
-                    include_support=include_support,
+                    include_support=include_support, coach_assignments=coach_assignments,
                 ).free(slot.date, slot.start_time, slot.end_time)
             if free_coaches < requested:
                 reasons.append(slot_reason(
@@ -434,19 +446,32 @@ def held_coach_slots(*, client_id, dates=None, exclude_staff_link_id=None):
             snapshots[link_id] = snapshot_slot_coaches(snapshot)
         for coach_id in snapshots[link_id].get((template, day, start, end, resort), ()):
             yield coach_id, (day, start, end)
+    if client_id is not None:
+        transfers = active_staff_link_coach_holds(client_id=client_id).exclude(
+            capacity_hold__staff_link_id=exclude_staff_link_id,
+        )
+        if dates is not None:
+            transfers = transfers.filter(date__in=dates)
+        for coach_id, day, start, end in transfers.values_list('coach_id', 'date', 'start_time', 'end_time'):
+            yield coach_id, (day, start, end)
 
 
-def customer_coach_occupancy(tenant, coach_ids, dates=None, *, exclude_staff_link_id=None):
+def customer_coach_occupancy(tenant, coach_ids, dates=None, *, exclude_staff_link_id=None, coach_assignments=None):
     if not coach_ids:
         return {}
     busy = defaultdict(list)
-    bookings = coach_occupancy_bookings(coach_ids)
+    coach_assignments = coach_assignments or {}
+    bookings = coach_occupancy_bookings().filter(
+        Q(reservation__preferred_coach_id__in=coach_ids) | Q(reservation_id__in=coach_assignments),
+    )
     if dates is not None:
         bookings = bookings.filter(date__in=dates)
-    for coach_id, day, start, end in bookings.values_list(
-        'reservation__preferred_coach_id', 'date', 'start_time', 'end_time',
+    for reservation_id, coach_id, day, start, end in bookings.values_list(
+        'reservation_id', 'reservation__preferred_coach_id', 'date', 'start_time', 'end_time',
     ):
-        busy[coach_id].append((day, start, end))
+        coach_id = coach_assignments.get(reservation_id, coach_id)
+        if coach_id in coach_ids:
+            busy[coach_id].append((day, start, end))
     for coach_id, slot in held_coach_slots(
         client_id=tenant.pk if tenant else None, dates=dates, exclude_staff_link_id=exclude_staff_link_id,
     ):
@@ -487,7 +512,8 @@ def concurrent_requests(counts):
     return needed
 
 
-def checkout_conflicts(slots, *, exclude_staff_link_id=None, exclude_reservation_ids=(), include_support=False):
+def checkout_conflicts(slots, *, exclude_staff_link_id=None, exclude_reservation_ids=(), include_support=False,
+                       coach_assignments=None):
     counts = Counter(slots)
     needed = concurrent_requests(counts)
     return [
@@ -495,6 +521,7 @@ def checkout_conflicts(slots, *, exclude_staff_link_id=None, exclude_reservation
         for reason in slot_unavailable_reasons(
             slot, requested=needed[slot], exclude_staff_link_id=exclude_staff_link_id,
             exclude_reservation_ids=exclude_reservation_ids, include_support=include_support,
+            coach_assignments=coach_assignments,
         )
     ]
 
@@ -566,12 +593,14 @@ def cart_booking_slots(tenant, cart, *, split_reservations=False):
 
 
 def checkout_booking_conflicts(tenant, requests, *, exclude_staff_link_id=None, check_capacity=None,
-                               validate_sessions=False, include_support=False):
+                               validate_sessions=False, include_support=False, coach_assignments=None,
+                               lock_resources=True):
     """Recheck public or staff requests after the enclosing transaction locks the tenant."""
-    lock_booking_resources(
-        template_ids={slot.template.pk for slot, _, _ in requests},
-        coach_ids={coach_id for _, _, coach_id in requests if coach_id},
-    )
+    if lock_resources:
+        lock_booking_resources(
+            template_ids={slot.template.pk for slot, _, _ in requests},
+            coach_ids={coach_id for _, _, coach_id in requests if coach_id},
+        )
     resort_ids = dict(Resorts.objects.filter(
         client=tenant, name__in={name for _, name, _ in requests},
     ).values_list('name', 'pk'))
@@ -591,7 +620,10 @@ def checkout_booking_conflicts(tenant, requests, *, exclude_staff_link_id=None, 
     now = timezone.localtime()
     dates = {slot.date for slot, _, _ in requests}
     coach_ids = {coach_id for _, _, coach_id in requests if coach_id}
-    busy = customer_coach_occupancy(tenant, coach_ids, dates, exclude_staff_link_id=exclude_staff_link_id)
+    busy = customer_coach_occupancy(
+        tenant, coach_ids, dates, exclude_staff_link_id=exclude_staff_link_id,
+        coach_assignments=coach_assignments,
+    )
     leave_dates = {coach_id: coach_leave_dates(coach_id, dates) for coach_id in coach_ids}
     for slot, _, coach_id in requests:
         if slot.end_time <= slot.start_time or (
@@ -619,6 +651,7 @@ def checkout_booking_conflicts(tenant, requests, *, exclude_staff_link_id=None, 
         private_slots = held_private_slots(tenant, private_slots, exclude_staff_link_id=exclude_staff_link_id)
     return checkout_conflicts(
         private_slots, exclude_staff_link_id=exclude_staff_link_id, include_support=include_support,
+        coach_assignments=coach_assignments,
     )
 
 

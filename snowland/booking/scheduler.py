@@ -685,14 +685,6 @@ def get_feasible_coaches(language, resort, course_type, max_ability_level, rejec
     
     # 3. 課程與能力等級，並收集排序所需資訊
     
-    def can_teach_level(ability_levels):
-        # 只要教練有「等於或高於」需求等級的都算可接
-        desired_idx = ability_level_index(max_ability_level)
-        for lv in _normalize_multiselect(ability_levels):
-            if ability_level_index(lv) >= desired_idx:
-                return True
-        return False
-
     available_coaches = list(available_coaches.exclude(pk__in=rejected_coach_ids))
     candidate_ids = [coach.pk for coach in available_coaches]
     levels = {}
@@ -710,7 +702,7 @@ def get_feasible_coaches(language, resort, course_type, max_ability_level, rejec
     for coach in available_coaches:
         check()
         level = levels.get(coach.pk)
-        if level and can_teach_level(level.ability_levels) and coach_matches_course_template(
+        if level and coach_teaches_ability(level, max_ability_level) and coach_matches_course_template(
             coach, course_template_obj, coach_course_level=level, allowed_coach_ids=allowed_coach_ids,
         ):
             qualified.append(coach)
@@ -719,6 +711,12 @@ def get_feasible_coaches(language, resort, course_type, max_ability_level, rejec
         _coach_assignment_status_rank(coach), levels[coach.pk].course_order,
         scores.get(coach.pk, coach.assignment_score), coach.pk,
     ))
+
+
+def coach_teaches_ability(course_level, desired_level):
+    desired = ability_level_index(desired_level)
+    return any(ability_level_index(level) >= desired for level in _normalize_multiselect(course_level.ability_levels))
+
 
 class ManualAssignmentReason:
     TENANT_MISMATCH = 'tenant_mismatch'
@@ -864,7 +862,6 @@ def check_manual_assignment(reservation, bookings, coaches, busy, *, slots, orig
         ).values_list('coach_id', 'start_date', 'end_date'):
             on_leave[coach_id].update(slot for slot in slots if start <= slot[0] <= end)
 
-    desired_level = ability_level_index(reservation.max_ability_level)
     available, unavailable = [], []
     for coach in coaches:
         coach_id = coach.pk
@@ -893,7 +890,7 @@ def check_manual_assignment(reservation, bookings, coaches, busy, *, slots, orig
             level = levels.get((coach_id, kind_id))
             if level is None:
                 add(reason.COURSE_TYPE, course_slots)
-            elif not any(ability_level_index(lv) >= desired_level for lv in _normalize_multiselect(level.ability_levels)):
+            elif not coach_teaches_ability(level, reservation.max_ability_level):
                 add(reason.ABILITY_LEVEL, course_slots)
             if roster and coach_id not in roster:
                 add(reason.TEMPLATE_ROSTER, course_slots)

@@ -72,10 +72,13 @@ import {
   calculatePrice,
   previewDiscounts,
   createReservation,
+  checkoutRequestId,
+  clearCheckoutRequestId,
   resolveStaffBookingLink,
   superSchedule,
   cancelFailedReservations,
   type DiscountPreviewResponse,
+  type CreateReservationParams,
   type ResolvedStaffBookingLink,
   type SlotFullResponse,
   type SlotUnavailable,
@@ -2099,6 +2102,7 @@ export default function BookingFlowPage() {
 
   // Step 3a：送出訂單；成功後抓付款資訊，停留在 Step 3 進入付款區塊
   const submitBooking = async () => {
+    if (isSubmitting) return
     if ((rewardPoints || memberReferralCode.trim()) && (!discountPreview?.loyalty?.enabled || discountPreview.loyalty.error || isDiscountPreviewLoading)) {
       showToast(t(discountPreview?.loyalty?.error || '請先確認紅利及推薦優惠試算'), 'warning')
       return
@@ -2120,8 +2124,9 @@ export default function BookingFlowPage() {
       t('目前共 {groups} 組預約、{lessons} 堂課。多組排課需要逐一確認教練與時段。', {groups:cart.length,lessons:totalCartCourses}),
       ['確認課程與價格', '套用優惠', '建立訂單', '自動安排教練', '整理付款資訊'],
     )
+    let requestId: string | undefined
     try {
-      const response = await createReservation({
+      const data: CreateReservationParams = {
         learner_selections: cart.map(group => !isPhotoCartGroup(group) && learnerChoices[group.id]?.length === group.peopleCount ? learnerChoices[group.id] : null),
         currency:currencyQuote.currency,
         currency_rate:currencyQuote.rate,
@@ -2133,7 +2138,9 @@ export default function BookingFlowPage() {
         ...loyaltyRequest,
         staff_link: staffLinkToken || undefined,
         staff_link_version: staffLinkInfo?.snapshot_version,
-      })
+      }
+      requestId = await checkoutRequestId(data)
+      const response = await createReservation({ ...data, checkout_request_id: requestId })
       if (response.code !== 200) {
         showToast(t('預約失敗：{message}',{message:t(response.msg || '未知錯誤')}), 'error')
         return
@@ -2162,6 +2169,7 @@ export default function BookingFlowPage() {
       setPaymentAccessTokens(accessTokens)
       setSubmittedCart(cart)
       clearCart()
+      clearCheckoutRequestId()
 
       // 部分購物車項目需客服確認（不能付款）：其餘項目照常付款，這幾筆不進付款流程。
       const supportWaitingIds: number[] = response.support_confirmation_group_ids || []
@@ -2197,7 +2205,9 @@ export default function BookingFlowPage() {
         params.set('return_to', 'booking')
         navigate(`${membershipUrl}?${params}`)
       } else if (isTimeoutError(e)) {
-        showToast('預約處理時間較久，系統可能仍在建立訂單。請先不要重複送出，稍後確認訂單或聯絡客服。', 'warning')
+        showToast(t(requestId
+          ? '預約處理時間較久。可在不更改內容的情況下再次送出，確認同一筆訂單。'
+          : '預約處理時間較久，系統可能仍在建立訂單。請先不要重複送出，稍後確認訂單或聯絡客服。'), 'warning')
       } else {
         if(currencyQuote.currency!=='TWD'){setCurrencyReloadKey(value=>value+1);setPriceRetryKey(value=>value+1)}
         showToast(t('預約失敗：{message}',{message:t(getPriceErrorMessage(e, '請重新確認課程或聯絡客服'))}), 'error')
@@ -2301,11 +2311,13 @@ export default function BookingFlowPage() {
     if (result.code !== 200 || result.deleted_count !== ids.length) {
       throw new Error('原訂單尚未確認取消，請查看會員訂單或聯絡客服，暫勿重複送出。')
     }
+    clearCheckoutRequestId()
   }
 
   const finishAfterSchedulingFailure = () => {
     setSchedulingFailed((p) => ({ ...p, isOpen: false }))
     clearCart()
+    clearCheckoutRequestId()
     setCompletionFlow('staff')
     setCompletionNotice('訂單已保留，暫不需要付款；客服將協助安排課程。')
     setCurrentStep(4)
@@ -3464,6 +3476,9 @@ function Step2SkiConfiguration({
                       <p className="mt-2 rounded-sm border border-[#fed7aa] bg-[#fff7ed] px-3 py-2 text-xs leading-5 text-[#9a3412]">
                         {t("指定此教練需經客服確認後才成立，可能依實際行程調整。")}
                       </p>
+                    )}
+                    {coach.requires_checkout_confirmation && (
+                      <p className="mt-2 text-xs leading-5 text-[#2b5f8f]">{t('結帳時再確認教練時段')}</p>
                     )}
                     <div className="mt-3 rounded-sm border border-[#bfdbfe] bg-[#eff6ff] px-3 py-2">
                       <p className="text-[11px] font-semibold uppercase tracking-wide text-[#2b5f8f]">

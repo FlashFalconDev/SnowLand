@@ -326,7 +326,11 @@ export default function SchedulingPage() {
     ...groupCandidates.map((candidate) => candidate.resort_name),
     ...(scheduleData?.holds || []).map((hold) => hold.resort.name),
   ].filter(Boolean))), [bookings, groupCandidates, scheduleData?.holds])
-  const allCoaches = useMemo(() => Array.from(new Set([...bookings.map((b) => b.coach_name), ...(scheduleData?.coaches || []).map(coach => coach.name)].filter(Boolean))), [bookings, scheduleData?.coaches])
+  const allCoaches = useMemo(() => Array.from(new Set([
+    ...bookings.map((booking) => booking.coach_name),
+    ...(scheduleData?.coaches || []).map((coach) => coach.name),
+    ...(scheduleData?.holds || []).flatMap((hold) => hold.coaches.map((coach) => coach.name)),
+  ].filter(Boolean))), [bookings, scheduleData?.coaches, scheduleData?.holds])
   const summaryByDate = useMemo(
     () => new Map(dailySummary.map((summary) => [summary.date, summary])),
     [dailySummary],
