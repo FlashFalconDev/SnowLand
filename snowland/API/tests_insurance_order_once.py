@@ -130,11 +130,12 @@ class FillOnceAcrossCourseGroupsTests(OrderInsuranceFixtures):
         past = self.place(self.course(-35, 1), learner,
                           pre_course_answers={INSURANCE_INTAKE_STARTED: True})
         future = self.place(self.course(3), learner)
-        result = self.save_form(source, data={
-            'birth_date': self.start.replace(year=self.start.year - 14, day=1).isoformat(),
-            'waiver_signer_role': 'guardian', 'guardian_name': 'QA guardian',
-            'guardian_relationship': 'QA parent', 'guardian_id_number': 'I234567895',
-        })['insurance_sync']
+        with self.settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=self.start):
+            result = self.save_form(source, data={
+                'birth_date': self.start.replace(year=self.start.year - 14, day=1).isoformat(),
+                'waiver_signer_role': 'guardian', 'guardian_name': 'QA guardian',
+                'guardian_relationship': 'QA parent', 'guardian_id_number': 'I234567895',
+            })['insurance_sync']
         self.assertEqual([row['member_id'] for row in result['applied']], [future.pk])
         self.assertEqual([(row['member_id'], row['reason']) for row in result['skipped']], [(past.pk, 'cutoff')])
         self.assert_untouched(past)
@@ -1001,6 +1002,7 @@ class ExtraInsuranceDayTests(OrderInsuranceFixtures):
         return list(csv.reader(StringIO(response.content.decode('utf-8-sig'))))
 
     def test_officer_adds_the_gap_day_and_calendar_report_and_csv_mark_it(self):
+        self.enterContext(self.settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=self.start))
         birth = self.start.replace(year=self.start.year - 14, day=1).isoformat()
         self.member.insurance_data = {**FORM, 'birth_date': birth}
         self.member.save(update_fields=['insurance_data'])

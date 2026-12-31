@@ -1,6 +1,8 @@
 """SnowLand insurance eligibility for a learner's effective first lesson."""
 from datetime import date
 
+from django.conf import settings
+
 from .insurance_cutoff import STARTED_STATUSES, insurance_history_exists, insurance_was_submitted
 from .lesson_member_origins import evidence_dates
 from .insurance_identity import insurance_id_ready
@@ -8,8 +10,6 @@ from .insurance_identity import insurance_id_ready
 
 RESIDENCY_KEY = 'insurance_residency'
 RESIDENCY_CHOICES = ('resident', 'non_resident')
-# Confirm the first covered lesson date at release. This boundary does not move with intake.
-MINOR_INSURANCE_FIRST_LESSON_DATE = date(2027, 1, 2)
 LABELS = {
     'eligible': '符合',
     'under_15': '不投保：未滿 15 歲',
@@ -41,12 +41,13 @@ def evaluate_insurance_eligibility(data, lesson_date, processing_status, *, has_
     if processing_status == 'ineligible':
         return _result('ineligible', 'manual')
     birth_date = _iso_date(data.get('birth_date'))
+    first_covered_lesson = settings.SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE
 
     reason = None
     if data.get(RESIDENCY_KEY) == 'non_resident':
         reason = 'non_resident'
-    elif lesson_date and birth_date and birth_date <= lesson_date < MINOR_INSURANCE_FIRST_LESSON_DATE:
-        if _under_15_on(birth_date, lesson_date):
+    elif lesson_date and birth_date and birth_date <= lesson_date:
+        if (first_covered_lesson is None or lesson_date < first_covered_lesson) and _under_15_on(birth_date, lesson_date):
             reason = 'under_15'
     if reason:
         if has_history or processing_status in STARTED_STATUSES:

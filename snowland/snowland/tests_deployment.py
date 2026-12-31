@@ -1,5 +1,6 @@
 import os
 import runpy
+from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -35,6 +36,20 @@ class DeploymentSettingsTests(SimpleTestCase):
                 get.return_value = ip_response
             config = runpy.run_path(str(Path(__file__).with_name('settings.py')))
         return config, put, get
+
+    def test_minor_insurance_start_date_uses_configured_iso_date(self):
+        config, _, _ = self.read_settings({'SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE': '2027-01-22'})
+        self.assertEqual(config['SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE'], date(2027, 1, 22))
+
+    def test_minor_insurance_start_date_defaults_to_closed(self):
+        config, _, _ = self.read_settings()
+        self.assertIsNone(config['SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE'])
+
+    def test_minor_insurance_start_date_ignores_invalid_dates(self):
+        for value in ('20270122', '2027-01-32', '2027/01/22', ' 	'):
+            with self.subTest(value=value):
+                config, _, _ = self.read_settings({'SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE': value})
+                self.assertIsNone(config['SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE'])
 
     def test_production_defaults_and_static_storage_use_only_customer_configuration(self):
         config, _, _ = self.read_settings()

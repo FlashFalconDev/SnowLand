@@ -1,12 +1,12 @@
 import uuid
-from datetime import timedelta
+from datetime import date, timedelta
 from time import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.core import signing
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -1043,6 +1043,7 @@ class OrderAmendmentConfirmTests(TestCase):
         self.assertNotIn('document_history',str(self.api.get(self.url.split('amendment-quote/')[0]).data))
         self.assertEqual(self.api.get(detail_url,HTTP_X_CAMPUS_ID=str(self.campus_b.pk)).status_code,404)
 
+    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=date(2026, 1, 1))
     def test_moving_insured_learner_before_fifteenth_birthday_rechecks_coverage(self):
         from API.tests_insurance_identity import NATIONAL, document_data
 
@@ -1135,6 +1136,7 @@ class OrderAmendmentConfirmTests(TestCase):
         self.assertEqual(response.data['insurance_qualification']['reason'], 'eligible')
         return response.data
 
+    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=date(2026, 1, 1))
     def test_rescheduling_an_insured_minor_preserves_ledger_history_and_reissues_idempotently(self):
         from decimal import Decimal
         from API.staff_positions import apply_position_access
@@ -1197,9 +1199,7 @@ class OrderAmendmentConfirmTests(TestCase):
         processing = f'/api/admin/snowland/insurance-records/{self.member.pk}/processing/'
         cutoff = insurance_cutoff_date(self.tenant)
         for moved_day in (cutoff, original_day):
-            with self.subTest(moved_day=moved_day), patch(
-                'booking.insurance_eligibility.MINOR_INSURANCE_FIRST_LESSON_DATE', cutoff,
-            ):
+            with self.subTest(moved_day=moved_day), self.settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=cutoff):
                 self.amend_insurance_course_dates(moved_day)
                 self.assert_insurance_rechecking_on(moved_day)
                 done = self.api.post(processing, premium_data(
@@ -1209,6 +1209,7 @@ class OrderAmendmentConfirmTests(TestCase):
                 self.assertEqual(done.status_code, 200, done.data)
                 self.assertEqual(done.data['data']['insurance_qualification']['status'], 'eligible')
 
+    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=date(2026, 1, 1))
     def test_adding_a_lesson_to_an_insured_minor_resets_coverage_for_both_days(self):
         self.report_insured_minor()
         added_day = self.day + timedelta(days=1)
@@ -1217,6 +1218,7 @@ class OrderAmendmentConfirmTests(TestCase):
         self.assert_insurance_rechecking_on(self.day)
         self.assertEqual(self.member.course_document_revisions.get().snapshot['insurance_processing_status'], 'insured')
 
+    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=date(2026, 1, 1))
     def test_insured_minor_moved_to_fifteenth_birthday_rechecks_coverage(self):
         self.report_insured_minor()
         birthday = self.day + timedelta(days=3)
