@@ -137,6 +137,44 @@ class ScheduleRosterTests(TestCase):
         result = self.api.post(url, {'employment_end': str(self.day)}, format='json')
         self.assertEqual(result.status_code, 404)
 
+    def test_departure_preview_separates_pending_designations_and_respects_campus_scope(self):
+        self.reservation.status = 'manually_assigned'
+        self.reservation.save(update_fields=['status'])
+        self.booking_2.date = self.day - timedelta(days=1)
+        self.booking_2.save(update_fields=['date'])
+        for campus, title in [(self.campus, 'QA 本校區待排'), (self.other_campus, 'QA 其他校區待排')]:
+            order = ReservationGroup.objects.create(client=self.client_tenant, campus=campus)
+            reservation = Reservation.objects.create(
+                group=order, resort=self.resort, course_type=self.course_type, preferred_coach=self.coach,
+                is_preferred_coach=True, status='created',
+            )
+            reservation.bookings.create(date=self.day, start_time=self.booking_1.start_time,
+                                        end_time=self.booking_1.end_time, course_name=title)
+        url = f'/api/admin/snowland/coaches/{self.coach.pk}/employment-end-preview/'
+        payload = {'employment_end': str(self.day - timedelta(days=1))}
+        response = self.api.post(url, payload, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        unscoped = response.data['data']
+        self.assertFalse(unscoped['campus_limited'])
+        self.assertEqual((unscoped['lesson_count'], unscoped['pending_designated_count']), (1, 2))
+
+        manager = User.objects.create_user('departure-manager')
+        profile = manager.userprofile
+        profile.is_manager = True
+        profile.manager_client = self.client_tenant
+        profile.role = 'campus_manager'
+        profile.admin_permissions = ['coach_directory']
+        profile.save()
+        profile.campuses.add(self.campus)
+        self.api.force_authenticate(manager)
+        response = self.api.post(url, payload, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        scoped = response.data['data']
+        self.assertTrue(scoped['campus_limited'])
+        self.assertEqual((scoped['lesson_count'], scoped['pending_designated_count']), (1, 1))
+        self.assertEqual([lesson['course_name'] for lesson in scoped['pending_designated_lessons']], ['QA 本校區待排'])
+        self.assertNotIn('QA 其他校區待排', str(scoped))
+
     def test_departure_preview_counts_a_shared_class_once_across_orders(self):
         template = CourseTemplate.objects.create(course_type=self.course_type, name='QA 團體班', duration_hours=2)
         session = SharedCourseClass.objects.create(

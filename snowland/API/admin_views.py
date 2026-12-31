@@ -1048,24 +1048,27 @@ class CoachAdminViewSet(ModelViewSet):
         now = timezone.localtime()
         bookings = Booking.objects.live().filter(
             Q(date__gt=now.date()) | Q(date=now.date(), start_time__gt=now.time()),
-            Q(is_scheduled=True) | Q(reservation__status__in=SCHEDULED_RESERVATION_STATUSES),
+            Q(is_scheduled=True) | Q(reservation__status__in=SCHEDULED_RESERVATION_STATUSES)
+            | Q(reservation__is_preferred_coach=True),
             reservation__group__client=request.tenant, reservation__preferred_coach=coach,
             date__gt=employment_end,
         ).exclude(
             reservation__status__in=['cancelled', 'deleted', 'completed'],
         ).exclude(reservation__shared_course_class__status='cancelled')
-        campus_ids = _campus_ids(request)
-        if not request.can_view_all_campuses and campus_ids is not None:
-            bookings = bookings.filter(reservation__group__campus_id__in=campus_ids)
+        campus_limited = not request.can_view_all_campuses
+        if campus_limited:
+            bookings = bookings.filter(reservation__group__campus_id__in=_campus_ids(request))
 
-        lessons = {}
+        scheduled = {}
+        pending_designated = {}
         for row in bookings.order_by('date', 'start_time', 'pk').values(
-            'id', 'date', 'start_time', 'end_time', 'course_name',
+            'id', 'date', 'start_time', 'end_time', 'course_name', 'is_scheduled', 'reservation__is_preferred_coach',
             'reservation__course_template__name', 'reservation__resort__display_name',
             'reservation__group__order_number', 'reservation__shared_course_class_id',
         ):
             class_id = row['reservation__shared_course_class_id']
             key = ('class', class_id, row['date'], row['start_time'], row['end_time']) if class_id else ('booking', row['id'])
+            lessons = pending_designated if row['reservation__is_preferred_coach'] and not row['is_scheduled'] else scheduled
             if key not in lessons:
                 lessons[key] = {
                     'date': row['date'].isoformat(),
@@ -1078,7 +1081,11 @@ class CoachAdminViewSet(ModelViewSet):
             order_number = row['reservation__group__order_number']
             if order_number and order_number not in lessons[key]['order_numbers']:
                 lessons[key]['order_numbers'].append(order_number)
-        return Response({'code': 200, 'data': {'lesson_count': len(lessons), 'lessons': list(lessons.values())}})
+        return Response({'code': 200, 'data': {
+            'lesson_count': len(scheduled), 'lessons': list(scheduled.values()),
+            'pending_designated_count': len(pending_designated), 'pending_designated_lessons': list(pending_designated.values()),
+            'campus_limited': campus_limited,
+        }})
 
     @transaction.atomic
     def update(self, request, *args, **kwargs):

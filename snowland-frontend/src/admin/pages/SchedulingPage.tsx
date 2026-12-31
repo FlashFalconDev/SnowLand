@@ -343,11 +343,14 @@ export default function SchedulingPage() {
     return counts
   }, [groupCandidates, resortFilter, timeFrom, timeTo])
 
-  const filteredBookings = bookings.filter((b) => {
+  const bookingsByResortAndTime = bookings.filter((b) => {
     if (resortFilter && b.resort !== resortFilter) return false
-    if (coachFilter && b.coach_name !== coachFilter) return false
     return matchesScheduleStartTime(b.start_time, timeFrom, timeTo)
   })
+  const filteredBookings = coachFilter ? bookingsByResortAndTime.filter(b => b.coach_name === coachFilter) : bookingsByResortAndTime
+  const coachTableBookings = coachFilter
+    ? bookingsByResortAndTime.filter(b => !b.coach_id || b.coach_name === coachFilter)
+    : bookingsByResortAndTime
   const getBookingsForDate = (dateStr: string) => filteredBookings.filter((b) => b.date === dateStr)
   // 保留名額獨立於 bookings：不進日統計、教練矩陣或編輯／完課按鈕。
   const holdsByDate = useMemo(
@@ -524,7 +527,7 @@ export default function SchedulingPage() {
           <button type="button" disabled={!timeFrom && !timeTo} onClick={() => { setTimeFrom(''); setTimeTo('') }} className="min-h-11 w-full rounded-lg border border-gray-300 px-3 text-sm text-gray-700 disabled:opacity-50 dark:border-gray-600 dark:text-gray-200 sm:w-auto">清除時間</button>
           <p id="schedule-time-filter-help" className="w-full text-xs leading-6 text-gray-500 dark:text-gray-400">依課程開始時間篩選，包含起訖時間；留白代表不限。同步套用日曆、教練表、當日明細及團體班候選；教練人數與休假仍按整日統計。</p>
           {timeRangeError && <p role="alert" className="w-full rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-900/30 dark:text-red-200">時間區間無效，暫不套用時間篩選：{timeRangeError}請修正或清除時間；其他篩選仍有效。</p>}
-          {!timeRangeError && (timeFrom || timeTo) && <p role="status" className="text-sm font-medium text-violet-700 dark:text-violet-200">已篩選開始時間 {timeFrom || '不限'}～{timeTo || '不限'}，本期間符合 {filteredBookings.length} 項課程／服務。</p>}
+          {!timeRangeError && (timeFrom || timeTo) && <p role="status" className="text-sm font-medium text-violet-700 dark:text-violet-200">已篩選開始時間 {timeFrom || '不限'}～{timeTo || '不限'}，本期間符合 {(calendarLayout === 'coaches' ? coachTableBookings : filteredBookings).length} 項課程／服務。</p>}
         </div>
       </div>
 
@@ -682,7 +685,7 @@ export default function SchedulingPage() {
               <div className="flex items-center justify-center py-20"><Loader2 size={32} className="animate-spin" style={{ color: PRIMARY }} /></div>
             ) : (
               calendarLayout === 'coaches' ? <CoachScheduleWithVisibility key={coachVisibilityKey} preferenceKey={coachVisibilityKey}
-                coaches={scheduleData?.coaches || []} leaves={scheduleData?.leaves || []} bookings={filteredBookings} periodBookings={bookings}
+                coaches={scheduleData?.coaches || []} leaves={scheduleData?.leaves || []} bookings={coachTableBookings} periodBookings={bookings}
                 days={visibleDays} coachFilter={coachFilter} isOutsideWindow={isOutsideManagerWindow} onOpenOrder={openBookingOrder} onSelectDate={selectDate} /> : viewMode === 'month' ? (
               <>
                 <ScheduleCountLegend />

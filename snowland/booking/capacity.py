@@ -391,7 +391,7 @@ def shared_class_unavailable(slot, shared_class, requested):
         if blockers['completed']:
             return slot_reason(slot, 'closed', '此團體班已完課，請選其他時段')
         if blockers['outside_employment']:
-            return slot_reason(slot, 'closed', COACH_UNAVAILABLE_MESSAGE)
+            return slot_reason(slot, 'closed', '此時段目前不開放，請選其他時段')
         occupied, capacity = shared_class.registered_students, shared_class.max_capacity
     elif slot.template.shared_class_fixed_dates:
         return slot_reason(slot, 'closed', '此團體班僅開放學校已公布的日期與時段，請重新選課')

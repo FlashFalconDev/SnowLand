@@ -178,6 +178,12 @@ def assign_coachs(reservations_to_assign=None, *, new_order=False, fallback=True
     return assign_order(reservations_to_assign, new_order=new_order, fallback=fallback)
 
 
+def public_scheduling_conflict_details(report):
+    details = report.get('conflict_details', {})
+    public_reason = report.get('public_conflict_reason')
+    return {**details, 'reason': public_reason} if public_reason else details
+
+
 def _no_deadline():
     pass
 
@@ -433,6 +439,8 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
             return False, {
                 "error": error_msg,
                 "reservation_id": resv.id,
+                **({'public_conflict_reason': '目前沒有同一位教練可上完這組所有日期；教練可能已請假，或未開放此校區。可嘗試進階排課，分日安排不同教練。'}
+                   if had_candidates else {}),
                 "conflict_details": {
                     "identifier": f"於「{resv.resort.display_name if resv.resort else '?'}」的「{resv.get_course_type_display()}」",
                     "reason": reason,

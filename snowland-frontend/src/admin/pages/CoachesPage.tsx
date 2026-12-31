@@ -986,7 +986,10 @@ function CoachEditDrawer({
     }
     setIsPreviewingDeparture(true)
     try {
-      const preview = isCreating ? { lesson_count: 0, lessons: [] } : await previewCoachDeparture(coach.id, form.employment_end)
+      const preview = isCreating ? {
+        lesson_count: 0, lessons: [], pending_designated_count: 0, pending_designated_lessons: [],
+        campus_limited: adminMe?.user?.can_view_all_campuses === false,
+      } : await previewCoachDeparture(coach.id, form.employment_end)
       setDepartureReview({ data: writeData, preview })
     } catch (error) {
       setDepartureError(getApiErrorMessage(error, '無法載入離職後的課程，請再試一次。'))
@@ -1013,18 +1016,23 @@ function CoachEditDrawer({
           aria-labelledby="departure-review-heading">
           <h3 ref={departureHeading} tabIndex={-1} id="departure-review-heading" className="text-lg font-semibold">確認離職日</h3>
           <p>{departureReview.data.name} 的最後上班日為 {departureReview.data.employment_end}，當天仍算在職。</p>
-          <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-4 dark:border-amber-700 dark:bg-amber-950/40">
-            <p className="font-semibold">離職日後還有 {departureReview.preview.lesson_count} 堂已排課程需要另外安排。</p>
-            {departureReview.preview.lessons.length > 0 && <ul className="divide-y divide-amber-200 dark:divide-amber-800">
-              {departureReview.preview.lessons.map((lesson, index) => <li key={index} className="space-y-1 py-2">
+          {departureReview.preview.campus_limited && <p>這裡只列你管理的校區，其他校區可能還有課。</p>}
+          {[
+            { key: 'scheduled', title: `離職日後還有 ${departureReview.preview.lesson_count} 堂已排課程需要另外安排。`, lessons: departureReview.preview.lessons },
+            { key: 'pending', title: `另有 ${departureReview.preview.pending_designated_count} 堂客人指定這位教練、還沒排定的課。`, lessons: departureReview.preview.pending_designated_lessons },
+          ].map(({ key, title, lessons }) => <div key={key} className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-4 dark:border-amber-700 dark:bg-amber-950/40">
+            <p className="font-semibold">{title}</p>
+            {lessons.length > 0 && <ul className="divide-y divide-amber-200 dark:divide-amber-800">
+              {lessons.map((lesson, index) => <li key={index} className="space-y-1 py-2">
                 <p className="font-medium">{lesson.date}　{lesson.start_time}–{lesson.end_time}</p>
                 <p>{lesson.course_name}{lesson.resort_name && ` · ${lesson.resort_name}`}</p>
                 {lesson.order_numbers.length > 0 && <p className="break-words text-xs">訂單 {lesson.order_numbers.join('、')}</p>}
               </li>)}
             </ul>}
-          </div>
-          {departureReview.preview.lesson_count > 0 && <p>原課程會保留，請另外為這些課程安排教練。</p>}
+          </div>)}
+          {(departureReview.preview.lesson_count > 0 || departureReview.preview.pending_designated_count > 0) && <p>原課程會保留，請另外為這些課程安排教練。</p>}
           <ul className="list-disc space-y-2 pl-5">
+            <li className="font-medium">停用帳號之前，先結完最後一期薪資。</li>
             <li>收回教練登入權限時，請到「員工與權限」的「指派職位」取消勾選「教練」並儲存。</li>
             <li>官網下架請到「官網教練資料」，將該教練的「官網顯示」設為下架。</li>
           </ul>

@@ -113,16 +113,21 @@ interface DetailResponse {
   data: Coach
 }
 
+interface CoachDepartureLesson {
+  date: string
+  start_time: string
+  end_time: string
+  course_name: string
+  resort_name: string
+  order_numbers: string[]
+}
+
 export interface CoachDeparturePreview {
   lesson_count: number
-  lessons: {
-    date: string
-    start_time: string
-    end_time: string
-    course_name: string
-    resort_name: string
-    order_numbers: string[]
-  }[]
+  lessons: CoachDepartureLesson[]
+  pending_designated_count: number
+  pending_designated_lessons: CoachDepartureLesson[]
+  campus_limited: boolean
 }
 
 // ============== API Calls ==============

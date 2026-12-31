@@ -53,13 +53,14 @@ export default function CoachScheduleTable({
 }: ScheduleTableProps & { hiddenCoachIds?: number[]; onHiddenCoachIdsChange?: (ids: number[]) => void }) {
   const dates = new Set(days.filter(day => !isOutsideWindow(day.dateStr)).map(day => day.dateStr))
   const periodEvents = periodBookings.filter(booking => dates.has(booking.date))
-  const teachingCoaches = new Set(periodEvents.filter(booking => booking.event_type === 'course').map(booking => booking.coach_id))
+  const bookedCoaches = new Set(periodEvents.map(booking => booking.coach_id))
   const roster = getCoachScheduleRows(coaches, periodEvents, '').filter(
     (row): row is typeof row & { id: number } => row.id !== null,
   )
   const hidden = new Set(hiddenCoachIds)
   const hiddenRows = roster.filter(row => hidden.has(row.id))
-  const hiddenTeachingCount = hiddenRows.filter(row => teachingCoaches.has(row.id)).length
+  const hiddenBookedCount = hiddenRows.filter(row => bookedCoaches.has(row.id)).length
+  const hiddenMatches = new Set(hiddenRows.filter(row => row.name === coachFilter).map(row => row.id))
   const rows = [...roster.filter(row => !hidden.has(row.id) && (!coachFilter || row.name === coachFilter)),
     { key: 'unassigned', id: null, name: '未排教練' }]
   const nameCounts = new Map<string, number>()
@@ -70,14 +71,21 @@ export default function CoachScheduleTable({
     </p>
     {onHiddenCoachIdsChange && <div className="space-y-2 border-b border-gray-200 px-4 py-2 text-sm dark:border-gray-700">
       <div className="flex flex-wrap items-center gap-x-3">
-        <p role="status" className={hiddenTeachingCount ? 'font-medium text-amber-800 dark:text-amber-300' : 'text-gray-700 dark:text-gray-300'}>
-          已隱藏 {hiddenRows.length} 位，其中 {hiddenTeachingCount} 位這段期間有課
+        <p role="status" className={hiddenBookedCount ? 'font-medium text-amber-800 dark:text-amber-300' : 'text-gray-700 dark:text-gray-300'}>
+          已隱藏 {hiddenRows.length} 位，其中 {hiddenBookedCount} 位這段期間有課
         </p>
         <button type="button" disabled={!hiddenCoachIds.length} onClick={() => onHiddenCoachIdsChange([])}
           className="min-h-11 rounded-lg px-2 font-medium text-violet-700 hover:bg-violet-50 disabled:opacity-50 dark:text-violet-300 dark:hover:bg-violet-950">
           全部顯示
         </button>
       </div>
+      {coachFilter && hiddenMatches.size > 0 && <div className="flex flex-wrap items-center gap-x-3 text-amber-800 dark:text-amber-300">
+        <p role="status">{hiddenMatches.size === 1 ? '這位教練目前隱藏' : `有 ${hiddenMatches.size} 位同名教練目前隱藏`}</p>
+        <button type="button" onClick={() => onHiddenCoachIdsChange(hiddenCoachIds.filter(id => !hiddenMatches.has(id)))}
+          className="min-h-11 rounded-lg px-2 font-medium text-violet-700 hover:bg-violet-50 dark:text-violet-300 dark:hover:bg-violet-950">
+          顯示篩選的教練
+        </button>
+      </div>}
       {roster.length > 0 && <details>
         <summary className="cursor-pointer rounded-lg py-2 font-medium text-gray-900 dark:text-white">選擇要顯示的教練</summary>
         <div className="flex max-h-48 flex-wrap gap-x-4 overflow-y-auto">
