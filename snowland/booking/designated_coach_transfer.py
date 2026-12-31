@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from time import monotonic
 
+from Coach.employment import is_employed_on
 from Coach.models import Coach
 
 from .capacity import (
@@ -138,6 +139,12 @@ class CoachTransferPlanner:
             return []
         if self.availability is None:
             self.load_conflicts(wanted, {day for slots in wanted.values() for day, _, _ in slots})
+        if any(
+            coach_id not in self.availability.coaches
+            or any(not is_employed_on(self.availability.coaches[coach_id], day) for day, _, _ in slots)
+            for coach_id, slots in wanted.items()
+        ):
+            return None
         conflicts = {reservation_id: coach_id for coach_id in wanted
                      for reservation_id, day, start, end in self.occupancy[coach_id]
                      if is_conflict(day, start, end, wanted[coach_id])}
@@ -167,7 +174,8 @@ class CoachTransferPlanner:
             CoursePart(part.reservation, part.bookings, [
                 coach for coach in part.coaches
                 if (required is None or coach.pk == required_coaches[part.reservation.pk])
-                and all(not self.availability.on_leave(coach.pk, slot[0])
+                and all(is_employed_on(coach, slot[0])
+                        and not self.availability.on_leave(coach.pk, slot[0])
                         and not is_conflict(*slot, self.busy[coach.pk])
                         and not is_conflict(*slot, wanted[coach.pk]) for slot in part.slots)
             ])

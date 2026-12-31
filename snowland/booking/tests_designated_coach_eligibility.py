@@ -84,6 +84,22 @@ class DesignatedCoachEligibilityTests(TestCase):
         reservation = Reservation.objects.get()
         self.assertEqual((reservation.preferred_coach_id, reservation.status), (coach.pk, 'auto_assigned'))
 
+    def test_picker_and_direct_checkout_use_inclusive_employment_dates(self):
+        coach = self.coach('有離職日的教練')
+        self.coach('其他可排教練')
+        Coach.objects.filter(pk=coach.pk).update(employment_end=self.day - timedelta(days=1))
+        self.assertNotIn(coach.pk, self.coach_ids())
+        result = self.book_coach(coach)
+        self.assertEqual(result.status_code, 409, result.data)
+        self.assertEqual(result.data['code'], 'outside_employment')
+        self.assertFalse(ReservationGroup.objects.exists())
+
+        Coach.objects.filter(pk=coach.pk).update(employment_start=self.day, employment_end=self.day)
+        self.assertIn(coach.pk, self.coach_ids())
+        result = self.book_coach(coach)
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertEqual(Reservation.objects.get().preferred_coach_id, coach.pk)
+
     def test_staff_link_campus_filters_coach_list(self):
         from .models import StaffBookingLink
         coach = self.ineligible_coach('campus_mismatch')
@@ -191,6 +207,20 @@ class SameGroupCheckoutTests(TestCase):
 
 class StaffLinkDesignatedCoachTests(StaffLinkFixture, TestCase):
     list_url = '/api/admin/snowland/staff-booking-links/'
+
+    def test_link_without_capacity_hold_rejects_coach_outside_employment(self):
+        coach = Coach.objects.create(
+            client=self.tenant, name='已離職', languages=['zh'], employment_end=timezone.localdate(),
+        )
+        coach.campuses.add(self.campus)
+        cart = [{**self.cart[0], 'coach': coach.pk}]
+        response = self.api_for(self.author).post(self.list_url, {
+            'campus': self.campus.pk, 'title': '指定教練', 'cart_snapshot': cart,
+            'expires_at': (timezone.now() + timedelta(days=2)).isoformat(), 'hold_capacity': False,
+        }, format='json')
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('不在職', str(response.data['cart_snapshot']))
+        self.assertFalse(StaffBookingLink.objects.filter(client=self.tenant, title='指定教練').exists())
 
     def test_link_cannot_save_a_coach_from_another_campus(self):
         other = Coach.objects.create(client=self.tenant, name='Elma', languages=['zh'])

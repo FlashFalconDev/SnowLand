@@ -170,6 +170,15 @@ class DesignatedCoachTransferTests(TransferFixture, TestCase):
         self.template.allowed_coaches.add(self.scheduled_coach)
         self.assertEqual(self.checkout().status_code, 409)
 
+    def test_transfer_replacement_must_be_employed_for_every_original_lesson(self):
+        Coach.objects.filter(pk=self.replacement.pk).update(employment_end=self.day)
+        self.assertNotIn(self.scheduled_coach.pk, [row['pk'] for row in self.roster()])
+        result = self.checkout()
+        self.assertEqual(result.status_code, 409, result.data)
+        self.original.refresh_from_db()
+        self.assertEqual(self.original.preferred_coach_id, self.scheduled_coach.pk)
+        self.assertFalse(OrderRevision.objects.filter(group=self.original.group).exists())
+
     def test_old_day_transfer_cannot_use_the_last_coach_for_an_unnamed_hold_at_another_resort(self):
         resort = Resorts.objects.create(client=self.tenant, name='OtherQA', display_name='第二雪場')
         self.campus.resorts.add(resort)

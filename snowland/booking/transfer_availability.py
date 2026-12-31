@@ -8,6 +8,7 @@ from math import inf
 from django.db.models import Q
 from django.utils import timezone
 
+from Coach.employment import is_employed_on
 from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, CoachResort
 from Coursekit.models import CourseTemplate
 from Resorts.models import Resorts
@@ -90,7 +91,7 @@ class TransferAvailability:
         self._capacity_pools = {}
 
     def eligible(self, template_ids, *, resort_id, campus_id, language, ability, course_type_id=None,
-                 rejected=(), designated_id=None):
+                 rejected=(), designated_id=None, lesson_dates=()):
         templates = [self.templates.get(template_id) for template_id in template_ids]
         if any(template_id and template_id not in self.templates for template_id in template_ids):
             return set()
@@ -103,7 +104,7 @@ class TransferAvailability:
                 continue
             if scheduler.coach_profile_reasons(
                 coach, client_id=self.tenant.pk, campus_id=campus_id, language=language,
-                campus_coaches=self.campuses[campus_id],
+                campus_coaches=self.campuses[campus_id], lesson_dates=lesson_dates,
             ):
                 continue
             for template in templates:
@@ -163,7 +164,7 @@ class TransferAvailability:
     def _waiting_hold(self, holds, item):
         intervals = tuple((hold.date, hold.start_time, hold.end_time) for hold in holds)
         coach = self.coaches.get(int(item['coach'])) if str(item.get('coach') or '').isdecimal() else None
-        if coach:
+        if coach and all(is_employed_on(coach, day) for day, _, _ in intervals):
             self.held[coach.pk].extend(intervals)
             if coach.availability_status != 'unavailable':
                 return []
@@ -174,6 +175,7 @@ class TransferAvailability:
         candidates = self.eligible(
             {hold.course_template_id for hold in holds}, resort_id=holds[0].resort_id,
             campus_id=holds[0].staff_link.campus_id, language=item.get('language') or 'zh', ability=ability,
+            lesson_dates={day for day, _, _ in intervals},
         )
         return [WaitingLessons(intervals, candidates)]
 
@@ -195,6 +197,7 @@ class TransferAvailability:
                 templates, resort_id=row.resort_id, campus_id=row.group.campus_id, language=row.language,
                 course_type_id=row.course_type_id, ability=row.max_ability_level, rejected=self.rejected[row.pk],
                 designated_id=row.preferred_coach_id if row.is_preferred_coach else None,
+                lesson_dates={lesson.date for lesson in lessons},
             )
             demands.append(WaitingLessons(tuple((lesson.date, lesson.start_time, lesson.end_time) for lesson in lessons), candidates))
         return demands
@@ -214,8 +217,12 @@ class TransferAvailability:
                     pool.add(coach_id)
             self._capacity_pools[pool_key] = pool
         interval = (slot.date, slot.start_time, slot.end_time)
-        available = sum(not self.on_leave(coach, slot.date) and not scheduler.is_conflict(*interval, busy[coach])
-                        for coach in self._capacity_pools[pool_key])
+        available = sum(
+            is_employed_on(self.coaches[coach_id], slot.date)
+            and not self.on_leave(coach_id, slot.date)
+            and not scheduler.is_conflict(*interval, busy[coach_id])
+            for coach_id in self._capacity_pools[pool_key]
+        )
         waiting = set()
         for lesson in self.waiting:
             row = lesson.reservation

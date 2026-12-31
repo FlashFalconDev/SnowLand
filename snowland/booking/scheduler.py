@@ -12,6 +12,7 @@ from .lesson_member_origins import conflicting_origin_slots, live_origins
 from .order_testing import exclude_test_orders
 from .schedule_publication import photo_lessons
 from .season_fairness import TIED, load_season_fairness
+from Coach.employment import is_employed_on
 from Coach.models import (
     Coach, CoachResort, CoachCourseLevel, CoachLeaveRequest,
     ABILITY_LEVEL_CHOICES, normalize_ability_level,
@@ -303,6 +304,7 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
             profile = coach_profile_reasons(
                 coach, client_id=resv.group.client_id or getattr(resv.resort, 'client_id', None),
                 campus_id=resv.group.campus_id, language=resv.language,
+                lesson_dates=(booking.date for booking in specified_bookings),
             )
             if profile:
                 _restore_reservation_snapshots(state_snapshots)
@@ -724,6 +726,7 @@ class ManualAssignmentReason:
     MISSING_RESORT = 'missing_resort'
     MISSING_LANGUAGE = 'missing_language'
     UNAVAILABLE_STATUS = 'unavailable_status'
+    OUTSIDE_EMPLOYMENT = 'outside_employment'
     COURSE_TYPE = 'course_type'
     ABILITY_LEVEL = 'ability_level'
     TEMPLATE_ROSTER = 'template_roster'
@@ -759,7 +762,7 @@ def campus_coach_ids(coach_ids, campus_id, client_id):
     ).values_list('pk', flat=True))
 
 
-def coach_profile_reasons(coach, *, client_id, campus_id=None, language=None, campus_coaches=None):
+def coach_profile_reasons(coach, *, client_id, campus_id=None, language=None, campus_coaches=None, lesson_dates=()):
     """Return the tenant, campus, language and availability rules this coach fails."""
     reason = ManualAssignmentReason
     reasons = []
@@ -774,6 +777,8 @@ def coach_profile_reasons(coach, *, client_id, campus_id=None, language=None, ca
         reasons.append(reason.MISSING_LANGUAGE)
     if coach.availability_status == 'unavailable':
         reasons.append(reason.UNAVAILABLE_STATUS)
+    if any(not is_employed_on(coach, day) for day in lesson_dates):
+        reasons.append(reason.OUTSIDE_EMPLOYMENT)
     return reasons
 
 
@@ -784,6 +789,7 @@ def coach_profile_message(coach, reasons, language=None):
         reason.CAMPUS_MISMATCH: '不屬於此校區',
         reason.MISSING_LANGUAGE: f'語言不含{LANGUAGE_LABELS.get(language, language)}',
         reason.UNAVAILABLE_STATUS: '目前不可接課',
+        reason.OUTSIDE_EMPLOYMENT: '在所選上課日期不在職',
     }
     name = coach.name or f'教練 #{coach.pk}'
     return f"指定教練 {name} {'、'.join(labels[code] for code in reasons)}，請改選其他教練或「不指定教練」"
@@ -795,8 +801,10 @@ class CoachEligibilityError(ValueError):
         self.reason_codes = list(reasons)
 
 
-def require_coach_profile(coach, *, client_id, campus_id=None, language=None):
-    reasons = coach_profile_reasons(coach, client_id=client_id, campus_id=campus_id, language=language)
+def require_coach_profile(coach, *, client_id, campus_id=None, language=None, lesson_dates=()):
+    reasons = coach_profile_reasons(
+        coach, client_id=client_id, campus_id=campus_id, language=language, lesson_dates=lesson_dates,
+    )
     if reasons:
         raise CoachEligibilityError(coach, reasons, language)
 
@@ -907,6 +915,8 @@ def check_manual_assignment(reservation, bookings, coaches, busy, *, slots, orig
         busy_slots = [slot for pk, slot in busy.get(coach_id, ()) if pk is not None and pk != reservation.pk]
         held_slots = [slot for pk, slot in busy.get(coach_id, ()) if pk is None]
         for slot in slots:
+            if not is_employed_on(coach, slot[0]):
+                add(reason.OUTSIDE_EMPLOYMENT, (slot,))
             if is_conflict(*slot, busy_slots):
                 add(reason.SCHEDULE_CONFLICT, (slot,))
             if is_conflict(*slot, held_slots):
@@ -1048,8 +1058,8 @@ def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes
     }
     return False, report
 
-def coaches_covering_bookings(bookings, coach_ids, *, check=_no_deadline):
-    """Check tenant, campus, resort and leave for a set of candidate coaches."""
+def coaches_covering_bookings(bookings, coach_ids, *, check=_no_deadline, check_employment=True):
+    """Check date, tenant, campus, resort and leave for candidate coaches."""
     check()
     if not coach_ids:
         return set()
@@ -1072,6 +1082,11 @@ def coaches_covering_bookings(bookings, coach_ids, *, check=_no_deadline):
         if resort_id:
             available = available.filter(pk__in=CoachResort.objects.filter(resort_id=resort_id).values('coach_id'))
     if days:
+        if check_employment:
+            available = available.filter(
+                Q(employment_start__isnull=True) | Q(employment_start__lte=min(days)),
+                Q(employment_end__isnull=True) | Q(employment_end__gte=max(days)),
+            )
         dates_on_leave = Q()
         for day in days:
             dates_on_leave |= Q(start_date__lte=day, end_date__gte=day)
@@ -1082,12 +1097,14 @@ def coaches_covering_bookings(bookings, coach_ids, *, check=_no_deadline):
     return covered
 
 
-def coach_can_cover_bookings(bookings_list, coach_id, *, check=_no_deadline):
-    return coach_id in coaches_covering_bookings(bookings_list, [coach_id], check=check)
+def coach_can_cover_bookings(bookings_list, coach_id, *, check=_no_deadline, check_employment=True):
+    return coach_id in coaches_covering_bookings(
+        bookings_list, [coach_id], check=check, check_employment=check_employment,
+    )
 
 
-def can_assign_all_bookings(bookings_list, coach_id, coach_busy_map, *, check=_no_deadline):
-    if not coach_can_cover_bookings(bookings_list, coach_id, check=check):return False
+def can_assign_all_bookings(bookings_list, coach_id, coach_busy_map, *, check=_no_deadline, check_employment=True):
+    if not coach_can_cover_bookings(bookings_list, coach_id, check=check, check_employment=check_employment):return False
     if bookings_overlap(bookings_list):return False
     busy_list = coach_busy_map[coach_id]
     for b in bookings_list:

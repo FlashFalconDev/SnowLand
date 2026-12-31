@@ -13,6 +13,7 @@ from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 
+from Coach.employment import OUTSIDE_EMPLOYMENT_MESSAGE, is_employed_on
 from Coach.models import Coach
 from Coursekit.models import CourseCategory, CoursePricing, CourseTemplate, SeasonSetting
 from Resorts.models import EquipmentPricingTier, ResortFee
@@ -547,6 +548,13 @@ def _quote_item(group,reservation,change, *, imported=False, reconciled_addition
         booking_schedule_changed(row, old, reservation.course_template_id)
         for row in courses if (old := existing.get(row['booking_id'])) is not None
     )
+    if coach and coach_changed and not schedule_changed and not moving:
+        employment_conflicts = [
+            lesson_conflict(number, course_slot(course), ['outside_employment'])
+            for number, course in enumerate(courses, 1) if not is_employed_on(coach, course['date'])
+        ]
+        if employment_conflicts:
+            raise AmendmentCoachConflict(OUTSIDE_EMPLOYMENT_MESSAGE, coach.pk, employment_conflicts)
     if dates_changed or moving:
         ordered = sorted(enumerate(map(course_slot, courses), 1), key=lambda entry: entry[1])
         latest_end = {}
