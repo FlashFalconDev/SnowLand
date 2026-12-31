@@ -152,10 +152,14 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
     Client.objects.select_for_update().get(pk=campus.client_id)
     # Serialize creation/recalculation for this coach, including overlapping periods.
     coach = Coach.objects.select_for_update().get(pk=coach.pk)
-    overlap = PayrollStatement.all_objects.filter(
+    from booking.order_archive import payroll_draft_restore_batches
+
+    overlaps = list(PayrollStatement.all_objects.filter(
         coach=coach, campus=campus,
         period_start__lte=period_end, period_end__gte=period_start,
-    ).exclude(period_start=period_start, period_end=period_end).first()
+    ).exclude(period_start=period_start, period_end=period_end).order_by('pk'))
+    ignored = payroll_draft_restore_batches(campus.client_id, overlaps)
+    overlap = next((row for row in overlaps if row.pk not in ignored), None)
     if overlap:
         raise ValueError(
             f'此教練已有 {overlap.period_start}～{overlap.period_end} 的薪資單，'
