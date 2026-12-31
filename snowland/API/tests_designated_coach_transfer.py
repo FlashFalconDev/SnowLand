@@ -12,7 +12,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, CoachResort
-from Coursekit.models import CourseTemplate, CourseType
+from Coursekit.models import CourseSession, CourseTemplate, CourseType
 from Resorts.models import Resorts
 from booking.assessment import COACH_DRAFT_KEY
 from booking.capacity import Slot, held_coach_slots
@@ -671,6 +671,42 @@ class DesignatedCoachMatchingTests(TransferFixture, TestCase):
             roster = {coach['pk'] for coach in self.roster()}
         self.assertIn(self.replacement.pk, roster)
         self.assertNotIn(self.scheduled_coach.pk, roster)
+
+    def test_afternoon_transfer_cannot_strand_a_full_day_staff_hold(self):
+        Coach.objects.filter(pk=self.scheduled_coach.pk).update(languages=['zh', 'ja'])
+        Coach.objects.filter(pk=self.replacement.pk).update(languages=['ja'])
+        morning = self.add_coach('上午英文及全天中文')
+        afternoon = self.add_coach('全天中文及下午日文')
+        Coach.objects.filter(pk=morning.pk).update(languages=['zh', 'en'])
+        Coach.objects.filter(pk=afternoon.pk).update(languages=['zh', 'ja'])
+        for start, end in ((13, 17), (9, 17)):
+            CourseSession.objects.create(template=self.template, start_time=time(start), end_time=time(end))
+        self.original.bookings.exclude(date=self.day).delete()
+        self.original.bookings.update(start_time=time(13), end_time=time(17))
+        Reservation.objects.filter(pk=self.original.pk).update(language='ja')
+
+        links = {}
+        for language, start, end in (('en', '09:00', '13:00'), ('zh', '09:00', '17:00'), ('ja', '13:00', '17:00')):
+            cart = self.cart_for(self.day)
+            cart[0]['language'] = language
+            cart[0]['courses'][0].update(timeSlotStart=start, timeSlotEnd=end)
+            links[language] = self.take_hold(cart=cart)
+
+        body = self.checkout_body()
+        body['cart'][0]['courses'][0].update(timeSlotStart='13:00', timeSlotEnd='17:00')
+        rejected = self.checkout(body)
+        self.assertEqual(rejected.status_code, 409, rejected.data)
+        self.original.refresh_from_db()
+        self.assertEqual(self.original.preferred_coach_id, self.scheduled_coach.pk)
+        self.assertFalse(self.original.group.revisions.exists())
+
+        accepted = self.checkout(self.checkout_body(link=links['zh']))
+        self.assertEqual(accepted.status_code, 200, accepted.data)
+        self.assertTrue(accepted.data['requires_payment'])
+        full_day = Reservation.objects.get(group_id=accepted.data['reservation_group_ids'][0])
+        self.assertIn(full_day.preferred_coach_id, {morning.pk, afternoon.pk})
+        lesson = full_day.bookings.get()
+        self.assertEqual((lesson.start_time, lesson.end_time), (time(9), time(17)))
 
 
 class DesignatedCoachTransferNotificationTests(TransferFixture, TestCase):

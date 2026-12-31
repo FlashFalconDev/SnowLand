@@ -73,6 +73,7 @@ class CoachTransferPlanner:
         self.check = check if check is not None else _deadline_check(monotonic() + TRANSFER_PLAN_SECONDS)
         self.timed_out = False
         self.demand_index = None
+        self.whole_demand_baselines = {}
 
     def load_conflicts(self, coach_ids, dates):
         direct = coach_occupancy_bookings(set(coach_ids) | {0}).filter(date__in=dates).values('reservation_id')
@@ -216,10 +217,11 @@ class CoachTransferPlanner:
                 affected[part.reservation.preferred_coach_id].update(part.slots)
             for coach in part.coaches:
                 affected[coach.pk].update(part.slots)
-        windows = self._waiting_windows(affected)
-        before = self._waiting_choices(windows, self.busy)
-        baselines = [(window, _maximum_matching([before[index] for index in window], self.check)) for window in windows]
-        baselines = [(window, size) for window, size in baselines if size]
+        groups = self._waiting_groups(affected)
+        before = self._waiting_choices({index for group, _ in groups for index in group}, self.busy)
+        baselines = [(group, {
+            window: _maximum_matching([before[index] for index in window], self.check) for window in windows
+        }) for group, windows in groups]
 
         def allows(solution):
             assignments = {part.reservation.pk: solution[index].pk for index, part in enumerate(parts)}
@@ -241,14 +243,29 @@ class CoachTransferPlanner:
                 after = self.availability.busy(extra=incoming + replacement_slots)
             else:
                 after = self.availability.busy(assignments, extra=incoming)
-            choices = self._waiting_choices((window for window, _ in baselines), after)
-            return all(_maximum_matching([choices[index] for index in window], self.check, target=baseline) >= baseline
-                       for window, baseline in baselines)
+            choices = self._waiting_choices(before, after)
+            return all(self._keeps_waiting_capacity(group, windows, before, choices) for group, windows in baselines)
 
         return allows
 
-    def _waiting_windows(self, affected):
-        """Find simultaneous demand reachable through a shared coach at an overlapping time."""
+    def _keeps_waiting_capacity(self, group, windows, before, after):
+        if all(before[index] == after[index] for index in group):
+            return True
+        for window, target in windows.items():
+            if target and _maximum_matching([after[index] for index in window], self.check, target=target) < target:
+                return False
+        if group in windows:
+            return True  # Every demand overlaps at a common time, so matching is exact.
+        # A demand crossing windows must keep its coach across them. Use the
+        # best window upper bound and the same request deadline for exact search.
+        if group not in self.whole_demand_baselines:
+            upper_bound = min(len(group) - len(window) + size for window, size in windows.items())
+            self.whole_demand_baselines[group] = _whole_demand_capacity(windows, before, upper_bound, self.check)
+        target = self.whole_demand_baselines[group]
+        return not target or _whole_demand_capacity(windows, after, target, self.check) >= target
+
+    def _waiting_groups(self, affected):
+        """Find groups connected by a shared coach at an overlapping time."""
         if self.demand_index is None:
             self.waiting = self.availability.waiting_demands(self.check)
             self.demand_index = defaultdict(set)
@@ -268,7 +285,7 @@ class CoachTransferPlanner:
                     yield index
 
         seeds = {index for coach_id, intervals in affected.items() for index in overlapping(coach_id, intervals)}
-        windows = set()
+        groups = []
         for index in sorted(seeds):
             if index in seen:
                 continue
@@ -280,8 +297,10 @@ class CoachTransferPlanner:
                     for neighbor in overlapping(coach_id, demand.slots):
                         seen.add(neighbor)
                         group.append(neighbor)
-            windows.update(self._simultaneous_demands(group))
-        return windows
+            windows = set(self._simultaneous_demands(group))
+            if windows:
+                groups.append((frozenset(group), windows))
+        return groups
 
     def _simultaneous_demands(self, group):
         events = defaultdict(list)
@@ -300,9 +319,9 @@ class CoachTransferPlanner:
             if active:
                 yield frozenset(active)
 
-    def _waiting_choices(self, windows, busy):
+    def _waiting_choices(self, indices, busy):
         choices = {}
-        for index in {index for window in windows for index in window}:
+        for index in indices:
             demand = self.waiting[index]
             self.check()
             choices[index] = [coach_id for coach_id in sorted(demand.coaches) if all(
@@ -342,6 +361,52 @@ def _maximum_matching(choices, check, *, target=None):
         check()
         augment(index)
     return len(by_coach)
+
+
+def _whole_demand_capacity(windows, choices, limit, check):
+    """Find a schedule using one coach per demand, up to the requested limit."""
+    conflicts = defaultdict(int)
+    for window in windows:
+        check()
+        mask = sum(1 << index for index in window)
+        for index in window:
+            conflicts[index] |= mask
+    order = sorted((index for index in conflicts if choices[index]),
+                   key=lambda index: (len(choices[index]), -conflicts[index].bit_count()))
+    limit = min(limit, len(order))
+    if not limit:
+        return 0
+    options = [iter((*choices[order[0]], None))]
+    assigned = defaultdict(int)
+    selected = []
+    exhausted = object()
+    count = best = 0
+    while options:
+        check()
+        depth = len(options) - 1
+        index = order[depth]
+        coach = next(options[-1], exhausted)
+        if coach is exhausted or count + len(order) - depth <= best:
+            options.pop()
+            if selected:
+                previous = selected.pop()
+                if previous is not None:
+                    assigned[previous] ^= 1 << order[depth - 1]
+                    count -= 1
+            continue
+        if coach is not None and assigned[coach] & conflicts[index]:
+            continue
+        next_count = count + (coach is not None)
+        best = max(best, next_count)
+        if best == limit:
+            return best
+        if depth + 1 < len(order):
+            if coach is not None:
+                assigned[coach] |= 1 << index
+            count = next_count
+            selected.append(coach)
+            options.append(iter((*choices[order[depth + 1]], None)))
+    return best
 
 
 def lock_and_plan_transfers(tenant, requests, *, exclude_staff_link_id=None, required=None, for_hold=False):
