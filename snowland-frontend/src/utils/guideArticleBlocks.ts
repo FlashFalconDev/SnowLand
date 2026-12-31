@@ -10,7 +10,6 @@ export type GuideBlock = { id: string } & (
   | { type: 'table'; rows: GuideRun[][][] }
 )
 
-export const GUIDE_BLOCKS_VERSION = 2
 export const GUIDE_LINK_HINT = '請使用 http://、https://、站內路徑、#段落或 mailto: 電郵地址。'
 export const GUIDE_TABLE_ROWS = 100
 export const GUIDE_TABLE_COLUMNS = 25
@@ -46,9 +45,14 @@ export function firstGuideImage(blocks: GuideBlock[]): string {
   return image?.type === 'image' ? image.src : ''
 }
 
+export function storedGuideBlocks(metadata: Record<string, unknown> | undefined): GuideBlock[] | undefined {
+  return Array.isArray(metadata?.guide_blocks) ? metadata.guide_blocks : undefined
+}
+
 // Read either generation. Conversion is persisted only after an explicit body edit.
 export function readGuideBlocks(metadata: Record<string, unknown>, body = ''): GuideBlock[] {
-  if (metadata.blocks_version === GUIDE_BLOCKS_VERSION && Array.isArray(metadata.blocks)) return metadata.blocks
+  const stored = storedGuideBlocks(metadata)
+  if (stored) return stored
   // Imported HTML was rendered on its own. Old CMS fields may contain unused copy of its cover or body.
   if (metadata.article && typeof metadata.article === 'object') return []
   if (!Array.isArray(metadata.blocks)) return body ? [{ type: 'paragraph', id: 'legacy-body', runs: plainRuns(body) }] : []

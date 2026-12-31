@@ -185,8 +185,8 @@ def content_text(row, visit, *, include_body=True):
         return result
 
     if include_body:
-        if metadata.get('blocks_version') == 2:
-            formatted_blocks(metadata.get('blocks', []))
+        if 'guide_blocks' in metadata:
+            formatted_blocks(metadata['guide_blocks'])
             field(metadata, 'cover_caption', 'guide.cover_caption', '封面圖說')
         else:
             blocks(metadata.get('blocks'), 'blocks')

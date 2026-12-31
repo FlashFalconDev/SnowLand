@@ -58,6 +58,16 @@ class ArticlePageTests(TestCase):
         self.assertEqual(self.api.patch(self.url, {'status':'draft','metadata':{'article':{}}}, format='json').status_code,200)
         self.assertEqual(self.api.patch(self.url, {'status':'active'}, format='json').status_code,400)
 
+    def test_original_article_extensions_keep_html_and_plain_text_separate(self):
+        metadata = {**self.original, 'guide_blocks': [
+            {'id': 'extra', 'type': 'paragraph', 'runs': [{'text': '更新的裝備資訊', 'bold': True}]},
+        ]}
+        response = self.api.patch(self.url, {'metadata': metadata}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.row.refresh_from_db()
+        self.assertEqual(self.row.metadata, metadata)
+        self.assertEqual(self.row.body, '更新的裝備資訊')
+
     def test_rejects_comment_and_declaration_forms_in_imported_article(self):
         markers = (
             ('HTML comment', '<!-- editorial note -->'),

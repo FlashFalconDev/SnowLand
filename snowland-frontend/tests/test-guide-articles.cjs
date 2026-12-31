@@ -60,7 +60,7 @@ assert.ok(render('src/pages/site/GuideArticlePage.jsx',{items:[]}).includes('文
 assert.ok(render('src/pages/site/GuideArticlePage.jsx',{items:[{...row,metadata:{...row.metadata,blocks:[{type:'paragraph',text:'<script>unsafe</script>'}]}}]}).includes('&lt;script&gt;'))
 assert.doesNotThrow(()=>render('src/pages/site/GuideArticlePage.jsx',{items:[{...row,metadata:{...row.metadata,blocks:[{type:'image',src:'/qa.svg',alt:{}}]}}]}),'舊資料的錯誤圖片說明不可造成空白頁')
 const formatted = render('src/pages/site/GuideArticlePage.jsx', { items: [{ ...row, metadata: {
- ...row.metadata, cover_caption: '© 測試封面', blocks_version: 2, blocks: [
+ ...row.metadata, cover_caption: '© 測試封面', guide_blocks: [
   { id: 'lead', type: 'paragraph', runs: [{ text: '課程', bold: true }, { text: '看介紹', href: '/guides' }] },
   { id: 'cost', type: 'table', rows: [[[ { text: '項目' } ], [ { text: '金額' } ]], [[ { text: '課程' } ], [ { text: '1,000' } ]]] },
   { id: 'tip', type: 'highlight', runs: [{ text: '請先預約' }] },

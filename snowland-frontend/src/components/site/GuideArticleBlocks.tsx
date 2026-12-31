@@ -18,14 +18,20 @@ function ArticleList({ ordered, entries }: GuideList) {
   </li>)}</Tag>
 }
 
+function priceCellClass(runs: GuideRun[]) {
+  const value = guideRunsText(runs).trim()
+  return /^(?:(?:[A-Z]{2,3}\$?|\p{Sc})[ \u00a0]*)?[+-]?\d[\d,]*(?:\.\d+)?(?:[ \u00a0]*(?:元|圓|円|[A-Z]{3}|\p{Sc}))?$/u.test(value)
+    ? 'guide-blocks-price' : undefined
+}
+
 function ArticleTable({ rows, tableLabel }: { rows: GuideRun[][][]; tableLabel: string }) {
   const [header, ...body] = rows
   if (!header) return null
   const compact = header.length >= 5 && rows.every(row => row.every(cell => guideRunsText(cell).length <= 14))
   return <div className="guide-blocks-table-scroll" role="region" aria-label={tableLabel} tabIndex={0}>
     <table className={compact ? 'guide-blocks-table-compact' : undefined}>
-      <thead><tr>{header.map((cell, column) => <th key={column} scope="col"><GuideInline runs={cell} /></th>)}</tr></thead>
-      <tbody>{body.map((row, index) => <tr key={index}>{row.map((cell, column) => <td key={column}><GuideInline runs={cell} /></td>)}</tr>)}</tbody>
+      <thead><tr>{header.map((cell, column) => <th key={column} scope="col" className={priceCellClass(cell)}><GuideInline runs={cell} /></th>)}</tr></thead>
+      <tbody>{body.map((row, index) => <tr key={index}>{row.map((cell, column) => <td key={column} className={priceCellClass(cell)}><GuideInline runs={cell} /></td>)}</tr>)}</tbody>
     </table>
   </div>
 }

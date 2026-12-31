@@ -7,7 +7,7 @@ import SiteLink from '../../components/site/SiteLink';
 import GuideArticleBlocks, { GuideCover, LegacyGuideBlocks } from '../../components/site/GuideArticleBlocks';
 import { useSiteContent, guideArticleMode } from '../../hooks/useSiteContent';
 import { prepareGuideArticleHtml } from '../../utils/guideArticleHtml';
-import { GUIDE_BLOCKS_VERSION } from '../../utils/guideArticleBlocks';
+import { storedGuideBlocks } from '../../utils/guideArticleBlocks';
 
 export default function GuideArticlePage() {
   const {t} = useSiteLocale();
@@ -16,8 +16,8 @@ export default function GuideArticlePage() {
   const validId = /^[1-9]\d*$/.test(articleId || '');
   const { items, isLoading, error, refetch } = useSiteContent(validId ? 'guides.articles' : null, {contentId:articleId,limit:1});
   const item = items.find(row => String(row.id) === articleId && guideArticleMode(row) === 'internal');
-  const blocks = Array.isArray(item?.metadata?.blocks) ? item.metadata.blocks : item?.body ? [{type:'paragraph',text:item.body}] : [];
-  const styledBlocks = item?.metadata?.blocks_version === GUIDE_BLOCKS_VERSION;
+  const styled = storedGuideBlocks(item?.metadata);
+  const blocks = styled ?? (Array.isArray(item?.metadata?.blocks) ? item.metadata.blocks : item?.body ? [{type:'paragraph',text:item.body}] : []);
   const coverCaption = typeof item?.metadata?.cover_caption === 'string' ? item.metadata.cover_caption : '';
   const importedArticle = item?.metadata?.article;
   // Dynamically inserted lazy iframes stayed blank after scrolling in Chrome.
@@ -29,7 +29,7 @@ export default function GuideArticlePage() {
   },[importedHtml,articleId]);
   const coverInBody = !!item?.image_url && [...importedHtml.matchAll(/<img\b[^>]*\bsrc="([^"]*)"/gi)].some(match => match[1].replace(/&amp;/g,'&') === item.image_url);
   const coverInBlocks = blocks.some(block => block?.type === 'image' && block.src === item?.image_url);
-  const richBody = styledBlocks && <GuideArticleBlocks blocks={blocks} coverUrl={item?.image_url} coverCaption={coverCaption}
+  const richBody = styled && <GuideArticleBlocks blocks={styled} coverUrl={item?.image_url} coverCaption={coverCaption}
     tableLabel={t('表格可左右滑動，查看完整比較內容。')} />;
   const category = item?.metadata?.category || item?.tags?.[0] || '';
   return <div className="min-h-screen bg-[#f7f8fa] text-[#1f2937] flex flex-col">
@@ -41,7 +41,7 @@ export default function GuideArticlePage() {
           <p className="text-sm text-[#64748b]">{t(category)}{category && item.metadata?.date ? ' ｜ ' : ''}{item.metadata?.date || ''}</p>
           <h1 className="text-3xl md:text-4xl font-semibold leading-relaxed font-display">{item.title}</h1>
           {item.summary && <p className="text-base leading-8 text-[#64748b]">{item.summary}</p>}
-          {item.image_url && !coverInBody && !coverInBlocks && (styledBlocks || coverCaption
+          {item.image_url && !coverInBody && !coverInBlocks && (styled || coverCaption
             ? <GuideCover url={item.image_url} title={item.title} caption={coverCaption} />
             : <img src={item.image_url} alt={item.title} className="w-full h-auto rounded-sm" />)}
         </header>
@@ -56,7 +56,7 @@ export default function GuideArticlePage() {
           <div className="article-content imported-guide text-base leading-8 text-[#475569]" dangerouslySetInnerHTML={{__html:importedHtml}} />
           {richBody && blocks.length > 0 && <div className="mt-6">{richBody}</div>}
           </div>
-        </div> : styledBlocks ? richBody : <LegacyGuideBlocks blocks={blocks} />}
+        </div> : styled ? richBody : <LegacyGuideBlocks blocks={blocks} />}
       </article>}
     </main><SiteFooter />
   </div>;

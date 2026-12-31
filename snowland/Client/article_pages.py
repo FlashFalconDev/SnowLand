@@ -71,7 +71,7 @@ class ArticleHTMLValidator(HTMLParser):
             raise ValueError('文章含不支援的內容')
 
 
-def validate_article_metadata(metadata, published):
+def validate_article_metadata(metadata, published, *, data=None):
     if not isinstance(metadata, dict) or not isinstance(metadata.get('article'), dict):
         raise ValueError('請先填寫原文章內容')
     article = metadata['article']
@@ -81,7 +81,7 @@ def validate_article_metadata(metadata, published):
             raise ValueError('文章欄位格式或長度不正確')
     rich_text = validate_guide_block_metadata(metadata, published)
     if published and (not article.get('title','').strip() or not article.get('heroImage','').strip()
-                      or not (article.get('html','').strip() or rich_text)):
+                      or not (article.get('html','').strip() or (rich_text or '').strip())):
         raise ValueError('公開前請填寫文章標題、首圖與內文')
     if not safe_article_url(article.get('heroImage', '')):
         raise ValueError('首圖請使用完整http/https網址或站內圖片路徑')
@@ -93,6 +93,9 @@ def validate_article_metadata(metadata, published):
     for link in links:
         if not isinstance(link, dict) or not isinstance(link.get('title',''), str) or not safe_article_url(link.get('url',''), link=True):
             raise ValueError('延伸閱讀請填寫有效的名稱與網址')
+    if data is not None and rich_text is not None:
+        data['body'] = rich_text
+        metadata = {key: value for key, value in metadata.items() if key != 'blocks'}
     return metadata
 
 
@@ -108,43 +111,39 @@ def _guide_runs_text(runs):
     return ''.join(run['text'] for run in runs)
 
 
-def _guide_list_has_text(entries, depth=1):
+def _guide_list_text(entries, depth=1):
     if not isinstance(entries, list) or not 1 <= len(entries) <= 500 or depth > 8:
         raise ValueError('文章清單格式不正確，最多支援 8 層')
-    has_text = False
+    lines = []
     for entry in entries:
         if not isinstance(entry, dict) or set(entry) - {'runs', 'lists'}:
             raise ValueError('文章清單格式不正確')
-        has_text |= bool(_guide_runs_text(entry.get('runs')).strip())
+        lines.append(_guide_runs_text(entry.get('runs')))
         lists = entry.get('lists', [])
         if not isinstance(lists, list) or len(lists) > 20:
             raise ValueError('文章清單格式不正確')
         for nested in lists:
             if not isinstance(nested, dict) or set(nested) != {'ordered', 'entries'} or type(nested['ordered']) is not bool:
                 raise ValueError('文章清單格式不正確')
-            has_text |= _guide_list_has_text(nested['entries'], depth + 1)
-    return has_text
+            lines.append(_guide_list_text(nested['entries'], depth + 1))
+    return '\n'.join(lines)
 
 
-def _guide_table_has_text(rows):
+def _guide_table_text(rows):
     if not isinstance(rows, list) or not 1 <= len(rows) <= 100 or not isinstance(rows[0], list):
         raise ValueError('表格最多 100 列，第一列是表頭')
     width = len(rows[0])
     if not 1 <= width <= 25 or any(not isinstance(row, list) or len(row) != width for row in rows):
         raise ValueError('表格各列需要相同的欄數，最多 25 欄')
-    has_text = False
-    for row in rows:
-        for cell in row:
-            has_text |= bool(_guide_runs_text(cell).strip())
-    return has_text
+    return '\n'.join('\t'.join(_guide_runs_text(cell) for cell in row) for row in rows)
 
 
-def _guide_v2_blocks_have_text(blocks):
+def _guide_blocks_text(blocks):
     fields = {
         'heading': {'runs', 'level'}, 'paragraph': {'runs'}, 'highlight': {'runs'},
         'image': {'src', 'alt', 'caption'}, 'list': {'ordered', 'entries'}, 'table': {'rows'},
     }
-    has_text = False
+    sections = []
     for block in blocks:
         if not isinstance(block, dict) or not isinstance(block.get('type'), str) or block['type'] not in fields:
             raise ValueError('文章包含不支援的正文區塊')
@@ -155,13 +154,13 @@ def _guide_v2_blocks_have_text(blocks):
         if kind in ('heading', 'paragraph', 'highlight'):
             if kind == 'heading' and (type(block.get('level')) is not int or not 2 <= block['level'] <= 6):
                 raise ValueError('小標層級只能是 2 到 6')
-            has_text |= bool(_guide_runs_text(block.get('runs')).strip())
+            sections.append(_guide_runs_text(block.get('runs')))
         elif kind == 'list':
             if type(block.get('ordered')) is not bool:
                 raise ValueError('文章清單格式不正確')
-            has_text |= _guide_list_has_text(block.get('entries'))
+            sections.append(_guide_list_text(block.get('entries')))
         elif kind == 'table':
-            has_text |= _guide_table_has_text(block.get('rows'))
+            sections.append(_guide_table_text(block.get('rows')))
         else:
             if not safe_article_url(block.get('src', '')):
                 raise ValueError('文章圖片請使用完整 http/https 網址或站內路徑')
@@ -170,31 +169,30 @@ def _guide_v2_blocks_have_text(blocks):
                     raise ValueError('圖片說明及圖說請填寫 2000 字內的文字')
     if len(json.dumps(blocks, ensure_ascii=False)) > 400000:
         raise ValueError('文章內容太長，請縮短後再儲存')
-    return has_text
+    return '\n\n'.join(section for section in sections if section.strip())
 
 
 def validate_guide_block_metadata(metadata, published):
     caption = metadata.get('cover_caption', '')
     if not isinstance(caption, str) or len(caption) > 2000:
         raise ValueError('封面圖說請填寫 2000 字內的文字')
-    version = metadata.get('blocks_version', 1)
-    if type(version) is not int or version not in (1, 2):
-        raise ValueError('文章正文版本不受支援')
-    if version == 1:
+    if 'guide_blocks' not in metadata:
         return None
-    blocks = metadata.get('blocks', [])
+    blocks = metadata['guide_blocks']
     if not isinstance(blocks, list) or len(blocks) > 500:
         raise ValueError('文章正文區塊格式不正確')
-    has_text = _guide_v2_blocks_have_text(blocks)
+    body = _guide_blocks_text(blocks)
     if published and any(block['type'] == 'image' and not block.get('src', '').strip() for block in blocks):
         raise ValueError('公開前請填寫每張圖片的網址，或移除空白圖片')
-    return has_text
+    return body
 
 
 def validate_guide_article(data, instance=None):
     """One CMS record owns a new article's card, category and complete body."""
     value = lambda key, default='': data.get(key, getattr(instance, key, default))
-    metadata = dict(value('metadata', {}))
+    original_metadata = getattr(instance, 'metadata', None)
+    incoming_metadata = value('metadata', {})
+    metadata = dict(incoming_metadata)
     category = metadata.get('category', (value('tags', []) or [''])[0])
     if not isinstance(category, str) or len(category) > 60 or category.strip() == 'All':
         raise ValueError('文章分類請填寫60字內的名稱')
@@ -215,7 +213,10 @@ def validate_guide_article(data, instance=None):
     has_text = bool(value('body').strip())
     rich_text = validate_guide_block_metadata(metadata, published and mode == 'internal')
     if rich_text is not None:
-        has_text = rich_text
+        has_text = bool(rich_text.strip())
+        data['body'] = rich_text
+        # The published frontend falls back to body only when it has no legacy block array.
+        metadata.pop('blocks', None)
     elif 'blocks' in metadata:
         blocks = metadata['blocks']
         if not isinstance(blocks, list) or len(blocks) > 500:
@@ -240,7 +241,7 @@ def validate_guide_article(data, instance=None):
                     raise ValueError('文章圖片請使用完整http/https網址或站內路徑')
     if 'article' in metadata:
         validate_article_metadata(metadata, published and mode == 'internal')
-        has_text = bool(rich_text) or bool(re.sub(r'<[^>]+>', '', metadata['article'].get('html','')).strip())
+        has_text = bool((rich_text or '').strip()) or bool(re.sub(r'<[^>]+>', '', metadata['article'].get('html','')).strip())
     if not safe_article_url(value('image_url')) or not safe_article_url(value('link_url')):
         raise ValueError('封面與文章連結請使用完整http/https網址或站內路徑')
     if published:
@@ -252,6 +253,8 @@ def validate_guide_article(data, instance=None):
             raise ValueError('請填寫既有文章的連結網址')
         if mode == 'internal' and rich_text is None and any(block.get('type') == 'image' and not block.get('src','').strip() for block in metadata.get('blocks', [])):
             raise ValueError('公開前請填寫每張圖片的網址，或移除空白圖片')
+    if rich_text is None and incoming_metadata == original_metadata:
+        return incoming_metadata
     return metadata
 
 

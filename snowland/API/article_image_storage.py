@@ -5,6 +5,7 @@ import uuid
 import boto3
 from django.conf import settings
 
+from .article_image_metadata import article_image_for_upload
 from .coach_photo_storage import validate_coach_photo
 
 
@@ -26,13 +27,14 @@ def upload_article_image(upload, *, tenant_id):
         raise ArticleImageUnavailable(UPLOAD_DISABLED)
 
     extension, content_type = validate_coach_photo(upload)
+    image = article_image_for_upload(upload)
     key = f'article-images/{tenant_id}/{uuid.uuid4().hex}{extension}'
     region = settings.ARTICLE_IMAGE_REGION or settings.COACH_PHOTO_REGION
     try:
         boto3.client('s3', region_name=region or None).put_object(
             Bucket=bucket,
             Key=key,
-            Body=upload,
+            Body=image,
             ContentType=content_type,
             CacheControl='public, max-age=31536000',
         )

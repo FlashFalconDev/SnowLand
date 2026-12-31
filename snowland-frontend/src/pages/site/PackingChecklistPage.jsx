@@ -4,7 +4,7 @@ import SiteFooter from '../../components/site/SiteFooter';
 import SiteHeader from '../../components/site/SiteHeader';
 import GuideArticleBlocks, { GuideCover } from '../../components/site/GuideArticleBlocks';
 import { siteContentToArticle, useSiteContent } from '../../hooks/useSiteContent';
-import { GUIDE_BLOCKS_VERSION } from '../../utils/guideArticleBlocks';
+import { storedGuideBlocks } from '../../utils/guideArticleBlocks';
 import { sanitizeGuideArticleHtml } from '../../utils/guideArticleHtml';
 
 function PackingChecklistPage() {
@@ -106,7 +106,7 @@ function PackingChecklistPage() {
     );
   }
 
-  const extraBlocks = metadata.blocks_version === GUIDE_BLOCKS_VERSION && metadata.blocks?.length > 0;
+  const extraBlocks = storedGuideBlocks(metadata);
   const originalBody = (
     <>
       <p className="text-lg md:text-xl font-medium text-[#374151] leading-relaxed mb-8">{article.lead}</p>
@@ -186,9 +186,9 @@ function PackingChecklistPage() {
                 </div>
               </aside>
             )}
-            {extraBlocks ? <div className="order-last min-w-0 lg:order-none">
+            {extraBlocks?.length ? <div className="order-last min-w-0 lg:order-none">
               <div className={bodyClass}>{originalBody}</div>
-              <div className="mt-6 lg:pl-8"><GuideArticleBlocks blocks={metadata.blocks} tableLabel={t('表格可左右滑動，查看完整比較內容。')} /></div>
+              <div className="mt-6 lg:pl-8"><GuideArticleBlocks blocks={extraBlocks} tableLabel={t('表格可左右滑動，查看完整比較內容。')} /></div>
             </div> : <div className={`order-last ${bodyClass} lg:order-none`}>{originalBody}</div>}
           </div>
         </section>

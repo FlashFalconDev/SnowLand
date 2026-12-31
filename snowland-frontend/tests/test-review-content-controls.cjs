@@ -127,11 +127,11 @@ assert.ok(photoHtml.includes('依原版型修改欄位'));assert.ok(!photoHtml.i
 assert.ok(!photoHtml.includes('左邊新增正文區塊'));assert.ok(photoHtml.includes('正式官網預覽'))
 assert.ok(photoHtml.includes('role="alert"'));assert.ok(photoHtml.includes('QA儲存失敗必須持續顯示'))
 let articleSaved
-const articleDrawer=harness().drawer({groups:[{id:'guides',label:'攻略',locations:[{key:'guides.packing',label:'裝備',type:'page'}]}],group:'guides',item:{id:234,location_key:'guides.packing',content_type:'article',title:'舊標題',tags:[],metadata:{article:{title:'新標題',heroImage:'/new.svg',lead:'新說明',html:'<p>原HTML</p>'}}},galleryItems:[],resortOptions:[],onClose(){},onSubmit:data=>articleSaved=data,isSaving:false})
+const articleDrawer=harness().drawer({groups:[{id:'guides',label:'攻略',locations:[{key:'guides.packing',label:'裝備',type:'page'}]}],group:'guides',item:{id:234,location_key:'guides.packing',content_type:'article',title:'舊標題',summary:'卡片摘要',image_url:'/card.svg',tags:[],metadata:{article:{title:'新標題',heroImage:'/new.svg',lead:'新說明',html:'<p>原HTML</p>'}}},galleryItems:[],resortOptions:[],onClose(){},onSubmit:data=>articleSaved=data,isSaving:false})
 assert.ok(find(articleDrawer,n=>typeof n.type==='function'&&n.type.name==='ArticlePageEditor'))
 assert.ok(!find(articleDrawer,n=>typeof n.type==='function'&&n.type.name==='ContentBlocksEditor'))
 find(articleDrawer,n=>n.type==='form').props.onSubmit({preventDefault(){}})
-assert.equal(articleSaved.title,'新標題');assert.equal(articleSaved.summary,'新說明');assert.equal(articleSaved.image_url,'/new.svg');assert.equal(articleSaved.metadata.article.html,'<p>原HTML</p>')
+assert.equal(articleSaved.title,'舊標題');assert.equal(articleSaved.summary,'卡片摘要');assert.equal(articleSaved.image_url,'/card.svg');assert.equal(articleSaved.metadata.article.html,'<p>原HTML</p>')
 let importedSaved
 const importedApp=harness(),importedProps={groups:[{id:'guides',label:'攻略',locations:[{key:'guides.articles',label:'精選文章',type:'article'}]}],group:'guides',item:{id:287,location_key:'guides.articles',content_type:'article',title:'卡片標題',tags:[],metadata:{category:'原分類',date:'2026.8.18',article_mode:'internal',article:{title:'原標題',heroImage:'/cover.jpg',html:'<p>完整正文</p>'}}},galleryItems:[],resortOptions:[],articleCategories:['原分類'],onClose(){},onSubmit:data=>importedSaved=data,isSaving:false}
 let importedDrawer=importedApp.drawer(importedProps)
@@ -142,7 +142,7 @@ importedEditor.props.onChange({...importedProps.item.metadata,article:{title:'�
 importedDrawer=importedApp.drawerAgain(importedProps)
 find(importedDrawer,n=>n.type==='form').props.onSubmit({preventDefault(){}})
 assert.equal(importedSaved.title,'新完整標題');assert.equal(importedSaved.image_url,'/new-cover.jpg');assert.equal(importedSaved.summary,'新摘要')
-assert.equal(importedSaved.metadata.article.html,'<p>修改全文</p>');assert.equal(importedSaved.metadata.article.date,'2026.8.18');assert.equal(importedSaved.metadata.category,'原分類')
+assert.equal(importedSaved.metadata.article.html,'<p>修改全文</p>');assert.equal(importedSaved.metadata.article.date,undefined);assert.equal(importedSaved.metadata.category,'原分類')
 const offerDrawer=harness().drawer({groups:[{id:'news',label:'消息',locations:[{key:'offers.earlybird',label:'早鳥',type:'page'}]}],group:'news',item:{id:10,location_key:'offers.earlybird',content_type:'page',title:'早鳥',tags:[],metadata:{}},galleryItems:[],resortOptions:[],onClose(){},onSubmit(){},isSaving:false})
 const offerHtml=renderToStaticMarkup(offerDrawer)
 assert.ok(offerHtml.includes('後台列表縮圖（官網圖片請在正文中修改）'))

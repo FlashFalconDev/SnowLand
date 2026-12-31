@@ -83,6 +83,7 @@ export async function uploadArticleImage(image: File, onProgress: (percent: numb
   try {
     const result = await adminApi.post('/site-content/upload-article-image/', form, {
       headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 60000,
       onUploadProgress: event => { if (event.total) onProgress(Math.min(99, Math.round(event.loaded * 100 / event.total))) },
     }) as unknown as DetailResp<{ url: string }>
     return result.data.url

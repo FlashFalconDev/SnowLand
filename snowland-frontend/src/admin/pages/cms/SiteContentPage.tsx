@@ -34,7 +34,7 @@ import SiteTrackingFields from '../../components/SiteTrackingFields'
 import WaiverDocumentFields from '../../components/WaiverDocumentFields'
 import { fetchCheckoutPolicies } from '../../../api/booking'
 import { GUIDE_CATEGORIES, guideArticleMode } from '../../../hooks/useSiteContent'
-import { GUIDE_BLOCKS_VERSION, firstGuideImage, guideBlocksText, readGuideBlocks } from '../../../utils/guideArticleBlocks'
+import { firstGuideImage, guideBlocksText, readGuideBlocks } from '../../../utils/guideArticleBlocks'
 import type { GuideBlock } from '../../../utils/guideArticleBlocks'
 import { toEditorSiteContent, toStoredSiteContent } from '../../utils/articleContent'
 import {
@@ -58,8 +58,12 @@ import {
 const PRIMARY = '#8b5cf6'
 const QUERY_KEY = ['admin', 'site-content']
 
-function contentErrorMessage(error: any, fallback: string): string {
-  const data = error.response?.data
+function contentErrorMessage(error: any, fallback: string, location?: string): string {
+  if (location && ['guides.articles', 'guides.article-pages', 'guides.packing'].includes(location)
+      && error?.code === 'ERR_NETWORK' && !error.response) {
+    return '連線中斷，內容還在，請再按一次儲存'
+  }
+  const data = error?.response?.data
   return data?.msg || data?.detail || (data && typeof data === 'object' ? Object.values(data).flat().filter(value => typeof value === 'string').join('；').slice(0, 500) : '') || fallback
 }
 const CMS_STRUCTURE_LOCATION_KEY = 'cms.structure'
@@ -702,8 +706,8 @@ export default function SiteContentPage({ initialGroup = 'homepage', contentType
       setDrawerOpen(false)
       setCreateLocation(null)
     },
-    onError: (e: any) => {
-      const message = contentErrorMessage(e, '新增失敗')
+    onError: (e, data) => {
+      const message = contentErrorMessage(e, '新增失敗', data.location_key)
       setSaveError(message)
       notify.error(message)
     },
@@ -717,8 +721,8 @@ export default function SiteContentPage({ initialGroup = 'homepage', contentType
       setDrawerOpen(false)
       setEditing(null)
     },
-    onError: (e: any) => {
-      const message = contentErrorMessage(e, '更新失敗')
+    onError: (e, { data }) => {
+      const message = contentErrorMessage(e, '更新失敗', data.location_key)
       setSaveError(message)
       notify.error(message)
     },
@@ -1549,8 +1553,10 @@ function ContentDrawer({
     const blocks = update(current)
     const image_url = isArticlePage || (previous.image_url && previous.image_url !== firstGuideImage(current))
       ? previous.image_url : firstGuideImage(blocks)
-    return { ...previous, image_url, body: isArticlePage ? previous.body : guideBlocksText(blocks),
-      metadata: { ...previous.metadata, blocks_version: GUIDE_BLOCKS_VERSION, blocks } }
+    const metadata: Record<string, unknown> = { ...previous.metadata, guide_blocks: blocks }
+    delete metadata.blocks
+    return { ...previous, image_url, body: guideBlocksText(blocks),
+      metadata }
   })
   const basePricingResortOptions = resortOptions.length && !resortOptions.some(option => option.value === 'off-piste-guide')
     ? [...resortOptions, {value: 'off-piste-guide', label: '野雪嚮導'}]
@@ -1590,13 +1596,21 @@ function ContentDrawer({
       ? { ...form.metadata, pricing: { columns: ['full', 'half'], ...pricingMetadata } }
       : form.metadata
     const preserveDocumentBody = isWaiver || isCheckoutPolicy || form.location_key === 'membership.insurance-notice'
+    const articleFields: Partial<Pick<SiteContentWriteData, 'title' | 'summary' | 'image_url'>> = {}
+    if (isArticlePage) {
+      const article = isRecord(metadata.article) ? metadata.article : {}
+      const previous = isRecord(item?.metadata.article) ? item.metadata.article : {}
+      for (const [field, source] of [['title', 'title'], ['summary', 'lead'], ['image_url', 'heroImage']] as const) {
+        if (!item || article[source] !== previous[source]) articleFields[field] = String(article[source] || '')
+      }
+    }
     onSubmit({
       ...form,
-      ...(isArticlePage ? { title: String((form.metadata?.article as Record<string, unknown>)?.title || ''), summary: String((form.metadata?.article as Record<string, unknown>)?.lead || ''), image_url: String((form.metadata?.article as Record<string, unknown>)?.heroImage || '') } : {}),
+      ...articleFields,
       external_id: form.location_key === 'course.resort-pages' ? resortPageSlug : form.external_id,
       body: preserveDocumentBody || isGuideCms ? form.body : blocksToPlainText(normalizedBlocks),
-      image_url: isArticlePage ? String((form.metadata?.article as Record<string, unknown>)?.heroImage || '')
-        : isGuideCms ? form.image_url || firstGuideImage(guideBlocks)
+      image_url: isArticlePage ? articleFields.image_url ?? form.image_url
+        : isGuideCms ? form.image_url
         : form.image_url || getFirstBlockImage(normalizedBlocks),
       start_at: fromDateTimeInput(toDateTimeInput(form.start_at)),
       end_at: fromDateTimeInput(toDateTimeInput(form.end_at)),
@@ -1605,7 +1619,8 @@ function ContentDrawer({
       metadata: isTracking || isCheckoutPolicy || isInsuranceNotice ? metadata : {
         ...(metadata || {}),
         ...(!isGuideCms && { blocks: normalizedBlocks }),
-        ...(isArticlePage && isGuideListing ? {article:{...(metadata?.article as Record<string,unknown>),date:metadata?.date || ''}} : {}),
+        ...(isArticlePage && isGuideListing && metadata.date !== item?.metadata.date
+          ? {article:{...(metadata.article as Record<string,unknown>),date:metadata.date || ''}} : {}),
       },
     })
   }

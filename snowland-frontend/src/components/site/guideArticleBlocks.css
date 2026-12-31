@@ -56,8 +56,10 @@
   border: 1px solid #e2e8f0;
   text-align: start;
   vertical-align: top;
+  overflow-wrap: break-word;
   background: #fff;
 }
+.guide-blocks .guide-blocks-price { white-space: nowrap; }
 .guide-blocks tr > :first-child { min-width: 8.75rem; }
 .guide-blocks tbody td:nth-child(odd) { background: #f2f2f2; }
 .guide-blocks thead th { background: #dce2ef; font-weight: 700; }
@@ -69,5 +71,5 @@
 @media (max-width: 40rem) {
   .guide-blocks-table-compact { font-size: clamp(0.625rem, 2.9vw, 0.75rem); }
   .guide-blocks .guide-blocks-table-compact :is(td, th) { padding: 0.625rem 0.3rem; text-align: center; }
-  .guide-blocks .guide-blocks-table-compact tr > :first-child { text-align: start; }
+  .guide-blocks .guide-blocks-table-compact tr > :first-child { min-width: 0; text-align: start; }
 }
