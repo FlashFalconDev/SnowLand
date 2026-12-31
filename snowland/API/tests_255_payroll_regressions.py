@@ -5,8 +5,8 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from django.contrib.auth.models import User
-from django.db import connection
-from django.test import TestCase
+from django.db import IntegrityError, connection, transaction
+from django.test import TestCase, TransactionTestCase
 from django.test.utils import CaptureQueriesContext
 from rest_framework.test import APIClient
 
@@ -33,7 +33,7 @@ MONEY_FIELDS = (
 )
 
 
-class Payroll255Fixture(TestCase):
+class Payroll255Fixture:
     @classmethod
     def setUpTestData(cls):
         cls.tenant = Client.objects.create(name='合成租戶甲', internal_code='snowland')
@@ -148,7 +148,7 @@ class Payroll255Fixture(TestCase):
         return saved['display_context']
 
 
-class Payroll255BatchTests(Payroll255Fixture):
+class Payroll255BatchTests(Payroll255Fixture, TestCase):
     def test_native_single_calculates_same_fixture_before_batch(self):
         first = self.native(self.primary)
         statement = PayrollStatement.objects.get(pk=first['id'])
@@ -261,7 +261,76 @@ class Payroll255BatchTests(Payroll255Fixture):
         self.assertTrue(draft.lines.filter(pk=manual.pk, total_amount=177).exists())
 
 
-class Payroll255DisplayTests(Payroll255Fixture):
+class Payroll255DurableBatchTests(Payroll255Fixture, TransactionTestCase):
+    def setUp(self):
+        self.setUpTestData()
+        super().setUp()
+
+    def test_failed_sql_rolls_back_one_coach_after_first_commit_and_keeps_equal_totals(self):
+        self.assertFalse(connection.in_atomic_block)
+        broken = self.coach('qa-db-failure')
+        third = self.coach('qa-after-failure')
+        self.lesson(broken, day=START)
+        slot = EquipmentAssistanceTimeSlot.objects.create(resort=self.north, label='合成裝備')
+        group, lesson = self.lesson(third, day=START, slot=slot)
+        group.referral_user = third.user
+        group.save(update_fields=['referral_user'])
+        lesson.reservation.coach_fee = 100
+        lesson.reservation.save()
+        coaches = (self.primary, broken, third)
+        originals = [PayrollStatement.objects.get(pk=self.native(coach)['id']) for coach in coaches]
+        self.assertEqual((originals[2].specified_fees, originals[2].assistance_pay, originals[2].referral_commission),
+                         (120, 500, 800))
+        manuals = [add_payroll_adjustment(statement=row, description='合成手動項', amount=13) for row in originals]
+        baseline = {row.pk: self.detail(row) for row in originals}
+        locked = self.statement(self.coach('qa-batch-locked'), status='paid')
+        protected = self.snapshot(originals[1], locked)
+        callbacks = []
+        sql_failures = []
+        original_insert = PayrollLine.objects.create
+
+        def insert_or_fail(**values):
+            saved = original_insert(**values)
+            coach_id = values['statement'].coach_id
+            if coach_id == self.primary.pk and values['line_type'] == 'course':
+                transaction.on_commit(lambda: callbacks.append('first committed'))
+            if coach_id == broken.pk:
+                self.assertEqual(callbacks, ['first committed'])
+                transaction.on_commit(lambda: callbacks.append('second committed'))
+                try:
+                    original_insert(**{**values, 'total_amount': None})
+                except IntegrityError:
+                    sql_failures.append('NOT NULL')
+                    raise
+            return saved
+
+        ids = [row.pk for row in (*coaches, locked.coach)]
+        with patch.object(PayrollLine.objects, 'create', side_effect=insert_or_fail):
+            result = self.batch_response('coaches', coach_ids=ids, **self.params())
+        rows = {row['coach_id']: row for row in self.result_rows(result)}
+        self.assertEqual(callbacks, ['first committed'])
+        self.assertEqual(sql_failures, ['NOT NULL'])
+        self.assertEqual([rows[pk]['status'] for pk in ids], ['calculated', 'failed', 'calculated', 'skipped_locked'])
+        self.assertEqual(self.snapshot(originals[1], locked), protected)
+        updated = {row['id']: row for row in result.data['data']['statements']}
+        self.assertEqual(set(updated), {originals[0].pk, originals[2].pk})
+        for statement in (originals[0], originals[2]):
+            old, new = baseline[statement.pk], self.detail(statement)
+            self.assertEqual([old[key] for key in MONEY_FIELDS], [new[key] for key in MONEY_FIELDS])
+            self.assertCountEqual(
+                [(row['booking'], row['line_type'], row['quantity'], row['unit_amount'], row['total_amount'], row['metadata'])
+                 for row in old['lines']],
+                [(row['booking'], row['line_type'], row['quantity'], row['unit_amount'], row['total_amount'], row['metadata'])
+                 for row in new['lines']],
+            )
+        self.assertEqual(sum(updated[pk]['total_amount'] for pk in updated),
+                         sum(baseline[pk]['total_amount'] for pk in updated))
+        for manual in manuals:
+            self.assertTrue(PayrollLine.objects.filter(pk=manual.pk, total_amount=13).exists())
+        print(f'PAYROLL 255 synthetic committed before actual SQLite NOT NULL failure; parity total={sum(updated[pk]["total_amount"] for pk in updated)}')
+
+
+class Payroll255DisplayTests(Payroll255Fixture, TestCase):
     def list_with_query_count(self):
         with CaptureQueriesContext(connection) as capture:
             response = self.api.get(PAYROLL)
@@ -297,6 +366,7 @@ class Payroll255DisplayTests(Payroll255Fixture):
         self.assertEqual(sum(len(row['lines']) for row in rows_large), 65)
         self.assertLessEqual(large_count, small_count + 1, (small_count, large_count))
         self.assertLessEqual(large_count, 12, (small_count, large_count))
+        print(f'PAYROLL 255 synthetic listing SQL: {small_count} for 1/5, {large_count} for 5/65')
         self.assertEqual(self.snapshot(draft, *extras), ledger_before)
         old = rows_small[0]
         row = next(row for row in rows_large if row['id'] == draft.pk)
@@ -399,7 +469,7 @@ class Payroll255DisplayTests(Payroll255Fixture):
         self.assertEqual(self.projection(detail, previous)['lesson_date'], '2032-05-01')
 
 
-class Payroll255ReferralNoticeTests(Payroll255Fixture):
+class Payroll255ReferralNoticeTests(Payroll255Fixture, TestCase):
     def order_url(self, group):
         return f'{BASE}orders/{group.pk}/'
 
