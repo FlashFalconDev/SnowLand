@@ -4,14 +4,15 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from django.contrib.auth.models import User
-from django.test import TestCase
+from django.core import mail
+from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
 from API import tests_order_amendment_confirm as fixtures
 from Client.models import ModuleInfo, ModuleSetting
 from Control.models import TenantStaffMembership
 from booking.amendment_workflow import PAYMENT_LINK_MAX_AGE, available_refund
-from booking.models import OrderAmendmentEvent, Payment
+from booking.models import NotificationDelivery, OrderAmendmentEvent, Payment
 
 
 class AmendmentWorkflowTests(TestCase):
@@ -181,9 +182,12 @@ class AmendmentWorkflowTests(TestCase):
         self.assertEqual((self.payment.status, self.payment.bank_posted_date), ('paid', date(2026, 11, 4)))
         self.assertEqual(Payment.objects.filter(reservation_group=self.group).count(), 1)
 
+    @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
     def test_refund_requires_full_amount_review_and_idempotent_external_result(self):
         self.feature(True)
         row = self.refund()
+        receipts_before = NotificationDelivery.objects.count()
+        messages_before = len(mail.outbox)
         requester = self.actor('assistant', ['order_payments', 'order_amendment_refund_request'])
         reviewer = self.actor('hq_admin', ['order_payments', 'order_amendment_refund_review'])
         for value in (0, -1, 1000, 2001):
@@ -197,6 +201,7 @@ class AmendmentWorkflowTests(TestCase):
         self.post(row, 'approve_refund', api=reviewer)
         self.post(row, 'record_refund', api=reviewer, confirmed=True, expected=400)
         body = self.payload(row, 'record_refund', confirmed=True, external_reference='QA-R1')
+        self.assertEqual(reviewer.post(self.workflow_url, {**body, 'send_customer_email': True}, format='json').status_code, 400)
         first = reviewer.post(self.workflow_url, body, format='json')
         self.assertEqual(first.status_code, 200, first.data)
         self.assertTrue(reviewer.post(self.workflow_url, body, format='json').data['duplicate'])
@@ -206,6 +211,27 @@ class AmendmentWorkflowTests(TestCase):
         self.assertEqual(event.payload['settlement']['amount'], 2000)
         self.assertEqual(event.payload['settlement']['currency'], 'TWD')
         self.assertEqual(row.events.count(), 5)
+        self.assertEqual(NotificationDelivery.objects.count(), receipts_before)
+        self.assertEqual(len(mail.outbox), messages_before)
+
+    def test_existing_refund_requires_receipt_when_order_has_saved_lesson_fees(self):
+        self.feature(True)
+        row = self.refund()
+        self.assertFalse(row.requires_confirmed_receipt)
+        # A pending legacy refund and the saved fee decision may predate this protection.
+        self.booking.refresh_from_db()
+        self.booking.fee_snapshot = {**(self.booking.fee_snapshot or {}), 'lesson_coach_fee': {'mode': 'waive'}}
+        self.booking.save(update_fields=['fee_snapshot'])
+        self.post(row, 'request_refund', expected=409)
+        self.assertFalse(row.events.exists())
+        self.payment.refresh_from_db()
+        self.payment.DataJSON = {'settlement': {
+            'currency': 'TWD', 'amount': 11500, 'base_currency': 'TWD', 'base_amount': 11500,
+            'rate': '1', 'locked_at': None, 'confirmed_at': '2026-11-01',
+        }}
+        self.payment.save(update_fields=['DataJSON'])
+        self.post(row, 'request_refund')
+        self.assertTrue(row.events.filter(action='request_refund').exists())
 
     def test_refund_uses_actual_cash_and_blocks_cancellation_and_legacy_bypass(self):
         self.feature(True)

@@ -1,3 +1,5 @@
+import hashlib
+
 from django import forms
 from django.contrib import admin
 from django.db.models import FileField
@@ -7,11 +9,14 @@ from .insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, INSURANCE_INTAKE_STARTED, changes_insurance_fields,
     insurance_course_dates, insurance_cutoff_date, insurance_intake_closed, preserve_insurance_intake,
 )
+from .lesson_member_origins import evidence_dates, has_member_origins, has_reconciled_lessons
 from .media_files import PrivateCourseMediaStorage
 from .models import (
     InsuranceLedgerEntry, InsurancePrepaidAccount, InsuranceReconciliation, Reservation, ReservationGroup,
 )
 from .order_archive import SCOPES
+
+STALE_MESSAGE = '此預約或堂次剛被其他操作變更，請重新整理頁面後再試'
 
 
 class ArchiveVisibilityFilter(admin.SimpleListFilter):
@@ -90,6 +95,57 @@ class ReservationInline(admin.TabularInline):
         return super().get_queryset(request).live()
 
 
+def lock_reservations(reservations, extra_groups=()):
+    """依併組的順序（客戶→訂單→預約）加鎖並重讀；預約與表單載入時不同就擋下。"""
+    from Client.models import Client
+    groups = [row.group for row in reservations] + list(extra_groups)
+    list(Client.objects.select_for_update().filter(pk__in={g.client_id for g in groups}).order_by('pk'))
+    rows = Reservation.all_objects.filter(pk__in={row.pk for row in reservations})
+    group_ids = {g.pk for g in groups} | set(rows.values_list('group_id', flat=True))
+    list(ReservationGroup.objects.select_for_update().filter(pk__in=group_ids).order_by('pk'))
+    current = {row.pk: (row.group_id, row.is_deleted) for row in rows.select_for_update().order_by('pk')}
+    if any(current.get(row.pk) != (row.group_id, row.is_deleted) for row in reservations):
+        raise forms.ValidationError(STALE_MESSAGE)
+
+
+class BookingAdminForm(forms.ModelForm):
+    def clean_reservation(self):
+        reservation = self.cleaned_data['reservation']
+        previous = self.instance.reservation if self.instance.pk else None
+        # 後台新增／修改頁本身是一個交易，鎖會留到存檔完成。
+        lock_reservations([row for row in (previous, reservation) if row])
+        # 併組不改預約的組別，而是把堂次改掛到另一筆預約，所以堂次也要重讀。
+        if previous and not type(self.instance).all_objects.filter(
+                pk=self.instance.pk, reservation_id=previous.pk).exists():
+            raise forms.ValidationError(STALE_MESSAGE)
+        if not previous or previous.pk != reservation.pk:
+            if previous and has_reconciled_lessons(previous):
+                raise forms.ValidationError('已核對學員的組別不能在此移出堂次，請由行政人工核對逐堂學員來源後處理')
+            if has_reconciled_lessons(reservation):
+                raise forms.ValidationError('已核對學員的組別須使用訂單「修改課程／人數與差額」逐一核對來源後新增堂次')
+        return reservation
+
+
+class ReservationAdminForm(forms.ModelForm):
+    def clean_group(self):
+        group = self.cleaned_data['group']
+        if not self.instance.pk:
+            return group
+        lock_reservations([self.instance], [group])
+        if group.pk != self.instance.group_id and has_member_origins(
+                self.instance, {group.pk, self.instance.group_id}):
+            raise forms.ValidationError('有逐堂學員來源或已核對學員的組別不能在此變更所屬分組，請由行政人工核對逐堂學員來源後處理')
+        return group
+
+
+class ReservationAdmin(ArchivedOrderAdmin):
+    form = ReservationAdminForm
+
+
+class BookingAdmin(ArchivedOrderAdmin):
+    form = BookingAdminForm
+
+
 class PlatformArchiveAdmin(ArchivedOrderAdmin):
     def has_module_permission(self, request):
         return request.user.is_superuser
@@ -118,13 +174,41 @@ class PaymentArchiveAdmin(ArchivedOrderAdmin):
     form = PaymentAdminForm
 
 
+STATE_FIELDS = (
+    'user_id', 'guardian_id', 'learner_id',
+    'waiver_signature', 'waiver_document_version', 'waiver_document_snapshot', 'waiver_completed_at',
+    'waiver_resign_required', 'media_consent',
+)
+STALE_ADMIN_FORM = '這筆學員資料的學員綁定或聲明書在你開啟頁面後已被更新，請重新整理頁面後再修改'
+
+
+def member_state_version(member):
+    """Opaque token of the binding and the current waiver that this form can overwrite."""
+    raw = '|'.join(str(getattr(member, name)) for name in STATE_FIELDS)
+    return hashlib.sha256(raw.encode()).hexdigest()[:32]
+
+
 class MemberDetailAdminForm(forms.ModelForm):
+    # The version the page was opened with. It travels with the form, so a page left open
+    # cannot write an old binding or waiver over a newer one.
+    loaded_state_version = forms.CharField(widget=forms.HiddenInput, required=False)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.instance.pk:
+            self.fields['loaded_state_version'].initial = member_state_version(self.instance)
+
     def clean(self):
         data = super().clean()
+        saved = self.instance
+        if saved.pk:
+            # Lock the row for the rest of the admin transaction, then compare with what is stored now.
+            saved = self._meta.model.all_objects.select_for_update().get(pk=saved.pk)
+            if data.get('loaded_state_version') != member_state_version(saved):
+                raise forms.ValidationError(STALE_ADMIN_FORM)
         reservation = data.get('reservation')
         if not reservation or not reservation.group.client_id:
             return data
-        saved = self.instance
         answers = data.get('pre_course_answers')
         old_answers = saved.pre_course_answers
         new_answers = isinstance(answers, dict) and answers.get('insurance', {}) != (
@@ -137,7 +221,7 @@ class MemberDetailAdminForm(forms.ModelForm):
         )
         if new_request and insurance_intake_closed(
             saved, insurance_cutoff_date(reservation.group.client),
-            dates=insurance_course_dates(reservation),
+            dates=evidence_dates(saved) if saved.pk and saved.reservation_id == reservation.pk else insurance_course_dates(reservation),
         ):
             raise forms.ValidationError(INSURANCE_CUTOFF_MESSAGE)
         if 'pre_course_answers' in data:
@@ -149,20 +233,26 @@ class MemberDetailAdminForm(forms.ModelForm):
 
 class MemberDetailAdmin(ArchivedOrderAdmin):
     form = MemberDetailAdminForm
+    # Insurance records change only through the member form and the console, which validate and lock them.
+    # pre_course_answers is one JSON column, so its other sections are read-only here too.
     readonly_fields = [
         *ArchivedOrderAdmin.readonly_fields,
-        'insurance_premium_amount', 'insurance_premium_currency',
-        'insurance_processing_status', 'insurance_premium_ledger_key',
+        'insurance_data', 'pre_course_answers', 'insurance_completed_at',
+        'insurance_processing_status', 'insurance_processing_updated_at', 'insurance_processing_updated_by',
+        'insurance_premium_amount', 'insurance_premium_currency', 'insurance_premium_ledger_key',
     ]
 
     def save_model(self, request, obj, form, change):
-        if change:
-            saved = self.model.all_objects.select_for_update().only(
-                'user', 'guardian', 'learner', 'evaluation_display_name',
-            ).get(pk=obj.pk)
-            obj.evaluation_display_name = saved.evaluation_display_name
-        super().save_model(request, obj, form, change)
-        if change and (saved.user_id, saved.guardian_id, saved.learner_id) != (obj.user_id, obj.guardian_id, obj.learner_id):
+        if not change:
+            super().save_model(request, obj, form, change)
+            return
+        saved = self.model.all_objects.select_for_update().only(
+            'user', 'guardian', 'learner', 'evaluation_display_name',
+        ).get(pk=obj.pk)
+        obj.evaluation_display_name = saved.evaluation_display_name
+        # Write only what the form can edit, so an insurance write made during this request survives.
+        obj.save(update_fields=[field.name for field in obj._meta.concrete_fields if field.name in form.fields])
+        if (saved.user_id, saved.guardian_id, saved.learner_id) != (obj.user_id, obj.guardian_id, obj.learner_id):
             set_evaluation_display_name(obj, None, actor=request.user)
 
 
@@ -188,6 +278,10 @@ for scope in SCOPES:
             admin_class = PaymentArchiveAdmin
         elif scope.model._meta.model_name == 'memberdetail':
             admin_class = MemberDetailAdmin
+        elif scope.model._meta.model_name == 'booking':
+            admin_class = BookingAdmin
+        elif scope.model._meta.model_name == 'reservation':
+            admin_class = ReservationAdmin
         admin.site.register(scope.model, admin_class)
 
 

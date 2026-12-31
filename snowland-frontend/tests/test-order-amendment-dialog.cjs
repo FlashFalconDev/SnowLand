@@ -6,7 +6,7 @@ const item={reservation_id:1,resort:'QA',course_type:'QA課程',number_of_people
 const quote={quote_token:'signed',previous_total:9500,new_total:11500,difference_amount:2000,items:[{waiver_resign_count:2,insurance_recheck_count:1}]}
 const draft={reservation_id:1,number_of_people:2,ability_level_counts:{no_exp:2},retained_member_ids:[4],courses:[]}
 function harness(initial,items=[item],paymentsHref,{canNegotiate=false,eligible=false}={}){
-  const state=[...initial],refs=[],calls=[];let si=0,ri=0,fail,nextQuote=quote
+  const state=[...initial],refs=[],calls=[],seenQueries=[];let si=0,ri=0,fail,nextQuote=quote
   const api={fetchOrderAmendmentOptions:async()=>({items:[item]}),previewOrderAmendment:async(...args)=>{calls.push(['preview',...args]);return nextQuote},confirmOrderAmendment:async(...args)=>{calls.push(['confirm',...args]);if(fail)throw fail;return {version:2,new_total:11500,balance_amount:2000,notice:'尚未收退款'}}}
   api.previewPartialCancellation = async (id, input) => {
     calls.push(['partial-quote', id, input])
@@ -23,15 +23,16 @@ function harness(initial,items=[item],paymentsHref,{canNegotiate=false,eligible=
     if (name==='react-router-dom') return {Link:({to,...props})=>React.createElement('a',{...props,href:to})}
     if (name.includes('settlementPreview')) return require('./helpers/settlement-harness.cjs')
     if (name.includes('AmendmentNoticeStatus')) return {default:()=>null}
+    if (name.includes('AmendmentPriceBreakdown')) return {default:()=>null,signedMoney:amount=>`${amount>0?'+':''}${amount}`}
     if (name==='react') return hooks
-    if (name==='@tanstack/react-query') return {useQuery:()=>({data:{items,negotiated_difference_available:eligible},isLoading:false}),useQueryClient:()=>({invalidateQueries(){}})}
+    if (name==='@tanstack/react-query') return {useQuery:()=>({data:{items,negotiated_difference_available:eligible},isLoading:false}),useQueries:({queries})=>{seenQueries.length=0;seenQueries.push(...queries);return []},useQueryClient:()=>({invalidateQueries(){}})}
     return api
   }})
   vm.runInContext(compiled,context)
   function render(){si=0;ri=0;return context.exports.default({orderId:42,onClose(){},paymentsHref,canNegotiate})}
   function find(node,predicate){if(!node||typeof node!=='object')return null;if(predicate(node))return node;for(const child of React.Children.toArray(node.props?.children)){const found=find(child,predicate);if(found)return found}return null}
   const button=name=>find(render(),node=>node.type==='button'&&node.props.children===name)
-  return {state,calls,refs,render,find,button,setFailure(value){fail=value},setQuote(value){nextQuote=value}}
+  return {state,calls,refs,seenQueries,render,find,button,setFailure(value){fail=value},setQuote(value){nextQuote=value}}
 }
 async function main(){
   const blocked=harness([],[{...item,blocked_reason:'此課程已結束或取消，不能直接修改'}])
@@ -43,12 +44,41 @@ async function main(){
   days.button('新增一堂課').props.onClick()
   assert.equal(days.state[1].courses[1].booking_id,null)
   assert.equal(days.state[1].courses[1].date,'')
+  // A lesson added in the editor has no booking id yet. Opening its template menu must not ask the server for prices
+  // (it answers 400 and every loaded price tag would turn into "依試算").
+  const selects=[]
+  ;(function walk(node){if(!node||typeof node!=='object')return;if(node.type==='select'&&node.props.onFocus)selects.push(node);for(const child of React.Children.toArray(node.props?.children))walk(child)})(days.render())
+  const templateSelects=selects.filter(node=>node.props.value===''||node.props.value===9||node.props.value===5)
+  for(const node of templateSelects){node.props.onFocus();node.props.onMouseDown()}
+  days.render()
+  assert.ok(days.seenQueries.every(query=>!/\|templates\|$/.test(query.queryKey.at(-1))),'No price request for a lesson without a booking id: '+JSON.stringify(days.seenQueries.map(query=>query.queryKey.at(-1))))
   await days.button('預覽差額').props.onClick()
   assert.equal(days.calls.length,0)
   assert.match(days.state[8],/請填完每堂課/)
   days.button('移除這堂課').props.onClick()
   assert.equal(days.state[1].removed_booking_ids[0],9)
   assert.equal(days.button('移除這堂課').props.disabled,true,'At least one lesson must remain')
+  const sourceItem = {...item, number_of_people:2, ability_level_counts:{no_exp:2}, courses:[course],
+    members:[{id:4,name:'同名學員'},{id:5,name:'同名學員'}], lesson_source_token:'source-review',
+    lesson_sources:[
+      {logical_member_id:4,name:'同名學員',options:[{id:11, date:'2027-01-20', booking_id:9, original_reservation_id:1, original_member_id:4, name:'同名學員', masked_number:'••••••01'}]},
+      {logical_member_id:5,name:'同名學員',options:[{id:12, date:'2027-01-21', booking_id:10, original_reservation_id:2, original_member_id:6, name:'同名學員', masked_number:'••••••02'}]},
+    ]}
+  const sourceUi = harness([1,{...draft,number_of_people:2,retained_member_ids:[4,5],courses:[course]},null,null,'',false,false,false,'',false],[sourceItem])
+  sourceUi.button('新增一堂課').props.onClick()
+  sourceUi.find(sourceUi.render(), node=>node.type==='input'&&node.props.type==='date'&&node.props.value==='').props.onChange({target:{value:'2027-01-22'}})
+  assert.equal(sourceUi.button('預覽差額').props.disabled,true)
+  assert.match(localRequire('react-dom/server').renderToStaticMarkup(sourceUi.render()),/尚待核對 2 位學員/)
+  const sourceSelect = id=>sourceUi.find(sourceUi.render(), node=>node.type==='input'&&node.props.type==='radio'&&node.props.value===id)
+  sourceSelect(11).props.onChange()
+  assert.equal(sourceUi.button('預覽差額').props.disabled,true)
+  assert.match(localRequire('react-dom/server').renderToStaticMarkup(sourceUi.render()),/尚待核對 1 位學員/)
+  sourceSelect(12).props.onChange()
+  assert.equal(sourceUi.button('預覽差額').props.disabled,false)
+  await sourceUi.button('預覽差額').props.onClick()
+  assert.deepEqual(Array.from(sourceUi.calls[0][2][0].courses[1].source_origin_ids),[11,12])
+  assert.equal(sourceUi.calls[0][2][0].lesson_source_token,'source-review')
+  assert.match(localRequire('react-dom/server').renderToStaticMarkup(sourceUi.render()),/原組 #2.*學員 #6 同名學員 ••••••02/)
   const paymentsHref='/qa/console/orders/payments?search=QA-42&include_test=1'
   const paymentsLink=/<a [^>]*href="\/qa\/console\/orders\/payments\?search=QA-42&amp;include_test=1"[^>]*>前往對帳與差額<\/a>/
   let ui=harness(states,[item],paymentsHref)
@@ -94,13 +124,25 @@ async function main(){
   upgrade.find(upgrade.render(), node => node.type === 'input' && node.props.value === '14:30').props.onChange({target: {value: '15:30'}})
   assert.equal(upgrade.state[1].courses[0].end_time, '15:30')
 
-  const clash = {message: '原教練與其他課程衝突', blocked: true, candidates: [{id: 22, name: '可排教練'}]}
+  const conflictDetails = [{lesson_number: 2, date: '2027-01-20', start_time: '09:00:00', end_time: '12:00:00',
+    reason_codes: ['other_booking', 'staff_link_hold']}]
+  const clash = {message: '原教練與其他課程衝突', blocked: true, candidates: [{id: 22, name: '可排教練'}],
+    coach_conflicts: conflictDetails}
   const quoteWithCoach = coach_availability => ({...quote, items: [{...quote.items[0], coach_availability}]})
   upgrade.setQuote(quoteWithCoach(clash))
   await upgrade.button('預覽差額').props.onClick()
   upgrade.state[4] = 'QA改全天'
   upgrade.state[5] = true
-  assert.match(renderMarkup(upgrade.render()), /原教練與其他課程衝突.*可排候補教練.*可排教練/)
+  const clashMarkup = renderMarkup(upgrade.render())
+  assert.match(clashMarkup, /原教練與其他課程衝突[\s\S]*可排候補教練.*可排教練/)
+  assert.match(clashMarkup, /第 2 堂｜2027-01-20 09:00–12:00｜教練已有其他課程、代客保留時段/)
+  const confirmClash = harness(states)
+  confirmClash.setFailure({response: {status: 409, data: {
+    detail: '時段已被占用', coach_conflicts: conflictDetails,
+  }}})
+  await confirmClash.button('確認保存修改').props.onClick()
+  assert.match(renderMarkup(confirmClash.render()), /第 2 堂｜2027-01-20 09:00–12:00｜教練已有其他課程、代客保留時段/)
+  assert.equal(confirmClash.button('確認保存修改').props.disabled, true)
   assert.equal(upgrade.button('確認保存修改').props.disabled, true)
   await upgrade.button('確認保存修改').props.onClick()
   assert.equal(upgrade.calls.length, 1)
@@ -295,6 +337,7 @@ async function main(){
   await ui.button('確認保存修改').props.onClick()
   assert.equal(ui.calls[0][1],42);assert.equal(ui.calls[0][2].changes[0],draft)
   assert.equal(ui.calls[0][2].confirmed,true);assert.equal(ui.state[3].version,2)
+  assert.equal(ui.calls[0][2].notify_customer,false)
   assert.match(renderMarkup(ui.render()),paymentsLink)
   const savedWithoutHref=renderMarkup(harness(ui.state).render())
   assert.match(savedWithoutHref,/已保存第 2 版.*請由具對帳權限的人員處理/)
@@ -313,6 +356,12 @@ async function main(){
   await ui.button('確認保存修改').props.onClick()
   assert.equal(ui.state[9],false);assert.equal(ui.state[2],null);assert.equal(ui.state[5],false)
   assert.equal(ui.button('確認保存修改').props.disabled,true)
+  const notifyUi=harness(states)
+  const notifyInput=()=>notifyUi.find(notifyUi.render(),node=>node.type==='label'&&String(node.props.children?.[1]||'').startsWith('通知客人')).props.children[0]
+  assert.equal(notifyInput().props.checked,false)
+  notifyInput().props.onChange({target:{checked:true}})
+  await notifyUi.button('確認保存修改').props.onClick()
+  assert.equal(notifyUi.calls[0][2].notify_customer,true)
   const partial = harness([1,{...draft,courses:[course]}],[{...item,courses:[course]},{...item,reservation_id:2}])
   assert.equal(partial.button('移除這堂課').props.disabled,true)
   await partial.button('取消此組，保留其他課程').props.onClick()
@@ -323,11 +372,15 @@ async function main(){
   partial.find(partial.render(),node=>node.type==='input'&&node.props.inputMode==='numeric').props.onChange({target:{value:'3200'}})
   await partial.button('重新試算退費').props.onClick()
   partial.find(partial.render(),node=>node.type==='textarea').props.onChange({target:{value:'QA 部分取消'}})
-  partial.find(partial.render(),node=>node.type==='input'&&node.props.type==='checkbox').props.onChange({target:{checked:true}})
+  partial.find(partial.render(),node=>node.type==='label'&&node.props.children?.[1]==='已核對取消組、保留課程與待退差額').props.children[0].props.onChange({target:{checked:true}})
+  const notifyLabel=()=>partial.find(partial.render(),node=>node.type==='label'&&String(node.props.children?.[1]||'').startsWith('通知客人'))
+  assert.equal(notifyLabel().props.children[0].props.checked,false)
+  notifyLabel().props.children[0].props.onChange({target:{checked:true}})
   await partial.button('確認只取消此組').props.onClick()
   assert.equal(partial.calls[2][0],'partial-confirm')
   assert.equal(partial.calls[2][2].refund_amount,3200)
   assert.equal(partial.calls[2][2].reason,'QA 部分取消')
+  assert.equal(partial.calls[2][2].notify_customer,true)
   assert.match(renderMarkup(partial.render()),/待退款 NT\$ 3,200/)
   console.log('PASS actual amendment dialog: resort preservation guard, confirmation gates, counts validation, immutable payload, 503 keeps retry key, 409 requires new preview')
 }

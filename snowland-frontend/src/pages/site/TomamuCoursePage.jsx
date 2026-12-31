@@ -5,10 +5,44 @@ import { Link as RouterLink, useParams } from 'react-router-dom';
 import SiteLink from '../../components/site/SiteLink';
 import SiteFooter from '../../components/site/SiteFooter';
 import SiteHeader from '../../components/site/SiteHeader';
+import ResortWeather from '../../components/site/ResortWeather';
+import { PublicCurrencyNotice, PublicCurrencySelect, usePublicPricePreview } from '../../components/site/PublicPricePreview';
 import HokkaidoMap from '../../components/site/HokkaidoMap';
 import tomamuSlopeMap from '../../assets/site/tomamu/course-map0102-cn.png';
 import { useSiteLink } from '../../hooks/useSiteBasePath';
 import { siteContentToResort, useCoursePricing, useSiteContent } from '../../hooks/useSiteContent';
+
+// Public winter packages also appear in Client/fixtures/photography_page_defaults.json.
+// These are published display prices, independent of booking or settlement calculations.
+const photographyPackages = [
+  { title: '1 小時快閃旅行', price: 'NT$15,000', photos: 30, description: '適合單一地點拍攝' },
+  { title: '2 小時經典旅行', price: 'NT$24,000', photos: 60, description: '適合家庭、情侶或多場景拍攝' },
+  { title: '3 小時半日樂活', price: 'NT$32,000', photos: 90, description: '適合滑雪側拍 + 外景寫真' },
+];
+
+function TomamuPhotographyDisplay() {
+  const { t } = useSiteLocale();
+  return <section aria-labelledby="tomamu-photography-title" className="grid items-center gap-8 py-8 md:grid-cols-[1.1fr_1fr]">
+    <img src="/photography-gallery/gallery-049.jpg" alt={t('星野雪地攝影作品')} loading="lazy" decoding="async" className="aspect-[4/3] w-full rounded-md object-cover" />
+    <div className="space-y-5">
+      <h3 id="tomamu-photography-title" className="text-xl font-semibold font-display md:text-2xl">{t('加購專業雪地攝影')}</h3>
+      <p className="text-sm leading-relaxed text-[#475569]">{t('預約滑雪課程加購攝影，每小時折扣 NT$3,000。')}</p>
+      <ul className="space-y-3">
+        {photographyPackages.map((item, index) => <li key={item.title} className={`grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3 rounded-sm border border-[#dbe2f0] p-4 ${index === 0 ? 'bg-[#dbe2f0]' : 'bg-white'}`}>
+          <div className="space-y-1 text-sm">
+            <p className="font-semibold">{t(item.title)}</p>
+            <p className="text-xs leading-relaxed text-[#475569]">{t('保證至少 {count} 張照片', {count:item.photos})}</p>
+            <p className="text-xs leading-relaxed text-[#475569]">{t(item.description)}</p>
+          </div>
+          <div className="text-right">
+            <p className="text-xs text-[#475569]">{t('原價')}</p>
+            <p className="whitespace-nowrap font-bold text-[#2b5f8f]">{item.price}</p>
+          </div>
+        </li>)}
+      </ul>
+    </div>
+  </section>;
+}
 
 function TomamuCoursePage() {
   const {t} = useSiteLocale();
@@ -20,6 +54,7 @@ function TomamuCoursePage() {
   const heroSectionRef = useRef(null);
   const [isHeroActive, setIsHeroActive] = useState(false);
   const bookingUrl = useSiteLink('/booking');
+  const isSnowland = useSiteLink('/') === "/snowland/";
   const { items: resortItems } = useSiteContent('course.resorts');
   const { pricing, isStale: pricingStale, isLoading: pricingLoading, error: pricingError } = useCoursePricing('tomamu');
   const skiResorts = resortItems.map(siteContentToResort);
@@ -160,11 +195,8 @@ function TomamuCoursePage() {
   ];
   const pricePlan = pricing?.plans?.[priceTab] ?? null;
   const showHalfDay = pricing?.columns?.includes('half') ?? false;
-  const formatPrice = (value) => {
-    if (value === null || value === undefined || value === '') return '—';
-    if (typeof value === 'number') return `${pricing?.currency ?? 'NT$'}${value.toLocaleString('en-US')}`;
-    return String(value);
-  };
+  const pricePreview = usePublicPricePreview('tomamu', pricingLoading || pricingError ? null : pricing, priceTab);
+  const { formatPrice } = pricePreview;
   const priceTableRows = (pricePlan?.rows ?? []).map((row) => ({
     label: row.label,
     full: formatPrice(row.full),
@@ -394,7 +426,7 @@ function TomamuCoursePage() {
   const activeTransport = transportOptions.find((option) => option.id === activeDeparture);
   return (
     <div className="min-h-screen bg-[#0b1d2a] text-white flex flex-col">
-      <SiteHeader forceTransparent />
+      <SiteHeader forceTransparent priceCurrencyControl={<PublicCurrencySelect preview={pricePreview} />} />
       <main className="flex-1 w-full">
         <section ref={heroSectionRef} className="relative overflow-hidden bg-[#f3f0ea] text-[#1f2937]">
           <div className="absolute inset-0">
@@ -554,6 +586,7 @@ function TomamuCoursePage() {
           </div>
         </section>
       </main>
+      {tomamuResort && <ResortWeather resortSlug={tomamuResort.slug} />}
       <section className="bg-white text-[#1f2937] border-t border-[#e2e8f0]">
         <div className="max-w-6xl mx-auto px-6 py-10">
           <div className="border-b border-[#e2e8f0]">
@@ -697,6 +730,7 @@ function TomamuCoursePage() {
                       {pricePlan?.period || t('請至預約流程即時計價')}
                     </span>
                   </p>
+                  <PublicCurrencyNotice preview={pricePreview} />
                 </div>
 
                 <div
@@ -763,13 +797,13 @@ function TomamuCoursePage() {
                           {row.label}
                         </div>
                         <div
-                          className="px-4 py-3 text-center text-base"
+                          className="px-2 py-3 text-center text-base md:px-4"
                           style={{ color: priceTextColor }}
                         >
                           {row.full}
                         </div>
                         {showHalfDay && (
-                          <div className="px-4 py-3 text-center text-base" style={{ color: priceTextColor }}>
+                          <div className="px-2 py-3 text-center text-base md:px-4" style={{ color: priceTextColor }}>
                             {row.half}
                           </div>
                         )}
@@ -802,6 +836,7 @@ function TomamuCoursePage() {
               ))}
             </div>
 
+            {isSnowland && <TomamuPhotographyDisplay />}
           </div>
 
           <div className="bg-[#e9eef3]">

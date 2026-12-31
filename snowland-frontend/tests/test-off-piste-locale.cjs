@@ -5,6 +5,7 @@ function setup(language,overrides={}){let i=0;const states=[];const hooks={...Re
  const pricing={season_label:'26-27 QA',currency:'JPY ',columns:['full','half'],column_labels:{full:'全天',half:'半天'},plans:{regular:{period:'QA原日期',rows:[{label:'QA原級距',full:62000,half:41000}]},discount:{period:'QA優惠日期',rows:[{label:'QA原級距',full:58000,half:36000}]}},fee_notes:['QA原費用文字'],promotions:[{title:'QA原優惠',lines:['QA原優惠內容']}],addons:[{title:'QA原加購',rows:[['QA名稱','QA金額']]}]};
  const scope={exports:{},require(name){if(name==='react')return hooks;
  if(name.includes('contexts/SiteLocale'))return require('./helpers/site-locale-harness.cjs')(hooks,language);
+ if(name.endsWith('PublicPricePreview'))return require('./helpers/public-display-harness.cjs')('PublicPricePreview',hooks,language);
  if(name.includes('useSiteContent'))return{useCoursePricing(slug){assert.equal(slug,'off-piste-guide');return{pricing,isLoading:false,isStale:false,error:null,...overrides};}};
  if(name==='react-router-dom')return{Link:p=>React.createElement('a',{href:p.to},p.children)};
  if(name.endsWith('SiteLink'))return p=>React.createElement('a',{href:'/snowland'+p.to},p.children);

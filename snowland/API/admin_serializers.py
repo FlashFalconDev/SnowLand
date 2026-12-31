@@ -47,6 +47,7 @@ from booking.insurance_identity import (
     insurance_id_ready, insurance_id_valid, mask_id_number, normalize_id_number,
 )
 from .admin_permissions import can_correct_insurance_id, user_has_admin_permission
+from .fee_backfill_mask import backfill_scope, can_view_fee_backfill, is_backfilled, mask_snapshot, revision_reason
 from .order_scheduling import (
     deferred_import_designation, designated_coach_assignment, designated_restore_eligible,
     import_manual_assignments, is_unassigned_designation,
@@ -1770,6 +1771,10 @@ def _order_course_category_fields(reservation, tenant_id):
     return {'course_category_id': None, 'course_category_name': None}
 
 
+def _campus_order_student_alias(order):
+    return (order.user.first_name if order.user else order.name) or '學員'
+
+
 class CampusManagerOrderSerializer(serializers.ModelSerializer):
     """校區主管與校長僅取得排課必需的訂單資訊。"""
     sn = serializers.SerializerMethodField()
@@ -1802,9 +1807,7 @@ class CampusManagerOrderSerializer(serializers.ModelSerializer):
         return f'{obj.created_at:%Y%m%d}-{obj.id:04d}' if obj.created_at else f'00000000-{obj.id:04d}'
 
     def get_student_alias(self, obj):
-        if obj.user:
-            return obj.user.first_name or '學員'
-        return obj.name or '學員'
+        return _campus_order_student_alias(obj)
 
     def get_number_of_people(self, obj):
         visible_reservation_ids = {reservation.id for reservation, _ in self._visible_bookings(obj)}
@@ -1847,6 +1850,20 @@ class CampusManagerOrderSerializer(serializers.ModelSerializer):
                 'age_ranges': [member.get_age_range_display() for member in members],
             })
         return sessions
+
+
+def _order_display_name(order, account_name):
+    contact = order.booking_contact if isinstance(order.booking_contact, dict) else {}
+    # Use the historical payment contact when it was loaded with the order.
+    if not contact and hasattr(order, 'payments_by_recency'):
+        payment = order.latest_live_payment()
+        payload = payment.DataJSON if payment and isinstance(payment.DataJSON, dict) else {}
+        legacy = payload.get('contact', {})
+        contact = legacy if isinstance(legacy, dict) else {}
+    for value in (contact.get('name'), order.name, account_name):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return '訪客'
 
 
 class OrderAdminSerializer(serializers.ModelSerializer):
@@ -1926,6 +1943,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
     def get_revisions(self, obj):
         is_detail = self.context.get('order_detail') or getattr(self.context.get('view'), 'action', '') == 'retrieve'
         include_negotiation = can_view_resort_negotiation(self.context)
+        scope = _hidden_backfill_scope(self.context, obj)
         revisions = obj.revisions.all()
         if not is_detail:
             revisions = revisions[:20]
@@ -1935,14 +1953,14 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                 'version': revision.version,
                 'change_type': revision.change_type,
                 'difference_amount': revision.difference_amount,
-                'reason': revision.reason,
+                'reason': revision_reason(revision, scope),
                 'created_at': revision.created_at,
                 **({'created_by_name': revision.snapshot.get('test_actor_name', '')}
                    if revision.change_type in ('mark_test', 'unmark_test') else {}),
                 **({'adjustment_details': details}
                    if (details := console_adjustment_details(revision, include_negotiation)) is not None else {}),
                 **({'snapshot': console_revision_snapshot(
-                    revision, include_negotiation, _hidden_backfill_scope(self.context, obj))} if is_detail else {}),
+                    revision, include_negotiation, scope)} if is_detail else {}),
             }
             for revision in revisions
         ]
@@ -1974,18 +1992,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         return (obj.user.get_full_name() or obj.user.username) if obj.user else (obj.name or '訪客')
 
     def get_display_name(self, obj):
-        # 列表用：順序與詳情「聯絡人姓名」一致。舊單 booking_contact 為空時才讀已預載的付款聯絡人；
-        # 沒有預載（payments_by_recency）就不讀，避免多查 DB。
-        contact = obj.booking_contact if isinstance(obj.booking_contact, dict) else {}
-        if not contact and hasattr(obj, 'payments_by_recency'):
-            payment = obj.latest_live_payment()
-            payload = payment.DataJSON if payment and isinstance(payment.DataJSON, dict) else {}
-            legacy = payload.get('contact', {})
-            contact = legacy if isinstance(legacy, dict) else {}
-        for value in (contact.get('name'), obj.name):
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-        return self.get_user_name(obj).strip() or '訪客'
+        return _order_display_name(obj, self.get_user_name(obj))
 
     def get_user_email(self, obj):
         if obj.user:
@@ -2015,13 +2022,13 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         import_assignments = None
         scope = _hidden_backfill_scope(self.context, obj)
         for r in sorted(_live_order_reservations(obj), key=lambda reservation: reservation.pk):
-            bookings = list(r.bookings.live().all())
-            from .fee_backfill_mask import is_backfilled
+            bookings = list(r.bookings.live().select_related('course_template'))
             hide_split = is_backfilled(scope, r.pk, [booking.pk for booking in bookings])
             item = {
                 'id': r.id,
                 'resort': r.resort.display_name if r.resort else '',
                 'course_type': r.course_type.name if r.course_type else '',
+                'course_type_id': r.course_type_id,
                 **_order_course_category_fields(r, obj.client_id),
                 'course_template_id': r.course_template_id,
                 'course_template': r.course_template.name if r.course_template else '',
@@ -2053,6 +2060,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                     {
                         'id': b.id,
                         'course_template_id': b.course_template_id,
+                        'course_template_name': b.course_template.name if b.course_template else None,
                         'date': b.date,
                         'start_time': b.start_time,
                         'end_time': b.end_time,
@@ -2169,14 +2177,11 @@ IMPORT_AUDIT_FIELDS = frozenset({'import_predecessor_ids', 'import_source_order_
 
 def _hidden_backfill_scope(context, group):
     """The group's fee backfills, for viewers without order_payments; computed once per serializer."""
-    from .fee_backfill_mask import backfill_scope, can_view_fee_backfill
-
-    request = context.get('request')
-    if request and can_view_fee_backfill(request.user, getattr(request, 'tenant', None)):
-        return None
     cache = context.setdefault('_backfill_scope', {})
     if group.pk not in cache:
-        cache[group.pk] = backfill_scope(group)
+        request = context.get('request')
+        can_view_split = request and can_view_fee_backfill(request.user, getattr(request, 'tenant', None))
+        cache[group.pk] = None if can_view_split else backfill_scope(group)
     return cache[group.pk]
 
 
@@ -2198,11 +2203,9 @@ def console_adjustment_details(revision, include_negotiation):
 
 
 def console_revision_snapshot(revision, include_negotiation=False, backfill_scope=None):
-    from .fee_backfill_mask import mask_snapshot
-
     snapshot = mask_snapshot(
         {key: value for key, value in revision.snapshot.items() if key not in IMPORT_AUDIT_FIELDS},
-        revision.version, backfill_scope,
+        backfill_scope,
     )
     if console_adjustment_details(revision, include_negotiation) is None:
         snapshot.pop('adjustment_details', None)
@@ -2211,11 +2214,15 @@ def console_revision_snapshot(revision, include_negotiation=False, backfill_scop
 
 class OrderRevisionAdminSerializer(serializers.ModelSerializer):
     snapshot = serializers.SerializerMethodField()
+    reason = serializers.SerializerMethodField()
 
     def get_snapshot(self, obj):
         return console_revision_snapshot(
             obj, can_view_resort_negotiation(self.context), _hidden_backfill_scope(self.context, obj.group),
         )
+
+    def get_reason(self, obj):
+        return revision_reason(obj, _hidden_backfill_scope(self.context, obj.group))
 
     created_by_name = serializers.CharField(source='created_by.username', read_only=True, default='')
 
@@ -2272,7 +2279,7 @@ class NotificationTemplateAdminSerializer(TenantRelationValidationMixin, seriali
 
     class Meta:
         model = NotificationTemplate
-        fields = ['id', 'campus', 'name', 'event', 'channel', 'subject', 'body', 'days_before', 'repeat_interval_days', 'course_template_ids', 'is_active', 'delivery_count', 'created_at', 'updated_at']
+        fields = ['id', 'campus', 'name', 'event', 'channel', 'subject', 'body', 'days_before', 'repeat_interval_days', 'course_template_ids', 'show_order_number', 'show_customer_name', 'is_active', 'delivery_count', 'created_at', 'updated_at']
         read_only_fields = ['id', 'delivery_count', 'created_at', 'updated_at']
 
     def validate_campus(self, value):
@@ -2296,6 +2303,13 @@ class NotificationTemplateAdminSerializer(TenantRelationValidationMixin, seriali
             raise serializers.ValidationError({'repeat_interval_days': '只有資料未完成通知可設定重複提醒'})
         if event in {'order_created', 'shared_class_ready', 'payment_confirmed'}:
             attrs['days_before'] = 0
+        channel = attrs.get('channel', self.instance.channel if self.instance else '')
+        applicable = event == 'payment_confirmed' and channel == 'email'
+        for flag in ('show_order_number', 'show_customer_name'):
+            if attrs.get(flag) is True and not applicable:
+                raise serializers.ValidationError({flag: '只有付款完成的 Email 範本可以設定這個欄位'})
+            if not applicable and (flag in attrs or (self.instance and getattr(self.instance, flag))):
+                attrs[flag] = False  # leaving payment_confirmed Email clears stale choices
         if event == 'shared_class_ready' and attrs.get('is_active', self.instance.is_active if self.instance else True):
             body = attrs.get('body', self.instance.body if self.instance else '')
             channel = attrs.get('channel', self.instance.channel if self.instance else '')
@@ -2388,6 +2402,17 @@ class InsuranceProcessingInputSerializer(serializers.Serializer):
         return attrs
 
 
+class InsuranceExtraDayInputSerializer(serializers.Serializer):
+    order_id = serializers.IntegerField(min_value=1, max_value=9223372036854775807)
+    date = serializers.DateField()
+    selected = serializers.BooleanField()
+
+    def to_internal_value(self, data):
+        if not isinstance(data, dict) or set(data) - set(self.fields) or type(data.get('selected')) is not bool:
+            raise serializers.ValidationError({'msg': '請選擇訂單、日期，以及是否加保'})
+        return super().to_internal_value(data)
+
+
 class InsuranceIdentityCorrectionInputSerializer(serializers.Serializer):
     id_type = serializers.CharField(max_length=32)
     id_number = serializers.CharField(max_length=10)
@@ -2449,12 +2474,13 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
     course_dates = serializers.SerializerMethodField()
     insurance_cutoff_error = serializers.SerializerMethodField()
     insurance_qualification = serializers.SerializerMethodField()
+    insurance_sync_pending = serializers.SerializerMethodField()
 
     class Meta:
         model = MemberDetail
         fields = ['id', 'member_name', 'order_id', 'order_number', 'sn', 'campus_name', 'age_range', 'guardian', 'insurance_completed_at', 'insurance_requires_update', 'insurance_id_needs_review', 'waiver_completed_at', 'waiver_requires_resign', 'course_dates', 'can_mark_complete', 'can_remind', 'can_process_insurance',
                   'insurance_processing_status', 'insurance_premium_amount', 'insurance_premium_currency', 'insurance_processing_updated_at',
-                  'insurance_cutoff_error', 'insurance_qualification']
+                  'insurance_cutoff_error', 'insurance_qualification', 'insurance_sync_pending']
         read_only_fields = [name for name in fields if name != 'age_range']
 
     def update(self, instance, validated_data):
@@ -2489,6 +2515,11 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
         from booking.pre_course_questions import insurance_questions_need_update
         return bool(obj.insurance_completed_at and insurance_questions_need_update(obj, self._document(obj)))
 
+    def get_insurance_sync_pending(self, obj):
+        from booking.insurance_order_sync import pending_notice
+
+        return pending_notice(obj)
+
     def get_insurance_qualification(self, obj):
         from booking.insurance_eligibility import member_insurance_eligibility
 
@@ -2518,7 +2549,8 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
         return self._insurance_access()['can_process']
 
     def get_course_dates(self, obj):
-        return insurance_course_dates(obj.reservation)
+        from booking.lesson_member_origins import evidence_dates
+        return evidence_dates(obj)
 
     def get_insurance_cutoff_error(self, obj):
         if not hasattr(self, '_insurance_cutoff'):
@@ -2539,6 +2571,18 @@ class InsuranceRecordDetailAdminSerializer(InsuranceRecordAdminSerializer):
     online_signatures = serializers.SerializerMethodField()
     premium_policy = serializers.SerializerMethodField()
     insurance_eligibility = serializers.SerializerMethodField()
+    order_extra_days = serializers.SerializerMethodField()
+
+    def get_order_extra_days(self, obj):
+        from booking.insurance_extra_days import extra_days_by_order, order_class_dates, record_extra_days
+        from booking.lesson_member_origins import evidence_dates
+
+        order_id = obj.reservation.group_id
+        class_dates = order_class_dates([order_id])
+        return record_extra_days(
+            extra_days_by_order([order_id], class_dates).get(order_id, []),
+            evidence_dates(obj), class_dates.get(order_id),
+        )
 
     def get_insurance_data(self, obj):
         if self.context['request'].tenant.internal_code == 'snowland':
@@ -2607,11 +2651,12 @@ class InsuranceRecordDetailAdminSerializer(InsuranceRecordAdminSerializer):
     def get_document_history(self, obj):
         history = []
         mask = self.context['request'].tenant.internal_code == 'snowland'
-        for row in obj.course_document_revisions.select_related('revision').order_by('-pk'):
+        for row in obj.course_document_revisions.select_related('revision__group').order_by('-pk'):
             snapshot = row.snapshot
             if mask and 'insurance_data' in snapshot:
                 snapshot = {**snapshot, 'insurance_data': masked_insurance_data(snapshot['insurance_data'])}
-            history.append({'id': row.pk, 'created_at': row.created_at, 'reason': row.revision.reason,
+            scope = _hidden_backfill_scope(self.context, row.revision.group)
+            history.append({'id': row.pk, 'created_at': row.created_at, 'reason': revision_reason(row.revision, scope),
                             'version': row.revision.version, 'snapshot': snapshot})
         return history
 
@@ -2625,7 +2670,7 @@ class InsuranceRecordDetailAdminSerializer(InsuranceRecordAdminSerializer):
         fields = InsuranceRecordAdminSerializer.Meta.fields + [
             'premium_policy', 'member_email', 'insurance_data', 'waiver_signature', 'waiver_document_version',
             'waiver_document_snapshot', 'media_consent', 'document_history', 'online_signatures', 'pre_course_answers',
-            'insurance_eligibility', 'insurance_document',
+            'insurance_eligibility', 'insurance_document', 'order_extra_days',
         ]
         read_only_fields = fields
 
@@ -2760,7 +2805,8 @@ class CourseEvaluationAdminSerializer(serializers.ModelSerializer):
                 getattr(request, 'selected_campus_id', None) is not None):
             if booking.reservation.group.campus_id not in getattr(request, 'campus_ids', []):
                 raise serializers.ValidationError({'booking': '只能填寫目前管理校區的課程評量'})
-        if not member or member.reservation_id != booking.reservation_id:
+        from booking.lesson_member_origins import members_for_booking
+        if not member or not members_for_booking(booking).filter(pk=member.pk).exists():
             raise serializers.ValidationError({'member': '學員不屬於這堂課'})
         if coach and coach.client_id != getattr(tenant, 'id', None):
             raise serializers.ValidationError({'coach': '不能選擇其他公司的教練'})
@@ -3009,19 +3055,24 @@ class StaffBookingLinkAdminSerializer(serializers.ModelSerializer):
     url = serializers.SerializerMethodField()
     is_available = serializers.BooleanField(read_only=True)
     can_edit = serializers.SerializerMethodField()
+    has_lesson_fee_snapshot = serializers.SerializerMethodField()
     hold_capacity = serializers.BooleanField(required=False, write_only=True)
     capacity_holds = serializers.SerializerMethodField()
 
     class Meta:
         model = StaffBookingLink
         fields = ['id', 'token', 'campus', 'title', 'cart_snapshot', 'snapshot_version', 'quoted_total',
-                  'expires_at', 'used_by', 'used_at', 'is_active', 'is_available', 'can_edit',
+                  'expires_at', 'used_by', 'used_at', 'is_active', 'is_available', 'can_edit', 'has_lesson_fee_snapshot',
                   'created_by_name', 'url', 'created_at', 'hold_capacity', 'capacity_holds']
         read_only_fields = ['id', 'token', 'snapshot_version', 'quoted_total', 'used_by', 'used_at',
                             'created_by_name', 'url', 'created_at']
 
     def get_can_edit(self, obj):
         return self.context.get('staff_link_edit_enabled', False) and obj.is_open
+
+    def get_has_lesson_fee_snapshot(self, obj):
+        from booking.staff_link_snapshot import has_lesson_fee_snapshot
+        return has_lesson_fee_snapshot(obj.cart_snapshot)
 
     def get_capacity_holds(self, obj):
         from booking.capacity import active_staff_link_holds
@@ -3043,7 +3094,11 @@ class StaffBookingLinkAdminSerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
-        data['cart_snapshot'] = public_staff_cart_snapshot(instance.cart_snapshot)
+        from booking.staff_link_snapshot import staff_fee_draft
+        if self.context.get('can_adjust_lesson_fee'):
+            data['cart_snapshot'] = staff_fee_draft(instance.cart_snapshot)
+        else:
+            data['cart_snapshot'] = public_staff_cart_snapshot(instance.cart_snapshot)
         return data
 
     def get_url(self, obj):
@@ -3069,6 +3124,9 @@ class StaffBookingLinkAdminSerializer(serializers.ModelSerializer):
         return value
 
     def validate(self, attrs):
+        # Retiring a link only closes access. Stale cart contents must remain available for audit.
+        if self.instance is not None and self.partial and attrs == {'is_active': False}:
+            return attrs
         snapshot = attrs.get('cart_snapshot', self.instance.cart_snapshot if self.instance else [])
         if not snapshot:
             if self.instance is None or 'cart_snapshot' in attrs:
@@ -3080,8 +3138,28 @@ class StaffBookingLinkAdminSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({'cart_snapshot': '請先選校區及課程'})
         if not campus.is_active:
             raise serializers.ValidationError({'campus': '校區已停用，不能建立訂課連結'})
-        if public_staff_cart_snapshot(snapshot) != snapshot:
+        from booking.lesson_coach_fees import STAFF_FEE_KEY, policy_for
+        from booking.staff_link_snapshot import has_staff_fee_overrides
+        from .order_amendments import LessonCoachFeeInput
+        if public_staff_cart_snapshot(snapshot, include_staff_fee=True) != snapshot:
             raise serializers.ValidationError({'cart_snapshot': '選課內容含有未支援欄位，請重新選課'})
+        if 'cart_snapshot' in attrs and (
+            has_staff_fee_overrides(snapshot)
+            or self.instance and has_staff_fee_overrides(self.instance.cart_snapshot)
+        ):
+            if not self.context.get('can_adjust_lesson_fee'):
+                raise PermissionDenied('逐堂指定費須由具「修改與排課」及「對帳與差額」權限的總部人員調整')
+            if policy_for(tenant) is None and has_staff_fee_overrides(snapshot):
+                raise serializers.ValidationError({'cart_snapshot': '此學校尚未啟用逐堂指定費設定'})
+            for item in snapshot:
+                for course in item['courses']:
+                    if STAFF_FEE_KEY in course:
+                        parsed = LessonCoachFeeInput(data=course[STAFF_FEE_KEY])
+                        parsed.is_valid(raise_exception=True)
+                        if parsed.validated_data['mode'] == 'inherit':
+                            course.pop(STAFF_FEE_KEY)
+                        else:
+                            course[STAFF_FEE_KEY] = parsed.validated_data
         for item in snapshot:
             if not isinstance(item, dict) or type(item.get('peopleCount')) is not int or item['peopleCount'] < 1:
                 raise serializers.ValidationError({'cart_snapshot': '請確認每組課程與人數'})
@@ -3141,6 +3219,7 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
     order_number = serializers.CharField(source='reservation.group.order_number', read_only=True, default='')
     sn = serializers.SerializerMethodField()
     user_name = serializers.SerializerMethodField()
+    orderer_name = serializers.SerializerMethodField()
     resort = serializers.CharField(source='reservation.resort.display_name', read_only=True, default='')
     campus_name = serializers.CharField(source='reservation.group.campus.name', read_only=True, default='')
     campus_is_active = serializers.BooleanField(source='reservation.group.campus.is_active', read_only=True, default=True)
@@ -3156,7 +3235,7 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
             'id', 'reservation_id', 'group_id', 'order_number', 'sn', 'date', 'start_time', 'end_time',
             'course_name', 'coach_name', 'coach_id', 'ability_level', 'is_preferred_coach', 'user_name', 'resort', 'campus_name', 'campus_is_active',
             'number_of_people', 'is_scheduled', 'preferred_coach_unassigned', 'is_unpaid', 'status', 'event_type',
-            'service_type', 'equipment', 'discipline',
+            'service_type', 'equipment', 'discipline', 'orderer_name',
         ]
         read_only_fields = fields
 
@@ -3201,6 +3280,14 @@ class BookingScheduleAdminSerializer(serializers.ModelSerializer):
             return (user.get_full_name() or user.username) if user else (obj.reservation.group.name or '')
         except Exception:
             return ''
+
+    def get_orderer_name(self, obj):
+        group = obj.reservation.group if obj.reservation else None
+        if not group:
+            return ''
+        if self.context.get('campus_order_viewer'):
+            return _campus_order_student_alias(group)
+        return _order_display_name(group, self.get_user_name(obj))
 
     def get_status(self, obj):
         if obj.reservation and obj.reservation.status == 'completed':

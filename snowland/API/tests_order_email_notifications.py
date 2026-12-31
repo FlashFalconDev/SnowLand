@@ -7,8 +7,9 @@ from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
 from API import tests_operations as fixtures
+from Client.models import Client
 from Resorts.models import Campus
-from booking.models import MemberDetail, NotificationDelivery, NotificationTemplate, Payment
+from booking.models import MemberDetail, NotificationDelivery, NotificationTemplate, Payment, ReservationGroup
 
 
 class OrderEmailNotificationTests(TestCase):
@@ -144,6 +145,32 @@ class OrderEmailNotificationTests(TestCase):
         inbox = self.api.get('/booking/snowland/api/member-notifications/')
         self.assertEqual(inbox.data['count'],1)
         self.assertEqual(inbox.data['results'][0]['body'],mail.outbox[0].body)
+
+    @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',DEFAULT_FROM_EMAIL='QA Sender <qa-sender@example.test>')
+    def test_signature_is_limited_to_exact_snowland_name_and_preserves_headers_and_body(self):
+        self.client_tenant.name = '雪域創遊'
+        self.client_tenant.save(update_fields=['name'])
+        other = Client.objects.create(name='雪域創遊',internal_code='other')
+        other_group = ReservationGroup.objects.create(client=other,user=self.user)
+        data = {'recipient_email':self.user.email,'subject':'雪域創遊 QA 主旨','message':'雪域創遊 QA 正文\n原有空白\n\n末行'}
+        for tenant, group, expected in ((self.client_tenant,self.group,'SnowLand ski school'),
+                                         (other,other_group,'雪域創遊')):
+            result = self.api.post(f'/api/admin/{tenant.internal_code}/orders/{group.pk}/send-email/',
+                                   {**data,'request_key':str(uuid.uuid4())},format='json')
+            self.assertEqual(result.status_code,200,result.data)
+            message = mail.outbox[-1]
+            self.assertEqual(message.subject,data['subject'])
+            self.assertEqual(message.body,data['message']+'\n\n──────────────────────────\n'+expected+'\n此郵件為系統自動發送，請勿直接回覆。\n')
+            self.assertEqual(message.message()['From'],'QA Sender <qa-sender@example.test>')
+            self.assertIsNone(message.message()['Reply-To'])
+            self.assertEqual(message.to,[self.user.email])
+            self.assertEqual(message.bcc,[])
+            mirror = NotificationDelivery.objects.get(group=group,payload__has_key='in_app_mirror_of')
+            self.assertEqual(mirror.payload['in_app_body'],data['message']+'\n\n──────────────────────────\n雪域創遊\n此郵件為系統自動發送，請勿直接回覆。\n')
+        self.client_tenant.name = '其他名稱'; self.client_tenant.save(update_fields=['name'])
+        result = self.api.post(self.url,{**data,'request_key':str(uuid.uuid4())},format='json')
+        self.assertEqual(result.status_code,200,result.data)
+        self.assertIn('\n其他名稱\n此郵件為系統自動發送',mail.outbox[-1].body)
 
     @override_settings(EMAIL_BACKEND='django.core.mail.backends.console.EmailBackend')
     def test_mail_mode_is_safe_and_scoped_without_exposing_credentials(self):

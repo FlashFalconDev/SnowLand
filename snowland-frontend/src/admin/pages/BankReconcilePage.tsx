@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { CheckSquare, Download, RotateCcw, Undo2, Upload } from 'lucide-react'
+import { useSiteLocale } from '../../contexts/SiteLocale'
 import {
   applyBankReconcile, bankErrorHeaders, previewBankReconcile, revertBankReconcile,
   type BankApplyItem, type BankApplyResponse, type BankAppliedEntry, type BankColumnPicks, type BankMatch,
@@ -42,6 +43,7 @@ interface MatchControls {
 }
 
 function MatchSelect({ row, match, controls }: { row: BankRow; match: BankMatch; controls: MatchControls }) {
+  const { t } = useSiteLocale()
   const key = selectionKey(row, match)
   const applied = match.applied || controls.applied.has(key)
   const overwriteOptions = overwriteChanges(row, match)
@@ -55,7 +57,7 @@ function MatchSelect({ row, match, controls }: { row: BankRow; match: BankMatch;
     {overwriteOptions.length > 0 && !applied && <label className="flex items-start gap-2">
       <input type="checkbox" className="mt-1" checked={!!controls.overwrite[key]} disabled={controls.disabled}
         onChange={event => controls.onOverwrite(row, match, event.target.checked)} />
-      <span>確認覆蓋已付款訂單的值：{overwriteOptions.map(describeChange).join('；')}</span>
+      <span>{t('確認覆蓋入帳日 {old} → {next}', { old: overwriteOptions[0].old ?? '', next: overwriteOptions[0].new })}</span>
     </label>}
     {!applied && planned.length > 0 && <label className="flex items-start gap-2 font-medium">
       <input type="checkbox" className="mt-1" checked={!!controls.selected[key]} disabled={controls.disabled || taken}
@@ -68,6 +70,7 @@ function MatchSelect({ row, match, controls }: { row: BankRow; match: BankMatch;
 }
 
 function BankRowCard({ row, controls }: { row: BankRow; controls?: MatchControls }) {
+  const { t } = useSiteLocale()
   const conflict = row.flags.length > 0
   return <li className={'rounded-lg border p-3 text-sm ' + (conflict
     ? 'border-red-300 bg-red-50 dark:border-red-700 dark:bg-red-950'
@@ -88,9 +91,15 @@ function BankRowCard({ row, controls }: { row: BankRow; controls?: MatchControls
         系統後五碼 {match.system_account || '（空白）'} · 系統入帳日 {match.system_posted_date || '（空白）'}
         {' · '}下單 {match.order_created_date}{match.first_lesson_date && ` · 首堂 ${match.first_lesson_date}`}
       </p>
-      {match.changes.length > 0 && <p>建議：{match.changes.map(describeChange).join('；')}</p>}
-      {match.suggest_only && <p className="text-amber-800 dark:text-amber-300">只是建議，需人工判斷</p>}
-      {match.flag_labels.map(label => <p key={label} className="font-semibold text-red-700 dark:text-red-300">⚠ {label}</p>)}
+      {!match.blocked_reasons?.length && match.changes.length > 0 && <p>建議：{match.changes.map(describeChange).join('；')}</p>}
+      {match.suggest_only && !match.blocked_reasons?.length && <p className="text-amber-800 dark:text-amber-300">只是建議，需人工判斷</p>}
+      {match.flag_labels.filter(label => !match.blocked_reasons?.some(reason => reason.detail === label))
+        .map(label => <p key={label} className="font-semibold text-red-700 dark:text-red-300">⚠ {t(label)}</p>)}
+      {match.blocked_reasons?.map(({ code, detail }) => <p key={code} className="font-semibold text-red-700 dark:text-red-300">
+        {t('暫停套用：{reason}', { reason: t(detail) })}
+      </p>)}
+      {!match.applied && !match.blocked_reasons?.length && !plannedChanges(row, match, true).length
+        && <p className="text-gray-600 dark:text-gray-300">{t('這筆付款沒有可套用的變更。')}</p>}
       {controls && <MatchSelect row={row} match={match} controls={controls} />}
     </div>)}
     {row.match_total > row.matches.length && <p className="mt-1 text-red-700 dark:text-red-300">另有 {row.match_total - row.matches.length} 張候選訂單未列出</p>}
@@ -98,6 +107,7 @@ function BankRowCard({ row, controls }: { row: BankRow; controls?: MatchControls
 }
 
 export default function BankReconcilePage() {
+  const { t } = useSiteLocale()
   const [file, setFile] = useState<File | null>(null)
   const [tolerance, setTolerance] = useState('3')
   const [picks, setPicks] = useState({ date: '', amount: '', memo: '' })
@@ -169,6 +179,7 @@ export default function BankReconcilePage() {
 
   function toggle(row: BankRow, match: BankMatch, checked: boolean) {
     const key = selectionKey(row, match)
+    if (checked && !plannedChanges(row, match, !!overwrite[key]).length) return
     if (checked && rowTakenByOther(row, match, selected, new Set(appliedKeys))) return
     if (!checked) {
       const next = { ...selected }
@@ -226,7 +237,7 @@ export default function BankReconcilePage() {
       setLastApply(null)
       setRefreshToken(refreshToken + 1)
     } catch (err) {
-      setApplyError(errorMessage(err, '套用失敗，沒有寫入任何資料。請確認網路後按「重試」。'))
+      setApplyError(errorMessage(err, '尚未收到套用結果。請先查看最近套用紀錄，再決定是否重試。'))
     } finally {
       setApplying(false)
     }
@@ -274,8 +285,8 @@ export default function BankReconcilePage() {
   return <div className="space-y-5 text-gray-900 dark:text-gray-100" aria-busy={busy}>
     <h1 className="text-2xl font-bold">銀行對帳</h1>
     <p role="note" className="rounded-lg bg-sky-50 p-4 text-sm text-sky-900 dark:bg-sky-950 dark:text-sky-100">
-      上傳與預覽不會改任何訂單。只有你勾選的列、按下「套用」後才會寫入，每一筆都可以在「最近套用紀錄」還原。
-      銀行檔只在這次比對使用，不會存進系統。
+      {t('預覽會列出可安全套用的變更及須人工核對的原因。勾選並送出時，系統會重新核對。請在「最近套用紀錄」查看還原資格。')}
+      {' '}{t('銀行檔只在這次比對使用。')}
     </p>
     <section className={card}>
       <h2 className="text-lg font-semibold">上傳銀行明細</h2>
@@ -352,8 +363,9 @@ export default function BankReconcilePage() {
       <section className={card} aria-busy={applying}>
         <h2 className="text-lg font-semibold">勾選套用</h2>
         <p className="mt-1 text-sm text-gray-600 dark:text-gray-300">
-          「全選」只會選沒有旗標的 T1／T2。T3、T4 與有旗標的列只是建議，要逐筆勾選並確認。已付款但入帳日不同的訂單，
-          要先勾「確認覆蓋」才會改。一筆銀行入帳只能套用到一張訂單。
+          「全選」只會選沒有旗標的 T1／T2。T3、T4 與有旗標的列只是建議，要逐筆勾選並確認。
+          {' '}{t('已付款單只能改入帳日。已有日期時，須勾選確認覆蓋。後五碼請人工核對。')}
+          {' '}一筆銀行入帳只能套用到一張訂單。
         </p>
         <div className="mt-3 flex flex-wrap gap-2">
           <button type="button" className={secondary} disabled={applying || !safeCount} onClick={selectSafe}>
@@ -397,8 +409,7 @@ export default function BankReconcilePage() {
           </li>)}</ul>
         </div>}
         {applyResult && applyResult.applied > 0 && <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">
-          還原說明：還原被拒時會顯示原因（例如有開會員紅利的租戶，網站訂單改已付款後會記錄紅利基準，系統會拒絕還原付款狀態）。
-          已送出的付款確認通知不會收回，已排程還沒送出的也不會取消。
+          {t('還原時會再次核對付款及相關紀錄。若有後續異動，請依畫面原因人工處理。')}
         </p>}
         {revertMessage && <p className="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-100" role="status">{revertMessage}</p>}
       </section>

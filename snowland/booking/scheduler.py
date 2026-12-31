@@ -8,6 +8,7 @@ from django.db.models import F, Max, Min, Q
 
 from .models import Reservation, Booking
 from .capacity import coach_occupancy_bookings, held_coach_slots
+from .lesson_member_origins import conflicting_origin_slots, live_origins
 from .order_testing import exclude_test_orders
 from .schedule_publication import photo_lessons
 from .season_fairness import TIED, load_season_fairness
@@ -276,12 +277,17 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
         all_unspecified = list(
             Reservation.objects.live().filter(is_preferred_coach=False, status='created', scheduling_locked=False)
         )
+    origin_reservation_ids = set()
     
     # 處理指定教練的預約 (在傳入的列表中)
     order_coaches = {} if keep_group_coach else None
     designated_runs = []
     if reservations_to_assign is not None:
+        origin_reservation_ids = set(live_origins().filter(
+            booking__reservation_id__in=incoming_ids,
+        ).values_list('booking__reservation_id', flat=True))
         preferred_in_request = [r for r in reservations_to_assign if r.is_preferred_coach]
+        released_ids = incoming_ids.copy()
         for resv in preferred_in_request:
             check()
             _snapshot_reservation_state(resv, state_snapshots)
@@ -352,6 +358,14 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
                     },
                 }
 
+            if resv.pk in origin_reservation_ids and conflicting_origin_slots(
+                resv, specified_bookings, [(b.date, b.start_time, b.end_time) for b in specified_bookings],
+                coach.pk, released_reservations=released_ids,
+            ):
+                _restore_reservation_snapshots(state_snapshots)
+                return False, {'error': '同一原組同日堂次須由同一位教練授課', 'reservation_id': resv.pk,
+                               'reason_codes': ['same_origin_day']}
+
             is_resv_conflict = False
             for b in resv.bookings.live().all():
                 if is_conflict(b.date, b.start_time, b.end_time, coach_busy_map[coach.id]):
@@ -375,6 +389,7 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
             resv.save(update_fields=['preferred_coach', 'status'])
             Booking.objects.live().filter(id__in=booking_ids).update(is_scheduled=True)
             designated_runs.append((resv, specified_bookings))
+            released_ids.discard(resv.pk)
             # print(f"成功鎖定指定教練預約 {resv.id} 給 {coach.name}")
 
     if order_coaches is not None and order_coach_seed:
@@ -447,9 +462,13 @@ def _assign_same_coach(reservations_to_assign=None, *, keep_group_coach=False,
     fairness = _load_fairness(resv_list, bookings_by_id, designated_runs)
     check()
     continuity = _keep_same_coach(resv_list, bookings_by_id, coach_busy_map, check) if prefer_continuity else None
+    if reservations_to_assign is None:
+        origin_reservation_ids = set(live_origins().filter(
+            booking__reservation_id__in=bookings_by_id,
+        ).values_list('booking__reservation_id', flat=True))
     success, report = backtrack_assign(
         resv_list, 0, coach_busy_map, weekly_load, lesson_minutes, order_coaches, continuity=continuity, check=check,
-        fairness=fairness,
+        fairness=fairness, origin_reservation_ids=origin_reservation_ids,
     )
     if success:
         affected_ids = set()
@@ -716,6 +735,7 @@ class ManualAssignmentReason:
     SCHEDULE_CONFLICT = 'schedule_conflict'
     STAFF_LINK_HOLD = 'staff_link_hold'
     MISSING_BOOKINGS = 'missing_bookings'
+    SAME_ORIGIN_DAY = 'same_origin_day'
 
 
 @dataclass
@@ -801,7 +821,7 @@ def manual_assignment_occupancy(coach_ids, dates, *, released_reservations=(), r
     return busy
 
 
-def check_manual_assignment(reservation, bookings, coaches, busy, *, slots):
+def check_manual_assignment(reservation, bookings, coaches, busy, *, slots, origin_released_reservations=()):
     """Check every lesson, using the saved or proposed slots supplied by the caller."""
     reason = ManualAssignmentReason
     client_id = reservation.group.client_id
@@ -883,6 +903,10 @@ def check_manual_assignment(reservation, bookings, coaches, busy, *, slots):
             add(reason.REJECTED)
         if on_leave[coach_id]:
             add(reason.ON_LEAVE, on_leave[coach_id])
+        origin_conflicts = conflicting_origin_slots(reservation, bookings, slots, coach_id,
+                                                  released_reservations=origin_released_reservations)
+        if origin_conflicts:
+            add(reason.SAME_ORIGIN_DAY, origin_conflicts)
         busy_slots = [slot for pk, slot in busy.get(coach_id, ()) if pk is not None and pk != reservation.pk]
         held_slots = [slot for pk, slot in busy.get(coach_id, ()) if pk is None]
         for slot in slots:
@@ -916,7 +940,7 @@ def ability_level_index(level):
         return -1
 
 def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes, order_coaches=None, *,
-                     continuity=None, check=_no_deadline, fairness=None):
+                     continuity=None, check=_no_deadline, fairness=None, origin_reservation_ids=()):
     check()
     if idx == len(resv_list):
         return True, {}
@@ -927,6 +951,13 @@ def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes
     original_coach_id = resv.preferred_coach_id
     original_scheduled_status = [(b.id, b.is_scheduled) for b in bookings_list]
     original_status = resv.status
+
+    if resv.pk in origin_reservation_ids:
+        # Earlier tentative assignments are already scheduled in the database.
+        # Recheck each branch against them and against existing assigned lessons.
+        slots = [(b.date, b.start_time, b.end_time) for b in bookings_list]
+        feasible_coaches = [coach for coach in feasible_coaches
+                            if not conflicting_origin_slots(resv, bookings_list, slots, coach.pk)]
 
     minutes = lesson_minutes[resv.pk]
     preferred_ids = ()
@@ -979,6 +1010,7 @@ def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes
             success, report = backtrack_assign(
                 resv_list, idx + 1, coach_busy_map, weekly_load, lesson_minutes, order_coaches,
                 continuity=continuity, check=check, fairness=fairness,
+                origin_reservation_ids=origin_reservation_ids,
             )
             if success:
                 return True, {}
@@ -1001,9 +1033,8 @@ def backtrack_assign(resv_list, idx, coach_busy_map, weekly_load, lesson_minutes
             
     error_msg = f"預約 {resv.id} 在所有可行教練中都找不到無衝突的時段"
 
-    # 設置預約狀態為排課失敗
-    resv.status = 'auto_assignment_failed'
-    resv.save(update_fields=['preferred_coach', 'status'])
+    # The caller restores the original snapshots on failure. Keep the state
+    # intact here so the parent can retry this reservation with another coach.
 
     # Generate detailed suggestion report
     conflict_dates = list(set(b.date for b in bookings_list))

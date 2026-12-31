@@ -162,13 +162,22 @@ class StaffLinkCapacityHoldTests(StaffHoldFixture, TestCase):
         self.assertEqual(StaffLinkCapacityHold.objects.count(), 2)
         self.assertFalse(ReservationGroup.objects.exists())
 
-    def test_capacity_counts_groups_not_people_or_duplicate_lessons(self):
-        cart = self.cart_for(self.day, self.day)
+    def test_create_rejects_duplicate_lessons_before_holding_capacity(self):
+        link_count = StaffBookingLink.objects.count()
+        response = self.create_link(hold_capacity=True, cart=self.cart_for(self.day, self.day))
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('同組已有相同課程', str(response.data['cart_snapshot']))
+        self.assertEqual(StaffBookingLink.objects.count(), link_count)
+        self.assertFalse(StaffLinkCapacityHold.objects.exists())
+
+    def test_capacity_counts_groups_instead_of_people(self):
+        cart = self.cart_for(self.day)
         cart[0]['peopleCount'] = 4
+        response = self.create_link(hold_capacity=True, cart=[cart[0], {**cart[0], 'id': 'another'}])
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(response.data['conflicts'][0]['code'], 'full')
         held = self.take_hold(cart=cart)
         self.assertEqual(held.capacity_holds.count(), 1)
-        response = self.create_link(hold_capacity=True, cart=[cart[0], {**cart[0], 'id': 'another'}])
-        self.assertEqual(response.data['conflicts'][0]['code'], 'full')
 
     def test_legacy_link_can_acquire_hold_and_edit_moves_existing_hold_atomically(self):
         admin = self.api_for(self.hq)

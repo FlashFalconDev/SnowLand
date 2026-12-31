@@ -31,6 +31,7 @@ from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from collections import deque
 from datetime import datetime, time as dt_time, timedelta
 import logging
+import re
 from pathlib import Path
 from traceback import extract_tb
 from uuid import UUID
@@ -71,15 +72,20 @@ from .insurance_identity import (
 )
 from .insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, INSURANCE_ONLY_FIELDS, changes_insurance_fields, insurance_cutoff_date,
-    insurance_intake_closed, preserve_insurance_intake, with_insurance_history,
+    insurance_intake_closed, preserve_insurance_intake, record_insurance_processing, with_insurance_history,
 )
+from .lesson_member_origins import evidence_bookings, evidence_dates, evidence_members, live_origins, prefetch_member_origins
 from .participant_forms import GUARDIAN_AGE_LIMIT, insurance_details_complete, participant_age, signer_details_complete
+from .insurance_order_sync import (
+    FORM_VERSION_KEY, PENDING_KEY, STALE_FORM, form_version, lock_order, selected_places, sync_order_insurance,
+)
 from .insurance_eligibility import (
     RESIDENCY_CHOICES, RESIDENCY_KEY, has_protected_insurance, insurance_operation_block, member_insurance_eligibility,
 )
 from .participant_invitations import InvitationError, accept_invitation, binding_status, check_invitation, issue_invitation
 from .payment_access import can_access_payment, payment_url_for_group
 from .staff_link_snapshot import public_staff_cart_snapshot
+from .lesson_coach_fees import STAFF_FEE_KEY, cart_lesson_fees, policy_for, template_waives
 from .staff_link_holds import release_holds
 from .newebpay_settings import order_card_allowed, order_gateway
 from .password_reset_email import build_password_reset_message
@@ -521,7 +527,26 @@ def normalize_student_level_counts(item, people_count):
     return counts
 
 
-def compute_cart_item_pricing_authoritative(item):
+def validate_unique_cart_lessons(courses):
+    seen = set()
+    for course in courses:
+        start, end = course.get('timeSlotStart'), course.get('timeSlotEnd')
+        if start and end:
+            slot = (parse_booking_time(start), parse_booking_time(end))
+        elif course.get('timeSlotId'):
+            slot = (int(course['timeSlotId']),)
+        else:
+            continue
+        date = course['date']
+        if isinstance(date, str):
+            date = datetime.strptime(date, '%Y-%m-%d').date()
+        lesson = (int(course['courseTemplateId']), date, slot)
+        if lesson in seen:
+            raise ValueError(f'同組已有相同課程（{date}），請移除同日期、同時段的重複堂次。')
+        seen.add(lesson)
+
+
+def compute_cart_item_pricing_authoritative(item, *, trusted_staff=False, tenant=None):
     courses = item.get('courses') or []
     if not courses:
         raise ValueError('購物車項目缺少課程')
@@ -531,6 +556,8 @@ def compute_cart_item_pricing_authoritative(item):
     except Resorts.DoesNotExist:
         raise ValueError(f"找不到雪場 {item.get('resort')}")
 
+    if tenant is not None and resort.client_id != tenant.pk:
+        raise ValueError('選課雪場不屬於此學校')
     first_course = courses[0]
     try:
         course_type = CourseType.objects.select_related('category').get(id=first_course['courseTypeId'])
@@ -543,8 +570,10 @@ def compute_cart_item_pricing_authoritative(item):
     ability_level_counts = normalize_student_level_counts(item, people_count)
     course_fees = []
     template_names = []
+    lesson_templates = []
     duration_hours_total = 0
     group_course_template = select_cart_group_course_template(courses, course_type, resort)
+    validate_unique_cart_lessons(courses)
     for course in courses:
         course_fees.append(compute_course_price_authoritative(
             template_id=course.get('courseTemplateId'),
@@ -553,6 +582,7 @@ def compute_cart_item_pricing_authoritative(item):
             course_date=course['date'],
         ))
         template = CourseTemplate.objects.filter(id=course.get('courseTemplateId')).first()
+        lesson_templates.append(template)
         if template:
             template_names.append(template.name)
         if template and template.minimum_student_level:
@@ -574,6 +604,11 @@ def compute_cart_item_pricing_authoritative(item):
         course_template=group_course_template,
     )
 
+    lesson_fees = cart_lesson_fees(
+        item, resort, coach_instance, lesson_templates, coach_fee // len(courses), trusted_staff=trusted_staff,
+    )
+    if lesson_fees is not None:
+        coach_fee = sum(fee['coach'] for fee in lesson_fees)
     service_type = infer_cart_item_service_type(course_type, template_names)
     course_fee = sum(course_fees)
     subtotal = course_fee + coach_fee + language_fee + equipment_fee
@@ -584,6 +619,7 @@ def compute_cart_item_pricing_authoritative(item):
         'service_type': service_type,
         'course_fee': int(course_fee),
         'course_fees': course_fees,
+        'lesson_coach_fees': lesson_fees,
         'coach_fee': int(coach_fee),
         'language_fee': int(language_fee),
         'equipment_fee': int(equipment_fee),
@@ -769,11 +805,12 @@ def discount_rule_can_stack(rule, applied_discounts):
 
 
 def calculate_cart_discount_summary(
-    cart_data, tenant_client, user=None, contact_info=None, discount_code='', *, assume_returning_customer=False,
+    cart_data, tenant_client, user=None, contact_info=None, discount_code='', *,
+    assume_returning_customer=False, trusted_staff=False,
 ):
     cart_items = []
     for item in cart_data:
-        cart_items.append(compute_cart_item_pricing_authoritative(item))
+        cart_items.append(compute_cart_item_pricing_authoritative(item, trusted_staff=trusted_staff, tenant=tenant_client))
 
     subtotal = sum(item['subtotal'] for item in cart_items)
     remaining_by_index = {index: item['subtotal'] for index, item in enumerate(cart_items)}
@@ -1020,10 +1057,32 @@ class SiteContentListAPI(APIView):
     permission_classes = []
 
     def get(self, request, client_code=None):
+        unique_preview = 'gtm_preview' in request.GET
+        if unique_preview:
+            required = {
+                'gtm_preview': 'unique-v1', 'location_key': 'site.tracking',
+                'content_type': 'setting', 'limit': '1',
+                'locale': request.GET.get('locale'),
+                'gtm_nonce': request.GET.get('gtm_nonce'),
+            }
+            if (client_code != 'snowland' or not re.fullmatch(r'[A-Za-z0-9-]{8,64}', required['gtm_nonce'] or '') or required['locale'] not in ('zh-Hant', 'en', 'ja')
+                    or set(request.GET) != set(required)
+                    or any(request.GET.getlist(key) != [value] for key, value in required.items())):
+                response = Response({'error': 'Invalid SnowLand preview scope'}, status=status.HTTP_400_BAD_REQUEST)
+                response['Cache-Control'] = 'no-store'
+                return response
         try:
             client = resolve_tenant_client(client_code)
         except TenantResolutionError as exc:
-            return Response({'error': str(exc)}, status=status.HTTP_404_NOT_FOUND)
+            response = Response({'error': str(exc)}, status=status.HTTP_404_NOT_FOUND)
+            if unique_preview:
+                response['Cache-Control'] = 'no-store'
+            return response
+
+        if unique_preview and client.internal_code != 'snowland':
+            response = Response({'error': 'Invalid SnowLand preview tenant'}, status=status.HTTP_404_NOT_FOUND)
+            response['Cache-Control'] = 'no-store'
+            return response
 
         qs = SiteContent.objects.filter(client=client).exclude(
             location_key__in=(RUBRIC_LOCATION, COACH_SUMMARY_LOCATION, INSURANCE_NOTICE_LOCATION_KEY),
@@ -1070,15 +1129,24 @@ class SiteContentListAPI(APIView):
                 Q(end_at__isnull=True) | Q(end_at__gte=now),
             )
 
-        qs = qs.order_by('content_type', 'location_key', '-is_pinned', 'display_order', '-created_at')
-
-        limit = request.GET.get('limit')
-        if limit:
-            try:
-                maximum = 500 if location_key == 'guides.articles' else 100
-                qs = qs[:max(1, min(int(limit), maximum))]
-            except (TypeError, ValueError):
-                pass
+        if unique_preview:
+            # One bounded read of the effective tenant scope, before public pagination.
+            # Never choose a winner by pinning, order or a separate count query.
+            qs = list(qs.order_by()[:2])
+            if len(qs) != 1 or (
+                qs[0].location_key != 'site.tracking' or qs[0].content_type != 'setting'
+                or qs[0].status != 'active' or (qs[0].end_at and qs[0].end_at <= now)
+            ):
+                qs = []
+        else:
+            qs = qs.order_by('content_type', 'location_key', '-is_pinned', 'display_order', '-created_at')
+            limit = request.GET.get('limit')
+            if limit:
+                try:
+                    maximum = 500 if location_key == 'guides.articles' else 100
+                    qs = qs[:max(1, min(int(limit), maximum))]
+                except (TypeError, ValueError):
+                    pass
 
         data = [
             {
@@ -1132,6 +1200,14 @@ class SiteContentListAPI(APIView):
                                 for link in article['relatedLinks']]
                         row['metadata'] = {**row['metadata'],'article':updated_article}
 
+        if unique_preview and data:
+            row = data[0]
+            row['gtm_preview_proof'] = {
+                'source': 'snowland-site-tracking-unique-v1',
+                'tenant': 'snowland', 'cardinality': 1, 'locale': locale,
+                'checked_at': now.isoformat(), 'nonce': request.GET['gtm_nonce'],
+                **{key: row[key] for key in ('id', 'updated_at', 'start_at', 'end_at')},
+            }
         response = Response(data, status=status.HTTP_200_OK)
         if locale:
             response['Cache-Control'] = 'no-store'
@@ -1814,10 +1890,14 @@ class CalculatePriceAPI(APIView):
                 bookings_count=bookings_count,
                 course_template=template,
             )
+            lesson_fee_policy = policy_for(resort.client)
+            if template_waives(lesson_fee_policy, template.pk):
+                coach_fee = 0
             return Response({
                 'price': price,
                 'course_fee': price,
                 'coach_fee': coach_fee,
+                **({'lesson_coach_fee_enabled': True} if lesson_fee_policy is not None else {}),
                 'language_fee': language_fee,
                 'equipment_rental_fee': equipment_fee,
                 'total_price': price + coach_fee + language_fee + equipment_fee,
@@ -2430,6 +2510,35 @@ def quote_reservation_rewards(request, tenant, user, summary, *, preview=False):
     }
 
 
+def _staff_checkout_cart(link, cart_data):
+    if not link.cart_snapshot:
+        return cart_data, False
+    public_snapshot = public_staff_cart_snapshot(link.cart_snapshot)
+    if cart_data != public_snapshot:
+        raise ValueError('代客訂課連結的課程內容已變更，請向工作人員索取新連結')
+    if link.quoted_total is None:
+        return public_snapshot, False
+
+    # The matching public cart identifies the stored lessons; use only decisions from their saved quote.
+    snapshot = public_staff_cart_snapshot(link.cart_snapshot, include_staff_fee=True)
+    has_approved_fee = False
+    for item in snapshot:
+        for course in item['courses']:
+            decision = course.pop(STAFF_FEE_KEY, None)
+            if (
+                isinstance(decision, dict)
+                and decision.get('source') == 'staff_link'
+                and decision.get('version') == 1
+                and decision.get('mode') in ('charge', 'waive')
+                and type(decision.get('actor_id')) is int and decision['actor_id'] > 0
+                and isinstance(decision.get('reason'), str) and decision['reason'].strip()
+                and type(course.get('coachFee')) is int and course['coachFee'] >= 0
+            ):
+                course[STAFF_FEE_KEY] = decision
+                has_approved_fee = True
+    return snapshot, has_approved_fee
+
+
 class DiscountPreviewAPI(APIView):
     """
     POST /api/discount-preview/
@@ -2447,11 +2556,20 @@ class DiscountPreviewAPI(APIView):
                 }, status=status.HTTP_400_BAD_REQUEST)
 
             tenant_client = resolve_tenant_client(client_code)
+            trusted_staff_price = False
+            if token := request.data.get('staff_link'):
+                staff_link = StaffBookingLink.objects.filter(token=token, client=tenant_client).first()
+                version = request.data.get('staff_link_version', 0)
+                if (not staff_link or not staff_link.is_available or type(version) is not int
+                        or version != staff_link.snapshot_version):
+                    raise ValueError('代客訂課連結內容已變更，請重新確認金額')
+                cart_data, trusted_staff_price = _staff_checkout_cart(staff_link, cart_data)
             summary = calculate_cart_discount_summary(
                 cart_data,
                 tenant_client,
                 user=get_request_user_or_none(request),
                 contact_info=normalize_contact_info(request),
+                trusted_staff=trusted_staff_price,
                 discount_code=request.data.get('discount_code') or request.data.get('discountCode') or '',
             )
             _, _, rewards, loyalty = quote_reservation_rewards(
@@ -2538,6 +2656,7 @@ class CreateReservationAPI(APIView):
             cart_data = request.data.get('cart', [])
             staff_link_token = request.data.get('staff_link')
             staff_link = None
+            trusted_staff_price = False
             if staff_link_token:
                 # Hold writers and checkout must acquire the tenant before the link.
                 tenant_client = resolve_tenant_client(client_code)
@@ -2554,8 +2673,7 @@ class CreateReservationAPI(APIView):
                     }, status=409)
                 if not staff_link.is_available:
                     return Response({'code': 400, 'msg': '這個代客訂課連結已失效，請向工作人員索取新連結'}, status=400)
-                if staff_link.cart_snapshot and cart_data != public_staff_cart_snapshot(staff_link.cart_snapshot):
-                    return Response({'code': 400, 'msg': '代客訂課連結的課程內容已變更，請向工作人員索取新連結'}, status=400)
+                cart_data, trusted_staff_price = _staff_checkout_cart(staff_link, cart_data)
                 contact_info['staff_link_token'] = str(staff_link.token)
 
             if not cart_data:
@@ -2634,12 +2752,17 @@ class CreateReservationAPI(APIView):
                 user=request_user,
                 contact_info=contact_info,
                 discount_code=discount_code,
+                trusted_staff=trusted_staff_price,
             )
             if discount_code and discount_summary.get('discount_code_error'):
                 return Response({
                     'code': 400,
                     'msg': discount_summary['discount_code_error']
                 }, status=status.HTTP_400_BAD_REQUEST)
+
+            item_pricing = discount_summary.get('item_pricing') or []
+            if (item_pricing or trusted_staff_price) and len(item_pricing) != len(cart_data):
+                raise PriceCalculationError('無法核對每組課程價格，請重新試算')
 
             created_group_ids = []
             created_reservations = []
@@ -2670,6 +2793,7 @@ class CreateReservationAPI(APIView):
                     discount_amount=item_discount_amount,
                     applied_discounts=item_applied_discounts,
                     learner_choices=learner_choices[index],
+                    lesson_fee_snapshots=item_pricing[index].get('lesson_coach_fees') if item_pricing else None,
                 )
                 created_group_ids.append(group_id)
                 created_reservations.append(reservation)
@@ -2950,6 +3074,7 @@ class CreateReservationAPI(APIView):
             referral_user=staff_link.created_by if staff_link else None,
             source_ip=contact_info.get('source_ip'),
             source_country=contact_info.get('source_country', ''),
+            arrangement_tracked=True,
         )
 
         return group
@@ -2963,6 +3088,7 @@ class CreateReservationAPI(APIView):
         discount_amount=0,
         applied_discounts=None,
         learner_choices=None,
+        lesson_fee_snapshots=None,
     ):
         """創建單個預約組及其相關記錄"""
         group=self._create_order_group(user,item,tenant_client,contact_info)
@@ -2974,6 +3100,7 @@ class CreateReservationAPI(APIView):
             discount_amount=discount_amount,
             applied_discounts=applied_discounts or [],
             persist_bookings=True,
+            lesson_fee_snapshots=lesson_fee_snapshots,
         )
 
         if reservation.course_template and reservation.course_template.shared_class_enabled:
@@ -3028,7 +3155,8 @@ class CreateReservationAPI(APIView):
         reservation.save(update_fields=['shared_course_class'])
 
 
-    def _create_reservation(self, group, item, discount_amount=0, applied_discounts=None, *, persist_bookings=False):
+    def _create_reservation(self, group, item, discount_amount=0, applied_discounts=None, *,
+                            persist_bookings=False, lesson_fee_snapshots=None):
         """創建單個預約記錄"""
         from .models import Reservation
 
@@ -3121,6 +3249,8 @@ class CreateReservationAPI(APIView):
             course_template=course_template,
         )
 
+        if lesson_fee_snapshots is not None:
+            coach_fee = sum(fee['coach'] for fee in lesson_fee_snapshots)
         backend_total = course_fee + coach_fee + language_fee + equipment_fee
         applied_discounts = applied_discounts or []
         discount_amount = min(int(discount_amount or 0), backend_total)
@@ -3166,10 +3296,11 @@ class CreateReservationAPI(APIView):
         )
 
         if persist_bookings:
-            for course, lesson_fee in zip(item['courses'], course_fees):
-                self._create_booking(reservation, course, fee_snapshot={
-                    'course': lesson_fee, 'coach': coach_fee // len(course_fees),
-                })
+            coach_snapshots = lesson_fee_snapshots if lesson_fee_snapshots is not None else [
+                {'coach': coach_fee // len(course_fees)} for _ in course_fees
+            ]
+            for course, lesson_fee, coach_snapshot in zip(item['courses'], course_fees, coach_snapshots):
+                self._create_booking(reservation, course, fee_snapshot={'course': lesson_fee, **coach_snapshot})
         return reservation
 
     def _create_booking(self, reservation, course, *, fee_snapshot=None):
@@ -3249,6 +3380,20 @@ def member_visible_coach_name(reservation, bookings, today):
     return '安排中'
 
 
+def _member_equipment_assistance(reservation, course_bookings):
+    slot = reservation.equipment_assistance_time_slot
+    label = reservation.get_equipment_assistance_time_display()
+    if not reservation.equipment_assistance_time_label and slot and slot.start_time and slot.end_time:
+        label = f'{slot.start_time:%H:%M}–{slot.end_time:%H:%M}'
+    if not label:
+        return None
+
+    day_type = slot.day_type if slot else ''
+    offset = timedelta(days=1 if day_type == 'previous_day' else 0)
+    dates = sorted({(booking.date - offset).isoformat() for booking in course_bookings}) if slot else []
+    return {'label': label, 'day_type': day_type, 'dates': dates}
+
+
 class MemberCenterAPI(APIView):
     def get(self, request, client_code=None):
         if not request.user.is_authenticated:
@@ -3288,7 +3433,9 @@ class MemberCenterAPI(APIView):
         shared_student_counts = {}
         for group in groups:
             reservations = []
-            for reservation in group.reservations.live().exclude(status='deleted'):
+            for reservation in group.reservations.live().exclude(status='deleted').select_related(
+                'equipment_assistance_time_slot',
+            ):
                 shared_summary = None
                 shared = reservation.shared_course_class
                 if shared and shared.client_id == tenant.pk and reservation.status != 'cancelled':
@@ -3313,12 +3460,17 @@ class MemberCenterAPI(APIView):
                     'end_time': str(booking.end_time)[:5],
                     'is_scheduled': booking.is_scheduled,
                 } for booking in course_bookings]
+                equipment_label = reservation.get_equipment_display() if (reservation.equipment or '').strip() else ''
                 reservations.append({
                     'id': reservation.id,
                     'resort': reservation.resort.display_name if reservation.resort else '未指定',
                     'course_type': reservation.course_type.name if reservation.course_type else '',
                     'service_type': reservation.course_type.category.service_type if reservation.course_type else 'ski',
                     'course_template': reservation.course_template.name if reservation.course_template else '',
+                    'equipment_label': equipment_label,
+                    'equipment_assistance': (
+                        _member_equipment_assistance(reservation, course_bookings) if equipment_label else None
+                    ),
                     'coach': member_visible_coach_name(reservation, course_bookings, today),
                     'is_shared_class': reservation.shared_course_class_id is not None,
                     'is_preferred_coach': reservation.is_preferred_coach and reservation.shared_course_class_id is None,
@@ -3397,23 +3549,32 @@ class MemberCenterAPI(APIView):
                 'reservations': reservations,
             })
 
-        member_details = list(with_insurance_history(MemberDetail.objects.live().filter(
+        member_details = list(prefetch_member_origins(with_insurance_history(evidence_members().filter(
             Q(user=request.user) | Q(guardian=request.user),
             reservation__group__client=tenant,
         ).select_related(
             'reservation__group', 'reservation__resort', 'reservation__course_type__category',
             'reservation__course_template', 'reservation__preferred_coach', 'user',
-        ).prefetch_related('reservation__bookings').order_by(
+        ).order_by(
             '-reservation__group__created_at', 'reservation_id', 'id',
-        )))
+        ))))
         student_counts = {}
         student_numbers = {}
+        roster_reservation_ids = {member.reservation_id for member in member_details}
+        roster_reservation_ids.update(
+            origin.booking.reservation_id for member in member_details for origin in member.live_lesson_origins
+        )
         # Number seats across the whole course, not just the current viewer's visible learners.
-        for member_id, reservation_id in MemberDetail.objects.live().filter(
-            reservation_id__in={member.reservation_id for member in member_details},
+        for member_id, reservation_id in MemberDetail.all_objects.filter(
+            is_deleted=False, is_active=True, lesson_source__isnull=True,
+            reservation_id__in=roster_reservation_ids,
         ).order_by('reservation_id', 'id').values_list('id', 'reservation_id'):
             student_counts[reservation_id] = student_counts.get(reservation_id, 0) + 1
             student_numbers[member_id] = student_counts[reservation_id]
+        for member in member_details:
+            if member.lesson_source_id and member.live_lesson_origins:
+                logical_id = member.live_lesson_origins[0].logical_member_id
+                student_numbers[member.pk] = student_numbers.get(logical_id)
         from .waiver_signatures import current_signature_strokes
         signature_strokes = current_signature_strokes(member_details)
         experience_enabled = bool(member_details) and experience_assessment_enabled(tenant)
@@ -3423,12 +3584,17 @@ class MemberCenterAPI(APIView):
         ).values_list('member_record_id', flat=True)) if snowland_insurance else set()
         cutoff = insurance_cutoff_date(tenant) if member_details else None
         eligibility_by_member = {member.pk: member_insurance_eligibility(member) for member in member_details}
+        current_reservation_ids = {member.pk: sorted({row.booking.reservation_id for row in member.live_lesson_origins})
+                                   for member in member_details}
         pre_course_forms = [{
             'id': member.id,
             'insurance_cutoff_error': INSURANCE_CUTOFF_MESSAGE if insurance_intake_closed(member, cutoff) else '',
-            'reservation_id': member.reservation_id,
+            'reservation_id': current_reservation_ids[member.pk][0] if len(current_reservation_ids[member.pk]) == 1 else member.reservation_id,
+            'course_dates': [str(day) for day in evidence_dates(member)],
+            'original_reservation_id': member.reservation_id,
+            'lesson_origin_linked': bool(current_reservation_ids[member.pk]),
             'learner_id': member.learner_id,
-            'can_link_learner': member.reservation.status not in {'completed', 'cancelled', 'deleted'},
+            'can_link_learner': not current_reservation_ids[member.pk] and member.reservation.status not in {'completed', 'cancelled', 'deleted'},
             'student_number': student_numbers[member.id],
             'order_id': member.reservation.group_id,
             'order_number': member.reservation.group.order_number,
@@ -3452,6 +3618,7 @@ class MemberCenterAPI(APIView):
                 'insurance_eligibility': eligibility_by_member[member.pk][0],
                 'insurance_eligibility_reference_date': eligibility_by_member[member.pk][1],
             } if snowland_insurance else {}),
+            'insurance_form_version': form_version(member),
             'insurance_processing_status': (
                 'pending_review' if member.insurance_processing_status == 'ineligible' else member.insurance_processing_status
             ),
@@ -3488,14 +3655,19 @@ class MemberCenterAPI(APIView):
         } for member in member_details]
 
         participant_courses = {}
+        participant_seen = set()
         for member in member_details:
             reservation = member.reservation
+            if current_reservation_ids[member.pk] and len(current_reservation_ids[member.pk]) == 1:
+                reservation = Reservation.objects.live().get(pk=current_reservation_ids[member.pk][0])
             group = reservation.group
             if group.user_id == request.user.pk or reservation.status == 'deleted':
                 continue
             if reservation.pk not in participant_courses:
                 payment = group.payments.live().order_by('-created_at', '-pk').first()
-                course_bookings = sorted(reservation.bookings.live().all(), key=lambda item: (item.date, item.start_time, item.pk))
+                course_bookings = (list(evidence_bookings(member).order_by('date', 'start_time', 'pk'))
+                                   if current_reservation_ids[member.pk] else sorted(
+                                       reservation.bookings.live().all(), key=lambda item: (item.date, item.start_time, item.pk)))
                 participant_courses[reservation.pk] = {
                     'id': reservation.pk,
                     'resort': reservation.resort.display_name if reservation.resort else '雪場安排中',
@@ -3513,8 +3685,24 @@ class MemberCenterAPI(APIView):
                         'start_time': str(booking.start_time)[:5], 'end_time': str(booking.end_time)[:5],
                     } for booking in course_bookings],
                 }
-            participant_courses[reservation.pk]['student_names'].append(member.display_name)
-            participant_courses[reservation.pk]['student_count'] += 1
+            participant = participant_courses[reservation.pk]
+            if current_reservation_ids[member.pk]:
+                known = {row['id'] for row in participant['bookings']}
+                participant['bookings'].extend({
+                    'id': booking.pk, 'date': str(booking.date),
+                    'start_time': str(booking.start_time)[:5], 'end_time': str(booking.end_time)[:5],
+                } for booking in evidence_bookings(member) if booking.pk not in known)
+                participant['bookings'].sort(key=lambda row: (row['date'], row['start_time'], row['id']))
+                # Each pair is one logical place, although it keeps separate forms.
+                keys = {(reservation.pk, row.logical_member_id) for row in member.live_lesson_origins
+                        if row.booking.reservation_id == reservation.pk}
+                if keys - participant_seen:
+                    participant['student_names'].append(member.display_name)
+                    participant['student_count'] += len(keys - participant_seen)
+                    participant_seen.update(keys)
+            else:
+                participant['student_names'].append(member.display_name)
+                participant['student_count'] += 1
 
         evaluations = CourseEvaluation.objects.filter(
             Q(member__user=request.user) | Q(member__guardian=request.user),
@@ -3642,13 +3830,26 @@ class MemberCenterAPI(APIView):
 
         if action == 'update_pre_course_form':
             Client.objects.select_for_update().get(pk=tenant.pk)
-            member = MemberDetail.objects.live().select_for_update().filter(
+            places = evidence_members().filter(
                 Q(user=request.user) | Q(guardian=request.user),
                 id=request.data.get('member_id'),
                 reservation__group__client=tenant,
-            ).first()
+            )
+            group_id = places.values_list('reservation__group_id', flat=True).first()
+            if group_id:
+                lock_order(group_id)
+            # Read again under the locks: the place may have changed while this request waited.
+            member = places.filter(reservation__group_id=group_id).first() if group_id else None
             if not member:
                 return Response({'error': '找不到可填寫的學員資料'}, status=404)
+            submitted_form_version = request.data.get('insurance_form_version', 0)
+            if type(submitted_form_version) is not int or submitted_form_version != form_version(member):
+                return Response({'error': STALE_FORM}, status=409)
+            # Reject an unusable selection before the form or a signature is written.
+            try:
+                apply_to = selected_places(member, request.user, request.data.get('apply_to_member_ids'))
+            except ValueError as exc:
+                return Response({'error': str(exc)}, status=400)
 
             age_range = str(request.data.get('age_range') or '')
             valid_age_ranges = {value for value, _ in MemberDetail.AGE_CHOICES}
@@ -3914,6 +4115,9 @@ class MemberCenterAPI(APIView):
             member.snowboard_skills = snowboard_skills
             member.ski_skills = ski_skills
             member.insurance_data = insurance_data
+            for key in (PENDING_KEY, FORM_VERSION_KEY):
+                if key in (member.pre_course_answers or {}):
+                    answers_snapshot[key] = member.pre_course_answers[key]
             member.pre_course_answers = preserve_insurance_intake(member, answers_snapshot)
             member.waiver_signature = waiver_signature if waiver_agreed else ''
             member.waiver_document_version = waiver_document['version'] if waiver_agreed else ''
@@ -3930,6 +4134,7 @@ class MemberCenterAPI(APIView):
                 'waiver_document_version', 'waiver_document_snapshot', 'media_consent', 'waiver_resign_required',
             ]
             if document_changed:
+                member.pre_course_answers = record_insurance_processing(member, member.pre_course_answers, 'checking')
                 if member.insurance_processing_status == 'processing':
                     member.insurance_processing_status = 'checking'
                 member.insurance_processing_updated_at = timezone.now()
@@ -3938,8 +4143,13 @@ class MemberCenterAPI(APIView):
                     'insurance_processing_status', 'insurance_processing_updated_at', 'insurance_processing_updated_by',
                 ))
             member.save(update_fields=update_fields)
+            insurance_sync = sync_order_insurance(
+                member, request.user, apply_to, source_complete=insurance_complete,
+                guardian_id_required=uses_handwritten_form and snowland_insurance,
+            )
             return Response({
                 'message': '課前資料已儲存',
+                'insurance_sync': insurance_sync,
                 'insurance_completed': insurance_complete,
                 'waiver_completed': waiver_agreed,
                 **({'insurance_eligibility': eligibility, 'insurance_eligibility_reference_date': eligibility_date}
@@ -4096,7 +4306,7 @@ class ParticipantInvitationAPI(APIView):
 
 
 def member_notification_queryset(tenant, user):
-    member_groups = MemberDetail.objects.live().filter(
+    member_groups = evidence_members().filter(
         Q(user=user) | Q(guardian=user), reservation__group__client=tenant,
     ).exclude(reservation__status='deleted').values('reservation__group_id')
     return NotificationDelivery.objects.filter(
@@ -4146,6 +4356,16 @@ class MemberNotificationsAPI(APIView):
                         )
                     notice_active = visible_course.exists()
                     action_path = f'/membership/pre-course-forms?reservation={reminder_reservation}' if notice_active else ''
+                    if not notice_active:
+                        links = live_origins().filter(original_reservation_id=reminder_reservation, revision__group=group)
+                        if group.user_id != request.user.pk:
+                            links = links.filter(Q(original_member__user=request.user) | Q(original_member__guardian=request.user))
+                        linked_courses = set(links.values_list('booking__reservation_id', flat=True))
+                        if linked_courses:
+                            notice_active = True
+                            action_path = '/membership/pre-course-forms'
+                            if len(linked_courses) == 1:
+                                action_path += f'?reservation={next(iter(linked_courses))}'
                 if payload.get('amendment_notice'):
                     from .amendment_notifications import amendment_delivery_is_current
                     notice_active=amendment_delivery_is_current(delivery)

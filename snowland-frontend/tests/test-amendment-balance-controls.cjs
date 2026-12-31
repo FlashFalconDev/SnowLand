@@ -44,8 +44,13 @@ async function main(){
     assert.equal(ui.button('確認核對並留底').props.disabled,true)
   }
   ui=harness('src/admin/components/AmendmentBalancesPanel.tsx','BalanceReviewDialog',['QA依據',true,false,false,''],reviewProps,api)
+  assert.equal(ui.button('確認核對並留底').props.disabled,true,'Refund requires an explicit email choice')
+  const radio = value => ui.find(ui.render(),node=>node.type==='input'&&node.props.type==='radio'&&node.props.checked===value)
+  assert.equal(radio(true),null,'Neither email choice is selected on open')
+  ui.find(ui.render(),node=>node.type==='label'&&React.Children.toArray(node.props.children).includes('不寄')).props.children[0].props.onChange()
   await ui.button('確認核對並留底').props.onClick()
   assert.equal(actionCalls[0].confirmed,true);assert.equal(actionCalls[0].action,'confirm_refund')
+  assert.equal(actionCalls[0].send_customer_email,false)
   assert.equal(actionCalls[0].expected_updated_at,row.updated_at)
   const native={...row,settlement:{currency:'JPY',rate:'4.50000000',balance_amount:9000}}
   calls.length=0
@@ -53,10 +58,11 @@ async function main(){
   assert.match(JSON.stringify(ui.render()),/9,000/,'Member sees the native amount, not only TWD 2,000')
   await ui.find(ui.render(),node=>node.type==='form').props.onSubmit({preventDefault(){}})
   assert.equal(calls[0].currency,'JPY');assert.equal(calls[0].expected_amount,9000)
-  ui=harness('src/admin/components/AmendmentBalancesPanel.tsx','BalanceReviewDialog',['QA日幣依據',true,false,false,''],{...reviewProps,row:native},api)
+  ui=harness('src/admin/components/AmendmentBalancesPanel.tsx','BalanceReviewDialog',['QA日幣依據',true,false,false,'','','',true],{...reviewProps,row:native},api)
   assert.match(JSON.stringify(ui.render()),/9,000/,'Reviewer confirms the same native amount')
   await ui.button('確認核對並留底').props.onClick()
   assert.equal(actionCalls[1].currency,'JPY');assert.equal(actionCalls[1].expected_amount,9000)
+  assert.equal(actionCalls[1].send_customer_email,true)
   const waiverProps = {...reviewProps, action:'waive_topup'}
   ui = harness('src/admin/components/AmendmentBalancesPanel.tsx','BalanceReviewDialog',[' ',false,false,false,''],waiverProps,api)
   assert.equal(ui.button('確認折讓／免補').props.disabled,true)
@@ -66,6 +72,7 @@ async function main(){
   assert.equal(actionCalls[2].note,'QA 免補原因')
   assert.equal('confirmed' in actionCalls[2],false)
   assert.equal('external_reference' in actionCalls[2],false)
+  assert.equal('send_customer_email' in actionCalls[2],false)
   const workflowCalls=[]
   const workflowApi={ processAmendmentWorkflow: async(id,payload)=>{workflowCalls.push(payload);return{data:{id:row.id}}} }
   const requestProps={...reviewProps,action:'request_refund',row:{...native,status:'refund_due',balance_amount:-2000,settlement:{...native.settlement,balance_amount:-9000}}}
@@ -82,6 +89,23 @@ async function main(){
   await ui.button('記錄已在系統外退款').props.onClick()
   assert.equal(workflowCalls[1].external_reference,'QA-TXN')
   assert.equal(workflowCalls[1].confirmed,true)
+  assert.equal('send_customer_email' in workflowCalls[1],false)
+  ui=harness('src/admin/components/AmendmentBalancesPanel.tsx','BalanceReviewDialog',[],reviewProps,api)
+  assert.equal(ui.button('確認核對並留底').props.disabled,true)
+  assert.equal(radio(true),null,'A new refund dialog resets the choice')
+  const refundRetries=[]; let unknown=true
+  const retryApi={processAmendmentBalance:async(id,payload)=>{
+    refundRetries.push(payload)
+    if(unknown)throw new Error('QA connection lost')
+    return {data:{id:row.id},msg:'已留底'}
+  }}
+  ui=harness('src/admin/components/AmendmentBalancesPanel.tsx','BalanceReviewDialog',['QA依據',true,false,false,'','','',false],reviewProps,retryApi)
+  await ui.button('確認核對並留底').props.onClick()
+  assert.equal(ui.find(ui.render(),node=>node.type==='fieldset').props.disabled,true)
+  unknown=false
+  await ui.button('查詢／重試本次核對').props.onClick()
+  assert.equal(refundRetries[1].request_key,refundRetries[0].request_key)
+  assert.equal(refundRetries[1].send_customer_email,false)
   console.log('PASS actual member/staff balance controls: required fields, no paid claim on report, same retry key, acknowledged refresh error, explicit staff confirmation')
 }
 main().catch(error=>{console.error(error);process.exitCode=1})

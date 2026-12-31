@@ -46,6 +46,8 @@ export const fetchSiteContent = async (params?: {
   limit?: number
   include_ended?: boolean
   view?: 'cards'
+  gtm_preview?: 'unique-v1'
+  gtm_nonce?: string
   locale?: 'zh-Hant' | 'en' | 'ja'
 }): Promise<SiteContentItem[]> => {
   return api.get('/site-content/', { params })
@@ -153,6 +155,7 @@ export interface CalculatePriceParams {
 }
 
 export interface CalculatePriceResponse {
+  lesson_coach_fee_enabled?: boolean
   price: number
   course_fee?: number
   coach_fee?: number

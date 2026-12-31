@@ -29,3 +29,12 @@ export function groupMergeErrorMessage(error: unknown): string {
   const body = (error as { response?: { data?: { msg?: string } } })?.response?.data
   return body?.msg || '無法確認伺服器結果，請重新載入訂單確認後再操作，請勿連續重按。'
 }
+
+export function groupMemberEvidenceLabel(kind: string): string {
+  switch (kind) {
+    case 'insurance_document': return '原始證件與生日'
+    case 'learner_profile': return '學員檔案'
+    case 'current_place': return '同一原始名額（逐堂來源）'
+    default: return '未辨識的來源證據'
+  }
+}

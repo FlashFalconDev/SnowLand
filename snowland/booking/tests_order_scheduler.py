@@ -17,9 +17,10 @@ from Coursekit.models import CoursePricing, CourseTemplate
 from . import order_scheduler
 from .assessment import COACH_DRAFT_KEY
 from .models import (
-    Booking, CourseEvaluation, MemberDetail, NotificationDelivery, NotificationTemplate, OrderDiscountUsage, Payment, Reservation,
+    Booking, CourseEvaluation, LessonMemberOrigin, MemberDetail, NotificationDelivery, NotificationTemplate, OrderDiscountUsage, Payment, Reservation,
     ReservationGroup, StaffBookingLink,
 )
+from .operations import record_order_revision
 from .scheduler import assign_coachs
 from .schedule_publication import TAIPEI, visible_assignments
 from . import tests_advanced_booking_scope as checkout_fixtures
@@ -181,6 +182,21 @@ class OrderSchedulerTests(SchedulerOrders, TestCase):
         self.reservation_for([(DAYS[0] - timedelta(days=1), 7, 9)], coach=self.first, status='auto_assigned')
         self.assertTrue(assign_coachs([first, middle, last])[0])
         self.assertEqual(self.assignments(first), [(self.first.pk, True)] * 2 + [(self.second.pk, True)])
+
+    def test_reconciled_lessons_are_left_for_staff_instead_of_splitting(self):
+        target = self.request_with_split()
+        member = MemberDetail.objects.create(reservation=target, age_range='25-35y')
+        revision = record_order_revision(target.group, reason='QA reconciled')
+        for booking in target.bookings.all():
+            LessonMemberOrigin.objects.create(
+                revision=revision, booking=booking, logical_member=member, original_member=member,
+                original_reservation=target, evidence_kind='verified_identity',
+            )
+        success, _ = assign_coachs([target])
+        self.assertFalse(success)
+        self.assertEqual(target.group.reservations.live().count(), 1)
+        self.assertEqual(self.assignments(target), [(None, False)] * 3)
+        self.assertEqual(MemberDetail.objects.filter(reservation__group=target.group).count(), 1)
 
     def test_console_retries_a_failed_order_via_the_same_split(self):
         target = self.request_with_split()

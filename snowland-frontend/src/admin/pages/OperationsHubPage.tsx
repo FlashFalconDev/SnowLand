@@ -14,7 +14,7 @@ import {
   fetchInsuranceRecords, INSURANCE_PAGE_SIZE, exportInsuranceRecords, fetchInsuranceRecord, completeInsuranceRecord, fetchCoachEvaluations, saveInsuranceProcessing, type InsuranceProcessingStatus, type InsuranceRecord, type InsuranceRecordDetail, type PreCourseFormSnapshot,
   correctInsuranceDocument, fetchInsuranceDocumentNumber,
   fetchCourseUploadLimits, uploadCourseFile,
-  previewStaffBookingLink, updateStaffBookingLink, releaseStaffBookingLinkHold, type StaffBookingLink,
+  previewNewStaffBookingLink, previewStaffBookingLink, updateStaffBookingLink, deactivateStaffBookingLink, releaseStaffBookingLinkHold, type StaffBookingLink,
   confirmCoachCourseCompletion, fetchCoachCourseCompletion, saveEvaluationDisplayName, savePendingEvaluation,
   updateEvaluation, type Evaluation, type EvaluationDateFilters, type EvaluationPage, type PendingEvaluation,
 } from '../api/operations'
@@ -26,7 +26,8 @@ import { getStaffBookingDraftStore, useBookingStore } from '@/store/bookingStore
 import { useSiteLink } from '@/hooks/useSiteBasePath'
 import { invalidateAfterHoldChange } from './scheduleHolds'
 import ManualNotificationComposer from '../components/ManualNotificationComposer'
-import InsuranceCalendar, { groupInsuranceRows, insuranceDayOrders, insuranceOrderColor, insuranceVisibleOrders, InsuranceOrderHeader } from '../components/InsuranceCalendar'
+import InsuranceCalendar, { groupInsuranceRows, insuranceDayOrders, insuranceOrderColor, insuranceVisibleOrders, InsuranceOrderHeader, insuranceIsExtraDay } from '../components/InsuranceCalendar'
+import InsuranceExtraDays, { InsuranceSyncPending } from '../components/InsuranceExtraDays'
 import InsuranceReminderDialog from '../components/InsuranceReminderDialog'
 import InsuranceLedgerPanel from '../components/InsuranceLedgerPanel'
 import { useInsuranceRequestKey } from '../components/useInsuranceRequestKey'
@@ -149,8 +150,9 @@ function NotificationsPanel() {
   const { data: templates = [], isLoading } = useQuery({ queryKey: ['admin', 'notification-templates'], queryFn: fetchNotificationTemplates })
   const { data: courseTemplates = [], isLoading: coursesLoading, isError: coursesError } = useQuery({ queryKey: ['admin', 'notification-templates', 'course-options'], queryFn: fetchNotificationCourseOptions })
   const { data: deliveries = [] } = useQuery({ queryKey: ['admin', 'notification-deliveries'], queryFn: fetchNotificationDeliveries })
-  const emptyForm = () => ({ id: undefined as number | undefined, name: '', campus: selectedCampus, event: 'pre_course', channel: 'email', subject: '', body: '', days_before: '3', repeat_interval_days: '0', course_template_ids: [] as number[], is_active: true })
+  const emptyForm = () => ({ id: undefined as number | undefined, name: '', campus: selectedCampus, event: 'pre_course', channel: 'email', subject: '', body: '', days_before: '3', repeat_interval_days: '0', course_template_ids: [] as number[], show_order_number: false, show_customer_name: false, is_active: true })
   const [form, setForm] = useState(emptyForm)
+  const paymentFieldsApply = form.event === 'payment_confirmed' && form.channel === 'email'
   const repeatInvalid = form.event === 'missing_documents' && (!/^\d+$/.test(form.repeat_interval_days) || Number(form.repeat_interval_days) > 365)
   const sharedClassLinkMissing = form.event === 'shared_class_ready' && form.is_active && !form.body.includes('{payment_url}')
   const recipientHint = form.event === 'missing_documents'
@@ -158,9 +160,9 @@ function NotificationsPanel() {
     : ['pre_course', 'line_group'].includes(form.event)
       ? '通知訂購人，以及實際參加這堂課的已綁定學員或家長；同帳號、同 Email 或同 LINE 帳號不重複通知。'
       : '通知這筆訂單的主要聯絡人，不會把付款連結寄給同行學員。'
-  const save = useMutation({ mutationFn: () => saveNotificationTemplate({ ...form, campus: form.campus ? Number(form.campus) : null, days_before: immediateNotificationEvents.has(form.event) ? 0 : Number(form.days_before), repeat_interval_days: form.event === 'missing_documents' ? Number(form.repeat_interval_days) : 0 }), onSuccess: () => { qc.invalidateQueries({ queryKey: ['admin', 'notification-templates'] }); setForm(emptyForm()); notify.success('通知範本已儲存') }, onError: (e: any) => notify.error(e?.response?.data?.repeat_interval_days?.[0] || e?.response?.data?.body?.[0] || e?.response?.data?.channel?.[0] || e?.response?.data?.detail || e?.response?.data?.msg || '儲存失敗') })
+  const save = useMutation({ mutationFn: () => saveNotificationTemplate({ ...form, campus: form.campus ? Number(form.campus) : null, days_before: immediateNotificationEvents.has(form.event) ? 0 : Number(form.days_before), repeat_interval_days: form.event === 'missing_documents' ? Number(form.repeat_interval_days) : 0, show_order_number: paymentFieldsApply && form.show_order_number, show_customer_name: paymentFieldsApply && form.show_customer_name }), onSuccess: () => { qc.invalidateQueries({ queryKey: ['admin', 'notification-templates'] }); setForm(emptyForm()); notify.success('通知範本已儲存') }, onError: (e: any) => notify.error(e?.response?.data?.repeat_interval_days?.[0] || e?.response?.data?.show_order_number?.[0] || e?.response?.data?.show_customer_name?.[0] || e?.response?.data?.body?.[0] || e?.response?.data?.channel?.[0] || e?.response?.data?.detail || e?.response?.data?.msg || '儲存失敗') })
   const edit = (template: (typeof templates)[number]) => {
-    setForm({ id: template.id, name: template.name, campus: template.campus ? String(template.campus) : '', event: template.event, channel: template.channel, subject: template.subject, body: template.body, days_before: String(template.days_before), repeat_interval_days: String(template.repeat_interval_days || 0), course_template_ids: template.course_template_ids || [], is_active: template.is_active })
+    setForm({ id: template.id, name: template.name, campus: template.campus ? String(template.campus) : '', event: template.event, channel: template.channel, subject: template.subject, body: template.body, days_before: String(template.days_before), repeat_interval_days: String(template.repeat_interval_days || 0), course_template_ids: template.course_template_ids || [], show_order_number: !!template.show_order_number, show_customer_name: !!template.show_customer_name, is_active: template.is_active })
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
   const toggleCourse = (id: number) => setForm(current => ({ ...current, course_template_ids: current.course_template_ids.includes(id) ? current.course_template_ids.filter(value => value !== id) : [...current.course_template_ids, id] }))
@@ -179,6 +181,7 @@ function NotificationsPanel() {
       {immediateNotificationEvents.has(form.event) ? <p className="rounded-lg bg-blue-50 px-3 py-2 text-sm text-blue-800 dark:bg-blue-900/30 dark:text-blue-200">事件發生時立即排程，不需設定課前天數。{form.event === 'shared_class_ready' && '成班付款通知會寄給客人，內容必須包含專屬付款連結。'}</p> : <label className="block text-sm font-medium text-gray-900 dark:text-white">第一堂課前幾天發送<input className={`${inputClass} mt-1`} type="number" min="0" value={form.days_before} onChange={e => setForm({ ...form, days_before: e.target.value })} /><span className="mt-1 block text-xs font-normal text-gray-500 dark:text-gray-400">填 0 代表符合通知條件時立即排程。</span></label>}
       <label className="block text-sm font-medium text-gray-900 dark:text-white">通知主旨<input className={`${inputClass} mt-1`} placeholder="例如：上課提醒" value={form.subject} onChange={e => setForm({ ...form, subject: e.target.value })} /></label>
       <label className="block text-sm font-medium text-gray-900 dark:text-white">通知內容<textarea className={`${inputClass} mt-1 min-h-28`} value={form.body} onChange={e => setForm({ ...form, body: e.target.value })} /></label>
+      {paymentFieldsApply && <fieldset data-testid="payment-fields" className="rounded-lg border border-gray-200 p-3 dark:border-gray-600"><legend className="px-1 text-sm font-medium text-gray-900 dark:text-white">信件顯示欄位</legend><div className="space-y-2"><label className="flex items-center gap-2 text-sm text-gray-800 dark:text-gray-100"><input type="checkbox" className="accent-violet-600" checked={form.show_order_number} onChange={e => setForm({ ...form, show_order_number: e.target.checked })} />顯示訂單號碼</label><label className="flex items-center gap-2 text-sm text-gray-800 dark:text-gray-100"><input type="checkbox" className="accent-violet-600" checked={form.show_customer_name} onChange={e => setForm({ ...form, show_customer_name: e.target.checked })} />顯示姓名</label></div><p className="mt-2 text-xs text-gray-500 dark:text-gray-400">未勾選的欄位整列不顯示。姓名只在校方於該筆訂單逐筆確認「收件人本人姓名」後顯示；未確認、姓名或收件地址變動、有行政副本（BCC）、站內通知與非本人收件時會省略。</p></fieldset>}
       {form.event === 'shared_class_ready' && <div className="flex flex-wrap items-center gap-2 text-xs"><button type="button" onClick={() => setForm({ ...form, body: `${form.body}${form.body ? '\n' : ''}{payment_url}` })} disabled={form.body.includes('{payment_url}')} className="rounded border border-violet-500 px-2 py-1 font-medium text-violet-700 disabled:opacity-50 dark:text-violet-300">插入專屬付款連結</button>{sharedClassLinkMissing && <span role="alert" className="text-red-600 dark:text-red-300">請在內容加入專屬付款連結後才能啟用。</span>}</div>}
       {form.event === 'missing_documents' && <label className="block text-sm font-medium text-gray-900 dark:text-white">未完成時，每隔幾天再提醒<input className={`${inputClass} mt-1`} type="number" min="0" max="365" step="1" value={form.repeat_interval_days} onChange={e => setForm({ ...form, repeat_interval_days: e.target.value })} aria-invalid={repeatInvalid} /><span className={`mt-1 block text-xs font-normal ${repeatInvalid ? 'text-red-600 dark:text-red-300' : 'text-gray-500 dark:text-gray-400'}`}>{repeatInvalid ? '請填 0～365 的整數。' : Number(form.repeat_interval_days) ? `每隔 ${Number(form.repeat_interval_days)} 天提醒一次；資料補齊或課程取消後停止，上課日期過後不再提醒。不會補寄錯過的次數。` : '填 0 只提醒一次；填 1 代表每天、填 3 代表每三天。'}</span></label>}
       <label className="flex items-center gap-2 text-sm text-gray-800 dark:text-gray-100"><input type="checkbox" className="accent-violet-600" checked={form.is_active} onChange={e => setForm({ ...form, is_active: e.target.checked })} />啟用此範本</label>
@@ -662,6 +665,22 @@ function BookingLinksPanel() {
   const prepareUrl = `/${clientCode}/booking?staff_prepare=1`
   const useCart = editKey ? getStaffBookingDraftStore(clientCode, editKey) : useBookingStore
   const { cart, clearCart } = useCart()
+  type FeeOverride = NonNullable<StaffBookingLink['cart_snapshot'][number]['courses'][number]['coachFeeOverride']>
+  const [feeOverrides, setFeeOverrides] = useState<Record<string, FeeOverride | null>>({})
+  const feeKey = (group: StaffBookingLink['cart_snapshot'][number], course: typeof group.courses[number]) =>
+    JSON.stringify([clientCode, editKey, group.id, group.campusId, group.resort, group.coach,
+      course.courseTemplateId, course.date, course.timeSlotId, course.timeSlotStart, course.timeSlotEnd])
+  const pricedCart = useMemo(() => !Object.keys(feeOverrides).length ? cart : cart.map(group => ({
+    ...group,
+    courses: group.courses.map(course => {
+      const key = feeKey(group, course)
+      const decision = key in feeOverrides ? feeOverrides[key] : course.coachFeeOverride
+      return {...course, coachFeeOverride: decision ?? undefined}
+    }),
+  })), [cart, feeOverrides, clientCode, editKey])
+  const hasFees = pricedCart.some(group => group.courses.some(course => course.coachFeeOverride))
+  const missingFeeReason = pricedCart.some(group =>
+    group.courses.some(course => course.coachFeeOverride && !course.coachFeeOverride.reason.trim()))
   const { campuses, selectedCampus } = useScopedCampuses()
   const activeCampuses = campuses.filter(campus => campus.is_active)
   const linksKey = ['admin', 'staff-booking-links']
@@ -699,35 +718,45 @@ function BookingLinksPanel() {
       <li key={index}>{slot.template_name} · {slot.message_zh}</li>,
     )}</ul>
   </div>
-  const create = useMutation({
-    mutationFn: () => {
-      const expires = new Date(form.expires_at)
-      if (Number.isNaN(expires.getTime())) throw new Error('請選擇連結到期時間')
-      return createStaffBookingLink({
+  const newLinkData = () => {
+    const expires = new Date(form.expires_at)
+    if (Number.isNaN(expires.getTime())) throw new Error('請選擇連結到期時間')
+    return {
       campus: Number(form.campus), title: form.title, expires_at: expires.toISOString(),
-      cart_snapshot: cart, hold_capacity: holdChoice,
-      })
-    },
+      cart_snapshot: pricedCart, hold_capacity: holdChoice,
+    }
+  }
+  const previewNew = useMutation({
+    mutationFn: async () => ({cart: pricedCart, price: await previewNewStaffBookingLink(newLinkData())}),
+    onError: error => showLinkError(error, '試算失敗'),
+  })
+  const newQuote = previewNew.data?.cart === pricedCart ? previewNew.data.price : undefined
+  const create = useMutation({
+    mutationFn: () => createStaffBookingLink({
+      ...newLinkData(),
+      expected_quote: newQuote ? {subtotal: newQuote.subtotal, total: newQuote.total} : undefined,
+    }),
     onMutate: () => setConflicts([]),
     onSuccess: () => {
       invalidateAfterHoldChange(qc, linksKey)
       clearCart()
+      setFeeOverrides({})
       setHoldCapacity(true)
       setForm(current => ({ ...current, title: '' }))
       notify.success('已建立含課程明細的訂課連結')
     },
     onError: error => showLinkError(error, '建立連結失敗'),
   })
-  const editPayload = { cart_snapshot: cart, snapshot_version: editing?.snapshot_version ?? 0 }
+  const editPayload = { cart_snapshot: pricedCart, snapshot_version: editing?.snapshot_version ?? 0 }
   const showEditError = (error: unknown) => {
     showLinkError(error, '修改連結失敗')
     qc.invalidateQueries({ queryKey: linksKey })
   }
   const preview = useMutation({
-    mutationFn: async () => ({ cart, price: await previewStaffBookingLink(editing!.id, editPayload) }),
+    mutationFn: async () => ({ cart: pricedCart, price: await previewStaffBookingLink(editing!.id, editPayload) }),
     onError: showEditError,
   })
-  const quote = preview.data?.cart === cart ? preview.data.price : undefined
+  const quote = preview.data?.cart === pricedCart ? preview.data.price : undefined
   const update = useMutation({
     mutationFn: () => updateStaffBookingLink(editing!.id, { ...editPayload, hold_capacity: holdChoice }, quote!),
     onMutate: () => setConflicts([]),
@@ -765,6 +794,42 @@ function BookingLinksPanel() {
     <DisciplineBadge discipline={disciplineFromText(group.courseCategory)} />
     <span>{group.resortName} · {(group.courses || []).map(course => `${course.courseTemplateName} ${course.date}`).join('、')} · {group.peopleCount} 人</span>
   </li>
+  const feeEditor = data?.can_adjust_lesson_fee && pricedCart.length > 0 && (
+    <fieldset className="my-4 space-y-2 rounded-lg border border-gray-200 p-3 dark:border-gray-600">
+      <legend className="px-1 text-sm font-semibold">逐堂指定費</legend>
+      {pricedCart.flatMap(group => group.courses.map(course => {
+        const key = feeKey(group, course)
+        const decision = course.coachFeeOverride
+        return <div key={key} className="grid gap-2 sm:grid-cols-2">
+          <Field label={`${course.courseTemplateName} ${course.date} ${course.timeSlotStart ?? ''}`}>
+            <select className={inputClass} value={decision?.mode ?? 'inherit'} onChange={event => {
+              const mode = event.target.value
+              setFeeOverrides(previous => ({...previous, [key]: mode === 'charge' || mode === 'waive'
+                ? {mode, reason: decision?.reason ?? ''} : null}))
+            }}>
+              <option value="inherit">沿用</option>
+              <option value="charge">按規則收</option>
+              <option value="waive">免收</option>
+            </select>
+          </Field>
+          {decision && <Field label="逐堂調整原因">
+            <input className={inputClass} maxLength={1000} value={decision.reason} onChange={event => {
+              const reason = event.target.value
+              setFeeOverrides(previous => ({...previous, [key]: {...decision, reason}}))
+            }}/>
+          </Field>}
+        </div>
+      }))}
+    </fieldset>
+  )
+  const deactivate = useMutation({
+    mutationFn: deactivateStaffBookingLink,
+    onSuccess: () => {
+      invalidateAfterHoldChange(qc, linksKey)
+      notify.success('已停用訂課連結')
+    },
+    onError: error => showLinkError(error, '停用連結失敗'),
+  })
   const amount = (value: number) => `NT$ ${value.toLocaleString()}`
   const difference = (value: number) => `${value > 0 ? '+' : ''}${value.toLocaleString()}`
   const copy = async (url: string) => {
@@ -792,6 +857,7 @@ function BookingLinksPanel() {
           {cart.map(cartGroupLine)}
         </ul>
         {cart.length > 0 && !validEditCart && <p role="alert" className="mt-2 text-sm text-red-600">請選擇原校區且有課程的組別。</p>}
+        {feeEditor}
         {holdOption}
         {conflictList}
         {quote && <div role="status" className="mt-4 rounded-lg bg-gray-50 p-4 text-sm dark:bg-gray-900">
@@ -804,7 +870,7 @@ function BookingLinksPanel() {
         </div>}
         <div className="mt-4 flex flex-wrap items-center gap-2">
           <a href={editHref(editKey)} className="rounded-lg border border-violet-200 px-3 py-2 text-sm font-semibold text-violet-600">回選課畫面</a>
-          <button type="button" disabled={!validEditCart || preview.isPending || update.isPending} onClick={() => preview.mutate()} className="rounded-lg border border-violet-200 px-3 py-2 text-sm font-semibold text-violet-600 disabled:opacity-40">{preview.isPending ? '試算中…' : '試算金額'}</button>
+          <button type="button" disabled={!validEditCart || missingFeeReason || preview.isPending || update.isPending} onClick={() => preview.mutate()} className="rounded-lg border border-violet-200 px-3 py-2 text-sm font-semibold text-violet-600 disabled:opacity-40">{preview.isPending ? '試算中…' : '試算金額'}</button>
           <button type="button" disabled={!validEditCart || !quote || preview.isPending || update.isPending} onClick={() => update.mutate()} className="rounded-lg px-4 py-2 text-sm font-semibold text-white disabled:opacity-40" style={{ backgroundColor: PRIMARY }}>{update.isPending ? '儲存中…' : '儲存修改'}</button>
           <Link to={consoleUrl} onClick={clearCart} className="px-3 py-2 text-sm underline">取消修改</Link>
         </div>
@@ -820,12 +886,22 @@ function BookingLinksPanel() {
         {cart.length ? <><b>已選 {cart.length} 組課程</b><ul className="mt-2 space-y-1">{cart.map(cartGroupLine)}</ul></> : '尚未選課。按「先幫客人選課」，完成後回到此頁建立連結。'}
       </div>
       {cart.length > 0 && !cartCampusMatches && <p role="alert" className="mb-3 text-sm text-red-600">同一連結只能包含同一校區且有課程的組別，請回選課畫面調整。</p>}
+      {feeEditor}
       <div className="grid items-end gap-3 md:grid-cols-4">
         <Field label="訂單歸屬校區"><select className={inputClass} value={form.campus} onChange={e => setForm({ ...form, campus: e.target.value })}><option value="">請選校區</option>{activeCampuses.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
         <Field label="用途／客人名稱"><input className={inputClass} placeholder="例如：王小姐三日課" value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} /></Field>
         <Field label="連結失效時間"><input className={inputClass} type="datetime-local" value={form.expires_at} onChange={e => setForm({ ...form, expires_at: e.target.value })} /></Field>
-        <button disabled={!cartCampusMatches || Number(form.campus) !== selectedCartCampus || !form.title || create.isPending} onClick={() => create.mutate()} className="flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold text-white disabled:opacity-40" style={{ backgroundColor: PRIMARY }}><Plus size={16} />建立連結</button>
+        <button disabled={!cartCampusMatches || Number(form.campus) !== selectedCartCampus || !form.title || create.isPending || missingFeeReason || (hasFees && !newQuote)} onClick={() => create.mutate()} className="flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold text-white disabled:opacity-40" style={{ backgroundColor: PRIMARY }}><Plus size={16} />建立連結</button>
       </div>
+      {data?.can_adjust_lesson_fee && hasFees && <div className="mt-3 space-y-2">
+        <button type="button" className="min-h-11 rounded-lg border border-violet-300 px-4 text-sm font-semibold"
+          disabled={!cartCampusMatches || Number(form.campus) !== selectedCartCampus || !form.title || missingFeeReason || previewNew.isPending}
+          onClick={() => previewNew.mutate()}>試算逐堂指定費</button>
+        {newQuote && <div role="status" className="text-sm">
+          <StaffPriceGroups groups={newQuote.groups ?? []}/>
+          <p>整單試算 {amount(newQuote.total)}</p>
+        </div>}
+      </div>}
       {holdOption}
       {conflictList}
     </section>}
@@ -833,7 +909,8 @@ function BookingLinksPanel() {
       <div className="space-y-3">
         {rows.map(row => <div key={row.id} className="flex flex-col gap-3 rounded-lg border border-gray-100 p-4 dark:border-gray-700 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <b>{row.title}</b><p className="text-xs text-gray-500 dark:text-gray-400">{row.is_available ? '可使用' : '已失效'} · 到期 {new Date(row.expires_at).toLocaleString()}</p>
+            <b>{row.title}</b><p className="text-xs text-gray-500 dark:text-gray-400">{!row.is_active ? '已停用' : row.is_available ? '可使用' : '不可使用'} · 到期 {new Date(row.expires_at).toLocaleString()}</p>
+            {row.has_lesson_fee_snapshot && <p className="text-xs text-gray-500 dark:text-gray-400">含逐堂指定費快照</p>}
             {!!row.cart_snapshot?.length && <ul className="mt-1 space-y-0.5 text-sm text-gray-700 dark:text-gray-200">{row.cart_snapshot.map(cartGroupLine)}</ul>}
             {!!row.capacity_holds?.length && <details className="mt-2 text-sm">
               <summary className="cursor-pointer font-semibold text-violet-700 dark:text-violet-300">
@@ -849,6 +926,9 @@ function BookingLinksPanel() {
           <div className="flex flex-wrap gap-2">
             {row.can_edit && <a href={editHref(`${row.id}:${row.snapshot_version}`)} onClick={() => startEdit(row)} className="rounded-lg border border-violet-200 px-3 py-2 text-sm font-semibold text-violet-600">修改</a>}
             <button disabled={!row.is_available} onClick={() => copy(row.url)} className="rounded-lg border border-violet-200 px-3 py-2 text-sm font-semibold text-violet-600 disabled:opacity-40">複製連結</button>
+            {row.can_edit && <button type="button" disabled={deactivate.isPending} onClick={() => {
+              if (window.confirm('確定停用這個連結？客人將無法再使用，連結及快照會保留。')) deactivate.mutate(row.id)
+            }} className="min-h-11 rounded-lg border border-amber-300 px-3 py-2 text-sm font-semibold text-amber-800 dark:text-amber-200">停用連結</button>}
             {data?.can_release_hold && !!row.capacity_holds?.length && <button type="button" disabled={release.isPending} onClick={() => {
               if (window.confirm('確定釋放這個連結保留的名額？釋放後，其他客人可以預訂這些時段。')) release.mutate(row.id)
             }} className="min-h-11 rounded-lg border border-amber-300 px-3 py-2 text-sm font-semibold text-amber-800 disabled:opacity-40 dark:text-amber-200">釋放保留</button>}
@@ -971,9 +1051,10 @@ function InsurancePanel() {
       </div>
     </div>
     {isLoading ? <Loader2 aria-label="載入資料中" className="mt-4 animate-spin" /> : isError ? <div role="alert" className="mt-4 text-sm text-red-600 dark:text-red-400">{insuranceListError(error)}<button className="ml-3 min-h-11 underline" onClick={() => refetch()}>重新載入</button></div> : <>
-      <InsuranceCalendar counts={data?.calendar ?? {}} orderCount={selectedDate ? dayOrderIds.length + dayOnlyOrders.length : undefined} showIneligible={showIneligible} selectedDate={selectedDate} onSelect={date=>{setSelectedDate(date);setPage(1);setExpandedId(null)}} />
+      <InsuranceCalendar counts={data?.calendar ?? {}} orders={data?.orders ?? []} orderCount={selectedDate ? dayOrderIds.length + dayOnlyOrders.length : undefined} showIneligible={showIneligible} selectedDate={selectedDate} onSelect={date=>{setSelectedDate(date);setPage(1);setExpandedId(null)}} />
       <div className="mt-4 space-y-4">{groupInsuranceRows(visibleRows).map(group => <section key={group.key} className={`space-y-3 rounded-lg border border-l-4 border-gray-200 p-3 dark:border-gray-700 ${insuranceOrderColor(group.key)}`}>
         <InsuranceOrderHeader rows={group.rows} />
+        <InsuranceExtraDays order={data?.orders?.find(order => order.order_id === group.key)} canManage={data?.canManageExtraDays} />
         {group.rows.map(row => <div key={row.id} className="rounded-lg border border-gray-200 p-4 dark:border-gray-700">
         <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
           <div className="min-w-0"><b className="text-gray-900 dark:text-white">{row.member_name}</b><p className="break-words text-xs text-gray-500 dark:text-gray-400">{[row.sn || row.order_number, row.campus_name, row.course_dates.join('、')].filter(Boolean).join(' · ')}</p><p className="mt-2 text-xs text-gray-600 dark:text-gray-300">學員投保資料：{insuranceBlocked(row) ? '暫停收件' : row.insurance_id_needs_review ? '證件待核對' : row.insurance_requires_update ? '題目已更新，待補' : row.insurance_completed_at ? '已填寫／已確認' : '待補'}　聲明書：{row.waiver_requires_resign ? '需重新簽署（課程或文件已更新）' : row.waiver_completed_at ? '已完成／已確認' : '待補'}</p><p className="mt-2 flex flex-wrap items-center gap-2 text-xs text-gray-600 dark:text-gray-300"><span className={`rounded px-2 py-1 ${insuranceStatusColors[row.insurance_processing_status] ?? ''}`}><span className="sr-only">投保進度：</span>{insuranceStatusLabel(row.insurance_processing_status)}</span><InsuranceQualification row={row} /><span>投保金額：{row.insurance_premium_amount === null ? '尚未填寫' : `${row.insurance_premium_currency} ${row.insurance_premium_amount}`}</span></p></div>
@@ -987,12 +1068,14 @@ function InsurancePanel() {
           </div>
         </div>
         {row.insurance_cutoff_error && <p className="mt-2 text-xs text-amber-800 dark:text-amber-200">{row.insurance_cutoff_error}</p>}
+        <InsuranceSyncPending row={row} canResolve={data?.canManageExtraDays} />
         {!row.can_mark_complete && <p className="mt-3 text-xs text-gray-500 dark:text-gray-400">學員填寫資料與聲明書僅供查看，不能修改或標記完成。{canProcessInsurance(row) && '可在「查看資料」維護投保作業回報。'}</p>}
         {expandedId === row.id && <InsuranceDetail id={row.id} />}
       </div>)}
       </section>)}{currentPage === 1 && dayOnlyOrders.map(order => <section key={order.order_id} className={`space-y-2 rounded-lg border border-l-4 border-gray-200 p-3 dark:border-gray-700 ${insuranceOrderColor(order.order_id)}`}>
         <InsuranceOrderHeader order={order} />
-        <p className="text-xs text-gray-500 dark:text-gray-400">這天沒有符合目前篩選的學員資料，僅顯示整張訂單摘要。</p>
+        <InsuranceExtraDays order={order} canManage={data?.canManageExtraDays} />
+        <p className="text-xs text-gray-500 dark:text-gray-400">{insuranceIsExtraDay(order, selectedDate) ? '這天是加保日，僅顯示整張訂單摘要；清除日期篩選可查看學員名單，匯出 CSV 會包含此單學員。' : '這天沒有符合目前篩選的學員資料，僅顯示整張訂單摘要。'}</p>
       </section>)}{!visibleRows.length && !dayOnlyOrders.length && <Empty text={data?.baseTotal ? '找不到符合條件的學員。' : status === 'missing' ? '目前沒有待補的學員；可切換全部資料查看。' : '目前沒有符合完成狀態的學員資料。'} />}</div>
       {total > pageSize && <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-xs text-gray-500 dark:text-gray-400"><span>共 {total} 位，顯示第 {(currentPage - 1) * pageSize + 1}–{Math.min(currentPage * pageSize, total)} 位</span><div className="flex gap-2"><button disabled={currentPage === 1} onClick={() => { setPage(Math.max(currentPage - 1, 1)); setExpandedId(null) }} className="min-h-11 rounded-lg border border-gray-200 px-3 py-2 disabled:opacity-40 dark:border-gray-600">上一頁</button><span className="px-2 py-2">{currentPage} / {pageCount}</span><button disabled={currentPage === pageCount} onClick={() => { setPage(Math.min(currentPage + 1, pageCount)); setExpandedId(null) }} className="min-h-11 rounded-lg border border-gray-200 px-3 py-2 disabled:opacity-40 dark:border-gray-600">下一頁</button></div></div>}
     </>}
@@ -1199,6 +1282,7 @@ function InsuranceProcessingForm({ row }: { row: InsuranceRecordDetail }) {
   return <form onSubmit={event => { event.preventDefault(); if (changed && valid && !save.isPending) save.mutate() }} className="mt-5 rounded-lg border border-gray-200 p-4 dark:border-gray-600">
     <h3 className="font-semibold text-gray-900 dark:text-white">投保作業回報</h3>
     <p className="mt-2 break-words text-sm text-gray-700 dark:text-gray-200">適用上課日：{row.course_dates.join('、') || '無上課日'}</p>
+    {!!row.order_extra_days?.length && <p className="mt-1 break-words text-sm font-medium text-cyan-800 dark:text-cyan-200">加保日：{row.order_extra_days.map(item => item.note ? `${item.date}（${item.note}）` : item.date).join('、')}</p>}
     <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">同一筆學員紀錄的各個上課日共用這個進度，其他課程組各自回報。</p>
     <p className="mb-4 mt-1 text-xs text-gray-500 dark:text-gray-400">這是人工作業紀錄，不會向保險公司送件，也不會改動學員資料或聲明書。金額未知可留空，不會當作0元。</p>
     {row.insurance_id_needs_review && <p className="mb-3 text-sm text-amber-800 dark:text-amber-200">請先核對證件，才能標記已投保或登錄正保費。</p>}

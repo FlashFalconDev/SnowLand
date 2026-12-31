@@ -12,7 +12,7 @@
 
 在 repo 根目錄執行 `python tools/check_pr_migrations.py --base origin/main --pr-body-file <PR 說明檔>`，開進 `bot` 時改用 `--base origin/bot`。腳本以指定 base 與已提交 HEAD 的 merge base 比對，也可由 `PR_BODY` 提供 PR 內文。
 
-有 migration 時依 [PR 範本](../.github/pull_request_template.md) 填一行 `Migration：有`，並用項目符號逐支列出反引號包住的完整 repo 路徑與分級。既有 migration 改動或刪除、編號重複、可判定的相依分叉，以及漏填 PR 清單都會使檢查失敗。無法解析的相依性會提示人工核對。分級提示供審查參考，最終分級依實際 SQL 與證據。CI 的 `migration-check` 提供回報，分支保護的必過檢查沿用原本三項。
+有 migration 時依 [PR 範本](../.github/pull_request_template.md) 填一行 `Migration：有`，並用項目符號逐支列出反引號包住的完整 repo 路徑與分級。既有 migration 改動或刪除、編號重複、可判定的相依分叉，以及漏填 PR 清單都會使檢查失敗。已在不同分支套用的 booking 0061／0062 歷史檔案依原檔內容核對，可保留這兩組撞號。遷移圖仍須有單一末端。無法解析的相依性會提示人工核對。分級提示供審查參考，最終分級依實際 SQL 與證據。CI 的 `migration-check` 提供回報，分支保護的必過檢查沿用原本三項。
 
 ## 隔離 MySQL 前進、回退、再前進
 

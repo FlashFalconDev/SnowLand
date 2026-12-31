@@ -375,17 +375,24 @@ class CapacityRecheckTests(TestCase):
             self.assertEqual(response.data['conflicts'][0]['code'], 'full')
             self.assertEqual(self.counts(), (0, 0, 0, 0, 0, 0))
 
-    def test_checkout_counts_duplicate_lessons_once_only_when_they_share_a_reservation(self):
-        self.set_limit(1)
+    def test_checkout_rejects_duplicate_lessons_in_one_group_before_creating_rows(self):
+        self.set_limit(2)
         body = deepcopy(self.payload)
         body['cart'][0]['courses'] = [self.lesson, self.lesson]
-        response = self.api.post(self.url, body, format='json')
-        self.assertEqual(response.status_code, 409, response.data)
+        for url in (self.url, self.submit_url):
+            response = self.api.post(url, body, format='json')
+            self.assertEqual(response.status_code, 400, response.data)
+            self.assertEqual(self.counts(), (0, 0, 0, 0, 0, 0))
+
+    def test_checkout_still_counts_the_same_lesson_once_per_group(self):
+        self.set_limit(2)
+        body = deepcopy(self.payload)
+        body['cart'] = [{**body['cart'][0], 'courses': [self.lesson]} for _ in range(2)]
         response = self.api.post(self.submit_url, body, format='json')
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(Reservation.objects.count(), 1)
+        self.assertEqual(Reservation.objects.count(), 2)
         self.assertEqual(Booking.objects.count(), 2)
-        self.assertEqual(occupied_count(self.slot), 1)
+        self.assertEqual(occupied_count(self.slot), 2)
 
     def test_staff_selected_full_slot_does_not_consume_link(self):
         self.set_limit(1)

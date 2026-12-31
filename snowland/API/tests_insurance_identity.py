@@ -14,7 +14,7 @@ from API.tests_insurance_ledger import authenticated, premium_data
 from Client.models import Client, ModuleInfo, ModuleSetting
 from Control.models import TenantStaffMembership, TenantStaffPosition
 from Resorts.models import Campus
-from booking.admin import MemberDetailAdminForm
+from booking.admin import MemberDetailAdminForm, member_state_version
 from booking.insurance_cutoff import insurance_cutoff_date
 from booking.insurance_identity import insurance_id_valid
 from booking.insurance_ledger import append_entry
@@ -145,9 +145,19 @@ class InsuranceIdentityApiTests(InsuranceIdentityFixtures, TestCase):
             'reservation': self.member.reservation_id,
             'insurance_data': document_data(NATIONAL),
             'pre_course_answers': {'insurance_intake_started': True},
+            'loaded_state_version': member_state_version(self.member),
         })
         self.assertFalse(form.is_valid())
         self.assertIn('加保截止', str(form.non_field_errors()))
+
+    def test_member_can_save_and_edit_english_only_insured_name(self):
+        for name in ('Alex Example', 'Jamie Example'):
+            saved = self.site.post(MEMBER_URL, self.member_payload({'full_name': name}), format='json')
+            self.assertEqual(saved.status_code, 200, saved.data)
+            self.member.refresh_from_db()
+            self.assertEqual(self.member.insurance_data['full_name'], name)
+            form = self.site.get(MEMBER_URL).data['pre_course_forms'][0]
+            self.assertEqual(form['insurance_data']['full_name'], name)
 
     def test_member_can_save_blank_then_normalized_documents(self):
         draft = self.site.post(MEMBER_URL, self.member_payload(), format='json')
