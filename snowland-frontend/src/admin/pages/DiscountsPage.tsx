@@ -38,6 +38,7 @@ const emptyForm: DiscountCodeWriteData = {
   usage_limit: null,
   start_at: null,
   end_at: null,
+  lesson_date_ranges: [],
   is_active: true,
 }
 
@@ -321,6 +322,7 @@ function DiscountDrawer({
   const update = <K extends keyof DiscountCodeWriteData>(key: K, value: DiscountCodeWriteData[K]) => {
     setForm((prev) => ({ ...prev, [key]: value }))
   }
+  const lessonDateRanges = form.lesson_date_ranges ?? []
 
   const applyPreset = (preset: 'manual' | 'auto' | 'bundle') => {
     setForm((prev) => {
@@ -480,6 +482,33 @@ function DiscountDrawer({
             </Field>
           </div>
 
+          <fieldset className="space-y-3">
+            <legend className="text-sm font-medium text-gray-800 dark:text-gray-100">可用的上課日期</legend>
+            <p className="text-xs text-gray-500 dark:text-gray-400">可加多段，包含起訖當天。留空表示任何上課日期都可使用。</p>
+            {lessonDateRanges.map((range, index) => (
+              <div key={index} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-2">
+                <Field label={`第 ${index + 1} 段開始日期`}>
+                  <input type="date" required value={range.start} className={inputClass} onChange={event =>
+                    update('lesson_date_ranges', lessonDateRanges.map((row, position) =>
+                      position === index ? { ...row, start: event.target.value } : row))} />
+                </Field>
+                <Field label={`第 ${index + 1} 段結束日期`}>
+                  <input type="date" required min={range.start || undefined} value={range.end} className={inputClass} onChange={event =>
+                    update('lesson_date_ranges', lessonDateRanges.map((row, position) =>
+                      position === index ? { ...row, end: event.target.value } : row))} />
+                </Field>
+                <button type="button" aria-label={`移除第 ${index + 1} 段`} className="grid h-10 w-10 place-items-center rounded-lg text-gray-600 hover:bg-gray-100 dark:text-gray-200 dark:hover:bg-gray-800" onClick={() =>
+                  update('lesson_date_ranges', lessonDateRanges.filter((_, position) => position !== index))}>
+                  <Trash2 size={16} aria-hidden="true" />
+                </button>
+              </div>
+            ))}
+            <button type="button" className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-gray-300 px-3 text-sm dark:border-gray-600" onClick={() =>
+              update('lesson_date_ranges', [...lessonDateRanges, { start: '', end: '' }])}>
+              <Plus size={16} aria-hidden="true" />新增日期區間
+            </button>
+          </fieldset>
+
           <Field label="備註">
             <textarea value={form.description || ''} onChange={(e) => update('description', e.target.value)} className={`${inputClass} min-h-[96px]`} placeholder="內部備註或使用條件" />
           </Field>
@@ -572,6 +601,7 @@ function toForm(discount: DiscountCode): DiscountCodeWriteData {
     usage_limit: discount.usage_limit,
     start_at: discount.start_at,
     end_at: discount.end_at,
+    lesson_date_ranges: discount.lesson_date_ranges ?? [],
     is_active: discount.is_active,
   }
 }

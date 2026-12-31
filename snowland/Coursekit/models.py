@@ -344,6 +344,7 @@ class DiscountCode(models.Model):
     legacy_used_count = models.PositiveIntegerField(null=True, editable=False)
     start_at = models.DateTimeField(null=True, blank=True, verbose_name='開始時間')
     end_at = models.DateTimeField(null=True, blank=True, verbose_name='結束時間')
+    lesson_date_ranges = models.JSONField(default=list, null=True, blank=True, verbose_name='可用的上課日期')
     is_active = models.BooleanField(default=True, verbose_name='是否啟用')
     created_at = models.DateTimeField(auto_now_add=True, verbose_name='建立時間')
     updated_at = models.DateTimeField(auto_now=True, verbose_name='更新時間')

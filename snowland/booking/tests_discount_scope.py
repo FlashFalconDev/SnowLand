@@ -84,9 +84,9 @@ class CheckoutDiscountScopeTests(TestCase):
             'is_auto_apply': True, **overrides,
         })
 
-    def preview(self, *items, code=''):
+    def preview(self, *items, code='', locale='zh-TW'):
         response = self.api.post('/booking/snowland/api/discount-preview/', {
-            **self.payload, 'cart': items, 'discount_code': code,
+            **self.payload, 'cart': items, 'discount_code': code, 'checkout_locale': locale,
         }, format='json')
         self.assertEqual(response.status_code, 200, response.data)
         return response.data
@@ -115,6 +115,74 @@ class CheckoutDiscountScopeTests(TestCase):
         advanced = self.submit('super-schedule', self.ski, code='SL2627EB').reservations.get()
         self.assertEqual((without_coach['discount_total'], without_coach['total']), (1000, 10200))
         self.assertEqual((advanced.coach_fee, advanced.discount_amount, advanced.payment_amount), (0, 1000, 10200))
+
+    def date_from_today(self, days):
+        return (timezone.localdate() + timedelta(days=days)).isoformat()
+
+    def ski_on(self, *days):
+        return {**self.ski, 'courses': [{**self.ski['courses'][0], 'date': self.date_from_today(day)} for day in days]}
+
+    def lesson_range(self, start, end):
+        return {'start': self.date_from_today(start), 'end': self.date_from_today(end)}
+
+    def test_lesson_dates_include_all_four_boundaries_and_exclude_the_gap(self):
+        ranges = [self.lesson_range(20, 22), self.lesson_range(25, 28)]
+        self.rule('DATE-SKI', lesson_date_ranges=ranges)
+        preview = self.preview(self.ski_on(20, 22, 25, 28), code='DATE-SKI')
+        self.assertEqual(preview['discount_code_error'], '')
+        self.assertGreater(preview['discount_total'], 0)
+        for days in [(23,), (20, 23), (19, 25), (28, 29)]:
+            with self.subTest(days=days):
+                quote = self.preview(self.ski_on(*days), code='DATE-SKI')
+                self.assertEqual(quote['discount_total'], 0)
+                self.assertIn('分開下單', quote['discount_code_error'])
+                for period in ranges:
+                    self.assertIn(f"{period['start']}–{period['end']}", quote['discount_code_error'])
+
+    def test_lesson_date_error_is_localized_and_ignores_photography_for_ski_code(self):
+        self.rule('DATE-SKI', lesson_date_ranges=[self.lesson_range(21, 21)])
+        allowed = self.preview(self.ski_on(21), self.photo, code='DATE-SKI')
+        self.assertEqual(allowed['discount_code_error'], '')
+        self.assertEqual(allowed['item_discount_amounts'], [1000, 0])
+        for locale, instruction in [('en', 'separate order'), ('ja', '別々の注文'), ('zh-TW', '分開下單')]:
+            with self.subTest(locale=locale):
+                rejected = self.preview(self.ski_on(20), self.photo, code='DATE-SKI', locale=locale)
+                self.assertIn(instruction, rejected['discount_code_error'])
+                self.assertIn(self.date_from_today(21), rejected['discount_code_error'])
+
+    def test_regular_and_advanced_checkout_recheck_edited_lesson_ranges(self):
+        rule = self.rule('DATE-SKI', lesson_date_ranges=[self.lesson_range(20, 21)])
+        item = self.ski_on(20)
+        self.assertEqual(self.preview(item, code=rule.code)['discount_total'], 1000)
+        rule.lesson_date_ranges = [self.lesson_range(21, 21)]
+        rule.save(update_fields=['lesson_date_ranges'])
+        for endpoint in ('create-reservation', 'super-schedule'):
+            with self.subTest(endpoint=endpoint):
+                response = self.api.post(f'/booking/snowland/api/{endpoint}/', {
+                    **self.payload, 'cart': [item], 'discount_code': rule.code, 'checkout_locale': 'en',
+                }, format='json')
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertIn('separate order', response.data['msg'])
+        self.assertFalse(ReservationGroup.objects.exists())
+        advanced = self.submit('super-schedule', self.ski_on(21), code=rule.code)
+        self.assertEqual(advanced.reservations.get().discount_amount, 1000)
+
+    def test_out_of_range_auto_offer_is_skipped_without_blocking_checkout(self):
+        self.rule('AUTO-DATES', lesson_date_ranges=[self.lesson_range(20, 20)], is_auto_apply=True)
+        self.assertEqual(self.preview(self.ski_on(20))['discount_total'], 1000)
+        mixed = self.preview(self.ski_on(20, 21))
+        self.assertEqual((mixed['discount_total'], mixed['discount_code_error']), (0, ''))
+        order = self.submit('create-reservation', self.ski_on(21), code='')
+        self.assertEqual(order.reservations.get().discount_amount, 0)
+
+    def test_legacy_sql_null_and_empty_dates_quote_identical_amounts_per_line(self):
+        rule = self.rule('OLD-CODE', lesson_date_ranges=None)
+        cart = (self.ski_on(20, 23), self.photo)
+        legacy = self.preview(*cart, code=rule.code)
+        rule.lesson_date_ranges = []
+        rule.save(update_fields=['lesson_date_ranges'])
+        self.assertEqual(self.preview(*cart, code=rule.code), legacy)
+        self.assertEqual(legacy['item_discount_amounts'], [2000, 0])
 
     def test_jpy_checkout_converts_and_rounds_the_final_course_discount_total(self):
         self.rule('SL2627EB')

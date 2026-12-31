@@ -88,6 +88,69 @@ class OrderAmendmentQuoteTests(TestCase):
         self.assertEqual((quote['items'][0]['price_mode'], quote['new_total'], quote['difference_amount']),
                          ('preserve', 10000, 0))
 
+    def test_date_change_warns_about_original_discount_without_changing_quote_price(self):
+        self.reservation.discount_code = 'DATE-SKI, OTHER'
+        self.reservation.save(update_fields=['discount_code'])
+        rule = DiscountCode.objects.create(
+            client=self.tenant, code='DATE-SKI', discount_value=500,
+            lesson_date_ranges=[{'start': str(self.day), 'end': str(self.day)}],
+        )
+        draft = self.draft(number_of_people=1, equipment=self.reservation.equipment)
+        response = self.api.post(self.url, draft, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['data']['discount_date_warnings'], [])
+        draft['changes'][0]['courses'][0]['date'] = str(self.day + timedelta(days=1))
+        response = self.api.post(self.url, draft, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        warned = response.data['data']
+        self.assertEqual(warned['discount_date_warnings'], [{
+            'reservation_id': self.reservation.pk, 'codes': ['DATE-SKI'], 'discount_amount': 500,
+        }])
+        self.assertTrue(warned['quote_token'])
+        rule.lesson_date_ranges = []
+        rule.save(update_fields=['lesson_date_ranges'])
+        unrestricted = self.api.post(self.url, draft, format='json').data['data']
+        self.assertEqual(warned['breakdown'], unrestricted['breakdown'])
+        self.assertEqual(warned['difference_amount'], unrestricted['difference_amount'])
+        self.booking.refresh_from_db()
+        self.assertEqual(self.booking.date, self.day)
+
+    def test_order_discount_filter_matches_stacked_code_exactly_and_detail_keeps_code(self):
+        self.reservation.discount_code = 'AUTO, DATE-SKI, OTHER'
+        self.reservation.save(update_fields=['discount_code'])
+        Reservation.objects.create(group=self.group, discount_code='DATE-SKI')
+        other = ReservationGroup.objects.create(client=self.tenant, campus=self.campus_a)
+        Reservation.objects.create(group=other, discount_code='DATE-SKIER')
+        url = '/api/admin/snowland/orders/'
+        response = self.api.get(url, {'discount_code': ' date-ski ', 'page_size': 10})
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual([row['id'] for row in response.data['data']['list']], [self.group.pk])
+        self.assertEqual(response.data['data']['total'], 1)
+        detail = self.api.get(f'{url}{self.group.pk}/')
+        self.assertEqual(detail.status_code, 200, detail.data)
+        self.assertIn('AUTO, DATE-SKI, OTHER', [row['discount_code'] for row in detail.data['data']['reservations']])
+
+    def test_discount_admin_creates_updates_and_clears_inclusive_ranges(self):
+        url = '/api/admin/snowland/discount-codes/'
+        one_day = {'start': '2027-01-05', 'end': '2027-01-05'}
+        second = {'start': '2027-02-15', 'end': '2027-02-28'}
+        created = self.api.post(url, {
+            'code': 'DATE-ADMIN', 'discount_value': 500, 'is_auto_apply': True,
+            'lesson_date_ranges': [second, one_day],
+        }, format='json')
+        self.assertEqual(created.status_code, 201, created.data)
+        self.assertEqual(created.data['data']['lesson_date_ranges'], [one_day, second])
+        detail_url = f"{url}{created.data['data']['id']}/"
+        for invalid in [second, [{'start': '2027-02-29', 'end': '2027-02-28'}],
+                        [{'start': '2027-02-28', 'end': '2027-02-15'}], [{'start': second['start']}]]:
+            with self.subTest(invalid=invalid):
+                invalid_update = self.api.patch(detail_url, {'lesson_date_ranges': invalid}, format='json')
+                self.assertEqual(invalid_update.status_code, 400, invalid_update.data)
+        updated = self.api.patch(detail_url, {'name': '測試優惠'}, format='json')
+        self.assertEqual(updated.data['data']['lesson_date_ranges'], [one_day, second])
+        cleared = self.api.patch(detail_url, {'lesson_date_ranges': []}, format='json')
+        self.assertEqual(cleared.data['data']['lesson_date_ranges'], [])
+
     def two_lesson_draft(self):
         other_template = CourseTemplate.objects.create(course_type=self.template.course_type, name='QA另一堂原模板',
                                                        duration_hours=3, max_capacity=4)

@@ -14,7 +14,8 @@ from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 
 from Coach.models import Coach
-from Coursekit.models import CourseCategory, CoursePricing, CourseTemplate, SeasonSetting
+from Coursekit.models import CourseCategory, CoursePricing, CourseTemplate, DiscountCode, SeasonSetting
+from booking.discount_dates import lesson_dates_are_eligible
 from Resorts.models import EquipmentPricingTier, ResortFee
 from booking.assessment import UNSUBMITTED_COACH_DRAFT
 from booking.capacity import Slot, booking_slot, reschedule_capacity_conflicts
@@ -1079,6 +1080,43 @@ def amendment_closure_warnings(group, items):
             ):
                 warnings.append(f"{course['template_name']}：{closed_slot_message(day)}（{start:%H:%M}–{end:%H:%M}）")
     return list(dict.fromkeys(warnings))
+
+
+def amendment_discount_date_warnings(group, items):
+    from django.db.models.functions import Upper
+
+    discounted = {
+        pk: (code, amount) for pk, code, amount in group.reservations.live().filter(
+            pk__in=[item['reservation_id'] for item in items],
+        ).exclude(discount_code='').values_list('pk', 'discount_code', 'discount_amount')
+    }
+    if not discounted:
+        return []
+
+    codes_by_item = {
+        pk: [code.strip() for code in stored_codes.upper().split(', ')]
+        for pk, (stored_codes, _) in discounted.items()
+    }
+    codes = {code for item_codes in codes_by_item.values() for code in item_codes}
+    rules = dict(DiscountCode.objects.filter(client=group.client, lesson_date_ranges__isnull=False)
+                 .annotate(normalized_code=Upper('code')).filter(normalized_code__in=codes)
+                 .values_list('normalized_code', 'lesson_date_ranges'))
+    if not any(rules.values()):
+        return []
+
+    original_dates = dict(Booking.objects.live().filter(reservation_id__in=discounted).values_list('pk', 'date'))
+    warnings = []
+    for item in items:
+        pk = item['reservation_id']
+        changed_dates = {
+            course['date'] for course in item['courses'] if course['date'] != original_dates.get(course['booking_id'])
+        }
+        affected_codes = [code for code in codes_by_item.get(pk, [])
+                          if not lesson_dates_are_eligible(rules.get(code), changed_dates)]
+        if affected_codes:
+            _, amount = discounted[pk]
+            warnings.append({'reservation_id': pk, 'codes': affected_codes, 'discount_amount': amount})
+    return warnings
 
 
 def check_amendment_capacity(group, reservations, items):
