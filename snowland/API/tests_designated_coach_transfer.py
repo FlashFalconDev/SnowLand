@@ -331,6 +331,20 @@ class DesignatedCoachTransferTests(TransferFixture, TestCase):
         self.assertEqual(list(held_coach_slots(client_id=self.tenant.pk)), [])
         self.assertEqual(link.capacity_holds.filter(converted_at__isnull=False).count(), 2)
 
+    def test_checkout_reuses_the_order_after_changing_display_locale(self):
+        body = self.checkout_body()
+        body['cart'][0]['coach'] = 'any'
+        first = self.checkout({**body, 'checkout_locale': 'en'})
+        self.assertEqual(first.status_code, 200, first.data)
+        self.assertTrue(first.data['requires_payment'])
+
+        replay = self.checkout({**body, 'checkout_locale': 'ja'})
+        self.assertEqual(replay.status_code, 200, replay.data)
+        self.assertEqual(replay.data, first.data)
+        self.assertEqual(ReservationGroup.objects.count(), 2)
+        self.assertEqual(Payment.objects.count(), 1)
+        self.assertEqual(CheckoutSubmission.objects.count(), 1)
+
     def test_claimed_payment_notice_without_group_information_preserves_the_held_transfer(self):
         link = self.take_hold(cart=self.designated_cart())
         template = NotificationTemplate.objects.create(

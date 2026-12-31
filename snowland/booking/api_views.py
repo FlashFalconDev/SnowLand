@@ -2722,7 +2722,9 @@ class CreateReservationAPI(APIView):
         if not request_user.is_active:
             return Response({'msg': '會員帳號已停用，請重新登入'}, status=403)
 
-        content = {key: value for key, value in request.data.items() if key != 'checkout_request_id'}
+        content = {
+            key: value for key, value in request.data.items() if key not in ('checkout_request_id', 'checkout_locale')
+        }
         digest = sha256(json.dumps(
             content, cls=DjangoJSONEncoder, sort_keys=True, separators=(',', ':'), ensure_ascii=False,
         ).encode()).hexdigest()

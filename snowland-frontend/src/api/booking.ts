@@ -326,7 +326,8 @@ let checkoutAttempt: { digest: string; id: string } | undefined
 
 export async function checkoutRequestId(data: CreateReservationParams): Promise<string | undefined> {
   if (!globalThis.crypto?.subtle || !globalThis.crypto.randomUUID) return undefined
-  const bytes = new TextEncoder().encode(JSON.stringify(data))
+  const { checkout_locale: _locale, ...content } = data
+  const bytes = new TextEncoder().encode(JSON.stringify(content))
   const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
     byte => byte.toString(16).padStart(2, '0')).join('')
   try {
