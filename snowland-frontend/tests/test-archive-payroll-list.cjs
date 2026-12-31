@@ -33,7 +33,7 @@ function render(statements) {
     fetchPayrollCoaches: noOp, fetchPayrollStatements: noOp,
     payrollMonthRange: () => ({ first: '2026-10-01', last: '2026-10-31' }),
     useState: initial => [state++ === 1 ? statement.id : initial, noOp],
-    useRef: () => ({ current: null }), useEffect: noOp, useMutation: () => ({}),
+    useRef: () => ({ current: null }), useEffect: noOp, useMutation: () => ({}), useAdminDialog: () => ({ current: null }),
     useMemo: get => get(),
     Field: ({ children }) => children, Empty: ({ text }) => text,
     PayrollSettlementPanel: emptyComponent, PayrollReviewActions: emptyComponent,

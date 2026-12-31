@@ -111,6 +111,39 @@ class AmendmentCoachConflictTests(TestCase):
             'end_time': '12:00:00', 'reason_codes': ['outside_employment'],
         }])
 
+    def test_people_change_warns_about_departed_designated_coach_only_for_unassigned_lesson(self):
+        coach = self.coach(self.resort_a)
+        coach.employment_end = self.day - timedelta(days=1)
+        coach.save(update_fields=['employment_end'])
+        self.reservation.is_preferred_coach = True
+        self.reservation.preferred_coach = coach
+        self.reservation.save(update_fields=['is_preferred_coach', 'preferred_coach'])
+        self.booking.is_scheduled = False
+        self.booking.save(update_fields=['is_scheduled'])
+        draft = self.draft(resort_id=self.resort_a.pk, is_preferred_coach=True, preferred_coach_id=coach.pk)
+
+        availability = self.preview(draft)['items'][0]['coach_availability']
+        self.assertTrue(availability['blocked'])
+        self.assertIn(coach.name, availability['message'])
+        self.assertIn(str(self.day), availability['message'])
+        self.assertIn('改為不指定', availability['message'])
+        self.assertEqual(availability['coach_conflicts'][0]['reason_codes'], ['outside_employment'])
+
+        self.booking.is_scheduled = True
+        self.booking.save(update_fields=['is_scheduled'])
+        self.assertIsNone(self.preview(draft)['items'][0]['coach_availability'])
+
+    def test_amendment_editor_includes_employment_dates_for_the_designated_coach(self):
+        coach = self.coach(self.resort_a)
+        coach.employment_end = self.day - timedelta(days=1)
+        coach.save(update_fields=['employment_end'])
+        response = self.api.get(self.url.replace('amendment-quote/', 'amendment-options/'))
+        self.assertEqual(response.status_code, 200, response.data)
+        options = response.data['data']['items'][0]['coaches']
+        option = next(item for item in options if item['id'] == coach.pk)
+        self.assertIsNone(option['employment_start'])
+        self.assertEqual(str(option['employment_end']), str(coach.employment_end))
+
     def test_cross_resort_preview_and_confirmation_report_new_leave(self):
         coach = self.coach(self.target)
         draft = self.draft(reprice_resort=True, is_preferred_coach=True, preferred_coach_id=coach.pk)

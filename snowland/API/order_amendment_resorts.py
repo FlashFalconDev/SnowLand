@@ -109,7 +109,7 @@ def choose_move_coach(group, reservation, resort, templates, courses, *, specifi
     for coach in candidates:
         if can_assign_all_bookings(proposed, coach.pk, busy):
             return coach
-    message = '目標雪場沒有符合全部堂次的可排教練，請核對教練資格、休假與時段占用'
+    message = '目標雪場沒有符合全部堂次的可排教練，請核對教練資格、到離職日期、休假與時段占用'
     if specified_coach and candidates:
         slots = [course_slot(course) for course in courses]
         days = [slot[0] for slot in slots]

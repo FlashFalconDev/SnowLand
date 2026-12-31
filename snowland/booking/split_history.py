@@ -2,38 +2,38 @@
 
 import json
 
-from django.contrib.admin.models import CHANGE, LogEntry
-from django.contrib.contenttypes.models import ContentType
-
-from .models import OrderRevision, Reservation
+from .models import OrderRevision
 
 
 SPLIT_AUDIT_PREFIX = '依目前堂次拆組／代班 '
-SPLIT_AMENDMENT_MESSAGE = '這張單拆過組，暫時不能在這裡換指定教練或買退裝備協助，請聯絡系統人員處理。其他修改可以照做。'
+SPLIT_AMENDMENT_MESSAGE = (
+    '這張單拆過組，暫時不能在這裡換指定教練或買退裝備協助。'
+    '已有裝備協助時段的拆組單也暫時不能更換雪場。請聯絡系統人員處理，其他修改可以照做。'
+)
 PAID_ASSISTANCE = 'purchaseAssistanceTime'
 
 
 def was_manually_split(group):
-    # Earlier splits already wrote the matching structured revision and admin log.
-    # Keep looking at the original revision after groups are merged or deleted.
-    reasons = OrderRevision.all_objects.filter(
+    # The saved version still records the split after groups merge or its author leaves.
+    revisions = OrderRevision.all_objects.filter(
         group=group, change_type='modify', reason__startswith=SPLIT_AUDIT_PREFIX,
-    ).values_list('reason', flat=True)
-    for reason in reasons:
+    ).values_list('reason', 'snapshot')
+    for reason, snapshot in revisions:
         try:
             audit = json.loads(reason[len(SPLIT_AUDIT_PREFIX):])
         except ValueError:
             continue
-        if (not isinstance(audit, dict) or type(audit.get('new_reservation_id')) is not int
-                or not audit.get('moved_booking_ids')):
+        if not isinstance(audit, dict):
             continue
-        new_reservation_id = audit['new_reservation_id']
-        if not Reservation.all_objects.filter(group=group, pk=new_reservation_id).exists():
+        source_id, target_id = audit.get('source_reservation_id'), audit.get('new_reservation_id')
+        retained, moved = audit.get('retained_booking_ids'), audit.get('moved_booking_ids')
+        if (type(source_id) is not int or type(target_id) is not int or source_id == target_id
+                or not all(isinstance(ids, list) and ids and all(type(pk) is int for pk in ids)
+                           for ids in (retained, moved))):
             continue
-        if LogEntry.objects.filter(
-            content_type=ContentType.objects.get_for_model(Reservation),
-            action_flag=CHANGE, object_id=str(new_reservation_id), change_message__startswith=reason,
-        ).exists():
+        bookings = {row['id']: {booking['id'] for booking in row['bookings']}
+                    for row in snapshot.get('reservations', []) if row['id'] in (source_id, target_id)}
+        if bookings.get(source_id) == set(retained) and bookings.get(target_id) == set(moved):
             return True
     return False
 

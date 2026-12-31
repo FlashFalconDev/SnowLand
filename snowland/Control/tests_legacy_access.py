@@ -170,10 +170,10 @@ class LegacyPaymentStatusTests(TestCase):
         self.assertIsNone(reservation.preferred_coach_id)
 
     def test_legacy_save_and_schedule_cannot_replace_a_split_orders_designated_coach(self):
-        from django.contrib.admin.models import CHANGE, LogEntry
-        from django.contrib.contenttypes.models import ContentType
+        import json
+
         from Coach.models import Coach
-        from booking.models import Reservation
+        from booking.models import Booking, Reservation
         from booking.operations import record_order_revision
         from booking.split_history import SPLIT_AMENDMENT_MESSAGE, SPLIT_AUDIT_PREFIX
 
@@ -181,10 +181,15 @@ class LegacyPaymentStatusTests(TestCase):
         replacement = Coach.objects.create(client=self.client_row)
         reservation = Reservation.objects.create(group=self.group, is_preferred_coach=True, preferred_coach=original)
         child = Reservation.objects.create(group=self.group, is_preferred_coach=True, preferred_coach=original)
-        reason = SPLIT_AUDIT_PREFIX + f'{{"new_reservation_id":{child.pk}, "moved_booking_ids":[1]}}'
+        retained = Booking.objects.create(reservation=reservation, date=date(2027, 1, 11),
+                                         start_time=time(9), end_time=time(13))
+        moved = Booking.objects.create(reservation=child, date=date(2027, 1, 12),
+                                      start_time=time(9), end_time=time(13))
+        reason = SPLIT_AUDIT_PREFIX + json.dumps({
+            'source_reservation_id': reservation.pk, 'new_reservation_id': child.pk,
+            'retained_booking_ids': [retained.pk], 'moved_booking_ids': [moved.pk],
+        })
         record_order_revision(self.group, user=self.user, reason=reason)
-        LogEntry.objects.create(user=self.user, content_type=ContentType.objects.get_for_model(Reservation),
-                                object_id=str(child.pk), action_flag=CHANGE, change_message=reason)
 
         for action in ('save', 'schedule'):
             with self.subTest(action=action):

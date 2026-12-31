@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import type { ScheduleBooking, ScheduleCalendarData, ScheduleLeave } from '../api/schedule'
 import { DISCIPLINE_LABEL, DisciplineBadge, toDiscipline } from '../components/DisciplineBadge'
 import { getOrderDayBadge, ORDER_DAY_BADGE_CLASS } from './scheduleOrderDays'
@@ -10,22 +11,93 @@ export function getCoachScheduleRows(coaches: ScheduleCalendarData['coaches'], b
   const rows = new Map(coaches.map(coach => [`coach-${coach.id}`, { key: `coach-${coach.id}`, id: coach.id as number | null, name: coach.name || `教練 #${coach.id}` }]))
   for (const booking of bookings) {
     const key = booking.coach_id ? `coach-${booking.coach_id}` : 'unassigned'
-    if (!rows.has(key)) rows.set(key, { key, id: booking.coach_id || null, name: booking.coach_name || '未排教練' })
+    const name = booking.coach_id ? booking.coach_name || `教練 #${booking.coach_id}` : '未排教練'
+    if (!rows.has(key)) rows.set(key, { key, id: booking.coach_id || null, name })
   }
   return Array.from(rows.values()).filter(row => !coachFilter || row.name === coachFilter)
 }
 
-export default function CoachScheduleTable({ coaches, leaves, bookings, days, coachFilter, isOutsideWindow, onOpenOrder, onSelectDate }: {
+type ScheduleTableProps = {
   coaches: ScheduleCalendarData['coaches']; leaves: ScheduleLeave[]; bookings: ScheduleBooking[]
+  periodBookings?: ScheduleBooking[]
   days: Array<{ date: Date; dateStr: string }>; coachFilter: string
   isOutsideWindow: (date: string) => boolean; onOpenOrder: (booking: ScheduleBooking) => void; onSelectDate: (date: string) => void
-}) {
-  const rows = getCoachScheduleRows(coaches, bookings, coachFilter)
+}
+
+export function CoachScheduleWithVisibility({ preferenceKey, ...props }: ScheduleTableProps & { preferenceKey?: string }) {
+  const [hiddenCoachIds, setHiddenCoachIds] = useState<number[]>(() => {
+    if (!preferenceKey) return []
+    try {
+      const saved: unknown = JSON.parse(localStorage.getItem(preferenceKey) || '[]')
+      return Array.isArray(saved) ? saved.filter(id => Number.isInteger(id) && id > 0) : []
+    } catch {
+      return []
+    }
+  })
+  const saveVisibility = (ids: number[]) => {
+    setHiddenCoachIds(ids)
+    if (!preferenceKey) return
+    try {
+      if (ids.length) localStorage.setItem(preferenceKey, JSON.stringify(ids))
+      else localStorage.removeItem(preferenceKey)
+    } catch {
+      // The current view remains usable when browser storage is unavailable.
+    }
+  }
+  return <CoachScheduleTable {...props} hiddenCoachIds={hiddenCoachIds} onHiddenCoachIdsChange={saveVisibility} />
+}
+
+export default function CoachScheduleTable({
+  coaches, leaves, bookings, periodBookings = bookings, days, coachFilter, isOutsideWindow, onOpenOrder, onSelectDate,
+  hiddenCoachIds = [], onHiddenCoachIdsChange,
+}: ScheduleTableProps & { hiddenCoachIds?: number[]; onHiddenCoachIdsChange?: (ids: number[]) => void }) {
+  const dates = new Set(days.filter(day => !isOutsideWindow(day.dateStr)).map(day => day.dateStr))
+  const periodEvents = periodBookings.filter(booking => dates.has(booking.date))
+  const bookedCoaches = new Set(periodEvents.map(booking => booking.coach_id))
+  const roster = getCoachScheduleRows(coaches, periodEvents, '').filter(
+    (row): row is typeof row & { id: number } => row.id !== null,
+  )
+  const hidden = new Set(hiddenCoachIds)
+  const hiddenRows = roster.filter(row => hidden.has(row.id))
+  const hiddenBookedCount = hiddenRows.filter(row => bookedCoaches.has(row.id)).length
+  const hiddenMatches = new Set(hiddenRows.filter(row => row.name === coachFilter).map(row => row.id))
+  const rows = [...roster.filter(row => !hidden.has(row.id) && (!coachFilter || row.name === coachFilter)),
+    { key: 'unassigned', id: null, name: '未排教練' }]
+  const nameCounts = new Map<string, number>()
+  for (const row of roster) nameCounts.set(row.name, (nameCounts.get(row.name) ?? 0) + 1)
   return <>
     <p className="border-b border-gray-200 px-4 py-3 text-xs leading-6 text-gray-600 dark:border-gray-700 dark:text-gray-300">
       固定左欄找教練、上欄找日期，可左右捲動。橘色「指定」與一般課程分色；請假只顯示已核准日期。雪場篩選只篩課程，不隱藏請假；「未排課」不代表可接課。
     </p>
-    {rows.length === 0 ? <p className="p-8 text-center text-sm text-gray-500 dark:text-gray-400">目前範圍沒有教練或排課資料。</p> :
+    {onHiddenCoachIdsChange && <div className="space-y-2 border-b border-gray-200 px-4 py-2 text-sm dark:border-gray-700">
+      <div className="flex flex-wrap items-center gap-x-3">
+        <p role="status" className={hiddenBookedCount ? 'font-medium text-amber-800 dark:text-amber-300' : 'text-gray-700 dark:text-gray-300'}>
+          已隱藏 {hiddenRows.length} 位，其中 {hiddenBookedCount} 位這段期間有課
+        </p>
+        <button type="button" disabled={!hiddenCoachIds.length} onClick={() => onHiddenCoachIdsChange([])}
+          className="min-h-11 rounded-lg px-2 font-medium text-violet-700 hover:bg-violet-50 disabled:opacity-50 dark:text-violet-300 dark:hover:bg-violet-950">
+          全部顯示
+        </button>
+      </div>
+      {coachFilter && hiddenMatches.size > 0 && <div className="flex flex-wrap items-center gap-x-3 text-amber-800 dark:text-amber-300">
+        <p role="status">{hiddenMatches.size === 1 ? '這位教練目前隱藏' : `有 ${hiddenMatches.size} 位同名教練目前隱藏`}</p>
+        <button type="button" onClick={() => onHiddenCoachIdsChange(hiddenCoachIds.filter(id => !hiddenMatches.has(id)))}
+          className="min-h-11 rounded-lg px-2 font-medium text-violet-700 hover:bg-violet-50 dark:text-violet-300 dark:hover:bg-violet-950">
+          顯示篩選的教練
+        </button>
+      </div>}
+      {roster.length > 0 && <details>
+        <summary className="cursor-pointer rounded-lg py-2 font-medium text-gray-900 dark:text-white">選擇要顯示的教練</summary>
+        <div className="flex max-h-48 flex-wrap gap-x-4 overflow-y-auto">
+          {roster.map(row => <label key={row.key} className="flex min-h-11 cursor-pointer items-center gap-2 text-gray-900 dark:text-white">
+            <input type="checkbox" className="h-4 w-4 accent-violet-600" checked={!hidden.has(row.id)}
+              onChange={event => onHiddenCoachIdsChange(event.target.checked
+                ? hiddenCoachIds.filter(id => id !== row.id) : [...hiddenCoachIds, row.id])} />
+            {row.name}{(nameCounts.get(row.name) ?? 0) > 1 ? ` (#${row.id})` : ''}
+          </label>)}
+        </div>
+      </details>}
+    </div>}
       <div role="region" aria-label="教練排班表，可左右捲動" tabIndex={0} className="max-h-[70vh] max-w-full overflow-auto focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-500">
         <table className="w-full border-separate border-spacing-0 text-sm" style={{ minWidth: 128 + days.length * 168 }}>
           <caption className="sr-only">教練與日期排班；空白不代表可接課，點課程查看訂單。</caption>
@@ -40,7 +112,7 @@ export default function CoachScheduleTable({ coaches, leaves, bookings, days, co
           </thead>
           <tbody>{rows.map(row => <tr key={row.key}>
             <th scope="row" className="sticky left-0 z-10 max-w-32 break-words border-b border-r border-gray-200 bg-white p-3 text-left align-top font-semibold text-gray-900 dark:border-gray-700 dark:bg-gray-800 dark:text-white">
-              {row.name}{rows.filter(other => other.name === row.name).length > 1 && <span className="block text-xs font-normal text-gray-500 dark:text-gray-400">#{row.id}</span>}
+              {row.name}{row.id !== null && (nameCounts.get(row.name) ?? 0) > 1 && <span className="block text-xs font-normal text-gray-500 dark:text-gray-400">#{row.id}</span>}
             </th>
             {days.map(day => {
               const outside = isOutsideWindow(day.dateStr)
@@ -81,6 +153,6 @@ export default function CoachScheduleTable({ coaches, leaves, bookings, days, co
             })}
           </tr>)}</tbody>
         </table>
-      </div>}
+      </div>
   </>
 }

@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path'), Module = require('node:module'), vm = require('node:vm')
+const test = require('node:test')
 const root = path.resolve(__dirname, '..'), req = Module.createRequire(path.join(root, 'package.json'))
 const React = req('react'), { renderToStaticMarkup } = req('react-dom/server'), ts = req('typescript')
 function loadPageModule(name, imports = {}) {
@@ -33,10 +34,55 @@ assert.ok(hidden.includes('超出可查看期間')); assert.ok(!hidden.includes(
 const filtered = renderToStaticMarkup(coachTable.default({ ...props, coachFilter: '無課教練' }))
 assert.ok(!filtered.includes('單板四小時')); assert.ok(!filtered.includes('休假（已核准）'))
 const empty = renderToStaticMarkup(coachTable.default({ ...props, bookings: [], coaches: [], leaves: [] }))
-assert.ok(empty.includes('目前範圍沒有教練或排課資料'))
+assert.ok(empty.includes('未排教練'))
 const plain = renderToStaticMarkup(coachTable.default({ ...props, bookings: [{ ...booking, is_preferred_coach: false }] }))
 assert.ok(plain.includes('一般課程')); assert.ok(plain.includes('bg-violet-100')); assert.ok(html.includes('bg-orange-100'))
 console.log('PASS actual coach schedule table: stable IDs, duplicate names, empty roster rows, approved leave, designated color, scoped dates and real callbacks')
+
+for (const [eventType, label] of [['photo', '攝影'], ['equipment_assistance', '裝備協助']]) {
+  test(`僅有${label}的隱藏教練，仍算一位這段期間有課`, () => {
+    const view = coachTable.default({ ...props, bookings: [{ ...booking, event_type: eventType }],
+      hiddenCoachIds: [1], onHiddenCoachIdsChange: () => {} })
+    assert.ok(renderToStaticMarkup(view).includes('已隱藏 1 位，其中 1 位這段期間有課'))
+  })
+}
+
+test('篩選到隱藏的教練可以只取消該教練的隱藏設定', () => {
+  let saved
+  const view = coachTable.default({ ...props, coachFilter: '無課教練', hiddenCoachIds: [1, 3],
+    onHiddenCoachIdsChange: ids => { saved = Array.from(ids) } })
+  assert.ok(renderToStaticMarkup(view).includes('這位教練目前隱藏'))
+  const findShowButton = node => node && typeof node === 'object' &&
+    (node.type === 'button' && node.props.children === '顯示篩選的教練' ? node
+      : React.Children.toArray(node.props?.children).map(findShowButton).find(Boolean))
+  findShowButton(view).props.onClick()
+  assert.deepEqual(saved, [1])
+})
+
+{
+  let saved
+  const actual = { ...booking, coach_id: 9, coach_name: '已離職有課', event_type: 'course' }
+  const unassigned = { ...actual, id: 22, coach_id: null, coach_name: '', course_name: '待排的課' }
+  const controls = { ...props, bookings: [actual, unassigned], periodBookings: [actual, unassigned],
+    hiddenCoachIds: [2, 9, 999], onHiddenCoachIdsChange: ids => { saved = ids } }
+  const view = coachTable.default(controls)
+  const markup = renderToStaticMarkup(view)
+  assert.match(markup, /已隱藏 2 位，其中 1 位這段期間有課/)
+  assert.doesNotMatch(markup, /已離職有課[^<]*<\/th>|單板四小時/)
+  assert.match(markup, /待排的課/)
+  const allButtons = []
+  function findButtons(node) {
+    if (!node || typeof node !== 'object') return
+    if (node.type === 'button') allButtons.push(node)
+    React.Children.forEach(node.props?.children, findButtons)
+  }
+  findButtons(view)
+  allButtons.find(button => button.props.children === '全部顯示').props.onClick()
+  assert.deepEqual(Array.from(saved), [])
+  const reset = renderToStaticMarkup(coachTable.default({ ...controls, hiddenCoachIds: saved }))
+  assert.match(reset, /已隱藏 0 位，其中 0 位這段期間有課/)
+  assert.match(reset, /單板四小時/)
+}
 
 const dates = ['2026-12-14', '2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18']
 const baseCourse = {
@@ -50,6 +96,7 @@ let stateIndex
 let calendarBookings
 const schedulePage = loadPageModule('SchedulingPage.tsx', {
   '@/hooks/useSiteBasePath': { useSiteLink: value => value },
+  '@/utils/tenant': { currentClientCode: () => 'synthetic' },
   react: {
     useState: initial => [scheduleState[stateIndex++] ?? initial, noop],
     useMemo: factory => factory(),
@@ -73,11 +120,27 @@ const schedulePage = loadPageModule('SchedulingPage.tsx', {
 })
 
 function renderSchedule(viewMode, layout, ...bookings) {
-  scheduleState = [viewMode, layout, new Date(2026, 11, 16), dates[2]]
+  return renderScheduleWithFilters(viewMode, layout, [], bookings)
+}
+
+function renderScheduleWithFilters(viewMode, layout, filters, bookings) {
+  scheduleState = [viewMode, layout, new Date(2026, 11, 16), dates[2], ...filters]
   stateIndex = 0
   calendarBookings = bookings
   return renderToStaticMarkup(schedulePage.default())
 }
+
+test('教練排班表篩選教練後，未排教練列仍顯示符合雪場及開始時間的堂次', () => {
+  const unassigned = { ...baseCourse, id: 30, coach_id: null, coach_name: '', course_name: '符合篩選的未排課程' }
+  const html = renderScheduleWithFilters('week', 'coaches', [baseCourse.resort, '同名', '09:00', '11:00'], [
+    baseCourse, unassigned,
+    { ...unassigned, id: 31, resort: '另一個雪場', course_name: '其他雪場的未排課程' },
+    { ...unassigned, id: 32, start_time: '13:00', course_name: '其他時段的未排課程' },
+    { ...baseCourse, id: 33, coach_id: 3, coach_name: '無課教練', course_name: '其他教練的課程' },
+  ])
+  assert.ok(html.includes('符合篩選的未排課程'))
+  assert.doesNotMatch(html, /其他雪場的未排課程|其他時段的未排課程|其他教練的課程/)
+})
 
 const cases = [
   [baseCourse, '3/5 · 連天同雪場', '3/5 連', '連續 5 天（12/14–12/18） · 同雪場 測試雪場甲'],
