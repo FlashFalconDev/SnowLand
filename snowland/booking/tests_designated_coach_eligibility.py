@@ -216,7 +216,7 @@ class StaffLinkDesignatedCoachTests(StaffLinkFixture, TestCase):
         cart = [{**self.cart[0], 'coach': coach.pk}]
         response = self.api_for(self.author).post(self.list_url, {
             'campus': self.campus.pk, 'title': '指定教練', 'cart_snapshot': cart,
-            'expires_at': (timezone.now() + timedelta(days=2)).isoformat(), 'hold_capacity': False,
+            'expires_at': (timezone.now() + timedelta(days=2)).isoformat(),
         }, format='json')
         self.assertEqual(response.status_code, 400, response.data)
         self.assertIn('不在職', str(response.data['cart_snapshot']))
