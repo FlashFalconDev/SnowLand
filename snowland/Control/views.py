@@ -15,6 +15,7 @@ from Control.funcNav import get_nav_list
 from booking.models import ReservationGroup, Reservation, Payment, Booking
 from booking.schedule_publication import visible_assignments
 from booking.order_testing import exclude_test_orders
+from Coach.employment import is_employed_on, outside_employment_message
 from Coach.models import Coach, CoachResort, CoachCourseLevel, CoachLeaveRequest
 from Resorts.models import Resorts, ResortFee, EquipmentPricingTier, EquipmentAssistanceTimeSlot
 from Coursekit.models import CourseCategory, CourseType as CoursekitCourseType, CourseTemplate as CoursekitCourseTemplate, CourseSession, CoursePricing, CoursePricingTier, SeasonSetting as CoursekitSeasonSetting
@@ -679,6 +680,7 @@ def all_course_info(request, Client_Info=None):
     })
 
 @login_required_control
+@transaction.atomic
 def all_course_permission(request, Client_Info=None):
     """
     處理預約群組設定，包含付款確認等後台操作
@@ -735,17 +737,26 @@ def all_course_permission(request, Client_Info=None):
             if not group_id:
                 return JsonResponse({'code': 400, 'msg': '缺少預約群組ID參數'})
 
-            group = ReservationGroup.objects.live().get(pk=group_id)
+            group = ReservationGroup.objects.live().select_for_update().get(pk=group_id)
 
             # 教練必須屬於這張訂單的租戶，且先全部驗證，避免寫到一半才失敗
             for update in reservation_updates:
                 coach_id = update.get('coach_id') if isinstance(update, dict) else None
                 if coach_id in (None, ''):
                     continue
-                if not str(coach_id).isdecimal() or not Coach.objects.filter(
+                coach = Coach.objects.select_for_update().filter(
                     pk=int(coach_id), client_id=group.client_id,
-                ).exists():
+                ).first() if str(coach_id).isdecimal() else None
+                if not coach:
                     return JsonResponse({'code': 400, 'msg': '教練不屬於這張訂單的學校，未做任何變更'}, status=400)
+                reservation = group.reservations.live().filter(pk=update.get('reservation_id')).first()
+                if reservation and reservation.preferred_coach_id != coach.pk:
+                    unavailable = [
+                        day for day in reservation.bookings.live().values_list('date', flat=True)
+                        if not is_employed_on(coach, day)
+                    ]
+                    if unavailable:
+                        return JsonResponse({'code': 400, 'msg': outside_employment_message(coach, unavailable)}, status=400)
 
             # 更新付款狀態
             if payment_status is not None and payment_status != '':

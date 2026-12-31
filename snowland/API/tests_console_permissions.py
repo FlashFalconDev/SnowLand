@@ -166,6 +166,26 @@ class ConsolePagePermissionTests(TestCase):
         self.assertEqual(api.get(self.url + 'coaches/').status_code, 200)
         self.assertEqual(api.get(self.url + 'coach-leaves/').status_code, 403)
 
+    def test_coach_directory_saves_and_clears_employment_dates(self):
+        coach = Coach.objects.create(client=self.school, name='測試教練')
+        coach.campuses.add(self.first)
+        api = self.actor(['coach_directory'])
+        url = f'{self.url}coaches/{coach.pk}/'
+        invalid = api.patch(url, {
+            'employment_start': '2027-01-10', 'employment_end': '2027-01-09',
+        }, format='json')
+        self.assertEqual(invalid.status_code, 400, invalid.data)
+        self.assertIn('employment_end', invalid.data)
+        saved = api.patch(url, {
+            'employment_start': '2027-01-10', 'employment_end': '2027-01-10',
+        }, format='json')
+        self.assertEqual(saved.status_code, 200, saved.data)
+        self.assertEqual(saved.data['data']['employment_end'], '2027-01-10')
+        cleared = api.patch(url, {'employment_end': None}, format='json')
+        self.assertEqual(cleared.status_code, 200, cleared.data)
+        self.assertIsNone(cleared.data['data']['employment_end'])
+        self.assertEqual(cleared.data['data']['employment_start'], '2027-01-10')
+
     def test_site_records_and_writes_are_scoped_to_the_granted_page(self):
         home = SiteContent.objects.create(client=self.school, location_key='homepage.hero', content_type='setting', title='Home')
         waiver = SiteContent.objects.create(client=self.school, location_key='membership.waiver', content_type='page', title='Waiver')
