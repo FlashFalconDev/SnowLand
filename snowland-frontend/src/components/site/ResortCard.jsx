@@ -41,7 +41,8 @@ function ResortCard({ resort }) {
             </span>
           ))}
         </div>
-        {detailRoute && <span className="mt-3 inline-flex items-center justify-center rounded-full border border-[#1f2937] px-3 py-1.5 text-xs font-semibold text-[#1f2937] transition-colors duration-200 group-hover:bg-[#1f2937] group-hover:text-white">{t("查看雪場資訊")}</span>}
+        {detailRoute ? <span className="mt-3 inline-flex items-center justify-center rounded-full border border-[#1f2937] px-3 py-1.5 text-xs font-semibold text-[#1f2937] transition-colors duration-200 group-hover:bg-[#1f2937] group-hover:text-white">{t("查看雪場資訊")}</span>
+          : resort.detailPendingPublication && <p className="mt-3 text-center text-xs text-[#475569]">{t("雪場介紹準備中。")}</p>}
       </div>
     </Card>
   );

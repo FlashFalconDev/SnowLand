@@ -38,7 +38,7 @@ const hooks = {exports:{},require(name){
 }};
 vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(root,'src/hooks/useSiteContent.js'),'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2020,module:ts.ModuleKind.CommonJS}}).outputText,hooks);
 const {siteContentToResort}=hooks.exports;
-const cardItem={external_id:'rusutsu',title:'留壽都',subtitle:'Rusutsu',tags:[],link_url:'/course/incorrect-target'};
+const cardItem={external_id:'rusutsu',status:'active',title:'留壽都',subtitle:'Rusutsu',tags:[],link_url:'/course/incorrect-target'};
 const published={external_id:'rusutsu',status:'active',metadata:{resort:{description:'可見的雪場介紹'}}};
 const cases=[
  ['published',{items:[published]},'/course/rusutsu'],
@@ -61,6 +61,22 @@ for(const [label,details,expected] of cases){
  assert.equal(cardMarkup.includes('href="'+href+'"'),Boolean(expected),label+' card navigation');
  assert.equal(mapMarkup.split('href="'+href+'"').length-1,expected?2:0,label+' desktop and mobile navigation');
  assert.ok(!cardMarkup.includes('/course/incorrect-target')&&!mapMarkup.includes('/course/incorrect-target'));
+ for(const [language,notice] of [['zh-Hant','雪場介紹準備中。'],['en','Resort introduction coming soon.'],['ja','スキー場紹介は準備中です。']]){
+  const card=render(load('ResortCard.jsx',language).render({resort:entry}));
+  const map=render(load('HokkaidoMap.jsx',language).render({resorts:[entry]}));
+  const showsNotice=!expected&&!details.isLoading&&!details.error;
+  assert.equal(card.split(notice).length-1,showsNotice?1:0,label+' card notice '+language);
+  assert.equal(map.split(notice).length-1,showsNotice?2:0,label+' map notices '+language);
+ }
+}
+for(const error of [new Error('503'),new Error('Network Error'),new Error('timeout')]){
+ for(const slug of ['kamui','mt-racey','sapporo-kokusai','sahoro']){
+  const catalog={...cardItem,external_id:slug,link_url:'/course/'+slug};
+  const entry=siteContentToResort(catalog,{items:[],error});
+  assert.equal(entry.detailRoute,'/course/'+slug);
+  assert.equal(entry.detailPendingPublication,false);
+  assert.equal(siteContentToResort(catalog,{items:[]}).detailRoute,null,'Successful empty never opens the detail route');
+ }
 }
 assert.equal(siteContentToResort({...cardItem,external_id:'tomamu'},{items:[],isLoading:true}).detailRoute,'/course/tomamu');
 console.log('PASS public resort details, shared desktop/mobile link eligibility and standalone Tomamu');

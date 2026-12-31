@@ -119,30 +119,41 @@ export const siteContentToArticle = (item) => ({
   url: item.location_key === 'guides.articles' && guideArticleMode(item) === 'internal' ? guideArticleTarget(item) : item.link_url || item.metadata?.url || '',
 });
 
-function resortDetailRoute(slug, details) {
-  if (slug === 'tomamu') return '/course/tomamu';
-  if (typeof slug !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) || !details || details.isLoading || details.error) return null;
-
-  // Match the same first public record the detail page itself uses.
-  const item = details.items.find(candidate => candidate?.external_id === slug);
+export function publishedResortDetail(items, slug) {
+  const item = items.find(candidate => candidate?.external_id === slug);
   const resort = item?.metadata?.resort;
   if (item?.status !== 'active' || !resort || typeof resort !== 'object' || Array.isArray(resort)) return null;
   const hasContent = [item.summary, resort.description].some(text => typeof text === 'string' && text.trim())
     || (Array.isArray(resort.tabs) && resort.tabs.some(tab => typeof tab?.slug === 'string' && tab.slug.trim()));
-  return hasContent ? `/course/${slug}` : null;
+  return hasContent ? item : null;
 }
 
-export const siteContentToResort = (item, details) => ({
-  ...(item.metadata ?? {}),
-  slug: item.metadata?.slug ?? item.external_id,
-  detailRoute: resortDetailRoute(item.metadata?.slug ?? item.external_id, details),
-  nameChinese: item.metadata?.nameChinese ?? item.title,
-  nameEnglish: item.metadata?.nameEnglish ?? item.subtitle,
-  tags: item.tags ?? item.metadata?.tags ?? [],
-  heroImage: item.metadata?.heroImage ?? item.image_url,
-  imagePlaceholder: item.metadata?.imagePlaceholder ?? item.image_url,
-  route: item.metadata?.route ?? item.link_url ?? `/course/${item.external_id}`,
-});
+function resortDetailRoute(slug, route, status, details) {
+  if (slug === 'tomamu') return '/course/tomamu';
+  if (typeof slug !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) || !details || details.isLoading) return null;
+  const canonicalRoute = `/course/${slug}`;
+  // During an outage, preserve the published catalog's existing detail entry.
+  if (details.error) return status === 'active' && route === canonicalRoute ? route : null;
+  return publishedResortDetail(details.items, slug) ? canonicalRoute : null;
+}
+
+export const siteContentToResort = (item, details) => {
+  const slug = item.metadata?.slug ?? item.external_id;
+  const route = item.metadata?.route ?? item.link_url ?? `/course/${item.external_id}`;
+  const detailRoute = resortDetailRoute(slug, route, item.status, details);
+  return {
+    ...(item.metadata ?? {}),
+    slug,
+    detailRoute,
+    detailPendingPublication: Boolean(details && !details.isLoading && !details.error && !detailRoute),
+    nameChinese: item.metadata?.nameChinese ?? item.title,
+    nameEnglish: item.metadata?.nameEnglish ?? item.subtitle,
+    tags: item.tags ?? item.metadata?.tags ?? [],
+    heroImage: item.metadata?.heroImage ?? item.image_url,
+    imagePlaceholder: item.metadata?.imagePlaceholder ?? item.image_url,
+    route,
+  };
+};
 
 export const siteContentToPage = (item) => {
   if (!item) return null;

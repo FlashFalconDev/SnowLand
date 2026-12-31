@@ -342,10 +342,11 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
                 </span>
               ))}
             </div>
-            {activeRoute && <SiteLink
+            {activeRoute ? <SiteLink
               to={activeRoute}
               className="mt-4 inline-flex w-full items-center justify-center rounded-full border border-[#1f2937] px-4 py-2 text-sm font-semibold text-[#1f2937] transition-colors duration-200 hover:bg-[#1f2937] hover:text-white"
-            >{t("查看雪場資訊")}</SiteLink>}
+            >{t("查看雪場資訊")}</SiteLink>
+              : activeResort.detailPendingPublication && <p className="mt-4 text-center text-sm text-[#475569]">{t("雪場介紹準備中。")}</p>}
           </div>
         )}
       </div>
@@ -374,10 +375,11 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
               </span>
             ))}
           </div>
-          {activeRoute && <SiteLink
+          {activeRoute ? <SiteLink
             to={activeRoute}
             className="mt-4 inline-flex w-full items-center justify-center rounded-full border border-[#1f2937] px-4 py-2 text-sm font-semibold text-[#1f2937] transition-colors duration-200 hover:bg-[#1f2937] hover:text-white"
-          >{t("查看雪場資訊")}</SiteLink>}
+          >{t("查看雪場資訊")}</SiteLink>
+            : activeResort.detailPendingPublication && <p className="mt-4 text-center text-sm text-[#475569]">{t("雪場介紹準備中。")}</p>}
         </div>
       )}
     </div>
