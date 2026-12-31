@@ -339,7 +339,10 @@ const isCourseTemplateOpenForBooking = (template: any) => {
   return true
 }
 
+const COACH_UNAVAILABLE_MESSAGE = '這位教練這一天沒有開課，請換一天或換教練。'
+
 const getPriceErrorMessage = (error: any, fallback: string) => {
+  if (error?.response?.data?.code === 'outside_employment') return COACH_UNAVAILABLE_MESSAGE
   const raw = error?.response?.data?.error || error?.response?.data?.msg || error?.message
   if (typeof raw !== 'string' || !raw.trim()) return fallback
   if (raw.includes('找不到對應的價格設定')) {
@@ -869,10 +872,10 @@ export default function BookingFlowPage() {
   const [discountCode, setDiscountCode] = useState('')
   const [rewardPoints, setRewardPoints] = useState('')
   const [memberReferralCode, setMemberReferralCode] = useState('')
-  const [discountPreviewResult, setDiscountPreviewResult] = useState<{
-    key: string
-    preview: DiscountPreviewResponse
-  } | null>(null)
+  const [discountPreviewResult, setDiscountPreviewResult] = useState<(
+    { key: string; preview: DiscountPreviewResponse; error?: never }
+    | { key: string; error: string; preview?: never }
+  ) | null>(null)
   const [isDiscountPreviewLoading, setIsDiscountPreviewLoading] = useState(false)
   const [referrer, setReferrer] = useState('')
   const [referrerDetail, setReferrerDetail] = useState('')
@@ -911,9 +914,8 @@ export default function BookingFlowPage() {
     return `${source}：${detail}`
   }, [referrer, referrerDetail])
   const discountPreviewKey = JSON.stringify([cart, contactInfo, discountCode.trim(), rewardPoints, memberReferralCode, referralSourceValue, priceRetryKey, user?.email])
-  const discountPreview = discountPreviewResult?.key === discountPreviewKey
-    ? discountPreviewResult.preview
-    : null
+  const currentDiscountPreview = discountPreviewResult?.key === discountPreviewKey ? discountPreviewResult : null
+  const discountPreview = currentDiscountPreview?.preview ?? null
   const loyaltyRequest = {
     reward_points: Number(rewardPoints || 0),
     member_referral_code: memberReferralCode.trim(),
@@ -1199,9 +1201,15 @@ export default function BookingFlowPage() {
           member_referral_code: memberReferralCode.trim(),
         })
         if (!cancelled) setDiscountPreviewResult({ key: discountPreviewKey, preview })
-      } catch (e) {
-        console.error(e)
-        if (!cancelled) setDiscountPreviewResult(null)
+      } catch (e: any) {
+        if (!cancelled) {
+          if (e?.response?.data?.code === 'outside_employment') {
+            setDiscountPreviewResult({ key: discountPreviewKey, error: COACH_UNAVAILABLE_MESSAGE })
+          } else {
+            console.error(e)
+            setDiscountPreviewResult(null)
+          }
+        }
       } finally {
         if (!cancelled) setIsDiscountPreviewLoading(false)
       }
@@ -1794,9 +1802,10 @@ export default function BookingFlowPage() {
 
   const handleFullSlotResponse = (error: any) => {
     const response = error?.response
-    if (response?.status === 409 && ['slot_closed', 'slot_started', 'coach_occupied'].includes(response.data?.code)) {
-      showToast(response.data.message || t('目前無法預約，請重新選擇'), 'warning')
-      setSessionReloadKey(key => key + 1)
+    if (response?.status === 409 && ['slot_closed', 'slot_started', 'coach_occupied', 'outside_employment'].includes(response.data?.code)) {
+      const outsideEmployment = response.data.code === 'outside_employment'
+      showToast(t(outsideEmployment ? COACH_UNAVAILABLE_MESSAGE : response.data.message || '目前無法預約，請重新選擇'), 'warning')
+      if (!outsideEmployment) setSessionReloadKey(key => key + 1)
       return true
     }
     const data = error?.response?.data as SlotFullResponse | undefined
@@ -1943,7 +1952,7 @@ export default function BookingFlowPage() {
       }
     } catch (e) {
       console.error(e)
-      showToast(getPriceErrorMessage(e, '價格計算失敗，請重新選擇日期或時段'), 'error')
+      showToast(t(getPriceErrorMessage(e, '價格計算失敗，請重新選擇日期或時段')), 'error')
       if ((e as any)?.response?.data?.error?.includes?.('找不到對應的價格設定')) {
         const templateStepIndex = activeStep2Fields.findIndex((field) => field === 'template')
         if (templateStepIndex >= 0) setStep2Index(templateStepIndex)
@@ -2721,6 +2730,11 @@ export default function BookingFlowPage() {
                   choices={learnerChoices}
                   onChange={setLearnerChoices}
                 />}
+                {!submittedReservation && currentDiscountPreview?.error && (
+                  <p role="alert" className="mb-3 rounded-sm bg-red-50 p-3 text-sm text-red-700">
+                    {t(currentDiscountPreview.error)}
+                  </p>
+                )}
                 <Step3Confirmation
                   cart={submittedReservation ? submittedCart : cart}
                   clientCode={clientCode}
@@ -2740,7 +2754,7 @@ export default function BookingFlowPage() {
                   setRewardPoints={setRewardPoints}
                   memberReferralCode={memberReferralCode}
                   setMemberReferralCode={setMemberReferralCode}
-                  showLoyalty={discountPreviewResult?.preview.loyalty?.enabled || Boolean(rewardPoints || memberReferralCode)}
+                  showLoyalty={discountPreviewResult?.preview?.loyalty?.enabled || Boolean(rewardPoints || memberReferralCode)}
                   referrer={referrer}
                   setReferrer={setReferrer}
                   referrerDetail={referrerDetail}

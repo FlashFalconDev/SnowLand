@@ -7,8 +7,9 @@ from urllib.parse import parse_qs, urlsplit
 from django.contrib.auth.models import User
 from django.core import mail
 from django.core.management import call_command
-from django.db import connections
+from django.db import connection, connections
 from django.test import TestCase, TransactionTestCase, override_settings, skipUnlessDBFeature
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -90,6 +91,49 @@ class SharedCourseBookingTests(TestCase):
         self.assertEqual(two['unavailable_dates'][self.date]['code'], 'full')
         self.assertEqual(two['shared_class_dates'][self.date][0]['remaining_capacity'], 1)
         self.assertIn(self.date, calendar(1)['available_dates'])
+
+    def test_class_calendar_checks_coach_employment_with_the_existing_query_budget(self):
+        first = (timezone.localdate().replace(day=1) + timedelta(days=32)).replace(day=1)
+        coach = Coach.objects.create(client=self.tenant, name='測試教練')
+        calendar_url = f'/booking/snowland/api/course-templates/{self.template.pk}/available-dates/'
+        filters = {
+            'campus_id': self.campus.pk, 'resort': self.resort.name, 'ability_level': 'level1',
+            'people_count': '1', 'language': 'zh',
+        }
+        month = {'month': first.strftime('%Y-%m'), **filters}
+        previous_count = 0
+        for count, expected_queries in ((1, 12), (5, 24), (15, 54)):
+            for offset in range(previous_count, count):
+                day = first + timedelta(days=offset)
+                shared = SharedCourseClass.objects.create(
+                    client=self.tenant, campus=self.campus, resort=self.resort, template=self.template,
+                    date=day, start_time='09:00', end_time='13:00', ability_level='level1',
+                )
+                group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus)
+                reservation = Reservation.objects.create(
+                    group=group, resort=self.resort, course_type=self.template.course_type,
+                    course_template=self.template, preferred_coach=coach, shared_course_class=shared,
+                    number_of_people=3, max_ability_level='level1', status='manually_assigned',
+                )
+                Booking.objects.create(
+                    reservation=reservation, course_template=self.template, date=day,
+                    start_time='09:00', end_time='13:00', is_scheduled=True,
+                )
+            previous_count = count
+            self.api.get(calendar_url, month)
+            with CaptureQueriesContext(connection) as queries:
+                calendar = self.api.get(calendar_url, month)
+            self.assertEqual(calendar.status_code, 200, calendar.data)
+            with self.subTest(classes=count):
+                self.assertEqual(len(queries), expected_queries)
+
+        coach.employment_end = first - timedelta(days=1)
+        coach.save(update_fields=['employment_end'])
+        calendar = self.api.get(calendar_url, month).data
+        self.assertNotIn(first.isoformat(), calendar['available_dates'])
+        self.assertEqual(calendar['unavailable_dates'][first.isoformat()], {
+            'code': 'closed', 'message_zh': '這位教練這一天沒有開課，請換一天或換教練。',
+        })
 
     def test_date_calendar_remaining_seats_do_not_cover_unopened_slots(self):
         self.assertEqual(self.book(people=5).status_code, 200)

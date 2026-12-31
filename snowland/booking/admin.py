@@ -5,6 +5,9 @@ from django.contrib import admin
 from django.db.models import FileField
 from django.forms.models import BaseInlineFormSet
 
+from Coach.employment import is_employed_on, outside_employment_message
+from Coach.models import Coach
+
 from .evaluation_display_names import set_evaluation_display_name
 from .lesson_member_origins import has_member_origins, has_reconciled_lessons
 from .media_files import PrivateCourseMediaStorage
@@ -12,6 +15,7 @@ from .models import (
     InsuranceLedgerEntry, InsurancePrepaidAccount, InsuranceReconciliation, Reservation, ReservationGroup,
 )
 from .order_archive import SCOPES
+from .scheduler import ASSIGNED_RESERVATION_STATUSES
 
 STALE_MESSAGE = '此預約或堂次剛被其他操作變更，請重新整理頁面後再試'
 
@@ -161,6 +165,23 @@ def _saved_field_names(model, form):
     ]
 
 
+class CoachAssignmentForm(RenderedValueGuardForm):
+    def clean(self):
+        cleaned = super().clean()
+        coach = cleaned.get('preferred_coach')
+        becomes_assigned = (
+            self.instance.status not in ASSIGNED_RESERVATION_STATUSES
+            and cleaned.get('status') in ASSIGNED_RESERVATION_STATUSES
+        )
+        if coach and self.instance.pk and ('preferred_coach' in self.changed_data or becomes_assigned):
+            coach = Coach.objects.select_for_update().get(pk=coach.pk)
+            dates = self.instance.bookings.live().values_list('date', flat=True)
+            unavailable = [day for day in dates if not is_employed_on(coach, day)]
+            if unavailable:
+                self.add_error('preferred_coach', outside_employment_message(coach, unavailable))
+        return cleaned
+
+
 class ReservationInlineFormSet(BaseInlineFormSet):
     def save_existing(self, form, instance, commit=True):
         instance = form.save(commit=False)
@@ -172,7 +193,7 @@ class ReservationInlineFormSet(BaseInlineFormSet):
 
 class ReservationInline(admin.TabularInline):
     model = Reservation
-    form = RenderedValueGuardForm
+    form = CoachAssignmentForm
     formset = ReservationInlineFormSet
     extra = 0
     fields = ['group', 'course_type', 'status', 'preferred_coach']
@@ -196,6 +217,22 @@ def lock_reservations(reservations, extra_groups=()):
 
 
 class BookingAdminForm(forms.ModelForm):
+    def clean(self):
+        cleaned = super().clean()
+        reservation = cleaned.get('reservation')
+        day = cleaned.get('date')
+        changes_assignment = (
+            not self.instance.pk
+            or {'reservation', 'date', 'start_time', 'end_time'}.intersection(self.changed_data)
+            or ('is_scheduled' in self.changed_data and cleaned.get('is_scheduled'))
+        )
+        if reservation and day and changes_assignment:
+            coach_id = Reservation.objects.values_list('preferred_coach_id', flat=True).get(pk=reservation.pk)
+            coach = Coach.objects.select_for_update().filter(pk=coach_id).first() if coach_id else None
+            if coach and not is_employed_on(coach, day):
+                self.add_error('date', outside_employment_message(coach, [day]))
+        return cleaned
+
     def clean_reservation(self):
         reservation = self.cleaned_data['reservation']
         previous = self.instance.reservation if self.instance.pk else None
@@ -213,7 +250,7 @@ class BookingAdminForm(forms.ModelForm):
         return reservation
 
 
-class ReservationAdminForm(RenderedValueGuardForm):
+class ReservationAdminForm(CoachAssignmentForm):
     def clean_group(self):
         group = self.cleaned_data['group']
         if not self.instance.pk:
