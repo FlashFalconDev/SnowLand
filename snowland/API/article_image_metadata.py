@@ -106,7 +106,8 @@ def article_image_for_upload(upload):
             if isinstance(orientation, int) and 1 <= orientation <= 8:
                 exif[274] = orientation
             exif_bytes = exif.tobytes() if exif else b''
-            if image.format == 'JPEG':
+            if image.format in ('JPEG', 'MPO'):
+                # The first JPEG stream is the MPO primary image.
                 cleaned = _jpeg_without_metadata(data, exif_bytes)
             elif image.format == 'PNG':
                 cleaned = _png_without_metadata(data, exif_bytes[6:])

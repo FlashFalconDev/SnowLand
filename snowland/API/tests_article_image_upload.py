@@ -10,6 +10,7 @@ from PIL.PngImagePlugin import PngInfo
 from PIL.TiffImagePlugin import IFDRational
 from rest_framework.test import APIClient
 
+from API.coach_photo_storage import CoachPhotoError, validate_coach_photo
 from Client.models import Client, SiteContent
 from Control.models import TenantStaffMembership
 
@@ -84,6 +85,35 @@ class ArticleImageUploadTests(TestCase):
                 displayed = ImageOps.exif_transpose(uploaded)
                 self.assertEqual(displayed.size, (6, 12))
                 self.assertEqual(displayed.tobytes(), ImageOps.exif_transpose(original).tobytes())
+
+    @patch('API.article_image_storage.boto3.client')
+    def test_mpo_article_upload_keeps_only_the_primary_jpeg_and_strips_gps(self, s3):
+        primary = Image.new('RGB', (12, 6), 'orange')
+        extra = Image.new('RGB', (12, 6), 'blue')
+        exif = Image.Exif()
+        exif[274] = 6
+        exif[34853] = {1: 'N', 2: (IFDRational(25), IFDRational(0), IFDRational(0))}
+        contents = BytesIO()
+        primary.save(contents, 'MPO', save_all=True, append_images=[extra], exif=exif)
+        photo = Image.open(contents)
+        self.assertEqual(photo.format, 'MPO')
+        self.assertEqual(photo.n_frames, 2)
+        self.assertIn(34853, photo.getexif())
+        expected = ImageOps.exif_transpose(photo).tobytes()
+
+        upload = SimpleUploadedFile('phone.jpg', contents.getvalue(), 'image/jpeg')
+        with self.assertRaises(CoachPhotoError):
+            validate_coach_photo(upload)
+        response = self.api.post(self.upload_url, {'image': upload}, format='multipart')
+        self.assertEqual(response.status_code, 200, response.data)
+        put = s3.return_value.put_object.call_args.kwargs
+        self.assertEqual(put['ContentType'], 'image/jpeg')
+        self.assertTrue(put['Key'].endswith('.jpg'))
+        self.assertNotIn(b'MPF\0', put['Body'].getvalue())
+        saved = Image.open(put['Body'])
+        self.assertEqual(saved.format, 'JPEG')
+        self.assertEqual(dict(saved.getexif()), {274: 6})
+        self.assertEqual(ImageOps.exif_transpose(saved).tobytes(), expected)
 
     @patch('API.article_image_storage.boto3.client')
     def test_preserves_animated_png_and_webp_frames(self, s3):

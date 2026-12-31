@@ -26,7 +26,7 @@ def upload_article_image(upload, *, tenant_id):
     if not bucket:
         raise ArticleImageUnavailable(UPLOAD_DISABLED)
 
-    extension, content_type = validate_coach_photo(upload)
+    extension, content_type = validate_coach_photo(upload, allow_mpo=True)
     image = article_image_for_upload(upload)
     key = f'article-images/{tenant_id}/{uuid.uuid4().hex}{extension}'
     region = settings.ARTICLE_IMAGE_REGION or settings.COACH_PHOTO_REGION
