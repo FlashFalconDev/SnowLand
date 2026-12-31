@@ -5,7 +5,7 @@ import type { SiteContentWriteData } from '../api/siteContent'
 
 export default function GuideArticleDraftPreview({ form }: { form: SiteContentWriteData }) {
   const article = form.metadata.article as { title?: string; lead?: string; date?: string; heroImage?: string; html?: string } | undefined
-  const html = prepareGuideArticleHtml(article?.html, true).html
+  const html = prepareGuideArticleHtml(article?.html, { sandboxVideo: true }).html
   const title = article?.title || form.title || '未命名文章'
   const summary = article?.lead || form.summary
   const cover = article?.heroImage || form.image_url

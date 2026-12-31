@@ -25,7 +25,8 @@ console.log('PASS original article TOC: preserved markup and anchors, duplicate 
 
 for (const marker of ['<!-- editorial note -->', '<!-- editorial note --!>', '<![CDATA[editorial note]]>']) {
   const original = `<p>原文</p>${marker}<p>後續段落</p>`
-  for (const html of [prepare(original).html, prepare(original, true).html, context.exports.sanitizeGuideArticleHtml(original)]) {
+  for (const options of [{}, { sandboxVideo: true }, { legacyToc: true }]) {
+    const { html } = prepare(original, options)
     assert.ok(!html.includes('editorial note'), '註解及宣告不可傳入顯示用 HTML')
     assert.ok(html.includes('<p>原文</p>') && html.includes('<p>後續段落</p>'))
   }

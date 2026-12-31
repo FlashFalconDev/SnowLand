@@ -44,12 +44,11 @@ function safeArticleTemplate(original, sandboxVideo) {
   return template;
 }
 
-export function sanitizeGuideArticleHtml(original) {
-  return safeArticleTemplate(original, false)?.innerHTML || '';
-}
+const legacyHeadingId = label => 'section-' + label.toLowerCase()
+  .replace(/[^\w\u4e00-\u9fa5]+/g, '-').replace(/^-+|-+$/g, '');
 
 /** Add navigation to the safe DOM while keeping the editor data and existing anchors. */
-export function prepareGuideArticleHtml(original = '', sandboxVideo = false) {
+export function prepareGuideArticleHtml(original = '', { sandboxVideo = false, legacyToc = false } = {}) {
   const template = safeArticleTemplate(original, sandboxVideo);
   const toc = [];
   if (!template) return {html: '', toc};
@@ -57,21 +56,34 @@ export function prepareGuideArticleHtml(original = '', sandboxVideo = false) {
   const root = template.content;
   const ids = new Set([...root.querySelectorAll('[id]')].map(element => element.id));
   const used = new Set();
+  const levels = [0, 0, 0];
   let counter = 0;
   for (const heading of root.querySelectorAll('h2, h3, h4')) {
     const label = heading.textContent.trim();
     if (!label) continue;
     if (!heading.id || used.has(heading.id)) {
-      let id;
-      do { id = `guide-section-${++counter}`; } while (ids.has(id));
+      let id = legacyToc ? legacyHeadingId(label) : '';
+      if (!id || ids.has(id)) {
+        do { id = `guide-section-${++counter}`; } while (ids.has(id));
+      }
       heading.id = id;
       ids.add(id);
     }
     used.add(heading.id);
-    toc.push({id: heading.id, label, level: Number(heading.localName[1])});
+    const level = Number(heading.localName[1]);
+    const item = {id: heading.id, label, level};
+    if (legacyToc) {
+      levels[level - 2]++;
+      levels.fill(0, level - 1);
+      const prefix = levels.filter(Boolean).join('.');
+      item.displayTitle = /^\d+(\.\d+)*[.、]?\s*/.test(label) ? label : `${prefix} ${label}`;
+    }
+    toc.push(item);
   }
-  for (const table of root.querySelectorAll('table')) table.tabIndex = 0;
-  // Dynamic article videos need eager loading in Chrome. Leave image loading alone.
-  for (const iframe of root.querySelectorAll('iframe[loading="lazy" i]')) iframe.setAttribute('loading', 'eager');
+  if (!legacyToc) {
+    for (const table of root.querySelectorAll('table')) table.tabIndex = 0;
+    // Dynamic article videos need eager loading in Chrome. Leave image loading alone.
+    for (const iframe of root.querySelectorAll('iframe[loading="lazy" i]')) iframe.setAttribute('loading', 'eager');
+  }
   return {html: template.innerHTML, toc};
 }

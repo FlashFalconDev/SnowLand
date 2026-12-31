@@ -85,6 +85,38 @@ for (const marker of ['<!-- editorial note -->', '<!-- editorial note --!>', '<!
   assert.ok(markup.includes('原文')&&markup.includes('後續段落'))
  }
 }
+function checkLegacyGuideTocUsesCleanDom() {
+ const legacyHtml = '<p title="文字 <h2>這不是標題</h2>">段落</p>'
+   + '<h2>裝備清單</h2><h3 class="old" id="existing-anchor">準備 <strong>裝備</strong></h3>'
+   + '<h4>3. 出發</h4><h2>裝備清單</h2>'
+ for (const [file, slug] of [
+  ['PackingChecklistPage.jsx', 'packing-checklist'],
+  ['BestHokkaidoTreeRunsPage.jsx', 'best-hokkaido-tree-runs'],
+ ]) {
+  const template = document.createElement('template')
+  template.innerHTML = render('src/pages/site/' + file, { items: [{
+   ...row, external_id: slug, metadata: { article: { title: '原文', html: legacyHtml } },
+  }] })
+  const root = template.content
+  const paragraph = root.querySelector('p[title]')
+  assert.equal(paragraph.getAttribute('title'), '文字 <h2>這不是標題</h2>')
+  assert.equal(paragraph.attributes.length, 1)
+  const headings = [...root.querySelectorAll('.article-content :is(h2, h3, h4)')]
+  const links = [...root.querySelectorAll('aside a[href^="#"]')]
+  assert.equal(headings.length, 4)
+  assert.equal(links.length, headings.length)
+  assert.deepEqual(links.map(link => link.textContent), ['1 裝備清單', '1.1 準備 裝備', '3. 出發', '2 裝備清單'])
+  assert.equal(headings[0].id, 'section-裝備清單')
+  assert.equal(headings[1].id, 'existing-anchor')
+  assert.equal(headings[1].querySelector('strong').textContent, '裝備')
+  assert.equal(new Set(headings.map(heading => heading.id)).size, headings.length)
+  for (const [index, link] of links.entries()) {
+   assert.equal(root.getElementById(link.getAttribute('href').slice(1)), headings[index])
+  }
+ }
+}
+checkLegacyGuideTocUsesCleanDom()
+console.log('PASS checkLegacyGuideTocUsesCleanDom: stable anchors and untouched heading-like attribute text on both routes')
 for(const language of ['en','ja']){
  const html=render('src/pages/site/GuideArticlePage.jsx',{language,items:[{...row,metadata:{...row.metadata,category:'裝備與技巧',article:{html:'<h2>QA原始章節</h2><p>QA原始內文</p><table><tr><td>QA表格</td></tr></table>'}}}]})
  assert.ok(html.includes(language==='en'?'Article contents':'記事の目次'))
