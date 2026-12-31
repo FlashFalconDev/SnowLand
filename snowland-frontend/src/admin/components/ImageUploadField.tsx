@@ -22,6 +22,8 @@ interface Props {
   onChange: (value: string) => void
   /** 未提供時隱藏上傳，只保留貼上網址／站內路徑。 */
   upload?: (file: File, onProgress: (percent: number) => void) => Promise<string>
+  uploadUnavailable?: string
+  fieldLabel?: string
   maxBytes?: number
   placeholder?: string
 }
@@ -29,7 +31,7 @@ interface Props {
 const inputClass = 'w-full px-3 py-2 bg-gray-50 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 rounded-lg text-sm dark:text-white focus:outline-none focus:ring-2 focus:ring-[#8b5cf6]/30'
 
 /** 以上傳為主：選檔 → 驗證 → 上傳 → 預覽；下方仍可貼上網址或站內路徑。 */
-export default function ImageUploadField({ id, name, value, onChange, upload, maxBytes = DEFAULT_IMAGE_MAX_BYTES, placeholder }: Props) {
+export default function ImageUploadField({ id, name, value, onChange, upload, uploadUnavailable, fieldLabel, maxBytes = DEFAULT_IMAGE_MAX_BYTES, placeholder }: Props) {
   const [error, setError] = useState('')
   const [progress, setProgress] = useState<number | null>(null)
   const [broken, setBroken] = useState(false)
@@ -58,14 +60,14 @@ export default function ImageUploadField({ id, name, value, onChange, upload, ma
       <div className="flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-gray-100 text-xs text-gray-400 dark:bg-gray-700">
         {current && !broken ? <img key={current} src={current} alt="照片預覽" className="h-full w-full coach-photo" onError={() => setBroken(true)} /> : '無預覽'}
       </div>
-      {upload && <div className="min-w-0 flex-1">
-        <input ref={fileRef} type="file" accept={IMAGE_TYPES.join(',')} aria-label="選擇照片檔案" disabled={progress !== null} onChange={handleFile} className="block w-full text-sm text-gray-700 dark:text-gray-300" />
-        <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">支援 JPEG、PNG、WebP，最大 {Math.floor(maxBytes / 1024 / 1024)} MB。</p>
+      {(upload || uploadUnavailable) && <div className="min-w-0 flex-1">
+        <input ref={fileRef} type="file" accept={IMAGE_TYPES.join(',')} aria-label={fieldLabel ? `上傳${fieldLabel}` : '選擇照片檔案'} aria-describedby={uploadUnavailable ? `${id}-upload-status` : undefined} disabled={!upload || progress !== null} onChange={handleFile} className="block w-full text-sm text-gray-700 dark:text-gray-300" />
+        {uploadUnavailable ? <p id={`${id}-upload-status`} role="status" className="mt-1 text-xs text-gray-600 dark:text-gray-300">{uploadUnavailable}</p> : <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">支援 JPEG、PNG、WebP，最大 {Math.floor(maxBytes / 1024 / 1024)} MB。</p>}
         {progress !== null && <p role="status" className="mt-1 text-xs text-violet-600">上傳中 {progress}%</p>}
       </div>}
     </div>
     {error && <p role="alert" className="text-xs text-red-600 dark:text-red-400">{error}</p>}
-    <input id={id} name={name} type="text" value={current} placeholder={placeholder} aria-label="照片網址（後備）"
+    <input id={id} name={name} type="text" value={current} placeholder={placeholder} aria-label={fieldLabel ? `${fieldLabel}網址` : '照片網址（後備）'} disabled={Boolean(fieldLabel && progress !== null)}
       onChange={event => { setBroken(false); onChange(event.target.value) }} className={inputClass} />
   </div>
 }

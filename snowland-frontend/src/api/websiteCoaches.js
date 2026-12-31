@@ -30,8 +30,14 @@ function normalizeImage(value) {
 export function websiteCoachDetail(coach) {
   const profile = coach?.profile && typeof coach.profile === 'object' && !Array.isArray(coach.profile) ? coach.profile : {};
   const strings = value => Array.isArray(value) ? value.filter(item => typeof item === 'string') : [];
-  const images = value => Array.isArray(value) ? value.filter(item => item && typeof item.src === 'string' && /^(https?:\/\/|\/(?!\/))/.test(item.src)).map(item => ({ ...item, alt: typeof item.alt === 'string' ? item.alt : '' })) : [];
-  const sections = Array.isArray(profile.sections) ? profile.sections.filter(section => section && typeof section.title === 'string').map(section => ({ ...section, lines: strings(section.lines), media: images(section.media), lead: typeof section.lead === 'string' ? section.lead : '' })) : [];
+  const images = (value, keepNamedMissing = false) => Array.isArray(value) ? value.flatMap(item => {
+    const src = typeof item?.src === 'string' ? item.src : '';
+    const alt = typeof item?.alt === 'string' ? item.alt : '';
+    if (/^(https?:\/\/|\/(?!\/))/.test(src)) return [{ ...item, src, alt }];
+    if (keepNamedMissing && !src.trim() && alt.trim()) return [{ ...item, src: '', alt }];
+    return [];
+  }) : [];
+  const sections = Array.isArray(profile.sections) ? profile.sections.filter(section => section && typeof section.title === 'string').map(section => ({ ...section, lines: strings(section.lines), media: images(section.media, true), lead: typeof section.lead === 'string' ? section.lead : '' })) : [];
   const certifications = Array.isArray(coach.certifications) ? coach.certifications.filter(item => item && typeof item.text === 'string') : [];
   const certificateLines = certifications.map(item => item.text).filter(Boolean);
   return {

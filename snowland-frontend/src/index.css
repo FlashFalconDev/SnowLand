@@ -40,6 +40,16 @@ body {
   min-height: 100vh;
 }
 
+/* Sticky coach portraits and profile sections need the document scroll container. */
+html:has(.coach-detail-page), body:has(.coach-detail-page), #root:has(.coach-detail-page) {
+  overflow-x: clip;
+  overflow-y: visible;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html:has(.coach-detail-page) { scroll-behavior: auto; }
+}
+
 .coach-photo {
   object-fit: cover;
   object-position: center top;

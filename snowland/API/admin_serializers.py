@@ -11,7 +11,7 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 from django.utils.functional import cached_property
-from datetime import timedelta
+from datetime import date, timedelta
 from copy import deepcopy
 import logging
 from uuid import uuid4
@@ -433,6 +433,14 @@ class SiteContentAdminSerializer(serializers.ModelSerializer):
                     attrs.get('image_url',getattr(self.instance,'image_url','')))
             except ValueError as exc:
                 raise serializers.ValidationError({'metadata':str(exc)})
+        if location in ('guides.articles', 'guides.article-pages', 'guides.packing') and location == previous_location:
+            previous_metadata = getattr(self.instance, 'metadata', {}) or {}
+            if 'guide_blocks' in previous_metadata and ('guide_blocks' not in metadata or 'blocks' in metadata):
+                # An older Console writes legacy blocks while passing through rich metadata.
+                metadata = {**metadata, 'guide_blocks': previous_metadata['guide_blocks']}
+                if 'cover_caption' in previous_metadata:
+                    metadata['cover_caption'] = previous_metadata['cover_caption']
+                attrs['metadata'] = metadata
         if location == 'guides.articles':
             from Client.article_pages import validate_guide_article
             try:
@@ -442,7 +450,11 @@ class SiteContentAdminSerializer(serializers.ModelSerializer):
         if location == 'guides.packing' or (location == 'guides.article-pages' and (external_id == 'packing-checklist' or isinstance(metadata, dict) and 'article' in metadata)):
             from Client.article_pages import validate_article_metadata
             try:
-                attrs['metadata'] = validate_article_metadata(metadata, attrs.get('status', getattr(self.instance, 'status', 'draft')) == 'active')
+                attrs['metadata'] = validate_article_metadata(
+                    metadata, attrs.get('status', getattr(self.instance, 'status', 'draft')) == 'active',
+                    previous_metadata=self.instance.metadata if location == previous_location else None,
+                    data=attrs,
+                )
             except ValueError as exc:
                 raise serializers.ValidationError({'metadata': str(exc)})
         if content_type == 'page' and location in ('photography.winter', 'photography.summer'):
@@ -1678,6 +1690,7 @@ class DiscountCodeAdminSerializer(serializers.ModelSerializer):
             'is_auto_apply', 'new_customer_only',
             'usage_limit', 'used_count',
             'start_at', 'end_at',
+            'lesson_date_ranges',
             'is_active',
             'created_at', 'updated_at',
         ]
@@ -1688,6 +1701,22 @@ class DiscountCodeAdminSerializer(serializers.ModelSerializer):
         if not value:
             raise serializers.ValidationError('折扣碼不可空白')
         return value
+
+    def validate_lesson_date_ranges(self, value):
+        if not isinstance(value, list):
+            raise serializers.ValidationError('請提供上課日期區間清單')
+        for index, row in enumerate(value, start=1):
+            try:
+                if not isinstance(row, dict) or set(row) != {'start', 'end'}:
+                    raise ValueError
+                start, end = date.fromisoformat(row['start']), date.fromisoformat(row['end'])
+                if row['start'] != start.isoformat() or row['end'] != end.isoformat():
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise serializers.ValidationError(f'第 {index} 段請填寫有效的起訖日期（YYYY-MM-DD）')
+            if end < start:
+                raise serializers.ValidationError(f'第 {index} 段結束日期不能早於開始日期')
+        return sorted(value, key=lambda row: (row['start'], row['end']))
 
     def validate(self, attrs):
         discount_type = attrs.get('discount_type') or getattr(self.instance, 'discount_type', None)

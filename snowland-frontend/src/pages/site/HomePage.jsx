@@ -1,6 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { Link as RouterLink } from 'react-router-dom';
-import SiteLink from '../../components/site/SiteLink';
+import CoachCard from '../../components/site/CoachCard';
 import { motion, useScroll, useTransform } from 'framer-motion';
 import SpecialOffers from '../../components/site/SpecialOffers';
 import PopularCourses from '../../components/site/PopularCourses';
@@ -101,44 +100,6 @@ function HomePage() {
     setActiveCoachIndex(clampedIndex);
   };
 
-  const renderCoachCardContent = (coach) => (
-    <>
-      <div className="w-full aspect-[5/4] bg-[#f8fafc]">
-        {coach.image ? (
-          <img loading="lazy" decoding="async"
-            src={coach.image}
-            alt={coach.name}
-            className="w-full h-full object-cover object-top"
-          />
-        ) : (
-          <div className="flex h-full w-full items-center justify-center bg-[#eef3f8] text-3xl font-semibold text-[#94a3b8] font-display">
-            {coach.name?.slice(0, 1)}
-          </div>
-        )}
-      </div>
-
-      <div className="px-8 py-10">
-        <h3 className="text-lg font-semibold text-[#1f2937] font-lora">
-          {coach.name}
-        </h3>
-        {coach.coachType && (
-          <p className="mt-4 text-sm font-semibold text-[#4b5563]">
-            {coach.coachType}
-          </p>
-        )}
-        {coach.cardBio && (
-          <p className="mt-4 text-sm text-[#6b7280] leading-relaxed">
-            {coach.cardBio}
-          </p>
-        )}
-        {coach.languages && (
-          <p className="mt-4 text-sm font-semibold text-[#64748b]">
-            {coach.languages}
-          </p>
-        )}
-      </div>
-    </>
-  );
 
   return (
     <div className="w-full font-sans">
@@ -247,7 +208,7 @@ function HomePage() {
           <div className="md:hidden">
             <div
               ref={coachScrollerRef}
-              className="flex gap-6 overflow-x-auto snap-x snap-mandatory scroll-smooth -mx-6 px-6 pb-4 hide-scrollbar"
+              className="relative flex gap-6 overflow-x-auto snap-x snap-mandatory scroll-smooth -mx-6 px-6 pb-4 hide-scrollbar"
               onScroll={(event) => {
                 const scroller = event.currentTarget;
                 const center = scroller.scrollLeft + scroller.clientWidth / 2;
@@ -265,31 +226,14 @@ function HomePage() {
                 setActiveCoachIndex(closestIndex);
               }}
             >
-              {coachCards.map((coach, index) => {
-                const className = "snap-center min-w-[80%] bg-white border border-[#e5e9f2] rounded-sm overflow-hidden text-center shadow-[0_20px_40px_rgba(15,23,42,0.08)]";
-                const setCardRef = (node) => {
-                  coachItemRefs.current[index] = node;
-                };
-
-                if (coach.slug) {
-                  return (
-                    <SiteLink
-                      key={coach.name}
-                      ref={setCardRef}
-                      to={`/coach/${coach.slug}`}
-                      className={className}
-                    >
-                      {renderCoachCardContent(coach)}
-                    </SiteLink>
-                  );
-                }
-
-                return (
-                  <article key={coach.name} ref={setCardRef} className={className}>
-                    {renderCoachCardContent(coach)}
-                  </article>
-                );
-              })}
+              {coachCards.map((coach, index) => (
+                <CoachCard
+                  key={coach.websiteCoachId ?? `${coach.name}-${index}`}
+                  ref={(node) => { coachItemRefs.current[index] = node; }}
+                  coach={coach}
+                  className="snap-center min-w-[80%]"
+                />
+              ))}
             </div>
             <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
               {coachCards.map((coach, index) => (
@@ -306,23 +250,9 @@ function HomePage() {
           </div>
 
           <div className="hidden md:grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-8 md:gap-10">
-            {coachCards.map((coach) => {
-              const className = "bg-white border border-[#e5e9f2] rounded-sm overflow-hidden text-center shadow-[0_20px_40px_rgba(15,23,42,0.08)] transition-transform duration-300 hover:-translate-y-1";
-
-              if (coach.slug) {
-                return (
-                  <SiteLink key={coach.name} to={`/coach/${coach.slug}`} className={className}>
-                    {renderCoachCardContent(coach)}
-                  </SiteLink>
-                );
-              }
-
-              return (
-                <article key={coach.name} className={className}>
-                  {renderCoachCardContent(coach)}
-                </article>
-              );
-            })}
+            {coachCards.map((coach, index) => (
+              <CoachCard key={coach.websiteCoachId ?? `${coach.name}-${index}`} coach={coach} />
+            ))}
           </div>
         </div>
       </section> : <ContentState result={coachSectionResult} label="首頁教練區" />}

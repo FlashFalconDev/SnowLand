@@ -80,6 +80,44 @@ class SiteTranslationsTests(TestCase):
         self.assertEqual(self.public.get(url, {**params, 'locale': 'en'}).data[0]['title'], '新標題')
         self.assertEqual(self.save(scope, self.entry('title', '準備裝備', en='Stale')).status_code, 409)
 
+    def test_guide_formatting_keeps_old_translations_and_exposes_new_fields(self):
+        metadata = {'category': '滑雪', 'article_mode': 'internal', 'blocks': [
+            {'type': 'paragraph', 'text': '請先預約\n第二行'},
+            {'type': 'list', 'items': ['雪衣']},
+            {'type': 'image', 'src': '/photo.png', 'alt': '雪山'},
+        ]}
+        article = SiteContent.objects.create(client=self.school, content_type='article', location_key='guides.articles',
+            title='課程攻略', status='active', metadata=metadata)
+        scope = f'content:{article.pk}'
+        self.assertEqual(self.save(scope,
+            self.entry('blocks.1.text.1', '請先預約', en='Book first', ja='事前予約'),
+            self.entry('blocks.1.text.2', '第二行', en='Second line'),
+            self.entry('blocks.2.items.0', '雪衣', en='Ski jacket'),
+            self.entry('blocks.3.alt', '雪山', en='Snow mountain'),
+        ).status_code, 200)
+        new_metadata = {**metadata, 'cover_caption': '封面作者', 'guide_blocks': [
+            {'id': 'legacy-1', 'type': 'list', 'ordered': False, 'entries': [{'runs': [{'text': '雪衣'}]}]},
+            {'id': 'legacy-0', 'type': 'paragraph', 'runs': [{'text': '請先', 'bold': True}, {'text': '預約\n第二行'}]},
+            {'id': 'legacy-2', 'type': 'image', 'src': '/photo.png', 'alt': '雪山', 'caption': '雪山'},
+            {'id': 'fee', 'type': 'table', 'rows': [[[{'text': '價格', 'href': '/guides'}]]]},
+        ]}
+        updated = self.admin.patch(f'/api/admin/trans-a/site-content/{article.pk}/', {'metadata': new_metadata}, format='json')
+        self.assertEqual(updated.status_code, 200, updated.data)
+        self.assertEqual(self.save(scope,
+            self.entry('guide.blocks.fee.rows.1.1.1.1', '價格', en='Price'),
+            self.entry('guide.cover_caption', '封面作者', en='Cover credit'),
+        ).status_code, 200)
+        url = '/booking/trans-a/api/site-content/'
+        params = {'location_key': 'guides.articles', 'content_id': article.pk}
+        en = self.public.get(url, {**params, 'locale': 'en'}).data[0]['metadata']
+        self.assertEqual(en['guide_blocks'][0]['entries'][0]['runs'], [{'text': 'Ski jacket'}])
+        self.assertEqual(en['guide_blocks'][1]['runs'], [{'text': 'Book first\nSecond line'}])
+        self.assertEqual(en['guide_blocks'][2]['caption'], 'Snow mountain')
+        self.assertEqual(en['guide_blocks'][3]['rows'][0][0], [{'text': 'Price', 'href': '/guides'}])
+        self.assertEqual(en['cover_caption'], 'Cover credit')
+        ja = self.public.get(url, {**params, 'locale': 'ja'}).data[0]['metadata']
+        self.assertEqual(ja['guide_blocks'][1]['runs'], [{'text': '事前予約\n第二行'}])
+
     def test_course_and_recruitment_use_stable_scopes_and_current_sources(self):
         category = CourseCategory.objects.create(client=self.school, name='滑雪')
         course_type = CourseType.objects.create(category=category, name='入門')
