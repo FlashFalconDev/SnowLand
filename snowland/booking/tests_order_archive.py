@@ -16,7 +16,7 @@ from django.db.models.deletion import ProtectedError
 from django.db.models.signals import post_delete
 from django.http import HttpResponse
 from django.test import RequestFactory, TestCase
-from django.urls import reverse
+from django.urls import Resolver404, resolve, reverse
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -34,6 +34,7 @@ from .amendment_balances import group_balances
 from .api_views import get_booked_slots, member_notification_queryset, notification_unread_count
 from .call_back import call_back
 from .discount_usage import rebuild_discount_usage, record_checkout_discount_usage
+from .email_dispatch import NOT_BEFORE_ENV
 from .models import (
     Booking, CancellationRequest, CourseAlbumAsset, CourseEvaluation, CourseMedia, MemberCourseDocumentRevision,
     MemberDetail, MemberLoyaltyAccount, MemberLoyaltyEntry, MemberWaiverSignature, NotificationDelivery,
@@ -532,23 +533,12 @@ class OrderArchiveTests(TestCase):
         albums = api.get('/booking/archive-fixture/api/course-albums/')
         self.assertEqual(albums.data['albums'], [])
 
-    def test_legacy_member_detail_route_keeps_archived_rows_unchanged(self):
-        live_group = ReservationGroup.objects.create(client=self.other, user=self.owner)
-        live_reservation = Reservation.objects.create(group=live_group)
-        self.client.force_login(self.owner)
-        path = '/booking/api/member_detail/'
-        payload = {'user_id': self.owner.pk, 'members_data': [{'age_range': '19-24y'}]}
-        live = self.client.post(path, {**payload, 'reservation_pk': live_reservation.pk},
-                                content_type='application/json')
-        self.assertEqual(live.status_code, 200)
-        self.apply()
-        archived = self.client.post(path, {**payload, 'reservation_pk': self.reservation.pk},
-                                    content_type='application/json')
-        self.assertEqual(archived.status_code, 404)
-        self.reservation.refresh_from_db()
-        self.assertEqual(self.reservation.status, 'completed')
-        self.assertEqual(self.reservation.course_fee, 900)
-        self.assertEqual(MemberDetail.all_objects.filter(reservation=self.reservation).count(), 2)
+    def test_legacy_member_detail_route_is_unregistered(self):
+        with self.assertRaises(Resolver404):
+            resolve('/booking/api/member_detail/')
+
+        history_path = reverse('booking:API', kwargs={'tunnel': 'history_reservations'})
+        self.assertEqual(resolve(history_path).kwargs, {'tunnel': 'history_reservations'})
 
     def test_order_list_export_and_vehicle_desk_show_only_active_records(self):
         self.group.order_number = 'QA-ARCHIVED-ORDER'
@@ -676,7 +666,9 @@ class OrderArchiveTests(TestCase):
         self.assertContains(api.get(url), self.owner.username)
 
     def test_jobs_skip_archived_deliveries_evaluations_and_payroll(self):
+        from booking.email_dispatch import NOT_BEFORE_ENV
         from booking.management.commands.process_snowland_jobs import Command as JobsCommand
+        from booking.operations import payment_confirmation_timestamp
 
         overdue = timezone.now() - timedelta(days=2)
         PayrollStatement.objects.filter(pk=self.payroll.pk).update(
@@ -688,19 +680,27 @@ class OrderArchiveTests(TestCase):
         NotificationDelivery.objects.filter(pk=self.manual.pk).update(
             template=manual_template, status='sent', sent_at=overdue,
         )
-        with patch('booking.management.commands.process_snowland_jobs.send_tenant_email', return_value=1) as send:
+        with (
+            patch.dict('os.environ', {NOT_BEFORE_ENV: (overdue - timedelta(hours=1)).isoformat()}),
+            patch('booking.management.commands.process_snowland_jobs.send_tenant_email', return_value=1) as send,
+        ):
             self.apply()
             group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus, user=self.owner)
+            Payment.objects.create(reservation_group=group, user=self.owner, status='paid')
             reservation = Reservation.objects.create(group=group, status='completed')
             booking = Booking.objects.create(reservation=reservation, date=self.day, start_time=time(9), end_time=time(11))
             member = MemberDetail.objects.create(reservation=reservation, user=self.owner)
             template = NotificationTemplate.objects.create(client=self.tenant, name='Live fixture',
                                                           channel='email', event='payment_confirmed')
-            live = NotificationDelivery.objects.create(template=template, group=group,
-                                                       recipient='archive-fixture@example.test', scheduled_at=overdue)
-            self.assertEqual(JobsCommand()._deliver_due(self.delivery.pk, timezone.now(), dry_run=False), (0, 0))
-            output = StringIO()
-            call_command('process_snowland_jobs', stdout=output)
+            Payment.objects.create(reservation_group=group, user=self.owner, status='paid')
+            live = NotificationDelivery.objects.create(
+                template=template, group=group, recipient='archive-fixture@example.test', scheduled_at=overdue,
+                payload={'payment_confirmed_at_us': payment_confirmation_timestamp(overdue)},
+            )
+            with patch.dict('os.environ', {NOT_BEFORE_ENV: (overdue - timedelta(days=1)).isoformat()}):
+                self.assertEqual(JobsCommand()._deliver_due(self.delivery.pk, timezone.now(), dry_run=False), (0, 0))
+                output = StringIO()
+                call_command('process_snowland_jobs', stdout=output)
         self.assertIn('evaluations=1', output.getvalue())
         send.assert_called_once()
         self.assertTrue(CourseEvaluation.objects.filter(booking=booking, member=member).exists())

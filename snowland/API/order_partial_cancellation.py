@@ -29,6 +29,7 @@ class PartialCancellationConfirmInput(PartialCancellationQuoteInput):
     quote_token = serializers.CharField(max_length=4000)
     request_key = serializers.UUIDField()
     reason = serializers.CharField(max_length=1000)
+    notify_customer = serializers.BooleanField(default=False)
 
 
 def quote_partial_cancellation(group, data, actor):
@@ -45,7 +46,11 @@ def quote_partial_cancellation(group, data, actor):
         raise NotificationConflict('訂單至少須保留一組有效課程，請改用「取消整張訂單」。')
     if target.shared_course_class_id:
         raise NotificationConflict('此組屬於跨訂單團體班，請由整班流程處理。')
+    from booking.lesson_coach_fees import imported_order, recorded_lesson_fees, snapshot_has_decision
     bookings = target.bookings.live()
+    managed_fees = any(snapshot_has_decision(lesson.fee_snapshot) for lesson in bookings)
+    if managed_fees and recorded_lesson_fees(target, bookings, imported=imported_order(group)) is None:
+        raise NotificationConflict('缺少可核對的原堂指定費或課程費，請先核對原單。')
     now = timezone.localtime()
     if (target.status == 'completed' or not bookings.exists()
             or any((lesson.date, lesson.start_time) <= (now.date(), now.time()) for lesson in bookings)):
@@ -66,7 +71,7 @@ def quote_partial_cancellation(group, data, actor):
     original = original_receipt(group, payment, currency) if paid else 0
     if type(original) is not int or original < 0:
         raise NotificationConflict('原實收缺少可核對的紀錄，請先人工核對原付款，才能試算退款上限。')
-    cash_available = available_refund(group, payment, currency) if paid else 0
+    cash_available = available_refund(group, payment, currency, require_receipt=managed_fees) if paid else 0
     retained_native = order_settlement(group, base_amount=retained_total)['amount']
     max_native = max(0, cash_available - retained_native) if paid else 0
     default_refund = target_amount if paid else 0
@@ -101,6 +106,7 @@ def quote_partial_cancellation(group, data, actor):
         'refund_amount': refund, 'max_refund_amount': max_refund, 'native_refund_amount': native_amount,
         'refund_allowed': refund_allowed,
         'insurance_review_required': deduction_exists, 'paid': paid,
+        **({'lesson_coach_fee_adjustment': True} if managed_fees else {}),
     }
     result['quote_token'] = signing.dumps({
         'actor': actor.pk, 'group': group.pk, 'state': amendment_state(group), 'quote': amendment_digest(result),
@@ -114,7 +120,8 @@ def confirm_partial_cancellation(request, group_id, data, scope):
     Client.objects.select_for_update().get(pk=request.tenant.pk)
     group = get_object_or_404(ReservationGroup.objects.live().select_for_update(),
                               pk=group_id, client=request.tenant, pk__in=scope.values('pk'))
-    fingerprint = amendment_digest({'group': group.pk, 'actor': actor.pk, 'operation': 'partial_cancel', 'data': data})
+    fingerprint = amendment_digest({'group': group.pk, 'actor': actor.pk, 'operation': 'partial_cancel',
+                                    'data': {key: value for key, value in data.items() if key != 'notify_customer'}})
     existing = OrderAmendment.all_objects.select_related('revision').filter(request_key=data['request_key']).first()
     if existing:
         if existing.is_deleted or existing.revision.is_deleted or existing.request_fingerprint != fingerprint:
@@ -141,6 +148,8 @@ def confirm_partial_cancellation(request, group_id, data, scope):
 
     previous, current, refund = quote['previous_total'], quote['new_total'], quote['refund_amount']
     before = order_snapshot(group)
+    if quote.get('lesson_coach_fee_adjustment'):
+        before['lesson_coach_fee_adjustment'] = True
     settlement = amendment_settlement(group, previous, current)
     if settlement:
         settlement['balance_amount'] = -quote['native_refund_amount']
@@ -175,9 +184,10 @@ def confirm_partial_cancellation(request, group_id, data, scope):
     else:
         from booking.loyalty import sync_order_loyalty
         sync_order_loyalty(group)
+    notify_customer = data.get('notify_customer', False)
     for event in sorted(COURSE_RECIPIENT_EVENTS):
-        schedule_group_notifications(group, event)
+        schedule_group_notifications(group, event, allow_new_customer_email=notify_customer)
     from booking.amendment_notifications import prepare_amendment_notice
-    prepare_amendment_notice(row, actor)
+    prepare_amendment_notice(row, actor, notify_email=notify_customer)
     transaction.on_commit(lambda: clear_course_data_cache([group.client.internal_code], legacy=True), robust=True)
     return row, False

@@ -285,6 +285,39 @@ function SharedClassSummary({ summary }) {
   </section>;
 }
 
+const DAY_WORDS = {
+  'zh-Hant': { previous_day: '(?:課程)?前一[日天]', same_day: '(?:課程)?當[日天]' },
+  en: { previous_day: '(?:the )?day before(?: the lesson)?', same_day: '(?:the )?lesson day' },
+  ja: { previous_day: '(?:受講日の?)?前日', same_day: '(?:受講日の?)?当日' },
+};
+
+// 只有名稱已用目前語系完整標出相同日別與時段，才省略另外附加的日別。
+function isDayAndTimeOnly(label, dayType, locale) {
+  const dayWord = DAY_WORDS[locale]?.[dayType];
+  if (typeof dayWord !== 'string') return false;
+  const wrap = (part) => `(?:(?:${part})|\\((?:${part})\\)|（(?:${part})）)`;
+  const day = wrap(dayWord);
+  const range = wrap('\\d{1,2}[:：]\\d{2}\\s*(?:[-–—~～〜至到]|to)\\s*\\d{1,2}[:：]\\d{2}');
+  const gap = '[\\s·・:：,，、｜|/–—-]*';
+  return new RegExp(`^\\s*(?:${day}${gap}${range}|${range}${gap}${day})\\s*$`, 'i').test(label);
+}
+
+function OrderEquipmentDetails({ reservation }) {
+  const { t, locale } = useSiteLocale();
+  if (!reservation.equipment_label) return null;
+
+  const assistance = reservation.equipment_assistance;
+  const dayLabel = assistance?.day_type === 'previous_day' ? t('課程前一日')
+    : assistance?.day_type === 'same_day' ? t('課程當日') : '';
+  const dates = assistance?.dates?.map(formatDate).join(', ');
+  return <div className="mt-2 space-y-1 text-sm text-[#64748b]">
+    <p>{t('裝備方式：{option}', { option: t(reservation.equipment_label) })}</p>
+    {assistance?.label && <p>{t('裝備協助時段：{slot}', {
+      slot: [isDayAndTimeOnly(assistance.label, assistance.day_type, locale) ? '' : dayLabel, dates, assistance.label].filter(Boolean).join(' · '),
+    })}</p>}
+  </div>;
+}
+
 function Orders({ data, onQuickRebook, onRefresh }) {
   const { t } = useSiteLocale();
   const location = useLocation();
@@ -305,6 +338,7 @@ function Orders({ data, onQuickRebook, onRefresh }) {
     {selected.reservations.map((reservation) => <div key={reservation.id} className="rounded-sm border border-[#dbe3ec] bg-white p-5">
       <h3 className="font-semibold">{reservation.resort}｜{reservation.course_template || reservation.course_type}{reservation.status === 'cancelled' && t('（已取消）')}</h3>
       <p className="mt-2 text-sm text-[#64748b]">{reservation.service_type === 'photo' ? t("攝影師") : t("授課教練")}：{memberCoachLabel(reservation, t)}　{reservation.service_type === 'photo' ? t("預約數量") : t("學員")}：{t(reservation.service_type==='photo'?'{count} 組':'{count} 人',{count:reservation.people})}</p>
+      <OrderEquipmentDetails reservation={reservation} />
       <SharedClassSummary summary={reservation.shared_class_summary} />
       <div className="mt-4 space-y-2">{reservation.bookings.map((booking) => <p key={booking.id} className="rounded-sm bg-[#f8fafc] px-4 py-3 text-sm text-[#475569]">{formatDate(booking.date)}　{booking.start_time}–{booking.end_time}　{booking.course_name}</p>)}</div>
       {!['cancelled', 'deleted'].includes(reservation.status) && <SiteLink to={`/membership/pre-course-forms?reservation=${reservation.id}`} className="mt-4 inline-flex min-h-11 items-center rounded-full bg-[#2b5f8f] px-5 py-2.5 text-sm font-semibold text-white">{t("填寫學員與課前資料")}</SiteLink>}
@@ -314,7 +348,7 @@ function Orders({ data, onQuickRebook, onRefresh }) {
   return <div><h2 className="text-2xl font-semibold">{t("我的訂單")}</h2><p className="mt-2 text-sm text-[#64748b]">{t("查看付款狀態、課程明細及快速再次預約。")}</p><div className="mt-7 space-y-4">{data.orders.length ? data.orders.map((order) => <OrderCard key={order.id} order={order} onQuickRebook={onQuickRebook} />) : <EmptyState title={t("目前沒有訂單")} action={<SiteLink to="/booking" className="mt-6 inline-flex rounded-full bg-[#2b5f8f] px-6 py-3 text-sm font-semibold text-white">{t("開始預約")}</SiteLink>} />}</div></div>;
 }
 
-function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, onSaved, previousForms = [] }) {
+function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, onSaved, previousForms = [], orderPlaces = [] }) {
   const { t } = useSiteLocale();
   const insuranceDocument = form.insurance_document;
   const insuranceClosed = Boolean(form.insurance_cutoff_error);
@@ -322,6 +356,7 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
   const savedDraft = () => ({
     age_range: form.age_range, insurance_data: form.insurance_data || {},
     insurance_id_version: insuranceDocument?.version,
+    insurance_form_version: form.insurance_form_version,
     id_type: insuranceDocument?.id_type || '', id_number: '',
     question_answers: form.question_answers || {},
     experience_assessment: form.experience_assessment,
@@ -333,6 +368,8 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [consentReset, setConsentReset] = useState(false);
+  const [applyTo, setApplyTo] = useState([]);
+  const [syncResult, setSyncResult] = useState(null);
   const savedEligibility = form.insurance_eligibility;
   const residency = (editing ? draft : form).insurance_data?.insurance_residency;
   const nonResident = residency === 'non_resident';
@@ -424,17 +461,17 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
   });
   const save = async () => {
     if (insuranceIdInvalid) return;
-    setBusy(true); setMessage('');
+    setBusy(true); setMessage(''); setSyncResult(null);
     try {
       const insuranceData = { ...draft.insurance_data, waiver_signer_role: guardianSigning ? 'guardian' : 'self' };
       if (!hideInsuranceFields && insuranceDocument && draft.id_number.trim()) {
         insuranceData.id_type = draft.id_type;
         insuranceData.id_number = normalizeInsuranceId(draft.id_number);
       }
-      const result = await requestJson('/member-center/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'update_pre_course_form', member_id: form.id, age_range: draft.age_range, snowboard_skills: draft.snowboard_skills, ski_skills: draft.ski_skills, insurance_data: insuranceData, insurance_id_version: draft.insurance_id_version, question_answers: hideInsuranceFields
+      const result = await requestJson('/member-center/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'update_pre_course_form', member_id: form.id, age_range: draft.age_range, snowboard_skills: draft.snowboard_skills, ski_skills: draft.ski_skills, insurance_data: insuranceData, insurance_id_version: draft.insurance_id_version, insurance_form_version: draft.insurance_form_version, question_answers: hideInsuranceFields
         ? Object.fromEntries(Object.entries(draft.question_answers).filter(([key]) => questions.some(question => question.key === key && question.section !== 'insurance')))
-        : draft.question_answers, experience_assessment: draft.experience_assessment, waiver_agreed: draft.waiver_agreed, waiver_signature: draft.waiver_signature, waiver_signature_ink: draft.waiver_signature_ink, waiver_document_version: waiverDocument.version, waiver_course_revision: form.waiver_course_revision, media_consent: draft.media_consent }) });
-      await onSaved(); setMessage(result.message); setEditing(false);
+        : draft.question_answers, experience_assessment: draft.experience_assessment, waiver_agreed: draft.waiver_agreed, waiver_signature: draft.waiver_signature, waiver_signature_ink: draft.waiver_signature_ink, waiver_document_version: waiverDocument.version, waiver_course_revision: form.waiver_course_revision, media_consent: draft.media_consent, ...(applyTo.length ? { apply_to_member_ids: applyTo } : {}) }) });
+      await onSaved(); setMessage(result.message); setSyncResult(result.insurance_sync || null); setEditing(false);
     } catch (error) { setMessage(error.message); }
     finally { setBusy(false); }
   };
@@ -453,7 +490,7 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
       <div className="mt-4 grid gap-3 text-sm sm:grid-cols-3"><p>{t('年齡：{age}',{age:ageLabel(form.age_range,t)})}</p>{!exclusion && <p>{t('學員投保資料：{status}',{status:t(insuranceClosed ? '已截止' : insuranceDocument?.needs_review && insuranceDocument.masked_number ? '證件待核對' : form.insurance_completed ? '已填寫' : '待補齊')})}</p>}<p>{t('聲明書：{status}',{status:t(form.waiver_completed?'完成':'需補齊或重新簽署')})}</p></div>
       <p className="mt-3 text-sm text-[#64748b]">{t('投保作業：{status}。填妥資料不代表已完成投保，作業狀態由行政核對及登錄。',{status:t(({pending:'尚未投保',checking:'行政核對中',processing:'行政處理中',insured:'已投保完成',pending_review:'待行政確認'})[form.insurance_processing_status] || '待行政確認')})}</p>
       <p className="mt-3 text-sm text-[#64748b]">{t('程度：{level}',{level:[...form.snowboard_skills,...form.ski_skills].map(value => t(value)).join('、') || t('尚未填寫')})}</p>
-      <button type="button" onClick={() => { setDraft(savedDraft()); setMessage(''); setConsentReset(false); setEditing(true); }} className="mt-4 min-h-11 rounded-full bg-[#2b5f8f] px-5 py-2.5 text-sm font-semibold text-white">{t("填寫／修改資料")}</button>
+      <button type="button" onClick={() => { setDraft(savedDraft()); setMessage(''); setConsentReset(false); setSyncResult(null); setApplyTo([]); setEditing(true); }} className="mt-4 min-h-11 rounded-full bg-[#2b5f8f] px-5 py-2.5 text-sm font-semibold text-white">{t("填寫／修改資料")}</button>
     </> : <div className="mt-5 space-y-5">
       {!insuranceClosed && <p className="text-sm text-[#64748b]">{t("先填這位學員的姓名與年齡即可儲存；學員投保資料與聲明書可稍後補齊。")}</p>}
       {canPrefill && previousForms.length > 0 && <label className="block text-sm font-semibold">{t('帶入既有學員基本資料')}
@@ -473,7 +510,7 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
       </p>}
       <div className="grid gap-4 md:grid-cols-2">
         <label className="text-sm font-semibold">{t("年齡區間")}<select value={draft.age_range} onChange={(event) => setDraft({ ...draft, age_range: event.target.value })} className="mt-1 min-h-11 w-full rounded-sm border border-[#cbd5e1] px-3 py-2"><option value="">{t("請選擇年齡區間")}</option>{ageOptions.map((option) => <option key={option} value={option}>{ageLabel(option,t)}</option>)}</select></label>
-        {[['full_name', hideInsuranceFields ? '學員姓名' : '被保險人姓名（與證件一致）'], ['birth_date', '出生年月日（西元）'], ...(!insuranceDocument && !insuranceClosed ? [['id_number', '身分證／護照號碼']] : []), ['phone', '聯絡電話'], ['emergency_contact', '緊急聯絡人姓名'], ['emergency_phone', '緊急聯絡人電話']].map(([key, label]) => <label key={key} className="text-sm font-semibold">{t(label)}<input type={key === 'birth_date' ? 'date' : 'text'} max={key === 'birth_date' ? waiverDocument.reference_date : undefined} value={draft.insurance_data[key] || ''} onChange={(event) => updateInsurance(key, event.target.value)} className="mt-1 min-h-11 w-full rounded-sm border border-[#cbd5e1] px-3 py-2" /></label>)}
+        {[['full_name', hideInsuranceFields ? '學員姓名' : '被保險人中文姓名（與證件一致）'], ['birth_date', '出生年月日（西元）'], ...(!insuranceDocument && !insuranceClosed ? [['id_number', '身分證／護照號碼']] : []), ['phone', '聯絡電話'], ['emergency_contact', '緊急聯絡人姓名'], ['emergency_phone', '緊急聯絡人電話']].map(([key, label]) => <label key={key} className="text-sm font-semibold">{t(label)}<input type={key === 'birth_date' ? 'date' : 'text'} max={key === 'birth_date' ? waiverDocument.reference_date : undefined} value={draft.insurance_data[key] || ''} onChange={(event) => updateInsurance(key, event.target.value)} className="mt-1 min-h-11 w-full rounded-sm border border-[#cbd5e1] px-3 py-2" /></label>)}
         {insuranceDocument && (!hideInsuranceFields || nonResident) && <div className="grid gap-3 sm:col-span-2 sm:grid-cols-2">
           {!hideInsuranceFields && insuranceDocument.masked_number && <p className="text-sm text-[#64748b] sm:col-span-2">{t('目前證件')}{' '}{insuranceDocument.masked_number}{insuranceDocument.needs_review && ` · ${t('證件待核對')}`}</p>}
           <label className="text-sm font-semibold">{t('證件類型')}<select value={nonResident ? 'non_resident' : draft.id_type} onChange={event => chooseInsuranceDocument(event.target.value)} className="mt-1 min-h-11 w-full rounded-sm border border-[#cbd5e1] px-3 py-2">
@@ -525,10 +562,12 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
         </div>
       </div> : <p role="status" className="text-sm text-[#64748b]">{t('此學校尚未公開聲明書')}</p>}
       {(!draft.age_range || !draft.insurance_data.full_name?.trim()) && <p className="text-sm text-amber-800">{t("請先填寫學員姓名與年齡區間。")}</p>}
+      <ApplyInsuranceToOrder places={orderPlaces} selected={applyTo} onChange={setApplyTo} />
       <div className="flex gap-2"><button type="button" disabled={busy} onClick={() => setEditing(false)} className="min-h-11 rounded-full border border-[#cbd5e1] px-5 py-2.5 text-sm font-semibold disabled:opacity-50">{t("取消")}</button><button type="button" disabled={busy || insuranceIdInvalid || Boolean(birthStatus.error) || !draft.age_range || !draft.insurance_data.full_name?.trim() || (draft.waiver_agreed && (birthStatus.age === null || !draft.waiver_signature.trim() || !draft.media_consent || missingGuardianDetails || missingRequired || signingDetailsIncomplete))} onClick={save} className="min-h-11 rounded-full bg-[#2b5f8f] px-5 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{busy ? t("儲存中…") : t("儲存課前資料")}</button></div>
     </div>}
     {message && <p role="status" className="mt-3 text-sm text-[#2b5f8f]">{t(message)}</p>}
-    {/課程已變更|聲明書已有更新|課前題目已更新|證件資料已更新|加保截止/.test(message) && <button type="button" disabled={busy} onClick={() => { setEditing(false); onSaved(); }} className="mt-3 min-h-11 rounded-full border border-[#cbd5e1] px-5 py-2.5 text-sm font-semibold">{t("重新載入（放棄未儲存內容）")}</button>}
+    <InsuranceSyncResult result={syncResult} places={orderPlaces} />
+    {/課程已變更|聲明書已有更新|課前題目已更新|證件資料已更新|保險資料已由同訂單|加保截止/.test(message) && <button type="button" disabled={busy} onClick={() => { setEditing(false); onSaved(); }} className="mt-3 min-h-11 rounded-full border border-[#cbd5e1] px-5 py-2.5 text-sm font-semibold">{t("重新載入（放棄未儲存內容）")}</button>}
   </article>;
 }
 
@@ -544,6 +583,44 @@ function signingMissingKeys({ guardianSigning, signerName, hasBirthDate, missing
   if (!mediaConsent) missing.push('media');
   if (!agreed) missing.push('agree');
   return missing;
+}
+
+function ApplyInsuranceToOrder({ places, selected, onChange }) {
+  const { t } = useSiteLocale();
+  const choices = places.filter(place => place.selectable);
+  const automatic = places.filter(place => place.automatic);
+  if (!choices.length && !automatic.length) return null;
+  // 同一門課只能有一個名額是同一位學員。
+  const toggle = (place, checked) => onChange([
+    ...selected.filter(id => !places.some(item => item.id === id && item.reservationId === place.reservationId)),
+    ...(checked ? [place.id] : []),
+  ]);
+  return <fieldset className="min-w-0 rounded-sm border border-[#b6d6ec] bg-[#eef4fa] p-4 text-sm">
+    <legend className="font-semibold text-[#1e4e73]">{t('同一張訂單的其他課程')}</legend>
+    <p className="leading-6 text-[#475569]">{t('保險資料填齊後才會套用。已投保、已送件、有保費紀錄或已填資料不同的名額不會覆寫，由行政處理。聲明書仍須各自簽署。')}</p>
+    {automatic.length > 0 && <p className="mt-2 break-words">{t('同一學員檔案會自動帶入：{places}', { places: automatic.map(place => place.label).join('；') })}</p>}
+    {choices.length > 0 && <>
+      <p className="mt-2 font-semibold">{t('尚未連結學員檔案的名額：只勾選確定是同一位學員的名額。')}</p>
+      {choices.map(place => <label key={place.id} className="flex min-h-11 items-start gap-2 py-2">
+        <input type="checkbox" className="mt-1" checked={selected.includes(place.id)} onChange={event => toggle(place, event.target.checked)} />
+        <span className="min-w-0 break-words">{place.label}</span>
+      </label>)}
+    </>}
+  </fieldset>;
+}
+
+function InsuranceSyncResult({ result, places }) {
+  const { t } = useSiteLocale();
+  if (!result) return null;
+  const label = id => places.find(place => place.id === id)?.label || t('同訂單的另一個名額');
+  const filled = [...(result.applied || []), ...(result.unchanged || [])];
+  if (!result.source_incomplete && !filled.length && !result.skipped?.length && !result.needs_staff_count) return null;
+  return <div role="status" className="mt-3 space-y-1 break-words text-sm">
+    {result.source_incomplete && <p className="text-amber-800">{t('保險資料尚未填齊，這次沒有套用到其他課程。')}</p>}
+    {filled.length > 0 && <p className="text-[#2b5f8f]">{t('已套用到：{places}', { places: filled.map(row => label(row.member_id)).join('；') })}</p>}
+    {result.skipped?.map(row => <p key={row.member_id} className="text-amber-800">{label(row.member_id)}：{t(row.message)}</p>)}
+    {result.needs_staff_count > 0 && <p className="text-amber-800">{t('另有 {count} 個名額需承辦處理。', { count: result.needs_staff_count })}</p>}
+  </div>;
 }
 
 function PreCourseQuestions({ questions, answers, onChange }) {
@@ -682,7 +759,7 @@ function Forms({ forms, orders, participantCourses, waiverDocument, insuranceNot
   const previousForms = forms.filter(form => form.insurance_data?.full_name);
   const formsByReservation = new Map();
   for (const form of forms) {
-    if (reservationId && form.reservation_id !== reservationId) continue;
+    if (reservationId && form.reservation_id !== reservationId && form.original_reservation_id !== reservationId) continue;
     if (!formsByReservation.has(form.reservation_id)) formsByReservation.set(form.reservation_id, []);
     formsByReservation.get(form.reservation_id).push(form);
   }
@@ -707,6 +784,26 @@ function Forms({ forms, orders, participantCourses, waiverDocument, insuranceNot
     const { order_id, order_number } = courseForms[0];
     addCourse(order_id, order_number, { id, course: participantByCourse.get(id), courseForms });
   }
+  const courseById = new Map([
+    ...orders.flatMap(order => order.reservations.map(reservation => [reservation.id, reservation])),
+    ...participantByCourse,
+  ]);
+  // 同一張訂單、其他仍可填寫的課程名額。只以學員檔案認同一人，不比對姓名或帳號。
+  const orderPlaces = source => forms.filter(item => item.order_id === source.order_id
+    && item.reservation_id !== source.reservation_id && item.can_link_learner).map(item => {
+    const course = courseById.get(item.reservation_id);
+    const dates = [...new Set((course?.bookings || []).map(booking => booking.date).filter(Boolean))];
+    const automatic = Boolean(source.learner_id) && item.learner_id === source.learner_id;
+    const learnerAlreadyThere = Boolean(source.learner_id) && forms.some(other =>
+      other.reservation_id === item.reservation_id && other.learner_id === source.learner_id);
+    return {
+      id: item.id, reservationId: item.reservation_id, automatic,
+      selectable: !item.learner_id && !learnerAlreadyThere,
+      label: [course?.course_template || course?.course_type || course?.course_name || t('課程'),
+        dates.map(formatDate).join('、'), t('學員 {number}', { number: item.student_number || '' }),
+        item.insurance_data?.full_name].filter(Boolean).join('｜'),
+    };
+  });
   return <div>
     <h2 className="text-2xl font-semibold">{t("學員與課前資料")}</h2>
     <ManageLearnerProfiles account={account} onSaved={onSaved} />
@@ -729,8 +826,9 @@ function Forms({ forms, orders, participantCourses, waiverDocument, insuranceNot
               {rosterOrder && course.participants?.length > 0 && <ParticipantRoster order={rosterOrder} reservation={course} onSaved={onSaved} />}
               {rosterOrder && course.missing_students > 0 && <MissingStudents reservation={course} onSaved={onSaved} />}
               {courseForms.map(form => <div key={form.id}>
+                {form.lesson_origin_linked && !!form.course_dates?.length && <p className="mb-2 text-sm font-medium text-[#475569]">{form.course_dates.map(formatDate).join('、')}</p>}
                 <LinkCourseLearner form={form} account={account} onSaved={onSaved} />
-                <PreCourseForm form={form} waiverDocument={waiverDocument} insuranceNotice={insuranceNotice} skillOptions={skillOptions} onSaved={onSaved} previousForms={previousForms.filter(item => item.order_id !== form.order_id)} />
+                <PreCourseForm form={form} waiverDocument={waiverDocument} insuranceNotice={insuranceNotice} skillOptions={skillOptions} onSaved={onSaved} previousForms={previousForms.filter(item => item.order_id !== form.order_id)} orderPlaces={orderPlaces(form)} />
               </div>)}
             </section>;
           })}

@@ -20,9 +20,14 @@ def course_forms_url(member):
         parts = urlsplit(school_payment_base_url(member.reservation.group.client))
     except ValueError:
         return ''
+    from booking.lesson_member_origins import live_origins
+    reservation_ids = set(live_origins().filter(original_member=member).values_list('booking__reservation_id', flat=True))
+    query = f'reservation={member.reservation_id}'
+    if reservation_ids:
+        query = f'reservation={next(iter(reservation_ids))}' if len(reservation_ids) == 1 else ''
     return urlunsplit((parts.scheme, parts.netloc,
         f'/{member.reservation.group.client.internal_code}/membership/pre-course-forms',
-        f'reservation={member.reservation_id}', ''))
+        query, ''))
 
 
 class InsuranceReminderInput(serializers.Serializer):

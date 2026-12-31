@@ -2,6 +2,7 @@ from smtplib import SMTPRecipientsRefused
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
+from django.core import mail
 from django.core.mail import EmailMessage
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
@@ -129,3 +130,22 @@ class PasswordResetEmailContentTests(SenderAssertions, TestCase):
         html = self.send_reset().alternatives[0][0]
         self.assertNotIn('<script>', html)
         self.assertIn('&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;Snow&quot;', html)
+
+    @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend', DEFAULT_FROM_EMAIL='qa-sender@example.test', FRONTEND_URL='http://localhost:3000')
+    def test_default_reset_has_no_signature_slot_and_preserves_brand_and_headers(self):
+        response = APIClient().post('/booking/snowland/api/member-auth/',{
+            'action':'request_reset','email':self.member.email},format='json')
+        self.assertEqual(response.status_code,200)
+        message, = mail.outbox
+        footer = '如果不是您本人申請，請忽略這封信，您的密碼不會被更改。'
+        self.assertEqual(message.subject,'雪域創遊 會員密碼重設')
+        self.assertTrue(message.body.startswith('雪域創遊\n\n'))
+        self.assertTrue(message.body.endswith(footer+'\n'))
+        html, mime = message.alternatives[0]
+        self.assertEqual(mime,'text/html')
+        self.assertIn('雪域創遊</td>',html)
+        self.assertIn(footer+'\n</td>',html)
+        self.assertNotIn('SnowLand ski school',message.body+html)
+        self.assertEqual(message.message()['From'],'qa-sender@example.test')
+        self.assertIsNone(message.message()['Reply-To'])
+        self.assertEqual(message.bcc,[])

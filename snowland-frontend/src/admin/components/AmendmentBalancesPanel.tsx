@@ -34,6 +34,7 @@ function BalanceReviewDialog({orderId,row,action,onClose}:{orderId:number;row:Am
   const [note,setNote]=useState(''),[confirmed,setConfirmed]=useState(false),[busy,setBusy]=useState(false),[uncertain,setUncertain]=useState(false),[error,setError]=useState('')
   const [amount, setAmount] = useState('')
   const [reference, setReference] = useState('')
+  const [sendCustomerEmail, setSendCustomerEmail] = useState<boolean | null>(null)
   const key=useRef(crypto.randomUUID()),locked=useRef(false),dialog=useRef<HTMLDivElement>(null),qc=useQueryClient(),notify=useNotification()
   const rejecting=action==='reject_topup'
   const waiving = action === 'waive_topup'
@@ -44,7 +45,7 @@ function BalanceReviewDialog({orderId,row,action,onClose}:{orderId:number;row:Am
   const needsConfirmation = recordsCash || action === 'confirm_topup' || action === 'confirm_refund' || action === 'reject_refund'
   const enteredAmount = action === 'request_refund' ? parsePaymentValue(amount.trim(), currency) : Math.abs(nativeBalance)
   const valid = note.trim() && (!needsConfirmation || confirmed) && (!recordsCash || reference.trim())
-    && enteredAmount === Math.abs(nativeBalance)
+    && enteredAmount === Math.abs(nativeBalance) && (action !== 'confirm_refund' || sendCustomerEmail !== null)
   const heading = waiving ? '確認折讓／免補' : legacy
     ? (rejecting ? '退回補款回報' : action === 'confirm_topup' ? '核對補款已收款' : '記錄系統外已完成退款')
     : workflowLabels[action]
@@ -59,7 +60,8 @@ function BalanceReviewDialog({orderId,row,action,onClose}:{orderId:number;row:Am
       note: note.trim(), ...(needsConfirmation ? { confirmed } : {}) }
     try {
       const result = legacy
-        ? await processAmendmentBalance(orderId, { ...input, action, ...(settlement ? { currency, expected_amount: enteredAmount } : {}) })
+        ? await processAmendmentBalance(orderId, { ...input, action, ...(settlement ? { currency, expected_amount: enteredAmount } : {}),
+          ...(action === 'confirm_refund' && sendCustomerEmail !== null ? { send_customer_email: sendCustomerEmail } : {}) })
         : await processAmendmentWorkflow(orderId, { ...input, action, currency, expected_amount: enteredAmount,
           ...(recordsCash ? { external_reference: reference.trim() } : {}) })
       if (result.data?.id !== row.id) throw new Error('核對結果未確認')
@@ -91,6 +93,12 @@ function BalanceReviewDialog({orderId,row,action,onClose}:{orderId:number;row:Am
       <input className={`${button} mt-1 block w-full`} maxLength={100} disabled={busy || uncertain} value={reference} onChange={event => setReference(event.target.value)} />
     </label>}
     {needsConfirmation&&<label className="flex min-h-11 items-center gap-3"><input type="checkbox" disabled={busy||uncertain} checked={confirmed} onChange={event=>setConfirmed(event.target.checked)}/>{acknowledgement}</label>}
+    {action === 'confirm_refund' && <fieldset className="space-y-1" disabled={busy || uncertain}>
+      <legend className="font-semibold">是否寄送客戶退款回執 Email？（必選）</legend>
+      <label className="flex min-h-11 items-center gap-3"><input type="radio" name="refund-email" checked={sendCustomerEmail === true} onChange={()=>setSendCustomerEmail(true)}/>寄出</label>
+      <label className="flex min-h-11 items-center gap-3"><input type="radio" name="refund-email" checked={sendCustomerEmail === false} onChange={()=>setSendCustomerEmail(false)}/>不寄</label>
+      <p className="text-xs text-gray-600 dark:text-gray-300">兩種選擇皆會建立會員站內通知。</p>
+    </fieldset>}
     {error&&<p role="alert" className="rounded-lg bg-red-50 p-3 text-red-800 dark:bg-red-950 dark:text-red-200">{error}</p>}</div>
     <footer className="flex flex-wrap justify-end gap-2 border-t border-gray-200 p-4 dark:border-gray-700"><button className={button} disabled={busy||uncertain} onClick={onClose}>取消</button><button className={`${button} border-purple-600 bg-purple-600 text-white`} disabled={busy||!valid} onClick={submit}>{busy?'處理中…':uncertain?'查詢／重試本次核對':legacy&&!waiving?(rejecting?'確認退回':'確認核對並留底'):heading}</button></footer></div></div>
 }
@@ -143,10 +151,15 @@ export default function AmendmentBalancesPanel({ order, canReconcile, canRefund,
     enabled: canReconcile,
     retry: false,
   })
-  const [review,setReview]=useState<{row:AmendmentBalance;action:ReviewAction}|null>(null)
+  const [review,setReview]=useState<{orderId:number;row:AmendmentBalance;action:ReviewAction}|null>(null)
+  useEffect(()=>setReview(null),[orderId])
   const rows = data?.items.filter(row => row.status !== 'superseded') ?? []
   const showRecords = canReconcile && (cancellationPaused || isLoading || error || rows.length > 0)
   if (!balance && !showRecords) return null
+
+  function openReview(row:AmendmentBalance, action:ReviewAction) {
+    setReview({orderId,row,action})
+  }
 
   function focusPanel() {
     const panel = panelRef.current
@@ -205,17 +218,17 @@ export default function AmendmentBalancesPanel({ order, canReconcile, canRefund,
       {waitingTopup && order.user !== null && !order.is_test && <p>會員回報補款後，即可在此核對實際入帳。</p>}
       {row.topup_notified && <p>已登記補款通知</p>}
       {waitingTopup && charge && !order.is_test && <TopupLink orderId={orderId} amendmentId={row.id} />}
-      {waitingTopup && canWaive && <button className={button} onClick={() => setReview({row, action:'waive_topup'})}>確認折讓／免補</button>}
+      {waitingTopup && canWaive && <button className={button} onClick={() => openReview(row,'waive_topup')}>確認折讓／免補</button>}
       {waitingTopup && row.is_resort_negotiated && workflowAccess?.waive && <p>手動協商差額不能使用確認折讓／免補。</p>}
       {reportedTopup && canWaive && <p>會員已回報補款。請先完成核對或退回該回報，再處理折讓。</p>}
       {row.topup_reference&&<p>會員回報帳號末五碼：{row.topup_reference}</p>}
       {row.balance_amount<0&&row.refund_bank?.account_number&&<div className="space-y-1 break-all rounded-lg bg-gray-50 p-3 dark:bg-gray-900"><p>退款銀行：{row.refund_bank.bank_name}</p><p>退款帳號：{row.refund_bank.account_number}</p><p>戶名：{row.refund_bank.account_holder}</p></div>}
       {row.refund_bank?.overseas_details&&<p className="whitespace-pre-wrap break-words text-sm">海外退款資料：{row.refund_bank.overseas_details}</p>}
-      {reportedTopup && !order.is_test && <div className="flex flex-wrap gap-2"><button className={button} onClick={()=>setReview({row,action:'reject_topup'})}>退回重填</button>{!charge && <button className={button} onClick={()=>setReview({row,action:'confirm_topup'})}>核對補款</button>}</div>}
-      {refundPending && !order.is_test && !workflowAccess?.enabled && !row.refund_action && (!partialRefund || workflowAccess?.wholeOrderRefund) && <button className={button} onClick={()=>setReview({row,action:'confirm_refund'})}>記錄已於系統外退款</button>}
+      {reportedTopup && !order.is_test && <div className="flex flex-wrap gap-2"><button className={button} onClick={()=>openReview(row,'reject_topup')}>退回重填</button>{!charge && <button className={button} onClick={()=>openReview(row,'confirm_topup')}>核對補款</button>}</div>}
+      {refundPending && !order.is_test && !workflowAccess?.enabled && !row.refund_action && (!partialRefund || workflowAccess?.wholeOrderRefund) && <button className={button} onClick={()=>openReview(row,'confirm_refund')}>記錄已於系統外退款</button>}
       {!!actions.length && <div className="flex flex-wrap gap-2">
         {actions.map(action => <button key={action} className={`${button} border-purple-600 text-purple-700 dark:text-purple-300`}
-          onClick={() => setReview({row, action})}>{workflowLabels[action]}</button>)}
+          onClick={() => openReview(row,action)}>{workflowLabels[action]}</button>)}
       </div>}
       {row.events.length>0&&<details className="text-xs"><summary className="cursor-pointer py-2">查看處理紀錄（{row.events.length}）</summary><ul className="space-y-2">{row.events.map((event,index)=><li key={index} className="rounded bg-gray-50 p-2 leading-6 dark:bg-gray-900">{new Date(event.created_at).toLocaleString('zh-TW')} · {event.actor} · {workflowLabels[event.action as AmendmentWorkflowAction] || `${labels[event.previous_status]} → ${labels[event.status]}`}{event.settlement && ` · ${money(event.settlement.amount, event.settlement.currency)}`}
         <p className="whitespace-pre-wrap break-words">{event.note||event.reference||'會員更新退款資料'}</p>
@@ -242,7 +255,7 @@ export default function AmendmentBalancesPanel({ order, canReconcile, canRefund,
       </div>
       {order.is_test && workflowAccess?.enabled && <p role="status" className="text-sm">測試訂單僅供後台演練。請使用合成交易資料。</p>}
       {content}
-      {canReconcile && !cancellationPaused && review && <BalanceReviewDialog orderId={orderId} row={review.row} action={review.action} onClose={() => setReview(null)} />}
+      {canReconcile && !cancellationPaused && review && review.orderId === orderId && <BalanceReviewDialog key={`${orderId}:${review.row.id}:${review.action}`} orderId={orderId} row={review.row} action={review.action} onClose={() => setReview(null)} />}
     </section>
   </>
 }

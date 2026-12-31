@@ -16,6 +16,7 @@ export type ManualPaymentPostingDateMode = 'optional' | 'required' | 'disabled'
 export interface OrderBooking {
   id: number
   course_template_id?: number | null
+  course_template_name?: string | null
   date: string
   start_time: string
   end_time: string
@@ -40,9 +41,11 @@ export interface OrderReservation {
   id: number
   resort: string
   course_type: string
+  course_type_id?: number | null
   course_category_id: number | null
   course_category_name: string | null
   course_template_id?: number | null
+  course_template?: string
   ability_level: string
   preferred_coach_id: number | null
   preferred_coach: string | null
@@ -489,6 +492,27 @@ export type GroupMergeMode = 'merge' | 'same_coach'
 export interface GroupMergeTarget {
   id: number; label: string; eligible: boolean; reason: string; coach: string
   same_coach_eligible?: boolean; same_coach_reason?: string
+  reconcile_required?: boolean
+}
+export interface GroupMemberPair {
+  source_member_id: number; target_member_id: number
+}
+export interface GroupMemberReview {
+  id: number; name: string; insurance_status: string; insurance_completed: boolean; waiver_completed: boolean
+}
+export interface GroupMemberReconcilePreview {
+  token: string
+  groups: { reservation_id: number; dates: string[]; members: GroupMemberReview[] }[]
+  pairs: (GroupMemberPair & { evidence_kind: string })[]
+}
+export interface GroupMemberOrigin {
+  selected_source?: { origin_id: number; booking_id: number; date: string; reservation_id: number; member_id: number }
+  booking_id: number; date: string; logical_member_id: number; original_member_id: number
+  original_reservation_id: number; version: number; evidence_kind: string; actor_id: number | null; archived: boolean
+  insurance_status: string; insurance_completed: boolean; insurance_premium_amount: string | null
+  insurance_requires_update: boolean
+  insurance_premium_currency: string; waiver_completed: boolean; waiver_resign_required: boolean
+  ledger_count: number; signature_count: number; document_history_count: number; evaluation_count: number
 }
 export interface GroupMergeResult {
   order_id: number; source_reservation_id: number; target_reservation_id: number
@@ -507,6 +531,22 @@ export async function mergeOrderGroups(orderId: number, sourceReservationId: num
   }) as unknown as ActionResp & { data: GroupMergeResult }
 }
 
+export async function previewGroupMemberReconciliation(orderId: number, sourceId: number, targetId: number) {
+  const res = await adminApi.get(`/orders/${orderId}/group-merge/`, { params: { source: sourceId, reconcile_target: targetId } }) as unknown as { data: GroupMemberReconcilePreview }
+  return res.data
+}
+
+export async function confirmGroupMemberReconciliation(orderId: number, sourceId: number, targetId: number, token: string, pairs: GroupMemberPair[]) {
+  return await adminApi.post(`/orders/${orderId}/group-merge/`, {
+    source_reservation_id: sourceId, target_reservation_id: targetId, mode: 'reconcile', preview_token: token, pairs,
+  }) as unknown as ActionResp & { data: GroupMergeResult }
+}
+
+export async function fetchGroupMemberOrigins(orderId: number, reservationId: number) {
+  const res = await adminApi.get(`/orders/${orderId}/group-merge/`, { params: { origins: reservationId } }) as unknown as { data: { origins: GroupMemberOrigin[] } }
+  return res.data.origins
+}
+
 export async function rejectOrderTransferReport(orderId: number, paymentId: number) {
   return await adminApi.post(`/orders/${orderId}/payments/${paymentId}/reject-transfer-report/`) as unknown as ActionResp
 }
@@ -515,6 +555,8 @@ import type { ForeignPaymentCurrency, PaymentCurrency } from '../../utils/settle
 
 export interface OrderAmendmentCourse {
   booking_id: number | null; template_id: number; date: string; start_time: string; end_time: string
+  source_origin_ids?: number[]
+  coach_fee_override?: { mode: 'inherit' | 'charge' | 'waive'; reason?: string }
 }
 export interface OriginalCoachFeeInput {
   amount: number
@@ -543,6 +585,16 @@ export interface OrderAmendmentItem {
   ability_level_counts?: Record<string, number>
   courses: OrderAmendmentCourse[]
   removed_booking_ids?: number[]
+  lesson_source_token?: string
+}
+export interface OrderAmendmentBreakdown {
+  currency: PaymentCurrency
+  rows: { key: string; label: string; previous: number | null; new: number | null; difference: number | null; note?: string }[]
+  previous_total: number; new_total: number; difference: number
+  paid: boolean
+  coach_fee_unrecorded: boolean
+  /** What confirmation saves, in the order currency, with older unsettled differences merged in. */
+  balance: { amount: number; currency: PaymentCurrency; status: string; includes_prior: boolean }
 }
 export interface OrderAmendmentResortChange {
   previous_id: number; previous_name: string; new_id: number; new_name: string; reprice: boolean
@@ -554,23 +606,32 @@ export interface OrderAmendmentResortChange {
     trips: { id: number; resort_id: number | null; status: string; purpose: string; start: string; end: string }[]
   }
 }
+export interface OrderAmendmentCoachConflict {
+  lesson_number: number
+  date: string
+  start_time: string
+  end_time: string
+  reason_codes: string[]
+}
+
 export interface OrderAmendmentQuote {
   settlement?: AmendmentSettlement
   preserved_balances?: PreservedAmendmentBalance[]
   closure_warnings?: string[]
   payment_review_required?: boolean
   negotiated_difference?: Pick<NegotiatedResortDetails, 'system_amount' | 'amount'>
+  breakdown?: OrderAmendmentBreakdown
   balance_amount?: number
   previous_total: number; new_total: number; difference_amount: number
   status: 'preview_only'; notice: string; quote_token: string | null
   items: {
     reservation_id: number; number_of_people: number; language: string; equipment: string | null
     is_preferred_coach: boolean; preferred_coach_id: number | null
-    courses: (OrderAmendmentCourse & { template_name: string })[]
+    courses: (OrderAmendmentCourse & { template_name: string; fee_snapshot?: { coach?: number } | null })[]
     course_fee: number; coach_fee: number; language_fee: number; equipment_fee: number; discount_amount: number
     addon_fee: number | null; addon_already_included?: boolean
     resort_change: OrderAmendmentResortChange | null
-    coach_availability?: { message: string; blocked: boolean; candidates: { id: number; name: string }[]; selected_coach_id?: number } | null
+    coach_availability?: { message: string; blocked: boolean; candidates: { id: number; name: string }[]; selected_coach_id?: number; coach_conflicts?: OrderAmendmentCoachConflict[] } | null
     previous_amount: number; new_amount: number; price_basis_changed: boolean
     price_mode: 'standard' | 'preserve' | 'coach_fee' | 'addon_fees'
     coach_fee_change: { previous_fee: number; new_fee: number; difference_amount: number } | null
@@ -595,6 +656,7 @@ export interface OrderAmendmentConfirmation {
   confirmed: boolean
   reschedule?: boolean
   resort_operations_reviewed?: boolean
+  notify_customer?: boolean
 }
 interface OrderAmendmentTemplateCategory {
   course_category_id?: number | null
@@ -613,13 +675,48 @@ export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmend
   coach_fee_known: boolean
   courses: (OrderAmendmentCourse & OrderAmendmentTemplateCategory & {
     booking_id: number; can_remove: boolean; template_name?: string; template_duration_hours?: number | null
+    recorded_coach_fee?: number | null
+    coach_fee_decision?: { mode: 'charge' | 'waive'; source: string; reason: string } | null
   })[]
   resort: string; course_type: string; course_type_id: number | null; blocked_reason: string
   resort_options: (OrderAmendmentResortSettings & { id: number; name: string })[]
   resort_blocked_reason: string
   members: { id: number; name: string }[]
+  lesson_sources?: {
+    logical_member_id: number; name: string
+    options: {
+      id: number; date: string; booking_id: number; original_reservation_id: number
+      original_member_id: number; name: string; masked_number: string; evidence_kind: string
+    }[]
+  }[]
+  lesson_source_error?: string
 }
-type OrderAmendmentOptions = { items: OrderAmendmentEditorItem[]; negotiated_difference_available?: boolean }
+type OrderAmendmentOptions = {
+  items: OrderAmendmentEditorItem[]
+  negotiated_difference_available?: boolean
+  lesson_coach_fee_enabled?: boolean
+}
+/** Server-priced increase for one change at a time. null means only a preview can tell. */
+export interface OrderAmendmentOptionPrices {
+  currency: PaymentCurrency
+  equipment: number | null
+  /** The default draft, without the separate designation difference. */
+  coaches: Record<string, number | null>
+  /** Only the coach asked for, and only after the user ticks the designation difference. */
+  coach_reprice: Record<string, number | null>
+  /** The amount applies only to the returned time selection. */
+  templates: Record<string, Record<string, { amount: number; start_time: string; end_time: string } | null>>
+}
+export type OrderAmendmentPriceField = 'equipment' | 'coaches' | 'templates' | 'coach_reprice'
+/** One menu per request, asked only when the user opens it. Templates are priced per lesson. */
+export async function fetchOrderAmendmentOptionPrices(
+  orderId: number, reservationId: number, field: OrderAmendmentPriceField, bookingId?: number, coachId?: number,
+): Promise<OrderAmendmentOptionPrices> {
+  const result = await adminApi.get(`/orders/${orderId}/amendment-option-prices/`, {
+    params: { reservation_id: reservationId, field, ...(bookingId ? { booking_id: bookingId } : {}), ...(coachId ? { coach_id: coachId } : {}) },
+  }) as unknown as { data: OrderAmendmentOptionPrices }
+  return result.data
+}
 export async function fetchOrderAmendmentOptions(orderId: number): Promise<OrderAmendmentOptions> {
   const result = await adminApi.get(`/orders/${orderId}/amendment-options/`) as unknown as { data: OrderAmendmentOptions }
   return result.data
@@ -658,7 +755,7 @@ export async function previewPartialCancellation(orderId: number, payload: Parti
 }
 
 export async function confirmPartialCancellation(orderId: number, payload: PartialCancellationInput & {
-  quote_token: string; request_key: string; reason: string
+  quote_token: string; request_key: string; reason: string; notify_customer?: boolean
 }): Promise<OrderAmendmentResult> {
   const result = await adminApi.post(`/orders/${orderId}/partial-cancellation-confirm/`, payload) as unknown as { data: OrderAmendmentResult }
   return result.data
@@ -685,6 +782,7 @@ export interface AmendmentBalanceAction {
   currency?:PaymentCurrency;expected_amount?:number
   amendment_id: number; expected_updated_at: string; request_key: string
   action: 'confirm_topup' | 'reject_topup' | 'confirm_refund' | 'waive_topup'; note: string; confirmed?: boolean
+  send_customer_email?: boolean
 }
 export async function fetchAmendmentBalances(orderId:number):Promise<{items:AmendmentBalance[]}> {
   const result=await adminApi.get(`/orders/${orderId}/amendment-balances/`) as unknown as {data:{items:AmendmentBalance[]}}
@@ -696,7 +794,7 @@ export async function processAmendmentBalance(orderId:number,payload:AmendmentBa
 
 export type AmendmentRefundAction = 'request_refund' | 'approve_refund' | 'reject_refund' | 'record_refund'
 export type AmendmentWorkflowAction = AmendmentRefundAction | 'mark_topup_notified' | 'record_topup'
-type AmendmentWorkflowInput = Omit<AmendmentBalanceAction, 'action' | 'currency' | 'expected_amount'> & {
+type AmendmentWorkflowInput = Omit<AmendmentBalanceAction, 'action' | 'currency' | 'expected_amount' | 'send_customer_email'> & {
   action: AmendmentWorkflowAction
   currency: PaymentCurrency
   expected_amount: number

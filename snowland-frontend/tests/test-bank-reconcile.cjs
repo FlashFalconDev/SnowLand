@@ -114,6 +114,7 @@ for (const forbidden of ['useQuery', 'setInterval', 'refetchInterval', 'refetchO
 function renderPage(states) {
   const calls = []
   const { default: Page } = load('pages/BankReconcilePage.tsx', {
+    '../../contexts/SiteLocale': { useSiteLocale: () => ({ t: source => source }) },
     react: { useState: initial => [states.length ? states.shift() : initial, () => {}] },
     'lucide-react': { CheckSquare: () => null, Download: () => null, RotateCcw: () => null, Undo2: () => null, Upload: () => null },
     '../api/bankReconcile': {
@@ -129,7 +130,7 @@ function renderPage(states) {
   return { html: renderToStaticMarkup(React.createElement(Page)), calls }
 }
 const empty = renderPage([])
-assert.ok(empty.html.includes('上傳與預覽不會改任何訂單'))
+assert.ok(empty.html.includes('預覽會列出可安全套用的變更'))
 assert.equal(empty.html.includes('重試'), false)
 assert.equal(empty.calls.length, 0, 'nothing is fetched on render')
 

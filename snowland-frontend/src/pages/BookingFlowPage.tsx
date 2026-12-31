@@ -1190,6 +1190,8 @@ export default function BookingFlowPage() {
       try {
         const preview = await previewDiscounts({
           cart,
+          staff_link: staffLinkToken || undefined,
+          staff_link_version: staffLinkInfo?.snapshot_version,
           contact: { ...contactInfo, referralSource: referralSourceValue },
           discount_code: discountCode.trim() || undefined,
           reward_points: Number(rewardPoints || 0),
@@ -1208,7 +1210,7 @@ export default function BookingFlowPage() {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [cart, contactInfo, currentStep, discountCode, discountPreviewKey, memberReferralCode, rewardPoints, referralSourceValue, submittedReservation])
+  }, [cart, contactInfo, currentStep, discountCode, discountPreviewKey, memberReferralCode, rewardPoints, referralSourceValue, staffLinkInfo, staffLinkToken, submittedReservation])
 
   useEffect(() => {
     if (!failedCartSignatureRef.current) return
@@ -1851,6 +1853,16 @@ export default function BookingFlowPage() {
       setAppendTargetGroupId(null)
       return false
     }
+    const session = sessions.find((s: any) => s.id === selectedTimeSlot)
+    if (appendTargetGroup?.courses.some((course) => {
+      if (course.courseTemplateId !== selectedCourseTemplate || !courseDates.includes(course.date)) return false
+      if (!session || !course.timeSlotStart || !course.timeSlotEnd) return course.timeSlotId === selectedTimeSlot
+      return course.timeSlotStart.slice(0, 5) === session.start_time.slice(0, 5)
+        && course.timeSlotEnd.slice(0, 5) === session.end_time.slice(0, 5)
+    })) {
+      showToast('這組已有同日期、同時段的相同課程，請改選日期或時段。', 'warning')
+      return false
+    }
     if (unavailableSelectedDates.length > 0) {
       showToast(t('以下日期目前不可預約：{dates}',{dates:unavailableSelectedDates.map(formatDateKey).join('、')}), 'warning')
       return false
@@ -1873,6 +1885,7 @@ export default function BookingFlowPage() {
       templateName: string
       durationHours: number
       price: number | null
+      coachFee?: number
     }> = []
     let courseFee = 0
     let coachFee = 0
@@ -1922,6 +1935,7 @@ export default function BookingFlowPage() {
           templateName: priceData.course_template_name || '',
           durationHours: priceData.duration_hours || 0,
           price: priceData.course_fee ?? priceData.price,
+          ...(priceData.lesson_coach_fee_enabled ? {coachFee: priceData.coach_fee ?? 0} : {}),
         })
         courseFee += singleCourseFee
         coachFee += priceData.coach_fee || 0
@@ -1940,8 +1954,6 @@ export default function BookingFlowPage() {
       setLoadingMessage('')
     }
 
-    // 找時段資訊
-    const session = sessions.find((s: any) => s.id === selectedTimeSlot)
     const segmentId = `${appendTargetGroup?.id || `group-${Date.now()}`}-segment-${Date.now()}`
 
     if (appendTargetGroup) {
@@ -1958,6 +1970,7 @@ export default function BookingFlowPage() {
         timeSlotStart: session?.start_time || '',
         timeSlotEnd: session?.end_time || '',
         price: course.price,
+        coachFee: course.coachFee,
         ...(session?.support_available ? { supportConfirmation: true, supportContact: session.support_contact } : {}),
       }))
       const nextCart = cart.map((group) => {
@@ -2007,6 +2020,7 @@ export default function BookingFlowPage() {
         timeSlotStart: session?.start_time || '',
         timeSlotEnd: session?.end_time || '',
         price: course.price,
+        coachFee: course.coachFee,
         ...(session?.support_available ? { supportConfirmation: true, supportContact: session.support_contact } : {}),
       })
     })
@@ -2375,6 +2389,7 @@ export default function BookingFlowPage() {
             timeSlotStart: nextSession.start_time || course.timeSlotStart,
             timeSlotEnd: nextSession.end_time || course.timeSlotEnd,
             price: priceData.course_fee ?? priceData.price ?? course.price,
+            coachFee: priceData.lesson_coach_fee_enabled ? priceData.coach_fee ?? 0 : undefined,
           })
         }
 

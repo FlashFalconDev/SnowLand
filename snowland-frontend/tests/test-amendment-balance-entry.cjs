@@ -11,13 +11,14 @@ const target = {
   focus(options) { calls.push(['focus', options.preventScroll]) },
   scrollIntoView(options) { calls.push(['scroll', options.behavior, options.block]) },
 }
-let query, queryOptions, reducedMotion
+let query, queryOptions, reducedMotion, rememberReview = false, reviewState = null
 const context = vm.createContext({
   React,
   exports: {},
   window: { matchMedia: () => ({ matches: reducedMotion }) },
   require(name) {
-    if (name === 'react') return { ...React, useId: () => 'qa-balance', useRef: () => ({ current: target }), useState: initial => [initial, () => {}] }
+    if (name === 'react') return { ...React, useId: () => 'qa-balance', useRef: () => ({ current: target }),
+      useState: initial => rememberReview ? [reviewState, value => { reviewState = value }] : [initial, () => {}], useEffect() {} }
     if (name === 'react-router-dom') return { Link: ({ to, children }) => React.createElement('a', { href: to }, children) }
     if (name === '@tanstack/react-query') return { useQuery: options => { queryOptions = options; return query } }
     if (name.includes('settlementPreview')) return require('./helpers/settlement-harness.cjs')
@@ -122,6 +123,19 @@ for (const status of ['refund_account_due', 'refund_due']) {
 }
 const noAccount = render({ workflowAccess: reviewAccess }, { data: { items: [{ ...refundRow, status: 'refund_account_due', refund_action: null }] } })
 assert.doesNotMatch(noAccount.html, /記錄已於系統外退款/, 'tenants on the refund workflow keep using it')
+
+// A new order must never render a review carrying the previous order's row,
+// even before React runs the effect that clears the selection.
+rememberReview = true
+const refundQuery = { data: { items: [{ ...refundRow, refund_action: null }] } }
+const oldPanel = render({}, refundQuery)
+find(oldPanel.tree, node => node.type === 'button' && node.props.children === '記錄已於系統外退款').props.onClick()
+assert.equal(reviewState.orderId, 42)
+const currentOrder = context.exports.default({ order: { id: 42, amendment_balance: balance }, canReconcile: true })
+assert.ok(find(currentOrder, node => node.props.action === 'confirm_refund'))
+const nextOrder = context.exports.default({ order: { id: 43, amendment_balance: balance }, canReconcile: true })
+assert.equal(find(nextOrder, node => node.props.action === 'confirm_refund'), undefined)
+rememberReview = false
 
 const guestOrder = { id: 42, user: null, amendment_balance: balance }
 const chargeAccess = { enabled: true, charge: true, request: false, review: false }

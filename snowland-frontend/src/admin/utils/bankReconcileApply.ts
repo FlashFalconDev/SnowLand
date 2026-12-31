@@ -7,21 +7,21 @@ export function selectionKey(row: Pick<BankRow, 'row_number'>, match: Pick<BankM
 
 /** Values the server overwrites on an already-paid payment only when the user ticks 「確認覆蓋」. */
 export function overwriteChanges(row: BankRow, match: BankMatch): BankChange[] {
-  if (match.payment_status !== 'paid' || match.flags.includes('refunded') || match.flags.includes('amount_mismatch')) return []
+  if (match.blocked_reasons?.length || match.payment_status !== 'paid'
+      || match.flags.includes('refunded') || match.flags.includes('amount_mismatch')) return []
   const changes: BankChange[] = []
   if (match.system_posted_date && match.system_posted_date !== row.bank_date
       && !match.changes.some(change => change.field === 'bank_posted_date')) {
     changes.push({ field: 'bank_posted_date', old: match.system_posted_date, new: row.bank_date })
   }
-  if (match.system_account && row.tails.length === 1 && match.system_account !== row.tails[0]
-      && !match.changes.some(change => change.field === 'bank_account')) {
-    changes.push({ field: 'bank_account', old: match.system_account, new: row.tails[0] })
-  }
   return changes
 }
 
 export function plannedChanges(row: BankRow, match: BankMatch, overwrite: boolean): BankChange[] {
-  return overwrite ? [...match.changes, ...overwriteChanges(row, match)] : match.changes
+  if (match.blocked_reasons?.length) return []
+  const changes = match.payment_status === 'paid'
+    ? match.changes.filter(change => change.field === 'bank_posted_date') : match.changes
+  return overwrite ? [...changes, ...overwriteChanges(row, match)] : changes
 }
 
 /** Rows with any flag, T3 or T4 are suggestions: tickable one by one after a confirmation, never by 全選. */
@@ -35,7 +35,7 @@ export function needsConfirmation(row: BankRow, match: BankMatch) {
  */
 export function isBulkSafe(row: BankRow, match: BankMatch, applied: ReadonlySet<string> = new Set()) {
   return (match.tier === 'T1' || match.tier === 'T2') && !needsConfirmation(row, match)
-    && match.changes.length > 0 && !match.applied && !applied.has(selectionKey(row, match))
+    && plannedChanges(row, match, false).length > 0 && !match.applied && !applied.has(selectionKey(row, match))
     && !(match.applied_other_rows?.length)
 }
 
@@ -79,7 +79,8 @@ export interface SelectedPair {
 export function selectedPairs(rows: BankRow[], selected: Record<string, BankSelection>): SelectedPair[] {
   return rows.flatMap(row => row.matches.flatMap(match => {
     const key = selectionKey(row, match)
-    return selected[key] ? [{ key, row, match, selection: selected[key] }] : []
+    const selection = selected[key]
+    return selection && plannedChanges(row, match, selection.overwrite).length ? [{ key, row, match, selection }] : []
   }))
 }
 

@@ -60,6 +60,7 @@ from .member_loyalty import customer_loyalty, loyalty_policy
 from .member_merge import member_merge
 from .website_coach_editor import WebsiteCoachEditorViewSet
 from .order_group_merge import order_group_merge
+from .order_group_split import order_group_split
 from .contact_inbox import ContactInboxViewSet
 from .recruitment import RecruitmentViewSet
 from .site_translations import SiteTranslationAdminViewSet
@@ -171,6 +172,7 @@ urlpatterns = [
          name='admin-bank-reconcile-applied'),
     path('admin/<str:client_code>/orders/<int:order_id>/send-email/', send_order_email, name='admin-order-send-email'),
     path('admin/<str:client_code>/orders/<int:order_id>/group-merge/', order_group_merge, name='admin-order-group-merge'),
+    path('admin/<str:client_code>/orders/<int:order_id>/group-split/', order_group_split, name='admin-order-group-split'),
     path('admin/<str:client_code>/resorts/<int:resort_id>/bulk-fees/', bulk_update_resort_fees, name='admin-resort-bulk-fees'),
     path('admin/<str:client_code>/coach/pending/', coach_pending_confirmations, name='admin-coach-pending'),
     path('admin/<str:client_code>/coach/confirm/<int:reservation_id>/', coach_confirm_course, name='admin-coach-confirm'),
