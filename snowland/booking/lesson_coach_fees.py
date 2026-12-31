@@ -83,14 +83,16 @@ def order_has_lesson_fee_history(group):
     return any(_revision_has_lesson_fee(rows) for rows in reservations.iterator(chunk_size=32))
 
 
-def recorded_lesson_fees(reservation, bookings, *, imported):
+def recorded_lesson_fees(reservation, bookings, *, imported, accept_verified_zero=False):
     # Only stored, reconciled lesson amounts can fund an automatic adjustment.
     fees = {row.pk: row.fee_snapshot for row in bookings}
     if not fees or any(
         not isinstance(fee, dict)
         or any(type(fee.get(key)) is not int or fee[key] < 0 for key in ('course', 'coach'))
         or fee.get('coach_fee_known', not imported) is not True
-        or 'original_coach_fee_shift' in fee
+        or ('original_coach_fee_shift' in fee
+            and not (accept_verified_zero and type(fee['original_coach_fee_shift']) is int
+                     and fee['original_coach_fee_shift'] == 0))
         for fee in fees.values()
     ):
         return None

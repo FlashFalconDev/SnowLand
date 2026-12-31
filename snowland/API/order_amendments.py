@@ -494,7 +494,7 @@ def _zero_designation_can_charge(reservation, bookings, *, imported):
         reservation.is_preferred_coach and reservation.preferred_coach_id is not None
         and reservation.coach_fee == 0
         and not any(snapshot_has_decision(row.fee_snapshot) for row in bookings)
-        and recorded_lesson_fees(reservation, bookings, imported=imported) is not None
+        and recorded_lesson_fees(reservation, bookings, imported=imported, accept_verified_zero=True) is not None
     )
 
 
@@ -914,13 +914,14 @@ def _quote_item(group,reservation,change, *, actor=None, imported=False, reconci
         per_lesson, remainder = divmod(coach_fee, len(courses))
         for index, course in enumerate(courses):
             course['fee_snapshot'] = {**course['fee_snapshot'], 'coach': per_lesson + (index < remainder)}
+            course['fee_snapshot'].pop(ORIGINAL_COACH_FEE_SHIFT, None)
         coach_fee_change = {'previous_fee': 0, 'new_fee': coach_fee, 'difference_amount': coach_fee}
         if price_mode == 'preserve':
             price_mode = 'coach_fee'
     elif keep_zero_designation and not lesson_override:
         for course, template in zip(courses, templates):
             old = existing.get(course['booking_id'])
-            original = (old.fee_snapshot or {}) if old else {}
+            original = (previous_snapshots[old.pk] or {}) if old else {}
             decision = original.get(SNAPSHOT_KEY)
             if not old:
                 if template_waives(waiver_policy, template.pk):
@@ -931,7 +932,7 @@ def _quote_item(group,reservation,change, *, actor=None, imported=False, reconci
             if decision and course['fee_snapshot'] is not None:
                 course['fee_snapshot'] = {**course['fee_snapshot'], SNAPSHOT_KEY: decision, 'coach_fee_known': True}
             elif old and course['fee_snapshot'] is not None and (
-                type(original.get('coach')) is not int or not _lesson_coach_fee_known(old, imported)
+                type(original.get('coach')) is not int or original.get('coach_fee_known', not imported) is not True
             ):
                 course['fee_snapshot'] = {**course['fee_snapshot'], 'coach_fee_known': False}
     if price_mode == 'standard' and (imported or addon_fee is not None or has_verified_split):
