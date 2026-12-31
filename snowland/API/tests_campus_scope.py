@@ -605,8 +605,19 @@ class CampusScopeApiTests(TestCase):
         wrong_campus = manager.post(url, {**payload, 'coach': other.id, 'campus': self.campus_b.id}, format='json')
         self.assertEqual(wrong_campus.status_code, 403, wrong_campus.data)
         for coach in (own, shared):
+            empty = manager.post(url, {**payload, 'coach': coach.id}, format='json')
+            self.assertEqual(empty.status_code, 400, empty.data)
+            self.assertEqual(empty.data['msg'], '本期沒有可結算項目')
+            self.assertFalse(PayrollStatement.objects.filter(coach=coach, campus=self.campus_a).exists())
+
+            group = ReservationGroup.objects.create(client=self.tenant, campus=self.campus_a)
+            reservation = Reservation.objects.create(group=group, preferred_coach=coach, status='completed')
+            CoachPayRule.objects.create(coach=coach, discipline='snowboard', hourly_rate=1000)
+            Booking.objects.create(reservation=reservation, date=timezone.localdate(),
+                                   start_time=time(9), end_time=time(11), course_type='單板', is_scheduled=True)
             valid = manager.post(url, {**payload, 'coach': coach.id}, format='json')
             self.assertEqual(valid.status_code, 200, valid.data)
+            self.assertEqual(valid.data['data']['course_pay'], 2000)
             self.assertTrue(PayrollStatement.objects.filter(coach=coach, campus=self.campus_a).exists())
 
         headquarters = self.authenticated(self.superuser)
