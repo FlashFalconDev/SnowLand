@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.core import mail
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -13,7 +13,9 @@ from rest_framework.test import APIClient
 from booking import tests_participant_notifications as fixtures
 from booking.email_dispatch import NOT_BEFORE_ENV, EmailOnlySender
 from booking.models import NotificationDelivery, Payment, Reservation, ReservationGroup
-from booking.operations import record_order_revision, schedule_group_notifications, sync_group_payment_window
+from booking.operations import (
+    payment_confirmation_timestamp, record_order_revision, schedule_group_notifications, sync_group_payment_window,
+)
 
 
 @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
@@ -143,15 +145,55 @@ class DeliveryCutoverTests(CutoverFixtures):
         self.assertIn(self.group.order_number, self.review('--since', pending.scheduled_at.isoformat()))
         self.assertEqual(len(mail.outbox), 0)
 
+    def test_rollback_lists_and_closes_unmarked_payment_with_cutoff_configured(self):
+        template = fixtures.ParticipantNotificationTests.template(self, 'payment_confirmed')
+        start = timezone.now() - timedelta(minutes=10)
+        pending = self.seed_legacy_mail(template)
+        normal = self.seed_legacy_mail(template)
+        normal.payload = {'payment_confirmed_at_us': payment_confirmation_timestamp(timezone.now())}
+        normal.scheduled_at = pending.scheduled_at + timedelta(minutes=1)
+        normal.save(update_fields=['payload', 'scheduled_at'])
+        with patch.dict(os.environ, {NOT_BEFORE_ENV: start.isoformat()}):
+            result = self.review('--rollback')
+            self.assertIn(f'{self.group.order_number},payment_confirmed,{pending.scheduled_at.isoformat()}', result)
+            self.assertNotIn(normal.scheduled_at.isoformat(), result)
+            self.review('--rollback', '--close-order', self.group.order_number, '--event', 'payment_confirmed',
+                        '--scheduled-at', pending.scheduled_at.isoformat(), '--reason', 'not_eligible')
+        pending.refresh_from_db()
+        normal.refresh_from_db()
+        self.assertEqual(pending.status, 'cancelled')
+        self.assertEqual(pending.error_message, 'cutover:not_eligible')
+        self.assertEqual(normal.status, 'scheduled')
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_rollback_without_valid_cutoff_refuses_to_list_or_close_normal_payment(self):
+        template = fixtures.ParticipantNotificationTests.template(self, 'payment_confirmed')
+        normal = self.seed_legacy_mail(template)
+        normal.payload = {'payment_confirmed_at_us': payment_confirmation_timestamp(timezone.now())}
+        normal.save(update_fields=['payload'])
+        close = ('--close-order', self.group.order_number, '--event', 'payment_confirmed',
+                 '--scheduled-at', normal.scheduled_at.isoformat(), '--reason', 'not_eligible')
+        for cutoff in ('', '2027-01-01T10:00:00'):
+            with patch.dict(os.environ, {NOT_BEFORE_ENV: cutoff}):
+                for args in ((), close):
+                    with self.subTest(cutoff=cutoff, closing=bool(args)):
+                        with self.assertRaisesRegex(CommandError, NOT_BEFORE_ENV):
+                            self.review('--rollback', *args)
+        normal.refresh_from_db()
+        self.assertEqual(normal.status, 'scheduled')
+        self.assertEqual(len(mail.outbox), 0)
+
     def test_reviewed_manual_replacement_stays_closed_for_legacy_sender(self):
         template = fixtures.ParticipantNotificationTests.template(self, 'payment_confirmed')
         pending = self.seed_legacy_mail(template)
         manual = fixtures.ParticipantNotificationTests.template(self, 'manual')
         self.seed_legacy_mail(manual, status='sent')
-        result = self.review('--rollback')
-        self.assertIn(self.group.order_number, result)
-        self.review('--rollback', '--close-order', self.group.order_number, '--event', 'payment_confirmed',
-                    '--scheduled-at', pending.scheduled_at.isoformat(), '--reason', 'manual_replacement')
+        start = timezone.now() - timedelta(minutes=10)
+        with patch.dict(os.environ, {NOT_BEFORE_ENV: start.isoformat()}):
+            result = self.review('--rollback')
+            self.assertIn(self.group.order_number, result)
+            self.review('--rollback', '--close-order', self.group.order_number, '--event', 'payment_confirmed',
+                        '--scheduled-at', pending.scheduled_at.isoformat(), '--reason', 'manual_replacement')
         pending.refresh_from_db()
         self.assertEqual(pending.status, 'cancelled')
         self.assertIn('manual_replacement', pending.error_message)

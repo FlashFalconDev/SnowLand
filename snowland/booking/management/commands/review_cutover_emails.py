@@ -6,7 +6,8 @@ from django.db import transaction
 from django.db.models import Q
 
 from booking.email_dispatch import (
-    automatic_order_created_filter, automatic_payment_confirmation_filter, configured_not_before, parse_aware_datetime,
+    NOT_BEFORE_ENV, automatic_order_created_filter, automatic_payment_confirmation_filter,
+    configured_not_before, parse_aware_datetime,
 )
 from booking.models import NotificationDelivery, ReservationGroup
 
@@ -37,7 +38,10 @@ class Command(BaseCommand):
         blocked = Q()
         if options['rollback']:
             start = configured_not_before()
-            blocked = ~(automatic_order_created_filter(start) & automatic_payment_confirmation_filter(start))
+            if start is None:
+                raise CommandError(f'--rollback requires {NOT_BEFORE_ENV} set to an ISO time with an offset.')
+            allowed = automatic_order_created_filter(start) & automatic_payment_confirmation_filter(start)
+            blocked = ~Q(pk__in=NotificationDelivery.objects.filter(allowed).values('pk'))
         else:
             for event, key in EVENT_KEYS.items():
                 blocked |= Q(template__event=event) & ~Q(payload__has_key=key)

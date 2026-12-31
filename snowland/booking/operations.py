@@ -221,19 +221,26 @@ def _track_waiting_checkout(group, payment, active):
         group=group, template__event='manual', template__channel='email', status__in=('sending', 'sent'),
     ).exclude(payload__has_key='in_app_mirror_of').exists():
         return
-    revisions = list(OrderRevision.all_objects.filter(group=group).order_by('version')
-                     .values_list('version', 'change_type', 'snapshot')[:2])
-    if len(revisions) != 1 or revisions[0][:2] != (1, 'create'):
-        return
-    snapshot = revisions[0][2]
-    reservations = snapshot.get('reservations') if isinstance(snapshot, dict) else None
-    if not isinstance(reservations, list) or not all(isinstance(item, dict) for item in reservations):
-        return
-    waiting = {item['id'] for item in reservations
-               if item.get('id') and item.get('status') in (
-                   'created', 'manual_assignment_needed', 'auto_assignment_failed', 'pending_coach_confirmation',
-               )}
-    if active.filter(pk__in=waiting, requires_support_confirmation=True).exists():
+    waiting_statuses = {'created', 'manual_assignment_needed', 'auto_assignment_failed', 'pending_coach_confirmation'}
+    arranged_statuses = {*PAYMENT_WINDOW_STATUSES, 'completed'}
+    revisions = (OrderRevision.all_objects.filter(group=group).order_by('version')
+                 .values_list('version', 'change_type', 'snapshot').iterator())
+    waiting_ids = set()
+    for expected_version, (version, change_type, snapshot) in enumerate(revisions, start=1):
+        reservations = snapshot.get('reservations') if isinstance(snapshot, dict) else None
+        if (version != expected_version or not isinstance(reservations, list)
+                or any(not isinstance(item, dict) or not item.get('id') or not item.get('status')
+                       for item in reservations)):
+            return
+        if version == 1:
+            if change_type != 'create':
+                return
+            waiting_ids = {item['id'] for item in reservations if item['status'] in waiting_statuses}
+            if not waiting_ids:
+                return
+        elif any(item['id'] in waiting_ids and item['status'] in arranged_statuses for item in reservations):
+            return
+    if waiting_ids and active.filter(pk__in=waiting_ids, requires_support_confirmation=True).exists():
         group.arrangement_tracked = True
         group.save(update_fields=['arrangement_tracked'])
 

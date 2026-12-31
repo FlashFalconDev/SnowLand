@@ -139,7 +139,35 @@ ALB 健康檢查設定為 `/healthz/`，成功碼僅 `200`。路由不要求登�
 
 ### 首次安排通知換版與退回
 
-- 換版前要鎖定開始時間與既有寄信切點。混版期間暫停兩個自動寄信入口的寄送，避免舊節點改寫標記或搶寄。新版完成切換後，換版前確實在等首次安排的單，由第一次啟動付款期限的安排觸發成立信。已有安排紀錄、原始等候證據缺失或曾補寄的單，不依舊單時間猜測。
-- 從換版起點往前至少十分鐘查待寄信件列，例如 `python manage.py review_cutover_emails --since <ISO-含時區>`。清單只有單號、事件、排程時間及原因。換版後持續查到舊等候批次結束。缺標記的成立或付款信由總部核對付款期限、安排歷程與人工寄送回執後處理。切勿從清單直接批次寄出。
-- 退回前保持兩個寄送入口暫停，使用 `python manage.py review_cutover_emails --rollback` 查整個待寄佇列。已判定不寄的列，以 `--rollback --close-order <單號> --event <事件> --scheduled-at <清單內原值> --reason not_eligible` 逐筆標成取消。已用「寄信」補過且有同單、同收件人的已送紀錄，用 `manual_replacement` 明確結案原列。一般人工信沒有事件分類，承辦要確認該信確實補的是這一封。指令只接受唯一一列，結案不寄信，也不改排程時間。
-- 只退程式，保留 schema。退回或混版若會使舊程式重挑通知，維持暫停送出。等版本一致、兩路都已核、應停的原列已結案，才按原流程恢復。寄送結果不明時先核對回執。
+以下使用發布演練附件的 `on_node.sh`、`waiting_orders.py`、`cutover_rows.py`、`close_rows.sh` 和 `overdue_rows.py`。換版前先在現有主機實測讀取設定，沿用既有寄信切點。
+
+#### 換版前
+
+1. 小陌依原兩步流程確認發布，並在同一份計畫核准退回時可結案已寄過的待寄列。
+2. 碼匠核對版本、待套遷移和備份，先建好並驗過前端包。用 `sudo bash on_node.sh shell -c "$(cat waiting_orders.py)"` 數出正在等安排的訂單，確認主機能執行腳本。
+3. 碼匠記錄既有寄信切點。換版全程維持派送及切點，總部不用做事。
+
+#### 換版中
+
+1. 碼匠記下開始時間 T0，先部署後端。後端健康後立即發布已驗的前端包，縮短後台「核對並連結學員歷程」可能回 409 的時間。
+2. 如果遷移失敗，停止換版並按既有遷移修復流程處理，舊版繼續服務。總部不用做事。
+
+#### 換版後
+
+1. 最後一台舊主機下線滿十分鐘，碼匠帶入 T0 往前十分鐘的含時區時間執行唯讀清單。以下用 T0 為 09:00 舉例。
+
+   ```sh
+   sudo SINCE=2027-01-01T08:50:00+08:00 bash on_node.sh shell -c "$(cat cutover_rows.py)"
+   ```
+
+   只有表頭和 `END` 即完成。看到 `NOT SET` 就停止，切點未讀到時清單無法使用。換版前若有等待安排的訂單，等那批訂單都安排完再重跑一次。
+
+2. 碼匠判讀清單。`not_eligible` 是同種信已寄，換版後不用處理。`check_subject` 由碼匠核對手動信主旨，確認補的是同一封才結案。`never_sent` 才請總部用後台「寄信」一列補一封。
+3. 碼匠在同事件的人工補寄成功後將原列結案。記下單號、事件、清單上的排程時間，原因填 `manual_replacement`，交給 `MANAGE="sudo bash on_node.sh" bash close_rows.sh reviewed.txt`。工具核對同單、同地址的已送紀錄，結案不寄信、不改排程時間。
+
+#### 退回
+
+1. 新版還在線時，碼匠不帶 `SINCE` 執行 `sudo bash on_node.sh shell -c "$(cat cutover_rows.py)" | tee list.txt`。切點讀不到就停止，`review_cutover_emails --rollback` 也會拒絕執行。
+2. 碼匠以清單原值整理 `reviewed.txt`，每列為 `單號|事件|排程時間|原因`。`not_eligible` 以同名原因結案，`check_subject` 確認是同一封才用 `manual_replacement`。`never_sent` 留給舊版派送。執行 `MANAGE="sudo bash on_node.sh" bash close_rows.sh reviewed.txt`，每列應出現 `CLOSED`。出現 `NOT CLOSED` 就重跑清單並重新判斷。
+3. 再跑一次清單，只應剩 `never_sent` 或已確認主旨與原信無關的列。先退前端，再將後端切回上一個健康版本。保留 schema、派送和寄信切點。
+4. 滿十分鐘後，碼匠用 `sudo bash on_node.sh shell -c "$(cat overdue_rows.py)"` 檢查，預期 `OVERDUE []`。總部不用做事。需要加保日名單時，碼匠在退回前匯出 CSV。
