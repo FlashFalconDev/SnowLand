@@ -52,7 +52,7 @@ async function main(){
 
   const states=[1,draft,quote,null,'QA原因',true,false,false,'',false]
   const course={booking_id:9,template_id:5,date:'2027-01-20',start_time:'09:00',end_time:'12:00',can_remove:true}
-  const splitPurchaseBlock='這張單拆過組，暫時不能在這裡換指定教練或買退裝備協助，請聯絡系統人員處理。其他修改可以照做。'
+  const splitPurchaseBlock='這張單拆過組，暫時不能在這裡換指定教練或買退裝備協助。已有裝備協助時段的拆組單也暫時不能更換雪場。請聯絡系統人員處理，其他修改可以照做。'
   const paidEquipment = {...draft, courses:[course], is_preferred_coach:true, preferred_coach_id:2,
     equipment:'purchaseAssistanceTime', equipment_assistance_time_slot_id:77}
   const paidUi = harness([1,paidEquipment], [{...item,courses:[course],equipment_purchase_locked:true}], undefined, {splitPurchaseBlock})

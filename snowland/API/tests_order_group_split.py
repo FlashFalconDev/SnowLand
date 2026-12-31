@@ -793,6 +793,53 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assertTrue(was_manually_split(self.group))
         self.assert_purchase_change_blocked(second_order_group, is_preferred_coach=False, preferred_coach_id=None)
 
+    def test_deleted_split_actor_does_not_remove_purchase_protection(self):
+        from booking.split_history import SPLIT_AUDIT_PREFIX
+
+        self.set_fees()
+        leaver = User.objects.create_superuser('qa-split-leaver', password='QA-only')
+        self.api.force_authenticate(leaver)
+        moved = self.split(self.third)
+        self.api.force_authenticate(self.actor)
+        revision = OrderRevision.objects.get(group=self.group, reason__startswith=SPLIT_AUDIT_PREFIX)
+        self.assertEqual(revision.created_by_id, leaver.pk)
+        log = LogEntry.objects.get(user=leaver, change_message__startswith=SPLIT_AUDIT_PREFIX)
+        leaver.delete()
+        revision.refresh_from_db()
+        self.assertIsNone(revision.created_by_id)
+        self.assertFalse(LogEntry.objects.filter(pk=log.pk).exists())
+
+        self.assert_purchase_change_blocked(moved, is_preferred_coach=True, preferred_coach_id=self.alpha.pk)
+
+    def test_removing_the_last_lesson_of_a_purchase_keeps_its_award_inactive(self):
+        for state in ('split', 'merged_back', 'merged_only'):
+            for edit in ('redate', 'add', 'remove', 'discount', 'unchanged'):
+                with self.subTest(state=state, edit=edit), transaction.atomic():
+                    self.set_fees((1000, 1000, 1000), designated=True)
+                    other, (removed,) = self.add_independent_charge(day_offsets=(1,))
+                    Payment.objects.filter(pk=self.payment.pk).update(status='unpaid')
+                    self.merge(other, self.reservation)
+                    moved = self.split(self.third) if state != 'merged_only' else None
+                    self.amend(self.reservation, remove=[removed.pk])
+                    self.assertEqual(self.pay(self.alpha), (500, 0))
+                    if state == 'merged_back':
+                        self.merge(moved, self.reservation)
+
+                    rows = list(self.reservation.bookings.live().order_by('date', 'pk'))
+                    changes = {}
+                    if edit == 'redate':
+                        courses = [{'booking_id': row.pk, 'template_id': row.course_template_id,
+                                    'date': str(row.date), 'start_time': '09:00', 'end_time': '13:00'} for row in rows]
+                        courses[-1]['date'] = str(self.third.date + timedelta(days=4))
+                        changes['courses'] = courses
+                    elif edit == 'remove':
+                        changes['remove'] = [rows[-1].pk]
+                    elif edit == 'discount':
+                        changes['discount_amount'] = 100
+                    self.amend(self.reservation, add_lesson=edit == 'add', **changes)
+                    self.assertEqual(self.pay(self.alpha), (500, 0))
+                    transaction.set_rollback(True)
+
     def test_merging_original_independent_charges_and_splitting_back_restores_two_awards(self):
         self.set_fees((1000, 0, 0), designated=True)
         other = Reservation.objects.create(group=self.group, resort=self.resort, course_type=self.kind,
@@ -811,23 +858,27 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assertEqual(self.split(row).pk, other.pk)
         self.assertEqual(self.pay(self.alpha), (1000, 0))
 
-    def add_independent_charge(self, *, equipment=False):
+    def add_independent_charge(self, *, equipment=False, day_offsets=(1, 2)):
         other = Reservation.objects.create(group=self.group, resort=self.resort, course_type=self.kind,
                                            course_template=self.template, max_ability_level='no_exp')
+        course_fee = 10000 * len(day_offsets)
+        coach_fee = 0 if equipment else 1000 * len(day_offsets)
+        equipment_fee = 1200 if equipment else 0
+        total = course_fee + coach_fee + equipment_fee
         Reservation.objects.filter(pk=other.pk).update(
             number_of_people=2, preferred_coach=self.alpha, is_preferred_coach=not equipment,
-            status='manually_assigned', course_fee=20000, coach_fee=0 if equipment else 2000,
-            equipment_rental_fee=1200 if equipment else 0, need_equipment=equipment,
+            status='manually_assigned', course_fee=course_fee, coach_fee=coach_fee,
+            equipment_rental_fee=equipment_fee, need_equipment=equipment,
             equipment='purchaseAssistanceTime' if equipment else None,
             equipment_assistance_time_slot=self.slot if equipment else None,
             equipment_assistance_time_label=self.slot.label if equipment else '',
-            total_fee=21200 if equipment else 22000, payment_amount=21200 if equipment else 22000,
+            total_fee=total, payment_amount=total,
         )
         rows = [Booking.objects.create(
             reservation=other, date=self.third.date + timedelta(days=offset),
             start_time=time(9), end_time=time(13), is_scheduled=True, course_template=self.template,
             fee_snapshot={'course': 10000, 'coach': 0 if equipment else 1000},
-        ) for offset in (1, 2)]
+        ) for offset in day_offsets]
         self.add_roster(other)
         receipt = sum(self.group.reservations.live().values_list('payment_amount', flat=True))
         Payment.objects.filter(pk=self.payment.pk).update(DataJSON={'amount': receipt})

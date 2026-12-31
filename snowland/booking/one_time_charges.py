@@ -178,6 +178,13 @@ def _amend_specified(reservation, old, records, by_origin, item, order_bookings)
     if not by_origin and coach_id and total:
         by_origin[reservation.pk] = []
 
+    # Existing active purchases keep the remaining fee. Dormant origins only retain their history.
+    inactive_origins = {origin for origin, members in by_origin.items()
+                        if members and all(entry.get('inactive') for _, entry in members)}
+    if len(inactive_origins) == len(by_origin):
+        inactive_origins.clear()
+    active_origin_count = len(by_origin) - len(inactive_origins)
+
     known_keys = {}
     for booking in order_bookings:
         for entry in booking.one_time_charge_allocations or ():
@@ -186,18 +193,22 @@ def _amend_specified(reservation, old, records, by_origin, item, order_bookings)
 
     active = []
     for origin, members in by_origin.items():
+        if origin in inactive_origins:
+            for pk, entry in members:
+                records[pk if pk in records else next(iter(records))].append(entry.copy())
+            continue
         by_lesson = defaultdict(list)
         for pk, entry in members:
             by_lesson[pk].append(entry)
         surviving = [pk for pk in by_lesson if pk in records]
         destinations = surviving or [next(iter(records))]
-        if len(by_origin) == 1:
+        if active_origin_count == 1:
             destinations.extend(pk for pk in records if pk not in old and pk not in destinations)
         remembered = {entry['key']: entry for _, entry in members}
         key = known_keys.get((origin, coach_id))
         if coach_id and key is None:
             key = f'{reservation.group_id}:specified:{origin}:{coach_id}'
-        selected = key if total and (surviving or len(by_origin) == 1) else None
+        selected = key if total and (surviving or active_origin_count == 1) else None
         for pk in destinations:
             for entry in by_lesson.get(pk, ()):
                 if entry['key'] != selected:
