@@ -62,6 +62,17 @@ class ArrangementCutoverTests(CutoverFixtures):
         self.assertEqual(NotificationDelivery.objects.get(template=template, recipient=self.owner.email).status, 'sent')
         self.assertEqual(len(mail.outbox), 1)
 
+    def test_first_assignment_can_open_initial_payment_and_send_for_legacy_checkout(self):
+        template = fixtures.ParticipantNotificationTests.template(self, 'order_created')
+        self.waiting_checkout(record=False)
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='pending_coach_confirmation')
+        record_order_revision(self.group, self.owner, change_type='create', reason='客戶建立訂單')
+        Payment.all_objects.filter(pk=self.payment.pk).delete()
+        self.assertIsNotNone(self.arrange().expires_at)
+        self.dispatch()
+        self.assertEqual(NotificationDelivery.objects.get(template=template, recipient=self.owner.email).status, 'sent')
+        self.assertEqual(len(mail.outbox), 1)
+
     def test_legacy_node_order_created_during_cutover_surfaces_in_readonly_report(self):
         template = fixtures.ParticipantNotificationTests.template(self, 'order_created')
         pending = self.seed_legacy_mail(template)

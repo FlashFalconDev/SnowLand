@@ -66,9 +66,9 @@ class Command(BaseCommand):
         if at is None or not options['event'] or not options['reason']:
             raise CommandError('Closing requires --event, --scheduled-at with offset, and --reason.')
         pool = pending if options['reason'] == 'manual_replacement' else pending.filter(blocked)
-        rows = list(pool.filter(template__event=options['event'], scheduled_at=at)
-                    .select_related('group').order_by('pk'))
-        matches = [row for row in rows if row.group.order_number == options['close_order']]
+        matches = list(pool.filter(
+            group__order_number=options['close_order'], template__event=options['event'], scheduled_at=at,
+        ).order_by('pk')[:2])
         if len(matches) != 1:
             raise CommandError('Expected one matching scheduled row; nothing was changed.')
         row = matches[0]

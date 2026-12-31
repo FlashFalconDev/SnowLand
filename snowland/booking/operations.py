@@ -212,7 +212,10 @@ def _track_waiting_checkout(group, payment, active):
     # Adopt a legacy checkout only with its original waiting history and payment.
     if group.is_test or group.arrangement_tracked or group.first_arranged_at or _has_order_created_history(group):
         return
-    if Payment.all_objects.filter(reservation_group=group).exclude(pk=payment.pk).exists():
+    past_payments = Payment.all_objects.filter(reservation_group=group)
+    if payment is not None:
+        past_payments = past_payments.exclude(pk=payment.pk)
+    if past_payments.exists():
         return
     if NotificationDelivery.all_objects.filter(
         group=group, template__event='manual', template__channel='email', status__in=('sending', 'sent'),
@@ -260,10 +263,13 @@ def sync_group_payment_window(group):
             payment.save(update_fields=['expires_at'])
         return payment
     if payment is None:
+        support_arranged = active.filter(requires_support_confirmation=True).exists()
+        if support_arranged:
+            _track_waiting_checkout(group, None, active)
         payment = Payment.objects.create(reservation_group=group, user=group.user,
             status='unpaid', payment_method='TT', payment_account=resolve_payment_account(group),
             expires_at=payment_expiration_for(group), DataJSON={'contact': group.booking_contact})
-        if active.filter(requires_support_confirmation=True).exists():
+        if support_arranged:
             schedule_group_notifications(group, 'order_created')
         return payment
     if payment.expires_at is None:
