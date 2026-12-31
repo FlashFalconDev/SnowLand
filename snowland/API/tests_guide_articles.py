@@ -80,6 +80,28 @@ class GuideArticleTests(TestCase):
         row.start_at=timezone.now()+timedelta(days=1);row.save()
         self.assertEqual(APIClient().get(url).data,[])
 
+    def test_public_guide_cards_omit_all_body_blocks_but_details_keep_them(self):
+        public = APIClient()
+        url = '/booking/snowland/api/site-content/'
+        metadata = {**self.payload['metadata'], 'guide_blocks': [
+            {'type': 'paragraph', 'runs': [{'text': '新版正文'}]},
+        ]}
+        row = SiteContent.objects.create(client=self.tenant, **{
+            **self.payload, 'body': '純文字正文', 'metadata': metadata,
+        })
+        params = {'location_key': 'guides.articles'}
+        cards = public.get(url, {**params, 'view': 'cards', 'locale': 'zh-Hant'})
+        self.assertEqual(cards.status_code, 200, cards.data)
+        self.assertEqual(cards.data[0]['id'], row.pk)
+        self.assertEqual(cards.data[0]['metadata']['category'], metadata['category'])
+        self.assertNotIn('guide_blocks', cards.data[0]['metadata'])
+        self.assertNotIn('blocks', cards.data[0]['metadata'])
+        self.assertEqual(cards.data[0]['body'], '')
+        detail = public.get(url, {**params, 'content_id': row.pk})
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.data[0]['metadata'], metadata)
+        self.assertEqual(detail.data[0]['body'], '純文字正文')
+
     def test_reviews_only_staff_cannot_create_articles(self):
         user=User.objects.create_user('guide-review-only')
         profile=user.userprofile;profile.is_manager=True;profile.manager_client=self.tenant
