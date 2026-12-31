@@ -14,7 +14,7 @@ class Clock extends Date { static now() { return wall } }
 const performance = { now: () => mono }
 const context = vm.createContext({ exports: {}, URL, Date: Clock, performance, encodeURIComponent })
 vm.runInContext(compile('src/utils/siteTracking.js'), context)
-const { trackingConfig, createTrackingRuntime } = context.exports
+const { trackingConfig, createTrackingRuntime, gtmLivePage } = context.exports
 
 const landing = 'https://snowland.tw/snowland/'
 const key = 'snowland:tracking-gtm:/snowland'
@@ -364,6 +364,26 @@ check('idle deadlines never poll and do not extend when the wall clock rolls bac
     fire(ending, 600000, -600000); assertStopped(ending)
     assert.deepEqual(ending.navigations, [])
   } finally { wall = epoch; mono = 0 }
+})
+
+check('allowlisted landing values block Taiwan mobile and ID shapes without blocking ordinary campaign IDs', () => {
+  const allows = query => gtmLivePage(new URL(landing + '?' + query), '/snowland')
+  for (const value of [
+    '0912345678', '0912-345-678', '886912345678', '886-912-345-678', '8860912345678',
+    '00886912345678', '0912.345.678', '0912_345_678', '0912~345~678', 'A-123456789',
+  ]) assert.equal(allows('utm_content=' + value), false, value)
+  for (const value of [
+    '12345678901', '1234567890123', '123456789012345', '123456789012345678',
+    '20260912', '2026-0915', '912345678', 'AB12345678',
+  ]) assert.equal(allows('utm_campaign=' + value), true, value)
+  assert.equal(allows('gclid=0912_345_678'), false)
+  assert.equal(allows('fbclid=A-123456789'), false)
+  assert.equal(allows('gclid=QA&gad_source=1&gad_campaignid=123456'), true)
+  assert.equal(allows('gad_source=0912345678&gad_campaignid=0912345678&gtm_debug=0912345678'), true)
+  for (const query of [
+    'utm_source=QA&gad_source=A1', 'gtm_debug=123456789', 'gad_campaignid=1&gad_campaignid=1',
+    'gad_source=1&_gl=QA', 'gad_source=1&srsltid=QA',
+  ]) assert.equal(allows(query), false, query)
 })
 
 console.log(`${passed} live loader contract groups passed (captured scripts only)`)
