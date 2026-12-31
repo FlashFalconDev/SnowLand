@@ -5,15 +5,14 @@ from booking.one_time_charges import owned_charges
 
 from .models import CoachPayRule
 from .payroll import (
-    _award_keys, discipline_for, lesson_charge_keys, lesson_pay_rules, payroll_course_key, payroll_hours,
+    discipline_for, lesson_charge_keys, lesson_pay_rules, payroll_course_key, payroll_hours,
 )
 
 
 def summarize_course_payroll(bookings, *, coach):
     """Summarize the coach's visible booking queryset without reading or creating a payroll statement."""
     bookings = list(exclude_test_orders(bookings, 'reservation__group'))
-    recorded, history, unresolved = owned_charges(bookings, coach, include_history=True)
-    awards = _award_keys(bookings)
+    recorded, history = owned_charges(bookings, coach, include_history=True)
     summary = {
         period: {
             'total_hours': Decimal(0),
@@ -48,10 +47,7 @@ def summarize_course_payroll(bookings, *, coach):
             used_specified_reservations.add(key)
             discipline_totals['specified_count'] += 1
             discipline_totals['specified_amount'] += amount
-        if reservation.pk in unresolved:
-            unresolved_fees[period].add(reservation.pk)
-            continue
-        for award in lesson_charge_keys(booking, 'specified', awards, recorded):
+        for award in lesson_charge_keys(booking, 'specified', recorded):
             if award in used_specified_reservations:
                 continue
             if rule is None or isinstance(rule, ValueError):

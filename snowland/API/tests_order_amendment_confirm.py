@@ -1,12 +1,12 @@
 import uuid
-from datetime import timedelta
+from datetime import date, timedelta
 from time import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.core import signing
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -402,9 +402,20 @@ class OrderAmendmentConfirmTests(TestCase):
 
     def test_verified_imported_assistance_marks_one_service_without_rebilling(self):
         draft = self.imported_assistance_coverage_draft()
-        mark = draft['changes'][0]['original_equipment_coverage']
+        change = draft['changes'][0]
+        mark = change['original_equipment_coverage']
+        self.reservation.discount_amount = 500
+        self.reservation.save()
+        self.payment.DataJSON['amount'] = self.reservation.payment_amount
+        self.payment.save(update_fields=['DataJSON'])
         payments = list(Payment.all_objects.filter(reservation_group=self.group).values())
         original = self.reservation.payment_amount
+        without_mark = {key: value for key, value in change.items() if key != 'original_equipment_coverage'}
+        preview = self.api.post(self.url, {'changes': [without_mark]}, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        baseline = preview.data['data']
+        self.assertEqual((baseline['difference_amount'], baseline['items'][0]['addon_fee'],
+                          baseline['items'][0]['equipment_fee']), (1200, 1200, 1200))
         response = self.api.post(self.url, draft, format='json')
         self.assertEqual(response.status_code, 200, response.data)
         quote = response.data['data']
@@ -422,7 +433,7 @@ class OrderAmendmentConfirmTests(TestCase):
         self.assertEqual(list(Payment.all_objects.filter(reservation_group=self.group).values()), payments)
         self.reservation.refresh_from_db()
         self.assertEqual((self.reservation.payment_amount, self.reservation.addon_fee,
-                          self.reservation.equipment_rental_fee), (original, 1200, 0))
+                          self.reservation.equipment_rental_fee, self.reservation.discount_amount), (original, 1200, 0, 500))
         self.booking.refresh_from_db()
         charge, = [entry for entry in self.booking.one_time_charge_allocations if entry['kind'] == 'assistance']
         self.assertEqual((charge['amount'], charge['included_addon']), (0, 1200))
@@ -1140,8 +1151,8 @@ class OrderAmendmentConfirmTests(TestCase):
         self.assertNotIn('document_history',str(self.api.get(self.url.split('amendment-quote/')[0]).data))
         self.assertEqual(self.api.get(detail_url,HTTP_X_CAMPUS_ID=str(self.campus_b.pk)).status_code,404)
 
-    def test_moving_insured_learner_before_fifteenth_birthday_retains_policy_and_flags_review(self):
-        from datetime import timedelta
+    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=date(2026, 1, 1))
+    def test_moving_insured_learner_before_fifteenth_birthday_rechecks_coverage(self):
         from API.tests_insurance_identity import NATIONAL, document_data
 
         self.member.insurance_data = {**document_data(NATIONAL), 'birth_date': self.day.replace(year=self.day.year - 15).isoformat()}
@@ -1161,10 +1172,168 @@ class OrderAmendmentConfirmTests(TestCase):
         }, format='json')
         self.assertEqual(response.status_code, 201, response.data)
         self.member.refresh_from_db()
+        self.assertEqual(self.member.insurance_processing_status, 'checking')
+        self.assertIsNone(self.member.insurance_premium_amount)
+        snapshot = self.member.course_document_revisions.get().snapshot
+        self.assertEqual(snapshot['insurance_processing_status'], 'insured')
+        self.assertEqual(snapshot['insurance_premium_amount'], '300.00')
+        self.assertEqual(self.api.get(detail_url).data['insurance_qualification']['reason'], 'eligible')
+
+    def report_insured_minor(self, *, with_ledger=False, age=14):
+        from decimal import Decimal
+        from API.tests_insurance_identity import NATIONAL, document_data
+        from Client.models import ModuleInfo, ModuleSetting
+        from booking.insurance_ledger import append_entry
+        from booking.models import InsuranceLedgerEntry, InsurancePrepaidAccount
+
+        self.member.insurance_data = {
+            'full_name': 'QA 學員', 'phone': '0900000000',
+            **document_data(NATIONAL), 'birth_date': self.day.replace(year=self.day.year - age, day=1).isoformat(),
+            'insurance_residency': 'resident',
+        }
+        if age < 18:
+            self.member.insurance_data.update(
+                waiver_signer_role='guardian', guardian_name='QA guardian', guardian_relationship='QA parent',
+            )
+        self.member.insurance_processing_status = 'insured'
+        self.member.insurance_completed_at = timezone.now()
+        self.member.insurance_processing_updated_at = timezone.now()
+        self.member.insurance_premium_amount = Decimal('300')
+        self.member.insurance_premium_currency = 'TWD'
+        if with_ledger:
+            self.member.insurance_premium_ledger_key = uuid.uuid4()
+        self.member.save()
+        if not with_ledger:
+            return
+        module, _ = ModuleInfo.objects.get_or_create(module_sid='booking', defaults={'module_name': 'QA booking'})
+        ModuleSetting.objects.update_or_create(client=self.tenant, module=module, defaults={
+            'settings': {'insurance_ledger_enabled': True, 'insurance_ledger_currency': 'TWD'},
+        })
+        account = InsurancePrepaidAccount.objects.create(client=self.tenant, currency='TWD', balance=Decimal('1000'))
+        return account, append_entry(
+            account, InsuranceLedgerEntry.Kind.DEDUCTION, Decimal('300'), self.manager,
+            member=self.member, key=self.member.insurance_premium_ledger_key,
+        )
+
+    def amend_insurance_course_dates(self, day, *, add_day=None):
+        draft = fixtures.OrderAmendmentQuoteTests.draft(self, number_of_people=1)
+        courses = draft['changes'][0]['courses']
+        courses[0]['date'] = str(day)
+        if add_day:
+            courses.append({'template_id': self.template.pk, 'date': str(add_day), 'start_time': '09:00', 'end_time': '12:00'})
+        quote = self.api.post(self.url, draft, format='json')
+        self.assertEqual(quote.status_code, 200, quote.data)
+        confirmed = self.api.post(self.url_confirm, {
+            **draft, 'quote_token': quote.data['data']['quote_token'], 'request_key': str(uuid.uuid4()),
+            'reason': 'QA 改期', 'confirmed': True,
+        }, format='json')
+        self.assertEqual(confirmed.status_code, 201, confirmed.data)
+        self.member.refresh_from_db()
+
+    def assert_insurance_rechecking_on(self, day):
+        url = '/api/admin/snowland/insurance-records/'
+        listing = self.api.get(url, {'page_size': 100, 'processing_status': 'checking', 'course_date': str(day)})
+        self.assertEqual(listing.status_code, 200, listing.data)
+        self.assertIn(self.member.pk, [row['id'] for row in listing.data['data']['list']])
+        calendar = listing.data['data']['calendar'][str(day)]
+        self.assertEqual((calendar['insured'], calendar['outstanding']), (0, 1))
+        detail = f'/api/admin/snowland/insurance-records/{self.member.pk}/'
+        response = self.api.get(detail)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['insurance_processing_status'], 'checking')
+        self.assertEqual(response.data['insurance_qualification']['reason'], 'eligible')
+        return response.data
+
+    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=date(2026, 1, 1))
+    def test_rescheduling_an_insured_minor_preserves_ledger_history_and_reissues_idempotently(self):
+        from decimal import Decimal
+        from API.staff_positions import apply_position_access
+        from API.tests_insurance_ledger import premium_data
+        from booking.insurance_ledger import reverse_entry
+        from booking.models import InsuranceLedgerEntry
+        from Control.models import TenantStaffMembership, TenantStaffPosition
+
+        account, original = self.report_insured_minor(with_ledger=True)
+        original_day = self.day
+        new_day = self.day + timedelta(days=1)
+        self.amend_insurance_course_dates(new_day)
+        detail = self.assert_insurance_rechecking_on(new_day)
+        self.assertIsNone(self.member.insurance_premium_amount)
+        self.assertIsNone(self.member.insurance_premium_ledger_key)
+        self.assertTrue(detail['premium_policy']['retained_deduction'])
+        snapshot = self.member.course_document_revisions.get().snapshot
+        self.assertEqual(snapshot['insurance_processing_status'], 'insured')
+        self.assertEqual(snapshot['insurance_premium_amount'], '300.00')
+        self.assertEqual(snapshot['insurance_premium_ledger_key'], str(original.idempotency_key))
+        self.assertEqual(snapshot['previous_courses'][0]['date'], original_day.isoformat())
+        self.assertEqual(list(account.entries.values_list('pk', flat=True)), [original.pk])
+
+        reversal = reverse_entry(account, original, self.manager, note='QA 原保單日期已作廢')
+        officer = User.objects.create_user('qa-minor-insurance-officer')
+        position = TenantStaffPosition.objects.create(
+            client=self.tenant, name='QA Insurance', role='insurance', all_campuses=True,
+            permissions=['insurance_records', 'insurance_ledger_deduct'],
+        )
+        membership = TenantStaffMembership.objects.create(client=self.tenant, user=officer)
+        apply_position_access(membership, [position], False)
+        membership.positions.add(position)
+        insurance_api = APIClient()
+        insurance_api.force_authenticate(officer)
+        processing = f'/api/admin/snowland/insurance-records/{self.member.pk}/processing/'
+        body = premium_data('350', status='insured', currency='TWD', confirm_insured=True,
+                            expected=self.member.insurance_processing_updated_at.isoformat())
+        for _ in range(2):
+            result = insurance_api.post(processing, body, format='json')
+            self.assertEqual(result.status_code, 200, result.data)
+        self.assertIn('已入帳', result.data['msg'])
+        account.refresh_from_db()
+        self.member.refresh_from_db()
         self.assertEqual(self.member.insurance_processing_status, 'insured')
-        self.assertEqual(self.member.insurance_premium_amount, 300)
+        self.assertEqual(self.member.insurance_premium_amount, Decimal('350'))
+        self.assertEqual(account.balance, Decimal('650'))
+        self.assertEqual(account.entries.count(), 3)
+        self.assertEqual(reversal.reverses_id, original.pk)
+        self.assertEqual(account.entries.get(kind=InsuranceLedgerEntry.Kind.DEDUCTION,
+                                            reversal__isnull=True).idempotency_key, self.member.insurance_premium_ledger_key)
+        self.assertEqual(self.api.get(processing.removesuffix('processing/')).data['insurance_qualification']['reason'],
+                         'eligible')
+
+    def test_insured_minor_can_recheck_at_cutoff_and_after_moving_back(self):
+        from API.tests_insurance_ledger import premium_data
+        from booking.insurance_cutoff import insurance_cutoff_date
+
+        self.report_insured_minor()
+        original_day = self.day
+        processing = f'/api/admin/snowland/insurance-records/{self.member.pk}/processing/'
+        cutoff = insurance_cutoff_date(self.tenant)
+        for moved_day in (cutoff, original_day):
+            with self.subTest(moved_day=moved_day), self.settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=cutoff):
+                self.amend_insurance_course_dates(moved_day)
+                self.assert_insurance_rechecking_on(moved_day)
+                done = self.api.post(processing, premium_data(
+                    None, status='insured', confirm_insured=True,
+                    expected=self.member.insurance_processing_updated_at.isoformat(),
+                ), format='json')
+                self.assertEqual(done.status_code, 200, done.data)
+                self.assertEqual(done.data['data']['insurance_qualification']['status'], 'eligible')
+
+    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=date(2026, 1, 1))
+    def test_adding_a_lesson_to_an_insured_minor_resets_coverage_for_both_days(self):
+        self.report_insured_minor()
+        added_day = self.day + timedelta(days=1)
+        self.amend_insurance_course_dates(self.day, add_day=added_day)
+        self.assert_insurance_rechecking_on(added_day)
+        self.assert_insurance_rechecking_on(self.day)
         self.assertEqual(self.member.course_document_revisions.get().snapshot['insurance_processing_status'], 'insured')
-        self.assertEqual(self.api.get(detail_url).data['insurance_qualification']['reason'], 'needs_manual_review')
+
+    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=date(2026, 1, 1))
+    def test_insured_minor_moved_to_fifteenth_birthday_rechecks_coverage(self):
+        self.report_insured_minor()
+        birthday = self.day + timedelta(days=3)
+        self.member.insurance_data['birth_date'] = birthday.replace(year=birthday.year - 15).isoformat()
+        self.member.save(update_fields=['insurance_data'])
+        self.amend_insurance_course_dates(birthday)
+        self.assert_insurance_rechecking_on(birthday)
 
     def test_insured_course_moved_to_cutoff_can_continue_recheck_without_new_intake(self):
         from API.tests_insurance_identity import NATIONAL, document_data

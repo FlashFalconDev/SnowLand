@@ -12,7 +12,7 @@ from rest_framework.permissions import IsAuthenticated, AllowAny, SAFE_METHODS
 from rest_framework.parsers import MultiPartParser
 from rest_framework.response import Response
 from rest_framework.decorators import action, api_view, permission_classes
-from rest_framework import status
+from rest_framework import serializers, status
 from rest_framework.exceptions import APIException, MethodNotAllowed, PermissionDenied, ValidationError, NotFound
 from rest_framework.fields import CharField, IntegerField
 from django.contrib.admin.models import CHANGE, LogEntry
@@ -62,6 +62,7 @@ from .order_scheduling import (
     manual_assignment_failure, photography_reservations, save_reopened_payment,
 )
 from Coach.course_summary import summarize_course_payroll
+from Coach.employment import CoachOutsideEmployment, is_employed_on, outside_employment_message
 from Coach.models import Coach, CoachLeaveRequest, CoachPayRule, PayrollLine, PayrollStatement, StaffIncentiveRule
 from Resorts.models import Resorts, Campus, PaymentAccount, OperatingPolicy
 from Coursekit.models import CourseCategory, CourseType, CourseTemplate, CourseSession, CoursePricing, SeasonSetting, DiscountCode
@@ -103,7 +104,9 @@ from booking.capacity import (
     Slot, active_staff_link_holds, booking_slot, snapshot_slot_coaches, lock_booking_resources,
     reschedule_capacity_conflicts, slot_conflict_response,
 )
-from booking.staff_link_holds import create_holds, hold_conflicts, hold_slots_match, private_hold_slots, release_holds
+from booking.staff_link_holds import (
+    create_holds, hold_slots_match, plan_holds, private_hold_slots, release_holds, update_hold_expiration,
+)
 from booking.staff_link_snapshot import public_staff_cart_snapshot
 from booking.marketing_source import display_marketing_source
 from booking.schedule_publication import TAIPEI, visible_assignments
@@ -117,6 +120,7 @@ from booking.coach_pre_course_summary import (
 )
 
 from .finance_visibility import with_archived_lines
+from .payroll_display import PayrollConsoleStatementSerializer
 from .admin_serializers import (
     BookingClosureAdminSerializer,
     SiteContentAdminSerializer,
@@ -274,8 +278,12 @@ class IsTenantManager(IsAuthenticated):
             allowed = (*allowed, permission_key)
         if request.method in SAFE_METHODS and allowed:
             allowed = (*allowed, *getattr(view, 'read_permission_keys', ()))
-        if allowed and not set(allowed).intersection(get_user_admin_permissions(request.user, tenant)):
-            return False
+        if allowed:
+            permissions = frozenset(get_user_admin_permissions(request.user, tenant))
+            if not permissions.intersection(allowed):
+                return False
+            request.tenant_admin_permissions = permissions
+        request.tenant_staff_profile = profile
         return _resolve_campus_scope(request, tenant)
 
 
@@ -567,13 +575,22 @@ def _calendar_approved_leave_ranges(coach_ids, start_date, end_date):
     }) for coach_id, leave_start, leave_end in leaves]
 
 
+def _calendar_employed_coaches(*, tenant, start_date, end_date, campus_ids):
+    coaches = Coach.objects.filter(
+        Q(employment_start__isnull=True) | Q(employment_start__lte=end_date),
+        Q(employment_end__isnull=True) | Q(employment_end__gte=start_date),
+        client=tenant, availability_status__in=['active', 'passive'],
+    )
+    if campus_ids is not None:
+        coaches = coaches.filter(campuses__id__in=campus_ids).distinct()
+    return coaches
+
+
 def _calendar_coach_roster(*, tenant, start_date, end_date, campus_ids=None):
     if not tenant or not start_date or not end_date or end_date < start_date:
         return [], []
-    coaches = Coach.objects.filter(client=tenant, availability_status__in=['active', 'passive'])
-    if campus_ids is not None:
-        coaches = coaches.filter(campuses__id__in=campus_ids)
-    roster = list(coaches.order_by('name', 'pk').values('id', 'name').distinct())
+    coaches = _calendar_employed_coaches(tenant=tenant, start_date=start_date, end_date=end_date, campus_ids=campus_ids)
+    roster = list(coaches.order_by('name', 'pk').values('id', 'name'))
     coach_names = {row['id']: row['name'] for row in roster}
     return roster, [{
         'coach_id': coach_id, 'coach_name': coach_names[coach_id], **dates,
@@ -584,16 +601,11 @@ def _daily_coach_availability_summary(*, tenant, start_date, end_date, campus_id
     if not tenant or not start_date or not end_date:
         return []
 
-    coaches = Coach.objects.filter(
-        client=tenant,
-        availability_status__in=['active', 'passive'],
+    coaches = list(
+        _calendar_employed_coaches(tenant=tenant, start_date=start_date, end_date=end_date, campus_ids=campus_ids)
+        .only('id', 'employment_start', 'employment_end')
     )
-    if campus_ids is not None:
-        coaches = coaches.filter(campuses__id__in=campus_ids).distinct()
-    coaches = coaches.values_list('id', 'name')
-    coach_names = {coach_id: name for coach_id, name in coaches}
-    coach_ids = set(coach_names.keys())
-    total_coaches = len(coach_ids)
+    coach_ids = {coach.pk for coach in coaches}
 
     booked_by_date = defaultdict(set)
     if coach_ids:
@@ -652,13 +664,13 @@ def _daily_coach_availability_summary(*, tenant, start_date, end_date, campus_id
 
     summary = []
     for day in _calendar_date_keys(start_date, end_date):
-        booked_ids = booked_by_date.get(day, set())
-        leave_ids = leave_by_date.get(day, set())
-        unavailable_ids = booked_ids | leave_ids
-        free_ids = coach_ids - unavailable_ids
+        employed_ids = {coach.pk for coach in coaches if is_employed_on(coach, day)}
+        booked_ids = employed_ids & booked_by_date.get(day, set())
+        leave_ids = employed_ids & leave_by_date.get(day, set())
+        free_ids = employed_ids - booked_ids - leave_ids
         summary.append({
             'date': day.isoformat(),
-            'total_coaches': total_coaches,
+            'total_coaches': len(employed_ids),
             'booked_coaches': len(booked_ids),
             'leave_coaches': len(leave_ids),
             'free_coaches': len(free_ids),
@@ -1029,10 +1041,64 @@ class CoachAdminViewSet(ModelViewSet):
         return Response({'code': 200, 'msg': '教練建立成功', 'data': serializer.data},
                         status=status.HTTP_201_CREATED)
 
+    @action(detail=True, methods=['post'], url_path='employment-end-preview')
+    def employment_end_preview(self, request, *args, **kwargs):
+        coach = self.get_object()
+        self._require_exclusive_campus(coach)
+        try:
+            employment_end = serializers.DateField().run_validation(request.data.get('employment_end'))
+        except ValidationError as exc:
+            raise ValidationError({'employment_end': exc.detail}) from exc
+
+        now = timezone.localtime()
+        bookings = Booking.objects.live().filter(
+            Q(date__gt=now.date()) | Q(date=now.date(), start_time__gt=now.time()),
+            Q(is_scheduled=True) | Q(reservation__status__in=SCHEDULED_RESERVATION_STATUSES)
+            | Q(reservation__is_preferred_coach=True),
+            reservation__group__client=request.tenant, reservation__preferred_coach=coach,
+            date__gt=employment_end,
+        ).exclude(
+            reservation__status__in=['cancelled', 'deleted', 'completed'],
+        ).exclude(reservation__shared_course_class__status='cancelled')
+        campus_limited = not request.can_view_all_campuses
+        if campus_limited:
+            bookings = bookings.filter(reservation__group__campus_id__in=_campus_ids(request))
+
+        scheduled = {}
+        pending_designated = {}
+        for row in bookings.order_by('date', 'start_time', 'pk').values(
+            'id', 'date', 'start_time', 'end_time', 'course_name', 'is_scheduled', 'reservation__is_preferred_coach',
+            'reservation__course_template__name', 'reservation__resort__display_name',
+            'reservation__group__order_number', 'reservation__shared_course_class_id',
+        ):
+            class_id = row['reservation__shared_course_class_id']
+            key = ('class', class_id, row['date'], row['start_time'], row['end_time']) if class_id else ('booking', row['id'])
+            lessons = pending_designated if row['reservation__is_preferred_coach'] and not row['is_scheduled'] else scheduled
+            if key not in lessons:
+                lessons[key] = {
+                    'date': row['date'].isoformat(),
+                    'start_time': row['start_time'].isoformat(timespec='minutes'),
+                    'end_time': row['end_time'].isoformat(timespec='minutes'),
+                    'course_name': row['course_name'] or row['reservation__course_template__name'] or '課程',
+                    'resort_name': row['reservation__resort__display_name'] or '',
+                    'order_numbers': [],
+                }
+            order_number = row['reservation__group__order_number']
+            if order_number and order_number not in lessons[key]['order_numbers']:
+                lessons[key]['order_numbers'].append(order_number)
+        return Response({'code': 200, 'data': {
+            'lesson_count': len(scheduled), 'lessons': list(scheduled.values()),
+            'pending_designated_count': len(pending_designated), 'pending_designated_lessons': list(pending_designated.values()),
+            'campus_limited': campus_limited,
+        }})
+
+    @transaction.atomic
     def update(self, request, *args, **kwargs):
         partial = kwargs.pop('partial', False)
+        Client.objects.select_for_update().get(pk=request.tenant.pk)
         instance = self.get_object()
         self._require_exclusive_campus(instance)
+        instance = Coach.objects.select_for_update().get(pk=instance.pk, client=request.tenant)
         serializer = self.get_serializer(instance, data=request.data, partial=partial)
         serializer.is_valid(raise_exception=True)
         self.perform_update(serializer)
@@ -2632,8 +2698,7 @@ class OrderAdminViewSet(ModelViewSet):
                 and order_source_override_enabled(request.tenant)
             ):
                 detail['marketing_source_options'] = _get_booking_form_options(request.tenant)['referral_source_options']
-        if referral_fees.can_manage_referrals(request):
-            detail['referral'] = referral_fees.order_referral_data(self._order_scope(), instance)
+        detail.update(referral_fees.order_detail_fields(request, self._order_scope(), instance))
         if (not is_campus_viewer and not instance.is_test
                 and user_has_admin_permission(request.user, 'order_payments', request.tenant)):
             detail['older_unrejected_transfer_reports'] = [
@@ -3268,7 +3333,7 @@ class OrderAdminViewSet(ModelViewSet):
             by_reservation = {change['reservation'].pk: change['new_coach_id'] for change in coach_changes}
             before_slots = defaultdict(set)
             after_slots = defaultdict(set)
-            coach_requests = []
+            retained_coach_requests = []
             for booking in Booking.objects.live().filter(
                 reservation_id__in={change['booking'].reservation_id for change in booking_changes},
             ).select_related('course_template', 'reservation__course_template'):
@@ -3280,16 +3345,29 @@ class OrderAdminViewSet(ModelViewSet):
                     if slot:
                         slot = Slot(slot.template, *new_interval, resort_id=slot.resort_id)
                     coach_id = booking.reservation.preferred_coach_id
-                    if coach_id and booking.reservation.is_preferred_coach and booking.reservation_id not in by_reservation:
-                        coach_requests.append((booking, new_interval, coach_id))
+                    reservation = booking.reservation
+                    keeps_coach = reservation.is_preferred_coach or reservation.status not in BOOKING_EDIT_RESET_STATUSES
+                    if coach_id and keeps_coach and booking.reservation_id not in by_reservation:
+                        retained_coach_requests.append((booking, new_interval, coach_id))
                 after_slots[booking.reservation_id].add(slot)
+            retained_coach_ids = {coach_id for _, _, coach_id in retained_coach_requests}
             lock_booking_resources(
                 template_ids={slot.template.pk for slots in after_slots.values() for slot in slots if slot},
-                coach_ids={coach_id for _, _, coach_id in coach_requests if coach_id},
+                coach_ids=retained_coach_ids,
             )
+            retained_coaches = Coach.objects.filter(client=instance.client).select_for_update().in_bulk(retained_coach_ids)
+            for booking, interval, coach_id in retained_coach_requests:
+                coach = retained_coaches.get(coach_id)
+                if coach and not is_employed_on(coach, interval[0]):
+                    failure = manual_assignment_failure(
+                        booking.reservation, {ManualAssignmentReason.OUTSIDE_EMPLOYMENT: (interval,)}, status=409,
+                    )
+                    failure['msg'] = outside_employment_message(coach, [interval[0]])
+                    return Response(failure, status=409)
             conflicts = reschedule_capacity_conflicts(instance.client, before_slots, after_slots, include_support=True)
             if conflicts:
                 return Response(slot_conflict_response(conflicts), status=409)
+            coach_requests = [entry for entry in retained_coach_requests if entry[0].reservation.is_preferred_coach]
             busy = manual_assignment_occupancy(
                 {coach_id for _, _, coach_id in coach_requests if coach_id},
                 {interval[0] for _, interval, _ in coach_requests},
@@ -5253,7 +5331,7 @@ class StaffIncentiveRuleAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
 
 class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
-    serializer_class = PayrollStatementAdminSerializer
+    serializer_class = PayrollConsoleStatementSerializer
     permission_classes = [IsTenantManager]
     permission_key = 'payroll_statements'
 
@@ -5330,7 +5408,7 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
     def get_queryset(self):
         statements = with_archived_lines(PayrollStatement.objects.live(), PayrollLine)
-        qs = statements.filter(coach__client=self.request.tenant).select_related('coach', 'campus').prefetch_related('lines')
+        qs = statements.filter(coach__client=self.request.tenant, campus__client=self.request.tenant).select_related('coach', 'campus')
         if _campus_ids(self.request) and (
             not self.request.can_view_all_campuses or self.request.selected_campus_id is not None
         ):
@@ -5412,25 +5490,67 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
     @action(detail=False, methods=['post'])
     def calculate(self, request, *args, **kwargs):
-        from Coach.payroll import calculate_payroll_statement, coach_referral_orders, eligible_referral_coaches
+        from .payroll_batches import calculate_payroll_item
+
+        allow_empty_draft = request.data.get('allow_empty_draft') is True
+        if 'allow_empty_draft' in request.data and (
+            not allow_empty_draft or set(request.data) != {'coach', 'campus', 'period_start', 'period_end', 'allow_empty_draft'}
+        ):
+            raise ValidationError('只能在單一教練的請求中明確確認開立空白草稿')
+
         try:
             coach = Coach.objects.get(pk=request.data.get('coach'), client=request.tenant)
             campus = Campus.objects.get(pk=request.data.get('campus'), client=request.tenant)
-            if campus.id not in _campus_ids(request):
+            if campus.pk not in _campus_ids(request):
                 raise PermissionDenied('不能結算其他校區')
             period_start = datetime.strptime(request.data.get('period_start', ''), '%Y-%m-%d').date()
             period_end = datetime.strptime(request.data.get('period_end', ''), '%Y-%m-%d').date()
             if period_end < period_start:
                 raise ValueError('結束日不能早於開始日')
-            if not coach.campuses.filter(pk=campus.id).exists() and not (
-                eligible_referral_coaches(request.tenant).filter(pk=coach.pk).exists()
-                and coach_referral_orders(coach, campus, period_start, period_end).exists()
-            ):
-                raise ValueError('教練未被指派到此校區，且本期無可結算的介紹訂單')
-            statement = calculate_payroll_statement(coach=coach, campus=campus, period_start=period_start, period_end=period_end)
         except (Coach.DoesNotExist, Campus.DoesNotExist, TypeError, ValueError) as exc:
             return Response({'code': 400, 'msg': str(exc) or '請檢查教練、校區與日期'}, status=400)
+
+        result, saved_id = calculate_payroll_item(campus, {
+            'mode': 'coaches', 'period_start': period_start, 'period_end': period_end,
+        }, coach.pk, allow_empty_draft=allow_empty_draft)
+        if saved_id is None:
+            return Response({'code': 400, 'msg': result['reason']}, status=400)
+        statement = self.get_queryset().get(pk=saved_id)
         return Response({'code': 200, 'msg': '薪資已計算', 'data': self.get_serializer(statement).data})
+
+    @action(detail=False, methods=['get'], url_path='batch-candidates')
+    def batch_candidates(self, request, *args, **kwargs):
+        from .payroll_batches import PayrollBatchInput, payroll_preview
+
+        payload = PayrollBatchInput(data={
+            'mode': 'campus', 'campus': request.query_params.get('campus'),
+            'period_start': request.query_params.get('period_start'),
+            'period_end': request.query_params.get('period_end'),
+        })
+        payload.is_valid(raise_exception=True)
+        window = payload.validated_data
+        campus = get_object_or_404(Campus.objects.filter(client=request.tenant), pk=window['campus'])
+        if campus.pk not in _campus_ids(request):
+            raise PermissionDenied('不能結算其他校區')
+        preview = payroll_preview(campus, window['period_start'], window['period_end'])
+        return Response({'code': 200, 'data': preview})
+
+    @action(detail=False, methods=['post'], url_path='batch-calculate')
+    def batch_calculate(self, request, *args, **kwargs):
+        from .payroll_batches import PayrollBatchInput, calculate_payroll_batch
+
+        payload = PayrollBatchInput(data=request.data)
+        payload.is_valid(raise_exception=True)
+        selection = payload.validated_data
+        campus = get_object_or_404(Campus.objects.filter(client=request.tenant), pk=selection['campus'])
+        if campus.pk not in _campus_ids(request):
+            raise PermissionDenied('不能結算其他校區')
+
+        results, saved_ids = calculate_payroll_batch(campus, selection)
+        statements = self.get_queryset().filter(pk__in=saved_ids)
+        return Response({
+            'code': 200, 'data': {'results': results, 'statements': self.get_serializer(statements, many=True).data},
+        })
 
 
 class CoachPayrollViewSet(PayrollCsrfMixin, ReadOnlyModelViewSet):
@@ -5547,9 +5667,10 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         # quoted total match what checkout will charge from the start.
         snapshot, preview = self._price_cart(StaffBookingLink(client=request.tenant), serializer)
         slots = []
+        transfers = []
         if choice and staff_booking_link_hold_enabled(request.tenant) and serializer.validated_data.get('is_active', True):
-            slots = self._hold_slots(serializer.validated_data['cart_snapshot'])
-            conflicts = hold_conflicts(request.tenant, slots)
+            slots = self._hold_slots(snapshot)
+            conflicts, transfers = plan_holds(request.tenant, slots)
             if conflicts:
                 return Response(slot_conflict_response(conflicts), status=409)
         link = serializer.save(
@@ -5557,7 +5678,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
             cart_snapshot=snapshot, quoted_total=preview['total'],
         )
         if slots:
-            create_holds(link, [(slot, resort) for slot, resort, _ in slots], request.user)
+            create_holds(link, slots, request.user, transfers=transfers)
         return Response(serializer.data, status=201, headers=self.get_success_headers(serializer.data))
 
     def _edit_serializer(self, request, link, *, partial=True):
@@ -5584,6 +5705,8 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         try:
             require_open_booking_resorts((item['resort'] for item in snapshot), client=link.client)
             return staff_cart_price_preview(link, snapshot)
+        except CoachOutsideEmployment as exc:
+            raise ValidationError({'cart_snapshot': outside_employment_message(exc.coach, exc.lesson_dates)}) from exc
         except (PriceCalculationError, ValueError, KeyError, TypeError) as exc:
             raise ValidationError({'cart_snapshot': f'無法試算所選課程：{exc}'}) from exc
 
@@ -5644,8 +5767,9 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         taking_hold = choice and staff_booking_link_hold_enabled(request.tenant)
         active = serializer.validated_data.get('is_active', True)
         new_slots = self._hold_slots(changes.get('cart_snapshot', link.cart_snapshot)) if taking_hold and active else []
+        transfers = []
         if taking_hold and active:
-            conflicts = hold_conflicts(request.tenant, new_slots, exclude_staff_link_id=link.pk)
+            conflicts, transfers = plan_holds(request.tenant, new_slots, exclude_staff_link_id=link.pk)
             if conflicts:
                 return Response(slot_conflict_response(conflicts), status=409)
         replace_holds = taking_hold or choice is False or not active
@@ -5659,12 +5783,10 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         if replace_holds:
             release_holds(link)
         elif 'expires_at' in serializer.validated_data:
-            # Use IDs to keep this a single-table UPDATE on MySQL.
-            hold_ids = list(holds.values_list('pk', flat=True))
-            link.capacity_holds.filter(pk__in=hold_ids).update(expires_at=serializer.validated_data['expires_at'])
+            update_hold_expiration(link, holds, serializer.validated_data['expires_at'])
         serializer.save(**changes)
         if new_slots:
-            create_holds(link, [(slot, resort) for slot, resort, _ in new_slots], request.user)
+            create_holds(link, new_slots, request.user, transfers=transfers)
         return Response({**serializer.data, 'price_preview': preview})
 
     @transaction.atomic
@@ -5953,7 +6075,43 @@ def _calendar_holds(request, start_date, end_date):
             'created_by': (creator.get_full_name() or creator.get_username()) if creator else '',
             'coaches': [{'id': pk, 'name': names[pk] or f'教練 #{pk}'} for pk in slot_coaches[hold.pk] if pk in names],
         })
-    return rows
+    from booking.capacity import active_staff_link_coach_holds
+
+    transfers = active_staff_link_coach_holds(client_id=request.tenant.pk)
+    if start_date:
+        transfers = transfers.filter(date__gte=start_date)
+    if end_date:
+        transfers = transfers.filter(date__lte=end_date)
+    transfers = list(transfers.select_related('capacity_hold__staff_link').order_by('date', 'start_time', 'pk'))
+    campus_scope = None if request.can_view_all_campuses and request.selected_campus_id is None else _campus_ids(request)
+    source_campuses = dict(Reservation.objects.filter(
+        pk__in={row.source_reservation_id for row in transfers}, group__client=request.tenant,
+    ).values_list('pk', 'group__campus_id'))
+    resorts = Resorts.objects.filter(client=request.tenant).in_bulk({row.source_resort_id for row in transfers})
+    templates = CourseTemplate.objects.filter(course_type__category__client=request.tenant).in_bulk(
+        {row.source_template_id for row in transfers if row.source_template_id},
+    )
+    names = dict(Coach.objects.filter(
+        client=request.tenant, pk__in={row.coach_id for row in transfers},
+    ).values_list('pk', 'name'))
+    for transfer in transfers:
+        hold = transfer.capacity_hold
+        campus_id = source_campuses.get(transfer.source_reservation_id) or hold.staff_link.campus_id
+        resort = resorts.get(transfer.source_resort_id)
+        if not resort or transfer.coach_id not in names or (campus_scope is not None and campus_id not in campus_scope):
+            continue
+        template = templates.get(transfer.source_template_id)
+        rows.append({
+            'id': transfer.pk, 'kind': 'coach_transfer', 'campus_id': campus_id,
+            'staff_link_id': None, 'link_title': '', 'created_by': '',
+            'date': transfer.date.isoformat(), 'start_time': transfer.start_time.strftime('%H:%M'),
+            'end_time': transfer.end_time.strftime('%H:%M'),
+            'resort': {'id': resort.pk, 'name': resort.display_name},
+            'course_template_id': template.pk if template else None, 'course_name': template.name if template else '',
+            'expires_at': timezone.localtime(hold.expires_at).isoformat(),
+            'coaches': [{'id': transfer.coach_id, 'name': names[transfer.coach_id] or f'教練 #{transfer.coach_id}'}],
+        })
+    return sorted(rows, key=lambda row: (row['date'], row['start_time']))
 
 
 class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
@@ -6422,7 +6580,8 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
                         and coach.campuses.filter(pk=shared_class.campus_id).exists()]
             feasible_ids = {coach.pk for coach in feasible}
             if request.method == 'POST':
-                lock_booking_resources(coach_ids=feasible_ids)
+                locked_coaches = Coach.objects.select_for_update().order_by('pk').in_bulk(feasible_ids)
+                feasible = [locked_coaches[coach.pk] for coach in feasible if coach.pk in locked_coaches]
             busy = manual_assignment_occupancy(
                 feasible_ids, {shared_class.date}, released_reservations=[row.pk for row in reservations],
                 hold_client_id=request.tenant.pk,
@@ -6439,7 +6598,8 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
             for reservation in reservations:
                 rejected_ids.update(reservation.rejected_coaches.values_list('id', flat=True))
             available = [coach for coach in feasible if coach.id not in busy_coach_ids
-                         and coach.id not in leave_coach_ids and coach.id not in rejected_ids]
+                         and coach.id not in leave_coach_ids and coach.id not in rejected_ids
+                         and is_employed_on(coach, shared_class.date)]
 
             current_coach_ids = {reservation.preferred_coach_id for reservation in reservations}
             current_coach_id = next(iter(current_coach_ids)) if len(current_coach_ids) == 1 else None
@@ -6606,12 +6766,12 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
                 if coach_id:
                     from booking.scheduler import is_conflict, manual_assignment_occupancy
 
-                    lock_booking_resources(coach_ids={coach_id})
-                    coach_status = Coach.objects.filter(pk=coach_id, client=request.tenant).values_list(
-                        'availability_status', flat=True,
-                    ).first()
-                    if coach_status not in ('active', 'passive'):
+                    coach = Coach.objects.select_for_update().filter(pk=coach_id, client=request.tenant).first()
+                    if not coach or coach.availability_status not in ('active', 'passive'):
                         return Response({'code': 409, 'msg': '原教練目前不可接課，請先整班更換教練'}, status=409)
+                    if not is_employed_on(coach, new_date):
+                        return Response({'code': 409, 'msg': outside_employment_message(coach, [new_date])}, status=409)
+                    coach_status = coach.availability_status
                     if coach_status == 'passive' and any(
                         reservation.status == 'form_filled' for reservation in reservations
                     ):

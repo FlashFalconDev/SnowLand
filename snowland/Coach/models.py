@@ -1,5 +1,6 @@
 from decimal import Decimal
 
+from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.contrib.auth.models import User
@@ -92,6 +93,8 @@ class Coach(models.Model):
         verbose_name='接課狀態'
     )
     auto_assignment_enabled = models.BooleanField(default=True, verbose_name='參與自動排課')
+    employment_start = models.DateField(null=True, blank=True, verbose_name='到職日')
+    employment_end = models.DateField(null=True, blank=True, verbose_name='離職日')
     customer_selectable = models.BooleanField(
         default=True, verbose_name='顯示在客人指定教練名單',
         help_text='關閉不影響自動排課與後台人工指派。',
@@ -142,6 +145,11 @@ class Coach(models.Model):
     certifications = models.JSONField(default=list, blank=True, verbose_name='教練證照')
 
     created_at = models.DateTimeField(auto_now_add=True, verbose_name='建立時間')
+
+    def clean(self):
+        super().clean()
+        if self.employment_start and self.employment_end and self.employment_start > self.employment_end:
+            raise ValidationError({'employment_end': '離職日不能早於到職日'})
 
     def __str__(self):
         return f"教練: {self.name}"

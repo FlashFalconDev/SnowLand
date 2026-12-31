@@ -55,14 +55,15 @@ export interface DailyCoachSummary {
 // 代客連結「先保留名額」：只是佔位，還不是訂單，不計入日統計與空檔教練。
 export interface ScheduleHold {
   id: number
-  staff_link_id: number
+  kind?: 'coach_transfer'
+  staff_link_id: number | null
   link_title: string
   campus_id: number
   date: string
   start_time: string
   end_time: string
   resort: { id: number; name: string }
-  course_template_id: number
+  course_template_id: number | null
   course_name: string
   expires_at: string
   created_by: string

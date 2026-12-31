@@ -1,4 +1,4 @@
-from datetime import time, timedelta
+from datetime import date, time, timedelta
 from random import Random
 from threading import Barrier, Thread
 from unittest.mock import patch
@@ -134,8 +134,10 @@ class GroupSplitTests(SplitSetup, TestCase):
                     self.assertEqual(after[2:4], before[2:4])
                     self.assertFalse(PayrollLine.objects.exists())
                     for old, new in zip(before[1], after[1]):
-                        self.assertEqual({k: v for k, v in old.items() if k != 'reservation_id'},
-                                         {k: v for k, v in new.items() if k != 'reservation_id'})
+                        moved_fields = {'reservation_id', 'one_time_charge_allocations'}
+                        self.assertEqual({k: v for k, v in old.items() if k not in moved_fields},
+                                         {k: v for k, v in new.items() if k not in moved_fields})
+                        self.assertEqual(new['one_time_charge_allocations'], [])
                     self.assertEqual(OrderRevision.objects.get(group=self.group).difference_amount, 0)
                     self.assertTrue(LogEntry.objects.filter(object_id=str(moved.pk), change_message__contains='拆組').exists())
                     self.assertEqual(self.confirm(preview['preview_token']).status_code, 409)
@@ -673,6 +675,28 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assertEqual(result.status_code, expected_status, result.data)
         return result
 
+    def assert_purchase_change_blocked(self, reservation, **changes):
+        from booking.split_history import SPLIT_AMENDMENT_MESSAGE
+
+        reservation.refresh_from_db()
+        draft = {'changes': [{
+            'reservation_id': reservation.pk,
+            'courses': [{'booking_id': row.pk, 'template_id': row.course_template_id,
+                         'date': str(row.date), 'start_time': str(row.start_time), 'end_time': str(row.end_time)}
+                        for row in reservation.bookings.live()],
+            **changes,
+        }]}
+        before = self.state()
+        preview = self.api.post(self.url + 'amendment-quote/', draft, format='json')
+        confirm = self.api.post(self.url + 'amendment-confirm/', {
+            **draft, 'quote_token': 'stale-preview', 'request_key': str(uuid4()),
+            'reason': 'QA purchase change', 'confirmed': True, 'notify_customer': False,
+        }, format='json')
+        for response in (preview, confirm):
+            self.assertEqual(response.status_code, 409, response.data)
+            self.assertEqual(str(response.data['detail']), SPLIT_AMENDMENT_MESSAGE)
+        self.assertEqual(self.state(), before)
+
     def merge(self, source, target):
         from API.order_group_merge import merge_reservations, reconciliation_preview
         params = dict(tenant=self.tenant, user=self.actor, group_id=self.group.pk,
@@ -684,30 +708,33 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
     def pay(self, coach):
         from Coach.payroll import calculate_payroll_statement
         with transaction.atomic():
-            Reservation.objects.filter(group=self.group).update(status='completed')
+            self.group.reservations.live().exclude(status='cancelled').update(status='completed')
             statement = calculate_payroll_statement(coach=coach, campus=self.campus,
                 period_start=self.booking.date, period_end=self.third.date + timedelta(days=8))
             result = statement.specified_fees, statement.assistance_pay
             transaction.set_rollback(True)
         return result
 
-    def test_adding_a_lesson_keeps_governing_assistance_or_specified_award(self):
+    def test_adding_a_lesson_increases_the_price_without_duplicating_payroll(self):
         for specified, assistance in ((True, False), (False, True)):
             with self.subTest(specified=specified), transaction.atomic():
                 self.set_fees((0, 0, 1000) if specified else (0, 0, 0), designated=specified, assistance=assistance)
                 moved = self.split(self.third, equipment=self.third if assistance else None)
+                original_fee = moved.coach_fee
                 self.amend(moved, add_lesson=True)
+                moved.refresh_from_db()
+                self.assertEqual(moved.coach_fee - original_fee, 1000 if specified else 0)
                 self.assertEqual(self.pay(self.alpha), (500, 0) if specified else (0, 500))
                 transaction.set_rollback(True)
 
-    def test_merging_back_then_adding_a_lesson_keeps_one_award_per_charge(self):
+    def test_merging_back_then_adding_a_lesson_keeps_each_existing_award_once(self):
         self.set_fees((1000, 0, 0), designated=True, assistance=True)
         moved = self.split(self.third, equipment=self.booking)
         self.merge(moved, self.reservation)
         self.amend(self.reservation, add_lesson=True)
         self.assertEqual(self.pay(self.alpha), (500, 500))
 
-    def test_verified_bundle_stays_with_its_lesson_and_pays_assistance_once(self):
+    def mark_imported_assistance(self, anchor):
         self.set_fees()
         Reservation.objects.filter(pk=self.reservation.pk).update(addon_fee=1200, total_fee=31200, payment_amount=31200)
         Payment.objects.filter(pk=self.payment.pk).update(DataJSON={'import_fingerprint': 'qa-bundle', 'amount': 31200})
@@ -715,8 +742,11 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
             fee_snapshot={'course': 10000, 'coach': 0, 'coach_fee_known': True},
         )
         self.amend(self.reservation, equipment='purchaseAssistanceTime', equipment_assistance_time_slot_id=self.slot.pk,
-                   original_equipment_coverage={'booking_id': self.second.pk, 'slot_id': self.slot.pk,
+                   original_equipment_coverage={'booking_id': anchor.pk, 'slot_id': self.slot.pk,
                                                 'reference': 'QA fixture', 'reason': 'QA original coverage'})
+
+    def test_verified_bundle_stays_with_its_lesson_and_pays_assistance_once(self):
+        self.mark_imported_assistance(self.second)
         self.assertEqual(self.pay(self.alpha), (0, 500))
         moved = self.split(self.second)
         self.reservation.refresh_from_db()
@@ -724,24 +754,185 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
                          (1200, 0, self.slot.pk))
         self.assertEqual((self.reservation.addon_fee, self.reservation.equipment_assistance_time_slot_id), (None, None))
         self.assertEqual(self.pay(self.alpha), (0, 500))
+        self.assert_purchase_change_blocked(moved, original_equipment_coverage={
+            'booking_id': self.second.pk, 'slot_id': self.slot.pk, 'reference': 'QA receipt', 'reason': 'QA review',
+        })
 
-    def test_customer_reprices_designation_after_split_and_pays_new_group_independently(self):
+    def test_verified_bundle_across_months_pays_once_with_original_service_date(self):
+        from API.payroll_display import PayrollConsoleStatementSerializer
+        from Coach.payroll import calculate_payroll_statement
+        from Coach.payroll_review import publish_statement
+
+        december = (date(2026, 12, 1), date(2026, 12, 31))
+        january = (date(2027, 1, 1), date(2027, 1, 31))
+        for completed_in_december in (True, False):
+            with self.subTest(completed_in_december=completed_in_december), transaction.atomic():
+                self.mark_imported_assistance(self.booking)
+                moved = self.split(self.third)
+                for booking, day in ((self.third, date(2026, 12, 29)), (self.booking, december[1]),
+                                     (self.second, january[0])):
+                    Booking.objects.filter(pk=booking.pk).update(date=day)
+                Reservation.objects.filter(pk=moved.pk).update(status='completed')
+                if completed_in_december:
+                    Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+                first = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+                    period_start=december[0], period_end=december[1])
+                PayrollStatement.objects.filter(pk=first.pk).update(settlement_snapshot={
+                    'base_amount': first.total_amount, 'base_net_amount': first.total_amount,
+                    'net_amount': first.total_amount, 'rate': '1',
+                })
+                publish_statement(first, max(timezone.localdate(), december[1]) + timedelta(days=1))
+                earlier_lines = list(first.lines.filter(line_type='assistance').values())
+
+                Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+                second = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+                    period_start=january[0], period_end=january[1])
+                self.assertEqual((first.assistance_pay, second.assistance_pay),
+                                 (500, 0) if completed_in_december else (0, 500))
+                self.assertEqual(earlier_lines, list(first.lines.filter(line_type='assistance').values()))
+                if completed_in_december:
+                    self.assertFalse(second.lines.filter(line_type='assistance').exists())
+                else:
+                    line = second.lines.get(line_type='assistance')
+                    display = next(row['display_context'] for row in PayrollConsoleStatementSerializer(second).data['lines']
+                                   if row['id'] == line.pk)
+                    self.assertEqual((display['lesson_date'], display['service_date']), ('2027-01-01', '2026-12-31'))
+                    PayrollStatement.objects.filter(pk=second.pk).update(settlement_snapshot={
+                        'base_amount': second.total_amount, 'base_net_amount': second.total_amount,
+                        'net_amount': second.total_amount, 'rate': '1',
+                    })
+                    self.assertEqual(publish_statement(second, max(timezone.localdate(), january[1]) + timedelta(days=1)).status,
+                                     'review')
+                transaction.set_rollback(True)
+
+    def test_split_blocks_designation_changes_including_after_merge(self):
         self.set_fees((1000, 1000, 0), designated=True)
         moved = self.split(self.second)
-        self.amend(moved, is_preferred_coach=True, preferred_coach_id=self.beta.pk, reprice_coach_fee=True)
+        self.second.refresh_from_db()
+        records = self.second.one_time_charge_allocations
+        self.assert_purchase_change_blocked(moved, is_preferred_coach=True, preferred_coach_id=self.beta.pk,
+                                            reprice_coach_fee=True)
+        self.assert_purchase_change_blocked(self.reservation, is_preferred_coach=False, preferred_coach_id=None)
+        self.assert_purchase_change_blocked(self.reservation, replacement_coach_id=self.beta.pk)
+        self.second.refresh_from_db()
         self.assertEqual(self.pay(self.alpha), (500, 0))
-        self.assertEqual(self.pay(self.beta), (500, 0))
+        self.assertEqual(self.pay(self.beta), (0, 0))
+        self.amend(moved, is_preferred_coach=True, preferred_coach_id=self.alpha.pk, reprice_coach_fee=True)
+        self.second.refresh_from_db()
+        self.assertEqual(self.second.one_time_charge_allocations, records)
+        self.assertEqual(self.pay(self.alpha), (500, 0))
+        self.merge(moved, self.reservation)
+        self.assert_purchase_change_blocked(self.reservation, preferred_coach_id=self.beta.pk)
+        self.assertIn('split_purchase_blocked_reason', self.api.get(self.url + 'amendment-options/').data['data'])
+        prices = self.api.get(self.url + 'amendment-option-prices/', {
+            'reservation_id': self.reservation.pk, 'field': 'coaches',
+        })
+        self.assertEqual(prices.status_code, 200, prices.data)
+        self.assertEqual(prices.data['data']['coaches'], {})
 
-    def test_new_assistance_in_split_group_and_manual_assignment_preserve_both_awards(self):
+    def test_split_keeps_employment_warning_without_suggesting_designation_removal(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        self.split(self.second)
+        self.alpha.employment_end = self.booking.date - timedelta(days=1)
+        self.alpha.save(update_fields=['employment_end'])
+        Booking.objects.filter(pk=self.booking.pk).update(is_scheduled=False)
+        self.reservation.refresh_from_db()
+        courses = [
+            {'booking_id': booking.pk, 'template_id': booking.course_template_id,
+             'date': str(booking.date), 'start_time': '09:00', 'end_time': '13:00'}
+            for booking in self.reservation.bookings.live().order_by('date')
+        ]
+        preview = self.api.post(self.url + 'amendment-quote/', {'changes': [{
+            'reservation_id': self.reservation.pk, 'courses': courses,
+        }]}, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        availability = preview.data['data']['items'][0]['coach_availability']
+        self.assertTrue(availability['blocked'])
+        self.assertIn(self.alpha.name, availability['message'])
+        self.assertIn(str(self.booking.date), availability['message'])
+        self.assertNotIn('也可改為不指定', availability['message'])
+        self.assertEqual(availability['coach_conflicts'][0]['reason_codes'], ['outside_employment'])
+
+    def test_split_blocks_assistance_purchase_but_allows_assignment_and_free_options(self):
         self.set_fees(assistance=True)
         moved = self.split(self.second, equipment=self.booking)
-        self.amend(moved, equipment='purchaseAssistanceTime', equipment_assistance_time_slot_id=self.slot.pk)
+        self.assert_purchase_change_blocked(moved, equipment='purchaseAssistanceTime',
+                                            equipment_assistance_time_slot_id=self.slot.pk)
+        self.assert_purchase_change_blocked(self.reservation, equipment='ownWithoutAssistance',
+                                            equipment_assistance_time_slot_id=None)
+        self.assert_purchase_change_blocked(self.reservation, equipment_assistance_time_slot_id=None)
+        self.amend(moved, equipment='ownWithoutAssistance')
         response = self.api.put(self.url, {'action': 'save', 'reservation_updates': [
             {'reservation_id': moved.pk, 'coach_id': self.beta.pk},
         ]}, format='json')
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(self.pay(self.alpha), (0, 500))
-        self.assertEqual(self.pay(self.beta), (0, 500))
+        self.assertEqual(self.pay(self.beta), (0, 0))
+
+    def test_only_real_order_split_evidence_disables_purchase_controls(self):
+        from booking.operations import record_order_revision
+        from booking.split_history import SPLIT_AUDIT_PREFIX, was_manually_split
+
+        self.set_fees()
+        second_order_group, _ = self.add_independent_charge()
+        rate = {'is_preferred_coach': True, 'preferred_coach_id': self.beta.pk, 'reprice_coach_fee': True}
+        record_order_revision(self.group, user=self.actor, reason=(SPLIT_AUDIT_PREFIX +
+            f'{{"new_reservation_id":{second_order_group.pk}, "moved_booking_ids":[{self.third.pk}]}}'))
+        self.assertFalse(was_manually_split(self.group))
+        self.assertNotIn('split_purchase_blocked_reason', self.api.get(self.url + 'amendment-options/').data['data'])
+        with transaction.atomic():
+            self.amend(self.reservation, **rate)
+            transaction.set_rollback(True)
+        self.split(self.third)
+        self.assertTrue(was_manually_split(self.group))
+        self.assert_purchase_change_blocked(second_order_group, is_preferred_coach=False, preferred_coach_id=None)
+
+    def test_deleted_split_actor_does_not_remove_purchase_protection(self):
+        from booking.split_history import SPLIT_AUDIT_PREFIX
+
+        self.set_fees()
+        leaver = User.objects.create_superuser('qa-split-leaver', password='QA-only')
+        self.api.force_authenticate(leaver)
+        moved = self.split(self.third)
+        self.api.force_authenticate(self.actor)
+        revision = OrderRevision.objects.get(group=self.group, reason__startswith=SPLIT_AUDIT_PREFIX)
+        self.assertEqual(revision.created_by_id, leaver.pk)
+        log = LogEntry.objects.get(user=leaver, change_message__startswith=SPLIT_AUDIT_PREFIX)
+        leaver.delete()
+        revision.refresh_from_db()
+        self.assertIsNone(revision.created_by_id)
+        self.assertFalse(LogEntry.objects.filter(pk=log.pk).exists())
+
+        self.assert_purchase_change_blocked(moved, is_preferred_coach=True, preferred_coach_id=self.alpha.pk)
+
+    def test_removing_the_last_lesson_of_a_purchase_keeps_its_award_inactive(self):
+        for state in ('split', 'merged_back', 'merged_only'):
+            for edit in ('redate', 'add', 'remove', 'discount', 'unchanged'):
+                with self.subTest(state=state, edit=edit), transaction.atomic():
+                    self.set_fees((1000, 1000, 1000), designated=True)
+                    other, (removed,) = self.add_independent_charge(day_offsets=(1,))
+                    Payment.objects.filter(pk=self.payment.pk).update(status='unpaid')
+                    self.merge(other, self.reservation)
+                    moved = self.split(self.third) if state != 'merged_only' else None
+                    self.amend(self.reservation, remove=[removed.pk])
+                    self.assertEqual(self.pay(self.alpha), (500, 0))
+                    if state == 'merged_back':
+                        self.merge(moved, self.reservation)
+
+                    rows = list(self.reservation.bookings.live().order_by('date', 'pk'))
+                    changes = {}
+                    if edit == 'redate':
+                        courses = [{'booking_id': row.pk, 'template_id': row.course_template_id,
+                                    'date': str(row.date), 'start_time': '09:00', 'end_time': '13:00'} for row in rows]
+                        courses[-1]['date'] = str(self.third.date + timedelta(days=4))
+                        changes['courses'] = courses
+                    elif edit == 'remove':
+                        changes['remove'] = [rows[-1].pk]
+                    elif edit == 'discount':
+                        changes['discount_amount'] = 100
+                    self.amend(self.reservation, add_lesson=edit == 'add', **changes)
+                    self.assertEqual(self.pay(self.alpha), (500, 0))
+                    transaction.set_rollback(True)
 
     def test_merging_original_independent_charges_and_splitting_back_restores_two_awards(self):
         self.set_fees((1000, 0, 0), designated=True)
@@ -757,27 +948,31 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.add_roster(other)
         self.assertEqual(self.pay(self.alpha), (1000, 0))
         self.merge(other, self.reservation)
-        self.assertEqual(self.pay(self.alpha), (1000, 0))
+        self.assertEqual(self.pay(self.alpha), (500, 0))
         self.assertEqual(self.split(row).pk, other.pk)
         self.assertEqual(self.pay(self.alpha), (1000, 0))
 
-    def add_independent_charge(self, *, equipment=False):
+    def add_independent_charge(self, *, equipment=False, day_offsets=(1, 2)):
         other = Reservation.objects.create(group=self.group, resort=self.resort, course_type=self.kind,
                                            course_template=self.template, max_ability_level='no_exp')
+        course_fee = 10000 * len(day_offsets)
+        coach_fee = 0 if equipment else 1000 * len(day_offsets)
+        equipment_fee = 1200 if equipment else 0
+        total = course_fee + coach_fee + equipment_fee
         Reservation.objects.filter(pk=other.pk).update(
             number_of_people=2, preferred_coach=self.alpha, is_preferred_coach=not equipment,
-            status='manually_assigned', course_fee=20000, coach_fee=0 if equipment else 2000,
-            equipment_rental_fee=1200 if equipment else 0, need_equipment=equipment,
+            status='manually_assigned', course_fee=course_fee, coach_fee=coach_fee,
+            equipment_rental_fee=equipment_fee, need_equipment=equipment,
             equipment='purchaseAssistanceTime' if equipment else None,
             equipment_assistance_time_slot=self.slot if equipment else None,
             equipment_assistance_time_label=self.slot.label if equipment else '',
-            total_fee=21200 if equipment else 22000, payment_amount=21200 if equipment else 22000,
+            total_fee=total, payment_amount=total,
         )
         rows = [Booking.objects.create(
             reservation=other, date=self.third.date + timedelta(days=offset),
             start_time=time(9), end_time=time(13), is_scheduled=True, course_template=self.template,
             fee_snapshot={'course': 10000, 'coach': 0 if equipment else 1000},
-        ) for offset in (1, 2)]
+        ) for offset in day_offsets]
         self.add_roster(other)
         receipt = sum(self.group.reservations.live().values_list('payment_amount', flat=True))
         Payment.objects.filter(pk=self.payment.pk).update(DataJSON={'amount': receipt})
@@ -798,6 +993,7 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
     def test_fixed_seed_round_trips_match_unsplit_control_by_charge(self):
         from API.order_group_merge import MergeBlocked
         from Coach.payroll import calculate_payroll_statement
+        from booking.one_time_charges import awaiting_split
 
         states = 0
         for seed in (0, 1, 2):
@@ -832,6 +1028,14 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
                         statement = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
                             period_start=self.booking.date, period_end=self.third.date + timedelta(days=8))
                         lines = list(statement.lines.filter(line_type='specified').values_list('booking_id', 'metadata', 'total_amount'))
+                        merged = list(Booking.objects.live().filter(reservation__group=self.group))
+                        if any(awaiting_split(lesson) for lesson in merged):
+                            self.assertEqual(statement.specified_fees, 500, trace)
+                            self.assertEqual({entry['key'] for lesson in merged for entry in lesson.one_time_charge_allocations or ()
+                                              if entry['kind'] == 'specified'}, set(expected), trace)
+                            states += 1
+                            transaction.set_rollback(True)
+                            continue
                         got = {}
                         for pk, metadata, amount in lines:
                             # One untouched independent group may still use the ordinary payroll path.
@@ -853,7 +1057,7 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.set_fees(assistance=True)
         other, rows = self.add_independent_charge(equipment=True)
         self.merge(other, self.reservation)
-        self.assertEqual(self.pay(self.alpha), (0, 1000))
+        self.assertEqual(self.pay(self.alpha), (0, 500))
         body = self.preview_body([row.pk for row in rows], self.alpha.pk)
         preview = self.preview(body)
         self.assertTrue(preview['can_confirm'], preview)
@@ -864,7 +1068,7 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assertEqual(list(services), [(1200, 'purchaseAssistanceTime', self.slot.pk)] * 2)
         self.assertEqual(self.pay(self.alpha), (0, 1000))
 
-    def test_whole_mixed_group_amendment_preserves_independent_equipment_receipts(self):
+    def test_whole_group_date_change_keeps_released_equipment_price_and_both_identities(self):
         self.set_fees(assistance=True)
         other, _ = self.add_independent_charge(equipment=True)
         self.merge(other, self.reservation)
@@ -874,8 +1078,12 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.amend(self.reservation, courses=courses)
         self.reservation.refresh_from_db()
         self.third.refresh_from_db()
-        self.assertEqual(self.reservation.equipment_rental_fee, 2400)
-        self.assertEqual(self.pay(self.alpha), (0, 1000))
+        self.assertEqual(self.reservation.equipment_rental_fee, 1200)
+        self.assertEqual(self.pay(self.alpha), (0, 500))
+        from booking.one_time_charges import recorded_equipment
+        services = recorded_equipment(list(self.reservation.bookings.live()))
+        self.assertEqual(len({entry['key'] for _, entry in services}), 2)
+        self.assertEqual(sum(entry['amount'] for _, entry in services), 1200)
 
     def test_whole_mixed_group_redesignation_remains_available(self):
         self.set_fees((1000, 1000, 1000), designated=True)
@@ -884,28 +1092,31 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.amend(self.reservation, is_preferred_coach=True, preferred_coach_id=self.beta.pk, reprice_coach_fee=True)
         self.reservation.refresh_from_db()
         self.assertEqual(self.reservation.coach_fee, 5000)
-        self.assertEqual(self.pay(self.beta), (1000, 0))
+        self.assertEqual(self.pay(self.beta), (500, 0))
 
-    def test_known_historical_merged_charges_can_be_recovered_and_split(self):
+    def test_legacy_merge_does_not_double_pay_and_only_split_is_blocked(self):
         self.set_fees((1000, 1000, 0), designated=True)
         other, rows = self.add_independent_charge()
         self.merge(other, self.reservation)
         Booking.objects.filter(reservation__group=self.group).update(one_time_charge_allocations=None)
-        self.assertEqual(self.pay(self.alpha), (1000, 0))
-        self.split(rows[1])
-        self.assertEqual(self.pay(self.alpha), (1000, 0))
+        self.assertEqual(self.pay(self.alpha), (500, 0))
+        preview = self.preview(self.preview_body([rows[1].pk], self.alpha.pk))
+        self.assertFalse(preview['can_confirm'])
+        blocker = next(row for row in preview['blockers'] if row['code'] == 'legacy_merge_charge_source_required')
+        self.assertIn(self.group.order_number, blocker['message'])
+        self.amend(self.reservation)
+        self.assertTrue(all(row.one_time_charge_allocations is None for row in self.reservation.bookings.live()))
 
-    def test_historical_equipment_only_blocks_when_charge_amounts_do_not_add_up(self):
+    def test_legacy_merge_without_original_equipment_slot_affects_only_split(self):
         self.set_fees(assistance=True)
         other, rows = self.add_independent_charge(equipment=True)
         self.merge(other, self.reservation)
         Booking.objects.filter(reservation__group=self.group).update(one_time_charge_allocations=None)
         body = self.preview_body([row.pk for row in rows], self.alpha.pk)
-        self.assertTrue(self.preview(body)['can_confirm'])
-        Reservation.all_objects.filter(pk=other.pk).update(equipment_rental_fee=2500)
         preview = self.preview(body)
         self.assertFalse(preview['can_confirm'])
-        self.assertIn('equipment_source_required', {row['code'] for row in preview['blockers']})
+        self.assertIn('legacy_merge_charge_source_required', {row['code'] for row in preview['blockers']})
+        self.assertEqual(self.pay(self.alpha), (0, 500))
         self.assertIsNone(preview['allocation_requirements'])
 
     def test_charge_identity_is_private_in_order_history_and_payroll(self):
@@ -962,22 +1173,26 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assertEqual(counts[0], counts[1])
         self.assertEqual(counts[0][1:], (1, 1))
 
-    def test_redesignating_and_moving_the_date_in_one_amendment(self):
+    def test_split_blocks_redesignation_bundled_with_date_change(self):
         self.set_fees((1000, 1000, 0), designated=True)
         moved = self.split(self.second)
+        CoachCourseLevel.objects.filter(coach=self.beta, course_type=self.kind).update(price_level='Lv2')
+        ResortFee.objects.filter(resort=self.resort, fee_type='coach_lv2').update(price=1600)
         row = {'booking_id': self.second.pk, 'template_id': self.template.pk,
                'date': str(self.third.date + timedelta(days=4)), 'start_time': '09:00', 'end_time': '13:00'}
-        self.amend(moved, is_preferred_coach=True, preferred_coach_id=self.beta.pk,
-                   reprice_coach_fee=True, courses=[row])
+        self.assert_purchase_change_blocked(moved, is_preferred_coach=True, preferred_coach_id=self.beta.pk,
+                                            reprice_coach_fee=True, courses=[row])
+        self.amend(moved, courses=[row])
+        moved.refresh_from_db()
+        self.assertEqual(moved.coach_fee, 1000)
         self.assertEqual(self.pay(self.alpha), (500, 0))
-        self.assertEqual(self.pay(self.beta), (500, 0))
+        self.assertEqual(self.pay(self.beta), (0, 0))
 
     def test_already_published_shared_award_is_not_paid_next_period(self):
         from Coach.payroll import calculate_payroll_statement
 
         self.set_fees((1000, 1000, 0))
         moved = self.split(self.second)
-        Reservation.objects.filter(pk=self.reservation.pk).update(preferred_coach=None, status='created')
         later = self.third.date + timedelta(days=14)
         Booking.objects.filter(pk__in=(self.booking.pk, self.third.pk)).update(date=later)
         Reservation.objects.filter(pk=moved.pk).update(status='completed')
@@ -988,6 +1203,132 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         Reservation.objects.filter(pk=self.reservation.pk).update(preferred_coach=self.beta, status='completed')
         second = calculate_payroll_statement(coach=self.beta, campus=self.campus, period_start=later, period_end=later)
         self.assertEqual(second.specified_fees, 0)
+
+    def test_first_completed_group_keeps_unpublished_shared_award_across_periods(self):
+        from Coach.payroll import calculate_payroll_statement
+        from booking.operations import record_order_revision
+
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        Booking.objects.filter(pk=self.second.pk).update(date=date(2026, 12, 31))
+        Booking.objects.filter(pk=self.booking.pk).update(date=date(2027, 1, 1))
+        Booking.objects.filter(pk=self.third.pk).update(date=date(2027, 1, 2))
+        Reservation.objects.filter(pk=moved.pk).update(status='completed')
+        record_order_revision(self.group, user=self.actor, reason='QA first group completed',
+                              completed_reservation_id=moved.pk)
+        Reservation.objects.filter(pk=self.reservation.pk).update(preferred_coach=self.beta, status='completed')
+        record_order_revision(self.group, user=self.actor, reason='QA second group completed',
+                              completed_reservation_id=self.reservation.pk)
+
+        january = calculate_payroll_statement(coach=self.beta, campus=self.campus,
+            period_start=date(2027, 1, 1), period_end=date(2027, 1, 31))
+        december = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+            period_start=date(2026, 12, 1), period_end=date(2026, 12, 31))
+        self.assertEqual((december.specified_fees, january.specified_fees), (500, 0))
+
+    def test_later_period_can_pay_a_charge_anchored_to_an_earlier_lesson(self):
+        from API.payroll_display import PayrollConsoleStatementSerializer
+        from Coach.payroll import calculate_payroll_statement
+        from Coach.payroll_review import publish_statement
+
+        self.set_fees((1000, 0, 0), designated=True, assistance=True)
+        self.split(self.third, equipment=self.booking)
+        Booking.objects.filter(pk=self.booking.pk).update(date=date(2026, 12, 31))
+        Booking.objects.filter(pk=self.second.pk).update(date=date(2027, 1, 1))
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+        CoachPayRule.objects.create(coach=self.alpha, course_type=self.kind, discipline='snowboard',
+                                    effective_from=date(2027, 1, 1), hourly_rate=1600,
+                                    certification_level='QA next period', specified_fee=500,
+                                    assistance_hour_factor='0.5')
+        def calculate(start, end):
+            return calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+                                               period_start=start, period_end=end)
+
+        def publish(statement):
+            PayrollStatement.objects.filter(pk=statement.pk).update(settlement_snapshot={
+                'base_amount': statement.total_amount, 'base_net_amount': statement.total_amount,
+                'net_amount': statement.total_amount, 'rate': '1',
+            })
+            return publish_statement(statement, max(timezone.localdate(), statement.period_end) + timedelta(days=1))
+
+        earlier = calculate(date(2026, 12, 1), date(2026, 12, 31))
+        later = calculate(date(2027, 1, 1), date(2027, 1, 31))
+        self.assertEqual((later.specified_fees, later.assistance_pay), (500, 500))
+        self.assertEqual(set(later.lines.filter(line_type__in=('specified', 'assistance')).values_list(
+            'booking_id', flat=True,
+        )), {self.second.pk})
+        assistance = later.lines.get(line_type='assistance')
+        self.assertEqual(assistance.metadata['lesson_date'], '2027-01-01')
+        self.assertEqual(assistance.metadata['service_date'], '2026-12-31')
+        display = next(row['display_context'] for row in PayrollConsoleStatementSerializer(later).data['lines']
+                       if row['id'] == assistance.pk)
+        self.assertEqual((display['lesson_date'], display['service_date']), ('2027-01-01', '2026-12-31'))
+        self.assertEqual(publish(later).status, 'review')
+        with self.assertRaisesMessage(ValueError, '請重新計算草稿'):
+            publish(earlier)
+        earlier = calculate(date(2026, 12, 1), date(2026, 12, 31))
+        self.assertEqual((earlier.specified_fees, earlier.assistance_pay), (0, 0))
+
+    def test_published_assistance_cannot_be_refunded_through_an_amendment(self):
+        from Coach.payroll import calculate_payroll_statement
+
+        self.set_fees(assistance=True)
+        self.split(self.third, equipment=self.booking)
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+        published = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+            period_start=self.booking.date, period_end=self.booking.date)
+        self.assertEqual(published.assistance_pay, 500)
+        PayrollStatement.objects.filter(pk=published.pk).update(status='paid')
+        original_line = published.lines.get(line_type='assistance')
+        original_key = original_line.metadata['charge_key']
+
+        later = self.third.date + timedelta(days=14)
+        Booking.objects.filter(pk=self.booking.pk).update(date=later)
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='manually_assigned')
+        self.assert_purchase_change_blocked(self.reservation, equipment='ownWithoutAssistance',
+                                            equipment_assistance_time_slot_id=None)
+        self.amend(self.reservation)
+        self.booking.refresh_from_db()
+        self.assertEqual([entry['key'] for entry in self.booking.one_time_charge_allocations], [original_key])
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+        following = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+            period_start=later, period_end=later)
+        self.assertEqual(following.assistance_pay, 0)
+        original_line.refresh_from_db()
+        self.assertEqual((original_line.metadata['charge_key'], original_line.total_amount), (original_key, 500))
+
+    def test_first_recorded_completion_wins_even_when_both_groups_are_complete(self):
+        from Coach.payroll import calculate_payroll_statement
+        from booking.operations import record_order_revision
+
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        for reservation in (moved, self.reservation):
+            Reservation.objects.filter(pk=reservation.pk).update(status='completed')
+            record_order_revision(self.group, user=self.actor, completed_reservation_id=reservation.pk)
+
+        result = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+            period_start=self.booking.date, period_end=self.third.date)
+        self.assertEqual(result.specified_fees, 500)
+        self.assertEqual(result.lines.get(line_type='specified').booking_id, self.second.pk)
+
+    def test_django_admin_reservation_form_cannot_bypass_split_policy(self):
+        from django.forms import modelform_factory
+        from booking.admin import ReservationAdminForm
+        from booking.split_history import SPLIT_AMENDMENT_MESSAGE
+
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        form_class = modelform_factory(Reservation, form=ReservationAdminForm, fields=(
+            'group', 'is_preferred_coach', 'preferred_coach', 'equipment', 'equipment_assistance_time_slot',
+        ))
+        form = form_class({
+            'group': self.group.pk, 'initial-group': self.group.pk,
+            'is_preferred_coach': True, 'initial-is_preferred_coach': True,
+            'preferred_coach': self.beta.pk, 'initial-preferred_coach': self.alpha.pk,
+        }, instance=moved)
+        self.assertFalse(form.is_valid())
+        self.assertIn(SPLIT_AMENDMENT_MESSAGE, form.non_field_errors())
 
     def test_ambiguous_rules_do_not_affect_another_coachs_page_or_pay(self):
         from Coach.course_summary import summarize_course_payroll
@@ -1015,15 +1356,49 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         with self.assertRaisesMessage(ValueError, '尚未設定薪資規則'):
             self.pay(self.beta)
 
-    def test_award_in_manually_reassigned_owner_group_follows_current_coach(self):
-        self.set_fees((0, 1000, 0))
-        moved = self.split(self.second)
-        result = self.api.put(self.url, {'action': 'save', 'reservation_updates': [
-            {'reservation_id': moved.pk, 'coach_id': self.beta.pk},
-        ]}, format='json')
-        self.assertEqual(result.status_code, 200, result.data)
-        self.assertEqual(self.pay(self.alpha), (0, 0))
-        self.assertEqual(self.pay(self.beta), (500, 0))
+    def test_first_split_checks_the_released_award_when_the_coach_is_unchanged(self):
+        self.set_fees(assistance=True)
+        CoachPayRule.objects.create(coach=self.alpha, course_type=self.kind, discipline='snowboard',
+                                   certification_level='QA later', hourly_rate=2000, assistance_hour_factor='0.5',
+                                   effective_from=self.second.date)
+        self.assertEqual(self.pay(self.alpha), (0, 500))
+        body = self.preview_body([self.second.pk], self.alpha.pk)
+        body['allocation'] = {'equipment_booking_id': self.second.pk}
+        preview = self.preview(body)
+        self.assertIn('payroll_source_required', {row['code'] for row in preview['blockers']})
+        self.assertIn('把協助改掛在改薪前的堂次就能拆', str(preview['blockers']))
+        body['allocation'] = {'equipment_booking_id': self.booking.pk}
+        self.assertTrue(self.preview(body)['can_confirm'])
+
+    def test_assignment_date_and_time_edits_keep_the_charge_once(self):
+        for change in ({}, {'date': self.third.date + timedelta(days=4)},
+                       {'start_time': '13:00', 'end_time': '17:00'}):
+            with self.subTest(change=change), transaction.atomic():
+                date_change = 'date' in change
+                self.set_fees((0, 1000, 0), designated=date_change)
+                moved = self.split(self.second)
+                self.second.refresh_from_db()
+                original = self.second.one_time_charge_allocations
+                if date_change:
+                    self.amend(moved, courses=[{
+                        'booking_id': self.second.pk, 'template_id': self.template.pk,
+                        'date': str(change['date']), 'start_time': '09:00', 'end_time': '13:00',
+                    }])
+                    moved.refresh_from_db()
+                    self.assertEqual(moved.coach_fee, 1000)
+                else:
+                    result = self.api.put(self.url, {
+                        'action': 'save',
+                        'booking_updates': [{'booking_id': self.second.pk, **change}] if change else [],
+                        'reservation_updates': [{'reservation_id': moved.pk, 'coach_id': self.beta.pk}],
+                    }, format='json')
+                    self.assertEqual(result.status_code, 200, result.data)
+                self.second.refresh_from_db()
+                self.assertEqual(self.second.one_time_charge_allocations, original)
+                owner, other = (self.alpha, self.beta) if date_change else (self.beta, self.alpha)
+                self.assertEqual(self.pay(owner), (500, 0))
+                self.assertEqual(self.pay(other), (0, 0))
+                transaction.set_rollback(True)
 
     def test_coach_summary_agrees_with_single_settlement_award(self):
         from Coach.course_summary import summarize_course_payroll
@@ -1033,6 +1408,28 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         summary = summarize_course_payroll(bookings, coach=self.alpha)['estimated']['disciplines']['snowboard']
         self.assertEqual(summary['specified_count'], 1)
         self.assertEqual(summary['specified_amount'], self.pay(self.alpha)[0])
+
+    def test_partial_and_whole_cancellation_keep_the_ledger_and_end_eligibility(self):
+        self.set_fees((1000, 1000, 0), assistance=True)
+        moved = self.split(self.second, equipment=self.second)
+        Payment.objects.filter(pk=self.payment.pk).update(status='unpaid')
+        bookings = Booking.objects.filter(reservation__group=self.group).order_by('pk')
+        recorded = list(bookings.values_list('pk', 'one_time_charge_allocations'))
+        draft = {'reservation_id': moved.pk}
+        quote = self.api.post(self.url + 'partial-cancellation-quote/', draft, format='json')
+        self.assertEqual(quote.status_code, 200, quote.data)
+        cancelled = self.api.post(self.url + 'partial-cancellation-confirm/', {
+            **draft, 'quote_token': quote.data['data']['quote_token'], 'request_key': str(uuid4()),
+            'reason': 'QA cancellation', 'notify_customer': False,
+        }, format='json')
+        self.assertEqual(cancelled.status_code, 201, cancelled.data)
+        self.assertEqual(self.pay(self.alpha), (500, 0))
+        self.assertEqual(list(bookings.values_list('pk', 'one_time_charge_allocations')), recorded)
+
+        cancelled = self.api.post(self.url + 'cancel/', {'reason': 'schedule', 'cancellation_mode': 'direct'}, format='json')
+        self.assertEqual(cancelled.status_code, 200, cancelled.data)
+        self.assertEqual(self.pay(self.alpha), (0, 0))
+        self.assertEqual(list(bookings.values_list('pk', 'one_time_charge_allocations')), recorded)
 
     def test_remove_after_split_archives_lesson_and_keeps_original_evidence(self):
         from booking.lesson_member_origins import live_origins, origins_for_booking

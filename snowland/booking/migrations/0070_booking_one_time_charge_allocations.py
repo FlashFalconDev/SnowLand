@@ -2,7 +2,7 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
-    dependencies = [('booking', '0068_booking_teaching_content')]
+    dependencies = [('booking', '0069_designated_coach_transfers')]
 
     operations = [
         migrations.AddField(

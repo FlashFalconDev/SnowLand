@@ -182,6 +182,8 @@ def _apply_to(source, target, *, cutoff, snowland, guardian_id_required):
     if snowland and any(key in fills for key in DOCUMENT_FIELDS):
         data['id_version'] = identity_version(target.insurance_data or {}) + 1
     eligibility, _ = member_insurance_eligibility(target, data=data)
+    if eligibility and eligibility['reason'] == 'under_15':
+        return 'closed_under_15_intake'
     exempt = bool(insurance_operation_block(eligibility))
     answers = dict(target.pre_course_answers or {})
     copy_answers = missing_answers and not exempt
@@ -379,6 +381,8 @@ def sync_order_insurance(source, requester, selected, *, source_complete, guardi
             _drop_pending(target, source.pk)
             _resolve_own_pending(target)
             result[outcome].append(row)
+        elif outcome == 'closed_under_15_intake':
+            result['skipped'].append({**row, 'reason': 'cutoff', 'message': SKIP_MESSAGES['cutoff']})
         else:
             _set_pending(target, source.pk, outcome, _source_signature(source))
             result['skipped'].append({**row, 'reason': outcome, 'message': SKIP_MESSAGES[outcome]})

@@ -5,7 +5,7 @@ import json
 import os
 import uuid
 from copy import deepcopy
-from datetime import time, timedelta
+from datetime import date, time, timedelta
 from types import SimpleNamespace
 from unittest import skipUnless
 from unittest.mock import patch
@@ -1957,6 +1957,27 @@ class ChatBookingOrderIntegrationTests(TestCase):
         self.assertEqual(result.status_code, 409)
         self.assertEqual(result.output['code'], 'coach_occupied')
         self.assertEqual(ReservationGroup.objects.count(), 1)
+
+    def test_chat_replies_with_the_reason_when_a_coach_cannot_teach_after_quote(self):
+        self.resort.auto_scheduling_enabled = True
+        self.resort.save(update_fields=['auto_scheduling_enabled'])
+        self.complete_values['coach_id'] = self.pool_coach.pk
+        session = self.create_complete_chat_session()
+        draft = make_quote(session)
+        lesson_day = date.fromisoformat(self.course_date)
+        Coach.objects.filter(pk=self.pool_coach.pk).update(employment_end=lesson_day - timedelta(days=1))
+        message = '這位教練這一天沒有開課，請換一天或換教練。'
+        with self.assertRaisesMessage(ValueError, message):
+            make_quote(session)
+        result = confirm_quoted_session(
+            session, self.member, idempotency_key='coach-unavailable-after-quote',
+            expected_state_version=session.state_version, expected_quote_hash=draft.quote_hash,
+        )
+        self.assertFalse(result.ok)
+        self.assertEqual(result.status_code, 409)
+        self.assertEqual(result.error, message)
+        self.assertEqual(result.output['code'], 'outside_employment')
+        self.assertFalse(ReservationGroup.objects.exists())
 
     def test_anonymous_chat_confirmation_cannot_create_order(self):
         session = self.create_complete_chat_session()

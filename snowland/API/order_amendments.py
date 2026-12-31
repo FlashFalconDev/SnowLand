@@ -13,6 +13,7 @@ from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 
+from Coach.employment import is_employed_on, outside_employment_message
 from Coach.models import Coach
 from Coursekit.models import CourseCategory, CoursePricing, CourseTemplate, SeasonSetting
 from Resorts.models import EquipmentPricingTier, ResortFee
@@ -22,6 +23,7 @@ from booking.closures import active_booking_closures, closed_slot_message, match
 from booking.models import Booking, EQUIPMENT_CHOICES, MemberDetail, OrderAmendment, Payment
 from booking.course_documents import INSURANCE_RECHECK_STATUSES
 from booking.operations import order_snapshot, outstanding_amendments
+from booking.split_history import SPLIT_AMENDMENT_MESSAGE, changes_split_purchase, has_paid_assistance, was_manually_split
 from .admin_permissions import can_negotiate_resort_difference
 from .manual_notifications import NotificationConflict
 from .original_equipment_coverage import COVERAGE, coverage_available, coverage_block_reason, covered_lessons
@@ -171,6 +173,17 @@ def require_amendment_fee_permissions(request, data):
         if any(isinstance(change, dict) and field in change for change in changes):
             if not can_negotiate_resort_difference(request.user, request.tenant):
                 raise PermissionDenied(f'{label}需要「修改與排課」及「對帳與差額」權限')
+
+
+def split_purchase_locked(group):
+    return _shared(('manual-split', group.pk), lambda: was_manually_split(group))
+
+
+def validate_split_amendment(group, changes, reservations):
+    if any(COVERAGE in change or changes_split_purchase(change, reservations[change['reservation_id']])
+           for change in changes if change['reservation_id'] in reservations
+           ) and split_purchase_locked(group):
+        raise NotificationConflict(SPLIT_AMENDMENT_MESSAGE)
 
 
 def _seconds(start,end):
@@ -405,21 +418,25 @@ def _coach_availability(reservation, courses, change, course_coach_id, *, langua
                 'retained_coach_id': original.pk}
 
     conflict_details = {}
-    if specified:
-        requested_id = replacement if replacement and not reservation.scheduling_locked else course_coach_id
-        requested = next((candidate for candidate in checks if candidate.coach.pk == requested_id), None)
-        if requested and set(requested.reason_codes) & {
-            ManualAssignmentReason.ON_LEAVE, ManualAssignmentReason.SCHEDULE_CONFLICT, ManualAssignmentReason.STAFF_LINK_HOLD,
-        }:
-            details = coach_interval_conflicts(
-                reservation, courses, busy.get(requested_id, ()),
-                on_leave=requested.reason_slots.get(ManualAssignmentReason.ON_LEAVE, ()),
-            )
-            if details:
-                conflict_details = {'conflict_coach_id': requested_id, 'coach_conflicts': details}
+    requested_id = replacement if replacement and not reservation.scheduling_locked else course_coach_id
+    requested = next((candidate for candidate in checks if candidate.coach.pk == requested_id), None)
+    busy_reasons = {
+        ManualAssignmentReason.ON_LEAVE, ManualAssignmentReason.SCHEDULE_CONFLICT, ManualAssignmentReason.STAFF_LINK_HOLD,
+    }
+    outside = requested.reason_slots.get(ManualAssignmentReason.OUTSIDE_EMPLOYMENT, ()) if requested else ()
+    employment_message = outside_employment_message(requested.coach, (slot[0] for slot in outside)) if outside else ''
+    if requested and (outside or (specified and busy_reasons.intersection(requested.reason_codes))):
+        details = coach_interval_conflicts(
+            reservation, courses, busy.get(requested_id, ()),
+            on_leave=requested.reason_slots.get(ManualAssignmentReason.ON_LEAVE, ()),
+            outside_employment=outside,
+        )
+        if details:
+            conflict_details = {'conflict_coach_id': requested_id, 'coach_conflicts': details}
 
     if reservation.scheduling_locked:
-        return {'message': '此課程已鎖定排課。原教練須可排，更換教練前請先解鎖。',
+        locked_message = '此課程已鎖定排課。原教練須可排，更換教練前請先解鎖。'
+        return {'message': employment_message + locked_message,
                 'blocked': True, 'candidates': [], **conflict_details}
 
     candidates = [candidate.coach for candidate in checks
@@ -428,13 +445,13 @@ def _coach_availability(reservation, courses, change, course_coach_id, *, langua
     if chosen:
         return {'message': f'已選候補教練 {chosen.name}（適用此組所有堂次）',
                 'blocked': False, 'candidates': [], 'selected_coach_id': chosen.pk}
-    if not candidates:
+    if employment_message:
+        message = employment_message
+    elif not candidates:
         message = '該時段無教練可排'
     elif replacement:
         message = '所選候補教練已無法接課，請重新選擇'
-    elif original_check and set(original_check.reason_codes) & {
-        ManualAssignmentReason.ON_LEAVE, ManualAssignmentReason.SCHEDULE_CONFLICT, ManualAssignmentReason.STAFF_LINK_HOLD,
-    }:
+    elif original_check and busy_reasons.intersection(original_check.reason_codes):
         message = '原教練與其他課程、休假或保留時段衝突，請選擇候補教練或調整時段'
     else:
         message = '原教練不符合新課程條件，請選擇候補教練或調整時段'
@@ -564,6 +581,16 @@ def _quote_item(group,reservation,change, *, imported=False, reconciled_addition
         booking_schedule_changed(row, old, reservation.course_template_id)
         for row in courses if (old := existing.get(row['booking_id'])) is not None
     )
+    if coach and coach_changed and not schedule_changed and not moving:
+        outside = [
+            (number, course_slot(course))
+            for number, course in enumerate(courses, 1) if not is_employed_on(coach, course['date'])
+        ]
+        if outside:
+            raise AmendmentCoachConflict(
+                outside_employment_message(coach, (slot[0] for _, slot in outside)), coach.pk,
+                [lesson_conflict(number, slot, ['outside_employment']) for number, slot in outside],
+            )
     if dates_changed or moving:
         ordered = sorted(enumerate(map(course_slot, courses), 1), key=lambda entry: entry[1])
         latest_end = {}
@@ -602,6 +629,20 @@ def _quote_item(group,reservation,change, *, imported=False, reconciled_addition
                        template.allowed_coaches.exists() and not template.allowed_coaches.filter(pk=coach.pk).exists()
                        for template in templates):
         _fail('指定教練不符合這個課程模板的等級或名單')
+    if coach and specified and not coach_changed and not schedule_changed and not moving:
+        outside = [
+            (number, course_slot(course)) for number, course in enumerate(courses, 1)
+            if not existing[course['booking_id']].is_scheduled and not is_employed_on(coach, course['date'])
+        ]
+        if outside:
+            message = outside_employment_message(coach, (slot[0] for _, slot in outside))
+            if not split_purchase_locked(group):
+                message += '也可改為不指定，再重新預覽。'
+            availability = {
+                'message': message, 'blocked': True, 'candidates': [],
+                'conflict_coach_id': coach.pk,
+                'coach_conflicts': [lesson_conflict(number, slot, ['outside_employment']) for number, slot in outside],
+            }
     representative = representative_course_template(templates)
     course_type = representative.course_type
     time_only_change = time_only_change and not coach_changed
@@ -843,25 +884,6 @@ def _quote_item(group,reservation,change, *, imported=False, reconciled_addition
             marker = next((row.fee_snapshot['equipment'] for row in existing.values()
                            if 'equipment' in (row.fee_snapshot or {})), None)
             snapshots[0]['equipment'] = marker
-    from booking.one_time_charges import recorded_equipment
-    from booking.legacy_one_time_charges import UNVERIFIED_EQUIPMENT, recover_order_charges
-    has_original_equipment = reservation.equipment_rental_fee or reservation.equipment_assistance_time_slot_id
-    if has_original_equipment and any(row.one_time_charge_allocations is None for row in existing.values()):
-        recovered, unresolved = _shared(
-            ('original_equipment_charges', reservation.group_id),
-            lambda: recover_order_charges([reservation.group_id]),
-        )
-        if reservation.pk in unresolved and equipment == reservation.equipment and equipment_fee != reservation.equipment_rental_fee:
-            _fail(UNVERIFIED_EQUIPMENT)
-        for row in existing.values():
-            if row.pk in recovered:
-                row.one_time_charge_allocations = recovered[row.pk].one_time_charge_allocations
-    original_equipment = recorded_equipment(existing.values())
-    if len(original_equipment) > 1 and equipment == reservation.equipment:
-        if not moving and people == reservation.number_of_people:
-            equipment_fee = reservation.equipment_rental_fee
-        elif price_mode == 'standard':
-            equipment_fee *= len(original_equipment)
     subtotal=course_fee+coach_fee+language_fee+equipment_fee+(addon_fee or 0)
     new_amount=subtotal-discount
     if moving and price_mode == 'preserve':
@@ -938,7 +960,10 @@ def _editor_resort_settings(group, reservation, resort, templates):
                          for session in template.sessions.all() if session.is_active]}
             for template in templates
         ],
-        'coaches': [{'id':coach.pk,'name':coach.name,'customer_selectable':coach.customer_selectable} for coach in coaches],
+        'coaches': [{
+            'id': coach.pk, 'name': coach.name, 'customer_selectable': coach.customer_selectable,
+            'employment_start': coach.employment_start, 'employment_end': coach.employment_end,
+        } for coach in coaches],
         'equipment_slots': [
             {'id':slot.pk,'name':slot.display_label()} for slot in EquipmentAssistanceTimeSlot.objects.filter(
                 resort=resort,is_active=True,equipment_option='purchaseAssistanceTime',
@@ -949,8 +974,9 @@ def _editor_resort_settings(group, reservation, resort, templates):
 
 def amendment_editor_options(group, actor=None):
     result=[]
+    split = was_manually_split(group)
     imported = _was_imported(group)
-    can_mark_coverage = bool(actor and imported and can_negotiate_resort_difference(actor, group.client))
+    can_mark_coverage = bool(not split and actor and imported and can_negotiate_resort_difference(actor, group.client))
     now=timezone.localtime()
     blocked_move = move_block_reason(group)
     for reservation in group.reservations.live().select_related(
@@ -991,6 +1017,7 @@ def amendment_editor_options(group, actor=None):
             'course_type':reservation.course_type.name if reservation.course_type else '', 'blocked_reason':blocked,
             'number_of_people':reservation.number_of_people,'language':reservation.language,'equipment':reservation.equipment,
             'equipment_assistance_time_slot_id':reservation.equipment_assistance_time_slot_id,
+            **({'equipment_purchase_locked':has_paid_assistance(reservation)} if split else {}),
             'is_preferred_coach':reservation.is_preferred_coach,'preferred_coach_id':reservation.preferred_coach_id if reservation.is_preferred_coach else None,
             'coach_fee_known':_coach_fee_known(bookings, imported),'addon_fee':reservation.addon_fee,
             'discount_amount':reservation.discount_amount,'ability_level_counts':reservation.ability_level_counts or {reservation.max_ability_level or 'no_exp':reservation.number_of_people},
@@ -999,7 +1026,7 @@ def amendment_editor_options(group, actor=None):
             **coverage_option,
             **source_options(group, reservation, actor),
             **_editor_resort_settings(group, reservation, reservation.resort, templates)})
-    return {'items':result}
+    return {'items':result, **({'split_purchase_blocked_reason': SPLIT_AMENDMENT_MESSAGE} if split else {})}
 
 
 def amendment_state(group):
@@ -1156,6 +1183,7 @@ def quote_order_amendment(group,data,actor, *, signed=True):
     ids=[change['reservation_id'] for change in data['changes']]
     if len(set(ids))!=len(ids) or any(pk not in reservations for pk in ids):
         _fail('預約必須屬於這張訂單，且不可重複')
+    validate_split_amendment(group, data['changes'], reservations)
     moving = any(change.get('resort_id', reservations[change['reservation_id']].resort_id)
                  != reservations[change['reservation_id']].resort_id for change in data['changes'])
     negotiated = next((change['negotiated_difference'] for change in data['changes']

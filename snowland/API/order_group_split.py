@@ -19,7 +19,7 @@ from rest_framework.response import Response
 from Client.models import Client
 from Coach.models import Coach, PayrollLine
 from Coach.payroll import (
-    discipline_for, has_payroll_award, pay_rule_for, payroll_hours, _money,
+    discipline_for, has_payroll_award, lesson_pay_rules, pay_rule_for, payroll_hours, _money,
 )
 from Coursekit.models import CourseTemplate
 from booking.capacity import lock_booking_resources
@@ -29,8 +29,8 @@ from booking.group_split import (
 )
 from booking.insurance_ledger_models import InsuranceLedgerEntry
 from booking.lesson_member_origins import current_origins
-from booking.legacy_one_time_charges import UNVERIFIED_EQUIPMENT, recover_order_charges, save_recovered_order_charges
-from booking.one_time_charges import seed_allocations, store_allocations
+from booking.one_time_charges import seed_allocations, split_allocations, store_allocations, unverified_merged_fees
+from booking.split_history import SPLIT_AUDIT_PREFIX
 from .group_split_origins import plan_split_origins, save_split_origins
 from .admin_permissions import user_has_admin_permission
 from .original_equipment_coverage import neutral_coverage_amendment
@@ -194,6 +194,11 @@ def _plan(group, source, bookings, selected_ids, requested_coach_id, allocation,
     if requested_coach_id is not None and (type(requested_coach_id) is not int or requested_coach_id <= 0):
         raise SplitBlocked('invalid_coach', '教練編號格式錯誤', 400)
     blockers = dict(_state_blockers(group, source, bookings))
+    if missing := unverified_merged_fees(source, bookings):
+        blockers['legacy_merge_charge_source_required'] = (
+            f'訂單 {group.order_number} 的舊併組缺少可核實的{"、".join(missing)}，或拆前只發過一筆薪資。'
+            '請到訂單明細的歷史版本與「差額回報與核對」查原收費及原組別後，再處理拆組。'
+        )
     try:
         check_split_staffing(retained, moved, old_id, new_id)
     except SplitBlocked as exc:
@@ -215,13 +220,6 @@ def _plan(group, source, bookings, selected_ids, requested_coach_id, allocation,
 
     from .order_amendments import _assistance_fee_included, _was_imported
     imported = _was_imported(group)
-    if any(row.one_time_charge_allocations is None for row in bookings):
-        recovered, unresolved = recover_order_charges([group.pk])
-        if source.pk in unresolved:
-            blockers['equipment_source_required'] = UNVERIFIED_EQUIPMENT
-        for row in bookings:
-            if row.pk in recovered:
-                row.one_time_charge_allocations = recovered[row.pk].one_time_charge_allocations
     bundled = all(row.fee_snapshot is None or isinstance(row.fee_snapshot, dict) for row in bookings) and (
         _assistance_fee_included(source, bookings, imported)
     )
@@ -390,6 +388,13 @@ def _representative(source, bookings):
     return representative_course_template([b.course_template for b in bookings])
 
 
+def _first_award_amount(kind, rules):
+    if kind == 'specified':
+        return next((rule.specified_fee for rule in rules if rule.specified_fee > 0), 0)
+    return next((_money(rule.hourly_rate * rule.assistance_hour_factor) for rule in rules
+                 if rule.assistance_hour_factor > 0), 0)
+
+
 def _check_payroll_partition(group, source, retained, moved, finances, new_coach):
     """Keep the charge identities while allowing regular reassignment to the new coach."""
     def block(message):
@@ -398,6 +403,7 @@ def _check_payroll_partition(group, source, retained, moved, finances, new_coach
     prices = finances.prices
     ordered = sorted(retained + moved, key=lambda row: (row.date, row.start_time, row.pk))
     basis = []
+    proposed_rules = {}
     for bookings, coach in zip((retained, moved), (source.preferred_coach, new_coach)):
         proposed = copy(source)
         proposed.course_template = _representative(source, bookings)
@@ -414,10 +420,32 @@ def _check_payroll_partition(group, source, retained, moved, finances, new_coach
                 rule = pay_rule_for(candidate, discipline_for(candidate))
             except ValueError:
                 rule = None
+            proposed_rules[booking.pk] = rule
             if rule:
                 basis.append((booking.pk, rule.pk, rule.specified_fee, rule.hourly_rate, rule.assistance_hour_factor))
 
-    payroll = seed_allocations(source, ordered, equipment_booking_id=finances.allocation['equipment_booking_id'])
+    payroll = split_allocations(seed_allocations(
+        source, ordered, equipment_booking_id=finances.allocation['equipment_booking_id'],
+    ))
+    if (new_coach and source.preferred_coach_id == new_coach.pk and proposed_rules
+            and all(row.one_time_charge_allocations is None for row in ordered)):
+        released = lesson_pay_rules(ordered, new_coach)
+        if all(rule is not None and not isinstance(rule, ValueError) for rule in released.values()):
+            for kind, label in (('specified', '指定費'), ('assistance', '裝備協助')):
+                if not has_payroll_award(source, kind):
+                    continue
+                candidates = [row for row in ordered if any(
+                    entry['kind'] == kind and (kind == 'specified' or 'service' in entry) for entry in payroll[row.pk]
+                )]
+                if kind == 'specified' and candidates:
+                    owner_group = retained if candidates[0] in retained else moved
+                    candidates = [row for row in candidates if row in owner_group]
+                before = _first_award_amount(kind, released.values())
+                rules = [proposed_rules[row.pk] for row in candidates]
+                if any(rule is None for rule in rules) or before != _first_award_amount(kind, rules):
+                    solution = '若跨薪資規則生效日，把協助改掛在改薪前的堂次就能拆。' if kind == 'assistance' else ''
+                    block(f'訂單 {group.order_number} 的{label}薪資在拆組前後不一致。請先核對原堂次與薪資規則後再拆組。{solution}')
+                basis.append(('released_award', kind, before))
     if group.referral_user_id:
         referrer = Coach.objects.filter(client=group.client, user_id=group.referral_user_id, user__is_active=True).first()
         if not referrer or group.payments.live().filter(DataJSON__has_key='import_source').exists():
@@ -466,7 +494,6 @@ def confirm_group_split(*, tenant, user, order_id, token, campus_ids=None):
     if payload['fingerprint'] != _fingerprint(group, source, preview, payroll_basis):
         raise SplitBlocked('stale_preview', '訂單或教練已變更，請手動重新預覽')
 
-    save_recovered_order_charges(group.pk)
     before_total = preview['order_totals']
     before_payments = list(group.payments.live().order_by('pk').values())
     retained_template, moved_template = _representative(source, retained), _representative(source, moved)
@@ -511,17 +538,17 @@ def confirm_group_split(*, tenant, user, order_id, token, campus_ids=None):
              'moved_booking_ids': moved_ids, 'retained_booking_ids': [b.pk for b in retained],
              'old_coach_id': old_id, 'new_coach_id': new.preferred_coach_id}
     audit_message = json.dumps(audit, ensure_ascii=False)
-    store_allocations(retained + moved, payroll)
+    store_allocations(retained + moved, payroll, record_empty=True)
     metadata = {}
     if any(finances.allocation.values()):
         metadata['split_allocation'] = {key: value for key, value in finances.allocation.items() if key != 'reference'}
     revision = record_order_revision(group, user=user, change_type='modify', previous_total=before_total['payment_amount'],
-                          reason=f'依目前堂次拆組／代班 {audit_message}', import_metadata=metadata)
+                          reason=f'{SPLIT_AUDIT_PREFIX}{audit_message}', import_metadata=metadata)
     save_split_origins(origins, source, new, retained, moved, revision)
     LogEntry.objects.create(
         user=user, content_type=ContentType.objects.get_for_model(Reservation), object_id=str(new.pk),
         object_repr=f'訂單 {group.order_number} 預約 {new.pk}', action_flag=CHANGE,
-        change_message=f'依目前堂次拆組／代班 {audit_message}'
+        change_message=f'{SPLIT_AUDIT_PREFIX}{audit_message}'
                        + (f'，核對依據：{finances.allocation["reference"]}' if finances.allocation['reference'] else ''),
     )
     return audit

@@ -1,3 +1,4 @@
+from datetime import date, time
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
@@ -148,6 +149,59 @@ class LegacyPaymentStatusTests(TestCase):
                                      {'id': self.group.pk, 'payment_status': bad}, format='json')
             self.assertEqual(response.status_code, 400, bad)
         self.payment.refresh_from_db(); self.assertEqual(self.payment.status, 'pending')
+
+    def test_direct_assignment_checks_employment_before_writing_payment_or_coach(self):
+        from Coach.models import Coach
+        from booking.models import Booking, Reservation
+
+        lesson_day = date(2027, 1, 11)
+        coach = Coach.objects.create(client=self.client_row, employment_end=date(2027, 1, 10))
+        reservation = Reservation.objects.create(group=self.group)
+        Booking.objects.create(reservation=reservation, date=lesson_day, start_time=time(9), end_time=time(13))
+        result = self.api.post('/control/api/manager/all_course_permission/', {
+            'id': self.group.pk, 'payment_status': 'paid',
+            'reservation_updates': [{'reservation_id': reservation.pk, 'coach_id': coach.pk}],
+        }, format='json')
+        self.assertEqual(result.status_code, 400, result.content)
+        self.assertIn('不在職', result.json()['msg'])
+        self.payment.refresh_from_db()
+        reservation.refresh_from_db()
+        self.assertEqual(self.payment.status, 'pending')
+        self.assertIsNone(reservation.preferred_coach_id)
+
+    def test_legacy_save_and_schedule_cannot_replace_a_split_orders_designated_coach(self):
+        import json
+
+        from Coach.models import Coach
+        from booking.models import Booking, Reservation
+        from booking.operations import record_order_revision
+        from booking.split_history import SPLIT_AMENDMENT_MESSAGE, SPLIT_AUDIT_PREFIX
+
+        original = Coach.objects.create(client=self.client_row)
+        replacement = Coach.objects.create(client=self.client_row)
+        reservation = Reservation.objects.create(group=self.group, is_preferred_coach=True, preferred_coach=original)
+        child = Reservation.objects.create(group=self.group, is_preferred_coach=True, preferred_coach=original)
+        retained = Booking.objects.create(reservation=reservation, date=date(2027, 1, 11),
+                                         start_time=time(9), end_time=time(13))
+        moved = Booking.objects.create(reservation=child, date=date(2027, 1, 12),
+                                      start_time=time(9), end_time=time(13))
+        reason = SPLIT_AUDIT_PREFIX + json.dumps({
+            'source_reservation_id': reservation.pk, 'new_reservation_id': child.pk,
+            'retained_booking_ids': [retained.pk], 'moved_booking_ids': [moved.pk],
+        })
+        record_order_revision(self.group, user=self.user, reason=reason)
+
+        for action in ('save', 'schedule'):
+            with self.subTest(action=action):
+                response = self.api.post('/control/api/manager/all_course_permission/', {
+                    'action': action, 'id': self.group.pk, 'payment_status': 'paid',
+                    'reservation_updates': [{'reservation_id': reservation.pk, 'coach_id': replacement.pk}],
+                }, format='json')
+                self.assertEqual(response.status_code, 409, response.content)
+                self.assertEqual(response.json()['msg'], SPLIT_AMENDMENT_MESSAGE)
+                reservation.refresh_from_db()
+                self.payment.refresh_from_db()
+                self.assertEqual((reservation.preferred_coach_id, self.payment.status), (original.pk, 'pending'))
 
     def test_list_shows_the_same_row_that_save_changes(self):
         from booking.models import Payment, Reservation

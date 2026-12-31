@@ -8,7 +8,7 @@ vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(root,'src/admin/
 const item={reservation_id:1,resort:'QA',course_type:'QA課程',number_of_people:1,members:[{id:4,name:'原學員'}],templates:[],coaches:[],equipment_slots:[]}
 const quote={quote_token:'signed',previous_total:9500,new_total:11500,difference_amount:2000,items:[{waiver_resign_count:2,insurance_recheck_count:1}]}
 const draft={reservation_id:1,number_of_people:2,ability_level_counts:{no_exp:2},retained_member_ids:[4],courses:[]}
-function harness(initial,items=[item],paymentsHref,{canNegotiate=false,eligible=false}={}){
+function harness(initial,items=[item],paymentsHref,{canNegotiate=false,eligible=false,splitPurchaseBlock}={}){
   const state=[...initial],refs=[],calls=[],seenQueries=[];let si=0,ri=0,fail,nextQuote=quote
   const api={fetchOrderAmendmentOptions:async()=>({items:[item]}),previewOrderAmendment:async(...args)=>{calls.push(['preview',...args]);return nextQuote},confirmOrderAmendment:async(...args)=>{calls.push(['confirm',...args]);if(fail)throw fail;return {version:2,new_total:11500,balance_amount:2000,notice:'尚未收退款'}}}
   api.previewPartialCancellation = async (id, input) => {
@@ -29,7 +29,7 @@ function harness(initial,items=[item],paymentsHref,{canNegotiate=false,eligible=
     if (name.includes('AmendmentPriceBreakdown')) return {default:()=>null,signedMoney:amount=>`${amount>0?'+':''}${amount}`}
     if (name.includes('OriginalEquipmentCoverageFields')) return coverageExports
     if (name==='react') return hooks
-    if (name==='@tanstack/react-query') return {useQuery:()=>({data:{items,negotiated_difference_available:eligible},isLoading:false}),useQueries:({queries})=>{seenQueries.length=0;seenQueries.push(...queries);return []},useQueryClient:()=>({invalidateQueries(){}})}
+    if (name==='@tanstack/react-query') return {useQuery:()=>({data:{items,negotiated_difference_available:eligible,split_purchase_blocked_reason:splitPurchaseBlock},isLoading:false}),useQueries:({queries})=>{seenQueries.length=0;seenQueries.push(...queries);return []},useQueryClient:()=>({invalidateQueries(){}})}
     return api
   }})
   vm.runInContext(compiled,context)
@@ -76,6 +76,21 @@ async function main(){
   assert.deepEqual(JSON.parse(JSON.stringify(sent)),{booking_id:9,slot_id:7,reference:'QA-原單',reason:'已含這個時段'})
   coveragePanel().props.onChange({reason:'重新核對'})
   assert.equal(authorised.state[2],null)
+  const splitPurchaseBlock='這張單拆過組，暫時不能在這裡換指定教練或買退裝備協助。已有裝備協助時段的拆組單也暫時不能更換雪場。請聯絡系統人員處理，其他修改可以照做。'
+  const splitCoverage=harness(coverageState,[coverageItem],undefined,{canNegotiate:true,splitPurchaseBlock})
+  assert.equal(splitCoverage.find(splitCoverage.render(),node=>node.type===coverageExports.default),null)
+  const paidEquipment = {...draft, courses:[course], is_preferred_coach:true, preferred_coach_id:2,
+    equipment:'purchaseAssistanceTime', equipment_assistance_time_slot_id:77}
+  const paidUi = harness([1,paidEquipment], [{...item,courses:[course],equipment_purchase_locked:true}], undefined, {splitPurchaseBlock})
+  const paidTree = paidUi.render()
+  for (const value of ['2', 77, 'purchaseAssistanceTime']) {
+    assert.equal(paidUi.find(paidTree, node=>node.type==='select'&&node.props.value===value).props.disabled,true)
+  }
+  assert.ok(paidUi.find(paidTree, node=>node.type==='p'&&node.props.children===splitPurchaseBlock))
+  assert.equal(paidUi.button('新增一堂課').props.disabled,false)
+  const freeUi = harness([1,{...draft,courses:[course]}], [{...item,courses:[course]}], undefined, {splitPurchaseBlock})
+  assert.equal(freeUi.find(freeUi.render(),node=>node.type==='option'&&node.props.value==='purchaseAssistanceTime').props.disabled,true)
+  assert.equal(freeUi.find(freeUi.render(),node=>node.type==='option'&&node.props.value==='ownWithoutAssistance').props.disabled,undefined)
   const days=harness([1,{...draft,courses:[course]},null,null,'',false,false,false,'',false],[{...item,courses:[course]}])
   days.button('新增一堂課').props.onClick()
   assert.equal(days.state[1].courses[1].booking_id,null)

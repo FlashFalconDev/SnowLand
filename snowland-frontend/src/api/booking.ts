@@ -175,6 +175,7 @@ export const calculatePrice = async (params: CalculatePriceParams): Promise<Calc
 
 // 創建預約
 export interface CreateReservationParams {
+  checkout_request_id?: string
   learner_selections?: Array<Array<number | null> | null>
   currency?: import('../utils/settlementPreview').PaymentCurrency
   currency_rate?: string
@@ -315,6 +316,40 @@ export interface CreateReservationResponse {
 
 export const createReservation = async (data: CreateReservationParams): Promise<CreateReservationResponse> => {
   return api.post('/create-reservation/', data, { timeout: RESERVATION_SUBMIT_TIMEOUT_MS })
+}
+
+const checkoutAttemptStorageKey = 'snowland.checkout.attempt'
+let checkoutAttempt: { digest: string; id: string } | undefined
+
+export async function checkoutRequestId(data: CreateReservationParams): Promise<string | undefined> {
+  if (!globalThis.crypto?.subtle || !globalThis.crypto.randomUUID) return undefined
+  const { loyalty_revision: _loyaltyRevision, loyalty_discount: _loyaltyDiscount, ...content } = data
+  const bytes = new TextEncoder().encode(JSON.stringify(content))
+  const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
+    byte => byte.toString(16).padStart(2, '0')).join('')
+  try {
+    const saved = sessionStorage.getItem(checkoutAttemptStorageKey)
+    if (!checkoutAttempt && saved) checkoutAttempt = JSON.parse(saved)
+  } catch {
+    // Storage can be unavailable. The attempt can still be replayed in this tab.
+  }
+  if (checkoutAttempt?.digest === digest) return checkoutAttempt.id
+  checkoutAttempt = { digest, id: crypto.randomUUID() }
+  try {
+    sessionStorage.setItem(checkoutAttemptStorageKey, JSON.stringify(checkoutAttempt))
+  } catch {
+    // The in-memory attempt stays available until the page is closed.
+  }
+  return checkoutAttempt.id
+}
+
+export function clearCheckoutRequestId() {
+  checkoutAttempt = undefined
+  try {
+    sessionStorage.removeItem(checkoutAttemptStorageKey)
+  } catch {
+    // Storage may be disabled.
+  }
 }
 
 // 進階排課（將多天課程拆分為單日單元）

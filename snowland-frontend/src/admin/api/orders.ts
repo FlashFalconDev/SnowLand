@@ -179,6 +179,7 @@ export interface Order {
   marketing_source_override?: string | null
   marketing_source_options?: string[]
   referral?: OrderReferrer
+  referral_access_notice?: string
   import_lesson_notes?: Record<string, string>
   line_group_url?: string
   line_group_qr_url?: string
@@ -674,13 +675,17 @@ interface OrderAmendmentResortSettings {
     id: number; name: string; is_active: boolean; duration_hours: number; course_type_id: number; course_type_name: string
     minimum_group_size: number; max_capacity: number; sessions: { start_time: string; end_time: string }[]
   })[]
-  coaches: { id: number; name: string; customer_selectable: boolean }[]
+  coaches: {
+    id: number; name: string; customer_selectable: boolean
+    employment_start: string | null; employment_end: string | null
+  }[]
   equipment_slots: { id: number; name: string }[]
 }
 export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmendmentResortSettings {
   addon_fee: number | null
   original_equipment_coverage_option?: { blocked_reason: string }
   coach_fee_known: boolean
+  equipment_purchase_locked?: boolean
   courses: (OrderAmendmentCourse & OrderAmendmentTemplateCategory & {
     booking_id: number; can_remove: boolean; template_name?: string; template_duration_hours?: number | null
   })[]
@@ -697,7 +702,11 @@ export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmend
   }[]
   lesson_source_error?: string
 }
-type OrderAmendmentOptions = { items: OrderAmendmentEditorItem[]; negotiated_difference_available?: boolean }
+type OrderAmendmentOptions = {
+  items: OrderAmendmentEditorItem[]
+  negotiated_difference_available?: boolean
+  split_purchase_blocked_reason?: string
+}
 /** Server-priced increase for one change at a time. null means only a preview can tell. */
 export interface OrderAmendmentOptionPrices {
   currency: PaymentCurrency

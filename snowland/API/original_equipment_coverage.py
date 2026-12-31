@@ -26,6 +26,8 @@ def coverage_block_reason(group, reservation, bookings):
         return ALREADY_ACCOUNTED
     if covered_lessons(bookings):
         return '此原加購已有裝備協助核對紀錄。'
+    if recorded_equipment(bookings):
+        return ALREADY_ACCOUNTED
     booking_ids = {booking.pk for booking in bookings}
     snapshots = OrderRevision.all_objects.filter(group=group).values_list('snapshot', flat=True)
     for snapshot in snapshots:

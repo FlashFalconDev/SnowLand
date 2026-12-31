@@ -115,7 +115,7 @@ class OptionPricesSharedReadsTests(TestCase):
         # Only the per-coach candidate lookup remains: one query per coach.
         self.assertLessEqual(full - few, 17 * 2)
 
-    def test_coach_menu_shares_legacy_equipment_lookup(self):
+    def test_coach_menu_does_not_recover_legacy_equipment(self):
         slot = EquipmentAssistanceTimeSlot.objects.get(resort=self.resort_a, label='QA協助')
         self.reservation.equipment = 'purchaseAssistanceTime'
         self.reservation.equipment_assistance_time_slot = slot
@@ -127,7 +127,7 @@ class OptionPricesSharedReadsTests(TestCase):
         self.assertEqual(len(prices['coaches']), 19)
         history_reads = [query for query in queries if 'one_time_charge_allocations' in query['sql']
                          and 'IS NULL' in query['sql']]
-        self.assertEqual(len(history_reads), 1)
+        self.assertEqual(history_reads, [])
 
     def test_reads_are_not_kept_between_requests(self):
         before = self.prices_for('coaches')['coaches'][str(self.director.pk)]

@@ -10,13 +10,13 @@ from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 
 from Client.models import Client
+from Coach.employment import is_employed_on, outside_employment_message
 from Coach.models import Coach, CoachLeaveRequest
 from Coursekit.models import CourseTemplate
 from booking.models import Booking, LearnerProfile, LessonMemberOrigin, MemberDetail, OrderAmendment, Reservation, ReservationGroup
 from booking.capacity import lock_booking_resources
 from booking.amendment_workflow import active_refunds
 from booking.lesson_member_origins import has_reconciled_lessons
-from booking.legacy_one_time_charges import save_recovered_order_charges
 from booking.one_time_charges import amended_allocations, store_allocations
 from booking.course_documents import capture_course_documents, save_course_documents
 from booking.operations import (
@@ -32,7 +32,7 @@ from .order_amendment_coach_conflicts import (
 from .reconciled_lesson_additions import can_review_sources, create_added_lesson_origins
 from .order_amendments import (
     AmendmentQuoteInput, amendment_digest, amendment_state, booking_schedule_changed,
-    check_amendment_capacity, quote_order_amendment,
+    check_amendment_capacity, quote_order_amendment, validate_split_amendment,
 )
 
 
@@ -132,7 +132,7 @@ def _participants(reservation,item):
     return active,keep,levels
 
 
-def _assignment(reservation,item,busy,levels):
+def _assignment(reservation, item, busy, levels, previous_bookings):
     from booking.api_views import ABILITY_LEVEL_KEYS
     from booking.scheduler import can_assign_all_bookings, get_feasible_coaches
     removes_specification=reservation.is_preferred_coach and not item['is_preferred_coach']
@@ -162,12 +162,28 @@ def _assignment(reservation,item,busy,levels):
     occupied = busy[coach_id]
     for number, (course, row) in enumerate(zip(course_slots, item['courses']), 1):
         interval = course_slot(row)
+        previous = previous_bookings.get(row['booking_id'])
+        keeps_scheduled_lesson = (
+            coach_id == reservation.preferred_coach_id
+            and item['is_preferred_coach'] == reservation.is_preferred_coach
+            and previous is not None and previous.is_scheduled
+            and not booking_schedule_changed(row, previous, reservation.course_template_id)
+        )
+        if not keeps_scheduled_lesson and not is_employed_on(coach, course.date):
+            message = outside_employment_message(coach, [course.date])
+            if item['is_preferred_coach']:
+                raise AmendmentCoachConflict(
+                    message, coach_id, [lesson_conflict(number, interval, ['outside_employment'])],
+                )
+            raise NotificationConflict(message)
         if CoachLeaveRequest.objects.filter(coach_id=coach_id,status='approved',start_date__lte=course.date,end_date__gte=course.date).exists():
             message = '教練在新日期已請假，原訂單未變更'
             if item['is_preferred_coach']:
                 raise AmendmentCoachConflict(message, coach_id, [lesson_conflict(number, interval, ['on_leave'])])
             raise NotificationConflict(message)
-        if not can_assign_all_bookings([course], coach_id, {coach_id: [slot for _, slot in occupied]}):
+        if not can_assign_all_bookings(
+            [course], coach_id, {coach_id: [slot for _, slot in occupied]}, check_employment=not keeps_scheduled_lesson,
+        ):
             message = '新時段與教練其他課程或同組課程衝突，原訂單未變更'
             if item['is_preferred_coach']:
                 details = coach_interval_conflicts(reservation, [row], occupied, first_lesson=number)
@@ -191,6 +207,13 @@ def _move_assignment(reservation, item, busy):
     occupied = busy[coach_id]
     for number, course in enumerate(item['courses'], 1):
         interval = course_slot(course)
+        if not is_employed_on(coach, interval[0]):
+            message = outside_employment_message(coach, [interval[0]])
+            if item['is_preferred_coach']:
+                raise AmendmentCoachConflict(
+                    message, coach_id, [lesson_conflict(number, interval, ['outside_employment'])],
+                )
+            raise NotificationConflict(message)
         if is_conflict(*interval, [slot for _, slot in occupied]):
             message = '新時段與教練其他課程衝突，原訂單未變更'
             if item['is_preferred_coach']:
@@ -202,13 +225,10 @@ def _move_assignment(reservation, item, busy):
     return coach, status, True
 
 
-def _store_charge_changes(reservation, old, lessons, item, event, designated_changed):
-    try:
-        records = amended_allocations(reservation, old, lessons, item, event=event,
-                                      designated_changed=designated_changed)
-    except ValueError as error:
-        raise NotificationConflict(f'{error} 原訂單未變更。') from error
-    store_allocations(lessons, records)
+def _store_charge_changes(reservation, old, lessons, item, order_bookings):
+    store_allocations(lessons, amended_allocations(
+        reservation, old, lessons, item, order_bookings=order_bookings,
+    ))
 
 
 @transaction.atomic
@@ -231,7 +251,8 @@ def confirm_order_amendment(request,group_id,data,scope):
     if active_refunds(group).exists():
         raise NotificationConflict('已有差額退款處理中，請先完成或駁回再修改訂單')
     reservations={row.pk:row for row in Reservation.objects.live().select_for_update().filter(group=group).select_related('group','resort','course_type','course_template').order_by('pk')}
-    bookings = list(Booking.objects.live().select_for_update().filter(reservation__group=group).order_by('pk'))
+    validate_split_amendment(group, data['changes'], reservations)
+    order_bookings = list(Booking.objects.live().select_for_update().filter(reservation__group=group).order_by('pk'))
     members = list(MemberDetail.all_objects.select_for_update().filter(reservation__group=group).order_by('pk'))
     list(LearnerProfile.objects.select_for_update().filter(
         pk__in={member.learner_id for member in members if member.learner_id},
@@ -245,11 +266,10 @@ def confirm_order_amendment(request,group_id,data,scope):
     template_ids = {course['template_id'] for change in data['changes'] for course in change['courses']}
     template_ids.update(
         row.course_template_id or reservations[row.reservation_id].course_template_id
-        for row in bookings if row.reservation_id in changed_ids and row.reservation_id in reservations
+        for row in order_bookings if row.reservation_id in changed_ids and row.reservation_id in reservations
     )
     lock_booking_resources(template_ids=template_ids - {None}, coach_ids=coach_ids)
     quote=_verify_quote(group,data,request.user,original)
-    save_recovered_order_charges(group.pk)
     moves = [item['resort_change'] for item in quote['items'] if item['resort_change']]
     if (quote.get('payment_review_required') or any(move['vehicle']['review_required'] for move in moves)) and not review:
         raise serializers.ValidationError({'resort_operations_reviewed':'請先核對付款連結、排車與集合通知等適用事項'})
@@ -312,14 +332,14 @@ def confirm_order_amendment(request,group_id,data,scope):
                   'resort_id':reservation.resort_id,
                   'template_id':row.course_template_id or reservation.course_template_id} for row in bookings],
                 [{**course, 'resort_id':item['resort_id']} for course in item['courses']]))
-        assignment=_move_assignment(reservation,item,busy) if item['resort_change'] else _assignment(reservation,item,busy,levels)
+        assignment = (
+            _move_assignment(reservation, item, busy) if item['resort_change']
+            else _assignment(reservation, item, busy, levels, old)
+        )
         plans.append((reservation,item,old,active,keep,levels,assignment))
     if not group.revisions.exists():record_order_revision(group,user=request.user,change_type='create',reason='首次修改前原單留底')
     participants={};to_schedule=[];protected_prices={};added_lesson_sources=[];reconciled_to_schedule=[]
     for reservation,item,old,active,keep,levels,(coach,next_status,scheduled) in plans:
-        prior_designation = reservation.preferred_coach_id if reservation.is_preferred_coach else None
-        designation_changed = bool(item['is_preferred_coach'] and item['coach_fee'] > 0
-                                   and item['preferred_coach_id'] != prior_designation)
         archived=[member.pk for member in active if member.pk not in keep]
         MemberDetail.objects.live().filter(pk__in=archived).update(is_active=False,archived_at=timezone.now())
         created=[MemberDetail.objects.create(reservation=reservation,user=None,filled_by='user',age_range='').pk
@@ -370,7 +390,7 @@ def confirm_order_amendment(request,group_id,data,scope):
                 snapshot_changed = booking.fee_snapshot != course['fee_snapshot']
                 booking.fee_snapshot = course['fee_snapshot']
                 booking.save(update_fields=['is_scheduled','fee_snapshot'] if snapshot_changed else ['is_scheduled'])
-            _store_charge_changes(reservation, old, list(old.values()), item, data['request_key'], designation_changed)
+            _store_charge_changes(reservation, old, list(old.values()), item, order_bookings)
             continue
         from booking.api_views import resolve_equipment_assistance_time_slot
         reservation.resort_id = item['resort_id']
@@ -424,7 +444,7 @@ def confirm_order_amendment(request,group_id,data,scope):
                 added_lesson_sources.append((booking, course['source_origin_ids']))
             if previous_slot is not None:
                 reset_rescheduled_assessment(booking, previous_slot)
-        _store_charge_changes(reservation, old, saved_lessons, item, data['request_key'], designation_changed)
+        _store_charge_changes(reservation, old, saved_lessons, item, order_bookings)
     # The scheduler reads these prices before allocating them across any split reservations.
     for reservation_id,prices in protected_prices.items():
         Reservation.objects.filter(pk=reservation_id).update(**prices)
