@@ -776,6 +776,20 @@ class MixedOrderCheckoutTests(TestCase):
         self.assertEqual(row.bookings.filter(is_scheduled=False).count(), 3)
         self.assertFalse(group.payments.exists())
 
+    def test_checkout_uses_public_reason_when_no_coach_can_cover_all_lessons(self):
+        manual = self.create_coach()
+        Coach.objects.filter(pk=manual.pk).update(auto_assignment_enabled=False)
+        self.leave(self.first, self.day)
+        self.leave(self.second, self.day)
+
+        response = self.api.post(self.checkout_url, self.payload, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.data['scheduling_failed'])
+        self.assertEqual(response.data['conflict_details']['reason'],
+                         '目前沒有同一位教練可上完這組所有日期；教練可能已請假，或未開放此校區。可嘗試進階排課，分日安排不同教練。')
+        for private_term in ('離職', '到離職日期', '不在職'):
+            self.assertNotIn(private_term, str(response.data))
+
 
 @skipUnlessDBFeature('has_select_for_update')
 class OrderSchedulerConcurrencyTests(SchedulerOrders, TransactionTestCase):

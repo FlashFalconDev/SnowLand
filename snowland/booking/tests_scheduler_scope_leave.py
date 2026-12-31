@@ -38,10 +38,11 @@ class SchedulerScopeLeaveTests(TestCase):
         })
 
     def assert_unassigned(self):
-        success,_=assign_coachs(reservations_to_assign=[self.row])
+        success,report=assign_coachs(reservations_to_assign=[self.row])
         self.assertFalse(success)
         self.row.refresh_from_db();self.booking.refresh_from_db()
         self.assertIsNone(self.row.preferred_coach_id);self.assertFalse(self.booking.is_scheduled)
+        return report
 
     def lesson(self, day, starts, ends, *, coach=None, group=None, resort=None, template=None,
                status='manually_assigned', scheduled=True, shared=None):
@@ -68,7 +69,8 @@ class SchedulerScopeLeaveTests(TestCase):
     def test_automatic_assignment_waits_until_coach_is_in_employment(self):
         coach = self.coach()
         Coach.objects.filter(pk=coach.pk).update(employment_start=self.booking.date + timedelta(days=1))
-        self.assert_unassigned()
+        report = self.assert_unassigned()
+        self.assertIn('到離職日期', report['conflict_details']['reason'])
         Coach.objects.filter(pk=coach.pk).update(employment_start=self.booking.date)
         self.assign_target(coach)
 

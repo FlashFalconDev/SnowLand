@@ -132,8 +132,16 @@ class SharedCourseBookingTests(TestCase):
         calendar = self.api.get(calendar_url, month).data
         self.assertNotIn(first.isoformat(), calendar['available_dates'])
         self.assertEqual(calendar['unavailable_dates'][first.isoformat()], {
-            'code': 'closed', 'message_zh': '這位教練這一天沒有開課，請換一天或換教練。',
+            'code': 'closed', 'message_zh': '此時段目前不開放，請選其他時段',
         })
+        sessions = self.api.get('/booking/snowland/api/course-sessions/', {
+            'template_id': self.template.pk, 'date': first.isoformat(), 'campus_id': self.campus.pk,
+            'resort': self.resort.name, 'people_count': 1, 'language': 'zh', 'ability_level': 'level1',
+        })
+        self.assertEqual(sessions.status_code, 200, sessions.data)
+        closed_session = next(session for session in sessions.data if session['start_time'] == '09:00')
+        self.assertTrue(closed_session['is_closed'])
+        self.assertEqual(closed_session['unavailable_reason_zh'], '此時段目前不開放，請選其他時段')
 
     def test_date_calendar_remaining_seats_do_not_cover_unopened_slots(self):
         self.assertEqual(self.book(people=5).status_code, 200)

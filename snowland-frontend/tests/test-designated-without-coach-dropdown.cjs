@@ -6,8 +6,9 @@ const React = localRequire('react'), ts = localRequire('typescript'), server = l
 const compiled = ts.transpileModule(fs.readFileSync(path.join(root, 'src/admin/components/OrderAmendmentDialog.tsx'), 'utf8'),
   { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2020 } }).outputText
 const coach = { id: 7, name: 'Elma', customer_selectable: true }
+const departedCoach = { id: 8, name: 'Yuki', customer_selectable: true, employment_end: '2000-01-01' }
 const item = { reservation_id: 1, resort: 'QA', course_type: 'QA課程', number_of_people: 1, members: [{ id: 4, name: '原學員' }],
-  templates: [], coaches: [coach], equipment_slots: [], is_preferred_coach: true, preferred_coach_id: null, courses: [], discount_amount: 0, ability_level_counts: {} }
+  templates: [], coaches: [coach, departedCoach], equipment_slots: [], is_preferred_coach: true, preferred_coach_id: null, courses: [], discount_amount: 0, ability_level_counts: {} }
 const designated = { reservation_id: 1, number_of_people: 1, ability_level_counts: {}, retained_member_ids: [4], courses: [],
   is_preferred_coach: true, preferred_coach_id: null, discount_amount: 0 }
 
@@ -44,6 +45,7 @@ const ui = harness(states)
 const html = server.renderToStaticMarkup(ui.render())
 assert.match(html, /<option value="" selected="">客人指定（尚未排定教練）/, '下拉要顯示真實狀態，而不是第一個選項')
 assert.match(html, /目前是「客人指定、但還沒有教練」/)
+assert.match(html, /Yuki（已離職）/)
 const preview = ui.find(ui.render(), node => node.type === 'button' && node.props.children === '預覽差額')
 assert.equal(preview.props.disabled, true, '沒有選教練也沒有改成不指定，不能預覽')
 

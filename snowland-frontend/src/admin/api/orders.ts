@@ -667,7 +667,10 @@ interface OrderAmendmentResortSettings {
     id: number; name: string; is_active: boolean; duration_hours: number; course_type_id: number; course_type_name: string
     minimum_group_size: number; max_capacity: number; sessions: { start_time: string; end_time: string }[]
   })[]
-  coaches: { id: number; name: string; customer_selectable: boolean }[]
+  coaches: {
+    id: number; name: string; customer_selectable: boolean
+    employment_start: string | null; employment_end: string | null
+  }[]
   equipment_slots: { id: number; name: string }[]
 }
 export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmendmentResortSettings {

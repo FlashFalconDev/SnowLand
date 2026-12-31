@@ -107,6 +107,10 @@ async function testConsole() {
 function testPublicPicker() {
   const source = read('pages/BookingFlowPage.tsx')
   const usable = source.match(/^const isUsableSession = .+$/m)[0]
+  const ast = ts.createSourceFile('BookingFlowPage.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  const formatReason = ast.statements.find(node => ts.isVariableStatement(node) &&
+    node.declarationList.declarations.some(declaration => declaration.name.getText(ast) === 'formatSessionUnavailableReason'))
+  assert.ok(formatReason)
   const cards = source.match(/\{sessions\.map\(\(s: any\) => \([\s\S]*?<\/button>\s*\)\)\}/)[0]
   const calls = []
   const context = vm.createContext({
@@ -120,7 +124,7 @@ function testPublicPicker() {
       { id: 4, start_time: '20:00', end_time: '21:00' },
     ],
   })
-  vm.runInContext(compile(`${usable}\nexports.cards = <div>${cards}</div>`), context)
+  vm.runInContext(compile(`${usable}\n${formatReason.getText(ast)}\nexports.cards = <div>${cards}</div>`), context)
   const buttons = context.exports.cards.props.children
   assert.equal(buttons[0].props.disabled, true)
   assert.equal(buttons[1].props.disabled, true)
