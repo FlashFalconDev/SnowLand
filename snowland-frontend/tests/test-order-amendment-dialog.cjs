@@ -66,6 +66,7 @@ async function main(){
   coveragePanel().props.onToggle(true)
   assert.equal(authorised.state[1].equipment,'purchaseAssistanceTime')
   assert.equal(authorised.button('預覽差額').props.disabled,true)
+  assert.match(localRequire('react-dom/server').renderToStaticMarkup(authorised.render()),/請核對原折扣、原堂次、協助時段、憑據與原因/)
   coveragePanel().props.onChange({reference:' QA-原單 ',reason:' 已含這個時段 '})
   const slot=authorised.find(authorised.render(),node=>node.type==='select' &&
     React.Children.toArray(node.props.children).some(option=>option.props?.children==='QA 協助'))

@@ -636,7 +636,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
               onChange={change=>{if(coverage)edit({original_equipment_coverage:{...coverage,...change}})}}
             />}
             {coverageInvalid && <p role="alert" className="text-sm text-amber-800 dark:text-amber-200">
-              ????????????????????????????
+              請核對原折扣、原堂次、協助時段、憑據與原因，再預覽差額。
             </p>}
             {optionPricesFailed&&<p role="status" className="text-xs">加價金額暫時讀不到，選項改以預覽試算為準。<button type="button" className="ml-2 min-h-11 underline" onClick={()=>refetchPrices()}>重新讀取加價金額</button></p>}
             <label className="block text-sm">客人是否指定教練？<select className={field} value={designationSelectValue(draft)} onFocus={()=>openMenu('coaches')} onMouseDown={()=>openMenu('coaches')} onChange={event=>edit(designationChange(event.target.value))}>{designatedWithoutCoach(draft)&&<option value="">客人指定（尚未排定教練）— 請選擇教練或改為不指定</option>}<option value="none">不指定（原人工排定教練符合條件時保留）</option>{settings.coaches.filter(coach=>coach.customer_selectable||coach.id===item.preferred_coach_id).map(coach=><option key={coach.id} value={coach.id}>{coach.name}{coach.customer_selectable?'':'（原指定，現已隱藏）'}{item.is_preferred_coach&&coach.id===item.preferred_coach_id?'':priceTag(target?null:optionPrices?.coaches?.[String(coach.id)],coachTagReliable)}</option>)}</select></label>
