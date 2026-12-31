@@ -778,7 +778,7 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         before = self.state()
         with patch('snowland.soft_delete.SoftDeleteQuerySet.delete', side_effect=ProtectedError('QA evidence', [])):
             result = self.amend(self.reservation, remove=[self.booking.pk], expected_status=409)
-        self.assertIn('原訂單未變更', result.data['msg'])
+        self.assertIn('原訂單未變更', str(result.data['detail']))
         self.assertEqual(self.state(), before)
         self.assertTrue(Booking.objects.live().filter(pk=self.booking.pk).exists())
 
