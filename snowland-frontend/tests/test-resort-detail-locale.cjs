@@ -10,6 +10,7 @@ function setup(name,language,overrides={}){
  const scope={exports:{},require(key){
   if(key==='react')return hooks;
   if(key.includes('contexts/SiteLocale'))return require('./helpers/site-locale-harness.cjs')(hooks,language);
+  if(/ResortWeather|PublicPricePreview/.test(key))return require('./helpers/public-display-harness.cjs')(key.split('/').pop(),hooks,language);
   if(key==='react-router-dom')return{useParams:()=>({resort:overrides.resort??'kamui',section:'price'}),useNavigate:()=> (...args)=>navigate.push(args),useLocation:()=>({state:overrides.locationState??null}),Link:p=>React.createElement('a',{href:p.to},p.children)};
   if(key==='framer-motion')return{motion:new Proxy({},{get:(_,tag)=>({initial,whileInView,viewport,transition,...props})=>React.createElement(tag,props)})};
   if(key.includes('useSiteBasePath'))return{useSiteLink:to=>'/snowland'+to};
