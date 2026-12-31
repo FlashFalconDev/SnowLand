@@ -58,6 +58,22 @@ class ArticlePageTests(TestCase):
         self.assertEqual(self.api.patch(self.url, {'status':'draft','metadata':{'article':{}}}, format='json').status_code,200)
         self.assertEqual(self.api.patch(self.url, {'status':'active'}, format='json').status_code,400)
 
+    def test_rejects_comment_and_declaration_forms_in_imported_article(self):
+        markers = (
+            ('HTML comment', '<!-- editorial note -->'),
+            ('alternate comment ending', '<!-- editorial note --!>'),
+            ('CDATA declaration', '<![CDATA[editorial note]]>'),
+        )
+        for kind, marker in markers:
+            with self.subTest(kind=kind):
+                metadata = deepcopy(self.original)
+                metadata['article']['html'] = f'<p>原文</p>{marker}<p>後續段落</p>'
+                result = self.api.patch(self.url, {'metadata': metadata}, format='json')
+                self.assertEqual(result.status_code, 400, result.data)
+                self.assertIn('註解或宣告', str(result.data['metadata']))
+                self.row.refresh_from_db()
+                self.assertEqual(self.row.metadata, self.original)
+
     def test_foreign_tenant_and_review_only_staff_cannot_modify_article(self):
         other = Client.objects.create(name='Other',internal_code='other')
         self.assertEqual(self.api.patch(self.url.replace('/snowland/','/other/'), {'title':'bad'}, format='json').status_code,404)

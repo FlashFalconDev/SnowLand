@@ -1,33 +1,77 @@
-const decodeEntities = html => html.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (match,key) => {
-  const named = {amp:'&',lt:'<',gt:'>',quot:'"',apos:"'",nbsp:' '};
-  if (key[0] !== '#') return named[key.toLowerCase()] ?? match;
-  const code = key[1].toLowerCase() === 'x' ? parseInt(key.slice(2),16) : parseInt(key.slice(1),10);
-  return code > 0 && code <= 0x10ffff && !(code>=0xd800 && code<=0xdfff) ? String.fromCodePoint(code) : '\ufffd';
-});
-const plainText = html => decodeEntities(html.replace(/<[^>]*>/g,'')).trim();
+import { safeGuideUrl } from './guideArticleBlocks';
 
-/** Add navigation without changing editor data, original heading markup or anchors. */
-export function prepareGuideArticleHtml(original = '') {
-  const toc = [], ids = new Set([...original.matchAll(/\bid\s*=\s*["']([^"']+)["']/gi)].map(match=>decodeEntities(match[1])));
+const allowedTags = new Set('p div span h1 h2 h3 h4 h5 h6 ul ol li strong em b i u s a img figure figcaption br hr table thead tbody tfoot tr td th caption blockquote iframe'.split(' '));
+const allowedAttributes = new Set('id class style href src alt title width height loading decoding aria-describedby srcset sizes target rel colspan rowspan scope'.split(' '));
+const iframeAttributes = new Set(['src', 'title', 'loading', 'allowfullscreen', 'width', 'height']);
+const youtubeEmbed = /^https:\/\/www\.youtube\.com\/embed\/[A-Za-z0-9_-]{11}(?:\?[^#\\\x00-\x1f]*)?$/;
+
+function safeArticleTemplate(original, sandboxVideo) {
+  if (!original || typeof document === 'undefined') return null;
+  const template = document.createElement('template');
+  template.innerHTML = original;
+
+  // HTML fragments represent unknown declarations and processing instructions as comments.
+  const comments = document.createTreeWalker(template.content, NodeFilter.SHOW_COMMENT);
+  const discarded = [];
+  for (let node = comments.nextNode(); node; node = comments.nextNode()) discarded.push(node);
+  for (const node of discarded) node.remove();
+
+  for (const element of template.content.querySelectorAll('*')) {
+    if (element.namespaceURI !== 'http://www.w3.org/1999/xhtml' || !allowedTags.has(element.localName)) {
+      element.remove();
+      continue;
+    }
+    if (element.localName === 'iframe') {
+      if (!youtubeEmbed.test(element.getAttribute('src') || '')) {
+        element.remove();
+        continue;
+      }
+      for (const {name} of Array.from(element.attributes)) {
+        if (!iframeAttributes.has(name)) element.removeAttribute(name);
+      }
+      if (sandboxVideo) element.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+      continue;
+    }
+    for (const {name, value} of Array.from(element.attributes)) {
+      if (!allowedAttributes.has(name)
+          || ((name === 'src' || name === 'href') && !safeGuideUrl(value, name === 'href'))
+          || (name === 'srcset' && value.split(',').some(part => !safeGuideUrl(part.trim().split(/\s+/)[0])))
+          || (name === 'style' && /expression|url\s*\(|@import|javascript|\\/i.test(value))) {
+        element.removeAttribute(name);
+      }
+    }
+  }
+  return template;
+}
+
+export function sanitizeGuideArticleHtml(original) {
+  return safeArticleTemplate(original, false)?.innerHTML || '';
+}
+
+/** Add navigation to the safe DOM while keeping the editor data and existing anchors. */
+export function prepareGuideArticleHtml(original = '', sandboxVideo = false) {
+  const template = safeArticleTemplate(original, sandboxVideo);
+  const toc = [];
+  if (!template) return {html: '', toc};
+
+  const root = template.content;
+  const ids = new Set([...root.querySelectorAll('[id]')].map(element => element.id));
   const used = new Set();
   let counter = 0;
-  const html = original
-    .replace(/<iframe\b[^>]*>/gi, tag=>tag.replace(/loading="lazy"/gi,'loading="eager"'))
-    .replace(/<table\b/gi,'<table tabindex="0"')
-    .replace(/<h([234])\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/h\1\s*>/gi,(match,level,attributes,content)=>{
-      const label = plainText(content);
-      if (!label) return match;
-      const existing = [...attributes.matchAll(/([^\s=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s]+)))?/g)].find(attribute=>attribute[1].toLowerCase()==='id');
-      let id = existing ? decodeEntities(existing[2] ?? existing[3] ?? existing[4] ?? '') : '';
-      if (!id || used.has(id)) {
-        do { id = `guide-section-${++counter}`; } while(ids.has(id));
-        if (existing) attributes = attributes.slice(0,existing.index)+attributes.slice(existing.index+existing[0].length);
-        attributes += ` id="${id}"`;
-        ids.add(id);
-      }
-      used.add(id);
-      toc.push({id,label,level:Number(level)});
-      return `<h${level}${attributes}>${content}</h${level}>`;
-    });
-  return {html,toc};
+  for (const heading of root.querySelectorAll('h2, h3, h4')) {
+    const label = heading.textContent.trim();
+    if (!label) continue;
+    if (!heading.id || used.has(heading.id)) {
+      let id;
+      do { id = `guide-section-${++counter}`; } while (ids.has(id));
+      heading.id = id;
+      ids.add(id);
+    }
+    used.add(heading.id);
+    toc.push({id: heading.id, label, level: Number(heading.localName[1])});
+  }
+  for (const table of root.querySelectorAll('table')) table.tabIndex = 0;
+  // Dynamic article videos need eager loading in Chrome. Leave image loading alone.
+  for (const iframe of root.querySelectorAll('iframe[loading="lazy" i]')) iframe.setAttribute('loading', 'eager');
+  return {html: template.innerHTML, toc};
 }

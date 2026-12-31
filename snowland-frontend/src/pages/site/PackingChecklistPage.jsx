@@ -5,6 +5,7 @@ import SiteHeader from '../../components/site/SiteHeader';
 import GuideArticleBlocks, { GuideCover } from '../../components/site/GuideArticleBlocks';
 import { siteContentToArticle, useSiteContent } from '../../hooks/useSiteContent';
 import { GUIDE_BLOCKS_VERSION } from '../../utils/guideArticleBlocks';
+import { sanitizeGuideArticleHtml } from '../../utils/guideArticleHtml';
 
 function PackingChecklistPage() {
   const {t} = useSiteLocale();
@@ -63,7 +64,7 @@ function PackingChecklistPage() {
   const headingRegex = /<h([2-4])>([\s\S]*?)<\/h\1>/g;
   const tocItems = [];
   const tocCounters = { 2: 0, 3: 0, 4: 0 };
-  const articleHtml = article.html.replace(headingRegex, (match, level, rawTitle) => {
+  const articleHtml = sanitizeGuideArticleHtml(article.html).replace(headingRegex, (match, level, rawTitle) => {
     const title = rawTitle.replace(/<[^>]*>/g, "").trim();
     if (!title) {
       return match;

@@ -40,6 +40,12 @@ class ArticleHTMLValidator(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.published = published
 
+    def feed(self, data):
+        # Reject declaration openers before HTMLParser and browsers interpret their endings differently.
+        if re.search(r'<[!?]', data):
+            raise ValueError('原版文章含有不支援的 HTML 註解或宣告，請移除後再儲存。')
+        super().feed(data)
+
     def handle_starttag(self, tag, attrs):
         if tag not in self.tags:
             raise ValueError('文章含不支援的內容，請只使用一般段落、圖片、連結與表格')

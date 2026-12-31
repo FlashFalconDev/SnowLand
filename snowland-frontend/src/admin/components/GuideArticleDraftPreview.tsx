@@ -1,38 +1,11 @@
 import GuideArticleBlocks, { GuideCover, LegacyGuideBlocks } from '../../components/site/GuideArticleBlocks'
 import { prepareGuideArticleHtml } from '../../utils/guideArticleHtml'
-import { GUIDE_BLOCKS_VERSION, readGuideBlocks, safeGuideUrl } from '../../utils/guideArticleBlocks'
+import { GUIDE_BLOCKS_VERSION, readGuideBlocks } from '../../utils/guideArticleBlocks'
 import type { SiteContentWriteData } from '../api/siteContent'
-
-const allowedTags = new Set('p div span h1 h2 h3 h4 h5 h6 ul ol li strong em b i u s a img figure figcaption br hr table thead tbody tfoot tr td th caption blockquote iframe'.split(' '))
-const allowedAttributes = new Set('id class style href src alt title width height loading decoding aria-describedby srcset sizes target rel colspan rowspan scope allowfullscreen'.split(' '))
-
-function safePreviewHtml(html: string) {
-  const template = document.createElement('template')
-  template.innerHTML = html
-  for (const element of template.content.querySelectorAll('*')) {
-    if (!allowedTags.has(element.localName) || element.namespaceURI !== 'http://www.w3.org/1999/xhtml') { element.remove(); continue }
-    if (element.localName === 'iframe') {
-      const url = element.getAttribute('src') || ''
-      if (!/^https:\/\/www\.youtube\.com\/embed\/[A-Za-z0-9_-]{11}(?:\?[^#\\]*)?$/.test(url)) { element.remove(); continue }
-      element.setAttribute('sandbox', 'allow-scripts allow-same-origin')
-    }
-    for (const { name, value } of Array.from(element.attributes)) {
-      if (element.localName === 'iframe') {
-        if (!['src', 'title', 'loading', 'allowfullscreen', 'width', 'height', 'sandbox'].includes(name)) element.removeAttribute(name)
-      } else if (!allowedAttributes.has(name)
-          || ((name === 'src' || name === 'href') && !safeGuideUrl(value, name === 'href'))
-          || (name === 'srcset' && value.split(',').some(part => !safeGuideUrl(part.trim().split(/\s+/)[0])))
-          || (name === 'style' && /expression|url\s*\(|@import|javascript|\\/i.test(value))) {
-        element.removeAttribute(name)
-      }
-    }
-  }
-  return prepareGuideArticleHtml(template.innerHTML).html
-}
 
 export default function GuideArticleDraftPreview({ form }: { form: SiteContentWriteData }) {
   const article = form.metadata.article as { title?: string; lead?: string; date?: string; heroImage?: string; html?: string } | undefined
-  const html = article?.html ? safePreviewHtml(article.html) : ''
+  const html = prepareGuideArticleHtml(article?.html, true).html
   const title = article?.title || form.title || '未命名文章'
   const summary = article?.lead || form.summary
   const cover = article?.heroImage || form.image_url

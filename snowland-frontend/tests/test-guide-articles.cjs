@@ -3,10 +3,11 @@ const root=path.resolve(__dirname,'..'),req=Module.createRequire(path.join(root,
 const compile=file=>ts.transpileModule(fs.readFileSync(path.join(root,file),'utf8'),{compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020,esModuleInterop:true}}).outputText
 const ctx=vm.createContext({exports:{},URL,require:name=>name==='react'?React:{}})
 vm.runInContext(compile('src/hooks/useSiteContent.js'),ctx)
-const articleHtmlCtx=vm.createContext({exports:{}})
-vm.runInContext(compile('src/utils/guideArticleHtml.js'),articleHtmlCtx)
 const guideBlocksCtx=vm.createContext({exports:{},URL})
 vm.runInContext(compile('src/utils/guideArticleBlocks.ts'),guideBlocksCtx)
+const {document, NodeFilter}=new (req('jsdom').JSDOM)().window
+const articleHtmlCtx=vm.createContext({exports:{},document,NodeFilter,require:()=>guideBlocksCtx.exports})
+vm.runInContext(compile('src/utils/guideArticleHtml.js'),articleHtmlCtx)
 const guideViewCtx=vm.createContext({exports:{},React,require:name=>{
  if(name==='react')return React
  if(name.includes('guideArticleBlocks.css'))return {}
@@ -22,10 +23,10 @@ assert.equal(ctx.exports.guideArticleTarget({...row,metadata:{category:'裝備�
 assert.equal(ctx.exports.guideArticleTarget({...row,metadata:{},link_url:'javascript:alert(1)'}),'')
 assert.equal(ctx.exports.guideArticleTarget({...row,metadata:{},link_url:'https://land110602.com/%e6%9e%97%e9%96%93%e9%9b%aa%e9%81%93/'}),'/guides/best-hokkaido-tree-runs')
 assert.equal(ctx.exports.guideArticleTarget({...row,metadata:{},link_url:'__proto__'}),'')
-function render(file,{items=[row],loading=false,error=null,articleId='501',category,query='',language='zh-Hant'}={}){
+function render(file,{items=[row],loading=false,error=null,articleId='501',category,query='',language='zh-Hant',props}={}){
  let stateIndex=0
  const react=file.includes('NewsPage')?{...React,useState:initial=>[stateIndex++===2?items:initial,()=>{}]}:React
- const context=vm.createContext({exports:{},require:name=>{
+ const context=vm.createContext({exports:{},React,require:name=>{
   if(name==='react')return react
   if(name.includes('contexts/SiteLocale'))return require('./helpers/site-locale-harness.cjs')(React,language)
   if(name==='react-router-dom')return{useParams:()=>({articleId,category}),useNavigate:()=>()=>{},useSearchParams:()=>[new URLSearchParams(query)]}
@@ -39,7 +40,7 @@ function render(file,{items=[row],loading=false,error=null,articleId='501',categ
   throw Error(name)
  }})
  vm.runInContext(compile(file),context)
- return renderToStaticMarkup(React.createElement(context.exports.default))
+ return renderToStaticMarkup(React.createElement(context.exports.default,props))
 }
 const list=render('src/pages/site/GuidesCollectionPage.jsx')
 assert.ok(list.includes('href="/guides/articles/501"'));assert.ok(list.includes('親子滑雪'))
@@ -73,6 +74,17 @@ assert.match(formatted, /<figcaption>© 測試攝影<\/figcaption>/)
 assert.match(formatted, /<figcaption>© 測試封面<\/figcaption>/)
 assert.ok(!detail.includes('class="guide-blocks"'), '舊區塊記事保留舊樣式')
 assert.ok(!rich.includes('class="guide-blocks"'), '原始 HTML 記事保留舊樣式')
+for (const marker of ['<!-- editorial note -->', '<!-- editorial note --!>', '<![CDATA[editorial note]]>']) {
+ const legacy = {...row, metadata:{...row.metadata,article:{title:'原標題',html:`<h2>原文</h2>${marker}<p>後續段落</p>`}}}
+ const outputs = [render('src/pages/site/GuideArticlePage.jsx',{items:[legacy]}),
+  render('src/admin/components/GuideArticleDraftPreview.tsx',{props:{form:legacy}}),
+  render('src/pages/site/PackingChecklistPage.jsx',{items:[{...legacy,external_id:'packing-checklist'}]}),
+  render('src/pages/site/BestHokkaidoTreeRunsPage.jsx',{items:[{...legacy,external_id:'best-hokkaido-tree-runs'}]})]
+ for (const markup of outputs) {
+  assert.ok(!markup.includes('editorial note'))
+  assert.ok(markup.includes('原文')&&markup.includes('後續段落'))
+ }
+}
 for(const language of ['en','ja']){
  const html=render('src/pages/site/GuideArticlePage.jsx',{language,items:[{...row,metadata:{...row.metadata,category:'裝備與技巧',article:{html:'<h2>QA原始章節</h2><p>QA原始內文</p><table><tr><td>QA表格</td></tr></table>'}}}]})
  assert.ok(html.includes(language==='en'?'Article contents':'記事の目次'))
