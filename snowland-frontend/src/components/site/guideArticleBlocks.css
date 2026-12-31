@@ -71,5 +71,10 @@
 @media (max-width: 40rem) {
   .guide-blocks-table-compact { font-size: clamp(0.625rem, 2.9vw, 0.75rem); }
   .guide-blocks .guide-blocks-table-compact :is(td, th) { padding: 0.625rem 0.3rem; text-align: center; }
-  .guide-blocks .guide-blocks-table-compact tr > :first-child { min-width: 0; text-align: start; }
+  .guide-blocks .guide-blocks-table-compact tr > :first-child {
+    min-width: 0;
+    text-align: start;
+    word-break: keep-all;
+    overflow-wrap: normal;
+  }
 }
