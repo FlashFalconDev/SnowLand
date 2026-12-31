@@ -1134,6 +1134,7 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assertEqual(second.specified_fees, 0)
 
     def test_later_period_can_pay_a_charge_anchored_to_an_earlier_lesson(self):
+        from API.payroll_display import PayrollConsoleStatementSerializer
         from Coach.payroll import calculate_payroll_statement
         from Coach.payroll_review import publish_statement
 
@@ -1166,6 +1167,9 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         assistance = later.lines.get(line_type='assistance')
         self.assertEqual(assistance.metadata['lesson_date'], '2027-01-01')
         self.assertEqual(assistance.metadata['service_date'], '2026-12-31')
+        display = next(row['display_context'] for row in PayrollConsoleStatementSerializer(later).data['lines']
+                       if row['id'] == assistance.pk)
+        self.assertEqual((display['lesson_date'], display['service_date']), ('2027-01-01', '2026-12-31'))
         self.assertEqual(publish(later).status, 'review')
         with self.assertRaisesMessage(ValueError, '請重新計算草稿'):
             publish(earlier)

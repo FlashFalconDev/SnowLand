@@ -303,11 +303,14 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
                 raise assistance_rule
             if assistance_rule is None:
                 raise ValueError(f'{coach.name} 的裝備協助尚未設定薪資規則（{anchor.date}），請先設定時薪再結算')
+            if assistance_rule.assistance_hour_factor <= 0:
+                continue
             assistance_pay = _money(assistance_rule.hourly_rate * assistance_rule.assistance_hour_factor)
-            if assistance_pay <= 0:
+            dated = bool(anchor) or reservation.pk in cross_month or assistance_key in cross_month_keys
+            if assistance_pay <= 0 and dated:
                 continue
             description, dates = award_line_details(booking, 'assistance',
-                dated=bool(anchor) or reservation.pk in cross_month or assistance_key in cross_month_keys,
+                dated=dated,
                 service_lesson_date=anchor.date if anchor else None, assistance_slot=reservation.equipment_assistance_time_slot)
             PayrollLine.objects.create(
                 statement=statement, booking=booking, line_type='assistance', description=description,

@@ -102,3 +102,15 @@ class PayrollCrossPeriodTests(TestCase):
         january = self.publish(self.calculate(JANUARY))
         self.assertEqual((january.specified_fees, january.assistance_pay), (0, 500))
         self.assertEqual([row['line_type'] for row in self.awards(january)], ['assistance'])
+
+    def test_single_month_keeps_existing_zero_amount_assistance_line(self):
+        Booking.objects.filter(pk=self.booking_2.pk).update(date=DECEMBER[1] - timedelta(days=1))
+        CoachPayRule.objects.filter(coach=self.coach).update(hourly_rate=0)
+
+        statement = self.calculate(DECEMBER)
+        line = statement.lines.get(line_type='assistance')
+
+        self.assertEqual(statement.assistance_pay, 0)
+        self.assertEqual(line.total_amount, 0)
+        self.assertEqual(line.description, '裝備協助')
+        self.assertEqual(line.metadata, {})
