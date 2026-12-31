@@ -9,7 +9,8 @@ import { fetchCampuses } from '../api/campuses'
 import { fetchAdminMe } from '../api/auth'
 import { hasAdminPermission } from '../permissions'
 import {
-  calculatePayroll, createStaffBookingLink, fetchEvaluations, fetchNotificationDeliveries,
+  calculatePayroll, calculatePayrollBatch, type PayrollBatchInput, type PayrollBatchResult, type PayrollStatement,
+  createStaffBookingLink, fetchEvaluations, fetchNotificationDeliveries,
   fetchNotificationTemplates, fetchNotificationCourseOptions, fetchPayrollStatements, fetchPayrollCoaches, fetchStaffBookingLinks, fetchPayRules, saveNotificationTemplate, addPayrollAdjustment, editPayrollAdjustment, removePayrollAdjustment, deletePayrollDraft,
   fetchInsuranceRecords, INSURANCE_PAGE_SIZE, exportInsuranceRecords, fetchInsuranceRecord, completeInsuranceRecord, fetchCoachEvaluations, saveInsuranceProcessing, type InsuranceProcessingStatus, type InsuranceRecord, type InsuranceRecordDetail, type PreCourseFormSnapshot,
   correctInsuranceDocument, fetchInsuranceDocumentNumber,
@@ -207,7 +208,7 @@ function PayrollPanel() {
   const { data: coaches = [], isError: coachesError } = useQuery({ queryKey: ['admin', 'payroll-coaches', 'referrals'], queryFn: () => fetchPayrollCoaches(true) })
   const { data: statements = [], isLoading } = useQuery({ queryKey: ['admin', 'payroll'], queryFn: fetchPayrollStatements })
   const { first, last } = payrollMonthRange()
-  const [form, setForm] = useState({ coach: '', campus: selectedCampus, period_start: first, period_end: last })
+  const [form, setForm] = useState({ coaches: [] as number[], all: false, campus: selectedCampus, period_start: first, period_end: last })
   const campusCoaches = form.campus ? coaches.filter(coach =>
     coach.campus_ids.includes(Number(form.campus)) || coach.referral_campus_ids?.includes(Number(form.campus))) : []
   const [detailId, setDetailId] = useState<number | null>(null)
@@ -217,6 +218,9 @@ function PayrollPanel() {
   const [pendingDelete, setPendingDelete] = useState<{ lineId: number | null; label: string } | null>(null)
   const deleteConfirmRef = useRef<HTMLButtonElement | null>(null)
   const [runError, setRunError] = useState('')
+  const [selectedDrafts, setSelectedDrafts] = useState<number[]>([])
+  const [batchResults, setBatchResults] = useState<PayrollBatchResult[]>([])
+  const running = useRef(false)
   const detail = statements.find(statement => statement.id === detailId)
   useEffect(() => {
     if (detailId !== null) detailRef.current?.scrollIntoView({ behavior: 'auto', block: 'start' })
@@ -231,28 +235,123 @@ function PayrollPanel() {
     return pendingDelete.lineId === null ? deletePayrollDraft(detailId) : removePayrollAdjustment(detailId, pendingDelete.lineId)
   }, onSuccess: () => { qc.invalidateQueries({ queryKey: ['admin', 'payroll'] }); if (pendingDelete?.lineId === null) setDetailId(null); setPendingDelete(null); setManual({ description: '', amount: '', lineId: null }); notify.success('已刪除，薪資資料已更新') }, onError: (e: any) => notify.error(e?.response?.data?.msg || '刪除失敗，資料尚未移除') })
   const adjustmentActions = (line: { id: number; line_type: string; description: string; total_amount: number }) => detail?.status === 'draft' && line.line_type === 'adjustment' ? <div className="mt-2 flex gap-4"><button type="button" aria-label={`編輯手動項目 ${line.description}`} disabled={addManual.isPending || removePayroll.isPending} className="min-h-10 text-sm font-medium text-violet-700 disabled:opacity-40 dark:text-violet-300" onClick={() => { setPendingDelete(null); setManual({ lineId: line.id, description: line.description, amount: String(line.total_amount) }) }}>編輯</button><button type="button" aria-label={`刪除手動項目 ${line.description}`} disabled={addManual.isPending || removePayroll.isPending} className="min-h-10 text-sm font-medium text-red-600 disabled:opacity-40 dark:text-red-300" onClick={() => setPendingDelete({ lineId: line.id, label: line.description })}>刪除</button></div> : null
-  const run = useMutation({ mutationFn: () => calculatePayroll({ coach: Number(form.coach), campus: Number(form.campus), period_start: form.period_start, period_end: form.period_end }), onSuccess: () => { setRunError(''); qc.invalidateQueries({ queryKey: ['admin', 'payroll'] }); notify.success('薪資已重新計算') }, onError: (e: any) => { const message = e?.response?.data?.detail || e?.response?.data?.msg || '計算失敗'; setRunError(message); notify.error(message) } })
+  const updatePayrollList = (saved: PayrollStatement[], results: PayrollBatchResult[]) => {
+    const locked = new Map(results.filter(row => row.status === 'skipped_locked').map(row => [row.statement_id, row.statement_status]))
+    if (!saved.length && !locked.size) return
+    qc.setQueryData<PayrollStatement[]>(['admin', 'payroll'], (current = []) => {
+      const savedIds = new Set(saved.map(row => row.id))
+      const rest = current.filter(row => !savedIds.has(row.id)).map(row => {
+        const status = locked.get(row.id)
+        return status ? { ...row, status } : row
+      })
+      return [...saved, ...rest].sort((a, b) =>
+        b.period_start.localeCompare(a.period_start) || a.coach_name.localeCompare(b.coach_name, 'zh-TW'))
+    })
+  }
+  const run = useMutation({
+    mutationFn: async (input: PayrollBatchInput) => {
+      if (input.mode === 'coaches' && input.coach_ids.length === 1) {
+        const saved = await calculatePayroll({ coach: input.coach_ids[0], campus: input.campus,
+          period_start: input.period_start, period_end: input.period_end })
+        return { results: [], statements: [saved] }
+      }
+      return calculatePayrollBatch(input)
+    },
+    retry: false,
+    onSuccess: response => {
+      setRunError('')
+      setBatchResults(response.results)
+      updatePayrollList(response.statements ?? [], response.results)
+      const updated = new Set(response.results.filter(row => ['calculated', 'skipped_locked', 'not_accessible'].includes(row.status))
+        .map(row => row.statement_id))
+      setSelectedDrafts(current => current.filter(id => !updated.has(id)))
+      if (!response.results.length) notify.success(response.statements?.length ? '薪資已重新計算' : '本校區沒有符合本期條件的教練')
+    },
+    onError: (e: any) => {
+      const message = e?.response?.data?.msg || e?.response?.data?.detail || '計算失敗'
+      setRunError(typeof message === 'string' ? message : '計算失敗，請檢查校區和日期')
+      notify.error(typeof message === 'string' ? message : '計算失敗，請檢查校區和日期')
+    },
+  })
+  const submit = async (input: PayrollBatchInput) => {
+    if (running.current) return
+    running.current = true
+    setRunError('')
+    setBatchResults([])
+    try {
+      await run.mutateAsync(input)
+    } catch {
+      // The mutation shows the failure and leaves the selection available for a manual retry.
+    } finally {
+      running.current = false
+    }
+  }
+  const selectedCampusId = Number(form.campus) || statements.find(row => selectedDrafts.includes(row.id))?.campus
+  const selectDraft = (row: PayrollStatement) => row.status === 'draft' && <input
+    type="checkbox" aria-label={`選取草稿 ${row.id}`} checked={selectedDrafts.includes(row.id)}
+    disabled={run.isPending || (selectedCampusId != null && row.campus !== selectedCampusId)}
+    onChange={event => {
+      const checked = event.target.checked
+      setSelectedDrafts(current => checked ? [...current, row.id] : current.filter(id => id !== row.id))
+    }} />
+  const batchLabels = { calculated: '草稿已儲存', skipped_locked: '薪資已鎖定，略過',
+    missing_rule: '缺薪資規則', not_accessible: '無法存取，略過', failed: '計算失敗' }
+  const validPeriod = form.period_start && form.period_end && form.period_start <= form.period_end
   const hasOverlappingStatements = useMemo(() => statements.some((item, index) => statements.slice(index + 1).some(other =>
     item.coach === other.coach && item.campus === other.campus &&
     item.period_start <= other.period_end && other.period_start <= item.period_end
   )), [statements])
   return <div className="space-y-5">{coachesError && <p role="alert" className="rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-700 dark:border-red-800 dark:bg-red-950 dark:text-red-300">教練清單載入失敗，請重新整理後再操作薪資。</p>}<section className={cardClass}><h2 className="font-semibold text-gray-900 dark:text-white">計算教練薪資</h2><p className="mb-4 mt-1 text-xs text-gray-500 dark:text-gray-400">完成課程才列入；時薪、指定費、介紹費、裝備協助與主管加給會分開計算。</p><div className="grid items-end gap-3 md:grid-cols-5">
-    <Field label="校區"><select className={inputClass} value={form.campus} onChange={e => { setForm({ ...form, campus: e.target.value, coach: '' }); setRunError('') }}><option value="">請選校區</option>{activeCampuses.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
-    <Field label="教練"><select className={inputClass} value={form.coach} disabled={!form.campus || coachesError} onChange={e => setForm({ ...form, coach: e.target.value })}><option value="">{form.campus ? '請選教練' : '請先選校區'}</option>{campusCoaches.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
+    <Field label="校區"><select className={inputClass} value={form.campus} disabled={run.isPending} onChange={e => {
+      setForm({ ...form, campus: e.target.value, coaches: [], all: false }); setSelectedDrafts([]); setRunError('')
+    }}><option value="">請選校區</option>{activeCampuses.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
+    <div className="space-y-2">
+      <Field label="教練"><select multiple size={4} className={inputClass} value={form.coaches.map(String)}
+        disabled={!form.campus || coachesError || form.all || run.isPending}
+        onChange={e => setForm({ ...form, coaches: Array.from(e.currentTarget.selectedOptions, option => Number(option.value)) })}>
+        {campusCoaches.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+      </select></Field>
+      <label className="flex items-center gap-2 text-sm"><input type="checkbox" aria-label="本校區全部" checked={form.all}
+        disabled={!form.campus || run.isPending} onChange={e => setForm({ ...form, all: e.target.checked })} />本校區全部</label>
+    </div>
     <Field label="結算開始日"><input className={inputClass} type="date" value={form.period_start} onChange={e => setForm({ ...form, period_start: e.target.value })} /></Field>
     <Field label="結算結束日"><input className={inputClass} type="date" value={form.period_end} onChange={e => setForm({ ...form, period_end: e.target.value })} /></Field>
-    <button disabled={!form.coach || !form.campus || run.isPending} onClick={() => run.mutate()} className="rounded-lg px-4 py-2 text-sm font-semibold text-white disabled:opacity-40" style={{ backgroundColor: PRIMARY }}>{run.isPending ? '計算中…' : '開始計算'}</button>
+    <button disabled={(!form.all && !form.coaches.length) || !form.campus || !validPeriod || run.isPending} onClick={() => {
+      const period = { campus: Number(form.campus), period_start: form.period_start, period_end: form.period_end }
+      return submit(form.all ? { mode: 'campus', ...period } : { mode: 'coaches', coach_ids: form.coaches, ...period })
+    }} className="rounded-lg px-4 py-2 text-sm font-semibold text-white disabled:opacity-40" style={{ backgroundColor: PRIMARY }}>{run.isPending ? '計算中…' : '開始計算'}</button>
   </div>{runError && <p role="alert" className="mt-3 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-800 dark:bg-red-950 dark:text-red-300">{runError}</p>}</section>
+    {batchResults.length > 0 && <section className={cardClass} aria-label="批次計薪結果" aria-live="polite">
+      <h2 className="mb-2 font-semibold">批次計薪結果</h2>
+      <ul className="divide-y divide-gray-200 text-sm dark:divide-gray-700">
+        {batchResults.map(row => <li key={row.statement_id ?? 'coach-' + row.coach_id} className="py-2">
+          <span className="font-medium">{row.coach_name || (row.statement_id ? '薪資單 #' + row.statement_id : '所選教練 #' + row.coach_id)}</span>
+          {row.coach_name && row.statement_id && <span> · 薪資單 #{row.statement_id}</span>}
+          {row.period_start && <span> · {row.period_start}～{row.period_end}</span>}
+          <span> · {batchLabels[row.status]}</span>
+          {row.reason && <span className="block text-gray-600 dark:text-gray-300">{row.reason}</span>}
+        </li>)}
+      </ul>
+    </section>}
     <section className={cardClass}>
       <div className="mb-2 flex justify-between"><h2 className="font-semibold text-gray-900 dark:text-white">薪資單</h2><span className="text-sm text-gray-500 dark:text-gray-400">共 {statements.length} 張，請逐張核對</span></div>
+      {statements.some(row => row.status === 'draft') && <div className="mb-3 flex flex-wrap items-center gap-3">
+        <button type="button" disabled={!selectedDrafts.length || !selectedCampusId || run.isPending}
+          onClick={() => selectedCampusId && submit({ mode: 'drafts', statement_ids: selectedDrafts, campus: selectedCampusId })}
+          className="rounded-lg border border-violet-300 px-3 py-2 text-sm font-semibold text-violet-700 disabled:opacity-40 dark:text-violet-200">
+          更新選取的草稿
+        </button>
+        <span className="text-sm text-gray-500">勾選同一校區的草稿，已選 {selectedDrafts.length} 張</span>
+      </div>}
       {hasOverlappingStatements && <p role="alert" className="mb-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">現有薪資單有重疊期間，同一堂課可能重複出現。請逐張核對，勿直接加總或發放。</p>}
       {isLoading ? <Loader2 className="animate-spin" /> : statements.length ? <>
         <div className="space-y-3 md:hidden">{statements.map(s => <article key={s.id} className="rounded-xl border border-gray-200 p-4 dark:border-gray-700">
+          {s.status === 'draft' && <label className="mb-2 flex items-center gap-2 text-sm">{selectDraft(s)}選取草稿</label>}
           <div className="flex items-start justify-between gap-3"><div className="min-w-0"><h3 className="font-semibold text-gray-900 dark:text-white">{s.coach_name}</h3><p className="text-xs text-gray-500 dark:text-gray-400">{s.campus_name} · {s.period_start}～{s.period_end}</p></div><strong className="shrink-0 text-sm text-gray-900 dark:text-white">計薪基準 NT$ {s.total_amount.toLocaleString()}</strong></div>
           <dl className="mt-3 grid grid-cols-2 gap-2 text-sm"><div><dt className="text-xs text-gray-500 dark:text-gray-400">計薪時數</dt><dd>{teachingHours(s.lines)} 小時</dd></div><div><dt className="text-xs text-gray-500 dark:text-gray-400">課程薪資</dt><dd>NT$ {s.course_pay.toLocaleString()}</dd></div><div className="col-span-2"><dt className="text-xs text-gray-500 dark:text-gray-400">指定費、介紹費、協助與加給</dt><dd>NT$ {(s.specified_fees + s.referral_commission + s.assistance_pay + s.supervisor_allowance).toLocaleString()}</dd></div></dl>
           <button className="mt-3 w-full rounded-lg border border-violet-200 px-3 py-2 text-sm font-semibold text-violet-700 dark:text-violet-300" onClick={() => setDetailId(s.id)}>查看明細</button>
         </article>)}</div>
-        <div className="hidden overflow-x-auto md:block"><table className="w-full min-w-[780px] text-left text-sm"><thead className="text-xs text-gray-500 dark:text-gray-400"><tr><th className="py-2">教練／校區</th><th>期間</th><th>計薪時數</th><th>課程</th><th>指定＋介紹＋協助＋加給</th><th className="text-right">台幣計薪基準</th><th className="text-right">操作</th></tr></thead><tbody>{statements.map(s => <tr key={s.id} className="border-t border-gray-100 dark:border-gray-700"><td className="py-3"><b>{s.coach_name}</b><p className="text-xs text-gray-500 dark:text-gray-400">{s.campus_name}</p></td><td>{s.period_start}～{s.period_end}</td><td>{teachingHours(s.lines)} 小時</td><td>NT$ {s.course_pay.toLocaleString()}</td><td>NT$ {(s.specified_fees + s.referral_commission + s.assistance_pay + s.supervisor_allowance).toLocaleString()}</td><td className="text-right font-bold">NT$ {s.total_amount.toLocaleString()}</td><td className="text-right"><button className="whitespace-nowrap rounded-lg border border-violet-200 px-3 py-1 text-violet-700 dark:text-violet-300" onClick={() => setDetailId(s.id)}>查看明細</button></td></tr>)}</tbody></table></div>
+        <div className="hidden overflow-x-auto md:block"><table className="w-full min-w-[780px] text-left text-sm"><thead className="text-xs text-gray-500 dark:text-gray-400"><tr><th className="py-2 pr-3">選取草稿</th><th className="py-2">教練／校區</th><th>期間</th><th>計薪時數</th><th>課程</th><th>指定＋介紹＋協助＋加給</th><th className="text-right">台幣計薪基準</th><th className="text-right">操作</th></tr></thead><tbody>{statements.map(s => <tr key={s.id} className="border-t border-gray-100 dark:border-gray-700"><td className="pr-3">{selectDraft(s)}</td><td className="py-3"><b>{s.coach_name}</b><p className="text-xs text-gray-500 dark:text-gray-400">{s.campus_name}</p></td><td>{s.period_start}～{s.period_end}</td><td>{teachingHours(s.lines)} 小時</td><td>NT$ {s.course_pay.toLocaleString()}</td><td>NT$ {(s.specified_fees + s.referral_commission + s.assistance_pay + s.supervisor_allowance).toLocaleString()}</td><td className="text-right font-bold">NT$ {s.total_amount.toLocaleString()}</td><td className="text-right"><button className="whitespace-nowrap rounded-lg border border-violet-200 px-3 py-1 text-violet-700 dark:text-violet-300" onClick={() => setDetailId(s.id)}>查看明細</button></td></tr>)}</tbody></table></div>
       </> : <Empty text="尚無薪資單。選擇校區、教練與期間後開始計算。" />}
     </section>
     {detail && <section ref={detailRef} className={`${cardClass} scroll-mt-20`} aria-label="薪資明細">

@@ -399,6 +399,30 @@ export async function calculatePayroll(data: { coach: number; campus: number; pe
   return (response as unknown as DetailResponse<PayrollStatement>).data
 }
 
+type PayrollPeriod = { campus: number; period_start: string; period_end: string }
+export type PayrollBatchInput =
+  | (PayrollPeriod & { mode: 'coaches'; coach_ids: number[] })
+  | (PayrollPeriod & { mode: 'campus' })
+  | { mode: 'drafts'; campus: number; statement_ids: number[] }
+
+export interface PayrollBatchResult {
+  status: 'calculated' | 'skipped_locked' | 'missing_rule' | 'not_accessible' | 'failed'
+  statement_id?: number | null
+  statement_status?: string
+  coach_id?: number
+  coach_name?: string
+  period_start?: string
+  period_end?: string
+  reason?: string
+}
+
+export async function calculatePayrollBatch(input: PayrollBatchInput) {
+  const response = await adminApi.post('/payroll-statements/batch-calculate/', input) as unknown as {
+    data: { results: PayrollBatchResult[]; statements: PayrollStatement[] }
+  }
+  return response.data
+}
+
 export async function addPayrollAdjustment(id: number, data: { description: string; amount: number }) {
   const response = await adminApi.post(`/payroll-statements/${id}/adjustments/`, data)
   return (response as unknown as DetailResponse<PayrollStatement>).data
