@@ -269,7 +269,13 @@ class Command(BaseCommand):
             delivery.error_message = ''
             delivery.save(update_fields=['status', 'sent_at', 'error_message', 'payload'])
             if delivery.template.channel == 'email':
-                self._sync_email_in_app(delivery, subject, body, now)
+                try:
+                    self._sync_email_in_app(delivery, subject, body, now)
+                except Exception as exc:
+                    if delivery.template.event != 'order_created':
+                        raise
+                    # SMTP already accepted the order email. Keep that result when mirroring fails.
+                    record_email_failure(delivery.group.client_id, 'order_created_in_app', exc)
             return 1, 0
         except Exception as exc:
             delivery.status = 'failed'
