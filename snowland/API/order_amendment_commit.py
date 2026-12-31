@@ -9,6 +9,7 @@ from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 
 from Client.models import Client
+from Coach.employment import is_employed_on, outside_employment_message
 from Coach.models import Coach, CoachLeaveRequest
 from Coursekit.models import CourseTemplate
 from booking.models import Booking, LearnerProfile, MemberDetail, OrderAmendment, Reservation, ReservationGroup
@@ -127,7 +128,7 @@ def _participants(reservation,item):
     return active,keep,levels
 
 
-def _assignment(reservation,item,busy,levels):
+def _assignment(reservation, item, busy, levels, previous_bookings):
     from booking.api_views import ABILITY_LEVEL_KEYS
     from booking.scheduler import can_assign_all_bookings, get_feasible_coaches
     removes_specification=reservation.is_preferred_coach and not item['is_preferred_coach']
@@ -157,12 +158,28 @@ def _assignment(reservation,item,busy,levels):
     occupied = busy[coach_id]
     for number, (course, row) in enumerate(zip(course_slots, item['courses']), 1):
         interval = course_slot(row)
+        previous = previous_bookings.get(row['booking_id'])
+        keeps_scheduled_lesson = (
+            coach_id == reservation.preferred_coach_id
+            and item['is_preferred_coach'] == reservation.is_preferred_coach
+            and previous is not None and previous.is_scheduled
+            and not booking_schedule_changed(row, previous, reservation.course_template_id)
+        )
+        if not keeps_scheduled_lesson and not is_employed_on(coach, course.date):
+            message = outside_employment_message(coach, [course.date])
+            if item['is_preferred_coach']:
+                raise AmendmentCoachConflict(
+                    message, coach_id, [lesson_conflict(number, interval, ['outside_employment'])],
+                )
+            raise NotificationConflict(message)
         if CoachLeaveRequest.objects.filter(coach_id=coach_id,status='approved',start_date__lte=course.date,end_date__gte=course.date).exists():
             message = '教練在新日期已請假，原訂單未變更'
             if item['is_preferred_coach']:
                 raise AmendmentCoachConflict(message, coach_id, [lesson_conflict(number, interval, ['on_leave'])])
             raise NotificationConflict(message)
-        if not can_assign_all_bookings([course], coach_id, {coach_id: [slot for _, slot in occupied]}):
+        if not can_assign_all_bookings(
+            [course], coach_id, {coach_id: [slot for _, slot in occupied]}, check_employment=not keeps_scheduled_lesson,
+        ):
             message = '新時段與教練其他課程或同組課程衝突，原訂單未變更'
             if item['is_preferred_coach']:
                 details = coach_interval_conflicts(reservation, [row], occupied, first_lesson=number)
@@ -186,6 +203,13 @@ def _move_assignment(reservation, item, busy):
     occupied = busy[coach_id]
     for number, course in enumerate(item['courses'], 1):
         interval = course_slot(course)
+        if not is_employed_on(coach, interval[0]):
+            message = outside_employment_message(coach, [interval[0]])
+            if item['is_preferred_coach']:
+                raise AmendmentCoachConflict(
+                    message, coach_id, [lesson_conflict(number, interval, ['outside_employment'])],
+                )
+            raise NotificationConflict(message)
         if is_conflict(*interval, [slot for _, slot in occupied]):
             message = '新時段與教練其他課程衝突，原訂單未變更'
             if item['is_preferred_coach']:
@@ -293,7 +317,10 @@ def confirm_order_amendment(request,group_id,data,scope):
                   'resort_id':reservation.resort_id,
                   'template_id':row.course_template_id or reservation.course_template_id} for row in bookings],
                 [{**course, 'resort_id':item['resort_id']} for course in item['courses']]))
-        assignment=_move_assignment(reservation,item,busy) if item['resort_change'] else _assignment(reservation,item,busy,levels)
+        assignment = (
+            _move_assignment(reservation, item, busy) if item['resort_change']
+            else _assignment(reservation, item, busy, levels, old)
+        )
         plans.append((reservation,item,old,active,keep,levels,assignment))
     if not group.revisions.exists():record_order_revision(group,user=request.user,change_type='create',reason='首次修改前原單留底')
     participants={};to_schedule=[];protected_prices={};added_lesson_sources=[];reconciled_to_schedule=[]
