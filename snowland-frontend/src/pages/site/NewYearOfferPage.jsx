@@ -52,10 +52,9 @@ function LessonCalendar({ month, periods, copy }) {
   const monthKey = month.toISOString().slice(0, 7);
 
   return (
-    <table className="w-full table-fixed border border-[#cbdae7] border-t-2 border-t-[#2b5f8f] bg-white text-center">
-      <caption className="caption-bottom sr-only">{title}</caption>
+    <table className="w-full table-fixed border-x border-b border-[#cbdae7] bg-white text-center">
+      <caption className="border border-[#cbdae7] border-b-0 border-t-2 border-t-[#2b5f8f] bg-white px-4 py-4 text-left font-display text-lg font-semibold text-[#142e48] sm:px-6 sm:text-xl">{title}</caption>
       <thead>
-        <tr><th colSpan={7} className="px-4 py-4 text-left font-display text-lg text-[#142e48] sm:px-6 sm:text-xl">{title}</th></tr>
         <tr>{copy.weekdays.map((day) => <th key={day} scope="col" className="py-2 text-sm font-medium text-[#52677e]">{day}</th>)}</tr>
       </thead>
       <tbody>
@@ -137,7 +136,10 @@ export default function NewYearOfferPage() {
           <a href="#lesson-dates" aria-label={copy.datesLink} className="absolute left-[19.5%] top-[51.3%] h-[10%] min-h-11 w-[14%] min-w-14 -translate-x-1/2 -translate-y-1/2 rounded-full focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white" />
         </div>
         <h1 className={`${contentWidth} ${headingStyle} pt-6 md:sr-only`}>{copy.title}</h1>
-        <p className={`${contentWidth} mt-2 font-semibold text-[#9e2520] md:hidden`}>{copy.offerLine.replace('{percent}', String(discountPercent))}</p>
+        <div className={`${contentWidth} mt-2 md:hidden`}>
+          <p className="font-semibold text-[#9e2520]">{copy.offerLine.replace('{percent}', String(discountPercent))}</p>
+          <a href="#lesson-dates" className="inline-flex min-h-11 items-center font-semibold text-[#2b5f8f] underline underline-offset-4">{copy.datesLink}</a>
+        </div>
         <OfferSummary copy={copy} ended={ended} deadlineLabel={deadlineLabel} />
 
         <section id="lesson-dates" aria-labelledby="lesson-dates-title" className="scroll-mt-28 bg-[#f2f6f9] py-12 text-center sm:scroll-mt-36 sm:py-20">
@@ -171,7 +173,7 @@ export default function NewYearOfferPage() {
 
         <section aria-labelledby="offer-instructions" className={contentWidth}>
           <div className="grid gap-6 border-t border-[#d9e4ec] py-12 md:grid-cols-[1fr_1.8fr] md:gap-10 sm:py-16">
-            <h2 id="offer-instructions" className={headingStyle}>{copy.instructions}</h2>
+            <h2 id="offer-instructions" className={headingStyle}>{ended ? copy.pastInstructions : copy.instructions}</h2>
             <div className="space-y-6 leading-7">
               <div>
                 <h3 className="font-display text-xl font-semibold text-[#142e48]">{copy.newBooking}</h3>

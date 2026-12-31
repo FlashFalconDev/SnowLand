@@ -39,6 +39,7 @@ const copyByLocale = {
     mapAlt: '北海道授課雪場分布圖，涵蓋旭川與富良野、星野與夕張、札幌周邊、留壽都與喜樂樂。',
     openMap: '放大授課雪場地圖（另開視窗）',
     instructions: '優惠使用方式',
+    pastInstructions: '原活動使用方式',
     newBooking: '新訂滑雪課程',
     newBookingDetails: '選好雪場與日期後，在訂課第 3 步「金額明細」輸入優惠碼 {code}，送出訂單前要填好。付款前請確認金額明細顯示 {percent}% 的課程折扣。',
     addLesson: '已經訂好課，想再多滑一天？',
