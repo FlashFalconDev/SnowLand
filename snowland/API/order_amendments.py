@@ -659,6 +659,18 @@ def _quote_item(group,reservation,change, *, actor=None, imported=False, reconci
                        template.allowed_coaches.exists() and not template.allowed_coaches.filter(pk=coach.pk).exists()
                        for template in templates):
         _fail('指定教練不符合這個課程模板的等級或名單')
+    if coach and specified and not coach_changed and not schedule_changed and not moving:
+        outside = [
+            (number, course_slot(course)) for number, course in enumerate(courses, 1)
+            if not existing[course['booking_id']].is_scheduled and not is_employed_on(coach, course['date'])
+        ]
+        if outside:
+            message = outside_employment_message(coach, (slot[0] for _, slot in outside))
+            availability = {
+                'message': f'{message}也可改為不指定，再重新預覽。', 'blocked': True, 'candidates': [],
+                'conflict_coach_id': coach.pk,
+                'coach_conflicts': [lesson_conflict(number, slot, ['outside_employment']) for number, slot in outside],
+            }
     representative = representative_course_template(templates)
     course_type = representative.course_type
     time_only_change = time_only_change and not coach_changed
@@ -980,7 +992,10 @@ def _editor_resort_settings(group, reservation, resort, templates):
                          for session in template.sessions.all() if session.is_active]}
             for template in templates
         ],
-        'coaches': [{'id':coach.pk,'name':coach.name,'customer_selectable':coach.customer_selectable} for coach in coaches],
+        'coaches': [{
+            'id': coach.pk, 'name': coach.name, 'customer_selectable': coach.customer_selectable,
+            'employment_start': coach.employment_start, 'employment_end': coach.employment_end,
+        } for coach in coaches],
         'equipment_slots': [
             {'id':slot.pk,'name':slot.display_label()} for slot in EquipmentAssistanceTimeSlot.objects.filter(
                 resort=resort,is_active=True,equipment_option='purchaseAssistanceTime',

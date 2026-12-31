@@ -2994,7 +2994,7 @@ class CreateReservationAPI(APIView):
 
             # 如果有需要排課的預約，調用排課系統
             if reservations_need_scheduling:
-                from .scheduler import assign_coachs
+                from .scheduler import assign_coachs, public_scheduling_conflict_details
 
                 success, report = measure_scheduling(
                     tenant_client.pk, SchedulingSource.CHECKOUT, assign_coachs,
@@ -3007,7 +3007,7 @@ class CreateReservationAPI(APIView):
                         return self._transfer_conflict()
                     # 自動排課失敗：訂單保留，標記為待人工排課（不刪、不可付款）
                     error_detail = report.get('error', '自動排課失敗')
-                    conflict_info = report.get('conflict_details', {})
+                    conflict_info = public_scheduling_conflict_details(report)
 
                     # 將所有相關預約標記為排課失敗，交由客服處理。
                     affected_reservations = list(created_reservations)
@@ -4951,7 +4951,7 @@ class SuperScheduleAPI(APIView):
 
             # 調用排課系統
             if reservations_need_scheduling:
-                from .scheduler import assign_coachs
+                from .scheduler import assign_coachs, public_scheduling_conflict_details
 
                 success, report = measure_scheduling(
                     tenant_client.pk, SchedulingSource.CHECKOUT, assign_coachs,
@@ -4961,7 +4961,7 @@ class SuperScheduleAPI(APIView):
                 if not success:
                     # 即使進階排課也失敗，刪除已創建的預約記錄
                     error_detail = report.get('error', '進階排課失敗')
-                    conflict_info = report.get('conflict_details', {})
+                    conflict_info = public_scheduling_conflict_details(report)
 
                     # 刪除已創建的 ReservationGroup（會級聯刪除所有 Reservation 和 Booking）
                     transaction.set_rollback(True)
