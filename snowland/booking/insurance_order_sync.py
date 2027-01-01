@@ -17,7 +17,7 @@ from .insurance_cutoff import (
 from .insurance_eligibility import (
     RESIDENCY_KEY, insurance_operation_block, insurance_submission_locked, member_insurance_eligibility,
 )
-from .insurance_identity import identity_version, normalize_id_number
+from .insurance_identity import identity_version, insurance_id_type_for_display, normalize_id_number
 from .models import MemberDetail, Reservation, ReservationGroup
 from .participant_forms import GUARDIAN_AGE_LIMIT, insurance_details_complete, participant_age
 from .pre_course_questions import required_answers_complete, validate_answers
@@ -139,9 +139,12 @@ def _definitions_differ(source, target):
     )
 
 
-def _compare(source, target):
+def _compare(source, target, *, snowland):
     """Return (fields to fill, whether answers are missing, whether any stored value differs)."""
     source_data, target_data = source.insurance_data or {}, target.insurance_data or {}
+    if snowland and source_data.get(RESIDENCY_KEY) != 'non_resident':
+        if id_type := insurance_id_type_for_display(source_data):
+            source_data = {**source_data, 'id_type': id_type}
     fills, conflict = {}, False
     for key in SHARED_FIELDS:
         value, current = _text(source_data, key), _text(target_data, key)
@@ -172,17 +175,17 @@ def _locked(member):
     return member.insurance_processing_status != 'pending' or insurance_submission_locked(member)
 
 
-def _apply_to(source, target, *, cutoff, snowland, guardian_id_required):
+def _apply_to(source, target, *, cutoff, snowland, guardian_id_required, first_covered_lesson):
     """Fill one place. Return 'applied', 'unchanged' or the reason it was left alone."""
     # A protected record is never reported as applied, even when its values already match.
     if _locked(target):
         return 'locked'
-    fills, missing_answers, conflict = _compare(source, target)
+    fills, missing_answers, conflict = _compare(source, target, snowland=snowland)
     data = {**(target.insurance_data or {}), **fills}
     if snowland and any(key in fills for key in DOCUMENT_FIELDS):
         data['id_version'] = identity_version(target.insurance_data or {}) + 1
-    eligibility, _ = member_insurance_eligibility(target, data=data)
-    if eligibility and eligibility['reason'] == 'under_15':
+    eligibility, _ = member_insurance_eligibility(target, data=data, first_covered_lesson=first_covered_lesson)
+    if first_covered_lesson and eligibility and eligibility['reason'] == 'under_15':
         return 'closed_under_15_intake'
     exempt = bool(insurance_operation_block(eligibility))
     answers = dict(target.pre_course_answers or {})
@@ -328,7 +331,9 @@ def _resolve_own_pending(member):
         ).first()
         if not origin or (reason == 'bound_other' and member.learner_id != origin.learner_id):
             continue
-        fills, missing_answers, conflict = _compare(origin, member)
+        fills, missing_answers, conflict = _compare(
+            origin, member, snowland=member.reservation.group.client.internal_code == 'snowland',
+        )
         if not (fills or missing_answers or conflict):
             del markers[source_id]
         else:
@@ -344,7 +349,7 @@ def _flag_for_staff(source, others):
         _drop_pending(source, source.pk)
 
 
-def sync_order_insurance(source, requester, selected, *, source_complete, guardian_id_required):
+def sync_order_insurance(source, requester, selected, *, source_complete, guardian_id_required, first_covered_lesson):
     """Copy a completed form across the order. The caller holds the tenant lock inside a transaction.
 
     The caller holds lock_order and has already run selected_places.
@@ -374,7 +379,7 @@ def sync_order_insurance(source, requester, selected, *, source_complete, guardi
             outcome = 'bound_other'
         else:
             outcome = _apply_to(source, target, cutoff=cutoff, snowland=client.internal_code == 'snowland',
-                                guardian_id_required=guardian_id_required)
+                                guardian_id_required=guardian_id_required, first_covered_lesson=first_covered_lesson)
         row = {'member_id': target.pk, 'reservation_id': target.reservation_id}
         if outcome in ('applied', 'unchanged'):
             # Only this source is settled; other sources' markers are rechecked against their own forms.

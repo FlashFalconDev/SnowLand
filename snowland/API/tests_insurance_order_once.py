@@ -23,6 +23,7 @@ from rest_framework.test import APIClient
 from API import learning_views as admin_learning_views, tests_campus_scope as fixtures
 from API.staff_positions import apply_position_access
 from Client.models import ModuleInfo, ModuleSetting, SiteContent
+from Client.tests_insurance_rollout_settings import set_minor_insurance_rollout
 from Control.models import TenantStaffMembership, TenantStaffPosition
 from booking import insurance_order_sync, learning_views
 from booking.insurance_cutoff import INSURANCE_EVER_SUBMITTED, INSURANCE_INTAKE_STARTED
@@ -77,7 +78,7 @@ class OrderInsuranceSetup:
             reservation=reservation, learner=learner, age_range='', **{'user': self.buyer, **changes},
         )
 
-    def save_form(self, member, *, expected=200, apply_to=None, data=None):
+    def save_form(self, member, *, expected=200, apply_to=None, data=None, experience=None):
         member.refresh_from_db()
         payload = {
             'action': 'update_pre_course_form', 'member_id': member.pk, 'age_range': '25-35y',
@@ -87,6 +88,8 @@ class OrderInsuranceSetup:
         }
         if apply_to is not None:
             payload['apply_to_member_ids'] = apply_to
+        if experience is not None:
+            payload['experience_assessment'] = experience
         response = self.member_api.post(MEMBER_URL, payload, format='json')
         self.assertEqual(response.status_code, expected, response.data)
         return response.data
@@ -124,18 +127,80 @@ class OrderInsuranceFixtures(OrderInsuranceSetup, TestCase):
 
 
 class FillOnceAcrossCourseGroupsTests(OrderInsuranceFixtures):
+    def test_unset_rollout_keeps_the_legacy_notice_and_same_order_copy(self):
+        birth = self.start.replace(year=self.start.year - 9, day=1).isoformat()
+        learner = self.learner()
+        source = self.place(self.course(0), learner, insurance_data={'birth_date': birth})
+        automatic = self.place(self.course(1), learner)
+        selected = self.place(self.course(2))
+
+        page = self.member_api.get(MEMBER_URL)
+        self.assertEqual(page.status_code, 200)
+        form = next(row for row in page.data['pre_course_forms'] if row['id'] == source.pk)
+        self.assertEqual(form['insurance_cutoff_error'], '')
+        self.assertFalse(form['minor_insurance_rollout_enabled'])
+        self.assertEqual(form['insurance_eligibility']['reason'], 'under_15')
+
+        saved = self.save_form(source, apply_to=[selected.pk], data={
+            'birth_date': birth, 'waiver_signer_role': 'guardian', 'guardian_name': 'QA guardian',
+            'guardian_relationship': 'QA parent', 'guardian_id_number': 'I234567895',
+        }, experience={'kind': 'new', 'recent': 'no', 'finished': True})
+        self.assertTrue(saved['insurance_completed'])
+        result = saved['insurance_sync']
+        self.assertEqual({row['member_id'] for row in result['applied']}, {automatic.pk, selected.pk})
+        for target in (automatic, selected):
+            target.refresh_from_db()
+            self.assertEqual(target.insurance_data['birth_date'], birth)
+            self.assertIsNone(target.insurance_completed_at)
+            self.assertEqual(target.insurance_processing_status, 'pending')
+
+    def test_configured_rollout_copies_from_opening_day_but_not_to_earlier_courses(self):
+        set_minor_insurance_rollout(self.tenant, self.start)
+        birth = self.start.replace(year=self.start.year - 14, day=1).isoformat()
+        learner = self.learner()
+        source = self.place(self.course(0), learner)
+        earlier = self.place(self.course(-1), learner, insurance_data={'birth_date': birth})
+        later = self.place(self.course(2), learner)
+
+        page = self.member_api.get(MEMBER_URL)
+        self.assertEqual(page.status_code, 200)
+        form = next(row for row in page.data['pre_course_forms'] if row['id'] == earlier.pk)
+        self.assertEqual(form['insurance_cutoff_error'], '')
+        self.assertTrue(form['minor_insurance_rollout_enabled'])
+        self.assertEqual(form['insurance_eligibility']['reason'], 'under_15')
+
+        minor_data = {
+            'birth_date': birth, 'waiver_signer_role': 'guardian', 'guardian_name': 'QA guardian',
+            'guardian_relationship': 'QA parent', 'guardian_id_number': 'I234567895',
+        }
+        saved = self.save_form(earlier, data=minor_data, experience={'kind': 'new', 'recent': 'no', 'finished': True})
+        self.assertTrue(saved['insurance_completed'])
+        result = saved['insurance_sync']
+        self.assertEqual(result['applied'], [])
+        self.assertTrue(result['source_incomplete'])
+        self.assert_untouched(later)
+
+        result = self.save_form(source, data=minor_data)['insurance_sync']
+        self.assertEqual([row['member_id'] for row in result['applied']], [later.pk])
+        self.assertEqual([(row['member_id'], row['reason']) for row in result['skipped']],
+                         [(earlier.pk, 'cutoff')])
+        later.refresh_from_db()
+        earlier.refresh_from_db()
+        self.assertIsNotNone(later.insurance_completed_at)
+        self.assertIsNone(earlier.insurance_completed_at)
+
     def test_minor_form_does_not_copy_to_a_course_that_already_started(self):
         learner = self.learner()
         source = self.place(self.course(0), learner)
         past = self.place(self.course(-35, 1), learner,
                           pre_course_answers={INSURANCE_INTAKE_STARTED: True})
         future = self.place(self.course(3), learner)
-        with self.settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=self.start):
-            result = self.save_form(source, data={
-                'birth_date': self.start.replace(year=self.start.year - 14, day=1).isoformat(),
-                'waiver_signer_role': 'guardian', 'guardian_name': 'QA guardian',
-                'guardian_relationship': 'QA parent', 'guardian_id_number': 'I234567895',
-            })['insurance_sync']
+        set_minor_insurance_rollout(self.tenant, self.start)
+        result = self.save_form(source, data={
+            'birth_date': self.start.replace(year=self.start.year - 14, day=1).isoformat(),
+            'waiver_signer_role': 'guardian', 'guardian_name': 'QA guardian',
+            'guardian_relationship': 'QA parent', 'guardian_id_number': 'I234567895',
+        })['insurance_sync']
         self.assertEqual([row['member_id'] for row in result['applied']], [future.pk])
         self.assertEqual([(row['member_id'], row['reason']) for row in result['skipped']], [(past.pk, 'cutoff')])
         self.assert_untouched(past)
@@ -1002,7 +1067,7 @@ class ExtraInsuranceDayTests(OrderInsuranceFixtures):
         return list(csv.reader(StringIO(response.content.decode('utf-8-sig'))))
 
     def test_officer_adds_the_gap_day_and_calendar_report_and_csv_mark_it(self):
-        self.enterContext(self.settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=self.start))
+        set_minor_insurance_rollout(self.tenant, self.start)
         birth = self.start.replace(year=self.start.year - 14, day=1).isoformat()
         self.member.insurance_data = {**FORM, 'birth_date': birth}
         self.member.save(update_fields=['insurance_data'])
