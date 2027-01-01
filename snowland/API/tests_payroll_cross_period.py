@@ -185,6 +185,26 @@ class PayrollCrossPeriodTests(PayrollCrossPeriodSetup, TestCase):
             self.assertEqual(statement.assistance_pay, 0)
             self.assertFalse(statement.lines.filter(line_type='assistance').exists())
 
+    def test_deactivated_service_rule_with_hours_still_requires_a_rule_for_backpay(self):
+        upper = (JANUARY[0], date(2027, 1, 15))
+        lower = (date(2027, 1, 16), JANUARY[1])
+        Booking.objects.filter(pk=self.booking_1.pk).update(date=date(2027, 1, 10))
+        Booking.objects.filter(pk=self.booking_2.pk).update(date=date(2027, 1, 20))
+        EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type='previous_day')
+        original_rule = CoachPayRule.objects.filter(coach=self.coach)
+        original_rule.update(effective_from=date(2027, 1, 9))
+        first_statement = self.publish_before_course_completion(upper)
+        self.assert_awards(first_statement, 0)
+
+        original_rule.update(is_active=False)
+        CoachPayRule.objects.create(coach=self.coach, discipline='snowboard', effective_from=upper[1],
+                                    certification_level='no-assistance', hourly_rate=1200,
+                                    specified_fee=500, assistance_hour_factor=0)
+
+        with self.assertRaisesMessage(ValueError, '裝備協助尚未設定薪資規則（2027-01-09），請先設定時薪'):
+            self.calculate(lower)
+        self.assertFalse(PayrollStatement.objects.filter(coach=self.coach, period_start=lower[0]).exists())
+
     def test_zero_assistance_on_service_day_is_not_paid_after_first_half_is_sent(self):
         upper = (JANUARY[0], date(2027, 1, 15))
         lower = (date(2027, 1, 16), JANUARY[1])

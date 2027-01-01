@@ -2690,6 +2690,28 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(self.pay(self.alpha), (0, 500))
 
+    def test_split_rejects_reanchoring_assistance_when_the_original_service_day_has_no_rule(self):
+        self.set_fees(assistance=True)
+        EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type='previous_day')
+        CoachPayRule.objects.filter(coach=self.alpha).update(
+            effective_from=self.booking.date, assistance_hour_factor=0,
+        )
+        CoachPayRule.objects.create(coach=self.alpha, course_type=self.kind, discipline='snowboard',
+                                    effective_from=self.third.date + timedelta(days=3),
+                                    certification_level='later-assistance', hourly_rate=1000,
+                                    assistance_hour_factor='0.5')
+
+        service_date = self.booking.date - timedelta(days=1)
+        for coach in (self.alpha, self.beta):
+            with self.subTest(coach=coach.name):
+                body = self.preview_body([self.second.pk], coach.pk)
+                body['allocation'] = {'equipment_booking_id': self.second.pk}
+                preview = self.preview(body)
+                self.assertFalse(preview['can_confirm'], preview)
+                blockers = {blocker['code']: blocker['message'] for blocker in preview['blockers']}
+                self.assertIn(f'裝備協助尚未設定薪資規則（{service_date}），請先設定時薪',
+                              blockers['payroll_source_required'])
+
     def test_split_assistance_backpay_requires_a_pay_rule_on_the_original_service_day(self):
         from Coach.payroll import calculate_payroll_statement
 
@@ -2731,6 +2753,41 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
             'net_amount': statement.total_amount, 'rate': '1',
         })
         deadline = max(timezone.localdate(), statement.period_end) + timedelta(days=1)
+        self.assertEqual(publish_statement(statement, deadline).status, 'review')
+
+    def test_split_assistance_publication_reports_the_missing_service_day(self):
+        from Coach.payroll import calculate_payroll_statement
+        from Coach.payroll_review import publish_statement
+
+        lesson_day = date(2027, 1, 10)
+        self.set_fees(assistance=True)
+        EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type='previous_day')
+        self.split(self.third, equipment=self.booking)
+        Booking.objects.filter(pk=self.booking.pk).update(date=lesson_day)
+        Booking.objects.filter(pk=self.second.pk).update(date=date(2027, 1, 20))
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+        statement = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+                                                period_start=date(2027, 1, 16), period_end=date(2027, 1, 31))
+        line = statement.lines.get(line_type='assistance')
+        self.assertEqual(line.total_amount, 500)
+        self.assertIn('charge_key', line.metadata)
+        PayrollStatement.objects.filter(pk=statement.pk).update(settlement_snapshot={
+            'base_amount': statement.total_amount, 'base_net_amount': statement.total_amount,
+            'net_amount': statement.total_amount, 'rate': '1',
+        })
+        original_rule = CoachPayRule.objects.get(coach=self.alpha)
+        CoachPayRule.objects.filter(pk=original_rule.pk).update(is_active=False)
+        CoachPayRule.objects.create(coach=self.alpha, course_type=self.kind, discipline='snowboard',
+                                    effective_from=lesson_day, certification_level='no-assistance',
+                                    hourly_rate=1000, assistance_hour_factor=0)
+
+        deadline = max(timezone.localdate(), statement.period_end) + timedelta(days=1)
+        with self.assertRaisesMessage(ValueError, '裝備協助尚未設定薪資規則（2027-01-09），請先設定時薪'):
+            publish_statement(statement, deadline)
+        statement.refresh_from_db()
+        self.assertEqual(statement.status, 'draft')
+        self.assertEqual(statement.lines.get(pk=line.pk).total_amount, 500)
+        CoachPayRule.objects.filter(pk=original_rule.pk).update(is_active=True)
         self.assertEqual(publish_statement(statement, deadline).status, 'review')
 
     def test_split_same_month_backpay_does_not_pay_when_service_day_has_zero_hours(self):
