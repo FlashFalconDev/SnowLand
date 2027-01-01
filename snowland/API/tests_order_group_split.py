@@ -2897,6 +2897,21 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         with self.assertRaisesMessage(ValueError, '尚未設定薪資規則'):
             self.pay(self.beta)
 
+    def test_split_keeps_original_assistance_lesson_without_original_coachs_service_rule(self):
+        self.set_fees(assistance=True)
+        EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type='previous_day')
+        CoachPayRule.objects.filter(coach=self.alpha).update(effective_from=self.booking.date)
+
+        body = self.preview_body([self.third.pk], self.alpha.pk)
+        body['allocation'] = {'equipment_booking_id': self.booking.pk}
+        preview = self.preview(body)
+        self.assertTrue(preview['can_confirm'], preview)
+
+        moved = self.split(self.booking, equipment=self.booking, coach=self.beta)
+        self.assertEqual(moved.preferred_coach_id, self.beta.pk)
+        self.assertEqual(self.pay(self.alpha), (0, 0))
+        self.assertEqual(self.pay(self.beta), (0, 500))
+
     def test_first_split_checks_the_released_award_when_the_coach_is_unchanged(self):
         self.set_fees(assistance=True)
         CoachPayRule.objects.create(coach=self.alpha, course_type=self.kind, discipline='snowboard',

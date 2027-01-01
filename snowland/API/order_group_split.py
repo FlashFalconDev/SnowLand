@@ -441,14 +441,15 @@ def _check_payroll_partition(group, source, retained, moved, finances, new_coach
     compare_awards = (new_coach and source.preferred_coach_id == new_coach.pk and proposed_rules
                       and all(row.one_time_charge_allocations is None for row in ordered))
     slot = source.equipment_assistance_time_slot
+    reanchored_assistance = slot and equipment_booking_id not in (None, ordered[0].pk)
     original_assistance_rules = []
-    if slot and source.preferred_coach_id and (equipment_booking_id or compare_awards):
+    if reanchored_assistance and source.preferred_coach_id:
         original_assistance_rules = assistance_rules(ordered[:1], source.preferred_coach)
     if compare_awards:
         released = lesson_pay_rules(ordered, new_coach)
         if all(rule is not None and not isinstance(rule, ValueError) for rule in released.values()):
             for kind, label in (('specified', '指定費'), ('assistance', '裝備協助')):
-                if not has_payroll_award(source, kind):
+                if not has_payroll_award(source, kind) or (kind == 'assistance' and not reanchored_assistance):
                     continue
                 candidates = [row for row in ordered if any(
                     entry['kind'] == kind and (kind == 'specified' or 'service' in entry) for entry in payroll[row.pk]
