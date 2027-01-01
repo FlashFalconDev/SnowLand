@@ -9,14 +9,6 @@ from .schedule_publication import TAIPEI
 
 
 TOKYO = ZoneInfo('Asia/Tokyo')
-# These SnowLand booking names identify Japanese ski areas. A bare
-# "canmore" is ambiguous with Alberta and needs a confirmed venue setting.
-SNOWLAND_JAPAN_RESORTS = frozenset({
-    'asahikawasantapresentpark', 'asari', 'canmoreskivillage', 'furano', 'kamui',
-    'kiroro', 'mtracey', 'nisekoannupuri', 'onze', 'pippu', 'rusutsu', 'sahoro',
-    'sapporokokusai', 'teine', 'tomamu', 'hoshinoresorttomamu', 'kamuiskilinks',
-    '二世谷安努普利', '佐幌', '夕張', '富良野', '手稻', '星野度假村', '札幌國際', '留壽都', '神居', '喜樂樂',
-})
 
 
 def course_timezone_settings(client_id):
@@ -28,32 +20,30 @@ def course_timezone_settings(client_id):
     return places if isinstance(places, dict) else {}
 
 
-def _place_timezone(places, scope, place_id):
+def _place_timezone(places, scope, place_id, school_default):
     by_id = places.get(scope)
-    name = by_id.get(str(place_id)) if place_id and isinstance(by_id, dict) else None
+    key = str(place_id)
+    if place_id is None or not isinstance(by_id, dict) or key not in by_id:
+        return None
+    name = by_id[key]
     if isinstance(name, str) and name:
         try:
             return ZoneInfo(name)
         except (ValueError, ZoneInfoNotFoundError):
             pass
-    return None
+    return school_default
 
 
 def course_timezone(reservation, places=None):
     group = reservation.group
+    school_default = TOKYO if group.client.internal_code == 'snowland' else TAIPEI
     if places is None:
         places = course_timezone_settings(group.client_id)
-    configured = (
-        _place_timezone(places, 'resorts', reservation.resort_id)
-        or _place_timezone(places, 'campuses', group.campus_id)
+    return (
+        _place_timezone(places, 'resorts', reservation.resort_id, school_default)
+        or _place_timezone(places, 'campuses', group.campus_id, school_default)
+        or school_default
     )
-    if configured is not None:
-        return configured
-    if group.client.internal_code == 'snowland' and reservation.resort_id:
-        name = ''.join(ch for ch in reservation.resort.name.casefold() if ch.isalnum())
-        if name in SNOWLAND_JAPAN_RESORTS:
-            return TOKYO
-    return TAIPEI
 
 
 def lesson_starts_at(booking, course_zone):
