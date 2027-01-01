@@ -2,7 +2,7 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
-    dependencies = [('Coursekit', '0022_coursetype_admin_display_order')]
+    dependencies = [('Coursekit', '0021_order_usage_rollups')]
 
     operations = [
         migrations.SeparateDatabaseAndState(
