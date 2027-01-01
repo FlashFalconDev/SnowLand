@@ -7598,7 +7598,7 @@ def coach_my_courses(request, client_code):
         preferred_coach=coach,
         group__client=request.tenant,
     ).exclude(status__in=['deleted', 'cancelled']).select_related(
-        'resort', 'course_type__category', 'course_template__course_type__category', 'group__user'
+        'resort', 'course_type__category', 'course_template__course_type__category', 'group__user', 'group__client'
     ).prefetch_related('bookings', 'members').distinct().order_by('-mdt_add')
     qs = _with_current_schedule_payment(qs, 'group_id')
 
@@ -7622,9 +7622,12 @@ def coach_my_courses(request, client_code):
         qs = qs.filter(**booking_date_filter).distinct()
 
     from booking.learning_portal import CONFIRMED_COURSE_STATES
+    now = timezone.now()
+    places = course_timezone_settings(request.tenant.pk)
     items = []
     for r in qs:
         category = reservation_course_category(r, request.tenant.pk)
+        course_zone = course_timezone(r, places)
         items.append({
             'id': r.id,
             'group_id': r.group_id,
@@ -7647,8 +7650,8 @@ def coach_my_courses(request, client_code):
                     'start_time': str(b.start_time),
                     'end_time': str(b.end_time),
                     'is_scheduled': b.is_scheduled,
-                    'album_available': r.status in CONFIRMED_COURSE_STATES and (
-                        b.date < today or (b.date == today and b.end_time <= local_now.time())
+                    'album_available': (
+                        r.status in CONFIRMED_COURSE_STATES and lesson_ends_at(b, course_zone) <= now
                     ),
                 }
                 for b in r.bookings.live().all()

@@ -15,11 +15,12 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from booking.course_timing import ended_sessions
 from booking.insurance_order_sync import lock_order
 from booking.lesson_completion import sealed_lesson_records
 from booking.learning_portal import (
     CONFIRMED_COURSE_STATES, album_asset_payload, bind_profile, coach_history,
-    ended_sessions, place_owner_id, profile_id, profile_options,
+    place_owner_id, profile_id, profile_options,
 )
 from booking.media_files import save_album_upload
 from booking.models import Booking, CourseAlbumAsset, CourseEvaluation, MemberDetail, Reservation
@@ -46,10 +47,9 @@ def coach_bookings(request):
     ).select_related('reservation__preferred_coach', 'reservation__group')
 
 
-def coach_album_bookings(request):
-    return _with_current_schedule_payment(
-        coach_bookings(request).filter(ended_sessions()), 'reservation__group_id',
-    )
+def coach_album_bookings(request, booking_id):
+    bookings = coach_bookings(request).filter(pk=booking_id)
+    return _with_current_schedule_payment(ended_sessions(bookings, request.tenant), 'reservation__group_id')
 
 
 def manager_album_bookings(request):
@@ -131,13 +131,13 @@ class CoachCourseAlbumAPI(PayrollCsrfMixin, APIView):
     parser_classes = [JSONParser, MultiPartParser]
 
     def get(self, request, client_code, booking_id):
-        booking = get_object_or_404(coach_album_bookings(request), pk=booking_id)
+        booking = get_object_or_404(coach_album_bookings(request, booking_id), pk=booking_id)
         enabled = course_album_coach_delete_enabled(request.tenant)
         return album_response(request, booking, lambda asset: enabled and asset.uploaded_by_id == request.user.pk)
 
     @transaction.atomic
     def post(self, request, client_code, booking_id):
-        booking = get_object_or_404(coach_album_bookings(request).select_for_update(), pk=booking_id)
+        booking = get_object_or_404(coach_album_bookings(request, booking_id).select_for_update(), pk=booking_id)
         upload = request.FILES.get('file')
         try:
             asset = save_album_upload(booking, request.user, upload)
@@ -152,7 +152,7 @@ class CoachCourseAlbumAPI(PayrollCsrfMixin, APIView):
 
     @transaction.atomic
     def patch(self, request, client_code, booking_id):
-        booking = get_object_or_404(coach_album_bookings(request).select_for_update(), pk=booking_id)
+        booking = get_object_or_404(coach_album_bookings(request, booking_id).select_for_update(), pk=booking_id)
         if not isinstance(request.data, Mapping):
             return Response({'msg': '相簿標籤資料格式錯誤'}, status=400)
         try:
@@ -173,7 +173,7 @@ class CoachCourseAlbumAPI(PayrollCsrfMixin, APIView):
     def delete(self, request, client_code, booking_id):
         if not course_album_coach_delete_enabled(request.tenant):
             raise PermissionDenied('此學校的相簿附件由管理者刪除')
-        return delete_album_asset(request, coach_album_bookings(request), booking_id)
+        return delete_album_asset(request, coach_album_bookings(request, booking_id), booking_id)
 
 
 class ManagerCourseAlbumAPI(PayrollCsrfMixin, APIView):
