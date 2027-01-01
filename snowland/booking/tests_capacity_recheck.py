@@ -229,7 +229,7 @@ class CapacityRecheckTests(TestCase):
         self.assertFalse(Booking.objects.live().get().is_scheduled)
         self.assertEqual(self.book_coach(coach).data['code'], 'coach_occupied')
 
-    def test_unpublished_assignment_blocks_picker_staff_hold_and_checkout(self):
+    def test_unpublished_assignment_can_be_listed_without_moving_it_for_ordinary_checkout(self):
         self.resort.auto_scheduling_enabled = True
         self.resort.save(update_fields=['auto_scheduling_enabled'])
         coach = self.coach('QA 已排課教練')
@@ -242,14 +242,9 @@ class CapacityRecheckTests(TestCase):
         )
         self.assertTrue(movable_assignments().filter(pk=booking.reservation_id).exists())
         choices = self.coach_choices()
-        self.assertEqual([item['pk'] for item in choices['coach_list']], [other.pk])
-        self.assertIn('占用', choices['unavailable_reason_zh'])
-        slot = Slot(self.private_template, self.day, time(9), time(13))
-        hold_reasons = hold_conflicts(self.client_record, [(slot, self.resort.name, coach.pk)])
-        self.assertEqual([reason.code for reason in hold_reasons], ['coach_occupied'])
-        result = self.book_coach(coach)
-        self.assertEqual(result.status_code, 409, result.data)
-        self.assertEqual(result.data['code'], 'coach_occupied')
+        self.assertCountEqual([item['pk'] for item in choices['coach_list']], [coach.pk, other.pk])
+        self.assertTrue(next(item for item in choices['coach_list'] if item['pk'] == coach.pk)
+                        ['requires_checkout_confirmation'])
         ordinary = deepcopy(self.payload)
         ordinary['cart'][0]['courses'] = [self.lesson]
         result = self.api.post(self.submit_url, ordinary, format='json')

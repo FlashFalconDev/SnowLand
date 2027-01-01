@@ -1333,6 +1333,7 @@ class StaffLinkCapacityHold(models.Model):
     start_time = models.TimeField()
     end_time = models.TimeField()
     expires_at = models.DateTimeField()
+    coach_transfer_until = models.DateTimeField(null=True, blank=True)
     released_at = models.DateTimeField(null=True, blank=True)
     converted_at = models.DateTimeField(null=True, blank=True)
     created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='+', db_constraint=False)
@@ -1341,6 +1342,32 @@ class StaffLinkCapacityHold(models.Model):
         indexes = [models.Index(
             fields=['client', 'course_template', 'date', 'start_time', 'end_time'],
             name='booking_staff_hold_slot_idx',
+        )]
+
+
+class StaffLinkCoachHold(models.Model):
+    capacity_hold = models.ForeignKey(StaffLinkCapacityHold, on_delete=models.CASCADE, db_constraint=False)
+    source_reservation_id = models.PositiveBigIntegerField()
+    source_booking_id = models.PositiveBigIntegerField()
+    source_coach_id = models.PositiveBigIntegerField()
+    source_resort_id = models.PositiveBigIntegerField()
+    source_template_id = models.PositiveBigIntegerField(null=True, blank=True)
+    coach_id = models.PositiveBigIntegerField()
+    date = models.DateField(db_index=True)
+    start_time = models.TimeField()
+    end_time = models.TimeField()
+
+
+class CheckoutSubmission(models.Model):
+    client = models.ForeignKey('Client.Client', on_delete=models.CASCADE, db_constraint=False)
+    user = models.ForeignKey(User, on_delete=models.CASCADE, db_constraint=False)
+    request_id = models.UUIDField()
+    request_digest = models.CharField(max_length=64)
+    response = models.JSONField()
+
+    class Meta:
+        constraints = [models.UniqueConstraint(
+            fields=['client', 'user', 'request_id'], name='booking_checkout_submission_key',
         )]
 
 

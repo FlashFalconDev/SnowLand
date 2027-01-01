@@ -960,12 +960,13 @@ class PaymentConfirmationUpgradeTests(TransactionTestCase):
             group_id=self.group.pk, epoch=9,
         )
 
-        target = ('booking', '0072_merge_d0_and_payment_confirmation')
+        d0_target = ('booking', '0072_merge_d0_and_payment_confirmation')
+        transfer_target = ('booking', '0073_designated_coach_transfers')
         executor = MigrationExecutor(connection)
-        self.assertEqual(executor.loader.graph.leaf_nodes('booking'), [target])
+        self.assertEqual(executor.loader.graph.leaf_nodes('booking'), [transfer_target])
         self.assertEqual(
             [(migration.app_label, migration.name, backwards)
-             for migration, backwards in executor.migration_plan([target])],
+             for migration, backwards in executor.migration_plan([d0_target])],
             [('booking', name, False) for name in (
                 '0061_insurance_extra_day',
                 '0062_reservation_billing_resort',
@@ -975,8 +976,15 @@ class PaymentConfirmationUpgradeTests(TransactionTestCase):
                 '0072_merge_d0_and_payment_confirmation',
             )],
         )
-        new_apps = executor.migrate([target]).apps
-        self.assertEqual(MigrationExecutor(connection).migration_plan([target]), [])
+        executor.migrate([d0_target])
+        executor = MigrationExecutor(connection)
+        self.assertEqual(
+            [(migration.app_label, migration.name, backwards)
+             for migration, backwards in executor.migration_plan([transfer_target])],
+            [(*transfer_target, False)],
+        )
+        new_apps = executor.migrate([transfer_target]).apps
+        self.assertEqual(MigrationExecutor(connection).migration_plan([transfer_target]), [])
         updated = NotificationTemplate.objects.get(pk=template.pk)
         self.assertEqual((updated.subject, updated.body), (template.subject, template.body))
         self.assertTrue(updated.show_order_number)

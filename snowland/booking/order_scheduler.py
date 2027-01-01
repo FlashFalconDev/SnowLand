@@ -122,7 +122,7 @@ def _new_parts(reservations, bookings, check):
     return parts
 
 
-def _occupancy(parts, tenant_id, check):
+def _occupancy(parts, tenant_id, check, *, exclude_staff_link_id=None):
     check()
     dates = {day for part in parts for day in part.days}
     coach_ids = {coach.pk for part in parts for coach in part.coaches}
@@ -133,7 +133,9 @@ def _occupancy(parts, tenant_id, check):
     for coach_id, day, start, end in occupied.iterator():
         check()
         busy[coach_id].append((day, start, end))
-    for coach_id, slot in held_coach_slots(client_id=tenant_id, dates=dates):
+    for coach_id, slot in held_coach_slots(
+        client_id=tenant_id, dates=dates, exclude_staff_link_id=exclude_staff_link_id,
+    ):
         check()
         if coach_id in coach_ids:
             busy[coach_id].append(slot)
@@ -192,66 +194,77 @@ def violates_coach_continuity(entries):
     return len(runs) > 2 or any(len(coaches) > 1 for coaches in by_day.values())
 
 
-def _fixed_coach_entries(group_ids, exclude_reservation_ids=()):
+def _fixed_coach_entries(group_ids, exclude_reservation_ids=(), *, with_reservation=False):
     """同一張訂單裡，不在這次排課範圍、已經有教練的堂次：[(group_id, 日期, 開始時間, 教練id)]。"""
     group_ids = {group_id for group_id in group_ids if group_id is not None}
     if not group_ids:
         return defaultdict(list)
+    fields = ('date', 'start_time', 'end_time', 'reservation__preferred_coach_id')
+    if with_reservation:
+        fields += ('reservation_id',)
     rows = Booking.objects.live().filter(
         reservation__group_id__in=group_ids, reservation__is_deleted=False,
         reservation__preferred_coach__isnull=False, reservation__status__in=ASSIGNED_STATUSES,
         reservation__shared_course_class__isnull=True,
-    ).exclude(reservation_id__in=exclude_reservation_ids).values_list(
-        'reservation__group_id', 'date', 'start_time', 'end_time', 'reservation__preferred_coach_id',
-    )
+    ).exclude(reservation_id__in=exclude_reservation_ids).values_list('reservation__group_id', *fields)
     entries = defaultdict(list)
-    for group_id, day, start, end, coach_id in rows:
-        entries[group_id].append((day, start, end, coach_id))
+    for group_id, *entry in rows:
+        entries[group_id].append(tuple(entry))
     return entries
 
 
-def _solve(parts, tenant_id, check, fixed=None):
+def _solve(parts, tenant_id, check, fixed=None, *, exclude_staff_link_id=None, solution_allowed=None,
+           prepared=None, first_feasible=False):
     """替各單位挑教練。
 
     硬限制（規則 1A）：每張訂單的教練順序最多換一次、同一天同一位；fixed 是同單已排定、不在這次範圍的堂次
     （若它們本身已經違規就不當限制，以免整張單永遠排不進去）。在符合限制的候選裡，依序比較：
     換教練次數、雪場是否同、是否待確認教練、整季公平（#210）、每週負荷。
     """
-    busy = _occupancy(parts, tenant_id, check)
     released_ids = {part.reservation.pk for part in parts}
-    origin_ids = set(live_origins().filter(booking__reservation_id__in=released_ids)
-                     .values_list('booking__reservation_id', flat=True))
-    origin_days = [origin_day_keys(part.reservation, part.bookings) if part.reservation.pk in origin_ids else set()
-                   for part in parts]
+    if prepared is None:
+        busy = _occupancy(parts, tenant_id, check, exclude_staff_link_id=exclude_staff_link_id)
+        origin_ids = set(live_origins().filter(booking__reservation_id__in=released_ids)
+                         .values_list('booking__reservation_id', flat=True))
+        origin_days = [origin_day_keys(part.reservation, part.bookings) if part.reservation.pk in origin_ids else set()
+                       for part in parts]
+    else:
+        busy, origin_days, fixed_origins = prepared
     choices = []
     for index, part in enumerate(parts):
         available = []
         for coach in part.coaches:
             check()
-            if origin_days[index] and conflicting_origin_slots(
-                part.reservation, part.bookings, part.slots, coach.pk, released_reservations=released_ids,
-            ):
-                continue
+            if origin_days[index]:
+                if prepared is None and conflicting_origin_slots(
+                    part.reservation, part.bookings, part.slots, coach.pk, released_reservations=released_ids,
+                ):
+                    continue
+                if prepared is not None and any(fixed_origins[key] - {coach.pk} for key in origin_days[index]):
+                    continue
             if not _has_conflict(part, coach.pk, busy):
                 available.append(coach)
         if not available:
             return None
         choices.append(available)
     check()
-    load = scheduler._weekly_coach_load(
-        {coach.pk for candidates in choices for coach in candidates},
-        {week for part in parts for week in part.minutes},
-        exclude_ids={part.reservation.pk for part in parts},
-    )
-    check()
-    run = defaultdict(list)
-    for part in parts:
-        run[part.reservation.pk].extend(part.bookings)
-    fairness = load_season_fairness(
-        tenant_id, {coach.pk for candidates in choices for coach in candidates}, run,
-        designated_ids={part.reservation.pk for part in parts if part.reservation.is_preferred_coach},
-    )
-    ranks = [fairness.rank(candidates, part.bookings) for part, candidates in zip(parts, choices)]
+    if first_feasible:
+        load = defaultdict(int)
+        ranks = [{coach.pk: (0, 0) for coach in candidates} for candidates in choices]
+    else:
+        load = scheduler._weekly_coach_load(
+            {coach.pk for candidates in choices for coach in candidates},
+            {week for part in parts for week in part.minutes}, exclude_ids=released_ids,
+        )
+        check()
+        run = defaultdict(list)
+        for part in parts:
+            run[part.reservation.pk].extend(part.bookings)
+        fairness = load_season_fairness(
+            tenant_id, {coach.pk for candidates in choices for coach in candidates}, run,
+            designated_ids={part.reservation.pk for part in parts if part.reservation.is_preferred_coach},
+        )
+        ranks = [fairness.rank(candidates, part.bookings) for part, candidates in zip(parts, choices)]
     check()
     pairs = _continuity_pairs(parts)
     order = sorted(range(len(parts)), key=lambda index: len(choices[index]))
@@ -296,7 +309,7 @@ def _solve(parts, tenant_id, check, fixed=None):
         check()
         score = (switches, resort_switches, pending, season, share, workload)
         if best_score is not None:
-            if score >= best_score:
+            if first_feasible or score >= best_score:
                 return
             if score[:5] == best_score[:5]:
                 remaining_cost = sum(min(
@@ -305,6 +318,8 @@ def _solve(parts, tenant_id, check, fixed=None):
                 if workload + remaining_cost >= best_score[5]:
                     return
         if depth == len(order):
+            if solution_allowed is not None and not solution_allowed(assignments):
+                return
             best, best_score = assignments.copy(), score
             return
         index = order[depth]
