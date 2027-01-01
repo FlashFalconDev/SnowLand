@@ -5798,7 +5798,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         version = request.data.get('snapshot_version', default)
         return type(version) is int and version == link.snapshot_version
 
-    def _price_cart(self, link, serializer):
+    def _price_cart(self, link, serializer, *, lock_resorts=True):
         from booking.api_views import PriceCalculationError
         from booking.staff_link_snapshot import staff_cart_price_preview
         from booking.tenant_scope import require_open_booking_resorts
@@ -5807,7 +5807,9 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         campus = serializer.validated_data.get('campus') or (link.campus if link.campus_id else None)
         self._check_cart_coaches(link.client, campus, snapshot)
         try:
-            require_open_booking_resorts((item['resort'] for item in snapshot), client=link.client)
+            require_open_booking_resorts(
+                (item['resort'] for item in snapshot), client=link.client, for_update=lock_resorts,
+            )
             return staff_cart_price_preview(link, snapshot)
         except CoachOutsideEmployment as exc:
             raise ValidationError({'cart_snapshot': outside_employment_message(exc.coach, exc.lesson_dates)}) from exc
@@ -5833,6 +5835,15 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
             except CoachEligibilityError as exc:
                 raise ValidationError({'cart_snapshot': str(exc), 'reason_codes': exc.reason_codes}) from exc
 
+    @action(detail=False, methods=['post'], url_path='preview-new')
+    def preview_new(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        if _campus_ids(request) and serializer.validated_data['campus'].pk not in _campus_ids(request):
+            raise PermissionDenied('不能為其他校區建立訂課連結')
+        _, preview = self._price_cart(StaffBookingLink(client=request.tenant), serializer, lock_resorts=False)
+        return Response(preview)
+
     @action(detail=True, methods=['post'], url_path='preview')
     @transaction.atomic
     def preview(self, request, *args, **kwargs):
@@ -5842,7 +5853,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         serializer = self._edit_serializer(request, link)
         if 'cart_snapshot' not in serializer.validated_data:
             raise ValidationError({'cart_snapshot': '請先為客人選好至少一堂課'})
-        _, preview = self._price_cart(link, serializer)
+        _, preview = self._price_cart(link, serializer, lock_resorts=False)
         return Response(preview)
 
     @transaction.atomic
