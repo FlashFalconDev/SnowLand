@@ -210,7 +210,7 @@ def automatic_payment_confirmation_filter(window_start):
         return ~payment_email
     return ~payment_email | (
         payment_email & Q(
-            created_at__gte=window_start, template__is_active=True,
+            created_at__gte=window_start, scheduled_at__gte=window_start, template__is_active=True,
             payload__payment_confirmed_at_us__gte=payment_confirmation_timestamp(window_start),
         )
     )
@@ -221,27 +221,25 @@ def automatic_order_created_filter(window_start):
     order_email = Q(template__channel='email', template__event='order_created')
     if window_start is None:
         return ~order_email
+    historical_order_email = NotificationDelivery.all_objects.filter(
+        group_id=OuterRef('group_id'),
+        template__event='order_created',
+        template__channel='email',
+        created_at__lt=window_start,
+    )
     return ~order_email | (
         order_email & Q(
-            created_at__gte=window_start, payload__has_key='first_arranged_at_us',
-            group__first_arranged_at__gte=window_start,
-        )
+            created_at__gte=window_start, scheduled_at__gte=window_start,
+            template__is_active=True, payload__has_key='first_arranged_at_us',
+            group__arrangement_tracked=True, group__first_arranged_at__gte=window_start,
+        ) & ~Q(Exists(historical_order_email))
     )
 
 
 class AutomaticEmailSender(EmailOnlySender):
     def _due_status(self):
-        historical_order_email = NotificationDelivery.all_objects.filter(
-            group_id=OuterRef('group_id'),
-            template__event='order_created',
-            template__channel='email',
-            created_at__lt=self.window_start,
-        )
-        order_email = Q(template__event='order_created')
-        first_order_email = Q(created_at__gte=self.window_start) & ~Q(Exists(historical_order_email))
         return (
             super()._due_status()
-            & (~order_email | first_order_email)
             & automatic_payment_confirmation_filter(self.window_start)
             & automatic_order_created_filter(self.window_start)
         )
