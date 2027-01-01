@@ -1,7 +1,7 @@
 """SnowLand insurance eligibility for a learner's effective first lesson."""
 from datetime import date
 
-from django.conf import settings
+from Client.tenant_settings import minor_insurance_first_lesson_date
 
 from .insurance_cutoff import STARTED_STATUSES, insurance_history_exists, insurance_was_submitted
 from .lesson_member_origins import evidence_dates
@@ -10,6 +10,7 @@ from .insurance_identity import insurance_id_ready
 
 RESIDENCY_KEY = 'insurance_residency'
 RESIDENCY_CHOICES = ('resident', 'non_resident')
+_ROLLOUT_DATE_UNSET = object()
 LABELS = {
     'eligible': '符合',
     'under_15': '不投保：未滿 15 歲',
@@ -36,12 +37,11 @@ def _under_15_on(birth_date, lesson_date):
     return age < 15
 
 
-def evaluate_insurance_eligibility(data, lesson_date, processing_status, *, has_history=False):
+def evaluate_insurance_eligibility(data, lesson_date, processing_status, *, has_history=False, first_covered_lesson=None):
     """Evaluate using the Taipei booking date and the learner's civil birth date."""
     if processing_status == 'ineligible':
         return _result('ineligible', 'manual')
     birth_date = _iso_date(data.get('birth_date'))
-    first_covered_lesson = settings.SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE
 
     reason = None
     if data.get(RESIDENCY_KEY) == 'non_resident':
@@ -73,11 +73,13 @@ def insurance_submission_locked(member):
     return insurance_was_submitted(member) or has_protected_insurance(member)
 
 
-def member_insurance_eligibility(member, *, data=None, dates=None):
+def member_insurance_eligibility(member, *, data=None, dates=None, first_covered_lesson=_ROLLOUT_DATE_UNSET):
     """Return the eligibility payload and its reference date for SnowLand members."""
     tenant = member.reservation.group.client
     if tenant.internal_code != 'snowland':
         return None, None
+    if first_covered_lesson is _ROLLOUT_DATE_UNSET:
+        first_covered_lesson = minor_insurance_first_lesson_date(tenant)
     if dates is None:
         dates = evidence_dates(member)
     reference_date = min(dates, default=None)
@@ -85,6 +87,7 @@ def member_insurance_eligibility(member, *, data=None, dates=None):
         (member.insurance_data or {}) if data is None else data,
         reference_date, member.insurance_processing_status,
         has_history=has_protected_insurance(member),
+        first_covered_lesson=first_covered_lesson,
     ), reference_date
 
 

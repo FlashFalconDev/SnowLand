@@ -11,6 +11,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from API import tests_order_amendments as fixtures
+from Client.tests_insurance_rollout_settings import set_minor_insurance_rollout
 from Resorts.models import EquipmentAssistanceTimeSlot, EquipmentPricingTier, PaymentAccount, ResortFee, Resorts
 from booking.assessment import COACH_DRAFT_KEY
 from booking.currency import settlement_summary
@@ -1291,10 +1292,10 @@ class OrderAmendmentConfirmTests(TestCase):
         self.assertNotIn('document_history',str(self.api.get(self.url.split('amendment-quote/')[0]).data))
         self.assertEqual(self.api.get(detail_url,HTTP_X_CAMPUS_ID=str(self.campus_b.pk)).status_code,404)
 
-    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=date(2026, 1, 1))
     def test_moving_insured_learner_before_fifteenth_birthday_rechecks_coverage(self):
         from API.tests_insurance_identity import NATIONAL, document_data
 
+        set_minor_insurance_rollout(self.tenant, date(2026, 1, 1))
         self.member.insurance_data = {**document_data(NATIONAL), 'birth_date': self.day.replace(year=self.day.year - 15).isoformat()}
         self.member.insurance_processing_status = 'insured'
         self.member.insurance_premium_amount = 300
@@ -1384,7 +1385,6 @@ class OrderAmendmentConfirmTests(TestCase):
         self.assertEqual(response.data['insurance_qualification']['reason'], 'eligible')
         return response.data
 
-    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=date(2026, 1, 1))
     def test_rescheduling_an_insured_minor_preserves_ledger_history_and_reissues_idempotently(self):
         from decimal import Decimal
         from API.staff_positions import apply_position_access
@@ -1394,6 +1394,7 @@ class OrderAmendmentConfirmTests(TestCase):
         from Control.models import TenantStaffMembership, TenantStaffPosition
 
         account, original = self.report_insured_minor(with_ledger=True)
+        set_minor_insurance_rollout(self.tenant, date(2026, 1, 1))
         original_day = self.day
         new_day = self.day + timedelta(days=1)
         self.amend_insurance_course_dates(new_day)
@@ -1446,8 +1447,9 @@ class OrderAmendmentConfirmTests(TestCase):
         original_day = self.day
         processing = f'/api/admin/snowland/insurance-records/{self.member.pk}/processing/'
         cutoff = insurance_cutoff_date(self.tenant)
+        set_minor_insurance_rollout(self.tenant, cutoff)
         for moved_day in (cutoff, original_day):
-            with self.subTest(moved_day=moved_day), self.settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=cutoff):
+            with self.subTest(moved_day=moved_day):
                 self.amend_insurance_course_dates(moved_day)
                 self.assert_insurance_rechecking_on(moved_day)
                 done = self.api.post(processing, premium_data(
@@ -1457,8 +1459,8 @@ class OrderAmendmentConfirmTests(TestCase):
                 self.assertEqual(done.status_code, 200, done.data)
                 self.assertEqual(done.data['data']['insurance_qualification']['status'], 'eligible')
 
-    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=date(2026, 1, 1))
     def test_adding_a_lesson_to_an_insured_minor_resets_coverage_for_both_days(self):
+        set_minor_insurance_rollout(self.tenant, date(2026, 1, 1))
         self.report_insured_minor()
         added_day = self.day + timedelta(days=1)
         self.amend_insurance_course_dates(self.day, add_day=added_day)
@@ -1466,8 +1468,8 @@ class OrderAmendmentConfirmTests(TestCase):
         self.assert_insurance_rechecking_on(self.day)
         self.assertEqual(self.member.course_document_revisions.get().snapshot['insurance_processing_status'], 'insured')
 
-    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=date(2026, 1, 1))
     def test_insured_minor_moved_to_fifteenth_birthday_rechecks_coverage(self):
+        set_minor_insurance_rollout(self.tenant, date(2026, 1, 1))
         self.report_insured_minor()
         birthday = self.day + timedelta(days=3)
         self.member.insurance_data['birth_date'] = birthday.replace(year=birthday.year - 15).isoformat()
