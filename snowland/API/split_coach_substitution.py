@@ -18,6 +18,7 @@ from booking.split_history import SPLIT_AUDIT_PREFIX, was_manually_split
 from .manual_notifications import NotificationConflict
 
 ACCEPTED_SUBSTITUTION_STATUSES = ('manually_assigned', 'auto_assigned', 'form_filled')
+SUBSTITUTION_NOTICE_CANCELLED_MESSAGE = '原本的代班通知已取消，需要的話請自行通知客人。'
 
 
 def coach_account_disabled(coach):
@@ -75,7 +76,7 @@ def substitution_notice_message(group, coach, reservation_ids, role):
         f'{day:%Y-%m-%d} {start:%H:%M}–{end:%H:%M}' + (f'　{resort}' if resort else '')
         for day, start, end, resort in lessons
     )
-    closing = ('客人的應付與付款不變，請登入訂單查看。' if role == 'customer'
+    closing = ('更換代班教練不影響費用；訂單金額與付款狀態請登入訂單查看。' if role == 'customer'
                else '請登入教練後台確認課程與接課狀態。')
     return f'訂單 {group.order_number}\n代班教練 {coach.name}\n{schedule}\n\n{closing}'
 

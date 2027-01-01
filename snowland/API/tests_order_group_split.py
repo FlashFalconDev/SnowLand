@@ -6,6 +6,7 @@ from threading import Barrier, Thread
 from unittest.mock import patch
 from uuid import uuid4
 
+from django import forms
 from django.contrib.admin.models import LogEntry
 from django.contrib.auth.models import User
 from django.db import close_old_connections, connection, transaction
@@ -646,7 +647,7 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assertEqual(result.status_code, 200, result.data)
         return Reservation.objects.get(pk=result.data['data']['new_reservation_id'])
 
-    def amend(self, reservation, *, add_lesson=False, remove=(), expected_status=201, **changes):
+    def amendment_confirmation(self, reservation, *, add_lesson=False, remove=(), notify_customer=False, **changes):
         reservation.refresh_from_db()
         lessons = list(reservation.bookings.live().order_by('date', 'start_time'))
         courses = [{'booking_id': row.pk, 'template_id': row.course_template_id or reservation.course_template_id,
@@ -671,10 +672,14 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         draft = {'changes': [{**change, **changes}]}
         preview = self.api.post(self.url + 'amendment-quote/', draft, format='json')
         self.assertEqual(preview.status_code, 200, preview.data)
-        result = self.api.post(self.url + 'amendment-confirm/', {
+        return {
             **draft, 'quote_token': preview.data['data']['quote_token'], 'request_key': str(uuid4()),
-            'reason': 'QA change', 'confirmed': True, 'notify_customer': False,
-        }, format='json')
+            'reason': 'QA change', 'confirmed': True, 'notify_customer': notify_customer,
+        }
+
+    def amend(self, reservation, *, expected_status=201, **changes):
+        result = self.api.post(self.url + 'amendment-confirm/', self.amendment_confirmation(reservation, **changes),
+                               format='json')
         self.assertEqual(result.status_code, expected_status, result.data)
         return result
 
@@ -1626,6 +1631,146 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
             self.assertIn('QA 更新後的教練', body)
         self.assertIn('QA 客服', email_body)
         self.assertNotIn('QA 客服', inbox)
+
+    def test_amendment_releases_held_notice_when_substitute_accepts_directly(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        _, delivery = self.hold_customer_substitution_notice([moved])
+        moved.refresh_from_db()
+        self.assertEqual(moved.status, 'pending_coach_confirmation')
+        self.assertTrue(delivery.payload['substitution_notice']['waiting_for_acceptance'])
+        Coach.objects.filter(pk=self.beta.pk).update(availability_status='active')
+        day = self.second.date + timedelta(days=8)
+
+        with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
+            with self.captureOnCommitCallbacks(execute=True):
+                self.amend(moved, courses=[{
+                    'booking_id': self.second.pk, 'template_id': self.template.pk, 'date': str(day),
+                    'start_time': '10:30', 'end_time': '14:30',
+                }])
+        moved.refresh_from_db()
+        self.assertEqual((moved.preferred_coach_id, moved.status), (self.beta.pk, 'manually_assigned'))
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.status, 'sent')
+        transport.assert_called_once()
+        inbox = NotificationDelivery.objects.get(payload__in_app_mirror_of=delivery.pk)
+        for body in (transport.call_args.args[1], inbox.payload['in_app_body']):
+            self.assertIn(f'{day} 10:30–14:30', body)
+            self.assertNotIn(str(self.second.date), body)
+
+    def save_substitute_in_django_admin(self, reservation, *, inline, **changes):
+        def form_data(form):
+            data = {}
+            for field in form:
+                value = field.value()
+                if isinstance(field.field.widget, forms.FileInput) or value is None:
+                    continue
+                data[field.html_name] = value
+                if field.field.show_hidden_initial:
+                    data[field.html_initial_name] = value
+            return data
+
+        route = 'booking_reservationgroup' if inline else 'booking_reservation'
+        url = reverse(f'admin:{route}_change', args=[self.group.pk if inline else reservation.pk])
+        page = self.client.get(url)
+        self.assertEqual(page.status_code, 200)
+        data = form_data(page.context['adminform'].form)
+        if inline:
+            formset = page.context['inline_admin_formsets'][0].formset
+            for form in [formset.management_form, *formset.forms]:
+                data.update(form_data(form))
+            target = next(form for form in formset.forms if form.instance.pk == reservation.pk)
+            changes = {target.add_prefix(field): value for field, value in changes.items()}
+        response = self.client.post(url, {**data, **changes, '_save': '1'})
+        self.assertEqual(response.status_code, 302, response.context and response.context['errors'])
+
+    def test_django_admin_scheduling_releases_held_notice(self):
+        self.client.force_login(User.objects.create_superuser('qa-schedule-substitute'))
+        for inline in (False, True):
+            with self.subTest(inline=inline), transaction.atomic():
+                self.set_fees()
+                moved = self.split(self.second)
+                _, delivery = self.hold_customer_substitution_notice([moved])
+                moved.refresh_from_db()
+                self.assertEqual(moved.status, 'pending_coach_confirmation')
+                self.assertTrue(delivery.payload['substitution_notice']['waiting_for_acceptance'])
+
+                with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
+                    with self.captureOnCommitCallbacks(execute=True):
+                        self.save_substitute_in_django_admin(moved, inline=inline, status='manually_assigned')
+                moved.refresh_from_db()
+                self.assertEqual((moved.preferred_coach_id, moved.status), (self.beta.pk, 'manually_assigned'))
+                delivery.refresh_from_db()
+                self.assertEqual(delivery.status, 'sent')
+                transport.assert_called_once()
+                self.assertEqual(transport.call_args.args[2], self.actor.email)
+                self.assertEqual(NotificationDelivery.objects.filter(payload__in_app_mirror_of=delivery.pk).count(), 1)
+                transaction.set_rollback(True)
+
+    def test_django_admin_cancels_held_notice_after_status_or_coach_changes(self):
+        self.client.force_login(User.objects.create_superuser('qa-cancel-substitute'))
+        for inline in (False, True):
+            for changes in ({'status': 'cancelled'}, {'status': 'manual_assignment_needed'},
+                            {'preferred_coach': self.alpha.pk}):
+                with self.subTest(inline=inline, changes=changes), transaction.atomic():
+                    self.set_fees()
+                    moved = self.split(self.second)
+                    _, delivery = self.hold_customer_substitution_notice([moved])
+                    with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
+                        with self.captureOnCommitCallbacks(execute=True):
+                            self.save_substitute_in_django_admin(moved, inline=inline, **changes)
+                        transport.assert_not_called()
+                    self.assert_replaced_coach_notice_cancelled(moved, delivery)
+                    transaction.set_rollback(True)
+
+    def test_substitute_notice_does_not_claim_amendment_payment_is_unchanged(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        Reservation.objects.filter(pk=moved.pk).update(
+            discount_amount=1000, total_fee=moved.total_fee - 1000,
+            payment_amount=moved.payment_amount - 1000,
+        )
+        Payment.objects.filter(pk=self.payment.pk).update(DataJSON={'amount': 31000})
+        _, delivery = self.hold_customer_substitution_notice([moved])
+        Coach.objects.filter(pk=self.beta.pk).update(availability_status='active')
+
+        with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
+            with self.captureOnCommitCallbacks(execute=True):
+                result = self.amend(moved, discount_amount=0, notify_customer=True, courses=[{
+                    'booking_id': self.second.pk, 'template_id': self.template.pk,
+                    'date': str(self.second.date + timedelta(days=8)), 'start_time': '09:00', 'end_time': '13:00',
+                }])
+        self.assertEqual(result.data['data']['balance_amount'], 2000)
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.status, 'sent')
+        self.assertEqual(transport.call_count, 2)
+        email_body = next(call.args[1] for call in transport.call_args_list if call.args[0] == delivery.template.subject)
+        inbox = NotificationDelivery.objects.get(payload__in_app_mirror_of=delivery.pk)
+        for body in (email_body, inbox.payload['in_app_body']):
+            self.assertIn('更換代班教練不影響費用；訂單金額與付款狀態請登入訂單查看。', body)
+            self.assertNotIn('應付與付款不變', body)
+
+    def test_amendment_reports_cancelling_held_notice_to_staff(self):
+        self.set_fees()
+        moved = self.split(self.second)
+        _, delivery = self.hold_customer_substitution_notice([moved])
+        changes = {'replacement_coach_id': self.alpha.pk, 'courses': [{
+            'booking_id': self.second.pk, 'template_id': self.template.pk,
+            'date': str(self.second.date + timedelta(days=8)), 'start_time': '09:00', 'end_time': '13:00',
+        }]}
+        warning = '原本的代班通知已取消，需要的話請自行通知客人'
+        payload = self.amendment_confirmation(moved, **changes)
+        url = self.url + 'amendment-confirm/'
+
+        result = self.api.post(url, payload, format='json')
+        self.assertEqual(result.status_code, 201, result.data)
+        self.assert_replaced_coach_notice_cancelled(moved, delivery)
+        self.assertIn(warning, result.data['data']['notice'])
+        repeated = self.api.post(url, payload, format='json')
+        self.assertEqual(repeated.status_code, 200, repeated.data)
+        self.assertIn(warning, repeated.data['data']['notice'])
+        next_course = {**changes['courses'][0], 'date': str(self.second.date + timedelta(days=9))}
+        self.assertNotIn(warning, self.amend(moved, courses=[next_course]).data['data']['notice'])
 
     def test_held_customer_notice_is_reported_in_order_and_delivery_views(self):
         moved = self.split(self.second)
@@ -2711,6 +2856,28 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(self.pay(self.alpha), (0, 500))
 
+    def test_split_rejects_reanchoring_assistance_when_the_original_service_day_has_no_rule(self):
+        self.set_fees(assistance=True)
+        EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type='previous_day')
+        CoachPayRule.objects.filter(coach=self.alpha).update(
+            effective_from=self.booking.date, assistance_hour_factor=0,
+        )
+        CoachPayRule.objects.create(coach=self.alpha, course_type=self.kind, discipline='snowboard',
+                                    effective_from=self.third.date + timedelta(days=3),
+                                    certification_level='later-assistance', hourly_rate=1000,
+                                    assistance_hour_factor='0.5')
+
+        service_date = self.booking.date - timedelta(days=1)
+        for coach in (self.alpha, self.beta):
+            with self.subTest(coach=coach.name):
+                body = self.preview_body([self.second.pk], coach.pk)
+                body['allocation'] = {'equipment_booking_id': self.second.pk}
+                preview = self.preview(body)
+                self.assertFalse(preview['can_confirm'], preview)
+                blockers = {blocker['code']: blocker['message'] for blocker in preview['blockers']}
+                self.assertIn(f'裝備協助尚未設定薪資規則（{service_date}），請先設定時薪',
+                              blockers['payroll_source_required'])
+
     def test_split_assistance_backpay_requires_a_pay_rule_on_the_original_service_day(self):
         from Coach.payroll import calculate_payroll_statement
 
@@ -2728,8 +2895,9 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
                                         period_start=date(2027, 1, 1), period_end=date(2027, 1, 31))
         self.assertFalse(PayrollStatement.objects.filter(coach=self.alpha).exists())
 
-    def test_backpay_for_a_split_group_within_one_month_keeps_the_existing_rate(self):
+    def test_backpay_for_a_split_group_within_one_month_uses_the_service_rate_at_publication(self):
         from Coach.payroll import calculate_payroll_statement
+        from Coach.payroll_review import publish_statement
 
         first_lesson = date(2027, 1, 10)
         self.set_fees(assistance=True)
@@ -2745,7 +2913,68 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         statement = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
                                                 period_start=date(2027, 1, 16), period_end=date(2027, 1, 31))
         line = statement.lines.get(line_type='assistance')
-        self.assertEqual((line.total_amount, line.unit_amount, line.metadata['service_date']), (600, 1200, '2027-01-09'))
+        self.assertEqual((line.total_amount, line.unit_amount, line.metadata['service_date']), (500, 1000, '2027-01-09'))
+        PayrollStatement.objects.filter(pk=statement.pk).update(settlement_snapshot={
+            'base_amount': statement.total_amount, 'base_net_amount': statement.total_amount,
+            'net_amount': statement.total_amount, 'rate': '1',
+        })
+        deadline = max(timezone.localdate(), statement.period_end) + timedelta(days=1)
+        self.assertEqual(publish_statement(statement, deadline).status, 'review')
+
+    def test_split_assistance_publication_reports_the_missing_service_day(self):
+        from Coach.payroll import calculate_payroll_statement
+        from Coach.payroll_review import publish_statement
+
+        lesson_day = date(2027, 1, 10)
+        self.set_fees(assistance=True)
+        EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type='previous_day')
+        self.split(self.third, equipment=self.booking)
+        Booking.objects.filter(pk=self.booking.pk).update(date=lesson_day)
+        Booking.objects.filter(pk=self.second.pk).update(date=date(2027, 1, 20))
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+        statement = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+                                                period_start=date(2027, 1, 16), period_end=date(2027, 1, 31))
+        line = statement.lines.get(line_type='assistance')
+        self.assertEqual(line.total_amount, 500)
+        self.assertIn('charge_key', line.metadata)
+        PayrollStatement.objects.filter(pk=statement.pk).update(settlement_snapshot={
+            'base_amount': statement.total_amount, 'base_net_amount': statement.total_amount,
+            'net_amount': statement.total_amount, 'rate': '1',
+        })
+        original_rule = CoachPayRule.objects.get(coach=self.alpha)
+        CoachPayRule.objects.filter(pk=original_rule.pk).update(is_active=False)
+        CoachPayRule.objects.create(coach=self.alpha, course_type=self.kind, discipline='snowboard',
+                                    effective_from=lesson_day, certification_level='no-assistance',
+                                    hourly_rate=1000, assistance_hour_factor=0)
+
+        deadline = max(timezone.localdate(), statement.period_end) + timedelta(days=1)
+        with self.assertRaisesMessage(ValueError, '裝備協助尚未設定薪資規則（2027-01-09），請先設定時薪'):
+            publish_statement(statement, deadline)
+        statement.refresh_from_db()
+        self.assertEqual(statement.status, 'draft')
+        self.assertEqual(statement.lines.get(pk=line.pk).total_amount, 500)
+        CoachPayRule.objects.filter(pk=original_rule.pk).update(is_active=True)
+        self.assertEqual(publish_statement(statement, deadline).status, 'review')
+
+    def test_split_same_month_backpay_does_not_pay_when_service_day_has_zero_hours(self):
+        from Coach.payroll import calculate_payroll_statement
+
+        first_lesson = date(2027, 1, 10)
+        self.set_fees(assistance=True)
+        EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type='previous_day')
+        self.split(self.third, equipment=self.booking)
+        Booking.objects.filter(pk=self.booking.pk).update(date=first_lesson)
+        Booking.objects.filter(pk=self.second.pk).update(date=date(2027, 1, 20))
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+        CoachPayRule.objects.filter(coach=self.alpha).update(assistance_hour_factor=0)
+        CoachPayRule.objects.create(coach=self.alpha, course_type=self.kind, discipline='snowboard',
+                                    effective_from=first_lesson, certification_level='lesson-day',
+                                    hourly_rate=1200, assistance_hour_factor='0.5')
+
+        statement = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+                                                period_start=date(2027, 1, 16), period_end=date(2027, 1, 31))
+        self.assertEqual(statement.assistance_pay, 0)
+        self.assertFalse(statement.lines.filter(line_type='assistance').exists())
 
     def test_published_assistance_cannot_be_refunded_through_an_amendment(self):
         from Coach.payroll import calculate_payroll_statement
@@ -2833,6 +3062,21 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assertEqual(moved.equipment_assistance_time_slot_id, self.slot.pk)
         with self.assertRaisesMessage(ValueError, '尚未設定薪資規則'):
             self.pay(self.beta)
+
+    def test_split_keeps_original_assistance_lesson_without_original_coachs_service_rule(self):
+        self.set_fees(assistance=True)
+        EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type='previous_day')
+        CoachPayRule.objects.filter(coach=self.alpha).update(effective_from=self.booking.date)
+
+        body = self.preview_body([self.third.pk], self.alpha.pk)
+        body['allocation'] = {'equipment_booking_id': self.booking.pk}
+        preview = self.preview(body)
+        self.assertTrue(preview['can_confirm'], preview)
+
+        moved = self.split(self.booking, equipment=self.booking, coach=self.beta)
+        self.assertEqual(moved.preferred_coach_id, self.beta.pk)
+        self.assertEqual(self.pay(self.alpha), (0, 0))
+        self.assertEqual(self.pay(self.beta), (0, 500))
 
     def test_first_split_checks_the_released_award_when_the_coach_is_unchanged(self):
         self.set_fees(assistance=True)

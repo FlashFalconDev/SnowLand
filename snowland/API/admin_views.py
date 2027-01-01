@@ -3595,7 +3595,9 @@ class OrderAdminViewSet(ModelViewSet):
             else:
                 message = f'已儲存（更新 {changed_count} 筆資料）'
             if notice_cancelled:
-                message += '。原本的代班通知已取消，需要的話請自行通知客人。'
+                from .split_coach_substitution import SUBSTITUTION_NOTICE_CANCELLED_MESSAGE
+
+                message += '。' + SUBSTITUTION_NOTICE_CANCELLED_MESSAGE
             return save_response(message)
 
         elif action == 'schedule':

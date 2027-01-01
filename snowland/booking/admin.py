@@ -3,6 +3,7 @@ import hashlib
 from django import forms
 from django.contrib import admin
 from django.db.models import FileField
+from django.forms.models import BaseInlineFormSet
 
 from Coach.employment import is_employed_on, outside_employment_message
 from Coach.models import Coach, PayrollLine
@@ -94,6 +95,13 @@ class ArchivedOrderAdmin(admin.ModelAdmin):
         return super().get_fields(request, obj)
 
 
+def _settle_admin_substitution_notices(group, changed_rows):
+    from API.split_coach_substitution import settle_waiting_substitution_notices
+
+    if any({'status', 'preferred_coach'}.intersection(fields) for _, fields in changed_rows):
+        settle_waiting_substitution_notices(group)
+
+
 def _require_unlocked_payroll(**lesson_scope):
     if PayrollLine.all_objects.filter(**lesson_scope).exclude(
         statement__status='draft', statement__is_deleted=False,
@@ -104,11 +112,11 @@ def _require_unlocked_payroll(**lesson_scope):
 class CoachAssignmentForm(forms.ModelForm):
     def clean_status(self):
         status = self.cleaned_data['status']
-        if self.instance.pk and status != 'completed':
-            # Payroll calculation, publication, and withdrawal share this tenant lock.
+        if self.instance.pk and (status != 'completed' or 'status' in self.changed_data):
+            # Payroll and the notice recheck share the tenant and order locks.
             # This form writes the whole row, so compare with the locked row even when status looks unchanged.
             lock_reservations([self.instance])
-            if Reservation.all_objects.filter(pk=self.instance.pk, status='completed').exists():
+            if status != 'completed' and Reservation.all_objects.filter(pk=self.instance.pk, status='completed').exists():
                 _require_unlocked_payroll(booking__reservation_id=self.instance.pk)
         return status
 
@@ -145,9 +153,18 @@ class CoachAssignmentForm(forms.ModelForm):
 
 
 
+class ReservationInlineFormSet(BaseInlineFormSet):
+    def save(self, commit=True):
+        saved = super().save(commit=commit)
+        if commit:
+            _settle_admin_substitution_notices(self.instance, self.changed_objects)
+        return saved
+
+
 class ReservationInline(admin.TabularInline):
     model = Reservation
     form = CoachAssignmentForm
+    formset = ReservationInlineFormSet
     extra = 0
     fields = ['group', 'course_type', 'status', 'preferred_coach']
     can_delete = False
@@ -220,6 +237,11 @@ class ReservationAdminForm(CoachAssignmentForm):
 
 class ReservationAdmin(ArchivedOrderAdmin):
     form = ReservationAdminForm
+
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        if change:
+            _settle_admin_substitution_notices(obj.group, [(obj, form.changed_data)])
 
 
 class BookingAdmin(ArchivedOrderAdmin):

@@ -34,6 +34,7 @@ from .order_amendments import (
     AmendmentQuoteInput, amendment_digest, amendment_state, booking_schedule_changed,
     check_amendment_capacity, quote_order_amendment, split_purchase_locked, validate_split_amendment,
 )
+from .split_coach_substitution import SUBSTITUTION_NOTICE_CANCELLED_MESSAGE, settle_waiting_substitution_notices
 
 
 class AmendmentConfirmInput(AmendmentQuoteInput):
@@ -57,6 +58,9 @@ def amendment_summary(row,duplicate=False,include_fee_backfill=True,*,include_eq
     adjustment_details = row.revision.snapshot.get('adjustment_details')
     if adjustment_details and adjustment_details.get('insurance_review_required'):
         document_notice += ' 此組有預付保費扣款，請另核對保險預付帳本。'
+    notice = '訂單修改已留底；通知狀態另列，系統沒有執行收款或退款。' + document_notice
+    if row.before_snapshot.get('customer_notice_cancelled'):
+        notice += ' ' + SUBSTITUTION_NOTICE_CANCELLED_MESSAGE
     return {**({'settlement':row.currency_snapshot} if row.currency_snapshot else {}),'id':row.pk,'version':row.revision.version,'previous_total':row.previous_total,'new_total':row.new_total,
         'difference_amount':row.difference_amount,'balance_amount':row.balance_amount,'status':row.status,
         'preserved_balances':preserved_balances,'resort_changes':row.before_snapshot.get('resort_changes',[]),
@@ -65,7 +69,7 @@ def amendment_summary(row,duplicate=False,include_fee_backfill=True,*,include_eq
         **({AUDIT: row.before_snapshot[AUDIT]} if include_equipment_coverage and row.before_snapshot.get(AUDIT) else {}),
         **({'adjustment_details': adjustment_details} if adjustment_details else {}),
         'notification_status':notice_receipt(row)['email'],'notification':notice_receipt(row),
-        'notice':'訂單修改已留底；通知狀態另列，系統沒有執行收款或退款。'+document_notice}
+        'notice':notice}
 
 
 def _load_quote_token(group,data,actor):
@@ -506,6 +510,8 @@ def confirm_order_amendment(request,group_id,data,scope, *, lesson_fee_scope=Non
         }
     revision=record_order_revision(group,user=request.user,change_type='modify',reason=data['reason'],
                                    previous_total=quote['previous_total'],adjustment_details=adjustment_details)
+    if settle_waiting_substitution_notices(group):
+        before['customer_notice_cancelled'] = True
     for booking, source_ids in added_lesson_sources:
         create_added_lesson_origins(revision, booking, source_ids)
     notify_customer = data.get('notify_customer', False)
