@@ -3,12 +3,13 @@ from datetime import date, datetime, time, timedelta, timezone as datetime_timez
 from io import StringIO
 from unittest.mock import patch
 
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
 from API.tests_insurance_identity import ADMIN_URL, MEMBER_URL, NATIONAL, NEW_RESIDENT, InsuranceIdentityFixtures, document_data
 from API.tests_insurance_ledger import premium_data
 from Client.models import Client, SiteContent
+from Client.tests_insurance_rollout_settings import set_minor_insurance_rollout
 from booking.insurance_cutoff import INSURANCE_EVER_SUBMITTED, INSURANCE_INTAKE_STARTED, insurance_cutoff_date
 from booking.insurance_eligibility import evaluate_insurance_eligibility, member_insurance_eligibility
 from booking.insurance_ledger import append_entry
@@ -19,7 +20,6 @@ ROLLOUT_DATE = date(2027, 1, 2)
 
 
 class InsuranceQualificationTests(SimpleTestCase):
-    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=date(2027, 4, 1))
     def test_fifteenth_birthday_and_leap_day_considered_on_the_lesson_date(self):
         for birth, lesson, expected in (
             ('2011-12-08', date(2026, 12, 7), 'under_15'),
@@ -29,11 +29,13 @@ class InsuranceQualificationTests(SimpleTestCase):
         ):
             with self.subTest(birth=birth, lesson=lesson):
                 data = {**document_data(NATIONAL), 'birth_date': birth}
-                self.assertEqual(evaluate_insurance_eligibility(data, lesson, 'pending')['reason'], expected)
-                with self.settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=lesson):
-                    self.assertEqual(evaluate_insurance_eligibility(data, lesson, 'pending')['reason'], 'eligible')
+                self.assertEqual(evaluate_insurance_eligibility(
+                    data, lesson, 'pending', first_covered_lesson=date(2027, 4, 1),
+                )['reason'], expected)
+                self.assertEqual(evaluate_insurance_eligibility(
+                    data, lesson, 'pending', first_covered_lesson=lesson,
+                )['reason'], 'eligible')
 
-    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=None)
     def test_disabled_minor_rollout_keeps_previous_eligibility_rules(self):
         lesson = date(2027, 2, 1)
         minor = {'birth_date': '2013-01-01', **document_data(NATIONAL)}
@@ -80,8 +82,8 @@ class InsuranceQualificationApiTests(InsuranceIdentityFixtures, TestCase):
             with self.subTest(utc=utc), patch('django.utils.timezone.now', return_value=utc):
                 self.assertEqual(insurance_cutoff_date(self.tenant), expected)
 
-    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=ROLLOUT_DATE)
     def test_rollout_uses_the_first_live_lesson_and_does_not_backfill_legacy_rows(self):
+        set_minor_insurance_rollout(self.tenant, ROLLOUT_DATE)
         before = ROLLOUT_DATE - timedelta(days=1)
         after = ROLLOUT_DATE + timedelta(days=7)
         cases = (
@@ -160,21 +162,21 @@ class InsuranceQualificationApiTests(InsuranceIdentityFixtures, TestCase):
             ), format='json')
             self.assertEqual(sent.status_code, 200, sent.data)
 
-    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=ROLLOUT_DATE)
     def test_completed_adult_remains_on_roster_and_can_process_at_cutoff(self):
+        set_minor_insurance_rollout(self.tenant, ROLLOUT_DATE)
         self.assert_completed_form_still_processes_at_cutoff(30, 'pending')
 
-    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=ROLLOUT_DATE)
     def test_completed_minor_remains_on_roster_and_can_process_at_cutoff(self):
+        set_minor_insurance_rollout(self.tenant, ROLLOUT_DATE)
         self.assert_completed_form_still_processes_at_cutoff(14, 'pending')
 
-    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=ROLLOUT_DATE)
     def test_minor_already_checking_remains_on_roster_and_can_process_at_cutoff(self):
+        set_minor_insurance_rollout(self.tenant, ROLLOUT_DATE)
         self.assert_completed_form_still_processes_at_cutoff(14, 'checking')
 
-    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=ROLLOUT_DATE)
     @patch('django.utils.timezone.now', return_value=datetime(2027, 1, 8, tzinfo=datetime_timezone.utc))
     def test_overdue_unfilled_minor_is_listed_as_missing_like_an_adult(self, _now):
+        set_minor_insurance_rollout(self.tenant, ROLLOUT_DATE)
         day = self.lesson(-3).date
         self.member.insurance_data = {'full_name': 'QA Minor', 'birth_date': '2013-01-01'}
         self.member.save(update_fields=['insurance_data'])
@@ -190,9 +192,9 @@ class InsuranceQualificationApiTests(InsuranceIdentityFixtures, TestCase):
         self.assertEqual(processing.status_code, 400, processing.data)
         self.assertIn('截止', processing.data['msg'])
 
-    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=ROLLOUT_DATE)
     @patch('django.utils.timezone.now', return_value=datetime(2027, 1, 1, tzinfo=datetime_timezone.utc))
     def test_minor_with_old_intake_trace_is_not_reminded_before_rollout(self, _now):
+        set_minor_insurance_rollout(self.tenant, ROLLOUT_DATE)
         self.owner.email = 'qa-owner@example.test'
         self.owner.save(update_fields=['email'])
         self.member.pre_course_answers = {INSURANCE_INTAKE_STARTED: True}
@@ -221,9 +223,9 @@ class InsuranceQualificationApiTests(InsuranceIdentityFixtures, TestCase):
             'waiver_signer_role': 'guardian', 'guardian_name': 'QA guardian',
             'guardian_relationship': 'QA parent', 'guardian_id_number': NATIONAL[1],
         }
-        with self.settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=day):
-            partial = self.save(fields)
-            saved = self.save({**fields, **document_data(NEW_RESIDENT), 'insurance_residency': 'resident'})
+        set_minor_insurance_rollout(self.tenant, day)
+        partial = self.save(fields)
+        saved = self.save({**fields, **document_data(NEW_RESIDENT), 'insurance_residency': 'resident'})
         self.assertEqual(partial.status_code, 200, partial.data)
         self.assertFalse(partial.data['insurance_completed'])
         self.assertEqual(saved.status_code, 200, saved.data)
@@ -245,9 +247,9 @@ class InsuranceQualificationApiTests(InsuranceIdentityFixtures, TestCase):
         self.member.refresh_from_db()
         self.assertIsNone(self.member.insurance_completed_at)
 
-    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=ROLLOUT_DATE)
     @patch('django.utils.timezone.now', return_value=datetime(2027, 1, 2, tzinfo=datetime_timezone.utc))
     def test_reference_date_uses_earliest_live_lesson_including_past_days(self, _now):
+        set_minor_insurance_rollout(self.tenant, ROLLOUT_DATE)
         early = self.lesson(-3)
         later = self.lesson()
         self.lesson(-6, is_deleted=True)
@@ -260,15 +262,15 @@ class InsuranceQualificationApiTests(InsuranceIdentityFixtures, TestCase):
         early.save(update_fields=['is_deleted'])
         self.assertEqual(self.form()['insurance_eligibility']['reason'], 'residency_unknown')
 
-    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=ROLLOUT_DATE)
     @patch('django.utils.timezone.now', return_value=datetime(2027, 1, 12, tzinfo=datetime_timezone.utc))
     def test_legacy_minor_returned_from_processing_stays_out_of_roster(self, _now):
+        set_minor_insurance_rollout(self.tenant, ROLLOUT_DATE)
         day, fields = ROLLOUT_DATE - timedelta(days=1), {'birth_date': '2013-01-01', **document_data(NATIONAL)}
         self.assert_returned_row_excluded(day, fields, 'under_15')
 
-    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=ROLLOUT_DATE)
     @patch('django.utils.timezone.now', return_value=datetime(2027, 1, 12, tzinfo=datetime_timezone.utc))
     def test_nonresident_returned_from_processing_stays_out_of_roster(self, _now):
+        set_minor_insurance_rollout(self.tenant, ROLLOUT_DATE)
         day = ROLLOUT_DATE + timedelta(days=20)
         self.assert_returned_row_excluded(day, {'insurance_residency': 'non_resident'}, 'non_resident')
 
@@ -398,10 +400,10 @@ class InsuranceQualificationApiTests(InsuranceIdentityFixtures, TestCase):
         visible = {'QA eligible': '符合', 'QA underage': '待核對', 'QA review': '待核對', 'QA historical': '待核對'}
         excluded = {'QA nonresident': '不投保：非台灣居民', 'QA manual': '不投保：人工標記'}
         filters = {'include_ineligible': '1', 'processing_status': 'ineligible', 'page_size': 100}
-        with self.settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=lesson.date):
-            self.assertEqual(rows('0'), visible)
-            self.assertEqual(rows('1'), {**visible, **excluded})
-            records = self.admin.get(ADMIN_URL, filters).data['data']['list']
+        set_minor_insurance_rollout(self.tenant, lesson.date)
+        self.assertEqual(rows('0'), visible)
+        self.assertEqual(rows('1'), {**visible, **excluded})
+        records = self.admin.get(ADMIN_URL, filters).data['data']['list']
         self.assertEqual({row['member_name']: row['insurance_qualification']['label'] for row in records}, excluded)
 
     def test_admin_operations_and_reminders_obey_eligibility(self):
@@ -432,6 +434,8 @@ class InsuranceQualificationApiTests(InsuranceIdentityFixtures, TestCase):
     def test_other_tenant_ignores_the_new_residency_field(self):
         self.member.reservation.group.client = Client.objects.create(name='QA Other', internal_code='qa-other')
         self.member.reservation.group.save(update_fields=['client'])
+        set_minor_insurance_rollout(self.tenant, ROLLOUT_DATE)
+        set_minor_insurance_rollout(self.member.reservation.group.client, ROLLOUT_DATE)
         self.lesson()
         url = MEMBER_URL.replace('/snowland/', '/qa-other/')
         data = self.member_payload({'insurance_residency': 'non_resident', 'id_number': 'QA LEGACY'})
@@ -444,3 +448,16 @@ class InsuranceQualificationApiTests(InsuranceIdentityFixtures, TestCase):
         self.assertEqual(form['insurance_data']['id_number'], 'QA LEGACY')
         self.member.refresh_from_db()
         self.assertEqual(member_insurance_eligibility(self.member), (None, None))
+
+    def test_blank_or_invalid_rollout_is_closed_on_the_member_page(self):
+        lesson = self.lesson()
+        self.member.insurance_data = {
+            **document_data(NATIONAL),
+            'birth_date': lesson.date.replace(year=lesson.date.year - 14, day=1).isoformat(),
+        }
+        self.member.save(update_fields=['insurance_data'])
+        for value in ('', '2027-02-30', lesson.date.isoformat()):
+            with self.subTest(value=value):
+                set_minor_insurance_rollout(self.tenant, value)
+                reason = 'eligible' if value == lesson.date.isoformat() else 'under_15'
+                self.assertEqual(self.form()['insurance_eligibility']['reason'], reason)

@@ -2548,10 +2548,18 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
 
         return pending_notice(obj)
 
+    @cached_property
+    def _minor_insurance_first_lesson_date(self):
+        from Client.tenant_settings import minor_insurance_first_lesson_date
+
+        return minor_insurance_first_lesson_date(getattr(self.context.get('request'), 'tenant', None))
+
     def get_insurance_qualification(self, obj, *, dates=None):
         from booking.insurance_eligibility import member_insurance_eligibility
 
-        return member_insurance_eligibility(obj, dates=dates)[0]
+        return member_insurance_eligibility(
+            obj, dates=dates, first_covered_lesson=self._minor_insurance_first_lesson_date,
+        )[0]
 
     def get_insurance_id_needs_review(self, obj):
         return self.context['request'].tenant.internal_code == 'snowland' and not insurance_id_ready(obj.insurance_data)
