@@ -12,7 +12,8 @@ function SkiResortsPage({ title = "雪場攻略", initialActiveSlug }) {
   const {t} = useSiteLocale();
   const { items: resortItems, isLoading: resortsLoading, error: resortsError } = useSiteContent('course.resorts');
   const { items: articleItems } = useSiteContent('guides.articles');
-  const skiResorts = resortItems.map(siteContentToResort);
+  const resortDetails = useSiteContent('course.resort-pages');
+  const skiResorts = resortItems.map(item => siteContentToResort(item, resortDetails));
   const guidesArticles = articleItems.map(siteContentToArticle);
   const categoryBadgeStyles = {
     "滑雪初心者": "bg-[var(--tag-beginner-bg)] text-[var(--tag-beginner-text)]",

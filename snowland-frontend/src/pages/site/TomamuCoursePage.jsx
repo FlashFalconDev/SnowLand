@@ -23,13 +23,14 @@ function TomamuCoursePage() {
   const bookingUrl = useSiteLink('/booking');
   const { items: resortItems } = useSiteContent('course.resorts');
   const { pricing, isStale: pricingStale, isLoading: pricingLoading, error: pricingError } = useCoursePricing('tomamu');
-  const skiResorts = resortItems.map(siteContentToResort);
-  const resortNavigation = skiResorts;
+  const resortDetails = useSiteContent('course.resort-pages');
+  const skiResorts = resortItems.map(item => siteContentToResort(item, resortDetails));
+  const resortNavigation = skiResorts.filter(item => item.detailRoute);
   const resortCount = resortNavigation.length;
   const resortIndex = resortNavigation.findIndex((resort) => resort.slug === "tomamu");
   const activeResortIndex = resortIndex >= 0 ? resortIndex : 0;
-  const previousResort = resortCount ? resortNavigation[(activeResortIndex - 1 + resortCount) % resortCount] : null;
-  const nextResort = resortCount ? resortNavigation[(activeResortIndex + 1) % resortCount] : null;
+  const previousResort = resortCount > 1 ? resortNavigation[(activeResortIndex - 1 + resortCount) % resortCount] : null;
+  const nextResort = resortCount > 1 ? resortNavigation[(activeResortIndex + 1) % resortCount] : null;
   const tomamuResort = useMemo(
     () => skiResorts.find((resort) => resort.slug === "tomamu"),
     [skiResorts]
@@ -405,7 +406,7 @@ function TomamuCoursePage() {
           {previousResort && nextResort && (
             <>
               <SiteLink
-                to={previousResort.route}
+                to={previousResort.detailRoute}
                 className={`group absolute bottom-6 left-6 z-20 flex flex-col items-center gap-2 text-white/80 transition-all duration-300 ${
                   isHeroActive
                     ? "opacity-100 translate-x-0"
@@ -431,7 +432,7 @@ function TomamuCoursePage() {
                 </span>
               </SiteLink>
               <SiteLink
-                to={nextResort.route}
+                to={nextResort.detailRoute}
                 className={`group absolute bottom-6 right-6 z-20 flex flex-col items-center gap-2 text-white/80 transition-all duration-300 ${
                   isHeroActive
                     ? "opacity-100 translate-x-0"
