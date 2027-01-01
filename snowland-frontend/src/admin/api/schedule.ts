@@ -206,6 +206,7 @@ export interface CoachWorkloadReport {
   until_today?: boolean
   /** 排課用的季（今天所在的季，季外時為下一季）與時數差距帶 */
   scheduling_season?: { start: string; end: string; band_hours: number }
+  can_export_resort_daily?: boolean
   scheduling_metrics?: { source: 'checkout' | 'console' | 'rejection'; run_count: number; average_ms: number | null }[]
 }
 

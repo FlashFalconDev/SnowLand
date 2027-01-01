@@ -54,7 +54,7 @@ from Client.tenant_settings import (
 from .payroll_security import PayrollCsrfMixin
 from . import referral_fees
 from .coach_workload import (
-    coach_workload, coach_workload_lessons, photography_booking_filter, resort_daily, workload_resorts,
+    coach_workload, coach_workload_lessons, photography_booking_filter, resort_daily, workload_lessons, workload_resorts,
 )
 from .order_scheduling import (
     PaymentReopenConflict, console_schedule_choices, deferred_import_designation, designated_coach_assignment,
@@ -6266,11 +6266,22 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
         })
 
     def _coach_workload_scope(self, request):
-        if not request.user.is_superuser:
-            raise PermissionDenied('只有最大管理員可以查看教練排課統計')
+        if request.user.is_superuser:
+            return self._report_scope(request)
+        profile = request.tenant_staff_profile
+        if profile.role not in ('hq_admin', 'campus_principal', 'campus_manager'):
+            raise PermissionDenied('只有總部與校區主管可以查看教練排課統計')
+        if profile.role != 'hq_admin' and request.can_view_all_campuses:
+            # Older all-campus assignments must not widen a campus supervisor's report.
+            campus_ids = list(profile.campuses.filter(
+                client=request.tenant, is_active=True, pk__in=_campus_ids(request),
+            ).values_list('pk', flat=True))
+            if not campus_ids:
+                raise PermissionDenied('沒有這個校區的教練排課統計權限')
+            return self._report_scope(request, campus_ids=campus_ids)
         return self._report_scope(request)
 
-    def _report_scope(self, request):
+    def _report_scope(self, request, *, campus_ids=None):
         """Date range (<= 366 days), campus scope and optional resort for lesson reports."""
         start, end = _query_date_bounds(request)
         if not start or not end or (end - start).days >= 366:
@@ -6278,8 +6289,8 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
         until_today = request.query_params.get('until_today', '').lower() in ('1', 'true')
         if until_today:
             end = min(end, timezone.localdate(timezone=ZoneInfo('Asia/Taipei')))
-        campus_ids = (None if request.can_view_all_campuses and request.selected_campus_id is None
-                      else _campus_ids(request))
+        if campus_ids is None and (not request.can_view_all_campuses or request.selected_campus_id is not None):
+            campus_ids = _campus_ids(request)
         resort = None
         resort_id = request.query_params.get('resort_id')
         if resort_id:
@@ -6292,13 +6303,18 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
     @action(detail=False, methods=['get'], url_path='coach-workload')
     def coach_workload_report(self, request, *args, **kwargs):
         scope, until_today = self._coach_workload_scope(request)
+        tenant_wide_access = _is_headquarters(request)
         report = coach_workload(
             tenant=request.tenant, **scope,
             schedule_statuses=SCHEDULED_RESERVATION_STATUSES,
-            can_view_settings=True,
+            can_view_settings=tenant_wide_access,
         )
         report['until_today'] = until_today
-        report['scheduling_metrics'] = scheduling_metrics(request.tenant, scope['start'], scope['end'])
+        report['can_export_resort_daily'] = tenant_wide_access and user_has_admin_permission(
+            request.user, 'analytics', request.tenant,
+        )
+        if tenant_wide_access:
+            report['scheduling_metrics'] = scheduling_metrics(request.tenant, scope['start'], scope['end'])
         return Response({'code': 200, 'msg': 'OK', 'data': report})
 
     @action(detail=False, methods=['get'], url_path='resort-daily', permission_classes=[IsTenantAnalyticsManager])
@@ -6332,7 +6348,13 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
     @action(detail=False, methods=['get'], url_path=r'coach-workload/(?P<coach_id>\d{1,19})/lessons')
     def coach_workload_lessons_report(self, request, coach_id=None, *args, **kwargs):
         scope, until_today = self._coach_workload_scope(request)
-        coach = Coach.objects.filter(client=request.tenant, pk=int(coach_id)).first()
+        coaches = Coach.objects.filter(client=request.tenant, pk=int(coach_id))
+        if not request.user.is_superuser and scope['campus_ids'] is not None:
+            visible_lessons = workload_lessons(
+                tenant=request.tenant, **scope, schedule_statuses=SCHEDULED_RESERVATION_STATUSES,
+            ).values('reservation__preferred_coach_id')
+            coaches = coaches.filter(Q(campuses__pk__in=scope['campus_ids']) | Q(pk__in=visible_lessons))
+        coach = coaches.first()
         if coach is None:
             raise NotFound('找不到這位教練')
         report = coach_workload_lessons(

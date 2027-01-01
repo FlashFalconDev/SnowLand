@@ -283,7 +283,7 @@ export default function CoachWorkloadPanel() {
         <button type="submit" className="min-h-11 self-end rounded-lg bg-violet-700 px-4 text-sm font-semibold text-white hover:bg-violet-800">查詢統計</button>
       </form>
       {formError && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{formError}</p>}
-      <ResortDailyExport resorts={resorts} initial={{ start: month.first, end: month.last }} />
+      {data?.can_export_resort_daily && <ResortDailyExport resorts={resorts} initial={{ start: month.first, end: month.last }} />}
       {report.isFetching && <p role="status" className="text-sm text-gray-600 dark:text-gray-300">正在查詢排課統計…</p>}
       {report.isError && <p role="alert" className="text-sm text-red-700 dark:text-red-300">無法載入排課統計，請確認校區權限或重試。</p>}
       {data?.scheduling_metrics && !report.isError && <section aria-labelledby="scheduling-metrics-title" className="rounded-lg bg-gray-50 p-3 text-sm dark:bg-gray-900">
