@@ -206,8 +206,8 @@ def _amend_specified(reservation, old, records, by_origin, item, order_bookings,
             destinations.extend(pk for pk in records if pk not in old and pk not in destinations)
         remembered = {entry['key']: entry for _, entry in members}
         key = known_keys.get((origin, coach_id))
-        if preserve_specified_keys:
-            # A substitute takes over the original award; a split order cannot buy another one.
+        if preserve_specified_keys or coach_id is None:
+            # A retained fee still pays the assigned coach after a substitution or removal of the designation.
             key = next((entry['key'] for _, entry in members if not entry.get('inactive')), key)
         if coach_id and key is None:
             key = f'{reservation.group_id}:specified:{origin}:{coach_id}'

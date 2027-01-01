@@ -525,6 +525,13 @@ def _coach_availability(reservation, courses, change, course_coach_id, *, langua
             'candidates': [{'id': coach.pk, 'name': coach.name} for coach in candidates], **conflict_details}
 
 
+def _split_sibling_paid_designation(group, reservation):
+    """After a split, zero here may only mean the fee was recorded on another group's lesson."""
+    return split_purchase_locked(group) and group.reservations.live().filter(
+        is_preferred_coach=True, coach_fee__gt=0,
+    ).exclude(pk=reservation.pk).exclude(status__in=('cancelled', 'deleted')).exists()
+
+
 def _zero_designation_can_charge(reservation, bookings, *, imported, fee_history_imported):
     from booking.lesson_coach_fees import recorded_lesson_fees, snapshot_has_decision
 
@@ -761,6 +768,7 @@ def _quote_item(group, reservation, change, *, actor, imported, fee_history_impo
     keep_zero_designation = (
         not moving and specified and not coach_changed and reservation.is_preferred_coach
         and reservation.preferred_coach_id == coach_id and reservation.coach_fee == 0
+        and not _split_sibling_paid_designation(group, reservation)
         and not any((row.fee_snapshot or {}).get(ORIGINAL_COACH_FEE_SHIFT) for row in existing.values())
     )
     waiver_decisions = [

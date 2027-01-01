@@ -843,19 +843,84 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assertEqual(prices.status_code, 200, prices.data)
         self.assertEqual(prices.data['data']['coaches'], {})
 
-    def test_marked_addon_keeps_original_zero_designation_before_and_after_splitting(self):
-        self.set_fees(designated=True)
-        Reservation.objects.filter(pk=self.reservation.pk).update(addon_fee=1200, total_fee=31200, payment_amount=31200)
-        Payment.objects.filter(pk=self.payment.pk).update(DataJSON={'amount': 31200, 'import_fingerprint': 'QA-coverage'})
-        for row in (self.booking, self.second, self.third):
+    def set_imported_designation(self, fees, *, addon=0):
+        self.set_fees(fees, designated=True)
+        total = 30000 + sum(fees) + addon
+        Reservation.objects.filter(pk=self.reservation.pk).update(addon_fee=addon, total_fee=total, payment_amount=total)
+        Payment.objects.filter(pk=self.payment.pk).update(DataJSON={'amount': total, 'import_fingerprint': 'QA-coverage'})
+        for row, fee in zip((self.booking, self.second, self.third), fees):
             Booking.objects.filter(pk=row.pk).update(fee_snapshot={
-                'course': 10000, 'coach': 0, 'coach_fee_known': True, 'addon': 1200 if row == self.booking else None,
+                'course': 10000, 'coach': fee, 'coach_fee_known': True, 'addon': addon if row == self.booking else None,
             })
-        self.amend(self.reservation, equipment='purchaseAssistanceTime', equipment_assistance_time_slot_id=self.slot.pk,
-                   original_equipment_coverage={
-                       'booking_id': self.booking.pk, 'slot_id': self.slot.pk,
-                       'reference': 'QA service receipt', 'reason': 'QA original addon covers this lesson',
-                   })
+
+    def original_addon_coverage(self):
+        return {
+            'equipment': 'purchaseAssistanceTime', 'equipment_assistance_time_slot_id': self.slot.pk,
+            'original_equipment_coverage': {
+                'booking_id': self.booking.pk, 'slot_id': self.slot.pk,
+                'reference': 'QA service receipt', 'reason': 'QA original addon covers this lesson',
+            },
+        }
+
+    def assert_coverage_and_designation(self, fees, designation_change, *, fee, difference, coach, award, reassign=False):
+        coverage = self.original_addon_coverage()
+        for edits in (({**coverage, **designation_change},), (coverage, designation_change),
+                      (designation_change, coverage)):
+            with self.subTest(edits=len(edits), starts_with_coverage='original_equipment_coverage' in edits[0]), \
+                    transaction.atomic():
+                self.set_imported_designation(fees, addon=1200)
+                for edit in edits:
+                    self.amend(self.reservation, **edit)
+                self.reservation.refresh_from_db()
+                self.assertEqual((self.reservation.addon_fee, self.reservation.equipment_rental_fee, self.reservation.coach_fee),
+                                 (1200, 0, fee))
+                self.assertEqual(sum(self.group.amendments.values_list('difference_amount', flat=True)), difference)
+                if reassign:
+                    Reservation.objects.filter(pk=self.reservation.pk).update(preferred_coach=coach)
+                self.assertEqual(self.pay(coach)[0], award)
+                self.assertEqual(self.pay(self.alpha if coach == self.beta else self.beta)[0], 0)
+                transaction.set_rollback(True)
+
+    def test_marking_addon_and_charging_original_zero_designation_pay_the_new_award(self):
+        self.assert_coverage_and_designation((0, 0, 0), {'charge_original_zero_coach_fee': True},
+                                             fee=3000, difference=3000, coach=self.alpha, award=500)
+
+    def test_marking_addon_and_repricing_designation_to_a_different_coach_pay_the_new_award(self):
+        self.assert_coverage_and_designation((0, 0, 0), {
+            'preferred_coach_id': self.beta.pk, 'reprice_coach_fee': True,
+        }, fee=3000, difference=3000, coach=self.beta, award=500)
+
+    def test_marking_addon_and_refunding_designation_do_not_pay_a_refunded_award(self):
+        self.assert_coverage_and_designation((1000, 1000, 1000), {
+            'is_preferred_coach': False, 'preferred_coach_id': None, 'reprice_coach_fee': True,
+        }, fee=0, difference=-3000, coach=self.beta, award=0, reassign=True)
+
+    def test_marking_addon_and_removing_designation_without_refund_pay_the_assigned_coach(self):
+        self.assert_coverage_and_designation((1000, 1000, 1000), {
+            'is_preferred_coach': False, 'preferred_coach_id': None,
+        }, fee=3000, difference=0, coach=self.beta, award=500, reassign=True)
+
+    def test_adding_lesson_uses_order_designation_fee_after_split_or_merge(self):
+        for fees, expected_designation in (((3000, 0, 0), 1000), ((1000, 1000, 0), 1000), ((0, 0, 0), 0)):
+            for shape in ('original', 'split', 'merged'):
+                with self.subTest(fees=fees, shape=shape), transaction.atomic():
+                    self.set_imported_designation(fees)
+                    target = self.reservation
+                    if shape != 'original':
+                        target = self.split(self.third)
+                        if shape == 'merged':
+                            self.merge(target, self.reservation)
+                            target = self.reservation
+                    self.amend(target, add_lesson=True)
+                    amendment = self.group.amendments.latest('pk')
+                    added = target.bookings.live().get(date=self.third.date + timedelta(days=3))
+                    self.assertEqual(amendment.difference_amount, 11000 + expected_designation)
+                    self.assertEqual(added.fee_snapshot['coach'], expected_designation)
+                    transaction.set_rollback(True)
+
+    def test_marked_addon_keeps_original_zero_designation_before_and_after_splitting(self):
+        self.set_imported_designation((0, 0, 0), addon=1200)
+        self.amend(self.reservation, **self.original_addon_coverage())
         options = self.api.get(self.url + 'amendment-options/').data['data']['items']
         self.assertTrue(options[0]['can_charge_original_zero_coach_fee'])
         draft = {'changes': [{'reservation_id': self.reservation.pk, 'courses': [
