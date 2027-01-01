@@ -10,6 +10,7 @@ module.exports = function loadPublicDisplay(name, react, language) {
       if (key === 'react') return react;
       if (key.includes('SiteLocale')) return require('./site-locale-harness.cjs')(react, language);
       if (key.includes('settlementPreview')) return load('utils/settlementPreview.ts');
+      if (key.includes('/api/resortWeather')) return load('api/resortWeather.js');
       throw Error(key);
     } };
     vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(root, file), 'utf8'), {
@@ -17,5 +18,5 @@ module.exports = function loadPublicDisplay(name, react, language) {
     }).outputText, scope);
     return scope.exports;
   };
-  return load(`components/site/${name}.jsx`);
+  return load(name === 'resortWeather' ? 'api/resortWeather.js' : `components/site/${name}.jsx`);
 };
