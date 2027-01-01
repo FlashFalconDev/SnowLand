@@ -31,7 +31,7 @@ const context = vm.createContext({
   exports: {}, window, document,
   require: name => {
     if (name === 'react') return React
-    if (name.includes('contexts/SiteLocale')) return require('./helpers/site-locale-harness.cjs')(React)
+    if (name.includes('contexts/SiteLocale')||name.includes('utils/siteLocale')) return require('./helpers/site-locale-harness.cjs')(React)
     if (name === 'react-router-dom') return { useParams: () => ({ slug: 'qa' }), Link: () => null }
     if (name === '../../api/websiteCoaches') return {
       fetchWebsiteCoaches: async () => [row],
