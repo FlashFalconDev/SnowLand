@@ -2,7 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from multiprocessing import get_context
 from threading import Barrier, Event
-from time import monotonic
+from time import perf_counter
 from unittest.mock import Mock, patch
 
 import requests
@@ -52,7 +52,7 @@ class ResortForecastTests(SimpleTestCase):
         self.store.clear()
         self.upstream = Mock(side_effect=lambda office: office_report(office, self.issue))
         self.service = RegionalForecast(self.store, self.upstream, lambda: self.now,
-                                        lambda: monotonic() + self.elapsed)
+                                        lambda: perf_counter() + self.elapsed)
 
     def advance(self, seconds):
         self.elapsed += seconds
@@ -115,9 +115,9 @@ class ResortForecastTests(SimpleTestCase):
         release = Event()
         self.upstream.side_effect = lambda office: release.wait(10) and office_report(office, self.issue)
         try:
-            started = monotonic()
+            started = perf_counter()
             self.assertEqual(self.get().status_code, 204)
-            self.assertLess(monotonic() - started, 2.3)
+            self.assertLess(perf_counter() - started, 2.15)
             job = self.service.in_flight['016000']
             self.service.wait_seconds = 0.02
             self.assertEqual(self.get('mt-racey').status_code, 204)
@@ -142,9 +142,9 @@ class ResortForecastTests(SimpleTestCase):
 
         self.upstream.side_effect = fetch
         try:
-            started = monotonic()
+            started = perf_counter()
             self.assertEqual(self.get('mt-racey').json()['issuedAt'], (self.issue - timedelta(minutes=30)).isoformat())
-            self.assertLess(monotonic() - started, 0.5)
+            self.assertLess(perf_counter() - started, 0.5)
             self.assertTrue(fetching.wait(2))
             job = self.service.in_flight['016000']
             self.advance(24 * 3600 - 1800)

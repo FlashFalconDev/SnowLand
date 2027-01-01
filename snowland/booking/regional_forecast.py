@@ -4,7 +4,7 @@ import json
 import re
 from datetime import datetime, time, timedelta, timezone
 from threading import Event, Lock, Thread
-from time import monotonic
+from time import perf_counter
 
 import requests
 from django.core.cache import cache
@@ -16,6 +16,8 @@ JST = timezone(timedelta(hours=9))
 REFRESH_SECONDS = 30 * 60
 RETRY_SECONDS = 60
 WAIT_SECONDS = 2
+# Leave time for request/response handling and timer scheduling at the two-second boundary.
+FOREGROUND_WAIT_SECONDS = WAIT_SECONDS - 0.05
 MAX_RESPONSE_BYTES = 128 * 1024
 FORECAST_URL = 'https://www.jma.go.jp/bosai/forecast/data/forecast/{}.json'
 
@@ -110,7 +112,7 @@ def _parse_office(office_code, raw, now):
 
 
 def _fetch_office(office_code):
-    deadline = monotonic() + WAIT_SECONDS
+    deadline = perf_counter() + WAIT_SECONDS
     body = bytearray()
     # Socket timeouts are separate from the deadline enforced by each waiting request.
     with requests.get(FORECAST_URL.format(office_code), timeout=(0.65, 1.25),
@@ -118,14 +120,15 @@ def _fetch_office(office_code):
         if response.status_code != 200:
             raise ValueError('Unexpected forecast response status')
         for chunk in response.iter_content(chunk_size=8192):
-            if monotonic() >= deadline or len(body) + len(chunk) > MAX_RESPONSE_BYTES:
+            if perf_counter() >= deadline or len(body) + len(chunk) > MAX_RESPONSE_BYTES:
                 raise ValueError('Forecast response exceeded limits')
             body.extend(chunk)
     return json.loads(body)
 
 
 class RegionalForecast:
-    def __init__(self, store=cache, fetch=_fetch_office, wall_clock=None, elapsed=monotonic, wait_seconds=WAIT_SECONDS):
+    def __init__(self, store=cache, fetch=_fetch_office, wall_clock=None, elapsed=perf_counter,
+                 wait_seconds=FOREGROUND_WAIT_SECONDS):
         self.store = store
         self.fetch = fetch
         self.now = wall_clock or (lambda: datetime.now(JST))
