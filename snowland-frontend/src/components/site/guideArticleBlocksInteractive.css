@@ -1,0 +1,83 @@
+.guide-faq-item { border-bottom: 1px solid #e2e8f0; }
+.guide-faq-item + .guide-faq-item { margin-top: 1rem; }
+
+.guide-faq button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  width: 100%;
+  padding: 1.25rem 1.5rem;
+  color: #1f2937;
+  font-weight: 700;
+  text-align: start;
+}
+
+.guide-faq button svg { flex: none; color: #94a3b8; }
+.guide-faq button[aria-expanded='true'] svg { transform: rotate(180deg); }
+.guide-faq p { padding: 0 1.5rem 1.25rem; }
+.guide-blocks .guide-faq a[href] { text-decoration: underline; text-underline-offset: 0.2em; }
+
+.guide-coupon { container-type: inline-size; padding: 1.25rem 1rem 0.25rem; background: #fff; }
+.guide-coupon-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.guide-coupon-text { min-width: 0; }
+.guide-coupon-text p { display: flex; align-items: center; gap: 0.5rem; color: #4c667d; font-size: 0.9375rem; }
+.guide-coupon-text svg { flex: none; }
+.guide-coupon code {
+  display: block;
+  margin-top: 0.375rem;
+  color: #153957;
+  font: 700 clamp(1rem, 5cqi, 1.875rem)/1.18 Georgia, 'Times New Roman', serif;
+  letter-spacing: 0.022em;
+  white-space: pre-wrap;
+  user-select: all;
+}
+.guide-coupon-status { min-height: 1.75rem; color: #345e89; font-size: 0.875rem; line-height: 1.75rem; text-align: center; }
+
+.guide-coupon button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0.5rem 0.75rem;
+  border: 1px dashed #6991b2;
+  border-radius: 0.375rem;
+  background: #f2f8fc;
+  color: #275881;
+  font-size: 0.875rem;
+  font-weight: 700;
+}
+
+.guide-coupon button:disabled { opacity: 0.5; }
+.guide-coupon button:not(:disabled):hover { background: #e3f0fb; }
+.guide-faq button:hover { background: #f2f8fc; }
+.guide-coupon button:focus-visible, .guide-coupon code:focus-visible, .guide-faq button:focus-visible {
+  outline: 2px solid #b24f00;
+  outline-offset: 2px;
+}
+@container (max-width: 25rem) {
+  .guide-coupon-box { gap: 0.25rem; }
+  .guide-coupon-text p { gap: 0.375rem; font-size: 0.875rem; }
+  .guide-coupon button span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    white-space: nowrap;
+    clip-path: inset(50%);
+  }
+}
+
+@media (min-width: 48rem) {
+  .guide-faq button { padding: 1.5rem 1.75rem; font-size: 1.125rem; }
+  .guide-faq p { padding-inline: 1.75rem; }
+}

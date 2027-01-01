@@ -1,5 +1,6 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),Module=require('node:module'),vm=require('node:vm')
 const root=path.resolve(__dirname,'..'),req=Module.createRequire(path.join(root,'package.json')),React=req('react'),ts=req('typescript'),render=req('react-dom/server').renderToStaticMarkup
+const cmsHtml = require('./helpers/public-cms-html-harness.cjs')
 const compile=file=>ts.transpileModule(fs.readFileSync(path.join(root,'src',file),'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2020,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.React,esModuleInterop:true}}).outputText
 function find(node,p){if(!node||typeof node!=='object')return null;if(p(node))return node;for(const child of React.Children.toArray(node.props?.children)){const found=find(child,p);if(found)return found}return null}
 function app(file,language,{rows=[],loading=false,error=false,category,policy}={}){
@@ -8,6 +9,7 @@ function app(file,language,{rows=[],loading=false,error=false,category,policy}={
  const locale=require('./helpers/site-locale-harness.cjs')(React,language)
  const context={exports:{},window:{location:{pathname:'/snowland/privacy-policy'}},require:name=>{
   if(name==='react')return hooks
+  if(name.includes('guideArticleHtml'))return cmsHtml.guideArticleHtml
   if(name.includes('contexts/SiteLocale'))return locale
   if(name==='react-router-dom')return{useParams:()=>({category}),useNavigate:()=>value=>calls.push(value),useSearchParams:()=>[new URLSearchParams()]}
   if(name.includes('SiteHeader')||name.includes('SiteFooter'))return()=>null
@@ -21,6 +23,21 @@ function app(file,language,{rows=[],loading=false,error=false,category,policy}={
  vm.runInNewContext(compile(file),context)
  return{calls,render:()=>{cursor=0;return context.exports.default({contentKey:'privacy'})}}
 }
+const faqContent = app('pages/site/FaqPage.jsx', 'zh-Hant', { rows: [
+  { title: 'QA HTML', body: 'QA fallback', metadata: { section: '預訂課程時', answer_html: cmsHtml.fixture } },
+  { title: 'QA 正文', body: cmsHtml.fixture, metadata: { section: '預訂課程時' } },
+] })
+const faqView = render(faqContent.render())
+cmsHtml.assertPublicCmsHtml(faqView, '#faq-0-0-panel .faq-content')
+cmsHtml.assertPublicCmsHtml(faqView, '#faq-0-1-panel .faq-content')
+console.log('PASS FAQ CMS preserves public content and filters both answer fields')
+
+const policyContent = app('pages/site/PolicyPage.jsx', 'zh-Hant', { policy: {
+  pages: { privacy: { title: 'QA 條款', html: cmsHtml.fixture } },
+} })
+cmsHtml.assertPublicCmsHtml(render(policyContent.render()), '.policy-content')
+console.log('PASS policy CMS preserves public content and removes disallowed markup')
+
 for(const language of ['en','ja']){
  const faq=app('pages/site/FaqPage.jsx',language,{rows:[{title:'QA原始問題',body:'<p>QA原始答案</p>',metadata:{section:'預訂課程時'}}]})
  let view=faq.render(),html=render(view)
