@@ -860,6 +860,18 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
   const [amending, setAmending] = useState(false)
   const { data: noticeAdmin } = useQuery({ queryKey: ['admin', 'me'], queryFn: fetchAdminMe })
   const canEdit = !readOnly && (!workflow || workflow === 'edit') && hasAdminPermission(noticeAdmin?.user, 'order_edit')
+  const [, rerenderAtCourseEnd] = useState(0)
+  const completionNow = Date.now()
+  useEffect(() => {
+    if (!canEdit) return
+    const next = Math.min(...order.reservations
+      .map(reservation => Date.parse(reservation.completion_available_at ?? ''))
+      .filter(instant => instant > completionNow))
+    if (!Number.isFinite(next)) return
+    const delay = Math.min(Math.max(0, next - Date.now()), 2_147_483_647)
+    const timeout = window.setTimeout(() => rerenderAtCourseEnd(tick => tick + 1), delay)
+    return () => window.clearTimeout(timeout)
+  }, [canEdit, completionNow, order.reservations])
   const canViewGroupMemberOrigins = canEdit && hasAdminPermission(noticeAdmin?.user, 'insurance_records')
   const schedulingLock = useMutation({
     mutationFn: ({ reservationId, locked }: { reservationId: number; locked: boolean }) =>
@@ -1523,10 +1535,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
             const selectedCoachId = coachAssignments[r.id] ?? null
             const selectedCoachMissing = !!selectedCoachId && !directCoachChoices.some(coach => coach.id === selectedCoachId)
             const designationLabel = substitution?.is_substitute ? '代班教練' : '客人指定'
-            const canComplete = canEdit && !editing && order.payment_status === 'paid' &&
-              ['auto_assigned', 'manually_assigned', 'form_filled'].includes(r.status) &&
-              Boolean(r.preferred_coach_id) && r.bookings.length > 0 &&
-              r.bookings.every(b => new Date(`${b.date}T${formatTime(b.end_time)}:00`).getTime() <= Date.now())
+            const canComplete = canEdit && !editing && Date.parse(r.completion_available_at ?? '') <= completionNow
             return (
             <section key={r.id}>
               <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3 flex items-center gap-2"><MapPin size={14} style={{ color: PRIMARY }} />課程 {order.reservations.length > 1 ? `#${idx + 1}` : ''}</h3>

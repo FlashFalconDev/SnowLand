@@ -41,8 +41,10 @@ from booking.coach_pre_course_summary import COACH_SUMMARY_LOCATION, summary_set
 from booking.legal_documents import INSURANCE_NOTICE_LOCATION_KEY, WAIVER_LOCATION_KEY, versioned_insurance_notice_metadata, versioned_waiver_metadata
 from booking.marketing_source import display_marketing_source
 from booking.lesson_completion import LESSON_COMPLETION_KEY
-from booking.operations import UNREJECTED_TRANSFER_REPORT, evaluation_end_block_reason, evaluation_start_block_reason
-from booking.schedule_publication import TAIPEI
+from booking.course_timing import course_timezone, course_timezone_settings
+from booking.operations import (
+    UNREJECTED_TRANSFER_REPORT, course_completion_available_at, evaluation_end_block_reason, evaluation_start_block_reason,
+)
 from booking.insurance_identity import (
     ID_REQUIRED, identity_changes_locked, identity_deductions, identity_version,
     insurance_id_ready, insurance_id_type_for_display, insurance_id_valid, mask_id_number, normalize_id_number,
@@ -2063,6 +2065,9 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         substitution_candidates = None
         import_assignments = None
         scope = _hidden_backfill_scope(self.context, obj)
+        includes_completion = self.context.get('can_edit_scheduling')
+        places = course_timezone_settings(obj.client_id) if includes_completion else None
+        paid = includes_completion and self.get_payment_status(obj) == 'paid'
         reservations = sorted(_live_order_reservations(obj), key=lambda reservation: reservation.pk)
         bookings_by_id = {r.pk: list(r.bookings.live().select_related('course_template')) for r in reservations}
         cohorts = substitution_cohorts(reservations, bookings_by_id) if split else {}
@@ -2121,6 +2126,9 @@ class OrderAdminSerializer(serializers.ModelSerializer):
             }
             if is_detail:
                 item['customer_notice_waiting'] = r.pk in waiting_ids
+            if includes_completion:
+                available_at = course_completion_available_at(r, bookings, paid, course_timezone(r, places))
+                item['completion_available_at'] = available_at.isoformat() if available_at is not None else None
             if candidate_coaches is not None:
                 coaches = candidate_coaches
                 released_cohort = ()
@@ -3023,9 +3031,10 @@ class CoachCourseEvaluationSerializer(CourseEvaluationAdminSerializer):
         # The lesson endpoint checks timing under the reservation lock.
         if not self.context.get('allow_unconfirmed_assessment'):
             booking = self.instance.booking
-            now = timezone.localtime(timezone=TAIPEI)
-            reason = evaluation_start_block_reason(booking, now) or evaluation_end_block_reason(
-                booking.reservation.bookings.live(), now,
+            now = timezone.now()
+            course_zone = course_timezone(booking.reservation)
+            reason = evaluation_start_block_reason(booking, now, course_zone) or evaluation_end_block_reason(
+                booking.reservation.bookings.live(), now, course_zone,
             )
             if reason:
                 raise serializers.ValidationError({'msg': reason})
