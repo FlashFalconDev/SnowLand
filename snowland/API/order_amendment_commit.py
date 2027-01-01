@@ -475,6 +475,9 @@ def confirm_order_amendment(request,group_id,data,scope):
         }
     revision=record_order_revision(group,user=request.user,change_type='modify',reason=data['reason'],
                                    previous_total=quote['previous_total'],adjustment_details=adjustment_details)
+    from .split_coach_substitution import settle_waiting_substitution_notices
+
+    settle_waiting_substitution_notices(group)
     for booking, source_ids in added_lesson_sources:
         create_added_lesson_origins(revision, booking, source_ids)
     notify_customer = data.get('notify_customer', False)

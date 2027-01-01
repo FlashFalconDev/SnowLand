@@ -6,6 +6,7 @@ from threading import Barrier, Thread
 from unittest.mock import patch
 from uuid import uuid4
 
+from django import forms
 from django.contrib.admin.models import LogEntry
 from django.contrib.auth.models import User
 from django.db import close_old_connections, connection, transaction
@@ -1498,6 +1499,80 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
             self.assertIn('QA 更新後的教練', body)
         self.assertIn('QA 客服', email_body)
         self.assertNotIn('QA 客服', inbox)
+
+    def test_amendment_releases_held_notice_when_substitute_accepts_directly(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        _, delivery = self.hold_customer_substitution_notice([moved])
+        moved.refresh_from_db()
+        self.assertEqual(moved.status, 'pending_coach_confirmation')
+        self.assertTrue(delivery.payload['substitution_notice']['waiting_for_acceptance'])
+        Coach.objects.filter(pk=self.beta.pk).update(availability_status='active')
+        day = self.second.date + timedelta(days=8)
+
+        with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
+            with self.captureOnCommitCallbacks(execute=True):
+                self.amend(moved, courses=[{
+                    'booking_id': self.second.pk, 'template_id': self.template.pk, 'date': str(day),
+                    'start_time': '10:30', 'end_time': '14:30',
+                }])
+        moved.refresh_from_db()
+        self.assertEqual((moved.preferred_coach_id, moved.status), (self.beta.pk, 'manually_assigned'))
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.status, 'sent')
+        transport.assert_called_once()
+        inbox = NotificationDelivery.objects.get(payload__in_app_mirror_of=delivery.pk)
+        for body in (transport.call_args.args[1], inbox.payload['in_app_body']):
+            self.assertIn(f'{day} 10:30–14:30', body)
+            self.assertNotIn(str(self.second.date), body)
+
+    def test_django_admin_scheduling_releases_held_notice(self):
+        def form_data(form):
+            data = {}
+            for field in form:
+                value = field.value()
+                if isinstance(field.field.widget, forms.FileInput) or value is None:
+                    continue
+                data[field.html_name] = value
+                if field.field.show_hidden_initial:
+                    data[field.html_initial_name] = value
+            return data
+
+        self.client.force_login(User.objects.create_superuser('qa-schedule-substitute'))
+        for inline in (False, True):
+            with self.subTest(inline=inline), transaction.atomic():
+                self.set_fees()
+                moved = self.split(self.second)
+                _, delivery = self.hold_customer_substitution_notice([moved])
+                moved.refresh_from_db()
+                self.assertEqual(moved.status, 'pending_coach_confirmation')
+                self.assertTrue(delivery.payload['substitution_notice']['waiting_for_acceptance'])
+                route = 'booking_reservationgroup' if inline else 'booking_reservation'
+                url = reverse(f'admin:{route}_change', args=[self.group.pk if inline else moved.pk])
+                page = self.client.get(url)
+                self.assertEqual(page.status_code, 200)
+                data = form_data(page.context['adminform'].form)
+                status_field = 'status'
+                if inline:
+                    formset = page.context['inline_admin_formsets'][0].formset
+                    for form in [formset.management_form, *formset.forms]:
+                        data.update(form_data(form))
+                    target = next(form for form in formset.forms if form.instance.pk == moved.pk)
+                    status_field = target.add_prefix('status')
+                data.update({status_field: 'manually_assigned', '_save': '1'})
+
+                with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
+                    with self.captureOnCommitCallbacks(execute=True):
+                        response = self.client.post(url, data)
+                        self.assertEqual(response.status_code, 302, response.context and response.context['errors'])
+                moved.refresh_from_db()
+                self.assertEqual((moved.preferred_coach_id, moved.status), (self.beta.pk, 'manually_assigned'))
+                delivery.refresh_from_db()
+                self.assertEqual(delivery.status, 'sent')
+                transport.assert_called_once()
+                self.assertEqual(transport.call_args.args[2], self.actor.email)
+                self.assertEqual(NotificationDelivery.objects.filter(payload__in_app_mirror_of=delivery.pk).count(), 1)
+                transaction.set_rollback(True)
 
     def test_held_customer_notice_is_reported_in_order_and_delivery_views(self):
         moved = self.split(self.second)
