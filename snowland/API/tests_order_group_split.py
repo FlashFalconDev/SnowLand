@@ -1484,6 +1484,34 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assertEqual(status.status_code, 200, status.data)
         self.assertTrue(status.data['waiting_for_coach'])
 
+    def test_order_detail_shows_split_substitution_and_local_completion_time(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        confirm, _ = self.hold_customer_substitution_notice([moved])
+
+        for accepted in (False, True):
+            with self.subTest(accepted=accepted):
+                if accepted:
+                    self.confirm_substitution(confirm, moved, 'accept')
+                detail = self.api.get(self.url)
+                self.assertEqual(detail.status_code, 200, detail.data)
+                by_id = {row['id']: row for row in detail.data['data']['reservations']}
+                row = by_id[moved.pk]
+                substitution = row['split_coach_substitution']
+                self.assertTrue(substitution['is_substitute'])
+                self.assertEqual(substitution['original_designated_coach_id'], self.alpha.pk)
+                self.assertEqual(row['preferred_coach_id'], self.beta.pk)
+                self.assertEqual(row['customer_notice_waiting'], not accepted)
+                # The 13:00 lesson end in Tokyo is 04:00 UTC.
+                self.assertEqual(
+                    row['completion_available_at'],
+                    f'{self.second.date}T04:00:00+00:00' if accepted else None,
+                )
+                self.assertEqual(
+                    by_id[self.reservation.pk]['completion_available_at'],
+                    f'{self.third.date}T04:00:00+00:00',
+                )
+
     def test_whole_order_cancellation_clears_waiting_notice_and_member_merge_blocker(self):
         from Client.models import ClientMemberProfile
 
