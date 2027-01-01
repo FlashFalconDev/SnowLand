@@ -95,7 +95,7 @@ def _taught_later(assignment, class_id, booking):
     return not assignment[-1] and (shared is None or shared.pk != class_id or booking.date != shared.date)
 
 
-def settled_work(bookings, tenant_id, *, exclude_statement=None):
+def settled_work(bookings, tenant_id, *, exclude_statement=None, by_hand=False):
     if not bookings:
         return set(), set(), set()
     ids = {booking.pk for booking in bookings}
@@ -153,6 +153,8 @@ def settled_work(bookings, tenant_id, *, exclude_statement=None):
             assignment = roster.get(str(booking.pk)) if roster is not None else _recorded_assignment(booking, issued_at)
             if assignment and _taught_later(assignment, class_id, booking):
                 continue
+            if by_hand and not assignment and paid_coach != coach_id:
+                continue  # The records cannot tell; whoever verifies the supplement decides.
             # Another coach's part of the class stays unpaid until that part is settled, whoever takes it over.
             if paid_coach == coach_id or not assignment or assignment[0] in (None, paid_coach):
                 course_ids.add(booking.pk)

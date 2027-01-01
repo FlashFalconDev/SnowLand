@@ -261,6 +261,27 @@ class PayrollEligibilityTests(PayrollCrossPeriodSetup, TestCase):
         self.assertEqual(list(second_coach.lines.filter(line_type='course').values_list('booking_id', flat=True)),
                          [other_lesson.pk])
 
+    def test_finance_can_supplement_another_coach_registered_after_the_class_was_paid(self):
+        from Coach.payroll_supplements import available_supplement_bookings, verify_course_supplement
+
+        shared = self.shared_class()
+        Reservation.objects.filter(pk=self.reservation.pk).update(shared_course_class=shared)
+        Booking.objects.filter(pk=self.booking_2.pk).update(is_deleted=True)
+        spare = Coach.objects.create(client=self.client_tenant, name='QA co-instructor')
+        CoachPayRule.objects.create(coach=spare, discipline='snowboard', hourly_rate=1000)
+        other = self.calculate_for(spare, self.campus, DECEMBER)
+        self.publish(self.calculate(DECEMBER))
+        PayrollStatement.objects.filter(status__in=('draft', 'review')).update(status='confirmed')
+        order, lesson = self.shared_order(shared, spare)
+        Booking.objects.filter(pk=lesson.pk).update(is_scheduled=True)
+        record_order_revision(order.group, user=self.user, reason='QA seal', completed_reservation_id=order.pk,
+                              completed_lessons=[{'booking_id': lesson.pk}])
+
+        other.refresh_from_db()
+        self.assertEqual([row.pk for row in available_supplement_bookings(other)], [lesson.pk])
+        verify_course_supplement(source_statement=other, booking_id=lesson.pk, amount=2000, note='QA', actor=self.user)
+        self.assertEqual(available_supplement_bookings(other), [])
+
     def test_old_inactive_statement_does_not_reserve_work(self):
         old = self.publish(self.calculate(DECEMBER))
         withdraw_statement(old)

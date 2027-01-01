@@ -65,7 +65,7 @@ def available_supplement_bookings(statement):
     sealed = sealed_booking_ids(bookings)
     processed = set(existing_supplements(statement).values_list('work_key', flat=True))
     processed.update(supplement_work_key(line.booking) for line in settled_course_lines(statement))
-    settled, _, _ = settled_work(bookings, statement.coach.client_id)
+    settled, _, _ = settled_work(bookings, statement.coach.client_id, by_hand=True)
     available = []
     for booking in bookings:
         work_key = supplement_work_key(booking)
@@ -94,7 +94,7 @@ def verify_course_supplement(*, source_statement, booking_id, amount, note, acto
     lines = settled_course_lines(statement)
     kind, key = payroll_course_key(booking)
     posted = lines.filter(booking__reservation__shared_course_class_id=key) if kind == 'class' else lines.filter(booking_id=key)
-    if posted.exists() or booking.pk in settled_work([booking], statement.coach.client_id)[0]:
+    if posted.exists() or booking.pk in settled_work([booking], statement.coach.client_id, by_hand=True)[0]:
         raise DuplicateCourseSupplement('本堂已列入結算薪資，不可重複補計')
     item = PayrollCourseSupplement.objects.create(source_statement=statement, booking_id=booking.pk, work_key=work_key,
         amount=amount, note=note, verified_by_id=actor.pk)
