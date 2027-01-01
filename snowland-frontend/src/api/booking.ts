@@ -197,6 +197,7 @@ export interface CreateReservationParams {
   }
   discount_code?: string
   discountCode?: string
+  checkout_locale?: string
   reward_points?: number
   member_referral_code?: string
   loyalty_revision?: number

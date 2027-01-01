@@ -364,6 +364,8 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
   const { date_basis, start, end, unassigned_coach } = dateFilters
   const incompleteDates = Boolean(start) !== Boolean(end)
   const querySearch = searchParams.get('search') || ''
+  const discountCode = searchParams.get('discount_code') || ''
+  const [discountCodeInput, setDiscountCodeInput] = useState(discountCode)
   const showBalanceFilters = workflow === 'payments' && adminMe?.user?.order_refund_charge_enabled === true
   const balanceFilter = showBalanceFilters ? searchParams.get('balance_status') || '' : ''
   const [searchInput, setSearchInput] = useState(querySearch)
@@ -393,20 +395,22 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
   // 搜尋 debounce 300ms,避免每打一個字就打一次 API
   const [search, setSearch] = useState(querySearch)
   useEffect(() => { setSearchInput(querySearch) }, [querySearch])
+  useEffect(() => { setDiscountCodeInput(discountCode) }, [discountCode])
   useEffect(() => {
     const t = setTimeout(() => setSearch(searchInput.trim()), 300)
     return () => clearTimeout(t)
   }, [searchInput])
 
   // 搜尋 / 過濾條件變動 → 強制回到第一頁(避免在第 5 頁但條件過濾後只剩 2 頁的空畫面)
-  useEffect(() => { setPage(1) }, [search, statusFilter, paymentFilter, balanceFilter, includeTest, manualOnly, date_basis, start, end, unassigned_coach])
+  useEffect(() => { setPage(1) }, [search, discountCode, statusFilter, paymentFilter, balanceFilter, includeTest, manualOnly, date_basis, start, end, unassigned_coach])
 
   const { data: pageData, isLoading, error, isFetching, isPlaceholderData } = useQuery({
-    queryKey: ['admin', 'orders', { page, page_size: PAGE_SIZE, search, status: statusFilter, payment_status: paymentFilter, balanceFilter, workflow, includeTest, manualOnly, ...dateFilters }],
+    queryKey: ['admin', 'orders', { page, page_size: PAGE_SIZE, search, discountCode, status: statusFilter, payment_status: paymentFilter, balanceFilter, workflow, includeTest, manualOnly, ...dateFilters }],
     queryFn: () => fetchOrdersPaged({
       page,
       page_size: PAGE_SIZE,
       search: search || undefined,
+      discount_code: discountCode || undefined,
       status: statusFilter || undefined,
       payment_status: paymentFilter || undefined,
       balance_status: balanceFilter || undefined,
@@ -429,7 +433,7 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
   const pageItems = getVisiblePageItems(currentPage, totalPages)
   const firstItemNumber = total ? ((currentPage - 1) * currentPageSize) + 1 : 0
   const lastItemNumber = total ? Math.min(currentPage * currentPageSize, total) : 0
-  const emptyMessage = search || statusFilter || paymentFilter || balanceFilter || manualOnly || start || end || unassigned_coach === '1'
+  const emptyMessage = search || discountCode || statusFilter || paymentFilter || balanceFilter || manualOnly || start || end || unassigned_coach === '1'
     ? '沒有符合條件的訂單' : '尚未有訂單'
   const orderLoadError = incompleteDates
     ? { title: '日期區間未填完整', message: '請同時填寫開始與結束日期。' }
@@ -505,6 +509,22 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
             <input type="checkbox" checked={manualOnly} onChange={event => setManualOnly(event.target.checked)} />人工排定（非客人指定）
           </label>}
         </div>
+        <form className="mt-3 flex max-w-sm items-center gap-2" onSubmit={event => {
+          event.preventDefault()
+          const next = new URLSearchParams(searchParams)
+          const value = discountCodeInput.trim()
+          if (value) next.set('discount_code', value)
+          else next.delete('discount_code')
+          setPage(1)
+          setSelectedIds([])
+          setSelectionLimited(false)
+          setSearchParams(next, { replace: true })
+        }}>
+          <input type="search" aria-label="折扣碼" placeholder="折扣碼" maxLength={50} value={discountCodeInput}
+            onChange={event => setDiscountCodeInput(event.target.value)}
+            className="min-h-11 min-w-0 flex-1 rounded-lg border border-gray-200 bg-gray-50 px-3 text-sm dark:border-gray-600 dark:bg-gray-700 dark:text-white" />
+          <button type="submit" className="min-h-11 shrink-0 rounded-lg border border-gray-300 px-3 text-sm dark:border-gray-600 dark:text-gray-100">篩選折扣碼</button>
+        </form>
         {canBulkReschedule && <div className="mt-3 flex flex-wrap items-center gap-2 text-sm dark:text-gray-100">
           <span>已勾選 {selectedIds.length} / {BULK_RESCHEDULE_LIMIT} 張</span>
           {selectionLimited && <span role="status" className="text-amber-700 dark:text-amber-300">一次最多勾選 {BULK_RESCHEDULE_LIMIT} 張訂單</span>}
@@ -512,7 +532,7 @@ function FullOrdersPage({ workflow }: { workflow?: OrderWorkflow }) {
             className="min-h-11 rounded-lg px-3 font-medium text-white disabled:opacity-50" style={{ backgroundColor: PRIMARY }}>改回自動排課</button>
           <button type="button" disabled={total === 0 || incompleteDates || isFetching}
             onClick={() => bulkReschedule.open({ kind: 'filters', after: null, filters: filtersFromList({
-              search, status: statusFilter, paymentStatus: paymentFilter, includeTest, manualOnly,
+              search, discountCode, status: statusFilter, paymentStatus: paymentFilter, includeTest, manualOnly,
               dateBasis: date_basis, start, end, unassignedCoach: unassigned_coach,
             }) })}
             className="min-h-11 rounded-lg border border-purple-600 px-3 font-medium text-purple-700 disabled:opacity-50 dark:text-purple-300">
@@ -1298,6 +1318,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
   const statusPill = getOrderStatusPill(order.reservations)
   const paymentPill = getPaymentPill(order)
   const courseBookings = order.reservations.flatMap((r) => r.bookings)
+  const orderDiscountCodes = [...new Set(order.reservations.flatMap(row => row.discount_code?.split(', ') || []).filter(Boolean))]
   const invalidBooking = courseBookings.find((booking) => {
     const edit = bookingEdits[booking.id]
     return !edit?.date || !edit.start_time || !edit.end_time || edit.end_time <= edit.start_time
@@ -1452,6 +1473,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
                 </div> : <span>未設定</span>}
               </div>
               {order.source_order_number && <div className="mt-2 flex justify-between gap-3"><span className="shrink-0 text-gray-500 dark:text-gray-400">原匯入訂單編號</span><span className="min-w-0 break-words text-right font-mono">{order.source_order_number}</span></div>}
+              {orderDiscountCodes.length > 0 && <div className="mt-2 flex justify-between gap-3"><span className="shrink-0 text-gray-500 dark:text-gray-400">折扣碼</span><span className="min-w-0 break-words text-right font-mono">{orderDiscountCodes.join('、')}</span></div>}
               <div className="mt-2 flex justify-between gap-3"><span className="text-gray-500 dark:text-gray-400">校區</span><b className="text-right">{[order.campus_name, order.campus_code].filter(Boolean).join(' · ') || '未設定'}</b></div>
               <div className="mt-2 flex justify-between gap-3"><span className="shrink-0 text-gray-500 dark:text-gray-400">原始來源</span><span className="min-w-0 break-words text-right">{order.marketing_source || '未填寫'}{order.marketing_source_detail ? ` · ${order.marketing_source_detail}` : ''}</span></div>
               <OrderMarketingSource key={order.id}
