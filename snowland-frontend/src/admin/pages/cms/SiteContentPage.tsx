@@ -34,8 +34,9 @@ import SiteTrackingFields from '../../components/SiteTrackingFields'
 import WaiverDocumentFields from '../../components/WaiverDocumentFields'
 import { fetchCheckoutPolicies } from '../../../api/booking'
 import { GUIDE_CATEGORIES, guideArticleMode } from '../../../hooks/useSiteContent'
-import { firstGuideImage, guideBlocksText, readGuideBlocks } from '../../../utils/guideArticleBlocks'
+import { firstGuideImage, guideBlocksText, readGuideBlocks, serializeGuideBlocks } from '../../../utils/guideArticleBlocks'
 import type { GuideBlock } from '../../../utils/guideArticleBlocks'
+import { prepareGuideArticleHtml } from '../../../utils/guideArticleHtml'
 import { toEditorSiteContent, toStoredSiteContent } from '../../utils/articleContent'
 import {
   createSiteContent,
@@ -1553,8 +1554,10 @@ function ContentDrawer({
     const blocks = update(current)
     const image_url = isArticlePage || (previous.image_url && previous.image_url !== firstGuideImage(current))
       ? previous.image_url : firstGuideImage(blocks)
-    const metadata: Record<string, unknown> = { ...previous.metadata, guide_blocks: blocks }
+    const stored = serializeGuideBlocks(blocks)
+    const metadata: Record<string, unknown> = { ...previous.metadata, ...stored }
     delete metadata.blocks
+    if (!stored.guide_interactive_blocks) delete metadata.guide_interactive_blocks
     return { ...previous, image_url, body: guideBlocksText(blocks),
       metadata }
   })
@@ -2556,10 +2559,15 @@ function ResortTabsEditor({ metadata, onChange }: { metadata: Record<string, unk
   )
 }
 
+function resortHtmlForDisplay(html: string) {
+  return prepareGuideArticleHtml(html, { legacyToc: true, sandboxVideo: true }).html
+}
+
 function ResortHtmlEditor({ label, html, onChange }: { label: string; html: string; onChange: (html: string) => void }) {
   const editorRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
-    if (editorRef.current) editorRef.current.innerHTML = html
+    // Keep the source form value until an actual edit fires the input event.
+    if (editorRef.current) editorRef.current.innerHTML = resortHtmlForDisplay(html)
   }, [])
 
   return (
@@ -2657,7 +2665,7 @@ function DraftContentPreview({
                 {resortTabs.length ? resortTabs.map((tab, index) => (
                   <section key={String(tab.slug || index)} className="rounded-lg border border-[#e2e8f0] bg-white p-4">
                     <h2 className="mb-3 text-base font-semibold text-[#1f2937]">{String(tab.title || tab.slug || '未命名分頁')}</h2>
-                    {tab.html ? <div className="max-h-72 overflow-auto text-sm leading-7 text-[#475569] [&_img]:max-w-full [&_table]:min-w-[520px] [&_table]:border-collapse [&_td]:border [&_td]:border-[#e2e8f0] [&_td]:p-2 [&_th]:border [&_th]:border-[#e2e8f0] [&_th]:p-2" dangerouslySetInnerHTML={{ __html: String(tab.html) }} /> : <p className="text-sm text-[#64748b]">尚未填寫內容</p>}
+                    {tab.html ? <div className="max-h-72 overflow-auto text-sm leading-7 text-[#475569] [&_img]:max-w-full [&_table]:min-w-[520px] [&_table]:border-collapse [&_td]:border [&_td]:border-[#e2e8f0] [&_td]:p-2 [&_th]:border [&_th]:border-[#e2e8f0] [&_th]:p-2" dangerouslySetInnerHTML={{ __html: resortHtmlForDisplay(String(tab.html)) }} /> : <p className="text-sm text-[#64748b]">尚未填寫內容</p>}
                   </section>
                 )) : <p className="rounded-lg border border-dashed border-[#cbd5e1] bg-white p-6 text-center text-sm text-[#64748b]">尚未新增雪場分頁</p>}
               </div>

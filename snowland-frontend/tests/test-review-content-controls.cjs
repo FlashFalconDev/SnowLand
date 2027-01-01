@@ -44,6 +44,7 @@ function harness({rulesError=false}={}){
     if(name==='../../../hooks/useSiteContent')return{GUIDE_CATEGORIES:['裝備與技巧'],guideArticleMode:item=>item.metadata?.article_mode||(item.link_url&&!item.body?'external':'internal')}
     if(name==='../../utils/articleContent')return articleContext.exports
     if(name==='../../../utils/guideArticleBlocks')return guideContext.exports
+    if(name==='../../../utils/guideArticleHtml')return{}
     throw new Error('Unexpected dependency '+name)
   }})
   vm.runInContext(ts.transpileModule(source,{compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText+'\nexports.Drawer=ContentDrawer;exports.preview=getContentPreviewText;exports.DraftBlock=DraftBlock;exports.normalize=normalizeCmsStructureGroups;',ctx)

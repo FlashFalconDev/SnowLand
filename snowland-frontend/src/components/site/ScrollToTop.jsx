@@ -16,8 +16,13 @@ function ScrollToTop() {
     const previousBase = previousPath ? getCourseBase(previousPath) : null;
     let retryTimer = null;
 
-    if (hash) {
-      const targetId = decodeURIComponent(hash.slice(1));
+    let targetId = '';
+    try {
+      targetId = decodeURIComponent(hash.slice(1));
+    } catch {
+      // Malformed fragments use the same scroll behavior as a URL without an anchor.
+    }
+    if (targetId) {
       const scrollToHashTarget = () => {
         const target = document.getElementById(targetId);
         if (!target) return false;

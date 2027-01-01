@@ -5,6 +5,7 @@ import SiteFooter from '../../components/site/SiteFooter';
 import SiteHeader from '../../components/site/SiteHeader';
 import { useSiteContent } from '../../hooks/useSiteContent';
 import { useSiteLocale } from '../../contexts/SiteLocale';
+import { prepareGuideArticleHtml } from '../../utils/guideArticleHtml';
 
 function FaqPage() {
   const { t } = useSiteLocale();
@@ -198,7 +199,7 @@ function FaqPage() {
                         <div className="overflow-hidden px-6 md:px-7 pb-6">
                           <div
                             className="faq-content text-sm md:text-base text-[#475569] leading-relaxed"
-                            dangerouslySetInnerHTML={{ __html: item.a }}
+                            dangerouslySetInnerHTML={{ __html: prepareGuideArticleHtml(item.a, { legacyToc: true }).html }}
                           />
                         </div>
                       </div>
