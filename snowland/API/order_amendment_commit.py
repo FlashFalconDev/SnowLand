@@ -237,13 +237,18 @@ def _store_charge_changes(reservation, old, lessons, item, order_bookings, *, pr
 
 
 @transaction.atomic
-def confirm_order_amendment(request,group_id,data,scope):
+def confirm_order_amendment(request,group_id,data,scope, *, lesson_fee_scope=None):
+    from .order_amendments import has_lesson_fee_input
     Client.objects.select_for_update().get(pk=request.tenant.pk)
     group=get_object_or_404(ReservationGroup.objects.live().select_for_update().select_related('client','user','campus'),
         pk=group_id,client=request.tenant,pk__in=scope.values('pk'))
     if any(course.get('source_origin_ids') for change in data['changes'] for course in change['courses']):
         if not can_review_sources(request.user, group):
             raise PermissionDenied('沒有核對新增堂次學員來源的權限')
+    if has_lesson_fee_input(data['changes']) and not (
+        lesson_fee_scope and lesson_fee_scope(group, data['changes'])
+    ):
+        raise PermissionDenied('訂單堂次超出可調整的校區或模板範圍')
     review = data['resort_operations_reviewed']
     fingerprint=amendment_digest({'actor':request.user.pk,'changes':data['changes'],'reason':data['reason'],'reschedule':data['reschedule'],
                                   **({'resort_operations_reviewed': True} if review else {})})
@@ -315,6 +320,12 @@ def confirm_order_amendment(request,group_id,data,scope):
     if coverages:
         before[AUDIT] = [{**entry, 'actor_id': request.user.pk, 'recorded_at': timezone.now().isoformat()}
                          for entry in coverages]
+    zero_fee_charges = [
+        {'reservation_id': item['reservation_id'], 'actor_id': request.user.pk, 'amount': item['coach_fee']}
+        for item in quote['items'] if item.get('charge_original_zero_coach_fee')
+    ]
+    if zero_fee_charges:
+        before['zero_coach_fee_charges'] = zero_fee_charges
     previous_reminder_schedule = pending_pre_course_email_schedule(group)
     backfills = [item['original_coach_fee'] for item in quote['items'] if 'original_coach_fee' in item]
     if backfills:
@@ -322,14 +333,22 @@ def confirm_order_amendment(request,group_id,data,scope):
             {**entry, 'actor_id': request.user.pk, 'recorded_at': timezone.now().isoformat()}
             for entry in backfills
         ]
+    if any(item.get('lesson_coach_fee_adjusted') for item in quote['items']):
+        before['lesson_coach_fee_adjustment'] = True
     if quote.get('preserved_balances'):
         before['preserved_balances']=quote['preserved_balances']
     if moves:
         before['resort_changes'] = [dict(move, reservation_id=item['reservation_id'])
                                    for item in quote['items'] if (move := item['resort_change'])]
         before['resort_operations_reviewed'] = review
+    lesson_fee_only = []
     for item in quote['items']:
         reservation=reservations[item['reservation_id']]
+        if item.get('lesson_coach_fee_only'):
+            if data['reschedule']:
+                raise serializers.ValidationError({'reschedule': '請單獨保存逐堂指定費，排課可另行處理'})
+            lesson_fee_only.append((reservation, item))
+            continue
         bookings=list(reservation.bookings.live().order_by('pk'))
         old={booking.pk:booking for booking in bookings}
         active,keep,levels=_participants(reservation,item)
@@ -345,6 +364,16 @@ def confirm_order_amendment(request,group_id,data,scope):
         )
         plans.append((reservation,item,old,active,keep,levels,assignment))
     if not group.revisions.exists():record_order_revision(group,user=request.user,change_type='create',reason='首次修改前原單留底')
+    for reservation, item in lesson_fee_only:
+        Reservation.objects.filter(pk=reservation.pk).update(
+            coach_fee=item['coach_fee'], payment_amount=item['new_amount'],
+            total_fee=reservation.total_fee + item['coach_fee_change']['difference_amount'],
+        )
+        for course in item['courses']:
+            if course.get('coach_fee_override', {}).get('mode') in ('charge', 'waive'):
+                Booking.objects.filter(pk=course['booking_id'], reservation=reservation).update(
+                    fee_snapshot=course['fee_snapshot'],
+                )
     participants={};to_schedule=[];protected_prices={};added_lesson_sources=[];reconciled_to_schedule=[]
     for reservation,item,old,active,keep,levels,(coach,next_status,scheduled) in plans:
         archived=[member.pk for member in active if member.pk not in keep]
@@ -465,7 +494,8 @@ def confirm_order_amendment(request,group_id,data,scope):
     from booking.lesson_member_origins import has_origin_day_coach_conflict
     if has_origin_day_coach_conflict(group):
         raise NotificationConflict('同一原組同日堂次須由同一位教練授課，原訂單未變更')
-    for reservation in group.reservations.live().filter(pk__in=changed_ids):
+    assessment_ids = changed_ids - {reservation.pk for reservation, _ in lesson_fee_only}
+    for reservation in group.reservations.live().filter(pk__in=assessment_ids):
         sync_pending_assessment_coach(reservation)
     group=ReservationGroup.objects.live().get(pk=group.pk)
     if moves and previous is None:

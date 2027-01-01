@@ -131,6 +131,30 @@ async function main(){
   assert.equal(sourceUi.calls[0][2][0].lesson_source_token,'source-review')
   assert.match(localRequire('react-dom/server').renderToStaticMarkup(sourceUi.render()),/原組 #2.*學員 #6 同名學員 ••••••02/)
   const paymentsHref='/qa/console/orders/payments?search=QA-42&include_test=1'
+  const originalZero = {...item, is_preferred_coach:true, preferred_coach_id:7,
+    can_charge_original_zero_coach_fee:true, coach_fee_known:true, courses:[course]}
+  const zeroDraft = {...draft, is_preferred_coach:true, preferred_coach_id:7, courses:[course]}
+  const zeroUi = harness([1,zeroDraft,null,null,'QA',false,false,false,'',false],[originalZero])
+  const choice = () => zeroUi.find(zeroUi.render(), node => node.type==='label'
+    && React.Children.toArray(node.props.children).some(child => child.props?.children==='這組原本沒有收指定教練費，這次要加收嗎？'))
+  const chargeCheckbox = () => React.Children.toArray(choice().props.children)[0]
+  assert.equal(chargeCheckbox().props.checked,false)
+  await zeroUi.button('預覽差額').props.onClick()
+  assert.equal(zeroUi.calls.at(-1)[2][0].charge_original_zero_coach_fee,undefined)
+  chargeCheckbox().props.onChange({target:{checked:true}})
+  assert.equal(zeroUi.button('確認保存修改').props.disabled,true)
+  await zeroUi.button('預覽差額').props.onClick()
+  assert.equal(zeroUi.calls.at(-1)[2][0].charge_original_zero_coach_fee,true)
+  const staleSplitZeroUi = harness([1,{...zeroDraft,charge_original_zero_coach_fee:true}], [originalZero], undefined, {
+    splitPurchaseBlock: '這張單拆過組，不能另收指定費。',
+  })
+  assert.doesNotMatch(localRequire('react-dom/server').renderToStaticMarkup(staleSplitZeroUi.render()),/這次要加收嗎/)
+  await staleSplitZeroUi.button('預覽差額').props.onClick()
+  assert.equal(staleSplitZeroUi.calls.at(-1)[2][0].charge_original_zero_coach_fee,undefined)
+  const waivedUi = harness([1,zeroDraft,null,null,'',false,false,false,'',false],[
+    {...originalZero, waived_coach_fee_template_ids:[5]},
+  ])
+  assert.doesNotMatch(localRequire('react-dom/server').renderToStaticMarkup(waivedUi.render()),/這次要加收嗎/)
   const paymentsLink=/<a [^>]*href="\/qa\/console\/orders\/payments\?search=QA-42&amp;include_test=1"[^>]*>前往對帳與差額<\/a>/
   let ui=harness(states,[item],paymentsHref)
   const previewHtml=localRequire('react-dom/server').renderToStaticMarkup(ui.render())
@@ -203,6 +227,17 @@ async function main(){
   await replacement.props.onChange({target: {value: '22'}})
   assert.equal(upgrade.calls[1][2][0].replacement_coach_id, 22)
   assert.match(renderMarkup(upgrade.render()), /已選候補教練/)
+  const zeroReplacement = harness(
+    [1,{...zeroDraft,charge_original_zero_coach_fee:true},quoteWithCoach(clash)],
+    [originalZero],
+  )
+  const chooseZeroReplacement = zeroReplacement.find(zeroReplacement.render(), node => node.type === 'select' &&
+    React.Children.toArray(node.props.children).some(child => child.props?.value === 22))
+  await chooseZeroReplacement.props.onChange({target: {value: '22'}})
+  assert.equal(zeroReplacement.calls.length, 1)
+  const firstReplacementDraft = zeroReplacement.calls[0][2][0]
+  assert.equal(firstReplacementDraft.replacement_coach_id, 22)
+  assert.equal(firstReplacementDraft.charge_original_zero_coach_fee, undefined)
   upgrade.state[5] = true
   assert.equal(upgrade.button('確認保存修改').props.disabled, false)
   upgrade.setQuote(quoteWithCoach({message: '該時段無教練可排', blocked: true, candidates: []}))
