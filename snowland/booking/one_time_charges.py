@@ -7,7 +7,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.db.models import Q
 
 from .lesson_member_origins import current_origins
-from .models import Booking, OrderRevision
+from .models import Booking, OrderAmendment, OrderRevision
 
 
 EQUIPMENT_FIELDS = (
@@ -349,6 +349,9 @@ def payroll_sources(bookings=(), *, order_ids=()):
     sources = defaultdict(list)
     original_assistance_slots = {}
     inactive_assistance = set()
+    cancelled_assistance = defaultdict(set)
+    cancelled_purchase_groups = set()
+    removed_designations, paid_designations = set(), set()
     for row in rows:
         if awaiting_split(row):
             continue
@@ -359,12 +362,39 @@ def payroll_sources(bookings=(), *, order_ids=()):
                     inactive_assistance.add(entry['key'])
                 else:
                     original_assistance_slots[entry['key']] = entry['service'].get('equipment_assistance_time_slot_id')
+                    if row.reservation.status == 'cancelled' and entry.get('amount', 0) > 0:
+                        cancelled_assistance[row.reservation_id].add(entry['key'])
+                        cancelled_purchase_groups.add(row.reservation_id)
+            if entry['kind'] == 'specified' and entry.get('first_lesson'):
+                if entry.get('inactive'):
+                    removed_designations.add(entry['key'])
+                elif entry.get('amount', 0) > 0:
+                    paid_designations.add((entry['key'], row.reservation_id))
+                    if row.reservation.status == 'cancelled':
+                        cancelled_purchase_groups.add(row.reservation_id)
             if entry.get('inactive') or not active_reservation:
                 continue
             if (entry['kind'] == 'assistance' and not entry.get('assistance_slot_id')
                     and not entry.get('service', {}).get('equipment_assistance_time_slot_id')):
                 continue
             sources[entry['key']].append((row, entry))
+
+    refunded_groups = set()
+    if cancelled_purchase_groups:
+        # Only a fully refunded group proves every purchase in it was returned.
+        refunds = OrderAmendment.objects.live().filter(
+            group_id__in=ids, status='settled', settled_at__isnull=False, balance_amount__lt=0,
+            revision__snapshot__adjustment_details__kind='partial_cancel',
+            revision__snapshot__adjustment_details__retained_cancellation_amount=0,
+        ).values_list('revision__snapshot__adjustment_details', flat=True)
+        refunded_groups = {details.get('reservation_id') for details in refunds} & cancelled_purchase_groups
+    for reservation_id in refunded_groups:
+        inactive_assistance.update(cancelled_assistance.get(reservation_id, ()))
+    refunded_designations = {key for key, reservation_id in paid_designations if reservation_id in refunded_groups}
+    retained_designations = {key for key, reservation_id in paid_designations if reservation_id not in refunded_groups}
+    for key in (removed_designations | refunded_designations) - retained_designations:
+        sources.pop(key, None)
+
     first_lesson_assistance = {
         key: original_assistance_slots.get(key, members[0][1].get('assistance_slot_id'))
         for key, members in sources.items()

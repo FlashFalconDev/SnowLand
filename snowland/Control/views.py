@@ -889,6 +889,9 @@ def all_course_permission(request, Client_Info=None):
                             ))
                             if released:
                                 schedule_success, _ = assign_coachs(released)
+                            else:
+                                # The direct assignments did not need the scheduler that failed on another order.
+                                schedule_success = all(change['new_coach_id'] for change in coach_changes)
                         
                         if schedule_success:
                             return JsonResponse({
