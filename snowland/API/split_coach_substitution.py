@@ -17,6 +17,8 @@ from booking.split_history import SPLIT_AUDIT_PREFIX, was_manually_split
 
 from .manual_notifications import NotificationConflict
 
+ACCEPTED_SUBSTITUTION_STATUSES = ('manually_assigned', 'form_filled')
+
 
 def coach_account_disabled(coach):
     return bool(coach.user_id and not coach.user.is_active)
@@ -129,11 +131,11 @@ def release_accepted_substitution_notices(reservation):
             delivery.error_message = '代班安排或聯絡地址已更新，未寄送過期通知'
             delivery.save(update_fields=['status', 'error_message'])
             continue
-        if reservation.group.reservations.live().filter(
-            pk__in=notice['reservation_ids'], status='pending_coach_confirmation',
+        if reservation.group.reservations.live().filter(pk__in=notice['reservation_ids']).exclude(
+            status__in=ACCEPTED_SUBSTITUTION_STATUSES,
         ).exists():
             continue
-        del notice['waiting_for_acceptance']
+        notice['waiting_for_acceptance'] = False
         delivery.save(update_fields=['payload'])
         transaction.on_commit(partial(deliver_order_email, delivery.pk), robust=True)
 
@@ -149,6 +151,10 @@ def substitution_delivery_is_current(delivery):
         'preferred_coach__user',
     ))
     if not assignments or len(assignments) != len(notice['reservation_ids']):
+        return False
+    if notice.get('waiting_for_acceptance') is False and any(
+        row.status not in ACCEPTED_SUBSTITUTION_STATUSES for row in assignments
+    ):
         return False
     return substitution_notice_address(group, assignments[0].preferred_coach, notice['role']) == delivery.recipient
 

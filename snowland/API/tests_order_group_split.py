@@ -1361,6 +1361,23 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
             self.assertEqual(transport.call_args.args[2], self.actor.email)
             self.assertEqual(NotificationDelivery.objects.filter(payload__in_app_mirror_of=customer.pk).count(), 1)
 
+    def test_reopened_confirmation_invalidates_customer_notice_before_delivery(self):
+        self.group.user = self.actor
+        self.group.save(update_fields=['user'])
+        moved = self.split(self.second)
+        confirm = self.coach_confirmation_api(self.beta)
+        self.assertEqual(self.substitute_group([moved], self.beta, notify_customer=True).status_code, 200)
+        with self.captureOnCommitCallbacks() as callbacks:
+            self.confirm_substitution(confirm, moved, 'accept')
+        Reservation.objects.filter(pk=moved.pk).update(status='pending_coach_confirmation')
+        self.assertEqual(len(callbacks), 1)
+        with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
+            callbacks[0]()
+            transport.assert_not_called()
+        customer = NotificationDelivery.objects.get(group=self.group, recipient=self.actor.email, template__event='manual')
+        self.assertEqual(customer.status, 'cancelled')
+        self.assertFalse(NotificationDelivery.objects.filter(payload__in_app_mirror_of=customer.pk).exists())
+
     def test_substitution_keeps_normal_qualification_and_conflict_checks(self):
         self.set_fees((1000, 1000, 0), designated=True)
         moved = self.split(self.second)
