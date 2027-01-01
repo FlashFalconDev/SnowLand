@@ -36,6 +36,11 @@ export function StaffPriceGroups({ groups }: { groups: StaffBookingPriceGroup[] 
           <PriceCells label="新" price={group.new} />
         </tbody>
       </table>
+      {!!group.new?.lesson_coach_fees?.length && <ul className="mt-2 space-y-1 text-xs">
+        {group.new.lesson_coach_fees.map((fee, i) => <li key={i}>
+          {fee.date} {fee.start} · 指定費 {money(fee.amount)}
+        </li>)}
+      </ul>}
     </div>)}
     <p className="text-xs text-gray-500 dark:text-gray-400">「原」是連結儲存時的金額；「新」是目前價格表試算（折扣前），客人結帳依目前價格表計價。舊連結沒有存分項時顯示 —。</p>
   </div>

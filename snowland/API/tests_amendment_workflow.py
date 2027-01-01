@@ -214,6 +214,25 @@ class AmendmentWorkflowTests(TestCase):
         self.assertEqual(NotificationDelivery.objects.count(), receipts_before)
         self.assertEqual(len(mail.outbox), messages_before)
 
+    def test_existing_refund_requires_receipt_when_order_has_saved_lesson_fees(self):
+        self.feature(True)
+        row = self.refund()
+        self.assertFalse(row.requires_confirmed_receipt)
+        # A pending legacy refund and the saved fee decision may predate this protection.
+        self.booking.refresh_from_db()
+        self.booking.fee_snapshot = {**(self.booking.fee_snapshot or {}), 'lesson_coach_fee': {'mode': 'waive'}}
+        self.booking.save(update_fields=['fee_snapshot'])
+        self.post(row, 'request_refund', expected=409)
+        self.assertFalse(row.events.exists())
+        self.payment.refresh_from_db()
+        self.payment.DataJSON = {'settlement': {
+            'currency': 'TWD', 'amount': 11500, 'base_currency': 'TWD', 'base_amount': 11500,
+            'rate': '1', 'locked_at': None, 'confirmed_at': '2026-11-01',
+        }}
+        self.payment.save(update_fields=['DataJSON'])
+        self.post(row, 'request_refund')
+        self.assertTrue(row.events.filter(action='request_refund').exists())
+
     def test_refund_uses_actual_cash_and_blocks_cancellation_and_legacy_bypass(self):
         self.feature(True)
         row = self.refund()

@@ -1209,6 +1209,8 @@ export default function BookingFlowPage() {
       try {
         const preview = await previewDiscounts({
           cart,
+          staff_link: staffLinkToken || undefined,
+          staff_link_version: staffLinkInfo?.snapshot_version,
           contact: { ...contactInfo, referralSource: referralSourceValue },
           discount_code: discountCode.trim() || undefined,
           reward_points: Number(rewardPoints || 0),
@@ -1233,7 +1235,7 @@ export default function BookingFlowPage() {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [cart, contactInfo, currentStep, discountCode, discountPreviewKey, memberReferralCode, rewardPoints, referralSourceValue, staffSelectedCart, submittedReservation])
+  }, [cart, contactInfo, currentStep, discountCode, discountPreviewKey, memberReferralCode, rewardPoints, referralSourceValue, staffSelectedCart, staffLinkInfo, staffLinkToken, submittedReservation])
 
   useEffect(() => {
     if (!failedCartSignatureRef.current) return
@@ -1915,6 +1917,7 @@ export default function BookingFlowPage() {
       templateName: string
       durationHours: number
       price: number | null
+      coachFee?: number
     }> = []
     let courseFee = 0
     let coachFee = 0
@@ -1964,6 +1967,7 @@ export default function BookingFlowPage() {
           templateName: priceData.course_template_name || '',
           durationHours: priceData.duration_hours || 0,
           price: priceData.course_fee ?? priceData.price,
+          ...(priceData.lesson_coach_fee_enabled ? {coachFee: priceData.coach_fee ?? 0} : {}),
         })
         courseFee += singleCourseFee
         coachFee += priceData.coach_fee || 0
@@ -1998,6 +2002,7 @@ export default function BookingFlowPage() {
         timeSlotStart: session?.start_time || '',
         timeSlotEnd: session?.end_time || '',
         price: course.price,
+        coachFee: course.coachFee,
         ...(session?.support_available ? { supportConfirmation: true, supportContact: session.support_contact } : {}),
       }))
       const nextCart = cart.map((group) => {
@@ -2047,6 +2052,7 @@ export default function BookingFlowPage() {
         timeSlotStart: session?.start_time || '',
         timeSlotEnd: session?.end_time || '',
         price: course.price,
+        coachFee: course.coachFee,
         ...(session?.support_available ? { supportConfirmation: true, supportContact: session.support_contact } : {}),
       })
     })
@@ -2424,6 +2430,7 @@ export default function BookingFlowPage() {
             timeSlotStart: nextSession.start_time || course.timeSlotStart,
             timeSlotEnd: nextSession.end_time || course.timeSlotEnd,
             price: priceData.course_fee ?? priceData.price ?? course.price,
+            coachFee: priceData.lesson_coach_fee_enabled ? priceData.coach_fee ?? 0 : undefined,
           })
         }
 
