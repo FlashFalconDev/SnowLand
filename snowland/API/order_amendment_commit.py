@@ -384,6 +384,7 @@ def confirm_order_amendment(request,group_id,data,scope):
             coach_fee_changed = item['coach_fee_change'] is not None
             if coach_fee_changed:
                 fields.update(coach_fee=item['coach_fee'], course_fee=item['course_fee'])
+                reservation.coach_fee, reservation.course_fee = item['coach_fee'], item['course_fee']
             Reservation.objects.filter(pk=reservation.pk).update(**fields)
             if needs_reschedule:
                 reservation.refresh_from_db()
