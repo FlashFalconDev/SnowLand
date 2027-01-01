@@ -243,6 +243,8 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
     recorded = select_owned_charges(sources, claimed, {row.pk for row in bookings}, coach, period_candidates=payable)
     service_anchors = {(row.pk, key): entry['service_booking'] for key, candidates in payable.items()
                        for row, entry in candidates if 'service_booking' in entry}
+    assistance_slots = {(row.pk, key): entry['assistance_slot'] for key, candidates in payable.items()
+                        for row, entry in candidates if 'assistance_slot' in entry}
     earlier_assistance = earlier_assistance_lessons([
         row for row in bookings if row.reservation.equipment_assistance_time_slot_id
         and spans[row.reservation_id][0] < period_start
@@ -252,8 +254,8 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
                         if len({(row.date.year, row.date.month) for row, _ in candidates}) > 1}
     assistance_rates = {}
     for booking in bookings:
-        slot = booking.reservation.equipment_assistance_time_slot
         for key in lesson_charge_keys(booking, 'assistance', recorded):
+            slot = assistance_slots.get((booking.pk, key), booking.reservation.equipment_assistance_time_slot)
             anchor = service_anchors.get((booking.pk, key))
             service_lesson = anchor or booking
             rate_date = assistance_service_date(service_lesson.date, slot)
@@ -343,8 +345,8 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
             if assistance_pay <= 0 and anchor:
                 continue
             description, dates = award_line_details(booking, 'assistance',
-                dated=dated,
-                service_lesson_date=anchor.date if anchor else None, assistance_slot=reservation.equipment_assistance_time_slot)
+                dated=dated, service_lesson_date=anchor.date if anchor else None,
+                assistance_slot=assistance_slots.get((booking.pk, assistance_key), reservation.equipment_assistance_time_slot))
             PayrollLine.objects.create(
                 statement=statement, booking=booking, line_type='assistance', description=description,
                 quantity=assistance_rule.assistance_hour_factor, unit_amount=assistance_rule.hourly_rate, total_amount=assistance_pay,

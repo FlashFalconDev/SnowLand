@@ -121,6 +121,8 @@ class CoachAssignmentForm(forms.ModelForm):
                 field = self.fields.get(model_field.name)
                 if field and not isinstance(field.widget, forms.FileInput):
                     field.show_hidden_initial = True
+            if 'rejected_coaches' in self.fields:
+                self.fields['rejected_coaches'].show_hidden_initial = True
 
     def clean_status(self):
         status = self.cleaned_data['status']
@@ -158,6 +160,8 @@ class CoachAssignmentForm(forms.ModelForm):
         cleaned = super().clean()
         if self.instance.pk:
             self._check_rendered_values()
+            if 'rejected_coaches' not in self.changed_data:
+                cleaned.pop('rejected_coaches', None)
         purchase_fields = {'preferred_coach', 'is_preferred_coach', 'equipment', 'equipment_assistance_time_slot'}
         if purchase_fields.intersection(self.changed_data):
             proposed = {name: cleaned[name] for name in ('is_preferred_coach', 'equipment') if name in cleaned}

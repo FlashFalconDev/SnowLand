@@ -737,6 +737,10 @@ def all_course_permission(request, Client_Info=None):
             if not group_id:
                 return JsonResponse({'code': 400, 'msg': '缺少預約群組ID參數'})
 
+            if action == 'schedule':
+                from Client.models import Client
+                tenant_id = ReservationGroup.objects.live().filter(pk=group_id).values_list('client_id', flat=True).first()
+                Client.objects.select_for_update().filter(pk=tenant_id).first()
             group = ReservationGroup.objects.live().select_for_update().get(pk=group_id)
 
             # 教練必須屬於這張訂單的租戶，且先全部驗證，避免寫到一半才失敗
@@ -871,7 +875,20 @@ def all_course_permission(request, Client_Info=None):
                     try:
                         from booking.scheduler import assign_coachs
                         
-                        schedule_success = assign_coachs()
+                        with transaction.atomic():
+                            schedule_success, _ = assign_coachs()
+                            if not schedule_success:
+                                transaction.set_rollback(True)
+                        if not schedule_success:
+                            # Only the changed groups explicitly released for scheduling can try the split solver.
+                            released = list(group.reservations.live().filter(
+                                pk__in=[backup['reservation_id'] for backup in backup_data
+                                        if backup['old_status'] not in ('completed', 'form_filled', 'cancelled', 'deleted')],
+                                status='created', preferred_coach__isnull=True, is_preferred_coach=False,
+                                scheduling_locked=False,
+                            ))
+                            if released:
+                                schedule_success, _ = assign_coachs(released)
                         
                         if schedule_success:
                             return JsonResponse({
@@ -2417,7 +2434,9 @@ def leave_review(request, Client_Info=None):
                             reservation.rejected_coaches.add(coach_on_leave)
                             reservation.status = 'created'  # 重置為待排課
                             reservation.preferred_coach = None
-                            reservation.save(update_fields=['preferred_coach', 'status'], recalculate_fees=False)
+                            reservation.is_preferred_coach = False
+                            reservation.save(update_fields=['preferred_coach', 'is_preferred_coach', 'status'],
+                                             recalculate_fees=False)
                             for booking in reservation.bookings.live().all():
                                 booking.is_scheduled = False
                                 booking.save()

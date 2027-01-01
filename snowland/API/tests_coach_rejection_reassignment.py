@@ -3,14 +3,17 @@ from uuid import uuid4
 
 from django import forms
 from django.contrib.auth.models import User
+from django.db import transaction
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from API import tests_operations as fixtures
-from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, CoachResort
-from Resorts.models import Campus
+from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, CoachPayRule, CoachResort, PayrollStatement
+from Coach.payroll import calculate_payroll_statement
+from Coach.payroll_review import publish_statement
+from Resorts.models import Campus, EquipmentAssistanceTimeSlot
 from booking.models import Booking, OrderAmendment, Payment, Reservation, ReservationGroup
 from booking.operations import record_order_revision
 
@@ -125,6 +128,119 @@ class CoachRejectionReassignmentTests(TestCase):
         self.assertEqual(leave.status, 'approved')
         self.assert_negotiated_price()
         self.assertEqual(self.reservation.preferred_coach_id, replacement.pk)
+        self.assertFalse(self.reservation.is_preferred_coach)
+
+    def split_replacements(self):
+        self.reservation.refresh_from_db()
+        self.booking_1.refresh_from_db()
+        self.booking_2.refresh_from_db()
+        self.set_negotiated_price()
+        slot = EquipmentAssistanceTimeSlot.objects.create(resort=self.resort, label='QA assistance',
+                                                           day_type='previous_day')
+        Reservation.objects.filter(pk=self.reservation.pk).update(
+            equipment='purchaseAssistanceTime', need_equipment=True, equipment_rental_fee=1200,
+            equipment_assistance_time_slot=slot, addon_fee=300, total_fee=11000,
+        )
+        first, second = self.alternative(), self.alternative()
+        for coach, busy_day in [(first, self.booking_2.date), (second, self.booking_1.date)]:
+            CoachPayRule.objects.create(coach=coach, discipline='snowboard', hourly_rate=1000,
+                                        specified_fee=500, assistance_hour_factor='0.5')
+            busy = Reservation.objects.create(
+                group=ReservationGroup.objects.create(client=self.client_tenant, campus=self.campus),
+                preferred_coach=coach, resort=self.resort, status='manually_assigned',
+            )
+            Booking.objects.create(reservation=busy, date=busy_day, start_time='09:00', end_time='11:00', is_scheduled=True)
+        Booking.objects.filter(pk=self.booking_1.pk).update(fee_snapshot={'course': 4250, 'coach': 500, 'equipment': 1200})
+        Booking.objects.filter(pk=self.booking_2.pk).update(fee_snapshot={'course': 4250, 'coach': 500})
+        return first, second
+
+    def payroll(self, coach):
+        return calculate_payroll_statement(coach=coach, campus=self.campus,
+                                           period_start=self.booking_1.date, period_end=self.booking_2.date)
+
+    def payroll_awards(self, coach):
+        statement = self.payroll(coach)
+        return statement.specified_fees, statement.assistance_pay
+
+    def test_rejection_and_legacy_schedule_split_share_one_award_per_purchase(self):
+        for route in ('api-reject', 'legacy-reject', 'legacy-schedule'):
+            with self.subTest(route=route), transaction.atomic():
+                first, second = self.split_replacements()
+                payments = list(self.group.payments.values())
+                if route == 'api-reject':
+                    self.reject()
+                elif route == 'legacy-reject':
+                    self.coach_user.is_superuser = True
+                    self.coach_user.save(update_fields=['is_superuser'])
+                    self.client.force_login(self.coach_user)
+                    response = self.client.post(reverse('control:coach_confirm_course'), {
+                        'reservation_id': self.reservation.pk, 'action': 'reject',
+                    }, content_type='application/json')
+                    self.assertTrue(response.json()['success'], response.json())
+                else:
+                    Reservation.objects.filter(pk=self.reservation.pk).update(is_preferred_coach=False)
+                    self.reservation.rejected_coaches.add(self.coach)
+                    self.login_manager()
+                    response = self.client.post(reverse('control:all_course_permission'), {
+                        'id': self.group.pk, 'action': 'schedule',
+                        'reservation_updates': [{'reservation_id': self.reservation.pk, 'coach_id': None}],
+                    }, content_type='application/json')
+                    self.assertEqual(response.json()['code'], 100, response.json())
+                self.booking_1.refresh_from_db()
+                self.booking_2.refresh_from_db()
+                lead, later = self.booking_1.reservation, self.booking_2.reservation
+                self.assertNotEqual(lead.pk, later.pk)
+                self.assertEqual((lead.preferred_coach, later.preferred_coach), (first, second))
+                self.assertEqual(sum(r.payment_amount for r in (lead, later)), 9000)
+                self.assertEqual(sum(r.addon_fee or 0 for r in (lead, later)), 300)
+                self.assertEqual(sum(r.equipment_rental_fee for r in (lead, later)), 1200)
+                self.assertEqual(list(self.group.payments.values()), payments)
+
+                Reservation.objects.filter(pk=later.pk).update(status='completed')
+                self.assertEqual(self.payroll_awards(second), (0, 0))
+                Reservation.objects.filter(pk=lead.pk).update(status='completed')
+                self.assertEqual(self.payroll_awards(first), (500, 500))
+                self.assertEqual(self.payroll_awards(second), (0, 0))
+                transaction.set_rollback(True)
+
+    def test_first_lesson_awards_follow_cancellation_or_new_coach_before_publication(self):
+        first, second = self.split_replacements()
+        self.reject()
+        self.booking_1.refresh_from_db()
+        lead = self.booking_1.reservation
+        self.group.reservations.update(status='completed')
+
+        with transaction.atomic():
+            Reservation.objects.filter(pk=lead.pk).update(status='cancelled')
+            statement = self.payroll(second)
+            self.assertEqual((statement.specified_fees, statement.assistance_pay), (500, 500))
+            service_day = self.booking_2.date - timedelta(days=1)
+            self.assertEqual(statement.lines.get(line_type='assistance').metadata['service_date'], service_day.isoformat())
+            transaction.set_rollback(True)
+
+        replacement = self.alternative()
+        CoachPayRule.objects.create(coach=replacement, discipline='snowboard', hourly_rate=1000,
+                                    specified_fee=500, assistance_hour_factor='0.5')
+        Reservation.objects.filter(pk=lead.pk).update(preferred_coach=replacement)
+        self.assertEqual(self.payroll_awards(first), (0, 0))
+        self.assertEqual(self.payroll_awards(second), (0, 0))
+        self.assertEqual(self.payroll_awards(replacement), (500, 500))
+
+    def test_published_split_awards_are_not_moved_when_the_first_group_is_cancelled(self):
+        first, second = self.split_replacements()
+        self.reject()
+        self.group.reservations.update(status='completed')
+        statement = self.payroll(first)
+        PayrollStatement.objects.filter(pk=statement.pk).update(settlement_snapshot={
+            'base_amount': statement.total_amount, 'base_net_amount': statement.total_amount,
+            'net_amount': statement.total_amount, 'rate': '1',
+        })
+        statement = publish_statement(statement, self.booking_2.date + timedelta(days=1))
+        submitted = list(statement.lines.order_by('pk').values())
+        self.booking_1.refresh_from_db()
+        Reservation.objects.filter(pk=self.booking_1.reservation_id).update(status='cancelled')
+        self.assertEqual(self.payroll_awards(second), (0, 0))
+        self.assertEqual(list(statement.lines.order_by('pk').values()), submitted)
 
     def login_manager(self):
         manager = User.objects.create_superuser('qa-reassign-manager', 'qa-reassign@example.test', 'QA-only')
@@ -536,6 +652,28 @@ class CoachRejectionReassignmentTests(TestCase):
         for _ in range(2):
             self.assertEqual(self.client.post(self.reservation_url(), data).status_code, 302)
             self.assert_negotiated_price()
+
+    def test_admin_stale_form_does_not_erase_a_later_rejection(self):
+        self.set_negotiated_price()
+        self.alternative()
+        self.login_manager()
+        stale = self.admin_form_data(self.client.get(self.reservation_url()).context['adminform'].form)
+        self.reject()
+        response = self.client.post(self.reservation_url(), stale)
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(self.reservation.rejected_coaches.filter(pk=self.coach.pk).exists())
+        self.assert_negotiated_price()
+
+    def test_admin_current_form_can_edit_rejected_coaches(self):
+        self.set_negotiated_price()
+        replacement = self.alternative()
+        self.reservation.rejected_coaches.add(self.coach)
+        self.login_manager()
+        data = self.admin_form_data(self.client.get(self.reservation_url()).context['adminform'].form)
+        data['rejected_coaches'] = [replacement.pk]
+        self.assertEqual(self.client.post(self.reservation_url(), data).status_code, 302)
+        self.assertEqual(list(self.reservation.rejected_coaches.values_list('pk', flat=True)), [replacement.pk])
+        self.assert_negotiated_price()
 
     def test_admin_inline_non_assignment_edit_keeps_agreed_receivable(self):
         from Coursekit.models import CourseType
