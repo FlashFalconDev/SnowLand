@@ -2523,9 +2523,19 @@ def coach_confirm_course(request, Client_Info=None):
             return JsonResponse({'success': False, 'message': '此預約不是等待確認狀態'})
         
         if action == 'accept':
-            # 教練接受課程
-            reservation.status = 'manually_assigned'  # 已自動排定教練
-            reservation.save()
+            from API.split_coach_substitution import release_accepted_substitution_notices
+            from Client.models import Client
+
+            with transaction.atomic():
+                Client.objects.select_for_update().get(pk=coach.client_id)
+                reservation = Reservation.objects.live().select_for_update().get(pk=reservation_id)
+                if reservation.preferred_coach_id != coach.pk:
+                    return JsonResponse({'success': False, 'message': '此預約不屬於您'})
+                if reservation.status != 'pending_coach_confirmation':
+                    return JsonResponse({'success': False, 'message': '此預約不是等待確認狀態'})
+                reservation.status = 'manually_assigned'
+                reservation.save(update_fields=['status'])
+                release_accepted_substitution_notices(reservation)
             
             return JsonResponse({
                 'success': True, 

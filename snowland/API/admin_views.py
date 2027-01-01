@@ -2818,6 +2818,8 @@ class OrderAdminViewSet(ModelViewSet):
         from rest_framework.authentication import SessionAuthentication
         from booking.capacity import checkout_conflicts
         from booking.operations import PAYMENT_RECONCILIATION, record_order_revision, sync_group_payment_window
+        from booking.split_history import was_manually_split
+        from .split_coach_substitution import latest_substitution, original_designation, restore_split_updates, substitution_history
 
         SessionAuthentication().enforce_csrf(request)
         data = request.data
@@ -2828,8 +2830,12 @@ class OrderAdminViewSet(ModelViewSet):
         group = get_object_or_404(self._order_scope().select_for_update(), pk=pk)
         reservation = get_object_or_404(group.reservations.live().select_for_update(), pk=reservation_id)
         bookings = list(reservation.bookings.live().select_for_update().order_by('pk'))
+        split = bool(reservation.preferred_coach_id and was_manually_split(group))
+        history = substitution_history(group) if split else []
         coach_id = reservation.preferred_coach_id
-        if is_unassigned_designation(reservation):
+        if split:
+            coach_id, _ = original_designation(reservation, latest_substitution(history, reservation, bookings))
+        elif is_unassigned_designation(reservation):
             designation = deferred_import_designation(bookings, import_manual_assignments(group))
             coach_id = designation[0] if designation else None
         if not coach_id or coach_id != data['coach_id']:
@@ -2853,6 +2859,17 @@ class OrderAdminViewSet(ModelViewSet):
             ))
         ):
             return Response({'code': 409, 'msg': '付款保留期已結束或付款紀錄需核對，請先處理付款狀態'}, status=409)
+
+        if split:
+            response = self._save_order_changes(request, group, {
+                'action': 'save', 'reservation_updates': restore_split_updates(group, reservation, coach_id, history),
+                'substitution_version': group.revisions.order_by('-version').values_list('version', flat=True).first(),
+            })
+            if response.status_code == 200:
+                response = self.retrieve(request, pk=pk)
+                response.data['msg'] = ('已指回原指定教練，等待教練接受'
+                                        if coach.availability_status == 'passive' else '已指回原指定教練')
+            return response
 
         candidate = designated_coach_assignment(reservation, bookings, coach)
         if candidate.reason_slots:
@@ -3213,7 +3230,9 @@ class OrderAdminViewSet(ModelViewSet):
         Client.objects.select_for_update().get(pk=request.tenant.pk)
         instance = self.get_object()
         instance = get_object_or_404(self.get_queryset().select_for_update(),pk=instance.pk)
-        data = request.data
+        return self._save_order_changes(request, instance, request.data)
+
+    def _save_order_changes(self, request, instance, data):
         action = data.get('action', 'save')
         payment_status = data.get('payment_status')
         reject_transfer = data.get('reject_transfer_report') is True
@@ -3299,7 +3318,13 @@ class OrderAdminViewSet(ModelViewSet):
 
         # 2. 收集教練變更
         coach_changes = []
-        coach_substitution = None
+        coach_substitutions = {}
+        if any(isinstance(row, dict) and 'substitution' in row for row in reservation_updates):
+            if (action != 'save' or booking_updates or payment_status or posting_date_supplied or reject_transfer
+                    or not all(isinstance(row, dict) and 'substitution' in row and type(row.get('coach_id')) is int
+                               for row in reservation_updates)
+                    or len({row['coach_id'] for row in reservation_updates}) != 1):
+                return Response({'code': 400, 'msg': '請選同一位代班教練單獨儲存，不可同時修改付款、堂次或重新排課。'}, status=400)
         seen_reservations = set()
         for upd in reservation_updates:
             if not isinstance(upd, dict):
@@ -3320,14 +3345,13 @@ class OrderAdminViewSet(ModelViewSet):
             except Reservation.DoesNotExist:
                 return Response({'code': 400, 'msg': '找不到這張訂單的預約'}, status=400)
             old_coach_id = r.preferred_coach_id
+            coach_substitution = None
             if 'substitution' in upd:
                 from .split_coach_substitution import prepare_substitution
 
-                if (action != 'save' or len(reservation_updates) != 1 or booking_updates or payment_status
-                        or posting_date_supplied or reject_transfer or type(new_coach_id) is not int):
-                    return Response({'code': 400, 'msg': '代班請單獨儲存，不可同時修改付款、堂次或重新排課。'}, status=400)
                 coach_substitution = prepare_substitution(instance, r, new_coach_id, upd['substitution'])
-            if str(old_coach_id) != str(new_coach_id):
+                coach_substitutions[r.pk] = coach_substitution
+            if coach_substitution is not None or str(old_coach_id) != str(new_coach_id):
                 if r.status in ('cancelled', 'deleted'):
                     return Response({'code': 400, 'msg': '課程已取消或刪除，不能重新指派教練'}, status=400)
                 if r.shared_course_class_id:
@@ -3366,6 +3390,12 @@ class OrderAdminViewSet(ModelViewSet):
                     'reservation': r,
                     'new_coach_id': coach_id,
                 })
+
+        if coach_substitutions:
+            from .split_coach_substitution import substitution_notice_options, validate_substitution_batch
+
+            validate_substitution_batch(instance, coach_substitutions, data.get('substitution_version'))
+            notice_options = substitution_notice_options(data)
 
         if action == 'save':
             # A time-only manual edit of a locked course keeps its assigned
@@ -3484,7 +3514,7 @@ class OrderAdminViewSet(ModelViewSet):
                     if coach is None:
                         reasons = {ManualAssignmentReason.TENANT_MISMATCH: slots}
                     else:
-                        if coach_substitution:
+                        if coach_substitution := coach_substitutions.get(reservation.pk):
                             from .split_coach_substitution import coach_account_disabled
 
                             if coach_account_disabled(coach):
@@ -3506,9 +3536,12 @@ class OrderAdminViewSet(ModelViewSet):
                     r.status = 'pending_coach_confirmation' if coach.availability_status == 'passive' else 'manually_assigned'
                     r.bookings.live().update(is_scheduled=True)
                 else:
+                    from booking.split_history import was_manually_split
+
                     r.preferred_coach = None
                     r.is_preferred_coach = False
-                    if r.status in ['auto_assigned', 'manually_assigned', 'pending_coach_confirmation']:
+                    if (r.status in ('auto_assigned', 'manually_assigned', 'pending_coach_confirmation')
+                            or (r.status == 'manual_assignment_needed' and was_manually_split(instance))):
                         r.status = 'created'
                     r.bookings.live().update(is_scheduled=False)
                 r.assignment_unpublished_until = None
@@ -3524,15 +3557,34 @@ class OrderAdminViewSet(ModelViewSet):
             from booking.operations import record_order_revision, sync_group_payment_window
             if coach_changes:
                 sync_group_payment_window(instance)
-            record_order_revision(instance, user=request.user, change_type='modify',
-                                  reason='行政改派代班教練' if coach_substitution else data.get('reason', '後台修改訂單'),
-                                  coach_substitution=coach_substitution)
+            for coach_substitution in coach_substitutions.values() or (None,):
+                record_order_revision(instance, user=request.user, change_type='modify',
+                                      reason='行政改派代班教練' if coach_substitution else data.get('reason', '後台修改訂單'),
+                                      coach_substitution=coach_substitution)
+
+            if not coach_substitutions and (coach_changes or booking_changes):
+                from .split_coach_substitution import settle_waiting_substitution_notices
+
+                settle_waiting_substitution_notices(instance)
 
             changed_count = len(coach_changes) + len(booking_changes)
-            if coach_substitution:
+            if coach_substitutions:
+                from .split_coach_substitution import cancel_waiting_substitution_notices, queue_substitution_notices
+
+                cancel_waiting_substitution_notices(instance, coach_substitutions.keys())
+                send_notices = any(notice_options.values())
+                if send_notices:
+                    queue_substitution_notices(request, instance, coaches_by_id[coach_changes[0]['new_coach_id']],
+                                               coach_substitutions, notice_options)
                 assignment_status = coach_changes[0]['reservation'].status
                 message = ('代班教練已指派，等待教練接受。' if assignment_status == 'pending_coach_confirmation'
                            else '已改派代班教練，客人費用不變。')
+                if assignment_status == 'pending_coach_confirmation' and notice_options['customer']:
+                    message += '客人通知會在教練接受後送出。'
+                    if notice_options['coach']:
+                        message += '已排入代班教練的 Email 通知。'
+                elif send_notices:
+                    message += '已排入勾選的 Email 通知。'
             elif payment_status and not changed_count:
                 message = '付款狀態已儲存'
             elif payment_status:
@@ -3912,10 +3964,13 @@ class CancellationAdminViewSet(PayrollCsrfMixin, ReadOnlyModelViewSet):
             update_fields.append('currency_snapshot')
         cancellation.save(update_fields=update_fields)
         if next_status in ('approved', 'refunded'):
+            from .split_coach_substitution import cancel_waiting_substitution_notices
+
             shared_class_ids = cancellation.group.reservations.live().filter(
                 shared_course_class__isnull=False,
             ).values_list('shared_course_class_id', flat=True).distinct()
             cancellation.group.reservations.live().update(status='cancelled')
+            cancel_waiting_substitution_notices(group)
             for shared_class in SharedCourseClass.objects.select_for_update().filter(id__in=shared_class_ids):
                 shared_class.refresh_readiness()
         if next_status == 'refunded':
@@ -7512,7 +7567,10 @@ def _confirm_individual_course(request, coach, reservation_id, action):
         r.status = 'manually_assigned'
         r.save()
         from booking.operations import sync_group_payment_window
+        from .split_coach_substitution import release_accepted_substitution_notices
+
         sync_group_payment_window(r.group)
+        release_accepted_substitution_notices(r)
         return Response({'code': 200, 'msg': '已接受'})
 
     if action == 'reject':

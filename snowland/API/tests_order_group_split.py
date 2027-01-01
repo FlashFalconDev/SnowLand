@@ -1159,6 +1159,126 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
     def test_legacy_substitute_rejection_returns_to_staff_without_automatic_scheduling(self):
         self.assert_waiting_for_staff_after_substitute_rejects(legacy=True)
 
+    def coach_confirmation_api(self, coach, *, legacy=False):
+        user = User.objects.create_user(f'qa-confirm-coach-{coach.pk}', email=f'coach-{coach.pk}@example.test',
+                                        is_superuser=legacy)
+        user.userprofile.is_coach = True
+        user.userprofile.save(update_fields=['is_coach'])
+        Coach.objects.filter(pk=coach.pk).update(user=user, availability_status='passive')
+        client = APIClient()
+        client.force_authenticate(user)
+        return client
+
+    def confirm_substitution(self, client, reservation, action):
+        response = client.post(f'/api/admin/snowland/coach/confirm/{reservation.pk}/', {'action': action}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+
+    def substitute_group(self, reservations, coach, **notices):
+        detail = self.api.get(self.url).data['data']
+        rows = {row['id']: row for row in detail['reservations']}
+        return self.api.put(self.url, {
+            'action': 'save', 'substitution_version': max(row['version'] for row in detail['revisions']),
+            'reservation_updates': [{
+                'reservation_id': row.pk, 'coach_id': coach.pk,
+                'substitution': {'expected_coach_id': rows[row.pk]['preferred_coach_id'], 'reason': 'QA 改派確認'},
+            } for row in reservations], **notices,
+        }, format='json')
+
+    def test_unassigned_split_group_can_reselect_previous_coach_after_decline(self):
+        self.set_fees(assistance=True)
+        moved = self.split(self.second, equipment=self.second)
+        confirm = self.coach_confirmation_api(self.beta)
+        before = self.state()[2]
+        self.assertEqual(self.substitute_group([moved], self.beta).status_code, 200)
+        self.confirm_substitution(confirm, moved, 'reject')
+        detail = self.api.get(self.url).data['data']['reservations']
+        row = next(row for row in detail if row['id'] == moved.pk)
+        self.assertIn(self.alpha.pk, [coach['id'] for coach in row['available_coaches']])
+        response = self.substitute_group([moved], self.alpha)
+        self.assertEqual(response.status_code, 200, response.data)
+        moved.refresh_from_db()
+        self.assertEqual((moved.preferred_coach_id, moved.status), (self.alpha.pk, 'manually_assigned'))
+        self.assertFalse(moved.is_preferred_coach)
+        self.assertTrue(moved.bookings.live().get().is_scheduled)
+        self.assertEqual(self.state()[2], before)
+        self.assertEqual(self.pay(self.alpha), (0, 500))
+
+    def test_same_day_split_can_return_both_groups_after_one_accepts_and_one_declines(self):
+        for designated in (True, False):
+            with self.subTest(designated=designated), transaction.atomic():
+                self.set_fees((1000, 1000, 0) if designated else (0, 0, 0), designated=designated, assistance=True)
+                Booking.objects.filter(pk=self.second.pk).update(date=self.booking.date, start_time=time(14), end_time=time(18))
+                moved = self.split(self.second, equipment=self.second)
+                confirm = self.coach_confirmation_api(self.beta)
+                before = self.state()[2]
+                self.assertEqual(self.substitute_group([self.reservation, moved], self.beta).status_code, 200)
+                self.confirm_substitution(confirm, moved, 'accept')
+                self.confirm_substitution(confirm, self.reservation, 'reject')
+                detail = self.api.get(self.url).data['data']['reservations']
+                for row in detail:
+                    self.assertIn(self.alpha.pk, [coach['id'] for coach in row['available_coaches']])
+                if designated:
+                    response = self.api.post(self.url + f'reservations/{self.reservation.pk}/restore-designated-coach/',
+                                             {'coach_id': self.alpha.pk}, format='json')
+                else:
+                    response = self.substitute_group([self.reservation, moved], self.alpha)
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertEqual(set(self.group.reservations.live().values_list('preferred_coach_id', 'status')),
+                                 {(self.alpha.pk, 'manually_assigned')})
+                self.assertFalse(Booking.objects.live().filter(reservation__group=self.group, is_scheduled=False).exists())
+                self.assertEqual(self.state()[2], before)
+                self.assertEqual(self.pay(self.alpha), (500 if designated else 0, 500))
+                self.assertEqual(self.pay(self.beta), (0, 0))
+                transaction.set_rollback(True)
+
+    def test_declined_second_substitute_keeps_first_customer_designation(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        third = self.coach()
+        confirm = self.coach_confirmation_api(third)
+        self.assertEqual(self.substitute_group([moved], self.beta).status_code, 200)
+        self.assertEqual(self.substitute_group([moved], third).status_code, 200)
+        self.confirm_substitution(confirm, moved, 'reject')
+        detail = self.api.get(self.url).data['data']['reservations']
+        row = next(row for row in detail if row['id'] == moved.pk)
+        self.assertEqual(row['preferred_coach_id'], self.beta.pk)
+        substitution = row['split_coach_substitution']
+        self.assertTrue(substitution['is_substitute'])
+        self.assertEqual((substitution['original_designated_coach_id'], substitution['original_designated_coach_name']),
+                         (self.alpha.pk, self.alpha.name))
+        self.assertEqual(row['designated_coach_check']['coach_id'], self.alpha.pk)
+        self.assertTrue(row['can_restore_designated_coach'])
+        route = self.url + f'reservations/{moved.pk}/restore-designated-coach/'
+        wrong = self.api.post(route, {'coach_id': self.beta.pk}, format='json')
+        self.assertEqual(wrong.status_code, 409, wrong.data)
+        restored = self.api.post(route, {'coach_id': self.alpha.pk}, format='json')
+        self.assertEqual(restored.status_code, 200, restored.data)
+        row = next(row for row in restored.data['data']['reservations'] if row['id'] == moved.pk)
+        self.assertEqual(row['preferred_coach_id'], self.alpha.pk)
+        self.assertFalse(row['split_coach_substitution']['is_substitute'])
+
+    def test_unspecified_split_group_can_clear_declined_assignment_and_use_ai_scheduling(self):
+        for action in ('save', 'schedule'):
+            with self.subTest(action=action), transaction.atomic():
+                moved = self.split(self.second)
+                confirm = self.coach_confirmation_api(self.beta)
+                self.assertEqual(self.substitute_group([moved], self.beta).status_code, 200)
+                self.confirm_substitution(confirm, moved, 'reject')
+                payload = {'action': action, 'reservation_updates': [{'reservation_id': moved.pk, 'coach_id': None}]}
+                response = self.api.put(self.url, payload, format='json')
+                self.assertEqual(response.status_code, 200, response.data)
+                moved.refresh_from_db()
+                if action == 'save':
+                    self.assertEqual((moved.preferred_coach_id, moved.status), (None, 'created'))
+                    self.assertTrue(self.api.get(self.url).data['data']['can_schedule_unassigned'])
+                    response = self.api.put(self.url, {'action': 'schedule'}, format='json')
+                    self.assertEqual(response.status_code, 200, response.data)
+                    moved.refresh_from_db()
+                self.assertIsNotNone(moved.preferred_coach_id)
+                self.assertTrue(moved.bookings.live().get().is_scheduled)
+                self.assertFalse(moved.is_preferred_coach)
+                transaction.set_rollback(True)
+
     def assert_resplit_retains_designation(self, *, added_lesson=False):
         self.set_fees((1000, 1000, 0), designated=True)
         if added_lesson:
@@ -1195,30 +1315,48 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
     def test_resplit_lesson_added_after_substitution_keeps_original_designation(self):
         self.assert_resplit_retains_designation(added_lesson=True)
 
-    def test_same_day_split_without_substitute_candidates_has_merge_hint(self):
+    def test_same_day_split_is_reassigned_together_without_moving_unrelated_group(self):
         self.set_fees((1000, 1000, 0), designated=True)
         Booking.objects.filter(pk=self.second.pk).update(date=self.booking.date,
                                                           start_time=time(14), end_time=time(18))
+        unrelated = self.split(self.third)
         moved = self.split(self.second)
         Coach.objects.filter(pk=self.alpha.pk).update(availability_status='unavailable')
-        detail = self.api.get(self.url).data['data']['reservations']
-        row = next(item for item in detail if item['id'] == moved.pk)
-        self.assertTrue(row['split_coach_substitution']['allowed'])
-        self.assertEqual(row['available_coaches'], [])
-        self.assertTrue(row['split_coach_substitution'].get('same_day_split'))
+        before = self.state()
+        updates = [{
+            'reservation_id': reservation.pk, 'coach_id': self.beta.pk,
+            'substitution': {'expected_coach_id': self.alpha.pk, 'reason': 'QA 同日代班'},
+        } for reservation in (self.reservation, moved)]
+        detail = self.api.get(self.url).data['data']
+        version = max(row['version'] for row in detail['revisions'])
+        payload = {'action': 'save', 'substitution_version': version, 'reservation_updates': updates}
+        refused = self.api.put(self.url, {**payload, 'reservation_updates': updates[:1]}, format='json')
+        self.assertEqual(refused.status_code, 400, refused.data)
+        self.assertEqual(self.state(), before)
+        stale = self.api.put(self.url, {**payload, 'substitution_version': version - 1}, format='json')
+        self.assertEqual(stale.status_code, 409, stale.data)
+        self.assertEqual(self.state(), before)
+        extra = {**updates[0], 'reservation_id': unrelated.pk}
+        refused = self.api.put(self.url, {**payload, 'reservation_updates': [*updates, extra]}, format='json')
+        self.assertEqual(refused.status_code, 400, refused.data)
+        self.assertEqual(self.state(), before)
+        response = self.api.put(self.url, payload, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(dict(self.group.reservations.live().values_list('pk', 'preferred_coach_id')), {
+            self.reservation.pk: self.beta.pk, moved.pk: self.beta.pk, unrelated.pk: self.alpha.pk,
+        })
+        for row in detail['reservations']:
+            if row['id'] in (self.reservation.pk, moved.pk):
+                self.assertEqual(row['split_coach_substitution']['reservation_ids'], [self.reservation.pk, moved.pk])
+                self.assertIn(self.beta.pk, [coach['id'] for coach in row['available_coaches']])
+        self.assertEqual(self.state()[2:4], before[2:4])
+        self.assertEqual(sum(self.group.reservations.live().values_list('payment_amount', flat=True)), 32000)
+        self.assertEqual((self.pay(self.beta)[0], self.pay(self.alpha)[0]), (500, 0))
 
-    def test_substitution_blocks_current_coach_started_lesson_and_scheduling_lock(self):
+    def test_substitution_requires_reason_and_blocks_started_lesson_and_scheduling_lock(self):
         self.set_fees((1000, 1000, 0), designated=True)
         moved = self.split(self.second)
-        self.alpha.refresh_from_db()
         before = self.state()
-        response = self.substitute_split_coach(moved, self.alpha, self.beta)
-        self.assertEqual(response.status_code, 409, response.data)
-        self.assertIn('原教練仍在職', str(response.data['detail']))
-        self.assertEqual(self.state(), before)
-
-        self.alpha.availability_status = 'unavailable'
-        self.alpha.save(update_fields=['availability_status'])
         response = self.substitute_split_coach(moved, self.alpha, self.beta, ' ')
         self.assertEqual(response.status_code, 400, response.data)
         self.assertEqual(self.state(), before)
@@ -1237,17 +1375,473 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assertIn('已有堂次開始上課', str(response.data['detail']))
         self.assertEqual(self.state(), before)
 
+    def test_active_original_coach_can_be_replaced_for_one_group_without_stopping_intake(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        before_payments = list(self.group.payments.values())
+        notified = NotificationDelivery.objects.count()
+        with self.captureOnCommitCallbacks() as callbacks:
+            response = self.substitute_split_coach(moved, self.alpha, self.beta, 'QA 臨時無法授課')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.alpha.refresh_from_db()
+        self.reservation.refresh_from_db()
+        moved.refresh_from_db()
+        self.assertEqual((self.alpha.availability_status, self.reservation.preferred_coach_id,
+                          moved.preferred_coach_id, moved.is_preferred_coach),
+                         ('active', self.alpha.pk, self.beta.pk, True))
+        self.assertEqual(list(self.group.payments.values()), before_payments)
+        self.assertEqual(NotificationDelivery.objects.count(), notified)
+        self.assertEqual(callbacks, [])
+
+    def test_active_or_unanswered_substitute_can_be_reselected_and_original_designation_survives(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        Coach.objects.filter(pk=self.alpha.pk).update(availability_status='unavailable')
+        third_coach = self.coach()
+        for available, status in (('active', 'manually_assigned'), ('passive', 'pending_coach_confirmation')):
+            with self.subTest(available=available), transaction.atomic():
+                Coach.objects.filter(pk=self.beta.pk).update(availability_status=available)
+                first = self.substitute_split_coach(moved, self.alpha, self.beta)
+                self.assertEqual(first.status_code, 200, first.data)
+                moved.refresh_from_db()
+                self.assertEqual(moved.status, status)
+                second = self.substitute_split_coach(moved, self.beta, third_coach, 'QA 選擇另一位代班')
+                self.assertEqual(second.status_code, 200, second.data)
+                moved.refresh_from_db()
+                self.assertEqual((moved.preferred_coach_id, moved.is_preferred_coach), (third_coach.pk, True))
+                transaction.set_rollback(True)
+
+    def test_substitution_history_exposes_original_previous_replacement_reason_and_actor(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        replacement = self.coach()
+        for before, after in ((self.alpha, self.beta), (self.beta, replacement)):
+            response = self.substitute_split_coach(moved, before, after, 'QA 教練臨時無法授課')
+            self.assertEqual(response.status_code, 200, response.data)
+        detail = self.api.get(self.url)
+        versions = self.api.get(self.url + 'revisions/')
+        self.assertEqual((detail.status_code, versions.status_code), (200, 200))
+        for rows in (detail.data['data']['revisions'], versions.data['data']['list']):
+            audit = next(row['snapshot']['coach_substitution'] for row in rows
+                         if row['snapshot'].get('coach_substitution'))
+            self.assertEqual((audit['original_designated_coach_name'], audit['previous_coach_name'],
+                              audit['replacement_coach_name'], audit['reason'], audit.get('actor_name')),
+                             (self.alpha.name, self.beta.name, replacement.name, 'QA 教練臨時無法授課', 'hq'))
+
+    def test_substitution_emails_only_selected_recipients_after_commit(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        self.group.user = self.actor
+        self.group.save(update_fields=['user'])
+        self.beta.user = User.objects.create_user('qa-substitute-mail', email='coach-qa@example.test')
+        self.beta.save(update_fields=['user'])
+        payload = {'action': 'save', 'notify_customer': True, 'notify_coach': True, 'reservation_updates': [{
+            'reservation_id': moved.pk, 'coach_id': self.beta.pk,
+            'substitution': {'expected_coach_id': self.alpha.pk, 'reason': 'QA 內部原因'},
+        }]}
+        with patch('API.order_email_notifications.deliver_order_email') as deliver:
+            with self.captureOnCommitCallbacks(execute=True):
+                response = self.api.put(self.url, payload, format='json')
+                self.assertEqual(response.status_code, 200, response.data)
+                deliver.assert_not_called()
+        notices = NotificationDelivery.objects.filter(group=self.group, template__event='manual',
+                                                      template__channel='email').select_related('template')
+        self.assertEqual({notice.recipient for notice in notices}, {'hq@example.test', 'coach-qa@example.test'})
+        self.assertEqual({call.args[0] for call in deliver.call_args_list}, {notice.pk for notice in notices})
+        self.assertTrue(all('QA 內部原因' not in notice.template.body for notice in notices))
+
+    def test_reselecting_substitute_cancels_unreleased_notice_for_previous_assignment(self):
+        from API.order_email_notifications import deliver_order_email
+
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        self.group.user = self.actor
+        self.group.save(update_fields=['user'])
+        with self.captureOnCommitCallbacks():
+            response = self.api.put(self.url, {'action': 'save', 'notify_customer': True, 'reservation_updates': [{
+                'reservation_id': moved.pk, 'coach_id': self.beta.pk,
+                'substitution': {'expected_coach_id': self.alpha.pk, 'reason': 'QA 等代班確認'},
+            }]}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        delivery = NotificationDelivery.objects.get(group=self.group, template__event='manual')
+        response = self.substitute_split_coach(moved, self.beta, self.coach())
+        self.assertEqual(response.status_code, 200, response.data)
+        with patch('booking.scheduler.send_gmail') as transport:
+            code, _ = deliver_order_email(delivery.pk)
+        self.assertEqual(code, 409)
+        transport.assert_not_called()
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.status, 'cancelled')
+
+    def test_customer_email_and_inbox_wait_until_both_same_day_groups_are_accepted(self):
+        self.group.user = self.actor
+        self.group.save(update_fields=['user'])
+        Booking.objects.filter(pk=self.second.pk).update(date=self.booking.date, start_time=time(14), end_time=time(18))
+        moved = self.split(self.second)
+        confirm = self.coach_confirmation_api(self.beta)
+        with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
+            with self.captureOnCommitCallbacks(execute=True):
+                response = self.substitute_group([self.reservation, moved], self.beta, notify_customer=True, notify_coach=True)
+                self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual([call.args[2] for call in transport.call_args_list], [f'coach-{self.beta.pk}@example.test'])
+            customer = NotificationDelivery.objects.get(group=self.group, recipient=self.actor.email, template__event='manual')
+            mirrors = NotificationDelivery.objects.filter(payload__in_app_mirror_of=customer.pk)
+            self.assertFalse(mirrors.exists())
+            with self.captureOnCommitCallbacks(execute=True):
+                self.confirm_substitution(confirm, moved, 'accept')
+            self.assertEqual(transport.call_count, 1)
+            self.assertFalse(mirrors.exists())
+            with self.captureOnCommitCallbacks(execute=True):
+                self.confirm_substitution(confirm, self.reservation, 'accept')
+            self.assertEqual([call.args[2] for call in transport.call_args_list],
+                             [f'coach-{self.beta.pk}@example.test', self.actor.email])
+            self.assertEqual(mirrors.count(), 1)
+            customer.refresh_from_db()
+            self.assertEqual(customer.status, 'sent')
+
+    def test_customer_notice_after_substitute_decline_is_cancelled(self):
+        self.group.user = self.actor
+        self.group.save(update_fields=['user'])
+        moved = self.split(self.second)
+        confirm = self.coach_confirmation_api(self.beta)
+        with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
+            with self.captureOnCommitCallbacks(execute=True):
+                response = self.substitute_group([moved], self.beta, notify_customer=True)
+                self.assertEqual(response.status_code, 200, response.data)
+            with self.captureOnCommitCallbacks(execute=True):
+                self.confirm_substitution(confirm, moved, 'reject')
+            transport.assert_not_called()
+        customer = NotificationDelivery.objects.get(group=self.group, recipient=self.actor.email, template__event='manual')
+        self.assertEqual(customer.status, 'cancelled')
+        self.assertFalse(NotificationDelivery.objects.filter(payload__in_app_mirror_of=customer.pk).exists())
+
+    def test_legacy_substitute_acceptance_releases_customer_notice_once(self):
+        from API.order_email_notifications import deliver_order_email
+
+        self.group.user = self.actor
+        self.group.save(update_fields=['user'])
+        moved = self.split(self.second)
+        self.coach_confirmation_api(self.beta, legacy=True)
+        self.beta.refresh_from_db()
+        self.client.force_login(self.beta.user)
+        route = reverse('control:coach_confirm_course')
+        reply = {'reservation_id': moved.pk, 'action': 'accept'}
+        with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
+            with self.captureOnCommitCallbacks(execute=True):
+                response = self.substitute_group([moved], self.beta, notify_customer=True)
+                self.assertEqual(response.status_code, 200, response.data)
+            customer = NotificationDelivery.objects.get(group=self.group, recipient=self.actor.email, template__event='manual')
+            self.assertEqual(deliver_order_email(customer.pk)[0], 202)
+            transport.assert_not_called()
+            with self.captureOnCommitCallbacks(execute=True):
+                accepted = self.client.post(route, reply, content_type='application/json')
+                self.assertTrue(accepted.json()['success'], accepted.json())
+                repeated = self.client.post(route, reply, content_type='application/json')
+                self.assertFalse(repeated.json()['success'], repeated.json())
+            transport.assert_called_once()
+            self.assertEqual(transport.call_args.args[2], self.actor.email)
+            self.assertEqual(NotificationDelivery.objects.filter(payload__in_app_mirror_of=customer.pk).count(), 1)
+
+    def test_reopened_confirmation_invalidates_customer_notice_before_delivery(self):
+        self.group.user = self.actor
+        self.group.save(update_fields=['user'])
+        moved = self.split(self.second)
+        confirm = self.coach_confirmation_api(self.beta)
+        self.assertEqual(self.substitute_group([moved], self.beta, notify_customer=True).status_code, 200)
+        with self.captureOnCommitCallbacks() as callbacks:
+            self.confirm_substitution(confirm, moved, 'accept')
+        Reservation.objects.filter(pk=moved.pk).update(status='pending_coach_confirmation')
+        self.assertEqual(len(callbacks), 1)
+        with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
+            callbacks[0]()
+            transport.assert_not_called()
+        customer = NotificationDelivery.objects.get(group=self.group, recipient=self.actor.email, template__event='manual')
+        self.assertEqual(customer.status, 'cancelled')
+        self.assertFalse(NotificationDelivery.objects.filter(payload__in_app_mirror_of=customer.pk).exists())
+
+    def hold_customer_substitution_notice(self, reservations, *, owner=None):
+        self.group.user = owner or self.actor
+        self.group.save(update_fields=['user'])
+        confirm = self.coach_confirmation_api(self.beta)
+        response = self.substitute_group(reservations, self.beta, notify_customer=True)
+        self.assertEqual(response.status_code, 200, response.data)
+        delivery = NotificationDelivery.objects.get(group=self.group, template__event='manual', recipient=self.group.user.email)
+        return confirm, delivery
+
+    def split_same_day_for_notice(self):
+        Booking.objects.filter(pk=self.second.pk).update(date=self.booking.date, start_time=time(14), end_time=time(18))
+        return self.split(self.second)
+
+    def test_held_customer_notice_renders_current_local_schedule_in_email_and_inbox(self):
+        self.set_fees()
+        moved = self.split(self.second)
+        day = self.second.date + timedelta(days=8)
+        with patch('API.order_email_notifications.customer_email_signature', return_value='QA 客服'):
+            confirm, delivery = self.hold_customer_substitution_notice([moved])
+            self.amend(moved, courses=[{
+                'booking_id': self.second.pk, 'template_id': self.template.pk, 'date': str(day),
+                'start_time': '10:30', 'end_time': '14:30',
+            }])
+            with self.captureOnCommitCallbacks() as callbacks:
+                self.confirm_substitution(confirm, moved, 'accept')
+            # Changes between acceptance and the send callback must also be reflected.
+            self.resort.display_name = 'QA 更新後的雪場'
+            self.resort.save(update_fields=['display_name'])
+            Coach.objects.filter(pk=self.beta.pk).update(name='QA 更新後的教練')
+            self.assertEqual(len(callbacks), 1)
+            with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
+                callbacks[0]()
+            email_body = transport.call_args.args[1]
+        inbox = NotificationDelivery.objects.get(payload__in_app_mirror_of=delivery.pk).payload['in_app_body']
+        for body in (email_body, inbox):
+            self.assertIn(f'{day} 10:30–14:30', body)
+            self.assertNotIn(str(self.second.date), body)
+            self.assertIn('QA 更新後的雪場', body)
+            self.assertIn('QA 更新後的教練', body)
+        self.assertIn('QA 客服', email_body)
+        self.assertNotIn('QA 客服', inbox)
+
+    def test_held_customer_notice_is_reported_in_order_and_delivery_views(self):
+        moved = self.split(self.second)
+        _, delivery = self.hold_customer_substitution_notice([moved])
+        detail = self.api.get(self.url).data['data']['reservations']
+        by_id = {row['id']: row for row in detail}
+        self.assertTrue(by_id[moved.pk]['customer_notice_waiting'])
+        self.assertFalse(by_id[self.reservation.pk]['customer_notice_waiting'])
+        status = self.api.get(f'/api/admin/snowland/notification-deliveries/{delivery.pk}/')
+        self.assertEqual(status.status_code, 200, status.data)
+        self.assertTrue(status.data['waiting_for_coach'])
+
+    def test_order_detail_shows_split_substitution_and_local_completion_time(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        confirm, _ = self.hold_customer_substitution_notice([moved])
+
+        for accepted in (False, True):
+            with self.subTest(accepted=accepted):
+                if accepted:
+                    self.confirm_substitution(confirm, moved, 'accept')
+                detail = self.api.get(self.url)
+                self.assertEqual(detail.status_code, 200, detail.data)
+                by_id = {row['id']: row for row in detail.data['data']['reservations']}
+                row = by_id[moved.pk]
+                substitution = row['split_coach_substitution']
+                self.assertTrue(substitution['is_substitute'])
+                self.assertEqual(substitution['original_designated_coach_id'], self.alpha.pk)
+                self.assertEqual(row['preferred_coach_id'], self.beta.pk)
+                self.assertEqual(row['customer_notice_waiting'], not accepted)
+                # The 13:00 lesson end in Tokyo is 04:00 UTC.
+                self.assertEqual(
+                    row['completion_available_at'],
+                    f'{self.second.date}T04:00:00+00:00' if accepted else None,
+                )
+                self.assertEqual(
+                    by_id[self.reservation.pk]['completion_available_at'],
+                    f'{self.third.date}T04:00:00+00:00',
+                )
+
+    def assert_replaced_coach_notice_cancelled(self, reservation, delivery):
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.status, 'cancelled')
+        detail = self.api.get(self.url)
+        self.assertEqual(detail.status_code, 200, detail.data)
+        row = next(row for row in detail.data['data']['reservations'] if row['id'] == reservation.pk)
+        self.assertFalse(row['customer_notice_waiting'])
+        self.assertFalse(NotificationDelivery.objects.filter(payload__in_app_mirror_of=delivery.pk).exists())
+
+    def test_manual_coach_save_cancels_notice_for_replaced_unconfirmed_coach(self):
+        self.set_fees()
+        moved = self.split(self.second)
+        _, delivery = self.hold_customer_substitution_notice([moved])
+        for coach_id in (None, self.alpha.pk):
+            response = self.api.put(self.url, {
+                'action': 'save', 'reservation_updates': [{'reservation_id': moved.pk, 'coach_id': coach_id}],
+            }, format='json')
+            self.assertEqual(response.status_code, 200, response.data)
+            moved.refresh_from_db()
+            self.assertEqual(moved.preferred_coach_id, coach_id)
+            self.assert_replaced_coach_notice_cancelled(moved, delivery)
+
+    def test_ai_reschedule_settles_notice_against_the_new_assignment(self):
+        for keep_coach in (False, True):
+            with self.subTest(keep_coach=keep_coach), transaction.atomic():
+                self.set_fees()
+                moved = self.split(self.second)
+                _, delivery = self.hold_customer_substitution_notice([moved])
+                coach = self.beta if keep_coach else self.alpha
+                if keep_coach:
+                    response = self.api.put(self.url, {'action': 'save', 'reservation_updates': [{
+                        'reservation_id': self.reservation.pk, 'coach_id': coach.pk,
+                    }]}, format='json')
+                    self.assertEqual(response.status_code, 200, response.data)
+                Coach.objects.filter(client=self.tenant).exclude(pk=coach.pk).update(availability_status='unavailable')
+                Coach.objects.filter(pk=coach.pk).update(availability_status='active')
+                with self.captureOnCommitCallbacks() as callbacks:
+                    response = self.api.put(self.url, {'action': 'schedule', 'booking_updates': [{
+                        'booking_id': self.second.pk, 'start_time': '10:00', 'end_time': '14:00',
+                    }]}, format='json')
+                self.assertEqual(response.status_code, 200, response.data)
+                moved.refresh_from_db()
+                self.assertEqual((moved.preferred_coach_id, moved.status), (coach.pk, 'auto_assigned'))
+                if keep_coach:
+                    self.assertEqual(len(callbacks), 1)
+                    with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
+                        callbacks[0]()
+                        transport.assert_called_once()
+                        self.assertIn(f'{self.second.date} 10:00–14:00', transport.call_args.args[1])
+                    delivery.refresh_from_db()
+                    self.assertEqual(delivery.status, 'sent')
+                else:
+                    self.assert_replaced_coach_notice_cancelled(moved, delivery)
+                transaction.set_rollback(True)
+
+    def test_same_coach_action_cancels_notice_for_replaced_unconfirmed_coach(self):
+        self.set_fees()
+        moved = self.split(self.second)
+        _, delivery = self.hold_customer_substitution_notice([moved])
+        response = self.api.post(self.url + 'group-merge/', {
+            'source_reservation_id': moved.pk, 'target_reservation_id': self.reservation.pk, 'mode': 'same_coach',
+        }, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        moved.refresh_from_db()
+        self.assertEqual((moved.preferred_coach_id, moved.status), (self.alpha.pk, 'manually_assigned'))
+        self.assert_replaced_coach_notice_cancelled(moved, delivery)
+
+    def test_whole_order_cancellation_clears_waiting_notice_and_member_merge_blocker(self):
+        from Client.models import ClientMemberProfile
+
+        for paid in (True, False):
+            with self.subTest(paid=paid), transaction.atomic():
+                self.set_fees()
+                moved = self.split(self.second)
+                source = User.objects.create_user('qa-notice-merge-source', email='qa-merge-source@example.test')
+                target = User.objects.create_user('qa-notice-merge-target', email='qa-merge-target@example.test')
+                for user in (source, target):
+                    ClientMemberProfile.objects.create(client=self.tenant, user=user, referral_code=user.username)
+                _, delivery = self.hold_customer_substitution_notice([moved], owner=source)
+                operator = User.objects.create_user('qa-notice-merge-operator')
+                TenantStaffMembership.objects.create(client=self.tenant, user=operator, role='hq_admin',
+                    is_manager=True, all_campuses=True, admin_permissions=['member_directory', 'member_merge'])
+                merge_api = APIClient()
+                merge_api.force_authenticate(operator)
+                route = '/api/admin/snowland/customers/merge/preview/'
+                accounts = {'source_id': source.pk, 'target_id': target.pk}
+                before = merge_api.post(route, accounts, format='json')
+                self.assertEqual(before.status_code, 200, before.data)
+                self.assertTrue(any('發送中的通知' in reason for reason in before.data['data']['conflicts']))
+                Payment.objects.filter(pk=self.payment.pk).update(
+                    status='paid' if paid else 'unpaid', payment_method='credit_card',
+                )
+                response = self.api.post(self.url + 'cancel/', {
+                    'reason': 'schedule', 'cancellation_mode': 'refund' if paid else 'direct',
+                }, format='json')
+                self.assertEqual(response.status_code, 200, response.data)
+                if paid:
+                    response = self.api.post(f"/api/admin/snowland/cancellations/{response.data['data']['id']}/process/",
+                                             {'status': 'approved'}, format='json')
+                    self.assertEqual(response.status_code, 200, response.data)
+                delivery.refresh_from_db()
+                self.assertEqual(delivery.status, 'cancelled')
+                after = merge_api.post(route, accounts, format='json')
+                self.assertEqual(after.status_code, 200, after.data)
+                self.assertFalse(any('發送中的通知' in reason for reason in after.data['data']['conflicts']))
+                transaction.set_rollback(True)
+
+    def test_partial_cancellation_sends_only_the_remaining_same_day_group(self):
+        for acceptance in ('none', 'remaining', 'both_before_send'):
+            with self.subTest(acceptance=acceptance), transaction.atomic():
+                self.set_fees()
+                Payment.objects.filter(pk=self.payment.pk).update(payment_method='credit_card', DataJSON={
+                    'gateway_response': {'Result': {'Amt': 30000}},
+                })
+                moved = self.split_same_day_for_notice()
+                confirm, delivery = self.hold_customer_substitution_notice([self.reservation, moved])
+                draft = {'reservation_id': moved.pk}
+                with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
+                    callbacks = []
+                    if acceptance == 'remaining':
+                        with self.captureOnCommitCallbacks(execute=True):
+                            self.confirm_substitution(confirm, self.reservation, 'accept')
+                        transport.assert_not_called()
+                    elif acceptance == 'both_before_send':
+                        with self.captureOnCommitCallbacks() as callbacks:
+                            self.confirm_substitution(confirm, self.reservation, 'accept')
+                            self.confirm_substitution(confirm, moved, 'accept')
+                    quote = self.api.post(self.url + 'partial-cancellation-quote/', draft, format='json')
+                    self.assertEqual(quote.status_code, 200, quote.data)
+                    with self.captureOnCommitCallbacks(execute=True):
+                        cancelled = self.api.post(self.url + 'partial-cancellation-confirm/', {
+                            **draft, 'quote_token': quote.data['data']['quote_token'], 'request_key': str(uuid4()),
+                            'reason': 'QA 部分取消', 'notify_customer': False,
+                        }, format='json')
+                        self.assertEqual(cancelled.status_code, 201, cancelled.data)
+                    if acceptance == 'none':
+                        transport.assert_not_called()
+                        with self.captureOnCommitCallbacks(execute=True):
+                            self.confirm_substitution(confirm, self.reservation, 'accept')
+                    for callback in callbacks:
+                        callback()
+                    transport.assert_called_once()
+                    email_body = transport.call_args.args[1]
+                inbox = NotificationDelivery.objects.get(payload__in_app_mirror_of=delivery.pk).payload['in_app_body']
+                for body in (email_body, inbox):
+                    self.assertIn('09:00–13:00', body)
+                    self.assertNotIn('14:00–18:00', body)
+                delivery.refresh_from_db()
+                self.assertEqual(delivery.status, 'sent')
+                transaction.set_rollback(True)
+
+    def test_reconciling_groups_cancels_waiting_notice_and_explains_it(self):
+        moved = self.split_same_day_for_notice()
+        _, delivery = self.hold_customer_substitution_notice([self.reservation, moved])
+        route = self.url + 'group-merge/'
+        ids = {'source_reservation_id': moved.pk, 'target_reservation_id': self.reservation.pk}
+        response = self.api.get(route, {'source': moved.pk, 'reconcile_target': self.reservation.pk})
+        self.assertEqual(response.status_code, 200, response.data)
+        plan = response.data['data']
+        pairs = [{key: row[key] for key in ('source_member_id', 'target_member_id')} for row in plan['pairs']]
+        response = self.api.post(route, {**ids, 'mode': 'reconcile', 'preview_token': plan['token'], 'pairs': pairs}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertIn('原本的通知不會寄，需要的話請重新勾選或自行通知', response.data['msg'])
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.status, 'cancelled')
+
+    def test_restore_designation_explains_how_to_keep_the_other_same_day_assignment(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split_same_day_for_notice()
+        confirm = self.coach_confirmation_api(self.beta)
+        self.assertEqual(self.substitute_group([self.reservation, moved], self.beta).status_code, 200)
+        for reservation in (self.reservation, moved):
+            self.confirm_substitution(confirm, reservation, 'reject')
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='manually_assigned')
+        self.reservation.bookings.live().update(is_scheduled=True)
+        before = self.state()
+        response = self.api.post(self.url + f'reservations/{moved.pk}/restore-designated-coach/',
+                                 {'coach_id': self.alpha.pk}, format='json')
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertIn('只統一教練', str(response.data))
+        self.assertIn('已排定的那組', str(response.data))
+        self.assertEqual(self.state(), before)
+        result = self.api.post(self.url + 'group-merge/', {
+            'source_reservation_id': moved.pk, 'target_reservation_id': self.reservation.pk, 'mode': 'same_coach',
+        }, format='json')
+        self.assertEqual(result.status_code, 200, result.data)
+        moved.refresh_from_db()
+        self.assertEqual((moved.preferred_coach_id, moved.status), (self.alpha.pk, 'manually_assigned'))
+
     def test_substitution_keeps_normal_qualification_and_conflict_checks(self):
         self.set_fees((1000, 1000, 0), designated=True)
         moved = self.split(self.second)
         self.alpha.availability_status = 'unavailable'
         self.alpha.save(update_fields=['availability_status'])
-        for reason in ('course_type', 'schedule_conflict', 'campus_mismatch'):
+        for reason in ('course_type', 'schedule_conflict', 'campus_mismatch', 'outside_employment'):
             with self.subTest(reason=reason), transaction.atomic():
                 if reason == 'course_type':
                     CoachCourseLevel.objects.filter(coach=self.beta, course_type=self.kind).delete()
                 elif reason == 'campus_mismatch':
                     self.beta.campuses.remove(self.campus)
+                elif reason == 'outside_employment':
+                    Coach.objects.filter(pk=self.beta.pk).update(employment_end=self.booking.date)
                 else:
                     self.second.refresh_from_db()
                     competing = Reservation.objects.create(group=self.group, resort=self.resort,

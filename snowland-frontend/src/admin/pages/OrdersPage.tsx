@@ -40,7 +40,7 @@ import GroupMergeDialog from '../components/GroupMergeDialog'
 import GroupMemberOriginsDialog from '../components/GroupMemberOriginsDialog'
 import { previewGroupMemberReconciliation, confirmGroupMemberReconciliation, fetchGroupMemberOrigins, type GroupMemberPair, type GroupMemberReconcilePreview, type GroupMemberOrigin } from '../api/orders'
 import GroupSplitDialog from '../components/GroupSplitDialog'
-import SplitCoachSubstitution from '../components/SplitCoachSubstitution'
+import SplitCoachSubstitution, { type CoachSubstitutionNotices } from '../components/SplitCoachSubstitution'
 import OrderRevisionReason from '../components/OrderRevisionReason'
 import { groupMergeErrorMessage, type GroupMergeChoice } from '../groupMerge'
 import { BULK_RESCHEDULE_LIMIT, filtersFromList, hasBulkReschedulable, mergeRetryResult, retrySelection, selectOrderPage, toggleOrderSelection } from '../bulkReschedule'
@@ -1292,12 +1292,19 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
     onError: (error) => notify.error(getOrderResponseMessage(error) || '更新失敗'),
   })
   const substitutionMutation = useMutation({
-    mutationFn: ({ reservationId, coachId, expectedCoachId, reason }: {
-      reservationId: number; coachId: number; expectedCoachId: number; reason: string
-    }) => updateOrder(order.id, { action: 'save', reservation_updates: [{
-      reservation_id: reservationId, coach_id: coachId,
-      substitution: { expected_coach_id: expectedCoachId, reason },
-    }] }),
+    mutationFn: ({ reservations, coachId, reason, notices }: {
+      reservations: Order['reservations']; coachId: number; reason: string; notices: CoachSubstitutionNotices
+    }) => {
+      const version = Math.max(0, ...(order.revisions ?? []).map(row => row.version))
+      return updateOrder(order.id, {
+        action: 'save', substitution_version: version || undefined, ...notices,
+        reservation_updates: reservations.map(row => {
+          if (row.preferred_coach_id === null) throw new Error('原教練已變更，請重新載入訂單。')
+          return { reservation_id: row.id, coach_id: coachId,
+            substitution: { expected_coach_id: row.preferred_coach_id, reason } }
+        }),
+      })
+    },
     onSuccess: (result) => {
       qc.invalidateQueries({ queryKey: ['admin', 'orders'] })
       qc.invalidateQueries({ queryKey: ['admin', 'bookings'] })
@@ -1491,6 +1498,14 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
               </summary>
               <div className="space-y-3 border-t border-gray-100 bg-gray-50 p-3 dark:border-gray-700 dark:bg-gray-800">
                 <p className="text-gray-500 dark:text-gray-400">這是當時保存的資料，不代表目前訂單，也不會還原或修改訂單。</p>
+                {revision.snapshot?.coach_substitution && <p className="whitespace-pre-wrap break-words">
+                  {revision.snapshot.coach_substitution.original_designated_coach_name && <>
+                    原指定教練：{revision.snapshot.coach_substitution.original_designated_coach_name}<br />
+                  </>}
+                  改派前教練：{revision.snapshot.coach_substitution.previous_coach_name} · 代班教練：{revision.snapshot.coach_substitution.replacement_coach_name}<br />
+                  改派原因：{revision.snapshot.coach_substitution.reason}<br />
+                  操作人：{revision.snapshot.coach_substitution.actor_name || `員工 #${revision.snapshot.coach_substitution.actor_id}`}
+                </p>}
                 {revision.snapshot?.original_equipment_coverages?.map(entry => <p key={entry.booking_id} className="whitespace-pre-wrap break-words">
                   原加購已含裝備協助 · 憑據：{entry.reference} · 核對原因：{entry.reason}
                 </p>)}
@@ -1522,17 +1537,24 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
 
           {order.reservations.map((r, idx) => {
             const availableCoaches = r.candidate_status === 'error' ? [] : r.available_coaches ?? []
-            const selectedCoachId = coachAssignments[r.id] ?? null
-            const selectedCoachMissing = !!selectedCoachId && !availableCoaches.some((coach) => coach.id === selectedCoachId)
             const reservationStatusPill = getReservationPill(r)
             const isSchedulingFailed = r.status === 'auto_assignment_failed' || r.status === 'manual_assignment_needed'
             const isStudentSpecifiedCoach = r.is_preferred_coach
             const importDesignation = r.import_designation
-            const originalCoachId = importDesignation ? importDesignation.coach_id : r.preferred_coach_id
             const canChangeCourse = canEdit && !['completed', 'cancelled', 'deleted'].includes(r.status) && !r.shared_course_class_id
             const canEditCourse = canChangeCourse && editing
             const substitution = r.split_coach_substitution
             const canSubstitute = canEditCourse && substitution?.allowed
+            const substitutionIds = substitution?.reservation_ids ?? [r.id]
+            const originalCoachId = importDesignation ? importDesignation.coach_id
+              : substitution?.original_designated_coach_id ?? r.preferred_coach_id
+            const currentCoachChoice = r.preferred_coach_id === null ? []
+              : [{ id: r.preferred_coach_id, name: r.preferred_coach || '原指派教練', requires_confirmation: false }]
+            const directCoachChoices = r.preferred_coach_id !== null && (canSubstitute || substitutionIds.length > 1)
+              ? currentCoachChoice
+              : availableCoaches
+            const selectedCoachId = coachAssignments[r.id] ?? null
+            const selectedCoachMissing = !!selectedCoachId && !directCoachChoices.some(coach => coach.id === selectedCoachId)
             const designationLabel = substitution?.is_substitute ? '代班教練' : '客人指定'
             const canComplete = canEdit && !editing && Date.parse(r.completion_available_at ?? '') <= completionNow
             return (
@@ -1582,7 +1604,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
                 <div className="flex justify-between"><span className="text-gray-500">能力等級</span><span className="text-gray-900 dark:text-white">{formatAbilityLevel(r.ability_level)}</span></div>
                 <div className="flex justify-between items-center">
                   <span className="text-gray-500">教練</span>
-                  {canEditCourse && (isStudentSpecifiedCoach || canSubstitute) ? (
+                  {canEditCourse && isStudentSpecifiedCoach ? (
                     <div className="text-right">
                       <div className="flex flex-wrap items-center justify-end gap-2">
                         <span className="text-gray-900 dark:text-white">{r.preferred_coach || '尚未排定'}</span>
@@ -1613,7 +1635,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
                             : '所選教練已不可排，請重新選擇'}
                         </option>
                       )}
-                      {availableCoaches.map((coach) => (
+                      {directCoachChoices.map((coach) => (
                         <option key={coach.id} value={coach.id}>
                           {coach.name}{coach.requires_confirmation ? '（需確認）' : ''}
                         </option>
@@ -1630,11 +1652,25 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
                     </div>
                   )}
                 </div>
-                {canSubstitute && <SplitCoachSubstitution key={r.preferred_coach_id} reservation={r}
+                {substitution?.is_substitute && substitution.original_designated_coach_name && (
+                  <div className="flex justify-between">
+                    <span className="text-gray-500">客人指定</span>
+                    <span className="text-gray-900 dark:text-white">{substitution.original_designated_coach_name}</span>
+                  </div>
+                )}
+                {r.customer_notice_waiting && <p role="status" className="rounded bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+                  客人通知還沒寄。等教練確認後才寄。
+                </p>}
+                {canSubstitute && substitutionIds[0] === r.id && <SplitCoachSubstitution key={r.preferred_coach_id} reservation={r}
+                  reservations={order.reservations.filter(row => substitutionIds.includes(row.id))}
                   busy={substitutionMutation.isPending || saveMutation.isPending} hasOtherEdits={hasOrderChanges}
-                  onConfirm={(coachId, expectedCoachId, reason) => substitutionMutation.mutate({
-                    reservationId: r.id, coachId, expectedCoachId, reason,
+                  onConfirm={(coachId, reason, notices) => substitutionMutation.mutate({
+                    reservations: order.reservations.filter(row => substitutionIds.includes(row.id)), coachId, reason, notices,
                   })}/>}
+                {canSubstitute && substitutionIds[0] !== r.id &&
+                  <p className="text-xs text-gray-500 dark:text-gray-400">這組和同日課程一起改派。</p>}
+                {canEditCourse && !isStudentSpecifiedCoach && substitutionIds.length > 1 && !canSubstitute && substitution?.reason &&
+                  <p role="status" className="text-xs text-gray-500 dark:text-gray-400">{substitution.reason}</p>}
                 {canChangeCourse && isStudentSpecifiedCoach && !substitution && <p className="rounded bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900 dark:bg-amber-950 dark:text-amber-200">
                   {editing && '先結束排課編輯。'}到「修改課程／人數與差額」，將「客人是否指定教練？」改成「不指定」，填寫原因，預覽後儲存。要改派已談妥的教練，儲存後到「修改排課」選人。客人若要指定新教練，可直接在改課視窗改選。
                 </p>}

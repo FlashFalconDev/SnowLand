@@ -31,6 +31,7 @@ def run_console_schedule(group, coach_changes, *, tenant_id, user, reason, edite
                          apply_changes=None, before_revision=None, require_assigned=False):
     """在自己的 savepoint 內完成排課；非 scheduled 的結果都已回復本次變更。"""
     from booking.scheduler import assign_coachs
+    from .split_coach_substitution import settle_waiting_substitution_notices
 
     edited_ids = {change['reservation'].pk for change in coach_changes} | set(edited_ids)
     with transaction.atomic():
@@ -89,5 +90,6 @@ def run_console_schedule(group, coach_changes, *, tenant_id, user, reason, edite
                 reservation.save(update_fields=['is_preferred_coach', 'status', 'assignment_unpublished_until'])
         if reservations_to_assign:
             sync_group_payment_window(group)
+        settle_waiting_substitution_notices(group)
         record_order_revision(group, user=user, change_type='modify', reason=reason)
     return ConsoleScheduleResult('scheduled', reservations_to_assign)
