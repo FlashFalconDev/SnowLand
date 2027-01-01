@@ -329,7 +329,7 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
             used_assistance_reservations.add(assistance_key)
 
         allowance_scope = (rule.discipline, rule.course_type_id)
-        if rule.supervisor_allowance and allowance_scope not in used_allowance_rules:
+        if rule.supervisor_allowance and booking.pk not in paid_courses and allowance_scope not in used_allowance_rules:
             PayrollLine.objects.create(
                 statement=statement, line_type='allowance', description='當期主管加給',
                 quantity=1, unit_amount=rule.supervisor_allowance, total_amount=rule.supervisor_allowance,
