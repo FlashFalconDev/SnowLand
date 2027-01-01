@@ -68,8 +68,9 @@ from .discount_dates import discount_date_error, lesson_dates_are_eligible
 from .media_files import course_media_url, private_file_response
 from .insurance_identity import (
     ID_CONFLICT, ID_LOCKED, ID_REQUIRED, ID_TYPES, identity_changes_locked, identity_deductions,
-    identity_version, insurance_id_ready, insurance_id_valid, mask_id_number, normalize_id_number,
-    stored_identity_fields,
+    identity_version, infer_insurance_id_type, inferred_identity_fields_for_save, insurance_id_ready,
+    insurance_id_type_for_display, insurance_id_type_missing, insurance_id_valid, mask_id_number,
+    normalize_id_number, stored_identity_fields,
 )
 from .insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, INSURANCE_ONLY_FIELDS, changes_insurance_fields, insurance_cutoff_date,
@@ -3630,7 +3631,7 @@ class MemberCenterAPI(APIView):
                 'version': identity_version(member.insurance_data or {}),
                 'needs_review': not insurance_id_ready(member.insurance_data),
                 'masked_number': mask_id_number((member.insurance_data or {}).get('id_number')),
-                'id_type': (member.insurance_data or {}).get('id_type'),
+                'id_type': insurance_id_type_for_display(member.insurance_data),
                 'locked': identity_changes_locked(member, has_deduction=member.pk in charged_members),
                 'has_history': has_protected_insurance(member),
             },
@@ -3929,7 +3930,10 @@ class MemberCenterAPI(APIView):
                 if ((raw_number is not None and not isinstance(raw_number, str))
                         or raw_type not in (None, '', *ID_TYPES)):
                     return Response({'error': ID_REQUIRED}, status=400)
-                id_type = raw_type or ''
+                stored_type = existing.get('id_type')
+                id_type = raw_type or (
+                    infer_insurance_id_type(number) if insurance_id_type_missing(stored_type) else stored_type
+                )
                 if residency == 'non_resident':
                     # Keep the version after removing the document so a stale draft cannot restore it.
                     if (residency_submitted and ('id_number' in document_fields or 'id_type' in document_fields)
@@ -3939,7 +3943,7 @@ class MemberCenterAPI(APIView):
                         document_fields = {'id_version': version + 1}
                         document_changed = True
                 elif number and (id_type, number) != (
-                    existing.get('id_type') or '', normalize_id_number(existing.get('id_number')),
+                    insurance_id_type_for_display(existing), normalize_id_number(existing.get('id_number')),
                 ):
                     if version and submitted is None:
                         return Response({'error': ID_CONFLICT}, status=409)
@@ -3951,6 +3955,8 @@ class MemberCenterAPI(APIView):
                         return Response({'error': ID_LOCKED}, status=409)
                     document_fields = {'id_type': id_type, 'id_number': number, 'id_version': version + 1}
                     document_changed = True
+                else:
+                    document_fields.update(inferred_identity_fields_for_save(member, cutoff_closed=cutoff_closed))
             signer_role = str(insurance_data.get('waiver_signer_role') or 'self')
             guardian_name = str(insurance_data.get('guardian_name') or '').strip()[:120]
             guardian_relationship = str(insurance_data.get('guardian_relationship') or '').strip()[:120]

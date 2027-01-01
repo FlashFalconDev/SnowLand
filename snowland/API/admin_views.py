@@ -96,7 +96,7 @@ from booking.insurance_order_sync import PENDING_KEY, bound_learner_id, clear_pe
 from booking.evaluation_display_names import set_evaluation_display_name
 from booking.insurance_identity import (
     ID_CONFLICT, ID_LOCKED, ID_REQUIRED, ID_TYPES, identity_changes_locked, identity_deductions, identity_version,
-    insurance_id_ready, mask_id_number, masked_correction_reason,
+    inferred_identity_fields_for_save, insurance_id_ready, mask_id_number, masked_correction_reason,
 )
 from booking.capacity import (
     Slot, active_staff_link_holds, booking_slot, snapshot_slot_coaches, lock_booking_resources,
@@ -5020,7 +5020,8 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                 return Response({'code': 400, 'msg': f'{blocked}，請先核對再變更投保進度'}, status=400)
             if blocked and next_status in {'processing', 'insured'} and next_status != previous_status:
                 return Response({'code': 400, 'msg': f'{blocked}，無法開始或確認投保'}, status=400)
-            if starts_insurance and insurance_intake_closed(member, insurance_cutoff_date(client)):
+            cutoff_closed = insurance_intake_closed(member, insurance_cutoff_date(client))
+            if starts_insurance and cutoff_closed:
                 return Response({'code': 400, 'msg': INSURANCE_CUTOFF_MESSAGE}, status=400)
             if next_status == 'insured' and previous_status != 'insured' and not data['confirm_insured']:
                 return Response({'code': 400, 'msg': '請確認已在保險公司完成投保；系統只記錄狀態，不會自動投保'}, status=400)
@@ -5035,6 +5036,11 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
                 member.pre_course_answers = answers
                 fields.append('pre_course_answers')
             if next_status != 'ineligible':
+                if client.internal_code == 'snowland' and not blocked:
+                    inferred = inferred_identity_fields_for_save(member, cutoff_closed=cutoff_closed)
+                    if inferred:
+                        member.insurance_data = {**member.insurance_data, **inferred}
+                        fields.append('insurance_data')
                 record_premium(member, account_for_update(client), insurance_ledger_settings(client),
                                request.user, data, fingerprint, can_deduct=can_deduct, eligibility=eligibility)
                 member.insurance_premium_amount = data['premium_amount']
@@ -5076,7 +5082,13 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         target = 'insurance_completed_at' if field == 'insurance' else 'waiver_completed_at'
         if not getattr(member, target):
             setattr(member, target, timezone.now())
-            member.save(update_fields=[target])
+            fields = [target]
+            if field == 'insurance' and request.tenant.internal_code == 'snowland':
+                inferred = inferred_identity_fields_for_save(member, cutoff_closed=False)
+                if inferred:
+                    member.insurance_data = {**member.insurance_data, **inferred}
+                    fields.append('insurance_data')
+            member.save(update_fields=fields)
         return Response({'code': 200, 'msg': '完成狀態已更新', 'data': self.get_serializer(member).data})
 
 
