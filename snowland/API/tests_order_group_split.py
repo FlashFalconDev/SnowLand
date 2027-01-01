@@ -1210,6 +1210,104 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         earlier = calculate(date(2026, 12, 1), date(2026, 12, 31))
         self.assertEqual((earlier.specified_fees, earlier.assistance_pay), (0, 0))
 
+    def test_split_assistance_uses_the_previous_day_rate_when_sent_on_time_or_next_month(self):
+        from Coach.payroll import calculate_payroll_statement
+        from Coach.payroll_review import publish_statement
+
+        service_lesson = date(2026, 12, 31)
+        self.set_fees(assistance=True)
+        EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type='previous_day')
+        self.split(self.third, equipment=self.booking)
+        Booking.objects.filter(pk=self.booking.pk).update(date=service_lesson)
+        Booking.objects.filter(pk=self.second.pk).update(date=date(2027, 1, 1))
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+        CoachPayRule.objects.create(coach=self.alpha, course_type=self.kind, discipline='snowboard',
+                                    effective_from=service_lesson, certification_level='lesson-day',
+                                    hourly_rate=1200, assistance_hour_factor='0.5')
+
+        for start, end in ((date(2026, 12, 1), service_lesson), (date(2027, 1, 1), date(2027, 1, 31))):
+            with self.subTest(start=start), transaction.atomic():
+                statement = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+                                                        period_start=start, period_end=end)
+                self.assertEqual((statement.course_pay, statement.assistance_pay), (4800, 500))
+                line = statement.lines.get(line_type='assistance')
+                self.assertEqual(line.unit_amount, 1000)
+                self.assertEqual(line.metadata['service_date'], '2026-12-30')
+                self.assertTrue(line.metadata['charge_key'])
+                PayrollStatement.objects.filter(pk=statement.pk).update(settlement_snapshot={
+                    'base_amount': statement.total_amount, 'base_net_amount': statement.total_amount,
+                    'net_amount': statement.total_amount, 'rate': '1',
+                })
+                deadline = max(timezone.localdate(), end) + timedelta(days=1)
+                self.assertEqual(publish_statement(statement, deadline).status, 'review')
+                transaction.set_rollback(True)
+
+    def preview_moving_assistance_at_pay_rule_boundary(self, effective_date):
+        self.set_fees(assistance=True)
+        EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type='previous_day')
+        self.second.date = self.booking.date + timedelta(days=2)
+        self.second.save(update_fields=['date'])
+        self.third.date = self.booking.date + timedelta(days=4)
+        self.third.save(update_fields=['date'])
+        CoachPayRule.objects.create(coach=self.alpha, course_type=self.kind, discipline='snowboard',
+                                    effective_from=effective_date, certification_level='assistance-boundary',
+                                    hourly_rate=1200, assistance_hour_factor='0.5')
+        self.assertEqual(self.pay(self.alpha), (0, 500))
+        body = self.preview_body([self.second.pk], self.alpha.pk)
+        return self.preview({**body, 'allocation': {'equipment_booking_id': self.second.pk}})
+
+    def test_split_rejects_moving_assistance_to_a_higher_service_day_rate(self):
+        before = list(self.group.reservations.values_list('pk', flat=True))
+        preview = self.preview_moving_assistance_at_pay_rule_boundary(self.booking.date)
+
+        self.assertFalse(preview['can_confirm'], preview)
+        self.assertIn('payroll_source_required', {blocker['code'] for blocker in preview['blockers']})
+        self.assertEqual(list(self.group.reservations.values_list('pk', flat=True)), before)
+
+    def test_split_allows_moving_assistance_when_both_service_days_use_the_same_rate(self):
+        preview = self.preview_moving_assistance_at_pay_rule_boundary(self.booking.date + timedelta(days=2))
+
+        self.assertTrue(preview['can_confirm'], preview)
+        response = self.confirm(preview['preview_token'])
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.pay(self.alpha), (0, 500))
+
+    def test_split_assistance_backpay_requires_a_pay_rule_on_the_original_service_day(self):
+        from Coach.payroll import calculate_payroll_statement
+
+        lesson_day = date(2026, 12, 31)
+        self.set_fees(assistance=True)
+        EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type='previous_day')
+        self.split(self.third, equipment=self.booking)
+        Booking.objects.filter(pk=self.booking.pk).update(date=lesson_day)
+        Booking.objects.filter(pk=self.second.pk).update(date=date(2027, 1, 1))
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+        CoachPayRule.objects.filter(coach=self.alpha).update(effective_from=lesson_day)
+
+        with self.assertRaisesMessage(ValueError, '裝備協助尚未設定薪資規則（2026-12-30），請先設定時薪'):
+            calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+                                        period_start=date(2027, 1, 1), period_end=date(2027, 1, 31))
+        self.assertFalse(PayrollStatement.objects.filter(coach=self.alpha).exists())
+
+    def test_backpay_for_a_split_group_within_one_month_keeps_the_existing_rate(self):
+        from Coach.payroll import calculate_payroll_statement
+
+        first_lesson = date(2027, 1, 10)
+        self.set_fees(assistance=True)
+        EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type='previous_day')
+        self.split(self.third, equipment=self.booking)
+        Booking.objects.filter(pk=self.booking.pk).update(date=first_lesson)
+        Booking.objects.filter(pk=self.second.pk).update(date=date(2027, 1, 20))
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+        CoachPayRule.objects.create(coach=self.alpha, course_type=self.kind, discipline='snowboard',
+                                    effective_from=first_lesson, certification_level='lesson-day',
+                                    hourly_rate=1200, assistance_hour_factor='0.5')
+
+        statement = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+                                                period_start=date(2027, 1, 16), period_end=date(2027, 1, 31))
+        line = statement.lines.get(line_type='assistance')
+        self.assertEqual((line.total_amount, line.unit_amount, line.metadata['service_date']), (600, 1200, '2027-01-09'))
+
     def test_published_assistance_cannot_be_refunded_through_an_amendment(self):
         from Coach.payroll import calculate_payroll_statement
 
