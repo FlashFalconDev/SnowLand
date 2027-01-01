@@ -2687,7 +2687,7 @@ class CreateReservationAPI(APIView):
 
         content = {
             key: value for key, value in request.data.items()
-            if key not in ('checkout_request_id', 'loyalty_revision', 'loyalty_discount')
+            if key not in ('checkout_request_id', 'checkout_locale', 'loyalty_revision', 'loyalty_discount')
         }
         digest = sha256(json.dumps(
             content, cls=DjangoJSONEncoder, sort_keys=True, separators=(',', ':'), ensure_ascii=False,

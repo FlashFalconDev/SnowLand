@@ -335,6 +335,12 @@ class DesignatedCoachTransferTests(TransferFixture, TestCase):
         self.assertEqual(list(held_coach_slots(client_id=self.tenant.pk)), [])
         self.assertEqual(link.capacity_holds.filter(converted_at__isnull=False).count(), 2)
 
+    def test_checkout_reuses_the_order_after_changing_display_locale(self):
+        self.assert_checkout_replays(
+            {'checkout_locale': 'en', 'loyalty_revision': 1, 'loyalty_discount': 0},
+            {'checkout_locale': 'ja'},
+        )
+
     def test_checkout_reuses_the_order_when_price_preview_is_cleared_before_retry(self):
         self.assert_checkout_replays({'loyalty_revision': 1, 'loyalty_discount': 0}, {})
 
