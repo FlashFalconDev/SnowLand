@@ -11,6 +11,7 @@ from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 
 from Client.models import Client
+from Coach.employment import is_employed_on, outside_employment_message
 from Coach.models import Coach
 from Coursekit.models import CourseCategory, CourseTemplate
 from Resorts.models import Resorts
@@ -252,7 +253,16 @@ class Command(BaseCommand):
                 requested_coach = clean_text(row.get('AL') or row.get('AK'))
                 coach = None
                 if requested_coach and '無指定' not in requested_coach:
-                    coach = Coach.objects.filter(client=client, name__iexact=requested_coach).first()
+                    coach = Coach.objects.select_for_update().filter(client=client, name__iexact=requested_coach).first()
+                start_date = row.get('AE')
+                if isinstance(start_date, datetime):
+                    start_date = start_date.date()
+                days = max(int(float(row.get('AF') or 1)), 1)
+                lesson_dates = [start_date + timedelta(days=offset) for offset in range(days)]
+                if coach:
+                    unavailable = [day for day in lesson_dates if not is_employed_on(coach, day)]
+                    if unavailable:
+                        raise CommandError(f'第 {row_number} 列：{outside_employment_message(coach, unavailable)}')
                 share = max(round(max(amount, 0) * people / people_total), 0)
                 reservation = Reservation.objects.create(
                     group=group,
@@ -267,16 +277,12 @@ class Command(BaseCommand):
                     need_equipment=clean_text(row.get('AN')).startswith('是'),
                     course_fee=share,
                 )
-                start_date = row.get('AE')
-                days = max(int(float(row.get('AF') or 1)), 1)
-                if isinstance(start_date, datetime):
-                    start_date = start_date.date()
-                for offset in range(days):
+                for lesson_date in lesson_dates:
                     Booking.objects.create(
                         reservation=reservation,
                         course_type='單板' if discipline == 'snowboard' else '雙板',
                         course_name=clean_text(row.get('AD')),
-                        date=start_date + timedelta(days=offset),
+                        date=lesson_date,
                         start_time=start_time,
                         end_time=end_time,
                         is_scheduled=bool(coach),

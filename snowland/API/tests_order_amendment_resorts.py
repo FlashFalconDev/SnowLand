@@ -598,6 +598,18 @@ class OrderAmendmentResortTests(TestCase):
         quote = self.preview(draft)
         self.assertEqual(quote['items'][0]['resort_change']['coach_id'], own.pk)
 
+    def test_resort_move_without_an_employed_coach_explains_employment_dates(self):
+        CoachResort.objects.filter(resort=self.target).delete()
+        original = self.coach(self.resort_a)
+        candidate = self.coach(self.target)
+        Coach.objects.filter(pk=candidate.pk).update(employment_end=self.day - timedelta(days=1))
+        Reservation.objects.filter(pk=self.reservation.pk).update(preferred_coach=original, status='manually_assigned')
+        Booking.objects.filter(pk=self.booking.pk).update(is_scheduled=True)
+
+        response = self.api.post(self.url, self.draft(), format='json')
+        self.assertNotEqual(response.status_code, 200, response.data)
+        self.assertIn('到離職日期', str(response.data))
+
     def test_location_only_resigns_and_rechecks_without_bypassing_identity_guard(self):
         MemberDetail.objects.filter(pk=self.member.pk).update(
             insurance_data={'id_number':'QA-LEGACY'}, waiver_signature='QA', insurance_processing_status='insured',

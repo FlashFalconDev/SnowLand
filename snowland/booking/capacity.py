@@ -10,6 +10,7 @@ from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from Client.tenant_settings import booking_capacity_recheck_enabled
+from Coach.employment import COACH_UNAVAILABLE_MESSAGE, is_employed_on
 from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, CoachResort
 from Coursekit.models import CourseSession, CourseTemplate
 from Resorts.models import Resorts
@@ -168,6 +169,11 @@ def coachless_service(template):
 
 
 def private_coach_pool(template, resort_id, *, include_support=False):
+    coaches = _private_coaches(template, resort_id, include_support=include_support)
+    return None if coaches is None else [coach.pk for coach in coaches]
+
+
+def _private_coaches(template, resort_id, *, include_support=False):
     """Coaches who may teach this template at the resort.
 
     None: coaches do not bound bookings (no resort, a photography service, or a manually
@@ -201,7 +207,7 @@ def private_coach_pool(template, resort_id, *, include_support=False):
         levels.setdefault(level.coach_id, level)
     allowed = set(template.allowed_coaches.values_list('id', flat=True))
     return [
-        coach.pk for coach in coaches if coach.pk in levels and coach_matches_course_template(
+        coach for coach in coaches if coach.pk in levels and coach_matches_course_template(
             coach, template, coach_course_level=levels[coach.pk], allowed_coach_ids=allowed,
         )
     ]
@@ -213,9 +219,11 @@ class PrivateCoachAvailability:
     def __init__(self, template, dates, resort_id, *, exclude_group_id=None, paid_only=False,
                  exclude_staff_link_id=None, exclude_reservation_ids=(), include_support=False,
                  coach_assignments=None, extra_coach_slots=()):
-        self.pool = private_coach_pool(template, resort_id, include_support=include_support)
-        if self.pool is None:
+        coaches = _private_coaches(template, resort_id, include_support=include_support)
+        self.pool = None if coaches is None else [coach.pk for coach in coaches]
+        if coaches is None:
             return
+        self.coaches = {coach.pk: coach for coach in coaches}
         client_id = template.course_type.category.client_id
         dates = list(dates)
 
@@ -281,24 +289,28 @@ class PrivateCoachAvailability:
         # A hold naming a working coach outside this pool (another template's
         # coach) is carried by that coach; only coachless holds, or holds naming
         # a coach who became unavailable, need a coach from this pool.
-        carried = set(self.pool) | set(Coach.objects.filter(pk__in=named_ids).exclude(
-            availability_status='unavailable',
-        ).values_list('pk', flat=True))
+        carried = {**self.coaches, **Coach.objects.filter(
+            pk__in=named_ids - self.coaches.keys(),
+        ).exclude(availability_status='unavailable').in_bulk()}
         for (link_id, key), count in rows.items():
-            named = len(coaches_by_link[link_id].get(key, set()) & carried)
+            named = sum(
+                is_employed_on(carried[coach_id], key[1])
+                for coach_id in coaches_by_link[link_id].get(key, set()) & carried.keys()
+            )
             self.unassigned_holds.extend([key[1:4]] * max(0, count - named))
 
     def free(self, day, start, end):
         if self.pool is None:
             return math.inf
-        taken = sum(
-            1 for coach_id in self.pool
-            if day in self.leave[coach_id]
-            or any(d == day and s < end and e > start for d, s, e in self.busy[coach_id])
+        available = sum(
+            is_employed_on(coach, day)
+            and day not in self.leave[coach_id]
+            and not any(d == day and s < end and e > start for d, s, e in self.busy[coach_id])
+            for coach_id, coach in self.coaches.items()
         )
         overlapping = {rid for rid, d, s, e in self.unassigned_bookings if d == day and s < end and e > start}
-        taken += len(overlapping) + sum(1 for d, s, e in self.unassigned_holds if d == day and s < end and e > start)
-        return len(self.pool) - taken
+        unassigned = sum(1 for d, s, e in self.unassigned_holds if d == day and s < end and e > start)
+        return available - len(overlapping) - unassigned
 
 
 def slot_reason(slot, code, message, *, occupied=None, capacity=None):
@@ -369,8 +381,17 @@ def shared_class_unavailable(slot, shared_class, requested):
     if shared_class:
         if shared_class.is_deleted or shared_class.status == 'cancelled':
             return slot_reason(slot, 'closed', '此團體班已取消，請選其他時段')
-        if shared_class.reservations.live().filter(status='completed').exists():
+        blockers = shared_class.reservations.live().exclude(status__in=('cancelled', 'deleted')).aggregate(
+            completed=Count('pk', filter=Q(status='completed')),
+            outside_employment=Count('pk', filter=(
+                Q(preferred_coach__employment_start__gt=slot.date)
+                | Q(preferred_coach__employment_end__lt=slot.date)
+            )),
+        )
+        if blockers['completed']:
             return slot_reason(slot, 'closed', '此團體班已完課，請選其他時段')
+        if blockers['outside_employment']:
+            return slot_reason(slot, 'closed', '此時段目前不開放，請選其他時段')
         occupied, capacity = shared_class.registered_students, shared_class.max_capacity
     elif slot.template.shared_class_fixed_dates:
         return slot_reason(slot, 'closed', '此團體班僅開放學校已公布的日期與時段，請重新選課')
@@ -620,12 +641,16 @@ def checkout_booking_conflicts(tenant, requests, *, exclude_staff_link_id=None, 
     now = timezone.localtime()
     dates = {slot.date for slot, _, _ in requests}
     coach_ids = {coach_id for _, _, coach_id in requests if coach_id}
+    coaches = Coach.objects.filter(client=tenant).in_bulk(coach_ids)
     busy = customer_coach_occupancy(
         tenant, coach_ids, dates, exclude_staff_link_id=exclude_staff_link_id,
         coach_assignments=coach_assignments,
     )
     leave_dates = {coach_id: coach_leave_dates(coach_id, dates) for coach_id in coach_ids}
     for slot, _, coach_id in requests:
+        if coach_id and (coach_id not in coaches or not is_employed_on(coaches[coach_id], slot.date)):
+            conflicts.append(slot_reason(slot, 'outside_employment', COACH_UNAVAILABLE_MESSAGE))
+            continue
         if slot.end_time <= slot.start_time or (
             slot.template.pk in configured_sessions
             and (slot.start_time, slot.end_time) not in configured_sessions[slot.template.pk]
@@ -674,6 +699,7 @@ def slot_conflict_response(conflicts):
     return {
         'code': {'closed': 'slot_closed', 'started': 'slot_started',
                  'coach_occupied': 'coach_occupied', 'full': 'slot_full',
+                 'outside_employment': 'outside_employment',
                  'party_too_large': 'party_too_large'}[conflicts[0].code],
         'message': conflicts[0].message_zh,
         'conflicts': [reason.as_public_dict() for reason in conflicts],
@@ -693,6 +719,9 @@ def group_capacity_conflicts(group, *, paid_only=False):
         coach = booking.reservation.preferred_coach
         if coach and coach.is_support_coach:
             # Staff assigned a support coach: the lesson sits outside the public online capacity.
+            continue
+        if coach and booking.is_scheduled and not is_employed_on(coach, booking.date):
+            # A previously scheduled lesson is outside the new roster's capacity.
             continue
         template = booking.course_template or booking.reservation.course_template
         if template and template.course_type.category.client_id == group.client_id:

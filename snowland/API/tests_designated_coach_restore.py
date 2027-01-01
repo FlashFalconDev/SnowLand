@@ -170,3 +170,15 @@ class DesignatedCoachRestoreTests(TestCase):
         self.api.force_authenticate(viewer)
         self.assertEqual(self.restore().status_code, 403)
         self.assert_unchanged()
+
+    def test_restore_checks_employment_on_the_lesson_day(self):
+        self.coach.employment_end = self.booking.date - timedelta(days=1)
+        self.coach.save(update_fields=['employment_end'])
+        denied = self.restore()
+        self.assertEqual(denied.status_code, 409, denied.data)
+        self.assertEqual(denied.data['reason_codes'], ['outside_employment'])
+        self.assert_unchanged()
+        self.coach.employment_end = None
+        self.coach.save(update_fields=['employment_end'])
+        restored = self.restore()
+        self.assertEqual(restored.status_code, 200, restored.data)

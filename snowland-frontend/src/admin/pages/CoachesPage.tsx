@@ -4,13 +4,13 @@
  *
  * 資料來源：真實 API（/api/admin/<client>/coaches/）
  */
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { Search, Plus, Edit, Trash2, X, Loader2, AlertCircle, Globe2 } from 'lucide-react'
 import { useNotification } from '../context'
 import {
-  fetchCoaches, createCoach, updateCoach, deleteCoach, parseHourRatio, parseSnowboardSharePct,
-  type Coach, type CoachWriteData,
+  fetchCoaches, createCoach, updateCoach, deleteCoach, parseHourRatio, parseSnowboardSharePct, previewCoachDeparture,
+  type Coach, type CoachDeparturePreview, type CoachWriteData,
   type AvailabilityStatus, type AbilityLevel, type Language, type PriceLevel,
   type CoachCertification, type CertificationCategory,
 } from '../api/coaches'
@@ -248,6 +248,7 @@ export default function CoachesPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: QUERY_KEY })
       qc.invalidateQueries({ queryKey: ['admin', 'staff'] })
+      qc.invalidateQueries({ queryKey: ['admin', 'bookings'] })
       notify.success('教練建立成功')
       setCreating(false)
     },
@@ -259,6 +260,7 @@ export default function CoachesPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: QUERY_KEY })
       qc.invalidateQueries({ queryKey: ['admin', 'staff'] })
+      qc.invalidateQueries({ queryKey: ['admin', 'bookings'] })
       notify.success('教練資料已更新')
       setEditingId(null)
     },
@@ -602,6 +604,7 @@ function makeEmptyCoach(): Coach {
   return {
     id: 0, name: '', campus_ids: [], campus_assignments: [], can_manage: true, user_id: null, user_email: '', user_name: '', user_username: '', languages: ['zh'],
     availability_status: 'active', auto_assignment_enabled: true, customer_selectable: true, is_support_coach: false, schedule_visibility: 'fourteen_days', assignment_score: 0, hour_ratio: '1.00', snowboard_share_pct: null, img: '',
+    employment_start: null, employment_end: null,
     website_enabled: false, website_slug: '', website_sort_order: 0, website_card_bio: '',
     certifications: [],
     resorts: [], course_levels: [], created_at: '',
@@ -639,6 +642,12 @@ function CoachEditDrawer({
   const [hourRatioText, setHourRatioText] = useState(coach.hour_ratio || '1.00')
   const [shareText, setShareText] = useState(coach.snowboard_share_pct == null ? '' : String(coach.snowboard_share_pct))
   const [campusIds, setCampusIds] = useState<number[]>(coach.campus_ids || [])
+  const [isPreviewingDeparture, setIsPreviewingDeparture] = useState(false)
+  const [departureReview, setDepartureReview] = useState<{ data: CoachWriteData; preview: CoachDeparturePreview } | null>(null)
+  const [departureError, setDepartureError] = useState('')
+  const departureHeading = useRef<HTMLHeadingElement>(null)
+  const departureInput = useRef<HTMLInputElement>(null)
+  useEffect(() => { if (departureReview) departureHeading.current?.focus() }, [departureReview])
   const { data: adminMe } = useQuery({ queryKey: ['admin', 'me'], queryFn: fetchAdminMe })
   const canBindMember = hasAdminPermission(adminMe?.user, 'staff')
   const availableCampuses = [
@@ -902,7 +911,7 @@ function CoachEditDrawer({
     }))
   }
 
-  const handleSubmit = () => {
+  const handleSubmit = async () => {
     if (!form.name.trim()) {
       alert('請輸入教練姓名')
       return
@@ -925,12 +934,19 @@ function CoachEditDrawer({
       alert('請先選擇教練所屬校區')
       return
     }
+    if (form.employment_start && form.employment_end && form.employment_start > form.employment_end) {
+      setDepartureError('離職日須等於或晚於到職日。')
+      return
+    }
+    setDepartureError('')
     const writeData: CoachWriteData = {
       name: form.name,
       campus_ids_input: effectiveCampusIds,
       user_id: form.user_id || null,
       languages: form.languages,
       availability_status: form.availability_status,
+      employment_start: form.employment_start || null,
+      employment_end: form.employment_end || null,
       auto_assignment_enabled: form.auto_assignment_enabled,
       customer_selectable: form.customer_selectable,
       is_support_coach: form.is_support_coach,
@@ -964,7 +980,22 @@ function CoachEditDrawer({
         course_order: cl.course_order,
       })),
     }
-    onSave(writeData)
+    if (!form.employment_end || form.employment_end === coach.employment_end) {
+      onSave(writeData)
+      return
+    }
+    setIsPreviewingDeparture(true)
+    try {
+      const preview = isCreating ? {
+        lesson_count: 0, lessons: [], pending_designated_count: 0, pending_designated_lessons: [],
+        campus_limited: adminMe?.user?.can_view_all_campuses === false,
+      } : await previewCoachDeparture(coach.id, form.employment_end)
+      setDepartureReview({ data: writeData, preview })
+    } catch (error) {
+      setDepartureError(getApiErrorMessage(error, '無法載入離職後的課程，請再試一次。'))
+    } finally {
+      setIsPreviewingDeparture(false)
+    }
   }
 
   return (
@@ -981,7 +1012,33 @@ function CoachEditDrawer({
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-6 space-y-6">
+        {departureReview && <section className="flex-1 space-y-4 overflow-y-auto p-6 text-sm text-gray-900 dark:text-gray-100"
+          aria-labelledby="departure-review-heading">
+          <h3 ref={departureHeading} tabIndex={-1} id="departure-review-heading" className="text-lg font-semibold">確認離職日</h3>
+          <p>{departureReview.data.name} 的最後上班日為 {departureReview.data.employment_end}，當天仍算在職。</p>
+          {departureReview.preview.campus_limited && <p>這裡只列你管理的校區，其他校區可能還有課。</p>}
+          {[
+            { key: 'scheduled', title: `離職日後還有 ${departureReview.preview.lesson_count} 堂已排課程需要另外安排。`, lessons: departureReview.preview.lessons },
+            { key: 'pending', title: `另有 ${departureReview.preview.pending_designated_count} 堂客人指定這位教練、還沒排定的課。`, lessons: departureReview.preview.pending_designated_lessons },
+          ].map(({ key, title, lessons }) => <div key={key} className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-4 dark:border-amber-700 dark:bg-amber-950/40">
+            <p className="font-semibold">{title}</p>
+            {lessons.length > 0 && <ul className="divide-y divide-amber-200 dark:divide-amber-800">
+              {lessons.map((lesson, index) => <li key={index} className="space-y-1 py-2">
+                <p className="font-medium">{lesson.date}　{lesson.start_time}–{lesson.end_time}</p>
+                <p>{lesson.course_name}{lesson.resort_name && ` · ${lesson.resort_name}`}</p>
+                {lesson.order_numbers.length > 0 && <p className="break-words text-xs">訂單 {lesson.order_numbers.join('、')}</p>}
+              </li>)}
+            </ul>}
+          </div>)}
+          {(departureReview.preview.lesson_count > 0 || departureReview.preview.pending_designated_count > 0) && <p>原課程會保留，請另外為這些課程安排教練。</p>}
+          <ul className="list-disc space-y-2 pl-5">
+            <li className="font-medium">停用帳號之前，先結完最後一期薪資。</li>
+            <li>收回教練登入權限時，請到「員工與權限」的「指派職位」取消勾選「教練」並儲存。</li>
+            <li>官網下架請到「官網教練資料」，將該教練的「官網顯示」設為下架。</li>
+          </ul>
+        </section>}
+
+        <div hidden={Boolean(departureReview)} className="flex-1 overflow-y-auto p-6 space-y-6">
           <section className="rounded-lg border border-violet-200 bg-violet-50/60 p-4 dark:border-violet-900/50 dark:bg-violet-900/10">
             <h3 className="text-sm font-semibold text-gray-900 dark:text-white">所屬校區 *</h3>
             <p className="mt-1 text-xs text-gray-600 dark:text-gray-400">教練只會出現在勾選校區的排課與管理清單。跨校區共用教練由總部調整。</p>
@@ -997,6 +1054,22 @@ function CoachEditDrawer({
                 </label>
               ))}
             </div>
+          </section>
+          <section>
+            <h3 className="mb-2 text-sm font-semibold text-gray-900 dark:text-white">在職期間</h3>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="block text-sm text-gray-700 dark:text-gray-300">
+                到職日
+                <input type="date" value={form.employment_start || ''} onChange={event => setForm({ ...form, employment_start: event.target.value || null })}
+                  className="mt-1 block min-h-11 w-full rounded-lg border border-gray-300 bg-white px-3 dark:border-gray-600 dark:bg-gray-900" />
+              </label>
+              <label className="block text-sm text-gray-700 dark:text-gray-300">
+                離職日
+                <input ref={departureInput} type="date" value={form.employment_end || ''} onChange={event => setForm({ ...form, employment_end: event.target.value || null })}
+                  className="mt-1 block min-h-11 w-full rounded-lg border border-gray-300 bg-white px-3 dark:border-gray-600 dark:bg-gray-900" />
+              </label>
+            </div>
+            <p className="mt-2 text-xs text-gray-600 dark:text-gray-300">日期可留空。離職日是最後上班日。</p>
           </section>
           {/* 基本資料 */}
           <section>
@@ -1588,22 +1661,29 @@ function CoachEditDrawer({
           </section>
         </div>
 
-        <div className="flex items-center justify-end gap-3 px-6 py-4 border-t border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900">
+        {departureError && <p role="alert" className="px-6 py-2 text-sm text-red-700 dark:text-red-300">{departureError}</p>}
+        <div className="flex flex-wrap items-center justify-end gap-3 px-6 py-4 border-t border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900">
           <button
-            onClick={onClose}
+            onClick={() => {
+              if (!departureReview) onClose()
+              else {
+                setDepartureReview(null)
+                requestAnimationFrame(() => departureInput.current?.focus())
+              }
+            }}
             disabled={isSaving}
             className="px-4 py-2 bg-white dark:bg-gray-700 border border-gray-300 dark:border-gray-600 text-sm font-medium text-gray-700 dark:text-gray-300 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-600 disabled:opacity-50"
           >
-            取消
+            {departureReview ? '返回編輯' : '取消'}
           </button>
           <button
-            onClick={handleSubmit}
-            disabled={isSaving}
+            onClick={departureReview ? () => onSave(departureReview.data) : handleSubmit}
+            disabled={isSaving || isPreviewingDeparture}
             className="px-4 py-2 text-white text-sm font-medium rounded-lg hover:opacity-90 flex items-center gap-2 disabled:opacity-50"
             style={{ backgroundColor: PRIMARY }}
           >
-            {isSaving && <Loader2 size={14} className="animate-spin" />}
-            {isCreating ? '建立教練' : '儲存變更'}
+            {(isSaving || isPreviewingDeparture) && <Loader2 size={14} className="animate-spin" />}
+            {isPreviewingDeparture ? '正在查詢課程' : departureReview ? '確認儲存' : isCreating ? '建立教練' : '儲存變更'}
           </button>
         </div>
       </div>

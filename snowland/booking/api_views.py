@@ -46,6 +46,9 @@ from Client.models import Client, SiteContent
 from Client.outbound_email import record_email_failure, send_tenant_email
 from Client.coach_profiles import read_coach_profile
 from Client.coach_reviews import public_coach_reviews
+from Coach.employment import (
+    COACH_UNAVAILABLE_MESSAGE, CoachOutsideEmployment, is_employed_on, require_coach_employment,
+)
 from Coach.models import (
     Coach, CoachResort, CoachCourseLevel, CoachLeaveRequest,
     ABILITY_LEVEL_CHOICES, normalize_ability_level, normalize_ability_levels,
@@ -65,7 +68,7 @@ from .coach_pre_course_summary import COACH_SUMMARY_LOCATION, experience_assessm
 from .capacity import (
     PAYMENT_CAPACITY_CODE, Slot, capacity_payment_hold, cart_booking_slots, checkout_booking_conflicts,
     coach_leave_dates, customer_coach_occupancy, PrivateCoachAvailability, party_limit_message, parse_booking_time, shared_class_unavailable,
-    slot_conflict_response, slot_unavailable_reasons, template_open_on,
+    slot_conflict_response, slot_reason, slot_unavailable_reasons, template_open_on,
 )
 from .closures import active_booking_closures
 from .checkout_policies import checkout_policy_payload, accepted_checkout_policies
@@ -588,6 +591,10 @@ def compute_cart_item_pricing_authoritative(item, *, trusted_staff=False, tenant
     duration_hours_total = 0
     group_course_template = select_cart_group_course_template(courses, course_type, resort)
     validate_unique_cart_lessons(courses)
+    if coach_instance:
+        require_coach_employment(
+            coach_instance, (datetime.strptime(course['date'], '%Y-%m-%d').date() for course in courses),
+        )
     for course in courses:
         course_fees.append(compute_course_price_authoritative(
             template_id=course.get('courseTemplateId'),
@@ -1356,7 +1363,10 @@ class PublicSlotAvailability:
         requests = [(slot, self.resort.name, coach_id) for slot in slots]
         return bool(self._transfer_planner.plan(requests, required=self._pledged_transfer, include_support=self.include_support))
 
-    def reasons(self, slot, *, shared_class=None, coach_id=None, coach_busy=(), free_coaches=None):
+    def reasons(self, slot, *, shared_class=None, coach=None, coach_busy=(), free_coaches=None):
+        if coach and not is_employed_on(coach, slot.date):
+            return [slot_reason(slot, 'closed', COACH_UNAVAILABLE_MESSAGE)]
+        coach_id = coach.pk if coach else None
         if free_coaches is None and not slot.template.shared_class_enabled:
             free_coaches = self.free_coaches(slot, include_support=self.include_support)
         reasons = slot_unavailable_reasons(
@@ -1371,11 +1381,6 @@ class PublicSlotAvailability:
                 and self.can_transfer_for([slot], coach_id)):
             return []
         return reasons
-
-
-def slot_coach_id(params, tenant):
-    coach = selected_coach_for_school(params.get('coach_id'), tenant.pk)
-    return coach.pk if coach else None
 
 
 class CoachListAPI(APIView):
@@ -1594,7 +1599,10 @@ class CoachListAPI(APIView):
 
         # This is the customer booking picker, including when staff previews it.
         # Console manual assignment uses a separate, campus-scoped endpoint.
-        coaches = list(Coach.objects.filter(id__in=coach_ids, customer_selectable=True, is_support_coach=False, client=tenant))
+        coaches = Coach.objects.filter(id__in=coach_ids, customer_selectable=True, is_support_coach=False, client=tenant)
+        if not requested_dates:
+            coaches = coaches.filter(Q(employment_end__isnull=True) | Q(employment_end__gte=timezone.localdate()))
+        coaches = list(coaches)
         # Campus, language and availability follow the scheduler's designated-coach
         # rules, so every coach listed here can actually be scheduled.
         from .scheduler import campus_coach_ids, coach_profile_reasons
@@ -1608,6 +1616,7 @@ class CoachListAPI(APIView):
             coach for coach in coaches
             if not coach_profile_reasons(
                 coach, client_id=tenant.pk, campus_id=campus_id, language=language, campus_coaches=campus_coaches,
+                lesson_dates=requested_dates,
             )
         ]
         slots = [
@@ -1925,6 +1934,8 @@ class CalculatePriceAPI(APIView):
             coach_id = request.GET.get('coach') or request.GET.get('coach_id')
             coach = selected_coach_for_school(coach_id, template.course_type.category.client_id)
             if coach:
+                if not is_employed_on(coach, datetime.strptime(date_str, '%Y-%m-%d').date()):
+                    return Response({'code': 'outside_employment', 'message': COACH_UNAVAILABLE_MESSAGE}, status=400)
                 if not coach.customer_selectable or coach.is_support_coach:
                     return Response({'error': '這位教練目前不開放指定，請改選其他教練或「不指定教練」'}, status=400)
                 from .scheduler import coach_matches_course_template, course_template_restriction_label
@@ -2385,8 +2396,8 @@ class CourseSessionListAPI(APIView):
 
         try:
             availability = PublicSlotAvailability(client, request.GET, [check_date]) if check_date else None
-            coach_id = slot_coach_id(request.GET, client) if check_date else None
-            busy = availability.coach_busy({coach_id}).get(coach_id, ()) if coach_id else ()
+            coach = selected_coach_for_school(request.GET.get('coach_id'), client.pk) if check_date else None
+            busy = availability.coach_busy({coach.pk}).get(coach.pk, ()) if coach else ()
             classes = {}
             data = []
             for session in sessions:
@@ -2405,7 +2416,7 @@ class CourseSessionListAPI(APIView):
                     if tmpl.shared_class_enabled and tmpl.shared_class_fixed_dates and not shared_class:
                         continue
                     reasons = availability.reasons(Slot(tmpl, *key), shared_class=shared_class,
-                                                   coach_id=coach_id, coach_busy=busy)
+                                                   coach=coach, coach_busy=busy)
                 closed_reason = next((r.message_zh for r in reasons if r.code in ('closed', 'started', 'party_too_large')), '')
                 is_full = any(r.code == 'full' for r in reasons)
                 support_available = bool(check_date) and availability.support_available(Slot(tmpl, check_date, session.start_time, session.end_time), reasons)
@@ -2484,8 +2495,8 @@ class CourseAvailableDatesAPI(APIView):
         try:
             availability = PublicSlotAvailability(client, request.GET, dates)
             classes = availability.classes(tmpl)
-            coach_id = slot_coach_id(request.GET, client)
-            busy = availability.coach_busy({coach_id}).get(coach_id, ()) if coach_id else ()
+            coach = selected_coach_for_school(request.GET.get('coach_id'), client.pk)
+            busy = availability.coach_busy({coach.pk}).get(coach.pk, ()) if coach else ()
         except ValueError as exc:
             return Response({'error': str(exc)}, status=400)
 
@@ -2505,7 +2516,7 @@ class CourseAvailableDatesAPI(APIView):
                 if tmpl.shared_class_enabled and tmpl.shared_class_fixed_dates and not shared_class:
                     continue
                 slot_reasons = availability.reasons(
-                    Slot(tmpl, day, start, end), shared_class=shared_class, coach_id=coach_id, coach_busy=busy,
+                    Slot(tmpl, day, start, end), shared_class=shared_class, coach=coach, coach_busy=busy,
                 )
                 has_available_slot |= not slot_reasons
                 reasons.extend(slot_reasons)
@@ -2651,6 +2662,8 @@ class DiscountPreviewAPI(APIView):
                 'is_new_customer': summary['is_new_customer'],
             }, status=status.HTTP_200_OK)
 
+        except CoachOutsideEmployment as error:
+            return Response({'code': 'outside_employment', 'message': str(error)}, status=400)
         except (PriceCalculationError, ValueError, TenantResolutionError) as e:
             return Response({
                 'code': 400,
@@ -2983,7 +2996,7 @@ class CreateReservationAPI(APIView):
 
             # 如果有需要排課的預約，調用排課系統
             if reservations_need_scheduling:
-                from .scheduler import assign_coachs
+                from .scheduler import assign_coachs, public_scheduling_conflict_details
 
                 success, report = measure_scheduling(
                     tenant_client.pk, SchedulingSource.CHECKOUT, assign_coachs,
@@ -2996,7 +3009,7 @@ class CreateReservationAPI(APIView):
                         return self._transfer_conflict()
                     # 自動排課失敗：訂單保留，標記為待人工排課（不刪、不可付款）
                     error_detail = report.get('error', '自動排課失敗')
-                    conflict_info = report.get('conflict_details', {})
+                    conflict_info = public_scheduling_conflict_details(report)
 
                     # 將所有相關預約標記為排課失敗，交由客服處理。
                     affected_reservations = list(created_reservations)
@@ -3135,6 +3148,9 @@ class CreateReservationAPI(APIView):
 
             return Response(response_data, status=status.HTTP_200_OK)
 
+        except CoachOutsideEmployment as error:
+            transaction.set_rollback(True)
+            return Response({'code': 'outside_employment', 'message': str(error)}, status=409)
         except (PriceCalculationError, ValueError, TenantResolutionError) as e:
             transaction.set_rollback(True)
             # 算價失敗 / 前後端對帳不一致 / 租戶解析失敗 → 拒單,且明確告知前端原因
@@ -3334,6 +3350,9 @@ class CreateReservationAPI(APIView):
             require_coach_profile(
                 coach_instance, client_id=group.client_id, campus_id=group.campus_id,
                 language=item.get('language', 'zh') or 'zh',
+            )
+            require_coach_employment(
+                coach_instance, (datetime.strptime(course['date'], '%Y-%m-%d').date() for course in item['courses']),
             )
         selected_session_start = first_course.get('timeSlotStart')
         if not selected_session_start and first_course.get('timeSlotId'):
@@ -4957,7 +4976,7 @@ class SuperScheduleAPI(APIView):
 
             # 調用排課系統
             if reservations_need_scheduling:
-                from .scheduler import assign_coachs
+                from .scheduler import assign_coachs, public_scheduling_conflict_details
 
                 success, report = measure_scheduling(
                     tenant_client.pk, SchedulingSource.CHECKOUT, assign_coachs,
@@ -4967,7 +4986,7 @@ class SuperScheduleAPI(APIView):
                 if not success:
                     # 即使進階排課也失敗，刪除已創建的預約記錄
                     error_detail = report.get('error', '進階排課失敗')
-                    conflict_info = report.get('conflict_details', {})
+                    conflict_info = public_scheduling_conflict_details(report)
 
                     # 刪除已創建的 ReservationGroup（會級聯刪除所有 Reservation 和 Booking）
                     transaction.set_rollback(True)

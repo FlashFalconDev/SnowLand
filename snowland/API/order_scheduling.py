@@ -20,6 +20,7 @@ _ASSIGNMENT_FEEDBACK = {
     Reason.MISSING_RESORT: ('教練未開放此雪場', '請改選可在此雪場授課的教練'),
     Reason.MISSING_LANGUAGE: ('教練未開放此授課語言', '請改選符合授課語言的教練'),
     Reason.UNAVAILABLE_STATUS: ('教練目前不接課', '請改選可接課的教練'),
+    Reason.OUTSIDE_EMPLOYMENT: ('教練在上課日期不在職', '請改選教練或調整時段'),
     Reason.COURSE_TYPE: ('教練沒有此課程類型的授課資格', '請核對課程類型與教練資格'),
     Reason.ABILITY_LEVEL: ('教練無法教授此學員程度', '請改選符合學員程度的教練'),
     Reason.TEMPLATE_ROSTER: ('教練未列入此課程模板的授課名單', '請從模板的授課名單改選教練'),

@@ -340,13 +340,29 @@ const isCourseTemplateOpenForBooking = (template: any) => {
   return true
 }
 
-const getPriceErrorMessage = (error: any, fallback: string) => {
+const COACH_UNAVAILABLE_MESSAGE = '這位教練這一天沒有開課，請換一天或換教練。'
+const STAFF_SELECTED_COURSE_MESSAGE = '請聯絡工作人員更新連結中的課程。'
+
+const getPriceErrorMessage = (error: any, fallback: string, staffSelectedCart = false) => {
+  if (error?.response?.data?.code === 'outside_employment') {
+    return staffSelectedCart ? STAFF_SELECTED_COURSE_MESSAGE : COACH_UNAVAILABLE_MESSAGE
+  }
   const raw = error?.response?.data?.error || error?.response?.data?.msg || error?.message
   if (typeof raw !== 'string' || !raw.trim()) return fallback
   if (raw.includes('找不到對應的價格設定')) {
     return '此課程目前尚未設定此雪場價格，請返回選擇其他課程，或聯絡客服協助。'
   }
   return raw
+}
+
+const formatSessionUnavailableReason = (reason: string, t: (source: string, values?: Record<string, string | number>) => string) => {
+  const closed = reason.match(/^(\d{4}-\d{2}-\d{2}) 該時段已暫停接單$/)
+  if (closed) return t('{date} 該時段已暫停接單', { date: closed[1] })
+  const full = reason.match(/^所選的 (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}–\d{2}:\d{2}) 目前沒有可用教練，請改選其他日期或時段。$/)
+  if (full) return t('所選的 {date} {time} 目前沒有可用教練，請改選其他日期或時段。', { date: full[1], time: full[2] })
+  const party = reason.match(/^此課程每堂最多 (\d+) 人，您選了 (\d+) 人。$/)
+  if (party) return t('此課程每堂最多 {limit} 人，您選了 {count} 人。', { limit: party[1], count: party[2] })
+  return t(reason)
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -870,10 +886,10 @@ export default function BookingFlowPage() {
   const [discountCode, setDiscountCode] = useState('')
   const [rewardPoints, setRewardPoints] = useState('')
   const [memberReferralCode, setMemberReferralCode] = useState('')
-  const [discountPreviewResult, setDiscountPreviewResult] = useState<{
-    key: string
-    preview: DiscountPreviewResponse
-  } | null>(null)
+  const [discountPreviewResult, setDiscountPreviewResult] = useState<(
+    { key: string; preview: DiscountPreviewResponse; error?: never }
+    | { key: string; error: string; preview?: never }
+  ) | null>(null)
   const [isDiscountPreviewLoading, setIsDiscountPreviewLoading] = useState(false)
   const [referrer, setReferrer] = useState('')
   const [referrerDetail, setReferrerDetail] = useState('')
@@ -912,9 +928,8 @@ export default function BookingFlowPage() {
     return `${source}：${detail}`
   }, [referrer, referrerDetail])
   const discountPreviewKey = JSON.stringify([cart, contactInfo, discountCode.trim(), rewardPoints, memberReferralCode, referralSourceValue, priceRetryKey, user?.email, locale])
-  const discountPreview = discountPreviewResult?.key === discountPreviewKey
-    ? discountPreviewResult.preview
-    : null
+  const currentDiscountPreview = discountPreviewResult?.key === discountPreviewKey ? discountPreviewResult : null
+  const discountPreview = currentDiscountPreview?.preview ?? null
   const loyaltyRequest = {
     reward_points: Number(rewardPoints || 0),
     member_referral_code: memberReferralCode.trim(),
@@ -1203,9 +1218,15 @@ export default function BookingFlowPage() {
           member_referral_code: memberReferralCode.trim(),
         })
         if (!cancelled) setDiscountPreviewResult({ key: discountPreviewKey, preview })
-      } catch (e) {
-        console.error(e)
-        if (!cancelled) setDiscountPreviewResult(null)
+      } catch (e: any) {
+        if (!cancelled) {
+          if (e?.response?.data?.code === 'outside_employment') {
+            setDiscountPreviewResult({ key: discountPreviewKey, error: getPriceErrorMessage(e, COACH_UNAVAILABLE_MESSAGE, staffSelectedCart) })
+          } else {
+            console.error(e)
+            setDiscountPreviewResult(null)
+          }
+        }
       } finally {
         if (!cancelled) setIsDiscountPreviewLoading(false)
       }
@@ -1215,7 +1236,7 @@ export default function BookingFlowPage() {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [cart, contactInfo, currentStep, discountCode, discountPreviewKey, locale, memberReferralCode, rewardPoints, referralSourceValue, staffLinkInfo, staffLinkToken, submittedReservation])
+  }, [cart, contactInfo, currentStep, discountCode, discountPreviewKey, locale, memberReferralCode, rewardPoints, referralSourceValue, staffLinkInfo, staffLinkToken, staffSelectedCart, submittedReservation])
 
   useEffect(() => {
     if (!failedCartSignatureRef.current) return
@@ -1798,17 +1819,21 @@ export default function BookingFlowPage() {
 
   const handleFullSlotResponse = (error: any) => {
     const response = error?.response
-    if (response?.status === 409 && ['slot_closed', 'slot_started', 'coach_occupied'].includes(response.data?.code)) {
-      showToast(response.data.message || t('目前無法預約，請重新選擇'), 'warning')
-      setSessionReloadKey(key => key + 1)
+    if (response?.status === 409 && ['slot_closed', 'slot_started', 'coach_occupied', 'outside_employment'].includes(response.data?.code)) {
+      const outsideEmployment = response.data.code === 'outside_employment'
+      const message = staffSelectedCart ? STAFF_SELECTED_COURSE_MESSAGE
+        : outsideEmployment ? COACH_UNAVAILABLE_MESSAGE : response.data.message || '目前無法預約，請重新選擇'
+      showToast(formatSessionUnavailableReason(message, t), 'warning')
+      if (!outsideEmployment) setSessionReloadKey(key => key + 1)
       return true
     }
     const data = error?.response?.data as SlotFullResponse | undefined
     if (error?.response?.status !== 409 || data?.code !== 'slot_full') return false
     setSlotFull(data)
+    if (staffSelectedCart) return true
     const slot = data.conflicts[0]
     const group = slot && cart.find(item => item.courses.some(course => matchesUnavailableSlot(course, slot)))
-    if (group && !staffSelectedCart) handleAddCourseToGroup(group.id, slot)
+    if (group) handleAddCourseToGroup(group.id, slot)
     if (!group) showToast(data.message, 'warning')
     return true
   }
@@ -1949,7 +1974,7 @@ export default function BookingFlowPage() {
       }
     } catch (e) {
       console.error(e)
-      showToast(getPriceErrorMessage(e, '價格計算失敗，請重新選擇日期或時段'), 'error')
+      showToast(t(getPriceErrorMessage(e, '價格計算失敗，請重新選擇日期或時段')), 'error')
       if ((e as any)?.response?.data?.error?.includes?.('找不到對應的價格設定')) {
         const templateStepIndex = activeStep2Fields.findIndex((field) => field === 'template')
         if (templateStepIndex >= 0) setStep2Index(templateStepIndex)
@@ -2213,7 +2238,7 @@ export default function BookingFlowPage() {
           : '預約處理時間較久，系統可能仍在建立訂單。請先不要重複送出，稍後確認訂單或聯絡客服。'), 'warning')
       } else {
         if(currencyQuote.currency!=='TWD'){setCurrencyReloadKey(value=>value+1);setPriceRetryKey(value=>value+1)}
-        showToast(t('預約失敗：{message}',{message:t(getPriceErrorMessage(e, '請重新確認課程或聯絡客服'))}), 'error')
+        showToast(t('預約失敗：{message}',{message:t(getPriceErrorMessage(e, '請重新確認課程或聯絡客服', staffSelectedCart))}), 'error')
       }
     } finally {
       setIsSubmitting(false)
@@ -2620,11 +2645,11 @@ export default function BookingFlowPage() {
           )}
           {hasBlockedSlots && currentStep < 4 && !createdReservationIds.length && (
             <div role="alert" className="mb-4 rounded-sm border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
-              {blockedSlots.map(slot => <p key={`${slot.template_id}-${slot.date}-${slot.start_time}-${slot.end_time}`}>{slot.message_zh}</p>)}
+              {staffSelectedCart ? <p>{t(STAFF_SELECTED_COURSE_MESSAGE)}</p> : blockedSlots.map(slot =>
+                <p key={`${slot.template_id}-${slot.date}-${slot.start_time}-${slot.end_time}`}>{formatSessionUnavailableReason(slot.message_zh, t)}</p>)}
               <button type="button" disabled={isCheckingSlots} onClick={() => void refreshBlockedSlots()} className="mr-3 min-h-11 font-semibold underline disabled:opacity-50">
                 {t(isCheckingSlots ? '正在檢查時段' : '重新檢查時段')}
               </button>
-              {staffSelectedCart && <p className="mt-2">{t('請聯絡工作人員更新連結中的課程。')}</p>}
               {currentStep === 3 && !staffSelectedCart && blockedSlots.map(slot => {
                 const group = cart.find(item => item.courses.some(course => matchesUnavailableSlot(course, slot)))
                 return group && <button key={`${slot.template_id}-${slot.date}-${slot.start_time}-${slot.end_time}`} type="button" className="mr-3 min-h-11 font-semibold underline" onClick={() => handleAddCourseToGroup(group.id, slot)}>
@@ -2731,6 +2756,11 @@ export default function BookingFlowPage() {
                   choices={learnerChoices}
                   onChange={setLearnerChoices}
                 />}
+                {!submittedReservation && currentDiscountPreview?.error && (
+                  <p role="alert" className="mb-3 rounded-sm bg-red-50 p-3 text-sm text-red-700">
+                    {t(currentDiscountPreview.error)}
+                  </p>
+                )}
                 <Step3Confirmation
                   cart={submittedReservation ? submittedCart : cart}
                   clientCode={clientCode}
@@ -2750,7 +2780,7 @@ export default function BookingFlowPage() {
                   setRewardPoints={setRewardPoints}
                   memberReferralCode={memberReferralCode}
                   setMemberReferralCode={setMemberReferralCode}
-                  showLoyalty={discountPreviewResult?.preview.loyalty?.enabled || Boolean(rewardPoints || memberReferralCode)}
+                  showLoyalty={discountPreviewResult?.preview?.loyalty?.enabled || Boolean(rewardPoints || memberReferralCode)}
                   referrer={referrer}
                   setReferrer={setReferrer}
                   referrerDetail={referrerDetail}
@@ -3804,7 +3834,7 @@ function Step2SkiConfiguration({
               </p>}
               {!isUsableSession(s) && (
                 <span className="mt-1 inline-block px-1.5 py-0.5 bg-red-100 text-red-700 rounded text-xs font-semibold">
-                  {s.unavailable_reason_zh || (s.is_closed ? t('已暫停接單') : t('已滿'))}
+                  {formatSessionUnavailableReason(s.unavailable_reason_zh || (s.is_closed ? '已暫停接單' : '已滿'), t)}
                 </span>
               )}
               {isUsableSession(s) && s.support_available && (

@@ -1,4 +1,5 @@
 from .tenant_scope import require_open_booking_resorts, resort_for_course, selected_coach_for_school
+from Coach.employment import is_employed_on
 from Client.models import Client
 from Client.tenant_settings import module_enabled
 from .api_views import get_booked_slots as public_coach_booked_slots, parse_people_count
@@ -10,7 +11,7 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
 from django.http import JsonResponse
 from .models import *
-from booking.scheduler import assign_coachs
+from booking.scheduler import assign_coachs, public_scheduling_conflict_details
 from datetime import datetime, timedelta
 from snowland.settings import RUN_HOST, PAYMENT_HOST
 import json
@@ -327,7 +328,20 @@ def API(request, tunnel, Client_Info=None, client_code=None):
                 # 一般用戶只顯示主動接課的教練（不顯示被動接課和不可接課的教練）
                 coachs = Coach.objects.filter(id__in=coach_ids, availability_status='active', is_support_coach=False)
             coach_list = []
+            try:
+                requested_days = [
+                    datetime.strptime(raw.strip(), '%Y-%m-%d').date()
+                    for raw in (request.GET.get('courseDates') or request.GET.get('date') or '').split(',')
+                    if raw.strip()
+                ]
+            except ValueError:
+                return JsonResponse({'message': '日期格式錯誤'}, status=400)
             for coach in coachs:
+                if requested_days:
+                    if any(not is_employed_on(coach, day) for day in requested_days):
+                        continue
+                elif coach.employment_end and coach.employment_end < timezone.localdate():
+                    continue
                 # 處理 languages - 如果是字符串則分割為列表  
                 languages = coach.languages or ""
                 if isinstance(languages, str):
@@ -630,7 +644,7 @@ def API(request, tunnel, Client_Info=None, client_code=None):
                     return JsonResponse({
                         "success": False,
                         "message": str(e),
-                        "details": report.get("conflict_details", {})
+                        "details": public_scheduling_conflict_details(report)
                     }, status=409)
                 return JsonResponse({"message": "預約失敗，系統錯誤請聯繫客服人員", "error": str(e)}, status=500)
 

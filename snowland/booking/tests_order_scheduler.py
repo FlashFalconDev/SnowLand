@@ -12,7 +12,7 @@ from API import tests_order_assignment_scope as fixtures
 from chatbooking.models import ChatBookingDraft, ChatBookingSession
 from chatbooking.services import commit_draft
 from Coach.models import Coach, CoachLeaveRequest, CoachResort
-from Coursekit.models import CoursePricing, CourseTemplate
+from Coursekit.models import CoursePricing, CourseSession, CourseTemplate
 
 from . import order_scheduler
 from .assessment import COACH_DRAFT_KEY
@@ -775,6 +775,37 @@ class MixedOrderCheckoutTests(TestCase):
         self.assertEqual(row.status, 'auto_assignment_failed')
         self.assertEqual(row.bookings.filter(is_scheduled=False).count(), 3)
         self.assertFalse(group.payments.exists())
+
+    def test_new_and_legacy_checkout_use_public_reason_when_no_coach_can_cover_all_lessons(self):
+        self.create_coach()
+        Coach.objects.filter(client=self.client_record).exclude(pk__in=(self.first.pk, self.second.pk)).update(
+            auto_assignment_enabled=False,
+        )
+        self.leave(self.first, self.day)
+        self.leave(self.second, self.day)
+
+        response = self.api.post(self.checkout_url, self.payload, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.data['scheduling_failed'])
+        public_reason = '目前沒有同一位教練可上完這組所有日期；教練可能已請假，或未開放此校區。可嘗試進階排課，分日安排不同教練。'
+        self.assertEqual(response.data['conflict_details']['reason'], public_reason)
+        session, _ = CourseSession.objects.get_or_create(
+            template=self.private_template, start_time=time(8), end_time=time(12),
+        )
+        legacy_payload = {'courses': [{
+            'resort': self.resort.name, 'courseType': self.private_template.course_type_id,
+            'peopleCount': 1, 'language': '中文', 'abilityLevel': 'no_exp',
+            'booking': [{'timeSlot': session.pk, 'session_id': session.pk, 'course': 'QA 私人課',
+                         'date': str(self.day + timedelta(days=offset))} for offset in range(3)],
+        }]}
+        for url in ('/booking/snowland/api/create_reservation/', '/booking/api/create_reservation/'):
+            with self.subTest(url=url):
+                legacy = self.api.post(url, legacy_payload, format='json')
+                self.assertEqual(legacy.status_code, 409, legacy.content)
+                self.assertEqual(legacy.json()['details']['reason'], public_reason)
+                for payload in (response.data, legacy.json()):
+                    for private_term in ('到職', '離職', '不在職'):
+                        self.assertNotIn(private_term, str(payload))
 
 
 @skipUnlessDBFeature('has_select_for_update')
