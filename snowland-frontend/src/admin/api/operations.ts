@@ -103,7 +103,7 @@ export const confirmCoachCourseCompletion = async (reservationId: number) => (
   await adminApi.patch(coachCourseCompletionPath, { reservation_id: reservationId }) as unknown as { msg: string }
 )
 
-interface LessonContent { teaching_content: string; can_edit: boolean; evidence_required: boolean }
+interface LessonContent { teaching_content: string; can_edit: boolean; evidence_required: boolean; completion_enabled?: true }
 const lessonContentPath = (booking: number, coachView: boolean) => `${coachView ? '/coach' : ''}/evaluations/lesson-content/${booking}/`
 
 export async function fetchLessonContent(booking: number, coachView: boolean) {

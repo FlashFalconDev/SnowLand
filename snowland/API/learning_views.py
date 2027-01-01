@@ -26,6 +26,7 @@ from booking.media_files import save_album_upload
 from booking.lesson_member_origins import members_for_booking
 from booking.models import Booking, CourseAlbumAsset, CourseEvaluation, MemberDetail, Reservation
 from booking.schedule_publication import visible_assignments
+from Client.models import Client
 from Client.tenant_settings import course_album_coach_delete_enabled
 from .admin_views import (
     CourseEvaluationAdminViewSet, IsTenantCoach, IsTenantManager, PayrollCsrfMixin,
@@ -79,6 +80,8 @@ def delete_album_asset(request, bookings, booking_id, *, manager=False):
 
     try:
         with transaction.atomic():
+            if request.tenant.internal_code == 'snowland':
+                Client.objects.select_for_update().get(pk=request.tenant.pk)
             booking = get_object_or_404(bookings.select_for_update(), pk=booking_id)
             asset = booking.album_assets.select_for_update().filter(pk=asset_id).first()
             audit = {

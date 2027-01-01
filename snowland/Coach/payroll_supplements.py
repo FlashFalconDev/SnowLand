@@ -1,6 +1,6 @@
 from collections import defaultdict
 
-from django.contrib.auth.models import User
+from django.contrib.auth import get_user_model
 from django.db import transaction
 
 from Client.models import Client
@@ -29,7 +29,7 @@ def supplement_bookings(statement):
         reservation__group__campus_id=statement.campus_id,
         reservation__group__client_id=statement.coach.client_id,
         is_scheduled=True, date__range=(statement.period_start, statement.period_end),
-    ).select_related('reservation__shared_course_class')
+    ).select_related('reservation__group', 'reservation__shared_course_class')
 
 
 def supplement_work_key(booking):
@@ -106,7 +106,7 @@ def supplement_records(statement):
         'id', 'booking_id', 'amount', 'note', 'verified_by_id', 'verified_at', 'source_order_id', 'included_awards',
     ))
     lessons = Booking.all_objects.select_related('reservation__group').in_bulk({row['booking_id'] for row in records})
-    staff = User.objects.in_bulk({row['verified_by_id'] for row in records})
+    staff = get_user_model().objects.in_bulk({row['verified_by_id'] for row in records})
     for row in records:
         lesson, actor = lessons.get(row['booking_id']), staff.get(row['verified_by_id'])
         row['lesson'] = lesson and {

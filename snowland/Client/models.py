@@ -1,4 +1,5 @@
 from django.db import models
+from django.core.exceptions import ValidationError
 from django.contrib.auth.hashers import make_password, check_password as django_check_password
 from django.utils import timezone
 from datetime import timedelta
@@ -328,6 +329,19 @@ class ModuleSetting(models.Model):
         verbose_name_plural = '2-2. 模組設定'
         unique_together = (('client', 'module'),)  # ✅ 修正：放在 Meta 裡面
         ordering = ['client', 'module']
+
+    def clean(self):
+        super().clean()
+        if (not self.client_id or not self.module_id
+                or self.client.internal_code != 'snowland' or self.module.module_sid != 'booking'
+                or not isinstance(self.settings, dict)):
+            return
+
+        from .tenant_settings import parse_booking_setting_date
+
+        value = self.settings.get('lesson_completion_first_lesson_date')
+        if value is not None and value != '' and parse_booking_setting_date(value) is None:
+            raise ValidationError({'settings': '完課切換日請填有效日期，格式為 YYYY-MM-DD，例如 2027-01-31，或留空。'})
 
     def __str__(self):
         return f"{self.client.name} - {self.module.module_name} ({'啟用' if self.is_active else '停用'})"

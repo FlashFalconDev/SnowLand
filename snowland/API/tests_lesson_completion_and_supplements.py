@@ -9,6 +9,7 @@ from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
 from django.db import close_old_connections, connection, transaction
 from django.db.migrations.recorder import MigrationRecorder
+from django.forms import inlineformset_factory, modelform_factory
 from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -228,6 +229,44 @@ class LessonCutoverTests(LessonWorkflowFixture, TestCase):
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(self.calculate().course_pay, 3600)
 
+    def test_current_module_forms_reject_malformed_cutoff_dates(self):
+        form_class = modelform_factory(ModuleSetting, fields=('client', 'module', 'is_active', 'settings'))
+        cutoff = 'lesson_completion_first_lesson_date'
+        for value in ('2027/01/31', '20270131', '2027-02-29', ' 2027-01-31 ', 20270131, False, {}):
+            with self.subTest(value=value):
+                form = form_class(instance=self.rollout, data={
+                    'client': self.tenant.pk, 'module': self.rollout.module_id, 'is_active': True,
+                    'settings': {cutoff: value},
+                })
+                self.assertFalse(form.is_valid())
+                self.assertIn('YYYY-MM-DD', form.errors['settings'][0])
+        for settings in ({}, {cutoff: None}, {cutoff: ''}, {cutoff: '2028-02-29'}):
+            form = form_class(instance=self.rollout, data={
+                'client': self.tenant.pk, 'module': self.rollout.module_id, 'is_active': True, 'settings': settings,
+            })
+            self.assertTrue(form.is_valid(), form.errors)
+
+        formset_class = inlineformset_factory(
+            Client, ModuleSetting, fields=('module', 'is_active', 'settings'), extra=0,
+        )
+        formset = formset_class(instance=self.tenant, prefix='modules', data={
+            'modules-TOTAL_FORMS': 1, 'modules-INITIAL_FORMS': 1,
+            'modules-0-id': self.rollout.pk, 'modules-0-module': self.rollout.module_id,
+            'modules-0-is_active': True, 'modules-0-settings': {cutoff: '2027/01/31'},
+        })
+        self.assertFalse(formset.is_valid())
+        self.assertIn('YYYY-MM-DD', formset.errors[0]['settings'][0])
+
+    def test_admin_lesson_content_display_flag_is_omitted_when_cutoff_is_cleared(self):
+        url = self.content_url(self.first, coach=False)
+        self.assertEqual(self.admin.patch(url, {'teaching_content': 'QA classroom'}, format='json').status_code, 200)
+        self.assertIs(self.admin.get(url).data['data']['completion_enabled'], True)
+        self.set_cutoff(None)
+        saved = self.admin.get(url).data['data']
+        self.assertNotIn('completion_enabled', saved)
+        self.assertFalse(saved['can_edit'])
+        self.assertEqual(saved['teaching_content'], 'QA classroom')
+
     def test_first_local_lesson_governs_the_whole_group_and_current_reschedule(self):
         self.set_cutoff(self.second.date)
         self.assert_completion_mode('legacy')
@@ -420,6 +459,17 @@ class CourseSupplementTests(LessonWorkflowFixture, TestCase):
                 self.assertEqual([self.finance.post(url, payload, format='json').status_code for _ in range(2)], [201, 200])
                 self.assertEqual(self.finance.get(url).data['data']['bookings'], [])
                 transaction.set_rollback(True)
+
+    def test_a_fee_only_record_does_not_settle_a_lesson_hour(self):
+        from Coach.payroll_eligibility import settled_work
+
+        statement = self.statement('paid')
+        PayrollCourseSupplement.objects.create(
+            source_statement=statement, source_order_id=self.group.pk, booking_id=self.first.pk,
+            work_key=f'fees:{self.first.pk}:1', amount=300, note='QA fee audit', verified_by_id=self.finance_user.pk,
+            included_awards=[{'key': 'QA-fee', 'kind': 'specified', 'reservation_id': self.reservation.pk, 'amount': 300}],
+        )
+        self.assertNotIn(self.first.pk, settled_work([self.first], self.tenant.pk)[0])
 
     def test_records_name_the_lesson_the_order_and_the_verifier(self):
         locked = self.statement('paid')

@@ -189,7 +189,10 @@ def _snowland_booking_date(client, setting):
     config = ModuleSetting.objects.filter(
         client=client, module__module_sid='booking', module__is_active=True, is_active=True,
     ).values_list('settings', flat=True).first()
-    value = config.get(setting) if isinstance(config, dict) else None
+    return parse_booking_setting_date(config.get(setting)) if isinstance(config, dict) else None
+
+
+def parse_booking_setting_date(value):
     if not isinstance(value, str):
         return None
     try:

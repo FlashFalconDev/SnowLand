@@ -104,6 +104,21 @@ function harness(rows, pending = false, patchError) {
   }
 }
 
+function renderScopedTeachingContent(query) {
+  const context = {
+    exports: {}, React, require: key => key === '@tanstack/react-query' ? { useQuery: () => query } : {},
+  }
+  vm.runInNewContext(compile(src('components/LessonTeachingContent.tsx'), 'lesson-content.tsx'), context)
+  return context.exports.ScopedLessonTeachingContent({ client: 'snowland', booking: session.id, coachView: false })
+}
+
+assert.equal(renderScopedTeachingContent({ isPending: true }), null)
+assert.equal(renderScopedTeachingContent({ isError: true }), null)
+const archivedContent = { teaching_content: 'QA 尚未啟用', can_edit: false, evidence_required: false }
+assert.equal(renderScopedTeachingContent({ data: archivedContent }), null)
+assert.equal(renderScopedTeachingContent({ data: { ...archivedContent, completion_enabled: true } }).props.initial,
+  archivedContent.teaching_content)
+
 function find(node, predicate) {
   if (!React.isValidElement(node)) return
   if (predicate(node)) return node

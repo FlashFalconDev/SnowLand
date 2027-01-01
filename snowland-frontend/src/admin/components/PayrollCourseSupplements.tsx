@@ -58,7 +58,8 @@ export default function PayrollCourseSupplements({ statementId }: { statementId:
           {awardLabels[award.kind]} NT$ {award.amount.toLocaleString()}，已加進這次補計金額
         </label>)}
       </fieldset>}
-      {feesOnly && <p className="text-sm text-gray-600 dark:text-gray-300">本堂時薪已補計，這次只補勾選的費用，金額不要再加時薪。</p>}
+      {feesOnly && <p className="text-sm text-gray-600 dark:text-gray-300">本堂時薪已核對，本次只補勾選的費用。</p>}
+      {!feesOnly && lesson?.hourly_amount != null && <p className="text-sm">時薪參考額 NT$ {lesson.hourly_amount.toLocaleString()}</p>}
       {!!lesson && !!excluded.length && <p className="text-sm text-gray-600 dark:text-gray-300">這次不含{excluded.join('／')}。</p>}
       {included.length < options.length && <p className="text-sm text-gray-600 dark:text-gray-300">沒勾的費用登記後會留在這張清單，可再選「只補費用」登記。</p>}
       {awardsChanged && <p role="alert" className="text-sm text-red-700 dark:text-red-300">

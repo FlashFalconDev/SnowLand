@@ -47,6 +47,7 @@ export function ScopedLessonTeachingContent({ client, booking, coachView, readOn
   client: string; booking: number; coachView: boolean; readOnly?: boolean
 }) {
   const content = useQuery({ queryKey: ['lesson-content', client, coachView, booking], queryFn: () => fetchLessonContent(booking, coachView) })
+  if (!coachView && !content.data?.completion_enabled) return null
   if (content.isError) return <p role="alert" className="text-sm text-red-700 dark:text-red-300">無法載入本堂教學內容。</p>
   if (!content.data) return <p role="status" className="text-sm">載入本堂教學內容…</p>
   if (!content.data.evidence_required && !content.data.teaching_content) return null

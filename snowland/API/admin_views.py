@@ -4194,9 +4194,9 @@ class CourseEvaluationAdminViewSet(PayrollCsrfMixin, ModelViewSet):
             reservation = booking.reservation
             group = reservation.group
         completed = reservation.status == 'completed'
+        cutoff = lesson_completion_first_lesson_date(tenant)
         required = set()
         if not completed:
-            cutoff = lesson_completion_first_lesson_date(tenant)
             legacy = legacy_completion_slots((group.pk,), cutoff).get(group.pk, ())
             required = required_completion_evidence(list(reservation.bookings.live()), cutoff, legacy)
         reason = '課程已確認完成，教學內容已封存'
@@ -4210,10 +4210,13 @@ class CourseEvaluationAdminViewSet(PayrollCsrfMixin, ModelViewSet):
                 return Response({'code': 400, 'msg': reason}, status=400)
             booking.teaching_content = text
             booking.save(update_fields=['teaching_content'])
-        return Response({'code': 200, 'data': {
+        data = {
             'teaching_content': booking.teaching_content or '', 'can_edit': can_edit,
             'evidence_required': booking.pk in required,
-        }})
+        }
+        if cutoff is not None:
+            data['completion_enabled'] = True
+        return Response({'code': 200, 'data': data})
 
     @action(detail=False, methods=['get', 'put'], url_path='rubric')
     @transaction.atomic

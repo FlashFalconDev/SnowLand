@@ -398,7 +398,16 @@ class CoachRejectionReassignmentTests(TestCase):
                     refund_amount=self.booking_1.reservation.payment_amount - retained)
                 OrderAmendment.objects.filter(pk=refund.pk).update(status='settled', settled_at=timezone.now())
                 Reservation.objects.filter(pk=self.booking_2.reservation_id).update(status='completed')
-                self.assertEqual(self.payroll_awards(second), (500, 600) if retained else (0, 0))
+                expected = (500, 600) if retained else (0, 0)
+                draft = self.payroll(second)
+                self.assertEqual((draft.specified_fees, draft.assistance_pay), expected)
+                draft.lines.all().delete()
+                draft.status = 'confirmed'
+                draft.save(update_fields=['status'])
+                quotes = supplement_amounts(draft, available_supplement_bookings(draft))
+                awards = quotes[self.booking_2.pk]['award_options']
+                self.assertEqual({award['kind']: award['amount'] for award in awards},
+                                 {'specified': 500, 'assistance': 600} if retained else {})
                 transaction.set_rollback(True)
 
     def test_removed_designation_is_not_paid_to_the_next_coach(self):
@@ -477,6 +486,21 @@ class CoachRejectionReassignmentTests(TestCase):
         self.assertEqual(required_completion_evidence([later], self.booking_1.date), {later.pk})
         later.date += timedelta(days=1)
         self.assertEqual(required_completion_evidence([later], later.date), {later.pk})
+
+    def test_first_assignment_split_starts_each_group_on_its_own_date(self):
+        from booking.lesson_completion import required_completion_evidence
+        from booking.order_scheduler import _assign_new
+
+        first, second = self.split_replacements()
+        _assign_new(self.reservation, [(first, [self.booking_1]), (second, [self.booking_2])],
+                    timezone.now(), new_order=True)
+        self.booking_1.refresh_from_db()
+        self.booking_2.refresh_from_db()
+        self.assertNotEqual(self.booking_1.reservation_id, self.booking_2.reservation_id)
+        self.assertIsNone(self.booking_2.undivided_group)
+        cutoff = self.booking_2.date
+        self.assertEqual(required_completion_evidence([self.booking_1], cutoff), set())
+        self.assertEqual(required_completion_evidence([self.booking_2], cutoff), {self.booking_2.pk})
 
     def test_supplement_follows_the_first_reassigned_lesson_and_survives_another_coach_change(self):
         first, second = self.split_replacements()
