@@ -43,7 +43,7 @@ def reservation_lesson_spans(reservation_ids):
 
 
 def earlier_assistance_lessons(bookings, period_start):
-    """Locate the original lesson for cross-month, unsplit groups carried into a later period."""
+    """Locate the original lesson for unsplit groups carried into a later period."""
     reservation_ids = {row.reservation_id for row in bookings
                        if row.one_time_charge_allocations is None or awaiting_split(row)}
     if not reservation_ids:
