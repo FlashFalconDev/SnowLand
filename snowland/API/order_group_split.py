@@ -268,8 +268,8 @@ def _plan(group, source, bookings, selected_ids, requested_coach_id, allocation,
     if new_id != old_id and sibling_bookings.exclude(pk__in=current_origins().filter(revision__group=group).values('booking_id')).exists():
         blockers['sibling_source_required'] = '同日另有課程且缺少可核實來源'
 
-    from .order_amendments import _assistance_fee_included, _was_imported
-    imported = _was_imported(group)
+    from .order_amendments import _amendment_import_flags, _assistance_fee_included
+    imported, _ = _amendment_import_flags(group)
     bundled = all(row.fee_snapshot is None or isinstance(row.fee_snapshot, dict) for row in bookings) and (
         _assistance_fee_included(source, bookings, imported)
     )

@@ -843,6 +843,47 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assertEqual(prices.status_code, 200, prices.data)
         self.assertEqual(prices.data['data']['coaches'], {})
 
+    def test_marked_addon_keeps_original_zero_designation_before_and_after_splitting(self):
+        self.set_fees(designated=True)
+        Reservation.objects.filter(pk=self.reservation.pk).update(addon_fee=1200, total_fee=31200, payment_amount=31200)
+        Payment.objects.filter(pk=self.payment.pk).update(DataJSON={'amount': 31200, 'import_fingerprint': 'QA-coverage'})
+        for row in (self.booking, self.second, self.third):
+            Booking.objects.filter(pk=row.pk).update(fee_snapshot={
+                'course': 10000, 'coach': 0, 'coach_fee_known': True, 'addon': 1200 if row == self.booking else None,
+            })
+        self.amend(self.reservation, equipment='purchaseAssistanceTime', equipment_assistance_time_slot_id=self.slot.pk,
+                   original_equipment_coverage={
+                       'booking_id': self.booking.pk, 'slot_id': self.slot.pk,
+                       'reference': 'QA service receipt', 'reason': 'QA original addon covers this lesson',
+                   })
+        options = self.api.get(self.url + 'amendment-options/').data['data']['items']
+        self.assertTrue(options[0]['can_charge_original_zero_coach_fee'])
+        draft = {'changes': [{'reservation_id': self.reservation.pk, 'courses': [
+            {'booking_id': row.pk, 'template_id': self.template.pk, 'date': str(row.date),
+             'start_time': '09:00', 'end_time': '13:00'}
+            for row in (self.booking, self.second, self.third)
+        ]}]}
+        ordinary = self.api.post(self.url + 'amendment-quote/', draft, format='json')
+        self.assertEqual(ordinary.status_code, 200, ordinary.data)
+        quote = ordinary.data['data']
+        self.assertEqual((quote['items'][0]['coach_fee'], quote['items'][0]['equipment_fee'],
+                          quote['difference_amount']), (0, 0, 0))
+        draft['changes'][0]['charge_original_zero_coach_fee'] = True
+        requested = self.api.post(self.url + 'amendment-quote/', draft, format='json')
+        self.assertEqual(requested.status_code, 200, requested.data)
+        quote = requested.data['data']
+        self.assertGreater(quote['items'][0]['coach_fee'], 0)
+        self.assertEqual(quote['items'][0]['equipment_fee'], 0)
+
+        self.split(self.second, equipment=self.booking)
+        options = self.api.get(self.url + 'amendment-options/').data['data']['items']
+        self.assertTrue(all(not item['can_charge_original_zero_coach_fee'] for item in options))
+        self.assert_purchase_change_blocked(self.reservation, charge_original_zero_coach_fee=True)
+        self.amend(self.reservation)
+        self.assertEqual(sum(self.group.reservations.live().values_list('coach_fee', flat=True)), 0)
+        self.assertEqual(sum(self.group.reservations.live().values_list('equipment_rental_fee', flat=True)), 0)
+        self.assertEqual(sum(self.group.reservations.live().values_list('payment_amount', flat=True)), 31200)
+
     def substitute_split_coach(self, reservation, original, replacement, reason='QA 原教練無法接課'):
         return self.api.put(self.url, {'action': 'save', 'reservation_updates': [{
             'reservation_id': reservation.pk, 'coach_id': replacement.pk,
