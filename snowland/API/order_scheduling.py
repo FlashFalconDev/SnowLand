@@ -171,13 +171,14 @@ def designated_restore_eligible(reservation, bookings):
     ) and not reservation.bookings.live().filter(photo_lessons()).exists()
 
 
-def designated_coach_assignment(reservation, bookings, coach):
+def designated_coach_assignment(reservation, bookings, coach, *, released_cohort=()):
     slots = [(booking.date, booking.start_time, booking.end_time) for booking in bookings]
     busy = manual_assignment_occupancy(
-        {coach.pk}, {day for day, _, _ in slots}, released_reservations=[reservation.pk],
+        {coach.pk}, {day for day, _, _ in slots}, released_reservations=released_cohort or [reservation.pk],
         hold_client_id=reservation.group.client_id,
     )
-    candidate, = check_manual_assignment(reservation, bookings, [coach], busy, slots=slots)
+    candidate, = check_manual_assignment(reservation, bookings, [coach], busy, slots=slots,
+                                         origin_released_reservations=released_cohort)
     return candidate
 
 

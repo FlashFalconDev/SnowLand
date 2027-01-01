@@ -12,7 +12,7 @@ export interface NotificationTemplate {
 
 export interface NotificationDelivery {
   id: number; template_name: string; order_number: string; recipient: string
-  channel: string; email_synced: boolean; manual: boolean; local_test: boolean
+  channel: string; email_synced: boolean; manual: boolean; local_test: boolean; waiting_for_coach?: boolean
   scheduled_at: string; sent_at: string | null; status: string; error_message: string
 }
 

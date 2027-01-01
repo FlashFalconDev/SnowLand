@@ -550,6 +550,8 @@ def cancel_unpaid_order(group, *, reason, reason_note, user):
     shared_classes = list(SharedCourseClass.objects.select_for_update().filter(pk__in=shared_ids).order_by('pk'))
     Booking.objects.live().filter(reservation_id__in=active.values('pk')).update(is_scheduled=False)
     active.update(status='cancelled')
+    from API.split_coach_substitution import cancel_waiting_substitution_notices
+    cancel_waiting_substitution_notices(group)
     for shared in shared_classes:
         shared.refresh_readiness()
     group.payments.live().filter(status='unpaid').update(status='expired', updated_at=now)

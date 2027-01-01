@@ -151,6 +151,8 @@ def confirm_partial_cancellation(request, group_id, data, scope):
     now = timezone.now()
     Reservation.objects.filter(pk=target.pk).update(status='cancelled')
     target.bookings.live().update(is_scheduled=False)
+    from .split_coach_substitution import remove_cancelled_reservation_from_substitution_notices
+    remove_cancelled_reservation_from_substitution_notices(group, target.pk)
     members = MemberDetail.objects.live().filter(reservation=target)
     member_ids = list(members.values_list('pk', flat=True))
     members.update(is_active=False, archived_at=now)
