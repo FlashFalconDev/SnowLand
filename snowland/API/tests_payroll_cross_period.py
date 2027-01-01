@@ -135,7 +135,7 @@ class PayrollCrossPeriodTests(PayrollCrossPeriodSetup, TestCase):
         self.assert_awards(december, 500)
         self.assert_awards(january, 500)
         self.publish(january)
-        with self.assertRaisesMessage(ValueError, '請重新計算草稿'):
+        with self.assertRaisesMessage(ValueError, '這筆指定費或裝備協助已由其他薪資單送出，請重新計算草稿。'):
             self.publish(december)
         december.refresh_from_db()
         self.assertEqual(december.status, 'draft')

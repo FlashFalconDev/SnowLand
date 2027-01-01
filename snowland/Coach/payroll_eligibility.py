@@ -8,7 +8,7 @@ from booking.order_testing import exclude_test_orders
 from booking.scheduler import ASSIGNED_RESERVATION_STATUSES
 
 from .models import PayrollLine
-from .payroll_awards import PUBLISHED_STATUSES
+from .payroll_awards import DUPLICATE_AWARD, PUBLISHED_STATUSES
 
 
 SOURCE_KEY = 'payroll_source'
@@ -170,6 +170,6 @@ def validate_draft_work(statement):
         elif booking.pk in paid_specified or (
             not line.metadata.get('charge_key') and booking.reservation_id in paid_specified_groups
         ):
-            raise ValueError(RECALCULATE)
+            raise ValueError(DUPLICATE_AWARD)
     if actual_courses != set(expected_courses.values()):
         raise ValueError(RECALCULATE)
