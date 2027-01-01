@@ -2052,7 +2052,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         from booking.split_history import was_manually_split
         from .split_coach_substitution import (
             awaiting_assignment, coach_account_disabled, latest_substitution, original_designation, substitution_block_reason,
-            substitution_cohorts, substitution_history,
+            substitution_cohorts, substitution_history, waiting_substitution_notices,
         )
         from booking.scheduler import bookings_overlap
 
@@ -2067,6 +2067,11 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         bookings_by_id = {r.pk: list(r.bookings.live().select_related('course_template')) for r in reservations}
         cohorts = substitution_cohorts(reservations, bookings_by_id) if split else {}
         blockers = {r.pk: substitution_block_reason(r, bookings_by_id[r.pk]) for r in reservations} if split else {}
+        is_detail = self.context.get('order_detail')
+        waiting_ids = {
+            pk for payload in waiting_substitution_notices(obj).values_list('payload', flat=True)
+            for pk in payload['substitution_notice']['reservation_ids']
+        } if is_detail else set()
         for r in reservations:
             bookings = bookings_by_id[r.pk]
             hide_split = is_backfilled(scope, r.pk, [booking.pk for booking in bookings])
@@ -2114,6 +2119,8 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                     } for b in bookings
                 ],
             }
+            if is_detail:
+                item['customer_notice_waiting'] = r.pk in waiting_ids
             if candidate_coaches is not None:
                 coaches = candidate_coaches
                 released_cohort = ()
@@ -2441,16 +2448,23 @@ class NotificationDeliveryAdminSerializer(serializers.ModelSerializer):
     order_number = serializers.CharField(source='group.order_number', read_only=True, default='')
     manual = serializers.SerializerMethodField()
     local_test = serializers.SerializerMethodField()
+    waiting_for_coach = serializers.SerializerMethodField()
 
     class Meta:
         model = NotificationDelivery
-        fields = ['id', 'template_name', 'order_number', 'recipient', 'channel', 'email_synced', 'manual', 'local_test', 'scheduled_at', 'sent_at', 'status', 'error_message', 'created_at']
+        fields = ['id', 'template_name', 'order_number', 'recipient', 'channel', 'email_synced', 'manual', 'local_test',
+                  'waiting_for_coach', 'scheduled_at', 'sent_at', 'status', 'error_message', 'created_at']
 
     def get_local_test(self, instance):
         return bool(isinstance(instance.payload, dict) and instance.payload.get('local_test'))
 
     def get_manual(self, instance):
         return instance.template.event == 'manual'
+
+    def get_waiting_for_coach(self, instance):
+        notice = instance.payload.get('substitution_notice') if isinstance(instance.payload, dict) else None
+        return (instance.status == 'sending' and isinstance(notice, dict)
+                and notice.get('waiting_for_acceptance') is True)
 
     def get_channel(self, instance):
         payload = instance.payload if isinstance(instance.payload, dict) else {}

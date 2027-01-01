@@ -3907,10 +3907,13 @@ class CancellationAdminViewSet(PayrollCsrfMixin, ReadOnlyModelViewSet):
             update_fields.append('currency_snapshot')
         cancellation.save(update_fields=update_fields)
         if next_status in ('approved', 'refunded'):
+            from .split_coach_substitution import cancel_waiting_substitution_notices
+
             shared_class_ids = cancellation.group.reservations.live().filter(
                 shared_course_class__isnull=False,
             ).values_list('shared_course_class_id', flat=True).distinct()
             cancellation.group.reservations.live().update(status='cancelled')
+            cancel_waiting_substitution_notices(group)
             for shared_class in SharedCourseClass.objects.select_for_update().filter(id__in=shared_class_ids):
                 shared_class.refresh_readiness()
         if next_status == 'refunded':

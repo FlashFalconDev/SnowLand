@@ -94,5 +94,9 @@ assert.match(splitDropdown, /<option value="2" selected="">原指派教練例<\/
 assert.doesNotMatch(splitDropdown, /<option[^>]*value="1"/)
 const blockedSplit = render({ split_coach_substitution: { allowed: false, reservation_ids: [1, 2] } })
 assert.equal(blockedSplit.match(/<select[^>]*>.*?<\/select>/)[0], splitDropdown)
+const unassignedSplit = render({ preferred_coach_id: null, preferred_coach: null,
+  split_coach_substitution: { allowed: false, reservation_ids: [1, 2] } })
+const unassignedDropdown = unassignedSplit.match(/<select[^>]*>.*?<\/select>/)[0]
+assert.match(unassignedDropdown, /<option[^>]*value="1"[^>]*>可選教練例/)
 
 console.log('PASS order coach picker: closed disclosure, reason labels, current selection, successful empty list and load error')

@@ -1517,7 +1517,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
               : substitution?.original_designated_coach_id ?? r.preferred_coach_id
             const currentCoachChoice = r.preferred_coach_id === null ? []
               : [{ id: r.preferred_coach_id, name: r.preferred_coach || '原指派教練', requires_confirmation: false }]
-            const directCoachChoices = canSubstitute || substitutionIds.length > 1
+            const directCoachChoices = r.preferred_coach_id !== null && (canSubstitute || substitutionIds.length > 1)
               ? currentCoachChoice
               : availableCoaches
             const selectedCoachId = coachAssignments[r.id] ?? null
@@ -1628,6 +1628,9 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
                     <span className="text-gray-900 dark:text-white">{substitution.original_designated_coach_name}</span>
                   </div>
                 )}
+                {r.customer_notice_waiting && <p role="status" className="rounded bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+                  客人通知還沒寄。等教練確認後才寄。
+                </p>}
                 {canSubstitute && substitutionIds[0] === r.id && <SplitCoachSubstitution key={r.preferred_coach_id} reservation={r}
                   reservations={order.reservations.filter(row => substitutionIds.includes(row.id))}
                   busy={substitutionMutation.isPending || saveMutation.isPending} hasOtherEdits={hasOrderChanges}

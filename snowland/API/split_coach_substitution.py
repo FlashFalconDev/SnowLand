@@ -67,15 +67,24 @@ def substitution_notice_address(group, coach, role):
     return account_recipient(coach.user, 'email')
 
 
+def substitution_notice_message(group, coach, reservation_ids, role):
+    lessons = Booking.objects.live().filter(reservation_id__in=reservation_ids).order_by(
+        'date', 'start_time', 'pk',
+    ).values_list('date', 'start_time', 'end_time', 'reservation__resort__display_name')
+    schedule = '\n'.join(
+        f'{day:%Y-%m-%d} {start:%H:%M}–{end:%H:%M}' + (f'　{resort}' if resort else '')
+        for day, start, end, resort in lessons
+    )
+    closing = ('客人的應付與付款不變，請登入訂單查看。' if role == 'customer'
+               else '請登入教練後台確認課程與接課狀態。')
+    return f'訂單 {group.order_number}\n代班教練 {coach.name}\n{schedule}\n\n{closing}'
+
+
 def queue_substitution_notices(request, group, coach, substitutions, options):
     from .manual_notifications import require_target_permission
     from .order_email_notifications import deliver_order_email, prepare_email
 
     require_target_permission(request, 'order')
-    dates = Booking.objects.live().filter(reservation_id__in=substitutions).order_by(
-        'date', 'start_time', 'pk',
-    ).values_list('date', 'start_time', 'end_time')
-    schedule = '\n'.join(f'{day:%Y-%m-%d} {start:%H:%M}–{end:%H:%M}' for day, start, end in dates)
     for role, requested in options.items():
         if not requested:
             continue
@@ -83,12 +92,10 @@ def queue_substitution_notices(request, group, coach, substitutions, options):
         if not recipient:
             target = '訂單聯絡人' if role == 'customer' else '代班教練'
             raise ValidationError({'detail': f'{target}沒有可寄送的 Email，請補上地址或取消通知勾選。'})
-        closing = ('客人的應付與付款不變，請登入訂單查看。' if role == 'customer'
-                   else '請登入教練後台確認課程與接課狀態。')
         delivery_id = prepare_email(request, group, {
             'recipient_email': recipient,
             'subject': 'SnowLand 課程代班安排已更新',
-            'message': f'訂單 {group.order_number}\n代班教練 {coach.name}\n{schedule}\n\n{closing}',
+            'message': substitution_notice_message(group, coach, substitutions, role),
         })
         delivery = NotificationDelivery.objects.get(pk=delivery_id)
         delivery.payload['substitution_notice'] = {
@@ -104,59 +111,86 @@ def queue_substitution_notices(request, group, coach, substitutions, options):
             transaction.on_commit(partial(deliver_order_email, delivery_id), robust=True)
 
 
-def _waiting_substitution_notices(group):
+def waiting_substitution_notices(group):
     return NotificationDelivery.objects.live().filter(
         group=group, status='sending', payload__substitution_notice__waiting_for_acceptance=True,
-    ).select_for_update()
+    )
 
 
-def cancel_waiting_substitution_notices(group, reservation_ids):
-    cancelled = [delivery.pk for delivery in _waiting_substitution_notices(group)
-                 if not reservation_ids.isdisjoint(delivery.payload['substitution_notice']['reservation_ids'])]
-    if cancelled:
-        NotificationDelivery.objects.filter(pk__in=cancelled).update(
-            status='cancelled', error_message='代班安排已變更，未寄送待確認通知',
-        )
+def _unclaimed_deferred_substitution_notices(group):
+    return NotificationDelivery.objects.live().select_for_update().filter(
+        group=group, status='sending', payload__substitution_notice__has_key='waiting_for_acceptance',
+    ).exclude(payload__has_key='email_claimed', payload__email_claimed=True)
+
+
+def cancel_waiting_substitution_notices(group, reservation_ids=None):
+    cancelled = [delivery.pk for delivery in _unclaimed_deferred_substitution_notices(group)
+                 if reservation_ids is None
+                 or not reservation_ids.isdisjoint(delivery.payload['substitution_notice']['reservation_ids'])]
+    return bool(NotificationDelivery.objects.filter(pk__in=cancelled).update(
+        status='cancelled', error_message='代班安排已變更，未寄送待確認通知',
+    ))
+
+
+def remove_cancelled_reservation_from_substitution_notices(group, reservation_id):
+    for delivery in _unclaimed_deferred_substitution_notices(group):
+        notice = delivery.payload['substitution_notice']
+        reservation_ids = notice['reservation_ids']
+        if reservation_id not in reservation_ids:
+            continue
+        notice['reservation_ids'] = [pk for pk in reservation_ids if pk != reservation_id]
+        if not notice['reservation_ids']:
+            delivery.status = 'cancelled'
+            delivery.error_message = '通知涵蓋的課程已取消，未寄送代班通知'
+            delivery.save(update_fields=['status', 'error_message'])
+            continue
+        delivery.save(update_fields=['payload'])
+        if notice['waiting_for_acceptance']:
+            _release_substitution_notice(delivery)
+
+
+def _release_substitution_notice(delivery):
+    from .order_email_notifications import deliver_order_email
+
+    notice = delivery.payload['substitution_notice']
+    if not substitution_delivery_coach(delivery):
+        delivery.status = 'cancelled'
+        delivery.error_message = '代班安排或聯絡地址已更新，未寄送過期通知'
+        delivery.save(update_fields=['status', 'error_message'])
+        return
+    if delivery.group.reservations.live().filter(pk__in=notice['reservation_ids']).exclude(
+        status__in=ACCEPTED_SUBSTITUTION_STATUSES,
+    ).exists():
+        return
+    notice['waiting_for_acceptance'] = False
+    delivery.save(update_fields=['payload'])
+    transaction.on_commit(partial(deliver_order_email, delivery.pk), robust=True)
 
 
 def release_accepted_substitution_notices(reservation):
-    from .order_email_notifications import deliver_order_email
-
-    for delivery in _waiting_substitution_notices(reservation.group):
-        notice = delivery.payload['substitution_notice']
-        if reservation.pk not in notice['reservation_ids']:
-            continue
-        if not substitution_delivery_is_current(delivery):
-            delivery.status = 'cancelled'
-            delivery.error_message = '代班安排或聯絡地址已更新，未寄送過期通知'
-            delivery.save(update_fields=['status', 'error_message'])
-            continue
-        if reservation.group.reservations.live().filter(pk__in=notice['reservation_ids']).exclude(
-            status__in=ACCEPTED_SUBSTITUTION_STATUSES,
-        ).exists():
-            continue
-        notice['waiting_for_acceptance'] = False
-        delivery.save(update_fields=['payload'])
-        transaction.on_commit(partial(deliver_order_email, delivery.pk), robust=True)
+    for delivery in waiting_substitution_notices(reservation.group).select_for_update():
+        if reservation.pk in delivery.payload['substitution_notice']['reservation_ids']:
+            _release_substitution_notice(delivery)
 
 
-def substitution_delivery_is_current(delivery):
+def substitution_delivery_coach(delivery):
     notice = delivery.payload['substitution_notice']
     group = delivery.group
     if group.is_deleted:
-        return False
+        return None
     assignments = list(group.reservations.live().filter(
         pk__in=notice['reservation_ids'], preferred_coach_id=notice['coach_id'],
     ).exclude(status__in=('cancelled', 'deleted', 'completed', 'manual_assignment_needed', 'auto_assignment_failed')).select_related(
         'preferred_coach__user',
     ))
     if not assignments or len(assignments) != len(notice['reservation_ids']):
-        return False
+        return None
     if notice.get('waiting_for_acceptance') is False and any(
         row.status not in ACCEPTED_SUBSTITUTION_STATUSES for row in assignments
     ):
-        return False
-    return substitution_notice_address(group, assignments[0].preferred_coach, notice['role']) == delivery.recipient
+        return None
+    coach = assignments[0].preferred_coach
+    return coach if substitution_notice_address(group, coach, notice['role']) == delivery.recipient else None
 
 
 def substitution_history(group):
@@ -241,6 +275,11 @@ def restore_split_updates(group, reservation, coach_id, history):
         original_id, _ = original_designation(row, latest_substitution(history, row, bookings[row.pk]))
         if not row.is_preferred_coach or original_id != coach_id:
             raise NotificationConflict('同日各組的原指定教練不同，請使用同日一起改派。')
+        if row.preferred_coach_id == coach_id and not awaiting_assignment(row):
+            raise NotificationConflict(
+                '同日已有一組由原指定教練排定。請使用「只統一教練」，以已排定的那組為目標。'
+                '若要更換教練，請在「付款／排課」一起改派同日兩組。'
+            )
         updates.append({'reservation_id': row.pk, 'coach_id': coach_id, 'substitution': {
             'expected_coach_id': row.preferred_coach_id, 'reason': '指回原指定教練',
         }})
