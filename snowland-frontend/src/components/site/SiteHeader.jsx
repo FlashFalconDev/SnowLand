@@ -44,7 +44,12 @@ function MemberAvatarIcon({ src }) {
   );
 }
 
-const announcementStorageKey = 'snowland.announcements.dismissed';
+// Public announcement copy supplied with the approved 2026–27 site design.
+const announcementMessages = [
+  'SnowLand 2026–27 雪季課程預約中，歡迎查看課程資訊',
+  '北海道官方許可中文滑雪學校',
+];
+const announcementStorageKey = 'snowland.announcement.2627.dismissed';
 
 function SiteHeader({
   forceTransparent = false,
@@ -92,8 +97,7 @@ function SiteHeader({
     try { return window.sessionStorage.getItem(announcementStorageKey) === '1'; }
     catch { return false; }
   });
-  const announcementContent = useSiteContent(isPublicSnowland ? 'site.announcements' : null, { limit: 4 });
-  const announcements = announcementContent.items.map(item => item.title?.trim()).filter(Boolean);
+  const announcements = announcementMessages.filter(message => message.trim());
   const showAnnouncement = isPublicSnowland && !announcementDismissed && announcements.length > 0;
   const announcementRef = useRef(null);
   useLayoutEffect(() => {
