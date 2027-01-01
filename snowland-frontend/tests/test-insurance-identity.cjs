@@ -35,7 +35,7 @@ for (const form of [member, consolePage]) {
   assert.match(form, /Object\.entries\(insuranceIdTypes\)\.map/)
   assert.match(form, /type="password" autoComplete="off"/)
 }
-assert.match(member, /insuranceType = draft\.id_type \|\| inferInsuranceIdType\(draft\.id_number\)/)
+assert.match(member, /insuranceType = draft\.id_type \|\| \(hasInsuranceNumber \? inferInsuranceIdType\(draft\.id_number\)/)
 assert.match(member, /isValidInsuranceId\(insuranceType, draft\.id_number\)/)
 assert.match(consolePage, /isValidInsuranceId\(draft\.id_type, draft\.id_number\)/)
 assert.match(member, /if \(insuranceIdInvalid\) return/)
