@@ -7,10 +7,11 @@ from .models import CoachPayRule
 from .payroll import (
     discipline_for, lesson_charge_keys, lesson_pay_rules, payroll_course_key, payroll_hours,
 )
+from .payroll_awards import published_reservation_awards
 
 
 def summarize_course_payroll(bookings, *, coach):
-    """Summarize the coach's visible booking queryset without reading or creating a payroll statement."""
+    """Summarize visible lessons and awards without calculating or creating a statement."""
     bookings = list(exclude_test_orders(bookings, 'reservation__group'))
     recorded, history = owned_charges(bookings, coach, include_history=True)
     summary = {
@@ -25,7 +26,9 @@ def summarize_course_payroll(bookings, *, coach):
     }
     unresolved_fees = {period: set() for period in summary}
     used_courses = set()
-    used_specified_reservations = set()
+    used_specified_reservations = {key for key, kind in published_reservation_awards(
+        coach.client_id, {row.reservation_id for row in bookings}, visible_booking_ids=[row.pk for row in bookings],
+    ) if kind == 'specified'}
     rules = lesson_pay_rules(bookings, coach)
     # A completed booking takes precedence if another order in the same class is still open.
     for booking in sorted(bookings, key=lambda item: item.reservation.status != 'completed'):
