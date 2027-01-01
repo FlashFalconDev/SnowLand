@@ -23,6 +23,7 @@ from rest_framework.test import APIClient
 from API import learning_views as admin_learning_views, tests_campus_scope as fixtures
 from API.staff_positions import apply_position_access
 from Client.models import ModuleInfo, ModuleSetting, SiteContent
+from Client.tests_insurance_rollout_settings import set_minor_insurance_rollout
 from Control.models import TenantStaffMembership, TenantStaffPosition
 from booking import insurance_order_sync, learning_views
 from booking.insurance_cutoff import INSURANCE_EVER_SUBMITTED, INSURANCE_INTAKE_STARTED
@@ -124,6 +125,23 @@ class OrderInsuranceFixtures(OrderInsuranceSetup, TestCase):
 
 
 class FillOnceAcrossCourseGroupsTests(OrderInsuranceFixtures):
+    def test_minor_form_does_not_copy_to_a_course_that_already_started(self):
+        learner = self.learner()
+        source = self.place(self.course(0), learner)
+        past = self.place(self.course(-35, 1), learner,
+                          pre_course_answers={INSURANCE_INTAKE_STARTED: True})
+        future = self.place(self.course(3), learner)
+        set_minor_insurance_rollout(self.tenant, self.start)
+        result = self.save_form(source, data={
+            'birth_date': self.start.replace(year=self.start.year - 14, day=1).isoformat(),
+            'waiver_signer_role': 'guardian', 'guardian_name': 'QA guardian',
+            'guardian_relationship': 'QA parent', 'guardian_id_number': 'I234567895',
+        })['insurance_sync']
+        self.assertEqual([row['member_id'] for row in result['applied']], [future.pk])
+        self.assertEqual([(row['member_id'], row['reason']) for row in result['skipped']], [(past.pk, 'cutoff')])
+        self.assert_untouched(past)
+        self.assertEqual(past.pre_course_answers, {INSURANCE_INTAKE_STARTED: True})
+
     def test_two_people_on_two_days_in_one_course_group_each_fill_once(self):
         course = self.course(0, 1)
         first, second = self.place(course, self.learner()), self.place(course, self.learner('QA 第二人'))
@@ -1131,6 +1149,10 @@ class ExtraInsuranceDayTests(OrderInsuranceFixtures):
         return list(csv.reader(StringIO(response.content.decode('utf-8-sig'))))
 
     def test_officer_adds_the_gap_day_and_calendar_report_and_csv_mark_it(self):
+        set_minor_insurance_rollout(self.tenant, self.start)
+        birth = self.start.replace(year=self.start.year - 14, day=1).isoformat()
+        self.member.insurance_data = {**FORM, 'birth_date': birth}
+        self.member.save(update_fields=['insurance_data'])
         gap = str(self.day(1))
         self.assertEqual(self.summary()['order_addable_days'], [gap])
         officer = self.sign_in('insurance')
@@ -1142,11 +1164,13 @@ class ExtraInsuranceDayTests(OrderInsuranceFixtures):
         self.assertEqual(summary['order_extra_days'], [{'date': gap, 'note': ''}])
         self.assertEqual(summary['order_course_dates'], [str(self.day(0)), str(self.day(2))])
         listed = self.rows()['list']
+        self.assertEqual(self.rows()['calendar'][gap]['total'], 2)
         self.assertTrue(all(row['order_extra_days'] == [{'date': gap, 'note': ''}] for row in listed))
         self.assertTrue(all(gap not in row['course_dates'] for row in listed))
         table = self.export(course_date=gap)
         self.assertEqual(table[0], ['學員', '訂單編號', '校區', '課程日期', '投保進度', '投保資格', '加保日'])
         self.assertEqual(len(table), 3)
+        self.assertIn((FORM['full_name'], '符合', gap), [(row[0], row[5], row[6]) for row in table[1:]])
         self.assertEqual({row[-1] for row in table[1:]}, {gap})
         self.assertTrue(all(gap not in row[3] for row in table[1:]))
         self.toggle(selected=False, api=officer)
