@@ -385,9 +385,10 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
     if (exclusion && insuranceDocument.has_history) exclusion = 'needs_manual_review';
   }
   const hideInsuranceFields = insuranceClosed || Boolean(exclusion);
-  const insuranceType = draft.id_type || inferInsuranceIdType(draft.id_number);
+  const hasInsuranceNumber = Boolean(insuranceDocument && draft.id_number.trim());
+  const insuranceType = draft.id_type || (hasInsuranceNumber ? inferInsuranceIdType(draft.id_number) : '');
   const insuranceNumberLabel = insuranceType === 'national_id' ? '身分證統一編號' : insuranceType === 'resident_certificate' ? '居留證統一證號' : '證件號碼';
-  const insuranceIdInvalid = Boolean(!hideInsuranceFields && insuranceDocument && draft.id_number.trim() && !isValidInsuranceId(insuranceType, draft.id_number));
+  const insuranceIdInvalid = Boolean(!hideInsuranceFields && hasInsuranceNumber && !isValidInsuranceId(insuranceType, draft.id_number));
   const chooseInsuranceDocument = value => setDraft(current => {
     if (!value && form.insurance_data?.insurance_residency === 'non_resident') return current;
     const insuranceData = { ...current.insurance_data };
