@@ -522,6 +522,7 @@ def confirm_group_split(*, tenant, user, order_id, token, campus_ids=None):
     changed = preview['moved']['coach_id'] != old_id
     new_values = dict(
         group=group, resort=source.resort, language=source.language, number_of_people=source.number_of_people,
+        billing_resort_id=source.billing_resort_id, billing_resort_fixed=source.billing_resort_fixed,
         course_template=moved_template, course_type=moved_template.course_type,
         max_ability_level=source.max_ability_level, ability_level_counts=source.ability_level_counts,
         preferred_coach=new_coach, is_preferred_coach=source.is_preferred_coach,
