@@ -34,23 +34,22 @@ def validate_reservation_awards(statement):
         raise ValueError(DUPLICATE_AWARD)
 
 
-def cross_month_reservations(reservation_ids):
+def reservation_lesson_spans(reservation_ids):
     if not reservation_ids:
-        return set()
+        return {}
     spans = (Booking.objects.live().filter(reservation_id__in=reservation_ids).order_by().values('reservation_id')
              .annotate(first=Min('date'), last=Max('date')).values_list('reservation_id', 'first', 'last'))
-    return {reservation_id for reservation_id, first, last in spans if (first.year, first.month) != (last.year, last.month)}
+    return {reservation_id: (first, last) for reservation_id, first, last in spans}
 
 
 def earlier_assistance_lessons(bookings, period_start):
-    """Locate the first lesson when an unsplit group's service belongs to an earlier month."""
-    first_of_month = period_start.replace(day=1)
+    """Locate the original lesson for cross-month, unsplit groups carried into a later period."""
     reservation_ids = {row.reservation_id for row in bookings
                        if row.one_time_charge_allocations is None or awaiting_split(row)}
     if not reservation_ids:
         return {}
     first_lessons = {}
-    for row in Booking.objects.live().filter(reservation_id__in=reservation_ids, date__lt=first_of_month).select_related(
+    for row in Booking.objects.live().filter(reservation_id__in=reservation_ids, date__lt=period_start).select_related(
         'reservation__course_type__category', 'reservation__course_template',
         'reservation__equipment_assistance_time_slot', 'course_template__course_type__category',
     ).order_by('date', 'start_time', 'pk'):
@@ -61,6 +60,13 @@ def earlier_assistance_lessons(bookings, period_start):
 
 def assistance_service_date(lesson_date, slot):
     return lesson_date - timedelta(days=1) if slot and slot.day_type == 'previous_day' else lesson_date
+
+
+def split_assistance_rate_date(lesson_date, slot, period_start):
+    if period_start.replace(day=1) <= lesson_date < period_start:
+        # Keep the existing rate when the split charge carries across periods within the same month.
+        return lesson_date
+    return assistance_service_date(lesson_date, slot)
 
 
 def award_line_details(booking, kind, *, dated, service_lesson_date=None, assistance_slot=None):

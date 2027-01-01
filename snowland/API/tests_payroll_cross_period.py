@@ -52,14 +52,14 @@ class PayrollCrossPeriodSetup:
         self.assertEqual((statement.specified_fees, statement.assistance_pay), (amount, amount))
         self.assertEqual(len(self.awards(statement)), 2 if amount else 0)
 
-    def publish_before_course_completion(self):
+    def publish_before_course_completion(self, period=DECEMBER):
         other = Reservation.objects.create(group=self.group, resort=self.resort, course_type=self.course_type,
                                            preferred_coach=self.coach, status='completed')
-        Booking.objects.create(reservation=other, date=DECEMBER[1], start_time=time(13), end_time=time(15))
+        Booking.objects.create(reservation=other, date=period[1], start_time=time(13), end_time=time(15))
         Reservation.objects.filter(pk=self.reservation.pk).update(status='manually_assigned')
-        december = self.publish(self.calculate(DECEMBER))
+        statement = self.publish(self.calculate(period))
         Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
-        return december
+        return statement
 
 
 class PayrollCrossPeriodTests(PayrollCrossPeriodSetup, TestCase):
@@ -82,6 +82,74 @@ class PayrollCrossPeriodTests(PayrollCrossPeriodSetup, TestCase):
         self.assertEqual({line['booking_id'] for line in self.awards(january)}, {self.booking_2.pk})
         self.assertEqual({line['metadata'].get('lesson_date') for line in self.awards(january)}, {JANUARY[0].isoformat()})
         self.assert_awards(december, 0)
+
+    def test_unsplit_assistance_paid_on_time_uses_the_day_before_the_first_lesson(self):
+        EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type='previous_day')
+        CoachPayRule.objects.create(coach=self.coach, discipline='snowboard', effective_from=DECEMBER[1],
+                                    certification_level='lesson-day', hourly_rate=1200,
+                                    specified_fee=500, assistance_hour_factor='0.5')
+
+        statement = self.calculate(DECEMBER)
+        self.assertEqual((statement.course_pay, statement.specified_fees, statement.assistance_pay), (2400, 500, 500))
+        line = statement.lines.get(line_type='assistance')
+        self.assertEqual(line.unit_amount, 1000)
+        self.assertEqual(line.metadata['service_date'], '2026-12-30')
+        self.assertEqual(self.publish(statement).status, 'review')
+
+    def test_new_assistance_factor_does_not_move_service_to_a_later_lesson(self):
+        first_day = DECEMBER[1] - timedelta(days=1)
+        Booking.objects.filter(pk=self.booking_1.pk).update(date=first_day)
+        Booking.objects.create(reservation=self.reservation, date=DECEMBER[1], start_time=time(9), end_time=time(11))
+        EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type='previous_day')
+        CoachPayRule.objects.filter(coach=self.coach).update(assistance_hour_factor=0)
+        CoachPayRule.objects.create(coach=self.coach, discipline='snowboard', effective_from=first_day,
+                                    certification_level='lesson-day', hourly_rate=1200,
+                                    specified_fee=500, assistance_hour_factor='0.5')
+
+        statement = self.calculate(DECEMBER)
+        self.assertEqual((statement.specified_fees, statement.assistance_pay), (500, 0))
+        self.assertFalse(statement.lines.filter(line_type='assistance').exists())
+
+    def test_half_month_backpay_uses_original_service_only_for_a_cross_month_group(self):
+        upper = (JANUARY[0], date(2027, 1, 15))
+        lower = (date(2027, 1, 16), JANUARY[1])
+        later_lesson = date(2027, 1, 20)
+        Booking.objects.filter(pk=self.booking_1.pk).update(date=JANUARY[0])
+        Booking.objects.filter(pk=self.booking_2.pk).update(date=later_lesson)
+        CoachPayRule.objects.create(coach=self.coach, discipline='snowboard', effective_from=later_lesson,
+                                    certification_level='half-month', hourly_rate=1200,
+                                    specified_fee=500, assistance_hour_factor='0.5')
+        cases = ((date(2027, 2, 1), 'same_day', 500, '2027-01-01'),
+                 (JANUARY[1], 'same_day', 600, None), (JANUARY[1], 'previous_day', 600, None))
+        for last_lesson, day_type, amount, service_date in cases:
+            with self.subTest(last_lesson=last_lesson, day_type=day_type), transaction.atomic():
+                EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type=day_type)
+                Booking.objects.create(reservation=self.reservation, date=last_lesson,
+                                       start_time=time(9), end_time=time(11))
+                first_statement = self.publish_before_course_completion(upper)
+                self.assert_awards(first_statement, 0)
+                line = self.calculate(lower).lines.get(line_type='assistance')
+                self.assertEqual(line.total_amount, amount)
+                self.assertEqual(line.metadata.get('service_date'), service_date)
+                transaction.set_rollback(True)
+
+    def test_previously_published_assistance_amount_is_never_repriced(self):
+        CoachPayRule.objects.create(coach=self.coach, discipline='snowboard', effective_from=DECEMBER[1],
+                                    certification_level='lesson-day', hourly_rate=1200,
+                                    specified_fee=500, assistance_hour_factor='0.5')
+        december = self.publish(self.calculate(DECEMBER))
+        self.assertEqual(december.assistance_pay, 600)
+        previous = self.awards(december)
+        EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type='previous_day')
+        for status in ('review', 'confirmed', 'paid'):
+            with self.subTest(status=status):
+                PayrollStatement.objects.filter(pk=december.pk).update(status=status)
+                with self.assertRaisesMessage(ValueError, '不能重新計算'):
+                    self.calculate(DECEMBER)
+                self.assert_awards(self.calculate(JANUARY), 0)
+                december.refresh_from_db()
+                self.assertEqual(december.assistance_pay, 600)
+                self.assertEqual(self.awards(december), previous)
 
     def test_late_assistance_uses_original_service_date_and_rate(self):
         for day_type, expected_date in (('same_day', DECEMBER[1]),

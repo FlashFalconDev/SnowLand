@@ -12,8 +12,8 @@ from booking.order_testing import exclude_test_orders
 
 from .models import Coach, CoachPayRule, PayrollLine, PayrollStatement
 from .payroll_awards import (
-    assistance_service_date, award_line_details, cross_month_reservations, earlier_assistance_lessons,
-    published_reservation_awards,
+    assistance_service_date, award_line_details, earlier_assistance_lessons, published_reservation_awards,
+    reservation_lesson_spans, split_assistance_rate_date,
 )
 
 
@@ -74,28 +74,33 @@ def pay_rule_for(booking, discipline, *, coach=None):
     return matches[0] if matches else None
 
 
-def lesson_pay_rules(bookings, coach, *, effective_dates=None):
+def pay_rules_by_date(booking_dates, coach):
     rules = list(CoachPayRule.objects.filter(coach=coach, is_active=True).order_by(
         F('effective_from').desc(nulls_last=True), 'pk',
     ))
     result = {}
-    effective_dates = effective_dates or {}
-    for booking in bookings:
+    unique = {(booking.pk, effective_date): booking for booking, effective_date in booking_dates}
+    for key, booking in unique.items():
         discipline = discipline_for(booking)
         course_type = _lesson_course_type(booking)
-        applicable_date = effective_dates.get(booking.pk, booking.date)
+        _, applicable_date = key
         applicable = [rule for rule in rules if rule.discipline == discipline
                       and (rule.effective_from is None or rule.effective_from <= applicable_date)]
         matches = ([rule for rule in applicable if rule.course_type_id == course_type.pk] if course_type else []) or [
             rule for rule in applicable if rule.course_type_id is None
         ]
         if len(matches) > 1 and matches[0].effective_from == matches[1].effective_from:
-            result[booking.pk] = ValueError(
+            result[key] = ValueError(
                 f'{coach.name} 的同一工作類型及適用課程有多筆啟用薪資規則，請先停用不適用的規則再結算',
             )
         else:
-            result[booking.pk] = matches[0] if matches else None
+            result[key] = matches[0] if matches else None
     return result
+
+
+def lesson_pay_rules(bookings, coach):
+    rules = pay_rules_by_date(((booking, booking.date) for booking in bookings), coach)
+    return {booking_id: rule for (booking_id, _), rule in rules.items()}
 
 
 def payroll_course_key(booking):
@@ -223,29 +228,37 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
     ).order_by('date', 'start_time', 'pk'))
     reservation_ids = {row.reservation_id for row in bookings}
     published_awards = published_reservation_awards(coach.client_id, reservation_ids)
-    cross_month = cross_month_reservations(reservation_ids)
+    spans = reservation_lesson_spans(reservation_ids)
+    cross_month = {key for key, (first, last) in spans.items() if first.replace(day=1) != last.replace(day=1)}
     sources = payroll_sources(bookings)
     claimed = published_charge_records(sources, coach.client_id)
     payable = period_charge_candidates(sources, period_start, period_end)
     recorded = select_owned_charges(sources, claimed, {row.pk for row in bookings}, coach, period_candidates=payable)
     service_anchors = {(row.pk, key): entry['service_booking'] for key, candidates in payable.items()
                        for row, entry in candidates if 'service_booking' in entry}
-    earlier_assistance = earlier_assistance_lessons(
+    service_anchors.update(earlier_assistance_lessons(
         [row for row in bookings if row.reservation_id in cross_month], period_start,
-    )
-    service_anchors.update(earlier_assistance)
+    ))
     cross_month_keys = {key for key, candidates in sources.items()
                         if len({(row.date.year, row.date.month) for row, _ in candidates}) > 1}
-    rule_bookings = {row.pk: row for row in bookings}
-    rule_bookings.update({row.pk: row for row in service_anchors.values()
-                          if row.reservation.preferred_coach_id == coach.pk})
-    rules = lesson_pay_rules(rule_bookings.values(), coach, effective_dates={
-        row.pk: assistance_service_date(row.date, row.reservation.equipment_assistance_time_slot)
-        for row in earlier_assistance.values()
-    })
+    assistance_rates = {}
+    for booking in bookings:
+        slot = booking.reservation.equipment_assistance_time_slot
+        for key in lesson_charge_keys(booking, 'assistance', recorded):
+            anchor = service_anchors.get((booking.pk, key))
+            service_lesson = anchor or booking
+            rate_date = service_lesson.date
+            if key in sources:
+                rate_date = split_assistance_rate_date(rate_date, slot, period_start)
+            elif anchor or spans[booking.reservation_id][0] >= period_start:
+                rate_date = assistance_service_date(rate_date, slot)
+            assistance_rates[booking.pk, key] = (service_lesson, rate_date)
+    rate_lookups = [(row, row.date) for row in bookings]
+    rate_lookups.extend(assistance_rates.values())
+    rules = pay_rules_by_date(rate_lookups, coach)
     for booking in bookings:
         discipline = discipline_for(booking)
-        rule = rules[booking.pk]
+        rule = rules[booking.pk, booking.date]
         if isinstance(rule, ValueError):
             raise rule
         if not rule:
@@ -275,7 +288,7 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
     used_courses = set()
     for booking in bookings:
         discipline = discipline_for(booking)
-        rule = rules[booking.pk]
+        rule = rules[booking.pk, booking.date]
         hours = payroll_hours(booking)
         payroll_template = _payroll_template(booking)
         course_total = _money(hours * rule.hourly_rate)
@@ -310,11 +323,17 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
             if assistance_key in used_assistance_reservations:
                 continue
             anchor = service_anchors.get((booking.pk, assistance_key))
-            assistance_rule = rules[anchor.pk] if anchor else rule
+            service_lesson, rate_date = assistance_rates[booking.pk, assistance_key]
+            assistance_rule = rules[service_lesson.pk, rate_date]
             if isinstance(assistance_rule, ValueError):
                 raise assistance_rule
+            if rate_date < service_lesson.date:
+                # A later lesson cannot generate pay for this previous-day service.
+                used_assistance_reservations.add(assistance_key)
+                if assistance_rule is None:
+                    continue
             if assistance_rule is None:
-                raise ValueError(f'{coach.name} 的裝備協助尚未設定薪資規則（{anchor.date}），請先設定時薪再結算')
+                raise ValueError(f'{coach.name} 的裝備協助尚未設定薪資規則（{rate_date}），請先設定時薪再結算')
             if assistance_rule.assistance_hour_factor <= 0:
                 continue
             assistance_pay = _money(assistance_rule.hourly_rate * assistance_rule.assistance_hour_factor)
