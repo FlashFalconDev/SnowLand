@@ -32,7 +32,7 @@ from .order_amendment_coach_conflicts import (
 from .reconciled_lesson_additions import can_review_sources, create_added_lesson_origins
 from .order_amendments import (
     AmendmentQuoteInput, amendment_digest, amendment_state, booking_schedule_changed,
-    check_amendment_capacity, quote_order_amendment, validate_split_amendment,
+    check_amendment_capacity, quote_order_amendment, split_purchase_locked, validate_split_amendment,
 )
 
 
@@ -225,9 +225,10 @@ def _move_assignment(reservation, item, busy):
     return coach, status, True
 
 
-def _store_charge_changes(reservation, old, lessons, item, order_bookings):
+def _store_charge_changes(reservation, old, lessons, item, order_bookings, *, preserve_specified_keys):
     store_allocations(lessons, amended_allocations(
         reservation, old, lessons, item, order_bookings=order_bookings,
+        preserve_specified_keys=preserve_specified_keys,
     ))
 
 
@@ -253,6 +254,8 @@ def confirm_order_amendment(request,group_id,data,scope):
     reservations={row.pk:row for row in Reservation.objects.live().select_for_update().filter(group=group).select_related('group','resort','course_type','course_template').order_by('pk')}
     validate_split_amendment(group, data['changes'], reservations)
     order_bookings = list(Booking.objects.live().select_for_update().filter(reservation__group=group).order_by('pk'))
+    preserve_specified_keys = (any(row.one_time_charge_allocations is not None for row in order_bookings)
+                               and split_purchase_locked(group))
     members = list(MemberDetail.all_objects.select_for_update().filter(reservation__group=group).order_by('pk'))
     list(LearnerProfile.objects.select_for_update().filter(
         pk__in={member.learner_id for member in members if member.learner_id},
@@ -390,7 +393,8 @@ def confirm_order_amendment(request,group_id,data,scope):
                 snapshot_changed = booking.fee_snapshot != course['fee_snapshot']
                 booking.fee_snapshot = course['fee_snapshot']
                 booking.save(update_fields=['is_scheduled','fee_snapshot'] if snapshot_changed else ['is_scheduled'])
-            _store_charge_changes(reservation, old, list(old.values()), item, order_bookings)
+            _store_charge_changes(reservation, old, list(old.values()), item, order_bookings,
+                                  preserve_specified_keys=preserve_specified_keys)
             continue
         from booking.api_views import resolve_equipment_assistance_time_slot
         reservation.resort_id = item['resort_id']
@@ -440,7 +444,8 @@ def confirm_order_amendment(request,group_id,data,scope):
                 added_lesson_sources.append((booking, course['source_origin_ids']))
             if previous_slot is not None:
                 reset_rescheduled_assessment(booking, previous_slot)
-        _store_charge_changes(reservation, old, saved_lessons, item, order_bookings)
+        _store_charge_changes(reservation, old, saved_lessons, item, order_bookings,
+                              preserve_specified_keys=preserve_specified_keys)
     # The scheduler reads these prices before allocating them across any split reservations.
     for reservation_id,prices in protected_prices.items():
         Reservation.objects.filter(pk=reservation_id).update(**prices)

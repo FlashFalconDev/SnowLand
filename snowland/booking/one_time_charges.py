@@ -172,7 +172,7 @@ def _redistribute_amount(entries, total):
         allocated = end
 
 
-def _amend_specified(reservation, old, records, by_origin, item, order_bookings):
+def _amend_specified(reservation, old, records, by_origin, item, order_bookings, *, preserve_specified_keys):
     coach_id = item['preferred_coach_id'] if item['is_preferred_coach'] else None
     total = item['coach_fee']
     if not by_origin and coach_id and total:
@@ -206,6 +206,9 @@ def _amend_specified(reservation, old, records, by_origin, item, order_bookings)
             destinations.extend(pk for pk in records if pk not in old and pk not in destinations)
         remembered = {entry['key']: entry for _, entry in members}
         key = known_keys.get((origin, coach_id))
+        if preserve_specified_keys:
+            # A substitute takes over the original award; a split order cannot buy another one.
+            key = next((entry['key'] for _, entry in members if not entry.get('inactive')), key)
         if coach_id and key is None:
             key = f'{reservation.group_id}:specified:{origin}:{coach_id}'
         selected = key if total and (surviving or active_origin_count == 1) else None
@@ -292,7 +295,7 @@ def _amend_assistance(reservation, records, by_key, item):
     _redistribute_amount(active, total)
 
 
-def amended_allocations(reservation, old, lessons, item, *, order_bookings):
+def amended_allocations(reservation, old, lessons, item, *, order_bookings, preserve_specified_keys=False):
     """Reconcile the existing charge identities against the confirmed reservation."""
     if all(row.one_time_charge_allocations is None for row in old.values()):
         coverage = item.get('original_equipment_coverage')
@@ -312,7 +315,8 @@ def amended_allocations(reservation, old, lessons, item, *, order_bookings):
                 specified[entry['origin']].append((booking.pk, entry))
             elif entry['kind'] == 'assistance':
                 assistance[entry['key']].append((booking.pk, entry))
-    _amend_specified(reservation, old, records, specified, item, order_bookings)
+    _amend_specified(reservation, old, records, specified, item, order_bookings,
+                     preserve_specified_keys=preserve_specified_keys)
     _amend_assistance(reservation, records, assistance, item)
     if all(awaiting_split(row) for row in old.values()):
         for entries in records.values():
