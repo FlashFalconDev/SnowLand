@@ -1,10 +1,10 @@
 """Learner identities and authorization shared by course records and albums."""
 from django.db.models import BooleanField, Exists, F, OuterRef, Q, Value
 from django.urls import reverse
-from django.utils import timezone
 
 from Client.tenant_settings import learner_rename_policy
 
+from .course_timing import ended_sessions
 from .assessment import learning_reports
 from .coach_pre_course_summary import configured_summary_fields, member_pre_course_summary, summary_settings
 from .evaluation_display_names import set_evaluation_display_name
@@ -97,11 +97,6 @@ def bind_profile(place, value, *, client, actor):
     _set_place_learner(place, profile, actor=actor)
 
 
-def ended_sessions(now=None):
-    now = now or timezone.localtime()
-    return Q(date__lt=now.date()) | Q(date=now.date(), end_time__lte=now.time())
-
-
 def private_lesson_photo(booking):
     album_id = CourseAlbumAsset.objects.filter(booking=booking, media_type='photo').exclude(file='').order_by('pk').values_list('pk', flat=True).first()
     if album_id is not None:
@@ -121,17 +116,15 @@ def coach_history(reservation):
     profile_ids = {row.learner_id for row in places if row.learner_id and (
         row.learner.client_id == reservation.group.client_id and row.learner.owner_id == place_owner_id(row)
     )}
-    now = timezone.localtime()
-    evaluations = list(CourseEvaluation.objects.filter(
+    evaluations = CourseEvaluation.objects.filter(
         member__learner_id__in=profile_ids, member__is_active=True, completed_at__isnull=False,
         booking__reservation__group__client_id=reservation.group.client_id,
         booking__reservation__status='completed',
     ).exclude(booking__reservation=reservation).filter(
-        Q(booking__date__lt=now.date()) | Q(booking__date=now.date(), booking__end_time__lte=now.time()),
-    ).filter(
         Q(member__guardian_id=F('member__learner__owner_id')) |
         Q(member__guardian__isnull=True, member__user_id=F('member__learner__owner_id')),
-    ).select_related('booking', 'member__learner').order_by('-booking__date', '-booking__start_time', '-pk'))
+    ).select_related('booking', 'member__learner').order_by('-booking__date', '-booking__start_time', '-pk')
+    evaluations = list(ended_sessions(evaluations, reservation.group.client, booking_prefix='booking__'))
     reports = learning_reports(evaluations)
     history = {}
     for evaluation in evaluations:

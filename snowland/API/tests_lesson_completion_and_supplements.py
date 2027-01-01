@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import time, timedelta
+from datetime import datetime, time, timedelta, timezone as utc_timezone
+from io import BytesIO
 from tempfile import TemporaryDirectory
 from threading import Barrier
 from unittest import skipUnless
@@ -7,13 +8,15 @@ from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import close_old_connections, connection
 from django.db.migrations.recorder import MigrationRecorder
 from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
+from PIL import Image
 from rest_framework.test import APIClient
 
-from Client.models import Client
+from Client.models import Client, ModuleInfo, ModuleSetting
 from Coach.models import Coach, CoachPayRule, PayrollCourseSupplement, PayrollLine, PayrollStatement
 from Coach.payroll import calculate_payroll_statement
 from Coach.payroll_supplements import verify_course_supplement
@@ -117,6 +120,75 @@ class LessonWorkflowFixture:
 
 
 class LessonCompletionEvidenceTests(LessonWorkflowFixture, TestCase):
+    def test_tokyo_course_opens_photos_assessments_and_member_records_at_lesson_end(self):
+        ends = datetime(2030, 1, 12, 4, tzinfo=utc_timezone.utc)
+        Booking.objects.filter(pk=self.first.pk).update(date=ends.date() - timedelta(days=1))
+        Booking.objects.filter(pk=self.second.pk).update(date=ends.date())
+        for booking in (self.first, self.second):
+            booking.refresh_from_db()
+
+        member_api = APIClient()
+        member_api.force_authenticate(self.learner)
+        dashboard = '/booking/snowland/api/member-center/'
+        albums = '/booking/snowland/api/course-albums/'
+        final_album = f'/api/admin/snowland/coach/course-albums/{self.second.pk}/'
+        coach_courses = '/api/admin/snowland/coach/my-courses/'
+        photo = BytesIO()
+        Image.new('RGB', (8, 8), '#334455').save(photo, 'PNG')
+
+        def upload(album_url):
+            return self.coach_api.post(album_url, {
+                'file': SimpleUploadedFile('synthetic.png', photo.getvalue(), content_type='image/png'),
+            }, format='multipart')
+
+        def final_lesson_available():
+            response = self.coach_api.get(coach_courses)
+            self.assertEqual(response.status_code, 200, response.data)
+            return next(lesson['album_available'] for course in response.data['data']['list']
+                        for lesson in course['bookings'] if lesson['id'] == self.second.pk)
+
+        with TemporaryDirectory() as folder, self.settings(PRIVATE_COURSE_MEDIA_ROOT=folder):
+            with patch('django.utils.timezone.now', return_value=ends - timedelta(minutes=1)):
+                self.assertFalse(final_lesson_available())
+                self.assertEqual(upload(final_album).status_code, 404)
+                self.assertEqual(self.submit_assessment(self.second).status_code, 400)
+                self.assertEqual(self.finish().status_code, 400)
+
+            with patch('django.utils.timezone.now', return_value=ends):
+                module, _ = ModuleInfo.objects.get_or_create(module_sid='booking', defaults={'module_name': 'QA 預約'})
+                ModuleSetting.objects.create(client=self.tenant, module=module, settings={
+                    'course_timezones': {'campuses': {str(self.campus.pk): 'Asia'}},
+                })
+                response = upload(final_album)
+                self.assertEqual(response.status_code, 201, response.data)
+                self.assertTrue(final_lesson_available())
+                self.assertEqual(upload(f'/api/admin/snowland/coach/course-albums/{self.first.pk}/').status_code, 201)
+                for booking in (self.first, self.second):
+                    response = self.coach_api.patch(self.content_url(booking), {'teaching_content': 'QA 課堂練習'}, format='json')
+                    self.assertEqual(response.status_code, 200, response.data)
+                    rubric = self.coach_api.get('/api/admin/snowland/coach/evaluations/rubric/').data['data']
+                    assessment_url = f'/api/admin/snowland/coach/evaluations/lesson-assessment/{booking.pk}/{self.member.pk}/'
+                    response = self.coach_api.patch(assessment_url, {
+                        'completed_at': ends.isoformat(),
+                        'skill_review': {'revision': rubric['revision'], 'entries': {
+                            'snowboard': {'scores': {'heel-leaf': 2}, 'next_steps': []},
+                        }},
+                    }, format='json')
+                    self.assertEqual(response.status_code, 200, response.data)
+                response = self.finish()
+                self.assertEqual(response.status_code, 200, response.data)
+
+                response = member_api.get(dashboard)
+                self.assertEqual(response.status_code, 200, response.data)
+                records = response.data['learning_records']
+                self.assertEqual(len(records), 2)
+                self.assertTrue(all(row['completed_at'] for row in records))
+                self.assertEqual([row['technical_assessment'][0]['level'] for row in records], [1, 1])
+                response = member_api.get(albums)
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertEqual({row['id'] for row in response.data['albums']}, {self.first.pk, self.second.pk})
+                self.assertTrue(all(len(row['assets']) == 1 for row in response.data['albums']))
+
     def test_two_lessons_need_own_evidence_and_share_content_without_review_comments(self):
         end = self.second.date + timedelta(days=1)
         CoachPayRule.objects.create(coach=self.coach, discipline='ski', hourly_rate=450)

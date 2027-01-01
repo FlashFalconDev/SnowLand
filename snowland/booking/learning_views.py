@@ -13,9 +13,10 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from .course_timing import ended_sessions
 from .insurance_order_sync import lock_order
 from .learning_portal import (
-    CONFIRMED_COURSE_STATES, album_asset_payload, bind_profile, ended_sessions,
+    CONFIRMED_COURSE_STATES, album_asset_payload, bind_profile,
     owned_places, profile_id, profile_options, profile_rename_permission, scoped_profiles,
 )
 from .media_files import private_file_response
@@ -38,10 +39,11 @@ def member_album_bookings(tenant, user):
     owned = live_origins().filter(booking_id=OuterRef('pk')).filter(
         Q(original_member__guardian=user) | Q(original_member__guardian__isnull=True, original_member__user=user),
     )
-    return Booking.objects.live().filter(
-        ended_sessions(), (Q(reservation_id__in=reservations) & ~Exists(mapped)) | Exists(owned),
+    bookings = Booking.objects.live().filter(
+        (Q(reservation_id__in=reservations) & ~Exists(mapped)) | Exists(owned),
         reservation__status__in=CONFIRMED_COURSE_STATES, reservation__group__client=tenant,
     )
+    return ended_sessions(bookings, tenant)
 
 
 class PrivateLearningAPI(APIView):
@@ -173,9 +175,7 @@ class CourseAlbumFileAPI(PrivateLearningAPI):
         booking = asset.booking
         allowed = member_album_bookings(tenant, request.user).filter(pk=booking.pk).exists()
         if not allowed:
-            allowed = IsTenantCoach().has_permission(request, self) and coach_album_bookings(request).filter(
-                pk=booking.pk,
-            ).exists()
+            allowed = IsTenantCoach().has_permission(request, self) and coach_album_bookings(request, booking.pk).exists()
         if not allowed and IsTenantManager().has_permission(request, self):
             allowed = manager_album_bookings(request).filter(pk=booking.pk).exists()
         if not allowed:
