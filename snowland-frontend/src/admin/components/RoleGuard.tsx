@@ -60,7 +60,7 @@ export default function RoleGuard({ page }: { page: ConsolePage }) {
     )
   }
 
-  return <Outlet />
+  return <Outlet context={user} />
 }
 
 const PRIMARY = '#8b5cf6'
