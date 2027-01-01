@@ -1,12 +1,18 @@
+from collections import defaultdict
+
 from django.db import transaction
 
 from Client.models import Client
 from booking.models import Booking
+from booking.one_time_charges import charge_entry
 from booking.order_testing import exclude_test_orders
 
 from .models import PayrollCourseSupplement, PayrollLine, PayrollStatement
-from .payroll import payroll_course_key
-from .payroll_eligibility import settled_work
+from .payroll import (
+    _money, assistance_pay_rule, lesson_award_basis, lesson_charge_keys, payroll_course_key, payroll_hours,
+)
+from .payroll_awards import published_reservation_awards
+from .payroll_eligibility import period_bookings, settled_work
 
 
 SETTLED_STATUSES = ('confirmed', 'paid')
@@ -61,8 +67,58 @@ def available_supplement_bookings(statement):
     return available
 
 
+def supplement_amounts(statement, available, *, lock=False):
+    """Price unclaimed charges using the same owners, service dates and rates as a payroll draft."""
+    if not available:
+        return {}
+    rows = list(period_bookings(statement, lock=lock))
+    by_id = {row.pk: row for row in rows}
+    groups = {row.reservation_id for row in available}
+    claimed = published_reservation_awards(statement.coach.client_id, groups)
+    recorded, _, assistance_rates, rules, _, _ = lesson_award_basis(
+        rows, statement.coach, statement.period_start, statement.period_end,
+    )
+    by_group = defaultdict(dict)
+    for row in rows:
+        if row.reservation_id not in groups:
+            continue
+        rule = rules[row.pk, row.date]
+        for kind in ('specified', 'assistance'):
+            for key in lesson_charge_keys(row, kind, recorded):
+                if (key, kind) in claimed:
+                    continue
+                charge_id = charge_entry(row.reservation, kind, 0)['key'] if isinstance(key, int) else key
+                if charge_id in by_group[row.reservation_id]:
+                    continue
+                amount = 0
+                if kind == 'specified' and rule and not isinstance(rule, ValueError):
+                    amount = rule.specified_fee
+                if kind == 'assistance':
+                    service, rate_date = assistance_rates[row.pk, key]
+                    service_rule = rules[service.pk, rate_date]
+                    try:
+                        assistance = assistance_pay_rule(service_rule, statement.coach, rate_date)
+                    except ValueError:
+                        assistance = None
+                    if assistance and assistance.assistance_hour_factor > 0:
+                        amount = _money(assistance.hourly_rate * assistance.assistance_hour_factor)
+                if amount > 0:
+                    by_group[row.reservation_id][charge_id] = {
+                        'key': charge_id, 'kind': kind, 'amount': amount, 'reservation_id': row.reservation_id,
+                    }
+    amounts = {}
+    for booking in available:
+        row = by_id.get(booking.pk)
+        rule = rules.get((booking.pk, booking.date))
+        hourly = _money(payroll_hours(row) * rule.hourly_rate) if row and rule and not isinstance(rule, ValueError) else None
+        amounts[booking.pk] = {
+            'hourly_amount': hourly, 'award_options': list(by_group[booking.reservation_id].values()),
+        }
+    return amounts
+
+
 @transaction.atomic
-def verify_course_supplement(*, source_statement, booking_id, amount, note, actor):
+def verify_course_supplement(*, source_statement, booking_id, amount, note, actor, award_keys=()):
     # The same tenant lock protects payroll calculations and serializes aliases of a shared class.
     Client.objects.select_for_update().get(pk=source_statement.coach.client_id)
     statement = PayrollStatement.objects.live().select_for_update().get(pk=source_statement.pk)
@@ -74,7 +130,8 @@ def verify_course_supplement(*, source_statement, booking_id, amount, note, acto
     work_key = supplement_work_key(booking)
     existing = existing_supplements(statement).select_for_update().filter(work_key=work_key).first()
     if existing:
-        if existing.source_statement_id == statement.pk and existing.amount == amount and existing.note == note:
+        if (existing.source_statement_id == statement.pk and existing.amount == amount and existing.note == note
+                and {award['key'] for award in existing.included_awards} == set(award_keys)):
             return existing, False
         raise DuplicateCourseSupplement('本堂薪資已有其他補計核對紀錄')
     lines = settled_course_lines(statement)
@@ -82,6 +139,17 @@ def verify_course_supplement(*, source_statement, booking_id, amount, note, acto
     posted = lines.filter(booking__reservation__shared_course_class_id=key) if kind == 'class' else lines.filter(booking_id=key)
     if posted.exists() or booking.pk in settled_work([booking], statement.coach.client_id, by_hand=True)[0]:
         raise DuplicateCourseSupplement('本堂已列入結算薪資，不可重複補計')
-    item = PayrollCourseSupplement.objects.create(source_statement=statement, booking_id=booking.pk, work_key=work_key,
-        amount=amount, note=note, verified_by_id=actor.pk)
+    included = []
+    if award_keys:
+        candidates = {item['key']: item for item in supplement_amounts(
+            statement, [booking], lock=True,
+        )[booking.pk]['award_options']}
+        if not set(award_keys).issubset(candidates):
+            raise DuplicateCourseSupplement('選取的指定費或裝備協助已計入或歸屬有變，請重新載入並核對')
+        included = [candidates[key] for key in sorted(set(award_keys))]
+    item = PayrollCourseSupplement.objects.create(
+        source_statement=statement, booking_id=booking.pk, work_key=work_key,
+        source_order_id=booking.reservation.group_id, included_awards=included,
+        amount=amount, note=note, verified_by_id=actor.pk,
+    )
     return item, True

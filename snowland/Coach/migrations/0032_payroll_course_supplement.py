@@ -13,6 +13,8 @@ class Migration(migrations.Migration):
                 ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
                 ('booking_id', models.PositiveBigIntegerField()),
                 ('work_key', models.CharField(max_length=32)),
+                ('source_order_id', models.PositiveBigIntegerField(db_index=True)),
+                ('included_awards', models.JSONField(blank=True, default=list)),
                 ('amount', models.PositiveIntegerField(validators=[django.core.validators.MinValueValidator(1), django.core.validators.MaxValueValidator(10000000)])),
                 ('note', models.CharField(max_length=200)),
                 ('verified_by_id', models.PositiveBigIntegerField()),

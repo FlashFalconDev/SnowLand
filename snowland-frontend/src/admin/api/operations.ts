@@ -113,16 +113,26 @@ export async function saveLessonContent(booking: number, coachView: boolean, tea
   return (await adminApi.patch(lessonContentPath(booking, coachView), { teaching_content: teachingContent }) as unknown as DetailResponse<LessonContent>).data
 }
 
+export interface SupplementAward {
+  key: string; kind: 'specified' | 'assistance'; amount: number
+}
+
 interface PayrollCourseSupplements {
-  bookings: { id: number; date: string; start_time: string; name: string }[]
-  records: { id: number; booking_id: number; amount: number; note: string; verified_by_id: number; verified_at: string }[]
+  bookings: {
+    id: number; date: string; start_time: string; name: string
+    hourly_amount: number | null; award_options: SupplementAward[]
+  }[]
+  records: {
+    id: number; booking_id: number; amount: number; note: string; verified_by_id: number; verified_at: string
+    source_order_id: number; included_awards: SupplementAward[]
+  }[]
 }
 
 export async function fetchCourseSupplements(statement: number) {
   return (await adminApi.get(`/payroll-statements/${statement}/course-supplements/`) as unknown as DetailResponse<PayrollCourseSupplements>).data
 }
 
-export async function verifyCourseSupplement(statement: number, data: { booking_id: number; amount: number; note: string; verified: boolean }) {
+export async function verifyCourseSupplement(statement: number, data: { booking_id: number; amount: number; note: string; verified: boolean; award_keys: string[] }) {
   return (await adminApi.post(`/payroll-statements/${statement}/course-supplements/`, data) as unknown as DetailResponse<{ id: number }>).data
 }
 

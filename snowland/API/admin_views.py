@@ -14,7 +14,7 @@ from rest_framework.response import Response
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework import serializers, status
 from rest_framework.exceptions import APIException, PermissionDenied, ValidationError, NotFound
-from rest_framework.fields import CharField, IntegerField
+from rest_framework.fields import CharField, IntegerField, ListField
 from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.models import User
@@ -5519,7 +5519,7 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
     @action(detail=True, methods=['get', 'post'], url_path='course-supplements')
     def course_supplements(self, request, *args, **kwargs):
         from Coach.payroll_supplements import (
-            DuplicateCourseSupplement, available_supplement_bookings, verify_course_supplement,
+            DuplicateCourseSupplement, available_supplement_bookings, supplement_amounts, verify_course_supplement,
         )
 
         if request.tenant.internal_code != 'snowland':
@@ -5528,12 +5528,17 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         if statement.campus.client_id != request.tenant.pk:
             raise NotFound()
         if request.method == 'GET':
+            bookings = available_supplement_bookings(statement)
+            amounts = supplement_amounts(statement, bookings)
             data = {
                 'records': list(statement.course_supplements.order_by('pk').values(
                     'id', 'booking_id', 'amount', 'note', 'verified_by_id', 'verified_at',
+                    'source_order_id', 'included_awards',
                 )),
-                'bookings': [{'id': row.pk, 'date': row.date, 'start_time': row.start_time, 'name': row.course_name}
-                             for row in available_supplement_bookings(statement)],
+                'bookings': [{
+                    'id': row.pk, 'date': row.date, 'start_time': row.start_time, 'name': row.course_name,
+                    **amounts[row.pk],
+                } for row in bookings],
             }
             return Response({'code': 200, 'data': data})
         if not isinstance(request.data, dict) or not isinstance(request.data.get('note'), str):
@@ -5544,8 +5549,9 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         amount = IntegerField(min_value=1, max_value=10000000).run_validation(request.data.get('amount'))
         note = CharField(max_length=200).run_validation(request.data['note'])
         try:
+            award_keys = ListField(child=CharField(max_length=100)).run_validation(request.data.get('award_keys', []))
             item, created = verify_course_supplement(source_statement=statement, booking_id=booking_id,
-                amount=amount, note=note, actor=request.user)
+                amount=amount, note=note, actor=request.user, award_keys=award_keys)
         except DuplicateCourseSupplement as exc:
             return Response({'code': 409, 'msg': str(exc)}, status=409)
         except ValueError as exc:

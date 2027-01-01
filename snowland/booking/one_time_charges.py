@@ -365,7 +365,7 @@ def payroll_sources(bookings=(), *, order_ids=()):
 
 def published_charge_records(sources, tenant_id, *, exclude_statement=None):
     """Batch by the immutable order id, including rows whose lesson was removed."""
-    from Coach.models import PayrollLine
+    from Coach.models import PayrollCourseSupplement, PayrollLine
 
     if not sources:
         return {}
@@ -389,6 +389,12 @@ def published_charge_records(sources, tenant_id, *, exclude_statement=None):
         keys = by_lesson[booking, kind] | {entry['key'] for entry in past or [] if entry['kind'] == kind}
         for key in keys:
             claimed[key] = (booking, coach, kind, amount) if len(keys) == 1 else None
+    supplements = PayrollCourseSupplement.objects.filter(
+        source_order_id__in=order_ids, source_statement__coach__client_id=tenant_id,
+    ).exclude(included_awards=[]).values_list('booking_id', 'source_statement__coach_id', 'included_awards')
+    for booking, coach, awards in supplements:
+        for award in awards:
+            claimed[award['key']] = (booking, coach, award['kind'], award['amount'])
     return claimed
 
 
