@@ -3,6 +3,7 @@ import hashlib
 from django import forms
 from django.contrib import admin
 from django.db.models import FileField
+from django.forms.models import BaseInlineFormSet, model_to_dict
 
 from Coach.employment import is_employed_on, outside_employment_message
 from Coach.models import Coach, PayrollLine
@@ -26,6 +27,10 @@ PAYROLL_COMPLETION_LOCKED = (
     '這門課有已送出、已確認、已發放或已封存的薪資明細，不能改回未完成，也不能移到別組。請先退回這張薪資單。'
     '若薪資單已封存，請先還原。'
 )
+RESERVATION_FEE_FIELDS = {
+    'equipment_rental_fee', 'language_fee', 'coach_fee', 'course_fee', 'addon_fee', 'discount_amount',
+}
+RESERVATION_MONEY_FIELDS = RESERVATION_FEE_FIELDS | {'total_fee', 'payment_amount'}
 
 
 class ArchiveVisibilityFilter(admin.SimpleListFilter):
@@ -94,6 +99,13 @@ class ArchivedOrderAdmin(admin.ModelAdmin):
         return super().get_fields(request, obj)
 
 
+def _settle_admin_substitution_notices(group, changed_rows):
+    from API.split_coach_substitution import settle_waiting_substitution_notices
+
+    if any({'status', 'preferred_coach'}.intersection(fields) for _, fields in changed_rows):
+        settle_waiting_substitution_notices(group)
+
+
 def _require_unlocked_payroll(**lesson_scope):
     if PayrollLine.all_objects.filter(**lesson_scope).exclude(
         statement__status='draft', statement__is_deleted=False,
@@ -102,18 +114,54 @@ def _require_unlocked_payroll(**lesson_scope):
 
 
 class CoachAssignmentForm(forms.ModelForm):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.instance.pk:
+            for model_field in self._meta.model._meta.concrete_fields:
+                field = self.fields.get(model_field.name)
+                if field and not isinstance(field.widget, forms.FileInput):
+                    field.show_hidden_initial = True
+            if 'rejected_coaches' in self.fields:
+                self.fields['rejected_coaches'].show_hidden_initial = True
+
     def clean_status(self):
         status = self.cleaned_data['status']
-        if self.instance.pk and status != 'completed':
-            # Payroll calculation, publication, and withdrawal share this tenant lock.
-            # This form writes the whole row, so compare with the locked row even when status looks unchanged.
+        if self.instance.pk:
+            # Payroll and the notice recheck share the tenant and order locks.
+            # Keep the same lock order for the rendered values and the later partial write.
             lock_reservations([self.instance])
-            if Reservation.all_objects.filter(pk=self.instance.pk, status='completed').exists():
+            if status != 'completed' and Reservation.all_objects.filter(pk=self.instance.pk, status='completed').exists():
                 _require_unlocked_payroll(booking__reservation_id=self.instance.pk)
         return status
 
+    def _check_rendered_values(self):
+        current = model_to_dict(Reservation.all_objects.get(pk=self.instance.pk), fields=self.fields)
+        stale_money, stale_values = [], []
+        for name, field in self.fields.items():
+            if not field.show_hidden_initial or name not in current:
+                continue
+            money = name in RESERVATION_MONEY_FIELDS
+            if not money and name not in self.changed_data:
+                continue
+            rendered = field.hidden_widget().value_from_datadict(self.data, self.files, self.add_initial_prefix(name))
+            posted = field.widget.value_from_datadict(self.data, self.files, self.add_prefix(name))
+            try:
+                stale = field.has_changed(current[name], rendered) and (money or field.has_changed(current[name], posted))
+            except forms.ValidationError:
+                stale = True
+            if stale:
+                (stale_money if money else stale_values).append(str(field.label or name))
+        if stale_money:
+            raise forms.ValidationError('這筆預約的金額已被更新（%s），請重新載入後再修改。' % '、'.join(stale_money))
+        if stale_values:
+            raise forms.ValidationError('這筆預約的表單已過期（%s），請重新載入後再修改。' % '、'.join(stale_values))
+
     def clean(self):
         cleaned = super().clean()
+        if self.instance.pk:
+            self._check_rendered_values()
+            if 'rejected_coaches' not in self.changed_data:
+                cleaned.pop('rejected_coaches', None)
         purchase_fields = {'preferred_coach', 'is_preferred_coach', 'equipment', 'equipment_assistance_time_slot'}
         if purchase_fields.intersection(self.changed_data):
             proposed = {name: cleaned[name] for name in ('is_preferred_coach', 'equipment') if name in cleaned}
@@ -145,9 +193,35 @@ class CoachAssignmentForm(forms.ModelForm):
 
 
 
+def _save_reservation_changes(instance, form):
+    fields = {field.name for field in instance._meta.concrete_fields if not field.primary_key}
+    changed = fields.intersection(form.changed_data)
+    if changed:
+        recalculate = bool(RESERVATION_FEE_FIELDS.intersection(changed))
+        if recalculate:
+            changed.update(('total_fee', 'payment_amount'))
+        instance.save(update_fields=sorted(changed), recalculate_fees=recalculate)
+
+
+class ReservationInlineFormSet(BaseInlineFormSet):
+    def save_existing(self, form, instance, commit=True):
+        instance = form.save(commit=False)
+        if commit:
+            _save_reservation_changes(instance, form)
+            form.save_m2m()
+        return instance
+
+    def save(self, commit=True):
+        saved = super().save(commit=commit)
+        if commit:
+            _settle_admin_substitution_notices(self.instance, self.changed_objects)
+        return saved
+
+
 class ReservationInline(admin.TabularInline):
     model = Reservation
     form = CoachAssignmentForm
+    formset = ReservationInlineFormSet
     extra = 0
     fields = ['group', 'course_type', 'status', 'preferred_coach']
     can_delete = False
@@ -220,6 +294,14 @@ class ReservationAdminForm(CoachAssignmentForm):
 
 class ReservationAdmin(ArchivedOrderAdmin):
     form = ReservationAdminForm
+    readonly_fields = [*ArchivedOrderAdmin.readonly_fields, 'billing_resort', 'billing_resort_fixed']
+
+    def save_model(self, request, obj, form, change):
+        if change:
+            _save_reservation_changes(obj, form)
+            _settle_admin_substitution_notices(obj.group, [(obj, form.changed_data)])
+        else:
+            super().save_model(request, obj, form, change)
 
 
 class BookingAdmin(ArchivedOrderAdmin):
