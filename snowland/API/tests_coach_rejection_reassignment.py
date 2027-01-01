@@ -15,7 +15,8 @@ from API import tests_operations as fixtures
 from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, CoachPayRule, CoachResort, PayrollStatement
 from Coach.payroll import calculate_payroll_statement
 from Coach.payroll_review import publish_statement
-from Resorts.models import Campus, EquipmentAssistanceTimeSlot
+from Coursekit.models import CoursePricing, CourseTemplate
+from Resorts.models import Campus, EquipmentAssistanceTimeSlot, EquipmentPricingTier
 from booking.currency import order_settlement
 from booking.models import Booking, OrderAmendment, Payment, Reservation, ReservationGroup
 from booking.one_time_charges import MERGE_REASON
@@ -134,7 +135,7 @@ class CoachRejectionReassignmentTests(TestCase):
         self.assertEqual(self.reservation.preferred_coach_id, replacement.pk)
         self.assertFalse(self.reservation.is_preferred_coach)
 
-    def split_replacements(self):
+    def split_replacements(self, *, second_hourly_rate=1000):
         self.reservation.refresh_from_db()
         self.booking_1.refresh_from_db()
         self.booking_2.refresh_from_db()
@@ -147,7 +148,8 @@ class CoachRejectionReassignmentTests(TestCase):
         )
         first, second = self.alternative(), self.alternative()
         for coach, busy_day in [(first, self.booking_2.date), (second, self.booking_1.date)]:
-            CoachPayRule.objects.create(coach=coach, discipline='snowboard', hourly_rate=1000,
+            CoachPayRule.objects.create(coach=coach, discipline='snowboard',
+                                        hourly_rate=second_hourly_rate if coach == second else 1000,
                                         specified_fee=500, assistance_hour_factor='0.5')
             busy = Reservation.objects.create(
                 group=ReservationGroup.objects.create(client=self.client_tenant, campus=self.campus),
@@ -263,6 +265,138 @@ class CoachRejectionReassignmentTests(TestCase):
         refund.settled_at = timezone.now()
         refund.save(update_fields=['status', 'settled_at'])
         self.assertEqual(self.payroll_awards(second), (500, 0))
+
+    def cancel_split_group(self, reservation_id, *, paid=True, refund_amount=None):
+        if paid:
+            self.group.amendments.update(status='no_difference')
+            self.payment.DataJSON = {**self.payment.DataJSON,
+                'settlement': {**order_settlement(self.group), 'confirmed_at': timezone.now().isoformat()}}
+        else:
+            self.group.amendments.all().delete()
+            self.payment.status, self.payment.DataJSON = 'unpaid', {}
+        self.payment.save(update_fields=['status', 'DataJSON'])
+        api = APIClient()
+        api.force_authenticate(User.objects.create_superuser(f'qa-cancel-{uuid4()}'))
+        order_url, draft = f'/api/admin/snowland/orders/{self.group.pk}', {'reservation_id': reservation_id}
+        if refund_amount is not None:
+            draft['refund_amount'] = refund_amount
+        quote = api.post(f'{order_url}/partial-cancellation-quote/', draft, format='json')
+        self.assertEqual(quote.status_code, 200, quote.data)
+        request_key = uuid4()
+        result = api.post(f'{order_url}/partial-cancellation-confirm/', {
+            **draft, 'quote_token': quote.data['data']['quote_token'], 'request_key': str(request_key), 'reason': 'QA',
+        }, format='json')
+        self.assertEqual(result.status_code, 201, result.data)
+        return self.group.amendments.get(request_key=request_key)
+
+    def test_group_cancelled_before_payment_does_not_pay_assistance_to_next_coach(self):
+        _, second = self.split_replacements(second_hourly_rate=1200)
+        self.reject()
+        self.booking_1.refresh_from_db()
+        self.booking_2.refresh_from_db()
+        cancelled = self.cancel_split_group(self.booking_1.reservation_id, paid=False)
+        self.assertEqual(cancelled.status, 'included_in_order')
+        Reservation.objects.filter(pk=self.booking_2.reservation_id).update(status='completed')
+        self.assertEqual(self.payroll_awards(second), (500, 0))
+
+    def test_refund_taken_over_by_a_later_change_still_counts_as_refunded(self):
+        for repurchase, assistance in ((False, 0), (True, 600)):
+            with self.subTest(repurchase=repurchase), transaction.atomic():
+                _, second = self.split_replacements(second_hourly_rate=1200)
+                self.reject()
+                self.booking_1.refresh_from_db()
+                self.booking_2.refresh_from_db()
+                # This group has no paid service. Start from its own equipment selection.
+                self.assertEqual(self.booking_2.reservation.equipment_rental_fee, 0)
+                Reservation.objects.filter(pk=self.booking_2.reservation_id).update(
+                    equipment=None, need_equipment=False,
+                )
+                refund = self.cancel_split_group(self.booking_1.reservation_id)
+                later = self.amend_after_split_cancellation(repurchase=repurchase)
+                refund.refresh_from_db()
+                self.assertEqual(refund.status, 'superseded')
+                self.assertEqual(later.status, 'refund_account_due')
+                self.assertEqual(later.balance_amount, refund.balance_amount + later.difference_amount)
+                Reservation.objects.filter(pk=self.booking_2.reservation_id).update(status='completed')
+                self.assertEqual(self.payroll(second).assistance_pay, 600 + assistance)
+                OrderAmendment.objects.filter(pk=later.pk).update(status='settled', settled_at=timezone.now())
+                self.assertEqual(self.payroll(second).assistance_pay, assistance)
+                transaction.set_rollback(True)
+
+    def amend_after_split_cancellation(self, *, repurchase):
+        lesson = self.booking_2
+        template = CourseTemplate.objects.create(course_type=self.course_type, name='QA lesson', duration_hours=2)
+        template.resorts.add(self.resort)
+        CoursePricing.objects.create(resort=self.resort, base_price_off_peak=4250,
+                                     peak_season_surcharge=0, additional_person_fee=0,
+                                     max_capacity=4).templates.add(template)
+        Booking.objects.filter(pk=lesson.pk).update(course_template=template)
+        Reservation.objects.filter(pk=lesson.reservation_id).update(course_template=template)
+        change = {'reservation_id': lesson.reservation_id, 'courses': [{
+            'booking_id': lesson.pk, 'template_id': template.pk, 'date': str(lesson.date),
+            'start_time': str(lesson.start_time), 'end_time': str(lesson.end_time),
+        }]}
+        if repurchase:
+            EquipmentPricingTier.objects.create(resort=self.resort, min_people=1, max_people=2, price=1200)
+            slot = EquipmentAssistanceTimeSlot.objects.create(resort=self.resort, label='QA second service')
+            change.update(equipment='purchaseAssistanceTime', equipment_assistance_time_slot_id=slot.pk)
+        else:
+            change['discount_amount'] = lesson.reservation.discount_amount + 100
+        api = APIClient()
+        api.force_authenticate(User.objects.create_superuser(f'qa-amend-{uuid4()}'))
+        order_url = f'/api/admin/snowland/orders/{self.group.pk}'
+        draft = {'changes': [change]}
+        quote = api.post(f'{order_url}/amendment-quote/', draft, format='json')
+        self.assertEqual(quote.status_code, 200, quote.data)
+        if repurchase:
+            self.assertEqual(quote.data['data']['difference_amount'], 1200)
+        else:
+            self.assertNotEqual(quote.data['data']['difference_amount'], 0)
+        request_key = uuid4()
+        confirmed = api.post(f'{order_url}/amendment-confirm/', {
+            **draft, 'quote_token': quote.data['data']['quote_token'], 'request_key': str(request_key),
+            'confirmed': True, 'reason': 'QA',
+        }, format='json')
+        self.assertEqual(confirmed.status_code, 201, confirmed.data)
+        return self.group.amendments.get(request_key=request_key)
+
+    def test_refund_follows_the_group_that_holds_the_assistance_money(self):
+        # An imported order can carry the assistance charge on its second lesson.
+        for cancelled_lesson, expected in ((self.booking_1, 0), (self.booking_2, 500)):
+            with self.subTest(cancelled=cancelled_lesson.pk), transaction.atomic():
+                first, second = self.split_replacements(second_hourly_rate=1200)
+                Booking.objects.filter(pk=self.booking_1.pk).update(fee_snapshot={'course': 4250, 'coach': 500})
+                Booking.objects.filter(pk=self.booking_2.pk).update(
+                    fee_snapshot={'course': 4250, 'coach': 500, 'equipment': 1200})
+                self.payment.DataJSON['import_fingerprint'] = 'qa-imported-assistance'
+                self.payment.save(update_fields=['DataJSON'])
+                self.reject()
+                self.booking_1.refresh_from_db()
+                self.booking_2.refresh_from_db()
+                self.assertEqual(self.booking_1.reservation.equipment_rental_fee, 1200)
+                cancelled_lesson.refresh_from_db()
+                refund = self.cancel_split_group(cancelled_lesson.reservation_id)
+                OrderAmendment.objects.filter(pk=refund.pk).update(status='settled', settled_at=timezone.now())
+                self.group.reservations.exclude(status='cancelled').update(status='completed')
+                remaining = second if cancelled_lesson == self.booking_1 else first
+                self.assertEqual(self.payroll_awards(remaining), (500, expected))
+                transaction.set_rollback(True)
+
+    def test_partial_refund_keeps_assistance_but_full_refund_ends_original_designation(self):
+        for retained in (0, 1):
+            with self.subTest(retained=retained), transaction.atomic():
+                _, second = self.split_replacements(second_hourly_rate=1200)
+                Booking.objects.filter(pk=self.booking_1.pk).update(fee_snapshot={'course': 4250, 'coach': 1000, 'equipment': 1200})
+                Booking.objects.filter(pk=self.booking_2.pk).update(fee_snapshot={'course': 4250, 'coach': 0})
+                self.reject()
+                self.booking_1.refresh_from_db()
+                self.booking_2.refresh_from_db()
+                refund = self.cancel_split_group(self.booking_1.reservation_id,
+                    refund_amount=self.booking_1.reservation.payment_amount - retained)
+                OrderAmendment.objects.filter(pk=refund.pk).update(status='settled', settled_at=timezone.now())
+                Reservation.objects.filter(pk=self.booking_2.reservation_id).update(status='completed')
+                self.assertEqual(self.payroll_awards(second), (500, 600) if retained else (0, 0))
+                transaction.set_rollback(True)
 
     def test_removed_designation_is_not_paid_to_the_next_coach(self):
         first, second = self.split_replacements()
