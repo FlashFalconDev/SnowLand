@@ -4,26 +4,42 @@ const { renderToStaticMarkup } = require('react-dom/server');
 const load = require('./helpers/public-display-harness.cjs');
 const now = Date.now();
 const dates = { updatedAt: new Date(now - 60000).toISOString(), expiresAt: new Date(now + 600000).toISOString() };
-const weather = { ...dates, status: 'ready', resortSlug: 'kamui', kind: 'point-forecast', publicUseApproved: true,
-  forecastAt: new Date(now + 300000).toISOString(), source: 'Synthetic QA only', temperatureC: -8, windMps: 4, precipitationMm: 1, precipitationHours: 1 };
+const jstTime = value => new Date(value + 9 * 3600000).toISOString().slice(0, 19) + '+09:00';
+const weather = {
+  kind: 'jma-regional-forecast-v1', resortSlug: 'kamui', officeCode: '012000', areaCode: '012010',
+  areaName: '上川地方', publishingOffice: '旭川地方気象台',
+  sourceUrl: 'https://www.jma.go.jp/bosai/forecast/data/forecast/012000.json',
+  issuedAt: jstTime(now - 60000), expiresAt: jstTime(now + 600000),
+  days: [
+    { forecastDate: jstTime(now).slice(0, 10), weatherCode: '205', weatherJa: 'くもり 時々 雪' },
+    { forecastDate: jstTime(now + 86400000).slice(0, 10), weatherCode: '999', weatherJa: '日本語の原文' },
+  ],
+};
+const { visibleForecast, nextForecastChange } = load('resortWeather', React, 'zh-Hant');
+assert.equal(visibleForecast('kamui', weather, now).days.length, 2);
+const midnight = Date.parse(jstTime(now + 86400000).slice(0, 10) + 'T00:00:00+09:00');
+const crossing = { ...weather, issuedAt: jstTime(midnight - 60000), expiresAt: jstTime(midnight + 60000) };
+assert.equal(nextForecastChange(crossing, midnight - 500), midnight);
+assert.equal(visibleForecast('kamui', crossing, midnight).days[0].weatherJa, '日本語の原文');
 for (const language of ['zh-Hant', 'en', 'ja']) {
-  const { weatherState, default: Weather } = load('ResortWeather', React, language);
-  for (const [data, state] of [[undefined, 'missing'], [weather, 'ready'], [{ ...weather, status: 'loading' }, 'loading'],
-    [{ ...weather, status: 'failed' }, 'failed'], [{ ...weather, expiresAt: new Date(now - 1).toISOString() }, 'expired'],
-    [{ ...weather, source: '' }, 'missing'], [{ ...weather, resortSlug: 'sapporo-kokusai' }, 'missing'],
-    [{ ...weather, publicUseApproved: false }, 'missing'], [{ ...weather, precipitationHours: 0 }, 'missing'],
-    [{ ...weather, temperatureC: NaN }, 'missing']]) {
-    assert.equal(weatherState('kamui', data, now), state);
-    const html = renderToStaticMarkup(React.createElement(Weather, { resortSlug: 'kamui', weather: data }));
-    if (state === 'missing') {
-      assert.equal(html, '');
-      continue;
-    }
-    assert.equal(html.includes('-8 °C'), state === 'ready');
-    assert.equal(html.includes('Synthetic QA only'), state === 'ready');
-    assert.ok(html.includes('role="status"') && !html.includes('<iframe'));
-    assert.equal(html.includes('aria-busy="true"'), state === 'loading');
+  const render = data => {
+    const { default: Weather } = load('ResortWeather', { ...React, useState: () => [data] }, language);
+    return renderToStaticMarkup(React.createElement(Weather, { resortSlug: 'kamui' }));
+  };
+  for (const data of [null, {}, { ...weather, expiresAt: jstTime(now - 2000) },
+    { ...weather, sourceUrl: 'https://example.test/' }, { ...weather, resortSlug: 'sapporo-kokusai' },
+    { ...weather, areaCode: '016010' }, { ...weather, days: [] }]) {
+    assert.equal(render(data), '');
   }
+  const html = render(weather);
+  assert.match(html, /上川地方/u);
+  assert.match(html, /くもり 時々 雪/u);
+  assert.match(html, /日本語の原文/u);
+  assert.ok(html.includes(weather.sourceUrl));
+  assert.ok(html.includes('SnowLand'));
+  assert.ok(!html.includes('°C') && !html.includes('999') && !html.includes('<iframe'));
+  if (language === 'zh-Hant') assert.match(html, /陰時有雪/u);
+  if (language === 'en') assert.match(html, /Cloudy with occasional snow/);
 }
 
 const pricing = { currency: 'NT$', season_label: '26-27 SEASON', columns: ['full', 'half'], column_labels: { full: '全天5hrs', half: '半天3hrs' },
