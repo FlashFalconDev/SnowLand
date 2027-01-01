@@ -2,7 +2,9 @@ from datetime import timedelta
 from uuid import uuid4
 
 from django import forms
+from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.auth.models import User
+from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
 from django.test import TestCase
 from django.urls import reverse
@@ -15,6 +17,7 @@ from Coach.payroll import calculate_payroll_statement
 from Coach.payroll_review import publish_statement
 from Resorts.models import Campus, EquipmentAssistanceTimeSlot
 from booking.models import Booking, OrderAmendment, Payment, Reservation, ReservationGroup
+from booking.one_time_charges import MERGE_REASON
 from booking.operations import record_order_revision
 
 
@@ -225,6 +228,23 @@ class CoachRejectionReassignmentTests(TestCase):
         self.assertEqual(self.payroll_awards(first), (0, 0))
         self.assertEqual(self.payroll_awards(second), (0, 0))
         self.assertEqual(self.payroll_awards(replacement), (500, 500))
+
+    def test_split_of_groups_merged_without_charge_records_keeps_both_purchases(self):
+        first, second = self.split_replacements()
+        LogEntry.objects.create(
+            user=self.coach_user, content_type=ContentType.objects.get_for_model(Reservation),
+            object_id=str(self.reservation.pk), object_repr='QA', action_flag=CHANGE,
+            change_message=f'{MERGE_REASON}：QA',
+        )
+        self.reject()
+        self.booking_1.refresh_from_db()
+        self.booking_2.refresh_from_db()
+        self.assertNotEqual(self.booking_1.reservation_id, self.booking_2.reservation_id)
+        self.assertIsNone(self.booking_1.one_time_charge_allocations)
+        self.assertIsNone(self.booking_2.one_time_charge_allocations)
+        self.group.reservations.update(status='completed')
+        self.assertEqual(self.payroll(first).specified_fees, 500)
+        self.assertEqual(self.payroll(second).specified_fees, 500)
 
     def test_published_split_awards_are_not_moved_when_the_first_group_is_cancelled(self):
         first, second = self.split_replacements()
