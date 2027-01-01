@@ -211,6 +211,7 @@ type PayrollReview = {
   campusName: string
   periods: string[]
   eligibleCount: number
+  alreadyPaid?: boolean
   emptyDraft?: true
   restore?: PayrollRestoreCandidate[]
   overlappingArchivedDraft?: string[]
@@ -388,7 +389,9 @@ function PayrollPanel() {
         && !restore?.some(row => row.coach_id === id))
         .map(id => campusCoaches.get(id) ?? preview.list.find(row => row.id === id)?.name ?? '')
         .filter(Boolean)
-      const emptyDraft = !form.all && coachIds.length === 1 && eligibleCount === 0
+      const singleCoach = !form.all && coachIds.length === 1
+      const alreadyPaid = singleCoach && preview.paid_coach_ids?.includes(coachIds[0]) === true
+      const emptyDraft = singleCoach && !alreadyPaid && eligibleCount === 0
         && Array.isArray(preview.locked_coach_ids) && !preview.locked_coach_ids.includes(coachIds[0])
         && !preview.blocked_archive_coach_ids?.includes(coachIds[0])
       setReview({
@@ -396,6 +399,7 @@ function PayrollPanel() {
         campusName: activeCampuses.find(campus => campus.id === period.campus)?.name ?? '',
         periods: [period.period_start + '～' + period.period_end],
         eligibleCount,
+        alreadyPaid,
         emptyDraft: emptyDraft || undefined,
         restore,
         overlappingArchivedDraft,
@@ -490,11 +494,12 @@ function PayrollPanel() {
         <div className="space-y-1 text-sm">
           <p>校區：{review.campusName}</p>
           {review.periods.map(value => <p key={value}>期間：{value}</p>)}
-          {review.emptyDraft ? <p>這位本期沒有可結算項目，仍要開空白草稿嗎？</p> : <>
+          {review.alreadyPaid && <p>這位教練在所選校區與期間的薪資單已發放，將略過。</p>}
+          {!review.alreadyPaid && (review.emptyDraft ? <p>這位本期沒有可結算項目，仍要開空白草稿嗎？</p> : <>
             <p>{review.input.mode === 'drafts' ? '已選草稿' : '本期符合'} {review.eligibleCount} {review.input.mode === 'drafts' ? '張' : '位'}</p>
             {review.input.mode === 'coaches' && review.input.coach_ids.length !== review.eligibleCount &&
               <p>已選 {review.input.coach_ids.length} 位。沒有可結算項目的教練會列為略過。</p>}
-          </>}
+          </>)}
         </div>
         {!!review.overlappingArchivedDraft?.length && (
           <div role="status" className="rounded-md bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">

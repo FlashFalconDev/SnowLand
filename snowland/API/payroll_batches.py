@@ -189,9 +189,10 @@ def payroll_preview(campus, start, end, *, actor):
     archived, batches = _archived_payroll_drafts(campus, start, end)
     eligible = {row.coach_id for row in archived if row.pk in batches}
     candidates = payroll_candidates(campus, start, end, archived_coach_ids=eligible)
-    locked_ids = list(PayrollStatement.objects.live().filter(
+    locked = list(PayrollStatement.objects.live().filter(
         campus=campus, coach__client_id=campus.client_id, period_start=start, period_end=end,
-    ).exclude(status='draft').order_by('coach_id').values_list('coach_id', flat=True))
+    ).exclude(status='draft').order_by('coach_id').values_list('coach_id', 'status'))
+    locked_ids = [coach_id for coach_id, _ in locked]
     blocked = {row.coach_id for row in archived} - eligible
     included = {coach.pk for coach in candidates} | set(locked_ids) | blocked
     rows = _unfinished_lessons(_period_lessons(campus, start, end)).filter(
@@ -210,6 +211,7 @@ def payroll_preview(campus, start, end, *, actor):
     return {
         'list': [{'id': coach.pk, 'name': coach.name} for coach in candidates],
         'locked_coach_ids': locked_ids,
+        'paid_coach_ids': [coach_id for coach_id, status in locked if status == 'paid'],
         'restore_candidates': [
             {'coach_id': row.coach_id, 'name': row.coach.name,
              'token': RESTORE_SIGNER.sign_object(_restore_scope(row, batches[row.pk], actor))}
