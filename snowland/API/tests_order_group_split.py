@@ -1720,6 +1720,8 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         for body in (transport.call_args.args[1], inbox.payload['in_app_body']):
             self.assertIn(f'{day} 10:30–14:30', body)
             self.assertNotIn(str(self.second.date), body)
+        if connection.vendor == 'mysql':
+            print(f'[release MySQL] {self.id()} assertions passed')
 
     def save_substitute_in_django_admin(self, reservation, *, inline, **changes):
         def form_data(form):
@@ -1769,6 +1771,8 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
                 self.assertEqual(transport.call_args.args[2], self.actor.email)
                 self.assertEqual(NotificationDelivery.objects.filter(payload__in_app_mirror_of=delivery.pk).count(), 1)
                 transaction.set_rollback(True)
+        if connection.vendor == 'mysql':
+            print(f'[release MySQL] {self.id()} assertions passed')
 
     def test_django_admin_cancels_held_notice_after_status_or_coach_changes(self):
         self.client.force_login(User.objects.create_superuser('qa-cancel-substitute'))

@@ -6,7 +6,7 @@ from unittest.mock import patch
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 from django.contrib.auth.models import User
-from django.db import connections
+from django.db import connection, connections
 from django.test import Client as TestClient
 from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
@@ -384,3 +384,5 @@ class NewebpayReceiptConcurrencyTests(TransactionTestCase):
         self.assertEqual(group.newebpay_receipts.count(), 1)
         self.assertEqual(payment.status, 'paid')
         self.assertEqual(payment.newebpay_receipt.prior_transfer_report['bank_account'], '01234')
+        if connection.vendor == 'mysql':
+            print(f'[release MySQL] {self.id()} assertions passed')
