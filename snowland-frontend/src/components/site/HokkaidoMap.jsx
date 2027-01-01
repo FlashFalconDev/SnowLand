@@ -40,6 +40,7 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
   const mapRef = useRef(null);
   const cardRef = useRef(null);
   const markerRefs = useRef({});
+  const pointerPosition = useRef(null);
   const pinchStateRef = useRef({
     initialDistance: 0,
     initialScale: 1,
@@ -93,6 +94,9 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
   };
 
   const handleMapClick = (event) => {
+    // Touch click coordinates can be adjusted to an adjacent interactive element.
+    const { clientX, clientY } = pointerPosition.current ?? event;
+    pointerPosition.current = null;
     const control = event.target.closest("button, a");
     if (event.detail === 0 || (control && !control.dataset.resortMarker)) return;
 
@@ -101,7 +105,7 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
       const pin = markerRefs.current[slug];
       if (!pin) return false;
       const { left, top, width, height } = pin.getBoundingClientRect();
-      return Math.hypot(event.clientX - (left + width / 2), event.clientY - (top + height / 2)) <= markerHitRadius;
+      return Math.hypot(clientX - (left + width / 2), clientY - (top + height / 2)) <= markerHitRadius;
     });
     if (nearby.length > 1) {
       setChooser({ resorts: nearby, triggerSlug: control?.dataset.resortMarker ?? nearby[0].slug });
@@ -224,6 +228,14 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
       <div
         className="relative aspect-[16/9] w-full bg-transparent"
         onClick={handleMapClick}
+        onPointerDown={() => { pointerPosition.current = null; }}
+        onPointerUp={(event) => {
+          if (event.isPrimary && event.pointerType === "touch") {
+            const { clientX, clientY } = event;
+            pointerPosition.current = { clientX, clientY };
+          }
+        }}
+        onPointerCancel={() => { pointerPosition.current = null; }}
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}

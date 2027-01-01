@@ -112,10 +112,14 @@ for (const [language, heading, close] of [
     getBoundingClientRect: () => ({left: 100 + 19 * index - 8, top: 100 - 8, width: 16, height: 16}),
     focus: () => {},
   }));
-  viewportClick(map.render(props))(pointerEvent(100, 100));
+  const viewport = all(map.render(props), (node) => node.type === 'div' && node.props.onTouchStart)[0];
+  viewport.props.onPointerUp({isPrimary:true, pointerType:'touch', clientX:100, clientY:100});
+  // The touch-generated click was adjusted to the second pin's center.
+  viewport.props.onClick(pointerEvent(119, 100));
   const chooser = chooserIn(map.render(props));
   assert.equal(chooser.props['aria-label'], heading);
-  assert.equal(all(chooser, (node) => node.type === 'li').length, 2);
+  const hitNames = all(chooser, (node) => node.type === 'li').map((node) => node.props.children.props.children[0]);
+  assert.deepEqual(hitNames, slugs.slice(0, 2), 'Selection uses the actual touch location');
   const closeButton = all(chooser, (node) => node.type === 'button' && node.props.children === close)[0];
   assert.ok(closeButton);
   closeButton.props.onClick();
