@@ -8,7 +8,7 @@ from django.views.decorators.debug import sensitive_variables
 from datetime import date
 import json
 
-from booking.insurance_identity import insurance_id_ready, normalize_id_number
+from booking.insurance_identity import insurance_id_valid, normalize_id_number
 from booking.insurance_eligibility import insurance_operation_block, member_insurance_eligibility
 from booking.lesson_member_origins import live_origins, origins_for_booking
 from booking.models import (
@@ -40,7 +40,7 @@ def _document_key(member, tenant):
     # This is only the identity evidence already available to SnowLand's
     # insurance operators. Do not return or persist its underlying contents.
     data = member.insurance_data or {}
-    if (tenant.internal_code != 'snowland' or not insurance_id_ready(data)
+    if (tenant.internal_code != 'snowland'
             or not (member.insurance_completed_at or member.insurance_processing_status == 'insured')
             or insurance_operation_block(member_insurance_eligibility(member)[0])):
         return None
@@ -49,7 +49,8 @@ def _document_key(member, tenant):
 
 @sensitive_variables()
 def _document_identity_key(data):
-    if not insurance_id_ready(data):
+    # Order reconciliation still requires an explicitly stored document type.
+    if not isinstance(data, dict) or not insurance_id_valid(data.get('id_type'), data.get('id_number')):
         return None
     birth_date = data.get('birth_date')
     name = data.get('full_name')
