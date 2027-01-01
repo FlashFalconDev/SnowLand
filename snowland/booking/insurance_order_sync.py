@@ -182,7 +182,7 @@ def _apply_to(source, target, *, cutoff, snowland, guardian_id_required, first_c
     if snowland and any(key in fills for key in DOCUMENT_FIELDS):
         data['id_version'] = identity_version(target.insurance_data or {}) + 1
     eligibility, _ = member_insurance_eligibility(target, data=data, first_covered_lesson=first_covered_lesson)
-    if eligibility and eligibility['reason'] == 'under_15':
+    if first_covered_lesson and eligibility and eligibility['reason'] == 'under_15':
         return 'closed_under_15_intake'
     exempt = bool(insurance_operation_block(eligibility))
     answers = dict(target.pre_course_answers or {})

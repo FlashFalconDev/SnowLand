@@ -52,7 +52,8 @@ function render(insuranceNotice, waiverDocument = waiver, processingStatus, edit
     if (!(index in states)) states[index] = typeof initial === 'function' ? initial() : initial
     return [states[index], next => { states[index] = typeof next === 'function' ? next(states[index]) : next }]
   }
-  const props = {form: {...submission, insurance_processing_status: processingStatus, ...form}, insuranceNotice, waiverDocument, skillOptions: {}}
+  const props = {form: {...submission, insurance_processing_status: processingStatus, ...form}, insuranceNotice, waiverDocument, skillOptions: {},
+    orderPlaces: [{id: 43, automatic: true, label: 'QA 同單課程'}]}
   const closed = context.PreCourseForm(props)
   if (!editing) return renderToStaticMarkup(closed)
   const edit = React.Children.toArray(closed.props.children).flatMap(child =>
@@ -99,6 +100,7 @@ for (const status of ['pending_review', 'ineligible', 'unknown']) {
 
 const snowlandForm = {
   insurance_document: {version: 0, id_type: 'national_id'}, snowland_waiver_rules: true,
+  minor_insurance_rollout_enabled: true,
   insurance_data: {...submission.insurance_data, birth_date: '1998-01-01'},
   insurance_eligibility: {status: 'eligible', reason: 'eligible'}, insurance_eligibility_reference_date: '2026-12-08',
 }
@@ -117,6 +119,35 @@ const snowland = render(notice, snowlandWaiver, 'pending', true, snowlandForm, r
   select().props.onChange({target: {value: 'non_resident'}})
 })
 const minorCoverage = '依本次保險方案的保障內容，未滿 15 歲的兒童不包含死亡及失能保險金給付，其餘保障項目及理賠範圍則依保險公司正式保單條款為準。'
+const legacyMinor = {
+  ...snowlandForm,
+  insurance_data: {...snowlandForm.insurance_data, birth_date: '2016-01-01'},
+  insurance_eligibility: {status: 'ineligible', reason: 'under_15'},
+  minor_insurance_rollout_enabled: false,
+}
+for (const editing of [false, true]) {
+  const html = render(notice, snowlandWaiver, 'pending', editing, legacyMinor)
+  assert.match(html, /本次不提供保險（未滿 15 歲）/)
+  assert.doesNotMatch(html, /加保截止|已截止|通訊地址|type="password"/)
+  assert.ok(!html.includes(minorCoverage))
+  if (editing) {
+    assert.match(html, /SnowLand 未滿 15 歲學員及非台灣居民不提供保險/)
+    assert.match(html, /同一學員檔案會自動帶入：QA 同單課程/)
+  }
+}
+const beforeRollout = render(notice, snowlandWaiver, 'pending', true, {
+  ...legacyMinor, minor_insurance_rollout_enabled: true,
+})
+assert.match(beforeRollout, /本次不提供保險（未滿 15 歲）/)
+assert.doesNotMatch(beforeRollout, /加保截止|已截止|QA 同單課程/)
+assert.ok(beforeRollout.includes(minorCoverage))
+const afterRollout = render(notice, snowlandWaiver, 'pending', true, {
+  ...legacyMinor, minor_insurance_rollout_enabled: true,
+  insurance_eligibility: {status: 'eligible', reason: 'eligible'},
+})
+assert.match(afterRollout, /QA 投保自訂題目/)
+assert.match(afterRollout, /同一學員檔案會自動帶入：QA 同單課程/)
+assert.ok(afterRollout.includes(minorCoverage))
 assert.ok(snowland.includes(minorCoverage))
 assert.match(snowland, /非台灣居民不提供保險，仍須完成課前資料及聲明書。/)
 assert.match(snowland, /本次不提供保險（非台灣居民）/)
