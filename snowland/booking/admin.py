@@ -170,6 +170,13 @@ def _saved_field_names(model, form):
     ]
 
 
+def _settle_admin_substitution_notices(group, changed_rows):
+    from API.split_coach_substitution import settle_waiting_substitution_notices
+
+    if any({'status', 'preferred_coach'}.intersection(fields) for _, fields in changed_rows):
+        settle_waiting_substitution_notices(group)
+
+
 def _require_unlocked_payroll(**lesson_scope):
     if PayrollLine.all_objects.filter(**lesson_scope).exclude(
         statement__status='draft', statement__is_deleted=False,
@@ -180,10 +187,10 @@ def _require_unlocked_payroll(**lesson_scope):
 class CoachAssignmentForm(RenderedValueGuardForm):
     def clean_status(self):
         status = self.cleaned_data['status']
-        if self.instance.pk and status != 'completed' and 'status' in self.changed_data:
-            # Payroll calculation, publication, and withdrawal share this tenant lock.
+        if self.instance.pk and 'status' in self.changed_data:
+            # Payroll and the notice recheck share the tenant and order locks.
             lock_reservations([self.instance])
-            if Reservation.all_objects.filter(pk=self.instance.pk, status='completed').exists():
+            if status != 'completed' and Reservation.all_objects.filter(pk=self.instance.pk, status='completed').exists():
                 _require_unlocked_payroll(booking__reservation_id=self.instance.pk)
         return status
 
@@ -220,6 +227,12 @@ class CoachAssignmentForm(RenderedValueGuardForm):
 
 
 class ReservationInlineFormSet(BaseInlineFormSet):
+    def save(self, commit=True):
+        saved = super().save(commit=commit)
+        if commit:
+            _settle_admin_substitution_notices(self.instance, self.changed_objects)
+        return saved
+
     def save_existing(self, form, instance, commit=True):
         instance = form.save(commit=False)
         names = _saved_field_names(type(instance), form)
@@ -321,6 +334,7 @@ class ReservationAdmin(ArchivedOrderAdmin):
             obj.save(update_fields=sorted({*names, 'total_fee', 'payment_amount'}))
         else:
             obj.save(update_fields=names, recalculate_fees=False)
+        _settle_admin_substitution_notices(obj.group, [(obj, names)])
 
 
 class BookingAdmin(ArchivedOrderAdmin):
