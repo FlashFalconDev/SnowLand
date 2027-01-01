@@ -11,7 +11,7 @@ async function verifyImageFallback() {
   global.IS_REACT_ACT_ENVIRONMENT=true;
   const imageCtx=vm.createContext({exports:{},require:()=>React});
   vm.runInContext(compile(fs.readFileSync(path.join(root,'src/components/site/SiteImage.jsx'),'utf8')),imageCtx);
-  const cardCtx=vm.createContext({exports:{},require:name=>name==='react'?React:name==='./SiteImage'?imageCtx.exports:()=>null});
+  const cardCtx=vm.createContext({exports:{},require:name=>name==='react'?React:name==='./SiteImage'?imageCtx.exports:name.includes('SiteLocale')||name.includes('siteLocale')?require('./helpers/site-locale-harness.cjs')(React):()=>null});
   vm.runInContext(compile(fs.readFileSync(path.join(root,'src/components/site/CoachCard.jsx'),'utf8')),cardCtx);
   const node=document.querySelector('#app');
   const host=createRoot(node);
