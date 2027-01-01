@@ -488,9 +488,12 @@ def select_owned_charges(sources, claimed, visible, coach, *, period_candidates=
 
 def validate_charge_publication(statement):
     from Coach.models import PayrollLine
-    from Coach.payroll import _money, lesson_pay_rules
+    from Coach.payroll import _money, pay_rules_by_date
+    from Coach.payroll_awards import split_assistance_rate_date
 
-    lines = list(statement.lines.filter(line_type__in=CHARGE_KINDS).select_related('booking__reservation'))
+    lines = list(statement.lines.filter(line_type__in=CHARGE_KINDS).select_related(
+        'booking__reservation__equipment_assistance_time_slot',
+    ))
     legacy = [line for line in lines if line.booking_id and not line.metadata.get('charge_key')]
     orders = {line.metadata['charge_order_id'] for line in lines if line.metadata.get('charge_order_id')}
     orders.update(line.booking.reservation.group_id for line in legacy)
@@ -536,10 +539,17 @@ def validate_charge_publication(statement):
         if candidate is None:
             raise ValueError(review)
         row, entry = candidate
-        lessons[line.pk] = entry.get('service_booking', row)
-    rules = lesson_pay_rules({row.pk: row for row in lessons.values()}.values(), statement.coach)
+        service_lesson = entry.get('service_booking', row)
+        rate_date = service_lesson.date
+        if line.line_type == 'assistance':
+            rate_date = split_assistance_rate_date(
+                rate_date, line.booking.reservation.equipment_assistance_time_slot, statement.period_start,
+            )
+        lessons[line.pk] = (service_lesson, rate_date)
+    rules = pay_rules_by_date(lessons.values(), statement.coach)
     for line in submitted:
-        rule = rules[lessons[line.pk].pk]
+        service_lesson, rate_date = lessons[line.pk]
+        rule = rules[service_lesson.pk, rate_date]
         if rule is None or isinstance(rule, ValueError):
             raise ValueError('指定費或裝備協助的薪資規則待確認，請核對規則並重新計算草稿。')
         expected = rule.specified_fee if line.line_type == 'specified' else _money(rule.hourly_rate * rule.assistance_hour_factor)
