@@ -1003,6 +1003,50 @@ class OperationsTests(TestCase):
         self.assertEqual(new.status, 'sent')
         self.assertEqual(len(mail.outbox), 1)
 
+    @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
+    def test_reconfirming_payment_before_sending_keeps_one_email(self):
+        self.assert_manual_reconfirmation_keeps_one_email(send_before_reconfirmation=False)
+
+    @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
+    def test_reconfirming_payment_after_sending_does_not_send_again(self):
+        self.assert_manual_reconfirmation_keeps_one_email(send_before_reconfirmation=True)
+
+    def assert_manual_reconfirmation_keeps_one_email(self, *, send_before_reconfirmation):
+        from booking.email_dispatch import NOT_BEFORE_ENV
+
+        cutover = timezone.now() - timedelta(hours=1)
+        template = NotificationTemplate.objects.create(
+            client=self.client_tenant, name='Payment email', event='payment_confirmed', channel='email',
+        )
+        payment = Payment.objects.create(reservation_group=self.group, user=self.user, status='unpaid')
+        api = APIClient()
+        api.force_authenticate(User.objects.create_superuser('payment-reconfirmation-admin', 'admin@example.test'))
+        url = f'/api/admin/snowland/orders/{self.group.pk}/'
+        deliveries = NotificationDelivery.objects.filter(
+            group=self.group, template=template, recipient=self.user.email,
+        )
+
+        def set_status(status):
+            response = api.put(url, {'action': 'save', 'payment_status': status}, format='json')
+            self.assertEqual(response.status_code, 200, response.data)
+
+        with patch.dict('os.environ', {NOT_BEFORE_ENV: cutover.isoformat()}):
+            set_status('paid')
+            first = deliveries.get(status='scheduled')
+            if send_before_reconfirmation:
+                call_command('send_due_notification_emails')
+                self.assertEqual(len(mail.outbox), 1)
+
+            set_status('unpaid')
+            set_status('paid')
+            call_command('send_due_notification_emails')
+            call_command('process_snowland_jobs')
+
+        payment.refresh_from_db()
+        self.assertEqual(len(payment.DataJSON['settlement_confirmations']), 2)
+        self.assertEqual([message.to for message in mail.outbox], [[self.user.email]])
+        self.assertEqual(list(deliveries.values_list('pk', 'status')), [(first.pk, 'sent')])
+
     def test_order_and_payment_confirmations_ignore_course_advance_days(self):
         Payment.objects.create(
             reservation_group=self.group, user=self.user,

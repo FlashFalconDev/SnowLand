@@ -30,6 +30,7 @@ from django.utils import timezone
 from django.views.decorators.debug import sensitive_variables
 from django.shortcuts import get_object_or_404
 from calendar import monthrange
+from contextlib import nullcontext
 from datetime import timedelta, datetime, date, time
 from collections import Counter, defaultdict
 from collections.abc import Mapping
@@ -123,6 +124,9 @@ from booking.coach_pre_course_summary import (
 )
 
 from .finance_visibility import with_archived_lines
+from .insurance_list_timing import (
+    InsuranceListTiming, RESPONSE_HEADER as INSURANCE_TIMING_HEADER, ROUTE as INSURANCE_LIST_ROUTE,
+)
 from .payroll_display import PayrollConsoleStatementSerializer
 from .admin_serializers import (
     BookingClosureAdminSerializer,
@@ -4524,6 +4528,18 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
     serializer_class = InsuranceRecordAdminSerializer
     permission_classes = [IsTenantManager]
     permission_key = 'insurance_records'
+    _list_timing = None
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        if self._list_timing is not None:
+            timing_id = self._list_timing.emit(response.status_code)
+            if timing_id is not None:
+                response[INSURANCE_TIMING_HEADER] = timing_id
+        return response
+
+    def _measure_list_phase(self, phase):
+        return self._list_timing.measure(phase) if self._list_timing is not None else nullcontext()
 
     def initial(self, request, *args, **kwargs):
         super().initial(request, *args, **kwargs)
@@ -4708,7 +4724,10 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
 
         params = request.query_params
         evaluator = self.get_serializer_class()(context=context)
-        scoped_rows = [self._insurance_summary(evaluator, member) for member in self.get_queryset()]
+        # QuerySet.__iter__ evaluates the query and prefetches before yielding rows.
+        with self._measure_list_phase('list_query_ms'):
+            members = iter(self.get_queryset())
+        scoped_rows = [self._insurance_summary(evaluator, member) for member in members]
         rows = scoped_rows
         status_filter = params.get('status')
         if request.tenant.internal_code == 'snowland':
@@ -4788,6 +4807,9 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             # most course days from that tab's calendar.
             return Response({'code': 400, 'msg': self.PAGING_REQUIRED_MSG, 'error': 'paging_required'},
                             status=status.HTTP_400_BAD_REQUEST)
+        if (request.method == 'GET' and request.path_info == INSURANCE_LIST_ROUTE
+                and request.tenant.internal_code == 'snowland' and params.get('export') != 'csv'):
+            self._list_timing = InsuranceListTiming()
         context = {**self.get_serializer_context(), 'insurance_access': insurance_record_access(request), 'waiver_documents': {}}
         scoped_rows, status_rows, filtered_rows, rows = self._filtered_summaries(request, context)
         course_date = self._course_date_param(request)
@@ -4813,8 +4835,10 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         page_members = [row['member'] for row in rows[start:start + page_size]]
         serializer = self.get_serializer_class()(page_members, many=True, context=context)
         enabled, _ = insurance_eligibility_settings(request.tenant)
-        data = serializer.data
-        order_summaries = self._add_order_summaries(data, context, scoped_rows=scoped_rows if snowland else None)
+        with self._measure_list_phase('page_serializer_ms'):
+            data = serializer.data
+        with self._measure_list_phase('order_summary_ms'):
+            order_summaries = self._add_order_summaries(data, context, scoped_rows=scoped_rows if snowland else None)
         return Response({'code': 200, 'msg': 'OK', 'data': {
             'list': data,
             'total': total,
@@ -5594,7 +5618,7 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
     @action(detail=False, methods=['post'])
     def calculate(self, request, *args, **kwargs):
-        from .payroll_batches import calculate_payroll_item
+        from .payroll_batches import PayrollRestoreConfirmation, calculate_payroll_item
 
         allow_empty_draft = request.data.get('allow_empty_draft') is True
         if 'allow_empty_draft' in request.data and (
@@ -5614,9 +5638,18 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         except (Coach.DoesNotExist, Campus.DoesNotExist, TypeError, ValueError) as exc:
             return Response({'code': 400, 'msg': str(exc) or '請檢查教練、校區與日期'}, status=400)
 
-        result, saved_id = calculate_payroll_item(campus, {
-            'mode': 'coaches', 'period_start': period_start, 'period_end': period_end,
-        }, coach.pk, allow_empty_draft=allow_empty_draft)
+        selection = {'mode': 'coaches', 'period_start': period_start, 'period_end': period_end}
+        if 'restore_token' in request.data:
+            if set(request.data) != {'coach', 'campus', 'period_start', 'period_end', 'restore_token'}:
+                raise ValidationError('還原確認須對應一位教練及一個封存批次')
+            confirmation = PayrollRestoreConfirmation(data={
+                'coach_id': coach.pk, 'token': request.data['restore_token'],
+            })
+            confirmation.is_valid(raise_exception=True)
+            selection['restore_confirmations'] = {coach.pk: confirmation.validated_data['token']}
+        result, saved_id = calculate_payroll_item(
+            campus, selection, coach.pk, actor=request.user, allow_empty_draft=allow_empty_draft,
+        )
         if saved_id is None:
             return Response({'code': 400, 'msg': result['reason']}, status=400)
         statement = self.get_queryset().get(pk=saved_id)
@@ -5636,12 +5669,12 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         campus = get_object_or_404(Campus.objects.filter(client=request.tenant), pk=window['campus'])
         if campus.pk not in _campus_ids(request):
             raise PermissionDenied('不能結算其他校區')
-        preview = payroll_preview(campus, window['period_start'], window['period_end'])
+        preview = payroll_preview(campus, window['period_start'], window['period_end'], actor=request.user)
         return Response({'code': 200, 'data': preview})
 
     @action(detail=False, methods=['post'], url_path='batch-calculate')
     def batch_calculate(self, request, *args, **kwargs):
-        from .payroll_batches import PayrollBatchInput, calculate_payroll_batch
+        from .payroll_batches import PayrollBatchInput, PayrollRestoreConfirmationRequired, calculate_payroll_batch
 
         payload = PayrollBatchInput(data=request.data)
         payload.is_valid(raise_exception=True)
@@ -5650,7 +5683,10 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         if campus.pk not in _campus_ids(request):
             raise PermissionDenied('不能結算其他校區')
 
-        results, saved_ids = calculate_payroll_batch(campus, selection)
+        try:
+            results, saved_ids = calculate_payroll_batch(campus, selection, actor=request.user)
+        except PayrollRestoreConfirmationRequired as exc:
+            return Response({'code': 409, 'msg': str(exc)}, status=409)
         statements = self.get_queryset().filter(pk__in=saved_ids)
         return Response({
             'code': 200, 'data': {'results': results, 'statements': self.get_serializer(statements, many=True).data},
@@ -5798,7 +5834,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         version = request.data.get('snapshot_version', default)
         return type(version) is int and version == link.snapshot_version
 
-    def _price_cart(self, link, serializer):
+    def _price_cart(self, link, serializer, *, lock_resorts=True):
         from booking.api_views import PriceCalculationError
         from booking.staff_link_snapshot import staff_cart_price_preview
         from booking.tenant_scope import require_open_booking_resorts
@@ -5807,7 +5843,9 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         campus = serializer.validated_data.get('campus') or (link.campus if link.campus_id else None)
         self._check_cart_coaches(link.client, campus, snapshot)
         try:
-            require_open_booking_resorts((item['resort'] for item in snapshot), client=link.client)
+            require_open_booking_resorts(
+                (item['resort'] for item in snapshot), client=link.client, for_update=lock_resorts,
+            )
             return staff_cart_price_preview(link, snapshot)
         except CoachOutsideEmployment as exc:
             raise ValidationError({'cart_snapshot': outside_employment_message(exc.coach, exc.lesson_dates)}) from exc
@@ -5833,6 +5871,15 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
             except CoachEligibilityError as exc:
                 raise ValidationError({'cart_snapshot': str(exc), 'reason_codes': exc.reason_codes}) from exc
 
+    @action(detail=False, methods=['post'], url_path='preview-new')
+    def preview_new(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        if _campus_ids(request) and serializer.validated_data['campus'].pk not in _campus_ids(request):
+            raise PermissionDenied('不能為其他校區建立訂課連結')
+        _, preview = self._price_cart(StaffBookingLink(client=request.tenant), serializer, lock_resorts=False)
+        return Response(preview)
+
     @action(detail=True, methods=['post'], url_path='preview')
     @transaction.atomic
     def preview(self, request, *args, **kwargs):
@@ -5842,7 +5889,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         serializer = self._edit_serializer(request, link)
         if 'cart_snapshot' not in serializer.validated_data:
             raise ValidationError({'cart_snapshot': '請先為客人選好至少一堂課'})
-        _, preview = self._price_cart(link, serializer)
+        _, preview = self._price_cart(link, serializer, lock_resorts=False)
         return Response(preview)
 
     @transaction.atomic

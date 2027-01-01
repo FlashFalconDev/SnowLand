@@ -1,10 +1,38 @@
 from datetime import timedelta
-from django.test import TestCase
+from unittest.mock import patch
+
+from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 from API import tests_campus_scope as fixtures
 from Coursekit.models import CourseCategory, CourseType, CourseTemplate, CoursePricing
 from booking.models import ReservationGroup, Reservation, StaffBookingLink
+from booking.staff_link_snapshot import staff_cart_course_names
+
+
+class StaffLinkCourseNamesTests(SimpleTestCase):
+    def test_only_missing_names_use_tenant_scoped_catalog_lookups(self):
+        snapshot = [{'courses': [
+            {'courseTemplateId': 1, 'courseTypeId': 2, 'courseTypeName': 'Stored type'},
+            {'courseTemplateId': 3, 'courseTemplateName': 'Preselected template', 'courseTypeId': 4},
+            {'courseTemplateId': 5, 'courseTypeId': 6, 'courseTemplateName': ' ', 'courseTypeName': None},
+        ]}]
+        with patch.object(CourseTemplate.objects, 'filter') as templates, patch.object(CourseType.objects, 'filter') as types:
+            templates.return_value.values_list.return_value = [(1, 'Catalog template')]
+            types.return_value.values_list.return_value = [(4, 'Catalog type')]
+            names = staff_cart_course_names(snapshot, client_id=101)
+            templates.assert_called_once_with(pk__in={1, 5}, is_active=True, course_type__category__client_id=101)
+            types.assert_called_once_with(pk__in={4, 6}, category__client_id=101)
+
+        self.assertEqual(names, {'templates': {1: 'Catalog template'}, 'types': {4: 'Catalog type'}})
+        self.assertNotIn('courseTemplateName', snapshot[0]['courses'][0])
+        self.assertIsNone(snapshot[0]['courses'][2]['courseTypeName'])
+
+    def test_complete_and_generic_links_need_no_catalog_lookup(self):
+        full = [{'courses': [{'courseTemplateId': 3, 'courseTemplateName': 'Template',
+                              'courseTypeId': 4, 'courseTypeName': 'Type'}]}]
+        self.assertEqual(staff_cart_course_names(full, client_id=101), {})
+        self.assertEqual(staff_cart_course_names([], client_id=101), {})
 
 
 class StaffLinkCurrentScopeTests(TestCase):
@@ -27,6 +55,24 @@ class StaffLinkCurrentScopeTests(TestCase):
         self.url=f'/booking/snowland/api/staff-booking-link/{self.link.token}/'
         self.old=ReservationGroup.objects.create(client=self.tenant,campus=self.campus_a,name='原有訂單')
         Reservation.objects.create(group=self.old,resort=self.resort_a)
+
+    def test_created_link_with_missing_names_returns_display_only_catalog_names(self):
+        response = APIClient().get(self.url)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['course_names'], {
+            'templates': {self.template.pk: self.template.name},
+            'types': {self.template.course_type_id: self.template.course_type.name},
+        })
+        self.assertEqual(response.data['cart_snapshot'], self.link.cart_snapshot)
+        self.link.refresh_from_db()
+        self.assertNotIn('courseTemplateName', self.link.cart_snapshot[0]['courses'][0])
+        self.assertNotIn('courseTypeName', self.link.cart_snapshot[0]['courses'][0])
+
+    def test_deleted_course_is_not_published_as_usable_link(self):
+        self.template.delete()
+        response = APIClient().get(self.url)
+        self.assertEqual(response.status_code, 404)
+        self.assertNotIn('course_names', response.data)
 
     def test_unlink_one_campus_invalidates_its_link_but_not_other_campus_or_history(self):
         self.assertEqual(APIClient().get(self.url).status_code,200)

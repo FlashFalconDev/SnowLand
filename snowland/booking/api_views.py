@@ -93,14 +93,16 @@ from .insurance_cutoff import (
 from .lesson_member_origins import evidence_bookings, evidence_dates, evidence_members, live_origins, prefetch_member_origins
 from .participant_forms import GUARDIAN_AGE_LIMIT, insurance_details_complete, participant_age, signer_details_complete
 from .insurance_order_sync import (
-    FORM_VERSION_KEY, PENDING_KEY, STALE_FORM, form_version, lock_order, selected_places, sync_order_insurance,
+    FORM_VERSION_KEY, PENDING_KEY, SHARED_FIELDS, STALE_FORM, form_version, lock_order,
+    selected_places, sync_order_insurance,
 )
 from .insurance_eligibility import (
-    RESIDENCY_CHOICES, RESIDENCY_KEY, has_protected_insurance, insurance_operation_block, member_insurance_eligibility,
+    RESIDENCY_CHOICES, RESIDENCY_KEY, has_protected_insurance, insurance_operation_block,
+    insurance_submission_locked, member_insurance_eligibility,
 )
 from .participant_invitations import InvitationError, accept_invitation, binding_status, check_invitation, issue_invitation
 from .payment_access import can_access_payment, payment_url_for_group
-from .staff_link_snapshot import public_staff_cart_snapshot
+from .staff_link_snapshot import public_staff_cart_snapshot, staff_cart_course_names
 from .staff_link_holds import release_holds, transfer_hold_requirement
 from .newebpay_settings import order_card_allowed, order_gateway
 from .password_reset_email import build_password_reset_message
@@ -3421,11 +3423,14 @@ class StaffBookingLinkResolveAPI(APIView):
         if not link or not link.is_available:
             return Response({'error': '這個代客訂課連結已失效'}, status=404)
         get_token(request._request)
+        snapshot = public_staff_cart_snapshot(link.cart_snapshot)
+        course_names = staff_cart_course_names(snapshot, client_id=tenant.pk)
         return Response({
             'token': str(link.token), 'title': link.title,
             'campus': {'id': link.campus_id, 'name': link.campus.name},
             'created_by': link.created_by.get_full_name() or link.created_by.username,
-            'cart_snapshot': public_staff_cart_snapshot(link.cart_snapshot),
+            'cart_snapshot': snapshot,
+            **({'course_names': course_names} if course_names else {}),
             'snapshot_version': link.snapshot_version,
             'quoted_total': link.quoted_total,
         }, headers={'Cache-Control': 'no-store'})
@@ -3922,8 +3927,12 @@ class MemberCenterAPI(APIView):
             member = places.filter(reservation__group_id=group_id).first() if group_id else None
             if not member:
                 return Response({'error': '找不到可填寫的學員資料'}, status=404)
+            current_form_version = form_version(member)
+            legacy_after_copy = 'insurance_form_version' not in request.data and current_form_version > 0
             submitted_form_version = request.data.get('insurance_form_version', 0)
-            if type(submitted_form_version) is not int or submitted_form_version != form_version(member):
+            if not legacy_after_copy and (
+                type(submitted_form_version) is not int or submitted_form_version != current_form_version
+            ):
                 return Response({'error': STALE_FORM}, status=409)
             # Reject an unusable selection before the form or a signature is written.
             try:
@@ -4110,6 +4119,23 @@ class MemberCenterAPI(APIView):
                     return Response({'error': INSURANCE_CUTOFF_MESSAGE}, status=400)
             if cutoff_closed or exempt:
                 answers_snapshot['insurance'] = member.pre_course_answers.get('insurance', answers_snapshot['insurance'])
+            if legacy_after_copy:
+                # The old page can sign this course without overwriting insurance copied from another one.
+                previous_answers = saved_section_answers(member, waiver_document, 'insurance')
+                changes = [
+                    key for key in SHARED_FIELDS
+                    if (existing_insurance.get(key) or '') != (insurance_data.get(key) or '')
+                ]
+                updated_answers = answers_snapshot['insurance'].get('answers', {})
+                would_clear_signature = member.waiver_completed_at and not waiver_agreed
+                if (would_clear_signature or any(existing_insurance.get(key) for key in changes)
+                        or any(value not in (None, '', []) and updated_answers.get(key) != value
+                               for key, value in previous_answers.items())):
+                    return Response({'error': STALE_FORM}, status=409)
+                # Signer details still belong to this waiver even if insurance has already been submitted.
+                if (any(not key.startswith(('waiver_', 'guardian_')) for key in changes)
+                        or updated_answers != previous_answers) and insurance_submission_locked(member):
+                    return Response({'error': STALE_FORM}, status=409)
             existing_experience = member.pre_course_answers.get('experience')
             if existing_experience is not None:
                 answers_snapshot['experience'] = existing_experience
@@ -4206,6 +4232,8 @@ class MemberCenterAPI(APIView):
             for key in (PENDING_KEY, FORM_VERSION_KEY):
                 if key in (member.pre_course_answers or {}):
                     answers_snapshot[key] = member.pre_course_answers[key]
+            if legacy_after_copy:
+                answers_snapshot[FORM_VERSION_KEY] = current_form_version + 1
             member.pre_course_answers = preserve_insurance_intake(member, answers_snapshot)
             member.waiver_signature = waiver_signature if waiver_agreed else ''
             member.waiver_document_version = waiver_document['version'] if waiver_agreed else ''
