@@ -35,7 +35,7 @@ const compile = (code) => ts.transpileModule(code, {
 const component = vm.createContext({ React, exports: {}, require })
 vm.runInContext(compile(componentSource), component)
 const context = vm.createContext({ React, exports: {}, OrderCoachAvailability: component.exports.default })
-const pickerBindings = ['availableCoaches', 'selectedCoachId', 'selectedCoachMissing'].map((name) => {
+const pickerBindings = ['availableCoaches', 'substitution', 'canSubstitute', 'directCoachChoices', 'selectedCoachId', 'selectedCoachMissing'].map((name) => {
   assert.ok(bindings.has(name))
   return `const ${bindings.get(name)}`
 })
@@ -85,5 +85,11 @@ const failed = render({ candidate_status: 'error' })
 assert.match(failed, /教練名單載入失敗/)
 assert.match(failed, /原指派教練例（目前指派）/)
 assert.doesNotMatch(failed, /目前沒有符合條件的教練|目前不在可排清單|<details|<option[^>]*value="1"/)
+
+const split = render({ split_coach_substitution: { allowed: true, reservation_ids: [1, 2] } })
+const splitDropdown = split.match(/<select[^>]*>.*?<\/select>/)[0]
+assert.match(splitDropdown, /<option value="">不指定（等待排課）<\/option>/)
+assert.match(splitDropdown, /<option value="2" selected="">原指派教練例<\/option>/)
+assert.doesNotMatch(splitDropdown, /<option[^>]*value="1"/)
 
 console.log('PASS order coach picker: closed disclosure, reason labels, current selection, successful empty list and load error')

@@ -2051,7 +2051,8 @@ class OrderAdminSerializer(serializers.ModelSerializer):
     def get_reservations(self, obj):
         from booking.split_history import was_manually_split
         from .split_coach_substitution import (
-            coach_account_disabled, latest_substitution, substitution_block_reason, substitution_cohorts, substitution_history,
+            awaiting_assignment, coach_account_disabled, latest_substitution, original_designation, substitution_block_reason,
+            substitution_cohorts, substitution_history,
         )
         from booking.scheduler import bookings_overlap
 
@@ -2116,6 +2117,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
             if candidate_coaches is not None:
                 coaches = candidate_coaches
                 released_cohort = ()
+                designated_coach = r.preferred_coach
                 if split:
                     cohort = cohorts[r.pk]
                     blocked = blockers[r.pk]
@@ -2125,13 +2127,20 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                         elif bookings_overlap([lesson for pk in cohort for lesson in bookings_by_id[pk]]):
                             blocked = '同日課程時段重疊，無法由同一位代班教練授課。'
                     prior = latest_substitution(history, r, bookings)
+                    original_id, original_name = original_designation(r, prior)
                     item['split_coach_substitution'] = {
                         'allowed': not blocked,
                         'reason': blocked,
                         'reservation_ids': list(cohort),
-                        'is_substitute': bool(prior and prior['replacement_coach_id'] == r.preferred_coach_id
-                                              and prior['original_designated_coach_id'] != r.preferred_coach_id),
+                        'can_keep_coach': awaiting_assignment(r),
+                        'original_designated_coach_id': original_id,
+                        'original_designated_coach_name': original_name,
+                        'is_substitute': bool(prior and r.preferred_coach_id and original_id != r.preferred_coach_id
+                                              and (prior['replacement_coach_id'] == r.preferred_coach_id
+                                                   or (awaiting_assignment(r) and prior['previous_coach_id'] == r.preferred_coach_id))),
                     }
+                    if awaiting_assignment(r) and original_id != r.preferred_coach_id:
+                        designated_coach = Coach.objects.filter(pk=original_id, client_id=obj.client_id).first()
                     if not blocked:
                         if substitution_candidates is None:
                             substitution_candidates = [coach for coach in candidate_coaches.select_related('user')
@@ -2142,11 +2151,13 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                     item.update(self.get_coach_candidates(r, bookings, coaches, released_cohort=released_cohort))
                 else:
                     item.update(self.get_coach_candidates(r, bookings, coaches))
-                if (r.is_preferred_coach and r.preferred_coach_id
+                if (r.is_preferred_coach and designated_coach
                         and r.status in ('auto_assignment_failed', 'manual_assignment_needed')):
-                    item['designated_coach_check'] = self.get_designated_coach_check(r, bookings)
+                    item['designated_coach_check'] = self.get_designated_coach_check(
+                        r, bookings, designated_coach, released_cohort=released_cohort,
+                    )
                     item['can_restore_designated_coach'] = (
-                        r.preferred_coach.client_id == obj.client_id and designated_restore_eligible(r, bookings)
+                        designated_coach.client_id == obj.client_id and designated_restore_eligible(r, bookings)
                     )
                 if is_unassigned_designation(r):
                     if import_assignments is None:
@@ -2169,18 +2180,18 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                     continue
                 options = {pk: {coach['id']: coach for coach in by_id[pk]['available_coaches'] or ()} for pk in cohort}
                 common = set.intersection(*(set(options[pk]) for pk in cohort))
-                common.difference_update(by_id[pk]['preferred_coach_id'] for pk in cohort)
+                common.difference_update(r.preferred_coach_id for r in reservations
+                                         if r.pk in cohort and not awaiting_assignment(r))
                 for pk in cohort:
                     by_id[pk]['available_coaches'] = [coach for coach in options[pk].values() if coach['id'] in common]
         return items
 
-    def get_designated_coach_check(self, reservation, bookings):
+    def get_designated_coach_check(self, reservation, bookings, coach, *, released_cohort=()):
         """Explain, read-only, why the customer's designated coach cannot take this group now."""
         try:
             from .order_scheduling import manual_assignment_details
 
-            coach = reservation.preferred_coach
-            candidate = designated_coach_assignment(reservation, bookings, coach)
+            candidate = designated_coach_assignment(reservation, bookings, coach, released_cohort=released_cohort)
             return {
                 'status': 'ok', 'coach_id': coach.pk, 'coach_name': coach.name or f'教練 #{coach.pk}',
                 'reason_codes': candidate.reason_codes,

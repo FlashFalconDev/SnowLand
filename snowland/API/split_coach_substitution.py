@@ -92,10 +92,50 @@ def queue_substitution_notices(request, group, coach, substitutions, options):
         delivery.payload['substitution_notice'] = {
             'role': role, 'coach_id': coach.pk, 'reservation_ids': sorted(substitutions),
         }
+        wait_for_acceptance = role == 'customer' and coach.availability_status == 'passive'
+        if wait_for_acceptance:
+            delivery.payload['substitution_notice']['waiting_for_acceptance'] = True
         if role == 'coach':
             delivery.payload['intended_account_ids'] = []
         delivery.save(update_fields=['payload'])
-        transaction.on_commit(partial(deliver_order_email, delivery_id), robust=True)
+        if not wait_for_acceptance:
+            transaction.on_commit(partial(deliver_order_email, delivery_id), robust=True)
+
+
+def _waiting_substitution_notices(group):
+    return NotificationDelivery.objects.live().filter(
+        group=group, status='sending', payload__substitution_notice__waiting_for_acceptance=True,
+    ).select_for_update()
+
+
+def cancel_waiting_substitution_notices(group, reservation_ids):
+    cancelled = [delivery.pk for delivery in _waiting_substitution_notices(group)
+                 if not reservation_ids.isdisjoint(delivery.payload['substitution_notice']['reservation_ids'])]
+    if cancelled:
+        NotificationDelivery.objects.filter(pk__in=cancelled).update(
+            status='cancelled', error_message='代班安排已變更，未寄送待確認通知',
+        )
+
+
+def release_accepted_substitution_notices(reservation):
+    from .order_email_notifications import deliver_order_email
+
+    for delivery in _waiting_substitution_notices(reservation.group):
+        notice = delivery.payload['substitution_notice']
+        if reservation.pk not in notice['reservation_ids']:
+            continue
+        if not substitution_delivery_is_current(delivery):
+            delivery.status = 'cancelled'
+            delivery.error_message = '代班安排或聯絡地址已更新，未寄送過期通知'
+            delivery.save(update_fields=['status', 'error_message'])
+            continue
+        if reservation.group.reservations.live().filter(
+            pk__in=notice['reservation_ids'], status='pending_coach_confirmation',
+        ).exists():
+            continue
+        del notice['waiting_for_acceptance']
+        delivery.save(update_fields=['payload'])
+        transaction.on_commit(partial(deliver_order_email, delivery.pk), robust=True)
 
 
 def substitution_delivery_is_current(delivery):
@@ -105,7 +145,7 @@ def substitution_delivery_is_current(delivery):
         return False
     assignments = list(group.reservations.live().filter(
         pk__in=notice['reservation_ids'], preferred_coach_id=notice['coach_id'],
-    ).exclude(status__in=('cancelled', 'deleted', 'completed', 'manual_assignment_needed')).select_related(
+    ).exclude(status__in=('cancelled', 'deleted', 'completed', 'manual_assignment_needed', 'auto_assignment_failed')).select_related(
         'preferred_coach__user',
     ))
     if not assignments or len(assignments) != len(notice['reservation_ids']):
@@ -151,6 +191,7 @@ def return_declined_substitution(reservation, coach):
     reservation.status = 'manual_assignment_needed'
     reservation.save(update_fields=['preferred_coach', 'status'])
     reservation.bookings.live().update(is_scheduled=False)
+    cancel_waiting_substitution_notices(reservation.group, {reservation.pk})
     return True
 
 
@@ -170,11 +211,42 @@ def substitution_block_reason(reservation, bookings):
     return ''
 
 
+def awaiting_assignment(reservation):
+    """A declined group keeps the previous coach's name but nobody is booked, so that coach can be chosen again."""
+    return reservation.status in ('manual_assignment_needed', 'auto_assignment_failed')
+
+
+def original_designation(reservation, prior):
+    if prior:
+        return prior['original_designated_coach_id'], prior['original_designated_coach_name']
+    if reservation.is_preferred_coach and reservation.preferred_coach:
+        return reservation.preferred_coach_id, reservation.preferred_coach.name
+    return None, None
+
+
+def restore_split_updates(group, reservation, coach_id, history):
+    reservations = list(group.reservations.live().prefetch_related('bookings'))
+    bookings = {row.pk: [lesson for lesson in row.bookings.all() if not lesson.is_deleted] for row in reservations}
+    cohort = substitution_cohorts(reservations, bookings)[reservation.pk]
+    updates = []
+    for row in reservations:
+        if row.pk not in cohort:
+            continue
+        original_id, _ = original_designation(row, latest_substitution(history, row, bookings[row.pk]))
+        if not row.is_preferred_coach or original_id != coach_id:
+            raise NotificationConflict('同日各組的原指定教練不同，請使用同日一起改派。')
+        updates.append({'reservation_id': row.pk, 'coach_id': coach_id, 'substitution': {
+            'expected_coach_id': row.preferred_coach_id, 'reason': '指回原指定教練',
+        }})
+    return updates
+
+
 def prepare_substitution(group, reservation, replacement_id, payload):
     if (not isinstance(payload, dict) or set(payload) != {'expected_coach_id', 'reason'}
             or type(payload['expected_coach_id']) is not int or payload['expected_coach_id'] < 1
             or not isinstance(payload['reason'], str) or not 0 < len(payload['reason'].strip()) <= 1000
-            or not replacement_id or replacement_id == reservation.preferred_coach_id):
+            or not replacement_id
+            or (replacement_id == reservation.preferred_coach_id and not awaiting_assignment(reservation))):
         raise ValidationError({'detail': '請選擇不同的代班教練，並填寫改派原因（上限 1,000 字）。'})
     if not was_manually_split(group):
         raise NotificationConflict('只有曾經拆組的訂單可以使用此代班改派。')
@@ -184,12 +256,12 @@ def prepare_substitution(group, reservation, replacement_id, payload):
     if reason := substitution_block_reason(reservation, bookings):
         raise NotificationConflict(reason)
     initial = latest_substitution(substitution_history(group), reservation, bookings)
-    original = reservation.preferred_coach if reservation.is_preferred_coach else None
+    original_id, original_name = original_designation(reservation, initial)
     return {
         'reservation_id': reservation.pk,
         'booking_ids': sorted(row.pk for row in bookings),
-        'original_designated_coach_id': initial['original_designated_coach_id'] if initial else original and original.pk,
-        'original_designated_coach_name': initial['original_designated_coach_name'] if initial else original and original.name,
+        'original_designated_coach_id': original_id,
+        'original_designated_coach_name': original_name,
         'previous_coach_id': reservation.preferred_coach_id,
         'previous_coach_name': reservation.preferred_coach.name,
         'replacement_coach_id': replacement_id,

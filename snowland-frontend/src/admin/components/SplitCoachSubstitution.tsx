@@ -21,7 +21,7 @@ export default function SplitCoachSubstitution({ reservation, reservations = [re
   const originalId = reservation.preferred_coach_id
   if (!reservation.split_coach_substitution?.allowed || originalId === null) return null
 
-  const candidates = (reservation.available_coaches ?? []).filter(coach => coach.id !== originalId)
+  const candidates = (reservation.available_coaches ?? []).filter(coach => coach.id !== originalId || reservation.split_coach_substitution?.can_keep_coach)
   const replacement = candidates.find(coach => coach.id === coachId)
   const locked = busy || hasOtherEdits
   return <fieldset className="space-y-3 rounded-lg border border-violet-300 bg-white p-3 dark:border-violet-700 dark:bg-gray-800">
@@ -56,6 +56,8 @@ export default function SplitCoachSubstitution({ reservation, reservations = [re
           onChange={event => setNotifyCustomer(event.target.checked)}/>
         通知客人（Email）
       </label>
+      {notifyCustomer && replacement?.requires_confirmation &&
+        <p role="status">客人通知會在代班教練接受所有堂次後送出。</p>}
       <label className="flex min-h-11 items-center gap-2">
         <input type="checkbox" name="notify_coach" checked={notifyCoach} disabled={locked}
           onChange={event => setNotifyCoach(event.target.checked)}/>

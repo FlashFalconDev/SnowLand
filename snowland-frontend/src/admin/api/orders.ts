@@ -50,7 +50,10 @@ export interface OrderReservation {
   preferred_coach_id: number | null
   preferred_coach: string | null
   is_preferred_coach: boolean
-  split_coach_substitution?: { allowed: boolean; reason: string; is_substitute: boolean; reservation_ids?: number[] }
+  split_coach_substitution?: {
+    allowed: boolean; reason: string; is_substitute: boolean; reservation_ids?: number[]; can_keep_coach?: boolean;
+    original_designated_coach_id?: number | null; original_designated_coach_name?: string | null;
+  }
   can_restore_designated_coach?: boolean
   import_designation?: { coach_id: number | null; coach_name: string | null; reasons: Record<string, string> }
   scheduling_locked?: boolean

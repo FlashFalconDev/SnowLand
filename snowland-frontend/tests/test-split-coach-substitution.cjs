@@ -55,11 +55,22 @@ const sameDay = renderToStaticMarkup(render({ reservations: [reservation, aftern
 assert.match(sameDay, /同日 2 組一起改派/)
 assert.match(sameDay, /14:00–18:00/)
 assert.doesNotMatch(sameDay, /先併回/)
+const declined = { ...reservation,
+  split_coach_substitution: { ...reservation.split_coach_substitution, can_keep_coach: true },
+  available_coaches: [{ id: 1, name: '測試原教練' }, ...reservation.available_coaches],
+}
+assert.match(renderToStaticMarkup(render({ reservation: declined })), /<option value="1">測試原教練<\/option>/)
+assert.doesNotMatch(renderToStaticMarkup(render({ reservation: { ...declined,
+  split_coach_substitution: reservation.split_coach_substitution,
+} })), /<option value="1">/)
 assert.equal(find(initial, 'input', 'notify_customer').props.checked, false)
 assert.equal(find(initial, 'input', 'notify_coach').props.checked, false)
 find(initial, 'select').props.onChange({ target: { value: '2' } })
 assert.equal(find(render(), 'button').props.disabled, true)
 assert.match(renderToStaticMarkup(render()), /代班教練接受後才完成排課/)
+find(render(), 'input', 'notify_customer').props.onChange({ target: { checked: true } })
+assert.match(renderToStaticMarkup(render()), /客人通知會在代班教練接受所有堂次後送出/)
+find(render(), 'input', 'notify_customer').props.onChange({ target: { checked: false } })
 find(render(), 'textarea').props.onChange({ target: { value: '  原教練停收  ' } })
 assert.equal(find(render({ hasOtherEdits: true }), 'button').props.disabled, true)
 assert.equal(find(render(), 'button').props.disabled, false)

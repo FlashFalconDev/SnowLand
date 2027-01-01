@@ -1504,18 +1504,22 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
 
           {order.reservations.map((r, idx) => {
             const availableCoaches = r.candidate_status === 'error' ? [] : r.available_coaches ?? []
-            const selectedCoachId = coachAssignments[r.id] ?? null
-            const selectedCoachMissing = !!selectedCoachId && !availableCoaches.some((coach) => coach.id === selectedCoachId)
             const reservationStatusPill = getReservationPill(r)
             const isSchedulingFailed = r.status === 'auto_assignment_failed' || r.status === 'manual_assignment_needed'
             const isStudentSpecifiedCoach = r.is_preferred_coach
             const importDesignation = r.import_designation
-            const originalCoachId = importDesignation ? importDesignation.coach_id : r.preferred_coach_id
             const canChangeCourse = canEdit && !['completed', 'cancelled', 'deleted'].includes(r.status) && !r.shared_course_class_id
             const canEditCourse = canChangeCourse && editing
             const substitution = r.split_coach_substitution
             const canSubstitute = canEditCourse && substitution?.allowed
             const substitutionIds = substitution?.reservation_ids ?? [r.id]
+            const originalCoachId = importDesignation ? importDesignation.coach_id
+              : substitution?.original_designated_coach_id ?? r.preferred_coach_id
+            const directCoachChoices = canSubstitute && r.preferred_coach_id !== null
+              ? [{ id: r.preferred_coach_id, name: r.preferred_coach || '原指派教練', requires_confirmation: false }]
+              : availableCoaches
+            const selectedCoachId = coachAssignments[r.id] ?? null
+            const selectedCoachMissing = !!selectedCoachId && !directCoachChoices.some(coach => coach.id === selectedCoachId)
             const designationLabel = substitution?.is_substitute ? '代班教練' : '客人指定'
             const canComplete = canEdit && !editing && order.payment_status === 'paid' &&
               ['auto_assigned', 'manually_assigned', 'form_filled'].includes(r.status) &&
@@ -1568,7 +1572,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
                 <div className="flex justify-between"><span className="text-gray-500">能力等級</span><span className="text-gray-900 dark:text-white">{formatAbilityLevel(r.ability_level)}</span></div>
                 <div className="flex justify-between items-center">
                   <span className="text-gray-500">教練</span>
-                  {canEditCourse && (isStudentSpecifiedCoach || canSubstitute) ? (
+                  {canEditCourse && isStudentSpecifiedCoach ? (
                     <div className="text-right">
                       <div className="flex flex-wrap items-center justify-end gap-2">
                         <span className="text-gray-900 dark:text-white">{r.preferred_coach || '尚未排定'}</span>
@@ -1599,7 +1603,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
                             : '所選教練已不可排，請重新選擇'}
                         </option>
                       )}
-                      {availableCoaches.map((coach) => (
+                      {directCoachChoices.map((coach) => (
                         <option key={coach.id} value={coach.id}>
                           {coach.name}{coach.requires_confirmation ? '（需確認）' : ''}
                         </option>
@@ -1616,6 +1620,12 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
                     </div>
                   )}
                 </div>
+                {substitution?.is_substitute && substitution.original_designated_coach_name && (
+                  <div className="flex justify-between">
+                    <span className="text-gray-500">客人指定</span>
+                    <span className="text-gray-900 dark:text-white">{substitution.original_designated_coach_name}</span>
+                  </div>
+                )}
                 {canSubstitute && substitutionIds[0] === r.id && <SplitCoachSubstitution key={r.preferred_coach_id} reservation={r}
                   reservations={order.reservations.filter(row => substitutionIds.includes(row.id))}
                   busy={substitutionMutation.isPending || saveMutation.isPending} hasOtherEdits={hasOrderChanges}
