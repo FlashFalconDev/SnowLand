@@ -3137,7 +3137,7 @@ class PayrollLineAdminSerializer(serializers.ModelSerializer):
     metadata = serializers.SerializerMethodField()
 
     def get_metadata(self, line):
-        return {key: value for key, value in line.metadata.items() if key not in ('charge_key', 'charge_order_id')}
+        return {key: value for key, value in line.metadata.items() if key not in ('charge_key', 'charge_order_id', 'payroll_source')}
 
     class Meta:
         model = PayrollLine

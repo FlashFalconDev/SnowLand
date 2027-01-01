@@ -1,0 +1,119 @@
+from datetime import timedelta
+
+from django.db import transaction
+from django.test import TestCase
+
+from API.tests_payroll_cross_period import DECEMBER, JANUARY, PayrollCrossPeriodSetup
+from Coach.models import Coach, CoachPayRule, PayrollStatement
+from Coach.payroll import calculate_payroll_statement
+from Coach.payroll_eligibility import SOURCE_KEY
+from Coach.payroll_review import withdraw_statement
+from Coursekit.models import CourseTemplate
+from Resorts.models import Campus
+from booking.models import Booking, Reservation, ReservationGroup, SharedCourseClass
+from booking.operations import record_order_revision
+
+
+class PayrollEligibilityTests(PayrollCrossPeriodSetup, TestCase):
+    def test_publish_requires_recalculation_after_lesson_changes(self):
+        another = Reservation.objects.create(group=self.group, preferred_coach=self.coach, status='completed')
+        different_coach = Coach.objects.create(client=self.client_tenant, name='QA replacement')
+        for change in ('group', 'coach', 'day', 'cancel'):
+            with self.subTest(change=change), transaction.atomic():
+                draft = self.calculate(DECEMBER)
+                if change == 'group':
+                    Booking.objects.filter(pk=self.booking_1.pk).update(reservation=another)
+                elif change == 'coach':
+                    Reservation.objects.filter(pk=self.reservation.pk).update(preferred_coach=different_coach)
+                elif change == 'day':
+                    Booking.objects.filter(pk=self.booking_1.pk).update(date=DECEMBER[1] - timedelta(days=1))
+                else:
+                    Reservation.objects.filter(pk=self.reservation.pk).update(status='cancelled')
+                with self.assertRaisesMessage(ValueError, '請重新計算草稿'):
+                    self.publish(draft)
+                draft.refresh_from_db()
+                self.assertEqual(draft.status, 'draft')
+                transaction.set_rollback(True)
+
+    def calculate_for(self, coach, campus, period=DECEMBER):
+        return calculate_payroll_statement(coach=coach, campus=campus, period_start=period[0], period_end=period[1])
+
+    def test_effective_payroll_reserves_work_when_schedule_changes(self):
+        spare = Coach.objects.create(client=self.client_tenant, name='QA replacement')
+        CoachPayRule.objects.create(coach=spare, discipline='snowboard', hourly_rate=1000, specified_fee=500)
+        west = Campus.objects.create(client=self.client_tenant, name='QA West', code='west')
+        for change in ('coach', 'day', 'campus', 'group'):
+            with self.subTest(change=change), transaction.atomic():
+                draft = self.publish(self.calculate(DECEMBER))
+                original_pay = draft.course_pay
+                self.assertGreater(original_pay, 0)
+                original_lines = list(draft.lines.order_by('id').values())
+                coach, campus, period = self.coach, self.campus, DECEMBER
+                if change == 'coach':
+                    Reservation.objects.filter(pk=self.reservation.pk).update(preferred_coach=spare)
+                    coach = spare
+                elif change == 'day':
+                    Booking.objects.filter(pk=self.booking_1.pk).update(date=JANUARY[0])
+                    period = JANUARY
+                elif change == 'campus':
+                    ReservationGroup.objects.filter(pk=self.group.pk).update(campus=west)
+                    campus = west
+                else:
+                    group = ReservationGroup.objects.create(client=self.client_tenant, campus=west)
+                    another = Reservation.objects.create(group=group, preferred_coach=self.coach,
+                        status='completed', course_type=self.course_type, coach_fee=1000)
+                    Booking.objects.filter(pk=self.booking_1.pk).update(reservation=another)
+                    campus = west
+                result = self.calculate_for(coach, campus, period)
+                self.assertFalse(result.lines.filter(booking=self.booking_1, line_type__in=('course', 'specified')).exists())
+                self.assertEqual(list(draft.lines.order_by('id').values()), original_lines)
+                transaction.set_rollback(True)
+
+    def test_distinct_original_coaches_have_separate_shared_work(self):
+        spare = Coach.objects.create(client=self.client_tenant, name='QA Co-instructor')
+        CoachPayRule.objects.create(coach=spare, discipline='snowboard', hourly_rate=1000)
+        template = CourseTemplate.objects.create(course_type=self.course_type, name='QA Shared', duration_hours=2)
+        for original_coach, legacy in ((self.coach, False), (spare, False), (self.coach, True), (spare, True)):
+            with self.subTest(original_coach=original_coach, legacy=legacy), transaction.atomic():
+                shared = SharedCourseClass.objects.create(client=self.client_tenant, campus=self.campus,
+                    resort=self.resort, template=template, date=DECEMBER[1], start_time=self.booking_1.start_time,
+                    end_time=self.booking_1.end_time, ability_level='no_exp', status='ready')
+                group = ReservationGroup.objects.create(client=self.client_tenant, campus=self.campus)
+                another = Reservation.objects.create(group=group, preferred_coach=original_coach, status='completed',
+                    course_type=self.course_type, shared_course_class=shared)
+                alias = Booking.objects.create(reservation=another, date=DECEMBER[1],
+                    start_time=self.booking_1.start_time, end_time=self.booking_1.end_time, course_name='QA 單板')
+                Reservation.objects.filter(pk=self.reservation.pk).update(shared_course_class=shared)
+                record_order_revision(group, user=self.user, reason='QA shared course assignment')
+                paid = self.publish(self.calculate(DECEMBER))
+                if legacy:
+                    line = paid.lines.get(line_type='course')
+                    line.metadata.pop(SOURCE_KEY)
+                    line.save(update_fields=['metadata'])
+                Reservation.objects.filter(pk=another.pk).update(preferred_coach=spare)
+                result = self.calculate_for(spare, self.campus)
+                self.assertEqual(result.lines.filter(line_type='course', booking=alias).count(), int(original_coach == spare))
+                transaction.set_rollback(True)
+
+    def test_existing_draft_without_source_must_be_calculated_once_before_sending(self):
+        draft = self.calculate(DECEMBER)
+        line = draft.lines.get(line_type='course')
+        line.metadata.pop(SOURCE_KEY)
+        line.save(update_fields=['metadata'])
+        with self.assertRaisesMessage(ValueError, '請重新計算草稿'):
+            self.publish(draft)
+        self.assertEqual(self.publish(self.calculate(DECEMBER)).status, 'review')
+
+    def test_unchanged_withdrawn_draft_can_be_sent_again(self):
+        first = self.publish(self.calculate(DECEMBER))
+        withdrawn = withdraw_statement(first)
+        self.assertEqual(self.publish(withdrawn).status, 'review')
+
+    def test_old_inactive_statement_does_not_reserve_work(self):
+        old = self.publish(self.calculate(DECEMBER))
+        withdraw_statement(old)
+        self.assertGreater(self.calculate(DECEMBER).course_pay, 0)
+        PayrollStatement.objects.filter(pk=old.pk).update(is_deleted=True, status='paid')
+        Booking.objects.filter(pk=self.booking_1.pk).update(date=JANUARY[0])
+        new = self.calculate(JANUARY)
+        self.assertTrue(new.lines.filter(booking=self.booking_1, line_type='course').exists())
