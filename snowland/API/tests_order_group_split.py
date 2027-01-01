@@ -1261,6 +1261,43 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
                 self.assertEqual(self.state(), before)
                 transaction.set_rollback(True)
 
+    def test_split_and_substitution_use_inclusive_coach_employment_dates(self):
+        lesson_day = self.second.date
+        for field, outside in (('employment_start', lesson_day + timedelta(days=1)),
+                               ('employment_end', lesson_day - timedelta(days=1))):
+            with self.subTest(field=field), transaction.atomic():
+                self.set_fees()
+                Coach.objects.filter(pk=self.beta.pk).update(**{field: lesson_day})
+                body = self.preview_body([self.second.pk], self.beta.pk)
+                allowed = self.preview(body)
+                self.assertTrue(allowed['can_confirm'], allowed)
+
+                Coach.objects.filter(pk=self.beta.pk).update(**{field: outside})
+                before = self.state()
+                expired_preview = self.confirm(allowed['preview_token'])
+                self.assertEqual(expired_preview.status_code, 409, expired_preview.data)
+                self.assertEqual(expired_preview.data['reason_code'], 'coach_qualification')
+                preview = self.preview(body)
+                self.assertFalse(preview['can_confirm'], preview)
+                self.assertNotIn(self.beta.pk, {coach['id'] for coach in preview['candidate_coaches']})
+                self.assertEqual(self.state(), before)
+
+                moved = self.split(self.second)
+                Coach.objects.filter(pk=self.alpha.pk).update(employment_end=lesson_day - timedelta(days=1))
+                before = self.state()
+                blocked = self.substitute_split_coach(moved, self.alpha, self.beta)
+                self.assertEqual(blocked.status_code, 400, blocked.data)
+                self.assertIn('outside_employment', blocked.data['reason_codes'])
+                self.assertEqual(self.state(), before)
+
+                Coach.objects.filter(pk=self.beta.pk).update(**{field: lesson_day})
+                accepted = self.substitute_split_coach(moved, self.alpha, self.beta)
+                self.assertEqual(accepted.status_code, 200, accepted.data)
+                moved.refresh_from_db()
+                self.assertEqual(moved.preferred_coach_id, self.beta.pk)
+                self.assertEqual(self.state()[2], before[2])
+                transaction.set_rollback(True)
+
     def test_substitution_to_third_coach_preserves_both_audit_versions(self):
         self.set_fees((1000, 1000, 0), designated=True)
         moved = self.split(self.second)
