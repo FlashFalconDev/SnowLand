@@ -205,7 +205,7 @@ class InsuranceQualificationApiTests(InsuranceIdentityFixtures, TestCase):
         url = self.detail_url + 'reminder/'
         self.assertEqual(self.admin.get(url, {'field': 'insurance'}).status_code, 409)
         self.assertEqual(self.admin.get(url, {'field': 'waiver'}).status_code, 200)
-        self.assertTrue(self.form()['insurance_cutoff_error'])
+        self.assertFalse(self.form()['insurance_cutoff_error'])
         past.date = ROLLOUT_DATE - timedelta(days=1)
         past.save(update_fields=['date'])
         self.assertEqual(self.admin.get(url, {'field': 'insurance'}).status_code, 409)
