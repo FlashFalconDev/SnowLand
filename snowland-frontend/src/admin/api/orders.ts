@@ -2,6 +2,7 @@
  * 訂單管理 API
  */
 import adminApi from './axios'
+import type { CompletionEvidenceMode } from './operations'
 import type { OrderSettlement } from '../../components/booking/SettlementSummary'
 import type { OrderReferrer } from './referralFees'
 import type { OrderListFilters } from '../orderListFilters'
@@ -79,6 +80,7 @@ export interface OrderReservation {
   }
   bookings: OrderBooking[]
   completion_available_at?: string | null
+  completion_evidence_mode?: CompletionEvidenceMode | null
 }
 
 export type OrderTestStatusBlockReason = { code: string; label: string; hint: string }

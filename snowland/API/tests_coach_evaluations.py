@@ -21,11 +21,12 @@ from Control.models import TenantStaffMembership, UserProfile
 from Coursekit.models import CourseCategory, CoursePricing, CourseTemplate, CourseType
 from Resorts.models import Campus, Resorts
 from booking.assessment import COACH_DRAFT_KEY
+from booking.completion_test_fixtures import seed_completion_evidence
 from booking.course_timing import TOKYO
 from booking.insurance_cutoff import insurance_course_dates
 from booking.loyalty import DEFAULT_RULES, start_order_loyalty, sync_order_loyalty
 from booking.models import (
-    Booking, CourseEvaluation, CourseMedia, MemberDetail, NotificationDelivery, NotificationTemplate,
+    Booking, CourseAlbumAsset, CourseEvaluation, CourseMedia, MemberDetail, NotificationDelivery, NotificationTemplate,
     Payment, Reservation, ReservationGroup,
 )
 from booking.order_scheduler import _assign_new
@@ -175,6 +176,41 @@ class CoachCourseCompletionTests(TestCase):
     def lesson_url(self, booking, member):
         return f'{self.evaluations_url}lesson-assessment/{booking.pk}/{member.pk}/'
 
+    def test_ended_lesson_photo_status_only_counts_its_own_private_upload(self):
+        reservation, lesson, member = self.course()
+        module = ModuleInfo.objects.create(module_sid='booking', module_name='QA Booking')
+        ModuleSetting.objects.create(client=self.school, module=module, settings={
+            'lesson_completion_first_lesson_date': lesson.date.isoformat(),
+        })
+        sibling = Booking.objects.create(reservation=reservation, date=lesson.date, start_time=time(13),
+            end_time=time(15), is_scheduled=True)
+        future = Booking.objects.create(reservation=reservation, date=timezone.localdate() + timedelta(days=1),
+            start_time=time(9), end_time=time(11), is_scheduled=True)
+        evaluation = CourseEvaluation.objects.create(booking=lesson, member=member, coach=self.coach)
+        CourseAlbumAsset.objects.create(booking=sibling, media_type='photo', file='course-albums/qa-sibling.webp')
+        CourseAlbumAsset.objects.create(booking=lesson, media_type='video', file='course-albums/qa-video.mp4')
+        CourseMedia.objects.create(evaluation=evaluation, media_type='photo', url='https://example.test/qa-photo.jpg')
+        media = CourseMedia.objects.create(evaluation=evaluation, media_type='photo', is_public=True,
+            file='course-records/qa-public-photo.webp')
+
+        def get_sessions():
+            course, = self.rows()
+            return {session['id']: session for session in course['sessions']}
+
+        sessions = get_sessions()
+        self.assertIs(sessions[lesson.pk]['has_private_photo'], False)
+        self.assertIs(sessions[sibling.pk]['has_private_photo'], True)
+        self.assertNotIn('has_private_photo', sessions[future.pk])
+
+        media.is_public = False
+        media.save(update_fields=['is_public'])
+        self.assertIs(get_sessions()[lesson.pk]['has_private_photo'], True)
+
+        reservation.status = 'cancelled'
+        reservation.save(update_fields=['status'])
+        course, = self.rows(booking=lesson.pk)
+        self.assertNotIn('has_private_photo', course['sessions'][0])
+
     def display_name_url(self, member, *, admin=False):
         prefix = '/api/admin/snowland/evaluations/' if admin else self.evaluations_url
         return f'{prefix}display-name/{member.pk}/'
@@ -279,6 +315,7 @@ class CoachCourseCompletionTests(TestCase):
                 order = start_order_loyalty(group, 0, {**DEFAULT_RULES, 'enabled': True})
                 sync_order_loyalty(group, confirmed_base=1000)
                 prior = timezone.now()
+                seed_completion_evidence(reservation)
                 response = self.confirm(reservation, admin=not coach_confirms)
                 self.assertEqual(response.status_code, 200, response.data)
                 reservation.refresh_from_db()
@@ -344,6 +381,8 @@ class CoachCourseCompletionTests(TestCase):
                     rejected = self.confirm(reservation, admin=True)
                     self.assertEqual((rejected.status_code, rejected.data['msg']), (400, waiting))
                     self.assertFalse(reservation.group.revisions.exists())
+                else:
+                    seed_completion_evidence(reservation)
                 response = self.confirm(reservation)
                 self.assertEqual(response.status_code, status, response.data)
                 if status == 400:
@@ -356,6 +395,7 @@ class CoachCourseCompletionTests(TestCase):
         campus = Campus.objects.create(client=self.school, name='QA BC Campus', code='qa-bc')
         module = ModuleInfo.objects.create(module_sid='booking', module_name='QA Booking')
         ModuleSetting.objects.create(client=self.school, module=module, settings={
+            'lesson_completion_first_lesson_date': '2000-01-01',
             'course_timezones': {
                 'resorts': {str(canada.pk): 'America/Edmonton'},
                 'campuses': {str(campus.pk): 'America/Vancouver'},
@@ -391,6 +431,7 @@ class CoachCourseCompletionTests(TestCase):
                 with patch('booking.operations.timezone.now', return_value=ends_at - timedelta(minutes=1)):
                     course = self.rows(booking=booking.pk)[0]
                     self.assertIn('尚未結束', course['blocked_reason'])
+                    self.assertNotIn('completion_missing', course['sessions'][0])
                     self.assertEqual(self.confirm(reservation, admin=True).status_code, 400)
                     self.assertEqual(self.confirm(reservation).status_code, 400)
                     detail = self.admin.get(f'/api/admin/snowland/orders/{reservation.group_id}/')
@@ -400,6 +441,8 @@ class CoachCourseCompletionTests(TestCase):
                 with patch('booking.operations.timezone.now', return_value=ends_at + timedelta(minutes=1)):
                     course = self.rows(booking=booking.pk)[0]
                     self.assertEqual(course['blocked_reason'], '')
+                    self.assertIn('本堂私有照片', course['sessions'][0]['completion_missing'])
+                    seed_completion_evidence(reservation)
                     response = self.confirm(reservation, admin=resort == japan)
                     self.assertEqual(response.status_code, 200, response.data)
                     member_api = APIClient()
@@ -505,8 +548,8 @@ class CoachCourseCompletionTests(TestCase):
 
         for client in clients:
             self.assertIsNone(learning_record(client, evaluation.pk))
-        response = self.confirm(reservation)
-        self.assertEqual(response.status_code, 200, response.data)
+        # An already completed legacy order may still have an unsubmitted assessment.
+        Reservation.objects.filter(pk=reservation.pk).update(status='completed')
         CourseMedia.objects.create(evaluation=evaluation, media_type='photo', url='https://example.test/existing.jpg')
         feedback = clients[1].post(member_url, {
             'action': 'submit_satisfaction', 'evaluation_id': evaluation.pk, 'rating': 4,
@@ -551,6 +594,7 @@ class CoachCourseCompletionTests(TestCase):
         for confirmed in (False, True):
             with self.subTest(confirmed=confirmed):
                 if confirmed:
+                    seed_completion_evidence(reservation, assessments=False)
                     self.assertEqual(self.confirm(reservation).status_code, 200)
                 denied = stale_tab.patch(url, stale, format='json')
                 self.assertEqual(denied.status_code, 400, denied.data)
@@ -574,8 +618,8 @@ class CoachCourseCompletionTests(TestCase):
             booking=booking, member=legacy_member, coach=self.coach,
             coach_assessment={'legacy': '內容'}, coach_notes='舊評語',
         )
-        self.assertEqual(self.confirm(reservation).status_code, 200)
-        prefilled = CourseEvaluation.objects.get(booking=booking, member=member)
+        Reservation.objects.filter(pk=reservation.pk).update(status='completed')
+        prefilled = CourseEvaluation.objects.create(booking=booking, member=member, coach=self.coach)
         member_api = APIClient()
         member_api.force_authenticate(self.learner)
         member_url = '/booking/snowland/api/member-center/'
@@ -694,6 +738,10 @@ class CoachCourseCompletionTests(TestCase):
 
     def test_draft_keeps_payroll_loyalty_insurance_and_reminder_eligibility_tied_to_course_completion(self):
         reservation, booking, member = self.course()
+        module = ModuleInfo.objects.create(module_sid='booking', module_name='QA Booking')
+        ModuleSetting.objects.create(client=self.school, module=module, settings={
+            'lesson_completion_first_lesson_date': booking.date.isoformat(),
+        })
         group = reservation.group
         campus = Campus.objects.create(client=self.school, name='QA Campus', code='qa')
         group.campus = campus
@@ -718,14 +766,19 @@ class CoachCourseCompletionTests(TestCase):
             self.assertEqual((order.points_earned, order.rewards_earned, order.entries.count()), (0, 0, 0))
             call_command('process_snowland_jobs', stdout=StringIO())
             self.assertFalse(NotificationDelivery.objects.filter(group=group).exists())
+        self.assertEqual(self.confirm(reservation).status_code, 400)
+        seed_completion_evidence(reservation, assessments=False)
+        submitted_at = timezone.now()
+        submitted = self.api.patch(self.lesson_url(booking, member), {'completed_at': submitted_at.isoformat()}, format='json')
+        self.assertEqual(submitted.status_code, 200, submitted.data)
         response = self.confirm(reservation)
         self.assertEqual(response.status_code, 200, response.data)
         call_command('process_snowland_jobs', stdout=StringIO())
         evaluations = CourseEvaluation.objects.filter(booking=booking, member=member)
         self.assertEqual(list(evaluations.values_list('pk', 'coach_notes', 'completed_at')),
-                         [(saved.data['id'], notes, None)])
-        self.assertEqual(evaluations.filter(completed_at__isnull=False).count(), 0)
-        self.assertEqual(NotificationDelivery.objects.filter(group=group, template=template).count(), 1)
+                         [(saved.data['id'], notes, submitted_at)])
+        self.assertEqual(evaluations.filter(completed_at__isnull=False).count(), 1)
+        self.assertEqual(NotificationDelivery.objects.filter(group=group, template=template).count(), 0)
         self.assertEqual(calculate_payroll_statement(**payroll_args).course_pay, 2000)
         reservation.refresh_from_db()
         self.assertEqual(summarize_course_payroll(reservation.bookings.live(), coach=self.coach)['actual']['total_hours'], 2)
@@ -792,6 +845,7 @@ class CoachCourseCompletionTests(TestCase):
         member_api.force_authenticate(self.learner)
         member_url = '/booking/snowland/api/member-center/'
         self.assertEqual(member_api.get(member_url).data['learning_records'], [])
+        seed_completion_evidence(reservation, assessments=False)
         confirmed = self.confirm(reservation)
         self.assertEqual(confirmed.status_code, 200, confirmed.data)
         self.assertEqual(CourseEvaluation.objects.get(booking=booking, member=member).pk, evaluation.pk)
@@ -924,6 +978,7 @@ class CoachCourseCompletionTests(TestCase):
         self.assertEqual(self.api.patch(lesson_url, {'coach_notes': '不能修改'}, format='json').status_code, 404)
         self.assertEqual(self.confirm(reservation).status_code, 404)
         notes = submitted['coach_notes']
+        seed_completion_evidence(reservation, assessments=False)
         if admin_confirms:
             confirmed = self.confirm(reservation, admin=True)
         else:
@@ -963,6 +1018,7 @@ class CoachCourseCompletionTests(TestCase):
         self.assertEqual(saved.status_code, 200, saved.data)
         self.assertEqual(CourseEvaluation.objects.get(pk=submitted['id']).coach_id, replacement.pk)
         CourseEvaluation.objects.filter(pk=submitted['id']).update(coach=self.coach)
+        seed_completion_evidence(reservation, assessments=False)
         confirmed = self.confirm(reservation, admin=True)
         self.assertEqual(confirmed.status_code, 200, confirmed.data)
         evaluation = CourseEvaluation.objects.get(pk=submitted['id'])
@@ -1027,6 +1083,7 @@ class CoachCourseCompletionTests(TestCase):
                 self.assertEqual(restored[field], submitted[field])
             resubmitted = self.api.patch(lesson_url, {'completed_at': new_end.isoformat()}, format='json')
             self.assertEqual(resubmitted.status_code, 200, resubmitted.data)
+            seed_completion_evidence(reservation, assessments=False)
             confirmed = self.confirm(reservation)
             self.assertEqual(confirmed.status_code, 200, confirmed.data)
         self.assertEqual(CourseEvaluation.objects.get(pk=submitted['id']).completed_at, new_end)

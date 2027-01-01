@@ -183,14 +183,16 @@ def insurance_cutoff_days(client):
     return days if type(days) is int and 0 <= days <= 365 else 1
 
 
-def minor_insurance_first_lesson_date(client):
-    """Return SnowLand's inclusive rollout date from the active booking settings."""
+def _snowland_booking_date(client, setting):
     if client is None or client.internal_code != 'snowland':
         return None
     config = ModuleSetting.objects.filter(
         client=client, module__module_sid='booking', module__is_active=True, is_active=True,
     ).values_list('settings', flat=True).first()
-    value = config.get('minor_insurance_first_lesson_date') if isinstance(config, dict) else None
+    return parse_booking_setting_date(config.get(setting)) if isinstance(config, dict) else None
+
+
+def parse_booking_setting_date(value):
     if not isinstance(value, str):
         return None
     try:
@@ -198,6 +200,16 @@ def minor_insurance_first_lesson_date(client):
     except ValueError:
         return None
     return parsed if parsed.isoformat() == value else None
+
+
+def minor_insurance_first_lesson_date(client):
+    """Return SnowLand's inclusive rollout date from the active booking settings."""
+    return _snowland_booking_date(client, 'minor_insurance_first_lesson_date')
+
+
+def lesson_completion_first_lesson_date(client):
+    """Return the first local course date that requires completion evidence, if configured."""
+    return _snowland_booking_date(client, 'lesson_completion_first_lesson_date')
 
 
 def insurance_eligibility_settings(client) -> tuple[bool, bool]:
