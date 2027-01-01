@@ -590,6 +590,133 @@ class StaleDraftTests(OrderInsuranceFixtures):
             payload['insurance_form_version'] = version
         return self.member_api.post(MEMBER_URL, payload, format='json')
 
+    def copied_place(self):
+        learner = self.learner()
+        source = self.place(self.course(0), learner)
+        target = self.place(self.course(2), learner)
+        SiteContent.objects.create(
+            client=self.tenant, location_key='membership.waiver', content_type='page',
+            title='QA waiver', body='QA waiver body', status='active',
+        )
+        self.save_form(source)
+        self.assert_copied(target)
+        return target
+
+    def old_page_waiver(self, member):
+        response = self.member_api.get(MEMBER_URL)
+        self.assertEqual(response.status_code, 200, response.data)
+        data = response.data
+        form = next(form for form in data['pre_course_forms'] if form['id'] == member.pk)
+        # MembershipPage.jsx at b6b07ad posts the visible fields and ID version, but no form version.
+        return {
+            'action': 'update_pre_course_form',
+            'member_id': member.pk,
+            'age_range': form['age_range'] or '25-35y',
+            'snowboard_skills': form['snowboard_skills'],
+            'ski_skills': form['ski_skills'],
+            'insurance_data': {**form['insurance_data'], 'waiver_signer_role': 'self'},
+            'insurance_id_version': form['insurance_document']['version'],
+            'question_answers': form['question_answers'],
+            'experience_assessment': {'kind': 'new', 'recent': 'no', 'finished': True},
+            'waiver_agreed': True,
+            'waiver_signature': form['insurance_data']['full_name'],
+            'waiver_signature_ink': [[[20, 30], [70, 60], [120, 25]]],
+            'waiver_document_version': data['waiver_document']['version'],
+            'waiver_course_revision': form['waiver_course_revision'],
+            'media_consent': 'decline',
+        }
+
+    def test_old_page_can_sign_the_second_course_after_insurance_was_copied(self):
+        member = self.copied_place()
+        previous_version = self.loaded_version(member)
+        self.assertGreater(previous_version, 0)
+        payload = self.old_page_waiver(member)
+        response = self.member_api.post(MEMBER_URL, payload, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assert_copied(member)
+        self.assertIsNotNone(member.waiver_completed_at)
+        self.assertEqual(member.online_waiver_signatures.count(), 1)
+        self.assertEqual(self.loaded_version(member), previous_version + 1)
+
+    def test_old_page_can_fill_a_blank_field_and_sign(self):
+        member = self.copied_place()
+        payload = self.old_page_waiver(member)
+        payload['insurance_data']['nickname'] = 'QA nickname'
+        response = self.member_api.post(MEMBER_URL, payload, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assert_copied(member)
+        self.assertEqual(member.insurance_data['nickname'], 'QA nickname')
+        self.assertEqual(member.online_waiver_signatures.count(), 1)
+
+    def test_old_page_cannot_change_a_saved_phone_when_signing(self):
+        member = self.copied_place()
+        payload = self.old_page_waiver(member)
+        payload['insurance_data']['phone'] = '0911111111'
+        response = self.member_api.post(MEMBER_URL, payload, format='json')
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(response.data['error'], insurance_order_sync.STALE_FORM)
+        self.assert_copied(member)
+        self.assertFalse(member.online_waiver_signatures.exists())
+
+    def test_new_page_with_stale_version_cannot_sign_even_without_insurance_changes(self):
+        member = self.copied_place()
+        payload = self.old_page_waiver(member)
+        version = self.loaded_version(member)
+        for stale in (version - 1, None):
+            with self.subTest(stale=stale):
+                response = self.member_api.post(MEMBER_URL, {
+                    **payload, 'insurance_form_version': stale,
+                }, format='json')
+                self.assertEqual(response.status_code, 409, response.data)
+                self.assertEqual(response.data['error'], insurance_order_sync.STALE_FORM)
+                self.assertFalse(member.online_waiver_signatures.exists())
+
+        response = self.member_api.post(MEMBER_URL, {
+            **payload, 'insurance_form_version': version,
+        }, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.loaded_version(member), version)
+        self.assertEqual(member.online_waiver_signatures.count(), 1)
+
+    def test_old_unsigned_page_cannot_clear_a_waiver_signed_since_it_opened(self):
+        member = self.copied_place()
+        payload = self.old_page_waiver(member)
+        response = self.member_api.post(MEMBER_URL, payload, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        signature = member.online_waiver_signatures.get()
+        response = self.member_api.post(MEMBER_URL, {
+            **payload, 'waiver_agreed': False, 'waiver_signature': '', 'waiver_signature_ink': None,
+        }, format='json')
+        self.assertEqual(response.status_code, 409, response.data)
+        member.refresh_from_db()
+        self.assertEqual(member.waiver_completed_at, signature.signed_at)
+
+    def test_old_page_cannot_add_insurance_fields_to_submitted_or_insured_places(self):
+        for status in ('pending', 'processing', 'insured'):
+            with self.subTest(status=status):
+                member = self.copied_place()
+                MemberDetail.objects.filter(pk=member.pk).update(
+                    insurance_processing_status=status,
+                    pre_course_answers={**member.pre_course_answers, INSURANCE_EVER_SUBMITTED: True},
+                )
+                payload = self.old_page_waiver(member)
+                payload['insurance_data']['nickname'] = 'QA must remain blank'
+                response = self.member_api.post(MEMBER_URL, payload, format='json')
+                self.assertEqual(response.status_code, 409, response.data)
+                member.refresh_from_db()
+                self.assertNotIn('nickname', member.insurance_data)
+                self.assertEqual(member.insurance_processing_status, status)
+                self.assertFalse(member.online_waiver_signatures.exists())
+
+                payload['insurance_data'].pop('nickname')
+                response = self.member_api.post(MEMBER_URL, payload, format='json')
+                self.assertEqual(response.status_code, 200, response.data)
+                member.refresh_from_db()
+                self.assertEqual(member.insurance_processing_status, status)
+                self.assertTrue(member.pre_course_answers[INSURANCE_EVER_SUBMITTED])
+                self.assert_copied(member)
+                self.assertEqual(member.online_waiver_signatures.count(), 1)
+
     def test_a_draft_opened_before_a_copy_is_rejected_and_the_copied_data_stays(self):
         learner = self.learner()
         source = self.place(self.course(0), learner)
@@ -1205,6 +1332,70 @@ class ExtraInsuranceDayTests(OrderInsuranceFixtures):
         table = self.export(course_date=str(self.day(offset)))
         self.assertEqual({row[-1] for row in table[1:]}, {f'{self.day(offset)}（{note}）' if note else str(self.day(offset))})
         self.assertEqual(len(table), 3)
+
+    def test_calendar_and_reopened_detail_follow_same_transferred_learner_and_booking(self):
+        source = self.member.reservation
+        destination = self.later.reservation
+        booking = Booking.objects.get(reservation=source)
+        learner = self.learner('QA 合成轉組')
+        self.member.learner = learner
+        self.member.save(update_fields=['learner'])
+        self.assertNotIn(self.member.pk, {item['id'] for item in self.rows(course_date=str(self.day(2)))['list']})
+
+        # Establish the state after a transfer, retaining both original IDs.
+        Booking.objects.filter(pk=booking.pk).update(reservation=destination)
+        MemberDetail.objects.filter(pk=self.member.pk).update(reservation=destination)
+        booking.refresh_from_db()
+        self.member.refresh_from_db()
+        self.assertEqual((booking.reservation_id, self.member.reservation_id), (destination.pk, destination.pk))
+        self.assertEqual((booking.date, self.member.learner_id), (self.day(0), learner.pk))
+
+        expected_dates = [str(self.day(0)), str(self.day(2))]
+        detail = self.api.get(f'{ADMIN_URL}{self.member.pk}/')
+        self.assertEqual(detail.status_code, 200, detail.data)
+        self.assertEqual(detail.json()['id'], self.member.pk)
+        self.assertEqual(detail.json()['course_dates'], expected_dates)
+        for day in expected_dates:
+            with self.subTest(day=day):
+                matches = [item for item in self.rows(course_date=day)['list'] if item['id'] == self.member.pk]
+                self.assertEqual(len(matches), 1)
+                self.assertEqual(matches[0]['course_dates'], detail.json()['course_dates'])
+
+    def test_extra_day_excludes_an_uncancelled_group_with_no_live_sessions_beside_a_live_group(self):
+        empty_group = self.course(3)
+        member = self.place(empty_group, self.learner('QA 合成空堂組'))
+        gap = str(self.day(1))
+        self.toggle()
+        self.assertIn(member.pk, {item['id'] for item in self.rows(course_date=gap)['list']})
+        Booking.objects.filter(reservation=empty_group).update(is_deleted=True)
+        empty_group.refresh_from_db()
+        self.assertNotIn(empty_group.status, ('cancelled', 'deleted'))
+
+        detail = self.api.get(f'{ADMIN_URL}{member.pk}/')
+        self.assertEqual(detail.status_code, 200, detail.data)
+        self.assertEqual(detail.json()['course_dates'], [])
+        self.assertEqual(detail.json()['order_extra_days'], [])
+        eligible = {item['id'] for item in self.rows(course_date=gap)['list']}
+        self.assertIn(self.later.pk, eligible)
+        self.assertNotIn(member.pk, eligible, '同單別組有有效堂次，本組無有效堂次仍不可列入加保日')
+
+    def test_an_archived_group_does_not_count_as_the_orders_live_group(self):
+        # The only group with a session left is archived itself, beside an emptied one:
+        # the order has no class day, so the detail and the list both keep the extra day.
+        empty_group = self.course(3)
+        member = self.place(empty_group, self.learner('QA 合成空堂組二'))
+        gap = str(self.day(1))
+        self.toggle()
+        Booking.objects.filter(reservation__group=self.group).exclude(
+            reservation_id=self.later.reservation_id).update(is_deleted=True)
+        Booking.objects.filter(reservation=empty_group).update(is_deleted=True)
+        Reservation.all_objects.filter(pk=self.later.reservation_id).update(is_deleted=True)
+
+        detail = self.api.get(f'{ADMIN_URL}{member.pk}/')
+        self.assertTrue(detail.json()['order_extra_days'], detail.data)
+        listed = self.rows(course_date=gap)
+        self.assertIn(member.pk, {item['id'] for item in listed['list']})
+        self.assertGreater(listed['calendar'][gap]['total'], 0)
 
     def test_the_operations_detail_lists_extra_days(self):
         self.assertEqual(self.detail_days(), [])

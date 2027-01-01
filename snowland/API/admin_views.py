@@ -119,6 +119,7 @@ from booking.coach_pre_course_summary import (
 
 from .finance_visibility import with_archived_lines
 from .insurance_list_timing import InsuranceListTiming, RESPONSE_HEADER as INSURANCE_TIMING_HEADER, ROUTE as INSURANCE_LIST_ROUTE
+from .payroll_display import PayrollConsoleStatementSerializer
 from .admin_serializers import (
     BookingClosureAdminSerializer,
     SiteContentAdminSerializer,
@@ -276,8 +277,12 @@ class IsTenantManager(IsAuthenticated):
             allowed = (*allowed, permission_key)
         if request.method in SAFE_METHODS and allowed:
             allowed = (*allowed, *getattr(view, 'read_permission_keys', ()))
-        if allowed and not set(allowed).intersection(get_user_admin_permissions(request.user, tenant)):
-            return False
+        if allowed:
+            permissions = frozenset(get_user_admin_permissions(request.user, tenant))
+            if not permissions.intersection(allowed):
+                return False
+            request.tenant_admin_permissions = permissions
+        request.tenant_staff_profile = profile
         return _resolve_campus_scope(request, tenant)
 
 
@@ -2731,8 +2736,7 @@ class OrderAdminViewSet(ModelViewSet):
                 and order_source_override_enabled(request.tenant)
             ):
                 detail['marketing_source_options'] = _get_booking_form_options(request.tenant)['referral_source_options']
-        if referral_fees.can_manage_referrals(request):
-            detail['referral'] = referral_fees.order_referral_data(self._order_scope(), instance)
+        detail.update(referral_fees.order_detail_fields(request, self._order_scope(), instance))
         if (not is_campus_viewer and not instance.is_test
                 and user_has_admin_permission(request.user, 'order_payments', request.tenant)):
             detail['older_unrejected_transfer_reports'] = [
@@ -4418,15 +4422,16 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             qs = self._with_course_date_order(qs)
             course_date = self._course_date_param(self.request)
             if isinstance(course_date, date):
-                # An extra day lists the order's members, but not those of a cancelled course group
-                # while the order still has a live one.
+                # An extra day lists the order's members, but not those of a course group without a
+                # live session (cancelled or emptied) while the order still has a live one.
                 # Only a group that still has a live session counts; with none, the order is listed as before.
-                live_group = Exists(Reservation.objects.filter(group_id=OuterRef('reservation__group_id'))
-                                    .exclude(status__in=('cancelled', 'deleted')).filter(
-                                        Exists(Booking.objects.filter(reservation_id=OuterRef('pk'), is_deleted=False))))
+                # Same live-session definition as order_class_dates(), so an archived group never counts.
+                live_group = Exists(Booking.objects.live().filter(
+                    reservation__group_id=OuterRef('reservation__group_id'),
+                ).exclude(reservation__status__in=('cancelled', 'deleted')))
                 qs = qs.annotate(on_course_date=Exists(
                     self._live_course_bookings().filter(date=course_date)
-                ) | (~(Q(reservation__status__in=('cancelled', 'deleted')) & live_group)
+                ) | ((Exists(self._live_course_bookings()) | ~live_group)
                      & Exists(InsuranceExtraDay.objects.filter(
                          group_id=OuterRef('reservation__group_id'), date=course_date, removed_at__isnull=True,
                      ))))
@@ -4575,14 +4580,13 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
             group_id__in={row['order_id'] for row in rows}, removed_at__isnull=True,
         ).values_list('group_id', 'date'):
             extra_days.setdefault(group_id, set()).add(str(day))
-        live_groups = set(Reservation.objects.filter(group_id__in=extra_days).exclude(
-            status__in=('cancelled', 'deleted')).filter(
-            Exists(Booking.objects.filter(reservation_id=OuterRef('pk'), is_deleted=False)),
-        ).values_list('group_id', flat=True))
+        live_groups = set(order_class_dates(extra_days))
         for row in rows:
-            cancelled = row['member'].reservation.status in ('cancelled', 'deleted')
-            hidden = cancelled and row['order_id'] in live_groups
-            days = set(row['course_dates']) | (set() if hidden else extra_days.get(row['order_id'], set()))
+            own = set(row['course_dates'])
+            # Same rule as record_extra_days(): a group with no class day of its own gets none
+            # while another group of the order still has one.
+            hidden = not own and row['order_id'] in live_groups
+            days = own | (set() if hidden else extra_days.get(row['order_id'], set()))
             qualification = row['insurance_qualification'] or {}
             needs_insurance = (qualification.get('status') != 'ineligible'
                                and qualification.get('reason') != 'needs_manual_review')
@@ -5230,7 +5234,7 @@ class StaffIncentiveRuleAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
 
 class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
-    serializer_class = PayrollStatementAdminSerializer
+    serializer_class = PayrollConsoleStatementSerializer
     permission_classes = [IsTenantManager]
     permission_key = 'payroll_statements'
 
@@ -5270,7 +5274,7 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
     def get_queryset(self):
         statements = with_archived_lines(PayrollStatement.objects.live(), PayrollLine)
-        qs = statements.filter(coach__client=self.request.tenant).select_related('coach', 'campus').prefetch_related('lines')
+        qs = statements.filter(coach__client=self.request.tenant, campus__client=self.request.tenant).select_related('coach', 'campus')
         if _campus_ids(self.request) and (
             not self.request.can_view_all_campuses or self.request.selected_campus_id is not None
         ):
@@ -5352,25 +5356,79 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
     @action(detail=False, methods=['post'])
     def calculate(self, request, *args, **kwargs):
-        from Coach.payroll import calculate_payroll_statement, coach_referral_orders, eligible_referral_coaches
+        from .payroll_batches import PayrollRestoreConfirmation, calculate_payroll_item
+
+        allow_empty_draft = request.data.get('allow_empty_draft') is True
+        if 'allow_empty_draft' in request.data and (
+            not allow_empty_draft or set(request.data) != {'coach', 'campus', 'period_start', 'period_end', 'allow_empty_draft'}
+        ):
+            raise ValidationError('只能在單一教練的請求中明確確認開立空白草稿')
+
         try:
             coach = Coach.objects.get(pk=request.data.get('coach'), client=request.tenant)
             campus = Campus.objects.get(pk=request.data.get('campus'), client=request.tenant)
-            if campus.id not in _campus_ids(request):
+            if campus.pk not in _campus_ids(request):
                 raise PermissionDenied('不能結算其他校區')
             period_start = datetime.strptime(request.data.get('period_start', ''), '%Y-%m-%d').date()
             period_end = datetime.strptime(request.data.get('period_end', ''), '%Y-%m-%d').date()
             if period_end < period_start:
                 raise ValueError('結束日不能早於開始日')
-            if not coach.campuses.filter(pk=campus.id).exists() and not (
-                eligible_referral_coaches(request.tenant).filter(pk=coach.pk).exists()
-                and coach_referral_orders(coach, campus, period_start, period_end).exists()
-            ):
-                raise ValueError('教練未被指派到此校區，且本期無可結算的介紹訂單')
-            statement = calculate_payroll_statement(coach=coach, campus=campus, period_start=period_start, period_end=period_end)
         except (Coach.DoesNotExist, Campus.DoesNotExist, TypeError, ValueError) as exc:
             return Response({'code': 400, 'msg': str(exc) or '請檢查教練、校區與日期'}, status=400)
+
+        selection = {'mode': 'coaches', 'period_start': period_start, 'period_end': period_end}
+        if 'restore_token' in request.data:
+            if set(request.data) != {'coach', 'campus', 'period_start', 'period_end', 'restore_token'}:
+                raise ValidationError('還原確認須對應一位教練及一個封存批次')
+            confirmation = PayrollRestoreConfirmation(data={
+                'coach_id': coach.pk, 'token': request.data['restore_token'],
+            })
+            confirmation.is_valid(raise_exception=True)
+            selection['restore_confirmations'] = {coach.pk: confirmation.validated_data['token']}
+        result, saved_id = calculate_payroll_item(
+            campus, selection, coach.pk, actor=request.user, allow_empty_draft=allow_empty_draft,
+        )
+        if saved_id is None:
+            return Response({'code': 400, 'msg': result['reason']}, status=400)
+        statement = self.get_queryset().get(pk=saved_id)
         return Response({'code': 200, 'msg': '薪資已計算', 'data': self.get_serializer(statement).data})
+
+    @action(detail=False, methods=['get'], url_path='batch-candidates')
+    def batch_candidates(self, request, *args, **kwargs):
+        from .payroll_batches import PayrollBatchInput, payroll_preview
+
+        payload = PayrollBatchInput(data={
+            'mode': 'campus', 'campus': request.query_params.get('campus'),
+            'period_start': request.query_params.get('period_start'),
+            'period_end': request.query_params.get('period_end'),
+        })
+        payload.is_valid(raise_exception=True)
+        window = payload.validated_data
+        campus = get_object_or_404(Campus.objects.filter(client=request.tenant), pk=window['campus'])
+        if campus.pk not in _campus_ids(request):
+            raise PermissionDenied('不能結算其他校區')
+        preview = payroll_preview(campus, window['period_start'], window['period_end'], actor=request.user)
+        return Response({'code': 200, 'data': preview})
+
+    @action(detail=False, methods=['post'], url_path='batch-calculate')
+    def batch_calculate(self, request, *args, **kwargs):
+        from .payroll_batches import PayrollBatchInput, PayrollRestoreConfirmationRequired, calculate_payroll_batch
+
+        payload = PayrollBatchInput(data=request.data)
+        payload.is_valid(raise_exception=True)
+        selection = payload.validated_data
+        campus = get_object_or_404(Campus.objects.filter(client=request.tenant), pk=selection['campus'])
+        if campus.pk not in _campus_ids(request):
+            raise PermissionDenied('不能結算其他校區')
+
+        try:
+            results, saved_ids = calculate_payroll_batch(campus, selection, actor=request.user)
+        except PayrollRestoreConfirmationRequired as exc:
+            return Response({'code': 409, 'msg': str(exc)}, status=409)
+        statements = self.get_queryset().filter(pk__in=saved_ids)
+        return Response({
+            'code': 200, 'data': {'results': results, 'statements': self.get_serializer(statements, many=True).data},
+        })
 
 
 class CoachPayrollViewSet(PayrollCsrfMixin, ReadOnlyModelViewSet):
@@ -5520,7 +5578,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         version = request.data.get('snapshot_version', default)
         return type(version) is int and version == link.snapshot_version
 
-    def _price_cart(self, link, serializer):
+    def _price_cart(self, link, serializer, *, lock_resorts=True):
         from booking.api_views import PriceCalculationError
         from booking.staff_link_snapshot import staff_cart_price_preview
         from booking.tenant_scope import require_open_booking_resorts
@@ -5529,7 +5587,9 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         campus = serializer.validated_data.get('campus') or (link.campus if link.campus_id else None)
         self._check_cart_coaches(link.client, campus, snapshot)
         try:
-            require_open_booking_resorts((item['resort'] for item in snapshot), client=link.client)
+            require_open_booking_resorts(
+                (item['resort'] for item in snapshot), client=link.client, for_update=lock_resorts,
+            )
             from booking.staff_link_snapshot import approved_staff_fee_snapshot
             return staff_cart_price_preview(
                 link, approved_staff_fee_snapshot(link, snapshot, self.request.user.pk),
@@ -5560,7 +5620,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
     def preview_new(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        _, preview = self._price_cart(StaffBookingLink(client=request.tenant), serializer)
+        _, preview = self._price_cart(StaffBookingLink(client=request.tenant), serializer, lock_resorts=False)
         return Response(preview)
 
     @action(detail=True, methods=['post'], url_path='preview')
@@ -5572,7 +5632,7 @@ class StaffBookingLinkAdminViewSet(ModelViewSet):
         serializer = self._edit_serializer(request, link)
         if 'cart_snapshot' not in serializer.validated_data:
             raise ValidationError({'cart_snapshot': '請先為客人選好至少一堂課'})
-        _, preview = self._price_cart(link, serializer)
+        _, preview = self._price_cart(link, serializer, lock_resorts=False)
         return Response(preview)
 
     @transaction.atomic

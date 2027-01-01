@@ -6,7 +6,7 @@ import SiteFooter from '../../components/site/SiteFooter';
 import SiteLink from '../../components/site/SiteLink';
 import GuideArticleBlocks, { GuideCover, LegacyGuideBlocks } from '../../components/site/GuideArticleBlocks';
 import { useSiteContent, guideArticleMode } from '../../hooks/useSiteContent';
-import { prepareGuideArticleHtml } from '../../utils/guideArticleHtml';
+import { prepareGuideArticleBlocks, prepareGuideArticleHtml } from '../../utils/guideArticleHtml';
 import { storedGuideBlocks } from '../../utils/guideArticleBlocks';
 
 export default function GuideArticlePage() {
@@ -22,14 +22,18 @@ export default function GuideArticlePage() {
   const importedArticle = item?.metadata?.article;
   // Dynamically inserted lazy iframes stayed blank after scrolling in Chrome.
   // Load article videos immediately; leave ordinary image loading unchanged.
-  const {html:importedHtml,toc} = prepareGuideArticleHtml(typeof importedArticle?.html === 'string' ? importedArticle.html : '');
+  const {html:importedHtml,toc:importedToc,ids:importedIds} = prepareGuideArticleHtml(typeof importedArticle?.html === 'string' ? importedArticle.html : '');
+  const blockToc = !importedHtml || styled
+    ? prepareGuideArticleBlocks(blocks, { styled: Boolean(styled), reservedIds: importedIds })
+    : [];
+  const toc = [...importedToc, ...blockToc];
   useEffect(()=>{
-    if (!importedHtml || !window.location.hash) return;
+    if (isLoading || error || !item || !window.location.hash) return;
     try { document.getElementById(decodeURIComponent(window.location.hash.slice(1)))?.scrollIntoView({block:'start'}); } catch { /* Ignore malformed incoming anchors. */ }
-  },[importedHtml,articleId]);
+  },[importedHtml,articleId,item,isLoading,error]);
   const coverInBody = !!item?.image_url && [...importedHtml.matchAll(/<img\b[^>]*\bsrc="([^"]*)"/gi)].some(match => match[1].replace(/&amp;/g,'&') === item.image_url);
   const coverInBlocks = blocks.some(block => block?.type === 'image' && block.src === item?.image_url);
-  const richBody = styled && <GuideArticleBlocks blocks={styled} coverUrl={item?.image_url} coverCaption={coverCaption}
+  const richBody = styled && <GuideArticleBlocks blocks={styled} headings={blockToc} coverUrl={item?.image_url} coverCaption={coverCaption}
     tableLabel={t('表格可左右滑動，查看完整比較內容。')} />;
   const category = item?.metadata?.category || item?.tags?.[0] || '';
   return <div className="min-h-screen bg-[#f7f8fa] text-[#1f2937] flex flex-col">
@@ -45,18 +49,20 @@ export default function GuideArticlePage() {
             ? <GuideCover url={item.image_url} title={item.title} caption={coverCaption} />
             : <img src={item.image_url} alt={item.title} className="w-full h-auto rounded-sm" />)}
         </header>
-        {importedHtml ? <div className={toc.length ? 'grid gap-8 lg:grid-cols-[230px_minmax(0,1fr)]' : ''}>
+        {styled && !importedHtml && !toc.length ? richBody : <div className={toc.length ? 'grid grid-cols-1 gap-8 lg:grid-cols-[230px_minmax(0,1fr)]' : ''}>
           {toc.length > 0 && <aside className="self-start rounded-sm border border-[#e2e8f0] bg-white p-4 lg:sticky lg:top-24">
             <button type="button" aria-expanded={isTocOpen} aria-controls="guide-article-toc" onClick={()=>setIsTocOpen(!isTocOpen)} className="flex min-h-11 w-full items-center justify-between text-left text-sm font-semibold text-[#475569]">{t("文章目錄")}<span aria-hidden="true">{isTocOpen ? '−' : '＋'}</span></button>
             {isTocOpen && <p className="mb-2 text-xs text-[#64748b] lg:hidden">{t("上下滑動目錄，點選章節快速跳轉。")}</p>}
-            <nav id="guide-article-toc" aria-label={t("文章目錄")} hidden={!isTocOpen} className="mt-2 max-h-64 space-y-1 overflow-y-auto lg:max-h-[calc(100vh-12rem)]">{toc.map(section=><a key={section.id} href={`#${encodeURIComponent(section.id)}`} className={`flex min-h-11 items-center text-sm leading-6 text-[#64748b] hover:text-[#2b5f8f] ${section.level>2 ? 'pl-3' : ''}`}>{section.label}</a>)}</nav>
+            <nav id="guide-article-toc" aria-label={t("文章目錄")} hidden={!isTocOpen} className="mt-2 max-h-64 space-y-1 overflow-y-auto lg:max-h-[calc(100vh-12rem)]">{toc.map(section=><a key={section.id} href={`#${encodeURIComponent(section.id)}`} className={`flex min-h-11 items-center text-sm leading-6 text-[#64748b] [overflow-wrap:anywhere] hover:text-[#2b5f8f] ${section.level >= 4 ? 'pl-6' : section.level === 3 ? 'pl-3' : ''}`}>{section.label}</a>)}</nav>
           </aside>}
-          <div className="min-w-0">
-          {/<table\b/i.test(importedHtml) && <p className="mb-4 text-sm text-[#64748b] md:hidden">{t("表格可左右滑動，查看完整比較內容。")}</p>}
-          <div className="article-content imported-guide text-base leading-8 text-[#475569]" dangerouslySetInnerHTML={{__html:importedHtml}} />
-          {richBody && blocks.length > 0 && <div className="mt-6">{richBody}</div>}
-          </div>
-        </div> : styled ? richBody : <LegacyGuideBlocks blocks={blocks} />}
+          {importedHtml ? <div className="min-w-0">
+            {/<table\b/i.test(importedHtml) && <p className="mb-4 text-sm text-[#64748b] md:hidden">{t("表格可左右滑動，查看完整比較內容。")}</p>}
+            <div className="article-content imported-guide text-base leading-8 text-[#475569]" dangerouslySetInnerHTML={{__html:importedHtml}} />
+            {richBody && blocks.length > 0 && <div className="mt-6">{richBody}</div>}
+          </div> : <div className="min-w-0">
+            {richBody || <LegacyGuideBlocks blocks={blocks} headings={blockToc} />}
+          </div>}
+        </div>}
       </article>}
     </main><SiteFooter />
   </div>;

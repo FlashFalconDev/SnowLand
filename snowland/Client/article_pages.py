@@ -190,16 +190,67 @@ def _guide_blocks_text(blocks):
     return '\n\n'.join(section for section in sections if section.strip())
 
 
+def _validate_interactive_guide_blocks(layouts, blocks, published):
+    error = '常見問題或優惠碼區塊的格式不正確，請重新加入該區塊'
+    if not isinstance(layouts, dict) or len(layouts) > len(blocks):
+        raise ValueError(error)
+
+    def single_line(run, limit):
+        return 'href' not in run and len(run['text']) <= limit and all(char not in run['text'] for char in '\r\n')
+
+    seen = set()
+    for block in blocks:
+        block_id = block.get('id', '')
+        if block_id not in layouts:
+            continue
+        layout = layouts[block_id]
+        if not block_id or block_id in seen or block['type'] != 'paragraph' or not isinstance(layout, dict):
+            raise ValueError(error)
+        seen.add(block_id)
+        runs = block['runs']
+        if layout == {'type': 'coupon'}:
+            if (len(runs) != 3 or runs[1] != {'text': '\n'}
+                    or not single_line(runs[0], 128) or not single_line(runs[2], 300)):
+                raise ValueError(error)
+            if published and (not runs[0]['text'].strip() or not runs[2]['text'].strip()):
+                raise ValueError('公開前請填寫優惠碼和說明，或移除空白的優惠碼區塊')
+            continue
+        if layout.get('type') != 'faq' or set(layout) != {'type', 'answer_lengths'}:
+            raise ValueError(error)
+        lengths = layout['answer_lengths']
+        if not isinstance(lengths, list) or not 1 <= len(lengths) <= 20:
+            raise ValueError(error)
+        start = 0
+        for index, length in enumerate(lengths, 1):
+            if type(length) is not int or not 0 <= length <= len(runs):
+                raise ValueError(error)
+            end = start + 2 + length
+            if (end > len(runs) or not single_line(runs[start], 200) or runs[start + 1] != {'text': '\n'}
+                    or (index < len(lengths) and runs[end:end + 1] != [{'text': '\n\n'}])):
+                raise ValueError(error)
+            if published and (not runs[start]['text'].strip() or not _guide_runs_text(runs[start + 2:end]).strip()):
+                raise ValueError(f'公開前請填寫常見問題第 {index} 組的問題及答案，或移除該組')
+            start = end + (index < len(lengths))
+        if start != len(runs):
+            raise ValueError(error)
+    if seen != layouts.keys():
+        raise ValueError(error)
+
+
 def validate_guide_block_metadata(metadata, published):
     caption = metadata.get('cover_caption', '')
     if not isinstance(caption, str) or len(caption) > 2000:
         raise ValueError('封面圖說請填寫 2000 字內的文字')
     if 'guide_blocks' not in metadata:
+        if 'guide_interactive_blocks' in metadata:
+            raise ValueError('常見問題和優惠碼需要對應的正文區塊')
         return None
     blocks = metadata['guide_blocks']
     if not isinstance(blocks, list) or len(blocks) > 500:
         raise ValueError('文章正文區塊格式不正確')
     body = _guide_blocks_text(blocks)
+    if 'guide_interactive_blocks' in metadata:
+        _validate_interactive_guide_blocks(metadata['guide_interactive_blocks'], blocks, published)
     if published and any(block['type'] == 'image' and not block.get('src', '').strip() for block in blocks):
         raise ValueError('公開前請填寫每張圖片的網址，或移除空白圖片')
     return body

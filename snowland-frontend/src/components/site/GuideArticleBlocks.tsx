@@ -1,6 +1,7 @@
 import { createElement, Fragment } from 'react'
 import { guideRunsText, safeGuideUrl } from '../../utils/guideArticleBlocks'
 import type { GuideBlock, GuideList, GuideRun } from '../../utils/guideArticleBlocks'
+import { GuideCoupon, GuideFaq } from './guideArticleBlocksInteractive'
 import './guideArticleBlocks.css'
 
 export function GuideInline({ runs }: { runs: GuideRun[] }) {
@@ -44,7 +45,13 @@ export function GuideCover({ url, title, caption }: { url: string; title: string
   </figure>
 }
 
-export function LegacyGuideBlocks({ blocks }: { blocks: unknown[] }) {
+type ArticleHeading = { index: number; id: string; level: number }
+
+export function LegacyGuideBlocks({ blocks, headings = [] }: {
+  blocks: unknown[]
+  headings?: ArticleHeading[]
+}) {
+  const headingsByIndex = new Map(headings.map(heading => [heading.index, heading]))
   return <div className="space-y-6 text-base leading-8 text-[#475569]">
     {blocks.map((value, index) => {
       if (!value || typeof value !== 'object') return null
@@ -52,8 +59,9 @@ export function LegacyGuideBlocks({ blocks }: { blocks: unknown[] }) {
       const text = typeof block.text === 'string' ? block.text : ''
       if (block.type === 'paragraph') return <p key={index} className="whitespace-pre-line">{text}</p>
       if (block.type === 'heading') {
-        const Tag = block.level === 3 ? 'h3' : 'h2'
-        return <Tag key={index} className="text-xl font-semibold text-[#1f2937]">{text}</Tag>
+        const heading = headingsByIndex.get(index)
+        const Tag = heading?.level === 4 ? 'h4' : block.level === 3 ? 'h3' : 'h2'
+        return <Tag key={index} id={heading?.id} className={`text-xl font-semibold text-[#1f2937]${heading ? ' scroll-mt-24' : ''}`}>{text}</Tag>
       }
       if (block.type === 'image' && typeof block.src === 'string' && block.src) {
         const alt = typeof block.alt === 'string' ? block.alt : ''
@@ -72,18 +80,27 @@ export function LegacyGuideBlocks({ blocks }: { blocks: unknown[] }) {
   </div>
 }
 
-export default function GuideArticleBlocks({ blocks, tableLabel = '文章表格，可左右捲動', coverUrl, coverCaption }: {
+export default function GuideArticleBlocks({ blocks, headings = [], tableLabel = '文章表格，可左右捲動', coverUrl, coverCaption }: {
   blocks: GuideBlock[]
+  headings?: ArticleHeading[]
   tableLabel?: string
   coverUrl?: string
   coverCaption?: string
 }) {
+  const headingsByIndex = new Map(headings.map(heading => [heading.index, heading]))
   return <div className="guide-blocks">
-    {blocks.map(block => {
+    {blocks.map((block, index) => {
       switch (block.type) {
         case 'paragraph': return <p key={block.id}><GuideInline runs={block.runs} /></p>
         case 'highlight': return <blockquote key={block.id}><p><GuideInline runs={block.runs} /></p></blockquote>
-        case 'heading': return createElement(`h${block.level}`, { key: block.id }, <GuideInline runs={block.runs} />)
+        case 'heading': {
+          const heading = headingsByIndex.get(index)
+          return createElement(`h${block.level}`, {
+            key: heading?.id ?? block.id,
+            id: heading?.id,
+            className: heading && 'scroll-mt-24',
+          }, <GuideInline runs={block.runs} />)
+        }
         case 'list': return <ArticleList key={block.id} {...block} />
         case 'table': return <ArticleTable key={block.id} rows={block.rows} tableLabel={tableLabel} />
         case 'image': {
@@ -93,6 +110,10 @@ export default function GuideArticleBlocks({ blocks, tableLabel = '文章表格�
             {caption && <figcaption>{caption}</figcaption>}
           </figure> : null
         }
+        case 'faq': return <GuideFaq key={block.id} items={block.items.map(item => ({
+          question: item.question, answer: <GuideInline runs={item.answer} />,
+        }))} />
+        case 'coupon': return <GuideCoupon key={block.id} code={block.code} description={block.description} />
       }
     })}
   </div>

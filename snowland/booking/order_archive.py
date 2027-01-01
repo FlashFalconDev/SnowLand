@@ -350,6 +350,86 @@ def mark_archive_rows(tenant, actor, targets, digest):
     )
 
 
+PAYROLL_DRAFT_MODELS = (PayrollStatement, PayrollLine, VehicleDeduction)
+ARCHIVE_SCOPE_LABELS = frozenset(scope.label for scope in SCOPES)
+PAYROLL_DRAFT_LABELS = frozenset(model._meta.label for model in PAYROLL_DRAFT_MODELS)
+
+
+def _statement_archive_digest(tenant_id, targets):
+    return hashlib.sha256(json.dumps([tenant_id, targets], sort_keys=True).encode()).hexdigest()
+
+
+def _matches_payroll_draft(batch, statement):
+    targets = batch.targets
+    if (
+        batch.restored_at is not None or not statement.is_deleted or statement.status != 'draft'
+        or statement.published_at or statement.confirmed_at or statement.signed_at
+        or statement.deleted_at != batch.deleted_at or statement.deleted_by_id != batch.actor_id
+        or not isinstance(targets, dict) or targets.keys() != ARCHIVE_SCOPE_LABELS
+        or targets[PayrollStatement._meta.label] != [statement.pk]
+    ):
+        return False
+    for label, ids in targets.items():
+        if not isinstance(ids, list) or (label not in PAYROLL_DRAFT_LABELS and ids):
+            return False
+        if any(type(pk) is not int or pk <= 0 for pk in ids) or len(ids) != len(set(ids)):
+            return False
+    # Order, import and platform-wide archives use a separate plan digest.
+    return batch.plan_digest == _statement_archive_digest(batch.client_id, targets)
+
+
+def payroll_draft_restore_batches(tenant_id, statements, *, lock=False):
+    """Return only intact single-statement draft archives, keyed by statement id."""
+    statements = {row.pk: row for row in statements if row.is_deleted and row.deleted_at and row.status == 'draft'}
+    if not statements:
+        return {}
+    dates = {row.deleted_at for row in statements.values()}
+    batches = TenantOrderArchiveBatch.objects.filter(client_id=tenant_id, deleted_at__in=dates, restored_at=None)
+    if lock:
+        batches = batches.select_for_update()
+    matches, ambiguous = {}, set()
+    for batch in batches:
+        targets = batch.targets
+        ids = targets.get(PayrollStatement._meta.label) if isinstance(targets, dict) else None
+        if not isinstance(ids, list) or len(ids) != 1 or type(ids[0]) is not int:
+            continue
+        statement = statements.get(ids[0])
+        if statement is None or not _matches_payroll_draft(batch, statement):
+            continue
+        if statement.pk in matches:
+            ambiguous.add(statement.pk)
+        matches[statement.pk] = batch
+    for pk in ambiguous:
+        del matches[pk]
+    if not matches:
+        return {}
+
+    flags = Q(is_deleted=False) | Q(is_deleted=True, deleted_at__in=dates)
+    for model, links in (
+        (PayrollLine, ('booking_id', 'booking__reservation__group__campus_id',
+                       'booking__reservation__group__client_id')),
+        (VehicleDeduction, ('charge_id', 'charge__trip__campus_id', 'charge__coach_id')),
+    ):
+        member_ids = {pk: set() for pk in matches}
+        invalid = set()
+        rows = model.all_objects.filter(flags, statement_id__in=matches).values_list(
+            'statement_id', 'pk', 'is_deleted', 'deleted_at', 'deleted_by_id', *links,
+        )
+        for statement_id, pk, deleted, at, by, related_id, campus_id, owner_id in rows:
+            statement, batch = statements[statement_id], matches[statement_id]
+            if deleted and (at, by) != (batch.deleted_at, batch.actor_id):
+                continue  # An adjustment deleted separately is not part of this archive.
+            owner = tenant_id if model is PayrollLine else statement.coach_id
+            if not deleted or (related_id and (campus_id, owner_id) != (statement.campus_id, owner)):
+                invalid.add(statement_id)
+            member_ids[statement_id].add(pk)
+        matches = {
+            pk: batch for pk, batch in matches.items()
+            if pk not in invalid and member_ids[pk] == set(batch.targets[model._meta.label])
+        }
+    return matches
+
+
 def archive_statement_draft(tenant, actor, statement):
     """Archive the locked draft and the active rows written by that statement."""
     children = {
@@ -362,8 +442,7 @@ def archive_statement_draft(tenant, actor, statement):
         targets[model._meta.label] = list(model.all_objects.live().filter(
             statement=statement,
         ).order_by('pk').values_list('pk', flat=True))
-    digest = hashlib.sha256(json.dumps([tenant.pk, targets], sort_keys=True).encode()).hexdigest()
-    return mark_archive_rows(tenant, actor, targets, digest)
+    return mark_archive_rows(tenant, actor, targets, _statement_archive_digest(tenant.pk, targets))
 
 
 def archive_failed_order(tenant, actor, group):
@@ -421,13 +500,7 @@ def check_restore_conflicts(tenant, targets):
     if conflicts:
         raise ArchiveError('；'.join(sorted(conflicts)))
 
-    payroll = PayrollStatement.all_objects.filter(pk__in=targets[PayrollStatement._meta.label])
-    for statement in payroll:
-        if PayrollStatement.all_objects.live().filter(
-            coach_id=statement.coach_id, campus_id=statement.campus_id,
-            period_start__lte=statement.period_end, period_end__gte=statement.period_start,
-        ).exists():
-            raise ArchiveError('薪資單的教練、校區及日期與有效期間重疊，無法還原')
+    _check_payroll_restore_overlap(PayrollStatement.all_objects.filter(pk__in=targets[PayrollStatement._meta.label]))
 
     # The unconditional keys remain occupied while archived. Validate the
     # business keys explicitly before restoring the corresponding statements.
@@ -442,29 +515,55 @@ def check_restore_conflicts(tenant, targets):
                 raise ArchiveError(f'{model._meta.label} 的既有唯一鍵與有效紀錄衝突')
 
 
-def restore_archive(tenant, batch, actor):
+def _check_payroll_restore_overlap(statements):
+    for statement in statements:
+        if PayrollStatement.all_objects.live().filter(
+            coach_id=statement.coach_id, campus_id=statement.campus_id,
+            period_start__lte=statement.period_end, period_end__gte=statement.period_start,
+        ).exists():
+            raise ArchiveError('薪資單的教練、校區及日期與有效期間重疊，無法還原')
+
+
+def restore_archive(tenant, batch, actor, *, payroll_draft=None):
     if batch.restored_at is not None:
         raise ArchiveError('該批次已還原')
-    for scope in SCOPES:
+    scopes = SCOPES
+    if payroll_draft is not None:
+        if not _matches_payroll_draft(batch, payroll_draft) or batch.client_id != tenant.pk:
+            raise ArchiveError('不是可從薪資頁還原的單張草稿封存')
+        scopes = tuple(scope for scope in SCOPES if scope.label in PAYROLL_DRAFT_LABELS)
+    for scope in scopes:
         ids = batch.targets.get(scope.label, [])
         rows = scope.valid_rows(tenant).filter(
             pk__in=ids, is_deleted=True, deleted_at=batch.deleted_at, deleted_by_id=batch.actor_id,
         )
+        if payroll_draft is not None and scope.model is not PayrollStatement:
+            rows = rows.filter(statement_id=payroll_draft.pk)
         if rows.count() != len(ids):
             if scope.model is Payment:
                 # A replacement can reuse the archived receipt. Report that
                 # relationship before returning the generic membership error.
                 check_restore_conflicts(tenant, batch.targets)
             raise ArchiveError(f'{scope.label} 的歸戶、旗標或批次資料已變動')
-    check_restore_conflicts(tenant, batch.targets)
-    for scope in SCOPES:
+    if payroll_draft is None:
+        check_restore_conflicts(tenant, batch.targets)
+    else:
+        _check_payroll_restore_overlap((payroll_draft,))
+    for scope in scopes:
         ids = batch.targets[scope.label]
         scope.rows().filter(pk__in=ids).update(is_deleted=False, deleted_at=None, deleted_by=None)
-    for scope in SCOPES:
+    for scope in scopes:
         ids = batch.targets[scope.label]
-        if scope.rows().live().filter(pk__in=ids).count() != len(ids):
+        rows = scope.rows().filter(pk__in=ids)
+        if payroll_draft is not None and scope.model is PayrollLine:
+            # A booked lesson can be removed after archival. Recalculation replaces its derived line.
+            rows = rows.filter(is_deleted=False)
+        else:
+            rows = rows.live()
+        if rows.count() != len(ids):
             raise ArchiveError(f'{scope.label} 仍關聯到其他批次的已刪資料')
-    reconcile_archive(tenant)
+    if payroll_draft is None:
+        reconcile_archive(tenant)
     batch.restored_at = timezone.now()
     batch.restored_by = actor
     batch.save(update_fields=['restored_at', 'restored_by'])

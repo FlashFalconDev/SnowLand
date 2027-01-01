@@ -25,7 +25,7 @@ from .pre_course_questions import required_answers_complete, validate_answers
 
 
 PENDING_KEY = 'insurance_sync_pending'
-# Counts the copies written into a place, so a draft opened before one cannot overwrite it.
+# Advances on cross-course copies and compatible saves from old pages after a copy.
 FORM_VERSION_KEY = 'insurance_form_version'
 STALE_FORM = '保險資料已由同訂單的其他課程更新，請重新載入後再填寫'
 INACTIVE_STATUSES = ('cancelled', 'deleted', 'completed')
