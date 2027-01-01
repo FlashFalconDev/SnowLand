@@ -62,13 +62,6 @@ def assistance_service_date(lesson_date, slot):
     return lesson_date - timedelta(days=1) if slot and slot.day_type == 'previous_day' else lesson_date
 
 
-def split_assistance_rate_date(lesson_date, slot, period_start):
-    if period_start.replace(day=1) <= lesson_date < period_start:
-        # Keep the existing rate when the split charge carries across periods within the same month.
-        return lesson_date
-    return assistance_service_date(lesson_date, slot)
-
-
 def award_line_details(booking, kind, *, dated, service_lesson_date=None, assistance_slot=None):
     description = '指定教練費' if kind == 'specified' else '裝備協助'
     if not dated:

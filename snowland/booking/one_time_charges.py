@@ -489,7 +489,7 @@ def select_owned_charges(sources, claimed, visible, coach, *, period_candidates=
 def validate_charge_publication(statement):
     from Coach.models import PayrollLine
     from Coach.payroll import _money, pay_rules_by_date
-    from Coach.payroll_awards import split_assistance_rate_date
+    from Coach.payroll_awards import assistance_service_date
 
     lines = list(statement.lines.filter(line_type__in=CHARGE_KINDS).select_related(
         'booking__reservation__equipment_assistance_time_slot',
@@ -542,8 +542,8 @@ def validate_charge_publication(statement):
         service_lesson = entry.get('service_booking', row)
         rate_date = service_lesson.date
         if line.line_type == 'assistance':
-            rate_date = split_assistance_rate_date(
-                rate_date, line.booking.reservation.equipment_assistance_time_slot, statement.period_start,
+            rate_date = assistance_service_date(
+                rate_date, line.booking.reservation.equipment_assistance_time_slot,
             )
         lessons[line.pk] = (service_lesson, rate_date)
     rules = pay_rules_by_date(lessons.values(), statement.coach)
