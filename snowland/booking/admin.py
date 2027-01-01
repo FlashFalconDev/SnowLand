@@ -171,9 +171,9 @@ def _saved_field_names(model, form):
 
 
 def _settle_admin_substitution_notices(group, changed_rows):
-    from API.split_coach_substitution import ACCEPTED_SUBSTITUTION_STATUSES, settle_waiting_substitution_notices
+    from API.split_coach_substitution import settle_waiting_substitution_notices
 
-    if any('status' in fields and row.status in ACCEPTED_SUBSTITUTION_STATUSES for row, fields in changed_rows):
+    if any({'status', 'preferred_coach'}.intersection(fields) for _, fields in changed_rows):
         settle_waiting_substitution_notices(group)
 
 
@@ -187,10 +187,10 @@ def _require_unlocked_payroll(**lesson_scope):
 class CoachAssignmentForm(RenderedValueGuardForm):
     def clean_status(self):
         status = self.cleaned_data['status']
-        if self.instance.pk and status != 'completed' and 'status' in self.changed_data:
-            # Payroll calculation, publication, and withdrawal share this tenant lock.
+        if self.instance.pk and 'status' in self.changed_data:
+            # Payroll and the notice recheck share the tenant and order locks.
             lock_reservations([self.instance])
-            if Reservation.all_objects.filter(pk=self.instance.pk, status='completed').exists():
+            if status != 'completed' and Reservation.all_objects.filter(pk=self.instance.pk, status='completed').exists():
                 _require_unlocked_payroll(booking__reservation_id=self.instance.pk)
         return status
 

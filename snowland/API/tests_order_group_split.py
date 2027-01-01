@@ -647,7 +647,7 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assertEqual(result.status_code, 200, result.data)
         return Reservation.objects.get(pk=result.data['data']['new_reservation_id'])
 
-    def amend(self, reservation, *, add_lesson=False, remove=(), expected_status=201, **changes):
+    def amendment_confirmation(self, reservation, *, add_lesson=False, remove=(), notify_customer=False, **changes):
         reservation.refresh_from_db()
         lessons = list(reservation.bookings.live().order_by('date', 'start_time'))
         courses = [{'booking_id': row.pk, 'template_id': row.course_template_id or reservation.course_template_id,
@@ -672,10 +672,14 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         draft = {'changes': [{**change, **changes}]}
         preview = self.api.post(self.url + 'amendment-quote/', draft, format='json')
         self.assertEqual(preview.status_code, 200, preview.data)
-        result = self.api.post(self.url + 'amendment-confirm/', {
+        return {
             **draft, 'quote_token': preview.data['data']['quote_token'], 'request_key': str(uuid4()),
-            'reason': 'QA change', 'confirmed': True, 'notify_customer': False,
-        }, format='json')
+            'reason': 'QA change', 'confirmed': True, 'notify_customer': notify_customer,
+        }
+
+    def amend(self, reservation, *, expected_status=201, **changes):
+        result = self.api.post(self.url + 'amendment-confirm/', self.amendment_confirmation(reservation, **changes),
+                               format='json')
         self.assertEqual(result.status_code, expected_status, result.data)
         return result
 
@@ -1526,7 +1530,7 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
             self.assertIn(f'{day} 10:30–14:30', body)
             self.assertNotIn(str(self.second.date), body)
 
-    def test_django_admin_scheduling_releases_held_notice(self):
+    def save_substitute_in_django_admin(self, reservation, *, inline, **changes):
         def form_data(form):
             data = {}
             for field in form:
@@ -1538,6 +1542,21 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
                     data[field.html_initial_name] = value
             return data
 
+        route = 'booking_reservationgroup' if inline else 'booking_reservation'
+        url = reverse(f'admin:{route}_change', args=[self.group.pk if inline else reservation.pk])
+        page = self.client.get(url)
+        self.assertEqual(page.status_code, 200)
+        data = form_data(page.context['adminform'].form)
+        if inline:
+            formset = page.context['inline_admin_formsets'][0].formset
+            for form in [formset.management_form, *formset.forms]:
+                data.update(form_data(form))
+            target = next(form for form in formset.forms if form.instance.pk == reservation.pk)
+            changes = {target.add_prefix(field): value for field, value in changes.items()}
+        response = self.client.post(url, {**data, **changes, '_save': '1'})
+        self.assertEqual(response.status_code, 302, response.context and response.context['errors'])
+
+    def test_django_admin_scheduling_releases_held_notice(self):
         self.client.force_login(User.objects.create_superuser('qa-schedule-substitute'))
         for inline in (False, True):
             with self.subTest(inline=inline), transaction.atomic():
@@ -1547,24 +1566,10 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
                 moved.refresh_from_db()
                 self.assertEqual(moved.status, 'pending_coach_confirmation')
                 self.assertTrue(delivery.payload['substitution_notice']['waiting_for_acceptance'])
-                route = 'booking_reservationgroup' if inline else 'booking_reservation'
-                url = reverse(f'admin:{route}_change', args=[self.group.pk if inline else moved.pk])
-                page = self.client.get(url)
-                self.assertEqual(page.status_code, 200)
-                data = form_data(page.context['adminform'].form)
-                status_field = 'status'
-                if inline:
-                    formset = page.context['inline_admin_formsets'][0].formset
-                    for form in [formset.management_form, *formset.forms]:
-                        data.update(form_data(form))
-                    target = next(form for form in formset.forms if form.instance.pk == moved.pk)
-                    status_field = target.add_prefix('status')
-                data.update({status_field: 'manually_assigned', '_save': '1'})
 
                 with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
                     with self.captureOnCommitCallbacks(execute=True):
-                        response = self.client.post(url, data)
-                        self.assertEqual(response.status_code, 302, response.context and response.context['errors'])
+                        self.save_substitute_in_django_admin(moved, inline=inline, status='manually_assigned')
                 moved.refresh_from_db()
                 self.assertEqual((moved.preferred_coach_id, moved.status), (self.beta.pk, 'manually_assigned'))
                 delivery.refresh_from_db()
@@ -1573,6 +1578,71 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
                 self.assertEqual(transport.call_args.args[2], self.actor.email)
                 self.assertEqual(NotificationDelivery.objects.filter(payload__in_app_mirror_of=delivery.pk).count(), 1)
                 transaction.set_rollback(True)
+
+    def test_django_admin_cancels_held_notice_after_status_or_coach_changes(self):
+        self.client.force_login(User.objects.create_superuser('qa-cancel-substitute'))
+        for inline in (False, True):
+            for changes in ({'status': 'cancelled'}, {'status': 'manual_assignment_needed'},
+                            {'preferred_coach': self.alpha.pk}):
+                with self.subTest(inline=inline, changes=changes), transaction.atomic():
+                    self.set_fees()
+                    moved = self.split(self.second)
+                    _, delivery = self.hold_customer_substitution_notice([moved])
+                    with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
+                        with self.captureOnCommitCallbacks(execute=True):
+                            self.save_substitute_in_django_admin(moved, inline=inline, **changes)
+                        transport.assert_not_called()
+                    self.assert_replaced_coach_notice_cancelled(moved, delivery)
+                    transaction.set_rollback(True)
+
+    def test_substitute_notice_does_not_claim_amendment_payment_is_unchanged(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        Reservation.objects.filter(pk=moved.pk).update(
+            discount_amount=1000, total_fee=moved.total_fee - 1000,
+            payment_amount=moved.payment_amount - 1000,
+        )
+        Payment.objects.filter(pk=self.payment.pk).update(DataJSON={'amount': 31000})
+        _, delivery = self.hold_customer_substitution_notice([moved])
+        Coach.objects.filter(pk=self.beta.pk).update(availability_status='active')
+
+        with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
+            with self.captureOnCommitCallbacks(execute=True):
+                result = self.amend(moved, discount_amount=0, notify_customer=True, courses=[{
+                    'booking_id': self.second.pk, 'template_id': self.template.pk,
+                    'date': str(self.second.date + timedelta(days=8)), 'start_time': '09:00', 'end_time': '13:00',
+                }])
+        self.assertEqual(result.data['data']['balance_amount'], 2000)
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.status, 'sent')
+        self.assertEqual(transport.call_count, 2)
+        email_body = next(call.args[1] for call in transport.call_args_list if call.args[0] == delivery.template.subject)
+        inbox = NotificationDelivery.objects.get(payload__in_app_mirror_of=delivery.pk)
+        for body in (email_body, inbox.payload['in_app_body']):
+            self.assertIn('更換代班教練不影響費用；訂單金額與付款狀態請登入訂單查看。', body)
+            self.assertNotIn('應付與付款不變', body)
+
+    def test_amendment_reports_cancelling_held_notice_to_staff(self):
+        self.set_fees()
+        moved = self.split(self.second)
+        _, delivery = self.hold_customer_substitution_notice([moved])
+        changes = {'replacement_coach_id': self.alpha.pk, 'courses': [{
+            'booking_id': self.second.pk, 'template_id': self.template.pk,
+            'date': str(self.second.date + timedelta(days=8)), 'start_time': '09:00', 'end_time': '13:00',
+        }]}
+        warning = '原本的代班通知已取消，需要的話請自行通知客人'
+        payload = self.amendment_confirmation(moved, **changes)
+        url = self.url + 'amendment-confirm/'
+
+        result = self.api.post(url, payload, format='json')
+        self.assertEqual(result.status_code, 201, result.data)
+        self.assert_replaced_coach_notice_cancelled(moved, delivery)
+        self.assertIn(warning, result.data['data']['notice'])
+        repeated = self.api.post(url, payload, format='json')
+        self.assertEqual(repeated.status_code, 200, repeated.data)
+        self.assertIn(warning, repeated.data['data']['notice'])
+        next_course = {**changes['courses'][0], 'date': str(self.second.date + timedelta(days=9))}
+        self.assertNotIn(warning, self.amend(moved, courses=[next_course]).data['data']['notice'])
 
     def test_held_customer_notice_is_reported_in_order_and_delivery_views(self):
         moved = self.split(self.second)
