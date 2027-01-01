@@ -28,6 +28,7 @@ from booking.lesson_coach_fees import OVERRIDE_MODES as LESSON_FEE_MODES
 from booking.split_history import SPLIT_AMENDMENT_MESSAGE, changes_split_purchase, has_paid_assistance, was_manually_split
 from .admin_permissions import can_negotiate_resort_difference
 from .manual_notifications import NotificationConflict
+from .original_equipment_coverage import COVERAGE, coverage_available, coverage_block_reason, covered_lesson, covered_lessons
 from .order_amendment_coach_conflicts import (
     AmendmentCoachConflict, coach_interval_conflicts, course_slot, lesson_conflict,
 )
@@ -135,6 +136,20 @@ class OriginalCoachFeeInput(StrictInput):
         return super().to_internal_value(data)
 
 
+class OriginalEquipmentCoverageInput(StrictInput):
+    booking_id = WholeNumber(min_value=1)
+    slot_id = WholeNumber(min_value=1)
+    reference = serializers.CharField(max_length=250)
+    reason = serializers.CharField(max_length=1000)
+
+    def to_internal_value(self, data):
+        if isinstance(data, dict):
+            for field in ('reference', 'reason'):
+                if field in data and not isinstance(data[field], str):
+                    raise serializers.ValidationError({field: '請填寫原單憑據與核對理由'})
+        return super().to_internal_value(data)
+
+
 class AmendmentItemInput(StrictInput):
     reservation_id=WholeNumber(min_value=1)
     resort_id=WholeNumber(min_value=1,required=False)
@@ -149,6 +164,7 @@ class AmendmentItemInput(StrictInput):
     replacement_coach_id=WholeNumber(min_value=1,required=False)
     reprice_coach_fee=serializers.BooleanField(required=False)
     original_coach_fee = OriginalCoachFeeInput(required=False)
+    original_equipment_coverage = OriginalEquipmentCoverageInput(required=False)
     discount_amount=WholeNumber(min_value=0,required=False)
     retained_member_ids=serializers.ListField(child=WholeNumber(min_value=1),required=False,allow_empty=True)
     ability_level_counts=serializers.DictField(child=WholeNumber(min_value=0),required=False)
@@ -169,7 +185,8 @@ def require_amendment_fee_permissions(request, data):
         from .admin_views import _is_headquarters
         if not (_is_headquarters(request) and can_negotiate_resort_difference(request.user, request.tenant)):
             raise PermissionDenied('逐堂指定費須由具「修改與排課」及「對帳與差額」權限的總部人員調整')
-    for field, label in (('negotiated_difference', '手動協商差額'), ('original_coach_fee', '補登原指定費')):
+    for field, label in (('negotiated_difference', '手動協商差額'), ('original_coach_fee', '補登原指定費'),
+                         (COVERAGE, '核對原加購已含裝備協助')):
         if any(isinstance(change, dict) and field in change for change in changes):
             if not can_negotiate_resort_difference(request.user, request.tenant):
                 raise PermissionDenied(f'{label}需要「修改與排課」及「對帳與差額」權限')
@@ -221,7 +238,7 @@ def split_purchase_locked(group):
 
 
 def validate_split_amendment(group, changes, reservations):
-    if any(changes_split_purchase(change, reservations[change['reservation_id']])
+    if any(COVERAGE in change or changes_split_purchase(change, reservations[change['reservation_id']])
            for change in changes if change['reservation_id'] in reservations
            ) and split_purchase_locked(group):
         raise NotificationConflict(SPLIT_AMENDMENT_MESSAGE)
@@ -722,7 +739,7 @@ def _quote_item(group,reservation,change, *, actor=None, imported=False, reconci
         }
         if (not preserve_agreed_price or not same_course_basis or schedule_changed or coach_changed
                 or equipment_changed or discount != old_discount or supplement is not None
-                or change.get('reprice_coach_fee')
+                or change.get('reprice_coach_fee') or COVERAGE in change
                 or (member_ids is not None and sorted(member_ids) != sorted(reservation.members.live().values_list('pk', flat=True)))
                 or (levels is not None and {key: value for key, value in levels.items() if value}
                     != {key: value for key, value in original_levels.items() if value})):
@@ -762,16 +779,43 @@ def _quote_item(group,reservation,change, *, actor=None, imported=False, reconci
     reprice_designation = coach_changed and change.get('reprice_coach_fee') and not fee_review_blocker
     price_mode='standard'
     coach_fee_change=None
-    assistance_included = (equipment == 'purchaseAssistanceTime'
-                           and _assistance_fee_included(reservation, existing.values(), imported))
-    addon_already_included = assistance_included
+    coverage = change.get(COVERAGE)
+    covered = covered_lessons(existing.values())
+    previous_coverage = covered_lesson(existing.values(), addon_fee)
+    anchor = coverage['booking_id'] if coverage else previous_coverage
+    service_index = 0
+    if coverage:
+        if not coverage_available(reservation, imported):
+            _fail('只有已記錄原加購金額的匯入訂單可標記。')
+        if blocker := coverage_block_reason(group, reservation, existing.values()):
+            _fail(blocker)
+        if _assistance_fee_included(reservation, existing.values(), imported):
+            _fail('原訂單已辨認此服務含在加購金額內。')
+        if (moving or discount != old_discount or equipment != 'purchaseAssistanceTime'
+                or coverage['slot_id'] != slot_id or anchor not in existing):
+            _fail('請選擇此雪場的原堂次及裝備協助時段，並保留原折扣。')
+        recorded_addons = {booking.pk for booking in existing.values() if (booking.fee_snapshot or {}).get('addon')}
+        if recorded_addons and recorded_addons != {anchor}:
+            _fail('原加購已記在其他堂次，請核對原堂次與憑據。')
+    if anchor is not None:
+        matching = next((index for index, course in enumerate(courses) if course['booking_id'] == anchor), None)
+        if matching is None and equipment == 'purchaseAssistanceTime' and not moving:
+            _fail('不能直接移除原加購對應的堂次。請先退協助、拿掉那堂、再改標另一堂，分三次儲存。')
+        if matching is not None:
+            service_index = matching
+    automatic_inclusion = not covered and _assistance_fee_included(reservation, existing.values(), imported)
+    assistance_included = equipment == 'purchaseAssistanceTime' and (
+        coverage is not None or previous_coverage is not None or automatic_inclusion
+    )
+    addon_already_included = bool(equipment == 'purchaseAssistanceTime' and (automatic_inclusion or coverage))
     priced_equipment = None if assistance_included else equipment
     equipment_slot_id = slot_id
     equipment_slot_label = reservation.equipment_assistance_time_label
-    if not preserve_agreed_price or equipment_changed or schedule_changed:
+    if coverage or not preserve_agreed_price or equipment_changed or schedule_changed:
         try:
             equipment_slot, equipment_slot_label = resolve_equipment_assistance_time_slot(resort,equipment,slot_id,
-                duration_hours=templates[0].duration_hours,session_start_time=courses[0]['start_time'],course_template_id=templates[0].pk)
+                duration_hours=templates[service_index].duration_hours,
+                session_start_time=courses[service_index]['start_time'],course_template_id=templates[service_index].pk)
             equipment_slot_id = equipment_slot.pk if equipment_slot else None
         except ValueError:_fail('請選擇適用於新課程、雪場與時段的裝備協助時間')
     resort_change = None
@@ -839,8 +883,8 @@ def _quote_item(group,reservation,change, *, actor=None, imported=False, reconci
         purchased = equipment == 'purchaseAssistanceTime'
         if assistance_included:
             pass  # Imported total already includes the assistance fee (addon_fee); do not charge it twice.
-        elif purchased and reservation.equipment != 'purchaseAssistanceTime':
-            _configured_addons(resort, None, templates[0], people, equipment, preserve_coach_fee=True)
+        elif purchased and (reservation.equipment != 'purchaseAssistanceTime' or covered):
+            _configured_addons(resort, None, templates[service_index], people, equipment, preserve_coach_fee=True)
             equipment_fee = int(ResortFee.get_equipment_fee(resort, people))
         elif not purchased and reservation.equipment == 'purchaseAssistanceTime':
             equipment_fee = 0
@@ -951,6 +995,7 @@ def _quote_item(group,reservation,change, *, actor=None, imported=False, reconci
         'language_fee':language_fee,'equipment_fee':equipment_fee,'discount_amount':discount,'previous_amount':reservation.payment_amount,
         'new_amount':new_amount,'price_basis_changed':moving or dates_changed or not same_price_basis or (coach_changed and not preserve_agreed_price),
         'price_mode':price_mode,'coach_fee_change':coach_fee_change,'addon_already_included':addon_already_included,
+        **({COVERAGE: {**coverage, 'reservation_id': reservation.pk, 'addon_fee': addon_fee}} if coverage else {}),
         # Inputs of the itemised breakdown. previous_fees is the recorded split a repriced designation starts from.
         'previous_fees': {
             'course': reservation.course_fee - original_coach_shift,
@@ -1023,6 +1068,7 @@ def amendment_editor_options(group, actor=None, *, show_lesson_fees=False):
     result=[]
     split = was_manually_split(group)
     imported = _was_imported(group)
+    can_mark_coverage = bool(not split and actor and imported and can_negotiate_resort_difference(actor, group.client))
     now=timezone.localtime()
     blocked_move = move_block_reason(group)
     for reservation in group.reservations.live().select_related(
@@ -1041,6 +1087,11 @@ def amendment_editor_options(group, actor=None, *, show_lesson_fees=False):
                                     **_editor_resort_settings(group, reservation, resort, candidates)})
         courses = []
         recorded = recorded_lesson_fees(reservation, bookings, imported=imported) if show_lesson_fees else None
+        coverage_option = {}
+        if can_mark_coverage and not blocked and coverage_available(reservation, imported):
+            coverage_blocked = coverage_block_reason(group, reservation, bookings)
+            if coverage_blocked or not _assistance_fee_included(reservation, bookings, imported):
+                coverage_option['original_equipment_coverage_option'] = {'blocked_reason': coverage_blocked}
         for booking in bookings:
             template = booking.course_template or reservation.course_template
             category = template.course_type.category if template else None
@@ -1068,6 +1119,7 @@ def amendment_editor_options(group, actor=None, *, show_lesson_fees=False):
             'discount_amount':reservation.discount_amount,'ability_level_counts':reservation.ability_level_counts or {reservation.max_ability_level or 'no_exp':reservation.number_of_people},
             'members':[{'id':member.pk,'name':member.display_name} for member in reservation.members.live().all()],
             'courses': courses,
+            **coverage_option,
             **source_options(group, reservation, actor),
             **_editor_resort_settings(group, reservation, reservation.resort, templates)})
     return {'items':result, **({'split_purchase_blocked_reason': SPLIT_AMENDMENT_MESSAGE} if split else {})}

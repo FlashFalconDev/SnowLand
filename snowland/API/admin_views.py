@@ -2492,6 +2492,7 @@ class OrderAdminViewSet(ModelViewSet):
     @action(detail=True,methods=['post'],url_path='amendment-confirm')
     def amendment_confirm(self,request,*args,**kwargs):
         from rest_framework.authentication import SessionAuthentication
+        from .admin_permissions import can_negotiate_resort_difference
         from .order_amendment_commit import AmendmentConfirmInput, amendment_summary, confirm_order_amendment
         from .order_amendments import require_amendment_fee_permissions
         SessionAuthentication().enforce_csrf(request)
@@ -2509,7 +2510,8 @@ class OrderAdminViewSet(ModelViewSet):
         from booking.amendment_notifications import deliver_amendment_notice
         deliver_amendment_notice(row)
         from .fee_backfill_mask import can_view_fee_backfill
-        result = amendment_summary(row, duplicate, can_view_fee_backfill(request.user, request.tenant))
+        result = amendment_summary(row, duplicate, can_view_fee_backfill(request.user, request.tenant),
+            include_equipment_coverage=can_negotiate_resort_difference(request.user, request.tenant))
         result['order'] = self.retrieve(request, *args, **kwargs).data['data']
         return Response({'code':200,'msg':'訂單修改已保存；差額另行處理，尚未收款或退款','data':result},status=200 if duplicate else 201)
 
@@ -3123,7 +3125,7 @@ class OrderAdminViewSet(ModelViewSet):
 
     @action(detail=True, methods=['get'], url_path='revisions')
     def revision_history(self, request, *args, **kwargs):
-        revisions = self.get_object().revisions.select_related('created_by').all()
+        revisions = self.get_object().revisions.select_related('created_by', 'amendment').all()
         return wrap_list(revisions, OrderRevisionAdminSerializer, request)
 
     @action(detail=True, methods=['post'], url_path='class-group-link')

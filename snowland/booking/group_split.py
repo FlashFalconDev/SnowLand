@@ -99,6 +99,11 @@ def plan_split_finances(reservation, retained, moved, data, *, imported=False, b
     default_equipment = default_addon if equipment and bundled_equipment else None
     from .one_time_charges import NO_EQUIPMENT, recorded_equipment
     known_services = recorded_equipment(bookings)
+    covered_addons = [(pk, entry['included_addon']) for pk, entry in known_services if entry.get('included_addon')]
+    recorded_coverage = len(covered_addons) == 1 and covered_addons[0][1] == addon_amount
+    if recorded_coverage:
+        default_addon = covered_addons[0][0]
+        addon_id = data.get('addon_booking_id') or default_addon
     equipment_id = data.get('equipment_booking_id') or default_equipment
     if known_services:
         equipment_id = None
@@ -141,6 +146,8 @@ def plan_split_finances(reservation, retained, moved, data, *, imported=False, b
         blockers['addon_allocation_required'] = '請先核對原加購項目，再於本視窗選擇一次性加購歸屬的堂次。'
     if bundled_equipment and equipment_id and addon_id and equipment_id != addon_id:
         blockers['bundled_equipment'] = '原加購已含裝備協助，請把裝備與加購指定給同一堂。'
+    if covered_addons and (not recorded_coverage or addon_id != default_addon):
+        blockers['bundled_equipment'] = '原加購已含裝備協助，請保留已核對的堂次；多筆來源須先核對。'
     if needs_addon_reference and not reference:
         blockers['allocation_reference_required'] = '請在本視窗填寫核對依據（原加購的內部憑證參考）。'
     if set(unknown) - coach_fees.keys() or (unknown and not reference):

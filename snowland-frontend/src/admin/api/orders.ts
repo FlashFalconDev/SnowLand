@@ -125,6 +125,7 @@ type OrderAdjustmentDetails = WaiverDetails | NegotiatedResortDetails | (Partial
 
 export interface OrderRevisionSnapshot {
   order_number?: string
+  original_equipment_coverages?: Pick<OriginalEquipmentCoverage, 'booking_id' | 'reference' | 'reason'>[]
   test_override_reasons?: Pick<OrderTestStatusBlockReason, 'code' | 'label'>[]
   reservations?: {
     id: number
@@ -577,6 +578,12 @@ export interface OriginalCoachFeeSplit extends OriginalCoachFeeInput {
   course_fee: number
   lessons: { booking_id: number; course_fee: number; coach_fee: number }[]
 }
+export interface OriginalEquipmentCoverage {
+  booking_id: number
+  slot_id: number
+  reference: string
+  reason: string
+}
 export interface OrderAmendmentItem {
   reservation_id: number
   resort_id?: number
@@ -589,6 +596,7 @@ export interface OrderAmendmentItem {
   is_preferred_coach?: boolean; preferred_coach_id?: number | null
   reprice_coach_fee?: boolean
   original_coach_fee?: OriginalCoachFeeInput
+  original_equipment_coverage?: OriginalEquipmentCoverage
   replacement_coach_id?: number
   discount_amount?: number
   retained_member_ids?: number[]
@@ -649,6 +657,7 @@ export interface OrderAmendmentQuote {
     price_mode: 'standard' | 'preserve' | 'coach_fee' | 'addon_fees'
     coach_fee_change: { previous_fee: number; new_fee: number; difference_amount: number } | null
     original_coach_fee?: OriginalCoachFeeSplit
+    original_equipment_coverage?: OriginalEquipmentCoverage & { reservation_id: number; addon_fee: number }
     fee_review_blocker?: string
     participant_review_required: boolean; discount_changed: boolean
     waiver_resign_count: number; insurance_recheck_count: number
@@ -688,6 +697,7 @@ interface OrderAmendmentResortSettings {
 }
 export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmendmentResortSettings {
   addon_fee: number | null
+  original_equipment_coverage_option?: { blocked_reason: string }
   coach_fee_known: boolean
   equipment_purchase_locked?: boolean
   courses: (OrderAmendmentCourse & OrderAmendmentTemplateCategory & {
@@ -742,6 +752,7 @@ export async function fetchOrderAmendmentOptions(orderId: number): Promise<Order
 export interface OrderAmendmentResult {
   order?: Order
   original_coach_fee_backfills?: OriginalCoachFeeSplit[]
+  original_equipment_coverages?: (OriginalEquipmentCoverage & { reservation_id: number; addon_fee: number })[]
   settlement?: AmendmentSettlement
   adjustment_details?: OrderAdjustmentDetails
   preserved_balances?: PreservedAmendmentBalance[]

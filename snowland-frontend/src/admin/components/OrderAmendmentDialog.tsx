@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom'
 import AmendmentNoticeStatus from '../../components/AmendmentNoticeStatus'
 import { confirmOrderAmendment, fetchOrderAmendmentOptionPrices, fetchOrderAmendmentOptions, type OrderAmendmentOptionPrices, type OrderAmendmentPriceField, previewOrderAmendment, type Order, type OrdersPage, type OrderAmendmentCoachConflict, type OrderAmendmentCourse, type OrderAmendmentEditorItem, type OrderAmendmentItem, type OrderAmendmentQuote, type OrderAmendmentResortChange, type OrderAmendmentResult, type PreservedAmendmentBalance } from '../api/orders'
 import AmendmentPriceBreakdown, { signedMoney } from './AmendmentPriceBreakdown'
+import OriginalEquipmentCoverageFields from './OriginalEquipmentCoverageFields'
 import { confirmPartialCancellation, previewPartialCancellation, type PartialCancellationQuote } from '../api/orders'
 
 const field='mt-1 min-h-11 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 disabled:opacity-50 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100'
@@ -252,8 +253,16 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     course.coach_fee_override && !course.coach_fee_override.reason?.trim())
   const quotedOriginalFee = quote?.items[0]?.original_coach_fee
   const feeReviewBlocker = quote?.items[0]?.fee_review_blocker
+  const coverageOption = canNegotiate && !target && !splitPurchaseBlock ? item?.original_equipment_coverage_option : undefined
+  const coverage = draft?.original_equipment_coverage
+  const coverageInvalid = Boolean(coverage && (
+    !coverageOption || coverageOption.blocked_reason || draft?.equipment !== 'purchaseAssistanceTime'
+    || !draft.equipment_assistance_time_slot_id || draft.discount_amount !== item?.discount_amount
+    || !coverage.booking_id || !draft.courses.some(course => course.booking_id === coverage.booking_id)
+    || !coverage.reference.trim() || !coverage.reason.trim()
+  ))
   // A tag prices one change on the saved order. With any other edit in the draft it is only an estimate.
-  const unchanged = (...except: ('coach' | 'equipment' | 'course')[]) => Boolean(item && draft && !target && !enteringOriginalFee
+  const unchanged = (...except: ('coach' | 'equipment' | 'course')[]) => Boolean(item && draft && !target && !enteringOriginalFee && !coverage
     && !hasLessonFeeOverride && draft.number_of_people === item.number_of_people && draft.language === item.language
     && draft.discount_amount === item.discount_amount && !draft.removed_booking_ids?.length
     && draft.retained_member_ids?.length === item.members.length
@@ -318,6 +327,11 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     edit({reprice_resort:mode==='reprice'})
   }
   const withFeeInputs = (change: OrderAmendmentItem): OrderAmendmentItem => {
+    if (change.original_equipment_coverage && change.equipment_assistance_time_slot_id) {
+      const mark = change.original_equipment_coverage
+      change = {...change, original_equipment_coverage: {...mark, slot_id: change.equipment_assistance_time_slot_id,
+        reference: mark.reference.trim(), reason: mark.reason.trim()}}
+    }
     if (negotiation && negotiationAmount !== null) {
       return { ...change, negotiated_difference: { amount: negotiationAmount, reason: negotiation.reason.trim() } }
     }
@@ -353,6 +367,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
       preferred_coach_id:splitPurchaseBlock?item.preferred_coach_id:keepCoach?requestedCoach:null,
       is_preferred_coach:splitPurchaseBlock?item.is_preferred_coach:Boolean(keepCoach),
       equipment_assistance_time_slot_id:destination&&!splitPurchaseBlock?null:item.equipment_assistance_time_slot_id,
+      original_equipment_coverage:undefined,
       discount_amount:item.discount_amount,
     })
   }
@@ -368,7 +383,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     edit({courses:draft.courses.filter((_,i)=>i!==index),removed_booking_ids:booking_id===null?draft.removed_booking_ids:[...(draft.removed_booking_ids||[]),booking_id]})
   }
   const preview=async(nextDraft = draft)=>{
-    if(!nextDraft||busy.current||preserveConflict||negotiationInvalid||originalFeeInvalid)return
+    if(!nextDraft||busy.current||preserveConflict||negotiationInvalid||originalFeeInvalid||coverageInvalid)return
     if(nextDraft.courses.some(course=>!course.template_id||!course.date||!course.start_time||!course.end_time)){setError('請填完每堂課的模板、日期和時間。');return}
     if(sourceSelectionIncomplete){setError('請逐一核對每堂新增課程的學員來源。');return}
     const counts=Object.values(nextDraft.ability_level_counts||{}).reduce((a,b)=>a+b,0)
@@ -383,7 +398,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     return preview({ ...draft, replacement_coach_id: id })
   }
   const confirm=async()=>{
-    if(!draft||!quote?.quote_token||negotiationInvalid||originalFeeInvalid||quote.items?.some(row=>row.coach_availability?.blocked)||!reviewed||!reason.trim()||busy.current||(requiresOperationsReview&&!operationsReviewed))return
+    if(!draft||!quote?.quote_token||negotiationInvalid||originalFeeInvalid||coverageInvalid||quote.items?.some(row=>row.coach_availability?.blocked)||!reviewed||!reason.trim()||busy.current||(requiresOperationsReview&&!operationsReviewed))return
     busy.current=true;setPending(true);setError('')
     try{
       const saved=await confirmOrderAmendment(orderId,{changes:[withFeeInputs(draft)],quote_token:quote.quote_token,request_key:key.current,reason:reason.trim(),confirmed:true,reschedule,resort_operations_reviewed:operationsReviewed,notify_customer:notifyCustomer})
@@ -451,7 +466,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
       <header className="border-b border-gray-200 px-5 py-4 dark:border-gray-700"><h2 id="amendment-title" className="text-lg font-semibold">{cancellingGroup ? '取消此組，保留其他課程' : '修改課程與試算差額'}</h2><p className="mt-1 text-xs text-gray-500 dark:text-gray-400">{cancellingGroup ? '原付款保留。確認後依試算建立待退差額。' : '先選課程 → 調整內容 → 預覽差額 → 確認保存。原付款與修改紀錄都會保留。'}</p></header>
       <div ref={content} className="space-y-5 overflow-y-auto p-4 sm:p-5">
         {quote && !result && !cancellingGroup && <AmendmentPriceBreakdown quote={quote}/>}
-        {isLoading?<p role="status">正在讀取原訂單與可用設定…</p>:loadError?<div role="alert">{errorMessage(loadError)}<button onClick={()=>refetch()} className={`${button} ml-2`}>重新載入</button></div>:result?<section role="status" className="space-y-3 rounded-lg bg-green-50 p-4 text-green-900 dark:bg-green-950 dark:text-green-100"><h3 className="font-semibold">已保存第 {result.version} 版</h3>{result.resort_changes?.map(move=><p key={move.new_id}>上課雪場：{move.previous_name} → {move.new_name}</p>)}<p>新訂單金額：{money(result.settlement?.new_total??result.new_total,result.settlement?.currency)}</p><p>{resultBalanceLabel}{resultBalance!==0&&` ${money(Math.abs(resultBalance),result.settlement?.currency)}`}</p><PreservedBalances balances={result.preserved_balances}/>{result.settlement&&<p className="text-sm">台幣計價基準 {money(result.new_total)}；沿用訂單匯率1 TWD＝{result.settlement.rate} {result.settlement.currency}。</p>}{result.original_coach_fee_backfills?.map(entry => <p key={entry.reservation_id}>已補登原指定費 {money(entry.amount)}</p>)}<p className="text-sm">{result.notice}</p><AmendmentNoticeStatus receipt={result.notification}/><p className="text-sm">會員可在訂單詳情回報差額，行政請至「差額回報與核對」處理。這裡不會自動扣款或退款。</p>
+        {isLoading?<p role="status">正在讀取原訂單與可用設定…</p>:loadError?<div role="alert">{errorMessage(loadError)}<button onClick={()=>refetch()} className={`${button} ml-2`}>重新載入</button></div>:result?<section role="status" className="space-y-3 rounded-lg bg-green-50 p-4 text-green-900 dark:bg-green-950 dark:text-green-100"><h3 className="font-semibold">已保存第 {result.version} 版</h3>{result.resort_changes?.map(move=><p key={move.new_id}>上課雪場：{move.previous_name} → {move.new_name}</p>)}<p>新訂單金額：{money(result.settlement?.new_total??result.new_total,result.settlement?.currency)}</p><p>{resultBalanceLabel}{resultBalance!==0&&` ${money(Math.abs(resultBalance),result.settlement?.currency)}`}</p><PreservedBalances balances={result.preserved_balances}/>{result.settlement&&<p className="text-sm">台幣計價基準 {money(result.new_total)}；沿用訂單匯率1 TWD＝{result.settlement.rate} {result.settlement.currency}。</p>}{Boolean(result.original_equipment_coverages?.length)&&<p>已保存原加購與裝備協助的核對紀錄。</p>}{result.original_coach_fee_backfills?.map(entry => <p key={entry.reservation_id}>已補登原指定費 {money(entry.amount)}</p>)}<p className="text-sm">{result.notice}</p><AmendmentNoticeStatus receipt={result.notification}/><p className="text-sm">會員可在訂單詳情回報差額，行政請至「差額回報與核對」處理。這裡不會自動扣款或退款。</p>
           {paymentsEntry}
         </section>:<>
           <label className="block text-sm font-medium">要修改哪一組課程？<select className={field} value={selected||''} disabled={pending||uncertain||cancellingGroup||!data?.items.some(row=>!row.blocked_reason)} onChange={event=>choose(Number(event.target.value))}><option value="">請選擇課程</option>{data?.items.map((row, index)=><option key={row.reservation_id} value={row.reservation_id} disabled={!!row.blocked_reason}>課程 #{index + 1} · {row.resort}／{row.course_type} · {row.number_of_people}人{row.blocked_reason?`（${row.blocked_reason}）`:''}</option>)}</select></label>
@@ -654,10 +669,55 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
               {!!draft.removed_booking_ids?.length&&<p role="status" className="text-sm">確認後將移除 {draft.removed_booking_ids.length} 堂原有課程。</p>}
             </div>
             {splitPurchaseBlock && <p role="status" className="rounded-lg border border-amber-400 p-3 text-sm">{splitPurchaseBlock}</p>}
-            <div className="grid gap-4 sm:grid-cols-2"><label className="text-sm">裝備服務<select className={field} value={draft.equipment||''} disabled={item.equipment_purchase_locked} onFocus={()=>!splitPurchaseBlock&&openMenu('equipment')} onMouseDown={()=>!splitPurchaseBlock&&openMenu('equipment')} onChange={event=>edit({equipment:(event.target.value||null) as OrderAmendmentItem['equipment']})}><option value="">未選擇</option><option value="ownWithoutAssistance">自備裝備、不需協助</option><option value="rentWithoutyourself">自行租借、不需協助</option><option value="assistDuringCourse">課程時間內協助</option><option value="purchaseAssistanceTime" disabled={!!splitPurchaseBlock}>加購裝備協助{item.equipment==='purchaseAssistanceTime'?'':priceTag(optionPrices?.equipment,unchanged('equipment'))}</option></select></label>{draft.equipment==='purchaseAssistanceTime'&&<label className="text-sm">裝備協助時段<select className={field} value={draft.equipment_assistance_time_slot_id||''} disabled={!!splitPurchaseBlock} onChange={event=>edit({equipment_assistance_time_slot_id:Number(event.target.value)||null})}><option value="">請選擇適用時段</option>{settings.equipment_slots.map(slot=><option key={slot.id} value={slot.id}>{slot.name}</option>)}</select></label>}<label className="text-sm">人工折抵金額<input className={field} type="text" inputMode="numeric" value={draft.discount_amount ? String(draft.discount_amount) : ''} disabled={!!target} onChange={event=>{
-              const raw = event.target.value
-              if (/^\d*$/.test(raw) && Number.isSafeInteger(Number(raw))) edit({discount_amount:Number(raw)})
-            }}/></label></div>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <label className="text-sm">裝備服務
+                <select className={field} value={draft.equipment||''} disabled={item.equipment_purchase_locked}
+                  onFocus={()=>!splitPurchaseBlock&&openMenu('equipment')}
+                  onMouseDown={()=>!splitPurchaseBlock&&openMenu('equipment')}
+                  onChange={event=>edit({
+                    equipment:(event.target.value||null) as OrderAmendmentItem['equipment'],
+                    original_equipment_coverage:event.target.value==='purchaseAssistanceTime'?coverage:undefined,
+                  })}>
+                  <option value="">未選擇</option>
+                  <option value="ownWithoutAssistance">自備裝備、不需協助</option>
+                  <option value="rentWithoutyourself">自行租借、不需協助</option>
+                  <option value="assistDuringCourse">課程時間內協助</option>
+                  <option value="purchaseAssistanceTime" disabled={!!splitPurchaseBlock}>
+                    加購裝備協助{item.equipment==='purchaseAssistanceTime'||coverage?'':priceTag(optionPrices?.equipment,unchanged('equipment'))}
+                  </option>
+                </select>
+              </label>
+              {draft.equipment==='purchaseAssistanceTime'&&<label className="text-sm">裝備協助時段
+                <select className={field} value={draft.equipment_assistance_time_slot_id||''} disabled={!!splitPurchaseBlock}
+                  onChange={event=>edit({equipment_assistance_time_slot_id:Number(event.target.value)||null})}>
+                  <option value="">請選擇適用時段</option>
+                  {settings.equipment_slots.map(slot=><option key={slot.id} value={slot.id}>{slot.name}</option>)}
+                </select>
+              </label>}
+              <label className="text-sm">人工折抵金額
+                <input className={field} type="text" inputMode="numeric" value={draft.discount_amount ? String(draft.discount_amount) : ''}
+                  disabled={!!target||Boolean(coverage)} onChange={event=>{
+                    const raw = event.target.value
+                    if (/^\d*$/.test(raw) && Number.isSafeInteger(Number(raw))) edit({discount_amount:Number(raw)})
+                  }}/>
+              </label>
+            </div>
+            {coverageOption && <OriginalEquipmentCoverageFields
+              coverage={coverage} blockedReason={coverageOption.blocked_reason} courses={draft.courses} fieldClass={field}
+              onToggle={checked=>edit(checked?{
+                equipment:'purchaseAssistanceTime',
+                original_equipment_coverage:{
+                  booking_id:draft.courses.filter(row=>row.booking_id!==null).length===1
+                    ? draft.courses.find(row=>row.booking_id!==null)?.booking_id??0 : 0,
+                  slot_id:draft.equipment_assistance_time_slot_id??0,
+                  reference:'', reason:'',
+                },
+              }:{original_equipment_coverage:undefined})}
+              onChange={change=>{if(coverage)edit({original_equipment_coverage:{...coverage,...change}})}}
+            />}
+            {coverageInvalid && <p role="alert" className="text-sm text-amber-800 dark:text-amber-200">
+              請核對原折扣、原堂次、協助時段、憑據與原因，再預覽差額。
+            </p>}
             {optionPricesFailed&&<p role="status" className="text-xs">加價金額暫時讀不到，選項改以預覽試算為準。<button type="button" className="ml-2 min-h-11 underline" onClick={()=>refetchPrices()}>重新讀取加價金額</button></p>}
             <label className="block text-sm">客人是否指定教練？
               <select className={field} value={designationSelectValue(draft)} disabled={!!splitPurchaseBlock}
@@ -763,7 +823,8 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
               <dt>指定教練費差額</dt><dd className="text-right">{coachFeeChange.difference_amount>0?'+':''}{money(coachFeeChange.difference_amount)}</dd>
             </dl>}
             {quotedAddonFee!=null&&<p className="text-sm">隨單加購 {money(quotedAddonFee)} · 本次金額不變</p>}
-            {quote.items[0]?.addon_already_included&&quotedAddonFee!=null&&<p className="text-sm text-amber-800 dark:text-amber-200">此單匯入時已含加購協助 {money(quotedAddonFee)}，本次不重複收費</p>}
+            {quote.items[0]?.original_equipment_coverage&&<p className="text-sm text-amber-800 dark:text-amber-200">原加購 {money(quote.items[0].original_equipment_coverage.addon_fee)} 已含所選裝備協助，本次不再收費。</p>}
+            {!quote.items[0]?.original_equipment_coverage&&quote.items[0]?.addon_already_included&&quotedAddonFee!=null&&<p className="text-sm text-amber-800 dark:text-amber-200">此單匯入時已含加購協助 {money(quotedAddonFee)}，本次不重複收費</p>}
             <PreservedBalances balances={quote.preserved_balances}/>
             {!!resortMoves.length&&<p className="text-xs leading-6">已付款訂單的差額另行補退。未付款訂單使用本次確認的總額。</p>}
             {!resortMoves.length&&!quote.preserved_balances&&<p className="text-xs leading-6">這是本次改價，尚未實際收退。若原單已有未結清差額，保存後會合併計算；未付款訂單直接更新應付總額。</p>}<label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" disabled={pending||uncertain||coachAvailability?.blocked} checked={reviewed} onChange={event=>setReviewed(event.target.checked)}/>已核對課程、學員、原價、新價及差額</label></section>}
@@ -780,7 +841,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
             onClick={() => previewCancellation(cancellationQuote ? refundAmount ?? undefined : undefined)}>{pending ? '處理中…' : '重新試算退費'}</button>
           <button className={`${button} border-red-600 bg-red-600 text-white`} disabled={pending || !canConfirmCancellation || !reviewed || !reason.trim()}
             onClick={saveCancellation}>{uncertain ? '以相同識別碼查詢／重試' : '確認只取消此組'}</button>
-        </> : <><button className={button} disabled={pending||!draft||uncertain||sourceSelectionIncomplete||preserveConflict||negotiationInvalid||originalFeeInvalid||missingLessonFeeReason||designatedWithoutCoach(draft)} onClick={()=>preview()}>{pending?'處理中…':'預覽差額'}</button><button className={`${button} border-violet-600 bg-violet-600 text-white`} disabled={pending||!quote?.quote_token||sourceSelectionIncomplete||negotiationInvalid||originalFeeInvalid||coachAvailability?.blocked||!reviewed||!reason.trim()||(requiresOperationsReview&&!operationsReviewed)} onClick={confirm}>{uncertain?'以相同識別碼查詢／重試':'確認保存修改'}</button></>)}
+        </> : <><button className={button} disabled={pending||!draft||uncertain||sourceSelectionIncomplete||preserveConflict||negotiationInvalid||originalFeeInvalid||coverageInvalid||missingLessonFeeReason||designatedWithoutCoach(draft)} onClick={()=>preview()}>{pending?'處理中…':'預覽差額'}</button><button className={`${button} border-violet-600 bg-violet-600 text-white`} disabled={pending||!quote?.quote_token||sourceSelectionIncomplete||negotiationInvalid||originalFeeInvalid||coverageInvalid||coachAvailability?.blocked||!reviewed||!reason.trim()||(requiresOperationsReview&&!operationsReviewed)} onClick={confirm}>{uncertain?'以相同識別碼查詢／重試':'確認保存修改'}</button></>)}
       </footer>
     </div>
   </div>
