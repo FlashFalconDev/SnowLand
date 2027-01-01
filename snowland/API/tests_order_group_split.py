@@ -149,6 +149,25 @@ class GroupSplitTests(SplitSetup, TestCase):
                     transaction.set_rollback(True)
                 self.reservation.refresh_from_db()
 
+    def test_split_of_corrected_resort_keeps_billing_origin_in_both_groups(self):
+        actual_resort = self.reservation.resort
+        for billing_resort in (None, self.other_resort):
+            with self.subTest(billing_resort=billing_resort), transaction.atomic():
+                Reservation.objects.filter(pk=self.reservation.pk).update(
+                    billing_resort=billing_resort, billing_resort_fixed=True,
+                )
+                preview = self.preview()
+                self.assertTrue(preview['can_confirm'], preview)
+                response = self.confirm(preview['preview_token'])
+                self.assertEqual(response.status_code, 200, response.data)
+                rows = self.group.reservations.live().order_by('pk')
+                self.assertEqual(rows.count(), 2)
+                for row in rows:
+                    self.assertEqual(row.resort, actual_resort)
+                    self.assertTrue(row.billing_resort_fixed)
+                    self.assertEqual(row.billing_resort, billing_resort)
+                transaction.set_rollback(True)
+
     def test_same_day_partial_cannot_be_given_different_coaches_or_confirmed(self):
         Booking.objects.filter(pk=self.third.pk).update(date=self.second.date, start_time=time(14), end_time=time(17))
         preview = self.preview()
