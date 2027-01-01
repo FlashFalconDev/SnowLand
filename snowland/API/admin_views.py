@@ -719,6 +719,34 @@ class SiteContentAdminViewSet(ModelViewSet):
         'site_tracking', 'site_structure', 'course_documents', 'checkout_policies',
     )
 
+    @action(detail=False, methods=['get'], url_path='article-image-config')
+    def article_image_config(self, request, *args, **kwargs):
+        if 'site_guides' not in self._content_permissions():
+            raise PermissionDenied('沒有攻略文章的管理權限')
+        from .article_image_storage import UPLOAD_DISABLED, article_image_bucket
+
+        enabled = bool(article_image_bucket())
+        return Response({'code': 200, 'data': {
+            'enabled': enabled,
+            'max_bytes': settings.COACH_PHOTO_MAX_BYTES,
+            'message': '' if enabled else UPLOAD_DISABLED,
+        }})
+
+    @action(detail=False, methods=['post'], url_path='upload-article-image', parser_classes=[MultiPartParser])
+    def upload_article_image(self, request, *args, **kwargs):
+        if 'site_guides' not in self._content_permissions():
+            raise PermissionDenied('沒有攻略文章的管理權限')
+        from .article_image_storage import ArticleImageUnavailable, upload_article_image
+        from .coach_photo_storage import CoachPhotoError
+
+        try:
+            url = upload_article_image(request.FILES.get('image'), tenant_id=request.tenant.pk)
+        except CoachPhotoError as exc:
+            return Response({'code': 400, 'msg': str(exc)}, status=400)
+        except ArticleImageUnavailable as exc:
+            return Response({'code': 503, 'msg': str(exc)}, status=503)
+        return Response({'code': 200, 'data': {'url': url}})
+
     @action(detail=False, methods=['get'], url_path='waiver-current')
     def waiver_current(self, request, *args, **kwargs):
         denied = _require_admin_permission(request, 'course_documents')

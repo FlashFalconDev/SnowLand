@@ -1195,7 +1195,7 @@ class SiteContentListAPI(APIView):
                 for row in data:
                     metadata = row['metadata']
                     mode = metadata.get('article_mode') or ('external' if row['link_url'] and not row['body'] else 'internal')
-                    row['metadata'] = {key:value for key,value in metadata.items() if key not in ('article','blocks','page')}
+                    row['metadata'] = {key:value for key,value in metadata.items() if key not in ('article','blocks','guide_blocks','guide_interactive_blocks','page')}
                     row['metadata']['article_mode'] = mode
                     row['body'] = ''
             elif any(isinstance(row['metadata'].get('article'),dict) for row in data):

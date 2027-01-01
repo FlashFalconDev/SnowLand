@@ -3,8 +3,18 @@ const root=path.resolve(__dirname,'..'),req=Module.createRequire(path.join(root,
 const compile=file=>ts.transpileModule(fs.readFileSync(path.join(root,file),'utf8'),{compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020,esModuleInterop:true}}).outputText
 const ctx=vm.createContext({exports:{},URL,require:name=>name==='react'?React:{}})
 vm.runInContext(compile('src/hooks/useSiteContent.js'),ctx)
-const articleHtmlCtx=vm.createContext({exports:{}})
+const guideBlocksCtx=vm.createContext({exports:{},URL})
+vm.runInContext(compile('src/utils/guideArticleBlocks.ts'),guideBlocksCtx)
+const {document, NodeFilter}=new (req('jsdom').JSDOM)().window
+const articleHtmlCtx=vm.createContext({exports:{},document,NodeFilter,require:()=>guideBlocksCtx.exports})
 vm.runInContext(compile('src/utils/guideArticleHtml.js'),articleHtmlCtx)
+const guideViewCtx=vm.createContext({exports:{},React,require:name=>{
+ if(name==='react')return React
+ if(name.includes('guideArticleBlocks.css'))return {}
+ if(name.includes('guideArticleBlocks'))return guideBlocksCtx.exports
+ throw Error(name)
+}})
+vm.runInContext(compile('src/components/site/GuideArticleBlocks.tsx'),guideViewCtx)
 const map=ctx.exports.siteContentToArticle
 const row={id:501,location_key:'guides.articles',title:'QA新文章',summary:'QA摘要',image_url:'/vite.svg',link_url:'',metadata:{category:'親子滑雪',date:'2026-10-18',article_mode:'internal',blocks:[{type:'paragraph',text:'QA完整內文'}]}}
 assert.equal(map(row).url,'/guides/articles/501','新增文章必須能點進完整內頁，不是空白連結')
@@ -13,10 +23,10 @@ assert.equal(ctx.exports.guideArticleTarget({...row,metadata:{category:'裝備�
 assert.equal(ctx.exports.guideArticleTarget({...row,metadata:{},link_url:'javascript:alert(1)'}),'')
 assert.equal(ctx.exports.guideArticleTarget({...row,metadata:{},link_url:'https://land110602.com/%e6%9e%97%e9%96%93%e9%9b%aa%e9%81%93/'}),'/guides/best-hokkaido-tree-runs')
 assert.equal(ctx.exports.guideArticleTarget({...row,metadata:{},link_url:'__proto__'}),'')
-function render(file,{items=[row],loading=false,error=null,articleId='501',category,query='',language='zh-Hant'}={}){
+function render(file,{items=[row],loading=false,error=null,articleId='501',category,query='',language='zh-Hant',props}={}){
  let stateIndex=0
  const react=file.includes('NewsPage')?{...React,useState:initial=>[stateIndex++===2?items:initial,()=>{}]}:React
- const context=vm.createContext({exports:{},require:name=>{
+ const context=vm.createContext({exports:{},React,require:name=>{
   if(name==='react')return react
   if(name.includes('contexts/SiteLocale'))return require('./helpers/site-locale-harness.cjs')(React,language)
   if(name==='react-router-dom')return{useParams:()=>({articleId,category}),useNavigate:()=>()=>{},useSearchParams:()=>[new URLSearchParams(query)]}
@@ -25,10 +35,12 @@ function render(file,{items=[row],loading=false,error=null,articleId='501',categ
   if(name.includes('useSiteContent'))return{...ctx.exports,useSiteContent:key=>({items:['guides.articles','guides.article-pages'].includes(key)?items:[],isLoading:loading,error,refetch(){}})}
   if(name.includes('/api/booking'))return{fetchSiteContent:()=>Promise.resolve([])}
   if(name.includes('guideArticleHtml'))return articleHtmlCtx.exports
+  if(name.includes('components/site/GuideArticleBlocks'))return guideViewCtx.exports
+  if(name.includes('utils/guideArticleBlocks'))return guideBlocksCtx.exports
   throw Error(name)
  }})
  vm.runInContext(compile(file),context)
- return renderToStaticMarkup(React.createElement(context.exports.default))
+ return renderToStaticMarkup(React.createElement(context.exports.default,props))
 }
 const list=render('src/pages/site/GuidesCollectionPage.jsx')
 assert.ok(list.includes('href="/guides/articles/501"'));assert.ok(list.includes('親子滑雪'))
@@ -47,6 +59,64 @@ assert.ok(render('src/pages/site/GuideArticlePage.jsx',{error:Error('qa'),items:
 assert.ok(render('src/pages/site/GuideArticlePage.jsx',{items:[]}).includes('文章不存在或已下架'))
 assert.ok(render('src/pages/site/GuideArticlePage.jsx',{items:[{...row,metadata:{...row.metadata,blocks:[{type:'paragraph',text:'<script>unsafe</script>'}]}}]}).includes('&lt;script&gt;'))
 assert.doesNotThrow(()=>render('src/pages/site/GuideArticlePage.jsx',{items:[{...row,metadata:{...row.metadata,blocks:[{type:'image',src:'/qa.svg',alt:{}}]}}]}),'舊資料的錯誤圖片說明不可造成空白頁')
+const formatted = render('src/pages/site/GuideArticlePage.jsx', { items: [{ ...row, metadata: {
+ ...row.metadata, cover_caption: '© 測試封面', guide_blocks: [
+  { id: 'lead', type: 'paragraph', runs: [{ text: '課程', bold: true }, { text: '看介紹', href: '/guides' }] },
+  { id: 'cost', type: 'table', rows: [[[ { text: '項目' } ], [ { text: '金額' } ]], [[ { text: '課程' } ], [ { text: '1,000' } ]]] },
+  { id: 'tip', type: 'highlight', runs: [{ text: '請先預約' }] },
+  { id: 'photo', type: 'image', src: '/photo.png', alt: '山景', caption: '© 測試攝影' },
+ ],
+} }] })
+assert.match(formatted, /<strong>課程<\/strong><a href="\/guides">看介紹<\/a>/)
+assert.match(formatted, /<div class="guide-blocks-table-scroll"[^>]+tabindex="0"><table><thead><tr><th scope="col">項目/)
+assert.match(formatted, /<blockquote><p>請先預約<\/p><\/blockquote>/)
+assert.match(formatted, /<figcaption>© 測試攝影<\/figcaption>/)
+assert.match(formatted, /<figcaption>© 測試封面<\/figcaption>/)
+assert.ok(!detail.includes('class="guide-blocks"'), '舊區塊記事保留舊樣式')
+assert.ok(!rich.includes('class="guide-blocks"'), '原始 HTML 記事保留舊樣式')
+for (const marker of ['<!-- editorial note -->', '<!-- editorial note --!>', '<![CDATA[editorial note]]>']) {
+ const legacy = {...row, metadata:{...row.metadata,article:{title:'原標題',html:`<h2>原文</h2>${marker}<p>後續段落</p>`}}}
+ const outputs = [render('src/pages/site/GuideArticlePage.jsx',{items:[legacy]}),
+  render('src/admin/components/GuideArticleDraftPreview.tsx',{props:{form:legacy}}),
+  render('src/pages/site/PackingChecklistPage.jsx',{items:[{...legacy,external_id:'packing-checklist'}]}),
+  render('src/pages/site/BestHokkaidoTreeRunsPage.jsx',{items:[{...legacy,external_id:'best-hokkaido-tree-runs'}]})]
+ for (const markup of outputs) {
+  assert.ok(!markup.includes('editorial note'))
+  assert.ok(markup.includes('原文')&&markup.includes('後續段落'))
+ }
+}
+function checkLegacyGuideTocUsesCleanDom() {
+ const legacyHtml = '<p title="文字 <h2>這不是標題</h2>">段落</p>'
+   + '<h2>裝備清單</h2><h3 class="old" id="existing-anchor">準備 <strong>裝備</strong></h3>'
+   + '<h4>3. 出發</h4><h2>裝備清單</h2>'
+ for (const [file, slug] of [
+  ['PackingChecklistPage.jsx', 'packing-checklist'],
+  ['BestHokkaidoTreeRunsPage.jsx', 'best-hokkaido-tree-runs'],
+ ]) {
+  const template = document.createElement('template')
+  template.innerHTML = render('src/pages/site/' + file, { items: [{
+   ...row, external_id: slug, metadata: { article: { title: '原文', html: legacyHtml } },
+  }] })
+  const root = template.content
+  const paragraph = root.querySelector('p[title]')
+  assert.equal(paragraph.getAttribute('title'), '文字 <h2>這不是標題</h2>')
+  assert.equal(paragraph.attributes.length, 1)
+  const headings = [...root.querySelectorAll('.article-content :is(h2, h3, h4)')]
+  const links = [...root.querySelectorAll('aside a[href^="#"]')]
+  assert.equal(headings.length, 4)
+  assert.equal(links.length, headings.length)
+  assert.deepEqual(links.map(link => link.textContent), ['1 裝備清單', '1.1 準備 裝備', '3. 出發', '2 裝備清單'])
+  assert.equal(headings[0].id, 'section-裝備清單')
+  assert.equal(headings[1].id, 'existing-anchor')
+  assert.equal(headings[1].querySelector('strong').textContent, '裝備')
+  assert.equal(new Set(headings.map(heading => heading.id)).size, headings.length)
+  for (const [index, link] of links.entries()) {
+   assert.equal(root.getElementById(link.getAttribute('href').slice(1)), headings[index])
+  }
+ }
+}
+checkLegacyGuideTocUsesCleanDom()
+console.log('PASS checkLegacyGuideTocUsesCleanDom: stable anchors and untouched heading-like attribute text on both routes')
 for(const language of ['en','ja']){
  const html=render('src/pages/site/GuideArticlePage.jsx',{language,items:[{...row,metadata:{...row.metadata,category:'裝備與技巧',article:{html:'<h2>QA原始章節</h2><p>QA原始內文</p><table><tr><td>QA表格</td></tr></table>'}}}]})
  assert.ok(html.includes(language==='en'?'Article contents':'記事の目次'))
