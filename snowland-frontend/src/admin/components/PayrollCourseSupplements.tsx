@@ -47,7 +47,7 @@ export default function PayrollCourseSupplements({ statementId }: { statementId:
       )}</ul>}
     </li>)}</ul>}
     {data && (data.bookings.length ? <form className="space-y-2" onSubmit={event => { event.preventDefault(); save.mutate() }}>
-      <label className="block text-sm">原期未列薪的堂次<select className={inputClass} value={booking} disabled={save.isPending} onChange={e => { setBooking(e.target.value); setAwardKeys([]) }}>
+      <label className="block text-sm">原期需補計的堂次<select className={inputClass} value={booking} disabled={save.isPending} onChange={e => { setBooking(e.target.value); setAwardKeys([]) }}>
         <option value="">選擇堂次</option>{data.bookings.map(lesson => <option key={lesson.id} value={lesson.id}>{lesson.date} {lesson.start_time.slice(0, 5)} · {lesson.name || `堂次 ${lesson.id}`} · {lesson.order_number}{lesson.fees_only ? '（只補費用）' : ''}</option>)}
       </select></label>
       {!!options.length && <fieldset className="space-y-1 rounded border border-gray-200 p-2 text-sm dark:border-gray-700">

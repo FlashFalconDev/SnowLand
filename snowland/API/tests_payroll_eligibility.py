@@ -354,6 +354,8 @@ class PayrollSupplementAwardTests(PayrollCrossPeriodSetup, TestCase):
         with self.assertRaisesMessage(ValueError, '請先登記本堂補計'):
             verify_course_supplement(**fee, award_keys=[options['specified']['key']])
         self.supplement(self.booking_1.pk)
+        self.assertEqual({row['id']: row['fees_only'] for row in supplement_choices(self.statement)},
+                         {self.booking_1.pk: True, self.booking_2.pk: False})
         self.supplement(self.booking_2.pk)
         for kind in ('specified', 'assistance'):
             left, = supplement_choices(self.statement)

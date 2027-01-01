@@ -89,8 +89,6 @@ def supplement_choices(statement):
         for booking in supplement_bookings(statement).order_by('date', 'start_time', 'pk'):
             if supplement_work_key(booking) in hours_settled:
                 by_group.setdefault(booking.reservation_id, booking)
-    for booking in available:
-        by_group.pop(booking.reservation_id, None)
     left_out = list(by_group.values())
     amounts = supplement_amounts(statement, [*available, *left_out])
     return [{
