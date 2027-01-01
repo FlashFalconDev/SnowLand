@@ -3219,19 +3219,24 @@ class StaffBookingLinkAdminSerializer(serializers.ModelSerializer):
     url = serializers.SerializerMethodField()
     is_available = serializers.BooleanField(read_only=True)
     can_edit = serializers.SerializerMethodField()
+    has_lesson_fee_snapshot = serializers.SerializerMethodField()
     hold_capacity = serializers.BooleanField(required=False, write_only=True)
     capacity_holds = serializers.SerializerMethodField()
 
     class Meta:
         model = StaffBookingLink
         fields = ['id', 'token', 'campus', 'title', 'cart_snapshot', 'snapshot_version', 'quoted_total',
-                  'expires_at', 'used_by', 'used_at', 'is_active', 'is_available', 'can_edit',
+                  'expires_at', 'used_by', 'used_at', 'is_active', 'is_available', 'can_edit', 'has_lesson_fee_snapshot',
                   'created_by_name', 'url', 'created_at', 'hold_capacity', 'capacity_holds']
         read_only_fields = ['id', 'token', 'snapshot_version', 'quoted_total', 'used_by', 'used_at',
                             'created_by_name', 'url', 'created_at']
 
     def get_can_edit(self, obj):
         return self.context.get('staff_link_edit_enabled', False) and obj.is_open
+
+    def get_has_lesson_fee_snapshot(self, obj):
+        from booking.staff_link_snapshot import has_lesson_fee_snapshot
+        return has_lesson_fee_snapshot(obj.cart_snapshot)
 
     def get_capacity_holds(self, obj):
         from booking.capacity import active_staff_link_holds
@@ -3253,7 +3258,11 @@ class StaffBookingLinkAdminSerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
-        data['cart_snapshot'] = public_staff_cart_snapshot(instance.cart_snapshot)
+        from booking.staff_link_snapshot import staff_fee_draft
+        if self.context.get('can_adjust_lesson_fee'):
+            data['cart_snapshot'] = staff_fee_draft(instance.cart_snapshot)
+        else:
+            data['cart_snapshot'] = public_staff_cart_snapshot(instance.cart_snapshot)
         return data
 
     def get_url(self, obj):
@@ -3279,6 +3288,9 @@ class StaffBookingLinkAdminSerializer(serializers.ModelSerializer):
         return value
 
     def validate(self, attrs):
+        # Retiring a link only closes access. Stale cart contents must remain available for audit.
+        if self.instance is not None and self.partial and attrs == {'is_active': False}:
+            return attrs
         snapshot = attrs.get('cart_snapshot', self.instance.cart_snapshot if self.instance else [])
         if not snapshot:
             if self.instance is None or 'cart_snapshot' in attrs:
@@ -3290,8 +3302,28 @@ class StaffBookingLinkAdminSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({'cart_snapshot': '請先選校區及課程'})
         if not campus.is_active:
             raise serializers.ValidationError({'campus': '校區已停用，不能建立訂課連結'})
-        if public_staff_cart_snapshot(snapshot) != snapshot:
+        from booking.lesson_coach_fees import STAFF_FEE_KEY, policy_for
+        from booking.staff_link_snapshot import has_staff_fee_overrides
+        from .order_amendments import LessonCoachFeeInput
+        if public_staff_cart_snapshot(snapshot, include_staff_fee=True) != snapshot:
             raise serializers.ValidationError({'cart_snapshot': '選課內容含有未支援欄位，請重新選課'})
+        if 'cart_snapshot' in attrs and (
+            has_staff_fee_overrides(snapshot)
+            or self.instance and has_staff_fee_overrides(self.instance.cart_snapshot)
+        ):
+            if not self.context.get('can_adjust_lesson_fee'):
+                raise PermissionDenied('逐堂指定費須由具「修改與排課」及「對帳與差額」權限的總部人員調整')
+            if policy_for(tenant) is None and has_staff_fee_overrides(snapshot):
+                raise serializers.ValidationError({'cart_snapshot': '此學校尚未啟用逐堂指定費設定'})
+            for item in snapshot:
+                for course in item['courses']:
+                    if STAFF_FEE_KEY in course:
+                        parsed = LessonCoachFeeInput(data=course[STAFF_FEE_KEY])
+                        parsed.is_valid(raise_exception=True)
+                        if parsed.validated_data['mode'] == 'inherit':
+                            course.pop(STAFF_FEE_KEY)
+                        else:
+                            course[STAFF_FEE_KEY] = parsed.validated_data
         for item in snapshot:
             if not isinstance(item, dict) or type(item.get('peopleCount')) is not int or item['peopleCount'] < 1:
                 raise serializers.ValidationError({'cart_snapshot': '請確認每組課程與人數'})

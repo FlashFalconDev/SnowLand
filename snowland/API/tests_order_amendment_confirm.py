@@ -183,7 +183,18 @@ class OrderAmendmentConfirmTests(TestCase):
         self.assertEqual(response.data['data']['original_coach_fee_backfills'][0]['amount'], 0)
         options = self.api.get(self.url.replace('amendment-quote/', 'amendment-options/'))
         self.assertTrue(options.data['data']['items'][0]['coach_fee_known'])
+        self.assertTrue(options.data['data']['items'][0]['can_charge_original_zero_coach_fee'])
         self.assertEqual(self.api.post(self.url, draft, format='json').status_code, 400)
+        ResortFee.objects.create(resort=self.resort_a, fee_type='coach_general', price=700)
+        change = draft['changes'][0]
+        del change['original_coach_fee']
+        change['charge_original_zero_coach_fee'] = True
+        preview = self.api.post(self.url, draft, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        quote = preview.data['data']
+        self.assertEqual((quote['items'][0]['coach_fee'], quote['difference_amount']), (700, 700))
+        confirmed = self.api.post(self.url_confirm, self.confirm_body(draft, quote), format='json')
+        self.assertEqual(confirmed.status_code, 201, confirmed.data)
 
     def historical_price_draft(self):
         coach = Coach.objects.create(client=self.tenant, name='QA教練', languages=['zh'], customer_selectable=True)

@@ -1,6 +1,7 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),Module=require('node:module'),vm=require('node:vm')
 const root=path.resolve(__dirname,'..'),req=Module.createRequire(path.join(root,'package.json')),React=req('react'),ts=req('typescript'),{renderToStaticMarkup}=req('react-dom/server')
 const source=fs.readFileSync(path.join(root,'src/pages/BookingFlowPage.tsx'),'utf8'),ast=ts.createSourceFile('booking.tsx',source,99,true,ts.ScriptKind.TSX)
+const nameHelper=ts.transpileModule(fs.readFileSync(path.join(root,'src/utils/staffLinkCourseName.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText
 let recovery,prepare,coachHint,coachEmpty
 function walk(node){if(ts.isJsxElement(node)){const text=node.getText(ast);if(text.startsWith('<div role="alert"')&&text.includes('retryPaymentInfo'))recovery=text;if(text.startsWith('<section className="mx-auto max-w-2xl space-y-4')&&text.includes('staffReturnUrl'))prepare=text}ts.forEachChild(node,walk)}walk(ast)
 assert.ok(recovery&&prepare,'Extract actual product JSX, not a separate implementation')
@@ -13,6 +14,8 @@ for(const language of ['en','ja']){
  const context=vm.createContext({React,exports:{},useSiteLocale:locale.useSiteLocale,useEffect(){},DateStatusLegend:()=>null,ChevronLeft:()=>null,ChevronRight:()=>null,t,siteText:(_scope,_key,source)=>source,
   paymentInfoError:'',createdReservationIds:[101,102],isSubmitting:false,membershipUrl:'/snowland/membership/orders',retryPaymentInfo:()=>events.push('retry'),
   cart:[{id:'qa',resortName:'QA雪場',peopleCount:2,totalPrice:9000,courses:[{courseTemplateId:1,courseTemplateName:'QA課程',date:'2026-11-20',timeSlotStart:'09:00',timeSlotEnd:'12:00'}]}],formatCurrency:value=>'NT$ '+value.toLocaleString(),handleEditCartGroup:id=>events.push(id),handleAddCartGroup:()=>events.push('add'),handleAddCourseToGroup:id=>events.push('same:'+id),Plus:()=>null,staffEditKey:null,staffReturnUrl:'/snowland/console/booking-links'})
+ vm.runInContext(nameHelper,context)
+ context.staffLinkCourseName=context.exports.staffLinkCourseName
  vm.runInContext(ts.transpileModule(declarations+`\nexports.recovery=()=>(${recovery});exports.prepare=()=>(${prepare});`,{fileName:'secondary.tsx',compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,context)
  let tree=context.exports.recovery(),html=renderToStaticMarkup(tree)
  assert.ok(html.includes(t('請勿再次送出訂單。'))&&html.includes('101、102'))

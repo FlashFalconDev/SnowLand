@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from datetime import timedelta
 from threading import Barrier
 
@@ -110,6 +111,60 @@ class StaffLinkFixture:
 
 
 class StaffBookingLinkEditTests(StaffLinkFixture, TestCase):
+    def test_missing_course_names_keep_mixed_staff_link_quote_and_payment(self):
+        photo_type = CourseType.objects.create(
+            category=CourseCategory.objects.create(client=self.tenant, name='攝影', service_type='photo'),
+            name='攝影方案',
+        )
+        photo_template = CourseTemplate.objects.create(course_type=photo_type, name='半日攝影', duration_hours=4)
+        photo_template.resorts.add(self.resort)
+        photo_price = CoursePricing.objects.create(
+            resort=self.resort, base_price_off_peak=15000, peak_season_surcharge=0,
+            additional_person_fee=0, max_capacity=6,
+        )
+        photo_price.templates.add(photo_template)
+        ski = deepcopy(self.cart[0])
+        ski['courses'][0]['courseTypeName'] = self.kind.name
+        photo = {**ski, 'id': 'photo-group', 'serviceType': 'photo', 'courseCategory': '攝影', 'totalPrice': 15000}
+        photo['courses'] = [{
+            **ski['courses'][0], 'courseTypeId': photo_type.pk, 'courseTypeName': photo_type.name,
+            'courseTemplateId': photo_template.pk, 'courseTemplateName': photo_template.name, 'price': 15000,
+        }]
+        full_cart = [ski, photo]
+        StaffBookingLink.objects.filter(pk=self.link.pk).update(cart_snapshot=full_cart, quoted_total=25000)
+        member_api = self.api_for(self.member)
+        preview_url = '/booking/snowland/api/discount-preview/'
+        baseline = member_api.post(preview_url, self.load_tab(), format='json')
+        self.assertEqual(baseline.status_code, 200, baseline.data)
+        self.assertEqual(baseline.data['item_subtotals'], [10000, 15000])
+
+        partial_cart = deepcopy(full_cart)
+        del partial_cart[0]['courses'][0]['courseTypeName']
+        del partial_cart[1]['courses'][0]['courseTemplateName']
+        StaffBookingLink.objects.filter(pk=self.link.pk).update(cart_snapshot=partial_cart)
+        response = APIClient().get(self.public_url)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['course_names'], {
+            'types': {self.kind.pk: self.kind.name}, 'templates': {photo_template.pk: photo_template.name},
+        })
+        self.assertEqual(response.data['cart_snapshot'], partial_cart)
+        payload = self.load_tab()
+        preview = member_api.post(preview_url, payload, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        self.assertEqual(preview.data, baseline.data)
+
+        self.link.refresh_from_db()
+        self.assertEqual(self.link.cart_snapshot, partial_cart)
+        created = member_api.post(self.checkout_url, payload, format='json')
+        self.assertEqual(created.status_code, 200, created.data)
+        amounts = []
+        for group_id in created.data['reservation_group_ids']:
+            payment = member_api.get('/booking/snowland/api/payment-info/', {'reservation_group': group_id})
+            self.assertEqual(payment.status_code, 200, payment.data)
+            amounts.append(payment.data['total_amount'])
+        self.assertCountEqual(amounts, baseline.data['item_subtotals'])
+        self.assertEqual(sum(amounts), baseline.data['total'])
+
     def test_preview_rejects_a_duplicate_lesson_instead_of_charging_twice(self):
         self.pricing.base_price_off_peak = 21700
         self.pricing.save(update_fields=['base_price_off_peak'])
