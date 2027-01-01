@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, time, timedelta, timezone as datetime_timezone
+from datetime import date, datetime, time, timedelta, timezone as datetime_timezone
 from io import StringIO
 from unittest.mock import patch
 from uuid import uuid4
@@ -13,7 +13,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from API.order_amendments import amendment_state
-from Client.models import Client
+from Client.models import Client, ModuleInfo, ModuleSetting
 from Coach.course_summary import summarize_course_payroll
 from Coach.models import Coach, CoachCourseLevel, CoachPayRule, CoachResort
 from Coach.payroll import calculate_payroll_statement
@@ -383,6 +383,67 @@ class CoachCourseCompletionTests(TestCase):
                 if status == 400:
                     self.assertEqual(response.data['msg'], waiting)
         self.assertEqual(set(CourseEvaluation.objects.filter(member=member).values_list('booking_id', flat=True)), {booking.pk, latest.pk})
+
+    def test_completion_and_drafts_follow_lesson_location_at_utc_boundaries(self):
+        canada = Resorts.objects.create(client=self.school, name='canmore', display_name='QA Alberta venue')
+        japan = Resorts.objects.create(client=self.school, name='tomamu', display_name='QA Tomamu')
+        campus = Campus.objects.create(client=self.school, name='QA BC Campus', code='qa-bc')
+        module = ModuleInfo.objects.create(module_sid='booking', module_name='QA Booking')
+        ModuleSetting.objects.create(client=self.school, module=module, settings={
+            'course_timezones': {
+                'resorts': {str(canada.pk): 'America/Edmonton'},
+                'campuses': {str(campus.pk): 'America/Vancouver'},
+            },
+        })
+
+        for resort, day, start, end, utc_start, utc_end in (
+            (japan, date(2030, 1, 15), time(14), time(15),
+             '2030-01-15T05:00:00+00:00', '2030-01-15T06:00:00+00:00'),
+            (japan, date(2030, 1, 16), time(0), time(0, 30),
+             '2030-01-15T15:00:00+00:00', '2030-01-15T15:30:00+00:00'),
+            (canada, date(2024, 7, 15), time(14), time(15),
+             '2024-07-15T20:00:00+00:00', '2024-07-15T21:00:00+00:00'),
+            (canada, date(2024, 1, 15), time(14), time(15),
+             '2024-01-15T21:00:00+00:00', '2024-01-15T22:00:00+00:00'),
+        ):
+            with self.subTest(resort=resort.name, day=day):
+                reservation, booking, member = self.course()
+                reservation.resort = resort
+                reservation.save(update_fields=['resort'])
+                if resort == canada:
+                    ReservationGroup.objects.filter(pk=reservation.group_id).update(campus=campus)
+                booking.date, booking.start_time, booking.end_time = day, start, end
+                booking.save(update_fields=['date', 'start_time', 'end_time'])
+                starts_at = datetime.fromisoformat(utc_start)
+                ends_at = datetime.fromisoformat(utc_end)
+                for minutes in (-1, 1):
+                    with patch('booking.operations.timezone.now', return_value=starts_at + timedelta(minutes=minutes)):
+                        course = self.rows(booking=booking.pk)[0]
+                        self.assertEqual(course['sessions'][0]['can_save_draft'], minutes > 0)
+                        response = self.api.patch(self.lesson_url(booking, member), {'coach_notes': 'QA'}, format='json')
+                        self.assertEqual(response.status_code, 200 if minutes > 0 else 400, response.data)
+                with patch('booking.operations.timezone.now', return_value=ends_at - timedelta(minutes=1)):
+                    course = self.rows(booking=booking.pk)[0]
+                    self.assertIn('尚未結束', course['blocked_reason'])
+                    self.assertEqual(self.confirm(reservation, admin=True).status_code, 400)
+                    self.assertEqual(self.confirm(reservation).status_code, 400)
+                    detail = self.admin.get(f'/api/admin/snowland/orders/{reservation.group_id}/')
+                    self.assertEqual(detail.status_code, 200, detail.data)
+                    value = detail.data['data']['reservations'][0]['completion_available_at']
+                    self.assertEqual(datetime.fromisoformat(value.replace('Z', '+00:00')), ends_at)
+                with patch('booking.operations.timezone.now', return_value=ends_at + timedelta(minutes=1)):
+                    seed_completion_evidence(reservation)
+                    course = self.rows(booking=booking.pk)[0]
+                    self.assertEqual(course['blocked_reason'], '')
+                    response = self.confirm(reservation, admin=resort == japan)
+                    self.assertEqual(response.status_code, 200, response.data)
+                    member_api = APIClient()
+                    member_api.force_authenticate(self.learner)
+                    evaluation = CourseEvaluation.objects.get(booking=booking, member=member)
+                    feedback = member_api.post('/booking/snowland/api/member-center/', {
+                        'action': 'submit_satisfaction', 'evaluation_id': evaluation.pk, 'rating': 5,
+                    }, format='json')
+                    self.assertEqual(feedback.status_code, 200, feedback.data)
 
     def test_cancelled_pending_unpaid_and_unscheduled_lessons_explain_the_block(self):
         for status, paid, scheduled, message in (
