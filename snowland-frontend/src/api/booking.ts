@@ -155,6 +155,7 @@ export interface CalculatePriceParams {
 }
 
 export interface CalculatePriceResponse {
+  lesson_coach_fee_enabled?: boolean
   price: number
   course_fee?: number
   coach_fee?: number

@@ -579,6 +579,7 @@ import type { ForeignPaymentCurrency, PaymentCurrency } from '../../utils/settle
 export interface OrderAmendmentCourse {
   booking_id: number | null; template_id: number; date: string; start_time: string; end_time: string
   source_origin_ids?: number[]
+  coach_fee_override?: { mode: 'inherit' | 'charge' | 'waive'; reason?: string }
 }
 export interface OriginalCoachFeeInput {
   amount: number
@@ -606,6 +607,7 @@ export interface OrderAmendmentItem {
   equipment_assistance_time_slot_id?: number | null
   is_preferred_coach?: boolean; preferred_coach_id?: number | null
   reprice_coach_fee?: boolean
+  charge_original_zero_coach_fee?: boolean
   original_coach_fee?: OriginalCoachFeeInput
   original_equipment_coverage?: OriginalEquipmentCoverage
   replacement_coach_id?: number
@@ -656,7 +658,7 @@ export interface OrderAmendmentQuote {
   items: {
     reservation_id: number; number_of_people: number; language: string; equipment: string | null
     is_preferred_coach: boolean; preferred_coach_id: number | null
-    courses: (OrderAmendmentCourse & { template_name: string })[]
+    courses: (OrderAmendmentCourse & { template_name: string; fee_snapshot?: { coach?: number } | null })[]
     course_fee: number; coach_fee: number; language_fee: number; equipment_fee: number; discount_amount: number
     addon_fee: number | null; addon_already_included?: boolean
     resort_change: OrderAmendmentResortChange | null
@@ -708,8 +710,12 @@ export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmend
   original_equipment_coverage_option?: { blocked_reason: string }
   coach_fee_known: boolean
   equipment_purchase_locked?: boolean
+  can_charge_original_zero_coach_fee?: boolean
+  waived_coach_fee_template_ids?: number[]
   courses: (OrderAmendmentCourse & OrderAmendmentTemplateCategory & {
     booking_id: number; can_remove: boolean; template_name?: string; template_duration_hours?: number | null
+    recorded_coach_fee?: number | null
+    coach_fee_decision?: { mode: 'charge' | 'waive'; source: string; reason: string } | null
   })[]
   resort: string; course_type: string; course_type_id: number | null; blocked_reason: string
   resort_options: (OrderAmendmentResortSettings & { id: number; name: string })[]
@@ -728,6 +734,7 @@ type OrderAmendmentOptions = {
   items: OrderAmendmentEditorItem[]
   negotiated_difference_available?: boolean
   split_purchase_blocked_reason?: string
+  lesson_coach_fee_enabled?: boolean
 }
 /** Server-priced increase for one change at a time. null means only a preview can tell. */
 export interface OrderAmendmentOptionPrices {

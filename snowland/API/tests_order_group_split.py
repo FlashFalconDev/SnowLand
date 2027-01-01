@@ -635,8 +635,8 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         )
         Payment.objects.filter(pk=self.payment.pk).update(status='paid', DataJSON={'amount': total})
 
-    def split(self, booking, *, equipment=None, reservation=None, coach=None):
-        body = self.preview_body([booking.pk], (coach or self.alpha).pk)
+    def split(self, booking, *additional_bookings, equipment=None, reservation=None, coach=None):
+        body = self.preview_body([row.pk for row in (booking, *additional_bookings)], (coach or self.alpha).pk)
         if reservation:
             body['reservation_id'] = reservation.pk
         if equipment:
@@ -838,6 +838,18 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assertEqual(prices.status_code, 200, prices.data)
         self.assertEqual(prices.data['data']['coaches'], {})
 
+    def test_split_blocks_per_lesson_designation_fee_changes(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        lesson = moved.bookings.live().get()
+        for mode in ('charge', 'waive'):
+            with self.subTest(mode=mode):
+                self.assert_purchase_change_blocked(moved, courses=[{
+                    'booking_id': lesson.pk, 'template_id': lesson.course_template_id,
+                    'date': str(lesson.date), 'start_time': str(lesson.start_time), 'end_time': str(lesson.end_time),
+                    'coach_fee_override': {'mode': mode, 'reason': 'QA 逐堂指定費'},
+                }])
+
     def set_imported_designation(self, fees, *, addon=0):
         self.set_fees(fees, designated=True)
         total = 30000 + sum(fees) + addon
@@ -880,6 +892,91 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assert_coverage_and_designation((0, 0, 0), {
             'preferred_coach_id': self.beta.pk, 'reprice_coach_fee': True,
         }, fee=3000, difference=3000, coach=self.beta, award=500)
+
+    def test_marking_addon_and_charging_original_zero_designation_pay_the_new_award(self):
+        self.assert_coverage_and_designation((0, 0, 0), {'charge_original_zero_coach_fee': True},
+                                             fee=3000, difference=3000, coach=self.alpha, award=500)
+
+    def test_adding_lesson_uses_order_designation_fee_after_split_or_merge(self):
+        for fees, expected_designation in (((3000, 0, 0), 1000), ((1000, 1000, 0), 1000), ((0, 0, 0), 0)):
+            for shape in ('original', 'split', 'merged'):
+                with self.subTest(fees=fees, shape=shape), transaction.atomic():
+                    self.set_imported_designation(fees)
+                    target = self.reservation
+                    if shape != 'original':
+                        target = self.split(self.third)
+                        if shape == 'merged':
+                            self.merge(target, self.reservation)
+                            target = self.reservation
+                    self.amend(target, add_lesson=True)
+                    amendment = self.group.amendments.latest('pk')
+                    added = target.bookings.live().get(date=self.third.date + timedelta(days=3))
+                    self.assertEqual(amendment.difference_amount, 11000 + expected_designation)
+                    self.assertEqual(added.fee_snapshot['coach'], expected_designation)
+                    transaction.set_rollback(True)
+
+    def set_independently_purchased_designations(self, first_fees, second_fee, *, waived=False):
+        self.set_fees(first_fees, designated=True)
+        from booking.lesson_coach_fees import SNAPSHOT_KEY, fee_decision
+
+        for row, fee in zip((self.booking, self.second, self.third), first_fees):
+            snapshot = {'course': 11000, 'coach': fee, 'coach_fee_known': True}
+            if waived:
+                snapshot[SNAPSHOT_KEY] = fee_decision('waive', source='template')
+            Booking.objects.filter(pk=row.pk).update(fee_snapshot=snapshot)
+        total = 33000 + sum(first_fees)
+        Reservation.objects.filter(pk=self.reservation.pk).update(course_fee=33000, total_fee=total, payment_amount=total)
+        self.add_independent_charge(day_offsets=(1,), designation_fee=second_fee)
+
+    def test_independent_paid_group_does_not_reprice_zero_or_waived_designation_after_split(self):
+        for operation in ('add', 'redate', 'redate_waived'):
+            for shape in ('original', 'split', 'merged_back'):
+                with self.subTest(operation=operation, shape=shape), transaction.atomic():
+                    self.set_independently_purchased_designations((0, 0, 0), 1000, waived=operation == 'redate_waived')
+                    target = self.reservation
+                    if shape != 'original':
+                        child = self.split(self.third)
+                        if shape == 'merged_back':
+                            self.merge(child, self.reservation)
+                        elif operation == 'add':
+                            target = child
+                    if operation == 'add':
+                        self.amend(target, add_lesson=True)
+                        added = target.bookings.live().latest('date')
+                        self.assertEqual(added.fee_snapshot['coach'], 0)
+                    else:
+                        courses = [
+                            {'booking_id': row.pk, 'template_id': row.course_template_id,
+                             'date': str(self.third.date + timedelta(days=5) if row.pk == self.booking.pk else row.date),
+                             'start_time': str(row.start_time), 'end_time': str(row.end_time)}
+                            for row in self.reservation.bookings.live()
+                        ]
+                        self.amend(self.reservation, courses=courses)
+                    self.assertEqual(self.group.amendments.latest('pk').difference_amount, 11000 if operation == 'add' else 0)
+                    self.assertEqual(sum(self.group.reservations.live().values_list('coach_fee', flat=True)), 1000)
+                    transaction.set_rollback(True)
+
+    def test_adding_after_two_splits_or_merging_back_uses_only_the_original_purchase(self):
+        for first_fees, second_fee, added_fee in (((3000, 0, 0), 0, 1000), ((0, 0, 0), 1000, 0)):
+            for shape in ('original', 'split_twice', 'partially_merged_back', 'fully_merged_back'):
+                with self.subTest(first_fees=first_fees, second_fee=second_fee, shape=shape), transaction.atomic():
+                    self.set_independently_purchased_designations(first_fees, second_fee)
+                    target = self.reservation
+                    if shape != 'original':
+                        child = self.split(self.second, self.third)
+                        target = self.split(self.third, reservation=child)
+                        if shape in ('partially_merged_back', 'fully_merged_back'):
+                            self.merge(target, child)
+                            target = child
+                        if shape == 'fully_merged_back':
+                            self.merge(child, self.reservation)
+                            target = self.reservation
+                    self.amend(target, add_lesson=True)
+                    self.assertEqual(self.group.amendments.latest('pk').difference_amount, 11000 + added_fee)
+                    self.assertEqual(target.bookings.live().latest('date').fee_snapshot['coach'], added_fee)
+                    self.assertEqual(sum(self.group.reservations.live().values_list('coach_fee', flat=True)),
+                                     sum(first_fees) + second_fee + added_fee)
+                    transaction.set_rollback(True)
 
     def test_marking_addon_and_refunding_designation_do_not_pay_a_refunded_award(self):
         self.assert_coverage_and_designation((1000, 1000, 1000), {
@@ -2311,11 +2408,12 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assertEqual(self.split(row).pk, other.pk)
         self.assertEqual(self.pay(self.alpha), (1000, 0))
 
-    def add_independent_charge(self, *, equipment=False, day_offsets=(1, 2)):
+    def add_independent_charge(self, *, equipment=False, day_offsets=(1, 2), designation_fee=1000):
         other = Reservation.objects.create(group=self.group, resort=self.resort, course_type=self.kind,
                                            course_template=self.template, max_ability_level='no_exp')
         course_fee = 10000 * len(day_offsets)
-        coach_fee = 0 if equipment else 1000 * len(day_offsets)
+        per_lesson_coach_fee = 0 if equipment else designation_fee
+        coach_fee = per_lesson_coach_fee * len(day_offsets)
         equipment_fee = 1200 if equipment else 0
         total = course_fee + coach_fee + equipment_fee
         Reservation.objects.filter(pk=other.pk).update(
@@ -2330,7 +2428,7 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         rows = [Booking.objects.create(
             reservation=other, date=self.third.date + timedelta(days=offset),
             start_time=time(9), end_time=time(13), is_scheduled=True, course_template=self.template,
-            fee_snapshot={'course': 10000, 'coach': 0 if equipment else 1000},
+            fee_snapshot={'course': 10000, 'coach': per_lesson_coach_fee},
         ) for offset in day_offsets]
         self.add_roster(other)
         receipt = sum(self.group.reservations.live().values_list('payment_amount', flat=True))
