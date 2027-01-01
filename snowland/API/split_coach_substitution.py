@@ -150,6 +150,7 @@ def remove_cancelled_reservation_from_substitution_notices(group, reservation_id
 
 
 def _release_substitution_notice(delivery):
+    """Release a ready notice and report whether the pending notice was cancelled."""
     from .order_email_notifications import deliver_order_email
 
     notice = delivery.payload['substitution_notice']
@@ -157,14 +158,15 @@ def _release_substitution_notice(delivery):
         delivery.status = 'cancelled'
         delivery.error_message = '代班安排或聯絡地址已更新，未寄送過期通知'
         delivery.save(update_fields=['status', 'error_message'])
-        return
+        return True
     if delivery.group.reservations.live().filter(pk__in=notice['reservation_ids']).exclude(
         status__in=ACCEPTED_SUBSTITUTION_STATUSES,
     ).exists():
-        return
+        return False
     notice['waiting_for_acceptance'] = False
     delivery.save(update_fields=['payload'])
     transaction.on_commit(partial(deliver_order_email, delivery.pk), robust=True)
+    return False
 
 
 def release_accepted_substitution_notices(reservation):
@@ -174,9 +176,12 @@ def release_accepted_substitution_notices(reservation):
 
 
 def settle_waiting_substitution_notices(group):
-    """Recheck held notices after writing a new assignment."""
+    """Recheck held notices and report whether at least one was cancelled."""
+    cancelled = False
     for delivery in waiting_substitution_notices(group).select_for_update():
-        _release_substitution_notice(delivery)
+        if _release_substitution_notice(delivery):
+            cancelled = True
+    return cancelled
 
 
 def substitution_delivery_coach(delivery):
