@@ -5618,7 +5618,7 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
 
     @action(detail=False, methods=['post'])
     def calculate(self, request, *args, **kwargs):
-        from .payroll_batches import calculate_payroll_item
+        from .payroll_batches import PayrollRestoreConfirmation, calculate_payroll_item
 
         allow_empty_draft = request.data.get('allow_empty_draft') is True
         if 'allow_empty_draft' in request.data and (
@@ -5638,9 +5638,18 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         except (Coach.DoesNotExist, Campus.DoesNotExist, TypeError, ValueError) as exc:
             return Response({'code': 400, 'msg': str(exc) or '請檢查教練、校區與日期'}, status=400)
 
-        result, saved_id = calculate_payroll_item(campus, {
-            'mode': 'coaches', 'period_start': period_start, 'period_end': period_end,
-        }, coach.pk, allow_empty_draft=allow_empty_draft)
+        selection = {'mode': 'coaches', 'period_start': period_start, 'period_end': period_end}
+        if 'restore_token' in request.data:
+            if set(request.data) != {'coach', 'campus', 'period_start', 'period_end', 'restore_token'}:
+                raise ValidationError('還原確認須對應一位教練及一個封存批次')
+            confirmation = PayrollRestoreConfirmation(data={
+                'coach_id': coach.pk, 'token': request.data['restore_token'],
+            })
+            confirmation.is_valid(raise_exception=True)
+            selection['restore_confirmations'] = {coach.pk: confirmation.validated_data['token']}
+        result, saved_id = calculate_payroll_item(
+            campus, selection, coach.pk, actor=request.user, allow_empty_draft=allow_empty_draft,
+        )
         if saved_id is None:
             return Response({'code': 400, 'msg': result['reason']}, status=400)
         statement = self.get_queryset().get(pk=saved_id)
@@ -5660,12 +5669,12 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         campus = get_object_or_404(Campus.objects.filter(client=request.tenant), pk=window['campus'])
         if campus.pk not in _campus_ids(request):
             raise PermissionDenied('不能結算其他校區')
-        preview = payroll_preview(campus, window['period_start'], window['period_end'])
+        preview = payroll_preview(campus, window['period_start'], window['period_end'], actor=request.user)
         return Response({'code': 200, 'data': preview})
 
     @action(detail=False, methods=['post'], url_path='batch-calculate')
     def batch_calculate(self, request, *args, **kwargs):
-        from .payroll_batches import PayrollBatchInput, calculate_payroll_batch
+        from .payroll_batches import PayrollBatchInput, PayrollRestoreConfirmationRequired, calculate_payroll_batch
 
         payload = PayrollBatchInput(data=request.data)
         payload.is_valid(raise_exception=True)
@@ -5674,7 +5683,10 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         if campus.pk not in _campus_ids(request):
             raise PermissionDenied('不能結算其他校區')
 
-        results, saved_ids = calculate_payroll_batch(campus, selection)
+        try:
+            results, saved_ids = calculate_payroll_batch(campus, selection, actor=request.user)
+        except PayrollRestoreConfirmationRequired as exc:
+            return Response({'code': 409, 'msg': str(exc)}, status=409)
         statements = self.get_queryset().filter(pk__in=saved_ids)
         return Response({
             'code': 200, 'data': {'results': results, 'statements': self.get_serializer(statements, many=True).data},
