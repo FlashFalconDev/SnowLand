@@ -335,6 +335,25 @@ def amended_allocations(reservation, old, lessons, item, *, order_bookings, pres
     return records
 
 
+def _unpaid_cancellations(order_ids):
+    """Cancelled groups the customer paid nothing for: refunded in full, or cancelled before any payment."""
+    from .amendment_workflow import REFUND_STATUSES
+
+    unpaid, waiting = set(), defaultdict(set)
+    for order_id, status, balance, details in OrderAmendment.objects.live().filter(group_id__in=order_ids).order_by(
+        'group_id', 'pk',
+    ).values_list('group_id', 'status', 'balance_amount', 'revision__snapshot__adjustment_details'):
+        if (details and details.get('kind') == 'partial_cancel' and details.get('retained_cancellation_amount') == 0
+                and (balance < 0 or status == 'included_in_order')):
+            waiting[order_id].add(details['reservation_id'])
+        # A superseded refund follows the successor balance. Whole-order cancellation has its own settlement.
+        if status in (*REFUND_STATUSES, 'cancelled'):
+            waiting.pop(order_id, None)
+        elif status != 'superseded':
+            unpaid.update(waiting.pop(order_id, set()))
+    return unpaid.union(*waiting.values())
+
+
 def payroll_sources(bookings=(), *, order_ids=()):
     """Resolve all candidates with one order-wide query, before reading any coach's rates."""
     ids = set(order_ids) | {row.reservation.group_id for row in bookings}
@@ -349,7 +368,7 @@ def payroll_sources(bookings=(), *, order_ids=()):
     sources = defaultdict(list)
     original_assistance_slots = {}
     inactive_assistance = set()
-    cancelled_assistance = defaultdict(set)
+    assistance_payers = defaultdict(dict)
     cancelled_purchase_groups = set()
     removed_designations, paid_designations = set(), set()
     for row in rows:
@@ -357,14 +376,17 @@ def payroll_sources(bookings=(), *, order_ids=()):
             continue
         active_reservation = row.reservation.status not in ('cancelled', 'deleted')
         for entry in row.one_time_charge_allocations:
+            if (entry['kind'] == 'assistance' and entry.get('first_lesson') and not entry.get('inactive')
+                    and row.reservation.equipment_rental_fee):
+                payers = assistance_payers[entry['key']]
+                payers[row.reservation_id] = payers.get(row.reservation_id, False) or 'service' in entry
+                if row.reservation.status == 'cancelled':
+                    cancelled_purchase_groups.add(row.reservation_id)
             if entry['kind'] == 'assistance' and entry.get('first_lesson') and 'service' in entry:
                 if entry.get('inactive'):
                     inactive_assistance.add(entry['key'])
                 else:
                     original_assistance_slots[entry['key']] = entry['service'].get('equipment_assistance_time_slot_id')
-                    if row.reservation.status == 'cancelled' and entry.get('amount', 0) > 0:
-                        cancelled_assistance[row.reservation_id].add(entry['key'])
-                        cancelled_purchase_groups.add(row.reservation_id)
             if entry['kind'] == 'specified' and entry.get('first_lesson'):
                 if entry.get('inactive'):
                     removed_designations.add(entry['key'])
@@ -379,17 +401,12 @@ def payroll_sources(bookings=(), *, order_ids=()):
                 continue
             sources[entry['key']].append((row, entry))
 
-    refunded_groups = set()
-    if cancelled_purchase_groups:
-        # Only a fully refunded group proves every purchase in it was returned.
-        refunds = OrderAmendment.objects.live().filter(
-            group_id__in=ids, status='settled', settled_at__isnull=False, balance_amount__lt=0,
-            revision__snapshot__adjustment_details__kind='partial_cancel',
-            revision__snapshot__adjustment_details__retained_cancellation_amount=0,
-        ).values_list('revision__snapshot__adjustment_details', flat=True)
-        refunded_groups = {details.get('reservation_id') for details in refunds} & cancelled_purchase_groups
-    for reservation_id in refunded_groups:
-        inactive_assistance.update(cancelled_assistance.get(reservation_id, ()))
+    refunded_groups = cancelled_purchase_groups & _unpaid_cancellations(ids) if cancelled_purchase_groups else set()
+    for key, payers in assistance_payers.items():
+        # The charge can be marked on a lesson of another group, so follow the group that holds the money.
+        holders = {reservation_id for reservation_id, has_service in payers.items() if has_service} or set(payers)
+        if holders <= refunded_groups:
+            inactive_assistance.add(key)
     refunded_designations = {key for key, reservation_id in paid_designations if reservation_id in refunded_groups}
     retained_designations = {key for key, reservation_id in paid_designations if reservation_id not in refunded_groups}
     for key in (removed_designations | refunded_designations) - retained_designations:
