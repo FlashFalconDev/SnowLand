@@ -125,10 +125,8 @@ export function canOpenConsolePage(page: ConsolePage, user: AdminUser | null | u
   }
   if (page.access === '@coach-workload') {
     if (user?.is_superuser) return true
-    if (!user || !hasAdminPermission(user, 'scheduling')) return false
-    if (user.role === 'hq_admin') return true
-    return (user.role === 'campus_manager' || user.role === 'campus_principal')
-      && (user.campuses ?? []).some(campus => user.assigned_campus_ids?.includes(campus.id))
+    return user?.role === 'hq_admin' && hasAdminPermission(user, 'scheduling')
+      && (user.can_view_all_campuses === true || (user.campuses ?? []).some(campus => campus.is_active))
   }
   if (page.access === '@platform') return canUseFrontendSupport(basePath, user)
   return hasAdminPermission(user, page.access)

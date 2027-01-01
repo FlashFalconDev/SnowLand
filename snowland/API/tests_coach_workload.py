@@ -159,7 +159,7 @@ class CoachWorkloadTests(CoachWorkloadFixture):
                 self.assertEqual(self.api.get('/api/admin/snowland/bookings/', params).status_code, 200)
                 response = self.api.get(self.url, params)
                 self.assertEqual(response.status_code, 403)
-                self.assertEqual(response.data['detail'], '只有總部與校區主管可以查看教練排課統計')
+                self.assertEqual(response.data['detail'], '只有總部可以查看教練排課統計')
 
         for user in (self.coach_user, None):
             self.api.force_authenticate(user)
@@ -377,7 +377,7 @@ class CoachWorkloadDetailTests(CoachWorkloadFixture):
                 self.api.force_authenticate(self.make_staff(role, ['scheduling', 'coach_directory']))
                 response = self.api.get(self.lessons_url(self.coach), params)
                 self.assertEqual(response.status_code, 403)
-                self.assertEqual(response.data['detail'], '只有總部與校區主管可以查看教練排課統計')
+                self.assertEqual(response.data['detail'], '只有總部可以查看教練排課統計')
         for user in (self.coach_user, None):
             self.api.force_authenticate(user)
             self.assertEqual(self.api.get(self.lessons_url(self.coach), params).status_code, 403)
@@ -432,42 +432,41 @@ class CoachWorkloadDetailTests(CoachWorkloadFixture):
 
         self.api.force_authenticate(school_hq)
         hq_summary = self.get_report()
-        self.assertTrue(root_summary.pop('can_export_resort_daily'))
-        self.assertFalse(hq_summary.pop('can_export_resort_daily'))
         self.assertEqual(hq_summary, root_summary)
         self.assertEqual(self.get_lessons(), root_details)
         self.assertEqual(self.api.get(foreign_url, params).status_code, 403)
         self.assertEqual(self.api.get(foreign_detail, params).status_code, 403)
         self.assertEqual(self.api.get(self.lessons_url(other_coach), params).status_code, 404)
 
-        for actor in (campus_manager, campus_principal):
+        scoped_hq = manager('workload-local-hq', self.client_tenant, 'hq_admin', self.campus)
+        self.api.force_authenticate(scoped_hq)
+        summary = self.get_report()
+        details = self.get_lessons()
+        self.assertEqual([row['id'] for row in summary['resorts']], [self.resort.pk])
+        self.assertNotIn(outside_only.pk, [row['id'] for row in summary['coaches']])
+        self.assertNotIn('scheduling_metrics', summary)
+        self.assertNotIn('scheduling_season', summary)
+        self.assertTrue(all(row['settings'] is None for row in summary['coaches']))
+        self.assertNotIn(west_lesson.pk, [row['booking_id'] for row in details['lessons']])
+        self.assertEqual(details['total_seconds'], next(
+            row['assigned_seconds'] for row in summary['coaches'] if row['id'] == self.coach.pk
+        ))
+        assigned_detail = self.api.get(lesson_without_matching_roster, params)
+        self.assertEqual(assigned_detail.status_code, 200, assigned_detail.data)
+        self.assertEqual([row['booking_id'] for row in assigned_detail.data['data']['lessons']],
+                         [assigned_here.pk])
+        self.assertEqual(self.api.get(west_only_detail, params).status_code, 404)
+        for url in (self.url, own_detail):
+            self.assertEqual(self.api.get(url, {**params, 'campus_id': self.second_campus.pk}).status_code, 403)
+            self.assertEqual(self.api.get(url, params, HTTP_X_CAMPUS_ID=str(self.second_campus.pk)).status_code, 403)
+            self.assertEqual(self.api.get(url, {**params, 'resort_id': self.second_resort.pk}).status_code, 400)
+
+        for actor in (campus_manager, campus_principal, self.coach_user):
             with self.subTest(actor=actor.username):
                 self.api.force_authenticate(actor)
-                summary = self.get_report()
-                details = self.get_lessons()
-                self.assertEqual([row['id'] for row in summary['resorts']], [self.resort.pk])
-                self.assertNotIn(outside_only.pk, [row['id'] for row in summary['coaches']])
-                self.assertNotIn('scheduling_metrics', summary)
-                self.assertNotIn('scheduling_season', summary)
-                self.assertTrue(all(row['settings'] is None for row in summary['coaches']))
-                self.assertFalse(summary['can_export_resort_daily'])
-                self.assertNotIn(west_lesson.pk, [row['booking_id'] for row in details['lessons']])
-                self.assertEqual(details['total_seconds'], next(
-                    row['assigned_seconds'] for row in summary['coaches'] if row['id'] == self.coach.pk
-                ))
-                assigned_detail = self.api.get(lesson_without_matching_roster, params)
-                self.assertEqual(assigned_detail.status_code, 200, assigned_detail.data)
-                self.assertEqual([row['booking_id'] for row in assigned_detail.data['data']['lessons']],
-                                 [assigned_here.pk])
-                self.assertEqual(self.api.get(west_only_detail, params).status_code, 404)
                 for url in (self.url, own_detail):
-                    self.assertEqual(self.api.get(url, {**params, 'campus_id': self.second_campus.pk}).status_code, 403)
-                    self.assertEqual(self.api.get(url, params, HTTP_X_CAMPUS_ID=str(self.second_campus.pk)).status_code, 403)
-                    self.assertEqual(self.api.get(url, {**params, 'resort_id': self.second_resort.pk}).status_code, 400)
-
-        self.api.force_authenticate(self.coach_user)
-        for url in (self.url, own_detail):
-            self.assertEqual(self.api.get(url, params).status_code, 403)
+                    self.assertEqual(self.api.get(url, params).status_code, 403)
+                    self.assertEqual(self.api.get(url, params, HTTP_X_CAMPUS_ID=str(self.campus.pk)).status_code, 403)
 
         self.api.force_authenticate(other_hq)
         for url in (self.url, own_detail):

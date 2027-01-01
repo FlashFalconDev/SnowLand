@@ -1,7 +1,10 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { useOutletContext } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { payrollMonthRange } from '@/utils/payrollDates'
 import { formatAbilityLevel } from '@/utils/learningProgress'
+import type { AdminUser } from '../api/auth'
+import { hasAdminPermission } from '../permissions'
 import {
   exportResortDaily, fetchCoachWorkload, fetchCoachWorkloadLessons,
   type CoachWorkloadDiscipline, type CoachWorkloadLesson, type CoachWorkloadQuery, type CoachWorkloadRow,
@@ -216,6 +219,10 @@ export function ResortDailyExport({ resorts, initial }: {
 }
 
 export default function CoachWorkloadPanel() {
+  const user = useOutletContext<AdminUser>()
+  const canExport = user?.is_superuser === true || (
+    user?.role === 'hq_admin' && user.can_view_all_campuses === true && hasAdminPermission(user, 'analytics')
+  )
   const [month] = useState(payrollMonthRange)
   const [filters, setFilters] = useState({ start: month.first, end: month.last, resort_id: '', until_today: false })
   const [applied, setApplied] = useState(filters)
@@ -229,6 +236,9 @@ export default function CoachWorkloadPanel() {
     refetchOnWindowFocus: false,
   })
   const data = report.data
+  useEffect(() => {
+    if (data) setLastResorts(data.resorts)
+  }, [data])
   const coaches = data?.coaches ?? []
   const ranked = sort === 'least' ? [...coaches].sort((a, b) => a.assigned_seconds - b.assigned_seconds) : coaches
   const total = coaches.reduce((sum, coach) => sum + coach.assigned_seconds, 0)
@@ -254,7 +264,6 @@ export default function CoachWorkloadPanel() {
           return
         }
         setFormError('')
-        if (data) setLastResorts(data.resorts)
         if (filters.start === applied.start && filters.end === applied.end && filters.resort_id === applied.resort_id
           && filters.until_today === applied.until_today) {
           void report.refetch()
@@ -283,7 +292,7 @@ export default function CoachWorkloadPanel() {
         <button type="submit" className="min-h-11 self-end rounded-lg bg-violet-700 px-4 text-sm font-semibold text-white hover:bg-violet-800">查詢統計</button>
       </form>
       {formError && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{formError}</p>}
-      {data?.can_export_resort_daily && <ResortDailyExport resorts={resorts} initial={{ start: month.first, end: month.last }} />}
+      {canExport && <ResortDailyExport resorts={resorts} initial={{ start: month.first, end: month.last }} />}
       {report.isFetching && <p role="status" className="text-sm text-gray-600 dark:text-gray-300">正在查詢排課統計…</p>}
       {report.isError && <p role="alert" className="text-sm text-red-700 dark:text-red-300">無法載入排課統計，請確認校區權限或重試。</p>}
       {data?.scheduling_metrics && !report.isError && <section aria-labelledby="scheduling-metrics-title" className="rounded-lg bg-gray-50 p-3 text-sm dark:bg-gray-900">

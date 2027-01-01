@@ -26,9 +26,10 @@ const hq = { ...manager, role: 'hq_admin', can_view_all_campuses: true }
 
 for (const [role, actor, basePath, expected] of [
   ['總部', hq, '/snowland', true],
-  ['單校區主管', { ...manager, role: 'campus_manager' }, '/snowland', true],
-  ['單校區校長', { ...manager, role: 'campus_principal' }, '/snowland', true],
-  ['未分派有效校區的主管', { ...manager, role: 'campus_manager', assigned_campus_ids: [999] }, '/snowland', false],
+  ['單校區主管', { ...manager, role: 'campus_manager' }, '/snowland', false],
+  ['單校區校長', { ...manager, role: 'campus_principal' }, '/snowland', false],
+  ['單校區總部', { ...hq, can_view_all_campuses: false }, '/snowland', true],
+  ['未分派有效校區的總部', { ...hq, can_view_all_campuses: false, campuses: [] }, '/snowland', false],
   ['純教練', { role: 'coach', is_coach: true }, '/snowland', false],
   ['持排課權限的助理', { ...manager, role: 'assistant' }, '/snowland', false],
   ['缺排課權限的總部', { ...hq, permissions: ['analytics'] }, '/snowland', false],
