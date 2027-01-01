@@ -31,11 +31,11 @@ function render(overrides) {
   return context.exports.default({ reservation, busy: false, hasOtherEdits: false,
     onConfirm: (...args) => calls.push(args), ...overrides })
 }
-function find(node, tag) {
+function find(node, tag, name) {
   if (!node || typeof node !== 'object') return null
-  if (node.type === tag) return node
+  if (node.type === tag && (!name || node.props.name === name)) return node
   for (const child of React.Children.toArray(node.props.children)) {
-    const result = find(child, tag)
+    const result = find(child, tag, name)
     if (result) return result
   }
   return null
@@ -49,8 +49,14 @@ assert.match(html, /2027-02-02.*09:00–13:00/)
 assert.match(html, /客人費用不變/)
 const withoutCandidates = { ...reservation, available_coaches: [] }
 assert.doesNotMatch(renderToStaticMarkup(render({ reservation: withoutCandidates })), /同一天的兩組要先併回/)
-const sameDay = { ...withoutCandidates, split_coach_substitution: { allowed: true, same_day_split: true } }
-assert.match(renderToStaticMarkup(render({ reservation: sameDay })), /同一天的兩組要先併回，再改派/)
+const afternoon = { ...reservation, id: 12,
+  bookings: [{ id: 10, date: '2027-02-02', start_time: '14:00:00', end_time: '18:00:00' }] }
+const sameDay = renderToStaticMarkup(render({ reservations: [reservation, afternoon] }))
+assert.match(sameDay, /同日 2 組一起改派/)
+assert.match(sameDay, /14:00–18:00/)
+assert.doesNotMatch(sameDay, /先併回/)
+assert.equal(find(initial, 'input', 'notify_customer').props.checked, false)
+assert.equal(find(initial, 'input', 'notify_coach').props.checked, false)
 find(initial, 'select').props.onChange({ target: { value: '2' } })
 assert.equal(find(render(), 'button').props.disabled, true)
 assert.match(renderToStaticMarkup(render()), /代班教練接受後才完成排課/)
@@ -58,5 +64,8 @@ find(render(), 'textarea').props.onChange({ target: { value: '  原教練停收 
 assert.equal(find(render({ hasOtherEdits: true }), 'button').props.disabled, true)
 assert.equal(find(render(), 'button').props.disabled, false)
 find(render(), 'button').props.onClick()
-assert.deepEqual(calls, [[2, 1, '原教練停收']])
+assert.deepEqual(JSON.parse(JSON.stringify(calls)), [[2, '原教練停收', { notify_customer: false, notify_coach: false }]])
+find(render(), 'input', 'notify_coach').props.onChange({ target: { checked: true } })
+find(render(), 'button').props.onClick()
+assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1))), [2, '原教練停收', { notify_customer: false, notify_coach: true }])
 console.log('PASS split-order substitution shows the original assignment, dates, fixed price and confirmation requirement')

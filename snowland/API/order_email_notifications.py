@@ -116,6 +116,13 @@ def deliver_order_email(delivery_id):
                 delivery.status='cancelled';delivery.error_message='訂購人或差額狀態已更新，不寄送過期通知'
                 delivery.save(update_fields=['status','error_message'])
                 return result_for(delivery)
+        if delivery.payload.get('substitution_notice'):
+            from .split_coach_substitution import substitution_delivery_is_current
+            if not substitution_delivery_is_current(delivery):
+                delivery.status = 'cancelled'
+                delivery.error_message = '代班安排或聯絡地址已更新，未寄送過期通知'
+                delivery.save(update_fields=['status', 'error_message'])
+                return result_for(delivery)
         delivery.payload = {**delivery.payload, 'email_claimed': True}
         delivery.save(update_fields=['payload'])
     # No database locks are held across SMTP. A crashed process remains "result unconfirmed", never auto-resends.

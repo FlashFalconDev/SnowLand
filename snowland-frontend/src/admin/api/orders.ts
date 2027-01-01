@@ -50,7 +50,7 @@ export interface OrderReservation {
   preferred_coach_id: number | null
   preferred_coach: string | null
   is_preferred_coach: boolean
-  split_coach_substitution?: { allowed: boolean; reason: string; is_substitute: boolean; same_day_split?: boolean }
+  split_coach_substitution?: { allowed: boolean; reason: string; is_substitute: boolean; reservation_ids?: number[] }
   can_restore_designated_coach?: boolean
   import_designation?: { coach_id: number | null; coach_name: string | null; reasons: Record<string, string> }
   scheduling_locked?: boolean
@@ -125,6 +125,14 @@ type OrderAdjustmentDetails = WaiverDetails | NegotiatedResortDetails | (Partial
 export interface OrderRevisionSnapshot {
   order_number?: string
   original_equipment_coverages?: Pick<OriginalEquipmentCoverage, 'booking_id' | 'reference' | 'reason'>[]
+  coach_substitution?: {
+    original_designated_coach_name: string | null
+    previous_coach_name: string
+    replacement_coach_name: string
+    reason: string
+    actor_id: number
+    actor_name?: string | null
+  }
   test_override_reasons?: Pick<OrderTestStatusBlockReason, 'code' | 'label'>[]
   reservations?: {
     id: number
@@ -330,6 +338,9 @@ export async function updateOrder(
     reject_transfer_report?: boolean
     payment_currency?: PaymentCurrency
     payment_received_amount?: number
+    substitution_version?: number
+    notify_customer?: boolean
+    notify_coach?: boolean
     reservation_updates?: {
       reservation_id: number
       coach_id: number | null
