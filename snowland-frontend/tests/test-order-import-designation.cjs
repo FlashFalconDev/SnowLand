@@ -35,6 +35,7 @@ const component = `
   exports.assignment = ${bindings.get('restoreDesignatedCoach').getText(ast)}
   exports.render = ({ r, canEdit, editing, restoreDesignatedCoach, isSchedulingFailed }, showRecovery = false) => {
     const importDesignation = ${bindings.get('importDesignation').getText(ast)}
+    const substitution = ${bindings.get('substitution').getText(ast)}
     const originalCoachId = ${bindings.get('originalCoachId').getText(ast)}
     return showRecovery ? (${recovery.getText(ast)}) : (${panel.getText(ast)})
   }
@@ -65,7 +66,11 @@ const button = getButton(state)
 button.props.onClick()
 const online = { ...r, import_designation: undefined, preferred_coach_id: 42 }
 getButton({ ...state, r: online }).props.onClick()
-assert.deepEqual(calls, [[11, 21, 41, false], [11, 21, 42, false]])
+const declinedSubstitution = { ...online, split_coach_substitution: {
+  is_substitute: true, original_designated_coach_id: 41,
+} }
+getButton({ ...state, r: declinedSubstitution }).props.onClick()
+assert.deepEqual(calls, [[11, 21, 41, false], [11, 21, 42, false], [11, 21, 41, false]])
 assert.equal(context.exports.assignment.retry, false)
 
 for (const overrides of [

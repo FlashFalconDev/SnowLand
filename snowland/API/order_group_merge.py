@@ -394,9 +394,14 @@ def merge_reservations(*, tenant, user, group_id, source_id, target_id, campus_i
             object_repr=f'訂單 {group.order_number} 預約 {target.pk}', action_flag=CHANGE,
             change_message=f'{REVISION_REASON}：{source_no} 的 {moved} 堂併入 {target_no}，金額加總、來源軟刪除',
         )
-    return {'order_id': group.pk, 'source_reservation_id': source_id, 'target_reservation_id': target_id,
-            'moved_bookings': moved, 'order_total': after_total, 'booking_count': after_count,
-            'coach_id': coach.pk if coach else None}
+        from .split_coach_substitution import cancel_waiting_substitution_notices
+        notice_cancelled = cancel_waiting_substitution_notices(group, {source.pk, target.pk})
+    result = {'order_id': group.pk, 'source_reservation_id': source_id, 'target_reservation_id': target_id,
+              'moved_bookings': moved, 'order_total': after_total, 'booking_count': after_count,
+              'coach_id': coach.pk if coach else None}
+    if notice_cancelled:
+        result['customer_notice_cancelled'] = True
+    return result
 
 
 def _lock_pair(tenant, group_id, source_id, target_id, campus_ids, mode=MODE_MERGE):
@@ -439,6 +444,9 @@ def same_coach_reservations(*, tenant, user, group_id, source_id, target_id, cam
         after_total = _order_total(group)
         if after_total != total:
             raise MergeBlocked('統一教練後訂單總額不一致，已回復，未做任何變更', 409)
+        from .split_coach_substitution import settle_waiting_substitution_notices
+
+        settle_waiting_substitution_notices(group)
         record_order_revision(group, user=user, change_type='modify', previous_total=total,
                               reason=f'{SAME_COACH_REASON}：{source_no} 改由 {target_no} 的教練上課')
         LogEntry.objects.create(
@@ -627,4 +635,7 @@ def order_group_merge(request, client_code, order_id):
                    source_id=ids[0], target_id=ids[1], campus_ids=_scope(request), **kwargs)
     except MergeBlocked as blocked:
         return Response({'code': blocked.status, 'msg': blocked.msg, **blocked.extra}, status=blocked.status)
-    return Response({'code': 200, 'msg': '已統一教練' if mode == MODE_SAME_COACH else '已併入同組', 'data': data})
+    message = '已統一教練' if mode == MODE_SAME_COACH else '已併入同組'
+    if data.get('customer_notice_cancelled'):
+        message += '。原本的通知不會寄，需要的話請重新勾選或自行通知。'
+    return Response({'code': 200, 'msg': message, 'data': data})
