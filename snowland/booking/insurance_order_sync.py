@@ -65,10 +65,10 @@ def bound_learner_id(member):
 
 
 def _order_places(source):
-    """Other evidence places in the order that still cover a live lesson."""
-    linked = live_origins().filter(original_member_id=OuterRef('pk'))
+    """Other evidence places in the order that still cover an open course group."""
+    linked = live_origins().filter(original_member_id=OuterRef('pk')).exclude(booking__reservation__status='completed')
     legacy = Booking.objects.live().filter(reservation_id=OuterRef('reservation_id')).exclude(
-        reservation__status__in=('cancelled', 'deleted'),
+        reservation__status__in=('cancelled', 'deleted', 'completed'),
     )
     mapped = current_origins().filter(booking__reservation_id=OuterRef('reservation_id'), booking__is_deleted=False)
     return evidence_members().filter(

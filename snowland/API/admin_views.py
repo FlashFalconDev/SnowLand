@@ -70,7 +70,9 @@ from booking.insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, insurance_cutoff_date, insurance_intake_closed,
     preserve_insurance_intake, record_insurance_processing, with_insurance_history,
 )
-from booking.lesson_member_origins import current_origins, evidence_members, live_origins, members_for_booking, prefetch_member_origins
+from booking.lesson_member_origins import (
+    current_origins, evidence_dates, evidence_members, live_origins, members_for_booking, prefetch_member_origins,
+)
 from booking.lesson_completion import is_sealed_assessment, lesson_completion_evidence
 from booking.models import (
     ReservationGroup, Reservation, Booking, MemberDetail, Payment, SharedCourseClass,
@@ -3560,7 +3562,7 @@ class OrderAdminViewSet(ModelViewSet):
                     instance, coach_changes, tenant_id=request.tenant.pk, user=request.user,
                     reason=data.get('reason', '後台修改並重新排課'), edited_ids=edited_ids,
                     apply_changes=lambda: self._apply_booking_changes(booking_changes),
-                    before_revision=save_payment_status, retry_saved_designation=True,
+                    before_revision=save_payment_status, retry_saved_designation=not edited_ids,
                 )
                 if result.outcome == 'not_eligible':
                     return Response({'code': 400, 'msg': '所修改的堂次目前無法自動排課，請核對日期與雪場設定'}, status=400)
@@ -5085,7 +5087,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         version = identity_version(existing)
         if version != corrected['expected_version']:
             return Response({'msg': ID_CONFLICT}, status=409)
-        if member.reservation.status in {'cancelled', 'deleted'}:
+        if member.reservation.status in {'cancelled', 'deleted'} and not evidence_dates(member):
             return Response({'msg': '此課程已取消，無法更正保險證件'}, status=409)
         if not existing.get('id_number') and insurance_intake_closed(member, insurance_cutoff_date(client)):
             return Response({'msg': INSURANCE_CUTOFF_MESSAGE}, status=400)
