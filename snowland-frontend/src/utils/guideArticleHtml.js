@@ -1,6 +1,6 @@
 import { safeGuideUrl } from './guideArticleBlocks';
 
-const allowedTags = new Set('p div span h1 h2 h3 h4 h5 h6 ul ol li strong em b i u s a img figure figcaption br hr table thead tbody tfoot tr td th caption blockquote iframe'.split(' '));
+const allowedTags = new Set('p div span section article h1 h2 h3 h4 h5 h6 ul ol li dl dt dd strong em b i u s del small sub sup mark a img picture source figure figcaption br hr table thead tbody tfoot tr td th caption blockquote details summary iframe'.split(' '));
 const allowedAttributes = new Set('id class style href src alt title width height loading decoding aria-describedby srcset sizes target rel colspan rowspan scope'.split(' '));
 const iframeAttributes = new Set(['src', 'title', 'loading', 'allowfullscreen', 'width', 'height']);
 const youtubeEmbed = /^https:\/\/www\.youtube\.com\/embed\/[A-Za-z0-9_-]{11}(?:\?[^#\\\x00-\x1f]*)?$/;
@@ -17,7 +17,8 @@ function safeArticleTemplate(original, sandboxVideo) {
   for (const node of discarded) node.remove();
 
   for (const element of template.content.querySelectorAll('*')) {
-    if (element.namespaceURI !== 'http://www.w3.org/1999/xhtml' || !allowedTags.has(element.localName)) {
+    if (element.namespaceURI !== 'http://www.w3.org/1999/xhtml' || !allowedTags.has(element.localName)
+        || (element.localName === 'source' && element.parentElement?.localName !== 'picture')) {
       element.remove();
       continue;
     }
