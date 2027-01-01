@@ -49,9 +49,9 @@ def _ordered_fields(group, fields):
             fields['ordered_at'] = local.isoformat()
 
 
-def _saved_referral_completion(line):
+def _snapshot_date(line, field):
     metadata = line.metadata if isinstance(line.metadata, dict) else {}
-    value = metadata.get('referral_completion_date')
+    value = metadata.get(field)
     if not isinstance(value, str):
         return None
     try:
@@ -63,7 +63,7 @@ def _saved_referral_completion(line):
 def _line_context(line, statement, reservation, slot, can_view_order):
     fields = dict.fromkeys(('resort_name', 'lesson_date', 'service_date'))
     if line.line_type == 'referral':
-        fields['referral_completion_date'] = _saved_referral_completion(line)
+        fields['referral_completion_date'] = _snapshot_date(line, 'referral_completion_date')
         if can_view_order:
             fields.update(dict.fromkeys(('order_number', 'ordered_date', 'ordered_at')))
     if reservation is None:
@@ -76,6 +76,12 @@ def _line_context(line, statement, reservation, slot, can_view_order):
         fields['resort_name'] = resort.display_name or resort.name or None
     if line.line_type == 'referral' and can_view_order:
         _ordered_fields(reservation.group, fields)
+    if line.line_type in ('specified', 'assistance'):
+        service_date = _snapshot_date(line, 'service_date')
+        if service_date:
+            fields['lesson_date'] = _snapshot_date(line, 'lesson_date') or fields['lesson_date']
+            fields['service_date'] = service_date
+            return fields
     if line.line_type == 'specified':
         fields['service_date'] = fields['lesson_date']
     if line.line_type == 'assistance' and lesson_date and slot and slot.resort.client_id in (None, statement.campus.client_id):

@@ -19,6 +19,7 @@ from .models import (
 )
 from .order_archive import SCOPES
 from .scheduler import ASSIGNED_RESERVATION_STATUSES
+from .split_history import SPLIT_AMENDMENT_MESSAGE, changes_split_purchase, was_manually_split
 
 STALE_MESSAGE = '此預約或堂次剛被其他操作變更，請重新整理頁面後再試'
 
@@ -92,6 +93,22 @@ class ArchivedOrderAdmin(admin.ModelAdmin):
 class CoachAssignmentForm(forms.ModelForm):
     def clean(self):
         cleaned = super().clean()
+        purchase_fields = {'preferred_coach', 'is_preferred_coach', 'equipment', 'equipment_assistance_time_slot'}
+        if purchase_fields.intersection(self.changed_data):
+            proposed = {name: cleaned[name] for name in ('is_preferred_coach', 'equipment') if name in cleaned}
+            for name in ('preferred_coach', 'equipment_assistance_time_slot'):
+                if name in cleaned:
+                    proposed[f'{name}_id'] = cleaned[name].pk if cleaned[name] else None
+            if self.instance.pk:
+                lock_reservations([self.instance])
+                current = Reservation.all_objects.select_related('group').get(pk=self.instance.pk)
+                group = cleaned.get('group') or current.group
+            else:
+                current, group = self.instance, cleaned.get('group')
+                if group:
+                    lock_reservations([], [group])
+            if group and changes_split_purchase(proposed, current) and was_manually_split(group):
+                raise forms.ValidationError(SPLIT_AMENDMENT_MESSAGE)
         coach = cleaned.get('preferred_coach')
         becomes_assigned = (
             self.instance.status not in ASSIGNED_RESERVATION_STATUSES

@@ -1981,7 +1981,9 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         include_negotiation = can_view_resort_negotiation(self.context)
         scope = _hidden_backfill_scope(self.context, obj)
         revisions = obj.revisions.all()
-        if not is_detail:
+        if is_detail and include_negotiation:
+            revisions = revisions.select_related('amendment')
+        elif not is_detail:
             revisions = revisions[:20]
         return [
             {
@@ -2053,8 +2055,16 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         return values
 
     def get_reservations(self, obj):
+        from booking.split_history import was_manually_split
+        from .split_coach_substitution import (
+            coach_account_disabled, latest_substitution, substitution_block_reason, substitution_history,
+        )
+
         items = []
         candidate_coaches = self.context.get('candidate_coaches')
+        split = self.context.get('can_edit_scheduling') and was_manually_split(obj)
+        history = substitution_history(obj) if split else []
+        substitution_candidates = None
         import_assignments = None
         scope = _hidden_backfill_scope(self.context, obj)
         for r in sorted(_live_order_reservations(obj), key=lambda reservation: reservation.pk):
@@ -2105,7 +2115,27 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                 ],
             }
             if candidate_coaches is not None:
-                item.update(self.get_coach_candidates(r, bookings, candidate_coaches))
+                coaches = candidate_coaches
+                if split:
+                    blocked = substitution_block_reason(r, bookings)
+                    prior = latest_substitution(history, r, bookings)
+                    item['split_coach_substitution'] = {
+                        'allowed': not blocked,
+                        'reason': blocked,
+                        'is_substitute': bool(prior and prior['replacement_coach_id'] == r.preferred_coach_id
+                                              and prior['original_designated_coach_id'] != r.preferred_coach_id),
+                    }
+                    if not blocked:
+                        if substitution_candidates is None:
+                            substitution_candidates = [coach for coach in candidate_coaches.select_related('user')
+                                                       if not coach_account_disabled(coach)]
+                        coaches = substitution_candidates
+                item.update(self.get_coach_candidates(r, bookings, coaches))
+                if split and not blocked and not item['available_coaches']:
+                    item['split_coach_substitution']['same_day_split'] = any(
+                        candidate['id'] != r.preferred_coach_id and 'same_origin_day' in candidate['reason_codes']
+                        for candidate in item['unavailable_coaches'] or ()
+                    )
                 if (r.is_preferred_coach and r.preferred_coach_id
                         and r.status in ('auto_assignment_failed', 'manual_assignment_needed')):
                     item['designated_coach_check'] = self.get_designated_coach_check(r, bookings)
@@ -2239,12 +2269,21 @@ def console_adjustment_details(revision, include_negotiation):
 
 
 def console_revision_snapshot(revision, include_negotiation=False, backfill_scope=None):
+    from .original_equipment_coverage import AUDIT
+
     snapshot = mask_snapshot(
         {key: value for key, value in revision.snapshot.items() if key not in IMPORT_AUDIT_FIELDS},
         backfill_scope,
     )
     if console_adjustment_details(revision, include_negotiation) is None:
         snapshot.pop('adjustment_details', None)
+    snapshot.pop(AUDIT, None)
+    if include_negotiation:
+        amendment = getattr(revision, 'amendment', None)
+        evidence = (amendment.before_snapshot or {}).get(AUDIT) if amendment else None
+        if evidence:
+            snapshot[AUDIT] = [{'booking_id': entry['booking_id'], 'reference': entry['reference'],
+                                'reason': entry['reason']} for entry in evidence]
     return snapshot
 
 
@@ -3039,6 +3078,11 @@ class StaffIncentiveRuleAdminSerializer(serializers.ModelSerializer):
 
 
 class PayrollLineAdminSerializer(serializers.ModelSerializer):
+    metadata = serializers.SerializerMethodField()
+
+    def get_metadata(self, line):
+        return {key: value for key, value in line.metadata.items() if key not in ('charge_key', 'charge_order_id')}
+
     class Meta:
         model = PayrollLine
         fields = ['id', 'booking', 'line_type', 'description', 'quantity', 'unit_amount', 'total_amount', 'metadata']

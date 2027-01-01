@@ -2,10 +2,13 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('n
 const root=path.resolve(__dirname,'..'),localRequire=Module.createRequire(path.join(root,'package.json'))
 const React=localRequire('react'),ts=localRequire('typescript')
 const compiled=ts.transpileModule(fs.readFileSync(path.join(root,'src/admin/components/OrderAmendmentDialog.tsx'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.React,target:ts.ScriptTarget.ES2020}}).outputText
+const coverageExports={}
+vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(root,'src/admin/components/OriginalEquipmentCoverageFields.tsx'),'utf8'),
+  {compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.React}}).outputText,{React,exports:coverageExports})
 const item={reservation_id:1,resort:'QA',course_type:'QA課程',number_of_people:1,members:[{id:4,name:'原學員'}],templates:[],coaches:[],equipment_slots:[]}
 const quote={quote_token:'signed',previous_total:9500,new_total:11500,difference_amount:2000,items:[{waiver_resign_count:2,insurance_recheck_count:1}]}
 const draft={reservation_id:1,number_of_people:2,ability_level_counts:{no_exp:2},retained_member_ids:[4],courses:[]}
-function harness(initial,items=[item],paymentsHref,{canNegotiate=false,eligible=false}={}){
+function harness(initial,items=[item],paymentsHref,{canNegotiate=false,eligible=false,splitPurchaseBlock}={}){
   const state=[...initial],refs=[],calls=[],seenQueries=[];let si=0,ri=0,fail,nextQuote=quote
   const api={fetchOrderAmendmentOptions:async()=>({items:[item]}),previewOrderAmendment:async(...args)=>{calls.push(['preview',...args]);return nextQuote},confirmOrderAmendment:async(...args)=>{calls.push(['confirm',...args]);if(fail)throw fail;return {version:2,new_total:11500,balance_amount:2000,notice:'尚未收退款'}}}
   api.previewPartialCancellation = async (id, input) => {
@@ -24,8 +27,9 @@ function harness(initial,items=[item],paymentsHref,{canNegotiate=false,eligible=
     if (name.includes('settlementPreview')) return require('./helpers/settlement-harness.cjs')
     if (name.includes('AmendmentNoticeStatus')) return {default:()=>null}
     if (name.includes('AmendmentPriceBreakdown')) return {default:()=>null,signedMoney:amount=>`${amount>0?'+':''}${amount}`}
+    if (name.includes('OriginalEquipmentCoverageFields')) return coverageExports
     if (name==='react') return hooks
-    if (name==='@tanstack/react-query') return {useQuery:()=>({data:{items,negotiated_difference_available:eligible},isLoading:false}),useQueries:({queries})=>{seenQueries.length=0;seenQueries.push(...queries);return []},useQueryClient:()=>({invalidateQueries(){}})}
+    if (name==='@tanstack/react-query') return {useQuery:()=>({data:{items,negotiated_difference_available:eligible,split_purchase_blocked_reason:splitPurchaseBlock},isLoading:false}),useQueries:({queries})=>{seenQueries.length=0;seenQueries.push(...queries);return []},useQueryClient:()=>({invalidateQueries(){}})}
     return api
   }})
   vm.runInContext(compiled,context)
@@ -40,6 +44,41 @@ async function main(){
   assert.equal(blocked.find(blocked.render(),node=>node.type==='select').props.disabled,true)
   const states=[1,draft,quote,null,'QA原因',true,false,false,'',false]
   const course={booking_id:9,template_id:5,date:'2027-01-20',start_time:'09:00',end_time:'12:00',can_remove:true}
+  const coverageItem={...item, courses:[course], discount_amount:0, addon_fee:1200,
+    equipment_slots:[{id:7,name:'QA 協助'}], original_equipment_coverage_option:{blocked_reason:''}}
+  const coverageState=[1,{...draft,number_of_people:1,ability_level_counts:{no_exp:1},courses:[course],discount_amount:0},null,null,'',false,false,false,'',false]
+  const unauthorised=harness(coverageState,[coverageItem])
+  assert.equal(unauthorised.find(unauthorised.render(),node=>node.type===coverageExports.default),null)
+  const authorised=harness(coverageState,[coverageItem],undefined,{canNegotiate:true})
+  const coveragePanel=()=>authorised.find(authorised.render(),node=>node.type===coverageExports.default)
+  coveragePanel().props.onToggle(true)
+  assert.equal(authorised.state[1].equipment,'purchaseAssistanceTime')
+  assert.equal(authorised.button('預覽差額').props.disabled,true)
+  assert.match(localRequire('react-dom/server').renderToStaticMarkup(authorised.render()),/請核對原折扣、原堂次、協助時段、憑據與原因/)
+  coveragePanel().props.onChange({reference:' QA-原單 ',reason:' 已含這個時段 '})
+  const slot=authorised.find(authorised.render(),node=>node.type==='select' &&
+    React.Children.toArray(node.props.children).some(option=>option.props?.children==='QA 協助'))
+  slot.props.onChange({target:{value:'7'}})
+  await authorised.button('預覽差額').props.onClick()
+  const sent=authorised.calls[0][2][0].original_equipment_coverage
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)),{booking_id:9,slot_id:7,reference:'QA-原單',reason:'已含這個時段'})
+  coveragePanel().props.onChange({reason:'重新核對'})
+  assert.equal(authorised.state[2],null)
+  const splitPurchaseBlock='這張單拆過組，暫時不能在這裡換指定教練或買退裝備協助。已有裝備協助時段的拆組單也暫時不能更換雪場。請聯絡系統人員處理，其他修改可以照做。'
+  const splitCoverage=harness(coverageState,[coverageItem],undefined,{canNegotiate:true,splitPurchaseBlock})
+  assert.equal(splitCoverage.find(splitCoverage.render(),node=>node.type===coverageExports.default),null)
+  const paidEquipment = {...draft, courses:[course], is_preferred_coach:true, preferred_coach_id:2,
+    equipment:'purchaseAssistanceTime', equipment_assistance_time_slot_id:77}
+  const paidUi = harness([1,paidEquipment], [{...item,courses:[course],equipment_purchase_locked:true}], undefined, {splitPurchaseBlock})
+  const paidTree = paidUi.render()
+  for (const value of ['2', 77, 'purchaseAssistanceTime']) {
+    assert.equal(paidUi.find(paidTree, node=>node.type==='select'&&node.props.value===value).props.disabled,true)
+  }
+  assert.ok(paidUi.find(paidTree, node=>node.type==='p'&&node.props.children===splitPurchaseBlock))
+  assert.equal(paidUi.button('新增一堂課').props.disabled,false)
+  const freeUi = harness([1,{...draft,courses:[course]}], [{...item,courses:[course]}], undefined, {splitPurchaseBlock})
+  assert.equal(freeUi.find(freeUi.render(),node=>node.type==='option'&&node.props.value==='purchaseAssistanceTime').props.disabled,true)
+  assert.equal(freeUi.find(freeUi.render(),node=>node.type==='option'&&node.props.value==='ownWithoutAssistance').props.disabled,undefined)
   const days=harness([1,{...draft,courses:[course]},null,null,'',false,false,false,'',false],[{...item,courses:[course]}])
   days.button('新增一堂課').props.onClick()
   assert.equal(days.state[1].courses[1].booking_id,null)
@@ -94,6 +133,12 @@ async function main(){
   assert.equal(zeroUi.button('確認保存修改').props.disabled,true)
   await zeroUi.button('預覽差額').props.onClick()
   assert.equal(zeroUi.calls.at(-1)[2][0].charge_original_zero_coach_fee,true)
+  const staleSplitZeroUi = harness([1,{...zeroDraft,charge_original_zero_coach_fee:true}], [originalZero], undefined, {
+    splitPurchaseBlock: '這張單拆過組，不能另收指定費。',
+  })
+  assert.doesNotMatch(localRequire('react-dom/server').renderToStaticMarkup(staleSplitZeroUi.render()),/這次要加收嗎/)
+  await staleSplitZeroUi.button('預覽差額').props.onClick()
+  assert.equal(staleSplitZeroUi.calls.at(-1)[2][0].charge_original_zero_coach_fee,undefined)
   const waivedUi = harness([1,zeroDraft,null,null,'',false,false,false,'',false],[
     {...originalZero, waived_coach_fee_template_ids:[5]},
   ])
