@@ -81,6 +81,8 @@ def _conversation_input(session, inbound_message):
             id__lte=inbound_message.id,
         )
         .exclude(sender_type=ChatBookingMessage.SENDER_SYSTEM)
+        # Hint-only LINE messages (image/sticker/video) have no text to send.
+        .exclude(content="")
         .order_by("-id")[: settings.OPENAI_MAX_CONTEXT_MESSAGES]
     )
     messages.reverse()

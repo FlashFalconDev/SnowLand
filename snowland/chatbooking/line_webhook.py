@@ -6,7 +6,7 @@ import uuid
 from datetime import timedelta
 
 from django.conf import settings
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.response import Response
@@ -25,9 +25,12 @@ from .intents import (
     is_new_booking_request_after_order,
 )
 from .line import (
+    LINE_USER_ID_RE,
     LineAPIError,
     LineConfigurationError,
     LineMessagingClient,
+    safe_profile_name,
+    safe_profile_picture,
     verify_line_signature,
 )
 from .line_flex import build_booking_cart_flex, build_booking_confirmation_flex
@@ -37,6 +40,7 @@ from .models import (
     ChatBookingMessage,
     ChatBookingSession,
     LineChannelBinding,
+    LineUserProfile,
 )
 
 
@@ -248,36 +252,94 @@ def _line_session(client, external_user_id, event_record, message_text="", chann
     return use(valid_candidates[0][0])
 
 
-def _save_inbound_message(session, event, event_record):
-    line_message = event["message"]
-    message_id = str(line_message.get("id") or "").strip()
-    identity = message_id or event_record.external_event_id
-    external_key = f"{session.client_id}:line:{identity}"
-    if len(external_key) > 320:
-        external_key = (
-            f"{session.client_id}:line:"
-            f"{hashlib.sha256(external_key.encode('utf-8')).hexdigest()}"
+# Non-text types shown as a short hint only. Media itself (and any content
+# URL) is never downloaded or stored.
+HINT_MESSAGE_TYPES = ("image", "sticker", "video")
+
+
+def _message_keys(client_id, channel_id, external_user_id, identity):
+    # Legacy key: what earlier releases wrote. Kept as the first choice so old
+    # and new pods agree during a rolling deploy.
+    legacy = f"{client_id}:line:{identity}"
+    if len(legacy) > 320:
+        legacy = f"{client_id}:line:{hashlib.sha256(legacy.encode('utf-8')).hexdigest()}"
+    # Scoped key: used only when the legacy key already belongs to another
+    # official account / sender (the same LINE message id legitimately recurs).
+    scope = "\x00".join((channel_id, external_user_id, identity))
+    scoped = f"{client_id}:line:s:{hashlib.sha256(scope.encode('utf-8')).hexdigest()}"
+    return legacy, scoped
+
+
+def _message_identity(event, event_record):
+    message_id = str((event.get("message") or {}).get("id") or "").strip()
+    return message_id, message_id or event_record.external_event_id
+
+
+def _find_inbound_message(client, channel_id, external_user_id, identity):
+    """Return the stored message for this exact tenant/account/sender/LINE id."""
+    for key in _message_keys(client.pk, channel_id, external_user_id, identity):
+        message = (
+            ChatBookingMessage.objects.select_related("session")
+            .filter(external_message_key=key)
+            .first()
         )
-    message, _ = ChatBookingMessage.objects.get_or_create(
-        external_message_key=external_key,
-        defaults={
-            "session": session,
-            "direction": ChatBookingMessage.DIRECTION_INBOUND,
-            "sender_type": ChatBookingMessage.SENDER_CUSTOMER,
-            "content": str(line_message.get("text") or "").strip(),
-            "metadata": {
-                "line_webhook_event_id": event_record.external_event_id,
-                "line_message_id": message_id,
-                "line_timestamp": event.get("timestamp"),
-                "is_redelivery": bool(
-                    (event.get("deliveryContext") or {}).get("isRedelivery")
-                ),
-            },
-        },
+        if (
+            message
+            and message.session.client_id == client.pk
+            and message.session.line_channel_id == channel_id
+            and message.session.external_user_id == external_user_id
+        ):
+            return message
+    return None
+
+
+def _save_inbound_message(session, event, event_record, message_type="text"):
+    """Insert the inbound message; returns (message, created)."""
+    line_message = event["message"]
+    message_id, identity = _message_identity(event, event_record)
+    client = session.client
+    existing = _find_inbound_message(
+        client, session.line_channel_id, session.external_user_id, identity
     )
-    if message.session_id != session.id:
-        raise RuntimeError("LINE message identity belongs to another session")
-    return message
+    if existing:
+        return existing, False
+    metadata = {
+        "line_webhook_event_id": event_record.external_event_id,
+        "line_message_id": message_id,
+        "line_timestamp": event.get("timestamp"),
+        "is_redelivery": bool(
+            (event.get("deliveryContext") or {}).get("isRedelivery")
+        ),
+    }
+    if message_type in HINT_MESSAGE_TYPES:
+        metadata["line_message_type"] = message_type
+    content = (
+        "" if message_type in HINT_MESSAGE_TYPES
+        else str(line_message.get("text") or "").strip()
+    )
+    legacy, scoped = _message_keys(
+        client.pk, session.line_channel_id, session.external_user_id, identity
+    )
+    for key in (legacy, scoped):
+        try:
+            with transaction.atomic():
+                message = ChatBookingMessage.objects.create(
+                    external_message_key=key,
+                    session=session,
+                    direction=ChatBookingMessage.DIRECTION_INBOUND,
+                    sender_type=ChatBookingMessage.SENDER_CUSTOMER,
+                    content=content,
+                    metadata=metadata,
+                )
+            return message, True
+        except IntegrityError:
+            existing = _find_inbound_message(
+                client, session.line_channel_id, session.external_user_id, identity
+            )
+            if existing:
+                return existing, False
+            # The key is held by another account/sender: try the scoped key.
+    raise RuntimeError("LINE message identity could not be stored")
 
 
 def _mark_processed(event_record, session=None):
@@ -305,16 +367,22 @@ def _mark_failed(event_record, error, session=None):
     )
 
 
-def _is_supported_text_event(event):
+def _supported_message_type(event):
+    """"text", one of HINT_MESSAGE_TYPES, or None (ignored as before)."""
     source = event.get("source") or {}
     message = event.get("message") or {}
-    return (
+    if not (
         event.get("type") == "message"
-        and message.get("type") == "text"
         and source.get("type") == "user"
         and bool(str(source.get("userId") or "").strip())
-        and bool(str(message.get("text") or "").strip())
-    )
+    ):
+        return None
+    message_type = message.get("type")
+    if message_type == "text":
+        return "text" if str(message.get("text") or "").strip() else None
+    if message_type in HINT_MESSAGE_TYPES:
+        return message_type
+    return None
 
 
 def _system_reply(content):
@@ -419,6 +487,38 @@ def _quote_flex_for_reply(session, reply):
     return message
 
 
+def _ingest(client, event, event_record, message_type, external_user_id,
+            message_text, identity, channel_id):
+    """Runs inside one transaction. Returns (message, session, duplicate)."""
+    Client.objects.select_for_update().get(pk=client.pk)
+    existing = _find_inbound_message(client, channel_id, external_user_id, identity)
+    if existing and (
+        (existing.metadata or {}).get("line_webhook_event_id")
+        != event_record.external_event_id
+    ):
+        # The same LINE message was already stored through another event.
+        _mark_processed(event_record, existing.session)
+        logger.info(
+            "chatbooking.line.duplicate_message event_id=%s session_id=%s",
+            event_record.pk,
+            existing.session_id,
+        )
+        return existing, existing.session, True
+    session = _line_session(
+        client,
+        external_user_id,
+        event_record,
+        message_text=message_text,
+        channel_id=channel_id,
+    )
+    ChatBookingEvent.objects.filter(pk=event_record.pk).update(
+        session=session,
+        updated_at=timezone.now(),
+    )
+    message, _ = _save_inbound_message(session, event, event_record, message_type)
+    return message, session, False
+
+
 def process_line_event(client, event, line_client, *, channel_id=""):
     event_record, should_process = _acquire_event(client, event, channel_id)
     if not should_process:
@@ -426,29 +526,43 @@ def process_line_event(client, event, line_client, *, channel_id=""):
 
     session = None
     try:
-        if not _is_supported_text_event(event):
+        message_type = _supported_message_type(event)
+        if not message_type:
             _mark_processed(event_record)
             return "ignored"
 
         external_user_id = str(event["source"]["userId"]).strip()
-        session = _line_session(
-            client,
-            external_user_id,
-            event_record,
-            message_text=str((event.get("message") or {}).get("text") or ""),
-            channel_id=channel_id,
+        message_text = (
+            str((event.get("message") or {}).get("text") or "")
+            if message_type == "text"
+            else ""
         )
-        ChatBookingEvent.objects.filter(pk=event_record.pk).update(
-            session=session,
-            updated_at=timezone.now(),
-        )
-        inbound_message = _save_inbound_message(session, event, event_record)
+        _, identity = _message_identity(event, event_record)
+        # Resolve the session and store the message in ONE transaction under
+        # the tenant lock: a resend (even with a different webhook event id)
+        # either sees the committed message and stops here, or waits for it.
+        # A failure rolls the session back too, so no stray session remains.
+        try:
+            with transaction.atomic():
+                inbound_message, session, duplicate = _ingest(
+                    client, event, event_record, message_type,
+                    external_user_id, message_text, identity, channel_id,
+                )
+        except Exception:
+            session = None  # rolled back with the transaction
+            raise
+        if duplicate:
+            return "duplicate"
         logger.info(
             "chatbooking.line.event_started event_id=%s session_id=%s message_id=%s",
             event_record.pk,
             session.pk,
             inbound_message.pk,
         )
+        if message_type != "text":
+            # Hint-only types: no AI, no loading animation, no LINE reply.
+            _mark_processed(event_record, session)
+            return "processed"
         if not session.ai_enabled:
             _mark_processed(event_record, session)
             logger.info(
@@ -529,6 +643,51 @@ def process_line_event(client, event, line_client, *, channel_id=""):
     except Exception as exc:
         _mark_failed(event_record, exc, session)
         raise
+
+
+def save_line_profile(client, channel_id, external_user_id, line_client):
+    """Fetch and store one LINE profile. Never raises; never retries.
+
+    Only called from the explicit back-office refresh. The webhook never calls
+    it, so LINE profile latency or failure cannot delay a webhook ACK.
+    """
+    if not LINE_USER_ID_RE.fullmatch(external_user_id or ""):
+        return None
+    try:
+        name, picture = line_client.get_profile(external_user_id)
+        name, picture = safe_profile_name(name), safe_profile_picture(picture)
+    except Exception as exc:  # LINE failures must never affect message intake
+        logger.warning(
+            "chatbooking.line.profile_failed error_type=%s", type(exc).__name__
+        )
+        try:
+            # Keep an earlier good snapshot; otherwise remember the failure so
+            # it is not retried automatically.
+            LineUserProfile.objects.get_or_create(
+                client=client,
+                line_channel_id=channel_id,
+                external_user_id=external_user_id,
+                defaults={"status": LineUserProfile.STATUS_FAILED},
+            )
+        except Exception:
+            logger.exception("chatbooking.line.profile_store_failed")
+        return None
+    try:
+        profile, _ = LineUserProfile.objects.update_or_create(
+            client=client,
+            line_channel_id=channel_id,
+            external_user_id=external_user_id,
+            defaults={
+                "display_name": name,
+                "picture_url": picture,
+                "status": LineUserProfile.STATUS_OK,
+                "fetched_at": timezone.now(),
+            },
+        )
+        return profile
+    except Exception:
+        logger.exception("chatbooking.line.profile_store_failed")
+        return None
 
 
 class LineWebhookAPI(APIView):

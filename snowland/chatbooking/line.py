@@ -1,7 +1,10 @@
 import base64
 import hashlib
 import hmac
+import re
+import unicodedata
 import uuid
+from urllib.parse import urlsplit
 
 import requests
 from django.conf import settings
@@ -31,6 +34,47 @@ def verify_line_signature(raw_body, signature, channel_secret):
     ).digest()
     expected = base64.b64encode(digest).decode("ascii")
     return constant_time_compare(expected, signature)
+
+
+LINE_USER_ID_RE = re.compile(r"U[0-9a-f]{32}")
+PROFILE_NAME_MAX = 100
+PROFILE_PICTURE_MAX = 500
+PROFILE_TIMEOUT_SECONDS = 3
+
+
+def safe_profile_name(value):
+    """Plain display text only: no control, format or surrogate characters."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = "".join(ch for ch in value if unicodedata.category(ch)[0] != "C")
+    return cleaned.strip()[:PROFILE_NAME_MAX]
+
+
+def safe_profile_picture(value):
+    """Accept only a plain https URL on LINE's profile-image CDN."""
+    if not isinstance(value, str) or not value or len(value) > PROFILE_PICTURE_MAX:
+        return ""
+    if value != value.strip() or any(
+        ord(ch) <= 32 or ord(ch) >= 127 or ch in "\"'<>\\`" for ch in value
+    ):
+        return ""
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        return ""
+    host = (parts.hostname or "").lower()
+    if (
+        parts.scheme != "https"
+        or parts.username is not None
+        or parts.password is not None
+        or port is not None
+        or parts.fragment
+        or not (host == "line-scdn.net" or host.endswith(".line-scdn.net"))
+        or not parts.path.startswith("/")
+    ):
+        return ""
+    return value
 
 
 def _text_messages(text):
@@ -66,6 +110,7 @@ class LineMessagingClient:
     REPLY_URL = "https://api.line.me/v2/bot/message/reply"
     PUSH_URL = "https://api.line.me/v2/bot/message/push"
     LOADING_URL = "https://api.line.me/v2/bot/chat/loading/start"
+    PROFILE_URL = "https://api.line.me/v2/bot/profile/{user_id}"
 
     def __init__(self, *, access_token=None, timeout=None, http_client=None):
         self.access_token = str(
@@ -188,3 +233,34 @@ class LineMessagingClient:
             raise LineAPIError(
                 f"LINE loading API 回傳 HTTP {response.status_code}"
             )
+
+    def get_profile(self, user_id):
+        """Read-only profile lookup. Returns (display_name, picture_url), both
+        sanitized; raises LineAPIError/LineConfigurationError on any failure.
+        Never follows redirects and never retries."""
+        if not self.access_token:
+            raise LineConfigurationError("LINE_CHANNEL_ACCESS_TOKEN 尚未設定")
+        user_id = str(user_id or "").strip()
+        if not LINE_USER_ID_RE.fullmatch(user_id):
+            raise LineAPIError("LINE profile API 收件者格式不符")
+        try:
+            response = self.http_client.get(
+                self.PROFILE_URL.format(user_id=user_id),
+                headers={"Authorization": f"Bearer {self.access_token}"},
+                timeout=min(self.timeout, PROFILE_TIMEOUT_SECONDS),
+                allow_redirects=False,
+            )
+        except requests.RequestException as exc:
+            raise LineAPIError("LINE profile API 暫時無法連線") from exc
+        if response.status_code != 200:
+            raise LineAPIError(f"LINE profile API 回傳 HTTP {response.status_code}")
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise LineAPIError("LINE profile API 回應格式錯誤") from exc
+        if not isinstance(data, dict):
+            raise LineAPIError("LINE profile API 回應格式錯誤")
+        return (
+            safe_profile_name(data.get("displayName")),
+            safe_profile_picture(data.get("pictureUrl")),
+        )

@@ -2,6 +2,7 @@ import uuid
 
 from django.conf import settings
 from django.db import models
+from django.utils import timezone
 
 
 class ChatBookingSession(models.Model):
@@ -73,6 +74,34 @@ class LineChannelBinding(models.Model):
     credentials = models.TextField(blank=True)
     enabled = models.BooleanField(default=False)
     webhook_verified_at = models.DateTimeField(null=True, blank=True)
+
+
+class LineUserProfile(models.Model):
+    """Read-only LINE profile snapshot, scoped to tenant + official account + user."""
+
+    STATUS_OK = "ok"
+    STATUS_FAILED = "failed"
+    STATUS_CHOICES = [(STATUS_OK, "OK"), (STATUS_FAILED, "Failed")]
+
+    client = models.ForeignKey(
+        "Client.Client",
+        on_delete=models.CASCADE,
+        related_name="line_user_profiles",
+    )
+    line_channel_id = models.CharField(max_length=64, blank=True, default="")
+    external_user_id = models.CharField(max_length=255)
+    display_name = models.CharField(max_length=100, blank=True, default="")
+    picture_url = models.CharField(max_length=500, blank=True, default="")
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default=STATUS_OK)
+    fetched_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["client", "line_channel_id", "external_user_id"],
+                name="chatbooking_unique_line_user_profile",
+            ),
+        ]
 
 
 class MetaPageBinding(models.Model):
