@@ -82,6 +82,54 @@ html:has(.admin-shell), body:has(.admin-shell), #root:has(.admin-shell) {
 
 /* ===== Site / Branding Styles ===== */
 
+.site-announcement-messages {
+  display: grid;
+  align-items: center;
+  overflow: hidden;
+}
+
+.site-announcement-messages > p {
+  grid-area: 1 / 1;
+  animation: site-announcement-slide 8s ease-in-out infinite;
+}
+
+.site-announcement-messages > p + p {
+  animation-delay: -4s;
+}
+
+/* Alternate messages every four seconds, with a 450ms slide. */
+@keyframes site-announcement-slide {
+  0%, 44.375% { transform: translateX(0); }
+  50% { transform: translateX(-100%); }
+  50.01%, 94.375% { transform: translateX(100%); }
+  100% { transform: translateX(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .site-announcement-messages {
+    gap: 0.25rem;
+    overflow: visible;
+  }
+
+  .site-announcement-messages > p {
+    grid-area: auto;
+    animation: none;
+  }
+}
+
+/* Preserve the mobile page and anchor spacing when the fixed announcement wraps. */
+@media (max-width: 767px) {
+  .site-header-with-announcement ~ main.pt-28 {
+    padding-top: calc(7rem + var(--site-announcement-height, 0px));
+  }
+  .site-header-with-announcement ~ main.pt-32 {
+    padding-top: calc(8rem + var(--site-announcement-height, 0px));
+  }
+  html:has(.site-header-with-announcement) {
+    scroll-padding-top: var(--site-announcement-height, 0px);
+  }
+}
+
 .faq-content p + p { margin-top: 0.75rem; }
 .faq-content ul { margin: 0; padding-left: 1.25rem; list-style: disc; }
 .faq-content li + li { margin-top: 0.4rem; }

@@ -5,6 +5,7 @@ import { Link as RouterLink, useParams } from 'react-router-dom';
 import SiteLink from '../../components/site/SiteLink';
 import SiteFooter from '../../components/site/SiteFooter';
 import SiteHeader from '../../components/site/SiteHeader';
+import { PublicCurrencyNotice, PublicCurrencySelect, usePublicPricePreview } from '../../components/site/PublicPricePreview';
 import HokkaidoMap from '../../components/site/HokkaidoMap';
 import tomamuSlopeMap from '../../assets/site/tomamu/course-map0102-cn.png';
 import { useSiteLink } from '../../hooks/useSiteBasePath';
@@ -160,11 +161,8 @@ function TomamuCoursePage() {
   ];
   const pricePlan = pricing?.plans?.[priceTab] ?? null;
   const showHalfDay = pricing?.columns?.includes('half') ?? false;
-  const formatPrice = (value) => {
-    if (value === null || value === undefined || value === '') return '—';
-    if (typeof value === 'number') return `${pricing?.currency ?? 'NT$'}${value.toLocaleString('en-US')}`;
-    return String(value);
-  };
+  const pricePreview = usePublicPricePreview('tomamu', pricingLoading || pricingError ? null : pricing, priceTab);
+  const { formatPrice } = pricePreview;
   const priceTableRows = (pricePlan?.rows ?? []).map((row) => ({
     label: row.label,
     full: formatPrice(row.full),
@@ -394,7 +392,7 @@ function TomamuCoursePage() {
   const activeTransport = transportOptions.find((option) => option.id === activeDeparture);
   return (
     <div className="min-h-screen bg-[#0b1d2a] text-white flex flex-col">
-      <SiteHeader forceTransparent />
+      <SiteHeader forceTransparent priceCurrencyControl={<PublicCurrencySelect preview={pricePreview} />} />
       <main className="flex-1 w-full">
         <section ref={heroSectionRef} className="relative overflow-hidden bg-[#f3f0ea] text-[#1f2937]">
           <div className="absolute inset-0">
@@ -697,6 +695,7 @@ function TomamuCoursePage() {
                       {pricePlan?.period || t('請至預約流程即時計價')}
                     </span>
                   </p>
+                  <PublicCurrencyNotice preview={pricePreview} />
                 </div>
 
                 <div
@@ -763,13 +762,13 @@ function TomamuCoursePage() {
                           {row.label}
                         </div>
                         <div
-                          className="px-4 py-3 text-center text-base"
+                          className="px-2 py-3 text-center text-base md:px-4"
                           style={{ color: priceTextColor }}
                         >
                           {row.full}
                         </div>
                         {showHalfDay && (
-                          <div className="px-4 py-3 text-center text-base" style={{ color: priceTextColor }}>
+                          <div className="px-2 py-3 text-center text-base md:px-4" style={{ color: priceTextColor }}>
                             {row.half}
                           </div>
                         )}
