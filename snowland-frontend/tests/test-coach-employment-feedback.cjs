@@ -64,10 +64,10 @@ test(`a rejected quote saves the appropriate warning (staffSelectedCart=${staffS
     && node.arguments[0]?.getText(flow).includes('await previewDiscounts'))
   assert.ok(effect)
   const context = {
-    cart: [{}], contactInfo: {}, currentStep: 3, discountCode: '', discountPreviewKey: 'selected-cart',
+    cart: [{}], contactInfo: {}, currentStep: 3, discountCode: '', discountPreviewKey: 'selected-cart', locale: 'ja',
     rewardPoints: '', memberReferralCode: '', referralSourceValue: '', submittedReservation: null, staffSelectedCart,
     console: { error() {} },
-    previewDiscounts: () => Promise.reject({ response: { ...response, status: 400 } }),
+    previewDiscounts(payload) { context.request = payload; return Promise.reject({ response: { ...response, status: 400 } }) },
     setDiscountPreviewResult(value) { context.result = value },
     setIsDiscountPreviewLoading() {},
     window: { setTimeout(handler) { context.preview = handler } },
@@ -75,6 +75,7 @@ test(`a rejected quote saves the appropriate warning (staffSelectedCart=${staffS
   run([declaration('COACH_UNAVAILABLE_MESSAGE'), declaration('STAFF_SELECTED_COURSE_MESSAGE'), declaration('getPriceErrorMessage'),
     `(${effect.arguments[0].getText(flow)})();`].join('\n'), context)
   await context.preview()
+  assert.equal(context.request.checkout_locale, 'ja')
   assert.equal(context.result?.key, 'selected-cart')
   assert.equal(context.result?.error, messagesByLocale['zh-TW'])
   const alert = find(flow, node => ts.isJsxElement(node)
