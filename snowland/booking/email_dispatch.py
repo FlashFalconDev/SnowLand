@@ -210,7 +210,7 @@ def automatic_payment_confirmation_filter(window_start):
         return ~payment_email
     return ~payment_email | (
         payment_email & Q(
-            created_at__gte=window_start, template__is_active=True,
+            created_at__gte=window_start, scheduled_at__gte=window_start, template__is_active=True,
             payload__payment_confirmed_at_us__gte=payment_confirmation_timestamp(window_start),
         )
     )
@@ -223,8 +223,9 @@ def automatic_order_created_filter(window_start):
         return ~order_email
     return ~order_email | (
         order_email & Q(
-            created_at__gte=window_start, payload__has_key='first_arranged_at_us',
-            group__first_arranged_at__gte=window_start,
+            created_at__gte=window_start, scheduled_at__gte=window_start,
+            template__is_active=True, payload__has_key='first_arranged_at_us',
+            group__arrangement_tracked=True, group__first_arranged_at__gte=window_start,
         )
     )
 

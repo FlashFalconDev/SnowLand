@@ -332,7 +332,7 @@ def _resolve_own_pending(member):
         reason = marker.get('reason')
         if reason == 'other_account' or (reason == 'locked' and _locked(member)):
             continue
-        origin = MemberDetail.objects.live().filter(
+        origin = evidence_members().filter(
             pk=source_id, reservation__group_id=member.reservation.group_id,
         ).first()
         if not origin or (reason == 'bound_other' and member.learner_id != origin.learner_id):

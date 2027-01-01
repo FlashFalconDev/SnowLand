@@ -455,6 +455,33 @@ class FillOnceAcrossCourseGroupsTests(OrderInsuranceFixtures):
         target.refresh_from_db()
         self.assertNotIn(insurance_order_sync.PENDING_KEY, target.pre_course_answers)
 
+    def test_saved_form_reconciles_pending_insurance_from_an_archived_roster(self):
+        learner = self.learner()
+        original_group = self.course(0)
+        source = self.place(original_group, learner)
+        target = self.place(self.course(1), learner, insurance_data={**FORM, 'phone': '0911111111'},
+                            insurance_completed_at=timezone.now())
+        self.save_form(source)
+        target.refresh_from_db()
+        self.assertIn(str(source.pk), target.pre_course_answers[insurance_order_sync.PENDING_KEY])
+
+        retained_group = self.course(2)
+        logical = self.place(retained_group, learner)
+        revision = OrderRevision.objects.create(group=self.group, version=1, reason='QA preserve lesson origin')
+        LessonMemberOrigin.objects.create(
+            revision=revision, booking=retained_group.bookings.get(), logical_member=logical,
+            original_member=source, original_reservation=original_group, evidence_kind='current_place',
+        )
+        Reservation.objects.filter(pk=original_group.pk).update(is_deleted=True)
+        self.assertFalse(MemberDetail.objects.live().filter(pk=source.pk).exists())
+
+        self.save_form(target)
+        target.refresh_from_db()
+        self.assertNotIn(insurance_order_sync.PENDING_KEY, target.pre_course_answers)
+        original = MemberDetail.all_objects.get(pk=source.pk)
+        self.assertEqual(original.insurance_data['phone'], FORM['phone'])
+        self.assertIsNotNone(original.insurance_completed_at)
+
     def test_a_page_opened_before_the_conflict_was_saved_again_cannot_clear_it(self):
         for definitions_differ in (False, True):
             with self.subTest(definitions_differ=definitions_differ):

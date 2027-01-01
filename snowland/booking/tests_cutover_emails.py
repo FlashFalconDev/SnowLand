@@ -11,7 +11,9 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from booking import tests_participant_notifications as fixtures
-from booking.email_dispatch import NOT_BEFORE_ENV, EmailOnlySender
+from booking.email_dispatch import (
+    NOT_BEFORE_ENV, EmailOnlySender, automatic_order_created_filter, automatic_payment_confirmation_filter,
+)
 from booking.models import NotificationDelivery, Payment, Reservation, ReservationGroup
 from booking.operations import (
     payment_confirmation_timestamp, record_order_revision, schedule_group_notifications, sync_group_payment_window,
@@ -137,6 +139,35 @@ class ArrangementCutoverTests(CutoverFixtures):
 
 
 class DeliveryCutoverTests(CutoverFixtures):
+    def test_shared_filters_require_current_due_time_active_templates_and_tracked_arrangement(self):
+        now = timezone.now()
+        cutoff = now - timedelta(hours=1)
+        ReservationGroup.objects.filter(pk=self.group.pk).update(first_arranged_at=now, arrangement_tracked=True)
+        order_template = fixtures.ParticipantNotificationTests.template(self, 'order_created')
+        payment_template = fixtures.ParticipantNotificationTests.template(self, 'payment_confirmed')
+        order = self.seed_legacy_mail(order_template)
+        payment = self.seed_legacy_mail(payment_template)
+        timestamp = payment_confirmation_timestamp(now)
+        NotificationDelivery.objects.filter(pk=order.pk).update(payload={'first_arranged_at_us': timestamp})
+        NotificationDelivery.objects.filter(pk=payment.pk).update(payload={'payment_confirmed_at_us': timestamp})
+        deliveries = NotificationDelivery.objects.filter(pk__in=(order.pk, payment.pk))
+
+        def eligible_ids():
+            return set(deliveries.filter(
+                automatic_order_created_filter(cutoff) & automatic_payment_confirmation_filter(cutoff),
+            ).values_list('pk', flat=True))
+
+        self.assertEqual(eligible_ids(), {order.pk, payment.pk})
+        deliveries.update(scheduled_at=cutoff - timedelta(seconds=1))
+        self.assertEqual(eligible_ids(), set())
+        deliveries.update(scheduled_at=now)
+        templates = type(order_template).objects.filter(pk__in=(order_template.pk, payment_template.pk))
+        templates.update(is_active=False)
+        self.assertEqual(eligible_ids(), set())
+        templates.update(is_active=True)
+        ReservationGroup.objects.filter(pk=self.group.pk).update(arrangement_tracked=False)
+        self.assertEqual(eligible_ids(), {payment.pk})
+
     def test_old_node_payment_before_switch_is_reported_by_delivery_time(self):
         template = fixtures.ParticipantNotificationTests.template(self, 'payment_confirmed')
         ReservationGroup.objects.filter(pk=self.group.pk).update(created_at=timezone.now() - timedelta(days=90))
