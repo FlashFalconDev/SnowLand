@@ -1,11 +1,15 @@
 from datetime import timedelta
+from unittest.mock import patch
 from uuid import uuid4
 
+from django.contrib.auth import get_user_model
 from django.contrib.admin.models import LogEntry
-from django.test import TestCase
+from django.db import connection
+from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 
 from API import tests_order_amendments as amendment, tests_order_amendment_confirm as confirmation
+from API.tests_staff_booking_link_edit import StaffLinkFixture
 from Client.models import ModuleInfo, ModuleSetting
 from Control.models import TenantStaffMembership
 from Coursekit.models import CourseCategory, CourseTemplate, CourseType
@@ -520,3 +524,36 @@ class LessonCoachFeeTests(TestCase):
         self.assertTrue(self.group.amendments.get().requires_confirmed_receipt)
         payment.refresh_from_db()
         self.assertEqual(payment.DataJSON['settlement'], receipt)
+
+
+class StaffBookingLinkFeePreviewTests(StaffLinkFixture, TransactionTestCase):
+    def test_new_preview_prices_an_approved_waiver_without_a_transaction(self):
+        module, _ = ModuleInfo.objects.get_or_create(module_sid='booking', defaults={'module_name': 'QA booking'})
+        ModuleSetting.objects.create(client=self.tenant, module=module, settings={POLICY_KEY: {'enabled': True}})
+        ResortFee.objects.create(resort=self.resort, fee_type='coach_general', price=800)
+        coach = self.default_pool[0]
+        coach.campuses.add(self.campus)
+        admin = get_user_model().objects.create_superuser('preview-admin')
+        group = {**self.cart[0], 'coach': coach.pk}
+        url = '/api/admin/snowland/staff-booking-links/preview-new/'
+        body = {
+            'campus': self.campus.pk,
+            'title': 'QA',
+            'expires_at': (timezone.now() + timedelta(days=1)).isoformat(),
+        }
+
+        self.assertFalse(connection.in_atomic_block)
+        with patch.object(connection.features, 'has_select_for_update', True):
+            regular = self.api_for(admin).post(url, {**body, 'cart_snapshot': [group]}, format='json')
+            self.assertEqual(regular.status_code, 200, regular.data)
+            self.assertEqual(regular.data['groups'][0]['new']['coach_fee'], 800)
+            lesson = {**group['courses'][0], 'coachFeeOverride': {'mode': 'waive', 'reason': 'QA'}}
+            waived = self.api_for(admin).post(
+                url, {**body, 'cart_snapshot': [{**group, 'courses': [lesson]}]}, format='json',
+            )
+
+        self.assertEqual(waived.status_code, 200, waived.data)
+        self.assertEqual(waived.data['groups'][0]['new']['coach_fee'], 0)
+        self.assertEqual(StaffBookingLink.objects.count(), 1)
+        if connection.vendor == 'mysql':
+            print(f'{self.id()} passed with mysql')
