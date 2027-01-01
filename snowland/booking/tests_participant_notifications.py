@@ -1,4 +1,4 @@
-from datetime import time, timedelta
+from datetime import date, datetime, time, timedelta, timezone as datetime_timezone
 from io import StringIO
 from unittest.mock import patch
 
@@ -9,7 +9,9 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from Client.models import Client, SiteContent
+from Client.tests_insurance_rollout_settings import set_minor_insurance_rollout
 from Coursekit.models import CourseCategory, CourseTemplate, CourseType
+from booking.insurance_cutoff import insurance_cutoff_date
 from booking.legal_documents import get_current_waiver
 from booking.models import Booking, MemberDetail, MemberProfile, NotificationDelivery, NotificationTemplate, Payment, Reservation, ReservationGroup
 from booking.notification_recipients import group_documents_missing
@@ -73,6 +75,59 @@ class ParticipantNotificationTests(TestCase):
         self.jobs()
         self.assertEqual(NotificationDelivery.objects.get(template=template).status, 'cancelled')
         self.assertEqual(len(getattr(mail, 'outbox', [])), 0)
+
+    @patch('django.utils.timezone.now', return_value=datetime(2027, 1, 9, 12, tzinfo=datetime_timezone.utc))
+    def test_new_minor_intake_uses_existing_queued_and_scheduled_reminder_rules(self, _now):
+        set_minor_insurance_rollout(self.tenant, date(2027, 1, 2))
+        template = self.template('missing_documents')
+        template.days_before = 7
+        template.save(update_fields=['days_before'])
+        self.assertEqual(insurance_cutoff_date(self.tenant), date(2027, 1, 10))
+        cases = {
+            'eligible': (date(2027, 1, 14), 14, {}, False),
+            'minor-at-cutoff': (date(2027, 1, 10), 14, {}, False),
+            'adult-at-cutoff': (date(2027, 1, 10), 30, {}, False),
+            'later': (date(2027, 2, 8), 14, {}, False),
+            'already-taught': (date(2027, 1, 6), 14, {}, False),
+            'nonresident': (date(2027, 1, 14), 14, {'insurance_residency': 'non_resident'}, False),
+            'complete': (date(2027, 1, 14), 14, {'id_number': 'I234567895', 'id_type': 'national_id'}, True),
+        }
+        groups = {}
+        for key, (day, age, fields, complete) in cases.items():
+            parent = User.objects.create_user(f'qa-{key}', f'{key}@example.test')
+            group = ReservationGroup.objects.create(client=self.tenant, user=parent)
+            reservation = Reservation.objects.create(group=group, status='auto_assigned', number_of_people=1)
+            Booking.objects.create(reservation=reservation, date=day, start_time=time(9), end_time=time(12))
+            Payment.objects.create(reservation_group=group, user=parent, status='paid')
+            signer = {'waiver_signer_role': 'guardian', 'guardian_name': 'QA parent', 'guardian_relationship': 'QA'} if age < 18 else {}
+            MemberDetail.objects.create(
+                reservation=reservation, guardian=parent if age < 18 else None, user=parent if age >= 18 else None,
+                insurance_data={'full_name': 'QA learner', 'birth_date': date(day.year - age, 1, 1).isoformat(),
+                                'phone': 'QA phone', **signer, **fields},
+                insurance_completed_at=timezone.now() if complete else None, waiver_completed_at=timezone.now(),
+                waiver_signature='QA signature', waiver_document_version=get_current_waiver(self.tenant)['version'],
+            )
+            groups[key] = group
+
+        start = (timezone.now() - timedelta(days=1)).isoformat()
+        expected = {f'{key}@example.test' for key in ('eligible', 'minor-at-cutoff', 'adult-at-cutoff')}
+        with patch.dict('os.environ', {'SNOWLAND_EMAIL_SEND_NOT_BEFORE': start}):
+            call_command('send_due_notification_emails', stdout=StringIO())
+            self.assertFalse(NotificationDelivery.objects.filter(template=template).exists())
+            self.assertEqual(len(mail.outbox), 0)
+            for key, group in groups.items():
+                NotificationDelivery.objects.create(
+                    template=template, group=group, recipient=group.user.email,
+                    scheduled_at=timezone.now() + timedelta(hours=1 if key == 'later' else -1),
+                )
+            call_command('send_due_notification_emails', stdout=StringIO())
+        self.assertCountEqual([message.to[0] for message in mail.outbox], expected)
+        self.assertEqual(NotificationDelivery.objects.get(template=template, group=groups['later']).status, 'scheduled')
+
+        mail.outbox.clear()
+        NotificationDelivery.objects.filter(template=template).delete()
+        self.jobs()
+        self.assertCountEqual([message.to[0] for message in mail.outbox], expected)
 
     def test_missing_seat_or_unbound_student_reminds_organizer_not_other_members(self):
         self.template('missing_documents')

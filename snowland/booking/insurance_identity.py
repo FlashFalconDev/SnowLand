@@ -36,8 +36,29 @@ def insurance_id_valid(id_type, number):
     return (tens + 9 * units + sum(digit * weight for digit, weight in zip(digits, weights))) % 10 == 0
 
 
+def insurance_id_type_missing(id_type):
+    return id_type is None or (isinstance(id_type, str) and not id_type.strip())
+
+
+def infer_insurance_id_type(number):
+    # The two validated formats have disjoint second characters.
+    return next((id_type for id_type in ID_TYPES if insurance_id_valid(id_type, number)), None)
+
+
+def insurance_id_type_for_display(data):
+    if not isinstance(data, dict):
+        return None
+    id_type = data.get('id_type')
+    return infer_insurance_id_type(data.get('id_number')) if insurance_id_type_missing(id_type) else id_type
+
+
 def insurance_id_ready(data):
-    return isinstance(data, dict) and insurance_id_valid(data.get('id_type'), data.get('id_number'))
+    if not isinstance(data, dict):
+        return False
+    id_type, number = data.get('id_type'), data.get('id_number')
+    if insurance_id_type_missing(id_type):
+        return infer_insurance_id_type(number) is not None
+    return insurance_id_valid(id_type, number)
 
 
 def identity_version(data):
@@ -59,6 +80,20 @@ def identity_changes_locked(member, *, has_deduction):
         or bool(member.insurance_premium_amount and member.insurance_premium_amount > 0)
         or has_deduction
     )
+
+
+def inferred_identity_fields_for_save(member, *, cutoff_closed):
+    '''Fill document metadata only during an existing, unlocked insurance save.'''
+    data = member.insurance_data or {}
+    if (cutoff_closed or not insurance_id_type_missing(data.get('id_type'))
+            or data.get('insurance_residency') == 'non_resident'):
+        return {}
+    id_type = infer_insurance_id_type(data.get('id_number'))
+    if not id_type or identity_changes_locked(member, has_deduction=identity_deductions(
+        member.reservation.group.client_id,
+    ).filter(member_record_id=member.pk).exists()):
+        return {}
+    return {'id_type': id_type}
 
 
 def identity_deductions(tenant_id):

@@ -15,7 +15,7 @@ import SiteLink, { SiteBasePathContext } from '../../components/site/SiteLink';
 import { useBookingStore } from '../../store/bookingStore';
 import { formatLearningProgressEntry } from '../../utils/learningProgress';
 import { birthDateStatus } from '../../utils/participantAge';
-import { insuranceIdError, insuranceIdHints, insuranceIdLocked, insuranceIdTypes, isValidInsuranceId, nonResidentInsuranceOption, normalizeInsuranceId } from '../../utils/insuranceIdentity';
+import { inferInsuranceIdType, insuranceIdError, insuranceIdHints, insuranceIdLocked, insuranceIdTypes, isValidInsuranceId, nonResidentInsuranceOption, normalizeInsuranceId } from '../../utils/insuranceIdentity';
 import PreCourseExperience from '../../components/site/PreCourseExperience';
 import { LinkCourseLearner, ManageLearnerProfiles, MemberCourseAlbums, MemberLearnerFilter } from '../../components/site/MemberLearningTools';
 import { useSiteLocale } from '../../contexts/SiteLocale';
@@ -371,22 +371,32 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
   const [applyTo, setApplyTo] = useState([]);
   const [syncResult, setSyncResult] = useState(null);
   const savedEligibility = form.insurance_eligibility;
+  const minorRolloutEnabled = form.minor_insurance_rollout_enabled;
   const residency = (editing ? draft : form).insurance_data?.insurance_residency;
   const nonResident = residency === 'non_resident';
   const birthDate = draft.insurance_data.birth_date || '';
+  const minorCoverage = '依本次保險方案的保障內容，未滿 15 歲的兒童不包含死亡及失能保險金給付，其餘保障項目及理賠範圍則依保險公司正式保單條款為準。';
+  const { age: ageAtFirstLesson } = birthDateStatus(
+    (editing ? birthDate : form.insurance_data?.birth_date) || '',
+    form.insurance_eligibility_reference_date || '',
+  );
   const draftEligibilityChanged = editing && insuranceDocument && (
     birthDate !== (form.insurance_data?.birth_date || '') || residency !== form.insurance_data?.insurance_residency
   );
   let exclusion = ['under_15', 'non_resident', 'manual', 'needs_manual_review'].includes(savedEligibility?.reason)
     ? savedEligibility.reason : '';
   if (draftEligibilityChanged && exclusion !== 'manual') {
-    const { age } = birthDateStatus(birthDate, form.insurance_eligibility_reference_date || '');
-    exclusion = nonResident ? 'non_resident' : age !== null && age < 15 ? 'under_15' : '';
+    exclusion = nonResident ? 'non_resident' : '';
+    if (!exclusion && !minorRolloutEnabled && ageAtFirstLesson !== null && ageAtFirstLesson < 15) {
+      exclusion = 'under_15';
+    }
     if (exclusion && insuranceDocument.has_history) exclusion = 'needs_manual_review';
   }
   const hideInsuranceFields = insuranceClosed || Boolean(exclusion);
-  const insuranceNumberLabel = draft.id_type === 'national_id' ? '身分證統一編號' : draft.id_type === 'resident_certificate' ? '居留證統一證號' : '證件號碼';
-  const insuranceIdInvalid = Boolean(!hideInsuranceFields && insuranceDocument && draft.id_number.trim() && !isValidInsuranceId(draft.id_type, draft.id_number));
+  const hasInsuranceNumber = Boolean(insuranceDocument && draft.id_number.trim());
+  const insuranceType = draft.id_type || (hasInsuranceNumber ? inferInsuranceIdType(draft.id_number) : '');
+  const insuranceNumberLabel = insuranceType === 'national_id' ? '身分證統一編號' : insuranceType === 'resident_certificate' ? '居留證統一證號' : '證件號碼';
+  const insuranceIdInvalid = Boolean(!hideInsuranceFields && hasInsuranceNumber && !isValidInsuranceId(insuranceType, draft.id_number));
   const chooseInsuranceDocument = value => setDraft(current => {
     if (!value && form.insurance_data?.insurance_residency === 'non_resident') return current;
     const insuranceData = { ...current.insurance_data };
@@ -465,7 +475,7 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
     try {
       const insuranceData = { ...draft.insurance_data, waiver_signer_role: guardianSigning ? 'guardian' : 'self' };
       if (!hideInsuranceFields && insuranceDocument && draft.id_number.trim()) {
-        insuranceData.id_type = draft.id_type;
+        insuranceData.id_type = insuranceType;
         insuranceData.id_number = normalizeInsuranceId(draft.id_number);
       }
       const result = await requestJson('/member-center/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'update_pre_course_form', member_id: form.id, age_range: draft.age_range, snowboard_skills: draft.snowboard_skills, ski_skills: draft.ski_skills, insurance_data: insuranceData, insurance_id_version: draft.insurance_id_version, insurance_form_version: draft.insurance_form_version, question_answers: hideInsuranceFields
@@ -484,6 +494,7 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
     {studentName && studentNumber > 0 && <p className="mt-1 text-xs text-[#64748b]">{t('學員 {number}', { number: studentNumber })}</p>}
   </div><span className={`rounded-full px-3 py-1 text-xs font-semibold ${formComplete ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}`}>{formComplete ? t("資料完成") : t("尚有資料未完成")}</span></div>
     {eligibilityReason && <p role="status" className="mt-3 text-sm text-[#2b5f8f]">{t('本次不提供保險（{reason}），仍請完成課前資料及聲明書。', { reason: t(eligibilityReason) })}</p>}
+    {!exclusion && snowlandWaiverRules && minorRolloutEnabled && ageAtFirstLesson !== null && ageAtFirstLesson < 15 && <p role="status" className="mt-3 text-sm text-[#2b5f8f]">{t(minorCoverage)}</p>}
     {exclusion === 'needs_manual_review' && <p role="status" className="mt-3 text-sm text-amber-800">{t('資格需人工核對（已有投保紀錄）')}</p>}
     {form.waiver_resign_required && <p role="status" className="mt-4 rounded-sm border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">{t("課程日期或模板已修改，請重新閱讀並簽署聲明書。原簽署已留底；如已投保，將由行政重新核對。")}</p>}
     {!editing ? <>
@@ -537,7 +548,11 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
         <div className="mt-3 grid gap-4 md:grid-cols-2">{[['snowboard_skills', '單板經驗'], ['ski_skills', '雙板經驗']].map(([field, label]) => <fieldset key={field}><legend className="text-sm font-semibold">{t(label)}</legend><div className="mt-2 max-h-64 overflow-y-auto">{(skillOptions?.[field] || []).map(([value, text]) => <label key={value} className="flex min-h-11 items-center gap-2 py-2 text-sm"><input type="checkbox" checked={draft[field].includes(value)} onChange={() => toggleSkill(field, value)} />{t(text)}</label>)}</div></fieldset>)}</div>
       </details>}
       {experienceIncomplete && <p className="text-sm text-amber-800">{t('請先完成程度自評再簽署聲明書，沒有經驗也可以選「沒有」。')}</p>}
-      {snowlandWaiverRules && <p className="text-sm text-[#2b5f8f]">{t('SnowLand 未滿 15 歲學員及非台灣居民不提供保險，仍須完成課前資料及聲明書。')}</p>}
+      {snowlandWaiverRules && !minorRolloutEnabled && <p className="text-sm text-[#2b5f8f]">{t('SnowLand 未滿 15 歲學員及非台灣居民不提供保險，仍須完成課前資料及聲明書。')}</p>}
+      {snowlandWaiverRules && minorRolloutEnabled && <div className="space-y-1 text-sm text-[#2b5f8f]">
+        <p>{t(minorCoverage)}</p>
+        <p>{t('非台灣居民不提供保險，仍須完成課前資料及聲明書。')}</p>
+      </div>}
       {!hideInsuranceFields && <PreCourseQuestions questions={questions.filter(question => question.section === 'insurance')} answers={draft.question_answers} onChange={updateAnswer} />}
       {waiverDocument.version ? <div className="rounded-sm border border-[#dbe3ec] bg-[#f8fafc] p-4">
         <div className="flex flex-wrap items-center justify-between gap-2"><p className="font-semibold">{waiverDocument.title}</p><span className="rounded-full bg-white px-3 py-1 text-xs text-[#64748b]">{t('版本 {version}',{version:waiverDocument.version})}{waiverDocument.is_draft ? t("｜法務確認中") : ''}</span></div>
@@ -562,7 +577,7 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
         </div>
       </div> : <p role="status" className="text-sm text-[#64748b]">{t('此學校尚未公開聲明書')}</p>}
       {(!draft.age_range || !draft.insurance_data.full_name?.trim()) && <p className="text-sm text-amber-800">{t("請先填寫學員姓名與年齡區間。")}</p>}
-      <ApplyInsuranceToOrder places={orderPlaces} selected={applyTo} onChange={setApplyTo} />
+      {(!minorRolloutEnabled || savedEligibility?.reason !== 'under_15') && <ApplyInsuranceToOrder places={orderPlaces} selected={applyTo} onChange={setApplyTo} />}
       <div className="flex gap-2"><button type="button" disabled={busy} onClick={() => setEditing(false)} className="min-h-11 rounded-full border border-[#cbd5e1] px-5 py-2.5 text-sm font-semibold disabled:opacity-50">{t("取消")}</button><button type="button" disabled={busy || insuranceIdInvalid || Boolean(birthStatus.error) || !draft.age_range || !draft.insurance_data.full_name?.trim() || (draft.waiver_agreed && (birthStatus.age === null || !draft.waiver_signature.trim() || !draft.media_consent || missingGuardianDetails || missingRequired || signingDetailsIncomplete))} onClick={save} className="min-h-11 rounded-full bg-[#2b5f8f] px-5 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{busy ? t("儲存中…") : t("儲存課前資料")}</button></div>
     </div>}
     {message && <p role="status" className="mt-3 text-sm text-[#2b5f8f]">{t(message)}</p>}
@@ -790,7 +805,8 @@ function Forms({ forms, orders, participantCourses, waiverDocument, insuranceNot
   ]);
   // 同一張訂單、其他仍可填寫的課程名額。只以學員檔案認同一人，不比對姓名或帳號。
   const orderPlaces = source => forms.filter(item => item.order_id === source.order_id
-    && item.reservation_id !== source.reservation_id && item.can_link_learner).map(item => {
+    && item.reservation_id !== source.reservation_id && item.can_link_learner
+    && (!source.minor_insurance_rollout_enabled || item.insurance_eligibility?.reason !== 'under_15')).map(item => {
     const course = courseById.get(item.reservation_id);
     const dates = [...new Set((course?.bookings || []).map(booking => booking.date).filter(Boolean))];
     const automatic = Boolean(source.learner_id) && item.learner_id === source.learner_id;

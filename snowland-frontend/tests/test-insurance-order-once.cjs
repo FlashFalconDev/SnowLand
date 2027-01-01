@@ -36,6 +36,19 @@ assert.deepEqual(ids('selectable'),[3],'同名不算同一人；已有此學員�
 assert.deepEqual(Array.from(captured[3].filter(item=>item.automatic)),[],'未連結學員檔案者不會自動配對任何名額')
 assert.match(places.find(item=>item.id===3).label,/QA 課程 102｜2026-12-01｜學員 1｜QA 同名/)
 
+for (const rolloutEnabled of [false, true]) {
+  const minor = {status:'ineligible',reason:'under_15'}
+  const minorForms = [
+    place(21,30,301,7,{minor_insurance_rollout_enabled:rolloutEnabled,insurance_eligibility:minor}),
+    place(22,30,302,7,{minor_insurance_rollout_enabled:rolloutEnabled,insurance_eligibility:minor}),
+    place(23,30,303,null,{minor_insurance_rollout_enabled:rolloutEnabled,insurance_eligibility:minor}),
+  ]
+  renderToStaticMarkup(React.createElement(memberContext.Forms,{forms:minorForms,participantCourses:[],onSaved(){},
+    orders:[{id:30,order_number:'QA-30',reservations:[301,302,303].map(reservation)}]}))
+  assert.deepEqual(Array.from(captured[21],item=>[item.id,item.automatic,item.selectable]),
+    rolloutEnabled ? [] : [[22,true,false],[23,false,true]])
+}
+
 const choices=[{id:3,reservationId:102,selectable:true,label:'名額三'},{id:9,reservationId:102,selectable:true,label:'名額九'},
   {id:2,reservationId:101,automatic:true,label:'名額二'}]
 let selected=[]
