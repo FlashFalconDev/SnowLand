@@ -132,7 +132,7 @@ class PayrollCrossPeriodTests(PayrollCrossPeriodSetup, TestCase):
             self.calculate(DECEMBER)
         self.assertFalse(PayrollStatement.objects.filter(coach=self.coach).exists())
 
-    def test_half_month_backpay_uses_original_service_only_for_a_cross_month_group(self):
+    def test_half_month_backpay_uses_original_service_day_for_all_groups(self):
         upper = (JANUARY[0], date(2027, 1, 15))
         lower = (date(2027, 1, 16), JANUARY[1])
         later_lesson = date(2027, 1, 20)
@@ -142,7 +142,8 @@ class PayrollCrossPeriodTests(PayrollCrossPeriodSetup, TestCase):
                                     certification_level='half-month', hourly_rate=1200,
                                     specified_fee=500, assistance_hour_factor='0.5')
         cases = ((date(2027, 2, 1), 'same_day', 500, '2027-01-01'),
-                 (JANUARY[1], 'same_day', 600, None), (JANUARY[1], 'previous_day', 600, None))
+                 (JANUARY[1], 'same_day', 500, '2027-01-01'),
+                 (JANUARY[1], 'previous_day', 500, '2026-12-31'))
         for last_lesson, day_type, amount, service_date in cases:
             with self.subTest(last_lesson=last_lesson, day_type=day_type), transaction.atomic():
                 EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type=day_type)
@@ -154,6 +155,101 @@ class PayrollCrossPeriodTests(PayrollCrossPeriodSetup, TestCase):
                 self.assertEqual(line.total_amount, amount)
                 self.assertEqual(line.metadata.get('service_date'), service_date)
                 transaction.set_rollback(True)
+
+    def test_same_month_backpay_survives_zero_assistance_hours_on_the_later_lesson(self):
+        upper = (JANUARY[0], date(2027, 1, 15))
+        lower = (date(2027, 1, 16), JANUARY[1])
+        first_day, later_day = date(2027, 1, 10), date(2027, 1, 20)
+        Booking.objects.filter(pk=self.booking_1.pk).update(date=first_day)
+        Booking.objects.filter(pk=self.booking_2.pk).update(date=later_day)
+        CoachPayRule.objects.create(coach=self.coach, discipline='snowboard', effective_from=later_day,
+                                    certification_level='no-later-assistance', hourly_rate=1200,
+                                    specified_fee=500, assistance_hour_factor=0)
+
+        first = self.publish_before_course_completion(upper)
+        self.assert_awards(first, 0)
+        later = self.publish(self.calculate(lower))
+        self.assertEqual((later.status, later.assistance_pay), ('review', 500))
+        line = later.lines.get(line_type='assistance')
+        self.assertEqual(line.metadata['service_date'], first_day.isoformat())
+
+    def test_missing_service_rule_can_be_skipped_when_all_assistance_hours_are_zero(self):
+        EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type='previous_day')
+        CoachPayRule.objects.filter(coach=self.coach).update(effective_from=DECEMBER[1], assistance_hour_factor=0)
+
+        december = self.publish(self.calculate(DECEMBER))
+        january = self.publish(self.calculate(JANUARY))
+        self.assertEqual((december.status, january.status), ('review', 'review'))
+        self.assertEqual((december.specified_fees, january.specified_fees), (500, 0))
+        for statement in (december, january):
+            self.assertEqual(statement.assistance_pay, 0)
+            self.assertFalse(statement.lines.filter(line_type='assistance').exists())
+
+    def test_deactivated_service_rule_with_hours_still_requires_a_rule_for_backpay(self):
+        upper = (JANUARY[0], date(2027, 1, 15))
+        lower = (date(2027, 1, 16), JANUARY[1])
+        Booking.objects.filter(pk=self.booking_1.pk).update(date=date(2027, 1, 10))
+        Booking.objects.filter(pk=self.booking_2.pk).update(date=date(2027, 1, 20))
+        EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type='previous_day')
+        original_rule = CoachPayRule.objects.filter(coach=self.coach)
+        original_rule.update(effective_from=date(2027, 1, 9))
+        first_statement = self.publish_before_course_completion(upper)
+        self.assert_awards(first_statement, 0)
+
+        original_rule.update(is_active=False)
+        CoachPayRule.objects.create(coach=self.coach, discipline='snowboard', effective_from=upper[1],
+                                    certification_level='no-assistance', hourly_rate=1200,
+                                    specified_fee=500, assistance_hour_factor=0)
+
+        with self.assertRaisesMessage(ValueError, '裝備協助尚未設定薪資規則（2027-01-09），請先設定時薪'):
+            self.calculate(lower)
+        self.assertFalse(PayrollStatement.objects.filter(coach=self.coach, period_start=lower[0]).exists())
+
+    def test_zero_assistance_on_service_day_is_not_paid_after_first_half_is_sent(self):
+        upper = (JANUARY[0], date(2027, 1, 15))
+        lower = (date(2027, 1, 16), JANUARY[1])
+        first_day = date(2027, 1, 14)
+        Booking.objects.filter(pk=self.booking_1.pk).update(date=first_day)
+        Booking.objects.filter(pk=self.booking_2.pk).update(date=date(2027, 1, 20))
+        CoachPayRule.objects.filter(coach=self.coach).update(assistance_hour_factor=0)
+
+        for slot, new_rule_day in (('previous_day', first_day), ('same_day', upper[1])):
+            with self.subTest(slot=slot), transaction.atomic():
+                EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type=slot)
+                CoachPayRule.objects.create(coach=self.coach, discipline='snowboard', effective_from=new_rule_day,
+                                            certification_level='new-factor', hourly_rate=1200,
+                                            specified_fee=500, assistance_hour_factor='0.5')
+                first = self.publish(self.calculate(upper))
+                self.assertEqual((first.status, first.specified_fees, first.assistance_pay), ('review', 500, 0))
+                self.assertFalse(first.lines.filter(line_type='assistance').exists())
+                published = PayrollStatement.objects.filter(pk=first.pk)
+                first_lines = list(first.lines.order_by('pk').values())
+
+                for status in ('review', 'confirmed', 'paid'):
+                    with self.subTest(status=status):
+                        published.update(status=status)
+                        before = published.values().get()
+                        later = self.calculate(lower)
+                        self.assertEqual((later.specified_fees, later.assistance_pay), (0, 0))
+                        self.assertFalse(later.lines.filter(line_type='assistance').exists())
+                        self.assertEqual(published.values().get(), before)
+                        self.assertEqual(list(first.lines.order_by('pk').values()), first_lines)
+                transaction.set_rollback(True)
+
+    def test_same_month_backpay_stops_when_original_service_day_has_no_rule(self):
+        upper = (JANUARY[0], date(2027, 1, 15))
+        lower = (date(2027, 1, 16), JANUARY[1])
+        first_day = date(2027, 1, 14)
+        Booking.objects.filter(pk=self.booking_1.pk).update(date=first_day)
+        Booking.objects.filter(pk=self.booking_2.pk).update(date=date(2027, 1, 20))
+        EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type='previous_day')
+        CoachPayRule.objects.filter(coach=self.coach).update(effective_from=first_day)
+
+        first = self.publish_before_course_completion(upper)
+        self.assert_awards(first, 0)
+        with self.assertRaisesMessage(ValueError, '裝備協助尚未設定薪資規則（2027-01-13），請先設定時薪'):
+            self.calculate(lower)
+        self.assertFalse(PayrollStatement.objects.filter(coach=self.coach, period_start=lower[0]).exists())
 
     def test_previously_published_assistance_amount_is_never_repriced(self):
         CoachPayRule.objects.create(coach=self.coach, discipline='snowboard', effective_from=DECEMBER[1],

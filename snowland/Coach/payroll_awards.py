@@ -43,7 +43,7 @@ def reservation_lesson_spans(reservation_ids):
 
 
 def earlier_assistance_lessons(bookings, period_start):
-    """Locate the original lesson for cross-month, unsplit groups carried into a later period."""
+    """Locate the original lesson for unsplit groups carried into a later period."""
     reservation_ids = {row.reservation_id for row in bookings
                        if row.one_time_charge_allocations is None or awaiting_split(row)}
     if not reservation_ids:
@@ -60,13 +60,6 @@ def earlier_assistance_lessons(bookings, period_start):
 
 def assistance_service_date(lesson_date, slot):
     return lesson_date - timedelta(days=1) if slot and slot.day_type == 'previous_day' else lesson_date
-
-
-def split_assistance_rate_date(lesson_date, slot, period_start):
-    if period_start.replace(day=1) <= lesson_date < period_start:
-        # Keep the existing rate when the split charge carries across periods within the same month.
-        return lesson_date
-    return assistance_service_date(lesson_date, slot)
 
 
 def award_line_details(booking, kind, *, dated, service_lesson_date=None, assistance_slot=None):
