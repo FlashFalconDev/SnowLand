@@ -54,6 +54,10 @@ def gateway_order_matches(number, order_id):
     return bool(re.fullmatch(r'[0-9]{1,19}', number)) and int(number) == order_id
 
 
+def normalize_trade_number(value):
+    return str(value) if type(value) is int else value
+
+
 def legacy_trade_belongs_to_another_order(group, environment, merchant_id, trade_no):
     # Issued forms pin a merchant revision. Forms without a revision used production.
     environment_match = Q(
@@ -62,13 +66,17 @@ def legacy_trade_belongs_to_another_order(group, environment, merchant_id, trade
     )
     if environment == 'production':
         environment_match |= Q(reservation_group__newebpay_merchant__isnull=True)
+    trade_match = Q(DataJSON__gateway_response__Result__TradeNo=trade_no)
+    # Legacy payments kept the gateway JSON, where a serial could be an integer.
+    if re.fullmatch(r'0|-?[1-9][0-9]*', trade_no):
+        trade_match |= Q(DataJSON__gateway_response__Result__TradeNo=int(trade_no))
     candidates = Payment.all_objects.filter(
         environment_match,
+        trade_match,
         reservation_group__client_id=group.client_id,
         reservation_group__is_test=False,
         DataJSON__gateway_response__Status='SUCCESS',
         DataJSON__gateway_response__Result__MerchantID=merchant_id,
-        DataJSON__gateway_response__Result__TradeNo=trade_no,
     ).exclude(reservation_group=group).values_list(
         'reservation_group_id', 'DataJSON__gateway_response__Result__MerchantOrderNo',
     )
@@ -136,7 +144,7 @@ def call_back(request, tunnel):
         ).order_by('-created_at', '-pk').first()
         unavailable_reason = PAYMENT_NOT_FOUND if payment is None else ''
 
-    trade_no = result.get('TradeNo')
+    trade_no = normalize_trade_number(result.get('TradeNo'))
     if not isinstance(trade_no, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', trade_no):
         if unavailable_reason:
             return receipt_response(unavailable_reason)
@@ -169,6 +177,8 @@ def call_back(request, tunnel):
             return receipt_response(unavailable_reason)
         if receipt.reservation_group_id != group.pk or receipt.amount_twd != amount:
             return receipt_response(TRADE_CONFLICT)
+        if payment.status in FINAL_PAYMENT_REASONS:
+            return HttpResponse('OK')  # Staff settled the order; a resend has nothing left to do.
         return receipt_response(receipt.reconciliation_reason)
     if unavailable_reason:
         return reconciliation_response(receipt, unavailable_reason)
@@ -185,7 +195,8 @@ def call_back(request, tunnel):
         if not gateway_order_matches(old_result.get('MerchantOrderNo'), group.pk):
             continue
         previous_gateway_payment = old_payment
-        if old_result.get('TradeNo') == trade_no and old_result.get('MerchantID') == receipt.merchant_id:
+        old_trade_no = normalize_trade_number(old_result.get('TradeNo'))
+        if old_trade_no == trade_no and old_result.get('MerchantID') == receipt.merchant_id:
             if not legacy_amount_matches(old_result.get('Amt'), amount):
                 return reconciliation_response(receipt, TRADE_CONFLICT)
             if NewebpayReceipt.objects.filter(applied_payment=old_payment).exists():
