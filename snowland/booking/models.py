@@ -314,6 +314,10 @@ class Reservation(SoftDeleteModel):
     # 首次更正後為 True：此時帳算雪場以 billing_resort 為準（空值＝原單沒填雪場，不歸任何雪場）。
     billing_resort_fixed = models.BooleanField(default=False, db_default=False, verbose_name='帳算雪場已固定')
 
+    @property
+    def billing_resort_key(self):
+        return self.billing_resort_id if self.billing_resort_fixed else self.resort_id
+
     def get_resort_display(self):
         # 現在只需要簡單地返回關聯名稱
         if self.resort:
