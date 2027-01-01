@@ -66,6 +66,7 @@ from .funcNewebpay import neweb_pay_request
 from .legal_documents import INSURANCE_NOTICE_LOCATION_KEY, get_current_insurance_notice, get_current_waiver, course_waiver_revision
 from .pre_course_questions import required_answers_complete, saved_section_answers, section_questions, validate_answers
 from .assessment import RUBRIC_LOCATION, has_coach_draft, learning_reports, public_coach_assessment
+from .course_timing import course_timezone, ended_sessions, lesson_ends_at
 from .coach_pre_course_summary import COACH_SUMMARY_LOCATION, experience_assessment_enabled
 from .capacity import (
     PAYMENT_CAPACITY_CODE, Slot, capacity_payment_hold, cart_booking_slots, checkout_booking_conflicts,
@@ -3875,12 +3876,10 @@ class MemberCenterAPI(APIView):
             member__is_active=True,
             booking__reservation__group__client=tenant,
             booking__reservation__status='completed',
-        ).filter(
-            Q(booking__date__lt=local_now.date()) |
-            Q(booking__date=local_now.date(), booking__end_time__lte=local_now.time()),
         ).select_related(
             'booking__reservation__group', 'booking__reservation__resort', 'member__user', 'member__learner', 'coach',
         ).prefetch_related('media').order_by('-booking__date', '-created_at')
+        evaluations = ended_sessions(evaluations, tenant, booking_prefix='booking__')
         skill_reports = learning_reports(evaluations)
         learning_records = []
         for evaluation in evaluations:
@@ -4366,12 +4365,10 @@ class MemberCenterAPI(APIView):
             ).select_related('booking__reservation').first()
             if not evaluation:
                 return Response({'error': '找不到可評價的課程'}, status=404)
-            local_now = timezone.localtime()
             booking = evaluation.booking
             if (
                 booking.reservation.status != 'completed'
-                or booking.date > local_now.date()
-                or (booking.date == local_now.date() and booking.end_time > local_now.time())
+                or lesson_ends_at(booking, course_timezone(booking.reservation)) > timezone.now()
             ):
                 return Response({'error': '課程尚未完成，暫時無法評分'}, status=400)
             raw_rating = request.data.get('rating')

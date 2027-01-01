@@ -78,6 +78,7 @@ from booking.models import (
     StaffBookingLink, BookingClosure, InsuranceExtraDay,
 )
 from booking.payment_access import PAYMENT_LINK_MAX_AGE, payment_url_for_group
+from booking.course_timing import course_timezone, course_timezone_settings, lesson_ends_at
 from booking.operations import (
     COURSE_COMPLETION_STATUSES, UNREJECTED_TRANSFER_REPORT, CourseCompletionError, coach_course_reservations,
     confirm_course_completion, course_completion_block_reason, evaluation_draft_block_reason, evaluation_end_block_reason,
@@ -108,7 +109,7 @@ from booking.staff_link_holds import (
 )
 from booking.staff_link_snapshot import public_staff_cart_snapshot
 from booking.marketing_source import display_marketing_source
-from booking.schedule_publication import TAIPEI, visible_assignments
+from booking.schedule_publication import visible_assignments
 from booking.scheduling_metrics import (
     Source as SchedulingSource, collect_scheduling_metrics, measure_scheduling, scheduling_metrics,
 )
@@ -4312,21 +4313,25 @@ class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
             scope = scope.filter(pk__in=Booking.objects.live().filter(pk=booking_id).values('reservation_id'))
         else:
             scope = scope.exclude(status__in=('completed', 'cancelled', 'deleted'))
-        reservations = scope.select_related('group__campus', 'preferred_coach', 'resort').prefetch_related(
+        reservations = scope.select_related('group__campus', 'group__client', 'preferred_coach', 'resort').prefetch_related(
             Prefetch('bookings', queryset=Booking.objects.live().order_by('date', 'start_time', 'pk')),
             Prefetch('members', queryset=MemberDetail.objects.live().filter(is_active=True).select_related('user', 'learner')),
         ).annotate(has_paid=Exists(Payment.objects.live().filter(reservation_group_id=OuterRef('group_id'), status='paid')))
 
-        now = timezone.localtime(timezone=TAIPEI)
+        now = timezone.now()
+        places = course_timezone_settings(request.tenant.pk)
         courses = []
         targets = []
         for reservation in reservations.order_by('-pk'):
             bookings = list(reservation.bookings.all())
             completed = reservation.status == 'completed'
-            blocked_reason = '' if completed else course_completion_block_reason(reservation, bookings, reservation.has_paid, now)
+            course_zone = course_timezone(reservation, places)
+            blocked_reason = '' if completed else course_completion_block_reason(
+                reservation, bookings, reservation.has_paid, now, course_zone,
+            )
             sessions = []
             for booking in bookings:
-                draft_blocked = evaluation_draft_block_reason(reservation, booking, reservation.has_paid, now)
+                draft_blocked = evaluation_draft_block_reason(reservation, booking, reservation.has_paid, now, course_zone)
                 sessions.append({
                     'id': booking.pk, 'date': booking.date, 'start_time': booking.start_time, 'end_time': booking.end_time,
                     'can_save_draft': not draft_blocked, 'draft_blocked_reason': draft_blocked,
@@ -4386,9 +4391,10 @@ class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
         reservation = get_object_or_404(scope.select_for_update(), pk=booking.reservation_id, group=group)
         booking = get_object_or_404(reservation.bookings.live(), pk=booking_id)
         member = get_object_or_404(members_for_booking(booking), pk=member_id, is_active=True)
-        now = timezone.localtime(timezone=TAIPEI)
+        now = timezone.now()
+        course_zone = course_timezone(reservation)
         paid = reservation.status == 'completed' or group.payments.live().filter(status='paid').exists()
-        draft_reason = evaluation_draft_block_reason(reservation, booking, paid, now)
+        draft_reason = evaluation_draft_block_reason(reservation, booking, paid, now, course_zone)
         if draft_reason:
             return Response({'code': 400, 'msg': draft_reason}, status=400)
 
@@ -4402,8 +4408,8 @@ class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
         if not saving_draft:
             bookings = list(reservation.bookings.live())
             reason = (
-                evaluation_end_block_reason(bookings, now) if reservation.status == 'completed'
-                else course_completion_block_reason(reservation, bookings, paid, now)
+                evaluation_end_block_reason(bookings, now, course_zone) if reservation.status == 'completed'
+                else course_completion_block_reason(reservation, bookings, paid, now, course_zone)
             )
             if reason:
                 return Response({'code': 400, 'msg': reason}, status=400)
@@ -7565,7 +7571,7 @@ def coach_my_courses(request, client_code):
         preferred_coach=coach,
         group__client=request.tenant,
     ).exclude(status__in=['deleted', 'cancelled']).select_related(
-        'resort', 'course_type__category', 'course_template__course_type__category', 'group__user'
+        'resort', 'course_type__category', 'course_template__course_type__category', 'group__user', 'group__client'
     ).prefetch_related('bookings', 'members').distinct().order_by('-mdt_add')
     qs = _with_current_schedule_payment(qs, 'group_id')
 
@@ -7589,9 +7595,12 @@ def coach_my_courses(request, client_code):
         qs = qs.filter(**booking_date_filter).distinct()
 
     from booking.learning_portal import CONFIRMED_COURSE_STATES
+    now = timezone.now()
+    places = course_timezone_settings(request.tenant.pk)
     items = []
     for r in qs:
         category = reservation_course_category(r, request.tenant.pk)
+        course_zone = course_timezone(r, places)
         items.append({
             'id': r.id,
             'group_id': r.group_id,
@@ -7614,8 +7623,8 @@ def coach_my_courses(request, client_code):
                     'start_time': str(b.start_time),
                     'end_time': str(b.end_time),
                     'is_scheduled': b.is_scheduled,
-                    'album_available': r.status in CONFIRMED_COURSE_STATES and (
-                        b.date < today or (b.date == today and b.end_time <= local_now.time())
+                    'album_available': (
+                        r.status in CONFIRMED_COURSE_STATES and lesson_ends_at(b, course_zone) <= now
                     ),
                 }
                 for b in r.bookings.live().all()
