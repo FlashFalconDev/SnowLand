@@ -15,7 +15,7 @@ import SiteLink, { SiteBasePathContext } from '../../components/site/SiteLink';
 import { useBookingStore } from '../../store/bookingStore';
 import { formatLearningProgressEntry } from '../../utils/learningProgress';
 import { birthDateStatus } from '../../utils/participantAge';
-import { insuranceIdError, insuranceIdHints, insuranceIdLocked, insuranceIdTypes, isValidInsuranceId, nonResidentInsuranceOption, normalizeInsuranceId } from '../../utils/insuranceIdentity';
+import { inferInsuranceIdType, insuranceIdError, insuranceIdHints, insuranceIdLocked, insuranceIdTypes, isValidInsuranceId, nonResidentInsuranceOption, normalizeInsuranceId } from '../../utils/insuranceIdentity';
 import PreCourseExperience from '../../components/site/PreCourseExperience';
 import { LinkCourseLearner, ManageLearnerProfiles, MemberCourseAlbums, MemberLearnerFilter } from '../../components/site/MemberLearningTools';
 import { useSiteLocale } from '../../contexts/SiteLocale';
@@ -385,8 +385,10 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
     if (exclusion && insuranceDocument.has_history) exclusion = 'needs_manual_review';
   }
   const hideInsuranceFields = insuranceClosed || Boolean(exclusion);
-  const insuranceNumberLabel = draft.id_type === 'national_id' ? '身分證統一編號' : draft.id_type === 'resident_certificate' ? '居留證統一證號' : '證件號碼';
-  const insuranceIdInvalid = Boolean(!hideInsuranceFields && insuranceDocument && draft.id_number.trim() && !isValidInsuranceId(draft.id_type, draft.id_number));
+  const hasInsuranceNumber = Boolean(insuranceDocument && draft.id_number.trim());
+  const insuranceType = draft.id_type || (hasInsuranceNumber ? inferInsuranceIdType(draft.id_number) : '');
+  const insuranceNumberLabel = insuranceType === 'national_id' ? '身分證統一編號' : insuranceType === 'resident_certificate' ? '居留證統一證號' : '證件號碼';
+  const insuranceIdInvalid = Boolean(!hideInsuranceFields && hasInsuranceNumber && !isValidInsuranceId(insuranceType, draft.id_number));
   const chooseInsuranceDocument = value => setDraft(current => {
     if (!value && form.insurance_data?.insurance_residency === 'non_resident') return current;
     const insuranceData = { ...current.insurance_data };
@@ -465,7 +467,7 @@ function PreCourseForm({ form, waiverDocument, insuranceNotice, skillOptions, on
     try {
       const insuranceData = { ...draft.insurance_data, waiver_signer_role: guardianSigning ? 'guardian' : 'self' };
       if (!hideInsuranceFields && insuranceDocument && draft.id_number.trim()) {
-        insuranceData.id_type = draft.id_type;
+        insuranceData.id_type = insuranceType;
         insuranceData.id_number = normalizeInsuranceId(draft.id_number);
       }
       const result = await requestJson('/member-center/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'update_pre_course_form', member_id: form.id, age_range: draft.age_range, snowboard_skills: draft.snowboard_skills, ski_skills: draft.ski_skills, insurance_data: insuranceData, insurance_id_version: draft.insurance_id_version, insurance_form_version: draft.insurance_form_version, question_answers: hideInsuranceFields

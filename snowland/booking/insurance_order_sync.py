@@ -17,7 +17,7 @@ from .insurance_cutoff import (
 from .insurance_eligibility import (
     RESIDENCY_KEY, insurance_operation_block, insurance_submission_locked, member_insurance_eligibility,
 )
-from .insurance_identity import identity_version, normalize_id_number
+from .insurance_identity import identity_version, insurance_id_type_for_display, normalize_id_number
 from .lesson_member_origins import evidence_members
 from .models import MemberDetail, Reservation, ReservationGroup
 from .participant_forms import GUARDIAN_AGE_LIMIT, insurance_details_complete, participant_age
@@ -140,9 +140,12 @@ def _definitions_differ(source, target):
     )
 
 
-def _compare(source, target):
+def _compare(source, target, *, snowland):
     """Return (fields to fill, whether answers are missing, whether any stored value differs)."""
     source_data, target_data = source.insurance_data or {}, target.insurance_data or {}
+    if snowland and source_data.get(RESIDENCY_KEY) != 'non_resident':
+        if id_type := insurance_id_type_for_display(source_data):
+            source_data = {**source_data, 'id_type': id_type}
     fills, conflict = {}, False
     for key in SHARED_FIELDS:
         value, current = _text(source_data, key), _text(target_data, key)
@@ -178,7 +181,7 @@ def _apply_to(source, target, *, cutoff, snowland, guardian_id_required):
     # A protected record is never reported as applied, even when its values already match.
     if _locked(target):
         return 'locked'
-    fills, missing_answers, conflict = _compare(source, target)
+    fills, missing_answers, conflict = _compare(source, target, snowland=snowland)
     data = {**(target.insurance_data or {}), **fills}
     if snowland and any(key in fills for key in DOCUMENT_FIELDS):
         data['id_version'] = identity_version(target.insurance_data or {}) + 1
@@ -327,7 +330,9 @@ def _resolve_own_pending(member):
         ).first()
         if not origin or (reason == 'bound_other' and member.learner_id != origin.learner_id):
             continue
-        fills, missing_answers, conflict = _compare(origin, member)
+        fills, missing_answers, conflict = _compare(
+            origin, member, snowland=member.reservation.group.client.internal_code == 'snowland',
+        )
         if not (fills or missing_answers or conflict):
             del markers[source_id]
         else:
