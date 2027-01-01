@@ -1,12 +1,12 @@
 import { useState } from 'react'
 import type { ClipboardEvent } from 'react'
-import { GUIDE_TABLE_COLUMNS, GUIDE_TABLE_ROWS, guideRunsText, makeGuideBlock, parseGuidePaste } from '../../utils/guideArticleBlocks'
-import type { GuideBlock, GuideList, GuideRun } from '../../utils/guideArticleBlocks'
+import { GUIDE_FAQ_ITEMS, GUIDE_TABLE_COLUMNS, GUIDE_TABLE_ROWS, guideBlocksText, guideRunsText, makeGuideBlock, parseGuidePaste } from '../../utils/guideArticleBlocks'
+import type { GuideBlock, GuideFaqItem, GuideList, GuideRun } from '../../utils/guideArticleBlocks'
 import GuideImageField from './GuideImageField'
 import type { GuideImageOptions } from './GuideImageField'
 import GuideInlineEditor, { insertGuideRuns } from './GuideInlineEditor'
 
-const blockLabels = { heading: '小標', paragraph: '段落', image: '圖片', list: '清單', table: '表格', highlight: '重點段落' }
+const blockLabels = { heading: '小標', paragraph: '段落', image: '圖片', list: '清單', table: '表格', highlight: '重點段落', faq: '常見問題', coupon: '優惠碼' }
 const buttonClass = 'min-h-10 rounded border border-gray-300 px-2 text-xs disabled:opacity-40 dark:border-gray-600'
 const inputClass = 'w-full rounded border border-gray-300 bg-transparent p-2 text-sm dark:border-gray-600'
 type ChangeBlocks = (update: (blocks: GuideBlock[]) => GuideBlock[]) => void
@@ -69,10 +69,37 @@ function ListEditor({ list, onChange }: { list: GuideList; onChange: (list: Guid
   </div>
 }
 
+function FaqEditor({ items, onChange }: { items: GuideFaqItem[]; onChange: (items: GuideFaqItem[]) => void }) {
+  return <div className="space-y-2">
+    {items.map((item, index) => {
+      const update = (value: GuideFaqItem) => onChange(items.map((current, position) => position === index ? value : current))
+      return <div key={index} className="space-y-2 border-l border-gray-200 pl-3 dark:border-gray-700">
+        <label className="block text-xs">第 {index + 1} 組問題
+          <input className={inputClass} maxLength={200} value={item.question} onChange={event => update({ ...item, question: event.target.value })} />
+        </label>
+        <div data-guide-faq-answer>
+          <GuideInlineEditor label={`第 ${index + 1} 組答案`} runs={item.answer} onChange={answer => update({ ...item, answer })} />
+        </div>
+        <button type="button" className={buttonClass} disabled={items.length === 1} aria-label={`刪除第 ${index + 1} 組問答`}
+          onClick={() => onChange(items.filter((_, position) => position !== index))}>刪除問答</button>
+      </div>
+    })}
+    <button type="button" className={buttonClass} disabled={items.length >= GUIDE_FAQ_ITEMS}
+      onClick={() => onChange([...items, { question: '', answer: [] }])}>新增問答</button>
+  </div>
+}
+
 function GuideBlockFields({ block, onChange, images }: { block: GuideBlock; onChange: (block: GuideBlock) => void; images: GuideImageOptions }) {
   switch (block.type) {
     case 'table': return <TableEditor rows={block.rows} onChange={rows => onChange({ ...block, rows })} />
     case 'list': return <ListEditor list={block} onChange={list => onChange({ ...block, ...list })} />
+    case 'faq': return <FaqEditor items={block.items} onChange={items => onChange({ ...block, items })} />
+    case 'coupon': return <div className="space-y-2">
+      <label className="block text-xs">優惠碼<input className={inputClass} maxLength={128} spellCheck={false} value={block.code}
+        onChange={event => onChange({ ...block, code: event.target.value })} /></label>
+      <label className="block text-xs">優惠碼說明<input className={inputClass} maxLength={300} value={block.description}
+        onChange={event => onChange({ ...block, description: event.target.value })} /></label>
+    </div>
     case 'image': return <div className="space-y-2">
       <GuideImageField label="正文圖片" value={block.src} options={images} onChange={src => onChange({ ...block, src })} />
       <label className="block text-xs">替代文字<input className={inputClass} value={block.alt} onChange={event => onChange({ ...block, alt: event.target.value })} /></label>
@@ -118,6 +145,12 @@ export default function GuideBlocksEditor({ blocks, onChange, images }: { blocks
       }
       setNotice(notices.join(' '))
       const [first] = pasted.blocks
+      if (inline && pasted.blocks.length && inline.closest('[data-guide-faq-answer]')) {
+        insertGuideRuns(pasted.blocks.flatMap((block, index) => [
+          ...(index ? [{ text: '\n' }] : []), ...('runs' in block ? block.runs : [{ text: guideBlocksText([block]) }]),
+        ]))
+        return
+      }
       if (inline && pasted.blocks.length === 1 && first.type === 'paragraph') {
         insertGuideRuns(first.runs)
         return
