@@ -206,6 +206,82 @@ class PayrollEligibilityTests(PayrollCrossPeriodSetup, TestCase):
         Booking.objects.filter(pk=self.booking_1.pk).update(date=JANUARY[0])
         self.assertEqual(self.calculate(JANUARY).total_amount, 0)
 
+    def test_supplement_and_payroll_recognize_each_other(self):
+        from Coach.payroll_supplements import available_supplement_bookings, verify_course_supplement
+
+        def seal(booking):
+            record_order_revision(self.group, user=self.user, reason='QA', completed_reservation_id=self.reservation.pk,
+                                  completed_lessons=[{'booking_id': booking.pk}])
+        with transaction.atomic():
+            self.publish(self.calculate(DECEMBER))
+            january = self.publish(self.calculate(JANUARY))
+            PayrollStatement.objects.filter(pk=january.pk).update(status='confirmed')
+            Booking.objects.filter(pk=self.booking_1.pk).update(date=JANUARY[0] + timedelta(days=3))
+            seal(self.booking_1)
+            january.refresh_from_db()
+            self.assertEqual(available_supplement_bookings(january), [])
+            with self.assertRaisesMessage(ValueError, '不可重複補計'):
+                verify_course_supplement(source_statement=january, booking_id=self.booking_1.pk, amount=2000,
+                                         note='QA', actor=self.user)
+            transaction.set_rollback(True)
+        Booking.objects.filter(pk=self.booking_1.pk).update(date=JANUARY[0] + timedelta(days=3))
+        january = self.calculate(JANUARY)
+        january.lines.filter(booking=self.booking_1).delete()
+        PayrollStatement.objects.filter(pk=january.pk).update(status='confirmed')
+        seal(self.booking_1)
+        january.refresh_from_db()
+        verify_course_supplement(source_statement=january, booking_id=self.booking_1.pk, amount=2000, note='QA', actor=self.user)
+        Booking.objects.filter(pk=self.booking_1.pk).update(date=DECEMBER[1])
+        self.assertFalse(self.calculate(DECEMBER).lines.filter(booking=self.booking_1, line_type='course').exists())
+
+    def test_shared_class_supplement_covers_its_coach_after_the_class_moves(self):
+        from Coach.payroll_supplements import verify_course_supplement
+
+        shared = self.shared_class()
+        Reservation.objects.filter(pk=self.reservation.pk).update(shared_course_class=shared)
+        Booking.objects.filter(pk=self.booking_2.pk).update(is_deleted=True)
+        self.shared_order(shared, self.coach)
+        spare = Coach.objects.create(client=self.client_tenant, name='QA co-instructor')
+        CoachPayRule.objects.create(coach=spare, discipline='snowboard', hourly_rate=1000)
+        _, other_lesson = self.shared_order(shared, spare)
+        record_order_revision(self.group, user=self.user, reason='QA seal', completed_reservation_id=self.reservation.pk,
+                              completed_lessons=[{'booking_id': self.booking_1.pk}])
+
+        december = self.calculate(DECEMBER)
+        december.lines.filter(line_type='course').delete()
+        PayrollStatement.objects.filter(pk=december.pk).update(status='confirmed')
+        verify_course_supplement(source_statement=december, booking_id=self.booking_1.pk, amount=2000,
+                                 note='QA', actor=self.user)
+
+        day = JANUARY[0] + timedelta(days=5)
+        SharedCourseClass.objects.filter(pk=shared.pk).update(date=day)
+        Booking.objects.filter(reservation__shared_course_class=shared, is_deleted=False).update(date=day)
+        self.assertFalse(self.calculate(JANUARY).lines.filter(line_type='course').exists())
+        second_coach = self.calculate_for(spare, self.campus, JANUARY)
+        self.assertEqual(list(second_coach.lines.filter(line_type='course').values_list('booking_id', flat=True)),
+                         [other_lesson.pk])
+
+    def test_finance_can_supplement_another_coach_registered_after_the_class_was_paid(self):
+        from Coach.payroll_supplements import available_supplement_bookings, verify_course_supplement
+
+        shared = self.shared_class()
+        Reservation.objects.filter(pk=self.reservation.pk).update(shared_course_class=shared)
+        Booking.objects.filter(pk=self.booking_2.pk).update(is_deleted=True)
+        spare = Coach.objects.create(client=self.client_tenant, name='QA co-instructor')
+        CoachPayRule.objects.create(coach=spare, discipline='snowboard', hourly_rate=1000)
+        other = self.calculate_for(spare, self.campus, DECEMBER)
+        self.publish(self.calculate(DECEMBER))
+        PayrollStatement.objects.filter(status__in=('draft', 'review')).update(status='confirmed')
+        order, lesson = self.shared_order(shared, spare)
+        Booking.objects.filter(pk=lesson.pk).update(is_scheduled=True)
+        record_order_revision(order.group, user=self.user, reason='QA seal', completed_reservation_id=order.pk,
+                              completed_lessons=[{'booking_id': lesson.pk}])
+
+        other.refresh_from_db()
+        self.assertEqual([row.pk for row in available_supplement_bookings(other)], [lesson.pk])
+        verify_course_supplement(source_statement=other, booking_id=lesson.pk, amount=2000, note='QA', actor=self.user)
+        self.assertEqual(available_supplement_bookings(other), [])
+
     def test_old_inactive_statement_does_not_reserve_work(self):
         old = self.publish(self.calculate(DECEMBER))
         withdraw_statement(old)

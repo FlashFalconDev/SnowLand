@@ -95,6 +95,45 @@ class SplitSetup:
 
 
 class GroupSplitTests(SplitSetup, TestCase):
+    def test_pre_cutover_lessons_keep_completion_after_split_and_merge(self):
+        from API.order_group_merge import merge_reservations, reconciliation_preview
+        from Client.models import ModuleInfo, ModuleSetting
+        from booking.course_timing import TOKYO
+
+        module = ModuleInfo.objects.create(module_sid='booking', module_name='QA Booking')
+        ModuleSetting.objects.create(client=self.tenant, module=module, settings={
+            'lesson_completion_first_lesson_date': self.second.date.isoformat(),
+        })
+        for n in range(2):
+            profile = LearnerProfile.objects.create(client=self.tenant, owner=self.actor, name=f'QA Student {n}')
+            MemberDetail.objects.create(reservation=self.reservation, user=self.actor, learner=profile,
+                insurance_completed_at=timezone.now(), waiver_completed_at=timezone.now())
+        Payment.objects.filter(pk=self.payment.pk).update(status='paid')
+        moved_ids = [self.second.pk, self.third.pk]
+        preview = self.preview(self.preview_body(ids=moved_ids, coach_id=self.alpha.pk))
+        result = self.confirm(preview['preview_token'])
+        self.assertEqual(result.status_code, 200, result.data)
+        new_id = result.data['data']['new_reservation_id']
+        url = f'/api/admin/snowland/orders/{self.group.pk}/'
+
+        def completion_modes():
+            rows = self.api.get(url).data['data']['reservations']
+            return {row['id']: row['completion_evidence_mode'] for row in rows}
+
+        self.assertEqual(completion_modes(), {self.reservation.pk: 'legacy', new_id: 'legacy'})
+        kwargs = dict(tenant=self.tenant, user=self.actor, group_id=self.group.pk,
+                      source_id=self.reservation.pk, target_id=new_id)
+        plan = reconciliation_preview(**kwargs)
+        pairs = [{key: row[key] for key in ('source_member_id', 'target_member_id')} for row in plan['pairs']]
+        merge_reservations(**kwargs, reconciliation={'token': plan['token'], 'pairs': pairs})
+        self.assertEqual(completion_modes(), {new_id: 'legacy'})
+
+        end = datetime.combine(self.third.date, time(14), tzinfo=TOKYO)
+        with patch('django.utils.timezone.now', return_value=end):
+            completed = self.api.post(url + 'complete-course/', {'reservation_id': new_id}, format='json')
+        self.assertEqual(completed.status_code, 200, completed.data)
+        self.assertEqual(Reservation.objects.get(pk=new_id).status, 'completed')
+
     def test_ordinary_amendment_still_requires_financial_source_review(self):
         from uuid import uuid4
         from booking.models import OrderAmendment

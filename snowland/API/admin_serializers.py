@@ -17,6 +17,7 @@ import logging
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 from Client.models import Client, SiteContent
+from Client.tenant_settings import lesson_completion_first_lesson_date
 from Coach.models import (
     Coach, CoachResort, CoachCourseLevel, CoachLeaveRequest, normalize_ability_levels,
     CoachPayRule, PayrollStatement, PayrollLine, StaffIncentiveRule,
@@ -41,6 +42,8 @@ from booking.coach_pre_course_summary import COACH_SUMMARY_LOCATION, summary_set
 from booking.legal_documents import INSURANCE_NOTICE_LOCATION_KEY, WAIVER_LOCATION_KEY, versioned_insurance_notice_metadata, versioned_waiver_metadata
 from booking.marketing_source import display_marketing_source
 from booking.course_timing import course_timezone, course_timezone_settings
+from booking.lesson_completion import LESSON_COMPLETION_KEY, completion_evidence_mode, required_completion_evidence
+from booking.split_history import legacy_completion_slots
 from booking.operations import (
     UNREJECTED_TRANSFER_REPORT, course_completion_available_at, evaluation_end_block_reason, evaluation_start_block_reason,
 )
@@ -2076,6 +2079,8 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         includes_completion = self.context.get('can_edit_scheduling')
         places = course_timezone_settings(obj.client_id) if includes_completion else None
         paid = includes_completion and self.get_payment_status(obj) == 'paid'
+        cutoff = lesson_completion_first_lesson_date(obj.client) if includes_completion else None
+        legacy_slots = legacy_completion_slots((obj.pk,), cutoff).get(obj.pk, ())
         reservations = sorted(_live_order_reservations(obj), key=lambda reservation: reservation.pk)
         bookings_by_id = {r.pk: list(r.bookings.live().select_related('course_template')) for r in reservations}
         cohorts = substitution_cohorts(reservations, bookings_by_id) if split else {}
@@ -2137,6 +2142,9 @@ class OrderAdminSerializer(serializers.ModelSerializer):
             if includes_completion:
                 available_at = course_completion_available_at(r, bookings, paid, course_timezone(r, places))
                 item['completion_available_at'] = available_at.isoformat() if available_at is not None else None
+                if obj.client.internal_code == 'snowland' and r.status != 'completed':
+                    required = required_completion_evidence(bookings, cutoff, legacy_slots)
+                    item['completion_evidence_mode'] = completion_evidence_mode(bookings, required)
             if candidate_coaches is not None:
                 coaches = candidate_coaches
                 released_cohort = ()
@@ -2323,7 +2331,7 @@ def console_revision_snapshot(revision, include_negotiation=False, backfill_scop
     from .original_equipment_coverage import AUDIT
 
     snapshot = mask_snapshot(
-        {key: value for key, value in revision.snapshot.items() if key not in IMPORT_AUDIT_FIELDS},
+        {key: value for key, value in revision.snapshot.items() if key != LESSON_COMPLETION_KEY and key not in IMPORT_AUDIT_FIELDS},
         backfill_scope,
     )
     if console_adjustment_details(revision, include_negotiation) is None:

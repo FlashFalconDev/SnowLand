@@ -1,6 +1,7 @@
 """Protect the original one-time purchases after an order has been split."""
 
 import json
+from collections import defaultdict
 
 from .models import OrderRevision
 
@@ -13,12 +14,12 @@ SPLIT_AMENDMENT_MESSAGE = (
 PAID_ASSISTANCE = 'purchaseAssistanceTime'
 
 
-def _manual_splits(group):
+def _split_versions(group_ids):
     # The saved version still records the split after groups merge or its author leaves.
     revisions = OrderRevision.all_objects.filter(
-        group=group, change_type='modify', reason__startswith=SPLIT_AUDIT_PREFIX,
-    ).values_list('reason', 'snapshot')
-    for reason, snapshot in revisions:
+        group_id__in=group_ids, change_type='modify', reason__startswith=SPLIT_AUDIT_PREFIX,
+    ).values_list('group_id', 'reason', 'snapshot')
+    for group_id, reason, snapshot in revisions:
         try:
             audit = json.loads(reason[len(SPLIT_AUDIT_PREFIX):])
         except ValueError:
@@ -31,10 +32,28 @@ def _manual_splits(group):
                 or not all(isinstance(ids, list) and ids and all(type(pk) is int for pk in ids)
                            for ids in (retained, moved))):
             continue
-        bookings = {row['id']: {booking['id'] for booking in row['bookings']}
+        bookings = {row['id']: {booking['id']: booking for booking in row['bookings']}
                     for row in snapshot.get('reservations', []) if row['id'] in (source_id, target_id)}
-        if bookings.get(source_id) == set(retained) and bookings.get(target_id) == set(moved):
-            yield source_id, target_id
+        if set(bookings.get(source_id, ())) == set(retained) and set(bookings.get(target_id, ())) == set(moved):
+            yield group_id, source_id, target_id, bookings
+
+
+def _manual_splits(group):
+    return ((source_id, target_id) for _, source_id, target_id, _ in _split_versions((group.pk,)))
+
+
+def legacy_completion_slots(group_ids, cutoff):
+    """Keep a split's original early start for lessons whose slots are unchanged."""
+    if cutoff is None:
+        return {}
+    starts_before = cutoff.isoformat()
+    by_group = defaultdict(set)
+    for group_id, source_id, target_id, bookings in _split_versions(group_ids):
+        lessons = [*bookings[source_id].values(), *bookings[target_id].values()]
+        slots = [(row['id'], row.get('date'), row.get('start_time'), row.get('end_time')) for row in lessons]
+        if any(isinstance(day, str) and day < starts_before for _, day, _, _ in slots):
+            by_group[group_id].update(slots)
+    return by_group
 
 
 def was_manually_split(group):
