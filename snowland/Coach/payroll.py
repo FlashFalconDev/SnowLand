@@ -15,6 +15,9 @@ from .payroll_awards import (
     assistance_service_date, award_line_details, cross_month_reservations, earlier_assistance_lessons,
     published_reservation_awards,
 )
+from .payroll_eligibility import (
+    SOURCE_KEY, booking_source, class_rosters, course_key as payroll_course_key, period_bookings, settled_work,
+)
 
 
 def _lesson_course_type(booking):
@@ -96,11 +99,6 @@ def lesson_pay_rules(bookings, coach, *, effective_dates=None):
         else:
             result[booking.pk] = matches[0] if matches else None
     return result
-
-
-def payroll_course_key(booking):
-    shared_class_id = booking.reservation.shared_course_class_id
-    return ('class', shared_class_id) if shared_class_id else ('booking', booking.pk)
 
 
 def has_payroll_award(reservation, kind):
@@ -212,15 +210,9 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
         raise ValueError('此期間已有封存薪資單，須先由平台管理者還原該批次')
     if statement.status != 'draft':
         raise ValueError('已送交確認、已確認或已發放的薪資單不能重新計算')
-    bookings = list(exclude_test_orders(Booking.objects.live(), 'reservation__group').filter(
-        reservation__preferred_coach=coach,
-        reservation__group__campus=campus,
-        reservation__status='completed',
-        date__range=(period_start, period_end),
-    ).select_related(
-        'reservation__course_type__category', 'reservation__course_template', 'reservation__group',
-        'reservation__equipment_assistance_time_slot', 'course_template__course_type__category',
-    ).order_by('date', 'start_time', 'pk'))
+    bookings = list(period_bookings(statement))
+    rosters = class_rosters(bookings, coach.client_id)
+    paid_courses, paid_specified, paid_specified_groups = settled_work(bookings, coach.client_id)
     reservation_ids = {row.reservation_id for row in bookings}
     published_awards = published_reservation_awards(coach.client_id, reservation_ids)
     cross_month = cross_month_reservations(reservation_ids)
@@ -270,7 +262,9 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
     totals = {'course': 0, 'specified': 0, 'referral': 0, 'assistance': 0, 'allowance': 0}
 
     used_allowance_rules = set()
-    used_specified_reservations = {key for key, kind in published_awards if kind == 'specified'}
+    used_specified_reservations = paid_specified_groups | {
+        key for key, kind in published_awards if kind == 'specified'
+    }
     used_assistance_reservations = {key for key, kind in published_awards if kind == 'assistance'}
     used_courses = set()
     for booking in bookings:
@@ -281,19 +275,20 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
         course_total = _money(hours * rule.hourly_rate)
         reservation = booking.reservation
         course_key = payroll_course_key(booking)
-        if course_key not in used_courses:
+        if course_key not in used_courses and booking.pk not in paid_courses:
             PayrollLine.objects.create(
                 statement=statement, booking=booking, line_type='course',
                 description=f'{booking.date} {booking.course_name} {discipline}',
                 quantity=hours, unit_amount=rule.hourly_rate, total_amount=course_total,
                 metadata={'discipline': discipline, 'certification_level': rule.certification_level,
                           'scheduled_hours': str(_hours(booking)),
-                          'payroll_hours_source': 'template' if payroll_template and payroll_template.payroll_hours is not None else 'schedule'},
+                          'payroll_hours_source': 'template' if payroll_template and payroll_template.payroll_hours is not None else 'schedule',
+                          SOURCE_KEY: booking_source(booking, rosters)},
             )
             totals['course'] += course_total
             used_courses.add(course_key)
         for key in lesson_charge_keys(booking, 'specified', recorded):
-            if key in used_specified_reservations or rule.specified_fee <= 0:
+            if booking.pk in paid_specified or key in used_specified_reservations or rule.specified_fee <= 0:
                 continue
             specified_fee = rule.specified_fee
             description, dates = award_line_details(booking, 'specified',
@@ -301,7 +296,8 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
             PayrollLine.objects.create(
                 statement=statement, booking=booking, line_type='specified', description=description,
                 quantity=1, unit_amount=specified_fee, total_amount=specified_fee,
-                metadata={'discipline': discipline, **_charge_metadata(booking, key), **dates},
+                metadata={'discipline': discipline, **_charge_metadata(booking, key), **dates,
+                          SOURCE_KEY: booking_source(booking, rosters)},
             )
             totals['specified'] += specified_fee
             used_specified_reservations.add(key)
@@ -333,7 +329,7 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
             used_assistance_reservations.add(assistance_key)
 
         allowance_scope = (rule.discipline, rule.course_type_id)
-        if rule.supervisor_allowance and allowance_scope not in used_allowance_rules:
+        if rule.supervisor_allowance and booking.pk not in paid_courses and allowance_scope not in used_allowance_rules:
             PayrollLine.objects.create(
                 statement=statement, line_type='allowance', description='當期主管加給',
                 quantity=1, unit_amount=rule.supervisor_allowance, total_amount=rule.supervisor_allowance,
