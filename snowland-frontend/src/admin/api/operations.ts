@@ -411,12 +411,16 @@ export async function calculatePayroll(data: PayrollPeriod & { coach: number; al
 }
 
 type PayrollPeriod = { campus: number; period_start: string; period_end: string }
+type PayrollRestoreConfirmation = { coach_id: number; token: string }
+export type PayrollRestoreCandidate = PayrollRestoreConfirmation & { name: string }
 export type PayrollBatchInput =
-  | (PayrollPeriod & { mode: 'coaches'; coach_ids: number[] })
+  | (PayrollPeriod & { mode: 'coaches'; coach_ids: number[]; restore_confirmations?: PayrollRestoreConfirmation[] })
   | { mode: 'drafts'; campus: number; statement_ids: number[] }
 
 export interface PayrollBatchResult {
   status: 'calculated' | 'skipped_locked' | 'missing_rule' | 'not_accessible' | 'no_work' | 'failed'
+    | 'restore_confirmation_required' | 'archive_blocked'
+  restored?: boolean
   statement_id?: number | null
   statement_status?: string
   coach_id?: number
@@ -431,7 +435,15 @@ export type PayrollUnfinishedCoach = { id: number; name: string; count: number }
 
 export async function fetchPayrollCandidates(period: PayrollPeriod) {
   const response = await adminApi.get('/payroll-statements/batch-candidates/', { params: period }) as unknown as
-    DetailResponse<{ list: { id: number; name: string }[]; locked_coach_ids: number[]; unfinished: PayrollUnfinishedCoach[] }>
+    DetailResponse<{
+      list: { id: number; name: string }[]
+      locked_coach_ids: number[]
+      paid_coach_ids?: number[]
+      restore_candidates?: PayrollRestoreCandidate[]
+      blocked_archive_coach_ids?: number[]
+      overlapping_archived_draft_coach_ids?: number[]
+      unfinished: PayrollUnfinishedCoach[]
+    }>
   return response.data
 }
 
