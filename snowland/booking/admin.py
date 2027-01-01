@@ -20,7 +20,7 @@ from .split_history import SPLIT_AMENDMENT_MESSAGE, changes_split_purchase, was_
 
 STALE_MESSAGE = '此預約或堂次剛被其他操作變更，請重新整理頁面後再試'
 PAYROLL_COMPLETION_LOCKED = (
-    '這門課有已送出、已確認、已發放或已封存的薪資明細，不能改回未完成。請先退回這張薪資單。'
+    '這門課有已送出、已確認、已發放或已封存的薪資明細，不能改回未完成，也不能移到別組。請先退回這張薪資單。'
     '若薪資單已封存，請先由平台管理者還原。'
 )
 
@@ -281,11 +281,8 @@ class BookingAdminForm(forms.ModelForm):
             raise forms.ValidationError(STALE_MESSAGE)
         if not previous or previous.pk != reservation.pk:
             if previous:
-                states = dict(
-                    Reservation.all_objects.filter(pk__in=(previous.pk, reservation.pk)).values_list('pk', 'status'),
-                )
-                if states[previous.pk] == 'completed' and states[reservation.pk] != 'completed':
-                    _require_unlocked_payroll(booking_id=self.instance.pk)
+                # Awards are matched through the lesson's current group, so a settled lesson never leaves it.
+                _require_unlocked_payroll(booking_id=self.instance.pk)
             if previous and has_reconciled_lessons(previous):
                 raise forms.ValidationError('已核對學員的組別不能在此移出堂次，請由行政人工核對逐堂學員來源後處理')
             if has_reconciled_lessons(reservation):

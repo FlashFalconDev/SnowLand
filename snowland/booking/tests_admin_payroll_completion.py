@@ -110,6 +110,12 @@ class AdminPayrollCompletionTests(TestCase):
         self.second_lesson.refresh_from_db()
         self.assertEqual(self.second_lesson.reservation_id, self.course.pk)
 
+    def test_settled_lesson_cannot_move_into_another_completed_course(self):
+        Reservation.objects.filter(pk=self.other_course.pk).update(status='completed')
+        self.assert_reopen_blocked(self.change(self.lesson_url, reservation=self.other_course.pk))
+        self.second_lesson.refresh_from_db()
+        self.assertEqual(self.second_lesson.reservation_id, self.course.pk)
+
     def test_lesson_without_a_payroll_line_can_use_the_existing_move_form(self):
         url = reverse('admin:booking_booking_change', args=[self.lesson.pk])
         response = self.change(url, reservation=self.other_course.pk)
