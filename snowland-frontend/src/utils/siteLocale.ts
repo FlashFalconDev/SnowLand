@@ -753,6 +753,27 @@ const messages: Record<string, { en: string; ja: string }> = {
   '目前沒有已發布的雪場資料。': { en: 'No resort information has been published yet.', ja: 'スキー場情報はまだ公開されていません。' },
   '延伸閱讀': { en: 'Related articles', ja: '関連記事' },
   '查看雪場資訊': { en: 'View resort information', ja: 'スキー場の詳細を見る' },
+  '選擇重疊的雪場（{count} 個）': { en: 'Choose from {count} overlapping resort markers', ja: '重なったスキー場マーカーから選択（{count}か所）' },
+  '選擇雪場標記': { en: 'Choose a resort marker', ja: 'スキー場マーカーを選択' },
+  '填寫下方履歷表': { en: 'Complete the résumé form below', ja: '下の履歴書フォームに記入' },
+  '送出應徵表單': { en: 'Submit your application', ja: '応募フォームを送信' },
+  '加入SnowLand官方客服': { en: 'Add SnowLand’s official support account', ja: 'SnowLand公式サポートアカウントを追加' },
+  '通知SnowLand': { en: 'Notify SnowLand', ja: 'SnowLandに連絡' },
+  '等待SnowLand回覆': { en: 'Wait for SnowLand’s reply', ja: 'SnowLandからの返信を待つ' },
+  '面談': { en: 'Attend an interview', ja: '面接' },
+  '錄取通知': { en: 'Receive the application decision', ja: '採用結果の通知' },
+  '招募職位': { en: 'Open positions', ja: '募集職種' },
+  '招募對象': { en: 'Who can apply', ja: '募集対象' },
+  '教練資格': { en: 'Instructor qualifications', ja: 'インストラクター資格' },
+  '語言要求': { en: 'Language requirements', ja: '語学要件' },
+  '我們在尋找這樣的你': { en: 'Who we are looking for', ja: '求める人物像' },
+  '其他技能與專長': { en: 'Additional skills and expertise', ja: 'その他のスキル・専門分野' },
+  '加入我們，您將有機會': { en: 'Opportunities when you join us', ja: '入社後に得られる機会' },
+  '薪資與福利': { en: 'Pay and benefits', ja: '給与・福利厚生' },
+  '工作地點': { en: 'Work locations', ja: '勤務地' },
+  '應徵流程': { en: 'How to apply', ja: '応募の流れ' },
+  '加入SnowLand團隊': { en: 'Join the SnowLand team', ja: 'SnowLandチームに加わる' },
+  '填寫履歷': { en: 'Complete the résumé', ja: '履歴書を記入' },
   '放大地圖': { en: 'Zoom in on map', ja: '地図を拡大' },
   '縮小地圖': { en: 'Zoom out on map', ja: '地図を縮小' },
   '道北': { en: 'Northern Hokkaido', ja: '道北' },
@@ -1889,6 +1910,18 @@ export const siteNavigationSources = [
   '雪場攻略', '行前須知', '滑雪裝備', '常見問題', '滑雪精選文章', '限定優惠',
   '滑雪學校介紹', '教練團隊', '成為教練', '聯絡我們', '會員條款', '結帳會員條款', '隱私權政策', '結帳隱私政策', '取消更改政策', '關於SnowLand',
 ];
+
+const coachLanguageLabels = new Set([
+  '中文', '英文', '英語', '日文', '日語', '粵語', '廣東話', '韓文', '韓語',
+]);
+
+export function translateCoachLanguages(source: string, translate: (label: string) => string): string {
+  return source.split(/([/／])/).map((part) => {
+    const label = part.trim();
+    if (!coachLanguageLabels.has(label)) return part;
+    return part.replace(label, translate(label));
+  }).join('');
+}
 
 export function translateSiteText(locale: SiteLocale, source: string, values: Record<string, string | number> = {}, override?: string): string {
   const singular:Record<string,string>={'{count} 人':'{count} person','{count} 天':'{count} day','{count} 組':'{count} group','{count} 堂':'{count} lesson','{count} 位學員':'{count} student','{count} 則已評價':'{count} review'}

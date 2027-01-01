@@ -7,8 +7,8 @@ function setup(page,language,count=3){
  const hooks={...React,useState(initial){const key=index++;if(!(key in state))state[key]=page==='NewsPage'&&key===1?posts:page==='NewsPage'&&key===2?[{id:91,title:'CMS原文章',metadata:{category:'裝備與技巧'}}]:initial;return[state[key],next=>state[key]=typeof next==='function'?next(state[key]):next];},useEffect(){},useRef(value){const key=refIndex++;return refs[key]??(refs[key]={current:value});}};
  const locale=require('./helpers/site-locale-harness.cjs')(hooks,language),ctx={exports:{},require(name){
   if(name==='react')return hooks;
-  if(name.includes('contexts/SiteLocale'))return locale;
-  if(name.includes('websiteCoaches'))return{useWebsiteCoachCards:()=>({coaches:[{id:1,name:'CMS原教練',cardBio:'CMS原簡介',slug:'qa'}],isLoading:false,error:null,retry(){}})};
+  if(name.includes('contexts/SiteLocale')||name.includes('utils/siteLocale'))return locale;
+  if(name.includes('websiteCoaches'))return{useWebsiteCoachCards:()=>({coaches:[{id:1,name:'CMS原教練',cardBio:'CMS原簡介',languages:'英文／中文 / 粵語／客戶自訂',slug:'qa'}],isLoading:false,error:null,retry(){}})};
   if(name.includes('useSiteContent'))return{guideArticleTarget:()=>'/guides/articles/91'};
   if(name.includes('/api/booking'))return{fetchSiteContent:()=>Promise.resolve([])};
   if(name==='react-router-dom')return{Link:p=>React.createElement('a',{href:p.to},p.children)};
@@ -25,7 +25,7 @@ for(const language of ['en','ja']){
  const homeLocale=require('./helpers/site-locale-harness.cjs')(React,language),homeContext={exports:{},cmsReviews:[{title:'',summary:'CMS原評論'},{title:'CMS原姓名',summary:'CMS原評論2'}],t:s=>homeLocale.translateSiteText(language,s)};
  vm.runInNewContext(ts.transpileModule(`exports.reviews=(${reviewFactory})();`,{compilerOptions:{jsx:ts.JsxEmit.React}}).outputText,homeContext);
  assert.equal(homeContext.exports.reviews[0].name,language==='en'?'SnowLand student':'SnowLand受講者');assert.equal(homeContext.exports.reviews[1].name,'CMS原姓名');assert.equal(homeContext.exports.reviews[0].textPrimary,'CMS原評論');
- const coach=setup('CoachTeamPage',language),coachHtml=renderToStaticMarkup(coach.render());assert.ok(coachHtml.includes(coach.t('教練團隊'))&&coachHtml.includes('CMS原教練')&&coachHtml.includes('CMS原簡介'));assert.ok(coachHtml.includes('pt-32 pb-16 md:pt-40 md:pb-24'),'Coach heading must clear the fixed site navigation');
+ const coach=setup('CoachTeamPage',language),coachHtml=renderToStaticMarkup(coach.render());assert.ok(coachHtml.includes(coach.t('教練團隊'))&&coachHtml.includes('CMS原教練')&&coachHtml.includes('CMS原簡介'));assert.ok(coachHtml.includes(language==='en'?'English／Mandarin / Cantonese／客戶自訂':'英語／中国語 / 広東語／客戶自訂'));assert.ok(coachHtml.includes('pt-32 pb-16 md:pt-40 md:pb-24'),'Coach heading must clear the fixed site navigation');
  const news=setup('NewsPage',language);let tree=news.render(),html=renderToStaticMarkup(tree);for(const text of [news.t('最新消息'),news.t('裝備與技巧'),news.t('追蹤我們的 Instagram'),'CMS原文章','CMS原貼文0','CMS原文0'])assert.ok(html.includes(renderToStaticMarkup(React.createElement(React.Fragment,null,text))),text);
  const prev=find(tree,n=>n.type==='button'&&n.props['aria-label']===news.t('上一則貼文')),next=find(tree,n=>n.type==='button'&&n.props['aria-label']===news.t('下一則貼文'));assert.equal(prev.props.disabled,true);assert.equal(next.props.disabled,false);assert.ok(next.props.className.includes('h-11 w-11'));
  let scroll;news.refs[0].current={scrollTo:opts=>scroll=opts};news.refs[1].current=[{offsetLeft:0,clientWidth:100},{offsetLeft:120,clientWidth:100},{offsetLeft:240,clientWidth:100}];next.props.onClick();assert.equal(scroll.left,120);

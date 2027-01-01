@@ -29,7 +29,7 @@ function render(coach,status,language='zh-Hant'){
   const noop=()=>null
   const ctx=vm.createContext({exports:{},window:{},require:name=>{
     if(name==='react')return hooks
-    if(name.includes('contexts/SiteLocale'))return require('./helpers/site-locale-harness.cjs')(React,language)
+    if(name.includes('contexts/SiteLocale')||name.includes('utils/siteLocale'))return require('./helpers/site-locale-harness.cjs')(React,language)
     if(name==='react-router-dom')return{useParams:()=>({slug:'qa-new'}),Link:noop}
     if(name==='../../api/websiteCoaches')return{fetchWebsiteCoaches(){},websiteCoachDetail:map}
     if(name.startsWith('../../components/'))return noop
@@ -45,6 +45,7 @@ const fresh=render(map({...row,profile:{}}),'ready')
 for(const language of ['en','ja']){
  const loaded=render(map({...row,profile:{sections:[{title:'教學理念',lines:['QA原始指導理念']},{title:'QA自訂段落',lines:['QA原始段落']}],videos:[],reviews:[]}}),'ready',language)
  assert.ok(loaded.includes(language==='en'?'Teaching philosophy':'指導方針'))
+ assert.ok(loaded.includes(language==='en'?'>Mandarin<':'>中国語<'))
  assert.ok(loaded.includes('QA原始指導理念')&&loaded.includes('QA自訂段落')&&loaded.includes('QA原始段落'))
  assert.ok(loaded.includes(language==='en'?'Instructor photo coming soon':'インストラクターの写真を準備中'))
  assert.ok(render(null,'loading',language).includes(language==='en'?'Loading instructor profile':'インストラクター紹介を読み込み中'))

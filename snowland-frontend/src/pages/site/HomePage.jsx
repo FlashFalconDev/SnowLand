@@ -11,6 +11,7 @@ import SiteFooter from '../../components/site/SiteFooter';
 import HomepagePresentation, {ContentState, HomepageCoachHeading, HomepageContactBanner} from '../../components/site/HomepagePresentation';
 import {useSiteContent} from '../../hooks/useSiteContent';
 import {useSiteLocale} from '../../contexts/SiteLocale';
+import { translateCoachLanguages } from '../../utils/siteLocale';
 
 function HomePage() {
   const {t} = useSiteLocale();
@@ -133,7 +134,7 @@ function HomePage() {
         )}
         {coach.languages && (
           <p className="mt-4 text-sm font-semibold text-[#64748b]">
-            {coach.languages}
+            {translateCoachLanguages(coach.languages, t)}
           </p>
         )}
       </div>

@@ -202,10 +202,49 @@ function LegacyContentPage({ pageKey, forceDarkHeader = false, forceLogoColor = 
   return <LegacyContentLayout key={pageKey} pageKey={pageKey} page={page} guidesArticles={articleItems.map(siteContentToArticle)} recruitmentEnabled={recruitmentEnabled} forceDarkHeader={forceDarkHeader} forceLogoColor={forceLogoColor} />;
 }
 
+const JOIN_STEP_DEFAULTS = {
+  "join_001": "Step 1.",
+  "join_002": "填寫下方履歷表",
+  "join_003": "Step 2.",
+  "join_004": "送出應徵表單",
+  "join_005": "Step 3.",
+  "join_006": "加入SnowLand官方客服",
+  "join_007": "Step 4.",
+  "join_008": "通知SnowLand",
+  "join_009": "Step 5.",
+  "join_010": "等待SnowLand回覆",
+  "join_011": "Step 6.",
+  "join_012": "面談",
+  "join_013": "Step 7.",
+  "join_014": "錄取通知"
+};
+
+const JOIN_STANDARD_LABELS = {
+  join_020: "招募職位",
+  join_025: "招募對象",
+  join_028: "教練資格",
+  join_034: "語言要求",
+  join_053: "成為教練",
+  join_073: "我們在尋找這樣的你",
+  join_075: "其他技能與專長",
+  join_078: "加入我們，您將有機會",
+  join_080: "薪資與福利",
+  join_082: "工作地點",
+  join_085: "應徵流程",
+  join_089: "加入SnowLand團隊",
+  join_090: "填寫履歷",
+};
+
 function LegacyContentLayout({ pageKey, page, guidesArticles, recruitmentEnabled = false, forceDarkHeader = false, forceLogoColor = false }) {
   const { t } = useSiteLocale();
   const isAboutPage = pageKey === "about";
-  const j = (key) => page.layout?.values?.[key] ?? "";
+  const j = (key) => {
+    const value = page.layout?.values?.[key] ?? "";
+    const fallback = JOIN_STEP_DEFAULTS[key];
+    const standard = fallback ?? JOIN_STANDARD_LABELS[key];
+    if (!value.trim() && fallback) return t(fallback);
+    return value.trim() === standard ? t(standard) : value;
+  };
   const aboutContent = page.layout;
   const c = (key) => aboutContent?.values?.[key] ?? "";
   const isJoinUsPage = pageKey === "join-us";

@@ -1,4 +1,5 @@
 import {useSiteLocale} from '../../contexts/SiteLocale';
+import { translateCoachLanguages } from '../../utils/siteLocale';
 import React from 'react';
 import { Link as RouterLink } from 'react-router-dom';
 import SiteLink from '../../components/site/SiteLink';
@@ -64,7 +65,7 @@ function CoachTeamPage() {
                       )}
                       {coach.languages && (
                         <p className="mt-4 text-sm font-semibold text-[#64748b]">
-                          {coach.languages}
+                          {translateCoachLanguages(coach.languages, t)}
                         </p>
                       )}
                     </div>

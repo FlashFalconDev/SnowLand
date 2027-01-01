@@ -1,4 +1,5 @@
 import {useSiteLocale} from '../../contexts/SiteLocale';
+import { translateCoachLanguages } from '../../utils/siteLocale';
 import React, { forwardRef, useEffect, useRef, useState } from 'react';
 import { Link as RouterLink, useParams } from 'react-router-dom';
 import SiteLink from '../../components/site/SiteLink';
@@ -1034,7 +1035,7 @@ function CoachPage() {
                         delay={300}
                         className="text-sm md:text-base text-[#475569] leading-relaxed"
                       >
-                        {coachLanguages.join(" / ")}
+                        {translateCoachLanguages(coachLanguages.join(" / "), t)}
                       </CashFadeIn>
                     </div>
 
