@@ -10,7 +10,7 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/5.1/ref/settings/
 """
 
-from datetime import date, timedelta
+from datetime import timedelta
 from pathlib import Path
 from ipaddress import ip_address
 import os
@@ -69,16 +69,6 @@ DEFAULT_FROM_EMAIL = os.getenv('DEFAULT_FROM_EMAIL', EMAIL_HOST_USER or 'webmast
 SHARED_CLASS_FEATURE_ENABLED = os.getenv('SNOWLAND_SHARED_CLASS_FEATURE_ENABLED', '1') == '1'
 SNOWLAND_CONTACT_RATE = os.getenv('SNOWLAND_CONTACT_RATE', '5/min')
 # Earliest covered first lesson for learners under 15. An invalid date leaves intake closed.
-_minor_insurance_first_lesson = os.getenv('SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE', '').strip()
-try:
-    _minor_insurance_date = date.fromisoformat(_minor_insurance_first_lesson)
-except ValueError:
-    _minor_insurance_date = None
-SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE = (
-    _minor_insurance_date
-    if _minor_insurance_date and _minor_insurance_date.isoformat() == _minor_insurance_first_lesson
-    else None
-)
 # Dedicated key is required: do not derive stored OAuth-token encryption from
 # the legacy Django SECRET_KEY or expose these settings to frontend builds.
 SNOWLAND_INSTAGRAM_APP_ID = os.getenv('SNOWLAND_INSTAGRAM_APP_ID', '').strip()

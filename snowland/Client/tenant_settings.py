@@ -1,6 +1,7 @@
 """School-owned settings; missing credentials must never borrow another school's."""
 import os
 import re
+from datetime import date
 from decimal import Decimal
 from typing import NamedTuple
 from django.conf import settings
@@ -180,6 +181,23 @@ def insurance_cutoff_days(client):
     ).values_list('settings', flat=True).first()
     days = config.get('insurance_cutoff_days') if isinstance(config, dict) else None
     return days if type(days) is int and 0 <= days <= 365 else 1
+
+
+def minor_insurance_first_lesson_date(client):
+    """Return SnowLand's inclusive rollout date from the active booking settings."""
+    if client is None or client.internal_code != 'snowland':
+        return None
+    config = ModuleSetting.objects.filter(
+        client=client, module__module_sid='booking', module__is_active=True, is_active=True,
+    ).values_list('settings', flat=True).first()
+    value = config.get('minor_insurance_first_lesson_date') if isinstance(config, dict) else None
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.isoformat() == value else None
 
 
 def insurance_eligibility_settings(client) -> tuple[bool, bool]:
