@@ -440,6 +440,8 @@ class SiteContentAdminSerializer(serializers.ModelSerializer):
                 metadata = {**metadata, 'guide_blocks': previous_metadata['guide_blocks']}
                 if 'cover_caption' in previous_metadata:
                     metadata['cover_caption'] = previous_metadata['cover_caption']
+                if 'guide_interactive_blocks' in previous_metadata:
+                    metadata['guide_interactive_blocks'] = previous_metadata['guide_interactive_blocks']
                 attrs['metadata'] = metadata
         if location == 'guides.articles':
             from Client.article_pages import validate_guide_article

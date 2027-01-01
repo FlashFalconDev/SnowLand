@@ -9,6 +9,7 @@ import ResortWeather from '../../components/site/ResortWeather';
 import { PublicCurrencyNotice, PublicCurrencySelect, usePublicPricePreview } from '../../components/site/PublicPricePreview';
 import { useSiteLink } from '../../hooks/useSiteBasePath';
 import { publishedResortDetail, siteContentToResort, useCoursePricing, useSiteContent } from '../../hooks/useSiteContent';
+import { prepareGuideArticleHtml } from '../../utils/guideArticleHtml';
 
 const slopeColors = {
   初級: "bg-[#9cccf4]",
@@ -194,27 +195,6 @@ function ResortCoursePage() {
     access: { eyebrow: "ACCESS", title: "交通" },
     nursery: { eyebrow: "NURSERY", title: "雪場托兒" },
   };
-  const extractFirstMatch = (html, regex) => {
-    if (!html) return null;
-    const match = html.match(regex);
-    return match ? match[1] : null;
-  };
-  const extractFirstImage = (html) =>
-    extractFirstMatch(html, /<img loading="lazy" decoding="async"[^>]+src=["']([^"']+)["']/i);
-  const extractAllMatches = (html, regex) => {
-    if (!html) return [];
-    const matches = [];
-    let match;
-    const re = new RegExp(regex.source, regex.flags.includes("g") ? regex.flags : `${regex.flags}g`);
-    while ((match = re.exec(html))) {
-      matches.push(match[1]);
-    }
-    return matches;
-  };
-  const extractFirstTable = (html) =>
-    extractFirstMatch(html, /(<table[\s\S]*?<\/table>)/i);
-  const extractFirstLink = (html) =>
-    extractFirstMatch(html, /<a[^>]+href=["']([^"']+)["']/i);
   const extractTextSnippet = (html, maxLength = 160) => {
     if (!html) return "";
     const text = html
@@ -236,7 +216,7 @@ function ResortCoursePage() {
       </div>
     ) : null;
   const renderTabBody = () => {
-    const legacyHtml = activeTabContent?.html ?? "";
+    const { html: legacyHtml } = prepareGuideArticleHtml(activeTabContent?.html, { legacyToc: true });
     if (activeTabContent?.presentation === 'cms' || ['rental', 'lift', 'access', 'nursery'].includes(activeTabSlug) || (activeTabSlug === 'ski-slope' && resort !== 'kamui')) {
       return (
         <div className="mx-auto max-w-4xl rounded-sm border border-[#e2e8f0] bg-white p-5 shadow-sm md:p-8">
@@ -256,9 +236,15 @@ function ResortCoursePage() {
         </div>
       );
     }
-    const firstImage = extractFirstImage(legacyHtml);
-    const firstTable = extractFirstTable(legacyHtml);
-    const firstLink = extractFirstLink(legacyHtml);
+    const template = legacyHtml ? document.createElement('template') : null;
+    if (template) template.innerHTML = legacyHtml;
+    const content = template?.content;
+    const images = Array.from(content?.querySelectorAll('img[loading="lazy"][decoding="async"][src]') ?? [],
+      image => image.getAttribute('src'));
+    const links = Array.from(content?.querySelectorAll('a[href]') ?? [], link => link.getAttribute('href'));
+    const [firstImage] = images;
+    const [firstLink] = links;
+    const firstTable = content?.querySelector('table')?.outerHTML;
     const snippet = extractTextSnippet(legacyHtml, 220);
     const sentenceHints = snippet
       ? snippet.split("。").map((item) => item.trim()).filter(Boolean)
@@ -968,8 +954,8 @@ function ResortCoursePage() {
 
       const fallbackTitle = resortMeta?.nameChinese || "雪場";
       const cardDescription = snippet || "xxxx";
-      const accommodationImages = extractAllMatches(legacyHtml, /<img loading="lazy" decoding="async"[^>]+src=["']([^"']+)["']/i);
-      const accommodationLinks = extractAllMatches(legacyHtml, /<a[^>]+href=["']([^"']+)["']/i);
+      const accommodationImages = images;
+      const accommodationLinks = links;
       const sentencePool = snippet
         ? snippet.split("。").map((item) => item.trim()).filter(Boolean)
         : [];
@@ -1018,7 +1004,7 @@ function ResortCoursePage() {
     }
 
     if (activeTabSlug === "access") {
-      const accessImages = extractAllMatches(legacyHtml, /<img loading="lazy" decoding="async"[^>]+src=["']([^"']+)["']/i);
+      const accessImages = images;
       const accessTitles = ["搭乘國鐵 (JR)", "開車前往", "乘坐巴士"];
       const accessNotes = [
         snippet || "xxxx",

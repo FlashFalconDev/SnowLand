@@ -109,6 +109,88 @@ class GuideArticleTests(TestCase):
         self.api.force_authenticate(user)
         self.assertEqual(self.api.post(self.url,self.payload,format='json').status_code,403)
 
+    def interactive_article(self):
+        payload = deepcopy(self.payload)
+        payload['metadata'].pop('blocks')
+        payload['metadata'].update(
+            guide_blocks=[
+                {'id': 'gear-faq', 'type': 'paragraph', 'runs': [
+                    {'text': '要先準備什麼？', 'bold': True}, {'text': '\n'},
+                    {'text': '先預約', 'bold': True, 'href': '/guides'},
+                ]},
+                {'id': 'spring-offer', 'type': 'paragraph', 'runs': [
+                    {'text': 'QA-SNOW-27', 'bold': True}, {'text': '\n'}, {'text': '報名時輸入這組代碼。'},
+                ]},
+            ],
+            guide_interactive_blocks={
+                'gear-faq': {'type': 'faq', 'answer_lengths': [1]},
+                'spring-offer': {'type': 'coupon'},
+            },
+        )
+        return payload
+
+    def test_interactive_guides_have_readable_rollback_paragraphs_and_omit_content_from_cards(self):
+        payload = self.interactive_article()
+        saved = self.api.post(self.url, payload, format='json')
+        self.assertEqual(saved.status_code, 201, saved.data)
+        row = saved.data['data']
+        self.assertEqual(row['metadata']['guide_blocks'], payload['metadata']['guide_blocks'])
+        self.assertEqual(row['body'], '要先準備什麼？\n先預約\n\nQA-SNOW-27\n報名時輸入這組代碼。')
+
+        url = '/booking/snowland/api/site-content/'
+        params = {'location_key': 'guides.articles'}
+        cards = APIClient().get(url, {**params, 'view': 'cards'})
+        self.assertNotIn('guide_interactive_blocks', cards.data[0]['metadata'])
+        detail = APIClient().get(url, {**params, 'content_id': row['id']})
+        self.assertEqual(detail.data[0]['metadata']['guide_interactive_blocks'],
+                         payload['metadata']['guide_interactive_blocks'])
+
+        old_editor_metadata = {'category': '親子滑雪', 'date': '2026-10-18', 'blocks': []}
+        updated = self.api.patch(f"{self.url}{row['id']}/", {'metadata': old_editor_metadata}, format='json')
+        self.assertEqual(updated.status_code, 200, updated.data)
+        self.assertEqual(updated.data['data']['metadata']['guide_interactive_blocks'],
+                         payload['metadata']['guide_interactive_blocks'])
+
+    def test_interactive_guides_reject_unsafe_links_metadata_and_invalid_text_ranges(self):
+        for invalid in ('unsafe-answer', 'markup-field', 'orphan-layout', 'wrong-length', 'unknown-layout', 'formatted-code'):
+            with self.subTest(invalid=invalid):
+                payload = self.interactive_article()
+                blocks = payload['metadata']['guide_blocks']
+                layouts = payload['metadata']['guide_interactive_blocks']
+                if invalid == 'unsafe-answer':
+                    blocks[0]['runs'][2]['href'] = 'data:text/plain,unsafe'
+                if invalid == 'markup-field':
+                    layouts['gear-faq']['html'] = '<p>raw markup is unsupported</p>'
+                if invalid == 'orphan-layout':
+                    layouts['unknown-block'] = {'type': 'coupon'}
+                if invalid == 'wrong-length':
+                    layouts['gear-faq']['answer_lengths'] = [2]
+                if invalid == 'unknown-layout':
+                    layouts['gear-faq']['type'] = 'custom-html'
+                if invalid == 'formatted-code':
+                    blocks[1]['runs'][0]['href'] = '/guides'
+                result = self.api.post(self.url, payload, format='json')
+                self.assertEqual(result.status_code, 400, result.data)
+        self.assertFalse(SiteContent.objects.exists())
+
+    def test_interactive_guide_draft_can_be_incomplete_and_coupon_code_is_not_translated(self):
+        from Client.site_translations import content_text
+
+        payload = self.interactive_article()
+        translated = content_text(payload, lambda key, label, value: 'translated' if key.startswith('guide.blocks.') else value)
+        faq_runs, coupon_runs = (block['runs'] for block in translated['metadata']['guide_blocks'])
+        self.assertEqual(faq_runs[2], {'text': 'translated', 'bold': True, 'href': '/guides'})
+        self.assertEqual(coupon_runs[0]['text'], 'QA-SNOW-27')
+        self.assertEqual(coupon_runs[2]['text'], 'translated')
+
+        payload['status'] = 'draft'
+        payload['metadata']['guide_blocks'][1]['runs'][2]['text'] = ''
+        draft = self.api.post(self.url, payload, format='json')
+        self.assertEqual(draft.status_code, 201, draft.data)
+        publish = self.api.patch(f"{self.url}{draft.data['data']['id']}/", {'status': 'active'}, format='json')
+        self.assertEqual(publish.status_code, 400, publish.data)
+        self.assertIn('公開前請填寫優惠碼和說明', str(publish.data))
+
     def test_invalid_new_article_creates_nothing(self):
         payload=deepcopy(self.payload);payload['metadata']['category']=''
         self.assertEqual(self.api.post(self.url,payload,format='json').status_code,400)

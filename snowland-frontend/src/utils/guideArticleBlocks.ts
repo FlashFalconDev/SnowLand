@@ -1,18 +1,24 @@
 export type GuideRun = { text: string; bold?: true; href?: string }
 export type GuideList = { ordered: boolean; entries: GuideListEntry[] }
 export type GuideListEntry = { runs: GuideRun[]; lists?: GuideList[] }
+export type GuideFaqItem = { question: string; answer: GuideRun[] }
+export type GuideFaqBlock = { id: string; type: 'faq'; items: GuideFaqItem[] }
+export type GuideCouponBlock = { id: string; type: 'coupon'; code: string; description: string }
 
-export type GuideBlock = { id: string } & (
+type PortableGuideBlock = { id: string } & (
   | { type: 'paragraph' | 'highlight'; runs: GuideRun[] }
   | { type: 'heading'; level: number; runs: GuideRun[] }
   | { type: 'image'; src: string; alt: string; caption: string }
   | ({ type: 'list' } & GuideList)
   | { type: 'table'; rows: GuideRun[][][] }
 )
+export type GuideBlock = PortableGuideBlock | GuideFaqBlock | GuideCouponBlock
+type InteractiveLayout = { type: 'faq'; answer_lengths: number[] } | { type: 'coupon' }
 
 export const GUIDE_LINK_HINT = '請使用 http://、https://、站內路徑、#段落或 mailto: 電郵地址。'
 export const GUIDE_TABLE_ROWS = 100
 export const GUIDE_TABLE_COLUMNS = 25
+export const GUIDE_FAQ_ITEMS = 20
 
 let blockSequence = 0
 export function makeGuideBlock(type: GuideBlock['type']): GuideBlock {
@@ -22,6 +28,8 @@ export function makeGuideBlock(type: GuideBlock['type']): GuideBlock {
     case 'heading': return { type, id, level: 2, runs: [] }
     case 'list': return { type, id, ordered: false, entries: [{ runs: [] }] }
     case 'table': return { type, id, rows: [[[], []], [[], []]] }
+    case 'faq': return { type, id, items: [{ question: '', answer: [] }] }
+    case 'coupon': return { type, id, code: '', description: '' }
     default: return { type, id, runs: [] }
   }
 }
@@ -45,8 +53,58 @@ export function firstGuideImage(blocks: GuideBlock[]): string {
   return image?.type === 'image' ? image.src : ''
 }
 
+function interactiveRuns(block: GuideFaqBlock | GuideCouponBlock): GuideRun[] {
+  if (block.type === 'coupon') return [{ text: block.code, bold: true }, { text: '\n' }, { text: block.description }]
+  return block.items.flatMap((item, index): GuideRun[] => [
+    ...(index ? [{ text: '\n\n' }] : []), { text: item.question, bold: true }, { text: '\n' }, ...item.answer,
+  ])
+}
+
+// Older readers can render every block. Layout metadata refers to those same text runs.
+export function serializeGuideBlocks(blocks: GuideBlock[]): {
+  guide_blocks: PortableGuideBlock[]; guide_interactive_blocks?: Record<string, InteractiveLayout>
+} {
+  const layouts: Record<string, InteractiveLayout> = Object.create(null)
+  const guide_blocks = blocks.map((block): PortableGuideBlock => {
+    if (block.type !== 'faq' && block.type !== 'coupon') return block
+    layouts[block.id] = block.type === 'faq'
+      ? { type: 'faq', answer_lengths: block.items.map(item => item.answer.length) } : { type: 'coupon' }
+    return { type: 'paragraph', id: block.id, runs: interactiveRuns(block) }
+  })
+  return Object.keys(layouts).length ? { guide_blocks, guide_interactive_blocks: layouts } : { guide_blocks }
+}
+
+function restoreInteractiveBlock(block: PortableGuideBlock, value: unknown): GuideBlock {
+  if (block.type !== 'paragraph' || !Array.isArray(block.runs) || !value || typeof value !== 'object') return block
+  const { runs, id } = block
+  if (!runs.every(run => run && typeof run.text === 'string')) return block
+  const layout = value as Partial<Extract<InteractiveLayout, { type: 'faq' }>> | { type: 'coupon' }
+  if (layout.type === 'coupon' && runs.length === 3 && runs[1].text === '\n') {
+    return { type: 'coupon', id, code: runs[0].text, description: runs[2].text }
+  }
+  if (layout.type !== 'faq' || !Array.isArray(layout.answer_lengths)
+      || !layout.answer_lengths.length || layout.answer_lengths.length > GUIDE_FAQ_ITEMS) return block
+
+  const items: GuideFaqItem[] = []
+  let start = 0
+  for (const length of layout.answer_lengths) {
+    if (!Number.isSafeInteger(length) || length < 0) return block
+    const end = start + 2 + length
+    const last = items.length + 1 === layout.answer_lengths.length
+    if (end > runs.length || runs[start + 1]?.text !== '\n'
+        || (!last && runs[end]?.text !== '\n\n')) return block
+    items.push({ question: runs[start].text, answer: runs.slice(start + 2, end) })
+    start = end + Number(!last)
+  }
+  return start === runs.length ? { type: 'faq', id, items } : block
+}
+
 export function storedGuideBlocks(metadata: Record<string, unknown> | undefined): GuideBlock[] | undefined {
-  return Array.isArray(metadata?.guide_blocks) ? metadata.guide_blocks : undefined
+  if (!Array.isArray(metadata?.guide_blocks)) return undefined
+  const layouts = metadata.guide_interactive_blocks
+  if (!layouts || typeof layouts !== 'object') return metadata.guide_blocks
+  return metadata.guide_blocks.map(block => block && Object.prototype.hasOwnProperty.call(layouts, block.id)
+    ? restoreInteractiveBlock(block, (layouts as Record<string, unknown>)[block.id]) : block)
 }
 
 // Read either generation. Conversion is persisted only after an explicit body edit.
@@ -81,6 +139,7 @@ export function guideBlocksText(blocks: GuideBlock[]): string {
     if (block.type === 'image') return ''
     if (block.type === 'list') return listText(block)
     if (block.type === 'table') return block.rows.map(row => row.map(guideRunsText).join('\t')).join('\n')
+    if (block.type === 'faq' || block.type === 'coupon') return guideRunsText(interactiveRuns(block))
     return guideRunsText(block.runs)
   }).filter(Boolean).join('\n\n')
 }
