@@ -185,6 +185,11 @@ def _require_unlocked_payroll(**lesson_scope):
 
 
 class CoachAssignmentForm(RenderedValueGuardForm):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.instance.pk and 'rejected_coaches' in self.fields:
+            self.fields['rejected_coaches'].show_hidden_initial = True
+
     def clean_status(self):
         status = self.cleaned_data['status']
         if self.instance.pk and 'status' in self.changed_data:
@@ -196,6 +201,8 @@ class CoachAssignmentForm(RenderedValueGuardForm):
 
     def clean(self):
         cleaned = super().clean()
+        if self.instance.pk and 'rejected_coaches' not in self.changed_data:
+            cleaned.pop('rejected_coaches', None)
         purchase_fields = {'preferred_coach', 'is_preferred_coach', 'equipment', 'equipment_assistance_time_slot'}
         if purchase_fields.intersection(self.changed_data):
             proposed = {name: cleaned[name] for name in ('is_preferred_coach', 'equipment') if name in cleaned}
