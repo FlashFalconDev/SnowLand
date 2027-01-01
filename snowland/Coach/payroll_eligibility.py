@@ -100,11 +100,10 @@ def settled_work(bookings, tenant_id, *, exclude_statement=None):
         return set(), set(), set()
     ids = {booking.pk for booking in bookings}
     reservations = {booking.reservation_id for booking in bookings}
+    class_ids = {booking.reservation.shared_course_class_id for booking in bookings} - {None}
     lines = PayrollLine.all_objects.filter(
         Q(booking_id__in=ids) | Q(booking__reservation_id__in=reservations)
-        | Q(booking__reservation__shared_course_class_id__in={
-            booking.reservation.shared_course_class_id for booking in bookings
-        } - {None})
+        | Q(booking__reservation__shared_course_class_id__in=class_ids)
         | Q(metadata__payroll_source__has_key='class', line_type='course')
         | Q(metadata__payroll_source__booking__in=ids)
         | Q(metadata__payroll_source__reservation__in=reservations, line_type='specified'),
@@ -118,10 +117,16 @@ def settled_work(bookings, tenant_id, *, exclude_statement=None):
     course_ids, specified_ids, specified_groups = set(), set(), set()
     classes = defaultdict(list)
     by_id = {booking.pk: booking for booking in bookings}
-    # Lessons finance already added by hand are settled as well.
-    course_ids.update(PayrollCourseSupplement.objects.filter(
-        booking_id__in=ids, source_statement__coach__client_id=tenant_id,
-    ).values_list('booking_id', flat=True))
+    # A supplement settles the representative lesson and keeps the original class and coach.
+    class_work_keys = {f'class:{class_id}': class_id for class_id in class_ids}
+    supplements = PayrollCourseSupplement.objects.filter(
+        Q(booking_id__in=ids) | Q(work_key__in=class_work_keys),
+        source_statement__coach__client_id=tenant_id,
+    ).values_list('booking_id', 'work_key', 'source_statement__coach_id', 'verified_at')
+    for booking_id, work_key, coach_id, verified_at in supplements:
+        course_ids.add(booking_id)
+        if work_key in class_work_keys:
+            classes[class_work_keys[work_key]].append((coach_id, None, verified_at))
     for kind, booking_id, reservation_id, shared_id, coach_id, published, created, metadata in lines:
         source = metadata.get(SOURCE_KEY) or {}
         anchor = source.get('booking', booking_id)

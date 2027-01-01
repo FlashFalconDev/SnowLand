@@ -23,7 +23,7 @@ def supplement_bookings(statement):
         reservation__group__campus_id=statement.campus_id,
         reservation__group__client_id=statement.coach.client_id,
         is_scheduled=True, date__range=(statement.period_start, statement.period_end),
-    ).select_related('reservation')
+    ).select_related('reservation__shared_course_class')
 
 
 def sealed_booking_ids(bookings):
