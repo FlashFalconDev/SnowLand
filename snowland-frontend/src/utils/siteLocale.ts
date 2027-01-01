@@ -753,7 +753,6 @@ const messages: Record<string, { en: string; ja: string }> = {
   '目前沒有已發布的雪場資料。': { en: 'No resort information has been published yet.', ja: 'スキー場情報はまだ公開されていません。' },
   '延伸閱讀': { en: 'Related articles', ja: '関連記事' },
   '查看雪場資訊': { en: 'View resort information', ja: 'スキー場の詳細を見る' },
-  '選擇重疊的雪場（{count} 個）': { en: 'Choose from {count} overlapping resort markers', ja: '重なったスキー場マーカーから選択（{count}か所）' },
   '選擇雪場標記': { en: 'Choose a resort marker', ja: 'スキー場マーカーを選択' },
   '填寫下方履歷表': { en: 'Complete the résumé form below', ja: '下の履歴書フォームに記入' },
   '送出應徵表單': { en: 'Submit your application', ja: '応募フォームを送信' },

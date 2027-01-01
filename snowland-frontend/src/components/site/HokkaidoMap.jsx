@@ -20,36 +20,7 @@ const markerPositions = {
   "niseko-annupuri": { left: "29.27%", top: "65.35%" },
 };
 
-const markerSize = 44;
-
-export function groupMapMarkers(resorts, viewport, scale) {
-  const groups = resorts.map((resort) => {
-    const {left, top} = markerPositions[resort.slug] ?? {left: "50%", top: "50%"};
-    return {resorts: [resort], left: parseFloat(left), top: parseFloat(top)};
-  });
-  if (!viewport.width || !viewport.height) return groups;
-
-  // Recheck nearby hit areas each time a group moves to its new center.
-  for (let index = 0; index < groups.length;) {
-    const group = groups[index];
-    const overlap = groups.findIndex((other, otherIndex) => otherIndex > index
-      && Math.abs(group.left - other.left) * viewport.width * scale < markerSize * 100
-      && Math.abs(group.top - other.top) * viewport.height * scale < markerSize * 100);
-    if (overlap < 0) {
-      index += 1;
-      continue;
-    }
-
-    const other = groups[overlap];
-    const count = group.resorts.length + other.resorts.length;
-    group.left = (group.left * group.resorts.length + other.left * other.resorts.length) / count;
-    group.top = (group.top * group.resorts.length + other.top * other.resorts.length) / count;
-    group.resorts.push(...other.resorts);
-    groups.splice(overlap, 1);
-    index = 0;
-  }
-  return groups;
-}
+const markerHitRadius = 22;
 
 function HokkaidoMap({ resorts, initialActiveSlug }) {
   const {t} = useSiteLocale();
@@ -63,11 +34,9 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
   const [linePoints, setLinePoints] = useState(null);
   const [mapScale, setMapScale] = useState(1);
   const [mapTranslate, setMapTranslate] = useState({ x: 0, y: 0 });
-  const [viewport, setViewport] = useState({ width: 0, height: 0 });
-  const [openGroupKey, setOpenGroupKey] = useState(null);
+  const [chooser, setChooser] = useState(null);
   const chooserId = useId();
   const chooserRef = useRef(null);
-  const viewportRef = useRef(null);
   const mapRef = useRef(null);
   const cardRef = useRef(null);
   const markerRefs = useRef({});
@@ -112,44 +81,34 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
     return `${centerLeft}% ${centerTop}%`;
   }, [resorts]);
 
-  const markerGroups = useMemo(() => groupMapMarkers(resorts, viewport, mapScale).map((group) => ({
-    ...group,
-    key: group.resorts.map((resort) => resort.slug).join(":"),
-  })), [resorts, viewport, mapScale]);
-  const openGroup = markerGroups.find((group) => group.key === openGroupKey);
-  const activeMarkerKey = markerGroups.find((group) => group.resorts.some(({slug}) => slug === activeSlug))?.key;
-
   useEffect(() => {
-    const node = viewportRef.current;
-    if (!node) return undefined;
-    const measure = () => {
-      const width = node.clientWidth;
-      const height = node.clientHeight;
-      setViewport((previous) => previous.width === width && previous.height === height ? previous : {width, height});
-    };
-    measure();
-    if (typeof ResizeObserver === "undefined") {
-      window.addEventListener("resize", measure);
-      return () => window.removeEventListener("resize", measure);
-    }
-    const observer = new ResizeObserver(measure);
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, []);
-
-  useEffect(() => {
-    if (openGroupKey && !openGroup) setOpenGroupKey(null);
-  }, [openGroupKey, openGroup]);
-
-  useEffect(() => {
-    if (!openGroupKey || !chooserRef.current) return;
+    if (!chooser || !chooserRef.current) return;
     chooserRef.current.querySelector("li button")?.focus({ preventScroll: true });
     chooserRef.current.scrollIntoView({ block: "nearest" });
-  }, [openGroupKey]);
+  }, [chooser]);
 
   const closeChooser = () => {
-    markerRefs.current[openGroupKey]?.focus({ preventScroll: true });
-    setOpenGroupKey(null);
+    markerRefs.current[chooser.triggerSlug]?.focus({ preventScroll: true });
+    setChooser(null);
+  };
+
+  const handleMapClick = (event) => {
+    const control = event.target.closest("button, a");
+    if (event.detail === 0 || (control && !control.dataset.resortMarker)) return;
+
+    // Use the displayed pin centers so this follows the existing zoom and pan.
+    const nearby = resorts.filter(({ slug }) => {
+      const pin = markerRefs.current[slug];
+      if (!pin) return false;
+      const { left, top, width, height } = pin.getBoundingClientRect();
+      return Math.hypot(event.clientX - (left + width / 2), event.clientY - (top + height / 2)) <= markerHitRadius;
+    });
+    if (nearby.length > 1) {
+      setChooser({ resorts: nearby, triggerSlug: control?.dataset.resortMarker ?? nearby[0].slug });
+    } else {
+      setChooser(null);
+      if (nearby.length === 1) setActiveSlug(nearby[0].slug);
+    }
   };
 
   useEffect(() => {
@@ -163,7 +122,6 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
       setIsCardVisible(false);
       return;
     }
-    setIsCardVisible(false);
     const timer = setTimeout(() => setIsCardVisible(true), 160);
     return () => clearTimeout(timer);
   }, [activeResort]);
@@ -171,7 +129,7 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
   useEffect(() => {
     const updateLine = () => {
       const container = mapRef.current;
-      const marker = activeMarkerKey ? markerRefs.current[activeMarkerKey] : null;
+      const marker = activeSlug ? markerRefs.current[activeSlug] : null;
       const card = cardRef.current;
       if (!container || !marker || !card || window.innerWidth < 768) {
         setLinePoints(null);
@@ -198,7 +156,7 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
       window.removeEventListener("resize", updateLine);
       window.removeEventListener("scroll", updateLine);
     };
-  }, [activeResort, activeMarkerKey, isCardVisible, openGroupKey, mapScale, mapTranslate]);
+  }, [activeResort, activeSlug, isCardVisible, chooser, mapScale, mapTranslate]);
 
   const handleTouchStart = (event) => {
     if (event.touches.length !== 2) {
@@ -209,7 +167,7 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
     const distance = Math.hypot(touchB.clientX - touchA.clientX, touchB.clientY - touchA.clientY);
     const centerX = (touchA.clientX + touchB.clientX) / 2;
     const centerY = (touchA.clientY + touchB.clientY) / 2;
-    setOpenGroupKey(null);
+    setChooser(null);
     pinchStateRef.current = {
       initialDistance: distance,
       initialScale: mapScale,
@@ -251,7 +209,7 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
   };
 
   const adjustMapScale = (delta) => {
-    setOpenGroupKey(null);
+    setChooser(null);
     setMapScale((current) => {
       const nextScale = Math.max(1, current + delta);
       return nextScale;
@@ -264,8 +222,8 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
       className="relative w-full overflow-hidden rounded-sm border-0 bg-transparent"
     >
       <div
-        ref={viewportRef}
         className="relative aspect-[16/9] w-full bg-transparent"
+        onClick={handleMapClick}
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
@@ -336,56 +294,46 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
             <span className="absolute left-[10%] bottom-[8%] md:left-[6%] md:bottom-[10%] md:translate-x-[100px]">{t("道南")}</span>
           </div>
           <div className="absolute inset-0 bg-transparent" />
-          {markerGroups.map((group) => {
-            const [resort] = group.resorts;
-            const count = group.resorts.length;
-            const isGroup = count > 1;
-            const isActive = group.key === activeMarkerKey;
-            const isExpanded = isGroup && openGroup?.key === group.key;
-            const size = markerSize / mapScale;
-            const markerShadow = isActive
-              ? "drop-shadow-[0_0_10px_rgba(240,97,80,0.45)]"
-              : "drop-shadow-[0_6px_12px_rgba(240,97,80,0.35)]";
+          {resorts.map((resort) => {
+            const position = markerPositions[resort.slug] || { left: "50%", top: "50%" };
+            const isActive = resort.slug === activeSlug;
 
             return (
               <button
-                key={group.key}
+                key={resort.slug}
                 type="button"
-                onClick={() => {
-                  if (isGroup) {
-                    setOpenGroupKey((key) => key === group.key ? null : group.key);
-                  } else {
-                    setOpenGroupKey(null);
-                    setActiveSlug((slug) => slug === resort.slug ? null : resort.slug);
-                  }
+                data-resort-marker={resort.slug}
+                onClick={(event) => {
+                  if (event.detail !== 0) return;
+                  setChooser(null);
+                  setActiveSlug((slug) => (slug === resort.slug ? null : resort.slug));
                 }}
-                ref={(node) => { markerRefs.current[group.key] = node; }}
-                className={"absolute z-10 flex -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-0 text-[#f06150] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#2b5f8f] " + markerShadow}
-                style={{ left: group.left + "%", top: group.top + "%", width: size, height: size }}
-                aria-expanded={isGroup ? isExpanded : undefined}
-                aria-controls={isExpanded ? chooserId : undefined}
-                aria-pressed={isGroup ? undefined : isActive}
-                aria-label={isGroup ? t("選擇重疊的雪場（{count} 個）", { count }) : t("雪場地圖標記：{name}", { name: resort.nameChinese })}
+                ref={(node) => {
+                  markerRefs.current[resort.slug] = node;
+                }}
+                className={`absolute z-10 flex h-4 w-4 md:h-5 md:w-5 -translate-x-1/2 -translate-y-1/2 items-center justify-center border-0 transition-all duration-200 ${
+                  isActive
+                    ? "text-[#f06150] drop-shadow-[0_0_10px_rgba(240,97,80,0.45)]"
+                    : "text-[#f06150] drop-shadow-[0_6px_12px_rgba(240,97,80,0.35)] hover:scale-105"
+                }`}
+                style={{ left: position.left, top: position.top }}
+                aria-pressed={isActive}
+                aria-label={t('雪場地圖標記：{name}',{name:resort.nameChinese})}
               >
-                {isGroup ? (
-                  <span aria-hidden="true"
-                    className={"flex shrink-0 items-center justify-center rounded-full border-2 border-white bg-[#b8382a] font-bold text-white " + (isExpanded ? "ring-2 ring-[#2b5f8f]" : "")}
-                    style={{ width: 28 / mapScale, height: 28 / mapScale, fontSize: 13 / mapScale }}>{count}</span>
-                ) : <>
-                  {isActive && <span className="absolute rounded-full bg-current opacity-25 animate-ping" style={{width: 22 / mapScale, height: 22 / mapScale}} />}
-                  <svg
-                    viewBox="0 0 24 24"
-                    className={"pointer-events-none transition-transform duration-200 " + (isActive ? "scale-110" : "")}
-                    style={{ width: 20 / mapScale, height: 20 / mapScale }}
-                    aria-hidden="true"
-                    focusable="false"
-                  >
-                    <path
-                      fill="currentColor"
-                      d="M12 2.5a6.5 6.5 0 0 0-6.5 6.5c0 4.1 4.4 9.2 6.1 11a.5.5 0 0 0 .8 0c1.7-1.8 6.1-6.9 6.1-11A6.5 6.5 0 0 0 12 2.5Zm0 9.5a3 3 0 1 1 0-6 3 3 0 0 1 0 6Z"
-                    />
-                  </svg>
-                </>}
+                {isActive && (
+                  <span className="absolute inset-0 rounded-full bg-current opacity-25 animate-ping" />
+                )}
+                <svg
+                  viewBox="0 0 24 24"
+                  className={`h-full w-full transition-transform duration-200 ${isActive ? "scale-110" : ""}`}
+                  aria-hidden="true"
+                  focusable="false"
+                >
+                  <path
+                    fill="currentColor"
+                    d="M12 2.5a6.5 6.5 0 0 0-6.5 6.5c0 4.1 4.4 9.2 6.1 11a.5.5 0 0 0 .8 0c1.7-1.8 6.1-6.9 6.1-11A6.5 6.5 0 0 0 12 2.5Zm0 9.5a3 3 0 1 1 0-6 3 3 0 0 1 0 6Z"
+                  />
+                </svg>
               </button>
             );
           })}
@@ -408,7 +356,7 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
           </svg>
         )}
 
-        {!openGroup && activeResort && (
+        {!chooser && activeResort && (
           <div
             aria-live="polite"
             className={`hidden md:block absolute bottom-6 right-6 z-20 w-72 rounded-sm border border-white/70 bg-white/90 p-4 text-[#1f2937] shadow-[0_16px_30px_rgba(15,23,42,0.18)] backdrop-blur transition-all duration-300 ease-out ${
@@ -442,7 +390,7 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
           </div>
         )}
       </div>
-      {openGroup && (
+      {chooser && (
         <section
           id={chooserId}
           ref={chooserRef}
@@ -462,7 +410,7 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
             </button>
           </div>
           <ul className="grid gap-2 sm:grid-cols-2">
-            {openGroup.resorts.map((resort) => (
+            {chooser.resorts.map((resort) => (
               <li key={resort.slug}>
                 <button type="button" className="min-h-11 w-full rounded-sm border border-[#d7dde3] px-3 py-2 text-left font-semibold text-[#2b5f8f] hover:bg-[#eef3f8]"
                   onClick={() => {
@@ -478,7 +426,7 @@ function HokkaidoMap({ resorts, initialActiveSlug }) {
           </ul>
         </section>
       )}
-      {!openGroup && activeResort && (
+      {!chooser && activeResort && (
         <div
           aria-live="polite"
           className={`md:hidden w-full border-t border-[#e2e8f0] bg-white/90 p-4 text-[#1f2937] transition-all duration-300 ease-out ${
