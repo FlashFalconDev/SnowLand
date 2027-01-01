@@ -31,7 +31,11 @@ MAX_BYTES = 1024 * 1024 * 1024
 MAX_FILE_BYTES = 100 * 1024 * 1024
 MAX_BACKUP_FILES = MAX_FILES * 2
 MAX_BACKUP_BYTES = MAX_BYTES * 2
-PROTECTED = ('static/', 'media/', 'private_course_media/', 'private_frontend_releases/', 'admin/', 'api/', 'booking/', 'control/')
+PHOTO_PREFIXES = ('article-images/', 'coach-photos/')
+PROTECTED = (
+    'static/', 'media/', 'private_course_media/', 'private_frontend_releases/',
+    'admin/', 'api/', 'booking/', 'control/',
+) + PHOTO_PREFIXES
 
 
 class PublishError(Exception):
