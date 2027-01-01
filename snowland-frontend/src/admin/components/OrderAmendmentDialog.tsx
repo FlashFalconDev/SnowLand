@@ -319,7 +319,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     edit({reprice_resort:mode==='reprice'})
   }
   const withFeeInputs = (change: OrderAmendmentItem): OrderAmendmentItem => {
-    if (change.charge_original_zero_coach_fee && !canChargeZeroCoachFee) {
+    if (change.charge_original_zero_coach_fee && (!canChargeZeroCoachFee || change.replacement_coach_id)) {
       change = { ...change, charge_original_zero_coach_fee: undefined }
     }
     if (negotiation && negotiationAmount !== null) {

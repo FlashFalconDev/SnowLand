@@ -74,6 +74,16 @@ class PayrollDraftRestoreTests(Payroll255Fixture, TestCase):
             self.assertEqual(self.row(draft, batch)['reason'], reason)
         with patch('Coach.payroll.calculate_payroll_statement', side_effect=ValueError('QA private SQL details')):
             self.assertNotIn('QA private SQL details', self.row(draft, batch)['reason'])
+        for original, safe in (
+            ('介紹人須為同租戶且帳號有效的教練，請由財務核對', '請由財務核對介紹人是否為同一學校且帳號有效的教練'),
+            ('匯入訂單 QA-PRIVATE-343 的課程費與加購或指定費須由財務核對', '請由財務核對匯入訂單的課程費、加購及指定費'),
+        ):
+            with self.subTest(reason=safe), patch(
+                'Coach.payroll.calculate_payroll_statement', side_effect=ValueError(original),
+            ):
+                result = self.row(draft, batch)
+                self.assertEqual(result['reason'], safe)
+                self.assertNotIn('QA-PRIVATE-343', str(result))
         draft.refresh_from_db()
         self.assertTrue(draft.is_deleted)
 

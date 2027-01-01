@@ -78,7 +78,7 @@ class ZeroDesignationAmendmentTests(TestCase):
         courses = [
             dict(booking_id=booking.pk, template_id=self.template.pk, date=str(booking.date),
                  start_time='09:00', end_time='13:00')
-            for booking in (self.booking, self.second)
+            for booking in self.reservation.bookings.live().order_by('date', 'pk')
         ]
         change = {'reservation_id': self.reservation.pk, 'courses': courses}
         date = str(self.booking.date + timedelta(days=7))
@@ -140,6 +140,78 @@ class ZeroDesignationAmendmentTests(TestCase):
         self.assertFalse(options['coach_fee_known'])
         self.assertFalse(options['can_charge_original_zero_coach_fee'])
 
+    def old_order_without_snapshots(self, *, list_import=False):
+        self.order('website')
+        self.reservation.bookings.update(fee_snapshot=None)
+        if list_import:
+            Payment.objects.filter(pk=self.payment.pk).update(DataJSON={
+                'import_source': '2627_訂單清單表_匯入系統', 'source_order_number': 'QA-LIST-IMPORT', 'amount': 22000,
+            })
+
+    def assert_original_fee_options(self, *, known, can_charge):
+        response = self.api.get(self.url + 'amendment-options/')
+        self.assertEqual(response.status_code, 200, response.data)
+        options = response.data['data']['items'][0]
+        self.assertEqual(options['coach_fee_known'], known)
+        self.assertEqual(options['can_charge_original_zero_coach_fee'], can_charge)
+
+    def test_legacy_website_zero_without_snapshots_can_explicitly_charge(self):
+        self.old_order_without_snapshots()
+        self.assert_original_fee_options(known=True, can_charge=True)
+        draft = self.draft('same')
+        draft['changes'][0]['charge_original_zero_coach_fee'] = True
+        quote = self.quote(draft)
+        self.assertEqual(quote['difference_amount'], 2000)
+        self.confirm(draft, quote)
+        amendment = OrderAmendment.objects.get(group=self.group)
+        self.assertEqual(amendment.before_snapshot['zero_coach_fee_charges'], [{
+            'reservation_id': self.reservation.pk, 'actor_id': amendment.created_by_id, 'amount': 2000,
+        }])
+
+    def legacy_website_after_moving_date(self):
+        self.old_order_without_snapshots()
+        draft = self.draft('date')
+        quote = self.quote(draft)
+        self.assertEqual(quote['items'][0]['coach_fee'], 0)
+        self.confirm(draft, quote)
+        self.assert_original_fee_options(known=True, can_charge=True)
+
+    def test_legacy_website_can_reprice_new_coach_after_moving_date(self):
+        self.legacy_website_after_moving_date()
+        draft = self.draft('same')
+        draft['changes'][0].update(preferred_coach_id=self.coach().pk, reprice_coach_fee=True)
+        quote = self.quote(draft)
+        self.assertEqual(quote['items'][0]['coach_fee'], 2000)
+        self.confirm(draft, quote)
+
+    def test_legacy_website_can_change_coach_and_date_after_moving_date(self):
+        self.legacy_website_after_moving_date()
+        draft = self.draft('date')
+        draft['changes'][0]['courses'][1]['date'] = str(self.booking.date + timedelta(days=8))
+        draft['changes'][0]['preferred_coach_id'] = self.coach().pk
+        quote = self.quote(draft)
+        self.assertEqual(quote['items'][0]['coach_fee'], 2000)
+        self.confirm(draft, quote)
+
+    def test_legacy_list_import_without_snapshots_remains_unknown_after_amendment(self):
+        self.old_order_without_snapshots(list_import=True)
+        self.assert_original_fee_options(known=False, can_charge=False)
+        draft = self.draft('date')
+        quote = self.quote(draft)
+        self.assertEqual(quote['items'][0]['coach_fee'], 0)
+        self.confirm(draft, quote)
+        self.assert_original_fee_options(known=False, can_charge=False)
+        change = self.draft('same')
+        change['changes'][0]['charge_original_zero_coach_fee'] = True
+        self.assertEqual(self.api.post(self.url + 'amendment-quote/', change, format='json').status_code, 400)
+        change['changes'][0].pop('charge_original_zero_coach_fee')
+        change['changes'][0].update(preferred_coach_id=self.coach().pk, reprice_coach_fee=True)
+        self.assertEqual(self.api.post(self.url + 'amendment-quote/', change, format='json').status_code, 400)
+        backfill = self.draft('same')
+        backfill['changes'][0]['original_coach_fee'] = {'amount': 0, 'reason': 'QA 核對原費用'}
+        self.confirm(backfill, self.quote(backfill))
+        self.assert_original_fee_options(known=True, can_charge=True)
+
     def test_template_dates(self):
         self.check_fee('template', 'date')
 
@@ -153,6 +225,37 @@ class ZeroDesignationAmendmentTests(TestCase):
 
     def test_staff_link_add(self):
         self.check_fee('staff_link', 'add')
+
+    def test_mixed_legacy_zero_and_template_waiver_allow_follow_up_amendments(self):
+        self.order('website')
+        module = ModuleInfo.objects.create(module_sid='booking', module_name='QA')
+        ModuleSetting.objects.create(client=self.tenant, module=module, settings={
+            'lesson_coach_fees': {'enabled': True, 'templates': {str(self.template.pk): 'waive'}},
+        })
+        for index, action in enumerate(('add', 'people', 'date', 'add')):
+            with self.subTest(action=action, step=index):
+                draft = self.draft(action)
+                if action == 'date':
+                    draft['changes'][0]['courses'][1]['date'] = str(self.booking.date + timedelta(days=8))
+                if index == 3:
+                    draft['changes'][0]['courses'][-1]['date'] = str(self.booking.date + timedelta(days=10))
+                quote = self.quote(draft)
+                self.assertEqual(quote['items'][0]['coach_fee'], 0)
+                self.confirm(draft, quote)
+                self.reservation.refresh_from_db()
+                self.assertEqual(self.reservation.coach_fee, 0)
+                self.assertEqual(self.reservation.bookings.live().filter(
+                    fee_snapshot__lesson_coach_fee__mode='waive',
+                ).count(), 2 if index == 3 else 1)
+
+    def test_mixed_zero_with_explicit_charge_keeps_repricing_guard(self):
+        self.order('website')
+        self.booking.refresh_from_db()
+        self.booking.fee_snapshot[SNAPSHOT_KEY] = fee_decision('charge', source='rule')
+        self.booking.save(update_fields=['fee_snapshot'])
+        response = self.api.post(self.url + 'amendment-quote/', self.draft('date'), format='json')
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('已有逐堂指定費紀錄', str(response.data))
 
     def test_cannot_override_waiver(self):
         self.order('template')

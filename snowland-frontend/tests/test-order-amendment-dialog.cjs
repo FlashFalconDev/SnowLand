@@ -170,6 +170,17 @@ async function main(){
   await replacement.props.onChange({target: {value: '22'}})
   assert.equal(upgrade.calls[1][2][0].replacement_coach_id, 22)
   assert.match(renderMarkup(upgrade.render()), /已選候補教練/)
+  const zeroReplacement = harness(
+    [1,{...zeroDraft,charge_original_zero_coach_fee:true},quoteWithCoach(clash)],
+    [originalZero],
+  )
+  const chooseZeroReplacement = zeroReplacement.find(zeroReplacement.render(), node => node.type === 'select' &&
+    React.Children.toArray(node.props.children).some(child => child.props?.value === 22))
+  await chooseZeroReplacement.props.onChange({target: {value: '22'}})
+  assert.equal(zeroReplacement.calls.length, 1)
+  const firstReplacementDraft = zeroReplacement.calls[0][2][0]
+  assert.equal(firstReplacementDraft.replacement_coach_id, 22)
+  assert.equal(firstReplacementDraft.charge_original_zero_coach_fee, undefined)
   upgrade.state[5] = true
   assert.equal(upgrade.button('確認保存修改').props.disabled, false)
   upgrade.setQuote(quoteWithCoach({message: '該時段無教練可排', blocked: true, candidates: []}))

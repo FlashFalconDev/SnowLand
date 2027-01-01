@@ -329,6 +329,10 @@ def calculate_payroll_item(campus, selection, coach_id, statement_id=None, *, ac
                 reason = '缺少課程薪資規則，請先設定時薪再結算'
             elif '介紹費比例尚未正確設定（' in reason:
                 reason = '介紹費比例尚未正確設定，請先核對薪資規則'
+            elif reason == '介紹人須為同租戶且帳號有效的教練，請由財務核對':
+                reason = '請由財務核對介紹人是否為同一學校且帳號有效的教練'
+            elif reason.startswith('匯入訂單 ') and reason.endswith(' 的課程費與加購或指定費須由財務核對'):
+                reason = '請由財務核對匯入訂單的課程費、加購及指定費'
             elif reason.endswith('的同一工作類型及適用課程有多筆啟用薪資規則，請先停用不適用的規則再結算'):
                 reason = '同一工作類型及適用課程有多筆啟用薪資規則，請先停用不適用的規則'
             elif reason.endswith('的薪資規則有不合法的介紹費百分比或裝備協助時數，請先編輯原規則再結算'):
