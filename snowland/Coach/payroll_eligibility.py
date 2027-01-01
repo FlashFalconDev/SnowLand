@@ -5,6 +5,7 @@ from django.db.models import Q
 
 from booking.models import Booking, OrderRevision
 from booking.order_testing import exclude_test_orders
+from booking.scheduler import ASSIGNED_RESERVATION_STATUSES
 
 from .models import PayrollLine
 from .payroll_awards import PUBLISHED_STATUSES
@@ -81,7 +82,7 @@ def _was_independent_work(booking, coach_id, issued_at):
                 row.get('id') == booking.pk and row.get('date') == booking.date.isoformat()
                 for row in item.get('bookings', ())
             ):
-                return item.get('status') == 'completed' and item.get('coach_id') == coach_id
+                return item.get('status') in ASSIGNED_RESERVATION_STATUSES and item.get('coach_id') == coach_id
     return False
 
 
@@ -163,6 +164,8 @@ def validate_draft_work(statement):
         if booking is None or line.metadata.get(SOURCE_KEY) != booking_source(booking, rosters):
             raise ValueError(RECALCULATE)
         if line.line_type == 'course':
+            if booking.pk in actual_courses:
+                raise ValueError(RECALCULATE)
             actual_courses.add(booking.pk)
         elif booking.pk in paid_specified or (
             not line.metadata.get('charge_key') and booking.reservation_id in paid_specified_groups

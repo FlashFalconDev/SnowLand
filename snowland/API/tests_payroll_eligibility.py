@@ -79,8 +79,9 @@ class PayrollEligibilityTests(PayrollCrossPeriodSetup, TestCase):
                     resort=self.resort, template=template, date=DECEMBER[1], start_time=self.booking_1.start_time,
                     end_time=self.booking_1.end_time, ability_level='no_exp', status='ready')
                 group = ReservationGroup.objects.create(client=self.client_tenant, campus=self.campus)
-                another = Reservation.objects.create(group=group, preferred_coach=original_coach, status='completed',
-                    course_type=self.course_type, shared_course_class=shared)
+                another = Reservation.objects.create(group=group, preferred_coach=original_coach,
+                    status='manually_assigned' if legacy else 'completed', course_type=self.course_type,
+                    shared_course_class=shared)
                 alias = Booking.objects.create(reservation=another, date=DECEMBER[1],
                     start_time=self.booking_1.start_time, end_time=self.booking_1.end_time, course_name='QA 單板')
                 Reservation.objects.filter(pk=self.reservation.pk).update(shared_course_class=shared)
@@ -90,7 +91,7 @@ class PayrollEligibilityTests(PayrollCrossPeriodSetup, TestCase):
                     line = paid.lines.get(line_type='course')
                     line.metadata.pop(SOURCE_KEY)
                     line.save(update_fields=['metadata'])
-                Reservation.objects.filter(pk=another.pk).update(preferred_coach=spare)
+                Reservation.objects.filter(pk=another.pk).update(preferred_coach=spare, status='completed')
                 result = self.calculate_for(spare, self.campus)
                 self.assertEqual(result.lines.filter(line_type='course', booking=alias).count(), int(original_coach == spare))
                 transaction.set_rollback(True)
