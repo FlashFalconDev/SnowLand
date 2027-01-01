@@ -4,7 +4,7 @@ from django.core import signing
 from django.views.decorators.debug import sensitive_variables
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
-from booking.insurance_identity import mask_id_number
+from booking.insurance_identity import insurance_id_type_for_display, insurance_id_type_missing, mask_id_number
 from booking.lesson_member_origins import current_origins, has_reconciled_lessons
 from booking.models import LearnerProfile, LessonMemberOrigin, MemberDetail
 
@@ -141,11 +141,16 @@ def create_added_lesson_origins(revision, booking, source_ids):
         identity = member.insurance_data or {}
         # Prefill stable identity, not a completed insurance or waiver form.
         identity_fields = ('full_name', 'birth_date', 'id_type', 'id_number', 'id_version', 'insurance_residency')
+        insurance_data = {key: identity[key] for key in identity_fields if key in identity}
+        if (revision.group.client.internal_code == 'snowland' and identity.get('insurance_residency') != 'non_resident'
+                and insurance_id_type_missing(identity.get('id_type'))):
+            if id_type := insurance_id_type_for_display(identity):
+                insurance_data['id_type'] = id_type
         added = MemberDetail.all_objects.create(
             reservation=booking.reservation, lesson_source=source, user_id=member.user_id,
             guardian_id=member.guardian_id, learner_id=member.learner_id,
             filled_by=member.filled_by, age_range=member.age_range,
-            insurance_data={key: identity[key] for key in identity_fields if key in identity},
+            insurance_data=insurance_data,
         )
         LessonMemberOrigin.objects.create(
             revision=revision, booking=booking, logical_member_id=source.logical_member_id,
