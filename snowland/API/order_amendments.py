@@ -26,7 +26,7 @@ from booking.operations import order_snapshot, outstanding_amendments
 from booking.split_history import SPLIT_AMENDMENT_MESSAGE, changes_split_purchase, has_paid_assistance, was_manually_split
 from .admin_permissions import can_negotiate_resort_difference
 from .manual_notifications import NotificationConflict
-from .original_equipment_coverage import COVERAGE, coverage_available, coverage_block_reason, covered_lessons
+from .original_equipment_coverage import COVERAGE, coverage_available, coverage_block_reason, covered_lesson, covered_lessons
 from .order_amendment_breakdown import price_breakdown
 from .order_amendment_coach_conflicts import (
     AmendmentCoachConflict, coach_interval_conflicts, course_slot, lesson_conflict,
@@ -698,9 +698,7 @@ def _quote_item(group,reservation,change, *, imported=False, reconciled_addition
     coach_fee_change=None
     coverage = change.get(COVERAGE)
     covered = covered_lessons(existing.values())
-    previous_coverage = next((pk for pk, entry in covered
-                              if entry['service']['equipment_assistance_time_slot_id'] == slot_id
-                              and entry['included_addon'] == addon_fee), None)
+    previous_coverage = covered_lesson(existing.values(), addon_fee)
     anchor = coverage['booking_id'] if coverage else previous_coverage
     service_index = 0
     if coverage:
@@ -719,12 +717,12 @@ def _quote_item(group,reservation,change, *, imported=False, reconciled_addition
     if anchor is not None:
         matching = next((index for index, course in enumerate(courses) if course['booking_id'] == anchor), None)
         if matching is None and equipment == 'purchaseAssistanceTime' and not moving:
-            _fail('原加購對應的堂次已移除，請先核對裝備協助與原收費歸屬。')
+            _fail('不能直接移除原加購對應的堂次。請先退協助、拿掉那堂、再改標另一堂，分三次儲存。')
         if matching is not None:
             service_index = matching
     automatic_inclusion = not covered and _assistance_fee_included(reservation, existing.values(), imported)
     assistance_included = equipment == 'purchaseAssistanceTime' and (
-        coverage is not None or (not moving and previous_coverage is not None) or automatic_inclusion
+        coverage is not None or previous_coverage is not None or automatic_inclusion
     )
     addon_already_included = bool(equipment == 'purchaseAssistanceTime' and (automatic_inclusion or coverage))
     priced_equipment = None if assistance_included else equipment

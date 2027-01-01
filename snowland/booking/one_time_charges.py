@@ -245,13 +245,12 @@ def _amend_assistance(reservation, records, by_key, item):
     }
     services = {}
     for key, members in by_key.items():
-        original = next(((pk, entry) for pk, entry in members if 'service' in entry), None)
+        original = min((member for member in members if 'service' in member[1]),
+                       key=lambda member: bool(member[1].get('inactive')), default=None)
         if original is not None:
             services[key] = original
     reusable = {key: entry for key, (_, entry) in services.items()
-                if not entry.get('included_addon') or (
-                    total == 0 and entry['service']['equipment_assistance_time_slot_id'] == slot_id
-                )}
+                if not entry.get('included_addon') or total == 0}
     selected = {key for key, entry in reusable.items() if not entry.get('inactive')} if bought and not coverage else set()
     if bought and reusable and not selected and not coverage:
         # A group buys a single assistance service. A merged group may also carry inactive

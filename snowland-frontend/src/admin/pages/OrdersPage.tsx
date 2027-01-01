@@ -1442,6 +1442,9 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
               </summary>
               <div className="space-y-3 border-t border-gray-100 bg-gray-50 p-3 dark:border-gray-700 dark:bg-gray-800">
                 <p className="text-gray-500 dark:text-gray-400">這是當時保存的資料，不代表目前訂單，也不會還原或修改訂單。</p>
+                {revision.snapshot?.original_equipment_coverages?.map(entry => <p key={entry.booking_id} className="whitespace-pre-wrap break-words">
+                  原加購已含裝備協助 · 憑據：{entry.reference} · 核對原因：{entry.reason}
+                </p>)}
                 {revision.adjustment_details?.kind === 'waive_topup' && <p>
                   原應收 {formatPaymentValue(revision.adjustment_details.previous_total)} · 折讓 {formatPaymentValue(revision.adjustment_details.waived_amount)} · 新應收 {formatPaymentValue(revision.adjustment_details.new_total)} · 原實收 {formatPaymentValue(revision.adjustment_details.original_received, revision.adjustment_details.currency)} · 待收 {formatPaymentValue(revision.adjustment_details.remaining_due)}
                 </p>}

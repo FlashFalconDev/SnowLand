@@ -25,7 +25,7 @@ from booking.operations import (
     advance_existing_pre_course_emails, pending_pre_course_email_schedule,
 )
 from .manual_notifications import NotificationConflict
-from .original_equipment_coverage import AUDIT, COVERAGE, covered_lessons
+from .original_equipment_coverage import AUDIT, COVERAGE, covered_lesson
 from .order_amendment_coach_conflicts import (
     AmendmentCoachConflict, coach_interval_conflicts, course_slot, lesson_conflict,
 )
@@ -401,11 +401,7 @@ def confirm_order_amendment(request,group_id,data,scope):
         templates = CourseTemplate.objects.select_related('course_type').in_bulk(
             {course['template_id'] for course in item['courses']},
         )
-        covered_booking = item.get(COVERAGE, {}).get('booking_id')
-        if not covered_booking and not item['resort_change']:
-            covered_booking = next((pk for pk, entry in covered_lessons(old.values())
-                                    if entry['service']['equipment_assistance_time_slot_id']
-                                    == item['equipment_assistance_time_slot_id']), None)
+        covered_booking = item.get(COVERAGE, {}).get('booking_id') or covered_lesson(old.values(), item['addon_fee'])
         service_course = next((course for course in item['courses'] if course['booking_id'] == covered_booking),
                               item['courses'][0]) if covered_booking else item['courses'][0]
         try:

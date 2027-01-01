@@ -123,6 +123,7 @@ type OrderAdjustmentDetails = WaiverDetails | NegotiatedResortDetails | (Partial
 
 export interface OrderRevisionSnapshot {
   order_number?: string
+  original_equipment_coverages?: Pick<OriginalEquipmentCoverage, 'booking_id' | 'reference' | 'reason'>[]
   test_override_reasons?: Pick<OrderTestStatusBlockReason, 'code' | 'label'>[]
   reservations?: {
     id: number

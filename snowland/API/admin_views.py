@@ -3072,7 +3072,7 @@ class OrderAdminViewSet(ModelViewSet):
 
     @action(detail=True, methods=['get'], url_path='revisions')
     def revision_history(self, request, *args, **kwargs):
-        revisions = self.get_object().revisions.select_related('created_by').all()
+        revisions = self.get_object().revisions.select_related('created_by', 'amendment').all()
         return wrap_list(revisions, OrderRevisionAdminSerializer, request)
 
     @action(detail=True, methods=['post'], url_path='class-group-link')

@@ -16,6 +16,11 @@ def covered_lessons(bookings):
     return [(pk, entry) for pk, entry in recorded_equipment(bookings) if entry.get('included_addon')]
 
 
+def covered_lesson(bookings, addon_fee):
+    """Lesson whose assistance the add-on already paid for. A new slot, resort or merged add-on total is still that purchase."""
+    return next((pk for pk, entry in covered_lessons(bookings) if entry['included_addon'] <= (addon_fee or 0)), None)
+
+
 def coverage_available(reservation, imported):
     return bool(imported and reservation.addon_fee and reservation.addon_fee > 0)
 

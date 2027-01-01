@@ -1973,7 +1973,9 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         include_negotiation = can_view_resort_negotiation(self.context)
         scope = _hidden_backfill_scope(self.context, obj)
         revisions = obj.revisions.all()
-        if not is_detail:
+        if is_detail and include_negotiation:
+            revisions = revisions.select_related('amendment')
+        elif not is_detail:
             revisions = revisions[:20]
         return [
             {
@@ -2231,12 +2233,21 @@ def console_adjustment_details(revision, include_negotiation):
 
 
 def console_revision_snapshot(revision, include_negotiation=False, backfill_scope=None):
+    from .original_equipment_coverage import AUDIT
+
     snapshot = mask_snapshot(
         {key: value for key, value in revision.snapshot.items() if key != LESSON_COMPLETION_KEY and key not in IMPORT_AUDIT_FIELDS},
         backfill_scope,
     )
     if console_adjustment_details(revision, include_negotiation) is None:
         snapshot.pop('adjustment_details', None)
+    snapshot.pop(AUDIT, None)
+    if include_negotiation:
+        amendment = getattr(revision, 'amendment', None)
+        evidence = (amendment.before_snapshot or {}).get(AUDIT) if amendment else None
+        if evidence:
+            snapshot[AUDIT] = [{'booking_id': entry['booking_id'], 'reference': entry['reference'],
+                                'reason': entry['reason']} for entry in evidence]
     return snapshot
 
 
