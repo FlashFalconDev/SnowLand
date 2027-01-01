@@ -70,7 +70,9 @@ from booking.insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, insurance_cutoff_date, insurance_intake_closed,
     preserve_insurance_intake, record_insurance_processing, with_insurance_history,
 )
-from booking.lesson_member_origins import current_origins, evidence_members, live_origins, members_for_booking, prefetch_member_origins
+from booking.lesson_member_origins import (
+    current_origins, evidence_dates, evidence_members, live_origins, members_for_booking, prefetch_member_origins,
+)
 from booking.lesson_completion import is_sealed_assessment, lesson_completion_evidence
 from booking.models import (
     ReservationGroup, Reservation, Booking, MemberDetail, Payment, SharedCourseClass,
@@ -2687,7 +2689,7 @@ class OrderAdminViewSet(ModelViewSet):
                     'payable': settlement_summary(instance, base_amount=recovery_base_amount(instance, expiry)),
                 }
             if can_edit_scheduling:
-                detail['can_schedule_unassigned'] = console_schedule_choices(instance).exists()
+                detail['can_schedule_unassigned'] = console_schedule_choices(instance, retry_saved_designation=True).exists()
             import_payment = instance.payments.live().filter(DataJSON__has_key='import_lesson_notes').first()
             if import_payment:
                 detail['import_lesson_notes'] = import_payment.DataJSON['import_lesson_notes']
@@ -3511,10 +3513,11 @@ class OrderAdminViewSet(ModelViewSet):
                                       reason='行政改派代班教練' if coach_substitution else data.get('reason', '後台修改訂單'),
                                       coach_substitution=coach_substitution)
 
+            notice_cancelled = False
             if not coach_substitutions and (coach_changes or booking_changes):
                 from .split_coach_substitution import settle_waiting_substitution_notices
 
-                settle_waiting_substitution_notices(instance)
+                notice_cancelled = settle_waiting_substitution_notices(instance)
 
             changed_count = len(coach_changes) + len(booking_changes)
             if coach_substitutions:
@@ -3540,12 +3543,14 @@ class OrderAdminViewSet(ModelViewSet):
                 message = f'已儲存付款狀態及 {changed_count} 筆課程資料'
             else:
                 message = f'已儲存（更新 {changed_count} 筆資料）'
+            if notice_cancelled:
+                message += '。原本的代班通知已取消，需要的話請自行通知客人。'
             return save_response(message)
 
         elif action == 'schedule':
             edited_ids = {change['reservation'].pk for change in coach_changes}
             edited_ids.update(change['booking'].reservation_id for change in booking_changes)
-            if not edited_ids and not console_schedule_choices(instance).exists():
+            if not edited_ids and not console_schedule_choices(instance, retry_saved_designation=True).exists():
                 save_payment_status()
                 return save_response('付款狀態已儲存' if payment_status else '沒有變更，無需排課')
             if edited_ids and photography_reservations(instance).filter(pk__in=edited_ids).exists():
@@ -3557,7 +3562,7 @@ class OrderAdminViewSet(ModelViewSet):
                     instance, coach_changes, tenant_id=request.tenant.pk, user=request.user,
                     reason=data.get('reason', '後台修改並重新排課'), edited_ids=edited_ids,
                     apply_changes=lambda: self._apply_booking_changes(booking_changes),
-                    before_revision=save_payment_status,
+                    before_revision=save_payment_status, retry_saved_designation=not edited_ids,
                 )
                 if result.outcome == 'not_eligible':
                     return Response({'code': 400, 'msg': '所修改的堂次目前無法自動排課，請核對日期與雪場設定'}, status=400)
@@ -5082,7 +5087,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         version = identity_version(existing)
         if version != corrected['expected_version']:
             return Response({'msg': ID_CONFLICT}, status=409)
-        if member.reservation.status in {'cancelled', 'deleted'}:
+        if member.reservation.status in {'cancelled', 'deleted'} and not evidence_dates(member):
             return Response({'msg': '此課程已取消，無法更正保險證件'}, status=409)
         if not existing.get('id_number') and insurance_intake_closed(member, insurance_cutoff_date(client)):
             return Response({'msg': INSURANCE_CUTOFF_MESSAGE}, status=400)

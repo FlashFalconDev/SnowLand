@@ -182,7 +182,7 @@ def designated_coach_assignment(reservation, bookings, coach, *, released_cohort
     return candidate
 
 
-def console_schedule_choices(group, *, edited_ids=()):
+def console_schedule_choices(group, *, edited_ids=(), retry_saved_designation=False):
     """Find explicit retry candidates for this order only."""
     now = timezone.localtime(timezone=ZoneInfo('Asia/Taipei'))
     lessons = _live_lessons()
@@ -202,8 +202,14 @@ def console_schedule_choices(group, *, edited_ids=()):
         & unassigned & Exists(imports.filter(status='paid'))
         & ~Exists(started_lessons) & ~Exists(scheduled_lessons)
     )
-    explicitly_chosen_coach = Q(pk__in=edited_ids, status='created', is_preferred_coach=True,
-                               preferred_coach__isnull=False)
+    designated = Q(status='created', is_preferred_coach=True, preferred_coach__isnull=False)
+    explicitly_chosen_coach = designated & Q(pk__in=edited_ids)
+    if retry_saved_designation:
+        explicitly_chosen_coach |= (
+            designated & Q(scheduling_locked=False)
+            & Exists(lessons.filter(is_scheduled=False)) & ~Exists(started_lessons)
+            & (~Exists(imports) | Exists(imports.filter(status='paid')))
+        )
     return group.reservations.live().filter(
         regular | imported | explicitly_chosen_coach,
         Exists(lessons), shared_course_class__isnull=True,
