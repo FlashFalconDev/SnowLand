@@ -28,9 +28,11 @@ class ResortBookingClosed(ValueError):
     pass
 
 
-def require_open_booking_resorts(resort_names, *, client=None):
-    # Both checkout routes lock the same resort rows in the same order.
-    resorts = Resorts.objects.select_for_update().filter(name__in=resort_names).order_by('pk')
+def require_open_booking_resorts(resort_names, *, client=None, for_update=True):
+    # Booking writes share a consistent lock order with updates to the resort.
+    resorts = Resorts.objects.filter(name__in=resort_names).order_by('pk')
+    if for_update:
+        resorts = resorts.select_for_update()
     if client is not None:
         resorts = resorts.filter(client=client)
     for resort in resorts.only('frontend_booking_enabled'):

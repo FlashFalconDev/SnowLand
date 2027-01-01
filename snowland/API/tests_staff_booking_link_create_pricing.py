@@ -1,10 +1,13 @@
 from datetime import timedelta
+from unittest.mock import patch
 
+from django.db import connection
+from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
-from django.test import TestCase
 
 from booking.models import StaffBookingLink
-from Coursekit.models import CourseTemplate
+from Coursekit.models import CoursePricing, CourseTemplate
+from Resorts.models import Resorts
 
 from API.tests_staff_booking_link_edit import StaffLinkFixture
 
@@ -70,3 +73,80 @@ class StaffBookingLinkCreatePricingTests(StaffLinkFixture, TestCase):
                          [('second-group', True, False), ('first-group', False, True)])
         self.assertEqual(groups[0]['new']['lessons'], 1)
         self.assertEqual(groups[1]['old']['subtotal'], 10000)
+
+
+class StaffBookingLinkPreviewTransactionTests(StaffLinkFixture, TransactionTestCase):
+    def preview_new(self, cart=None):
+        return self.api_for(self.author).post(
+            '/api/admin/snowland/staff-booking-links/preview-new/',
+            {
+                'campus': self.campus.pk,
+                'title': 'QA 新連結試算',
+                'expires_at': (timezone.now() + timedelta(days=2)).isoformat(),
+                'cart_snapshot': self.cart if cart is None else cart,
+            },
+            format='json',
+        )
+
+    def preview_existing(self, cart=None):
+        return self.api_for(self.author).post(
+            self.admin_url + 'preview/',
+            {'cart_snapshot': self.cart if cart is None else cart, 'snapshot_version': self.link.snapshot_version},
+            format='json',
+        )
+
+    def test_new_preview_works_without_a_transaction(self):
+        self.assertFalse(connection.in_atomic_block)
+        # Exercise Django's row-lock checks on SQLite as well as on MySQL.
+        with patch.object(connection.features, 'has_select_for_update', True):
+            response = self.preview_new()
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['total'], 10000)
+        self.assertEqual(StaffBookingLink.objects.count(), 1)
+
+    def test_existing_preview_does_not_take_a_row_lock_or_update_the_link(self):
+        with patch.object(connection.features, 'has_select_for_update', True):
+            response = self.preview_existing()
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['total'], 10000)
+        self.link.refresh_from_db()
+        self.assertEqual(self.link.cart_snapshot, self.cart)
+        self.assertEqual(self.link.snapshot_version, 0)
+        self.assertEqual(StaffBookingLink.objects.count(), 1)
+
+    def test_previews_reject_a_closed_resort(self):
+        self.resort.frontend_booking_enabled = False
+        self.resort.save(update_fields=['frontend_booking_enabled'])
+
+        for preview in (self.preview_new, self.preview_existing):
+            with self.subTest(preview=preview.__name__):
+                with patch.object(connection.features, 'has_select_for_update', True):
+                    response = preview()
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertIn('目前未開放訂課', str(response.data))
+        self.assertEqual(StaffBookingLink.objects.count(), 1)
+
+    def test_cross_resort_previews_price_each_group_without_writing_the_link(self):
+        other_resort = Resorts.objects.create(client=self.tenant, name='QASecondResort', display_name='第二雪場')
+        self.campus.resorts.add(other_resort)
+        self.template.resorts.add(other_resort)
+        price = CoursePricing.objects.create(
+            resort=other_resort, base_price_off_peak=14500, peak_season_surcharge=0,
+            additional_person_fee=0, max_capacity=6,
+        )
+        price.templates.add(self.template)
+        cart = [*self.cart, {**self.cart[0], 'id': 'second-group', 'resort': other_resort.name,
+                            'resortName': other_resort.display_name}]
+        with patch.object(connection.features, 'has_select_for_update', True):
+            for preview in (self.preview_new, self.preview_existing):
+                with self.subTest(preview=preview.__name__):
+                    response = preview(cart)
+                    self.assertEqual(response.status_code, 200, response.data)
+                    self.assertEqual(response.data['total'], 24500)
+                    self.assertEqual([item['new']['subtotal'] for item in response.data['groups']], [10000, 14500])
+        self.link.refresh_from_db()
+        self.assertEqual(self.link.cart_snapshot, self.cart)
+        self.assertEqual(self.link.snapshot_version, 0)
+        self.assertEqual(StaffBookingLink.objects.count(), 1)
