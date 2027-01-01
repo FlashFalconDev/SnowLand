@@ -892,3 +892,22 @@ test('259｜分批只送該批確認，過期回應保留已完成結果並要�
   assert.match(propsText(h.payroll()), /請重新確認還原名單/)
   assert.match(propsText(h.payroll()), /已完成 10／11/)
 })
+
+test('259｜刪除草稿部分重疊時先提醒，再由行政確認開新單', async () => {
+  const h = harness({ deferredBatch: true, candidateAdapter: () => ({
+    list: [coachA, coachB], locked_coach_ids: [], unfinished: [],
+    overlapping_archived_draft_coach_ids: [coachA.id],
+  }) })
+  useCoachSelect(h.payroll(), [coachA.id])
+  await button(h.payroll(), '開始計算').props.onClick()
+  const dialog = confirmation(h.payroll())
+  assert.match(propsText(dialog), /這位教練有刪過的草稿/)
+  assert.match(propsText(dialog), /確認後會另外開新單/)
+  assert.deepEqual(writes(h), [])
+  const action = button(dialog, '確認計算').props.onClick()
+  await nextTurn()
+  assert.deepEqual(payloadCalls(h), [{ method: 'POST', path: batch,
+    payload: { mode: 'coaches', coach_ids: [coachA.id], campus: campus.id, ...period } }])
+  h.completeBatch(0, [{ coach_id: coachA.id, status: 'calculated' }])
+  await action
+})
