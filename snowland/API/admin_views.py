@@ -7516,6 +7516,11 @@ def _confirm_individual_course(request, coach, reservation_id, action):
             return Response({'code': 400, 'msg': '此課程目前狀態不可拒絕'}, status=400)
         # 加入 rejected_coaches、清除指派、重排
         r.rejected_coaches.add(coach)
+        from .split_coach_substitution import return_declined_substitution
+        if return_declined_substitution(r, coach):
+            from booking.operations import sync_group_payment_window
+            sync_group_payment_window(r.group)
+            return Response({'code': 200, 'msg': '已拒絕，請由行政改派其他代班教練'})
         r.preferred_coach = None
         r.is_preferred_coach = False
         r.status = 'created'

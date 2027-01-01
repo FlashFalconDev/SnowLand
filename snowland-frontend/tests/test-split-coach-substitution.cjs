@@ -47,6 +47,10 @@ const html = renderToStaticMarkup(initial)
 assert.match(html, /測試原教練/)
 assert.match(html, /2027-02-02.*09:00–13:00/)
 assert.match(html, /客人費用不變/)
+const withoutCandidates = { ...reservation, available_coaches: [] }
+assert.doesNotMatch(renderToStaticMarkup(render({ reservation: withoutCandidates })), /同一天的兩組要先併回/)
+const sameDay = { ...withoutCandidates, split_coach_substitution: { allowed: true, same_day_split: true } }
+assert.match(renderToStaticMarkup(render({ reservation: sameDay })), /同一天的兩組要先併回，再改派/)
 find(initial, 'select').props.onChange({ target: { value: '2' } })
 assert.equal(find(render(), 'button').props.disabled, true)
 assert.match(renderToStaticMarkup(render()), /代班教練接受後才完成排課/)

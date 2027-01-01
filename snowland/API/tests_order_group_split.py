@@ -10,6 +10,7 @@ from django.db import close_old_connections, connection, transaction
 from django.db.models.deletion import ProtectedError
 from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.test.utils import CaptureQueriesContext
+from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -827,6 +828,132 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
             period_start=self.booking.date, period_end=self.third.date)
         self.assertEqual((first.course_pay, first.specified_fees, first.assistance_pay), (4000, 500, 500))
         self.assertEqual((later.course_pay, later.specified_fees, later.assistance_pay), (8000, 0, 0))
+
+    def test_amending_substitute_group_keeps_one_published_designation(self):
+        from Coach.payroll import calculate_payroll_statement
+        from Coach.payroll_review import publish_statement
+        from booking.operations import record_order_revision
+
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+        record_order_revision(self.group, user=self.actor, reason='QA 原組完課',
+                              completed_reservation_id=self.reservation.pk)
+        original = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+            period_start=self.booking.date, period_end=self.third.date)
+        self.assertEqual(original.specified_fees, 500)
+        PayrollStatement.objects.filter(pk=original.pk).update(settlement_snapshot={
+            'base_amount': original.total_amount, 'base_net_amount': original.total_amount,
+            'net_amount': original.total_amount, 'rate': '1',
+        })
+        publish_statement(original, self.third.date + timedelta(days=1))
+
+        Coach.objects.filter(pk=self.alpha.pk).update(availability_status='unavailable')
+        response = self.substitute_split_coach(moved, self.alpha, self.beta)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.amend(moved, courses=[{'booking_id': self.second.pk, 'template_id': self.template.pk,
+            'date': str(self.third.date + timedelta(days=2)), 'start_time': '09:00', 'end_time': '13:00'}])
+
+        follow_up = self.pay(self.beta)
+        original.refresh_from_db()
+        self.assertEqual((original.specified_fees, follow_up[0]), (500, 0))
+
+    def assert_waiting_for_staff_after_substitute_rejects(self, *, legacy=False):
+        self.set_fees((1000, 1000, 0), designated=True, assistance=True)
+        moved = self.split(self.second, equipment=self.second)
+        self.alpha.user = User.objects.create_user('qa-reject-disabled-original', is_active=False)
+        self.alpha.save(update_fields=['user'])
+        substitute_user = User.objects.create_user('qa-reject-substitute', is_superuser=legacy)
+        substitute_user.userprofile.is_coach = True
+        substitute_user.userprofile.save(update_fields=['is_coach'])
+        self.beta.user = substitute_user
+        self.beta.availability_status = 'passive'
+        self.beta.save(update_fields=['user', 'availability_status'])
+        replacement = self.coach()
+        moved.refresh_from_db()
+        before = (moved.coach_fee, moved.equipment_rental_fee, moved.payment_amount, list(self.group.payments.values()))
+
+        response = self.substitute_split_coach(moved, self.alpha, self.beta)
+        self.assertEqual(response.status_code, 200, response.data)
+        with patch('booking.scheduler.reassign_single_reservation', return_value=False) as auto_schedule:
+            if legacy:
+                self.client.force_login(substitute_user)
+                rejected = self.client.post(reverse('control:coach_confirm_course'),
+                    {'reservation_id': moved.pk, 'action': 'reject'}, content_type='application/json')
+                self.assertTrue(rejected.json()['success'], rejected.json())
+                message = rejected.json()['message']
+            else:
+                coach_api = APIClient()
+                coach_api.force_authenticate(substitute_user)
+                rejected = coach_api.post(f'/api/admin/snowland/coach/confirm/{moved.pk}/',
+                                          {'action': 'reject'}, format='json')
+                self.assertEqual(rejected.status_code, 200, rejected.data)
+                message = rejected.data['msg']
+        moved.refresh_from_db()
+        self.assertEqual((moved.preferred_coach_id, moved.status, moved.is_preferred_coach),
+                         (self.alpha.pk, 'manual_assignment_needed', True))
+        self.assertIn('請由行政改派', message)
+        auto_schedule.assert_not_called()
+        self.assertFalse(moved.bookings.live().filter(is_scheduled=True).exists())
+        self.assertTrue(moved.rejected_coaches.filter(pk=self.beta.pk).exists())
+        self.assertEqual((moved.coach_fee, moved.equipment_rental_fee, moved.payment_amount,
+                          list(self.group.payments.values())), before)
+        next_assignment = self.substitute_split_coach(moved, self.alpha, replacement)
+        self.assertEqual(next_assignment.status_code, 200, next_assignment.data)
+
+    def test_substitute_rejection_returns_to_staff_without_automatic_scheduling(self):
+        self.assert_waiting_for_staff_after_substitute_rejects()
+
+    def test_legacy_substitute_rejection_returns_to_staff_without_automatic_scheduling(self):
+        self.assert_waiting_for_staff_after_substitute_rejects(legacy=True)
+
+    def assert_resplit_retains_designation(self, *, added_lesson=False):
+        self.set_fees((1000, 1000, 0), designated=True)
+        if added_lesson:
+            Payment.objects.filter(pk=self.payment.pk).update(status='unpaid')
+        self.split(self.third)
+        Coach.objects.filter(pk=self.alpha.pk).update(availability_status='unavailable')
+        first = self.substitute_split_coach(self.reservation, self.alpha, self.beta)
+        self.assertEqual(first.status_code, 200, first.data)
+        lesson = self.second
+        if added_lesson:
+            self.amend(self.reservation, add_lesson=True)
+            lesson = self.reservation.bookings.live().latest('date')
+        resplit = self.split(lesson, coach=self.beta)
+        detail = self.api.get(self.url).data['data']['reservations']
+        new_group = next(row for row in detail if row['id'] == resplit.pk)
+
+        Coach.objects.filter(pk=self.alpha.pk).update(availability_status='active')
+        Coach.objects.filter(pk=self.beta.pk).update(availability_status='unavailable')
+        returned = self.substitute_split_coach(resplit, self.beta, self.alpha)
+        self.assertEqual(returned.status_code, 200, returned.data)
+        audit = OrderRevision.objects.filter(group=self.group, snapshot__has_key='coach_substitution').latest(
+            'version').snapshot['coach_substitution']
+        self.assertEqual((audit['original_designated_coach_id'], audit['original_designated_coach_name'],
+                          audit['previous_coach_id'], audit['replacement_coach_id']),
+                         (self.alpha.pk, self.alpha.name, self.beta.pk, self.alpha.pk))
+        self.assertTrue(new_group['split_coach_substitution']['is_substitute'])
+        detail = self.api.get(self.url).data['data']['reservations']
+        new_group = next(row for row in detail if row['id'] == resplit.pk)
+        self.assertFalse(new_group['split_coach_substitution']['is_substitute'])
+
+    def test_resplit_substitute_keeps_original_designation_and_original_label(self):
+        self.assert_resplit_retains_designation()
+
+    def test_resplit_lesson_added_after_substitution_keeps_original_designation(self):
+        self.assert_resplit_retains_designation(added_lesson=True)
+
+    def test_same_day_split_without_substitute_candidates_has_merge_hint(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        Booking.objects.filter(pk=self.second.pk).update(date=self.booking.date,
+                                                          start_time=time(14), end_time=time(18))
+        moved = self.split(self.second)
+        Coach.objects.filter(pk=self.alpha.pk).update(availability_status='unavailable')
+        detail = self.api.get(self.url).data['data']['reservations']
+        row = next(item for item in detail if item['id'] == moved.pk)
+        self.assertTrue(row['split_coach_substitution']['allowed'])
+        self.assertEqual(row['available_coaches'], [])
+        self.assertTrue(row['split_coach_substitution'].get('same_day_split'))
 
     def test_substitution_blocks_current_coach_started_lesson_and_scheduling_lock(self):
         self.set_fees((1000, 1000, 0), designated=True)

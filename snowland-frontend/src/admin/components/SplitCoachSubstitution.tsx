@@ -29,7 +29,10 @@ export default function SplitCoachSubstitution({ reservation, busy, hasOtherEdit
     </ul>
     <p>客人費用不變。</p>
     {candidates.length === 0 ? <p role="status">{reservation.candidate_status === 'error'
-      ? '無法讀取可排教練，請重新整理。' : '目前沒有能接這組所有堂次的代班教練。'}</p> : <>
+      ? '無法讀取可排教練，請重新整理。'
+      : reservation.split_coach_substitution.same_day_split
+        ? '同一天的兩組要先併回，再改派'
+        : '目前沒有能接這組所有堂次的代班教練。'}</p> : <>
       <label className="block">代班教練
         <select className={fieldClass} value={coachId ?? ''} disabled={locked}
           onChange={event => setCoachId(event.target.value ? Number(event.target.value) : null)}>

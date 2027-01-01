@@ -185,6 +185,7 @@ def _amend_specified(reservation, old, records, by_origin, item, order_bookings)
         inactive_origins.clear()
     active_origin_count = len(by_origin) - len(inactive_origins)
 
+    was_split = not all(awaiting_split(row) for row in old.values())
     known_keys = {}
     for booking in order_bookings:
         for entry in booking.one_time_charge_allocations or ():
@@ -206,6 +207,9 @@ def _amend_specified(reservation, old, records, by_origin, item, order_bookings)
             destinations.extend(pk for pk in records if pk not in old and pk not in destinations)
         remembered = {entry['key']: entry for _, entry in members}
         key = known_keys.get((origin, coach_id))
+        if was_split:
+            # A substitute takes over the original award; a split order cannot buy another one.
+            key = next((entry['key'] for _, entry in members if not entry.get('inactive')), key)
         if coach_id and key is None:
             key = f'{reservation.group_id}:specified:{origin}:{coach_id}'
         selected = key if total and (surviving or active_origin_count == 1) else None

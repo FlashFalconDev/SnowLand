@@ -2046,12 +2046,14 @@ class OrderAdminSerializer(serializers.ModelSerializer):
 
     def get_reservations(self, obj):
         from booking.split_history import was_manually_split
-        from .split_coach_substitution import coach_account_disabled, substitution_block_reason, substitution_history
+        from .split_coach_substitution import (
+            coach_account_disabled, latest_substitution, substitution_block_reason, substitution_history,
+        )
 
         items = []
         candidate_coaches = self.context.get('candidate_coaches')
         split = self.context.get('can_edit_scheduling') and was_manually_split(obj)
-        history = substitution_history(obj) if split else {}
+        history = substitution_history(obj) if split else []
         substitution_candidates = None
         import_assignments = None
         scope = _hidden_backfill_scope(self.context, obj)
@@ -2106,11 +2108,12 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                 coaches = candidate_coaches
                 if split:
                     blocked = substitution_block_reason(r, bookings)
-                    prior = history.get(r.pk)
+                    prior = latest_substitution(history, r, bookings)
                     item['split_coach_substitution'] = {
                         'allowed': not blocked,
                         'reason': blocked,
-                        'is_substitute': bool(prior and prior['replacement_coach_id'] == r.preferred_coach_id),
+                        'is_substitute': bool(prior and prior['replacement_coach_id'] == r.preferred_coach_id
+                                              and prior['original_designated_coach_id'] != r.preferred_coach_id),
                     }
                     if not blocked:
                         if substitution_candidates is None:
@@ -2118,6 +2121,11 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                                                        if not coach_account_disabled(coach)]
                         coaches = substitution_candidates
                 item.update(self.get_coach_candidates(r, bookings, coaches))
+                if split and not blocked and not item['available_coaches']:
+                    item['split_coach_substitution']['same_day_split'] = any(
+                        candidate['id'] != r.preferred_coach_id and 'same_origin_day' in candidate['reason_codes']
+                        for candidate in item['unavailable_coaches'] or ()
+                    )
                 if (r.is_preferred_coach and r.preferred_coach_id
                         and r.status in ('auto_assignment_failed', 'manual_assignment_needed')):
                     item['designated_coach_check'] = self.get_designated_coach_check(r, bookings)
