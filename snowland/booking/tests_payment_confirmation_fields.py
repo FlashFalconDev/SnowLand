@@ -90,6 +90,26 @@ class PaymentConfirmationRenderTests(TestCase):
             'confirmed_address_source': state['address_source'],
             'confirmed_user': self.group.user, 'invalidated_at': None})
 
+    def test_database_defaults_keep_older_template_writers_compatible(self):
+        explicit = self.make(order=True, name=True)
+        timestamp = connection.ops.adapt_datetimefield_value(timezone.now())
+        table = connection.ops.quote_name(NotificationTemplate._meta.db_table)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"INSERT INTO {table} "
+                "(client_id, name, event, channel, subject, body, days_before, "
+                "repeat_interval_days, is_active, created_at, updated_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                [self.tenant.pk, "Legacy template writer", "payment_confirmed", "email",
+                 "", "QA", 0, 0, True, timestamp, timestamp],
+            )
+        legacy = NotificationTemplate.objects.get(client=self.tenant, name="Legacy template writer")
+        self.assertFalse(legacy.show_order_number)
+        self.assertFalse(legacy.show_customer_name)
+        explicit.refresh_from_db()
+        self.assertTrue(explicit.show_order_number)
+        self.assertTrue(explicit.show_customer_name)
+
     def test_four_combinations_on_a_new_template(self):
         self.name_owner()
         number = self.group.order_number
