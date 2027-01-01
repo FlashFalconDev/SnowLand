@@ -2706,7 +2706,9 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
         return ''
 
     def get_can_remind(self, obj):
-        return bool(self._insurance_access()['can_process'] and obj.reservation.status not in {'cancelled','deleted'})
+        return bool(self._insurance_access()['can_process'] and (
+            obj.reservation.status not in {'cancelled', 'deleted'} or self.get_course_dates(obj)
+        ))
 
 
 class InsuranceRecordDetailAdminSerializer(InsuranceRecordAdminSerializer):
