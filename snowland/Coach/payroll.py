@@ -13,7 +13,7 @@ from booking.order_testing import exclude_test_orders
 from .models import Coach, CoachPayRule, PayrollLine, PayrollStatement
 from .payroll_awards import (
     assistance_service_date, award_line_details, earlier_assistance_lessons, published_reservation_awards,
-    reservation_lesson_spans, split_assistance_rate_date,
+    reservation_lesson_spans,
 )
 from .payroll_eligibility import (
     SOURCE_KEY, booking_source, class_rosters, course_key as payroll_course_key, period_bookings, settled_work,
@@ -110,7 +110,8 @@ def _assistance_pay_rule(rules, coach, lesson, rate_date):
     rule = rules[lesson.pk, rate_date]
     if isinstance(rule, ValueError):
         raise rule
-    if rule is None:
+    if rule is None and CoachPayRule.objects.filter(coach=coach, is_active=True).exclude(
+            assistance_hour_factor=0).exists():
         raise ValueError(f'{coach.name} 的裝備協助尚未設定薪資規則（{rate_date}），請先設定時薪再結算')
     return rule
 
@@ -245,31 +246,19 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
         row for row in bookings if row.reservation.equipment_assistance_time_slot_id
         and spans[row.reservation_id][0] < period_start
     ], period_start)
-    service_anchors.update({key: row for key, row in earlier_assistance.items()
-                            if row.reservation_id in cross_month})
+    service_anchors.update(earlier_assistance)
     cross_month_keys = {key for key, candidates in sources.items()
                         if len({(row.date.year, row.date.month) for row, _ in candidates}) > 1}
     assistance_rates = {}
-    prior_service_rates = {}
     for booking in bookings:
         slot = booking.reservation.equipment_assistance_time_slot
         for key in lesson_charge_keys(booking, 'assistance', recorded):
             anchor = service_anchors.get((booking.pk, key))
             service_lesson = anchor or booking
-            rate_date = service_lesson.date
-            if key in sources:
-                rate_date = split_assistance_rate_date(rate_date, slot, period_start)
-            elif anchor or spans[booking.reservation_id][0] >= period_start:
-                rate_date = assistance_service_date(rate_date, slot)
-            elif earlier_lesson := earlier_assistance.get((booking.pk, key)):
-                # Same-month carryovers keep their existing rate only if the service day earned assistance.
-                prior_service_rates[booking.pk, key] = (
-                    earlier_lesson, assistance_service_date(earlier_lesson.date, slot),
-                )
+            rate_date = assistance_service_date(service_lesson.date, slot)
             assistance_rates[booking.pk, key] = (service_lesson, rate_date)
     rate_lookups = [(row, row.date) for row in bookings]
     rate_lookups.extend(assistance_rates.values())
-    rate_lookups.extend(prior_service_rates.values())
     rules = pay_rules_by_date(rate_lookups, coach)
     for booking in bookings:
         discipline = discipline_for(booking)
@@ -341,16 +330,11 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
         for assistance_key in lesson_charge_keys(booking, 'assistance', recorded):
             if assistance_key in used_assistance_reservations:
                 continue
-            prior_service = prior_service_rates.get((booking.pk, assistance_key))
-            if prior_service and _assistance_pay_rule(rules, coach, *prior_service).assistance_hour_factor <= 0:
-                used_assistance_reservations.add(assistance_key)
-                continue
             anchor = service_anchors.get((booking.pk, assistance_key))
             assistance_rule = _assistance_pay_rule(rules, coach, *assistance_rates[booking.pk, assistance_key])
-            if assistance_key in sources or anchor or spans[reservation.pk][0] >= period_start:
-                # The service day decides the award. A later lesson cannot generate pay for it.
-                used_assistance_reservations.add(assistance_key)
-            if assistance_rule.assistance_hour_factor <= 0:
+            # The service day decides the award. A later lesson cannot generate pay for it.
+            used_assistance_reservations.add(assistance_key)
+            if assistance_rule is None or assistance_rule.assistance_hour_factor <= 0:
                 continue
             assistance_pay = _money(assistance_rule.hourly_rate * assistance_rule.assistance_hour_factor)
             dated = bool(anchor) or reservation.pk in cross_month or assistance_key in cross_month_keys

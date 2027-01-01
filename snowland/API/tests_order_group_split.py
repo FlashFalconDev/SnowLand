@@ -2873,8 +2873,9 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
                                         period_start=date(2027, 1, 1), period_end=date(2027, 1, 31))
         self.assertFalse(PayrollStatement.objects.filter(coach=self.alpha).exists())
 
-    def test_backpay_for_a_split_group_within_one_month_keeps_the_existing_rate(self):
+    def test_backpay_for_a_split_group_within_one_month_uses_the_service_rate_at_publication(self):
         from Coach.payroll import calculate_payroll_statement
+        from Coach.payroll_review import publish_statement
 
         first_lesson = date(2027, 1, 10)
         self.set_fees(assistance=True)
@@ -2890,7 +2891,33 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         statement = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
                                                 period_start=date(2027, 1, 16), period_end=date(2027, 1, 31))
         line = statement.lines.get(line_type='assistance')
-        self.assertEqual((line.total_amount, line.unit_amount, line.metadata['service_date']), (600, 1200, '2027-01-09'))
+        self.assertEqual((line.total_amount, line.unit_amount, line.metadata['service_date']), (500, 1000, '2027-01-09'))
+        PayrollStatement.objects.filter(pk=statement.pk).update(settlement_snapshot={
+            'base_amount': statement.total_amount, 'base_net_amount': statement.total_amount,
+            'net_amount': statement.total_amount, 'rate': '1',
+        })
+        deadline = max(timezone.localdate(), statement.period_end) + timedelta(days=1)
+        self.assertEqual(publish_statement(statement, deadline).status, 'review')
+
+    def test_split_same_month_backpay_does_not_pay_when_service_day_has_zero_hours(self):
+        from Coach.payroll import calculate_payroll_statement
+
+        first_lesson = date(2027, 1, 10)
+        self.set_fees(assistance=True)
+        EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type='previous_day')
+        self.split(self.third, equipment=self.booking)
+        Booking.objects.filter(pk=self.booking.pk).update(date=first_lesson)
+        Booking.objects.filter(pk=self.second.pk).update(date=date(2027, 1, 20))
+        Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+        CoachPayRule.objects.filter(coach=self.alpha).update(assistance_hour_factor=0)
+        CoachPayRule.objects.create(coach=self.alpha, course_type=self.kind, discipline='snowboard',
+                                    effective_from=first_lesson, certification_level='lesson-day',
+                                    hourly_rate=1200, assistance_hour_factor='0.5')
+
+        statement = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+                                                period_start=date(2027, 1, 16), period_end=date(2027, 1, 31))
+        self.assertEqual(statement.assistance_pay, 0)
+        self.assertFalse(statement.lines.filter(line_type='assistance').exists())
 
     def test_published_assistance_cannot_be_refunded_through_an_amendment(self):
         from Coach.payroll import calculate_payroll_statement
