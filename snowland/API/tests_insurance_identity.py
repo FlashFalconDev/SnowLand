@@ -243,7 +243,7 @@ class InsuranceIdentityApiTests(InsuranceIdentityFixtures, TestCase):
                 ), format='json')
                 self.assertEqual(saved.status_code, 200, saved.data)
                 self.member.refresh_from_db()
-                self.assertEqual(self.member.insurance_data, {**data, 'id_type': kind, 'id_version': 1})
+                self.assertEqual(self.member.insurance_data, {**data, 'id_type': kind})
                 self.assertEqual(self.member.insurance_completed_at, completed_at)
                 self.assertEqual(self.member.insurance_processing_status, 'insured')
         self.assertFalse(InsuranceIdentityCorrection.objects.exists())
@@ -260,9 +260,86 @@ class InsuranceIdentityApiTests(InsuranceIdentityFixtures, TestCase):
         self.assertIsNone(self.member.insurance_processing_updated_at)
         self.assertEqual(self.member.insurance_data['id_type'], OLD_RESIDENT[0])
         self.assertEqual(self.member.insurance_data['id_number'], original['id_number'])
-        self.assertEqual(self.member.insurance_data['id_version'], 4)
-        stale = self.site.post(MEMBER_URL, self.member_payload(insurance_id_version=3), format='json')
+        self.assertEqual(self.member.insurance_data['id_version'], 3)
+        retry = self.site.post(MEMBER_URL, self.member_payload(insurance_id_version=3), format='json')
+        self.assertEqual(retry.status_code, 200, retry.data)
+
+    def signed_legacy_contact_draft(self):
+        document = self.site.get(MEMBER_URL).data['waiver_document']
+        signed = self.member_payload(
+            {**document_data(NATIONAL), 'waiver_signer_role': 'self'},
+            waiver_agreed=True, waiver_signature='QA 學員', waiver_document_version=document['version'],
+            waiver_course_revision=0, media_consent='decline',
+            experience_assessment={'kind': 'new', 'recent': 'no', 'finished': True},
+            waiver_signature_ink=[[[20, 30], [70, 60], [120, 25]]],
+        )
+        result = self.site.post(MEMBER_URL, signed, format='json')
+        self.assertEqual(result.status_code, 200, result.data)
+        self.member.refresh_from_db()
+        signature = self.member.online_waiver_signatures.get()
+        # Simulate an older signed form that stored the number before requiring a type.
+        del self.member.insurance_data['id_type']
+        self.member.save(update_fields=['insurance_data'])
+        opened = self.site.get(MEMBER_URL).data['pre_course_forms'][0]
+        return {
+            **signed,
+            'insurance_data': {**opened['insurance_data'], 'phone': 'QA-UPDATED'},
+            'insurance_id_version': opened['insurance_document']['version'],
+            'waiver_signature_ink': None,
+        }, signature
+
+    def assert_handwritten_signature_preserved(self, signature):
+        self.member.refresh_from_db()
+        current = self.member.online_waiver_signatures.get()
+        self.assertEqual(current.pk, signature.pk)
+        self.assertEqual(current.strokes, signature.strokes)
+        self.assertEqual(self.member.waiver_completed_at, signature.signed_at)
+
+    def test_open_member_form_can_save_after_staff_updates_progress_and_backfills_type(self):
+        draft, signature = self.signed_legacy_contact_draft()
+        detail = self.admin.get(self.detail_url).data
+        saved = self.admin.post(self.detail_url + 'processing/', premium_data(
+            None, status='checking', expected=detail['insurance_processing_updated_at'],
+        ), format='json')
+        self.assertEqual(saved.status_code, 200, saved.data)
+        self.member.refresh_from_db()
+        self.assertEqual(self.member.insurance_data['id_type'], NATIONAL[0])
+        self.assertEqual(self.member.insurance_processing_status, 'checking')
+
+        contact = self.site.post(MEMBER_URL, draft, format='json')
+        self.assertEqual(contact.status_code, 200, contact.data)
+        self.assert_handwritten_signature_preserved(signature)
+
+        corrected = self.admin.post(self.correct_url, self.correction(
+            NEW_RESIDENT, expected_version=draft['insurance_id_version'],
+        ), format='json')
+        self.assertEqual(corrected.status_code, 200, corrected.data)
+        stale = self.site.post(MEMBER_URL, draft, format='json')
         self.assertEqual(stale.status_code, 409)
+        self.assert_handwritten_signature_preserved(signature)
+        self.assertEqual(self.member.insurance_data['id_number'], NEW_RESIDENT[1])
+        self.assertEqual(self.member.insurance_data['phone'], 'QA-UPDATED')
+
+    def test_open_staff_correction_can_save_after_member_backfills_type(self):
+        draft, signature = self.signed_legacy_contact_draft()
+        original_version = self.admin.get(self.detail_url).data['insurance_document']['version']
+        pending_correction = self.correction(NEW_RESIDENT, expected_version=original_version)
+        contact = self.site.post(MEMBER_URL, draft, format='json')
+        self.assertEqual(contact.status_code, 200, contact.data)
+        self.member.refresh_from_db()
+        self.assertEqual(self.member.insurance_data['id_type'], NATIONAL[0])
+
+        corrected = self.admin.post(self.correct_url, pending_correction, format='json')
+        self.assertEqual(corrected.status_code, 200, corrected.data)
+        stale = self.admin.post(self.correct_url, self.correction(
+            OLD_RESIDENT, expected_version=original_version,
+        ), format='json')
+        self.assertEqual(stale.status_code, 409)
+        self.assert_handwritten_signature_preserved(signature)
+        self.assertEqual(self.member.insurance_data['id_number'], NEW_RESIDENT[1])
+        self.assertEqual(self.member.insurance_data['id_version'], original_version + 1)
+        self.assertEqual(self.member.insurance_data['phone'], 'QA-UPDATED')
+        self.assertEqual(self.member.insurance_identity_corrections.count(), 1)
 
     def test_valid_new_number_without_a_type_is_stored_with_one(self):
         result = self.site.post(MEMBER_URL, self.member_payload({'id_number': NEW_RESIDENT[1]}), format='json')

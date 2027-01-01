@@ -93,7 +93,7 @@ def inferred_identity_fields_for_save(member, *, cutoff_closed):
         member.reservation.group.client_id,
     ).filter(member_record_id=member.pk).exists()):
         return {}
-    return {'id_type': id_type, 'id_version': identity_version(data) + 1}
+    return {'id_type': id_type}
 
 
 def identity_deductions(tenant_id):
