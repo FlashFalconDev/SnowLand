@@ -327,11 +327,9 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
             assistance_rule = rules[service_lesson.pk, rate_date]
             if isinstance(assistance_rule, ValueError):
                 raise assistance_rule
-            if rate_date < service_lesson.date:
-                # A later lesson cannot generate pay for this previous-day service.
+            if assistance_key in sources or anchor or spans[reservation.pk][0] >= period_start:
+                # The service day decides the award. A later lesson cannot generate pay for it.
                 used_assistance_reservations.add(assistance_key)
-                if assistance_rule is None:
-                    continue
             if assistance_rule is None:
                 raise ValueError(f'{coach.name} 的裝備協助尚未設定薪資規則（{rate_date}），請先設定時薪再結算')
             if assistance_rule.assistance_hour_factor <= 0:

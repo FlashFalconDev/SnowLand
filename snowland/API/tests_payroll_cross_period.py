@@ -110,6 +110,28 @@ class PayrollCrossPeriodTests(PayrollCrossPeriodSetup, TestCase):
         self.assertEqual((statement.specified_fees, statement.assistance_pay), (500, 0))
         self.assertFalse(statement.lines.filter(line_type='assistance').exists())
 
+    def test_unsplit_same_day_assistance_does_not_use_the_next_lessons_new_fee(self):
+        Booking.objects.filter(pk=self.booking_1.pk).update(date=date(2027, 1, 10))
+        Booking.objects.filter(pk=self.booking_2.pk).update(date=date(2027, 1, 12))
+        Booking.objects.create(reservation=self.reservation, date=date(2027, 1, 14),
+                               start_time=time(9), end_time=time(11))
+        CoachPayRule.objects.filter(coach=self.coach).update(assistance_hour_factor=0)
+        CoachPayRule.objects.create(coach=self.coach, discipline='snowboard', effective_from=date(2027, 1, 12),
+                                    certification_level='later-assistance', hourly_rate=1200,
+                                    specified_fee=500, assistance_hour_factor='0.5')
+
+        statement = self.calculate(JANUARY)
+        self.assertEqual((statement.specified_fees, statement.assistance_pay), (500, 0))
+        self.assertFalse(statement.lines.filter(line_type='assistance').exists())
+
+    def test_unsplit_assistance_requires_a_pay_rule_on_the_service_day(self):
+        EquipmentAssistanceTimeSlot.objects.filter(pk=self.slot.pk).update(day_type='previous_day')
+        CoachPayRule.objects.filter(coach=self.coach).update(effective_from=DECEMBER[1])
+
+        with self.assertRaisesMessage(ValueError, '裝備協助尚未設定薪資規則（2026-12-30），請先設定時薪'):
+            self.calculate(DECEMBER)
+        self.assertFalse(PayrollStatement.objects.filter(coach=self.coach).exists())
+
     def test_half_month_backpay_uses_original_service_only_for_a_cross_month_group(self):
         upper = (JANUARY[0], date(2027, 1, 15))
         lower = (date(2027, 1, 16), JANUARY[1])

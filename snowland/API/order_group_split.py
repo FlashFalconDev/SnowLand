@@ -19,8 +19,9 @@ from rest_framework.response import Response
 from Client.models import Client
 from Coach.models import Coach, PayrollLine
 from Coach.payroll import (
-    discipline_for, has_payroll_award, lesson_pay_rules, pay_rule_for, payroll_hours, _money,
+    discipline_for, has_payroll_award, lesson_pay_rules, pay_rule_for, pay_rules_by_date, payroll_hours, _money,
 )
+from Coach.payroll_awards import assistance_service_date
 from Coursekit.models import CourseTemplate
 from booking.capacity import lock_booking_resources
 from booking.group_split import (
@@ -401,6 +402,7 @@ def _check_payroll_partition(group, source, retained, moved, finances, new_coach
     ordered = sorted(retained + moved, key=lambda row: (row.date, row.start_time, row.pk))
     basis = []
     proposed_rules = {}
+    proposed_rows = {}
     for bookings, coach in zip((retained, moved), (source.preferred_coach, new_coach)):
         proposed = copy(source)
         proposed.course_template = _representative(source, bookings)
@@ -418,6 +420,7 @@ def _check_payroll_partition(group, source, retained, moved, finances, new_coach
             except ValueError:
                 rule = None
             proposed_rules[booking.pk] = rule
+            proposed_rows[booking.pk] = candidate
             if rule:
                 basis.append((booking.pk, rule.pk, rule.specified_fee, rule.hourly_rate, rule.assistance_hour_factor))
 
@@ -437,8 +440,20 @@ def _check_payroll_partition(group, source, retained, moved, finances, new_coach
                 if kind == 'specified' and candidates:
                     owner_group = retained if candidates[0] in retained else moved
                     candidates = [row for row in candidates if row in owner_group]
-                before = _first_award_amount(kind, released.values())
+                released_rules = list(released.values())
                 rules = [proposed_rules[row.pk] for row in candidates]
+                slot = source.equipment_assistance_time_slot
+                if kind == 'assistance' and slot:
+                    # Payroll uses the rate of the service day, so compare the same days here.
+                    released_rules, rules = (
+                        [rule for rule in pay_rules_by_date(
+                            [(row, assistance_service_date(row.date, slot)) for row in rows], new_coach,
+                        ).values() if rule is not None]
+                        for rows in (ordered[:1], [proposed_rows[row.pk] for row in candidates])
+                    )
+                    if any(isinstance(rule, ValueError) for rule in released_rules + rules):
+                        rules = [None]
+                before = _first_award_amount(kind, released_rules)
                 if any(rule is None for rule in rules) or before != _first_award_amount(kind, rules):
                     solution = '若跨薪資規則生效日，把協助改掛在改薪前的堂次就能拆。' if kind == 'assistance' else ''
                     block(f'訂單 {group.order_number} 的{label}薪資在拆組前後不一致。請先核對原堂次與薪資規則後再拆組。{solution}')
