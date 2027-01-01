@@ -18,7 +18,8 @@ const member = {
   id: null, booking: session.id, member: 19, course_date: session.date, can_edit_assessment: true,
   member_name: 'QA 學員', coach_notes: '已練習煞車', self_assessment: {},
 }
-const ready = { reservation_id: 1, order_number: 'QA-ready', sessions: [session], evaluations: [member], completed: false, blocked_reason: '' }
+const ready = { reservation_id: 1, order_number: 'QA-ready', sessions: [session], evaluations: [member], completed: false, blocked_reason: '',
+  completion_evidence_mode: 'evidence' }
 const waitingForEnd = '還有課程尚未結束，不能標記完課'
 const future = { ...ready, reservation_id: 2, order_number: 'QA-future', sessions: [{
   ...session, date: '2026-12-04', can_save_draft: false, draft_blocked_reason: '課程尚未開始，還不能填寫評量',
@@ -26,7 +27,7 @@ const future = { ...ready, reservation_id: 2, order_number: 'QA-future', session
 const cancelled = { ...ready, reservation_id: 3, order_number: 'QA-cancelled', sessions: [{
   ...session, can_save_draft: false, draft_blocked_reason: '此課程已取消，無法填寫評量',
 }], evaluations: [], blocked_reason: '此課程已取消，無法確認完課' }
-const completed = { ...ready, reservation_id: 4, order_number: 'QA-completed', evaluations: [], completed: true }
+const completed = { ...ready, reservation_id: 4, order_number: 'QA-completed', evaluations: [], completed: true, completion_evidence_mode: null }
 const started = { ...ready, reservation_id: 5, order_number: 'QA-started', blocked_reason: waitingForEnd }
 const incomplete = { ...ready, reservation_id: 6, order_number: 'QA-incomplete', sessions: [{
   ...session, completion_missing: ['當次教學內容', '本堂私有照片'],
@@ -215,6 +216,11 @@ async function main() {
   const legacyHtml = renderToStaticMarkup(legacy.context.CoachCourseCompletionPanel({ client: 'snowland', booking: '7', date: '' }))
   assert.match(legacyHtml, /沿用原完課方式/)
   assert.doesNotMatch(legacyHtml, /本堂教學內容|尚缺至少一張私有照片/)
+  const { completion_evidence_mode: _mode, ...original } = { ...ready, sessions: [legacySession] }
+  const originalHtml = renderToStaticMarkup(harness([original]).context
+    .CoachCourseCompletionPanel({ client: 'snowland', booking: null, date: '' }))
+  assert.match(originalHtml, /2026-12-01 09:00–11:00/)
+  assert.doesNotMatch(originalHtml, /<details|開始課程|沿用原完課方式/)
   const optionalComment = harness([ready])
   const optionalCard = optionalComment.renderCard({ row: secondDraft, coachView: true,
     pendingCourseCanSubmit: true, initiallyEditing: true })

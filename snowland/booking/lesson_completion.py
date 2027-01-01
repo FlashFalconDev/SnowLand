@@ -1,6 +1,7 @@
 from .learning_portal import private_lesson_photo
 from .lesson_member_origins import members_for_booking
 from .models import CourseEvaluation, OrderRevision
+from .split_history import started_in_undivided_group
 
 
 LESSON_COMPLETION_KEY = 'completed_lessons'
@@ -12,7 +13,7 @@ def required_completion_evidence(bookings, cutoff, legacy_slots=()):
         return set()
     return {lesson.pk for lesson in bookings if (
         lesson.pk, lesson.date.isoformat(), lesson.start_time.strftime('%H:%M'), lesson.end_time.strftime('%H:%M'),
-    ) not in legacy_slots}
+    ) not in legacy_slots and not started_in_undivided_group(lesson, cutoff)}
 
 
 def completion_evidence_mode(bookings, required):

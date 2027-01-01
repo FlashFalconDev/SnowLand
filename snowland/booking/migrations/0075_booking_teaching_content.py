@@ -10,4 +10,9 @@ class Migration(migrations.Migration):
             name='teaching_content',
             field=models.TextField(blank=True, editable=False, null=True),
         ),
+        migrations.AddField(
+            model_name='booking',
+            name='undivided_group',
+            field=models.JSONField(blank=True, editable=False, null=True),
+        ),
     ]

@@ -1742,7 +1742,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
                           <span className="text-gray-500 dark:text-gray-300">{formatTime(b.start_time)} - {formatTime(b.end_time)}</span>
                           {canEditCourse && <span className="text-xs text-purple-700 dark:text-purple-300">改日期或時段請先取消本次編輯，再使用「修改課程／人數與差額」。</span>}
                           <span className="text-xs text-gray-500 md:ml-auto">{b.course_name}</span>
-                          {currentClientCode() === 'snowland' && hasAdminPermission(noticeAdmin?.user, 'evaluations') &&
+                          {r.completion_evidence_mode !== undefined && hasAdminPermission(noticeAdmin?.user, 'evaluations') &&
                             <Link className="inline-flex min-h-11 items-center font-medium text-violet-700 hover:underline dark:text-violet-300"
                               to={`/snowland/console/evaluations?booking=${b.id}`}>本堂教學與評量</Link>}
                           {lessonNote && <span className="whitespace-pre-wrap break-words text-gray-700 dark:text-gray-200">堂次備註 · {lessonNote}</span>}

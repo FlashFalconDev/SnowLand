@@ -1,5 +1,6 @@
 from collections import defaultdict
 
+from django.contrib.auth.models import User
 from django.db import transaction
 
 from Client.models import Client
@@ -67,6 +68,55 @@ def available_supplement_bookings(statement):
     return available
 
 
+def _order_label(booking):
+    group = booking.reservation.group
+    return group.order_number or f'訂單 #{group.pk}'
+
+
+def _hours_settled(statement):
+    """Supplemented lessons, and shared classes already paid through another order."""
+    settled = set(existing_supplements(statement).values_list('work_key', flat=True))
+    return settled | {key for line in settled_course_lines(statement)
+                      if (key := supplement_work_key(line.booking)).startswith('class:')}
+
+
+def supplement_choices(statement):
+    """Unpaid lessons, then settled lessons whose one-time charges were left out."""
+    available = available_supplement_bookings(statement)
+    hours_settled = _hours_settled(statement)
+    by_group = {}
+    if hours_settled and statement.status in SETTLED_STATUSES:
+        for booking in supplement_bookings(statement).order_by('date', 'start_time', 'pk'):
+            if supplement_work_key(booking) in hours_settled:
+                by_group.setdefault(booking.reservation_id, booking)
+    for booking in available:
+        by_group.pop(booking.reservation_id, None)
+    left_out = list(by_group.values())
+    amounts = supplement_amounts(statement, [*available, *left_out])
+    return [{
+        'id': row.pk, 'date': row.date, 'start_time': row.start_time, 'name': row.course_name,
+        'order_number': _order_label(row), 'fees_only': fees_only, **amounts[row.pk],
+        **({'hourly_amount': None} if fees_only else {}),
+    } for rows, fees_only in ((available, False), (left_out, True)) for row in rows
+        if not fees_only or amounts[row.pk]['award_options']]
+
+
+def supplement_records(statement):
+    records = list(statement.course_supplements.order_by('pk').values(
+        'id', 'booking_id', 'amount', 'note', 'verified_by_id', 'verified_at', 'source_order_id', 'included_awards',
+    ))
+    lessons = Booking.all_objects.select_related('reservation__group').in_bulk({row['booking_id'] for row in records})
+    staff = User.objects.in_bulk({row['verified_by_id'] for row in records})
+    for row in records:
+        lesson, actor = lessons.get(row['booking_id']), staff.get(row['verified_by_id'])
+        row['lesson'] = lesson and {
+            'date': lesson.date, 'start_time': lesson.start_time, 'name': lesson.course_name,
+            'order_number': _order_label(lesson),
+        }
+        row['verified_by'] = (actor.get_full_name() or actor.get_username()) if actor else ''
+    return records
+
+
 def supplement_amounts(statement, available, *, lock=False):
     """Price unclaimed charges using the same owners, service dates and rates as a payroll draft."""
     if not available:
@@ -118,7 +168,7 @@ def supplement_amounts(statement, available, *, lock=False):
 
 
 @transaction.atomic
-def verify_course_supplement(*, source_statement, booking_id, amount, note, actor, award_keys=()):
+def verify_course_supplement(*, source_statement, booking_id, amount, note, actor, award_keys=(), fees_only=False):
     # The same tenant lock protects payroll calculations and serializes aliases of a shared class.
     Client.objects.select_for_update().get(pk=source_statement.coach.client_id)
     statement = PayrollStatement.objects.live().select_for_update().get(pk=source_statement.pk)
@@ -128,17 +178,33 @@ def verify_course_supplement(*, source_statement, booking_id, amount, note, acto
     if booking is None:
         raise ValueError('這堂課不在此薪資期間，或課程尚未標記完成')
     work_key = supplement_work_key(booking)
-    existing = existing_supplements(statement).select_for_update().filter(work_key=work_key).first()
-    if existing:
-        if (existing.source_statement_id == statement.pk and existing.amount == amount and existing.note == note
-                and {award['key'] for award in existing.included_awards} == set(award_keys)):
-            return existing, False
-        raise DuplicateCourseSupplement('本堂薪資已有其他補計核對紀錄')
-    lines = settled_course_lines(statement)
-    kind, key = payroll_course_key(booking)
-    posted = lines.filter(booking__reservation__shared_course_class_id=key) if kind == 'class' else lines.filter(booking_id=key)
-    if posted.exists() or booking.pk in settled_work([booking], statement.coach.client_id, by_hand=True)[0]:
-        raise DuplicateCourseSupplement('本堂已列入結算薪資，不可重複補計')
+    supplements = existing_supplements(statement).select_for_update()
+
+    def submitted_before(rows):
+        return next((row for row in rows if row.source_statement_id == statement.pk and row.amount == amount
+                     and row.note == note and {award['key'] for award in row.included_awards} == set(award_keys)), None)
+
+    if fees_only:
+        if not award_keys:
+            raise ValueError('請勾選這次要補的指定費或裝備協助費')
+        if work_key not in _hours_settled(statement):
+            raise ValueError('本堂還沒有補計紀錄，請先登記本堂補計')
+        prefix = f'fees:{booking.pk}:'
+        earlier = list(supplements.filter(work_key__startswith=prefix))
+        if replay := submitted_before(earlier):
+            return replay, False
+        work_key = f'{prefix}{len(earlier) + 1}'
+    else:
+        existing = supplements.filter(work_key=work_key).first()
+        if existing:
+            if submitted_before([existing]):
+                return existing, False
+            raise DuplicateCourseSupplement('本堂薪資已有其他補計核對紀錄')
+        lines = settled_course_lines(statement)
+        kind, key = payroll_course_key(booking)
+        posted = lines.filter(booking__reservation__shared_course_class_id=key) if kind == 'class' else lines.filter(booking_id=key)
+        if posted.exists() or booking.pk in settled_work([booking], statement.coach.client_id, by_hand=True)[0]:
+            raise DuplicateCourseSupplement('本堂已列入結算薪資，不可重複補計')
     included = []
     if award_keys:
         candidates = {item['key']: item for item in supplement_amounts(

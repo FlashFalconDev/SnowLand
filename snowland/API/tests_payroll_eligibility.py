@@ -344,6 +344,32 @@ class PayrollSupplementAwardTests(PayrollCrossPeriodSetup, TestCase):
         self.assertEqual(PayrollCourseSupplement.objects.count(), 1)
         self.assertEqual(self.supplement(self.booking_2.pk)[0].included_awards, [])
 
+    def test_unchecked_awards_stay_listed_and_settle_once_on_their_own(self):
+        from Coach.payroll_supplements import supplement_choices, verify_course_supplement
+
+        Booking.objects.filter(pk=self.booking_2.pk).update(date=DECEMBER[1] - timedelta(days=1))
+        options = self.options(self.booking_1.pk)
+        fee = {'source_statement': self.statement, 'booking_id': self.booking_1.pk, 'amount': 500,
+               'note': 'QA fee', 'actor': self.user, 'fees_only': True}
+        with self.assertRaisesMessage(ValueError, '請先登記本堂補計'):
+            verify_course_supplement(**fee, award_keys=[options['specified']['key']])
+        self.supplement(self.booking_1.pk)
+        self.supplement(self.booking_2.pk)
+        for kind in ('specified', 'assistance'):
+            left, = supplement_choices(self.statement)
+            self.assertTrue(left['fees_only'])
+            self.assertIn(kind, {award['kind'] for award in left['award_options']})
+            with self.assertRaisesMessage(ValueError, '請勾選'):
+                verify_course_supplement(**fee)
+            self.assertTrue(verify_course_supplement(**fee, award_keys=[options[kind]['key']])[1])
+            self.assertFalse(verify_course_supplement(**fee, award_keys=[options[kind]['key']])[1])
+            with self.assertRaisesMessage(ValueError, '請重新載入並核對'):
+                verify_course_supplement(**{**fee, 'note': 'QA again'}, award_keys=[options[kind]['key']])
+        self.assertEqual(supplement_choices(self.statement), [])
+        Booking.objects.filter(pk=self.booking_1.pk).update(date=JANUARY[0] + timedelta(days=5))
+        january = self.calculate(JANUARY)
+        self.assertEqual((january.course_pay, january.specified_fees, january.assistance_pay), (0, 0, 0))
+
     def test_awards_already_in_a_regular_payslip_are_not_offered(self):
         self.publish(self.calculate(JANUARY))
         self.assertEqual(self.options(self.booking_1.pk), {})

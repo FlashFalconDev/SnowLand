@@ -4547,8 +4547,8 @@ class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
                 'blocked_reason': blocked_reason,
                 'evaluations': [],
             }
-            if not completed and request.tenant.internal_code == 'snowland':
-                course['completion_evidence_mode'] = completion_evidence_mode(bookings, required)
+            if cutoff is not None:
+                course['completion_evidence_mode'] = None if completed else completion_evidence_mode(bookings, required)
             courses.append(course)
             if not completed:
                 targets.extend(
@@ -5568,7 +5568,7 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
     @action(detail=True, methods=['get', 'post'], url_path='course-supplements')
     def course_supplements(self, request, *args, **kwargs):
         from Coach.payroll_supplements import (
-            DuplicateCourseSupplement, available_supplement_bookings, supplement_amounts, verify_course_supplement,
+            DuplicateCourseSupplement, supplement_choices, supplement_records, verify_course_supplement,
         )
 
         if request.tenant.internal_code != 'snowland':
@@ -5577,19 +5577,9 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         if statement.campus.client_id != request.tenant.pk:
             raise NotFound()
         if request.method == 'GET':
-            bookings = available_supplement_bookings(statement)
-            amounts = supplement_amounts(statement, bookings)
-            data = {
-                'records': list(statement.course_supplements.order_by('pk').values(
-                    'id', 'booking_id', 'amount', 'note', 'verified_by_id', 'verified_at',
-                    'source_order_id', 'included_awards',
-                )),
-                'bookings': [{
-                    'id': row.pk, 'date': row.date, 'start_time': row.start_time, 'name': row.course_name,
-                    **amounts[row.pk],
-                } for row in bookings],
-            }
-            return Response({'code': 200, 'data': data})
+            return Response({'code': 200, 'data': {
+                'records': supplement_records(statement), 'bookings': supplement_choices(statement),
+            }})
         if not isinstance(request.data, dict) or not isinstance(request.data.get('note'), str):
             raise ValidationError({'note': '請輸入財務核對說明'})
         if request.data.get('verified') is not True:
@@ -5600,7 +5590,8 @@ class PayrollStatementAdminViewSet(PayrollCsrfMixin, ModelViewSet):
         try:
             award_keys = ListField(child=CharField(max_length=100)).run_validation(request.data.get('award_keys', []))
             item, created = verify_course_supplement(source_statement=statement, booking_id=booking_id,
-                amount=amount, note=note, actor=request.user, award_keys=award_keys)
+                amount=amount, note=note, actor=request.user, award_keys=award_keys,
+                fees_only=request.data.get('fees_only') is True)
         except DuplicateCourseSupplement as exc:
             return Response({'code': 409, 'msg': str(exc)}, status=409)
         except ValueError as exc:

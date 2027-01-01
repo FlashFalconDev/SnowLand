@@ -3,7 +3,7 @@
 import json
 from collections import defaultdict
 
-from .models import OrderRevision
+from .models import Booking, OrderRevision
 
 
 SPLIT_AUDIT_PREFIX = '依目前堂次拆組／代班 '
@@ -54,6 +54,26 @@ def legacy_completion_slots(group_ids, cutoff):
         if any(isinstance(day, str) and day < starts_before for _, day, _, _ in slots):
             by_group[group_id].update(slots)
     return by_group
+
+
+def _slot(lesson):
+    return [lesson.date.isoformat(), lesson.start_time.strftime('%H:%M'), lesson.end_time.strftime('%H:%M')]
+
+
+def remember_undivided_group(lessons):
+    """The scheduler divides a group without an order version, so its lessons keep the group's first day."""
+    first = min(lesson.date for lesson in lessons).isoformat()
+    for lesson in lessons:
+        kept, slot = lesson.undivided_group or {}, _slot(lesson)
+        lesson.undivided_group = {
+            'first_date': min(first, kept['first_date']) if kept.get('slot') == slot else first, 'slot': slot,
+        }
+    Booking.objects.bulk_update(lessons, ('undivided_group',))
+
+
+def started_in_undivided_group(lesson, cutoff):
+    kept = lesson.undivided_group
+    return bool(kept) and kept['slot'] == _slot(lesson) and kept['first_date'] < cutoff.isoformat()
 
 
 def was_manually_split(group):

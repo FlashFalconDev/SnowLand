@@ -2143,9 +2143,10 @@ class OrderAdminSerializer(serializers.ModelSerializer):
             if includes_completion:
                 available_at = course_completion_available_at(r, bookings, paid, course_timezone(r, places))
                 item['completion_available_at'] = available_at.isoformat() if available_at is not None else None
-                if show_completion_mode and r.status != 'completed':
-                    required = required_completion_evidence(bookings, cutoff, legacy_slots)
-                    item['completion_evidence_mode'] = completion_evidence_mode(bookings, required)
+                if cutoff is not None:
+                    item['completion_evidence_mode'] = None if r.status == 'completed' else completion_evidence_mode(
+                        bookings, required_completion_evidence(bookings, cutoff, legacy_slots),
+                    )
             if candidate_coaches is not None:
                 coaches = candidate_coaches
                 released_cohort = ()

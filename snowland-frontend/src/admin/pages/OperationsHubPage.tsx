@@ -676,7 +676,7 @@ function EvaluationsPanel({ coachView = false }: { coachView?: boolean }) {
       albumUrl={dateFilters ? `${evaluationsUrl}?booking=${row.booking}` : undefined} />)}</div>
   return <section className={cardClass}>
     <h2 className="font-semibold text-gray-900 dark:text-white">{booking ? '這堂課的學員評量' : '學員進度與課程紀錄'}</h2>
-    <p className="mb-4 mt-1 text-xs text-gray-500 dark:text-gray-400">{coachView ? '到上課時間後，可逐堂點「開始課程」填寫評量。整組課程結束後，請依課組顯示的完課方式確認完成。' : '教學內容、評量及附件依照現有角色授權開放。'}</p>
+    <p className="mb-4 mt-1 text-xs text-gray-500 dark:text-gray-400">{coachView ? '每堂開始後可以儲存私人草稿。整組課程結束後，可分開送出評量和確認完課。私人草稿只有教練端與授權後台可查看。' : '評量依角色開放填寫；行政可查看內容並補上照片／影片，不更改教學紀錄。'}</p>
     {booking && <Link to={evaluationsUrl} className="mb-3 inline-flex min-h-11 items-center text-sm font-semibold text-violet-700 hover:underline dark:text-violet-300">查看全部評量</Link>}
     {booking && /^\d+$/.test(booking) && <CoachCourseAlbum key={booking} bookingId={Number(booking)} coachView={coachView} />}
     {!coachView && client === 'snowland' && booking && /^\d+$/.test(booking) &&
@@ -760,10 +760,13 @@ function CoachCourseCompletionPanel({ client, booking, date, rubric, evaluations
     {courses.isLoading && <Loader2 aria-label="載入完課確認" className="animate-spin" />}
     {courses.isError && <p role="alert" className="text-sm text-red-700 dark:text-red-300">無法載入完課狀態。<button type="button" onClick={() => void courses.refetch()} className="ml-2 min-h-11 underline">重試</button></p>}
     {!courses.isLoading && !courses.isError && !visibleCourses.length && <p className="text-sm text-gray-500 dark:text-gray-400">目前沒有待確認完課的課程。</p>}
+    {visibleCourses.some(course => course.completion_evidence_mode) &&
+      <p className="text-sm text-gray-600 dark:text-gray-300">到上課時間後，可逐堂點「開始課程」填寫。整組課程結束後，請依課組顯示的完課方式確認完成。</p>}
     {visibleCourses.map(course => <section key={course.reservation_id} className="space-y-3 rounded-xl border border-gray-200 p-3 dark:border-gray-700">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <h4 className="break-words font-semibold">{course.order_number}{course.course_name && ` · ${course.course_name}`}</h4>
+          {course.completion_evidence_mode === undefined && <p className="mt-1 text-sm text-gray-600 dark:text-gray-300">{course.sessions.map(session => `${session.date} ${session.start_time.slice(0, 5)}–${session.end_time.slice(0, 5)}`).join('、')}</p>}
           {course.completion_evidence_mode && <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">{completionEvidenceLabels[course.completion_evidence_mode]}</p>}
           {course.blocked_reason && <p className="mt-2 text-sm text-gray-600 dark:text-gray-300">{course.blocked_reason}</p>}
           {course.completed && <p className="mt-2 text-sm text-emerald-800 dark:text-emerald-200">已確認完課</p>}
@@ -780,7 +783,14 @@ function CoachCourseCompletionPanel({ client, booking, date, rubric, evaluations
           <li key={session.id}>{session.date} {session.start_time.slice(0, 5)} 缺少{session.completion_missing?.join('、')}</li>
         ))}
       </ul>}
-      {course.sessions.filter(session => booking ? String(session.id) === booking : !date || session.date === date).map(session => {
+      {course.completion_evidence_mode === undefined && course.sessions.filter(session => !session.can_save_draft && session.draft_blocked_reason
+        && (booking ? String(session.id) === booking : !date || session.date === date)).map(session =>
+        <p key={session.id} className="text-sm text-gray-600 dark:text-gray-300">
+          {session.date} {session.start_time.slice(0, 5)} · {session.draft_blocked_reason}
+        </p>)}
+      {course.completion_evidence_mode === undefined && course.evaluations.filter(row => booking ? String(row.booking) === booking : !date || row.course_date === date).map(row =>
+        <EvaluationCard key={`${row.booking}-${row.member}-${Boolean(row.completed_at)}`} row={row} coachView rubric={rubric} pendingCourseCanSubmit={!course.blocked_reason} />)}
+      {course.completion_evidence_mode !== undefined && course.sessions.filter(session => booking ? String(session.id) === booking : !date || session.date === date).map(session => {
         const timeslot = `${session.date} ${session.start_time.slice(0, 5)}–${session.end_time.slice(0, 5)}`
         if (course.completed || !session.can_save_draft) return (
           <div key={session.id} className="space-y-2">
@@ -811,7 +821,7 @@ function CoachCourseCompletionPanel({ client, booking, date, rubric, evaluations
             {!evaluations.length && <p className="text-sm text-gray-600 dark:text-gray-300">這堂課目前沒有可填寫的學員評量。</p>}
             {evaluations.map(row => (
               <EvaluationCard key={`${row.member}-${Boolean(row.completed_at)}`} row={row} coachView rubric={rubric}
-                pendingCourseCanSubmit={!course.blocked_reason}
+                pendingCourseCanSubmit={!course.blocked_reason} notesOptional
                 initiallyEditing={evaluations.length === 1 && row.can_edit_assessment && !row.completed_at} />
             ))}
           </div>
@@ -858,9 +868,9 @@ function EvaluationDisplayNameEditor({ member, name, coachView }: { member: numb
   </form>
 }
 
-function EvaluationCard({ row, coachView = false, rubric, albumUrl, pendingCourseCanSubmit, initiallyEditing = false }: {
+function EvaluationCard({ row, coachView = false, rubric, albumUrl, pendingCourseCanSubmit, initiallyEditing = false, notesOptional = false }: {
   row: Evaluation | PendingEvaluation; coachView?: boolean; rubric?: RubricConfig; albumUrl?: string; pendingCourseCanSubmit?: boolean
-  initiallyEditing?: boolean
+  initiallyEditing?: boolean; notesOptional?: boolean
 }) {
   const qc = useQueryClient(); const notify = useNotification()
   const canEditAssessment = row.can_edit_assessment === true
@@ -955,7 +965,7 @@ function EvaluationCard({ row, coachView = false, rubric, albumUrl, pendingCours
     {editing && canOpenEditor && <div className="mt-4 space-y-3">
       {canEditAssessment && <>
       {skillConfig && <SkillReviewFields rubric={skillConfig.rubric} entries={skillEntries} onChange={setSkillEntries} />}
-      <Field label={coachView ? '給學員的教練評語（選填）' : '給學員的教練評語'}><textarea className={`${inputClass} min-h-24`} value={notes} onChange={e => setNotes(e.target.value)} placeholder="用簡單、鼓勵的方式說明這堂課的表現" /></Field>
+      <Field label={notesOptional ? '給學員的教練評語（選填）' : '給學員的教練評語'}><textarea className={`${inputClass} min-h-24`} value={notes} onChange={e => setNotes(e.target.value)} placeholder="用簡單、鼓勵的方式說明這堂課的表現" /></Field>
       <Field label="學習進度（每行一項，例如：煞車：已完成）"><textarea className={`${inputClass} min-h-20`} value={progress} onChange={e => setProgress(e.target.value)} placeholder={'煞車：已完成\n轉彎：持續練習'} /></Field>
       <fieldset className="rounded-lg border border-gray-200 p-3 dark:border-gray-700"><legend className="px-1 text-sm font-medium text-gray-900 dark:text-white">完成雪道（可複選）</legend><p className="mb-2 text-xs text-gray-500 dark:text-gray-400">勾選這堂課實際完成的雪道；名單由「基本設定 → 雪場管理」維護。</p>{trailOptions.length ? <div className="grid gap-2 sm:grid-cols-2">{trailOptions.map(name => <label key={name} className="flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-gray-200 px-3 py-2 text-sm text-gray-900 dark:border-gray-600 dark:text-white"><input type="checkbox" checked={selectedTrails.includes(name)} onChange={event => setSelectedTrails(previous => event.target.checked ? [...previous, name] : previous.filter(value => value !== name))} className="h-4 w-4 shrink-0 accent-violet-600" /><span className="break-words">{name}{!(row.available_trails || []).includes(name) && <span className="ml-1 text-xs text-gray-500 dark:text-gray-400">（原有記錄）</span>}</span></label>)}</div> : <p className="text-sm text-gray-500 dark:text-gray-400">這個雪場尚未設定雪道名單，可先在下方補填。</p>}<div className="mt-3"><Field label="其他完成雪道（選填）"><input className={`${inputClass} min-h-11`} value={extraTrails} onChange={event => setExtraTrails(event.target.value)} placeholder="清單沒有的雪道可在此補填，多條用頓號或逗號分隔" /></Field></div></fieldset>
       {trailError && <p role="alert" className="text-sm text-red-600 dark:text-red-300">{trailError}</p>}

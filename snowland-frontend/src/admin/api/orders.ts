@@ -80,7 +80,7 @@ export interface OrderReservation {
   }
   bookings: OrderBooking[]
   completion_available_at?: string | null
-  completion_evidence_mode?: CompletionEvidenceMode
+  completion_evidence_mode?: CompletionEvidenceMode | null
 }
 
 export type OrderTestStatusBlockReason = { code: string; label: string; hint: string }

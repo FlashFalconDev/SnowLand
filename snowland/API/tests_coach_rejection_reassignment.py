@@ -246,6 +246,18 @@ class CoachRejectionReassignmentTests(TestCase):
         self.assertEqual(list(statement.lines.order_by('pk').values()), submitted)
 
 
+    def test_group_divided_after_rejection_keeps_the_completion_rule_it_started_under(self):
+        from booking.lesson_completion import required_completion_evidence
+
+        self.split_replacements()
+        self.reject()
+        later = Booking.objects.get(pk=self.booking_2.pk)
+        self.assertNotEqual(later.reservation_id, self.reservation.pk)
+        self.assertEqual(required_completion_evidence([later], later.date), set())
+        self.assertEqual(required_completion_evidence([later], self.booking_1.date), {later.pk})
+        later.date += timedelta(days=1)
+        self.assertEqual(required_completion_evidence([later], later.date), {later.pk})
+
     def test_supplement_follows_the_first_reassigned_lesson_and_survives_another_coach_change(self):
         first, second = self.split_replacements()
         self.reject()
