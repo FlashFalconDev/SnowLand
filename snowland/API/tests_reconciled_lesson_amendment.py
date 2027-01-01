@@ -498,7 +498,7 @@ class ReconciledLessonAmendmentTests(TestCase):
             'booking_ids': [new_booking.pk], 'coach_id': original_coach}
         if paid:
             blocked = self.api.post(split_url, split_body, format='json')
-            self.assertIn('financial_source_required', {row['code'] for row in blocked.data['data']['blockers']})
+            self.assertIn('amendment_source_required', {row['code'] for row in blocked.data['data']['blockers']})
             amendment = OrderAmendment.objects.get(group=self.group)
             owner = APIClient(); owner.force_authenticate(self.owner)
             payload = {'amendment_id': amendment.pk, 'request_key': str(uuid4()),

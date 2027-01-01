@@ -20,19 +20,31 @@ const rows = [1, 2, 3, 4].map((id, i) => ({
   course_name: '虛構滑雪課',
 }))
 const group = (lessons, coach_id, coach_name, amount) => ({
-  lessons, coach_id, coach_name, status: 'manually_assigned', fees: { payment_amount: amount, total_fee: amount },
+  lessons, coach_id, coach_name, status: 'manually_assigned',
+  fees: { payment_amount: amount, total_fee: amount, equipment_rental_fee: 0, addon_fee: null },
 })
 const calls = []
 let blocked = false
+let allocationCase = false
 const callsToApi = {
-  async previewGroupSplit(orderId, reservationId, ids, coachId) {
+  async previewGroupSplit(orderId, reservationId, ids, coachId, allocation) {
     calls.push(['preview', orderId, reservationId, [...ids], coachId])
+    if (allocationCase) {
+      calls.push(['allocation', JSON.parse(JSON.stringify(allocation))])
+      blocked = !allocation.addon_booking_id || allocation.coach_fees?.['2'] !== 0 || !allocation.reference
+    }
     return {
       number_of_people: 2,
       before: group(rows, 10, '虛構甲', 4000),
       retained: group(rows.filter(row => !ids.includes(row.id)), 10, '虛構甲', 2000),
       moved: group(rows.filter(row => ids.includes(row.id)), coachId || 10, coachId ? '虛構乙' : '虛構甲', 2000),
       order_totals: { payment_amount: 4000 },
+      allocation_requirements: allocationCase ? {
+        equipment: { amount: 0, default_booking_id: 1, bundled_addon: false },
+        addon: { amount: 1200, default_booking_id: null },
+        unknown_coach_booking_ids: [2],
+      } : { equipment: null, addon: null, unknown_coach_booking_ids: [] },
+      allocation: allocationCase ? { ...allocation, equipment_booking_id: 1 } : {},
       payments: [{ id: 1, status: 'paid', expires_at: null }],
       blockers: blocked ? [{ code: 'participant_source_required', message: '需逐堂學員來源介面' }] : [],
       candidate_coaches: [{ id: 20, name: '虛構乙', requires_confirmation: false }],
@@ -59,6 +71,15 @@ let confirmed = 0
 const button = name => [...document.querySelectorAll('button')].find(node => node.textContent === name)
 const checkbox = text => [...document.querySelectorAll('label')].find(node => node.textContent.includes(text)).querySelector('input')
 const click = async element => act(async () => element.click())
+const field = text => [...document.querySelectorAll('label')].find(node => node.textContent.includes(text))
+const selectValue = async (element, value) => act(async () => {
+  element.value = value
+  element.dispatchEvent(new window.Event('change', { bubbles: true }))
+})
+const fill = async (element, value) => act(async () => {
+  Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(element, value)
+  element.dispatchEvent(new window.Event('input', { bubbles: true }))
+})
 
 async function run() {
   await act(async () => root.render(React.createElement(exportsObj.default, {
@@ -100,7 +121,22 @@ async function run() {
   assert.deepEqual(calls.at(-1), ['confirm', 71, 'signed-token'])
   assert.equal(confirmed, 1)
   assert.equal(calls.length, 4, 'all requests follow an explicit click')
+  allocationCase = true
+  await click(button('預覽拆組'))
+  assert.equal(field('裝備協助歸屬').querySelector('select').value, '1')
+  const addon = field('一次性加購歸屬').querySelector('select')
+  await selectValue(addon, '2')
+  await fill(field('原指定費').querySelector('input'), '0')
+  await fill(field('核對依據').querySelector('input'), 'QA-source')
+  await click(button('預覽拆組'))
+  assert.deepEqual(calls.at(-1), ['allocation', {
+    addon_booking_id: 2, coach_fees: { 2: 0 }, reference: 'QA-source',
+  }])
+  await click(checkbox('已核對新舊組'))
+  assert.equal(button('確認拆組').disabled, false)
+  await selectValue(addon, '1')
+  assert.equal(button('確認拆組').disabled, true, 'changing allocation invalidates a signed preview')
   await act(async () => root.unmount())
-  console.log('group split selection, blocked preview and confirmation passed')
+  console.log('group split selection, blocked preview, allocation defaults, explicit zero and confirmation passed')
 }
 run().catch(error => { console.error(error); process.exitCode = 1 })

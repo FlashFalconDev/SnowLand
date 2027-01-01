@@ -740,8 +740,16 @@ def all_course_permission(request, Client_Info=None):
             group = ReservationGroup.objects.live().select_for_update().get(pk=group_id)
 
             # 教練必須屬於這張訂單的租戶，且先全部驗證，避免寫到一半才失敗
+            from booking.split_history import SPLIT_AMENDMENT_MESSAGE, was_manually_split
             for update in reservation_updates:
-                coach_id = update.get('coach_id') if isinstance(update, dict) else None
+                if not isinstance(update, dict):
+                    continue
+                coach_id = update.get('coach_id')
+                reservation = group.reservations.live().filter(pk=update.get('reservation_id')).first()
+                if (reservation and reservation.is_preferred_coach
+                        and str(coach_id or None) != str(reservation.preferred_coach_id)
+                        and was_manually_split(group)):
+                    return JsonResponse({'code': 409, 'msg': SPLIT_AMENDMENT_MESSAGE}, status=409)
                 if coach_id in (None, ''):
                     continue
                 coach = Coach.objects.select_for_update().filter(
@@ -749,7 +757,6 @@ def all_course_permission(request, Client_Info=None):
                 ).first() if str(coach_id).isdecimal() else None
                 if not coach:
                     return JsonResponse({'code': 400, 'msg': '教練不屬於這張訂單的學校，未做任何變更'}, status=400)
-                reservation = group.reservations.live().filter(pk=update.get('reservation_id')).first()
                 if reservation and reservation.preferred_coach_id != coach.pk:
                     unavailable = [
                         day for day in reservation.bookings.live().values_list('date', flat=True)

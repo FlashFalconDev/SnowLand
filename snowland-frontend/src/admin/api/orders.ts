@@ -684,6 +684,7 @@ interface OrderAmendmentResortSettings {
 export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmendmentResortSettings {
   addon_fee: number | null
   coach_fee_known: boolean
+  equipment_purchase_locked?: boolean
   courses: (OrderAmendmentCourse & OrderAmendmentTemplateCategory & {
     booking_id: number; can_remove: boolean; template_name?: string; template_duration_hours?: number | null
     recorded_coach_fee?: number | null
@@ -706,6 +707,7 @@ type OrderAmendmentOptions = {
   items: OrderAmendmentEditorItem[]
   negotiated_difference_available?: boolean
   lesson_coach_fee_enabled?: boolean
+  split_purchase_blocked_reason?: string
 }
 /** Server-priced increase for one change at a time. null means only a preview can tell. */
 export interface OrderAmendmentOptionPrices {

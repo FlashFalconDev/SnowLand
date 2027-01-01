@@ -35,6 +35,12 @@ def backfill_scope(group):
         for entry in snapshot['original_coach_fee_backfills']:
             reservation_ids.add(entry.get('reservation_id'))
             booking_ids.update(lesson.get('booking_id') for lesson in entry.get('lessons', []))
+    for revision_id, allocation in group.revisions.live().filter(
+        snapshot__has_key='split_allocation',
+    ).values_list('pk', 'snapshot__split_allocation'):
+        if fees := allocation.get('coach_fees'):
+            revision_ids.add(revision_id)
+            booking_ids.update(int(key) for key in fees)
     return BackfillScope(revision_ids, reservation_ids - {None}, booking_ids - {None}) if revision_ids else None
 
 
@@ -101,4 +107,7 @@ def mask_snapshot(snapshot, scope):
                 {**lesson, 'fee_snapshot': hide_lesson_split(lesson.get('fee_snapshot'))}
                 for lesson in item.get('bookings', [])]}
         reservations.append(item)
-    return {**snapshot, 'reservations': reservations}
+    visible = {**snapshot, 'reservations': reservations}
+    if allocation := snapshot.get('split_allocation'):
+        visible['split_allocation'] = {key: value for key, value in allocation.items() if key != 'coach_fees'}
+    return visible

@@ -1,6 +1,9 @@
 import { useRef, useState } from 'react'
 import type { OrderReservation } from '../api/orders'
-import { confirmGroupSplit, previewGroupSplit, type GroupSplitPreview } from '../api/groupSplit'
+import {
+  confirmGroupSplit, previewGroupSplit,
+  type GroupSplitAllocation, type GroupSplitPreview, type GroupSplitRequirements,
+} from '../api/groupSplit'
 import { useAdminDialog } from '../hooks/useAdminDialog'
 
 interface Props {
@@ -13,11 +16,14 @@ interface Props {
 
 const paymentLabels = { unpaid: '未付款', pending: '待確認付款', paid: '已付款', expired: '已過期', refunded: '已退款' }
 const button = 'min-h-11 rounded-lg border border-gray-300 px-4 text-sm disabled:opacity-50 dark:border-gray-600'
+const input = 'mt-1 min-h-11 w-full rounded-lg border border-gray-300 bg-transparent px-3 text-sm dark:border-gray-600'
 
 export default function GroupSplitDialog({ orderId, reservation, label, onClose, onConfirmed }: Props) {
   const [selected, setSelected] = useState<number[]>([])
   const [coachId, setCoachId] = useState<number | null>(null)
   const [preview, setPreview] = useState<GroupSplitPreview | null>(null)
+  const [requirements, setRequirements] = useState<GroupSplitRequirements | null>(null)
+  const [allocation, setAllocation] = useState<GroupSplitAllocation>({})
   const [candidates, setCandidates] = useState<GroupSplitPreview['candidate_coaches']>([])
   const [acknowledged, setAcknowledged] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -26,11 +32,40 @@ export default function GroupSplitDialog({ orderId, reservation, label, onClose,
   const dialog = useAdminDialog(true, busy, onClose)
   const dates = Array.from(new Set(reservation.bookings.map(row => row.date))).sort()
   const valid = selected.length > 0 && selected.length < reservation.bookings.length
+  const equipment = requirements?.equipment
+  const addon = requirements?.addon
+  const unknownFees = requirements?.unknown_coach_booking_ids ?? []
+  const needsReference = Boolean(addon?.requires_reference || (addon?.amount && allocation.addon_booking_id
+    && allocation.addon_booking_id !== addon.default_booking_id)) || unknownFees.length > 0
 
   function clearPreview() {
     setPreview(null)
     setAcknowledged(false)
     setError('')
+  }
+
+  function updateAllocation(change: GroupSplitAllocation) {
+    setAllocation(current => ({ ...current, ...change }))
+    clearPreview()
+  }
+
+  function selectEquipment(value: string) {
+    const id = value ? Number(value) : null
+    updateAllocation(equipment?.bundled_addon
+      ? { equipment_booking_id: id, addon_booking_id: id }
+      : { equipment_booking_id: id })
+  }
+
+  function updateCoachFee(id: number, value: string) {
+    const fees = { ...allocation.coach_fees }
+    if (value === '') {
+      delete fees[id]
+    } else {
+      const amount = Number(value)
+      if (!Number.isSafeInteger(amount) || amount < 0) return
+      fees[id] = amount
+    }
+    updateAllocation({ coach_fees: fees })
   }
 
   function toggle(ids: number[]) {
@@ -49,8 +84,9 @@ export default function GroupSplitDialog({ orderId, reservation, label, onClose,
     setBusy(true)
     clearPreview()
     try {
-      const response = await previewGroupSplit(orderId, reservation.id, selected, coachId)
+      const response = await previewGroupSplit(orderId, reservation.id, selected, coachId, allocation)
       setPreview(response)
+      setRequirements(response.allocation_requirements)
       setCandidates(response.candidate_coaches)
     } catch (err) {
       setError((err as { response?: { data?: { msg?: string } } })?.response?.data?.msg || '預覽失敗，請手動重新預覽。')
@@ -59,6 +95,18 @@ export default function GroupSplitDialog({ orderId, reservation, label, onClose,
       setBusy(false)
     }
   }
+
+  function lessonLabel(id: number) {
+    const row = reservation.bookings.find(lesson => lesson.id === id)
+    return row ? `${row.date} ${row.start_time.slice(0, 5)}–${row.end_time.slice(0, 5)}` : ''
+  }
+
+  const lessonOptions = [
+    <option key="empty" value="">請選堂次</option>,
+    ...reservation.bookings.map(row => <option key={row.id} value={row.id}>
+      {lessonLabel(row.id)} · {selected.includes(row.id) ? '移出' : '原組'}
+    </option>),
+  ]
 
   async function confirm() {
     if (!preview?.preview_token || !preview.can_confirm || !acknowledged || inFlight.current) return
@@ -113,22 +161,55 @@ export default function GroupSplitDialog({ orderId, reservation, label, onClose,
           </select>
           <p className="mt-1 text-xs text-gray-600 dark:text-gray-300">先預覽所選堂次，再選擇可代班教練並重新預覽。</p>
         </div>
+        {valid && (equipment || addon || needsReference) && <fieldset disabled={busy}
+          className="mt-4 grid gap-3 rounded-lg border border-gray-200 p-3 text-sm dark:border-gray-700">
+          <legend className="px-1 font-semibold">原收費與裝備歸屬</legend>
+          {equipment && <label>
+            {equipment.bundled_addon ? '裝備協助與原加購歸屬' : '裝備協助歸屬'} · NT$ {(equipment.bundled_addon
+              ? addon?.amount ?? equipment.amount : equipment.amount).toLocaleString()}
+            <select className={input} value={allocation.equipment_booking_id ?? equipment.default_booking_id ?? ''}
+              onChange={event => selectEquipment(event.target.value)}>{lessonOptions}</select>
+          </label>}
+          {addon && !equipment?.bundled_addon && <label>
+            一次性加購歸屬 · NT$ {addon.amount.toLocaleString()}
+            <select className={input} value={allocation.addon_booking_id ?? addon.default_booking_id ?? ''}
+              onChange={event => updateAllocation({ addon_booking_id: event.target.value ? Number(event.target.value) : null })}
+            >{lessonOptions}</select>
+          </label>}
+          {unknownFees.map(id => <label key={id}>
+            {lessonLabel(id)} 原指定費（未收填 0）
+            <input className={input} inputMode="numeric" type="number" min="0" step="1"
+              value={allocation.coach_fees?.[id] ?? ''} onChange={event => updateCoachFee(id, event.target.value)} />
+          </label>)}
+          {needsReference && <label>
+            核對依據（內部憑證參考，請勿填客資）
+            <input className={input} value={allocation.reference ?? ''} maxLength={250}
+              onChange={event => updateAllocation({ reference: event.target.value })} />
+          </label>}
+        </fieldset>}
         <button type="button" disabled={!valid || busy} onClick={requestPreview} className={`${button} mt-3`}>{busy ? '處理中…' : '預覽拆組'}</button>
         {preview && <div className="mt-4 space-y-3" aria-live="polite">
           <div className="rounded-lg border border-gray-200 p-3 text-sm dark:border-gray-700">
             <p>拆組前　預約 #{reservation.id}／{preview.before.lessons.length} 堂／{preview.number_of_people} 人／{preview.before.coach_name || '未排定'}／應收 {preview.before.fees?.payment_amount.toLocaleString() ?? '待核對'}</p>
             <div className="mt-3 grid gap-3 sm:grid-cols-2">
-              {([{ title: '原組保留', group: preview.retained }, { title: preview.restore_available ? `還原原組 #${preview.restore_reservation_id}` : '新獨立組', group: preview.moved }]).map(({ title, group }) =>
+              {([{ title: '原組保留', group: preview.retained }, { title: preview.restore_available ? `還原原組 #${preview.restore_reservation_id}` : '新獨立組', group: preview.moved }]).map(({ title, group }, index) =>
                 <div key={title} className="rounded-lg bg-gray-50 p-3 dark:bg-gray-700">
                   <h3 className="font-semibold">{title}（{group.lessons.length} 堂）</h3>
                   <p className="mt-1">教練　{group.coach_name || '未排定／無法指派'}</p>
                   {group.status === 'pending_coach_confirmation' && <p className="text-amber-800 dark:text-amber-200">待教練確認接課</p>}
                   <p>應收　{group.fees?.payment_amount.toLocaleString() ?? '待逐堂帳務核對'}</p>
+                  {group.equipment_label && <p>裝備　{group.equipment_label}</p>}
+                  {group.fees && equipment && group.lessons.some(row => row.id === preview.allocation?.equipment_booking_id)
+                    && <p>裝備協助　{group.fees.equipment_rental_fee.toLocaleString()}</p>}
+                  {group.fees?.addon_fee != null && <p>一次性加購　{group.fees.addon_fee.toLocaleString()}</p>}
+                  {preview.original_coach_fees && (unknownFees.length > 0 || preview.original_coach_fees.some(Boolean))
+                    && <p>原指定費　{preview.original_coach_fees[index].toLocaleString()}</p>}
                   <ul className="mt-2 space-y-1 text-xs">{group.lessons.map(row => <li key={row.id}>{row.date} {row.start_time.slice(0, 5)}–{row.end_time.slice(0, 5)}／{row.course_name}（堂次 #{row.id}）</li>)}</ul>
                 </div>)}
             </div>
           </div>
           <div className="rounded-lg border border-gray-200 p-3 text-sm dark:border-gray-700">
+            <p>拆組前後總額　{preview.order_totals.total_fee?.toLocaleString() ?? '—'}</p>
             <p>訂單應收　{preview.order_totals.payment_amount.toLocaleString()}</p>
             {preview.payments.map(payment => <p key={payment.id}>{paymentLabels[payment.status]}／付款期限 {payment.expires_at ? new Date(payment.expires_at).toLocaleString() : '未設定'}</p>)}
             <p className="mt-2">堂次 ID、時段、模板及付款紀錄維持原值。確認時會重新核對教練及所有拆組條件。</p>

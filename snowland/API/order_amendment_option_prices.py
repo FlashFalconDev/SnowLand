@@ -10,6 +10,7 @@ from Resorts.models import EquipmentAssistanceTimeSlot
 
 from .order_amendments import (
     _editor_resort_settings, _same_resort_templates, _seconds, quote_order_amendment, shared_quote_reads,
+    split_purchase_locked,
 )
 
 # Slots do not change the equipment fee: the first one that quotes is enough.
@@ -104,6 +105,8 @@ def _amendment_option_prices(group, reservation, actor, field, booking_id, coach
     if not bookings or any(template is None for template in current):
         return result
     base = _unchanged_draft(reservation, bookings)
+    if field in ('equipment', 'coaches', 'coach_reprice') and split_purchase_locked(group):
+        return result
 
     if field == 'equipment' and reservation.equipment != 'purchaseAssistanceTime':
         # The editor asks for a slot after the option is chosen. Slots do not change the fee.
