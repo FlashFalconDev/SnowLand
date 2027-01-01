@@ -35,7 +35,8 @@ const compile = (code) => ts.transpileModule(code, {
 const component = vm.createContext({ React, exports: {}, require })
 vm.runInContext(compile(componentSource), component)
 const context = vm.createContext({ React, exports: {}, OrderCoachAvailability: component.exports.default })
-const pickerBindings = ['availableCoaches', 'substitution', 'canSubstitute', 'directCoachChoices', 'selectedCoachId', 'selectedCoachMissing'].map((name) => {
+const pickerBindings = ['availableCoaches', 'substitution', 'canSubstitute', 'substitutionIds',
+  'currentCoachChoice', 'directCoachChoices', 'selectedCoachId', 'selectedCoachMissing'].map((name) => {
   assert.ok(bindings.has(name))
   return `const ${bindings.get(name)}`
 })
@@ -91,5 +92,7 @@ const splitDropdown = split.match(/<select[^>]*>.*?<\/select>/)[0]
 assert.match(splitDropdown, /<option value="">不指定（等待排課）<\/option>/)
 assert.match(splitDropdown, /<option value="2" selected="">原指派教練例<\/option>/)
 assert.doesNotMatch(splitDropdown, /<option[^>]*value="1"/)
+const blockedSplit = render({ split_coach_substitution: { allowed: false, reservation_ids: [1, 2] } })
+assert.equal(blockedSplit.match(/<select[^>]*>.*?<\/select>/)[0], splitDropdown)
 
 console.log('PASS order coach picker: closed disclosure, reason labels, current selection, successful empty list and load error')

@@ -1010,6 +1010,9 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         before = self.state()[2]
         self.assertEqual(self.substitute_group([moved], self.beta).status_code, 200)
         self.confirm_substitution(confirm, moved, 'reject')
+        detail = self.api.get(self.url).data['data']['reservations']
+        row = next(row for row in detail if row['id'] == moved.pk)
+        self.assertIn(self.alpha.pk, [coach['id'] for coach in row['available_coaches']])
         response = self.substitute_group([moved], self.alpha)
         self.assertEqual(response.status_code, 200, response.data)
         moved.refresh_from_db()

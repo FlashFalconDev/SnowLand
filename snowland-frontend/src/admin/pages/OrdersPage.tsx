@@ -1515,8 +1515,10 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
             const substitutionIds = substitution?.reservation_ids ?? [r.id]
             const originalCoachId = importDesignation ? importDesignation.coach_id
               : substitution?.original_designated_coach_id ?? r.preferred_coach_id
-            const directCoachChoices = canSubstitute && r.preferred_coach_id !== null
-              ? [{ id: r.preferred_coach_id, name: r.preferred_coach || '原指派教練', requires_confirmation: false }]
+            const currentCoachChoice = r.preferred_coach_id === null ? []
+              : [{ id: r.preferred_coach_id, name: r.preferred_coach || '原指派教練', requires_confirmation: false }]
+            const directCoachChoices = canSubstitute || substitutionIds.length > 1
+              ? currentCoachChoice
               : availableCoaches
             const selectedCoachId = coachAssignments[r.id] ?? null
             const selectedCoachMissing = !!selectedCoachId && !directCoachChoices.some(coach => coach.id === selectedCoachId)
@@ -1634,6 +1636,8 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
                   })}/>}
                 {canSubstitute && substitutionIds[0] !== r.id &&
                   <p className="text-xs text-gray-500 dark:text-gray-400">這組和同日課程一起改派。</p>}
+                {canEditCourse && !isStudentSpecifiedCoach && substitutionIds.length > 1 && !canSubstitute && substitution?.reason &&
+                  <p role="status" className="text-xs text-gray-500 dark:text-gray-400">{substitution.reason}</p>}
                 {canChangeCourse && isStudentSpecifiedCoach && !substitution && <p className="rounded bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900 dark:bg-amber-950 dark:text-amber-200">
                   {editing && '先結束排課編輯。'}到「修改課程／人數與差額」，將「客人是否指定教練？」改成「不指定」，填寫原因，預覽後儲存。要改派已談妥的教練，儲存後到「修改排課」選人。客人若要指定新教練，可直接在改課視窗改選。
                 </p>}
