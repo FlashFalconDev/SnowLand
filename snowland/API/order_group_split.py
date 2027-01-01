@@ -33,6 +33,7 @@ from booking.one_time_charges import seed_allocations, split_allocations, store_
 from booking.split_history import SPLIT_AUDIT_PREFIX
 from .group_split_origins import plan_split_origins, save_split_origins
 from .admin_permissions import user_has_admin_permission
+from .original_equipment_coverage import neutral_coverage_amendment
 from booking.models import (
     Booking, CancellationRequest, CourseAlbumAsset, CourseEvaluation, EQUIPMENT_CHOICES, LessonMemberOrigin, MemberCourseDocumentRevision, MemberDetail, MemberWaiverSignature, OrderAmendment, OrderDiscountUsage, OrderRevision,
     Reservation, ReservationGroup,
@@ -103,6 +104,8 @@ def _has_unverified_amendments(group, source):
         if (amendment.is_deleted or amendment.revision.is_deleted or amendment.difference_amount < 0
                 or amendment.status not in ('included_in_order', 'no_difference', 'settled')):
             return True
+        if neutral_coverage_amendment(amendment):
+            continue
         added = set(reviewed.filter(revision=amendment.revision).values_list('booking_id', flat=True))
         if not added or amendment.is_resort_negotiated or amendment.before_snapshot.get('original_coach_fee_backfills'):
             return True

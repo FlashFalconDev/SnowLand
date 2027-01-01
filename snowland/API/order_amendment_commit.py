@@ -25,6 +25,7 @@ from booking.operations import (
     advance_existing_pre_course_emails, pending_pre_course_email_schedule,
 )
 from .manual_notifications import NotificationConflict
+from .original_equipment_coverage import AUDIT, COVERAGE, covered_lesson
 from .order_amendment_coach_conflicts import (
     AmendmentCoachConflict, coach_interval_conflicts, course_slot, lesson_conflict,
 )
@@ -49,7 +50,7 @@ class AmendmentConfirmInput(AmendmentQuoteInput):
         return value
 
 
-def amendment_summary(row,duplicate=False,include_fee_backfill=True):
+def amendment_summary(row,duplicate=False,include_fee_backfill=True,*,include_equipment_coverage=False):
     from booking.amendment_notifications import notice_receipt
     document_notice=' 課程變更的舊文件已留底；已簽學員須重新簽署，已投保者請行政重新核對。' if row.revision.member_document_revisions.exists() else ''
     preserved_balances=row.before_snapshot.get('preserved_balances',[])
@@ -61,6 +62,7 @@ def amendment_summary(row,duplicate=False,include_fee_backfill=True):
         'preserved_balances':preserved_balances,'resort_changes':row.before_snapshot.get('resort_changes',[]),
         'participant_changes':row.participant_changes,'bank_snapshot':row.bank_snapshot,'duplicate':duplicate,
         'original_coach_fee_backfills': row.before_snapshot.get('original_coach_fee_backfills', []) if include_fee_backfill else [],
+        **({AUDIT: row.before_snapshot[AUDIT]} if include_equipment_coverage and row.before_snapshot.get(AUDIT) else {}),
         **({'adjustment_details': adjustment_details} if adjustment_details else {}),
         'notification_status':notice_receipt(row)['email'],'notification':notice_receipt(row),
         'notice':'訂單修改已留底；通知狀態另列，系統沒有執行收款或退款。'+document_notice}
@@ -305,6 +307,10 @@ def confirm_order_amendment(request,group_id,data,scope):
         released_reservations=changed_ids, hold_client_id=group.client_id,
     )
     before=order_snapshot(group);plans=[];document_archives=[]
+    coverages = [item[COVERAGE] for item in quote['items'] if COVERAGE in item]
+    if coverages:
+        before[AUDIT] = [{**entry, 'actor_id': request.user.pk, 'recorded_at': timezone.now().isoformat()}
+                         for entry in coverages]
     previous_reminder_schedule = pending_pre_course_email_schedule(group)
     backfills = [item['original_coach_fee'] for item in quote['items'] if 'original_coach_fee' in item]
     if backfills:
@@ -399,9 +405,13 @@ def confirm_order_amendment(request,group_id,data,scope):
         templates = CourseTemplate.objects.select_related('course_type').in_bulk(
             {course['template_id'] for course in item['courses']},
         )
+        covered_booking = item.get(COVERAGE, {}).get('booking_id') or covered_lesson(old.values(), item['addon_fee'])
+        service_course = next((course for course in item['courses'] if course['booking_id'] == covered_booking),
+                              item['courses'][0]) if covered_booking else item['courses'][0]
         try:
             slot,label=resolve_equipment_assistance_time_slot(reservation.resort,item['equipment'],item['equipment_assistance_time_slot_id'],
-                duration_hours=templates[item['courses'][0]['template_id']].duration_hours,session_start_time=item['courses'][0]['start_time'],course_template_id=item['courses'][0]['template_id'])
+                duration_hours=templates[service_course['template_id']].duration_hours,
+                session_start_time=service_course['start_time'],course_template_id=service_course['template_id'])
         except ValueError:
             raise NotificationConflict('裝備協助時段已變更，請重新預覽；原訂單未變更')
         reservation.equipment_assistance_time_slot=slot;reservation.equipment_assistance_time_label=label

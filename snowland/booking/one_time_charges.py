@@ -239,6 +239,7 @@ def _amend_specified(reservation, old, records, by_origin, item, order_bookings,
 def _amend_assistance(reservation, records, by_key, item):
     total = item['equipment_fee']
     slot_id = item['equipment_assistance_time_slot_id']
+    coverage = item.get('original_equipment_coverage')
     bought = item['equipment'] == 'purchaseAssistanceTime' and (total or slot_id)
     details = {
         'equipment': item['equipment'], 'need_equipment': item['equipment'] in ('assistDuringCourse', 'purchaseAssistanceTime'),
@@ -247,14 +248,17 @@ def _amend_assistance(reservation, records, by_key, item):
     }
     services = {}
     for key, members in by_key.items():
-        original = next(((pk, entry) for pk, entry in members if 'service' in entry), None)
+        original = min((member for member in members if 'service' in member[1]),
+                       key=lambda member: bool(member[1].get('inactive')), default=None)
         if original is not None:
             services[key] = original
-    selected = {key for key, (_, charge) in services.items() if not charge.get('inactive')} if bought else set()
-    if bought and services and not selected:
+    reusable = {key: entry for key, (_, entry) in services.items()
+                if not entry.get('included_addon') or total == 0}
+    selected = {key for key, entry in reusable.items() if not entry.get('inactive')} if bought and not coverage else set()
+    if bought and reusable and not selected and not coverage:
         # A group buys a single assistance service. A merged group may also carry inactive
         # purchases from other sources, which remain inactive while a paid service still exists.
-        selected.add(min(services, key=lambda key: (services[key][1]['origin'] != reservation.pk, key)))
+        selected.add(min(reusable, key=lambda key: (reusable[key]['origin'] != reservation.pk, key)))
 
     active = []
     first_id = next(iter(records))
@@ -280,16 +284,28 @@ def _amend_assistance(reservation, records, by_key, item):
         records[anchor].append(charge)
     if bought and not active:
         charge = charge_entry(reservation, 'assistance', 0)
-        # A purchase by a split group is distinct from the pre-split service, which may now be in a sibling.
-        charge.update(key=f'{reservation.group_id}:assistance:reservation-{reservation.pk}', service=details, amount=total)
-        records[first_id].append(charge)
+        if coverage:
+            charge.update(included_addon=coverage['addon_fee'], service=details, amount=total)
+            anchor = coverage['booking_id']
+        else:
+            # A purchase by a split group is distinct from the service that stayed with a sibling.
+            charge.update(key=f'{reservation.group_id}:assistance:reservation-{reservation.pk}', service=details, amount=total)
+            anchor = first_id
+        records[anchor].append(charge)
     _redistribute_amount(active, total)
 
 
 def amended_allocations(reservation, old, lessons, item, *, order_bookings, preserve_specified_keys=False):
     """Reconcile the existing charge identities against the confirmed reservation."""
     if all(row.one_time_charge_allocations is None for row in old.values()):
-        return {}
+        coverage = item.get('original_equipment_coverage')
+        if not coverage:
+            return {}
+        seeded = seed_allocations(reservation, lessons, equipment_booking_id=coverage['booking_id'])
+        records = {pk: [entry for entry in entries if entry['kind'] == 'specified']
+                   for pk, entries in seeded.items()}
+        _amend_assistance(reservation, records, {}, item)
+        return records
     records = {row.pk: [] for row in sorted(lessons, key=lambda row: (row.date, row.start_time, row.pk))}
     specified = defaultdict(list)
     assistance = defaultdict(list)

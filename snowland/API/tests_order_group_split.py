@@ -735,6 +735,77 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.amend(self.reservation, add_lesson=True)
         self.assertEqual(self.pay(self.alpha), (500, 500))
 
+    def mark_imported_assistance(self, anchor):
+        self.set_fees()
+        Reservation.objects.filter(pk=self.reservation.pk).update(addon_fee=1200, total_fee=31200, payment_amount=31200)
+        Payment.objects.filter(pk=self.payment.pk).update(DataJSON={'import_fingerprint': 'qa-bundle', 'amount': 31200})
+        Booking.objects.filter(reservation=self.reservation).update(
+            fee_snapshot={'course': 10000, 'coach': 0, 'coach_fee_known': True},
+        )
+        self.amend(self.reservation, equipment='purchaseAssistanceTime', equipment_assistance_time_slot_id=self.slot.pk,
+                   original_equipment_coverage={'booking_id': anchor.pk, 'slot_id': self.slot.pk,
+                                                'reference': 'QA fixture', 'reason': 'QA original coverage'})
+
+    def test_verified_bundle_stays_with_its_lesson_and_pays_assistance_once(self):
+        self.mark_imported_assistance(self.second)
+        self.assertEqual(self.pay(self.alpha), (0, 500))
+        moved = self.split(self.second)
+        self.reservation.refresh_from_db()
+        self.assertEqual((moved.addon_fee, moved.equipment_rental_fee, moved.equipment_assistance_time_slot_id),
+                         (1200, 0, self.slot.pk))
+        self.assertEqual((self.reservation.addon_fee, self.reservation.equipment_assistance_time_slot_id), (None, None))
+        self.assertEqual(self.pay(self.alpha), (0, 500))
+        self.assert_purchase_change_blocked(moved, original_equipment_coverage={
+            'booking_id': self.second.pk, 'slot_id': self.slot.pk, 'reference': 'QA receipt', 'reason': 'QA review',
+        })
+
+    def test_verified_bundle_across_months_pays_once_with_original_service_date(self):
+        from API.payroll_display import PayrollConsoleStatementSerializer
+        from Coach.payroll import calculate_payroll_statement
+        from Coach.payroll_review import publish_statement
+
+        december = (date(2026, 12, 1), date(2026, 12, 31))
+        january = (date(2027, 1, 1), date(2027, 1, 31))
+        for completed_in_december in (True, False):
+            with self.subTest(completed_in_december=completed_in_december), transaction.atomic():
+                self.mark_imported_assistance(self.booking)
+                moved = self.split(self.third)
+                for booking, day in ((self.third, date(2026, 12, 29)), (self.booking, december[1]),
+                                     (self.second, january[0])):
+                    Booking.objects.filter(pk=booking.pk).update(date=day)
+                Reservation.objects.filter(pk=moved.pk).update(status='completed')
+                if completed_in_december:
+                    Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+                first = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+                    period_start=december[0], period_end=december[1])
+                PayrollStatement.objects.filter(pk=first.pk).update(settlement_snapshot={
+                    'base_amount': first.total_amount, 'base_net_amount': first.total_amount,
+                    'net_amount': first.total_amount, 'rate': '1',
+                })
+                publish_statement(first, max(timezone.localdate(), december[1]) + timedelta(days=1))
+                earlier_lines = list(first.lines.filter(line_type='assistance').values())
+
+                Reservation.objects.filter(pk=self.reservation.pk).update(status='completed')
+                second = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+                    period_start=january[0], period_end=january[1])
+                self.assertEqual((first.assistance_pay, second.assistance_pay),
+                                 (500, 0) if completed_in_december else (0, 500))
+                self.assertEqual(earlier_lines, list(first.lines.filter(line_type='assistance').values()))
+                if completed_in_december:
+                    self.assertFalse(second.lines.filter(line_type='assistance').exists())
+                else:
+                    line = second.lines.get(line_type='assistance')
+                    display = next(row['display_context'] for row in PayrollConsoleStatementSerializer(second).data['lines']
+                                   if row['id'] == line.pk)
+                    self.assertEqual((display['lesson_date'], display['service_date']), ('2027-01-01', '2026-12-31'))
+                    PayrollStatement.objects.filter(pk=second.pk).update(settlement_snapshot={
+                        'base_amount': second.total_amount, 'base_net_amount': second.total_amount,
+                        'net_amount': second.total_amount, 'rate': '1',
+                    })
+                    self.assertEqual(publish_statement(second, max(timezone.localdate(), january[1]) + timedelta(days=1)).status,
+                                     'review')
+                transaction.set_rollback(True)
+
     def test_split_blocks_designation_changes_including_after_merge(self):
         self.set_fees((1000, 1000, 0), designated=True)
         moved = self.split(self.second)
