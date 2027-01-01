@@ -13,6 +13,9 @@ from API import tests_operations as fixtures
 from Coach.models import Coach, CoachCourseLevel, CoachLeaveRequest, CoachPayRule, CoachResort, PayrollStatement
 from Coach.payroll import calculate_payroll_statement
 from Coach.payroll_review import publish_statement
+from Coach.payroll_supplements import (
+    DuplicateCourseSupplement, available_supplement_bookings, supplement_amounts, verify_course_supplement,
+)
 from Resorts.models import Campus, EquipmentAssistanceTimeSlot
 from booking.models import Booking, OrderAmendment, Payment, Reservation, ReservationGroup
 from booking.operations import record_order_revision
@@ -241,6 +244,73 @@ class CoachRejectionReassignmentTests(TestCase):
         Reservation.objects.filter(pk=self.booking_1.reservation_id).update(status='cancelled')
         self.assertEqual(self.payroll_awards(second), (0, 0))
         self.assertEqual(list(statement.lines.order_by('pk').values()), submitted)
+
+
+    def test_supplement_follows_the_first_reassigned_lesson_and_survives_another_coach_change(self):
+        first, second = self.split_replacements()
+        self.reject()
+        self.group.reservations.update(status='completed')
+        self.booking_1.refresh_from_db()
+        self.booking_2.refresh_from_db()
+        lead, later = self.booking_1.reservation, self.booking_2.reservation
+        self.assertNotEqual(lead.pk, later.pk)
+        self.assertEqual((lead.preferred_coach_id, later.preferred_coach_id), (first.pk, second.pk))
+
+        locked_first, locked_second = [
+            PayrollStatement.objects.create(coach=coach, campus=self.campus, status='confirmed',
+                period_start=self.booking_1.date, period_end=self.booking_2.date)
+            for coach in (first, second)
+        ]
+        before = supplement_amounts(locked_first, available_supplement_bookings(locked_first))
+        option = before[self.booking_1.pk]
+        self.assertEqual(option['hourly_amount'], 2000)
+        self.assertEqual({item['kind']: item['amount'] for item in option['award_options']},
+                         {'specified': 500, 'assistance': 500})
+        keys = [item['key'] for item in option['award_options']]
+        other = supplement_amounts(locked_second, available_supplement_bookings(locked_second))
+        self.assertEqual(other[self.booking_2.pk], {'hourly_amount': 2000, 'award_options': []})
+        with self.assertRaisesMessage(DuplicateCourseSupplement, '請重新載入並核對'):
+            verify_course_supplement(source_statement=locked_second, booking_id=self.booking_2.pk,
+                amount=3000, note='QA checked', actor=self.coach_user, award_keys=keys)
+        recorded, created = verify_course_supplement(source_statement=locked_first, booking_id=self.booking_1.pk,
+            amount=3000, note='QA checked', actor=self.coach_user, award_keys=keys)
+        self.assertTrue(created)
+        self.assertCountEqual([item['key'] for item in recorded.included_awards], keys)
+
+        replacement = self.alternative()
+        CoachPayRule.objects.create(coach=replacement, discipline='snowboard', hourly_rate=1200,
+                                    specified_fee=600, assistance_hour_factor='0.5')
+        reassigned_date = self.booking_2.date + timedelta(days=32)
+        Reservation.objects.filter(pk=lead.pk).update(preferred_coach=replacement)
+        Booking.objects.filter(pk=self.booking_1.pk).update(date=reassigned_date)
+        for coach in (replacement, second):
+            with self.subTest(coach=coach.pk):
+                statement = calculate_payroll_statement(coach=coach, campus=self.campus,
+                    period_start=reassigned_date, period_end=reassigned_date)
+                self.assertEqual((statement.course_pay, statement.specified_fees, statement.assistance_pay), (0, 0, 0))
+        other = supplement_amounts(locked_second, available_supplement_bookings(locked_second))
+        self.assertEqual(other[self.booking_2.pk], {'hourly_amount': 2000, 'award_options': []})
+
+    def test_supplement_after_reassigned_first_lesson_is_cancelled_uses_the_original_service_slot(self):
+        _, second = self.split_replacements()
+        self.reject()
+        self.booking_1.refresh_from_db()
+        self.booking_2.refresh_from_db()
+        Reservation.objects.filter(pk=self.booking_1.reservation_id).update(status='cancelled')
+        Reservation.objects.filter(pk=self.booking_2.reservation_id).update(
+            status='completed', equipment_assistance_time_slot=None,
+        )
+        CoachPayRule.objects.create(coach=second, discipline='snowboard', effective_from=self.booking_2.date,
+                                    certification_level='lesson-day', hourly_rate=1600, specified_fee=500,
+                                    assistance_hour_factor='0.5')
+        locked = PayrollStatement.objects.create(coach=second, campus=self.campus, status='paid',
+            period_start=self.booking_2.date, period_end=self.booking_2.date)
+        preview = supplement_amounts(locked, available_supplement_bookings(locked))[self.booking_2.pk]
+        self.assertEqual(preview['hourly_amount'], 3200)
+        # This assistance belongs on the previous day at the former rate, even though only the
+        # cancelled sibling retains the service slot.
+        self.assertEqual({item['kind']: item['amount'] for item in preview['award_options']},
+                         {'specified': 500, 'assistance': 500})
 
     def login_manager(self):
         manager = User.objects.create_superuser('qa-reassign-manager', 'qa-reassign@example.test', 'QA-only')

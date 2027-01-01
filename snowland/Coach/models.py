@@ -368,6 +368,21 @@ class PayrollStatement(SoftDeleteModel):
         ]
 
 
+class PayrollCourseSupplement(models.Model):
+    source_statement = models.ForeignKey(PayrollStatement, on_delete=models.PROTECT, related_name='course_supplements')
+    booking_id = models.PositiveBigIntegerField()
+    work_key = models.CharField(max_length=32)
+    source_order_id = models.PositiveBigIntegerField(db_index=True)
+    included_awards = models.JSONField(blank=True, default=list)
+    amount = models.PositiveIntegerField(validators=[MinValueValidator(1), MaxValueValidator(10000000)])
+    note = models.CharField(max_length=200)
+    verified_by_id = models.PositiveBigIntegerField()
+    verified_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['source_statement', 'work_key'], name='uniq_payroll_supplement_work')]
+
+
 class PayrollLine(SoftDeleteModel):
     soft_delete_parents = (
         'statement',

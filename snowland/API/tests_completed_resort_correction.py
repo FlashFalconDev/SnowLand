@@ -10,9 +10,11 @@ from rest_framework.test import APIClient
 
 from Client.models import Client
 from Control.models import UserProfile
-from Coach.models import Coach
+from Coach.models import Coach, CoachPayRule, PayrollStatement
+from Coach.payroll import calculate_payroll_statement
+from Coach.payroll_supplements import available_supplement_bookings, supplement_amounts, verify_course_supplement
 from Coursekit.models import CourseCategory, CourseType
-from Resorts.models import Campus, OperatingPolicy, PaymentAccount, Resorts
+from Resorts.models import Campus, EquipmentAssistanceTimeSlot, OperatingPolicy, PaymentAccount, Resorts
 from booking.models import Booking, Payment, Reservation, ReservationGroup
 
 
@@ -521,6 +523,50 @@ class BillingResortTests(CrossCampusResortCorrectionTests):
         self.assertEqual(self.revenue(self.resort_a)['stats']['revenue'], 18000)
         self.assertEqual(self.revenue(self.resort_a2)['stats']['revenue'], 0)
         self.assertEqual(self.revenue(None)['stats']['revenue'], 18000)
+
+
+    def test_correcting_completed_resort_preserves_revenue_and_original_payroll_for_supplement(self):
+        self.complete_all()
+        booking = self.done.bookings.get()
+        coach = self.done.preferred_coach
+        slot = EquipmentAssistanceTimeSlot.objects.create(resort=self.resort_a, label='QA original equipment',
+                                                           day_type='previous_day')
+        Reservation.objects.filter(pk=self.done.pk).update(
+            equipment_assistance_time_slot=slot, is_preferred_coach=True, coach_fee=500,
+        )
+        CoachPayRule.objects.create(coach=coach, discipline='snowboard', hourly_rate=1000,
+                                    specified_fee=500, assistance_hour_factor='0.5')
+        CoachPayRule.objects.create(coach=coach, discipline='snowboard', effective_from=booking.date,
+                                    certification_level='lesson-day', hourly_rate=1600, specified_fee=500,
+                                    assistance_hour_factor='0.5')
+        payroll_args = {'coach': coach, 'campus': self.campus, 'period_start': booking.date, 'period_end': booking.date}
+        original_revenue = self.revenue(self.resort_a)['stats']['revenue']
+        self.assertGreater(original_revenue, 0)
+        with transaction.atomic():
+            original = calculate_payroll_statement(**payroll_args)
+            original_amounts = (original.course_pay, original.specified_fees, original.assistance_pay)
+            transaction.set_rollback(True)
+        self.assertEqual(original_amounts, (3200, 500, 500))
+
+        corrected = self.post(self.superuser)
+        self.assertEqual(corrected.status_code, 200, corrected.data)
+        self.done.refresh_from_db()
+        self.assertEqual((self.done.resort_id, self.done.billing_resort_id, self.done.equipment_assistance_time_slot_id),
+                         (self.resort_a2.pk, self.resort_a.pk, slot.pk))
+        self.assertEqual(self.revenue(self.resort_a)['stats']['revenue'], original_revenue)
+        self.assertEqual(self.revenue(self.resort_a2)['stats']['revenue'], 0)
+
+        locked = PayrollStatement.objects.create(**payroll_args, status='paid')
+        preview = supplement_amounts(locked, available_supplement_bookings(locked))[booking.pk]
+        options = {item['kind']: item for item in preview['award_options']}
+        self.assertEqual((preview['hourly_amount'], options['specified']['amount'], options['assistance']['amount']),
+                         original_amounts)
+        recorded, created = verify_course_supplement(source_statement=locked, booking_id=booking.pk,
+            amount=4200, note='QA checked', actor=self.superuser, award_keys=[item['key'] for item in options.values()])
+        self.assertTrue(created)
+        self.assertEqual(recorded.amount, 4200)
+        self.assertEqual([item['amount'] for item in recorded.included_awards], [500, 500])
+        self.assertEqual(self.revenue(self.resort_a)['stats']['revenue'], original_revenue)
 
     def test_uncorrected_orders_and_django_admin_edits_fall_back_to_resort(self):
         self.complete_all()

@@ -8,7 +8,8 @@ from .course_timing import ended_sessions
 from .assessment import learning_reports
 from .coach_pre_course_summary import configured_summary_fields, member_pre_course_summary, summary_settings
 from .evaluation_display_names import set_evaluation_display_name
-from .models import CourseEvaluation, LearnerProfile, MemberDetail
+from .lesson_member_origins import members_for_booking
+from .models import CourseAlbumAsset, CourseEvaluation, CourseMedia, LearnerProfile, MemberDetail
 
 
 CONFIRMED_COURSE_STATES = ('auto_assigned', 'manually_assigned', 'form_filled', 'completed')
@@ -94,6 +95,19 @@ def bind_profile(place, value, *, client, actor):
     if MemberDetail.objects.live().filter(reservation_id=place.reservation_id, learner=profile).exclude(pk=place.pk).exists():
         raise ValueError('這個學員檔案已用於同一堂課的另一個名額')
     _set_place_learner(place, profile, actor=actor)
+
+
+def private_lesson_photo(booking):
+    album_id = CourseAlbumAsset.objects.filter(booking=booking, media_type='photo').exclude(file='').order_by('pk').values_list('pk', flat=True).first()
+    if album_id is not None:
+        return {'source': 'album', 'id': album_id}
+    assessments = CourseEvaluation.objects.live().filter(
+        booking=booking, member__in=members_for_booking(booking).filter(is_active=True),
+    )
+    media_id = CourseMedia.objects.filter(
+        evaluation__in=assessments, media_type='photo', is_public=False,
+    ).exclude(file='').order_by('pk').values_list('pk', flat=True).first()
+    return {'source': 'assessment', 'id': media_id} if media_id is not None else None
 
 
 def coach_history(reservation):

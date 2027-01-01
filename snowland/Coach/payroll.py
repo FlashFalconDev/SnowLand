@@ -202,6 +202,39 @@ def referral_breakdown(group, coach):
     return lines
 
 
+def lesson_award_basis(bookings, coach, period_start, period_end):
+    """Resolve the same charge ownership and effective rates for payroll and supplement previews."""
+    spans = reservation_lesson_spans({row.reservation_id for row in bookings})
+    cross_month = {key for key, (first, last) in spans.items() if first.replace(day=1) != last.replace(day=1)}
+    sources = payroll_sources(bookings)
+    claimed = published_charge_records(sources, coach.client_id)
+    payable = period_charge_candidates(sources, period_start, period_end)
+    recorded = select_owned_charges(sources, claimed, {row.pk for row in bookings}, coach, period_candidates=payable)
+    service_anchors = {(row.pk, key): entry['service_booking'] for key, candidates in payable.items()
+                       for row, entry in candidates if 'service_booking' in entry}
+    assistance_slots = {(row.pk, key): entry['assistance_slot'] for key, candidates in payable.items()
+                        for row, entry in candidates if 'assistance_slot' in entry}
+    earlier_assistance = earlier_assistance_lessons([
+        row for row in bookings if row.reservation.equipment_assistance_time_slot_id
+        and spans[row.reservation_id][0] < period_start
+    ], period_start)
+    service_anchors.update(earlier_assistance)
+    cross_month_keys = {key for key, candidates in sources.items()
+                        if len({(row.date.year, row.date.month) for row, _ in candidates}) > 1}
+    assistance_rates = {}
+    for booking in bookings:
+        for key in lesson_charge_keys(booking, 'assistance', recorded):
+            slot = assistance_slots.get((booking.pk, key), booking.reservation.equipment_assistance_time_slot)
+            anchor = service_anchors.get((booking.pk, key))
+            service_lesson = anchor or booking
+            rate_date = assistance_service_date(service_lesson.date, slot)
+            assistance_rates[booking.pk, key] = (service_lesson, rate_date, slot)
+    rate_lookups = [(row, row.date) for row in bookings]
+    rate_lookups.extend((lesson, day) for lesson, day, _ in assistance_rates.values())
+    rules = pay_rules_by_date(rate_lookups, coach)
+    return recorded, service_anchors, assistance_rates, rules, cross_month, cross_month_keys
+
+
 @transaction.atomic
 def calculate_payroll_statement(*, coach, campus, period_start, period_end):
     Client.objects.select_for_update().get(pk=campus.client_id)
@@ -235,34 +268,9 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
     paid_courses, paid_specified, paid_specified_groups = settled_work(bookings, coach.client_id)
     reservation_ids = {row.reservation_id for row in bookings}
     published_awards = published_reservation_awards(coach.client_id, reservation_ids)
-    spans = reservation_lesson_spans(reservation_ids)
-    cross_month = {key for key, (first, last) in spans.items() if first.replace(day=1) != last.replace(day=1)}
-    sources = payroll_sources(bookings)
-    claimed = published_charge_records(sources, coach.client_id)
-    payable = period_charge_candidates(sources, period_start, period_end)
-    recorded = select_owned_charges(sources, claimed, {row.pk for row in bookings}, coach, period_candidates=payable)
-    service_anchors = {(row.pk, key): entry['service_booking'] for key, candidates in payable.items()
-                       for row, entry in candidates if 'service_booking' in entry}
-    assistance_slots = {(row.pk, key): entry['assistance_slot'] for key, candidates in payable.items()
-                        for row, entry in candidates if 'assistance_slot' in entry}
-    earlier_assistance = earlier_assistance_lessons([
-        row for row in bookings if row.reservation.equipment_assistance_time_slot_id
-        and spans[row.reservation_id][0] < period_start
-    ], period_start)
-    service_anchors.update(earlier_assistance)
-    cross_month_keys = {key for key, candidates in sources.items()
-                        if len({(row.date.year, row.date.month) for row, _ in candidates}) > 1}
-    assistance_rates = {}
-    for booking in bookings:
-        for key in lesson_charge_keys(booking, 'assistance', recorded):
-            slot = assistance_slots.get((booking.pk, key), booking.reservation.equipment_assistance_time_slot)
-            anchor = service_anchors.get((booking.pk, key))
-            service_lesson = anchor or booking
-            rate_date = assistance_service_date(service_lesson.date, slot)
-            assistance_rates[booking.pk, key] = (service_lesson, rate_date)
-    rate_lookups = [(row, row.date) for row in bookings]
-    rate_lookups.extend(assistance_rates.values())
-    rules = pay_rules_by_date(rate_lookups, coach)
+    recorded, service_anchors, assistance_rates, rules, cross_month, cross_month_keys = lesson_award_basis(
+        bookings, coach, period_start, period_end,
+    )
     for booking in bookings:
         discipline = discipline_for(booking)
         rule = rules[booking.pk, booking.date]
@@ -334,7 +342,7 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
             if assistance_key in used_assistance_reservations:
                 continue
             anchor = service_anchors.get((booking.pk, assistance_key))
-            service_lesson, rate_date = assistance_rates[booking.pk, assistance_key]
+            service_lesson, rate_date, slot = assistance_rates[booking.pk, assistance_key]
             assistance_rule = assistance_pay_rule(rules[service_lesson.pk, rate_date], coach, rate_date)
             # The service day decides the award. A later lesson cannot generate pay for it.
             used_assistance_reservations.add(assistance_key)
@@ -346,7 +354,7 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
                 continue
             description, dates = award_line_details(booking, 'assistance',
                 dated=dated, service_lesson_date=anchor.date if anchor else None,
-                assistance_slot=assistance_slots.get((booking.pk, assistance_key), reservation.equipment_assistance_time_slot))
+                assistance_slot=slot)
             PayrollLine.objects.create(
                 statement=statement, booking=booking, line_type='assistance', description=description,
                 quantity=assistance_rule.assistance_hour_factor, unit_amount=assistance_rule.hourly_rate, total_amount=assistance_pay,
