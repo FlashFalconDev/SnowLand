@@ -4,6 +4,7 @@ from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
+from Coach.employment import is_employed_on
 from booking.models import OrderRevision
 from booking.order_dates import BUSINESS_TZ
 from booking.schedule_publication import photo_lessons
@@ -70,9 +71,9 @@ def substitution_block_reason(reservation, bookings):
     coach = reservation.preferred_coach
     if not coach or coach.client_id != reservation.group.client_id:
         return '此組沒有可核對的原授課教練。'
-    departed = coach.employment_end and any(row.date > coach.employment_end for row in bookings)
-    if not (departed or coach.availability_status == 'unavailable' or coach_account_disabled(coach)):
-        return '原教練仍在職、接課且帳號可用，不能使用代班改派。'
+    outside_employment = any(not is_employed_on(coach, row.date) for row in bookings)
+    if not (outside_employment or coach.availability_status == 'unavailable' or coach_account_disabled(coach)):
+        return '原教練仍在職（本組上課日期皆在任職期間）、接課且帳號可用，不能使用代班改派。'
     return ''
 
 

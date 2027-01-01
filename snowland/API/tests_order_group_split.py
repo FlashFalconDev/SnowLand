@@ -1079,6 +1079,31 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assertEqual(row['available_coaches'], [])
         self.assertTrue(row['split_coach_substitution'].get('same_day_split'))
 
+    def test_substitution_uses_original_coach_employment_on_lesson_date(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        self.alpha.employment_start = self.second.date
+        self.alpha.save(update_fields=['employment_start'])
+
+        detail = self.api.get(self.url)
+        row = next(item for item in detail.data['data']['reservations'] if item['id'] == moved.pk)
+        self.assertFalse(row['split_coach_substitution']['allowed'])
+        boundary_reason = row['split_coach_substitution']['reason']
+
+        self.alpha.employment_start += timedelta(days=1)
+        self.alpha.save(update_fields=['employment_start'])
+        detail = self.api.get(self.url)
+        row = next(item for item in detail.data['data']['reservations'] if item['id'] == moved.pk)
+        self.assertTrue(row['split_coach_substitution']['allowed'])
+        self.assertEqual(row['split_coach_substitution']['reason'], '')
+        payments = self.state()[2]
+        response = self.substitute_split_coach(moved, self.alpha, self.beta)
+        self.assertEqual(response.status_code, 200, response.data)
+        moved.refresh_from_db()
+        self.assertEqual(moved.preferred_coach_id, self.beta.pk)
+        self.assertEqual(self.state()[2], payments)
+        self.assertIn('本組上課日期皆在任職期間', boundary_reason)
+
     def test_substitution_blocks_current_coach_started_lesson_and_scheduling_lock(self):
         self.set_fees((1000, 1000, 0), designated=True)
         moved = self.split(self.second)
