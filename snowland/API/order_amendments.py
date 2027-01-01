@@ -8,7 +8,7 @@ from datetime import date, datetime
 from types import SimpleNamespace
 
 from django.core import signing
-from django.db.models import Q
+from django.db.models import Count, Q
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
@@ -321,17 +321,14 @@ def _historical_lesson_fees(reservation, bookings):
     return fees
 
 
-def _was_imported(group):
-    # The original receipt may have been archived after a later payment.
-    from booking.lesson_coach_fees import imported_order
-    return _shared(('imported', group.pk), lambda: imported_order(group))
-
-
-def _has_imported_fee_history(group, imported):
-    # The older order-list importer stored a total without a per-lesson fee split or fingerprint.
-    return imported or _shared(('legacy-import-source', group.pk), lambda: Payment.all_objects.filter(
-        reservation_group=group, DataJSON__has_key='import_source',
-    ).exists())
+def _amendment_import_flags(group):
+    # Include archived receipts. The older list importer stored a source without a fee split or fingerprint.
+    fingerprint = Q(DataJSON__has_key='import_fingerprint')
+    source = Q(DataJSON__has_key='import_source')
+    flags = _shared(('amendment-import-flags', group.pk), lambda: Payment.all_objects.filter(
+        fingerprint | source, reservation_group=group,
+    ).aggregate(fingerprinted=Count('pk', filter=fingerprint), sourced=Count('pk', filter=source)))
+    return bool(flags['fingerprinted']), bool(flags['fingerprinted'] or flags['sourced'])
 
 
 def _assistance_fee_included(reservation, bookings, imported):
@@ -511,7 +508,7 @@ def _zero_designation_can_charge(reservation, bookings, *, imported):
     return recorded_lesson_fees(reservation, bookings, imported=imported, accept_verified_zero=True) is not None
 
 
-def _quote_item(group,reservation,change, *, actor=None, imported=False, reconciled_addition=False):
+def _quote_item(group, reservation, change, *, actor, imported, fee_history_imported, reconciled_addition=False):
     from booking.lesson_coach_fees import snapshot_has_decision, recorded_lesson_fees
     from booking.api_views import compute_addon_fees_authoritative, representative_course_template, resolve_equipment_assistance_time_slot
     from booking.scheduler import coach_matches_course_template
@@ -556,7 +553,6 @@ def _quote_item(group,reservation,change, *, actor=None, imported=False, reconci
         if not coach or language not in coach.languages:
             _fail('這位教練不符合校區、雪場、語言或開放指定條件')
     existing={booking.pk:booking for booking in _shared(('bookings', reservation.pk), lambda: list(reservation.bookings.live().all()))}
-    fee_history_imported = _has_imported_fee_history(group, imported)
     coach_fee_known = _coach_fee_known(existing.values(), fee_history_imported)
     if moving and (imported and (not coach_fee_known or len(_historical_lesson_fees(reservation, existing)) != len(existing))
                    or has_location_addons(group, existing)):
@@ -1071,7 +1067,7 @@ def _editor_resort_settings(group, reservation, resort, templates):
 def amendment_editor_options(group, actor=None, *, show_lesson_fees=False):
     from booking.lesson_coach_fees import SNAPSHOT_KEY, policy_for, recorded_lesson_fees, template_waives
     result=[]
-    imported = _has_imported_fee_history(group, _was_imported(group))
+    _, imported = _amendment_import_flags(group)
     waiver_policy = policy_for(group.client)
     can_charge_zero = actor is not None and can_negotiate_resort_difference(actor, group.client)
     now=timezone.localtime()
@@ -1375,12 +1371,13 @@ def quote_order_amendment(group,data,actor, *, signed=True):
                 or levels is not None and {key: value for key, value in levels.items() if value}
                 != {key: value for key, value in original_levels.items() if value}):
             _fail(_RESORT_NEGOTIATED_CONFLICT)
-    imported = _was_imported(group)
+    imported, fee_history_imported = _amendment_import_flags(group)
     items=[]
     for change in data['changes']:
         reservation = reservations[change['reservation_id']]
         reconciled_addition = validate_lesson_additions(group, reservation, change, actor)
         items.append(_quote_item(group, reservation, change, actor=actor, imported=imported,
+                                 fee_history_imported=fee_history_imported,
                                  reconciled_addition=reconciled_addition))
     from booking.models import OrderLoyalty
     locked_discount = _shared(('loyalty', group.pk), lambda: OrderLoyalty.objects.filter(
