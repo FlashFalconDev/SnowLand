@@ -1512,6 +1512,73 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
                     f'{self.third.date}T04:00:00+00:00',
                 )
 
+    def assert_replaced_coach_notice_cancelled(self, reservation, delivery):
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.status, 'cancelled')
+        detail = self.api.get(self.url)
+        self.assertEqual(detail.status_code, 200, detail.data)
+        row = next(row for row in detail.data['data']['reservations'] if row['id'] == reservation.pk)
+        self.assertFalse(row['customer_notice_waiting'])
+        self.assertFalse(NotificationDelivery.objects.filter(payload__in_app_mirror_of=delivery.pk).exists())
+
+    def test_manual_coach_save_cancels_notice_for_replaced_unconfirmed_coach(self):
+        self.set_fees()
+        moved = self.split(self.second)
+        _, delivery = self.hold_customer_substitution_notice([moved])
+        for coach_id in (None, self.alpha.pk):
+            response = self.api.put(self.url, {
+                'action': 'save', 'reservation_updates': [{'reservation_id': moved.pk, 'coach_id': coach_id}],
+            }, format='json')
+            self.assertEqual(response.status_code, 200, response.data)
+            moved.refresh_from_db()
+            self.assertEqual(moved.preferred_coach_id, coach_id)
+            self.assert_replaced_coach_notice_cancelled(moved, delivery)
+
+    def test_ai_reschedule_settles_notice_against_the_new_assignment(self):
+        for keep_coach in (False, True):
+            with self.subTest(keep_coach=keep_coach), transaction.atomic():
+                self.set_fees()
+                moved = self.split(self.second)
+                _, delivery = self.hold_customer_substitution_notice([moved])
+                coach = self.beta if keep_coach else self.alpha
+                if keep_coach:
+                    response = self.api.put(self.url, {'action': 'save', 'reservation_updates': [{
+                        'reservation_id': self.reservation.pk, 'coach_id': coach.pk,
+                    }]}, format='json')
+                    self.assertEqual(response.status_code, 200, response.data)
+                Coach.objects.filter(client=self.tenant).exclude(pk=coach.pk).update(availability_status='unavailable')
+                Coach.objects.filter(pk=coach.pk).update(availability_status='active')
+                with self.captureOnCommitCallbacks() as callbacks:
+                    response = self.api.put(self.url, {'action': 'schedule', 'booking_updates': [{
+                        'booking_id': self.second.pk, 'start_time': '10:00', 'end_time': '14:00',
+                    }]}, format='json')
+                self.assertEqual(response.status_code, 200, response.data)
+                moved.refresh_from_db()
+                self.assertEqual((moved.preferred_coach_id, moved.status), (coach.pk, 'auto_assigned'))
+                if keep_coach:
+                    self.assertEqual(len(callbacks), 1)
+                    with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
+                        callbacks[0]()
+                        transport.assert_called_once()
+                        self.assertIn(f'{self.second.date} 10:00–14:00', transport.call_args.args[1])
+                    delivery.refresh_from_db()
+                    self.assertEqual(delivery.status, 'sent')
+                else:
+                    self.assert_replaced_coach_notice_cancelled(moved, delivery)
+                transaction.set_rollback(True)
+
+    def test_same_coach_action_cancels_notice_for_replaced_unconfirmed_coach(self):
+        self.set_fees()
+        moved = self.split(self.second)
+        _, delivery = self.hold_customer_substitution_notice([moved])
+        response = self.api.post(self.url + 'group-merge/', {
+            'source_reservation_id': moved.pk, 'target_reservation_id': self.reservation.pk, 'mode': 'same_coach',
+        }, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        moved.refresh_from_db()
+        self.assertEqual((moved.preferred_coach_id, moved.status), (self.alpha.pk, 'manually_assigned'))
+        self.assert_replaced_coach_notice_cancelled(moved, delivery)
+
     def test_whole_order_cancellation_clears_waiting_notice_and_member_merge_blocker(self):
         from Client.models import ClientMemberProfile
 

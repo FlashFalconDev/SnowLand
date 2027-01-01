@@ -3511,6 +3511,11 @@ class OrderAdminViewSet(ModelViewSet):
                                       reason='行政改派代班教練' if coach_substitution else data.get('reason', '後台修改訂單'),
                                       coach_substitution=coach_substitution)
 
+            if not coach_substitutions and (coach_changes or booking_changes):
+                from .split_coach_substitution import settle_waiting_substitution_notices
+
+                settle_waiting_substitution_notices(instance)
+
             changed_count = len(coach_changes) + len(booking_changes)
             if coach_substitutions:
                 from .split_coach_substitution import cancel_waiting_substitution_notices, queue_substitution_notices

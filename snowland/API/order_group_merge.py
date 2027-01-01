@@ -444,6 +444,9 @@ def same_coach_reservations(*, tenant, user, group_id, source_id, target_id, cam
         after_total = _order_total(group)
         if after_total != total:
             raise MergeBlocked('統一教練後訂單總額不一致，已回復，未做任何變更', 409)
+        from .split_coach_substitution import settle_waiting_substitution_notices
+
+        settle_waiting_substitution_notices(group)
         record_order_revision(group, user=user, change_type='modify', previous_total=total,
                               reason=f'{SAME_COACH_REASON}：{source_no} 改由 {target_no} 的教練上課')
         LogEntry.objects.create(

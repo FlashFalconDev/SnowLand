@@ -17,7 +17,7 @@ from booking.split_history import SPLIT_AUDIT_PREFIX, was_manually_split
 
 from .manual_notifications import NotificationConflict
 
-ACCEPTED_SUBSTITUTION_STATUSES = ('manually_assigned', 'form_filled')
+ACCEPTED_SUBSTITUTION_STATUSES = ('manually_assigned', 'auto_assigned', 'form_filled')
 
 
 def coach_account_disabled(coach):
@@ -171,6 +171,12 @@ def release_accepted_substitution_notices(reservation):
     for delivery in waiting_substitution_notices(reservation.group).select_for_update():
         if reservation.pk in delivery.payload['substitution_notice']['reservation_ids']:
             _release_substitution_notice(delivery)
+
+
+def settle_waiting_substitution_notices(group):
+    """Recheck held notices after writing a new assignment."""
+    for delivery in waiting_substitution_notices(group).select_for_update():
+        _release_substitution_notice(delivery)
 
 
 def substitution_delivery_coach(delivery):
