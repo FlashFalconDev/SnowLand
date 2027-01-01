@@ -1,4 +1,6 @@
+import csv
 from datetime import date, datetime, time, timedelta
+from io import StringIO
 from random import Random
 from threading import Barrier, Thread
 from unittest.mock import patch
@@ -8,7 +10,7 @@ from django.contrib.admin.models import LogEntry
 from django.contrib.auth.models import User
 from django.db import close_old_connections, connection, transaction
 from django.db.models.deletion import ProtectedError
-from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
+from django.test import TestCase, TransactionTestCase, override_settings, skipUnlessDBFeature
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
@@ -1225,6 +1227,30 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         self.assertEqual(sum(self.group.reservations.live().values_list('payment_amount', flat=True)), 32000)
         self.assertEqual((self.pay(self.beta)[0], self.pay(self.alpha)[0]), (500, 0))
 
+    def test_substitution_from_not_yet_employed_coach_checks_replacement_on_lesson_date(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        Coach.objects.filter(pk__in=(self.alpha.pk, self.beta.pk)).update(
+            employment_start=self.second.date + timedelta(days=1),
+        )
+        detail = self.api.get(self.url)
+        self.assertEqual(detail.status_code, 200, detail.data)
+        row = next(item for item in detail.data['data']['reservations'] if item['id'] == moved.pk)
+        self.assertTrue(row['split_coach_substitution']['allowed'])
+        self.assertEqual(row['split_coach_substitution']['reason'], '')
+        rejected = self.substitute_split_coach(moved, self.alpha, self.beta)
+        self.assertEqual(rejected.status_code, 400, rejected.data)
+        self.assertIn('outside_employment', rejected.data['reason_codes'])
+        self.assertIn('教練在上課日期不在職', rejected.data['msg'])
+
+        Coach.objects.filter(pk=self.beta.pk).update(employment_start=self.second.date)
+        payments = self.state()[2]
+        response = self.substitute_split_coach(moved, self.alpha, self.beta)
+        self.assertEqual(response.status_code, 200, response.data)
+        moved.refresh_from_db()
+        self.assertEqual(moved.preferred_coach_id, self.beta.pk)
+        self.assertEqual(self.state()[2], payments)
+
     def test_substitution_requires_reason_and_blocks_started_lesson_and_scheduling_lock(self):
         self.set_fees((1000, 1000, 0), designated=True)
         moved = self.split(self.second)
@@ -1578,6 +1604,208 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
         moved.refresh_from_db()
         self.assertEqual((moved.preferred_coach_id, moved.status), (self.alpha.pk, 'manually_assigned'))
         self.assert_replaced_coach_notice_cancelled(moved, delivery)
+
+    def test_schedule_retries_saved_designation_without_switching_coach_or_losing_notice(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        preview = self.preview(self.preview_body([self.second.pk, self.third.pk], self.alpha.pk))
+        split = self.confirm(preview['preview_token'])
+        self.assertEqual(split.status_code, 200, split.data)
+        moved = Reservation.objects.get(pk=split.data['data']['new_reservation_id'])
+        confirm, delivery = self.hold_customer_substitution_notice([moved])
+        paid = self.state()[2]
+        saved = self.api.put(self.url, {'action': 'save', 'booking_updates': [{
+            'booking_id': self.second.pk, 'start_time': '10:00', 'end_time': '14:00',
+        }]}, format='json')
+        self.assertEqual(saved.status_code, 200, saved.data)
+        detail = self.api.get(self.url)
+        self.assertTrue(detail.data['data']['can_schedule_unassigned'])
+        moved.refresh_from_db()
+        self.assertEqual((moved.status, moved.preferred_coach_id), ('created', self.beta.pk))
+        self.assertTrue(moved.bookings.live().filter(is_scheduled=True).exists())
+
+        Coach.objects.filter(pk=self.beta.pk).update(availability_status='unavailable')
+        failed = self.api.put(self.url, {'action': 'schedule'}, format='json')
+        self.assertEqual(failed.status_code, 400, failed.data)
+        moved.refresh_from_db()
+        self.assertEqual((moved.status, moved.preferred_coach_id), ('created', self.beta.pk))
+        Coach.objects.filter(pk=self.beta.pk).update(availability_status='passive')
+        scheduled = self.api.put(self.url, {'action': 'schedule'}, format='json')
+        self.assertEqual(scheduled.status_code, 200, scheduled.data)
+        moved.refresh_from_db()
+        self.assertEqual((moved.status, moved.preferred_coach_id), ('pending_coach_confirmation', self.beta.pk))
+        self.assertTrue(moved.is_preferred_coach)
+        self.assertFalse(moved.bookings.live().filter(is_scheduled=False).exists())
+        self.assertEqual(self.state()[2], paid)
+        delivery.refresh_from_db()
+        self.assertTrue(delivery.payload['substitution_notice']['waiting_for_acceptance'])
+        with self.captureOnCommitCallbacks() as callbacks:
+            self.confirm_substitution(confirm, moved, 'accept')
+        self.assertEqual(len(callbacks), 1)
+        with patch('booking.scheduler.send_gmail', return_value='ok') as transport:
+            callbacks[0]()
+            transport.assert_called_once()
+            self.assertIn(f'{self.second.date} 10:00–14:00', transport.call_args.args[1])
+
+    def test_save_time_change_explains_when_the_held_customer_notice_was_cancelled(self):
+        self.set_fees()
+        moved = self.split(self.second)
+        _, delivery = self.hold_customer_substitution_notice([moved])
+        payload = {'action': 'save', 'booking_updates': [{
+            'booking_id': self.second.pk, 'start_time': '10:00', 'end_time': '14:00',
+        }]}
+        saved = self.api.put(self.url, payload, format='json')
+        self.assertEqual(saved.status_code, 200, saved.data)
+        self.assertIn('原本的代班通知已取消，需要的話請自行通知客人', saved.data['msg'])
+        self.assert_replaced_coach_notice_cancelled(moved, delivery)
+        payload['booking_updates'][0].update(start_time='11:00', end_time='15:00')
+        saved_again = self.api.put(self.url, payload, format='json')
+        self.assertEqual(saved_again.status_code, 200, saved_again.data)
+        self.assertNotIn('代班通知已取消', saved_again.data['msg'])
+
+    def cancel_insurance_test_group(self, reservation):
+        draft = {'reservation_id': reservation.pk}
+        quote = self.api.post(self.url + 'partial-cancellation-quote/', draft, format='json')
+        self.assertEqual(quote.status_code, 200, quote.data)
+        cancelled = self.api.post(self.url + 'partial-cancellation-confirm/', {
+            **draft, 'quote_token': quote.data['data']['quote_token'], 'request_key': str(uuid4()),
+            'reason': 'QA 取消課程',
+        }, format='json')
+        self.assertEqual(cancelled.status_code, 201, cancelled.data)
+
+    def test_insurance_roster_and_dates_agree_across_split_cancel_and_merge(self):
+        url = '/api/admin/snowland/insurance-records/'
+        self.set_fees()
+        Payment.objects.filter(pk=self.payment.pk).update(status='unpaid')
+        ReservationGroup.objects.filter(pk=self.group.pk).update(user=self.actor)
+        independent = Reservation.objects.create(group=self.group, number_of_people=2, payment_amount=1000)
+        independent_lesson = Booking.objects.create(
+            reservation=independent, date=self.third.date + timedelta(days=3), start_time=time(9), end_time=time(13),
+        )
+        siblings = [
+            MemberDetail.objects.create(reservation=independent, user=self.actor, insurance_data={'full_name': f'QA independent {i}'})
+            for i in range(2)
+        ]
+        original_members = list(self.reservation.members.live())
+        cases = (
+            ('unsplit', (self.booking, self.second, self.third)),
+            ('split', (self.booking, self.second, self.third)),
+            ('cancel-original', (self.second,)),
+            ('cancel-later', (self.booking, self.third)),
+            ('cancel-both', ()),
+            ('cancel-both-reversed', ()),
+            ('merge', (self.booking, self.second, self.third)),
+        )
+        for scenario, remaining in cases:
+            with self.subTest(scenario=scenario), transaction.atomic():
+                if scenario != 'unsplit':
+                    moved = self.split(self.second)
+                    if scenario == 'merge':
+                        self.merge(moved, self.reservation)
+                    if scenario in ('cancel-original', 'cancel-both'):
+                        self.cancel_insurance_test_group(self.reservation)
+                    if scenario in ('cancel-later', 'cancel-both', 'cancel-both-reversed'):
+                        self.cancel_insurance_test_group(moved)
+                    if scenario == 'cancel-both-reversed':
+                        self.cancel_insurance_test_group(self.reservation)
+
+                expected = {person.pk: (str(independent_lesson.date),) for person in siblings}
+                if remaining:
+                    expected.update({person.pk: tuple(str(row.date) for row in remaining) for person in original_members})
+                people = {person.pk: person.display_name for person in siblings + original_members}
+                for status in ('all', 'missing'):
+                    with self.subTest(surface=f'list-{status}'):
+                        listed = self.api.get(url, {'status': status, 'page_size': 100})
+                        self.assertEqual(listed.status_code, 200, listed.data)
+                        rows = listed.data['data']['list']
+                        self.assertCountEqual(
+                            [(row['id'], tuple(str(day) for day in row['course_dates'])) for row in rows],
+                            expected.items(),
+                        )
+                        self.assertEqual(
+                            {day: counts['total'] for day, counts in listed.data['data']['calendar'].items()},
+                            {str(row.date): 2 for row in (*remaining, independent_lesson)},
+                        )
+                with self.subTest(surface='csv'):
+                    exported = self.api.get(url, {'status': 'all', 'export': 'csv'})
+                    self.assertEqual(exported.status_code, 200)
+                    rows = csv.DictReader(StringIO(exported.content.decode('utf-8-sig')))
+                    self.assertCountEqual(
+                        [(row['學員'], row['課程日期']) for row in rows],
+                        [(people[pk], '、'.join(days)) for pk, days in expected.items()],
+                    )
+                with self.subTest(surface='member'):
+                    member_page = self.api.get('/booking/snowland/api/member-center/')
+                    self.assertEqual(member_page.status_code, 200, member_page.data)
+                    self.assertCountEqual(
+                        [(row['id'], tuple(row['course_dates'])) for row in member_page.data['pre_course_forms']],
+                        expected.items(),
+                    )
+                transaction.set_rollback(True)
+
+    @override_settings(SNOWLAND_PUBLIC_PAYMENT_URL='https://qa.example.test/snowland/payment')
+    @patch('booking.scheduler.send_gmail', return_value='ok')
+    def test_cancelled_original_with_live_split_lesson_allows_correction_and_reminder(self, send):
+        from booking.insurance_identity import identity_version
+
+        self.set_fees()
+        Payment.objects.filter(pk=self.payment.pk).update(status='unpaid')
+        ReservationGroup.objects.filter(pk=self.group.pk).update(user=self.actor)
+        moved = self.split(self.second)
+        Booking.objects.filter(pk=self.second.pk).update(date=timezone.localdate() + timedelta(days=30))
+        self.cancel_insurance_test_group(self.reservation)
+        TenantStaffMembership.objects.update_or_create(client=self.tenant, user=self.actor, defaults={
+            'role': 'hq_admin', 'is_manager': True, 'all_campuses': True,
+            'admin_permissions': ['insurance_records', 'insurance_id_correct'],
+        })
+        member = self.reservation.members.live().first()
+        member.insurance_data = {'id_type': 'national_id', 'id_number': 'A123456789'}
+        member.save(update_fields=['insurance_data'])
+        url = f'/api/admin/snowland/insurance-records/{member.pk}/'
+        corrected = self.api.post(url + 'correct-document/', {
+            'id_type': 'national_id', 'id_number': 'B123456780', 'reason': 'QA 證件更正',
+            'expected_version': identity_version(member.insurance_data),
+        }, format='json')
+        self.assertEqual(corrected.status_code, 200, corrected.data)
+        member.refresh_from_db()
+        self.assertEqual(member.insurance_data['id_number'], 'B123456780')
+        self.assertTrue(self.api.get(url).data['can_remind'])
+        preview = self.api.get(url + 'reminder/', {'field': 'insurance'})
+        self.assertEqual(preview.status_code, 200, preview.data)
+        self.assertTrue(preview.data['data']['action_url'].endswith(f'?reservation={moved.pk}'))
+        sent = self.api.post(url + 'reminder/', {
+            'field': 'insurance', 'recipient_email': self.actor.email, 'request_key': str(uuid4()),
+        }, format='json')
+        self.assertEqual(sent.status_code, 200, sent.data)
+        send.assert_called_once()
+        inbox = self.api.get('/booking/snowland/api/member-notifications/')
+        self.assertEqual(inbox.status_code, 200, inbox.data)
+        notice, = [row for row in inbox.data['results'] if row['subject'] == preview.data['data']['subject']]
+        self.assertTrue(notice['active'])
+        self.assertEqual(notice['action_path'], f'/membership/pre-course-forms?reservation={moved.pk}')
+
+    def test_scheduling_an_edited_group_does_not_retry_an_unedited_saved_designation(self):
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        saved = self.api.put(self.url, {'action': 'save', 'booking_updates': [{
+            'booking_id': self.second.pk, 'start_time': '10:00', 'end_time': '14:00',
+        }]}, format='json')
+        self.assertEqual(saved.status_code, 200, saved.data)
+        Coach.objects.filter(pk=self.alpha.pk).update(availability_status='unavailable')
+        Reservation.objects.filter(pk=self.reservation.pk).update(
+            preferred_coach=None, is_preferred_coach=False, status='created',
+        )
+        self.reservation.bookings.live().update(is_scheduled=False)
+        response = self.api.put(self.url, {'action': 'schedule', 'booking_updates': [{
+            'booking_id': self.third.pk, 'start_time': '10:00', 'end_time': '14:00',
+        }]}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.reservation.refresh_from_db()
+        moved.refresh_from_db()
+        self.assertIsNotNone(self.reservation.preferred_coach_id)
+        self.assertTrue(self.reservation.bookings.live().get(pk=self.third.pk).is_scheduled)
+        self.assertEqual((moved.status, moved.preferred_coach_id), ('created', self.alpha.pk))
+        self.assertTrue(moved.is_preferred_coach)
+        self.assertFalse(moved.bookings.live().get(pk=self.second.pk).is_scheduled)
 
     def test_whole_order_cancellation_clears_waiting_notice_and_member_merge_blocker(self):
         from Client.models import ClientMemberProfile
