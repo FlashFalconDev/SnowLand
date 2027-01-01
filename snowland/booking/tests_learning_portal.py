@@ -1,8 +1,9 @@
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from django.contrib.admin.models import LogEntry
 from django.contrib.auth.models import User
@@ -542,6 +543,49 @@ class CoachPreCourseSummaryTests(TestCase):
 
 
 class CourseAlbumTests(TestCase):
+    def test_tokyo_lesson_end_unlocks_upload_completion_and_member_album(self):
+        school = Client.objects.create(name='SnowLand', internal_code='snowland')
+        coach_user = User.objects.create_user('qa-tokyo-album-coach')
+        TenantStaffMembership.objects.create(client=school, user=coach_user, is_coach=True)
+        coach = Coach.objects.create(client=school, user=coach_user, name='QA Coach')
+        parent = User.objects.create_user('qa-tokyo-album-parent')
+        group = ReservationGroup.objects.create(client=school, user=parent)
+        reservation = Reservation.objects.create(group=group, preferred_coach=coach, status='manually_assigned')
+        end = datetime.fromisoformat('2027-02-01T02:00:00+00:00')
+        booking = Booking.objects.create(
+            reservation=reservation, date=end.date(), start_time='09:00', end_time='11:00', is_scheduled=True,
+        )
+        MemberDetail.objects.create(reservation=reservation, guardian=parent)
+        Payment.objects.create(reservation_group=group, user=parent, status='paid', payment_method='bank_transfer')
+        coach_api, member_api = APIClient(), APIClient()
+        coach_api.force_authenticate(coach_user)
+        member_api.force_authenticate(parent)
+        album_url = f'{COACH}course-albums/{booking.pk}/'
+        completion_url = f'{COACH}evaluations/course-completion/'
+        lesson = {'reservation_id': reservation.pk}
+        png = BytesIO()
+        Image.new('RGB', (16, 16)).save(png, format='PNG')
+
+        with TemporaryDirectory(dir=Path(__file__).resolve().parents[2]) as folder, override_settings(PRIVATE_COURSE_MEDIA_ROOT=folder):
+            with patch('django.utils.timezone.now', return_value=end - timedelta(minutes=1)):
+                upload = SimpleUploadedFile('photo.png', png.getvalue(), content_type='image/png')
+                self.assertEqual(coach_api.post(album_url, {'file': upload}, format='multipart').status_code, 404)
+                self.assertEqual(coach_api.patch(completion_url, lesson, format='json').status_code, 400)
+                self.assertEqual(member_api.get(ALBUMS).data['albums'], [])
+            with patch('django.utils.timezone.now', return_value=end):
+                upload = SimpleUploadedFile('photo.png', png.getvalue(), content_type='image/png')
+                uploaded = coach_api.post(album_url, {'file': upload}, format='multipart')
+                self.assertEqual(uploaded.status_code, 201, uploaded.data)
+                self.assertFalse(CourseEvaluation.objects.filter(booking=booking).exists())
+                completed = coach_api.patch(completion_url, lesson, format='json')
+                self.assertEqual(completed.status_code, 200, completed.data)
+                album, = member_api.get(ALBUMS).data['albums']
+                asset, = album['assets']
+                self.assertEqual(asset['id'], uploaded.data['data']['id'])
+                photo = member_api.get(asset['url'])
+                self.assertEqual(photo.status_code, 200)
+                self.assertEqual(b''.join(photo.streaming_content), png.getvalue())
+
     def test_four_participants_one_storage_object_with_optional_claims(self):
         school = Client.objects.create(name='SnowLand', internal_code='snowland')
         other = Client.objects.create(name='Other', internal_code='other')

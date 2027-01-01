@@ -9,6 +9,7 @@ from io import StringIO
 from threading import Event
 from unittest import skipUnless
 from unittest.mock import patch
+from uuid import uuid4
 
 from django.contrib import admin
 from django.contrib.auth.models import User
@@ -253,6 +254,87 @@ class FillOnceAcrossCourseGroupsTests(OrderInsuranceFixtures):
         self.assertEqual([row['member_id'] for row in result['applied']], [original.pk])
         self.assert_copied(original)
         self.assert_untouched(logical)
+
+    def test_cross_course_form_follows_live_split_evidence_after_original_group_closes(self):
+        for status in ('cancelled', 'completed'):
+            with self.subTest(status=status):
+                order = self.new_order()
+                learner = self.learner()
+                original_group = self.course(-35 if status == 'completed' else 0, group=order)
+                original = self.place(original_group, learner)
+                later_group = self.course(1, group=order)
+                logical = self.place(later_group, learner)
+                revision = OrderRevision.objects.create(group=order, version=1, reason='QA 拆組')
+                for course, place in ((original_group, original), (later_group, logical)):
+                    LessonMemberOrigin.objects.create(
+                        revision=revision, booking=course.bookings.get(), logical_member=place,
+                        original_member=original, original_reservation=original_group, evidence_kind='current_place',
+                    )
+                if status == 'cancelled':
+                    path = f'/api/admin/snowland/orders/{order.pk}/'
+                    draft = {'reservation_id': original_group.pk}
+                    quote = self.api.post(path + 'partial-cancellation-quote/', draft, format='json')
+                    self.assertEqual(quote.status_code, 200, quote.data)
+                    cancelled = self.api.post(path + 'partial-cancellation-confirm/', {
+                        **draft, 'quote_token': quote.data['data']['quote_token'], 'request_key': str(uuid4()),
+                        'reason': 'QA 取消原組',
+                    }, format='json')
+                    self.assertEqual(cancelled.status_code, 201, cancelled.data)
+                else:
+                    Reservation.objects.filter(pk=original_group.pk).update(status=status)
+
+                source = self.place(self.course(2, group=order), learner)
+                saved = self.place(self.course(3, group=order), learner, insurance_data={'phone': '0900000002'})
+                other_learner = self.place(self.course(4, group=order), self.learner())
+                other_order = self.place(self.course(5, group=self.new_order()), learner)
+                archived_lesson_group = self.course(6, group=order)
+                Booking.objects.filter(reservation=archived_lesson_group).update(is_deleted=True)
+                no_live_lesson = self.place(archived_lesson_group, learner)
+
+                result = self.save_form(source)['insurance_sync']
+                if status == 'cancelled':
+                    self.assertEqual([row['member_id'] for row in result['applied']], [original.pk])
+                    self.assert_copied(original)
+                else:
+                    self.assertEqual(result['applied'], [])
+                    self.assertIn((original.pk, 'cutoff'), [(row['member_id'], row['reason']) for row in result['skipped']])
+                    self.assert_untouched(original)
+                    self.assertEqual(insurance_order_sync.pending_notice(original)['reason'], 'cutoff')
+                saved.refresh_from_db()
+                self.assertEqual(saved.insurance_data, {'phone': '0900000002'})
+                for unaffected in (logical, other_learner, other_order, no_live_lesson):
+                    self.assert_untouched(unaffected)
+
+    def test_finished_courses_do_not_receive_cross_course_forms_or_staff_tasks(self):
+        for with_origins in (False, True):
+            with self.subTest(with_origins=with_origins):
+                order = self.new_order()
+                learner = self.learner()
+                other_account = User.objects.create_user(f'qa-finished-form-{with_origins}')
+                finished = self.place(self.course(-35, group=order, status='completed'), learner)
+                differs = self.place(
+                    self.course(-34, group=order, status='completed'), learner, insurance_data={'phone': '0900000002'},
+                )
+                other_owner = self.place(
+                    self.course(-33, group=order, status='completed'), learner, user=other_account,
+                )
+                if with_origins:
+                    revision = OrderRevision.objects.create(group=order, version=1, reason='QA 拆組')
+                    for place in (finished, differs, other_owner):
+                        LessonMemberOrigin.objects.create(
+                            revision=revision, booking=place.reservation.bookings.get(), logical_member=place,
+                            original_member=place, original_reservation=place.reservation, evidence_kind='current_place',
+                        )
+                source = self.place(self.course(0, group=order), learner)
+                result = self.save_form(source)['insurance_sync']
+                self.assertEqual((result['applied'], result['skipped'], result['needs_staff_count']), ([], [], 0))
+                self.assert_untouched(finished)
+                self.assert_untouched(other_owner)
+                differs.refresh_from_db()
+                self.assertEqual(differs.insurance_data, {'phone': '0900000002'})
+                for member in (source, finished, differs, other_owner):
+                    member.refresh_from_db()
+                    self.assertIsNone(insurance_order_sync.pending_notice(member))
 
     def test_same_name_but_a_different_or_missing_identity_is_never_matched(self):
         source = self.place(self.course(0), self.learner())

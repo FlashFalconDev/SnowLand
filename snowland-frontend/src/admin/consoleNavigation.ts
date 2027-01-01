@@ -5,7 +5,7 @@ import { canApplyForVehiclePettyCash, canPrepareStaffBooking, canPreviewBankReco
 export const consoleNavigation = [
   { id: 'overview', label: '營運總覽', icon: LayoutDashboard, pages: [
     { path: '', label: '營運看板與報表', access: 'analytics' },
-    { path: 'coach-workload', label: '教練排課統計', access: '@superuser' },
+    { path: 'coach-workload', label: '教練排課統計', access: '@coach-workload' },
     { path: 'vehicles/review', label: '車輛排班與用車審核', access: 'vehicle_review' },
     { path: 'vehicles/finance', label: '車輛費率與費用核准', access: 'vehicle_finance' },
   ] },
@@ -123,7 +123,11 @@ export function canOpenConsolePage(page: ConsolePage, user: AdminUser | null | u
   if (page.access === '@vehicle-guide') {
     return user?.is_coach === true || hasAdminPermission(user, 'vehicle_review') || hasAdminPermission(user, 'vehicle_finance')
   }
-  if (page.access === '@superuser') return user?.is_superuser === true
+  if (page.access === '@coach-workload') {
+    if (user?.is_superuser) return true
+    return user?.role === 'hq_admin' && hasAdminPermission(user, 'scheduling')
+      && (user.can_view_all_campuses === true || (user.campuses ?? []).some(campus => campus.is_active))
+  }
   if (page.access === '@platform') return canUseFrontendSupport(basePath, user)
   return hasAdminPermission(user, page.access)
 }

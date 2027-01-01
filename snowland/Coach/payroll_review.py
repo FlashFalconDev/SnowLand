@@ -10,6 +10,7 @@ from booking.models import Payment
 from booking.one_time_charges import validate_charge_publication
 from .models import PayrollStatement
 from .payroll_awards import validate_reservation_awards
+from .payroll_eligibility import validate_draft_work
 from .vehicle_payroll import vehicle_deduction_plan
 
 
@@ -28,6 +29,7 @@ def publish_statement(statement, deadline, expected_reviewed_at=None):
         raise ValueError('確認截止日不能早於今天，且必須晚於結算結束日')
     if not statement.lines.exists() or statement.total_amount < 0:
         raise ValueError('請先完成薪資計算並核對明細後再送出')
+    validate_draft_work(statement)
     validate_charge_publication(statement)
     validate_reservation_awards(statement)
     if not statement.settlement_snapshot:

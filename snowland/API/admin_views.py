@@ -55,7 +55,7 @@ from Client.tenant_settings import (
 from .payroll_security import PayrollCsrfMixin
 from . import referral_fees
 from .coach_workload import (
-    coach_workload, coach_workload_lessons, photography_booking_filter, resort_daily, workload_resorts,
+    coach_workload, coach_workload_lessons, photography_booking_filter, resort_daily, workload_lessons, workload_resorts,
 )
 from .order_scheduling import (
     PaymentReopenConflict, console_schedule_choices, deferred_import_designation, designated_coach_assignment,
@@ -71,13 +71,16 @@ from booking.insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, insurance_cutoff_date, insurance_intake_closed,
     preserve_insurance_intake, record_insurance_processing, with_insurance_history,
 )
-from booking.lesson_member_origins import current_origins, evidence_members, live_origins, members_for_booking, prefetch_member_origins
+from booking.lesson_member_origins import (
+    current_origins, evidence_dates, evidence_members, live_origins, members_for_booking, prefetch_member_origins,
+)
 from booking.models import (
     ReservationGroup, Reservation, Booking, MemberDetail, Payment, SharedCourseClass,
     CancellationRequest, CourseEvaluation, NotificationTemplate, NotificationDelivery,
     StaffBookingLink, BookingClosure, InsuranceExtraDay,
 )
 from booking.payment_access import PAYMENT_LINK_MAX_AGE, payment_url_for_group
+from booking.course_timing import course_timezone, course_timezone_settings, lesson_ends_at
 from booking.operations import (
     COURSE_COMPLETION_STATUSES, UNREJECTED_TRANSFER_REPORT, CourseCompletionError, coach_course_reservations,
     confirm_course_completion, course_completion_block_reason, evaluation_draft_block_reason, evaluation_end_block_reason,
@@ -108,7 +111,7 @@ from booking.staff_link_holds import (
 )
 from booking.staff_link_snapshot import public_staff_cart_snapshot
 from booking.marketing_source import display_marketing_source
-from booking.schedule_publication import TAIPEI, visible_assignments
+from booking.schedule_publication import visible_assignments
 from booking.scheduling_metrics import (
     Source as SchedulingSource, collect_scheduling_metrics, measure_scheduling, scheduling_metrics,
 )
@@ -2785,7 +2788,7 @@ class OrderAdminViewSet(ModelViewSet):
                     'payable': settlement_summary(instance, base_amount=recovery_base_amount(instance, expiry)),
                 }
             if can_edit_scheduling:
-                detail['can_schedule_unassigned'] = console_schedule_choices(instance).exists()
+                detail['can_schedule_unassigned'] = console_schedule_choices(instance, retry_saved_designation=True).exists()
             import_payment = instance.payments.live().filter(DataJSON__has_key='import_lesson_notes').first()
             if import_payment:
                 detail['import_lesson_notes'] = import_payment.DataJSON['import_lesson_notes']
@@ -2817,6 +2820,8 @@ class OrderAdminViewSet(ModelViewSet):
         from rest_framework.authentication import SessionAuthentication
         from booking.capacity import checkout_conflicts
         from booking.operations import PAYMENT_RECONCILIATION, record_order_revision, sync_group_payment_window
+        from booking.split_history import was_manually_split
+        from .split_coach_substitution import latest_substitution, original_designation, restore_split_updates, substitution_history
 
         SessionAuthentication().enforce_csrf(request)
         data = request.data
@@ -2827,8 +2832,12 @@ class OrderAdminViewSet(ModelViewSet):
         group = get_object_or_404(self._order_scope().select_for_update(), pk=pk)
         reservation = get_object_or_404(group.reservations.live().select_for_update(), pk=reservation_id)
         bookings = list(reservation.bookings.live().select_for_update().order_by('pk'))
+        split = bool(reservation.preferred_coach_id and was_manually_split(group))
+        history = substitution_history(group) if split else []
         coach_id = reservation.preferred_coach_id
-        if is_unassigned_designation(reservation):
+        if split:
+            coach_id, _ = original_designation(reservation, latest_substitution(history, reservation, bookings))
+        elif is_unassigned_designation(reservation):
             designation = deferred_import_designation(bookings, import_manual_assignments(group))
             coach_id = designation[0] if designation else None
         if not coach_id or coach_id != data['coach_id']:
@@ -2852,6 +2861,17 @@ class OrderAdminViewSet(ModelViewSet):
             ))
         ):
             return Response({'code': 409, 'msg': '付款保留期已結束或付款紀錄需核對，請先處理付款狀態'}, status=409)
+
+        if split:
+            response = self._save_order_changes(request, group, {
+                'action': 'save', 'reservation_updates': restore_split_updates(group, reservation, coach_id, history),
+                'substitution_version': group.revisions.order_by('-version').values_list('version', flat=True).first(),
+            })
+            if response.status_code == 200:
+                response = self.retrieve(request, pk=pk)
+                response.data['msg'] = ('已指回原指定教練，等待教練接受'
+                                        if coach.availability_status == 'passive' else '已指回原指定教練')
+            return response
 
         candidate = designated_coach_assignment(reservation, bookings, coach)
         if candidate.reason_slots:
@@ -3212,7 +3232,9 @@ class OrderAdminViewSet(ModelViewSet):
         Client.objects.select_for_update().get(pk=request.tenant.pk)
         instance = self.get_object()
         instance = get_object_or_404(self.get_queryset().select_for_update(),pk=instance.pk)
-        data = request.data
+        return self._save_order_changes(request, instance, request.data)
+
+    def _save_order_changes(self, request, instance, data):
         action = data.get('action', 'save')
         payment_status = data.get('payment_status')
         reject_transfer = data.get('reject_transfer_report') is True
@@ -3298,7 +3320,13 @@ class OrderAdminViewSet(ModelViewSet):
 
         # 2. 收集教練變更
         coach_changes = []
-        coach_substitution = None
+        coach_substitutions = {}
+        if any(isinstance(row, dict) and 'substitution' in row for row in reservation_updates):
+            if (action != 'save' or booking_updates or payment_status or posting_date_supplied or reject_transfer
+                    or not all(isinstance(row, dict) and 'substitution' in row and type(row.get('coach_id')) is int
+                               for row in reservation_updates)
+                    or len({row['coach_id'] for row in reservation_updates}) != 1):
+                return Response({'code': 400, 'msg': '請選同一位代班教練單獨儲存，不可同時修改付款、堂次或重新排課。'}, status=400)
         seen_reservations = set()
         for upd in reservation_updates:
             if not isinstance(upd, dict):
@@ -3319,14 +3347,13 @@ class OrderAdminViewSet(ModelViewSet):
             except Reservation.DoesNotExist:
                 return Response({'code': 400, 'msg': '找不到這張訂單的預約'}, status=400)
             old_coach_id = r.preferred_coach_id
+            coach_substitution = None
             if 'substitution' in upd:
                 from .split_coach_substitution import prepare_substitution
 
-                if (action != 'save' or len(reservation_updates) != 1 or booking_updates or payment_status
-                        or posting_date_supplied or reject_transfer or type(new_coach_id) is not int):
-                    return Response({'code': 400, 'msg': '代班請單獨儲存，不可同時修改付款、堂次或重新排課。'}, status=400)
                 coach_substitution = prepare_substitution(instance, r, new_coach_id, upd['substitution'])
-            if str(old_coach_id) != str(new_coach_id):
+                coach_substitutions[r.pk] = coach_substitution
+            if coach_substitution is not None or str(old_coach_id) != str(new_coach_id):
                 if r.status in ('cancelled', 'deleted'):
                     return Response({'code': 400, 'msg': '課程已取消或刪除，不能重新指派教練'}, status=400)
                 if r.shared_course_class_id:
@@ -3365,6 +3392,12 @@ class OrderAdminViewSet(ModelViewSet):
                     'reservation': r,
                     'new_coach_id': coach_id,
                 })
+
+        if coach_substitutions:
+            from .split_coach_substitution import substitution_notice_options, validate_substitution_batch
+
+            validate_substitution_batch(instance, coach_substitutions, data.get('substitution_version'))
+            notice_options = substitution_notice_options(data)
 
         if action == 'save':
             # A time-only manual edit of a locked course keeps its assigned
@@ -3483,7 +3516,7 @@ class OrderAdminViewSet(ModelViewSet):
                     if coach is None:
                         reasons = {ManualAssignmentReason.TENANT_MISMATCH: slots}
                     else:
-                        if coach_substitution:
+                        if coach_substitution := coach_substitutions.get(reservation.pk):
                             from .split_coach_substitution import coach_account_disabled
 
                             if coach_account_disabled(coach):
@@ -3505,9 +3538,12 @@ class OrderAdminViewSet(ModelViewSet):
                     r.status = 'pending_coach_confirmation' if coach.availability_status == 'passive' else 'manually_assigned'
                     r.bookings.live().update(is_scheduled=True)
                 else:
+                    from booking.split_history import was_manually_split
+
                     r.preferred_coach = None
                     r.is_preferred_coach = False
-                    if r.status in ['auto_assigned', 'manually_assigned', 'pending_coach_confirmation']:
+                    if (r.status in ('auto_assigned', 'manually_assigned', 'pending_coach_confirmation')
+                            or (r.status == 'manual_assignment_needed' and was_manually_split(instance))):
                         r.status = 'created'
                     r.bookings.live().update(is_scheduled=False)
                 r.assignment_unpublished_until = None
@@ -3523,27 +3559,49 @@ class OrderAdminViewSet(ModelViewSet):
             from booking.operations import record_order_revision, sync_group_payment_window
             if coach_changes:
                 sync_group_payment_window(instance)
-            record_order_revision(instance, user=request.user, change_type='modify',
-                                  reason='行政改派代班教練' if coach_substitution else data.get('reason', '後台修改訂單'),
-                                  coach_substitution=coach_substitution)
+            for coach_substitution in coach_substitutions.values() or (None,):
+                record_order_revision(instance, user=request.user, change_type='modify',
+                                      reason='行政改派代班教練' if coach_substitution else data.get('reason', '後台修改訂單'),
+                                      coach_substitution=coach_substitution)
+
+            notice_cancelled = False
+            if not coach_substitutions and (coach_changes or booking_changes):
+                from .split_coach_substitution import settle_waiting_substitution_notices
+
+                notice_cancelled = settle_waiting_substitution_notices(instance)
 
             changed_count = len(coach_changes) + len(booking_changes)
-            if coach_substitution:
+            if coach_substitutions:
+                from .split_coach_substitution import cancel_waiting_substitution_notices, queue_substitution_notices
+
+                cancel_waiting_substitution_notices(instance, coach_substitutions.keys())
+                send_notices = any(notice_options.values())
+                if send_notices:
+                    queue_substitution_notices(request, instance, coaches_by_id[coach_changes[0]['new_coach_id']],
+                                               coach_substitutions, notice_options)
                 assignment_status = coach_changes[0]['reservation'].status
                 message = ('代班教練已指派，等待教練接受。' if assignment_status == 'pending_coach_confirmation'
                            else '已改派代班教練，客人費用不變。')
+                if assignment_status == 'pending_coach_confirmation' and notice_options['customer']:
+                    message += '客人通知會在教練接受後送出。'
+                    if notice_options['coach']:
+                        message += '已排入代班教練的 Email 通知。'
+                elif send_notices:
+                    message += '已排入勾選的 Email 通知。'
             elif payment_status and not changed_count:
                 message = '付款狀態已儲存'
             elif payment_status:
                 message = f'已儲存付款狀態及 {changed_count} 筆課程資料'
             else:
                 message = f'已儲存（更新 {changed_count} 筆資料）'
+            if notice_cancelled:
+                message += '。原本的代班通知已取消，需要的話請自行通知客人。'
             return save_response(message)
 
         elif action == 'schedule':
             edited_ids = {change['reservation'].pk for change in coach_changes}
             edited_ids.update(change['booking'].reservation_id for change in booking_changes)
-            if not edited_ids and not console_schedule_choices(instance).exists():
+            if not edited_ids and not console_schedule_choices(instance, retry_saved_designation=True).exists():
                 save_payment_status()
                 return save_response('付款狀態已儲存' if payment_status else '沒有變更，無需排課')
             if edited_ids and photography_reservations(instance).filter(pk__in=edited_ids).exists():
@@ -3555,7 +3613,7 @@ class OrderAdminViewSet(ModelViewSet):
                     instance, coach_changes, tenant_id=request.tenant.pk, user=request.user,
                     reason=data.get('reason', '後台修改並重新排課'), edited_ids=edited_ids,
                     apply_changes=lambda: self._apply_booking_changes(booking_changes),
-                    before_revision=save_payment_status,
+                    before_revision=save_payment_status, retry_saved_designation=not edited_ids,
                 )
                 if result.outcome == 'not_eligible':
                     return Response({'code': 400, 'msg': '所修改的堂次目前無法自動排課，請核對日期與雪場設定'}, status=400)
@@ -3911,10 +3969,13 @@ class CancellationAdminViewSet(PayrollCsrfMixin, ReadOnlyModelViewSet):
             update_fields.append('currency_snapshot')
         cancellation.save(update_fields=update_fields)
         if next_status in ('approved', 'refunded'):
+            from .split_coach_substitution import cancel_waiting_substitution_notices
+
             shared_class_ids = cancellation.group.reservations.live().filter(
                 shared_course_class__isnull=False,
             ).values_list('shared_course_class_id', flat=True).distinct()
             cancellation.group.reservations.live().update(status='cancelled')
+            cancel_waiting_substitution_notices(group)
             for shared_class in SharedCourseClass.objects.select_for_update().filter(id__in=shared_class_ids):
                 shared_class.refresh_readiness()
         if next_status == 'refunded':
@@ -4312,21 +4373,25 @@ class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
             scope = scope.filter(pk__in=Booking.objects.live().filter(pk=booking_id).values('reservation_id'))
         else:
             scope = scope.exclude(status__in=('completed', 'cancelled', 'deleted'))
-        reservations = scope.select_related('group__campus', 'preferred_coach', 'resort').prefetch_related(
+        reservations = scope.select_related('group__campus', 'group__client', 'preferred_coach', 'resort').prefetch_related(
             Prefetch('bookings', queryset=Booking.objects.live().order_by('date', 'start_time', 'pk')),
             Prefetch('members', queryset=MemberDetail.objects.live().filter(is_active=True).select_related('user', 'learner')),
         ).annotate(has_paid=Exists(Payment.objects.live().filter(reservation_group_id=OuterRef('group_id'), status='paid')))
 
-        now = timezone.localtime(timezone=TAIPEI)
+        now = timezone.now()
+        places = course_timezone_settings(request.tenant.pk)
         courses = []
         targets = []
         for reservation in reservations.order_by('-pk'):
             bookings = list(reservation.bookings.all())
             completed = reservation.status == 'completed'
-            blocked_reason = '' if completed else course_completion_block_reason(reservation, bookings, reservation.has_paid, now)
+            course_zone = course_timezone(reservation, places)
+            blocked_reason = '' if completed else course_completion_block_reason(
+                reservation, bookings, reservation.has_paid, now, course_zone,
+            )
             sessions = []
             for booking in bookings:
-                draft_blocked = evaluation_draft_block_reason(reservation, booking, reservation.has_paid, now)
+                draft_blocked = evaluation_draft_block_reason(reservation, booking, reservation.has_paid, now, course_zone)
                 sessions.append({
                     'id': booking.pk, 'date': booking.date, 'start_time': booking.start_time, 'end_time': booking.end_time,
                     'can_save_draft': not draft_blocked, 'draft_blocked_reason': draft_blocked,
@@ -4386,9 +4451,10 @@ class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
         reservation = get_object_or_404(scope.select_for_update(), pk=booking.reservation_id, group=group)
         booking = get_object_or_404(reservation.bookings.live(), pk=booking_id)
         member = get_object_or_404(members_for_booking(booking), pk=member_id, is_active=True)
-        now = timezone.localtime(timezone=TAIPEI)
+        now = timezone.now()
+        course_zone = course_timezone(reservation)
         paid = reservation.status == 'completed' or group.payments.live().filter(status='paid').exists()
-        draft_reason = evaluation_draft_block_reason(reservation, booking, paid, now)
+        draft_reason = evaluation_draft_block_reason(reservation, booking, paid, now, course_zone)
         if draft_reason:
             return Response({'code': 400, 'msg': draft_reason}, status=400)
 
@@ -4402,8 +4468,8 @@ class CoachCourseEvaluationViewSet(CourseEvaluationAdminViewSet):
         if not saving_draft:
             bookings = list(reservation.bookings.live())
             reason = (
-                evaluation_end_block_reason(bookings, now) if reservation.status == 'completed'
-                else course_completion_block_reason(reservation, bookings, paid, now)
+                evaluation_end_block_reason(bookings, now, course_zone) if reservation.status == 'completed'
+                else course_completion_block_reason(reservation, bookings, paid, now, course_zone)
             )
             if reason:
                 return Response({'code': 400, 'msg': reason}, status=400)
@@ -4996,7 +5062,7 @@ class InsuranceRecordAdminViewSet(PayrollCsrfMixin, RetrieveModelMixin, UpdateMo
         version = identity_version(existing)
         if version != corrected['expected_version']:
             return Response({'msg': ID_CONFLICT}, status=409)
-        if member.reservation.status in {'cancelled', 'deleted'}:
+        if member.reservation.status in {'cancelled', 'deleted'} and not evidence_dates(member):
             return Response({'msg': '此課程已取消，無法更正保險證件'}, status=409)
         if not existing.get('id_number') and insurance_intake_closed(member, insurance_cutoff_date(client)):
             return Response({'msg': INSURANCE_CUTOFF_MESSAGE}, status=400)
@@ -6243,8 +6309,8 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
         })
 
     def _coach_workload_scope(self, request):
-        if not request.user.is_superuser:
-            raise PermissionDenied('只有最大管理員可以查看教練排課統計')
+        if not request.user.is_superuser and request.tenant_staff_profile.role != 'hq_admin':
+            raise PermissionDenied('只有總部可以查看教練排課統計')
         return self._report_scope(request)
 
     def _report_scope(self, request):
@@ -6255,8 +6321,9 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
         until_today = request.query_params.get('until_today', '').lower() in ('1', 'true')
         if until_today:
             end = min(end, timezone.localdate(timezone=ZoneInfo('Asia/Taipei')))
-        campus_ids = (None if request.can_view_all_campuses and request.selected_campus_id is None
-                      else _campus_ids(request))
+        campus_ids = _campus_ids(request) if (
+            not request.can_view_all_campuses or request.selected_campus_id is not None
+        ) else None
         resort = None
         resort_id = request.query_params.get('resort_id')
         if resort_id:
@@ -6269,13 +6336,15 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
     @action(detail=False, methods=['get'], url_path='coach-workload')
     def coach_workload_report(self, request, *args, **kwargs):
         scope, until_today = self._coach_workload_scope(request)
+        tenant_wide_access = _is_headquarters(request)
         report = coach_workload(
             tenant=request.tenant, **scope,
             schedule_statuses=SCHEDULED_RESERVATION_STATUSES,
-            can_view_settings=True,
+            can_view_settings=tenant_wide_access,
         )
         report['until_today'] = until_today
-        report['scheduling_metrics'] = scheduling_metrics(request.tenant, scope['start'], scope['end'])
+        if tenant_wide_access:
+            report['scheduling_metrics'] = scheduling_metrics(request.tenant, scope['start'], scope['end'])
         return Response({'code': 200, 'msg': 'OK', 'data': report})
 
     @action(detail=False, methods=['get'], url_path='resort-daily', permission_classes=[IsTenantAnalyticsManager])
@@ -6309,7 +6378,13 @@ class BookingScheduleAdminViewSet(ReadOnlyModelViewSet):
     @action(detail=False, methods=['get'], url_path=r'coach-workload/(?P<coach_id>\d{1,19})/lessons')
     def coach_workload_lessons_report(self, request, coach_id=None, *args, **kwargs):
         scope, until_today = self._coach_workload_scope(request)
-        coach = Coach.objects.filter(client=request.tenant, pk=int(coach_id)).first()
+        coaches = Coach.objects.filter(client=request.tenant, pk=int(coach_id))
+        if not request.user.is_superuser and scope['campus_ids'] is not None:
+            visible_lessons = workload_lessons(
+                tenant=request.tenant, **scope, schedule_statuses=SCHEDULED_RESERVATION_STATUSES,
+            ).values('reservation__preferred_coach_id')
+            coaches = coaches.filter(Q(campuses__pk__in=scope['campus_ids']) | Q(pk__in=visible_lessons))
+        coach = coaches.first()
         if coach is None:
             raise NotFound('找不到這位教練')
         report = coach_workload_lessons(
@@ -7497,7 +7572,10 @@ def _confirm_individual_course(request, coach, reservation_id, action):
         r.status = 'manually_assigned'
         r.save()
         from booking.operations import sync_group_payment_window
+        from .split_coach_substitution import release_accepted_substitution_notices
+
         sync_group_payment_window(r.group)
+        release_accepted_substitution_notices(r)
         return Response({'code': 200, 'msg': '已接受'})
 
     if action == 'reject':
@@ -7565,7 +7643,7 @@ def coach_my_courses(request, client_code):
         preferred_coach=coach,
         group__client=request.tenant,
     ).exclude(status__in=['deleted', 'cancelled']).select_related(
-        'resort', 'course_type__category', 'course_template__course_type__category', 'group__user'
+        'resort', 'course_type__category', 'course_template__course_type__category', 'group__user', 'group__client'
     ).prefetch_related('bookings', 'members').distinct().order_by('-mdt_add')
     qs = _with_current_schedule_payment(qs, 'group_id')
 
@@ -7589,9 +7667,12 @@ def coach_my_courses(request, client_code):
         qs = qs.filter(**booking_date_filter).distinct()
 
     from booking.learning_portal import CONFIRMED_COURSE_STATES
+    now = timezone.now()
+    places = course_timezone_settings(request.tenant.pk)
     items = []
     for r in qs:
         category = reservation_course_category(r, request.tenant.pk)
+        course_zone = course_timezone(r, places)
         items.append({
             'id': r.id,
             'group_id': r.group_id,
@@ -7614,8 +7695,8 @@ def coach_my_courses(request, client_code):
                     'start_time': str(b.start_time),
                     'end_time': str(b.end_time),
                     'is_scheduled': b.is_scheduled,
-                    'album_available': r.status in CONFIRMED_COURSE_STATES and (
-                        b.date < today or (b.date == today and b.end_time <= local_now.time())
+                    'album_available': (
+                        r.status in CONFIRMED_COURSE_STATES and lesson_ends_at(b, course_zone) <= now
                     ),
                 }
                 for b in r.bookings.live().all()
