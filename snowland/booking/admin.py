@@ -294,6 +294,7 @@ class ReservationAdminForm(CoachAssignmentForm):
 
 class ReservationAdmin(ArchivedOrderAdmin):
     form = ReservationAdminForm
+    readonly_fields = [*ArchivedOrderAdmin.readonly_fields, 'billing_resort', 'billing_resort_fixed']
 
     def save_model(self, request, obj, form, change):
         if change:

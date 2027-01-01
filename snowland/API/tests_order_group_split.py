@@ -149,6 +149,25 @@ class GroupSplitTests(SplitSetup, TestCase):
                     transaction.set_rollback(True)
                 self.reservation.refresh_from_db()
 
+    def test_split_of_corrected_resort_keeps_billing_origin_in_both_groups(self):
+        actual_resort = self.reservation.resort
+        for billing_resort in (None, self.other_resort):
+            with self.subTest(billing_resort=billing_resort), transaction.atomic():
+                Reservation.objects.filter(pk=self.reservation.pk).update(
+                    billing_resort=billing_resort, billing_resort_fixed=True,
+                )
+                preview = self.preview()
+                self.assertTrue(preview['can_confirm'], preview)
+                response = self.confirm(preview['preview_token'])
+                self.assertEqual(response.status_code, 200, response.data)
+                rows = self.group.reservations.live().order_by('pk')
+                self.assertEqual(rows.count(), 2)
+                for row in rows:
+                    self.assertEqual(row.resort, actual_resort)
+                    self.assertTrue(row.billing_resort_fixed)
+                    self.assertEqual(row.billing_resort, billing_resort)
+                transaction.set_rollback(True)
+
     def test_same_day_partial_cannot_be_given_different_coaches_or_confirmed(self):
         Booking.objects.filter(pk=self.third.pk).update(date=self.second.date, start_time=time(14), end_time=time(17))
         preview = self.preview()
@@ -734,6 +753,50 @@ class SplitAwardLifecycleTests(SplitSetup, TestCase):
             result = statement.specified_fees, statement.assistance_pay
             transaction.set_rollback(True)
         return result
+
+    def test_correct_completed_split_resort_preserves_designation_and_sent_payroll(self):
+        from Coach.payroll import calculate_payroll_statement
+        from Coach.payroll_review import publish_statement
+
+        self.set_fees((1000, 1000, 0), designated=True)
+        moved = self.split(self.second)
+        self.group.reservations.live().update(status='completed')
+        target = type(self.resort).objects.create(client=self.tenant, name='QA corrected resort')
+        self.campus.resorts.add(target)
+        period_end = self.third.date + timedelta(days=1)
+        statement = calculate_payroll_statement(coach=self.alpha, campus=self.campus,
+                                                period_start=self.booking.date, period_end=period_end)
+        self.assertEqual(statement.specified_fees, 500)
+        PayrollStatement.objects.filter(pk=statement.pk).update(settlement_snapshot={
+            'base_amount': statement.total_amount, 'base_net_amount': statement.total_amount,
+            'net_amount': statement.total_amount, 'rate': '1',
+        })
+        statement = publish_statement(statement, period_end + timedelta(days=1))
+        self.assertEqual(statement.status, 'review')
+        payroll_lines = list(statement.lines.order_by('pk').values())
+        lessons = list(Booking.objects.filter(reservation__group=self.group).order_by('pk').values())
+        payments = list(self.group.payments.order_by('pk').values())
+        notices = list(NotificationDelivery.objects.filter(group=self.group).order_by('pk').values())
+        balances = list(self.group.reservations.order_by('pk').values_list('coach_fee', 'total_fee', 'payment_amount'))
+
+        response = self.api.post(self.url + 'correct-course-resort/', {
+            'reservation_id': moved.pk, 'resort_id': target.pk, 'reason': 'QA 實際上課地點',
+        }, format='json')
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.reservation.refresh_from_db()
+        moved.refresh_from_db()
+        self.assertEqual((self.reservation.resort_id, moved.resort_id, moved.billing_resort_key),
+                         (self.resort.pk, target.pk, self.resort.pk))
+        self.assertEqual(moved.status, 'completed')
+        self.assertEqual(list(Booking.objects.filter(reservation__group=self.group).order_by('pk').values()), lessons)
+        self.assertEqual(list(self.group.reservations.order_by('pk').values_list('coach_fee', 'total_fee', 'payment_amount')),
+                         balances)
+        self.assertEqual(list(self.group.payments.order_by('pk').values()), payments)
+        self.assertEqual(list(NotificationDelivery.objects.filter(group=self.group).order_by('pk').values()), notices)
+        statement.refresh_from_db()
+        self.assertEqual((statement.status, statement.specified_fees), ('review', 500))
+        self.assertEqual(list(statement.lines.order_by('pk').values()), payroll_lines)
 
     def test_adding_a_lesson_increases_the_price_without_duplicating_payroll(self):
         for specified, assistance in ((True, False), (False, True)):
