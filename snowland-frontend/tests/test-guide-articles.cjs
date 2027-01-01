@@ -67,6 +67,20 @@ for(const [index, link] of legacyLinks.entries()){
  assert.ok(target.classList.contains('scroll-mt-24'));
 }
 assert.equal(legacyDoc.getElementById('舊錨點').tagName,'H4');
+const longHeading = 'https://forms.gle/' + 'A7'.repeat(60);
+for (const [format, metadata] of [
+ ['imported HTML', { article: { html: `<h2>${longHeading}</h2>` } }],
+ ['formatted blocks', { guide_blocks: [{ id: 'long', type: 'heading', level: 2, runs: [{ text: longHeading }] }] }],
+ ['legacy blocks', { blocks: [{ id: 'long', type: 'heading', level: 2, text: longHeading }] }],
+]) {
+ const markup = render('src/pages/site/GuideArticlePage.jsx', { items: [{ ...row, metadata: { article_mode: 'internal', ...metadata } }] });
+ const doc = new (req('jsdom').JSDOM)(markup).window.document;
+ const link = doc.querySelector('#guide-article-toc a');
+ assert.equal(link.textContent, longHeading, format);
+ assert.ok(link.closest('aside').parentElement.classList.contains('grid-cols-1'), `${format} must constrain the mobile grid track`);
+ assert.ok(link.classList.contains('[overflow-wrap:anywhere]'), `${format} must wrap long unbroken contents links`);
+}
+console.log('PASS guide article mobile TOC wraps long headings for all three article formats');
 const rich=render('src/pages/site/GuideArticlePage.jsx',{items:[{...row,metadata:{...row.metadata,blocks:[],article:{html:'<h2>原標題</h2><p>原完整正文</p><table><tr><td>原表格</td></tr></table><iframe src="https://www.youtube.com/embed/ouVZgVr3HJ4" title="影片" loading="lazy"></iframe><img src="/qa.jpg" loading="lazy">'}}}]})
 assert.ok(rich.includes('<table tabindex="0">'));assert.ok(rich.includes('原完整正文'));assert.ok(rich.includes('youtube.com/embed/ouVZgVr3HJ4'));assert.ok(rich.includes('imported-guide'))
 assert.ok(rich.includes('表格可左右滑動'))
