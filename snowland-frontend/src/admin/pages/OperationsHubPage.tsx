@@ -9,7 +9,7 @@ import { fetchCampuses } from '../api/campuses'
 import { fetchAdminMe } from '../api/auth'
 import { hasAdminPermission } from '../permissions'
 import {
-  calculatePayroll, calculatePayrollBatch, fetchPayrollCandidates, type PayrollBatchInput, type PayrollBatchResult, type PayrollLine, type PayrollStatement, type PayrollUnfinishedCoach,
+  calculatePayroll, calculatePayrollBatch, fetchPayrollCandidates, type PayrollBatchInput, type PayrollBatchResult, type PayrollRestoreCandidate, type PayrollLine, type PayrollStatement, type PayrollUnfinishedCoach,
   createStaffBookingLink, fetchEvaluations, fetchNotificationDeliveries,
   fetchNotificationTemplates, fetchNotificationCourseOptions, fetchPayrollStatements, fetchPayrollCoaches, fetchStaffBookingLinks, fetchPayRules, saveNotificationTemplate, addPayrollAdjustment, editPayrollAdjustment, removePayrollAdjustment, deletePayrollDraft,
   fetchInsuranceRecords, INSURANCE_PAGE_SIZE, exportInsuranceRecords, fetchInsuranceRecord, completeInsuranceRecord, fetchCoachEvaluations, saveInsuranceProcessing, type InsuranceProcessingStatus, type InsuranceRecord, type InsuranceRecordDetail, type PreCourseFormSnapshot,
@@ -211,7 +211,10 @@ type PayrollReview = {
   campusName: string
   periods: string[]
   eligibleCount: number
+  alreadyPaid?: boolean
   emptyDraft?: true
+  restore?: PayrollRestoreCandidate[]
+  overlappingArchivedDraft?: string[]
   unfinished?: PayrollUnfinishedCoach[]
 }
 
@@ -286,11 +289,16 @@ function PayrollPanel() {
     })
   }
   const run = useMutation({
-    mutationFn: async ({ input, emptyDraft }: PayrollReview) => {
+    mutationFn: async ({ input, emptyDraft, restore }: PayrollReview) => {
       const ids = input.mode === 'coaches' ? input.coach_ids : input.statement_ids
       for (let offset = 0; offset < ids.length; offset += payrollBatchSize) {
         const selected = ids.slice(offset, offset + payrollBatchSize)
-        const part = input.mode === 'coaches' ? { ...input, coach_ids: selected } : { ...input, statement_ids: selected }
+        const confirmations = restore?.filter(row => selected.includes(row.coach_id)).map(
+          ({ coach_id, token }) => ({ coach_id, token }),
+        )
+        const part = input.mode === 'coaches' ? { ...input, coach_ids: selected,
+          ...(confirmations?.length ? { restore_confirmations: confirmations } : {}),
+        } : { ...input, statement_ids: selected }
         let response: Awaited<ReturnType<typeof calculatePayrollBatch>>
         try {
           if (emptyDraft && part.mode === 'coaches') {
@@ -326,6 +334,10 @@ function PayrollPanel() {
           ['calculated', 'skipped_locked', 'not_accessible'].includes(row.status)).map(row => row.statement_id))
         setSelectedDrafts(current => current.filter(id => !updated.has(id)))
         setProgress({ complete: offset + selected.length, total: ids.length })
+        if (response.results.some(row => row.status === 'restore_confirmation_required')) {
+          setRunError('草稿或結算條件已變更，請重新確認還原名單。')
+          return
+        }
       }
     },
     retry: false,
@@ -371,14 +383,26 @@ function PayrollPanel() {
         return
       }
       const eligibleCount = preview.list.filter(coach => coachIds.includes(coach.id)).length
-      const emptyDraft = !form.all && coachIds.length === 1 && eligibleCount === 0
+      const restore = preview.restore_candidates?.filter(row => coachIds.includes(row.coach_id))
+      const overlappingArchivedDraft = coachIds.filter(id => preview.overlapping_archived_draft_coach_ids?.includes(id)
+        && !preview.locked_coach_ids.includes(id) && !preview.blocked_archive_coach_ids?.includes(id)
+        && !restore?.some(row => row.coach_id === id))
+        .map(id => campusCoaches.get(id) ?? preview.list.find(row => row.id === id)?.name ?? '')
+        .filter(Boolean)
+      const singleCoach = !form.all && coachIds.length === 1
+      const alreadyPaid = singleCoach && preview.paid_coach_ids?.includes(coachIds[0]) === true
+      const emptyDraft = singleCoach && !alreadyPaid && eligibleCount === 0
         && Array.isArray(preview.locked_coach_ids) && !preview.locked_coach_ids.includes(coachIds[0])
+        && !preview.blocked_archive_coach_ids?.includes(coachIds[0])
       setReview({
         input: { ...period, mode: 'coaches', coach_ids: coachIds },
         campusName: activeCampuses.find(campus => campus.id === period.campus)?.name ?? '',
         periods: [period.period_start + '～' + period.period_end],
         eligibleCount,
+        alreadyPaid,
         emptyDraft: emptyDraft || undefined,
+        restore,
+        overlappingArchivedDraft,
         unfinished: form.all ? preview.unfinished : undefined,
       })
     } catch (error) {
@@ -412,7 +436,8 @@ function PayrollPanel() {
       setSelectedDrafts(current => checked ? [...current, row.id] : current.filter(id => id !== row.id))
     }} />
   const batchLabels = { calculated: '草稿已儲存', skipped_locked: '薪資已鎖定，略過',
-    missing_rule: '缺薪資規則', not_accessible: '無法存取，略過', no_work: '本期沒有可結算項目', failed: '計算失敗' }
+    missing_rule: '缺薪資規則', not_accessible: '無法存取，略過', no_work: '本期沒有可結算項目', failed: '計算失敗',
+    restore_confirmation_required: '須重新確認還原', archive_blocked: '封存薪資單無法還原' }
   const payrollResorts = (row: PayrollStatement) => (
     <p className="text-xs text-gray-600 dark:text-gray-300">雪場：{row.resort_summary?.join('、') || '未留存'}</p>
   )
@@ -469,12 +494,25 @@ function PayrollPanel() {
         <div className="space-y-1 text-sm">
           <p>校區：{review.campusName}</p>
           {review.periods.map(value => <p key={value}>期間：{value}</p>)}
-          {review.emptyDraft ? <p>這位本期沒有可結算項目，仍要開空白草稿嗎？</p> : <>
+          {review.alreadyPaid && <p>這位教練在所選校區與期間的薪資單已發放，將略過。</p>}
+          {!review.alreadyPaid && (review.emptyDraft ? <p>這位本期沒有可結算項目，仍要開空白草稿嗎？</p> : <>
             <p>{review.input.mode === 'drafts' ? '已選草稿' : '本期符合'} {review.eligibleCount} {review.input.mode === 'drafts' ? '張' : '位'}</p>
             {review.input.mode === 'coaches' && review.input.coach_ids.length !== review.eligibleCount &&
               <p>已選 {review.input.coach_ids.length} 位。沒有可結算項目的教練會列為略過。</p>}
-          </>}
+          </>)}
         </div>
+        {!!review.overlappingArchivedDraft?.length && (
+          <div role="status" className="rounded-md bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+            <p>這位教練有刪過的草稿</p>
+            <p>{review.overlappingArchivedDraft.join('、')}。舊草稿與所選期間部分重疊，確認後會另外開新單。</p>
+          </div>
+        )}
+        {!!review.restore?.length && <div className="rounded-md bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+          <p>{review.restore.length} 位的草稿之前刪除過，確認後會還原並重新計算，原本的手動項目會一起回來</p>
+          <ul className="mt-1 max-h-36 list-disc overflow-y-auto pl-5">
+            {review.restore.map(row => <li key={row.coach_id}>{row.name}</li>)}
+          </ul>
+        </div>}
         <div className="flex justify-end gap-3">
           <button type="button" className="min-h-11 rounded border px-3" onClick={() => setReview(null)}>取消</button>
           <button type="button" className="min-h-11 rounded bg-violet-700 px-3 text-white" onClick={submit}>{review.emptyDraft ? '確認開空白草稿' : '確認計算'}</button>
@@ -500,7 +538,7 @@ function PayrollPanel() {
           {row.period_start && <span> · {row.period_start}～{row.period_end}</span>}
           <span> · {row.status === 'skipped_locked' && row.statement_status
             ? (payrollLockedLabel[row.statement_status] || batchLabels[row.status]) + '，略過'
-            : batchLabels[row.status]}</span>
+            : row.restored ? '草稿已還原並重新計算' : batchLabels[row.status]}</span>
           {row.unfinished_lesson_count != null && <span className="block text-gray-600 dark:text-gray-300">
             未標記完課 {row.unfinished_lesson_count} 堂</span>}
           {row.reason && row.status !== 'no_work' && row.status !== 'skipped_locked' &&
@@ -542,7 +580,7 @@ function PayrollPanel() {
       {detail.status === 'draft' && <button type="button" disabled={removePayroll.isPending || addManual.isPending} className="mb-2 min-h-10 rounded-lg border border-red-300 px-3 py-2 text-sm font-medium text-red-700 disabled:opacity-40 dark:border-red-800 dark:text-red-300" onClick={() => setPendingDelete({ lineId: null, label: `${detail.coach_name} ${detail.period_start}～${detail.period_end}` })}>刪除這張草稿薪資單</button>}
       {pendingDelete && <div role="alert" className="my-3 rounded-lg border border-red-300 bg-red-50 p-4 text-sm text-red-900 dark:border-red-800 dark:bg-red-950 dark:text-red-200">
         <p className="break-words font-semibold">確認刪除：{pendingDelete.label}？</p>
-        <p className="mt-1">{pendingDelete.lineId === null ? '這張草稿與明細將封存。同一期間須還原原單才能重新結算。' : '只移除此手動項目，應付合計會一起更新。'}</p>
+        <p className="mt-1">{pendingDelete.lineId === null ? '這張草稿與明細將封存。日後選擇相同教練、校區與期間，按「開始計算」並確認後，可還原草稿與原手動項目，再重新計算。' : '只移除此手動項目，應付合計會一起更新。'}</p>
         <div className="mt-3 flex flex-wrap gap-3">
           <button type="button" ref={deleteConfirmRef} disabled={removePayroll.isPending} className="min-h-11 rounded-lg border border-gray-300 bg-white px-4 py-2 text-gray-800 dark:border-gray-600 dark:bg-gray-800 dark:text-white" onClick={() => setPendingDelete(null)}>保留，不刪除</button>
           <button type="button" disabled={removePayroll.isPending} className="min-h-11 rounded-lg bg-red-600 px-4 py-2 font-semibold text-white disabled:opacity-40" onClick={() => removePayroll.mutate()}>{removePayroll.isPending ? '刪除中…' : '確認刪除'}</button>

@@ -1,8 +1,13 @@
 """支援教練訂單：自家教練額滿、支援教練有空時可下單，但客服指派教練前不能付款（後端擋）。"""
+import os
 from copy import deepcopy
 from datetime import timedelta
+from io import StringIO
+from unittest.mock import patch
 
+from django.contrib.auth.models import User
 from django.core import mail
+from django.core.management import call_command
 from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -11,7 +16,8 @@ from Client.models import Client, SiteContent
 from Coach.models import Coach
 from . import tests_capacity_recheck as capacity_fixtures
 from .api_views import SUPPORT_CONFIRMATION_CODE, cart_item_needs_support, get_group_payment_hold, group_awaiting_support_confirmation
-from .models import Payment, Reservation, ReservationGroup
+from .email_dispatch import NOT_BEFORE_ENV
+from .models import NotificationTemplate, Payment, Reservation, ReservationGroup
 from .tasks import auto_cancel_unpaid_reservations, expire_unpaid_payment
 from . import tests_support_coach
 
@@ -351,6 +357,103 @@ class SupportPaymentHoldTests(TestCase):
             self.assertEqual(self.assign(support.pk, group).status_code, 200)
             created = [call for call in schedule.call_args_list if call.args[1:2] == ('order_created',)]
             self.assertEqual(len(created), 1, '指派後才寄')
+
+    def legacy_mail_checkout(self):
+        support, group, _ = self.support_order()
+        NotificationTemplate.objects.create(
+            client=group.client, name='QA order created', event='order_created', channel='email',
+            subject='QA order created', body='{customer_name}|{payment_url}', days_before=0,
+        )
+        return support, group
+
+    def mark_legacy_checkout(self, group):
+        # Old nodes kept the same audit snapshots but did not mark the order for tracking.
+        ReservationGroup.objects.filter(pk=group.pk).update(arrangement_tracked=False)
+
+    def coach_acceptance(self, support, group):
+        coach_user = User.objects.create_user('cutover-support-coach')
+        profile = coach_user.userprofile
+        profile.is_coach = True
+        profile.save(update_fields=['is_coach'])
+        Coach.objects.filter(pk=support.pk).update(availability_status='passive', user=coach_user)
+        api = APIClient()
+        api.force_authenticate(coach_user)
+        return api, f'/api/admin/snowland/coach/confirm/{group.reservations.get().pk}/'
+
+    def assert_waiting_before_first_arrangement(self, group):
+        self.assertIsNone(group.payments.get().expires_at)
+        self.assertFalse(group.notification_deliveries.filter(template__event='order_created').exists())
+
+    def assert_first_arrangement_sends_once(self, group):
+        group.refresh_from_db()
+        deadline = group.payments.get().expires_at
+        self.assertIsNotNone(deadline)
+        with patch.dict(os.environ, {NOT_BEFORE_ENV: (timezone.now() - timedelta(hours=1)).isoformat()}):
+            for _ in range(2):
+                call_command('send_due_notification_emails', stdout=StringIO())
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, [group.booking_contact['email']])
+        delivery = group.notification_deliveries.exclude(payload__has_key='in_app_mirror_of').get(
+            template__event='order_created', template__channel='email',
+        )
+        self.assertEqual(delivery.status, 'sent')
+        self.assertIn('first_arranged_at_us', delivery.payload)
+        self.assertEqual(group.payments.get().expires_at, deadline)
+
+    def test_legacy_support_order_assigned_after_cutover_sends_when_coach_accepts(self):
+        support, group = self.legacy_mail_checkout()
+        self.mark_legacy_checkout(group)
+        coach, url = self.coach_acceptance(support, group)
+        response = self.assign(support.pk, group)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(group.reservations.get().status, 'pending_coach_confirmation')
+        self.assert_waiting_before_first_arrangement(group)
+        response = coach.post(url, {'action': 'accept'}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assert_first_arrangement_sends_once(group)
+
+    def test_legacy_support_order_already_waiting_for_coach_acceptance_sends(self):
+        support, group = self.legacy_mail_checkout()
+        coach, url = self.coach_acceptance(support, group)
+        response = self.assign(support.pk, group)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(group.reservations.get().status, 'pending_coach_confirmation')
+        self.mark_legacy_checkout(group)
+        self.assert_waiting_before_first_arrangement(group)
+        response = coach.post(url, {'action': 'accept'}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assert_first_arrangement_sends_once(group)
+
+    def test_legacy_support_order_sends_when_coach_rejects_and_replacement_is_assigned(self):
+        support, group = self.legacy_mail_checkout()
+        self.mark_legacy_checkout(group)
+        coach, url = self.coach_acceptance(support, group)
+        response = self.assign(support.pk, group)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assert_waiting_before_first_arrangement(group)
+        response = coach.post(url, {'action': 'reject'}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        reassigned = group.reservations.get()
+        self.assertEqual(reassigned.status, 'auto_assigned')
+        self.assertNotEqual(reassigned.preferred_coach_id, support.pk)
+        self.assert_first_arrangement_sends_once(group)
+
+    def test_legacy_support_order_edited_before_assignment_still_sends(self):
+        support, group = self.legacy_mail_checkout()
+        self.mark_legacy_checkout(group)
+        bookings = group.reservations.get().bookings.live().order_by('pk')
+        response = self.admin_client().put(f'/api/admin/snowland/orders/{group.pk}/', {
+            'action': 'save',
+            'booking_updates': [{
+                'booking_id': booking.pk, 'date': booking.date.isoformat(),
+                'start_time': '10:00', 'end_time': f'{10 + booking.end_time.hour - booking.start_time.hour:02d}:00',
+            } for booking in bookings],
+        }, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assert_waiting_before_first_arrangement(group)
+        response = self.assign(support.pk, group)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assert_first_arrangement_sends_once(group)
 
     def test_sync_without_a_payment_row_creates_it_and_sends_order_created(self):
         from unittest import mock

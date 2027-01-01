@@ -912,6 +912,9 @@ def apply_one(request, parsed, tolerance):
     if latest != payment.pk:
         raise ApplyRejected('not_latest', '這張訂單已有較新的付款紀錄，請重新預覽')
     before = payment_values(payment)
+    # Where this apply starts from; a clean revert uses it to hand the order back to the apply underneath.
+    base_state = {'payment_updated_at': payment.updated_at.isoformat(),
+                  'revision_version': _latest_revision_version(group)}
     differences = _differences(before, parsed['expected'])
     if differences:
         raise ApplyRejected('changed_since_preview', '預覽後付款資料已被修改：' + '；'.join(differences))
@@ -969,12 +972,13 @@ def apply_one(request, parsed, tolerance):
         'applied_by': request.user.get_username(),
         'bank_row': row.row_number, 'bank_date': row.bank_date.isoformat(), 'amount': row.amount,
         'tier': tier, 'flags': sorted(all_flags),
-        'before': before, 'after': after,
+        'before': before, 'after': after, 'base': base_state,
         'reverted_at': None, 'reverted_by_id': None, 'reverted_by': None,
     }
     payload = payment_data(payment)
     revision = record_order_revision(group, user=request.user, change_type='modify',
                                      reason=f'銀行對帳套用（銀行檔第 {row.row_number} 列，{tier}）')
+    entry['revision_version'] = revision.version
     if status_changed:
         entry['status_revert'] = {
             'revision_version': revision.version,
@@ -1030,11 +1034,37 @@ def apply_rows(request, items, tolerance):
     return results
 
 
+def _latest_revision_version(group):
+    return OrderRevision.all_objects.filter(group=group).order_by('-version').values_list('version', flat=True).first()
+
+
+def _restamp_underneath(entries, reverted, updated_at, revision_version):
+    """Move the apply directly underneath ``reverted`` onto the state this revert just produced.
+
+    Only the entry whose resulting payment timestamp *and* order version are exactly where ``reverted`` started
+    matches, so any other write between the two applies leaves the older one blocked.
+    """
+    base_state = reverted.get('base')
+    result = []
+    for item in entries:
+        if (base_state and not item.get('reverted_at')
+                and item.get('payment_updated_at') == base_state['payment_updated_at']
+                and item.get('revision_version') == base_state['revision_version']):
+            item = {**item, 'payment_updated_at': updated_at, 'revision_version': revision_version, 'restamped': True}
+            if 'status_revert' in item:
+                item['status_revert'] = {**item['status_revert'], 'revision_version': revision_version}
+        result.append(item)
+    return result
+
+
 def settlement_values(payload):
     return {key: payload[key] for key in SETTLEMENT_KEYS if key in payload}
 
 
 def status_revert_blocker(payment, entry):
+    # A restamped entry had a later apply undone on top of it; an order edit since then blocks even a date-only one.
+    if entry.get('restamped') and payment.latest_revision_version != entry['revision_version']:
+        return '套用後訂單已有後續異動，請人工核對'
     if entry['before']['status'] == entry['after']['status']:
         return ''
     guard = entry.get('status_revert')
@@ -1089,6 +1119,8 @@ def revert_entry(request, payment_id, entry_id):
     if blocked:
         return 409, {'detail': blocked, 'code': 'unsafe_to_revert'}
     before = entry['before']
+    # Order edits made after this apply do not block a date-only revert, but must keep blocking older applies.
+    untouched = entry.get('revision_version') == _latest_revision_version(group)
     try:
         with transaction.atomic():
             payload = payment_data(payment).copy()
@@ -1111,8 +1143,15 @@ def revert_entry(request, payment_id, entry_id):
                 {**item, **stamp} if item.get('id') == entry_id else item for item in reconcile_entries(payment)
             ]}
             payment.save(update_fields=fields)
-            record_order_revision(group, user=request.user, change_type='modify',
-                                  reason=f'銀行對帳還原（銀行檔第 {entry.get("bank_row")} 列）')
+            revision = record_order_revision(group, user=request.user, change_type='modify',
+                                             reason=f'銀行對帳還原（銀行檔第 {entry.get("bank_row")} 列）')
+            if untouched:
+                updated_at = timezone.now()
+                entries = _restamp_underneath(reconcile_entries(payment), entry, updated_at.isoformat(),
+                                              revision.version)
+                Payment.objects.filter(pk=payment.pk).update(
+                    DataJSON={**payment.DataJSON, 'bank_reconcile': entries}, updated_at=updated_at,
+                )
     except ApplyRejected as exc:
         return 409, {'detail': f'付款狀態無法還原：{exc.detail}', 'code': exc.code}
     return 200, {'status': 'reverted', 'entry_id': entry_id, 'restored': payment_values(payment), 'notes': []}
