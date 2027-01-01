@@ -19,7 +19,7 @@ from rest_framework_simplejwt.tokens import AccessToken
 
 from API import frontend_cli_publish as cli
 from API import frontend_publish as publish
-from API.tests_frontend_publish import html
+from API.tests_frontend_publish import PHOTO_OBJECTS, html
 from Client.models import Client, FrontendDeployment, FrontendRelease
 
 
@@ -70,6 +70,19 @@ class FrontendCliPublishTests(TransactionTestCase):
     def assert_no_release_objects(self):
         self.assertFalse(FrontendRelease.objects.exists())
         self.assertFalse(any(path.is_file() for path in Path(self.storage.location).rglob('*')))
+
+    def test_zip_publish_rejects_both_photo_prefixes(self):
+        for photo in PHOTO_OBJECTS:
+            directory = photo.split('/')[0].upper() + '/'
+            for entry in ((photo, b'wrong photo'), (directory, b'')):
+                with self.subTest(path=entry[0]):
+                    response = self.upload(body=archive_bytes([('index.html', html()), entry]))
+                    self.assertEqual(response.status_code, 400, response.data)
+                    self.assertIn('受保護的照片路徑', response.json()['detail'])
+                    self.assertIn('請移除 article-images/ 和 coach-photos/', response.json()['detail'])
+                    self.assert_no_release_objects()
+                    self.assertFalse(FrontendDeployment.objects.exists())
+        self.start.assert_not_called()
 
     def test_bearer_required_for_upload_and_lookup(self):
         for auth in ({}, {'HTTP_AUTHORIZATION': 'Bearer ' + secrets.token_hex(32)},

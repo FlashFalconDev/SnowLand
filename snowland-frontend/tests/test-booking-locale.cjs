@@ -3,7 +3,7 @@ const root=path.resolve(__dirname,'..'),req=Module.createRequire(path.join(root,
 const source=ts.createSourceFile('booking.tsx',fs.readFileSync(path.join(root,'src/pages/BookingFlowPage.tsx'),'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX)
 const declarations=source.statements.filter(n=>ts.isVariableStatement(n)||ts.isFunctionDeclaration(n)&&['Step1ServiceSelection','Step2SkiConfiguration','Step3Confirmation','Step4Complete'].includes(n.name?.text)).map(n=>n.getText(source)).join('\n')
 const utils={exports:{}}
-for(const file of ['cartService','settlementPreview'])vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(root,'src/utils/'+file+'.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,utils)
+for(const file of ['cartService','settlementPreview','staffLinkCourseName'])vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(root,'src/utils/'+file+'.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,utils)
 for(const language of ['en','ja']){
  const locale=require('./helpers/site-locale-harness.cjs')(React,language),selected=[]
  const ctx=vm.createContext({React,...utils.exports,useSiteLocale:locale.useSiteLocale,useEffect(){},useNavigate:()=>()=>{},useSiteLink:s=>'/snowland'+s,Check:()=>null,Plus:()=>null,Pencil:()=>null,Trash2:()=>null,MapPin:()=>null,Calendar:()=>null,Users:()=>null,Languages:()=>null,User:()=>null,Package:()=>null,Clock:()=>null,CheckoutPolicyConsent:()=>null,DateStatusLegend:()=>null,CurrencySelection:()=>null,SettlementSummary:()=>null,settlementAmount:()=> 'JPY ¥ 4,500'})

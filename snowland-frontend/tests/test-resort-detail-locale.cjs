@@ -1,5 +1,6 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),Module=require('node:module');
 const root=path.resolve(__dirname,'..'),req=Module.createRequire(path.join(root,'package.json')),React=req('react'),ts=req('typescript'),{renderToStaticMarkup}=req('react-dom/server');
+const cmsHtml = require('./helpers/public-cms-html-harness.cjs');
 const contentCtx=vm.createContext({exports:{},require:()=>({})});
 vm.runInContext(ts.transpileModule(fs.readFileSync(path.join(root,'src/hooks/useSiteContent.js'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,contentCtx);
 function find(node,p){if(!node||typeof node!=='object')return null;if(p(node))return node;for(const child of React.Children.toArray(node.props?.children)){const found=find(child,p);if(found)return found;}return null;}
@@ -9,8 +10,9 @@ function setup(name,language,overrides={}){
  const pricing={currency:'NT$',season_label:'QA原季名',columns:['full','half'],column_labels:{full:'全天',half:'半天'},plans:{regular:{period:'原期間',rows:[{label:'原價格級距',full:9000,half:5000}]},discount:{period:'優惠原期間',rows:[{label:'原價格級距',full:8000,half:4000}]}},fee_notes:['原自訂費用說明'],promotions:[],addons:[]};
  const details=[{external_id:'kamui',title:'原雪場',summary:'原介紹',metadata:{resort:{tabs:[{slug:'rental',title:'租借雪具',html:'<p>原CMS租借內容</p>'}],slopes:[],tags:[],description:'原介紹'}}}];
  const source=fs.readFileSync(path.join(root,`src/pages/site/${name}.jsx`),'utf8').replaceAll('import.meta.env.BASE_URL','"/"');
- const scope={exports:{},require(key){
+ const scope={exports:{},document:cmsHtml.document,require(key){
   if(key==='react')return hooks;
+  if(key.includes('guideArticleHtml'))return cmsHtml.guideArticleHtml;
   if(key.includes('contexts/SiteLocale'))return require('./helpers/site-locale-harness.cjs')(hooks,language);
   if(/PublicPricePreview/.test(key))return require('./helpers/public-display-harness.cjs')(key.split('/').pop(),hooks,language);
   if(key==='react-router-dom')return{useParams:()=>({resort:overrides.resort??'kamui',section:overrides.normal?undefined:'price'}),useNavigate:()=> (...args)=>navigate.push(args),useLocation:()=>({state:overrides.locationState??null}),Link:p=>React.createElement('a',{href:p.to},p.children)};
@@ -63,6 +65,18 @@ for(const [language,resortName,message] of [
  }
 }
 console.log('PASS resort direct entry: localized unlisted details, current price links, booking, and dedicated API errors');
+{
+ const resort = setup('ResortCoursePage', 'zh-Hant', { details: [{
+  external_id: 'kamui', title: 'QA 雪場', metadata: { resort: {
+   tabs: [{ slug: 'rental', title: 'QA 租借', html: cmsHtml.fixture }],
+  } },
+ }] })
+ const tab = find(resort.render(), node => node.type === 'button' && node.props.children?.[0] === 'QA 租借')
+ assert.ok(tab)
+ tab.props.onClick()
+ cmsHtml.assertPublicCmsHtml(renderToStaticMarkup(resort.render()), '.legacy-tab-content')
+ console.log('PASS resort CMS preserves public content and removes disallowed markup')
+}
 for(const name of ['ResortCoursePage','TomamuCoursePage'])for(const language of ['en','ja']){
  const app=setup(name,language),tree=app.render();let html=renderToStaticMarkup(tree);
  assert.ok(html.includes(language==='en'?'Discount period':'割引期間'));

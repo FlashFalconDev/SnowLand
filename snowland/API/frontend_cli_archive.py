@@ -46,6 +46,8 @@ def validate_entries(entries, prefix):
     protected_roots = {path.rstrip('/') for path in publish.PROTECTED}
     for entry in entries:
         path = entry.orig_filename.removesuffix('/') if entry.is_dir() else entry.orig_filename
+        if (path + '/').casefold().startswith(publish.PHOTO_PREFIXES):
+            raise publish.PublishError('ZIP 含受保護的照片路徑。請移除 article-images/ 和 coach-photos/ 資料夾後再發布。')
         mode = stat.S_IFMT(entry.external_attr >> 16)
         expected_mode = stat.S_IFDIR if entry.is_dir() else stat.S_IFREG
         if (not publish.valid_path(path, prefix) or path.casefold() in protected_roots
