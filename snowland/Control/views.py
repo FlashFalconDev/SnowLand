@@ -2536,15 +2536,33 @@ def coach_confirm_course(request, Client_Info=None):
         elif action == 'reject':
             # 教練拒絕課程，記錄拒絕的教練並重新排課
             print(f"教練 {coach.name} 拒絕預約 {reservation_id}")
-            
+
+            from API.split_coach_substitution import return_declined_substitution
+            from booking.operations import sync_group_payment_window
+
+            with transaction.atomic():
+                reservation = Reservation.objects.live().select_for_update().get(pk=reservation_id)
+                if reservation.preferred_coach_id != coach.pk:
+                    return JsonResponse({'success': False, 'message': '此預約不屬於您'})
+                if reservation.status != 'pending_coach_confirmation':
+                    return JsonResponse({'success': False, 'message': '此預約不是等待確認狀態'})
+                if return_declined_substitution(reservation, coach):
+                    reservation.rejected_coaches.add(coach)
+                    sync_group_payment_window(reservation.group)
+                    return JsonResponse({
+                        'success': True,
+                        'message': '已拒絕，請由行政改派其他代班教練',
+                        'new_status': reservation.get_status_display(),
+                    })
+
             # 1. 將該教練添加到拒絕列表
             reservation.rejected_coaches.add(coach)
-            
+
             # 2. 重置為待排課狀態
             reservation.status = 'created'  # 創建預約（待排課）
             reservation.preferred_coach = None  # 清除教練指派
             reservation.save()
-            
+
             # 3. 清除相關 booking 的排程狀態
             for booking in reservation.bookings.live().all():
                 booking.is_scheduled = False

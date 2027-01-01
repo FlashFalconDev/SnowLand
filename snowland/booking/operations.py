@@ -293,6 +293,7 @@ def order_snapshot(group):
 def record_order_revision(
     group, user=None, change_type='modify', reason='', previous_total=None, *, test_override_reasons=(),
     import_metadata=None, adjustment_details=None, displaced_reservation_ids=(), completed_reservation_id=None,
+    coach_substitution=None,
 ):
     if group.is_deleted:
         raise ValueError('封存訂單不能新增版本')
@@ -303,6 +304,10 @@ def record_order_revision(
         snapshot['displaced_reservation_ids'] = sorted(displaced_reservation_ids)
     if adjustment_details:
         snapshot['adjustment_details'] = adjustment_details
+    if coach_substitution:
+        snapshot['coach_substitution'] = {
+            **coach_substitution, 'actor_id': user.pk, 'recorded_at': timezone.now().isoformat(),
+        }
     if completed_reservation_id is not None:
         snapshot['completed_reservation_id'] = completed_reservation_id
     current_total = sum(item['payable'] for item in snapshot['reservations'] if item.get('status') not in {'deleted', 'cancelled'})
