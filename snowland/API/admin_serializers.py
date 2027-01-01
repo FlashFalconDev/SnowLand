@@ -40,8 +40,10 @@ from booking.assessment import (
 from booking.coach_pre_course_summary import COACH_SUMMARY_LOCATION, summary_settings, validate_summary_fields
 from booking.legal_documents import INSURANCE_NOTICE_LOCATION_KEY, WAIVER_LOCATION_KEY, versioned_insurance_notice_metadata, versioned_waiver_metadata
 from booking.marketing_source import display_marketing_source
-from booking.operations import UNREJECTED_TRANSFER_REPORT, evaluation_end_block_reason, evaluation_start_block_reason
-from booking.schedule_publication import TAIPEI
+from booking.course_timing import course_timezone, course_timezone_settings
+from booking.operations import (
+    UNREJECTED_TRANSFER_REPORT, course_completion_available_at, evaluation_end_block_reason, evaluation_start_block_reason,
+)
 from booking.insurance_identity import (
     ID_REQUIRED, identity_changes_locked, identity_deductions, identity_version,
     insurance_id_ready, insurance_id_type_for_display, insurance_id_valid, mask_id_number, normalize_id_number,
@@ -1981,7 +1983,11 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         include_negotiation = can_view_resort_negotiation(self.context)
         scope = _hidden_backfill_scope(self.context, obj)
         revisions = obj.revisions.all()
-        if not is_detail:
+        if is_detail:
+            revisions = revisions.select_related('created_by')
+            if include_negotiation:
+                revisions = revisions.select_related('amendment')
+        else:
             revisions = revisions[:20]
         return [
             {
@@ -2053,12 +2059,34 @@ class OrderAdminSerializer(serializers.ModelSerializer):
         return values
 
     def get_reservations(self, obj):
+        from booking.split_history import was_manually_split
+        from .split_coach_substitution import (
+            awaiting_assignment, coach_account_disabled, latest_substitution, original_designation, substitution_block_reason,
+            substitution_cohorts, substitution_history, waiting_substitution_notices,
+        )
+        from booking.scheduler import bookings_overlap
+
         items = []
         candidate_coaches = self.context.get('candidate_coaches')
+        split = self.context.get('can_edit_scheduling') and was_manually_split(obj)
+        history = substitution_history(obj) if split else []
+        substitution_candidates = None
         import_assignments = None
         scope = _hidden_backfill_scope(self.context, obj)
-        for r in sorted(_live_order_reservations(obj), key=lambda reservation: reservation.pk):
-            bookings = list(r.bookings.live().select_related('course_template'))
+        includes_completion = self.context.get('can_edit_scheduling')
+        places = course_timezone_settings(obj.client_id) if includes_completion else None
+        paid = includes_completion and self.get_payment_status(obj) == 'paid'
+        reservations = sorted(_live_order_reservations(obj), key=lambda reservation: reservation.pk)
+        bookings_by_id = {r.pk: list(r.bookings.live().select_related('course_template')) for r in reservations}
+        cohorts = substitution_cohorts(reservations, bookings_by_id) if split else {}
+        blockers = {r.pk: substitution_block_reason(r, bookings_by_id[r.pk]) for r in reservations} if split else {}
+        is_detail = self.context.get('order_detail')
+        waiting_ids = {
+            pk for payload in waiting_substitution_notices(obj).values_list('payload', flat=True)
+            for pk in payload['substitution_notice']['reservation_ids']
+        } if is_detail else set()
+        for r in reservations:
+            bookings = bookings_by_id[r.pk]
             hide_split = is_backfilled(scope, r.pk, [booking.pk for booking in bookings])
             item = {
                 'id': r.id,
@@ -2104,13 +2132,55 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                     } for b in bookings
                 ],
             }
+            if is_detail:
+                item['customer_notice_waiting'] = r.pk in waiting_ids
+            if includes_completion:
+                available_at = course_completion_available_at(r, bookings, paid, course_timezone(r, places))
+                item['completion_available_at'] = available_at.isoformat() if available_at is not None else None
             if candidate_coaches is not None:
-                item.update(self.get_coach_candidates(r, bookings, candidate_coaches))
-                if (r.is_preferred_coach and r.preferred_coach_id
+                coaches = candidate_coaches
+                released_cohort = ()
+                designated_coach = r.preferred_coach
+                if split:
+                    cohort = cohorts[r.pk]
+                    blocked = blockers[r.pk]
+                    if not blocked and len(cohort) > 1:
+                        if any(blockers[pk] for pk in cohort):
+                            blocked = '同一原組同日的其他課程無法改派，請先核對該組狀態。'
+                        elif bookings_overlap([lesson for pk in cohort for lesson in bookings_by_id[pk]]):
+                            blocked = '同日課程時段重疊，無法由同一位代班教練授課。'
+                    prior = latest_substitution(history, r, bookings)
+                    original_id, original_name = original_designation(r, prior)
+                    item['split_coach_substitution'] = {
+                        'allowed': not blocked,
+                        'reason': blocked,
+                        'reservation_ids': list(cohort),
+                        'can_keep_coach': awaiting_assignment(r),
+                        'original_designated_coach_id': original_id,
+                        'original_designated_coach_name': original_name,
+                        'is_substitute': bool(prior and r.preferred_coach_id and original_id != r.preferred_coach_id
+                                              and (prior['replacement_coach_id'] == r.preferred_coach_id
+                                                   or (awaiting_assignment(r) and prior['previous_coach_id'] == r.preferred_coach_id))),
+                    }
+                    if awaiting_assignment(r) and original_id != r.preferred_coach_id:
+                        designated_coach = Coach.objects.filter(pk=original_id, client_id=obj.client_id).first()
+                    if not blocked:
+                        if substitution_candidates is None:
+                            substitution_candidates = [coach for coach in candidate_coaches.select_related('user')
+                                                       if not coach_account_disabled(coach)]
+                        coaches = substitution_candidates
+                        released_cohort = cohort if len(cohort) > 1 else ()
+                if released_cohort:
+                    item.update(self.get_coach_candidates(r, bookings, coaches, released_cohort=released_cohort))
+                else:
+                    item.update(self.get_coach_candidates(r, bookings, coaches))
+                if (r.is_preferred_coach and designated_coach
                         and r.status in ('auto_assignment_failed', 'manual_assignment_needed')):
-                    item['designated_coach_check'] = self.get_designated_coach_check(r, bookings)
+                    item['designated_coach_check'] = self.get_designated_coach_check(
+                        r, bookings, designated_coach, released_cohort=released_cohort,
+                    )
                     item['can_restore_designated_coach'] = (
-                        r.preferred_coach.client_id == obj.client_id and designated_restore_eligible(r, bookings)
+                        designated_coach.client_id == obj.client_id and designated_restore_eligible(r, bookings)
                     )
                 if is_unassigned_designation(r):
                     if import_assignments is None:
@@ -2126,15 +2196,25 @@ class OrderAdminSerializer(serializers.ModelSerializer):
                         }
                         item['can_restore_designated_coach'] = bool(coach) and designated_restore_eligible(r, bookings)
             items.append(item)
+        if split and candidate_coaches is not None:
+            by_id = {item['id']: item for item in items}
+            for cohort in set(cohorts.values()):
+                if len(cohort) < 2 or not all(by_id[pk]['split_coach_substitution']['allowed'] for pk in cohort):
+                    continue
+                options = {pk: {coach['id']: coach for coach in by_id[pk]['available_coaches'] or ()} for pk in cohort}
+                common = set.intersection(*(set(options[pk]) for pk in cohort))
+                common.difference_update(r.preferred_coach_id for r in reservations
+                                         if r.pk in cohort and not awaiting_assignment(r))
+                for pk in cohort:
+                    by_id[pk]['available_coaches'] = [coach for coach in options[pk].values() if coach['id'] in common]
         return items
 
-    def get_designated_coach_check(self, reservation, bookings):
+    def get_designated_coach_check(self, reservation, bookings, coach, *, released_cohort=()):
         """Explain, read-only, why the customer's designated coach cannot take this group now."""
         try:
             from .order_scheduling import manual_assignment_details
 
-            coach = reservation.preferred_coach
-            candidate = designated_coach_assignment(reservation, bookings, coach)
+            candidate = designated_coach_assignment(reservation, bookings, coach, released_cohort=released_cohort)
             return {
                 'status': 'ok', 'coach_id': coach.pk, 'coach_name': coach.name or f'教練 #{coach.pk}',
                 'reason_codes': candidate.reason_codes,
@@ -2144,7 +2224,7 @@ class OrderAdminSerializer(serializers.ModelSerializer):
             logger.warning('Designated coach check failed for reservation %s (%s)', reservation.pk, type(exc).__name__)
             return {'status': 'error'}
 
-    def get_coach_candidates(self, reservation, bookings, coaches):
+    def get_coach_candidates(self, reservation, bookings, coaches, *, released_cohort=()):
         try:
             from booking.scheduler import check_manual_assignment, manual_assignment_occupancy
             from .order_scheduling import manual_assignment_details
@@ -2152,11 +2232,12 @@ class OrderAdminSerializer(serializers.ModelSerializer):
             slots = [(booking.date, booking.start_time, booking.end_time) for booking in bookings]
             busy = manual_assignment_occupancy(
                 {coach.pk for coach in coaches}, {date for date, _, _ in slots},
-                hold_client_id=reservation.group.client_id,
+                hold_client_id=reservation.group.client_id, released_reservations=released_cohort,
             )
             available = []
             unavailable = []
-            for candidate in check_manual_assignment(reservation, bookings, coaches, busy, slots=slots):
+            for candidate in check_manual_assignment(reservation, bookings, coaches, busy, slots=slots,
+                                                     origin_released_reservations=released_cohort):
                 coach = candidate.coach
                 item = {'id': coach.pk, 'name': coach.name or f'教練 #{coach.pk}'}
                 if candidate.reason_codes:
@@ -2239,12 +2320,26 @@ def console_adjustment_details(revision, include_negotiation):
 
 
 def console_revision_snapshot(revision, include_negotiation=False, backfill_scope=None):
+    from .original_equipment_coverage import AUDIT
+
     snapshot = mask_snapshot(
         {key: value for key, value in revision.snapshot.items() if key not in IMPORT_AUDIT_FIELDS},
         backfill_scope,
     )
     if console_adjustment_details(revision, include_negotiation) is None:
         snapshot.pop('adjustment_details', None)
+    if substitution := snapshot.get('coach_substitution'):
+        actor = revision.created_by
+        snapshot['coach_substitution'] = {
+            **substitution, 'actor_name': (actor.get_full_name() or actor.get_username()) if actor else None,
+        }
+    snapshot.pop(AUDIT, None)
+    if include_negotiation:
+        amendment = getattr(revision, 'amendment', None)
+        evidence = (amendment.before_snapshot or {}).get(AUDIT) if amendment else None
+        if evidence:
+            snapshot[AUDIT] = [{'booking_id': entry['booking_id'], 'reference': entry['reference'],
+                                'reason': entry['reason']} for entry in evidence]
     return snapshot
 
 
@@ -2369,16 +2464,23 @@ class NotificationDeliveryAdminSerializer(serializers.ModelSerializer):
     order_number = serializers.CharField(source='group.order_number', read_only=True, default='')
     manual = serializers.SerializerMethodField()
     local_test = serializers.SerializerMethodField()
+    waiting_for_coach = serializers.SerializerMethodField()
 
     class Meta:
         model = NotificationDelivery
-        fields = ['id', 'template_name', 'order_number', 'recipient', 'channel', 'email_synced', 'manual', 'local_test', 'scheduled_at', 'sent_at', 'status', 'error_message', 'created_at']
+        fields = ['id', 'template_name', 'order_number', 'recipient', 'channel', 'email_synced', 'manual', 'local_test',
+                  'waiting_for_coach', 'scheduled_at', 'sent_at', 'status', 'error_message', 'created_at']
 
     def get_local_test(self, instance):
         return bool(isinstance(instance.payload, dict) and instance.payload.get('local_test'))
 
     def get_manual(self, instance):
         return instance.template.event == 'manual'
+
+    def get_waiting_for_coach(self, instance):
+        notice = instance.payload.get('substitution_notice') if isinstance(instance.payload, dict) else None
+        return (instance.status == 'sending' and isinstance(notice, dict)
+                and notice.get('waiting_for_acceptance') is True)
 
     def get_channel(self, instance):
         payload = instance.payload if isinstance(instance.payload, dict) else {}
@@ -2604,7 +2706,9 @@ class InsuranceRecordAdminSerializer(serializers.ModelSerializer):
         return ''
 
     def get_can_remind(self, obj):
-        return bool(self._insurance_access()['can_process'] and obj.reservation.status not in {'cancelled','deleted'})
+        return bool(self._insurance_access()['can_process'] and (
+            obj.reservation.status not in {'cancelled', 'deleted'} or self.get_course_dates(obj)
+        ))
 
 
 class InsuranceRecordDetailAdminSerializer(InsuranceRecordAdminSerializer):
@@ -2937,9 +3041,10 @@ class CoachCourseEvaluationSerializer(CourseEvaluationAdminSerializer):
         # The lesson endpoint checks timing under the reservation lock.
         if not self.context.get('allow_unconfirmed_assessment'):
             booking = self.instance.booking
-            now = timezone.localtime(timezone=TAIPEI)
-            reason = evaluation_start_block_reason(booking, now) or evaluation_end_block_reason(
-                booking.reservation.bookings.live(), now,
+            now = timezone.now()
+            course_zone = course_timezone(booking.reservation)
+            reason = evaluation_start_block_reason(booking, now, course_zone) or evaluation_end_block_reason(
+                booking.reservation.bookings.live(), now, course_zone,
             )
             if reason:
                 raise serializers.ValidationError({'msg': reason})
@@ -3039,6 +3144,11 @@ class StaffIncentiveRuleAdminSerializer(serializers.ModelSerializer):
 
 
 class PayrollLineAdminSerializer(serializers.ModelSerializer):
+    metadata = serializers.SerializerMethodField()
+
+    def get_metadata(self, line):
+        return {key: value for key, value in line.metadata.items() if key not in ('charge_key', 'charge_order_id', 'payroll_source')}
+
     class Meta:
         model = PayrollLine
         fields = ['id', 'booking', 'line_type', 'description', 'quantity', 'unit_amount', 'total_amount', 'metadata']

@@ -99,6 +99,36 @@ class TransferFixture(StaffHoldFixture):
 
 
 class DesignatedCoachTransferTests(TransferFixture, TestCase):
+    def test_checkout_transfer_keeps_the_existing_charge_and_pays_the_replacement_once(self):
+        from Coach.models import CoachPayRule
+        from Coach.payroll import calculate_payroll_statement, discipline_for
+        from booking.one_time_charges import seed_allocations, store_allocations
+
+        Payment.objects.create(reservation_group=self.original.group, user=self.old_member, status='paid')
+        Reservation.objects.filter(pk=self.original.pk).update(coach_fee=1000)
+        self.original.refresh_from_db()
+        lessons = list(self.original.bookings.order_by('date'))
+        for booking in lessons:
+            booking.fee_snapshot = {**booking.fee_snapshot, 'coach': 500}
+            booking.save(update_fields=['fee_snapshot'])
+        store_allocations(lessons, seed_allocations(self.original, lessons))
+        before = [booking.one_time_charge_allocations for booking in lessons]
+        for coach in (self.scheduled_coach, self.replacement):
+            CoachPayRule.objects.create(coach=coach, discipline=discipline_for(lessons[0]), course_type=self.kind,
+                                        hourly_rate=1000, specified_fee=500)
+
+        result = self.checkout()
+        self.assertEqual(result.status_code, 200, result.data)
+        self.original.refresh_from_db()
+        self.assertEqual(self.original.preferred_coach_id, self.replacement.pk)
+        self.assertEqual(list(self.original.bookings.order_by('date').values_list('one_time_charge_allocations', flat=True)),
+                         before)
+        Reservation.objects.filter(pk=self.original.pk).update(status='completed')
+        awards = [calculate_payroll_statement(coach=coach, campus=self.campus, period_start=self.day,
+                                             period_end=self.next_day).specified_fees
+                  for coach in (self.scheduled_coach, self.replacement)]
+        self.assertEqual(awards, [0, 500])
+
     def test_picker_and_checkout_move_the_entire_group_with_financial_fields_untouched(self):
         payment = Payment.objects.create(reservation_group=self.original.group, user=self.old_member, status='paid')
         old_payment = Payment.objects.filter(pk=payment.pk).values().get()

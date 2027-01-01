@@ -58,14 +58,14 @@ function PayrollSummary({ label, totals }: { label: string; totals: CoursePayrol
             <dt className="text-sm font-medium text-gray-900 dark:text-white">{label}</dt>
             <dd className="mt-1 text-sm text-gray-600 dark:text-gray-300">{hoursFormat.format(totals.hours)} 小時</dd>
             <dd className="mt-1 text-xs text-gray-600 dark:text-gray-300">
-              指定費 {totals.specified_count} 堂 · NT$ {amountFormat.format(totals.specified_amount)}
+              指定費 {totals.specified_count} 筆 · NT$ {amountFormat.format(totals.specified_amount)}
             </dd>
           </div>
         ))}
       </dl>
       {totals.unresolved_specified_count > 0 && (
         <p className="mt-3 text-xs text-amber-700 dark:text-amber-300">
-          {totals.unresolved_specified_count} 組的指定費缺少可用的計薪規則，請向行政確認。
+          {totals.unresolved_specified_count} 筆指定費待確認，請向行政核對計薪規則。
         </p>
       )}
     </section>

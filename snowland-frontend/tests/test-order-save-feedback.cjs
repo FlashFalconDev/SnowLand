@@ -46,12 +46,14 @@ for(const status of ['created','completed','cancelled','deleted']){
 vm.runInContext(ts.transpileModule('exports.specifiedCoachHelp=()=>('+specifiedCoachHelp.getText(ast)+')',{
  compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS},
 }).outputText,ctx)
-ctx.isStudentSpecifiedCoach=true;ctx.editing=false
+ctx.isStudentSpecifiedCoach=true;ctx.editing=false;ctx.substitution=undefined
 assert.equal(renderToStaticMarkup(ctx.exports.specifiedCoachHelp()),'')
 ctx.canChangeCourse=true
 assert.match(renderToStaticMarkup(ctx.exports.specifiedCoachHelp()),/修改課程／人數與差額.*不指定.*修改排課.*新教練/)
 ctx.editing=true
 assert.match(renderToStaticMarkup(ctx.exports.specifiedCoachHelp()),/先結束排課編輯/)
+ctx.substitution={allowed:false,reason:'原教練仍在職'}
+assert.equal(renderToStaticMarkup(ctx.exports.specifiedCoachHelp()),'')
 ctx.selectedCoachMissing=true;ctx.selectedCoachId=5;ctx.r={preferred_coach_id:null,preferred_coach:null}
 vm.runInContext(ts.transpileModule('exports.missing=()=>('+missingCoach.getText(ast)+')',{compilerOptions:{jsx:ts.JsxEmit.React,module:ts.ModuleKind.CommonJS}}).outputText,ctx)
 assert.ok(renderToStaticMarkup(ctx.exports.missing()).includes('所選教練已不可排，請重新選擇'),'Do not label an unsaved rejected coach as the currently assigned coach')
@@ -62,7 +64,7 @@ for(const [status,eligible] of [['created',true],['manual_assignment_needed',tru
  assert.equal(ctx.exports.retryable,eligible ?? (status==='created'))
 }
 const disabled=scheduleButton.openingElement.attributes.properties.find(prop=>prop.name?.text==='disabled').initializer.expression
-ctx.saveMutation={isPending:false};ctx.hasOrderChanges=false;ctx.invalidBooking=null;ctx.canScheduleUnassigned=true
+ctx.saveMutation={isPending:false};ctx.substitutionMutation={isPending:false};ctx.hasOrderChanges=false;ctx.invalidBooking=null;ctx.canScheduleUnassigned=true
 ctx.requiresJpyReceipt=false;ctx.jpyReceiptConfirmed=false
 ctx.postingDateError=''
 vm.runInContext('exports.disabled='+disabled.getText(ast),ctx);assert.equal(ctx.exports.disabled,false,'An unassigned saved course can be scheduled without a fake edit')

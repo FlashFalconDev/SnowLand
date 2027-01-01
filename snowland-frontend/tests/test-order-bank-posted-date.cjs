@@ -37,11 +37,15 @@ const updateCall = find(declaration(drawer, 'saveMutation'),
 run(`exports.taipeiDate = ${declaration(ast, 'taipeiDate').initializer.getText(ast)}`)
 assert.equal(ctx.exports.taipeiDate.format(new Date('2026-01-01T16:00:00Z')), '2026-01-02')
 
-function render(mode, draft, { saved = null, status = 'paid', editing = true, previous = 'pending', hasCoachChanges = false, rejectTransfer = false } = {}) {
+function render(mode, draft, {
+  saved = null, status = 'paid', editing = true, previous = 'pending', hasCoachChanges = false,
+  rejectTransfer = false, substituting = false,
+} = {}) {
   Object.assign(ctx, {
     order: { payment_status: previous, bank_posted_date: saved, manual_payment_posting_date_mode: mode },
     bankPostedDate: draft, paymentStatus: status, editing, rejectTransfer, canReconcile: true, sharedPaymentHeld: false,
-    todayInTaipei: '2026-01-02', saveMutation: { isPending: false }, setBankPostedDate() {},
+    todayInTaipei: '2026-01-02', saveMutation: { isPending: false },
+    substitutionMutation: { isPending: substituting }, setBankPostedDate() {},
     hasBookingChanges: false, hasCoachChanges, invalidBooking: false, canScheduleUnassigned: false,
     requiresJpyReceipt: false, jpyReceiptConfirmed: false, action: 'save', updates: [], bookingUpdates: [],
   })
@@ -78,6 +82,10 @@ assert.equal(result.schedule.props.disabled, false)
 assert.doesNotMatch(result.html, /role="alert"|required=""/)
 assert.equal(result.payload.payment_status, undefined)
 assert.equal(result.payload.bank_posted_date, undefined)
+
+result = render('required', '', { previous: 'paid', hasCoachChanges: true, substituting: true })
+assert.equal(result.save.props.disabled, true)
+assert.equal(result.schedule.props.disabled, true)
 
 result = render('required', '2026-01-02', { previous: 'paid' })
 assert.equal(result.save.props.disabled, false)

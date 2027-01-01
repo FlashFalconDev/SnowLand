@@ -11,6 +11,7 @@ from django.shortcuts import get_object_or_404
 
 from Resorts.models import OperatingPolicy, PaymentAccount
 
+from .course_timing import course_timezone, lesson_ends_at, lesson_starts_at
 from .models import (
     Booking, CancellationRequest, CourseEvaluation, NotificationDelivery, OrderAmendment, OrderLoyalty, OrderRevision, Payment,
     Reservation, ReservationGroup, SharedCourseClass,
@@ -52,7 +53,7 @@ def coach_course_reservations(tenant, actor):
     )
 
 
-def course_completion_block_reason(reservation, bookings, paid, now):
+def _course_completion_requirements(reservation, bookings, paid):
     if reservation.status in ('cancelled', 'deleted'):
         return '此課程已取消，無法確認完課'
     if reservation.status not in COURSE_COMPLETION_STATUSES:
@@ -61,24 +62,37 @@ def course_completion_block_reason(reservation, bookings, paid, now):
         return '付款尚未確認，不能標記完課'
     if not reservation.preferred_coach_id or not bookings or any(not booking.is_scheduled for booking in bookings):
         return '請先排定教練及所有課程時段'
-    if any((booking.date, booking.end_time) > (now.date(), now.time()) for booking in bookings):
+    return ''
+
+
+def course_completion_available_at(reservation, bookings, paid, course_zone):
+    if _course_completion_requirements(reservation, bookings, paid):
+        return None
+    return max(lesson_ends_at(booking, course_zone) for booking in bookings)
+
+
+def course_completion_block_reason(reservation, bookings, paid, now, course_zone):
+    reason = _course_completion_requirements(reservation, bookings, paid)
+    if reason:
+        return reason
+    if any(lesson_ends_at(booking, course_zone) > now for booking in bookings):
         return '還有課程尚未結束，不能標記完課'
     return ''
 
 
-def evaluation_start_block_reason(booking, now):
-    if (booking.date, booking.start_time) > (now.date(), now.time()):
+def evaluation_start_block_reason(booking, now, course_zone):
+    if lesson_starts_at(booking, course_zone) > now:
         return '課程尚未開始，還不能填寫評量'
     return ''
 
 
-def evaluation_end_block_reason(bookings, now):
-    if any((lesson.date, lesson.end_time) > (now.date(), now.time()) for lesson in bookings):
+def evaluation_end_block_reason(bookings, now, course_zone):
+    if any(lesson_ends_at(booking, course_zone) > now for booking in bookings):
         return '還有課程尚未結束，不能送出評量或加入課程附件'
     return ''
 
 
-def evaluation_draft_block_reason(reservation, booking, paid, now):
+def evaluation_draft_block_reason(reservation, booking, paid, now, course_zone):
     if reservation.status in ('cancelled', 'deleted'):
         return '此課程已取消，無法填寫評量'
     if reservation.status != 'completed':
@@ -88,7 +102,7 @@ def evaluation_draft_block_reason(reservation, booking, paid, now):
             return '付款尚未確認，不能填寫評量'
         if not reservation.preferred_coach_id or not booking.is_scheduled:
             return '請先排定這堂課的教練與時段'
-    return evaluation_start_block_reason(booking, now)
+    return evaluation_start_block_reason(booking, now, course_zone)
 
 
 def sync_pending_assessment_coach(reservation):
@@ -104,8 +118,7 @@ def reset_rescheduled_assessment(booking, previous_slot):
     """Reopen the assessment when a lesson moves to a slot that has yet to end."""
     if previous_slot == (booking.date, booking.start_time, booking.end_time):
         return
-    now = timezone.localtime()
-    if (booking.date, booking.end_time) > (now.date(), now.time()):
+    if lesson_ends_at(booking, course_timezone(booking.reservation)) > timezone.now():
         CourseEvaluation.objects.filter(booking=booking, completed_at__isnull=False).update(completed_at=None)
 
 
@@ -121,7 +134,9 @@ def confirm_course_completion(group_id, reservation_id, *, tenant, actor, as_coa
 
     bookings = list(reservation.bookings.live())
     paid = group.payments.live().filter(status='paid').exists()
-    reason = course_completion_block_reason(reservation, bookings, paid, timezone.localtime())
+    reason = course_completion_block_reason(
+        reservation, bookings, paid, timezone.now(), course_timezone(reservation),
+    )
     if reason:
         raise CourseCompletionError(reason)
 
@@ -338,6 +353,7 @@ def order_snapshot(group):
 def record_order_revision(
     group, user=None, change_type='modify', reason='', previous_total=None, *, test_override_reasons=(),
     import_metadata=None, adjustment_details=None, displaced_reservation_ids=(), completed_reservation_id=None,
+    coach_substitution=None,
 ):
     if group.is_deleted:
         raise ValueError('封存訂單不能新增版本')
@@ -348,6 +364,10 @@ def record_order_revision(
         snapshot['displaced_reservation_ids'] = sorted(displaced_reservation_ids)
     if adjustment_details:
         snapshot['adjustment_details'] = adjustment_details
+    if coach_substitution:
+        snapshot['coach_substitution'] = {
+            **coach_substitution, 'actor_id': user.pk, 'recorded_at': timezone.now().isoformat(),
+        }
     if completed_reservation_id is not None:
         snapshot['completed_reservation_id'] = completed_reservation_id
     current_total = sum(item['payable'] for item in snapshot['reservations'] if item.get('status') not in {'deleted', 'cancelled'})
@@ -436,6 +456,8 @@ def cancel_unpaid_order(group, *, reason, reason_note, user):
     shared_classes = list(SharedCourseClass.objects.select_for_update().filter(pk__in=shared_ids).order_by('pk'))
     Booking.objects.live().filter(reservation_id__in=active.values('pk')).update(is_scheduled=False)
     active.update(status='cancelled')
+    from API.split_coach_substitution import cancel_waiting_substitution_notices
+    cancel_waiting_substitution_notices(group)
     for shared in shared_classes:
         shared.refresh_readiness()
     group.payments.live().filter(status='unpaid').update(status='expired', updated_at=now)

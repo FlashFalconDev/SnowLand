@@ -193,8 +193,9 @@ class ResortDailyReportTests(CoachWorkloadFixture):
         self.api.force_authenticate(self.make_staff('hq_admin', ['analytics']))
         self.assertEqual(self.daily().status_code, 403)
 
-    def test_coach_workload_stays_superuser_only_for_analytics_staff(self):
-        self.api.force_authenticate(self.make_staff('hq_admin', ['analytics', 'scheduling', 'coach_directory']))
+    def test_analytics_without_scheduling_only_allows_resort_daily(self):
+        self.api.force_authenticate(self.make_staff('hq_admin', ['analytics']))
+        self.assertEqual(self.daily().status_code, 200)
         query = {'start': self.day.isoformat(), 'end': self.day.isoformat()}
         for url in ('/api/admin/snowland/bookings/coach-workload/',
                     f'/api/admin/snowland/bookings/coach-workload/{self.coach.pk}/lessons/'):

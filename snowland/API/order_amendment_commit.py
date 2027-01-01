@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 from django.core import signing
 from django.db import IntegrityError, transaction
+from django.db.models.deletion import ProtectedError
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import serializers
@@ -12,10 +13,11 @@ from Client.models import Client
 from Coach.employment import is_employed_on, outside_employment_message
 from Coach.models import Coach, CoachLeaveRequest
 from Coursekit.models import CourseTemplate
-from booking.models import Booking, LearnerProfile, MemberDetail, OrderAmendment, Reservation, ReservationGroup
+from booking.models import Booking, LearnerProfile, LessonMemberOrigin, MemberDetail, OrderAmendment, Reservation, ReservationGroup
 from booking.capacity import lock_booking_resources
 from booking.lesson_member_origins import has_reconciled_lessons
 from booking.amendment_workflow import active_refunds
+from booking.one_time_charges import amended_allocations, store_allocations
 from booking.course_documents import capture_course_documents, save_course_documents
 from booking.operations import (
     order_snapshot, outstanding_amendments, record_order_revision, reset_rescheduled_assessment,
@@ -24,12 +26,13 @@ from booking.operations import (
 )
 from .manual_notifications import NotificationConflict
 from .reconciled_lesson_additions import can_review_sources, create_added_lesson_origins
+from .original_equipment_coverage import AUDIT, COVERAGE, covered_lesson
 from .order_amendment_coach_conflicts import (
     AmendmentCoachConflict, coach_interval_conflicts, course_slot, lesson_conflict,
 )
 from .order_amendments import (
     AmendmentQuoteInput, amendment_digest, amendment_state, booking_schedule_changed,
-    check_amendment_capacity, quote_order_amendment,
+    check_amendment_capacity, quote_order_amendment, split_purchase_locked, validate_split_amendment,
 )
 
 
@@ -47,7 +50,7 @@ class AmendmentConfirmInput(AmendmentQuoteInput):
         return value
 
 
-def amendment_summary(row,duplicate=False,include_fee_backfill=True):
+def amendment_summary(row,duplicate=False,include_fee_backfill=True,*,include_equipment_coverage=False):
     from booking.amendment_notifications import notice_receipt
     document_notice=' 課程變更的舊文件已留底；已簽學員須重新簽署，已投保者請行政重新核對。' if row.revision.member_document_revisions.exists() else ''
     preserved_balances=row.before_snapshot.get('preserved_balances',[])
@@ -59,6 +62,7 @@ def amendment_summary(row,duplicate=False,include_fee_backfill=True):
         'preserved_balances':preserved_balances,'resort_changes':row.before_snapshot.get('resort_changes',[]),
         'participant_changes':row.participant_changes,'bank_snapshot':row.bank_snapshot,'duplicate':duplicate,
         'original_coach_fee_backfills': row.before_snapshot.get('original_coach_fee_backfills', []) if include_fee_backfill else [],
+        **({AUDIT: row.before_snapshot[AUDIT]} if include_equipment_coverage and row.before_snapshot.get(AUDIT) else {}),
         **({'adjustment_details': adjustment_details} if adjustment_details else {}),
         'notification_status':notice_receipt(row)['email'],'notification':notice_receipt(row),
         'notice':'訂單修改已留底；通知狀態另列，系統沒有執行收款或退款。'+document_notice}
@@ -221,6 +225,13 @@ def _move_assignment(reservation, item, busy):
     return coach, status, True
 
 
+def _store_charge_changes(reservation, old, lessons, item, order_bookings, *, preserve_specified_keys):
+    store_allocations(lessons, amended_allocations(
+        reservation, old, lessons, item, order_bookings=order_bookings,
+        preserve_specified_keys=preserve_specified_keys,
+    ))
+
+
 @transaction.atomic
 def confirm_order_amendment(request,group_id,data,scope, *, lesson_fee_scope=None):
     from .order_amendments import has_lesson_fee_input
@@ -246,7 +257,10 @@ def confirm_order_amendment(request,group_id,data,scope, *, lesson_fee_scope=Non
     if active_refunds(group).exists():
         raise NotificationConflict('已有差額退款處理中，請先完成或駁回再修改訂單')
     reservations={row.pk:row for row in Reservation.objects.live().select_for_update().filter(group=group).select_related('group','resort','course_type','course_template').order_by('pk')}
-    bookings = list(Booking.objects.live().select_for_update().filter(reservation__group=group).order_by('pk'))
+    validate_split_amendment(group, data['changes'], reservations)
+    order_bookings = list(Booking.objects.live().select_for_update().filter(reservation__group=group).order_by('pk'))
+    preserve_specified_keys = (any(row.one_time_charge_allocations is not None for row in order_bookings)
+                               and split_purchase_locked(group))
     members = list(MemberDetail.all_objects.select_for_update().filter(reservation__group=group).order_by('pk'))
     list(LearnerProfile.objects.select_for_update().filter(
         pk__in={member.learner_id for member in members if member.learner_id},
@@ -260,7 +274,7 @@ def confirm_order_amendment(request,group_id,data,scope, *, lesson_fee_scope=Non
     template_ids = {course['template_id'] for change in data['changes'] for course in change['courses']}
     template_ids.update(
         row.course_template_id or reservations[row.reservation_id].course_template_id
-        for row in bookings if row.reservation_id in changed_ids and row.reservation_id in reservations
+        for row in order_bookings if row.reservation_id in changed_ids and row.reservation_id in reservations
     )
     lock_booking_resources(template_ids=template_ids - {None}, coach_ids=coach_ids)
     quote=_verify_quote(group,data,request.user,original)
@@ -299,6 +313,10 @@ def confirm_order_amendment(request,group_id,data,scope, *, lesson_fee_scope=Non
         released_reservations=changed_ids, hold_client_id=group.client_id,
     )
     before=order_snapshot(group);plans=[];document_archives=[]
+    coverages = [item[COVERAGE] for item in quote['items'] if COVERAGE in item]
+    if coverages:
+        before[AUDIT] = [{**entry, 'actor_id': request.user.pk, 'recorded_at': timezone.now().isoformat()}
+                         for entry in coverages]
     zero_fee_charges = [
         {'reservation_id': item['reservation_id'], 'actor_id': request.user.pk, 'amount': item['coach_fee']}
         for item in quote['items'] if item.get('charge_original_zero_coach_fee')
@@ -396,6 +414,7 @@ def confirm_order_amendment(request,group_id,data,scope, *, lesson_fee_scope=Non
             coach_fee_changed = item['coach_fee_change'] is not None
             if coach_fee_changed:
                 fields.update(coach_fee=item['coach_fee'], course_fee=item['course_fee'])
+                reservation.coach_fee, reservation.course_fee = item['coach_fee'], item['course_fee']
             Reservation.objects.filter(pk=reservation.pk).update(**fields)
             if needs_reschedule:
                 reservation.refresh_from_db()
@@ -405,6 +424,8 @@ def confirm_order_amendment(request,group_id,data,scope, *, lesson_fee_scope=Non
                 snapshot_changed = booking.fee_snapshot != course['fee_snapshot']
                 booking.fee_snapshot = course['fee_snapshot']
                 booking.save(update_fields=['is_scheduled','fee_snapshot'] if snapshot_changed else ['is_scheduled'])
+            _store_charge_changes(reservation, old, list(old.values()), item, order_bookings,
+                                  preserve_specified_keys=preserve_specified_keys)
             continue
         from booking.api_views import resolve_equipment_assistance_time_slot
         reservation.resort_id = item['resort_id']
@@ -415,9 +436,13 @@ def confirm_order_amendment(request,group_id,data,scope, *, lesson_fee_scope=Non
         templates = CourseTemplate.objects.select_related('course_type').in_bulk(
             {course['template_id'] for course in item['courses']},
         )
+        covered_booking = item.get(COVERAGE, {}).get('booking_id') or covered_lesson(old.values(), item['addon_fee'])
+        service_course = next((course for course in item['courses'] if course['booking_id'] == covered_booking),
+                              item['courses'][0]) if covered_booking else item['courses'][0]
         try:
             slot,label=resolve_equipment_assistance_time_slot(reservation.resort,item['equipment'],item['equipment_assistance_time_slot_id'],
-                duration_hours=templates[item['courses'][0]['template_id']].duration_hours,session_start_time=item['courses'][0]['start_time'],course_template_id=item['courses'][0]['template_id'])
+                duration_hours=templates[service_course['template_id']].duration_hours,
+                session_start_time=service_course['start_time'],course_template_id=service_course['template_id'])
         except ValueError:
             raise NotificationConflict('裝備協助時段已變更，請重新預覽；原訂單未變更')
         reservation.equipment_assistance_time_slot=slot;reservation.equipment_assistance_time_label=label
@@ -425,7 +450,16 @@ def confirm_order_amendment(request,group_id,data,scope, *, lesson_fee_scope=Non
         reservation.equipment_rental_fee=item['equipment_fee'];reservation.discount_amount=item['discount_amount']
         reservation.save(recalculate_fees=not preserve_same_resort_price)
         if item['removed_booking_ids']:
-            reservation.bookings.live().filter(pk__in=item['removed_booking_ids']).delete()
+            removed_ids = item['removed_booking_ids']
+            removed = reservation.bookings.live().filter(pk__in=removed_ids)
+            traced = LessonMemberOrigin.objects.filter(booking_id__in=removed_ids).values('booking_id')
+            # Versioned learner evidence must continue to point at the original lesson.
+            removed.filter(pk__in=traced).update(is_deleted=True, deleted_at=timezone.now(), deleted_by=request.user)
+            try:
+                removed.exclude(pk__in=traced).delete()
+            except ProtectedError as error:
+                raise NotificationConflict('這堂課仍有受保護的歷史紀錄，無法移除，請先核對。原訂單未變更。') from error
+        saved_lessons = []
         for course in item['courses']:
             booking = old.get(course['booking_id'])
             previous_slot = (booking.date, booking.start_time, booking.end_time) if booking else None
@@ -436,10 +470,13 @@ def confirm_order_amendment(request,group_id,data,scope, *, lesson_fee_scope=Non
             booking.course_template_id=course['template_id'];booking.course_name=course['template_name'];booking.is_scheduled=scheduled
             booking.fee_snapshot = course['fee_snapshot']
             booking.save()
+            saved_lessons.append(booking)
             if item.get('reconciled_addition') and previous_slot is None:
                 added_lesson_sources.append((booking, course['source_origin_ids']))
             if previous_slot is not None:
                 reset_rescheduled_assessment(booking, previous_slot)
+        _store_charge_changes(reservation, old, saved_lessons, item, order_bookings,
+                              preserve_specified_keys=preserve_specified_keys)
     # The scheduler reads these prices before allocating them across any split reservations.
     for reservation_id,prices in protected_prices.items():
         Reservation.objects.filter(pk=reservation_id).update(**prices)

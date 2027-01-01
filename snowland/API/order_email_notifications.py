@@ -12,7 +12,7 @@ from Client.email_signature import customer_email_signature
 from Client.email_settings import EmailSettingsError
 from Client.models import Client
 from Client.outbound_email import record_email_failure, uses_local_email_backend
-from booking.models import MemberDetail, NotificationDelivery, NotificationTemplate
+from booking.models import MemberDetail, NotificationDelivery, NotificationTemplate, ReservationGroup
 from booking.notification_recipients import channel_recipient
 from .manual_notifications import NotificationConflict
 
@@ -49,6 +49,10 @@ def sync_accounts(group, recipient):
     return list(users) if len(users) == 1 else []
 
 
+def _email_body(message, signature):
+    return f'{message}\n\n──────────────────────────\n{signature}\n此郵件為系統自動發送，請勿直接回覆。\n'
+
+
 @transaction.atomic
 def prepare_email(request, group, data):
     Client.objects.select_for_update().get(pk=request.tenant.pk)
@@ -65,10 +69,8 @@ def prepare_email(request, group, data):
         if template.client_id != request.tenant.pk or not delivery or delivery.payload.get('email_fingerprint') != fingerprint:
             raise NotificationConflict('此寄信識別碼已使用，請重新開啟寄信視窗')
         return delivery.pk
-    prefix = f"{data['message']}\n\n──────────────────────────\n"
-    suffix = "\n此郵件為系統自動發送，請勿直接回覆。\n"
     signature = customer_email_signature(request.tenant)
-    body = f"{prefix}{signature}{suffix}"
+    body = _email_body(data['message'], signature)
     try:
         with transaction.atomic():
             template = NotificationTemplate.objects.create(client=request.tenant, campus=group.campus,
@@ -80,7 +82,7 @@ def prepare_email(request, group, data):
                'intended_account_ids': sync_accounts(group, recipient), 'local_test': mail_mode()['local_test']}
     if signature != request.tenant.name and payload['intended_account_ids']:
         # The email signature does not change the separately rendered member inbox.
-        payload['in_app_mirror_body'] = f"{prefix}{request.tenant.name}{suffix}"
+        payload['in_app_mirror_body'] = _email_body(data['message'], request.tenant.name)
     return NotificationDelivery.objects.create(template=template, group=group, recipient=recipient,
         scheduled_at=timezone.now(), status='sending', payload=payload).pk
 
@@ -101,6 +103,12 @@ def result_for(delivery, *, duplicate=False):
 
 def deliver_order_email(delivery_id):
     with transaction.atomic():
+        deferred_group_id = NotificationDelivery.objects.filter(
+            pk=delivery_id, payload__substitution_notice__has_key='waiting_for_acceptance',
+        ).values_list('group_id', flat=True).first()
+        if deferred_group_id is not None:
+            # Keep the same order-before-delivery lock order as amendments and cancellations.
+            ReservationGroup.objects.select_for_update().filter(pk=deferred_group_id).values_list('pk', flat=True).first()
         delivery = NotificationDelivery.objects.select_for_update().select_related('template','group__user').filter(pk=delivery_id).first()
         if delivery is None:
             return 409, {'code': 409, 'msg': '通知已停止寄送，請以最新訂單狀態為準。'}
@@ -116,6 +124,27 @@ def deliver_order_email(delivery_id):
                 delivery.status='cancelled';delivery.error_message='訂購人或差額狀態已更新，不寄送過期通知'
                 delivery.save(update_fields=['status','error_message'])
                 return result_for(delivery)
+        if notice := delivery.payload.get('substitution_notice'):
+            from .split_coach_substitution import substitution_delivery_coach, substitution_notice_message
+            coach = substitution_delivery_coach(delivery)
+            if not coach:
+                delivery.status = 'cancelled'
+                delivery.error_message = '代班安排或聯絡地址已更新，未寄送過期通知'
+                delivery.save(update_fields=['status', 'error_message'])
+                return result_for(delivery)
+            if notice.get('waiting_for_acceptance'):
+                return result_for(delivery)
+            if notice.get('waiting_for_acceptance') is False:
+                # Claim the message using the current itinerary, including notices queued before this release.
+                client = delivery.group.client
+                message = substitution_notice_message(delivery.group, coach, notice['reservation_ids'], notice['role'])
+                signature = customer_email_signature(client)
+                delivery.template.body = _email_body(message, signature)
+                delivery.template.save(update_fields=['body'])
+                if signature != client.name and delivery.payload.get('intended_account_ids'):
+                    delivery.payload['in_app_mirror_body'] = _email_body(message, client.name)
+                else:
+                    delivery.payload.pop('in_app_mirror_body', None)
         delivery.payload = {**delivery.payload, 'email_claimed': True}
         delivery.save(update_fields=['payload'])
     # No database locks are held across SMTP. A crashed process remains "result unconfirmed", never auto-resends.

@@ -12,7 +12,7 @@ const item = { reservation_id: 1, resort: 'QA', course_type: 'QA課程', number_
 const designated = { reservation_id: 1, number_of_people: 1, ability_level_counts: {}, retained_member_ids: [4], courses: [],
   is_preferred_coach: true, preferred_coach_id: null, discount_amount: 0 }
 
-function harness(initial) {
+function harness(initial, splitPurchaseBlock) {
   const state = [...initial], refs = []
   let si = 0, ri = 0
   const hooks = {
@@ -26,7 +26,7 @@ function harness(initial) {
     if (name.includes('settlementPreview')) return require('./helpers/settlement-harness.cjs')
     if (name.includes('AmendmentNoticeStatus')) return { default: () => null }
     if (name === 'react') return hooks
-    if (name === '@tanstack/react-query') return { useQuery: () => ({ data: { items: [item] }, isLoading: false }), useQueries: () => [], useQueryClient: () => ({ invalidateQueries() {} }) }
+    if (name === '@tanstack/react-query') return { useQuery: () => ({ data: { items: [item], split_purchase_blocked_reason: splitPurchaseBlock }, isLoading: false }), useQueries: () => [], useQueryClient: () => ({ invalidateQueries() {} }) }
     return { fetchOrderAmendmentOptions: async () => ({ items: [item] }) }
   } })
   vm.runInContext(compiled, context)
@@ -52,6 +52,17 @@ assert.equal(preview.props.disabled, true, '沒有選教練也沒有改成不指
 const hasNone = node => React.Children.toArray(node.props.children).flat(3).some(child => child?.props?.value === 'none')
 const select = ui.find(ui.render(), node => node.type === 'select' && node.props.value === '' && hasNone(node))
 assert.ok(select, '要找得到「客人指定（尚未排定）」的下拉')
+assert.match(html, /請選擇教練或改為不指定/)
+const splitBlock = '這張單拆過組，暫時不能在這裡換指定教練或買退裝備協助。'
+const split = harness(states, splitBlock)
+const splitTree = split.render()
+const splitSelect = split.find(splitTree, node => node.type === 'select' && node.props.value === '' && hasNone(node))
+assert.equal(splitSelect.props.disabled, true)
+const splitHtml = server.renderToStaticMarkup(splitTree)
+assert.match(splitHtml, /Yuki（已離職）/)
+assert.doesNotMatch(splitHtml, /改為不指定|改選「不指定」/)
+assert.ok(splitHtml.includes(splitBlock))
+
 select.props.onChange({ target: { value: 'none' } })
 assert.equal(ui.state[1].is_preferred_coach, false, '選「不指定」要真的把草稿改成不指定')
 assert.equal(ui.state[1].preferred_coach_id, null)
