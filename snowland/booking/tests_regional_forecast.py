@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from multiprocessing import get_context
 from threading import Barrier, Event
 from time import perf_counter
@@ -68,7 +68,7 @@ class ResortForecastTests(SimpleTestCase):
         self.assertEqual(response['Cache-Control'], 'no-store')
         data = response.json()
         self.assertEqual(data['areaCode'], '016010')
-        self.assertEqual(data['sourceUrl'], FORECAST_URL.format('016000'))
+        self.assertEqual(data['sourceUrl'], 'https://www.jma.go.jp/bosai/forecast/#area_type=offices&area_code=016000')
         self.assertEqual(data['days'][0]['weatherJa'], 'くもり 時々 雪')
         self.assertEqual(data['days'][1]['weatherCode'], '999')
         self.assertNotIn('temperatureC', data)
@@ -76,6 +76,14 @@ class ResortForecastTests(SimpleTestCase):
         self.assertEqual(self.get('kiroro').json()['areaCode'], '016030')
         self.upstream.assert_called_once_with('016000')
         self.assertEqual(len(RESORTS), 14)
+
+    def test_source_link_uses_the_official_regional_view_for_each_feed(self):
+        for slug, code in [('kamui', '012000'), ('sahoro', '014030'), ('teine', '016000')]:
+            response = self.get(slug)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()['sourceUrl'],
+                             f'https://www.jma.go.jp/bosai/forecast/#area_type=offices&area_code={code}')
+        self.assertEqual([call.args[0] for call in self.upstream.call_args_list], ['012000', '014100', '016000'])
 
     def test_no_region_and_other_tenants_do_not_download(self):
         for slug in ('niseko-annupuri', 'unknown', '__proto__'):
@@ -125,8 +133,48 @@ class ResortForecastTests(SimpleTestCase):
             self.upstream.assert_called_once()
         finally:
             release.set()
-        self.assertTrue(job.wait(2))
+        self.assertTrue(job.finished.wait(2))
         self.assertEqual(self.get('kiroro').status_code, 200)
+
+    def test_late_visitors_do_not_get_a_new_wait_for_the_same_download(self):
+        release = Event()
+        self.service.wait_seconds = 0.25
+        self.upstream.side_effect = lambda office: release.wait(5) and office_report(office, self.issue)
+        try:
+            self.assertEqual(self.get().status_code, 204)
+            started = perf_counter()
+            for slug in ('teine', 'mt-racey', 'kiroro'):
+                self.assertEqual(self.get(slug).status_code, 204)
+            self.assertLess(perf_counter() - started, 0.20)
+            self.upstream.assert_called_once_with('016000')
+        finally:
+            release.set()
+
+    def test_unexpected_fetch_error_starts_cooldown_and_logs_only_safe_fields(self):
+        self.upstream.side_effect = RecursionError('upstream detail must stay private')
+        with self.assertLogs('booking.regional_forecast', 'WARNING') as logs:
+            self.assertEqual(self.get().status_code, 204)
+            self.advance(59)
+            self.assertEqual(self.get().status_code, 204)
+        self.upstream.assert_called_once_with('016000')
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn('016000', logs.output[0])
+        self.assertIn('RecursionError', logs.output[0])
+        self.assertNotIn('upstream detail', logs.output[0])
+        self.assertIsNone(logs.records[0].exc_info)
+        self.advance(1)
+        self.upstream.side_effect = lambda office: office_report(office, self.issue)
+        self.assertEqual(self.get().status_code, 200)
+
+    def test_early_release_is_accepted_for_at_most_30_minutes(self):
+        self.now = (self.issue - timedelta(minutes=30)).astimezone(timezone.utc)
+        response = self.get()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['issuedAt'], self.issue.isoformat())
+        self.assertEqual(response.json()['expiresAt'], (self.issue + timedelta(hours=24)).isoformat())
+        self.now -= timedelta(seconds=1)
+        self.assertEqual(self.get().status_code, 204)  # Validate a cached issue time too.
+        self.assertEqual(self.upstream.call_count, 2)
 
     def test_soft_expiry_returns_old_forecast_and_refreshes_while_hard_expiry_waits(self):
         self.assertEqual(self.get().json()['issuedAt'], self.issue.isoformat())
@@ -153,7 +201,7 @@ class ResortForecastTests(SimpleTestCase):
             self.assertEqual(self.upstream.call_count, 2)
         finally:
             release.set()
-        self.assertTrue(job.wait(2))
+        self.assertTrue(job.finished.wait(2))
         self.assertEqual(self.get().json()['issuedAt'], self.issue.isoformat())
 
     def test_failed_refresh_keeps_valid_report_and_cooldown_hides_after_hard_end(self):
@@ -162,9 +210,9 @@ class ResortForecastTests(SimpleTestCase):
         self.advance(24 * 3600 - 30)
         self.upstream.side_effect = requests.ConnectTimeout
         self.assertEqual(self.get().json()['issuedAt'], issue.isoformat())
-        finished = self.service.in_flight.get('016000')
-        if finished:
-            self.assertTrue(finished.wait(2))
+        job = self.service.in_flight.get('016000')
+        if job:
+            self.assertTrue(job.finished.wait(2))
         self.advance(30)
         self.assertEqual(self.get().status_code, 204)
         self.assertEqual(self.upstream.call_count, 2)
@@ -184,9 +232,9 @@ class ResortForecastTests(SimpleTestCase):
         self.assertEqual(self.get().json()['days'][0]['forecastDate'], '2027-01-01')
         self.advance(7 * 3600)
         self.assertEqual([day['forecastDate'] for day in self.get().json()['days']], ['2027-01-02'])
-        finished = self.service.in_flight.get('016000')
-        if finished:
-            self.assertTrue(finished.wait(2))
+        job = self.service.in_flight.get('016000')
+        if job:
+            self.assertTrue(job.finished.wait(2))
         self.store.clear()
         self.now = self.issue
         self.upstream.side_effect = lambda office: office_report(office, self.issue, ('400',), ('雪',))

@@ -1,10 +1,12 @@
 """Read and cache the JMA short-term forecast for approved resort regions."""
 
 import json
+import logging
 import re
 from datetime import datetime, time, timedelta, timezone
 from threading import Event, Lock, Thread
 from time import perf_counter
+from typing import NamedTuple
 
 import requests
 from django.core.cache import cache
@@ -12,7 +14,9 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 
+logger = logging.getLogger(__name__)
 JST = timezone(timedelta(hours=9))
+EARLY_RELEASE = timedelta(minutes=30)
 REFRESH_SECONDS = 30 * 60
 RETRY_SECONDS = 60
 WAIT_SECONDS = 2
@@ -20,6 +24,12 @@ WAIT_SECONDS = 2
 FOREGROUND_WAIT_SECONDS = WAIT_SECONDS - 0.05
 MAX_RESPONSE_BYTES = 128 * 1024
 FORECAST_URL = 'https://www.jma.go.jp/bosai/forecast/data/forecast/{}.json'
+FORECAST_PAGE = 'https://www.jma.go.jp/bosai/forecast/#area_type=offices&area_code='
+PUBLIC_FORECAST_URLS = {
+    '012000': FORECAST_PAGE + '012000',
+    '014100': FORECAST_PAGE + '014030',  # JMA's Tokachi view reads the Kushiro feed.
+    '016000': FORECAST_PAGE + '016000',
+}
 
 # First-level areas from the JMA short-term forecast (not the weekly forecast).
 # https://www.jma.go.jp/jma/kishou/know/yougo_hp/shichoson_ichiran.html
@@ -48,6 +58,11 @@ JST_TIMESTAMP = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+09:00', re.ASC
 WEATHER_CODE = re.compile(r'[0-9]{3}')
 
 
+class _ForecastJob(NamedTuple):
+    finished: Event
+    wait_until: float
+
+
 def _jst_datetime(value):
     if not isinstance(value, str) or not JST_TIMESTAMP.fullmatch(value):
         raise ValueError('Invalid JST timestamp')
@@ -61,7 +76,7 @@ def _parse_office(office_code, raw, now):
     report = raw[0]
     issued = _jst_datetime(report.get('reportDatetime'))
     series_list = report.get('timeSeries')
-    if issued > now or report.get('publishingOffice') != office_name or not isinstance(series_list, list):
+    if issued > now + EARLY_RELEASE or report.get('publishingOffice') != office_name or not isinstance(series_list, list):
         raise ValueError('Unexpected forecast office or issue time')
 
     forecasts = {}
@@ -105,7 +120,7 @@ def _parse_office(office_code, raw, now):
             'publishingOffice': office_name,
             'issuedAt': issued.isoformat(),
             'expiresAt': expires.isoformat(),
-            'sourceUrl': FORECAST_URL.format(office_code),
+            'sourceUrl': PUBLIC_FORECAST_URLS[office_code],
             'days': days,
         }
     return forecasts
@@ -153,9 +168,10 @@ class RegionalForecast:
                     raise ValueError('Source issue time moved backwards')
                 hard_end = max(_jst_datetime(item['expiresAt']) for item in forecasts.values())
                 self.store.set(key, (self.elapsed(), forecasts), timeout=(hard_end - self.now()).total_seconds())
-        except (requests.RequestException, ValueError, OverflowError):
+        except Exception as error:
             with self.lock:
                 self.cooldown[office_code] = self.elapsed() + RETRY_SECONDS
+            logger.warning('JMA forecast unavailable for office %s (%s)', office_code, type(error).__name__)
         finally:
             # Keep ownership until the background request has actually returned.
             with self.lock:
@@ -167,7 +183,7 @@ class RegionalForecast:
             return None
         forecast = entry[1][area_code]
         now = self.now()
-        if now >= _jst_datetime(forecast['expiresAt']) or now < _jst_datetime(forecast['issuedAt']):
+        if now >= _jst_datetime(forecast['expiresAt']) or now + EARLY_RELEASE < _jst_datetime(forecast['issuedAt']):
             return None
         today = now.astimezone(JST).date().isoformat()
         days = [day for day in forecast['days'] if day['forecastDate'] >= today]
@@ -176,7 +192,6 @@ class RegionalForecast:
         return None
 
     def for_resort(self, slug):
-        deadline = self.elapsed() + self.wait_seconds
         if slug not in RESORTS:
             return None
         office_code, area_code = RESORTS[slug]
@@ -186,20 +201,21 @@ class RegionalForecast:
             visible = self._visible(entry, area_code, slug)
             if visible and self.elapsed() - entry[0] < REFRESH_SECONDS:
                 return visible
-            finished = self.in_flight.get(office_code)
-            if finished is None and self.elapsed() >= self.cooldown.get(office_code, 0):
-                finished = Event()
-                self.in_flight[office_code] = finished
+            job = self.in_flight.get(office_code)
+            if job is None and self.elapsed() >= self.cooldown.get(office_code, 0):
+                # The wait budget starts once, when this office's download is launched.
+                job = _ForecastJob(Event(), self.elapsed() + self.wait_seconds)
+                self.in_flight[office_code] = job
                 try:
-                    Thread(target=self._refresh, args=(office_code, finished), daemon=True).start()
+                    Thread(target=self._refresh, args=(office_code, job.finished), daemon=True).start()
                 except RuntimeError:
                     self.in_flight.pop(office_code)
                     self.cooldown[office_code] = self.elapsed() + RETRY_SECONDS
-                    finished = None
-        if visible or finished is None:
+                    job = None
+        if visible or job is None:
             return visible
-        remaining = deadline - self.elapsed()
-        if remaining <= 0 or not finished.wait(remaining) or self.elapsed() >= deadline:
+        remaining = job.wait_until - self.elapsed()
+        if remaining <= 0 or not job.finished.wait(remaining) or self.elapsed() >= job.wait_until:
             return None
         return self._visible(self.store.get(key), area_code, slug)
 
