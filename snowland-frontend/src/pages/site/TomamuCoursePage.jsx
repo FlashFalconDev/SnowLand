@@ -5,6 +5,7 @@ import { Link as RouterLink, useParams } from 'react-router-dom';
 import SiteLink from '../../components/site/SiteLink';
 import SiteFooter from '../../components/site/SiteFooter';
 import SiteHeader from '../../components/site/SiteHeader';
+import ResortWeather from '../../components/site/ResortWeather';
 import HokkaidoMap from '../../components/site/HokkaidoMap';
 import tomamuSlopeMap from '../../assets/site/tomamu/course-map0102-cn.png';
 import { useSiteLink } from '../../hooks/useSiteBasePath';
@@ -554,6 +555,7 @@ function TomamuCoursePage() {
           </div>
         </section>
       </main>
+      {tomamuResort && <ResortWeather resortSlug={tomamuResort.slug} />}
       <section className="bg-white text-[#1f2937] border-t border-[#e2e8f0]">
         <div className="max-w-6xl mx-auto px-6 py-10">
           <div className="border-b border-[#e2e8f0]">

@@ -10,10 +10,11 @@ function setup(name,language,overrides={}){
  const scope={exports:{},require(key){
   if(key==='react')return hooks;
   if(key.includes('contexts/SiteLocale'))return require('./helpers/site-locale-harness.cjs')(hooks,language);
+  if(key.endsWith('ResortWeather'))return require('./helpers/regional-weather-harness.cjs')('ResortWeather',hooks,language);
   if(key==='react-router-dom')return{useParams:()=>({resort:overrides.resort??'kamui',section:'price'}),useNavigate:()=> (...args)=>navigate.push(args),useLocation:()=>({state:overrides.locationState??null}),Link:p=>React.createElement('a',{href:p.to},p.children)};
   if(key==='framer-motion')return{motion:new Proxy({},{get:(_,tag)=>({initial,whileInView,viewport,transition,...props})=>React.createElement(tag,props)})};
   if(key.includes('useSiteBasePath'))return{useSiteLink:to=>'/snowland'+to};
-  if(key.includes('useSiteContent'))return{siteContentToResort:item=>item,useSiteContent:kind=>({items:kind==='course.resort-pages'?(overrides.details??details):[{slug:'kamui',nameChinese:'原雪場',nameEnglish:'QA',route:'/course/kamui',slopes:[]}],isLoading:!!overrides.loading,error:overrides.error??null}),useCoursePricing:()=>({pricing:overrides.noPricing?null:pricing,isLoading:!!overrides.pricingLoading,isStale:!!overrides.stale,error:overrides.pricingError??null})};
+  if(key.includes('useSiteContent'))return{siteContentToResort:item=>item,useSiteContent:kind=>({items:kind==='course.resort-pages'?(overrides.details??details):(overrides.resortItems??[{slug:'kamui',nameChinese:'原雪場',nameEnglish:'QA',route:'/course/kamui',slopes:[]}]),isLoading:!!overrides.loading,error:overrides.error??null}),useCoursePricing:()=>({pricing:overrides.noPricing?null:pricing,isLoading:!!overrides.pricingLoading,isStale:!!overrides.stale,error:overrides.pricingError??null})};
   if(key.endsWith('SiteLink'))return p=>React.createElement('a',{href:'/snowland'+p.to},p.children);
   if(key.endsWith('SiteHeader'))return p=>React.createElement('header',{'data-dark-text':p.forceDarkText?'yes':'no','data-color-logo':p.forceLogoColor?'yes':'no'});
   if(/SiteFooter|HokkaidoMap/.test(key))return()=>null;
@@ -94,3 +95,16 @@ for(const name of ['ResortCoursePage','TomamuCoursePage'])for(const language of 
  }
 }
 console.log('PASS resort/Tomamu actual UI en/ja: pricing toggle keeps amounts/data, original tab keys and tenant navigation, missing/loading/stale/error prices, CMS preservation');
+
+for (const [name, slug] of [['ResortCoursePage', 'kamui'], ['TomamuCoursePage', 'tomamu']]) {
+  const tree = setup(name, 'en', {
+    resort: slug,
+    locationState: { viaTabNav: true },
+    resortItems: [{ slug, nameChinese: '合成雪場', nameEnglish: 'Synthetic resort', route: '/course/' + slug, slopes: [] }],
+  }).render();
+  const weather = find(tree, node => node.type?.name === 'ResortWeather');
+  assert.ok(weather, name + ' exercises the weather section');
+  assert.equal(weather.props.resortSlug, slug);
+  assert.equal(weather.props.weather, undefined);
+  assert.ok(!renderToStaticMarkup(tree).includes('aria-label="Resort weather forecast"'), name);
+}
