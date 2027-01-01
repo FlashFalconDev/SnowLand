@@ -13,7 +13,7 @@ SPLIT_AMENDMENT_MESSAGE = (
 PAID_ASSISTANCE = 'purchaseAssistanceTime'
 
 
-def was_manually_split(group):
+def _manual_splits(group):
     # The saved version still records the split after groups merge or its author leaves.
     revisions = OrderRevision.all_objects.filter(
         group=group, change_type='modify', reason__startswith=SPLIT_AUDIT_PREFIX,
@@ -34,8 +34,21 @@ def was_manually_split(group):
         bookings = {row['id']: {booking['id'] for booking in row['bookings']}
                     for row in snapshot.get('reservations', []) if row['id'] in (source_id, target_id)}
         if bookings.get(source_id) == set(retained) and bookings.get(target_id) == set(moved):
-            return True
-    return False
+            yield source_id, target_id
+
+
+def was_manually_split(group):
+    return next(_manual_splits(group), None) is not None
+
+
+def split_family(group, reservation_id):
+    """Groups separated from the same original group, not others bought in the same order."""
+    family, pairs = {reservation_id}, list(_manual_splits(group))
+    while True:
+        linked = {pk for source, target in pairs if source in family or target in family for pk in (source, target)} - family
+        if not linked:
+            return family
+        family |= linked
 
 
 def has_paid_assistance(reservation):

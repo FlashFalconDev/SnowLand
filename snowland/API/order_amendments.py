@@ -25,7 +25,9 @@ from booking.models import Booking, EQUIPMENT_CHOICES, MemberDetail, OrderAmendm
 from booking.course_documents import INSURANCE_RECHECK_STATUSES
 from booking.operations import order_snapshot, outstanding_amendments
 from booking.lesson_coach_fees import OVERRIDE_MODES as LESSON_FEE_MODES
-from booking.split_history import SPLIT_AMENDMENT_MESSAGE, changes_split_purchase, has_paid_assistance, was_manually_split
+from booking.split_history import (
+    SPLIT_AMENDMENT_MESSAGE, changes_split_purchase, has_paid_assistance, split_family, was_manually_split,
+)
 from .admin_permissions import can_negotiate_resort_difference
 from .manual_notifications import NotificationConflict
 from .original_equipment_coverage import COVERAGE, coverage_available, coverage_block_reason, covered_lesson, covered_lessons
@@ -527,9 +529,19 @@ def _coach_availability(reservation, courses, change, course_coach_id, *, langua
 
 def _split_sibling_paid_designation(group, reservation):
     """After a split, zero here may only mean the fee was recorded on another group's lesson."""
-    return split_purchase_locked(group) and group.reservations.live().filter(
-        is_preferred_coach=True, coach_fee__gt=0,
-    ).exclude(pk=reservation.pk).exclude(status__in=('cancelled', 'deleted')).exists()
+    if not split_purchase_locked(group):
+        return False
+    family = split_family(group, reservation.pk)
+    if len(family) == 1:
+        return False
+    records = Booking.objects.live().filter(
+        reservation__group=group, reservation__is_deleted=False, reservation__is_preferred_coach=True,
+        reservation__coach_fee__gt=0, one_time_charge_allocations__isnull=False,
+    ).exclude(reservation=reservation).exclude(reservation__status__in=('cancelled', 'deleted')).values_list(
+        'one_time_charge_allocations', flat=True,
+    )
+    return any(entry['kind'] == 'specified' and not entry.get('inactive') and entry.get('amount', 0) > 0
+               and entry['origin'] in family for entries in records for entry in entries)
 
 
 def _zero_designation_can_charge(reservation, bookings, *, imported, fee_history_imported):
