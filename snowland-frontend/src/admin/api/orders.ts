@@ -180,6 +180,7 @@ export interface Order {
   marketing_source_override?: string | null
   marketing_source_options?: string[]
   referral?: OrderReferrer
+  referral_access_notice?: string
   import_lesson_notes?: Record<string, string>
   line_group_url?: string
   line_group_qr_url?: string
@@ -582,6 +583,7 @@ export interface OrderAmendmentItem {
   equipment_assistance_time_slot_id?: number | null
   is_preferred_coach?: boolean; preferred_coach_id?: number | null
   reprice_coach_fee?: boolean
+  charge_original_zero_coach_fee?: boolean
   original_coach_fee?: OriginalCoachFeeInput
   replacement_coach_id?: number
   discount_amount?: number
@@ -680,6 +682,8 @@ interface OrderAmendmentResortSettings {
 export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmendmentResortSettings {
   addon_fee: number | null
   coach_fee_known: boolean
+  can_charge_original_zero_coach_fee?: boolean
+  waived_coach_fee_template_ids?: number[]
   courses: (OrderAmendmentCourse & OrderAmendmentTemplateCategory & {
     booking_id: number; can_remove: boolean; template_name?: string; template_duration_hours?: number | null
     recorded_coach_fee?: number | null

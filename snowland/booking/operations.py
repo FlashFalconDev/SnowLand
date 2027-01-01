@@ -204,6 +204,47 @@ def payment_expiration_for(group):
     return timezone.now() + timedelta(days=get_operating_policy(group).unpaid_hold_days)
 
 
+def _has_order_created_history(group):
+    return NotificationDelivery.all_objects.filter(group=group, template__event='order_created').exists()
+
+
+def _track_waiting_checkout(group, payment, active):
+    # Adopt a legacy checkout only with its original waiting history and payment.
+    if group.is_test or group.arrangement_tracked or group.first_arranged_at or _has_order_created_history(group):
+        return
+    past_payments = Payment.all_objects.filter(reservation_group=group)
+    if payment is not None:
+        past_payments = past_payments.exclude(pk=payment.pk)
+    if past_payments.exists():
+        return
+    if NotificationDelivery.all_objects.filter(
+        group=group, template__event='manual', template__channel='email', status__in=('sending', 'sent'),
+    ).exclude(payload__has_key='in_app_mirror_of').exists():
+        return
+    waiting_statuses = {'created', 'manual_assignment_needed', 'auto_assignment_failed', 'pending_coach_confirmation'}
+    arranged_statuses = {*PAYMENT_WINDOW_STATUSES, 'completed'}
+    revisions = (OrderRevision.all_objects.filter(group=group).order_by('version')
+                 .values_list('version', 'change_type', 'snapshot').iterator())
+    waiting_ids = set()
+    for expected_version, (version, change_type, snapshot) in enumerate(revisions, start=1):
+        reservations = snapshot.get('reservations') if isinstance(snapshot, dict) else None
+        if (version != expected_version or not isinstance(reservations, list)
+                or any(not isinstance(item, dict) or not item.get('id') or not item.get('status')
+                       for item in reservations)):
+            return
+        if version == 1:
+            if change_type != 'create':
+                return
+            waiting_ids = {item['id'] for item in reservations if item['status'] in waiting_statuses}
+            if not waiting_ids:
+                return
+        elif any(item['id'] in waiting_ids and item['status'] in arranged_statuses for item in reservations):
+            return
+    if waiting_ids and active.filter(pk__in=waiting_ids, requires_support_confirmation=True).exists():
+        group.arrangement_tracked = True
+        group.save(update_fields=['arrangement_tracked'])
+
+
 @transaction.atomic
 def sync_group_payment_window(group):
     """Start once when scheduling is confirmed; never restart a running deadline.
@@ -229,17 +270,21 @@ def sync_group_payment_window(group):
             payment.save(update_fields=['expires_at'])
         return payment
     if payment is None:
+        support_arranged = active.filter(requires_support_confirmation=True).exists()
+        if support_arranged:
+            _track_waiting_checkout(group, None, active)
         payment = Payment.objects.create(reservation_group=group, user=group.user,
             status='unpaid', payment_method='TT', payment_account=resolve_payment_account(group),
             expires_at=payment_expiration_for(group), DataJSON={'contact': group.booking_contact})
-        if active.filter(requires_support_confirmation=True).exists():
+        if support_arranged:
             schedule_group_notifications(group, 'order_created')
         return payment
     if payment.expires_at is None:
         payment.expires_at = payment_expiration_for(group)
         payment.save(update_fields=['expires_at'])
         if active.filter(requires_support_confirmation=True).exists():
-            # 客服剛確認教練：此刻才寄「訂單成立」付款通知，付款期限也從現在開始。
+            # This is the same transition that starts the payment deadline.
+            _track_waiting_checkout(group, payment, active)
             schedule_group_notifications(group, 'order_created')
     return payment
 
@@ -664,7 +709,14 @@ def schedule_group_notifications(
     deliveries = []
     # The order's first arrangement is recorded once, under the order lock taken above.
     first_arranged_at_us = None
-    if event == 'order_created' and group.arrangement_tracked and group.first_arranged_at is None:
+    if event == 'payment_confirmed' and payment_confirmed_at is not None:
+        # A sent pre-marker payment confirmation is evidence, even if its template was replaced.
+        if NotificationDelivery.all_objects.filter(
+            group=group, template__event=event, template__channel='email', status='sent',
+        ).exclude(Q(payload__has_key='payment_confirmed_at_us') | Q(payload__has_key='in_app_mirror_of')).exists():
+            payment_was_already_confirmed = True
+    if (event == 'order_created' and group.arrangement_tracked and group.first_arranged_at is None
+            and not _has_order_created_history(group)):
         group.first_arranged_at = timezone.now()
         group.save(update_fields=['first_arranged_at'])
         first_arranged_at_us = payment_confirmation_timestamp(group.first_arranged_at)
@@ -705,6 +757,13 @@ def schedule_group_notifications(
                 template=template, group=group, recipient=recipient,
             ).exclude(status='cancelled')
             payload = dict(context['payload'])
+            if template.channel == 'email' and event in ('order_created', 'payment_confirmed'):
+                closures = NotificationDelivery.all_objects.filter(
+                    group=group, template__event=event, template__channel='email', status='cancelled',
+                    error_message='cutover:manual_replacement',
+                )
+                if closures.exists():
+                    continue
             if confirmed_at_us is not None:
                 if previous_deliveries.filter(payload__has_key='payment_confirmed_at_us').exists():
                     continue  # Keep the first confirmation for this template and recipient.
@@ -745,8 +804,12 @@ def schedule_group_notifications(
             if delivery is None:
                 if not allow_new_delivery:
                     continue
+                reason = ''
+                if event == 'order_created' and template.channel == 'email' and first_arranged_at_us is None:
+                    reason = 'first_arrangement_unproven'
                 delivery = NotificationDelivery.objects.create(
                     template=template, group=group, recipient=recipient, scheduled_at=scheduled_at, payload=payload,
+                    error_message=reason,
                 )
                 deliveries.append(delivery)
             elif delivery.status == 'scheduled':
