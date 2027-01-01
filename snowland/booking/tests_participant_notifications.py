@@ -9,6 +9,7 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from Client.models import Client, SiteContent
+from Client.tests_insurance_rollout_settings import set_minor_insurance_rollout
 from Coursekit.models import CourseCategory, CourseTemplate, CourseType
 from booking.insurance_cutoff import insurance_cutoff_date
 from booking.legal_documents import get_current_waiver
@@ -75,9 +76,9 @@ class ParticipantNotificationTests(TestCase):
         self.assertEqual(NotificationDelivery.objects.get(template=template).status, 'cancelled')
         self.assertEqual(len(getattr(mail, 'outbox', [])), 0)
 
-    @override_settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=date(2027, 1, 2))
     @patch('django.utils.timezone.now', return_value=datetime(2027, 1, 9, 12, tzinfo=datetime_timezone.utc))
     def test_new_minor_intake_uses_existing_queued_and_scheduled_reminder_rules(self, _now):
+        set_minor_insurance_rollout(self.tenant, date(2027, 1, 2))
         template = self.template('missing_documents')
         template.days_before = 7
         template.save(update_fields=['days_before'])

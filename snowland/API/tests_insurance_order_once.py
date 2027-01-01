@@ -9,6 +9,7 @@ from io import StringIO
 from threading import Event
 from unittest import skipUnless
 from unittest.mock import patch
+from uuid import uuid4
 
 from django.contrib import admin
 from django.contrib.auth.models import User
@@ -23,12 +24,13 @@ from rest_framework.test import APIClient
 from API import learning_views as admin_learning_views, tests_campus_scope as fixtures
 from API.staff_positions import apply_position_access
 from Client.models import ModuleInfo, ModuleSetting, SiteContent
+from Client.tests_insurance_rollout_settings import set_minor_insurance_rollout
 from Control.models import TenantStaffMembership, TenantStaffPosition
 from booking import insurance_order_sync, learning_views
 from booking.insurance_cutoff import INSURANCE_EVER_SUBMITTED, INSURANCE_INTAKE_STARTED
 from booking.models import (
     Booking, CourseEvaluation, InsuranceExtraDay, InsuranceLedgerEntry, InsurancePrepaidAccount, LearnerProfile,
-    MemberDetail, Reservation, ReservationGroup,
+    LessonMemberOrigin, MemberDetail, OrderRevision, Reservation, ReservationGroup,
 )
 
 
@@ -77,7 +79,7 @@ class OrderInsuranceSetup:
             reservation=reservation, learner=learner, age_range='', **{'user': self.buyer, **changes},
         )
 
-    def save_form(self, member, *, expected=200, apply_to=None, data=None):
+    def save_form(self, member, *, expected=200, apply_to=None, data=None, experience=None):
         member.refresh_from_db()
         payload = {
             'action': 'update_pre_course_form', 'member_id': member.pk, 'age_range': '25-35y',
@@ -87,6 +89,8 @@ class OrderInsuranceSetup:
         }
         if apply_to is not None:
             payload['apply_to_member_ids'] = apply_to
+        if experience is not None:
+            payload['experience_assessment'] = experience
         response = self.member_api.post(MEMBER_URL, payload, format='json')
         self.assertEqual(response.status_code, expected, response.data)
         return response.data
@@ -124,18 +128,80 @@ class OrderInsuranceFixtures(OrderInsuranceSetup, TestCase):
 
 
 class FillOnceAcrossCourseGroupsTests(OrderInsuranceFixtures):
+    def test_unset_rollout_keeps_the_legacy_notice_and_same_order_copy(self):
+        birth = self.start.replace(year=self.start.year - 9, day=1).isoformat()
+        learner = self.learner()
+        source = self.place(self.course(0), learner, insurance_data={'birth_date': birth})
+        automatic = self.place(self.course(1), learner)
+        selected = self.place(self.course(2))
+
+        page = self.member_api.get(MEMBER_URL)
+        self.assertEqual(page.status_code, 200)
+        form = next(row for row in page.data['pre_course_forms'] if row['id'] == source.pk)
+        self.assertEqual(form['insurance_cutoff_error'], '')
+        self.assertFalse(form['minor_insurance_rollout_enabled'])
+        self.assertEqual(form['insurance_eligibility']['reason'], 'under_15')
+
+        saved = self.save_form(source, apply_to=[selected.pk], data={
+            'birth_date': birth, 'waiver_signer_role': 'guardian', 'guardian_name': 'QA guardian',
+            'guardian_relationship': 'QA parent', 'guardian_id_number': 'I234567895',
+        }, experience={'kind': 'new', 'recent': 'no', 'finished': True})
+        self.assertTrue(saved['insurance_completed'])
+        result = saved['insurance_sync']
+        self.assertEqual({row['member_id'] for row in result['applied']}, {automatic.pk, selected.pk})
+        for target in (automatic, selected):
+            target.refresh_from_db()
+            self.assertEqual(target.insurance_data['birth_date'], birth)
+            self.assertIsNone(target.insurance_completed_at)
+            self.assertEqual(target.insurance_processing_status, 'pending')
+
+    def test_configured_rollout_copies_from_opening_day_but_not_to_earlier_courses(self):
+        set_minor_insurance_rollout(self.tenant, self.start)
+        birth = self.start.replace(year=self.start.year - 14, day=1).isoformat()
+        learner = self.learner()
+        source = self.place(self.course(0), learner)
+        earlier = self.place(self.course(-1), learner, insurance_data={'birth_date': birth})
+        later = self.place(self.course(2), learner)
+
+        page = self.member_api.get(MEMBER_URL)
+        self.assertEqual(page.status_code, 200)
+        form = next(row for row in page.data['pre_course_forms'] if row['id'] == earlier.pk)
+        self.assertEqual(form['insurance_cutoff_error'], '')
+        self.assertTrue(form['minor_insurance_rollout_enabled'])
+        self.assertEqual(form['insurance_eligibility']['reason'], 'under_15')
+
+        minor_data = {
+            'birth_date': birth, 'waiver_signer_role': 'guardian', 'guardian_name': 'QA guardian',
+            'guardian_relationship': 'QA parent', 'guardian_id_number': 'I234567895',
+        }
+        saved = self.save_form(earlier, data=minor_data, experience={'kind': 'new', 'recent': 'no', 'finished': True})
+        self.assertTrue(saved['insurance_completed'])
+        result = saved['insurance_sync']
+        self.assertEqual(result['applied'], [])
+        self.assertTrue(result['source_incomplete'])
+        self.assert_untouched(later)
+
+        result = self.save_form(source, data=minor_data)['insurance_sync']
+        self.assertEqual([row['member_id'] for row in result['applied']], [later.pk])
+        self.assertEqual([(row['member_id'], row['reason']) for row in result['skipped']],
+                         [(earlier.pk, 'cutoff')])
+        later.refresh_from_db()
+        earlier.refresh_from_db()
+        self.assertIsNotNone(later.insurance_completed_at)
+        self.assertIsNone(earlier.insurance_completed_at)
+
     def test_minor_form_does_not_copy_to_a_course_that_already_started(self):
         learner = self.learner()
         source = self.place(self.course(0), learner)
         past = self.place(self.course(-35, 1), learner,
                           pre_course_answers={INSURANCE_INTAKE_STARTED: True})
         future = self.place(self.course(3), learner)
-        with self.settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=self.start):
-            result = self.save_form(source, data={
-                'birth_date': self.start.replace(year=self.start.year - 14, day=1).isoformat(),
-                'waiver_signer_role': 'guardian', 'guardian_name': 'QA guardian',
-                'guardian_relationship': 'QA parent', 'guardian_id_number': 'I234567895',
-            })['insurance_sync']
+        set_minor_insurance_rollout(self.tenant, self.start)
+        result = self.save_form(source, data={
+            'birth_date': self.start.replace(year=self.start.year - 14, day=1).isoformat(),
+            'waiver_signer_role': 'guardian', 'guardian_name': 'QA guardian',
+            'guardian_relationship': 'QA parent', 'guardian_id_number': 'I234567895',
+        })['insurance_sync']
         self.assertEqual([row['member_id'] for row in result['applied']], [future.pk])
         self.assertEqual([(row['member_id'], row['reason']) for row in result['skipped']], [(past.pk, 'cutoff')])
         self.assert_untouched(past)
@@ -169,6 +235,87 @@ class FillOnceAcrossCourseGroupsTests(OrderInsuranceFixtures):
         self.assertEqual([row['member_id'] for row in again['unchanged']], [target.pk])
         target.refresh_from_db()
         self.assertEqual((target.insurance_data, target.insurance_completed_at, target.pre_course_answers), first)
+
+    def test_cross_course_form_follows_live_split_evidence_after_original_group_closes(self):
+        for status in ('cancelled', 'completed'):
+            with self.subTest(status=status):
+                order = self.new_order()
+                learner = self.learner()
+                original_group = self.course(-35 if status == 'completed' else 0, group=order)
+                original = self.place(original_group, learner)
+                later_group = self.course(1, group=order)
+                logical = self.place(later_group, learner)
+                revision = OrderRevision.objects.create(group=order, version=1, reason='QA 拆組')
+                for course, place in ((original_group, original), (later_group, logical)):
+                    LessonMemberOrigin.objects.create(
+                        revision=revision, booking=course.bookings.get(), logical_member=place,
+                        original_member=original, original_reservation=original_group, evidence_kind='current_place',
+                    )
+                if status == 'cancelled':
+                    path = f'/api/admin/snowland/orders/{order.pk}/'
+                    draft = {'reservation_id': original_group.pk}
+                    quote = self.api.post(path + 'partial-cancellation-quote/', draft, format='json')
+                    self.assertEqual(quote.status_code, 200, quote.data)
+                    cancelled = self.api.post(path + 'partial-cancellation-confirm/', {
+                        **draft, 'quote_token': quote.data['data']['quote_token'], 'request_key': str(uuid4()),
+                        'reason': 'QA 取消原組',
+                    }, format='json')
+                    self.assertEqual(cancelled.status_code, 201, cancelled.data)
+                else:
+                    Reservation.objects.filter(pk=original_group.pk).update(status=status)
+
+                source = self.place(self.course(2, group=order), learner)
+                saved = self.place(self.course(3, group=order), learner, insurance_data={'phone': '0900000002'})
+                other_learner = self.place(self.course(4, group=order), self.learner())
+                other_order = self.place(self.course(5, group=self.new_order()), learner)
+                archived_lesson_group = self.course(6, group=order)
+                Booking.objects.filter(reservation=archived_lesson_group).update(is_deleted=True)
+                no_live_lesson = self.place(archived_lesson_group, learner)
+
+                result = self.save_form(source)['insurance_sync']
+                if status == 'cancelled':
+                    self.assertEqual([row['member_id'] for row in result['applied']], [original.pk])
+                    self.assert_copied(original)
+                else:
+                    self.assertEqual(result['applied'], [])
+                    self.assertIn((original.pk, 'cutoff'), [(row['member_id'], row['reason']) for row in result['skipped']])
+                    self.assert_untouched(original)
+                    self.assertEqual(insurance_order_sync.pending_notice(original)['reason'], 'cutoff')
+                saved.refresh_from_db()
+                self.assertEqual(saved.insurance_data, {'phone': '0900000002'})
+                for unaffected in (logical, other_learner, other_order, no_live_lesson):
+                    self.assert_untouched(unaffected)
+
+    def test_finished_courses_do_not_receive_cross_course_forms_or_staff_tasks(self):
+        for with_origins in (False, True):
+            with self.subTest(with_origins=with_origins):
+                order = self.new_order()
+                learner = self.learner()
+                other_account = User.objects.create_user(f'qa-finished-form-{with_origins}')
+                finished = self.place(self.course(-35, group=order, status='completed'), learner)
+                differs = self.place(
+                    self.course(-34, group=order, status='completed'), learner, insurance_data={'phone': '0900000002'},
+                )
+                other_owner = self.place(
+                    self.course(-33, group=order, status='completed'), learner, user=other_account,
+                )
+                if with_origins:
+                    revision = OrderRevision.objects.create(group=order, version=1, reason='QA 拆組')
+                    for place in (finished, differs, other_owner):
+                        LessonMemberOrigin.objects.create(
+                            revision=revision, booking=place.reservation.bookings.get(), logical_member=place,
+                            original_member=place, original_reservation=place.reservation, evidence_kind='current_place',
+                        )
+                source = self.place(self.course(0, group=order), learner)
+                result = self.save_form(source)['insurance_sync']
+                self.assertEqual((result['applied'], result['skipped'], result['needs_staff_count']), ([], [], 0))
+                self.assert_untouched(finished)
+                self.assert_untouched(other_owner)
+                differs.refresh_from_db()
+                self.assertEqual(differs.insurance_data, {'phone': '0900000002'})
+                for member in (source, finished, differs, other_owner):
+                    member.refresh_from_db()
+                    self.assertIsNone(insurance_order_sync.pending_notice(member))
 
     def test_same_name_but_a_different_or_missing_identity_is_never_matched(self):
         source = self.place(self.course(0), self.learner())
@@ -1002,7 +1149,7 @@ class ExtraInsuranceDayTests(OrderInsuranceFixtures):
         return list(csv.reader(StringIO(response.content.decode('utf-8-sig'))))
 
     def test_officer_adds_the_gap_day_and_calendar_report_and_csv_mark_it(self):
-        self.enterContext(self.settings(SNOWLAND_MINOR_INSURANCE_FIRST_LESSON_DATE=self.start))
+        set_minor_insurance_rollout(self.tenant, self.start)
         birth = self.start.replace(year=self.start.year - 14, day=1).isoformat()
         self.member.insurance_data = {**FORM, 'birth_date': birth}
         self.member.save(update_fields=['insurance_data'])

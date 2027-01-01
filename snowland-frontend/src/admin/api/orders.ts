@@ -50,6 +50,11 @@ export interface OrderReservation {
   preferred_coach_id: number | null
   preferred_coach: string | null
   is_preferred_coach: boolean
+  customer_notice_waiting?: boolean
+  split_coach_substitution?: {
+    allowed: boolean; reason: string; is_substitute: boolean; reservation_ids?: number[]; can_keep_coach?: boolean;
+    original_designated_coach_id?: number | null; original_designated_coach_name?: string | null;
+  }
   can_restore_designated_coach?: boolean
   import_designation?: { coach_id: number | null; coach_name: string | null; reasons: Record<string, string> }
   scheduling_locked?: boolean
@@ -72,6 +77,7 @@ export interface OrderReservation {
     reason_details?: { code: string; message: string }[]
   }
   bookings: OrderBooking[]
+  completion_available_at?: string | null
 }
 
 export type OrderTestStatusBlockReason = { code: string; label: string; hint: string }
@@ -123,6 +129,15 @@ type OrderAdjustmentDetails = WaiverDetails | NegotiatedResortDetails | (Partial
 
 export interface OrderRevisionSnapshot {
   order_number?: string
+  original_equipment_coverages?: Pick<OriginalEquipmentCoverage, 'booking_id' | 'reference' | 'reason'>[]
+  coach_substitution?: {
+    original_designated_coach_name: string | null
+    previous_coach_name: string
+    replacement_coach_name: string
+    reason: string
+    actor_id: number
+    actor_name?: string | null
+  }
   test_override_reasons?: Pick<OrderTestStatusBlockReason, 'code' | 'label'>[]
   reservations?: {
     id: number
@@ -328,7 +343,14 @@ export async function updateOrder(
     reject_transfer_report?: boolean
     payment_currency?: PaymentCurrency
     payment_received_amount?: number
-    reservation_updates?: { reservation_id: number; coach_id: number | null }[]
+    substitution_version?: number
+    notify_customer?: boolean
+    notify_coach?: boolean
+    reservation_updates?: {
+      reservation_id: number
+      coach_id: number | null
+      substitution?: { expected_coach_id: number; reason: string }
+    }[]
     booking_updates?: { booking_id: number; date: string; start_time: string; end_time: string }[]
   }
 ): Promise<ActionResp> {
@@ -567,6 +589,12 @@ export interface OriginalCoachFeeSplit extends OriginalCoachFeeInput {
   course_fee: number
   lessons: { booking_id: number; course_fee: number; coach_fee: number }[]
 }
+export interface OriginalEquipmentCoverage {
+  booking_id: number
+  slot_id: number
+  reference: string
+  reason: string
+}
 export interface OrderAmendmentItem {
   reservation_id: number
   resort_id?: number
@@ -579,6 +607,7 @@ export interface OrderAmendmentItem {
   is_preferred_coach?: boolean; preferred_coach_id?: number | null
   reprice_coach_fee?: boolean
   original_coach_fee?: OriginalCoachFeeInput
+  original_equipment_coverage?: OriginalEquipmentCoverage
   replacement_coach_id?: number
   discount_amount?: number
   retained_member_ids?: number[]
@@ -636,6 +665,7 @@ export interface OrderAmendmentQuote {
     price_mode: 'standard' | 'preserve' | 'coach_fee' | 'addon_fees'
     coach_fee_change: { previous_fee: number; new_fee: number; difference_amount: number } | null
     original_coach_fee?: OriginalCoachFeeSplit
+    original_equipment_coverage?: OriginalEquipmentCoverage & { reservation_id: number; addon_fee: number }
     fee_review_blocker?: string
     participant_review_required: boolean; discount_changed: boolean
     waiver_resign_count: number; insurance_recheck_count: number
@@ -675,6 +705,7 @@ interface OrderAmendmentResortSettings {
 }
 export interface OrderAmendmentEditorItem extends OrderAmendmentItem, OrderAmendmentResortSettings {
   addon_fee: number | null
+  original_equipment_coverage_option?: { blocked_reason: string }
   coach_fee_known: boolean
   equipment_purchase_locked?: boolean
   courses: (OrderAmendmentCourse & OrderAmendmentTemplateCategory & {
@@ -726,6 +757,7 @@ export async function fetchOrderAmendmentOptions(orderId: number): Promise<Order
 export interface OrderAmendmentResult {
   order?: Order
   original_coach_fee_backfills?: OriginalCoachFeeSplit[]
+  original_equipment_coverages?: (OriginalEquipmentCoverage & { reservation_id: number; addon_fee: number })[]
   settlement?: AmendmentSettlement
   adjustment_details?: OrderAdjustmentDetails
   preserved_balances?: PreservedAmendmentBalance[]

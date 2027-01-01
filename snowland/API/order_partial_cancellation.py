@@ -1,6 +1,7 @@
 """Preview and confirm cancellation of one reservation under the order lock."""
 from django.core import signing
 from django.db import IntegrityError, transaction
+from django.db.models import Exists, OuterRef, Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import serializers
@@ -12,6 +13,7 @@ from booking.capacity import lock_booking_resources
 from booking.course_cache import clear_course_data_cache
 from booking.currency import amendment_settlement, order_settlement
 from booking.insurance_ledger_models import InsuranceLedgerEntry
+from booking.lesson_member_origins import current_origins, live_origins
 from booking.models import Booking, MemberDetail, OrderAmendment, Reservation, ReservationGroup
 from booking.notification_recipients import COURSE_RECIPIENT_EVENTS
 from booking.operations import (order_snapshot, outstanding_amendments, record_order_revision,
@@ -151,9 +153,20 @@ def confirm_partial_cancellation(request, group_id, data, scope):
     now = timezone.now()
     Reservation.objects.filter(pk=target.pk).update(status='cancelled')
     target.bookings.live().update(is_scheduled=False)
-    members = MemberDetail.objects.live().filter(reservation=target)
+    from .split_coach_substitution import remove_cancelled_reservation_from_substitution_notices
+
+    remove_cancelled_reservation_from_substitution_notices(group, target.pk)
+    retained_evidence = live_origins().filter(original_member_id=OuterRef('pk'))
+    # Revisit original places kept by an earlier cancellation if this group carried their lessons.
+    retained_earlier = current_origins().filter(
+        booking_id__in=[lesson.pk for lesson in bookings], revision__group=group, original_member_id=OuterRef('pk'),
+    )
+    members = MemberDetail.objects.live().filter(
+        Q(reservation=target) | Q(Exists(retained_earlier), reservation__status='cancelled'),
+        ~Exists(retained_evidence), reservation__group=group,
+    )
     member_ids = list(members.values_list('pk', flat=True))
-    members.update(is_active=False, archived_at=now)
+    MemberDetail.objects.filter(pk__in=member_ids).update(is_active=False, archived_at=now)
 
     details = {**quote, 'retained_cancellation_amount': quote['target_amount'] - refund if quote['paid'] else 0,
                'approved_by': actor.get_full_name() or actor.get_username(), 'approved_by_id': actor.pk,

@@ -1,5 +1,7 @@
 from .tenant_scope import require_open_booking_resorts, resort_for_course, selected_coach_for_school
-from Client.tenant_settings import booking_discount_settings, gateway_settings, google_client_id, module_enabled
+from Client.tenant_settings import (
+    booking_discount_settings, gateway_settings, google_client_id, minor_insurance_first_lesson_date, module_enabled,
+)
 from Control.tenant_memberships import staff_profile
 from Client.memberships import member_profile as school_member_profile
 """
@@ -64,6 +66,7 @@ from .funcNewebpay import neweb_pay_request
 from .legal_documents import INSURANCE_NOTICE_LOCATION_KEY, get_current_insurance_notice, get_current_waiver, course_waiver_revision
 from .pre_course_questions import required_answers_complete, saved_section_answers, section_questions, validate_answers
 from .assessment import RUBRIC_LOCATION, has_coach_draft, learning_reports, public_coach_assessment
+from .course_timing import course_timezone, ended_sessions, lesson_ends_at
 from .coach_pre_course_summary import COACH_SUMMARY_LOCATION, experience_assessment_enabled
 from .capacity import (
     PAYMENT_CAPACITY_CODE, Slot, capacity_payment_hold, cart_booking_slots, checkout_booking_conflicts,
@@ -79,8 +82,9 @@ from .discount_usage import rebuild_discount_usage, record_checkout_discount_usa
 from .media_files import course_media_url, private_file_response
 from .insurance_identity import (
     ID_CONFLICT, ID_LOCKED, ID_REQUIRED, ID_TYPES, identity_changes_locked, identity_deductions,
-    identity_version, insurance_id_ready, insurance_id_valid, mask_id_number, normalize_id_number,
-    stored_identity_fields,
+    identity_version, infer_insurance_id_type, inferred_identity_fields_for_save, insurance_id_ready,
+    insurance_id_type_for_display, insurance_id_type_missing, insurance_id_valid, mask_id_number,
+    normalize_id_number, stored_identity_fields,
 )
 from .insurance_cutoff import (
     INSURANCE_CUTOFF_MESSAGE, INSURANCE_ONLY_FIELDS, changes_insurance_fields, insurance_cutoff_date,
@@ -3656,15 +3660,16 @@ class MemberCenterAPI(APIView):
             member_record_id__in=[member.pk for member in member_details],
         ).values_list('member_record_id', flat=True)) if snowland_insurance else set()
         cutoff = insurance_cutoff_date(tenant) if member_details else None
-        eligibility_by_member = {member.pk: member_insurance_eligibility(member) for member in member_details}
+        first_covered_lesson = minor_insurance_first_lesson_date(tenant)
+        eligibility_by_member = {
+            member.pk: member_insurance_eligibility(member, first_covered_lesson=first_covered_lesson)
+            for member in member_details
+        }
         current_reservation_ids = {member.pk: sorted({row.booking.reservation_id for row in member.live_lesson_origins})
                                    for member in member_details}
         pre_course_forms = [{
             'id': member.id,
-            'insurance_cutoff_error': INSURANCE_CUTOFF_MESSAGE if (
-                (eligibility_by_member[member.pk][0] or {}).get('reason') == 'under_15'
-                or insurance_intake_closed(member, cutoff)
-            ) else '',
+            'insurance_cutoff_error': INSURANCE_CUTOFF_MESSAGE if insurance_intake_closed(member, cutoff) else '',
             'reservation_id': current_reservation_ids[member.pk][0] if len(current_reservation_ids[member.pk]) == 1 else member.reservation_id,
             'course_dates': [str(day) for day in evidence_dates(member)],
             'original_reservation_id': member.reservation_id,
@@ -3687,12 +3692,13 @@ class MemberCenterAPI(APIView):
                 'version': identity_version(member.insurance_data or {}),
                 'needs_review': not insurance_id_ready(member.insurance_data),
                 'masked_number': mask_id_number((member.insurance_data or {}).get('id_number')),
-                'id_type': (member.insurance_data or {}).get('id_type'),
+                'id_type': insurance_id_type_for_display(member.insurance_data),
                 'locked': identity_changes_locked(member, has_deduction=member.pk in charged_members),
                 'has_history': has_protected_insurance(member),
             },
                 'insurance_eligibility': eligibility_by_member[member.pk][0],
                 'insurance_eligibility_reference_date': eligibility_by_member[member.pk][1],
+                'minor_insurance_rollout_enabled': first_covered_lesson is not None,
             } if snowland_insurance else {}),
             'insurance_form_version': form_version(member),
             'insurance_processing_status': (
@@ -3785,12 +3791,10 @@ class MemberCenterAPI(APIView):
             member__is_active=True,
             booking__reservation__group__client=tenant,
             booking__reservation__status='completed',
-        ).filter(
-            Q(booking__date__lt=local_now.date()) |
-            Q(booking__date=local_now.date(), booking__end_time__lte=local_now.time()),
         ).select_related(
             'booking__reservation__group', 'booking__reservation__resort', 'member__user', 'member__learner', 'coach',
         ).prefetch_related('media').order_by('-booking__date', '-created_at')
+        evaluations = ended_sessions(evaluations, tenant, booking_prefix='booking__')
         skill_reports = learning_reports(evaluations)
         learning_records = []
         for evaluation in evaluations:
@@ -3982,7 +3986,10 @@ class MemberCenterAPI(APIView):
                 if ((raw_number is not None and not isinstance(raw_number, str))
                         or raw_type not in (None, '', *ID_TYPES)):
                     return Response({'error': ID_REQUIRED}, status=400)
-                id_type = raw_type or ''
+                stored_type = existing.get('id_type')
+                id_type = raw_type or (
+                    infer_insurance_id_type(number) if insurance_id_type_missing(stored_type) else stored_type
+                )
                 if residency == 'non_resident':
                     # Keep the version after removing the document so a stale draft cannot restore it.
                     if (residency_submitted and ('id_number' in document_fields or 'id_type' in document_fields)
@@ -3992,7 +3999,7 @@ class MemberCenterAPI(APIView):
                         document_fields = {'id_version': version + 1}
                         document_changed = True
                 elif number and (id_type, number) != (
-                    existing.get('id_type') or '', normalize_id_number(existing.get('id_number')),
+                    insurance_id_type_for_display(existing), normalize_id_number(existing.get('id_number')),
                 ):
                     if version and submitted is None:
                         return Response({'error': ID_CONFLICT}, status=409)
@@ -4004,6 +4011,8 @@ class MemberCenterAPI(APIView):
                         return Response({'error': ID_LOCKED}, status=409)
                     document_fields = {'id_type': id_type, 'id_number': number, 'id_version': version + 1}
                     document_changed = True
+                else:
+                    document_fields.update(inferred_identity_fields_for_save(member, cutoff_closed=cutoff_closed))
             signer_role = str(insurance_data.get('waiver_signer_role') or 'self')
             guardian_name = str(insurance_data.get('guardian_name') or '').strip()[:120]
             guardian_relationship = str(insurance_data.get('guardian_relationship') or '').strip()[:120]
@@ -4053,7 +4062,10 @@ class MemberCenterAPI(APIView):
                 })
                 if guardian_id_number and signer_role == 'guardian':
                     insurance_data['guardian_id_number'] = guardian_id_number
-            eligibility, eligibility_date = member_insurance_eligibility(member, data=insurance_data)
+            first_covered_lesson = minor_insurance_first_lesson_date(tenant)
+            eligibility, eligibility_date = member_insurance_eligibility(
+                member, data=insurance_data, first_covered_lesson=first_covered_lesson,
+            )
             exempt = bool(insurance_operation_block(eligibility))
             waiver_agreed = request.data.get('waiver_agreed') is True
             if waiver_agreed:
@@ -4221,8 +4233,11 @@ class MemberCenterAPI(APIView):
             member.save(update_fields=update_fields)
             insurance_sync = sync_order_insurance(
                 member, request.user, apply_to,
-                source_complete=insurance_complete and (not eligibility or eligibility['reason'] != 'under_15'),
+                source_complete=insurance_complete and not (
+                    first_covered_lesson and eligibility and eligibility['reason'] == 'under_15'
+                ),
                 guardian_id_required=uses_handwritten_form and snowland_insurance,
+                first_covered_lesson=first_covered_lesson,
             )
             return Response({
                 'message': '課前資料已儲存',
@@ -4242,12 +4257,10 @@ class MemberCenterAPI(APIView):
             ).select_related('booking__reservation').first()
             if not evaluation:
                 return Response({'error': '找不到可評價的課程'}, status=404)
-            local_now = timezone.localtime()
             booking = evaluation.booking
             if (
                 booking.reservation.status != 'completed'
-                or booking.date > local_now.date()
-                or (booking.date == local_now.date() and booking.end_time > local_now.time())
+                or lesson_ends_at(booking, course_timezone(booking.reservation)) > timezone.now()
             ):
                 return Response({'error': '課程尚未完成，暫時無法評分'}, status=400)
             raw_rating = request.data.get('rating')

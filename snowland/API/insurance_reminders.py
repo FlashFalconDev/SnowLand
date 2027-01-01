@@ -9,6 +9,7 @@ from .manual_notifications import NotificationConflict
 from .order_email_notifications import mail_mode
 from booking.insurance_cutoff import insurance_cutoff_date, insurance_intake_closed
 from booking.insurance_eligibility import insurance_operation_block, member_insurance_eligibility
+from booking.lesson_member_origins import evidence_dates
 from booking.legal_documents import get_current_waiver, waiver_requires_resign
 from booking.pre_course_questions import insurance_questions_need_update
 
@@ -44,7 +45,7 @@ class InsuranceReminderInput(serializers.Serializer):
 def reminder_preview(member, field):
     if field not in {'insurance','waiver'}:
         raise serializers.ValidationError({'field':'請選擇學員投保資料或聲明書'})
-    if member.reservation.status in {'cancelled','deleted'}:
+    if member.reservation.status in {'cancelled', 'deleted'} and not evidence_dates(member):
         raise NotificationConflict('課程已取消或刪除，不發送課前資料提醒')
     if field == 'insurance' and member.insurance_processing_status == 'ineligible':
         raise NotificationConflict('不符投保資格的學員不發送學員投保資料提醒')

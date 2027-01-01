@@ -36,3 +36,7 @@ export function isValidInsuranceId(type: string, value: string) {
   const total = digits.reduce((sum, digit, index) => sum + digit * weights[index], Math.floor(region / 10) + 9 * (region % 10))
   return total % 10 === 0
 }
+
+export function inferInsuranceIdType(number: string) {
+  return Object.keys(insuranceIdTypes).find(type => isValidInsuranceId(type, number))
+}

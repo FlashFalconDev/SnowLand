@@ -8,7 +8,7 @@ import hashlib
 from datetime import datetime, timedelta
 import json
 
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
 from .insurance_cutoff import (
@@ -17,8 +17,9 @@ from .insurance_cutoff import (
 from .insurance_eligibility import (
     RESIDENCY_KEY, insurance_operation_block, insurance_submission_locked, member_insurance_eligibility,
 )
-from .insurance_identity import identity_version, normalize_id_number
-from .models import MemberDetail, Reservation, ReservationGroup
+from .insurance_identity import identity_version, insurance_id_type_for_display, normalize_id_number
+from .lesson_member_origins import current_origins, evidence_members, live_origins
+from .models import Booking, MemberDetail, Reservation, ReservationGroup
 from .participant_forms import GUARDIAN_AGE_LIMIT, insurance_details_complete, participant_age
 from .pre_course_questions import required_answers_complete, validate_answers
 
@@ -27,7 +28,6 @@ PENDING_KEY = 'insurance_sync_pending'
 # Counts the copies written into a place, so a draft opened before one cannot overwrite it.
 FORM_VERSION_KEY = 'insurance_form_version'
 STALE_FORM = '保險資料已由同訂單的其他課程更新，請重新載入後再填寫'
-INACTIVE_STATUSES = ('cancelled', 'deleted', 'completed')
 SIGNER_FIELDS = (
     'full_name', 'birth_date', 'waiver_signer_role', 'guardian_name', 'guardian_relationship', 'guardian_id_number',
 )
@@ -65,10 +65,16 @@ def bound_learner_id(member):
 
 
 def _order_places(source):
-    """Active places in the same order but in other, still open course groups."""
-    return MemberDetail.objects.live().filter(
+    """Other evidence places in the order that still cover an open course group."""
+    linked = live_origins().filter(original_member_id=OuterRef('pk')).exclude(booking__reservation__status='completed')
+    legacy = Booking.objects.live().filter(reservation_id=OuterRef('reservation_id')).exclude(
+        reservation__status__in=('cancelled', 'deleted', 'completed'),
+    )
+    mapped = current_origins().filter(booking__reservation_id=OuterRef('reservation_id'), booking__is_deleted=False)
+    return evidence_members().filter(
+        Exists(linked) | (Exists(legacy) & ~Exists(mapped)),
         reservation__group_id=source.reservation.group_id,
-    ).exclude(reservation_id=source.reservation_id).exclude(reservation__status__in=INACTIVE_STATUSES)
+    ).exclude(reservation_id=source.reservation_id)
 
 
 def _fillable_by(requester):
@@ -139,9 +145,12 @@ def _definitions_differ(source, target):
     )
 
 
-def _compare(source, target):
+def _compare(source, target, *, snowland):
     """Return (fields to fill, whether answers are missing, whether any stored value differs)."""
     source_data, target_data = source.insurance_data or {}, target.insurance_data or {}
+    if snowland and source_data.get(RESIDENCY_KEY) != 'non_resident':
+        if id_type := insurance_id_type_for_display(source_data):
+            source_data = {**source_data, 'id_type': id_type}
     fills, conflict = {}, False
     for key in SHARED_FIELDS:
         value, current = _text(source_data, key), _text(target_data, key)
@@ -172,17 +181,17 @@ def _locked(member):
     return member.insurance_processing_status != 'pending' or insurance_submission_locked(member)
 
 
-def _apply_to(source, target, *, cutoff, snowland, guardian_id_required):
+def _apply_to(source, target, *, cutoff, snowland, guardian_id_required, first_covered_lesson):
     """Fill one place. Return 'applied', 'unchanged' or the reason it was left alone."""
     # A protected record is never reported as applied, even when its values already match.
     if _locked(target):
         return 'locked'
-    fills, missing_answers, conflict = _compare(source, target)
+    fills, missing_answers, conflict = _compare(source, target, snowland=snowland)
     data = {**(target.insurance_data or {}), **fills}
     if snowland and any(key in fills for key in DOCUMENT_FIELDS):
         data['id_version'] = identity_version(target.insurance_data or {}) + 1
-    eligibility, _ = member_insurance_eligibility(target, data=data)
-    if eligibility and eligibility['reason'] == 'under_15':
+    eligibility, _ = member_insurance_eligibility(target, data=data, first_covered_lesson=first_covered_lesson)
+    if first_covered_lesson and eligibility and eligibility['reason'] == 'under_15':
         return 'closed_under_15_intake'
     exempt = bool(insurance_operation_block(eligibility))
     answers = dict(target.pre_course_answers or {})
@@ -328,7 +337,9 @@ def _resolve_own_pending(member):
         ).first()
         if not origin or (reason == 'bound_other' and member.learner_id != origin.learner_id):
             continue
-        fills, missing_answers, conflict = _compare(origin, member)
+        fills, missing_answers, conflict = _compare(
+            origin, member, snowland=member.reservation.group.client.internal_code == 'snowland',
+        )
         if not (fills or missing_answers or conflict):
             del markers[source_id]
         else:
@@ -344,7 +355,7 @@ def _flag_for_staff(source, others):
         _drop_pending(source, source.pk)
 
 
-def sync_order_insurance(source, requester, selected, *, source_complete, guardian_id_required):
+def sync_order_insurance(source, requester, selected, *, source_complete, guardian_id_required, first_covered_lesson):
     """Copy a completed form across the order. The caller holds the tenant lock inside a transaction.
 
     The caller holds lock_order and has already run selected_places.
@@ -374,7 +385,7 @@ def sync_order_insurance(source, requester, selected, *, source_complete, guardi
             outcome = 'bound_other'
         else:
             outcome = _apply_to(source, target, cutoff=cutoff, snowland=client.internal_code == 'snowland',
-                                guardian_id_required=guardian_id_required)
+                                guardian_id_required=guardian_id_required, first_covered_lesson=first_covered_lesson)
         row = {'member_id': target.pk, 'reservation_id': target.reservation_id}
         if outcome in ('applied', 'unchanged'):
             # Only this source is settled; other sources' markers are rechecked against their own forms.

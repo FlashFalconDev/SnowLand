@@ -72,3 +72,22 @@ class GroupSplitRuleTests(TestCase):
         self.assertFalse(plan.blockers)
         self.assertEqual(plan.requirements['addon']['default_booking_id'], 20)
         self.assertEqual([part['addon_fee'] for part in plan.prices], [None, 1200])
+
+    def test_verified_included_assistance_and_original_addon_follow_one_lesson(self):
+        self.reservation.equipment = 'purchaseAssistanceTime'
+        self.reservation.equipment_assistance_time_slot_id = 7
+        self.reservation.addon_fee = 1200
+        self.reservation.total_fee = self.reservation.payment_amount = 6801
+        self.lessons[1].one_time_charge_allocations = [{
+            'kind': 'assistance', 'key': 'qa-original-assistance', 'amount': 0, 'included_addon': 1200,
+            'service': {'equipment': 'purchaseAssistanceTime', 'need_equipment': True,
+                        'equipment_assistance_time_slot_id': 7, 'equipment_assistance_time_label': 'QA'},
+        }]
+        retained, moved = partition_lessons(self.lessons, [20, 30])
+        plan = plan_split_finances(self.reservation, retained, moved, {})
+        self.assertFalse(plan.blockers)
+        self.assertEqual([part['addon_fee'] for part in plan.prices], [None, 1200])
+        self.assertEqual([part['equipment_rental_fee'] for part in plan.prices], [0, 0])
+        self.assertEqual([part['equipment_assistance_time_slot_id'] for part in plan.equipment], [None, 7])
+        forged = plan_split_finances(self.reservation, retained, moved, {'addon_booking_id': 10, 'reference': 'QA'})
+        self.assertIn('bundled_equipment', forged.blockers)

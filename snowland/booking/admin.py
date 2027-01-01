@@ -6,7 +6,7 @@ from django.db.models import FileField
 from django.forms.models import BaseInlineFormSet
 
 from Coach.employment import is_employed_on, outside_employment_message
-from Coach.models import Coach
+from Coach.models import Coach, PayrollLine
 
 from .evaluation_display_names import set_evaluation_display_name
 from .lesson_member_origins import has_member_origins, has_reconciled_lessons
@@ -19,6 +19,10 @@ from .scheduler import ASSIGNED_RESERVATION_STATUSES
 from .split_history import SPLIT_AMENDMENT_MESSAGE, changes_split_purchase, was_manually_split
 
 STALE_MESSAGE = '此預約或堂次剛被其他操作變更，請重新整理頁面後再試'
+PAYROLL_COMPLETION_LOCKED = (
+    '這門課有已送出、已確認、已發放或已封存的薪資明細，不能改回未完成，也不能移到別組。請先退回這張薪資單。'
+    '若薪資單已封存，請先由平台管理者還原。'
+)
 
 
 class ArchiveVisibilityFilter(admin.SimpleListFilter):
@@ -166,7 +170,30 @@ def _saved_field_names(model, form):
     ]
 
 
+def _settle_admin_substitution_notices(group, changed_rows):
+    from API.split_coach_substitution import settle_waiting_substitution_notices
+
+    if any({'status', 'preferred_coach'}.intersection(fields) for _, fields in changed_rows):
+        settle_waiting_substitution_notices(group)
+
+
+def _require_unlocked_payroll(**lesson_scope):
+    if PayrollLine.all_objects.filter(**lesson_scope).exclude(
+        statement__status='draft', statement__is_deleted=False,
+    ).exists():
+        raise forms.ValidationError(PAYROLL_COMPLETION_LOCKED)
+
+
 class CoachAssignmentForm(RenderedValueGuardForm):
+    def clean_status(self):
+        status = self.cleaned_data['status']
+        if self.instance.pk and 'status' in self.changed_data:
+            # Payroll and the notice recheck share the tenant and order locks.
+            lock_reservations([self.instance])
+            if status != 'completed' and Reservation.all_objects.filter(pk=self.instance.pk, status='completed').exists():
+                _require_unlocked_payroll(booking__reservation_id=self.instance.pk)
+        return status
+
     def clean(self):
         cleaned = super().clean()
         purchase_fields = {'preferred_coach', 'is_preferred_coach', 'equipment', 'equipment_assistance_time_slot'}
@@ -200,6 +227,12 @@ class CoachAssignmentForm(RenderedValueGuardForm):
 
 
 class ReservationInlineFormSet(BaseInlineFormSet):
+    def save(self, commit=True):
+        saved = super().save(commit=commit)
+        if commit:
+            _settle_admin_substitution_notices(self.instance, self.changed_objects)
+        return saved
+
     def save_existing(self, form, instance, commit=True):
         instance = form.save(commit=False)
         names = _saved_field_names(type(instance), form)
@@ -260,6 +293,9 @@ class BookingAdminForm(forms.ModelForm):
                 pk=self.instance.pk, reservation_id=previous.pk).exists():
             raise forms.ValidationError(STALE_MESSAGE)
         if not previous or previous.pk != reservation.pk:
+            if previous:
+                # Awards are matched through the lesson's current group, so a settled lesson never leaves it.
+                _require_unlocked_payroll(booking_id=self.instance.pk)
             if previous and has_reconciled_lessons(previous):
                 raise forms.ValidationError('已核對學員的組別不能在此移出堂次，請由行政人工核對逐堂學員來源後處理')
             if has_reconciled_lessons(reservation):
@@ -298,6 +334,7 @@ class ReservationAdmin(ArchivedOrderAdmin):
             obj.save(update_fields=sorted({*names, 'total_fee', 'payment_amount'}))
         else:
             obj.save(update_fields=names, recalculate_fees=False)
+        _settle_admin_substitution_notices(obj.group, [(obj, names)])
 
 
 class BookingAdmin(ArchivedOrderAdmin):
