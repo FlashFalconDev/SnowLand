@@ -33,13 +33,14 @@ assert.match(orders, /<CompletedResortCorrection orderId=\{order\.id\} reservati
 assert.match(api, /get\(`\/orders\/\$\{orderId\}\/correct-course-resort\/`, \{\s*params: \{ reservation_id: reservationId \}/)
 assert.match(api, /post\(`\/orders\/\$\{orderId\}\/correct-course-resort\/`, input\)/)
 
-// 不自動重試／重抓／輪詢：選單由按鈕觸發的 mutation 載入，沒有 useQuery、refetch、interval、reload。
-assert.doesNotMatch(component, /invalidateQueries|useQuery|refetch|setInterval|setTimeout|location\.(reload|href|assign)|retry/)
+// 選單由按鈕觸發。更正後只重抓這張訂單的明細，讓接著改派使用最新的版本。
+assert.doesNotMatch(component, /\buseQuery\b|setInterval|setTimeout|location\.(reload|href|assign)|retry/)
+assert.match(component, /await Promise\.all\(\[\s*qc\.invalidateQueries\(\{ queryKey: \['admin', 'orders', 'detail', orderId\] \}\),\s*qc\.invalidateQueries\(\{ queryKey: \['admin', 'orders', orderId\], exact: true \}\)/)
 assert.match(component, /onClick=\{\(\) => load\.mutate\(\)\}/)
 // 必填原因與雪場，送出前停用按鈕。
 assert.match(component, /disabled=\{save\.isPending \|\| !resortId \|\| !reason\.trim\(\)\}/)
 
-// 儲存後只用回應更新已載入的訂單資料（詳情、列表分頁、陣列），其他訂單與其他組維持原樣，不重抓。
+// 列表以回應更新已載入的資料，其他訂單和課程組沿用原本的地點。
 const order = { id: 5, reservations: [{ id: 1, resort: 'A' }, { id: 2, resort: 'A' }] }
 const patched = applyCorrectedResort(order, 5, 2, 'B')
 assert.deepEqual(patched.reservations.map(r => r.resort), ['A', 'B'])
@@ -48,6 +49,8 @@ const page = { data: { results: [{ id: 9, reservations: [{ id: 2, resort: 'A' }]
 const patchedPage = applyCorrectedResort(page, 5, 2, 'B')
 assert.equal(patchedPage.data.results[0], page.data.results[0], '其他訂單沿用原物件')
 assert.equal(patchedPage.data.results[1].reservations[1].resort, 'B')
+const pagedOrders = { items: [order], total: 1 }
+assert.deepEqual(applyCorrectedResort(pagedOrders, 5, 2, 'B').items[0], patched)
 assert.equal(applyCorrectedResort(page, 77, 2, 'B'), page, '找不到訂單時不變')
 assert.equal(applyCorrectedResort(undefined, 5, 2, 'B'), undefined)
 assert.match(component, /setQueriesData\(\{ queryKey: \['admin', 'orders'\] \}/)
@@ -59,5 +62,6 @@ assert.match(api, /blocked_reason\?: string/)
 assert.match(component, /if \(result\.blocked_reason\) \{ setLoadError\(result\.blocked_reason\); return \}/)
 assert.match(component, /<p role="alert"[^>]*>\{loadError\}<\/p>/)
 assert.match(component, /\{savedResortName && <p role="status"/)
+assert.match(component, /共用或外校區的雪場請總部處理/)
 assert.match(component, /如果每日報表已提供給雪場，請自行通知雪場更正/)
 console.log('completed resort correction ok')

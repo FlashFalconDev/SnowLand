@@ -1,16 +1,23 @@
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import time as clock, timedelta
 from unittest import mock
+from uuid import uuid4
 
 from django.contrib.auth.models import User
 from django.db import connection, connections
+from django.db.utils import OperationalError
 from django.test import TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
+from rest_framework.test import APIClient
 
+from API import order_amendment_commit
+from API import tests_completed_resort_correction as correction_fixtures
+from API import tests_order_amendment_resorts as amendment_fixtures
 from Client.models import Client
 from Resorts.models import Campus, OperatingPolicy, Resorts
-from booking.models import Payment, Reservation, ReservationGroup
+from booking.models import Booking, Payment, Reservation, ReservationGroup
 from booking.operations import correct_completed_resort
 
 
@@ -64,14 +71,40 @@ class CompletedResortCorrectionConcurrencyTests(TransactionTestCase):
             ]
 
 
-from uuid import uuid4
+@skipUnlessDBFeature('has_select_for_update')
+class CompletedResortCorrectionDuplicateRequestTests(TransactionTestCase):
+    setUp = correction_fixtures.CompletedResortCorrectionTests.setUp
+    make_manager = correction_fixtures.CompletedResortCorrectionTests.make_manager
+    make_reservation = correction_fixtures.CompletedResortCorrectionTests.make_reservation
+    api = correction_fixtures.CompletedResortCorrectionTests.api
+    post = correction_fixtures.CompletedResortCorrectionTests.post
 
-from django.db.utils import OperationalError
-from rest_framework.test import APIClient
+    def test_simultaneous_same_resort_corrections_record_one_revision(self):
+        if connection.vendor != 'mysql':
+            self.skipTest('needs MySQL row locks')
+        before_payment = self.group.payments.values().get()
+        ready = threading.Barrier(2)
 
-from API import tests_order_amendment_resorts as amendment_fixtures
-from API import order_amendment_commit
-from booking.models import Booking
+        def correct():
+            try:
+                ready.wait(timeout=10)
+                reply = self.post(self.superuser)
+                return reply.status_code, reply.data['msg']
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            requests = [pool.submit(correct) for _ in range(2)]
+            replies = [request.result(timeout=20) for request in requests]
+
+        self.assertCountEqual([status for status, _ in replies], [200, 400], replies)
+        self.assertIn('與目前不同的雪場', next(message for status, message in replies if status == 400))
+        self.done.refresh_from_db()
+        self.assertEqual(self.done.resort_id, self.resort_a2.pk)
+        self.assertEqual(self.done.billing_resort_key, self.resort_a.pk)
+        self.assertEqual(self.group.revisions.get().difference_amount, 0)
+        self.assertEqual(self.group.payments.values().get(), before_payment)
+        print(f'[release MySQL] {self.id()} assertions passed')
 
 
 @skipUnlessDBFeature('has_select_for_update')

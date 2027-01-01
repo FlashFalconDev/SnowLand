@@ -23,7 +23,9 @@ from .assessment import UNSUBMITTED_COACH_DRAFT
 from .capacity import coach_occupancy_bookings, held_coach_slots
 from .lesson_member_origins import conflicting_origin_slots, live_origins, origin_day_keys
 from .models import Booking, CourseEvaluation, LessonMemberOrigin, MemberDetail, OrderDiscountUsage, Reservation, ReservationGroup
-from .one_time_charges import NO_EQUIPMENT, recorded_equipment, seed_allocations, split_allocations, store_allocations
+from .one_time_charges import (
+    NO_EQUIPMENT, recorded_equipment, seed_allocations, split_allocations, store_allocations, unverified_merged_fees,
+)
 from .operations import record_order_revision
 from .season_fairness import load_season_fairness
 from .split_history import remember_undivided_group
@@ -476,7 +478,12 @@ def _split_prices(reservation, segments, equipment_amounts):
 def _assign_new(reservation, segments, now, new_order):
     splitting = len(segments) > 1
     lessons = [booking for _, bookings in segments for booking in bookings] if splitting else []
-    needs_charge_keys = splitting and not new_order and all(row.one_time_charge_allocations is None for row in lessons)
+    # Legacy merged groups may contain several purchases that cannot share one charge key.
+    needs_charge_keys = (
+        splitting and not new_order
+        and all(row.one_time_charge_allocations is None for row in lessons)
+        and not unverified_merged_fees(reservation, lessons)
+    )
     allocations = (seed_allocations(reservation, lessons, first_lesson=True) if needs_charge_keys else {
         row.pk: row.one_time_charge_allocations for row in lessons if row.one_time_charge_allocations is not None
     })
