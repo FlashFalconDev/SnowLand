@@ -488,7 +488,7 @@ def select_owned_charges(sources, claimed, visible, coach, *, period_candidates=
 
 def validate_charge_publication(statement):
     from Coach.models import PayrollLine
-    from Coach.payroll import _money, pay_rules_by_date
+    from Coach.payroll import _money, assistance_pay_rule, pay_rules_by_date
     from Coach.payroll_awards import assistance_service_date
 
     lines = list(statement.lines.filter(line_type__in=CHARGE_KINDS).select_related(
@@ -550,9 +550,13 @@ def validate_charge_publication(statement):
     for line in submitted:
         service_lesson, rate_date = lessons[line.pk]
         rule = rules[service_lesson.pk, rate_date]
-        if rule is None or isinstance(rule, ValueError):
-            raise ValueError('指定費或裝備協助的薪資規則待確認，請核對規則並重新計算草稿。')
-        expected = rule.specified_fee if line.line_type == 'specified' else _money(rule.hourly_rate * rule.assistance_hour_factor)
+        if line.line_type == 'assistance':
+            rule = assistance_pay_rule(rule, statement.coach, rate_date)
+            expected = _money(rule.hourly_rate * rule.assistance_hour_factor) if rule else 0
+        else:
+            if rule is None or isinstance(rule, ValueError):
+                raise ValueError('指定費或裝備協助的薪資規則待確認，請核對規則並重新計算草稿。')
+            expected = rule.specified_fee
         if expected != line.total_amount:
             raise ValueError('指定費或裝備協助的薪資金額已變更，請重新計算草稿。')
     if newly_keyed:

@@ -19,7 +19,8 @@ from rest_framework.response import Response
 from Client.models import Client
 from Coach.models import Coach, PayrollLine
 from Coach.payroll import (
-    discipline_for, has_payroll_award, lesson_pay_rules, pay_rule_for, pay_rules_by_date, payroll_hours, _money,
+    assistance_pay_rule, discipline_for, has_payroll_award, lesson_pay_rules, pay_rule_for, pay_rules_by_date,
+    payroll_hours, _money,
 )
 from Coach.payroll_awards import assistance_service_date
 from Coursekit.models import CourseTemplate
@@ -450,6 +451,14 @@ def _check_payroll_partition(group, source, retained, moved, finances, new_coach
     def block(message):
         raise SplitBlocked('payroll_source_required', message)
 
+    def assistance_rules(rows, coach):
+        dated = [(row, assistance_service_date(row.date, slot)) for row in rows]
+        try:
+            return [rule for (_, day), matched in pay_rules_by_date(dated, coach).items()
+                    if (rule := assistance_pay_rule(matched, coach, day)) is not None]
+        except ValueError as exc:
+            block(str(exc))
+
     prices = finances.prices
     ordered = sorted(retained + moved, key=lambda row: (row.date, row.start_time, row.pk))
     basis = []
@@ -476,11 +485,15 @@ def _check_payroll_partition(group, source, retained, moved, finances, new_coach
             if rule:
                 basis.append((booking.pk, rule.pk, rule.specified_fee, rule.hourly_rate, rule.assistance_hour_factor))
 
-    payroll = split_allocations(seed_allocations(
-        source, ordered, equipment_booking_id=finances.allocation['equipment_booking_id'],
-    ))
-    if (new_coach and source.preferred_coach_id == new_coach.pk and proposed_rules
-            and all(row.one_time_charge_allocations is None for row in ordered)):
+    equipment_booking_id = finances.allocation['equipment_booking_id']
+    payroll = split_allocations(seed_allocations(source, ordered, equipment_booking_id=equipment_booking_id))
+    compare_awards = (new_coach and source.preferred_coach_id == new_coach.pk and proposed_rules
+                      and all(row.one_time_charge_allocations is None for row in ordered))
+    slot = source.equipment_assistance_time_slot
+    original_assistance_rules = []
+    if slot and source.preferred_coach_id and (equipment_booking_id or compare_awards):
+        original_assistance_rules = assistance_rules(ordered[:1], source.preferred_coach)
+    if compare_awards:
         released = lesson_pay_rules(ordered, new_coach)
         if all(rule is not None and not isinstance(rule, ValueError) for rule in released.values()):
             for kind, label in (('specified', '指定費'), ('assistance', '裝備協助')):
@@ -494,17 +507,9 @@ def _check_payroll_partition(group, source, retained, moved, finances, new_coach
                     candidates = [row for row in candidates if row in owner_group]
                 released_rules = list(released.values())
                 rules = [proposed_rules[row.pk] for row in candidates]
-                slot = source.equipment_assistance_time_slot
                 if kind == 'assistance' and slot:
-                    # Payroll uses the rate of the service day, so compare the same days here.
-                    released_rules, rules = (
-                        [rule for rule in pay_rules_by_date(
-                            [(row, assistance_service_date(row.date, slot)) for row in rows], new_coach,
-                        ).values() if rule is not None]
-                        for rows in (ordered[:1], [proposed_rows[row.pk] for row in candidates])
-                    )
-                    if any(isinstance(rule, ValueError) for rule in released_rules + rules):
-                        rules = [None]
+                    released_rules = original_assistance_rules
+                    rules = assistance_rules([proposed_rows[row.pk] for row in candidates], new_coach)
                 before = _first_award_amount(kind, released_rules)
                 if any(rule is None for rule in rules) or before != _first_award_amount(kind, rules):
                     solution = '若跨薪資規則生效日，把協助改掛在改薪前的堂次就能拆。' if kind == 'assistance' else ''

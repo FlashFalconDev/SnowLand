@@ -106,12 +106,13 @@ def lesson_pay_rules(bookings, coach):
     return {booking_id: rule for (booking_id, _), rule in rules.items()}
 
 
-def _assistance_pay_rule(rules, coach, lesson, rate_date):
-    rule = rules[lesson.pk, rate_date]
+def assistance_pay_rule(rule, coach, rate_date):
     if isinstance(rule, ValueError):
         raise rule
-    if rule is None and CoachPayRule.objects.filter(coach=coach, is_active=True).exclude(
-            assistance_hour_factor=0).exists():
+    # A deactivated rule that had started by this day may have carried hours, so ask instead of paying nothing.
+    if rule is None and CoachPayRule.objects.filter(coach=coach).filter(
+        Q(is_active=True) | Q(effective_from__isnull=True) | Q(effective_from__lte=rate_date),
+    ).exclude(assistance_hour_factor=0).exists():
         raise ValueError(f'{coach.name} 的裝備協助尚未設定薪資規則（{rate_date}），請先設定時薪再結算')
     return rule
 
@@ -331,7 +332,8 @@ def calculate_payroll_statement(*, coach, campus, period_start, period_end):
             if assistance_key in used_assistance_reservations:
                 continue
             anchor = service_anchors.get((booking.pk, assistance_key))
-            assistance_rule = _assistance_pay_rule(rules, coach, *assistance_rates[booking.pk, assistance_key])
+            service_lesson, rate_date = assistance_rates[booking.pk, assistance_key]
+            assistance_rule = assistance_pay_rule(rules[service_lesson.pk, rate_date], coach, rate_date)
             # The service day decides the award. A later lesson cannot generate pay for it.
             used_assistance_reservations.add(assistance_key)
             if assistance_rule is None or assistance_rule.assistance_hour_factor <= 0:
