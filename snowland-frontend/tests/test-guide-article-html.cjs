@@ -33,6 +33,36 @@ for (const marker of ['<!-- editorial note -->', '<!-- editorial note --!>', '<!
 }
 console.log('PASS original article display: three inert comment and declaration forms removed')
 
+for (const options of [{}, { legacyToc: true }]) {
+  const {html, toc} = prepare('<h2 id="existing">保留章節</h2><form><h3>移除的章節</h3></form><h4>保留小節</h4>', options)
+  assert.deepEqual(Array.from(toc, section => section.label), ['保留章節', '保留小節'])
+  assert.deepEqual(Array.from(toc, section => section.level), [2, 4])
+  assert.equal(toc[0].id, 'existing')
+  assert.ok(!html.includes('移除的章節'))
+}
+
+const blocks = [
+  {type:'heading',text:'雪場',level:2},
+  {type:'paragraph',text:'body'},
+  {type:'heading',text:'雪場',level:3,id:'guide-section-1'},
+  {type:'heading',text:'交通',level:4,id:'guide-section-1'},
+  {type:'heading',text:'  '},
+  null,
+  {type:'heading',text:'住宿',id:'舊錨點'},
+  {type:'heading',text:'其他',id:'guide-article-toc'},
+];
+const before = JSON.stringify(blocks);
+const blockToc = context.exports.prepareGuideArticleBlocks(blocks);
+assert.deepEqual(Array.from(blockToc, section => section.id), ['guide-section-2', 'guide-section-1', 'guide-section-3', '舊錨點', 'guide-section-4']);
+assert.deepEqual(Array.from(blockToc, section => section.level), [2, 3, 4, 2, 2]);
+assert.deepEqual(Array.from(blockToc, section => section.index), [0, 2, 3, 6, 7]);
+assert.equal(JSON.stringify(blockToc), JSON.stringify(context.exports.prepareGuideArticleBlocks(blocks)));
+assert.equal(JSON.stringify(blocks), before);
+assert.equal(context.exports.prepareGuideArticleBlocks([{type:'paragraph',text:'body'}]).length, 0);
+const malformedBlockId = context.exports.prepareGuideArticleBlocks([{type:'heading',text:'標題',id:'\uD800'}])[0].id;
+assert.doesNotThrow(() => encodeURIComponent(malformedBlockId));
+console.log('PASS article TOC: only cleaned HTML headings and distinct stable legacy block anchors')
+
 const requests=[]
 const hookContext=vm.createContext({exports:{},URL,require:name=>name==='react'?{useState:initial=>[typeof initial==='function'?initial():initial,()=>{}],useEffect:effect=>effect()}:name.includes('SiteLocale')?{useSiteLocale:()=>({locale:'zh-Hant'})}:{fetchSiteContent:params=>{requests.push(params);return Promise.resolve([])}}})
 vm.runInContext(compile('src/hooks/useSiteContent.js'),hookContext)

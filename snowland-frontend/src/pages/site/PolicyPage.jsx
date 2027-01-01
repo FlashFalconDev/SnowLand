@@ -4,6 +4,7 @@ import { useQuery } from '@tanstack/react-query';
 import { fetchCheckoutPolicies } from '../../api/booking';
 import SiteFooter from '../../components/site/SiteFooter';
 import SiteHeader from '../../components/site/SiteHeader';
+import { prepareGuideArticleHtml } from '../../utils/guideArticleHtml';
 
 function PolicyPage({ contentKey, eyebrow = "POLICY" }) {
   const { t } = useSiteLocale();
@@ -49,7 +50,7 @@ function PolicyPage({ contentKey, eyebrow = "POLICY" }) {
         <section className="max-w-5xl mx-auto px-6 mt-12">
           <div
             className="policy-content text-sm md:text-base text-[#475569] leading-relaxed"
-            dangerouslySetInnerHTML={{ __html: page.html }}
+            dangerouslySetInnerHTML={{ __html: prepareGuideArticleHtml(page.html, { legacyToc: true }).html }}
           />
         </section>
       </main>

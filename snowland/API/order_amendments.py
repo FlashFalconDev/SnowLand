@@ -8,7 +8,7 @@ from datetime import date, datetime
 from types import SimpleNamespace
 
 from django.core import signing
-from django.db.models import Q
+from django.db.models import Count, Q
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
@@ -147,6 +147,7 @@ class AmendmentItemInput(StrictInput):
     preferred_coach_id=WholeNumber(min_value=1,allow_null=True,required=False)
     replacement_coach_id=WholeNumber(min_value=1,required=False)
     reprice_coach_fee=serializers.BooleanField(required=False)
+    charge_original_zero_coach_fee=serializers.BooleanField(required=False)
     original_coach_fee = OriginalCoachFeeInput(required=False)
     discount_amount=WholeNumber(min_value=0,required=False)
     retained_member_ids=serializers.ListField(child=WholeNumber(min_value=1),required=False,allow_empty=True)
@@ -172,6 +173,9 @@ def require_amendment_fee_permissions(request, data):
         if any(isinstance(change, dict) and field in change for change in changes):
             if not can_negotiate_resort_difference(request.user, request.tenant):
                 raise PermissionDenied(f'{label}需要「修改與排課」及「對帳與差額」權限')
+    if any(isinstance(change, dict) and change.get('charge_original_zero_coach_fee') for change in changes):
+        if not can_negotiate_resort_difference(request.user, request.tenant):
+            raise PermissionDenied('加收原零元指定費需要「修改與排課」及「對帳與差額」權限')
 
 
 def has_lesson_fee_input(changes):
@@ -318,10 +322,14 @@ def _historical_lesson_fees(reservation, bookings):
     return fees
 
 
-def _was_imported(group):
-    # The original receipt may have been archived after a later payment.
-    from booking.lesson_coach_fees import imported_order
-    return _shared(('imported', group.pk), lambda: imported_order(group))
+def _amendment_import_flags(group):
+    # Include archived receipts. The older list importer stored a source without a fee split or fingerprint.
+    fingerprint = Q(DataJSON__has_key='import_fingerprint')
+    source = Q(DataJSON__has_key='import_source')
+    flags = _shared(('amendment-import-flags', group.pk), lambda: Payment.all_objects.filter(
+        fingerprint | source, reservation_group=group,
+    ).aggregate(fingerprinted=Count('pk', filter=fingerprint), sourced=Count('pk', filter=source)))
+    return bool(flags['fingerprinted']), bool(flags['fingerprinted'] or flags['sourced'])
 
 
 def _assistance_fee_included(reservation, bookings, imported):
@@ -488,7 +496,24 @@ def _coach_availability(reservation, courses, change, course_coach_id, *, langua
             'candidates': [{'id': coach.pk, 'name': coach.name} for coach in candidates], **conflict_details}
 
 
-def _quote_item(group,reservation,change, *, actor=None, imported=False, reconciled_addition=False):
+def _zero_designation_can_charge(reservation, bookings, *, imported, fee_history_imported):
+    from booking.lesson_coach_fees import recorded_lesson_fees, snapshot_has_decision
+
+    if not (reservation.is_preferred_coach and reservation.preferred_coach_id is not None
+            and reservation.coach_fee == 0
+            and not any(snapshot_has_decision(row.fee_snapshot) for row in bookings)):
+        return False
+    if not fee_history_imported and any(row.fee_snapshot is None for row in bookings):
+        # Before snapshots existed, checkout still recorded the designation on the reservation.
+        return all(row.fee_snapshot is None or (
+            type(row.fee_snapshot.get('coach')) is int and row.fee_snapshot['coach'] == 0
+            and row.fee_snapshot.get('coach_fee_known', True) is True
+            and row.fee_snapshot.get(ORIGINAL_COACH_FEE_SHIFT, 0) == 0
+        ) for row in bookings)
+    return recorded_lesson_fees(reservation, bookings, imported=imported, accept_verified_zero=True) is not None
+
+
+def _quote_item(group, reservation, change, *, actor, imported, fee_history_imported, reconciled_addition=False):
     from booking.lesson_coach_fees import snapshot_has_decision, recorded_lesson_fees
     from booking.api_views import compute_addon_fees_authoritative, representative_course_template, resolve_equipment_assistance_time_slot
     from booking.scheduler import coach_matches_course_template
@@ -700,6 +725,29 @@ def _quote_item(group,reservation,change, *, actor=None, imported=False, reconci
     lesson_override = any(course.get('coach_fee_override', {}).get('mode') in ('charge', 'waive')
                           for course in courses)
     managed_fees = any(snapshot_has_decision(row.fee_snapshot) for row in existing.values())
+    from booking.lesson_coach_fees import SNAPSHOT_KEY, fee_decision, policy_for, template_waives
+
+    keep_zero_designation = (
+        not moving and specified and not coach_changed and reservation.is_preferred_coach
+        and reservation.preferred_coach_id == coach_id and reservation.coach_fee == 0
+        and not any((row.fee_snapshot or {}).get(ORIGINAL_COACH_FEE_SHIFT) for row in existing.values())
+    )
+    waiver_decisions = [
+        row.fee_snapshot[SNAPSHOT_KEY] for row in existing.values() if snapshot_has_decision(row.fee_snapshot)
+    ] if keep_zero_designation and managed_fees else []
+    group_waiver = bool(waiver_decisions and all(
+        isinstance(decision, dict) and decision.get('mode') == 'waive' for decision in waiver_decisions
+    ))
+    charge_zero = change.get('charge_original_zero_coach_fee', False)
+    if charge_zero and (
+        not keep_zero_designation or lesson_override or supplement is not None or change.get('reprice_coach_fee')
+        or not _zero_designation_can_charge(
+            reservation, existing.values(), imported=imported, fee_history_imported=fee_history_imported)
+    ):
+        _fail('只有沿用原指定教練、可核對為零元且沒有逐堂指定費決策的組別可加收')
+    waiver_policy = policy_for(group.client) if keep_zero_designation else None
+    if charge_zero and any(template_waives(waiver_policy, template.pk) for template in templates):
+        _fail('這組有模板免收指定費，請沿用原免收設定')
     if lesson_override:
         member_ids = change.get('retained_member_ids')
         levels = change.get('ability_level_counts')
@@ -714,7 +762,8 @@ def _quote_item(group,reservation,change, *, actor=None, imported=False, reconci
                     != {key: value for key, value in original_levels.items() if value})):
             _fail('請沿用原堂次、人員及其他費項，單獨試算逐堂指定費')
     if managed_fees and (change.get('reprice_coach_fee') or moving and reprice
-                         or (not moving and not preserve_agreed_price and (not same_price_basis or coach_changed))):
+                         or (not moving and not group_waiver and not preserve_agreed_price
+                             and (not same_price_basis or coach_changed))):
         _fail('已有逐堂指定費紀錄，請保留原費用或分開處理其他改價')
     if managed_fees and removed_ids:
         if recorded_lesson_fees(reservation, existing.values(), imported=imported) is None:
@@ -860,11 +909,13 @@ def _quote_item(group,reservation,change, *, actor=None, imported=False, reconci
                 continue
             if not template.is_active:
                 _fail('課程模板已停用，請先確認可使用的課程與定價')
-            _configured_addons(reservation.resort, coach, template, people, None)
             lesson_fee = _lesson_fee(reservation.resort, template, people, course['date'])
-            lesson_coach_fee, _, _ = compute_addon_fees_authoritative(
-                resort=reservation.resort, coach=coach, course_type=template.course_type, language=language,
-                equipment_value=None, people_count=people, bookings_count=1, course_template=template)
+            lesson_coach_fee = 0
+            if not keep_zero_designation:
+                _configured_addons(reservation.resort, coach, template, people, None)
+                lesson_coach_fee, _, _ = compute_addon_fees_authoritative(
+                    resort=reservation.resort, coach=coach, course_type=template.course_type, language=language,
+                    equipment_value=None, people_count=people, bookings_count=1, course_template=template)
             course['fee_snapshot'] = {'course': lesson_fee, 'coach': lesson_coach_fee}
             if imported:
                 course['fee_snapshot']['coach_fee_known'] = True
@@ -874,7 +925,7 @@ def _quote_item(group,reservation,change, *, actor=None, imported=False, reconci
         if any(not template.is_active for template in templates):_fail('課程模板已停用，請先確認可使用的課程與定價')
         preserve_imported_coach_fee = (imported and not coach_changed) or bool(fee_review_blocker or has_verified_split)
         _configured_addons(reservation.resort,coach,representative,people,priced_equipment,
-                           preserve_coach_fee=preserve_imported_coach_fee)
+                           preserve_coach_fee=preserve_imported_coach_fee or keep_zero_designation)
         coach_fee,language_fee,equipment_fee=compute_addon_fees_authoritative(resort=reservation.resort,coach=coach,course_type=course_type,
             language=language,equipment_value=priced_equipment,people_count=people,bookings_count=len(courses),course_template=representative)
         if assistance_included:
@@ -884,11 +935,50 @@ def _quote_item(group,reservation,change, *, actor=None, imported=False, reconci
             if any(pk not in historical for pk in removed_ids):
                 _fail('這筆舊訂單缺少要移除堂次的原始指定費，請先人工核對。')
             coach_fee = reservation.coach_fee - sum(historical[pk]['coach'] for pk in removed_ids)
+        if keep_zero_designation:
+            coach_fee = 0
         per_lesson, remainder = divmod(coach_fee, len(courses))
         for index, (course, template) in enumerate(zip(courses, templates)):
             course['fee_snapshot'] = {'course': _lesson_fee(reservation.resort, template, people, course['date']),
                                       'coach': per_lesson + (index < remainder)}
         course_fee = sum(course['fee_snapshot']['course'] for course in courses)
+    if charge_zero:
+        _configured_addons(resort, coach, representative, people, None)
+        coach_fee, _, _ = compute_addon_fees_authoritative(
+            resort=resort, coach=coach, course_type=course_type, language=language,
+            equipment_value=None, people_count=people, bookings_count=len(courses),
+            course_template=representative,
+        )
+        if coach_fee <= 0:
+            _fail('目前沒有可加收的指定費')
+        per_lesson, remainder = divmod(coach_fee, len(courses))
+        for index, course in enumerate(courses):
+            if course['fee_snapshot'] is None:
+                # The charge is recorded on the group. Do not invent a historical course split.
+                continue
+            course['fee_snapshot'] = {**course['fee_snapshot'], 'coach': per_lesson + (index < remainder)}
+            course['fee_snapshot'].pop(ORIGINAL_COACH_FEE_SHIFT, None)
+        coach_fee_change = {'previous_fee': 0, 'new_fee': coach_fee, 'difference_amount': coach_fee}
+        if price_mode == 'preserve':
+            price_mode = 'coach_fee'
+    elif keep_zero_designation and not lesson_override:
+        for course, template in zip(courses, templates):
+            old = existing.get(course['booking_id'])
+            original = (previous_snapshots[old.pk] or {}) if old else {}
+            decision = original.get(SNAPSHOT_KEY)
+            if not old:
+                if template_waives(waiver_policy, template.pk):
+                    decision = fee_decision('waive', source='template')
+                elif group_waiver:
+                    decision = fee_decision('waive', source='amendment',
+                                            actor_id=actor.pk if actor else None, reason='沿用原組免收指定費')
+            if decision and course['fee_snapshot'] is not None:
+                course['fee_snapshot'] = {**course['fee_snapshot'], SNAPSHOT_KEY: decision, 'coach_fee_known': True}
+            elif old and course['fee_snapshot'] is not None and (
+                original.get('coach_fee_known', not imported) is not True
+                or (type(original.get('coach')) is not int and (old.fee_snapshot is not None or fee_history_imported))
+            ):
+                course['fee_snapshot'] = {**course['fee_snapshot'], 'coach_fee_known': False}
     if price_mode == 'standard' and (imported or addon_fee is not None or has_verified_split):
         snapshots = []
         for course in courses:
@@ -937,6 +1027,7 @@ def _quote_item(group,reservation,change, *, actor=None, imported=False, reconci
         'language_fee':language_fee,'equipment_fee':equipment_fee,'discount_amount':discount,'previous_amount':reservation.payment_amount,
         'new_amount':new_amount,'price_basis_changed':moving or dates_changed or not same_price_basis or (coach_changed and not preserve_agreed_price),
         'price_mode':price_mode,'coach_fee_change':coach_fee_change,'addon_already_included':addon_already_included,
+        **({'charge_original_zero_coach_fee': True} if charge_zero else {}),
         # Inputs of the itemised breakdown. previous_fees is the recorded split a repriced designation starts from.
         'previous_fees': {
             'course': reservation.course_fee - original_coach_shift,
@@ -1005,9 +1096,11 @@ def _editor_resort_settings(group, reservation, resort, templates):
 
 
 def amendment_editor_options(group, actor=None, *, show_lesson_fees=False):
-    from booking.lesson_coach_fees import SNAPSHOT_KEY, recorded_lesson_fees
+    from booking.lesson_coach_fees import SNAPSHOT_KEY, policy_for, recorded_lesson_fees, template_waives
     result=[]
-    imported = _was_imported(group)
+    imported, fee_history_imported = _amendment_import_flags(group)
+    waiver_policy = policy_for(group.client)
+    can_charge_zero = actor is not None and can_negotiate_resort_difference(actor, group.client)
     now=timezone.localtime()
     blocked_move = move_block_reason(group)
     for reservation in group.reservations.live().select_related(
@@ -1049,6 +1142,10 @@ def amendment_editor_options(group, actor=None, *, show_lesson_fees=False):
             'equipment_assistance_time_slot_id':reservation.equipment_assistance_time_slot_id,
             'is_preferred_coach':reservation.is_preferred_coach,'preferred_coach_id':reservation.preferred_coach_id if reservation.is_preferred_coach else None,
             'coach_fee_known':_coach_fee_known(bookings, imported),'addon_fee':reservation.addon_fee,
+            'can_charge_original_zero_coach_fee': (
+                can_charge_zero and _zero_designation_can_charge(reservation, bookings, imported=imported, fee_history_imported=fee_history_imported)
+            ),
+            'waived_coach_fee_template_ids': [row.pk for row in templates if template_waives(waiver_policy, row.pk)],
             'discount_amount':reservation.discount_amount,'ability_level_counts':reservation.ability_level_counts or {reservation.max_ability_level or 'no_exp':reservation.number_of_people},
             'members':[{'id':member.pk,'name':member.display_name} for member in reservation.members.live().all()],
             'courses': courses,
@@ -1305,12 +1402,13 @@ def quote_order_amendment(group,data,actor, *, signed=True):
                 or levels is not None and {key: value for key, value in levels.items() if value}
                 != {key: value for key, value in original_levels.items() if value}):
             _fail(_RESORT_NEGOTIATED_CONFLICT)
-    imported = _was_imported(group)
+    imported, fee_history_imported = _amendment_import_flags(group)
     items=[]
     for change in data['changes']:
         reservation = reservations[change['reservation_id']]
         reconciled_addition = validate_lesson_additions(group, reservation, change, actor)
         items.append(_quote_item(group, reservation, change, actor=actor, imported=imported,
+                                 fee_history_imported=fee_history_imported,
                                  reconciled_addition=reconciled_addition))
     from booking.models import OrderLoyalty
     locked_discount = _shared(('loyalty', group.pk), lambda: OrderLoyalty.objects.filter(

@@ -299,6 +299,12 @@ def confirm_order_amendment(request,group_id,data,scope, *, lesson_fee_scope=Non
         released_reservations=changed_ids, hold_client_id=group.client_id,
     )
     before=order_snapshot(group);plans=[];document_archives=[]
+    zero_fee_charges = [
+        {'reservation_id': item['reservation_id'], 'actor_id': request.user.pk, 'amount': item['coach_fee']}
+        for item in quote['items'] if item.get('charge_original_zero_coach_fee')
+    ]
+    if zero_fee_charges:
+        before['zero_coach_fee_charges'] = zero_fee_charges
     previous_reminder_schedule = pending_pre_course_email_schedule(group)
     backfills = [item['original_coach_fee'] for item in quote['items'] if 'original_coach_fee' in item]
     if backfills:

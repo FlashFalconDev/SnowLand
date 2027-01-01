@@ -481,6 +481,36 @@ class InsuranceProcessingTests(TestCase):
         self.assertIsNone(self.member.insurance_completed_at)
         self.assertEqual(self.member.waiver_signature,'QA 原簽名')
 
+    def test_same_staff_member_reopens_saved_insurance_report_with_original_documents(self):
+        self.sign_in_with_role('assistant')
+        Booking.objects.create(
+            reservation=self.member.reservation, date=timezone.localdate() + timedelta(days=14),
+            start_time='09:00', end_time='12:00',
+        )
+        opened = self.api.get(self.url)
+        self.assertEqual(opened.status_code, 200, opened.data)
+        previous = opened.json()
+        self.assertEqual(previous['id'], self.member.pk)
+        self.assertTrue(previous['can_process_insurance'])
+        self.assertNotEqual(previous['insurance_processing_status'], 'insured')
+        saved = self.report(
+            'insured', confirm_insured=True,
+            expected_updated_at=previous['insurance_processing_updated_at'],
+        )
+        self.assertEqual(saved.status_code, 200, saved.data)
+        del opened, saved
+        reopened_client = APIClient()
+        reopened_client.force_authenticate(User.objects.get(pk=self.manager.pk))
+        reopened = reopened_client.get(self.url)
+        self.assertEqual(reopened.status_code, 200, reopened.data)
+        after = reopened.json()
+        self.assertEqual(after['id'], previous['id'])
+        self.assertEqual(after['course_dates'], previous['course_dates'])
+        self.assertEqual(after['insurance_processing_status'], 'insured')
+        self.assertIsNotNone(after['insurance_processing_updated_at'])
+        self.assertEqual(after['insurance_completed_at'], previous['insurance_completed_at'])
+        self.assertEqual(after['waiver_signature'], previous['waiver_signature'])
+
     def test_stale_editor_cannot_overwrite_newer_report(self):
         first=self.api.post(self.report_url,self.payload(status='checking'),format='json')
         self.assertEqual(first.status_code,200,first.data)

@@ -247,13 +247,17 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
   const originalFeeInvalid = (enteringOriginalFee && !validOriginalFee)
     || Boolean(originalFeeUnknown && draft?.reprice_coach_fee && !validOriginalFee)
   const hasLessonFeeOverride = draft?.courses.some(course => course.coach_fee_override != null)
+  const canChargeZeroCoachFee = Boolean(item?.can_charge_original_zero_coach_fee && draft && !target
+    && !coachChanged && !hasLessonFeeOverride && !draft.replacement_coach_id
+    && !draft.courses.some(course => item.waived_coach_fee_template_ids?.includes(course.template_id)))
   const missingLessonFeeReason = draft?.courses.some(course =>
     course.coach_fee_override && !course.coach_fee_override.reason?.trim())
   const quotedOriginalFee = quote?.items[0]?.original_coach_fee
   const feeReviewBlocker = quote?.items[0]?.fee_review_blocker
   // A tag prices one change on the saved order. With any other edit in the draft it is only an estimate.
   const unchanged = (...except: ('coach' | 'equipment' | 'course')[]) => Boolean(item && draft && !target && !enteringOriginalFee
-    && !hasLessonFeeOverride && draft.number_of_people === item.number_of_people && draft.language === item.language
+    && !hasLessonFeeOverride && !draft.charge_original_zero_coach_fee
+    && draft.number_of_people === item.number_of_people && draft.language === item.language
     && draft.discount_amount === item.discount_amount && !draft.removed_booking_ids?.length
     && draft.retained_member_ids?.length === item.members.length
     && levels.every(level => (draft.ability_level_counts?.[level] ?? 0) === (item.ability_level_counts?.[level] ?? 0))
@@ -317,6 +321,9 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     edit({reprice_resort:mode==='reprice'})
   }
   const withFeeInputs = (change: OrderAmendmentItem): OrderAmendmentItem => {
+    if (change.charge_original_zero_coach_fee && (!canChargeZeroCoachFee || change.replacement_coach_id)) {
+      change = { ...change, charge_original_zero_coach_fee: undefined }
+    }
     if (negotiation && negotiationAmount !== null) {
       return { ...change, negotiated_difference: { amount: negotiationAmount, reason: negotiation.reason.trim() } }
     }
@@ -348,7 +355,7 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
     setNegotiation(null)
     setOriginalFee({ amount: '', reason: '' })
     edit({
-      resort_id:destination?.id,reprice_resort:false,reprice_coach_fee:false,courses,
+      resort_id:destination?.id,reprice_resort:false,reprice_coach_fee:false,charge_original_zero_coach_fee:false,courses,
       preferred_coach_id:keepCoach?requestedCoach:null,is_preferred_coach:Boolean(keepCoach),
       equipment_assistance_time_slot_id:destination?null:item.equipment_assistance_time_slot_id,
       discount_amount:item.discount_amount,
@@ -687,6 +694,13 @@ export default function OrderAmendmentDialog({orderId,onClose,paymentsHref,canNe
                 {originalFeeInvalid && <p role="alert">請填寫有效的台幣整數金額及原單依據。</p>}
               </> : <p>請由具「修改與排課」及「對帳與差額」權限的行政核對原單。</p>}
             </section>}
+            {canChargeZeroCoachFee && (
+              <label className="flex min-h-11 items-center gap-3 text-sm">
+                <input type="checkbox" checked={draft.charge_original_zero_coach_fee ?? false}
+                  onChange={event => edit({ charge_original_zero_coach_fee: event.target.checked })}/>
+                <span>這組原本沒有收指定教練費，這次要加收嗎？</span>
+              </label>
+            )}
             {!target && !hasLessonFeeOverride && coachChanged && (!originalFeeUnknown || (canBackfillFee && validOriginalFee) || draft.reprice_coach_fee) &&
               <label className="flex min-h-11 items-center gap-3 text-sm">
                 <input type="checkbox" checked={draft.reprice_coach_fee??false} onChange={event=>{edit({reprice_coach_fee:event.target.checked});if(event.target.checked)startReprice()}}/>
