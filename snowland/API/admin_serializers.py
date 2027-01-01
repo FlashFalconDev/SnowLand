@@ -45,7 +45,7 @@ from booking.operations import UNREJECTED_TRANSFER_REPORT, evaluation_end_block_
 from booking.schedule_publication import TAIPEI
 from booking.insurance_identity import (
     ID_REQUIRED, identity_changes_locked, identity_deductions, identity_version,
-    insurance_id_ready, insurance_id_valid, mask_id_number, normalize_id_number,
+    insurance_id_ready, insurance_id_type_for_display, insurance_id_valid, mask_id_number, normalize_id_number,
 )
 from .admin_permissions import can_correct_insurance_id, user_has_admin_permission
 from .fee_backfill_mask import backfill_scope, can_view_fee_backfill, is_backfilled, mask_snapshot, revision_reason
@@ -2661,7 +2661,11 @@ class InsuranceRecordDetailAdminSerializer(InsuranceRecordAdminSerializer):
 
     def get_insurance_data(self, obj):
         if self.context['request'].tenant.internal_code == 'snowland':
-            return masked_insurance_data(obj.insurance_data)
+            data = masked_insurance_data(obj.insurance_data)
+            id_type = insurance_id_type_for_display(obj.insurance_data)
+            if id_type:
+                data['id_type'] = id_type
+            return data
         return obj.insurance_data
 
     def get_insurance_document(self, obj):
