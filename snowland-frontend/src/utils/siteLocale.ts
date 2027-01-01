@@ -926,7 +926,6 @@ const messages: Record<string, { en: string; ja: string }> = {
   '留壽都': { en: 'Rusutsu', ja: 'ルスツ' },
   '延伸閱讀': { en: 'Related articles', ja: '関連記事' },
   '查看雪場資訊': { en: 'View resort information', ja: 'スキー場の詳細を見る' },
-  '選擇重疊的雪場（{count} 個）': { en: 'Choose from {count} overlapping resort markers', ja: '重なったスキー場マーカーから選択（{count}か所）' },
   '選擇雪場標記': { en: 'Choose a resort marker', ja: 'スキー場マーカーを選択' },
   '招募職位': { en: 'Open positions', ja: '募集職種' },
   '招募對象': { en: 'Who can apply', ja: '募集対象' },
