@@ -7,7 +7,8 @@ const writes=[],invalidations=[],updated={id:1,total:9100}
 const ctx=vm.createContext({
   exports:{},draft:{},quote:{quote_token:'qa'},reviewed:true,requiresOperationsReview:false,operationsReviewed:false,notifyCustomer:false,
   reason:'QA改期',busy:{current:false},orderId:1,key:{current:'qa'},reschedule:false,negotiationInvalid:false,
-  originalFeeInvalid:false,withFeeInputs:change=>change,confirmOrderAmendment:async()=>({id:1,order:updated}),
+  originalFeeInvalid:false,coverageInvalid:false,withFeeInputs:change=>change,
+  confirmOrderAmendment:async()=>({id:1,order:updated}),
   setPending(){},setError(){},setResult(){},setUncertain(){},
   qc:{
     setQueriesData:(filters,updater)=>writes.push([filters.queryKey.join('/'),updater]),
@@ -16,6 +17,10 @@ const ctx=vm.createContext({
 })
 vm.runInContext(ts.transpileModule('exports.confirm='+confirm.getText(ast),{compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText,ctx)
 ;(async()=>{
+  ctx.coverageInvalid=true
+  await ctx.exports.confirm()
+  assert.equal(writes.length+invalidations.length,0)
+  ctx.coverageInvalid=false
   await ctx.exports.confirm()
   assert.deepEqual(writes.map(([key])=>key),['admin/orders/detail/1','admin/orders'])
   assert.equal(writes[0][1],updated)
