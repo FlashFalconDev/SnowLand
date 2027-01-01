@@ -73,6 +73,7 @@ export interface OrderReservation {
     reason_details?: { code: string; message: string }[]
   }
   bookings: OrderBooking[]
+  completion_available_at?: string | null
 }
 
 export type OrderTestStatusBlockReason = { code: string; label: string; hint: string }
