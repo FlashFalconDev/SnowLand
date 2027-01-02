@@ -201,16 +201,16 @@ try {
     assert.ok(chooser(),'The overlapping markers open a chooser');
   };
   openChooser();
-  assert.equal(document.activeElement,chooser().querySelector('li button'),'Opening the chooser focuses its first option');
+  assert.ok(document.activeElement === chooser().querySelector('li button'),'Opening the chooser focuses its first option');
   act(() => chooser().querySelectorAll('li button')[1].click());
   assert.equal(selected(),'kamui');
-  assert.equal(document.activeElement,findPin('kamui'),'Choosing an option returns focus to its marker');
+  assert.ok(document.activeElement === findPin('kamui'),'Choosing an option returns focus to its marker');
   openChooser();
   const outside = document.querySelector('#outside');
   outside.focus();
   act(() => outside.dispatchEvent(new window.KeyboardEvent('keydown', {key:'Escape',bubbles:true,cancelable:true})));
   assert.ok(!chooser(),'Escape closes the chooser even after focus leaves it');
-  assert.equal(document.activeElement,findPin('tomamu'));
+  assert.ok(document.activeElement === findPin('tomamu'),'Escape restores focus to the initiating marker');
 
   openChooser();
   locale = 'ja';
