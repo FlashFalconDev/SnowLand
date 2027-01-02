@@ -37,7 +37,7 @@ import { GUIDE_CATEGORIES, guideArticleMode } from '../../../hooks/useSiteConten
 import { firstGuideImage, guideBlocksText, readGuideBlocks, serializeGuideBlocks } from '../../../utils/guideArticleBlocks'
 import type { GuideBlock } from '../../../utils/guideArticleBlocks'
 import { prepareGuideArticleHtml } from '../../../utils/guideArticleHtml'
-import { FAQ_CATEGORIES, FAQ_LOCATION, faqSectionTitle } from '../../../utils/faqCategories'
+import { FAQ_CATEGORIES, FAQ_LOCATION, faqCategoryForSection, faqSectionTitle } from '../../../utils/faqCategories'
 import { toEditorSiteContent, toStoredSiteContent } from '../../utils/articleContent'
 import {
   createSiteContent,
@@ -1200,6 +1200,11 @@ function ContentTile({
   onDelete: () => void
 }) {
   const text = getContentPreviewText(item)
+  const isFaq = item.location_key === FAQ_LOCATION
+  const faqCategory = isFaq ? faqCategoryForSection(faqSectionTitle(item)) : undefined
+  const tags = isFaq
+    ? item.tags?.filter(tag => !FAQ_CATEGORIES.some(({ label, sections }) => tag === label || sections.includes(tag)))
+    : item.tags
   const period = `${formatDateTime(item.start_at) || '不限開始'} / ${formatDateTime(item.end_at) || '不限結束'}`
 
   return (
@@ -1232,7 +1237,12 @@ function ContentTile({
             <span className="rounded-full bg-slate-100 px-2 py-1 text-xs font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">{period}</span>
             {item.is_pinned && <span className="rounded-full bg-[#fef3c7] px-2 py-1 text-xs font-semibold text-amber-800">置頂</span>}
           </div>
-          {item.location_key !== 'photography.gallery' && <TagList tags={item.tags} />}
+          {isFaq && (
+            <p className="mt-3 text-xs font-semibold text-slate-700 dark:text-slate-200">
+              分類：{faqCategory?.label ?? '未分類'}
+            </p>
+          )}
+          {item.location_key !== 'photography.gallery' && <TagList tags={tags ?? []} />}
           <div className="mt-4 flex justify-end gap-2">
             <button
               type="button"
@@ -1506,7 +1516,7 @@ function ContentDrawer({
   const formLocation = drawerLocationMap[form.location_key] || groupInfo.locations[0]
   const isFaq = form.location_key === FAQ_LOCATION
   const faqCategory = isFaq
-    ? FAQ_CATEGORIES.find(({ sections }) => sections.includes(faqSectionTitle(form))) ?? (item ? undefined : FAQ_CATEGORIES[0])
+    ? faqCategoryForSection(faqSectionTitle(form)) ?? (item ? undefined : FAQ_CATEGORIES[0])
     : undefined
   const isPhotographyPage = ['photography.winter', 'photography.summer'].includes(form.location_key)
   const isAboutPage = ['about.snowland', 'about.join-us'].includes(form.location_key)

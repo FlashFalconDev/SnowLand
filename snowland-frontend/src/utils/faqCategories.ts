@@ -7,6 +7,10 @@ export const FAQ_CATEGORIES = [
   { slug: 'familyski', label: '親子相關', sections: ['親子課程'] },
 ]
 
+export function faqCategoryForSection(section: string) {
+  return FAQ_CATEGORIES.find(({ sections }) => sections.includes(section))
+}
+
 export function faqSectionTitle(item: { metadata?: Record<string, unknown>; tags?: string[] }) {
   const section = item.metadata?.section ?? item.tags?.[0]
   return typeof section === 'string' ? section : '其他問題'
