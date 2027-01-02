@@ -23,4 +23,6 @@ Coursekit 的 `0022_discountcode_lesson_date_ranges` 在兩邊都設定優惠的
 
 Bot 舊補計以 `booking_id` 找回訂單。原堂次仍在軟刪除資料中時依然可對回，完全找不到時保留 `NULL`。因此 bot 的 `source_order_id` 可空，新建補計仍寫入實際訂單 ID。正式版該欄必填。三個欄位的型別與預設、其他欄位的可空性，以及補計表的唯一限制皆相同。舊補計的 `included_awards` 是空清單。
 
+回退 Coach `0032_payroll_supplement_awards` 會刪掉補計的訂單來源與已選費用。再次升級時，訂單來源可由堂次找回，已選費用會變成空清單，已補過的指定費和裝備協助費會重新出現在「只補費用」。已有新補計時，回退前先匯出這兩欄，升級後寫回。
+
 相關葉節點為 bot 的 booking `0072_booking_undivided_group`、Coach `0032_payroll_supplement_awards`，以及 main 的 booking `0075_booking_teaching_content`、Coach `0032_payroll_course_supplement`。Coursekit 在 bot 兩支 `0022` 已由 `0023_merge_discount_dates_and_course_type_order` 合流。部署或回退程序應依各環境已套用的完整 migration 名稱判斷。
