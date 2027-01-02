@@ -17,7 +17,7 @@ const pageCode = ts.transpileModule(fs.readFileSync(
   jsx: ts.JsxEmit.React, module: ts.ModuleKind.CommonJS, esModuleInterop: true,
 } }).outputText;
 
-async function renderOffer(at, locale = 'zh-Hant') {
+async function renderOffer(at, locale = 'zh-Hant', clientInfo = {}) {
   const offer = await offerModule;
   class TestDate extends Date {
     static now() { return at; }
@@ -29,6 +29,7 @@ async function renderOffer(at, locale = 'zh-Hant') {
       if (name === 'react' || name === 'lucide-react') return require(name);
       if (name.endsWith('/newYearOffer')) return offer;
       if (name.endsWith('/SiteLocale')) return { useSiteLocale: () => ({ locale }) };
+      if (name.endsWith('/useClient')) return { useClientInfo: () => ({ clientInfo }) };
       if (name.endsWith('/useSiteContent')) {
         return {
           useSiteContent(key) {
@@ -71,5 +72,22 @@ test('removes booking links and disables copying upon reaching the deadline', as
     assert.ok(statuses.includes(copy.ended));
     assert.equal(page.querySelector('a[href="/booking"]'), null);
     assert.ok(page.querySelector('button[disabled]'));
+  }
+});
+
+
+test('states the per-payment rule only when enabled by the school', async () => {
+  const { newYearOffer, getNewYearOfferCopy } = await offerModule;
+  const now = Date.parse(newYearOffer.closesAt) - 1;
+  const copy = getNewYearOfferCopy('zh-Hant');
+  for (const [clientInfo, expected] of [
+    [{ hny_order_lesson_dates: true }, copy.orderLessonTerms],
+    [{ hny_order_lesson_dates: false }, copy.lessonTerms],
+    [{}, copy.lessonTerms],
+    [null, copy.lessonTermsUnavailable],
+  ]) {
+    const page = await renderOffer(now, 'zh-Hant', clientInfo);
+    assert.equal(page.querySelector('#lesson-dates p').textContent, expected);
+    assert.equal(page.querySelectorAll('#lesson-dates ul li').length, 2);
   }
 });
