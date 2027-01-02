@@ -18,7 +18,7 @@ function setup(name,language,overrides={}){
   if(/PublicPricePreview/.test(key))return require('./helpers/public-display-harness.cjs')(key.split('/').pop(),hooks,language);
   if(key==='react-router-dom')return{useParams:()=>({resort:overrides.resort??'kamui',section:overrides.normal?undefined:'price'}),useNavigate:()=> (...args)=>navigate.push(args),useLocation:()=>({state:overrides.locationState??null}),Link:p=>React.createElement('a',{href:p.to},p.children)};
   if(key==='framer-motion')return{motion:new Proxy({},{get:(_,tag)=>({initial,whileInView,viewport,transition,...props})=>React.createElement(tag,props)})};
-  if(key.includes('useSiteBasePath'))return{useSiteLink:to=>'/snowland'+to};
+  if(key.includes('useSiteBasePath'))return{useSiteLink:to=>(overrides.tenantPath??'/snowland')+to};
   if(key.includes('useSiteContent'))return{
    publishedResortDetail:contentCtx.exports.publishedResortDetail,
    siteContentToResort:item=>item,
@@ -77,6 +77,17 @@ console.log('PASS resort direct entry: localized unlisted details, current price
  tab.props.onClick()
  cmsHtml.assertPublicCmsHtml(renderToStaticMarkup(resort.render()), '.legacy-tab-content')
  console.log('PASS resort CMS preserves public content and removes disallowed markup')
+}
+{
+ const {JSDOM}=req('jsdom');
+ const photography=options=>new JSDOM(renderToStaticMarkup(setup('TomamuCoursePage','en',options).render()))
+  .window.document.querySelector('section[aria-labelledby="tomamu-photography-title"]');
+ const section=photography();
+ assert.equal(section?.querySelector('h3').textContent,'Professional snow photography');
+ assert.equal(section.querySelectorAll('li').length,3);
+ assert.match(section.textContent,/At least 30 photos guaranteed/);
+ assert.equal(photography({tenantPath:'/elsewhere'}),null);
+ console.log('PASS Tomamu shows the published photography packages for SnowLand');
 }
 for(const name of ['ResortCoursePage','TomamuCoursePage'])for(const language of ['en','ja']){
  const app=setup(name,language),tree=app.render();let html=renderToStaticMarkup(tree);
