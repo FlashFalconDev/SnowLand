@@ -368,12 +368,18 @@ class OrderGroupMergeTests(TestCase):
         for bound in form:
             value, widget = bound.value(), bound.field.widget
             if isinstance(widget, AdminSplitDateTime):
-                value = widget.decompress(value)
-                data.update({f'{bound.name}_{i}': str(part) for i, part in enumerate(value) if part is not None})
-            elif isinstance(bound.field, JSONField):
-                data[bound.name] = value
-            elif value is not None and value is not False and not isinstance(widget, FileInput):
-                data[bound.name] = value
+                names = [bound.html_name]
+                if bound.field.show_hidden_initial:
+                    names.append(bound.html_initial_name)
+                for name in names:
+                    data.update({f'{name}_{i}': str(part) for i, part in enumerate(widget.decompress(value))
+                                 if part is not None})
+                continue
+            if isinstance(bound.field, JSONField) or (
+                    value is not None and value is not False and not isinstance(widget, FileInput)):
+                data[bound.html_name] = value
+            if bound.field.show_hidden_initial and value is not None:
+                data[bound.html_initial_name] = value
         data['group'] = group.pk
         return data
 

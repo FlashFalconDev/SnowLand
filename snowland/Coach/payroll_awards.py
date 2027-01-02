@@ -4,10 +4,10 @@ from datetime import timedelta
 
 from django.db.models import Max, Min
 
-from booking.models import Booking
+from booking.models import Booking, Reservation
 from booking.one_time_charges import awaiting_split
 
-from .models import PayrollLine
+from .models import PayrollCourseSupplement, PayrollLine
 
 
 AWARD_TYPES = ('specified', 'assistance')
@@ -23,7 +23,21 @@ def published_reservation_awards(tenant_id, reservation_ids, *, visible_booking_
         is_deleted=False, statement__is_deleted=False, statement__coach__client_id=tenant_id,
         statement__status__in=PUBLISHED_STATUSES,
     ).exclude(metadata__has_key='charge_key').exclude(booking_id__in=visible_booking_ids)
-    return set(lines.values_list('booking__reservation_id', 'line_type'))
+    awards = set(lines.values_list('booking__reservation_id', 'line_type'))
+    order_ids = Reservation.all_objects.filter(pk__in=reservation_ids).values('group_id')
+    claims = list(PayrollCourseSupplement.objects.filter(
+        source_order_id__in=order_ids, source_statement__coach__client_id=tenant_id,
+    ).exclude(included_awards=[]).values_list('booking_id', 'included_awards'))
+    if not claims:
+        return awards
+    current_groups = dict(Booking.all_objects.filter(pk__in=[pk for pk, _ in claims])
+                          .values_list('pk', 'reservation_id'))
+    for booking_id, included in claims:
+        for award in included:
+            for group_id in {award['reservation_id'], current_groups.get(booking_id)}:
+                if group_id in reservation_ids:
+                    awards.add((group_id, award['kind']))
+    return awards
 
 
 def validate_reservation_awards(statement):
@@ -43,7 +57,7 @@ def reservation_lesson_spans(reservation_ids):
 
 
 def earlier_assistance_lessons(bookings, period_start):
-    """Locate the original lesson for cross-month, unsplit groups carried into a later period."""
+    """Locate the original lesson for unsplit groups carried into a later period."""
     reservation_ids = {row.reservation_id for row in bookings
                        if row.one_time_charge_allocations is None or awaiting_split(row)}
     if not reservation_ids:
@@ -60,13 +74,6 @@ def earlier_assistance_lessons(bookings, period_start):
 
 def assistance_service_date(lesson_date, slot):
     return lesson_date - timedelta(days=1) if slot and slot.day_type == 'previous_day' else lesson_date
-
-
-def split_assistance_rate_date(lesson_date, slot, period_start):
-    if period_start.replace(day=1) <= lesson_date < period_start:
-        # Keep the existing rate when the split charge carries across periods within the same month.
-        return lesson_date
-    return assistance_service_date(lesson_date, slot)
 
 
 def award_line_details(booking, kind, *, dated, service_lesson_date=None, assistance_slot=None):

@@ -76,6 +76,9 @@ function harness({coarse = false, canShare, share, fetch} = {}) {
     },
     useQueryClient: () => ({
       cancelQueries: async () => {},
+      invalidateQueries: async ({queryKey}) => {
+        assert.equal(queryKey.join('/'), 'coach/course-completion/example-school')
+      },
       setQueryData: (_key, update) => { album = update(album) },
     }),
     useMutation: options => {

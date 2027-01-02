@@ -1,3 +1,4 @@
+import { completionEvidenceLabels } from '../components/LessonTeachingContent'
 import type { CampusManagerOrder, OrdersPage as OrdersPageData, OrderWorkflow } from '../api/orders'
 import { currentClientCode, campusScopeKey } from '@/utils/tenant'
 /**
@@ -9,7 +10,7 @@ import { Search, X, Eye, Edit2, Calendar, User, CreditCard, MapPin, Loader2, Ale
 import { bulkRescheduleOrders, previewBulkReschedule, type BulkReschedulePreview, type BulkRescheduleResponse, type BulkRescheduleSelection, fetchOrder, fetchOrdersPaged, fetchCampusManagerOrdersPaged, fetchGuestPaymentLink, updateOrder, rejectOrderTransferReport, setOrderSchedulingLock, completeOrderCourse, saveClassGroupLink, previewOrderRefund, requestOrderCancellation, changeOrderTestStatus, fetchGroupMergeTargets, mergeOrderGroups, type GroupMergeTarget, type Order, type OrderTestStatusBlockReason, type PaymentStatus } from '../api/orders'
 import { fetchAdminMe } from '../api/auth'
 import { restoreOrderDesignatedCoach } from '../api/orders'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { fetchOrderEmailMode, sendOrderEmail } from '../api/extras'
 import { useNotification } from '../context'
 import { formatAbilityLevel } from '@/utils/learningProgress'
@@ -24,6 +25,7 @@ import { orderListStudentName } from '../orderListStudentName'
 import { ExpiredOrderRecoveryPanel } from '../components/ExpiredOrderRecoveryPanel'
 import { openDashboardRefreshChannel } from '../dashboardRefresh'
 import OrderAmendmentDialog from '../components/OrderAmendmentDialog'
+import CompletedResortCorrection, { canCorrectCompletedResort } from '../components/CompletedResortCorrection'
 import AmendmentBalancesPanel, { amendmentBalanceLabel } from '../components/AmendmentBalancesPanel'
 import OrderCurrencySummary from '../components/OrderCurrencySummary'
 import OrderMarketingSource from '../components/OrderMarketingSource'
@@ -1564,6 +1566,7 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
                 <span className={`inline-flex items-center rounded-full px-2.5 py-1 text-xs font-medium ${reservationStatusPill.cls}`}>
                   {reservationStatusPill.label}
                 </span>
+                {r.completion_evidence_mode && <span className="text-xs text-gray-600 dark:text-gray-300">{completionEvidenceLabels[r.completion_evidence_mode]}</span>}
                 {r.status === 'manually_assigned' && <span className="text-xs text-gray-600 dark:text-gray-300">保留現有教練，要重新安排請用修改排課</span>}
                 {r.requires_support_confirmation && ['created', 'manual_assignment_needed'].includes(r.status) && <span data-testid="support-confirmation-badge" className="rounded-full bg-rose-100 px-2.5 py-1 text-xs font-medium text-rose-800 dark:bg-rose-900/40 dark:text-rose-100">
                   需支援教練確認（指派後客人才能付款）
@@ -1722,6 +1725,9 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
                 </div> : <button onClick={() => setConfirmCompletionId(r.id)} className="mt-3 min-h-11 rounded-lg bg-violet-600 px-3 py-2 text-sm font-semibold text-white">標記課程完成</button>}
               </div>}
               {r.status === 'completed' && <p className="mt-3 rounded-lg bg-emerald-50 p-3 text-sm text-emerald-800 dark:bg-emerald-900/20 dark:text-emerald-200">已確認完課；時段與教練已鎖定，評量可在「學習評量」查看，教練時數可在「薪資結算」計算。</p>}
+              {canCorrectCompletedResort(canEdit && !editing, r.status, r.shared_course_class_id) && (
+                <CompletedResortCorrection orderId={order.id} reservationId={r.id} resortName={r.resort} />
+              )}
 
               {r.bookings.length > 0 && (
                 <div className="mt-3">
@@ -1736,6 +1742,9 @@ export function OrderDetailDrawer({ order, onClose, readOnly = false, workflow, 
                           <span className="text-gray-500 dark:text-gray-300">{formatTime(b.start_time)} - {formatTime(b.end_time)}</span>
                           {canEditCourse && <span className="text-xs text-purple-700 dark:text-purple-300">改日期或時段請先取消本次編輯，再使用「修改課程／人數與差額」。</span>}
                           <span className="text-xs text-gray-500 md:ml-auto">{b.course_name}</span>
+                          {r.completion_evidence_mode !== undefined && hasAdminPermission(noticeAdmin?.user, 'evaluations') &&
+                            <Link className="inline-flex min-h-11 items-center font-medium text-violet-700 hover:underline dark:text-violet-300"
+                              to={`/snowland/console/evaluations?booking=${b.id}`}>本堂教學與評量</Link>}
                           {lessonNote && <span className="whitespace-pre-wrap break-words text-gray-700 dark:text-gray-200">堂次備註 · {lessonNote}</span>}
                         </div>
                       )

@@ -17,6 +17,7 @@ from rest_framework.views import APIView
 
 from booking.course_timing import ended_sessions
 from booking.insurance_order_sync import lock_order
+from booking.lesson_completion import sealed_lesson_records
 from booking.learning_portal import (
     CONFIRMED_COURSE_STATES, album_asset_payload, bind_profile, coach_history,
     place_owner_id, profile_id, profile_options,
@@ -25,6 +26,7 @@ from booking.media_files import save_album_upload
 from booking.lesson_member_origins import members_for_booking
 from booking.models import Booking, CourseAlbumAsset, CourseEvaluation, MemberDetail, Reservation
 from booking.schedule_publication import visible_assignments
+from Client.models import Client
 from Client.tenant_settings import course_album_coach_delete_enabled
 from .admin_views import (
     CourseEvaluationAdminViewSet, IsTenantCoach, IsTenantManager, PayrollCsrfMixin,
@@ -78,6 +80,8 @@ def delete_album_asset(request, bookings, booking_id, *, manager=False):
 
     try:
         with transaction.atomic():
+            if request.tenant.internal_code == 'snowland':
+                Client.objects.select_for_update().get(pk=request.tenant.pk)
             booking = get_object_or_404(bookings.select_for_update(), pk=booking_id)
             asset = booking.album_assets.select_for_update().filter(pk=asset_id).first()
             audit = {
@@ -95,6 +99,9 @@ def delete_album_asset(request, bookings, booking_id, *, manager=False):
                 raise Http404
             if not manager and asset.uploaded_by_id != request.user.pk:
                 raise PermissionDenied('只能刪除自己上傳的相簿附件')
+            photo = {'source': 'album', 'id': asset.pk}
+            if any(record['photo'] == photo for record in sealed_lesson_records(booking)):
+                return Response({'msg': '這張照片已列入完課封存紀錄，不能刪除'}, status=409)
             LogEntry.objects.create(**audit, user=request.user, object_repr=f'共用相簿附件 {asset_id}')
             asset.delete()
             # A storage error rolls back the row, tags and audit entry so the same request can retry.

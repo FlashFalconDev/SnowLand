@@ -2,6 +2,7 @@
  * 訂單管理 API
  */
 import adminApi from './axios'
+import type { CompletionEvidenceMode } from './operations'
 import type { OrderSettlement } from '../../components/booking/SettlementSummary'
 import type { OrderReferrer } from './referralFees'
 import type { OrderListFilters } from '../orderListFilters'
@@ -79,6 +80,7 @@ export interface OrderReservation {
   }
   bookings: OrderBooking[]
   completion_available_at?: string | null
+  completion_evidence_mode?: CompletionEvidenceMode | null
 }
 
 export type OrderTestStatusBlockReason = { code: string; label: string; hint: string }
@@ -861,6 +863,21 @@ export async function processAmendmentWorkflow(orderId: number, payload: Amendme
 }
 export async function completeOrderCourse(orderId: number, reservationId: number): Promise<{ code: number; msg: string }> {
   return await adminApi.post(`/orders/${orderId}/complete-course/`, { reservation_id: reservationId }) as unknown as ActionResp
+}
+
+export interface CompletedResortOption { id: number; name: string; campus_names?: string[] }
+export interface CorrectedResortResp { code: number; msg: string; data: { reservation_id: number; resort: { id: number; name: string } } }
+export interface CompletedResortOptions { resorts: CompletedResortOption[]; blocked_reason?: string }
+export async function fetchCompletedResortOptions(orderId: number, reservationId: number): Promise<CompletedResortOptions> {
+  const result = await adminApi.get(`/orders/${orderId}/correct-course-resort/`, {
+    params: { reservation_id: reservationId },
+  }) as unknown as { data: CompletedResortOptions }
+  return result.data
+}
+export async function correctCompletedCourseResort(
+  orderId: number, input: { reservation_id: number; resort_id: number; reason: string },
+): Promise<CorrectedResortResp> {
+  return await adminApi.post(`/orders/${orderId}/correct-course-resort/`, input) as unknown as CorrectedResortResp
 }
 
 export async function saveClassGroupLink(orderId: number, line_group_url: string): Promise<ActionResp> {

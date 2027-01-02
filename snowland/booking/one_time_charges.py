@@ -7,7 +7,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.db.models import Q
 
 from .lesson_member_origins import current_origins
-from .models import Booking, OrderRevision
+from .models import Booking, OrderAmendment, OrderRevision
 
 
 EQUIPMENT_FIELDS = (
@@ -109,8 +109,12 @@ def previous_fee(booking, name):
     return (booking.fee_snapshot.get(name) or 0) if isinstance(booking.fee_snapshot, dict) else 0
 
 
-def seed_allocations(reservation, bookings, *, equipment_booking_id=None):
-    """Make an initial in-memory representation without touching the receipt."""
+def seed_allocations(reservation, bookings, *, equipment_booking_id=None, first_lesson=False):
+    """Make an initial in-memory representation without touching the receipt.
+
+    An automatic reassignment keeps candidate links even on lessons with no fee share,
+    so a cancelled first lesson can release the same purchase to the next one.
+    """
     bookings = sorted(bookings, key=lambda row: (row.date, row.start_time, row.pk))
     if not bookings:
         return {}
@@ -126,16 +130,21 @@ def seed_allocations(reservation, bookings, *, equipment_booking_id=None):
             records[row.pk] = row.one_time_charge_allocations
             continue
         records[row.pk] = []
-        amount = previous_fee(row, 'coach')
-        if reservation.coach_fee > 0 and (amount > 0 or (rank == 0 and not has_designation_snapshot)):
+        amount = previous_fee(row, 'coach') if has_designation_snapshot else (reservation.coach_fee if rank == 0 else 0)
+        if reservation.coach_fee > 0 and (amount > 0 or first_lesson):
             records[row.pk].append({**charge_entry(reservation, 'specified', rank),
-                                    'amount': amount if has_designation_snapshot else reservation.coach_fee,
+                                    'amount': amount,
                                     'designated_coach': reservation.preferred_coach_id if reservation.is_preferred_coach else None})
         if has_equipment:
             entry = charge_entry(reservation, 'assistance', rank)
+            if first_lesson:
+                entry['assistance_slot_id'] = reservation.equipment_assistance_time_slot_id
             if row.pk == equipment_booking_id:
                 entry.update(amount=reservation.equipment_rental_fee, service=equipment_fields(reservation))
             records[row.pk].append(entry)
+        if first_lesson:
+            for entry in records[row.pk]:
+                entry['first_lesson'] = True
     return records
 
 
@@ -227,6 +236,8 @@ def _amend_specified(reservation, old, records, by_origin, item, order_bookings,
                 'rank': basis['rank'] if basis else len(old) + len(active),
                 'amount': basis.get('amount', 0) if basis else 0,
             }
+            if remembered.get(selected, {}).get('first_lesson'):
+                entry['first_lesson'] = True
             records[pk].append(entry)
             active.append(entry)
         # Retain the identity on a surviving lesson even if its original anchor was removed.
@@ -324,6 +335,25 @@ def amended_allocations(reservation, old, lessons, item, *, order_bookings, pres
     return records
 
 
+def _unpaid_cancellations(order_ids):
+    """Cancelled groups the customer paid nothing for: refunded in full, or cancelled before any payment."""
+    from .amendment_workflow import REFUND_STATUSES
+
+    unpaid, waiting = set(), defaultdict(set)
+    for order_id, status, balance, details in OrderAmendment.objects.live().filter(group_id__in=order_ids).order_by(
+        'group_id', 'pk',
+    ).values_list('group_id', 'status', 'balance_amount', 'revision__snapshot__adjustment_details'):
+        if (details and details.get('kind') == 'partial_cancel' and details.get('retained_cancellation_amount') == 0
+                and (balance < 0 or status == 'included_in_order')):
+            waiting[order_id].add(details['reservation_id'])
+        # A superseded refund follows the successor balance. Whole-order cancellation has its own settlement.
+        if status in (*REFUND_STATUSES, 'cancelled'):
+            waiting.pop(order_id, None)
+        elif status != 'superseded':
+            unpaid.update(waiting.pop(order_id, set()))
+    return unpaid.union(*waiting.values())
+
+
 def payroll_sources(bookings=(), *, order_ids=()):
     """Resolve all candidates with one order-wide query, before reading any coach's rates."""
     ids = set(order_ids) | {row.reservation.group_id for row in bookings}
@@ -331,23 +361,81 @@ def payroll_sources(bookings=(), *, order_ids=()):
         return {}
     rows = Booking.objects.live().filter(
         reservation__group_id__in=ids, one_time_charge_allocations__isnull=False,
-    ).exclude(reservation__status__in=('cancelled', 'deleted')).select_related(
+    ).select_related(
         'reservation__course_type__category', 'reservation__course_template', 'reservation__group',
         'course_template__course_type__category',
     )
     sources = defaultdict(list)
+    original_assistance_slots = {}
+    inactive_assistance = set()
+    assistance_payers = defaultdict(dict)
+    cancelled_purchase_groups = set()
+    removed_designations, paid_designations = set(), set()
     for row in rows:
         if awaiting_split(row):
             continue
+        active_reservation = row.reservation.status not in ('cancelled', 'deleted')
         for entry in row.one_time_charge_allocations:
-            if entry.get('inactive') or (entry['kind'] == 'assistance'
+            if (entry['kind'] == 'assistance' and entry.get('first_lesson') and not entry.get('inactive')
+                    and row.reservation.equipment_rental_fee):
+                payers = assistance_payers[entry['key']]
+                payers[row.reservation_id] = payers.get(row.reservation_id, False) or 'service' in entry
+                if row.reservation.status == 'cancelled':
+                    cancelled_purchase_groups.add(row.reservation_id)
+            if entry['kind'] == 'assistance' and entry.get('first_lesson') and 'service' in entry:
+                if entry.get('inactive'):
+                    inactive_assistance.add(entry['key'])
+                else:
+                    original_assistance_slots[entry['key']] = entry['service'].get('equipment_assistance_time_slot_id')
+            if entry['kind'] == 'specified' and entry.get('first_lesson'):
+                if entry.get('inactive'):
+                    removed_designations.add(entry['key'])
+                elif entry.get('amount', 0) > 0:
+                    paid_designations.add((entry['key'], row.reservation_id))
+                    if row.reservation.status == 'cancelled':
+                        cancelled_purchase_groups.add(row.reservation_id)
+            if entry.get('inactive') or not active_reservation:
+                continue
+            if (entry['kind'] == 'assistance' and not entry.get('assistance_slot_id')
                     and not entry.get('service', {}).get('equipment_assistance_time_slot_id')):
                 continue
             sources[entry['key']].append((row, entry))
+
+    refunded_groups = cancelled_purchase_groups & _unpaid_cancellations(ids) if cancelled_purchase_groups else set()
+    for key, payers in assistance_payers.items():
+        # The charge can be marked on a lesson of another group, so follow the group that holds the money.
+        holders = {reservation_id for reservation_id, has_service in payers.items() if has_service} or set(payers)
+        if holders <= refunded_groups:
+            inactive_assistance.add(key)
+    refunded_designations = {key for key, reservation_id in paid_designations if reservation_id in refunded_groups}
+    retained_designations = {key for key, reservation_id in paid_designations if reservation_id not in refunded_groups}
+    for key in (removed_designations | refunded_designations) - retained_designations:
+        sources.pop(key, None)
+
+    first_lesson_assistance = {
+        key: original_assistance_slots.get(key, members[0][1].get('assistance_slot_id'))
+        for key, members in sources.items()
+        if members[0][1]['kind'] == 'assistance' and members[0][1].get('first_lesson')
+    }
+    if first_lesson_assistance:
+        from Resorts.models import EquipmentAssistanceTimeSlot
+        slots = EquipmentAssistanceTimeSlot.objects.in_bulk(set(first_lesson_assistance.values()) - {None})
+        for key, slot_id in first_lesson_assistance.items():
+            # A cancelled class may release the award. A removed purchase does not.
+            if key in inactive_assistance or slot_id not in slots:
+                del sources[key]
+                continue
+            service_booking, _ = min(sources[key], key=_lesson_order)
+            sources[key] = [
+                (row, {**entry, 'service_booking': service_booking, 'assistance_slot': slots[slot_id]})
+                for row, entry in sources[key]
+            ]
     # Completion revisions distinguish groups that finished before the original lesson.
     # A single lookup covers all shared charges in this payroll or course-page request.
     shared_completed = []
     for members in sources.values():
+        if members[0][1].get('first_lesson'):
+            continue
         completed = [row for row, _ in members if row.reservation.status == 'completed']
         if len({row.reservation_id for row in completed}) > 1:
             shared_completed.extend(completed)
@@ -365,7 +453,7 @@ def payroll_sources(bookings=(), *, order_ids=()):
 
 def published_charge_records(sources, tenant_id, *, exclude_statement=None):
     """Batch by the immutable order id, including rows whose lesson was removed."""
-    from Coach.models import PayrollLine
+    from Coach.models import PayrollCourseSupplement, PayrollLine
 
     if not sources:
         return {}
@@ -389,6 +477,12 @@ def published_charge_records(sources, tenant_id, *, exclude_statement=None):
         keys = by_lesson[booking, kind] | {entry['key'] for entry in past or [] if entry['kind'] == kind}
         for key in keys:
             claimed[key] = (booking, coach, kind, amount) if len(keys) == 1 else None
+    supplements = PayrollCourseSupplement.objects.filter(
+        source_order_id__in=order_ids, source_statement__coach__client_id=tenant_id,
+    ).exclude(included_awards=[]).values_list('booking_id', 'source_statement__coach_id', 'included_awards')
+    for booking, coach, awards in supplements:
+        for award in awards:
+            claimed[award['key']] = (booking, coach, award['kind'], award['amount'])
     return claimed
 
 
@@ -420,7 +514,7 @@ def period_charge_candidates(sources, period_start, period_end):
         if not awaiting_split(row):
             lessons[row.reservation_id].append(row)
     for key, anchor, entry in fallback:
-        if entry['kind'] == 'assistance':
+        if entry['kind'] == 'assistance' and 'service_booking' not in entry:
             entry = {**entry, 'service_booking': anchor}
         payable[key].extend((row, entry) for row in lessons[anchor.reservation_id])
     return payable
@@ -448,6 +542,11 @@ def _charge_candidate_order(candidate):
             entry.get('priority', 0), entry['rank'], booking.pk)
 
 
+def _lesson_order(candidate):
+    row, _ = candidate
+    return row.date, row.start_time, row.pk
+
+
 def select_owned_charges(sources, claimed, visible, coach, *, period_candidates=None):
     from Coach.payroll import lesson_pay_rules
 
@@ -456,9 +555,13 @@ def select_owned_charges(sources, claimed, visible, coach, *, period_candidates=
     for key, candidates in sources.items():
         if key in claimed:
             continue
-        completed = [(row, entry) for row, entry in candidates
-                     if row.reservation.status == 'completed' and row.reservation.preferred_coach_id]
-        candidates = sorted(completed or candidates, key=_charge_candidate_order)
+        first_lesson = any(entry.get('first_lesson') for _, entry in candidates)
+        if first_lesson:
+            candidates = sorted(candidates, key=_lesson_order)
+        else:
+            completed = [(row, entry) for row, entry in candidates
+                         if row.reservation.status == 'completed' and row.reservation.preferred_coach_id]
+            candidates = sorted(completed or candidates, key=_charge_candidate_order)
         owner, entry = candidates[0]
         if owner.reservation.preferred_coach_id is None:
             continue
@@ -467,7 +570,7 @@ def select_owned_charges(sources, claimed, visible, coach, *, period_candidates=
         # The payroll period can move the line to another lesson in the winning group.
         # It cannot make a different group the owner of the same charge.
         if period_candidates is not None:
-            candidates = sorted(period_candidates.get(key, ()), key=_charge_candidate_order)
+            candidates = sorted(period_candidates.get(key, ()), key=_lesson_order if first_lesson else _charge_candidate_order)
         lessons = [row for row, _ in candidates if row.reservation_id == owner.reservation_id]
         if lessons:
             lesson_choices[key, entry['kind']] = lessons
@@ -488,8 +591,8 @@ def select_owned_charges(sources, claimed, visible, coach, *, period_candidates=
 
 def validate_charge_publication(statement):
     from Coach.models import PayrollLine
-    from Coach.payroll import _money, pay_rules_by_date
-    from Coach.payroll_awards import split_assistance_rate_date
+    from Coach.payroll import _money, assistance_pay_rule, pay_rules_by_date
+    from Coach.payroll_awards import assistance_service_date
 
     lines = list(statement.lines.filter(line_type__in=CHARGE_KINDS).select_related(
         'booking__reservation__equipment_assistance_time_slot',
@@ -542,17 +645,21 @@ def validate_charge_publication(statement):
         service_lesson = entry.get('service_booking', row)
         rate_date = service_lesson.date
         if line.line_type == 'assistance':
-            rate_date = split_assistance_rate_date(
-                rate_date, line.booking.reservation.equipment_assistance_time_slot, statement.period_start,
+            rate_date = assistance_service_date(
+                rate_date, entry.get('assistance_slot', line.booking.reservation.equipment_assistance_time_slot),
             )
         lessons[line.pk] = (service_lesson, rate_date)
     rules = pay_rules_by_date(lessons.values(), statement.coach)
     for line in submitted:
         service_lesson, rate_date = lessons[line.pk]
         rule = rules[service_lesson.pk, rate_date]
-        if rule is None or isinstance(rule, ValueError):
-            raise ValueError('指定費或裝備協助的薪資規則待確認，請核對規則並重新計算草稿。')
-        expected = rule.specified_fee if line.line_type == 'specified' else _money(rule.hourly_rate * rule.assistance_hour_factor)
+        if line.line_type == 'assistance':
+            rule = assistance_pay_rule(rule, statement.coach, rate_date)
+            expected = _money(rule.hourly_rate * rule.assistance_hour_factor) if rule else 0
+        else:
+            if rule is None or isinstance(rule, ValueError):
+                raise ValueError('指定費或裝備協助的薪資規則待確認，請核對規則並重新計算草稿。')
+            expected = rule.specified_fee
         if expected != line.total_amount:
             raise ValueError('指定費或裝備協助的薪資金額已變更，請重新計算草稿。')
     if newly_keyed:
