@@ -5,6 +5,7 @@ import SiteLink from '../../components/site/SiteLink';
 import HokkaidoMap from '../../components/site/HokkaidoMap';
 import SiteFooter from '../../components/site/SiteFooter';
 import SiteHeader from '../../components/site/SiteHeader';
+import ResortWeather from '../../components/site/ResortWeather';
 import { PublicCurrencyNotice, PublicCurrencySelect, usePublicPricePreview } from '../../components/site/PublicPricePreview';
 import { useSiteLink } from '../../hooks/useSiteBasePath';
 import { publishedResortDetail, siteContentToResort, useCoursePricing, useSiteContent } from '../../hooks/useSiteContent';
@@ -1322,7 +1323,7 @@ function ResortCoursePage() {
           </section>
         )}
 
-
+        {resortInfo && !isPriceLanding && resortMeta && <ResortWeather resortSlug={resortMeta.slug} />}
         {(resortInfo || showPricesWithoutIntro) && <section
           ref={tabSectionRef}
           className={`bg-white text-[#1f2937] border-t border-[#e2e8f0] ${
