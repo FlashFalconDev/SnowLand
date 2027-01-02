@@ -38,6 +38,7 @@ const emptyForm: DiscountCodeWriteData = {
   usage_limit: null,
   start_at: null,
   end_at: null,
+  lesson_date_ranges: [],
   is_active: true,
 }
 
@@ -112,7 +113,7 @@ export default function DiscountsPage() {
   }
 
   return (
-    <div className="space-y-6">
+    <div className="min-w-0 space-y-6">
       <div className="flex items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-gray-900 dark:text-white">優惠折扣</h1>
@@ -127,9 +128,9 @@ export default function DiscountsPage() {
       </div>
 
       <div className="overflow-hidden rounded-xl border border-gray-200 bg-white dark:border-gray-700 dark:bg-gray-800">
-        <div className="overflow-x-auto">
-          <table className="min-w-full divide-y divide-gray-200 text-sm dark:divide-gray-700">
-            <thead className="bg-gray-50 text-left text-xs font-semibold uppercase tracking-wide text-gray-500 dark:bg-gray-900/40 dark:text-gray-400">
+        <div className="md:overflow-x-auto">
+          <table className="block w-full divide-y divide-gray-200 text-sm dark:divide-gray-700 md:table">
+            <thead className="hidden bg-gray-50 text-left text-xs font-semibold uppercase tracking-wide text-gray-500 dark:bg-gray-900/40 dark:text-gray-400 md:table-header-group">
               <tr>
                 <th className="px-4 py-3">折扣碼</th>
                 <th className="px-4 py-3">折扣</th>
@@ -140,20 +141,28 @@ export default function DiscountsPage() {
                 <th className="px-4 py-3 text-right">操作</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-gray-100 dark:divide-gray-700">
+            <tbody className="block divide-y divide-gray-100 dark:divide-gray-700 md:table-row-group">
               {discounts.length === 0 ? (
-                <tr>
-                  <td colSpan={7} className="px-4 py-12 text-center text-gray-500 dark:text-gray-400">
+                <tr className="block md:table-row">
+                  <td colSpan={7} className="block px-4 py-12 text-center text-gray-500 dark:text-gray-400 md:table-cell">
                     尚未建立任何折扣碼
                   </td>
                 </tr>
               ) : discounts.map((discount) => (
-                <tr key={discount.id} className="text-gray-700 dark:text-gray-200">
-                  <td className="px-4 py-4">
+                <tr key={discount.id} className="grid grid-cols-2 py-2 text-gray-700 dark:text-gray-200 md:table-row">
+                  <td className="col-span-2 min-w-0 px-4 py-2 [overflow-wrap:anywhere] md:py-4">
                     <div className="font-semibold text-gray-900 dark:text-white">{discount.code}</div>
                     <div className="mt-1 text-xs text-gray-500">{discount.name || '未命名活動'}</div>
+                    {!!discount.lesson_date_ranges?.length && <div className="mt-2 text-xs">
+                      <span className="font-medium">可用的上課日期</span>
+                      <ul className="mt-1 space-y-0.5">
+                        {discount.lesson_date_ranges.map(({ start, end }, index) => (
+                          <li key={index}>{start === end ? start : `${start} ～ ${end}`}</li>
+                        ))}
+                      </ul>
+                    </div>}
                   </td>
-                  <td className="px-4 py-4">
+                  <td className="min-w-0 px-4 py-2 md:py-4">
                     <div className="font-medium">
                       {discount.discount_type === 'percent' ? `${discount.discount_value}%` : `NT$ ${discount.discount_value.toLocaleString()}`}
                     </div>
@@ -164,24 +173,26 @@ export default function DiscountsPage() {
                       <div className="mt-1 text-xs text-gray-500">滿 NT$ {discount.min_order_amount.toLocaleString()}</div>
                     )}
                   </td>
-                  <td className="px-4 py-4">
+                  <td className="min-w-0 px-4 py-2 md:py-4">
                     <div>{discount.apply_scope_label}</div>
                     {discount.is_auto_apply && <div className="mt-1 text-xs text-emerald-600">自動套用</div>}
                     {discount.new_customer_only && <div className="mt-1 text-xs text-blue-600">限新客</div>}
                     {discount.require_multiple_items && <div className="mt-1 text-xs text-purple-600">需搭配多項</div>}
                   </td>
-                  <td className="px-4 py-4 text-xs">
+                  <td className="min-w-0 px-4 py-2 text-xs md:py-4">
+                    <div className="mb-1 text-gray-500 md:hidden">下單有效時間</div>
                     <div>{formatDateTime(discount.start_at) || '不限開始'}</div>
                     <div className="mt-1">{formatDateTime(discount.end_at) || '不限結束'}</div>
                   </td>
-                  <td className="px-4 py-4">
+                  <td className="px-4 py-2 md:py-4">
+                    <div className="mb-1 text-xs text-gray-500 md:hidden">使用量</div>
                     {discount.used_count} / {discount.usage_limit ?? '不限'}
                   </td>
-                  <td className="px-4 py-4">
+                  <td className="px-4 py-2 md:py-4">
                     <StatusBadge discount={discount} />
                   </td>
-                  <td className="px-4 py-4">
-                    <div className="flex justify-end gap-2">
+                  <td className="col-span-2 px-4 py-2 md:py-4">
+                    <div className="flex flex-wrap justify-end gap-2">
                       <button
                         onClick={() => {
                           updateMutation.mutate({
@@ -321,6 +332,7 @@ function DiscountDrawer({
   const update = <K extends keyof DiscountCodeWriteData>(key: K, value: DiscountCodeWriteData[K]) => {
     setForm((prev) => ({ ...prev, [key]: value }))
   }
+  const lessonDateRanges = form.lesson_date_ranges ?? []
 
   const applyPreset = (preset: 'manual' | 'auto' | 'bundle') => {
     setForm((prev) => {
@@ -480,6 +492,33 @@ function DiscountDrawer({
             </Field>
           </div>
 
+          <fieldset className="space-y-3">
+            <legend className="text-sm font-medium text-gray-800 dark:text-gray-100">可用的上課日期</legend>
+            <p className="text-xs text-gray-500 dark:text-gray-400">可加多段，包含起訖當天。留空表示任何上課日期都可使用。</p>
+            {lessonDateRanges.map((range, index) => (
+              <div key={index} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-2">
+                <Field label={`第 ${index + 1} 段開始日期`}>
+                  <input type="date" required value={range.start} className={inputClass} onChange={event =>
+                    update('lesson_date_ranges', lessonDateRanges.map((row, position) =>
+                      position === index ? { ...row, start: event.target.value } : row))} />
+                </Field>
+                <Field label={`第 ${index + 1} 段結束日期`}>
+                  <input type="date" required min={range.start || undefined} value={range.end} className={inputClass} onChange={event =>
+                    update('lesson_date_ranges', lessonDateRanges.map((row, position) =>
+                      position === index ? { ...row, end: event.target.value } : row))} />
+                </Field>
+                <button type="button" aria-label={`移除第 ${index + 1} 段`} className="grid h-10 w-10 place-items-center rounded-lg text-gray-600 hover:bg-gray-100 dark:text-gray-200 dark:hover:bg-gray-800" onClick={() =>
+                  update('lesson_date_ranges', lessonDateRanges.filter((_, position) => position !== index))}>
+                  <Trash2 size={16} aria-hidden="true" />
+                </button>
+              </div>
+            ))}
+            <button type="button" className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-gray-300 px-3 text-sm dark:border-gray-600" onClick={() =>
+              update('lesson_date_ranges', [...lessonDateRanges, { start: '', end: '' }])}>
+              <Plus size={16} aria-hidden="true" />新增日期區間
+            </button>
+          </fieldset>
+
           <Field label="備註">
             <textarea value={form.description || ''} onChange={(e) => update('description', e.target.value)} className={`${inputClass} min-h-[96px]`} placeholder="內部備註或使用條件" />
           </Field>
@@ -572,6 +611,7 @@ function toForm(discount: DiscountCode): DiscountCodeWriteData {
     usage_limit: discount.usage_limit,
     start_at: discount.start_at,
     end_at: discount.end_at,
+    lesson_date_ranges: discount.lesson_date_ranges ?? [],
     is_active: discount.is_active,
   }
 }

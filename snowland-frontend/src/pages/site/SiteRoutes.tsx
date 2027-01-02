@@ -28,6 +28,7 @@ const GuideArticlePage = lazy(() => import('./GuideArticlePage'))
 const BestHokkaidoTreeRunsPage = lazy(() => import('./BestHokkaidoTreeRunsPage'))
 const PackingChecklistPage = lazy(() => import('./PackingChecklistPage'))
 const LegacyContentPage = lazy(() => import('./LegacyContentPage'))
+const NewYearOfferPage = lazy(() => import('./NewYearOfferPage'))
 const RecruitmentApplyPage = lazy(() => import('./RecruitmentApplyPage'))
 const OverseasPhotographyWorksPage = lazy(() => import('./OverseasPhotographyWorksPage'))
 const WinterPhotographyPage = lazy(() => import('./WinterPhotographyPage'))
@@ -139,6 +140,7 @@ export default function SiteRoutes() {
           <Route path="/specialoffers/earlybird" element={<LegacyContentPage key="deals-earlybird" pageKey="deals-earlybird" />} />
           <Route path="/specialoffers/referral" element={<LegacyContentPage key="deals-referral" pageKey="deals-referral" />} />
           <Route path="/specialoffers/promo" element={<LegacyContentPage key="deals-promo" pageKey="deals-promo" />} />
+          <Route path="/specialoffers/newyear-2027" element={<NewYearOfferPage />} />
 
           {/* About & Info */}
           <Route path="/about" element={<LegacyContentPage key="about" pageKey="about" />} />

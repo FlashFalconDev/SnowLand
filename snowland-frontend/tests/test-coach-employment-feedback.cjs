@@ -64,7 +64,7 @@ test(`a rejected quote saves the appropriate warning (staffSelectedCart=${staffS
     && node.arguments[0]?.getText(flow).includes('await previewDiscounts'))
   assert.ok(effect)
   const context = {
-    cart: [{}], contactInfo: {}, currentStep: 3, discountCode: '', discountPreviewKey: 'selected-cart',
+    cart: [{}], contactInfo: {}, currentStep: 3, discountCode: '', discountPreviewKey: 'selected-cart', locale: 'ja',
     rewardPoints: '', memberReferralCode: '', referralSourceValue: '', submittedReservation: null, staffSelectedCart,
     staffLinkToken: staffSelectedCart ? 'staff-link' : '',
     staffLinkInfo: staffSelectedCart ? { snapshot_version: 2 } : null,
@@ -80,6 +80,7 @@ test(`a rejected quote saves the appropriate warning (staffSelectedCart=${staffS
   run([declaration('COACH_UNAVAILABLE_MESSAGE'), declaration('STAFF_SELECTED_COURSE_MESSAGE'), declaration('getPriceErrorMessage'),
     `(${effect.arguments[0].getText(flow)})();`].join('\n'), context)
   await context.preview()
+  assert.equal(context.payload?.checkout_locale, 'ja')
   assert.equal(context.payload?.staff_link, staffSelectedCart ? 'staff-link' : undefined)
   assert.equal(context.payload?.staff_link_version, staffSelectedCart ? 2 : undefined)
   assert.equal(context.result?.key, 'selected-cart')

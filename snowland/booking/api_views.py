@@ -79,6 +79,7 @@ from .designated_coach_transfer import (
     CoachTransferPlanner, TRANSFER_UNAVAILABLE, apply_coach_transfers, lock_and_plan_transfers,
 )
 from .discount_usage import rebuild_discount_usage, record_checkout_discount_usage
+from .discount_dates import discount_date_error, lesson_dates_are_eligible
 from .media_files import course_media_url, private_file_response
 from .insurance_identity import (
     ID_CONFLICT, ID_LOCKED, ID_REQUIRED, ID_TYPES, identity_changes_locked, identity_deductions,
@@ -649,6 +650,7 @@ def compute_cart_item_pricing_authoritative(item, *, trusted_staff=False, tenant
         'equipment_fee': int(equipment_fee),
         'subtotal': int(subtotal),
         'course_count': len(courses),
+        'lesson_dates': [course['date'] for course in courses],
         'duration_hours_total': duration_hours_total,
     }
 
@@ -760,7 +762,7 @@ def allocate_discount_amount(amount, eligible_indices, remaining_by_index, *, fi
 
 def evaluate_discount_rule(
     rule, cart_items, remaining_by_index, subtotal, is_new_customer, *,
-    has_qualifying_course_discount, remaining_course_fees=None,
+    has_qualifying_course_discount, remaining_course_fees=None, locale=None,
 ):
     is_active, reason = discount_rule_is_active(rule, timezone.now())
     if not is_active:
@@ -779,6 +781,12 @@ def evaluate_discount_rule(
     eligible_indices, scope_reason = get_discount_eligible_indices(rule, cart_items, has_qualifying_course_discount)
     if not eligible_indices:
         return None, scope_reason or '此折扣不適用於目前購物車'
+
+    ranges = rule.lesson_date_ranges
+    if not lesson_dates_are_eligible(ranges, (
+        day for index in eligible_indices for day in cart_items[index]['lesson_dates']
+    )):
+        return None, discount_date_error(ranges, locale)
 
     course_fee_only = remaining_course_fees is not None
     discount_basis = remaining_course_fees if course_fee_only else remaining_by_index
@@ -830,7 +838,7 @@ def discount_rule_can_stack(rule, applied_discounts):
 
 def calculate_cart_discount_summary(
     cart_data, tenant_client, user=None, contact_info=None, discount_code='', *,
-    assume_returning_customer=False, trusted_staff=False,
+    assume_returning_customer=False, trusted_staff=False, locale=None,
 ):
     cart_items = []
     for item in cart_data:
@@ -849,12 +857,14 @@ def calculate_cart_discount_summary(
     has_qualifying_course_discount = False
 
     rules = deque()
+    manual_rule_id = None
     if manual_code:
         manual_rule = DiscountCode.objects.filter(
             client=tenant_client,
             code__iexact=manual_code,
         ).order_by('-is_active', '-created_at', 'id').first()
         if manual_rule:
+            manual_rule_id = manual_rule.pk
             rules.append(manual_rule)
         else:
             manual_error = '找不到此折扣碼'
@@ -879,7 +889,8 @@ def calculate_cart_discount_summary(
         if defer_bundles and not has_qualifying_course_discount and rule.apply_scope == DiscountCode.APPLY_SCOPE_BUNDLE:
             deferred_bundles.append(rule)
             continue
-        is_manual_rule = manual_code and normalize_discount_code(rule.code) == manual_code
+        # The database can match equivalent spellings that Python compares as different strings.
+        is_manual_rule = rule.pk == manual_rule_id
         if not discount_rule_can_stack(rule, applied_discounts):
             if is_manual_rule:
                 manual_error = '此折扣無法與已套用的優惠併用'
@@ -895,6 +906,7 @@ def calculate_cart_discount_summary(
             is_new_customer,
             has_qualifying_course_discount=has_qualifying_course_discount,
             remaining_course_fees=remaining_course_fees if course_fee_only else None,
+            locale=locale,
         )
         if not result:
             if is_manual_rule:
@@ -2634,6 +2646,7 @@ class DiscountPreviewAPI(APIView):
                 contact_info=normalize_contact_info(request),
                 trusted_staff=trusted_staff_price,
                 discount_code=request.data.get('discount_code') or request.data.get('discountCode') or '',
+                locale=request.data.get('checkout_locale'),
             )
             _, _, rewards, loyalty = quote_reservation_rewards(
                 request, tenant_client, get_request_user_or_none(request), summary, preview=True,
@@ -2730,7 +2743,7 @@ class CreateReservationAPI(APIView):
 
         content = {
             key: value for key, value in request.data.items()
-            if key not in ('checkout_request_id', 'loyalty_revision', 'loyalty_discount')
+            if key not in ('checkout_request_id', 'checkout_locale', 'loyalty_revision', 'loyalty_discount')
         }
         digest = sha256(json.dumps(
             content, cls=DjangoJSONEncoder, sort_keys=True, separators=(',', ':'), ensure_ascii=False,
@@ -2871,6 +2884,7 @@ class CreateReservationAPI(APIView):
                 user=request_user,
                 contact_info=contact_info,
                 discount_code=discount_code,
+                locale=request.data.get('checkout_locale'),
                 trusted_staff=trusted_staff_price,
             )
             if discount_code and discount_summary.get('discount_code_error'):
@@ -4878,6 +4892,7 @@ class SuperScheduleAPI(APIView):
                 user=request_user,
                 contact_info=contact_info,
                 discount_code=discount_code,
+                locale=request.data.get('checkout_locale'),
             )
             if discount_code and discount_summary.get('discount_code_error'):
                 return Response({
