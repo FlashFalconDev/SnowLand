@@ -29,6 +29,17 @@ export function resolveSiteLocale(preference: unknown, languages: readonly unkno
 // Only product-owned UI copy belongs here. Do not translate personal information,
 // course/CMS names or signed/legal documents through a text replacement service.
 const messages: Record<string, { en: string; ja: string }> = {
+  "原價": { en: "Original price", ja: "通常料金" },
+  "保證至少 {count} 張照片": { en: "At least {count} photos guaranteed", ja: "最低{count}枚の写真を保証" },
+  "適合滑雪側拍 + 外景寫真": { en: "Ideal for skiing action shots and outdoor portraits", ja: "滑走シーンと屋外ポートレートにおすすめ" },
+  "適合家庭、情侶或多場景拍攝": { en: "Ideal for families, couples or multiple locations", ja: "家族・カップル・複数の場所での撮影におすすめ" },
+  "適合單一地點拍攝": { en: "Ideal for one location", ja: "1か所での撮影におすすめ" },
+  "3 小時半日樂活": { en: "3-hour half-day experience", ja: "3時間の半日体験" },
+  "2 小時經典旅行": { en: "2-hour classic trip", ja: "2時間のクラシックトリップ" },
+  "1 小時快閃旅行": { en: "1-hour quick trip", ja: "1時間のショートトリップ" },
+  "預約滑雪課程加購攝影，每小時折扣 NT$3,000。": { en: "Add photography when booking a ski lesson and save NT$3,000 per hour.", ja: "スキーレッスンと一緒に撮影を予約すると1時間につきNT$3,000割引。" },
+  "加購專業雪地攝影": { en: "Professional snow photography", ja: "プロによる雪景色撮影" },
+  "星野雪地攝影作品": { en: "Snow photography at Tomamu", ja: "トマムの雪景色での撮影作品" },
   '資料來源': { en: 'Source', ja: '出典' },
   '區域天氣預報': { en: 'Regional weather forecast', ja: '地域の天気予報' },
   '日本氣象廳發布的區域預報，涵蓋整個區域。雪場實際天氣可能不同。': {
@@ -226,6 +237,8 @@ const messages: Record<string, { en: string; ja: string }> = {
   '目前沒有可用的外幣參考匯率，顯示台幣價目。': { en: 'No reference exchange rate is available. Prices are shown in TWD.', ja: '利用可能な参考為替レートがないため、台湾ドルで表示します。' },
   '網站公告': { en: 'Site announcements', ja: 'サイトのお知らせ' },
   '關閉公告': { en: 'Close announcements', ja: 'お知らせを閉じる' },
+  'SnowLand 2026–27 雪季課程預約中，歡迎查看課程資訊': { en: 'SnowLand 2026–27 winter lesson bookings are open. Explore our lesson information.', ja: 'SnowLand 2026–27冬シーズンのレッスン予約受付中。レッスン情報をご覧ください。' },
+  '北海道官方許可中文滑雪學校': { en: 'Officially licensed Chinese-language ski school in Hokkaido', ja: '北海道公認の中国語スキースクール' },
   '教練招募申請': { en: 'Instructor application', ja: 'インストラクター応募' },
   '返回成為教練': { en: 'Back to instructor recruitment', ja: 'インストラクター募集に戻る' },
   '招募表單暫時無法載入。': { en: 'The application form is temporarily unavailable.', ja: '応募フォームを読み込めません。' },
@@ -843,13 +856,6 @@ const messages: Record<string, { en: string; ja: string }> = {
   '尚未提供教練照片': { en: 'Instructor photo not provided', ja: 'インストラクターの写真は未登録です' },
   '教練照片準備中': { en: 'Instructor photo coming soon', ja: 'インストラクターの写真を準備中' },
   '照片準備中': { en: 'Photo coming soon', ja: '写真を準備中' },
-  '填寫下方履歷表': { en: 'Complete the résumé form below', ja: '下の履歴書フォームに記入' },
-  '送出應徵表單': { en: 'Submit your application', ja: '応募フォームを送信' },
-  '加入SnowLand官方客服': { en: 'Add SnowLand’s official support account', ja: 'SnowLand公式サポートアカウントを追加' },
-  '通知SnowLand': { en: 'Notify SnowLand', ja: 'SnowLandに連絡' },
-  '等待SnowLand回覆': { en: 'Wait for SnowLand’s reply', ja: 'SnowLandからの返信を待つ' },
-  '面談': { en: 'Attend an interview', ja: '面接' },
-  '錄取通知': { en: 'Receive the application decision', ja: '採用結果の通知' },
   '詳細介紹整理中，課程資訊請以預約頁為準。': { en: 'The detailed profile is being prepared. Refer to the booking page for lesson information.', ja: '詳しい紹介は準備中です。レッスン情報は予約ページでご確認ください。' },
   'Snowboard 單板': { en: 'Snowboard', ja: 'スノーボード' },
   'Ski 雙板': { en: 'Ski', ja: 'スキー' },
@@ -902,6 +908,26 @@ const messages: Record<string, { en: string; ja: string }> = {
   '留壽都': { en: 'Rusutsu', ja: 'ルスツ' },
   '延伸閱讀': { en: 'Related articles', ja: '関連記事' },
   '查看雪場資訊': { en: 'View resort information', ja: 'スキー場の詳細を見る' },
+  '選擇雪場標記': { en: 'Choose a resort marker', ja: 'スキー場マーカーを選択' },
+  '填寫下方履歷表': { en: 'Complete the résumé form below', ja: '下の履歴書フォームに記入' },
+  '送出應徵表單': { en: 'Submit your application', ja: '応募フォームを送信' },
+  '加入SnowLand官方客服': { en: 'Add SnowLand’s official support account', ja: 'SnowLand公式サポートアカウントを追加' },
+  '通知SnowLand': { en: 'Notify SnowLand', ja: 'SnowLandに連絡' },
+  '等待SnowLand回覆': { en: 'Wait for SnowLand’s reply', ja: 'SnowLandからの返信を待つ' },
+  '面談': { en: 'Attend an interview', ja: '面談' },
+  '錄取通知': { en: 'Receive the application decision', ja: '採用結果の通知' },
+  '招募職位': { en: 'Open positions', ja: '募集職種' },
+  '招募對象': { en: 'Who can apply', ja: '募集対象' },
+  '教練資格': { en: 'Instructor qualifications', ja: 'インストラクター資格' },
+  '語言要求': { en: 'Language requirements', ja: '語学要件' },
+  '我們在尋找這樣的你': { en: 'Who we are looking for', ja: '求める人物像' },
+  '其他技能與專長': { en: 'Additional skills and expertise', ja: 'その他のスキル・専門分野' },
+  '加入我們，您將有機會': { en: 'Opportunities when you join us', ja: '入社後に得られる機会' },
+  '薪資與福利': { en: 'Pay and benefits', ja: '給与・福利厚生' },
+  '工作地點': { en: 'Work locations', ja: '勤務地' },
+  '應徵流程': { en: 'How to apply', ja: '応募の流れ' },
+  '加入SnowLand團隊': { en: 'Join the SnowLand team', ja: 'SnowLandチームに加わる' },
+  '填寫履歷': { en: 'Complete the résumé', ja: '履歴書を記入' },
   '放大地圖': { en: 'Zoom in on map', ja: '地図を拡大' },
   '縮小地圖': { en: 'Zoom out on map', ja: '地図を縮小' },
   '道北': { en: 'Northern Hokkaido', ja: '道北' },
@@ -1011,6 +1037,7 @@ const messages: Record<string, { en: string; ja: string }> = {
   '原因': { en: 'Reason', ja: '理由' },
   '建議調整到以下時段': { en: 'Suggested alternative times', ja: '変更可能な時間帯' },
   '目前沒有可用時段建議。請嘗試選擇其他日期，或聯繫客服進行人工安排。': { en: 'No alternative times are available. Try another date or contact staff for assistance.', ja: '現在、候補の時間帯はありません。別の日付を選ぶか、スタッフにご相談ください。' },
+  '目前沒有同一位教練可上完這組所有日期；教練可能已請假，或未開放此校區。可嘗試進階排課，分日安排不同教練。': { en: 'No single instructor is available for every date in this group. Instructors may be on leave or unavailable at this location. Try flexible scheduling to arrange different instructors on different days.', ja: 'このグループの全日程を担当できるインストラクターがいません。休暇中か、この校区での担当が可能でない場合があります。柔軟な日程調整で、日ごとに異なるインストラクターを手配できます。' },
   '等待課服處理': { en: 'Wait for staff assistance', ja: 'スタッフの対応を待つ' },
   '等待客服處理': { en: 'Wait for customer support assistance', ja: 'カスタマーサポートの対応を待つ' },
   '改選其他日期': { en: 'Choose another date', ja: '別の日付を選ぶ' },
@@ -2038,6 +2065,18 @@ export const siteNavigationSources = [
   '雪場攻略', '行前須知', '滑雪裝備', '常見問題', '滑雪精選文章', '限定優惠',
   '滑雪學校介紹', '教練團隊', '成為教練', '聯絡我們', '會員條款', '結帳會員條款', '隱私權政策', '結帳隱私政策', '取消更改政策', '關於SnowLand',
 ];
+
+const coachLanguageLabels = new Set([
+  '中文', '英文', '英語', '日文', '日語', '粵語', '廣東話', '韓文', '韓語',
+]);
+
+export function translateCoachLanguages(source: string, translate: (label: string) => string): string {
+  return source.split(/([/／])/).map((part) => {
+    const label = part.trim();
+    if (!coachLanguageLabels.has(label)) return part;
+    return part.replace(label, translate(label));
+  }).join('');
+}
 
 export function translateSiteText(locale: SiteLocale, source: string, values: Record<string, string | number> = {}, override?: string): string {
   const singular:Record<string,string>={'{count} 人':'{count} person','{count} 天':'{count} day','{count} 組':'{count} group','{count} 堂':'{count} lesson','{count} 位學員':'{count} student','{count} 則已評價':'{count} review'}

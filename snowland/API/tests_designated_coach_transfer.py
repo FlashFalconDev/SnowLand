@@ -609,6 +609,12 @@ class DesignatedCoachTransferReviewTests(TransferFixture, TestCase):
 
 
 class DesignatedCoachMatchingTests(TransferFixture, TestCase):
+    def setUp(self):
+        super().setUp()
+        # The timeout test advances its own clock. The matching cases are independent of runner speed.
+        self.enterContext(patch('booking.designated_coach_transfer.monotonic', return_value=0))
+        self.enterContext(patch('booking.order_scheduler.monotonic', return_value=0))
+
     def test_middle_day_transfer_keeps_cantonese_coach_for_unassigned_orders_on_other_days(self):
         Coach.objects.filter(pk=self.replacement.pk).update(languages=['zh', 'en'])
         cantonese_coach = self.add_coach('英文及粵語教練')
