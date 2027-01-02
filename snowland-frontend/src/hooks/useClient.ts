@@ -3,7 +3,7 @@ import { useLocation } from 'react-router-dom'
 import { RequestTimeoutError, requestJsonWithDeadline } from '@/utils/requestDeadline'
 import { clientCodeFromPath } from '@/utils/tenant'
 
-interface ClientInfo {internal_code: string; name: string; logo_url: string; google_client_id?: string; booking_enabled?: boolean}
+interface ClientInfo {internal_code: string; name: string; logo_url: string; google_client_id?: string; booking_enabled?: boolean; hny_order_lesson_dates?: boolean}
 export function useClientInfo() {
   const {pathname} = useLocation()
   const clientCode = clientCodeFromPath(pathname)

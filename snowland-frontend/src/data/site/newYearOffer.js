@@ -31,6 +31,8 @@ const copyByLocale = {
     contact: '聯絡我們',
     lessonDates: '新年優惠課程日期',
     lessonTerms: '優惠僅適用於下列上課日期。輸入優惠碼時，系統會檢查同筆訂單的每一堂滑雪課。若有課程超出優惠日期，請將優惠日期的課程分開下單。加課、續課請先聯絡客服。',
+    orderLessonTerms: '每筆付款訂單分別核對。至少一堂滑雪課落在下列優惠日期內，該筆訂單的滑雪課費即可享 3% 折扣，包含優惠日期外的滑雪課。攝影與加購不計入。加課、續課請先聯絡客服。',
+    lessonTermsUnavailable: '請於付款前，在預約的金額明細確認優惠資格。',
     qualifyingDate: '優惠日期',
     weekdays: ['日', '一', '二', '三', '四', '五', '六'],
     resortHeading: 'SnowLand 在北海道哪些雪場授課？',

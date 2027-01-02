@@ -7,6 +7,7 @@ import SiteLink from '../../components/site/SiteLink';
 import { useSiteLocale } from '../../contexts/SiteLocale';
 import { getNewYearOfferCopy, newYearOffer } from '../../data/site/newYearOffer';
 import { siteContentToResort, useSiteContent } from '../../hooks/useSiteContent';
+import { useClientInfo } from '../../hooks/useClient';
 
 const contentWidth = 'mx-auto w-full max-w-6xl px-5 sm:px-8';
 const headingStyle = 'font-display text-2xl font-semibold leading-snug text-[#142e48] sm:text-4xl';
@@ -118,6 +119,9 @@ function OfferSummary({ copy, ended, deadlineLabel }) {
 export default function NewYearOfferPage() {
   const { locale } = useSiteLocale();
   const copy = getNewYearOfferCopy(locale);
+  const { clientInfo } = useClientInfo();
+  const lessonTerms = !clientInfo ? copy.lessonTermsUnavailable
+    : clientInfo.hny_order_lesson_dates ? copy.orderLessonTerms : copy.lessonTerms;
   const ended = useOfferEnded();
   const { items } = useSiteContent('course.resorts');
   const resortDetails = useSiteContent('course.resort-pages');
@@ -146,7 +150,7 @@ export default function NewYearOfferPage() {
         <section id="lesson-dates" aria-labelledby="lesson-dates-title" className="scroll-mt-28 bg-[#f2f6f9] py-12 text-center sm:scroll-mt-36 sm:py-20">
           <div className={contentWidth}>
             <h2 id="lesson-dates-title" className={headingStyle}>{copy.lessonDates}</h2>
-            <p className="mx-auto mt-4 max-w-2xl leading-7">{copy.lessonTerms}</p>
+            <p className="mx-auto mt-4 max-w-2xl leading-7">{lessonTerms}</p>
             <ul className="mt-5 flex flex-wrap justify-center gap-x-8 gap-y-2 font-semibold text-[#2b5f8f]">
               {lessonPeriods.map(({ start, end }) => <li key={start}>{lessonDateFormatter.format(new Date(start))} 至 {lessonDateFormatter.format(new Date(end))}</li>)}
             </ul>

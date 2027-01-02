@@ -155,6 +155,11 @@ def _summary_amount_contents(draft, quote):
         amount_rows.append(
             _detail_row("優惠折抵", f"- {_money(quote.get('discount_total'))}", value_color="#D85B4B")
         )
+    if quote.get("order_date_notice"):
+        amount_rows.append({
+            "type": "text", "text": quote["order_date_notice"], "size": "xs",
+            "color": TEXT_PRIMARY, "wrap": True, "margin": "sm",
+        })
     total_text = _money(quote.get("total"))
     return [
         *amount_rows,

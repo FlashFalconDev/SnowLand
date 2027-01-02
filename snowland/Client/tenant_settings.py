@@ -124,6 +124,12 @@ def evaluation_date_filter_defaults(client):
     )
 
 
+class BookingDiscountSettings(NamedTuple):
+    course_basis: str
+    photo_bundle_codes: set[str]
+    hny_order_lesson_dates: bool
+
+
 def booking_discount_settings(client):
     """Read and validate the tenant's discount rules from its booking JSON."""
     config = ModuleSetting.objects.filter(
@@ -137,7 +143,10 @@ def booking_discount_settings(client):
     qualifying_codes = {
         code.strip().upper() for code in codes if isinstance(code, str) and code.strip()
     } if isinstance(codes, list) else set()
-    return basis, qualifying_codes
+    return BookingDiscountSettings(
+        basis, qualifying_codes,
+        client.internal_code == 'snowland' and config.get('hny_2027_order_lesson_dates') is True,
+    )
 
 
 def staff_booking_link_edit_enabled(client):

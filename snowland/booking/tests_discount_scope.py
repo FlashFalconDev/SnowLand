@@ -1,5 +1,6 @@
 from copy import deepcopy
-from datetime import timedelta
+from datetime import date, datetime, timedelta
+from unittest.mock import patch
 
 from django.db import connection
 from django.test import TestCase
@@ -10,6 +11,8 @@ from Coach.models import Coach, CoachCourseLevel, CoachResort
 from Coursekit.models import CourseCategory, CoursePricing, CourseTemplate, CourseType, DiscountCode
 from Resorts.models import EquipmentAssistanceTimeSlot, EquipmentPricingTier, PaymentAccount, PaymentCurrencySettings, ResortFee
 from booking import tests_pricing_modes
+from booking.api_views import calculate_cart_discount_summary
+from booking.discount_dates import HNY_ORDER_DATE_RANGES
 from booking.models import ReservationGroup
 
 
@@ -98,6 +101,150 @@ class CheckoutDiscountScopeTests(TestCase):
         }, format='json')
         self.assertEqual(response.status_code, 200, response.data)
         return ReservationGroup.objects.get(pk=response.data['reservation_group_ids'][0])
+
+    hny_ranges = [{'start': '2027-01-05', 'end': '2027-01-22'}, {'start': '2027-02-15', 'end': '2027-02-28'}]
+    hny_now = datetime.fromisoformat('2027-01-02T12:00:00+08:00')
+
+    def hny_cart(self, *days, **fields):
+        cart = {**self.ski, 'coach': 'any', 'language': 'zh', 'equipment': False, 'equipmentOption': 'own_equipment'}
+        return {**cart, **fields, 'courses': [{**self.ski['courses'][0], 'date': day} for day in days]}
+
+    def hny_rule(self, **overrides):
+        return self.rule('2627HNY', discount_value=3, lesson_date_ranges=self.hny_ranges, **overrides)
+
+    def test_hny_six_lessons_discount_and_original_schedule_and_prices(self):
+        self.configure(hny_2027_order_lesson_dates=True)
+        self.hny_rule()
+        days = [f'2027-01-{day}' for day in range(20, 26)]
+        cart = self.hny_cart(*days)
+        with patch('django.utils.timezone.now', return_value=self.hny_now):
+            full_price = self.preview(cart)
+            self.assertEqual((full_price["total"], full_price["discount_total"]), (60000, 0))
+            quote = self.preview(cart, code='2627HNY')
+            self.assertEqual((quote["subtotal"], quote["discount_total"], quote["total"]), (60000, 1800, 58200))
+            for endpoint, expected_count in [('create-reservation', 1), ('super-schedule', 6)]:
+                with self.subTest(endpoint=endpoint):
+                    order = self.submit(endpoint, cart, code='2627HNY')
+                    reservations = order.reservations.order_by('pk')
+                    self.assertEqual(reservations.count(), expected_count)
+                    self.assertEqual(sum(row.course_fee for row in reservations), 60000)
+                    self.assertEqual(sum(row.payment_amount for row in reservations), 58200)
+                    self.assertEqual(sum(row.discount_amount for row in reservations), 1800)
+                    actual_days = [slot.date.isoformat() for row in reservations for slot in row.bookings.all()]
+                    self.assertCountEqual(actual_days, days)
+                    self.assertEqual(order.booking_contact[HNY_ORDER_DATE_RANGES], self.hny_ranges)
+
+    def test_hny_does_not_cross_payments_or_use_photography_to_qualify(self):
+        self.configure(hny_2027_order_lesson_dates=True, discount_course_scope_basis='legacy_group_subtotal')
+        self.hny_rule()
+        eligible = self.hny_cart('2027-01-22', '2027-01-23')
+        rejected = self.hny_cart('2027-01-24')
+        photo = deepcopy(self.photo)
+        photo['courses'][0]['date'] = '2027-01-22'
+        with patch('django.utils.timezone.now', return_value=self.hny_now):
+            quote = self.preview(eligible, rejected, photo, code='2627HNY')
+            self.assertEqual(quote['item_discount_amounts'], [600, 0, 0])
+            self.assertEqual(quote['discount_code_error'], '')
+            self.assertIn('分別判定', quote['order_date_notice'])
+            self.assertEqual(self.preview(rejected, photo, code='2627HNY')['discount_total'], 0)
+            # The historical tenant basis can include add-ons. This campaign still discounts course fees only.
+            designated = {**self.ski, 'courses': [{**self.ski['courses'][0], 'date': '2027-01-22'}]}
+            quote = self.preview(designated, code='2627HNY')
+            self.assertEqual((quote['subtotal'], quote['discount_total']), (12200, 300))
+            for endpoint in ('create-reservation', 'super-schedule'):
+                with self.subTest(endpoint=endpoint):
+                    response = self.api.post(f'/booking/snowland/api/{endpoint}/', {
+                        **self.payload, 'cart': [eligible, rejected], 'discount_code': '2627HNY',
+                    }, format='json')
+                    self.assertEqual(response.status_code, 200, response.data)
+                    order_ids = response.data['reservation_group_ids']
+                    self.assertEqual(len(order_ids), 2)
+                    orders = [ReservationGroup.objects.get(pk=pk) for pk in order_ids]
+                    self.assertEqual([sum(r.payment_amount for r in row.reservations.all()) for row in orders], [19400, 10000])
+                    self.assertEqual([HNY_ORDER_DATE_RANGES in row.booking_contact for row in orders], [True, False])
+
+    def test_hny_boundaries_zero_carts_rollout_and_other_codes(self):
+        self.hny_rule()
+        self.rule('OTHER-DATES', lesson_date_ranges=self.hny_ranges)
+        mixed = self.hny_cart('2027-01-22', '2027-01-23')
+        with patch('django.utils.timezone.now', return_value=self.hny_now):
+            self.assertIn('分開下單', self.preview(mixed, code='2627HNY')['discount_code_error'])
+            response = self.api.get('/booking/snowland/api/client-info/')
+            self.assertIs(response.data['hny_order_lesson_dates'], False)
+            legacy = self.submit('create-reservation', self.hny_cart('2027-01-21'), code='2627HNY')
+            self.assertEqual(legacy.reservations.get().payment_amount, 9700)
+            self.configure(hny_2027_order_lesson_dates=True)
+            response = self.api.get('/booking/snowland/api/client-info/')
+            self.assertIs(response.data['hny_order_lesson_dates'], True)
+            self.assertIn('分開下單', self.preview(mixed, code='OTHER-DATES')['discount_code_error'])
+            for day in ('2027-01-05', '2027-01-22', '2027-02-15', '2027-02-28'):
+                with self.subTest(day=day):
+                    self.assertEqual(self.preview(self.hny_cart(day), code='2627HNY')['discount_total'], 300)
+            outside = self.hny_cart('2027-01-23', '2027-02-14')
+            for locale, text in [('zh-TW', '至少有一堂'), ('en', 'At least one'), ('ja', '1回以上')]:
+                quote = self.preview(outside, code='2627HNY', locale=locale)
+                self.assertEqual(quote['discount_total'], 0)
+                self.assertIn(text, quote['discount_code_error'])
+            for endpoint in ('create-reservation', 'super-schedule'):
+                response = self.api.post(f'/booking/snowland/api/{endpoint}/', {
+                    **self.payload, 'cart': [outside], 'discount_code': '2627HNY',
+                }, format='json')
+                self.assertEqual(response.status_code, 400, response.data)
+            legacy.refresh_from_db()
+            self.assertEqual(legacy.reservations.get().payment_amount, 9700)
+            self.assertNotIn(HNY_ORDER_DATE_RANGES, legacy.booking_contact)
+
+    def test_hny_cutoff_per_payment_rounding_and_existing_checkout_cap(self):
+        self.configure(hny_2027_order_lesson_dates=True)
+        rule = self.hny_rule()
+        self.ski_course_type().templates.get(pk=self.ski['courses'][0]['courseTemplateId']).pricing_options.update(base_price_off_peak=10033)
+        carts = (self.hny_cart('2027-02-15'), self.hny_cart('2027-02-16'))
+        with patch('django.utils.timezone.now', return_value=datetime.fromisoformat('2027-01-31T23:59:59+08:00')):
+            self.assertEqual(self.preview(*carts, code='2627HNY')['item_discount_amounts'], [300, 300])
+            rule.max_discount_amount = 451
+            rule.save(update_fields=['max_discount_amount'])
+            quote = self.preview(*carts, code='2627HNY')
+            self.assertEqual(quote['discount_total'], 451)
+            self.assertTrue(all(0 < amount <= 300 for amount in quote['item_discount_amounts']))
+        with patch('django.utils.timezone.now', return_value=datetime.fromisoformat('2027-02-01T00:00:00+08:00')):
+            quote = self.preview(*carts, code='2627HNY')
+            self.assertEqual((quote['discount_total'], quote['discount_code_error']), (0, '折扣已過期'))
+
+    def test_hny_same_code_and_flag_are_isolated_to_snowland(self):
+        other = Client.objects.create(internal_code='other-hny', name='QA other school')
+        self.configure(hny_2027_order_lesson_dates=True)
+        ModuleSetting.objects.create(client=other, module=ModuleInfo.objects.get(module_sid='booking'),
+                                     settings={'hny_2027_order_lesson_dates': True})
+        self.hny_rule(client=other)
+        priced = {'service_type': 'ski', 'subtotal': 20000, 'course_fee': 20000,
+                  'course_count': 2, 'lesson_dates': ['2027-01-22', '2027-01-23']}
+        with (patch('django.utils.timezone.now', return_value=self.hny_now),
+              patch('booking.api_views.compute_cart_item_pricing_authoritative', return_value=priced)):
+            quote = calculate_cart_discount_summary([{}], other, discount_code='2627HNY', assume_returning_customer=True)
+        self.assertEqual(quote['discount_total'], 0)
+        self.assertIn('分開下單', quote['discount_code_error'])
+        self.assertNotIn('hny_order_lesson_dates', self.api.get('/booking/other-hny/api/client-info/').data)
+
+    def test_hny_amendment_warns_only_if_new_order_loses_its_last_eligible_lesson(self):
+        from API.order_amendments import amendment_discount_date_warnings
+
+        self.hny_rule()
+        with patch('django.utils.timezone.now', return_value=self.hny_now):
+            old_order = self.submit('create-reservation', self.hny_cart('2027-01-21', '2027-01-22'), code='2627HNY')
+            self.configure(hny_2027_order_lesson_dates=True)
+            new_order = self.submit('super-schedule', self.hny_cart('2027-01-21', '2027-01-22'), code='2627HNY')
+
+        def moved_item(reservation):
+            return {'reservation_id': reservation.pk, 'courses': [
+                {'booking_id': reservation.bookings.order_by('date').first().pk, 'date': date(2027, 1, 23)},
+            ]}
+
+        self.assertTrue(amendment_discount_date_warnings(old_order, [moved_item(old_order.reservations.get())]))
+        first, second = list(new_order.reservations.order_by('pk'))
+        self.assertEqual(amendment_discount_date_warnings(new_order, [moved_item(first)]), [])
+        warnings = amendment_discount_date_warnings(new_order, [moved_item(first), moved_item(second)])
+        self.assertEqual({code for warning in warnings for code in warning['codes']}, {'2627HNY'})
+        self.assertEqual(sum(row.payment_amount for row in new_order.reservations.all()), 19400)
 
     def test_ski_screenshot_amount_matches_preview_and_both_checkout_paths(self):
         self.rule('SL2627EB')

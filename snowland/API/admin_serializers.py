@@ -17,7 +17,8 @@ import logging
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 from Client.models import Client, SiteContent
-from Client.tenant_settings import lesson_completion_first_lesson_date
+from Client.tenant_settings import booking_discount_settings, lesson_completion_first_lesson_date
+from booking.discount_dates import uses_hny_order_lesson_dates
 from Coach.models import (
     Coach, CoachResort, CoachCourseLevel, CoachLeaveRequest, normalize_ability_levels,
     CoachPayRule, PayrollStatement, PayrollLine, StaffIncentiveRule,
@@ -1707,6 +1708,7 @@ class CoursePricingAdminSerializer(serializers.ModelSerializer):
 
 
 class DiscountCodeAdminSerializer(serializers.ModelSerializer):
+    hny_order_lesson_dates = serializers.SerializerMethodField()
     discount_type_label = serializers.CharField(source='get_discount_type_display', read_only=True)
     amount_apply_mode_label = serializers.CharField(source='get_amount_apply_mode_display', read_only=True)
     apply_scope_label = serializers.CharField(source='get_apply_scope_display', read_only=True)
@@ -1724,7 +1726,7 @@ class DiscountCodeAdminSerializer(serializers.ModelSerializer):
             'is_auto_apply', 'new_customer_only',
             'usage_limit', 'used_count',
             'start_at', 'end_at',
-            'lesson_date_ranges',
+            'lesson_date_ranges', 'hny_order_lesson_dates',
             'is_active',
             'created_at', 'updated_at',
         ]
@@ -1735,6 +1737,10 @@ class DiscountCodeAdminSerializer(serializers.ModelSerializer):
         if not value:
             raise serializers.ValidationError('折扣碼不可空白')
         return value
+
+    def get_hny_order_lesson_dates(self, rule):
+        return (uses_hny_order_lesson_dates(rule, True)
+                and booking_discount_settings(rule.client).hny_order_lesson_dates)
 
     def validate_lesson_date_ranges(self, value):
         if not isinstance(value, list):
